@@ -63,7 +63,7 @@ function logLine({ toolName, input, output }: ToolCall): string | null {
     const outcome = typeof result.exitCode === "number" ? `exit ${result.exitCode}` : typeof result.status === "string" ? result.status : "no result recorded";
     return `ran: ${fields.command} -> ${outcome}`.slice(0, LOG_LINE_CHARACTERS);
   }
-  if (toolName === "editProjectFile" && typeof fields.path === "string") {
+  if ((toolName === "editProjectFile" || toolName === "editExternalProjectFile") && typeof fields.path === "string") {
     if (output === undefined || typeof result.path !== "string") return `edit of ${fields.path} did not complete`.slice(0, LOG_LINE_CHARACTERS);
     return `${result.created ? "created" : "edited"}: ${fields.path} (+${String(result.added ?? 0)} -${String(result.removed ?? 0)})`.slice(0, LOG_LINE_CHARACTERS);
   }

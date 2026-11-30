@@ -72,9 +72,11 @@ export async function answerChatRequest(input: ChatRequest, signal: AbortSignal,
   const invocation = latestUserMessage?.invocation && !input.isApprovalResume
     ? await resolveInvocation(latestUserMessage.invocation, { allowedToolIds: input.assistant?.tools, modelSupportsTools: toolsEnabled, modelRef })
     : null;
-  const restartEvidence = input.requestedChatId && latestUserMessage && isChatMode && !input.isApprovalResume && !latestUserMessage.notice
-    && body.trigger !== "regenerate-message" && (!options.callSource || options.callSource === "chat")
-    ? await readRestartEvidence(input.requestedChatId, latestUserMessage.id, selectedWorkspace?.id, modelMessages)
+  const restartEvidence = input.requestedChatId && latestUserMessage && !latestUserMessage.notice && isChatMode
+    && (!options.callSource || options.callSource === "chat")
+    && (latestUserMessage.resumeRunId || (!input.isApprovalResume && body.trigger !== "regenerate-message"))
+    ? await readRestartEvidence(input.requestedChatId, latestUserMessage.id, selectedWorkspace?.id, modelMessages,
+      latestUserMessage.resumeRunId ? { runId: latestUserMessage.resumeRunId, visibleHistory: context.messages } : undefined)
     : undefined;
   const conversation = await prepareChatPersistence(input, { deferApproval: true, deliverSubagents: options.deliverSubagents });
   const unavailableStatuses = await unavailableChatTools(input.assistant?.tools, canUseTools, modelRef);

@@ -17,6 +17,8 @@ type ToolExecutionContext<Input> = {
   trigger: ToolTriggerType;
   signal?: AbortSignal;
   chatId?: string | null;
+  /** Recheck the current conversation's folder access just before a local write or process launch. */
+  verifyWorkspaceTarget?: () => Promise<void>;
   imageScope?: ConversationImageScope;
   runId?: string | null;
   documentCollections?: string[];

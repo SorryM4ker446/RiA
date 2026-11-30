@@ -9,6 +9,7 @@ import { stepImageStats } from "./step-images";
 import type { RestoredContextSnapshot } from "./compaction-state";
 import type { ProjectInstructionFile } from "@/lib/local-files/project-instructions";
 import type { RestartEvidence } from "./restart-evidence";
+import { terminalEvidenceExcerpt } from "@/lib/terminal/model-output";
 
 type ToolResult = Extract<Extract<ModelMessage, { role: "tool" }>["content"][number], { type: "tool-result" }>;
 /** A result as the record forms read it, whichever way its output is encoded. */
@@ -145,7 +146,7 @@ export function createStepContext(params: {
   // Indices do not survive a reload of the messages; call identities do.
   const coveredCalls = new Set<string>(params.handoff?.calls), coveredApprovals = new Set<string>();
   // Results and long inputs shown as excerpts, kept stable so the prompt prefix stops changing.
-  const excerpts = new Map<string, string>(), inputExcerpts = new Map<string, unknown>();
+  const excerpts = new Map<string, ToolResult["output"]>(), inputExcerpts = new Map<string, unknown>();
   let checkedCallIds = false;
   // Files and skills put back under the summary. Read once and sent unchanged in the same
   // place from one request to the next, so a provider's prompt cache keeps matching them.
@@ -230,7 +231,7 @@ export function createStepContext(params: {
         if (part.type === "tool-approval-response") return !coveredApprovals.has(part.approvalId);
         return true;
       }).map(part => options.whole ? part : part.type === "tool-result" && repeats.has(part) ? { ...part, output: { type: "text" as const, value: repeats.get(part)! } }
-        : part.type === "tool-result" && excerpts.has(part.toolCallId) ? { ...part, output: { type: "text" as const, value: excerpts.get(part.toolCallId)! } }
+        : part.type === "tool-result" && excerpts.has(part.toolCallId) ? { ...part, output: excerpts.get(part.toolCallId)! }
         : part.type === "tool-call" && inputExcerpts.has(part.toolCallId) ? { ...part, input: inputExcerpts.get(part.toolCallId) } : part);
       if (message.role === "tool") inCallOrder(content as Extract<ModelMessage, { role: "tool" }>["content"], callOrder);
       return content.length ? [{ ...message, content } as ModelMessage] : [];
@@ -289,8 +290,11 @@ export function createStepContext(params: {
         const text = historicalToolText({ type: `tool-${part.toolName}`, toolCallId: part.toolCallId, state: resultState(part), output: value } as UIMessage["parts"][number], shownExcerptCharacters(budget.inputTokens));
         const longInput = input.length > TOOL_HISTORY_CHARACTERS;
         if (longInput) inputExcerpts.set(part.toolCallId, { excerpt: historyTextExcerpt(input, TOOL_HISTORY_CHARACTERS) });
-        if (text.length >= (JSON.stringify(value)?.length ?? 0)) { changed ||= longInput; continue; }
-        excerpts.set(part.toolCallId, text);
+        const terminal = terminalEvidenceExcerpt(part.toolName, value);
+        const excerpt: ToolResult["output"] = terminal ? { type: "json", value: { ...terminal, excerpt: text } } : { type: "text", value: text };
+        const length = excerpt.type === "text" ? excerpt.value.length : JSON.stringify(excerpt.value).length;
+        if (length >= (JSON.stringify(value)?.length ?? 0)) { changed ||= longInput; continue; }
+        excerpts.set(part.toolCallId, excerpt);
         changed = true;
         repeats = repeatedReads(messages, covered);
         if (estimate(render(messages)) <= budget.targetTokens) return true;
@@ -346,6 +350,7 @@ export function createStepContext(params: {
       version++;
     }
     if (restartEvidence?.workspaceId && await restartEvidence.currentWorkspace() !== restartEvidence.workspaceId) {
+      if (restartEvidence.sourceRunId) throw new ApiError({ code: "FORBIDDEN", message: t("server.run.resumeWorkspace") });
       restartEvidence = undefined;
       version++;
     }
@@ -369,7 +374,12 @@ export function createStepContext(params: {
       report.excerptedToolResults = excerpts.size;
       prepared = render(messages);
     }
-    if (force || measure(prepared) >= budget.triggerTokens) {
+    const preparedSize = measure(prepared);
+    const latest = prepared.at(-1);
+    const readingLog = latest?.role === "tool" && latest.content.some(part => part.type === "tool-result" && part.toolName === "readTerminalLog");
+    // Let the model see a just-read page at full fidelity when it fits. Folding
+    // here can remove other evidence needed to interpret the same log.
+    if (force || preparedSize > budget.inputTokens || (preparedSize >= budget.triggerTokens && !readingLog)) {
       let latestUser = -1;
       messages.forEach((message, index) => { if (message.role === "user") latestUser = index; });
       const candidates: number[][] = [];

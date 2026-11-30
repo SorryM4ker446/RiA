@@ -290,7 +290,8 @@ test("edit tools come with a granted folder, ask only under the ask rule, and fe
 test("edit approvals revalidate to the identical input and cannot be altered or claimed twice", async () => {
   const { root, grant } = await folder();
   writeFileSync(path.join(root, "a.txt"), "one\n");
-  const tools = await createChatToolSet({ toolIds: ["runTerminalCommand"] });
+  const chat = await db.chat.create({ data: { title: "Edit approval", workspaceGrantId: grant.id } });
+  const tools = await createChatToolSet({ toolIds: ["runTerminalCommand"], chatId: chat.id });
   const schema = asSchema(tools.editProjectFile.inputSchema);
   const proposed = await schema.validate!({ grantId: grant.id, path: "a.txt", expectedHash: hashOf(path.join(root, "a.txt")), edits: [{ oldText: "one", newText: "two" }] });
   assert.equal(proposed.success, true);
@@ -303,7 +304,6 @@ test("edit approvals revalidate to the identical input and cannot be altered or 
   const failing = await Promise.resolve(schema.validate!({ grantId: grant.id, path: "a.txt", expectedHash: hashOf(path.join(root, "a.txt")), edits: [{ oldText: "absent", newText: "x" }] })).catch(error => error);
   assert.match(String(failing?.message ?? failing?.error), /was not found/, "an edit that cannot apply is reported before any approval");
 
-  const chat = await db.chat.create({ data: { title: "Edit approval" } });
   const part = { type: "tool-editProjectFile", toolCallId: "edit-call", state: "approval-requested", input, approval: { id: "edit-approval" } };
   await db.message.create({ data: { chatId: chat.id, role: "assistant", clientMessageId: "assistant-edit", content: encodePersistedAssistantToolMessage({ type: "assistant-tool-message", text: "", tools: [{ ...part, toolName: "editProjectFile" }] }) } });
   const response = (changed?: unknown) => ({ id: "assistant-edit", role: "assistant" as const, parts: [{ ...part, state: "approval-responded", input: changed ?? input, approval: { ...part.approval, approved: true } }] }) as never;

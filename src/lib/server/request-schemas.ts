@@ -5,6 +5,7 @@ import { imageAspectRatioSchema } from "@/lib/media/generation-recipe";
 import { getToolDescriptor, listToolDescriptors } from "@/tools/builtins";
 import { currentToolId, legacyToolIds } from "@/tools/legacy-names";
 import { externalToolIdPattern, externalInputSchema } from "@/lib/extensions/schema";
+import { resumeRunIdSchema } from "@/lib/ai/ui-message";
 
 import { t } from "@/lib/locale";
 export const identifierSchema = z.string().min(1).max(200).regex(/^[a-zA-Z0-9_-]+$/);
@@ -40,6 +41,17 @@ const filePart = imageReference.extend({ type: z.literal("file"), mediaType: z.e
  * message fail validation with no way for the user to recover.
  */
 const chatToolPartTypes = [...listToolDescriptors("chat").map(tool => tool.id), ...legacyToolIds].map(id => `tool-${id}` as const);
+/** The client echoes saved tool calls with later messages. Recognize the old
+ * terminal input shape here without adding it back to the execution schema. */
+function validSavedToolInput(type: string, input: unknown) {
+  const id = type.slice(5);
+  const schema = externalToolIdPattern.test(id) ? externalInputSchema : getToolDescriptor(currentToolId(id))?.inputSchema;
+  if (schema?.safeParse(input).success) return true;
+  if (id !== "runTerminalCommand" || !input || typeof input !== "object" || !("environmentNames" in input)) return false;
+  const { environmentNames, ...command } = input;
+  return Array.isArray(environmentNames) && environmentNames.every(name => typeof name === "string")
+    && schema?.safeParse(command).success === true;
+}
 const toolPart = z.strictObject({
   // The cast keeps `tool-${string}` as the field's type so the parts union below
   // still discriminates on `type`; the values it accepts are still exactly the
@@ -63,7 +75,7 @@ const toolPart = z.strictObject({
   if (part.state === "approval-requested" && part.approval?.approved !== undefined) fail("Pending approval cannot include a decision");
   if (part.state === "approval-responded" && typeof part.approval?.approved !== "boolean") fail("Approval decision is required");
   if (part.state === "output-denied" && part.approval?.approved !== false) fail("Denied output requires a rejected approval");
-  if (!["input-streaming", "output-error"].includes(part.state) && !(externalToolIdPattern.test(part.type.slice(5)) ? externalInputSchema : getToolDescriptor(currentToolId(part.type.slice(5)))?.inputSchema)?.safeParse(part.input).success) fail("Invalid tool input");
+  if (!["input-streaming", "output-error"].includes(part.state) && !validSavedToolInput(part.type, part.input)) fail("Invalid tool input");
   if (part.output !== undefined && part.state !== "output-available") fail("Tool output is not allowed in this state");
   if (part.errorText !== undefined && part.state !== "output-error") fail("Tool error is not allowed in this state");
   if (part.approval && ["input-streaming", "input-available"].includes(part.state)) fail("Approval is not allowed in this state");
@@ -85,6 +97,10 @@ const messageSchema = z.strictObject({
   if (message.parts.filter((part) => part.type === "file").length > MEDIA_LIMITS.attachmentCount) ctx.addIssue({ code: "custom", message: t("server.attachment.tooMany") });
   if (message.role !== "assistant" && message.parts.some((part) => part.type !== "text" && !(message.role === "user" && part.type === "file"))) ctx.addIssue({ code: "custom", message: t("server.chat.partsNotAllowed") });
   if (message.role === "user" && !message.parts.some((part) => part.type === "file" || (part.type === "text" && part.text.trim()))) ctx.addIssue({ code: "custom", message: t("server.chat.emptyUserMessage") });
+  const resumeRunId = (message.metadata as { resumeRunId?: unknown } | null | undefined)?.resumeRunId;
+  if (resumeRunId !== undefined && (message.role !== "user" || !resumeRunIdSchema.safeParse(resumeRunId).success)) {
+    ctx.addIssue({ code: "custom", path: ["metadata", "resumeRunId"], message: t("server.run.invalidId") });
+  }
 });
 
 export const chatRequestSchema = z.strictObject({

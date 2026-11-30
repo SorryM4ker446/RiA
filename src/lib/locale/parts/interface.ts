@@ -1,5 +1,10 @@
 /** Interface copy shared by pages and feature controls. */
 export const interfaceMessages = {
+  "ui.chat.externalFile.read": "读取工作区外文件",
+  "ui.chat.externalFile.edit": "编辑工作区外文件",
+  "ui.chat.externalFile.choose": "选择本地文件路径",
+  "ui.chat.externalFile.find": "定位工作区外文件",
+  "ui.chat.edited-files.outsideWorkspace": "工作区外",
   "chat.context.outputLimit": "模型已达到本次输出上限，回答可能不完整。请核对已有执行结果，再继续请求；应用不会自动重放操作。",
   "chat.context.compacted": "本次调用压缩了 {count} 次上下文，原始记录已保留。",
   "chat.context.degraded": "部分任务摘要未能生成，已使用不完整的历史摘录。",
@@ -228,6 +233,7 @@ export const interfaceMessages = {
   "ui.chat.workspace.current": "工作区：{v0}",
   "ui.chat.workspace.choose": "选择工作区",
   "ui.chat.workspace.menuTitle": "此会话的工作区",
+  "ui.chat.workspace.fileSource": "文件来源 {folder} · {file}",
   "ui.chat.workspace.none": "不使用工作区",
   "ui.chat.workspace.manage": "管理文件夹…",
   "ui.chat.workspace.empty": "还没有授权工作区，请先在工作区权限中授权目录。",

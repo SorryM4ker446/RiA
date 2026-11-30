@@ -36,5 +36,5 @@ export const editProjectFileTool: ToolDescriptor<EditProjectFileInput, ProjectEd
     return parsed.success ? { success: true, value: await bindProjectEdit(parsed.data) } : { success: false, error: parsed.error };
   } }),
   bindForApproval: async input => { await bindProjectEdit(input); },
-  execute: async ({ input, signal, chatId, runId }) => applyProjectEdit(input, signal, { chatId, runId }),
+  execute: async ({ input, signal, chatId, runId, verifyWorkspaceTarget }) => applyProjectEdit(input, signal, { chatId, runId, verifyWorkspaceTarget }),
 };

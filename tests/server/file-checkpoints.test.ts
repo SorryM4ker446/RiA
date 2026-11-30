@@ -1,6 +1,6 @@
 import assert from "node:assert/strict";
 import { execFileSync } from "node:child_process";
-import { existsSync, mkdirSync, mkdtempSync, readFileSync, readdirSync, realpathSync, rmSync, utimesSync, writeFileSync } from "node:fs";
+import { chmodSync, existsSync, mkdirSync, mkdtempSync, readFileSync, readdirSync, realpathSync, rmSync, statSync, utimesSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import path from "node:path";
 import { after, beforeEach, test, type TestContext } from "node:test";
@@ -15,9 +15,11 @@ const { bindTerminalApproval, runTerminalCommand } = await import("@/lib/termina
 const { captureFileSnapshot, keptSnapshotHashes } = await import("@/lib/terminal/file-changes");
 const { applyProjectEdit, bindProjectEdit } = await import("@/lib/project-files/service");
 const { contentHash } = await import("@/lib/project-files/text");
+const { editApprovedExternalFile, externalEditInput, externalReadInput, prepareExternalFileApproval, readApprovedExternalFile } = await import("@/lib/project-files/external");
 const { applyRedo, applyUndo, previewRedo, previewUndo, takeUndoContext, undoStates } = await import("@/lib/checkpoints/undo");
 const { pruneCheckpoints } = await import("@/lib/checkpoints/prune");
 const { commitFile } = await import("@/lib/checkpoints/commit");
+const { readWindowsFileMetadata } = await import("@/lib/local-files/windows-file-security");
 const { writeGitBlob } = await import("@/lib/checkpoints/git");
 const { withFileWriteLock } = await import("@/lib/local-files/file-writes");
 const { hasBlob, putBlob, readBlob, saveStoreLimit, sha256, checkpointRoot } = await import("@/lib/checkpoints/store");
@@ -124,6 +126,124 @@ test("several runs on one file go back to before the first, and edits made with 
   assert.deepEqual(Object.fromEntries(results.map(item => [item.path, [item.action, item.status]])), { "math.ts": ["restore", "undone"], "fresh.md": ["delete", "undone"] });
   assert.equal(readFileSync(path.join(where.root, "math.ts"), "utf8"), "export const x = 1;\n");
   assert.equal(existsSync(path.join(where.root, "fresh.md")), false);
+});
+
+test("workspace and external edits of the same file share one undo and redo chain", async () => {
+  const first = await workspace(), other = await workspace();
+  const name = "shared.txt", target = path.join(first.root, name);
+  await applyProjectEdit(await bindProjectEdit({ grantId: first.grantId, path: name, content: "initial\n" }), undefined, first);
+  await db.chat.update({ where: { id: first.chatId }, data: { workspaceGrantId: other.grantId } });
+  const second = await db.agentRun.create({ data: { chatId: first.chatId, status: "running", goal: "Finish the shared file" } });
+  const owner = { chatId: first.chatId, runId: second.id, toolCallId: "approved-external-read" };
+  const read = { path: target, reason: "Use the current version before writing" };
+  const readInput = await prepareExternalFileApproval("readExternalProjectFile", read, first.chatId);
+  const result = await readApprovedExternalFile(externalReadInput.parse(readInput), owner);
+  await db.agentStep.create({ data: { runId: owner.runId, position: 1, kind: "tool", toolName: "readExternalProjectFile",
+    toolCallId: owner.toolCallId, state: "done", output: result } });
+  const edit = { ...read, content: "updated\n", expectedHash: result.hash, readRunId: result.readRunId, readCallId: result.readCallId };
+  const editInput = await prepareExternalFileApproval("editExternalProjectFile", edit, first.chatId);
+  await editApprovedExternalFile(externalEditInput.parse(editInput), owner);
+  const runIds = [first.runId, second.id];
+  assert.deepEqual((await applyUndo(first.chatId, runIds, [{ path: name, grantId: first.grantId }])).map(item => [item.status, item.action]), [["undone", "delete"]]);
+  assert.equal(existsSync(target), false);
+  assert.deepEqual((await applyRedo(first.chatId, runIds)).map(item => item.status), ["redone"]);
+  assert.equal(readFileSync(target, "utf8"), "updated\n");
+  chmodSync(target, 0o444);
+  try {
+    const readOnlyInput = await prepareExternalFileApproval("readExternalProjectFile", read, first.chatId);
+    const readOnlyOwner = { ...owner, toolCallId: "read-only-external-file" };
+    const readOnly = await readApprovedExternalFile(externalReadInput.parse(readOnlyInput), readOnlyOwner);
+    await db.agentStep.create({ data: { runId: owner.runId, position: 2, kind: "tool", toolName: "readExternalProjectFile",
+      toolCallId: readOnlyOwner.toolCallId, state: "done", output: readOnly } });
+    await assert.rejects(prepareExternalFileApproval("editExternalProjectFile", { ...edit, expectedHash: readOnly.hash, readCallId: readOnly.readCallId }, first.chatId), /只读/);
+    const denied = await applyUndo(first.chatId, runIds);
+    assert.deepEqual(denied.map(item => [item.status, item.reason]), [["failed", "locked"]]);
+    assert.equal(readFileSync(target, "utf8"), "updated\n");
+    assert.equal(statSync(target).mode & 0o222, 0);
+  } finally { chmodSync(target, 0o644); }
+});
+
+test("Windows external edits, undo and redo keep access rules, integrity labels and data streams", { skip: !win }, async () => {
+  const where = await workspace();
+  const outside = await workspace();
+  const file = path.join(outside.root, "外部 notes.txt");
+  const stream = `${file}:ria-属性`;
+  const original = "original content\n", edited = "edited\n", metadata = "stream contents";
+  writeFileSync(file, original);
+  writeFileSync(stream, metadata);
+
+  const shell = path.join(process.env.SystemRoot || "C:/Windows", "System32/WindowsPowerShell/v1.0/powershell.exe");
+  const security = (rules = "") => execFileSync(shell, ["-NoProfile", "-NonInteractive", "-EncodedCommand", Buffer.from(`
+    $ErrorActionPreference = 'Stop'
+    $sections = [Security.AccessControl.AccessControlSections]'Access,Owner,Group'
+    $file = $env:RIA_CHECKPOINT_TEST_FILE
+    $acl = [IO.File]::GetAccessControl($file, $sections)
+    ${rules}
+    [IO.File]::GetAccessControl($file, $sections).GetSecurityDescriptorSddlForm($sections)
+  `, "utf16le").toString("base64")], { encoding: "utf8", env: { ...process.env, RIA_CHECKPOINT_TEST_FILE: file } }).trim();
+  const inherited = security();
+  const explicit = security(`
+    $guest = [Security.Principal.SecurityIdentifier]::new('S-1-5-32-546')
+    $acl.SetAccessRuleProtection($true, $true)
+    $acl.AddAccessRule([Security.AccessControl.FileSystemAccessRule]::new($guest, 'WriteData', 'Deny'))
+    [IO.File]::SetAccessControl($file, $acl)
+  `);
+  assert.notEqual(explicit, inherited);
+  const icacls = path.join(process.env.SystemRoot || "C:/Windows", "System32", "icacls.exe");
+  const beforeLabel = (await readWindowsFileMetadata(file)).label;
+  execFileSync(icacls, [file, "/setintegritylevel", "L"]);
+  const { label } = await readWindowsFileMetadata(file);
+  assert.ok(label);
+  assert.notEqual(label, beforeLabel);
+  const verify = async (body: string) => {
+    assert.equal(readFileSync(file, "utf8"), body);
+    assert.equal(readFileSync(stream, "utf8"), metadata);
+    assert.equal(security(), explicit);
+    assert.equal((await readWindowsFileMetadata(file)).label, label);
+  };
+
+  const owner = { ...where, toolCallId: "external-acl-read" };
+  const fields = { path: file, reason: "Update the approved text" };
+  const read = await readApprovedExternalFile(externalReadInput.parse(await prepareExternalFileApproval("readExternalProjectFile", fields, where.chatId)), owner);
+  await db.agentStep.create({ data: { runId: owner.runId, position: 1, kind: "tool", toolName: "readExternalProjectFile",
+    toolCallId: owner.toolCallId, state: "done", output: read } });
+  const edit = { ...fields, content: edited, expectedHash: read.hash, readRunId: read.readRunId, readCallId: read.readCallId };
+  await editApprovedExternalFile(externalEditInput.parse(await prepareExternalFileApproval("editExternalProjectFile", edit, where.chatId)), owner);
+  await verify(edited);
+  assert.deepEqual((await applyUndo(where.chatId, [where.runId])).map(item => item.status), ["undone"]);
+  await verify(original);
+  assert.deepEqual((await applyRedo(where.chatId, [where.runId])).map(item => item.status), ["redone"]);
+  await verify(edited);
+  assert.deepEqual(readdirSync(outside.root), ["外部 notes.txt"]);
+});
+
+test("Windows checkpoint rollback preserves later access rules and same-length stream changes", { skip: !win }, async () => {
+  for (const changed of ["none", "access", "stream"] as const) {
+    const where = await workspace();
+    const file = path.join(where.root, "notes.txt");
+    const stream = `${file}:ria-checkpoint-test`;
+    writeFileSync(file, "original");
+    writeFileSync(stream, "old");
+    const commit = await commitFile(file, sha256(Buffer.from("original")), {
+      hash: sha256(Buffer.from("edited")),
+      write: async temporary => { writeFileSync(temporary, "edited", { flag: "wx" }); return true; },
+    }, { preserveWindowsMetadata: true });
+    assert.equal(commit.status, "done");
+    const icacls = path.join(process.env.SystemRoot || "C:/Windows", "System32", "icacls.exe");
+    if (changed === "access") execFileSync(icacls, [file, "/deny", "*S-1-5-32-546:(WD)"]);
+    if (changed === "stream") writeFileSync(stream, "new");
+    const { access } = await readWindowsFileMetadata(file);
+    assert.equal(await commit.revert(), changed === "none");
+    assert.equal((await readWindowsFileMetadata(file)).access, access);
+    assert.equal(readFileSync(file, "utf8"), changed === "none" ? "original" : "edited");
+    assert.equal(readFileSync(stream, "utf8"), changed === "stream" ? "new" : "old");
+    const kept = leftovers(where.root);
+    if (changed === "none") assert.deepEqual(kept, []);
+    else {
+      assert.equal(kept.length, 1);
+      assert.equal(readFileSync(path.join(where.root, kept[0]), "utf8"), "original");
+    }
+  }
 });
 
 test("a command outside a conversation records nothing, and a walk with keep stores each file once by content", async () => {

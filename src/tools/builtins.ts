@@ -32,6 +32,7 @@ import { activeSkillPackages } from "@/lib/plugins/store";
 import { db } from "@/db";
 import { checkTerminalCommandTool, readTerminalLogTool, stopTerminalCommandTool, terminalTool } from "./terminal";
 import { editProjectFileTool, readProjectFileTool } from "./project-files";
+import { editExternalProjectFileTool, findExternalProjectFilesTool, readExternalProjectFileTool } from "./external-project-files";
 import { TERMINAL_COMPANION_TOOLS } from "./terminal-companions";
 import { terminalRuntimeAllowed } from "@/lib/terminal/schema";
 
@@ -82,6 +83,9 @@ const TOOL_CATALOG: Record<string, AnyToolDescriptor> = {
   stopTerminalCommand: stopTerminalCommandTool,
   readProjectFile: readProjectFileTool,
   editProjectFile: editProjectFileTool,
+  readExternalProjectFile: readExternalProjectFileTool,
+  findExternalProjectFiles: findExternalProjectFilesTool,
+  editExternalProjectFile: editExternalProjectFileTool,
   readPluginSkill,
   ...documentProcessorTools,
   saveKnowledgeEntry: {

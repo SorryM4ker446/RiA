@@ -21,7 +21,9 @@ import { conversationCollections } from "@/lib/conversations/document-scope";
 import { contextBudget } from "@/lib/models/context-budget";
 import { modelRefKey } from "@/lib/models/preferences-schema";
 import { createStepContext, withoutToolRecords, type PartialHistory } from "./step-context";
-import type { RestartEvidence } from "./restart-evidence";
+import { restartEvidenceWorkspace, type RestartEvidence } from "./restart-evidence";
+import { verifyExternalFileApproval } from "@/lib/project-files/external";
+import { EXTERNAL_FILE_TOOLS } from "@/tools/terminal-companions";
 import { createThinkingClock, thinkingRecordSchema } from "./thinking";
 import { summarizeWithInternalAgent, type CompactionAllowance } from "./task-summary";
 import { commitTurnFold, keepRestoredContext } from "./summary";
@@ -237,6 +239,13 @@ async function openChatAnswer(params: ChatAnswer) {
   if (input.isApprovalResume) for (const part of messages.at(-1)?.parts ?? []) {
     if (part.type.startsWith("tool-") && "state" in part && part.state === "output-available") terminalReview.observe(part.type.slice(5), part.output);
   }
+  function reviewTerminalCoverage(stepMessages: ModelMessage[]) {
+    if (!terminalReview.hasCommands()) return;
+    terminalReview.clearVisibleCoverage();
+    for (const message of stepMessages) if (message.role === "tool") for (const part of message.content) {
+      if (part.type === "tool-result" && part.output.type === "json") terminalReview.observeVisible(part.toolName, part.output.value);
+    }
+  }
 
   // Keep unverified prose out of the stream and the saved answer. The model may still use tools to obtain evidence.
   const guardTerminalAnswer = () => {
@@ -251,14 +260,19 @@ async function openChatAnswer(params: ChatAnswer) {
         if (chunk.type === "tool-approval-request") awaitingApproval = true;
         if (chunk.type === "abort" || chunk.type === "error") incomplete = true;
         if (pendingAtStart && (chunk.type === "text-start" || chunk.type === "text-delta" || chunk.type === "text-end")) return;
-        if (chunk.type === "finish" && !awaitingApproval && !incomplete && !signal.aborted && chunk.finishReason !== "error" && terminalReview.pending().length) {
-          terminalEvidenceMissing = true;
-          const id = generateId();
-          const matches = terminalReview.matchedLines();
-          const text = [t(terminalReview.reportedFailure() ? "chat.terminalEvidenceReportedFailure" : "chat.terminalEvidenceUnverified"), ...matches.map(line => `> ${line}`)].join("\n\n");
-          controller.enqueue({ type: "text-start", id });
-          controller.enqueue({ type: "text-delta", id, text });
-          controller.enqueue({ type: "text-end", id });
+        if (chunk.type === "finish" && !awaitingApproval && !incomplete && !signal.aborted && chunk.finishReason !== "error") {
+          const pending = terminalReview.pending();
+          if (pending.length) {
+            terminalEvidenceMissing = true;
+            const id = generateId();
+            const text = pending.map(command => [
+              `\`${command.id}\` ${t(command.reportedFailure ? "chat.terminalEvidenceReportedFailure" : "chat.terminalEvidenceUnverified")}`,
+              ...command.matchedLines.map(line => `> ${line}`),
+            ].join("\n\n")).join("\n\n");
+            controller.enqueue({ type: "text-start", id });
+            controller.enqueue({ type: "text-delta", id, text });
+            controller.enqueue({ type: "text-end", id });
+          }
         }
         controller.enqueue(chunk);
       },
@@ -298,8 +312,9 @@ async function openChatAnswer(params: ChatAnswer) {
   const approvedImageCalls = new Set(input.isApprovalResume ? messages.at(-1)?.parts.flatMap(part =>
     part.type === "tool-generateImage" && "toolCallId" in part && "state" in part && part.state === "approval-responded" && part.approval?.approved
       ? [part.toolCallId] : []) : []);
+  const approvedExternalFileCalls = new Set<string>();
   const tools = toolsEnabled ? await createChatToolSet({ modelRef, chatId: chat.id, runId, toolIds: input.assistant?.tools, usesMemory: params.usesMemory !== false, documentCollections: conversationCollections(input.conversationPolicy ?? chat), unattended, scheduled, compactionAllowance: params.compactionAllowance,
-    activeModel: () => activeRef, reviewMessages: () => reviewMessages, reviewUserText, deferImageOutput: true, imageScope, approvedImageCalls,
+    activeModel: () => activeRef, reviewMessages: () => reviewMessages, reviewUserText, deferImageOutput: true, imageScope, approvedImageCalls, approvedExternalFileCalls,
     imageRequest: input.latestUserMessage ? { text: input.latestUserMessage.text, files: input.latestUserMessage.files } : undefined }) : undefined;
   // An assistant's tools can all be unavailable this turn, leaving none to send.
   const modelMessages = tools && !Object.keys(tools).length && !input.isApprovalResume ? withoutToolRecords(params.modelMessages) : params.modelMessages;
@@ -328,7 +343,7 @@ async function openChatAnswer(params: ChatAnswer) {
     sizes: { skills: params.skillsPrompt, projectInstructions: projectPrompt, extensionTools: sentDefinitions()?.filter(tool => externalToolIdPattern.test(tool.name)) },
     handoff: stored ? { state: stored.summary, calls: stored.state.calls, restored: toolsEnabled ? stored.state.restored : undefined } : null,
     partialHistory: params.partialHistory,
-    restartEvidence: params.restartEvidence && { ...params.restartEvidence, currentWorkspace: async () => (await conversationWorkspace(chat.id))?.id ?? null },
+    restartEvidence: params.restartEvidence && { ...params.restartEvidence, currentWorkspace: () => restartEvidenceWorkspace(chat.id, params.restartEvidence!) },
     recorded: () => [recordedFacts(foldState), tools?.readConversationHistory ? LOOKUP_HINT : ""].filter(Boolean).join("\n"),
     summarize: async (records, previous, sent) => {
       const { state, modelRef: used } = await summarizeWithInternalAgent({ main: activeRef, records, previous, signal, allowance: params.compactionAllowance, request: getLatestUserMessage(messages)?.text,
@@ -367,7 +382,11 @@ async function openChatAnswer(params: ChatAnswer) {
   // messages stay whole, and later steps keep the folded state.
   // The model answering this request: the selected one, or the fallback once
   // it has taken over. Cost and calibration are recorded for it.
-  const toPrompt = async (stepMessages: ModelMessage[]): Promise<LanguageModelV3Prompt> => convertToLanguageModelPrompt({ prompt: await standardizePrompt({ system: activeSystem + projectPrompt, messages: stepMessages }), supportedUrls: await observed.supportedUrls, download: undefined });
+  const toPrompt = async (stepMessages: ModelMessage[]): Promise<LanguageModelV3Prompt> => {
+    const prompt = await convertToLanguageModelPrompt({ prompt: await standardizePrompt({ system: activeSystem + projectPrompt, messages: stepMessages }), supportedUrls: await observed.supportedUrls, download: undefined });
+    reviewTerminalCoverage(stepMessages);
+    return prompt;
+  };
   const observed: ReturnType<typeof getChatModel> = withModelCallSource(params.callSource ?? "chat", () => getChatModel(modelRef, {
     reasoning: input.reasoning,
     beforeSubmit: async () => {
@@ -408,7 +427,22 @@ async function openChatAnswer(params: ChatAnswer) {
     await stepContext.prepare(initialMessages);
     signal.throwIfAborted();
     if (input.isApprovalResume && conversation.approvalDeferred) {
+      const approvedFiles: string[] = [];
+      for (const part of messages.at(-1)!.parts) {
+        const id = part.type.slice(5);
+        if (!EXTERNAL_FILE_TOOLS.has(id) || !("state" in part) || part.state !== "approval-responded" || !part.approval?.approved) continue;
+        try {
+          if (scheduled || !tools?.[id]) throw new ApiError({ code: "FORBIDDEN", message: t("server.externalFile.unavailable") });
+          await verifyExternalFileApproval(id, part.input, chat.id);
+        } catch (error) {
+          if (error instanceof ApiError) error.details = { approvalRetained: true };
+          throw error;
+        }
+        approvedFiles.push(part.toolCallId);
+      }
+      signal.throwIfAborted();
       const previous = await claimChatApproval(chat.id, messages.at(-1)!);
+      for (const id of approvedFiles) approvedExternalFileCalls.add(id);
       conversation.previousRunIds = previous;
       runIds = [...new Set([...previous, ...(runId ? [runId] : [])])];
     }
@@ -439,7 +473,7 @@ async function openChatAnswer(params: ChatAnswer) {
       reviewMessages = stepMessages;
       const projected = await projectStep(stepMessages);
       activeSystem = hasUnseenGeneratedImage(projected) ? `${systemPrompt}\n${UNSEEN_IMAGE_REPLY_INSTRUCTION}` : systemPrompt;
-      if (terminalReview.hasCompleted()) activeSystem += "\nA command exited with code zero but its output was abbreviated. Before concluding it succeeded, use readTerminalLog to find a test or build outcome and review the rest of both non-empty streams. A filtered search or a log without a result summary does not establish success. If you cannot verify the result, leave it unverified.";
+      if (terminalReview.hasCommands()) activeSystem += "\nReview terminal evidence for each command and claim. A buildSummary confirms the build invocation. A testSummary gives the counts or package for a test invocation. Report only what that evidence covers, including skipped or flaky tests when relevant. When the user wants to verify one output file listed in fileChanges, use readProjectFile to check its contents and version. Use readTerminalLog to locate missing results, errors, or diagnostics. If the claim still depends on omitted output, review the finalized unfiltered pages of both non-empty streams. Search matches are leads. Compacted log excerpts cover only the displayed lines; read smaller pages if the needed lines were omitted. If outputReportsFailure is set, report the conflict with the process exit code. State what remains unverified when evidence is insufficient.";
       stepContext.setSystem(activeSystem + projectPrompt);
       // Tools loaded on demand in an earlier step are offered, in full, from this one.
       if (tools) {
@@ -448,12 +482,7 @@ async function openChatAnswer(params: ChatAnswer) {
         stepContext.setTools(sent, sent?.filter(tool => externalToolIdPattern.test(tool.name)));
       }
       const prepared = await stepContext.prepare(projected);
-      if (terminalReview.hasCompleted()) {
-        terminalReview.clearVisibleEvidence();
-        for (const message of prepared.messages) if (message.role === "tool") for (const part of message.content) {
-          if (part.type === "tool-result" && part.toolName === "readTerminalLog" && part.output.type === "json") terminalReview.observe(part.toolName, part.output.value);
-        }
-      }
+      reviewTerminalCoverage(prepared.messages);
       thinkingClock.stepStarted();
       // Background sub-agents that ended since the last step: their reports join the turn here and stay
       // with every later step of it. A later turn reads them with checkSubagents.

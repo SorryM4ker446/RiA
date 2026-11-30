@@ -1,5 +1,5 @@
 import type { UIMessage } from "ai";
-import { terminalLogReferenceSchema } from "@/lib/terminal/schema";
+import { terminalBuildSummarySchema, terminalLogReferenceSchema, terminalTestSummarySchema } from "@/lib/terminal/schema";
 import { isTerminalOutputTool } from "@/lib/terminal/model-output";
 
 const TRUNCATED = "\n… [truncated] …\n";
@@ -60,7 +60,10 @@ export const summaryRecordCharacters = (inputTokens: number) => Math.min(24_000,
  */
 function fileReadExcerpt(result: Record<string, unknown>, room: number): string {
   const lines = (result.lines as { line?: unknown; text?: unknown }[]).map(item => `${String(item.line)}: ${String(item.text)}`);
-  const about = `path=${String(result.path)} hash=${String(result.hash)} totalLines=${String(result.totalLines)} nextLine=${String(result.nextLine)}`;
+  const reference = result.workspaceFolder as { path?: unknown } | undefined;
+  const source = typeof reference?.path === "string"
+    ? `workspaceFolder=${JSON.stringify(historyTextExcerpt(reference.path, 300))} grantId=${String(result.grantId)} ` : "";
+  const about = `${source}path=${String(result.path)} hash=${String(result.hash)} totalLines=${String(result.totalLines)} nextLine=${String(result.nextLine)}`;
   const available = Math.max(0, room - about.length - 200);
   const head: string[] = [], tail: string[] = [];
   let used = 0, from = 0, to = lines.length - 1;
@@ -123,6 +126,9 @@ export function historicalToolText(part: UIMessage["parts"][number], limit = TOO
       exitCode: typeof result.exitCode === "number" || result.exitCode === null ? result.exitCode : undefined,
       capturedOutputTruncated: typeof result.truncated === "boolean" ? result.truncated : undefined,
       modelOutputOmitted: result.modelOutputOmitted === true || undefined,
+      testSummary: terminalTestSummarySchema.safeParse(result.testSummary).data,
+      buildSummary: terminalBuildSummarySchema.safeParse(result.buildSummary).data,
+      outputReportsFailure: result.outputReportsFailure === true || undefined,
       // Lets a later step read the omitted middle with readTerminalLog.
       fullLog: terminalLogReferenceSchema.safeParse(result.log).data,
     } : {}),

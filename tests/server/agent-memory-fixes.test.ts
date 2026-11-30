@@ -205,6 +205,28 @@ test("restart evidence distinguishes recorded results, unstarted approvals and u
   assert.match((await readRestartEvidence(chat.id, "follow-up", "report-folder", []))!.text, /saved-hash/);
 });
 
+test("explicit restart evidence deduplicates results only against the selected run's saved reply", async () => {
+  const chat = await db.chat.create({ data: { title: "Resume one execution" } });
+  const startedAt = new Date(Date.now() - 60_000);
+  const run = await db.agentRun.create({ data: {
+    chatId: chat.id, goal: "Send briefing", status: "paused", stopReason: "interrupted-by-restart", startedAt,
+  } });
+  const step = await recordStep({ runId: run.id, position: 1, kind: "tool", toolName: "createTask", state: "done", finished: true, output: { id: "briefing-id" } });
+  await db.agentStep.update({ where: { id: step.id }, data: { toolCallId: "reused-id" } });
+  await recordStep({ runId: run.id, position: 2, kind: "tool", toolName: "createTask", state: "cancelled", errorCode: "OUTCOME_UNKNOWN", finished: true });
+  await db.message.create({ data: { chatId: chat.id, role: "assistant", clientMessageId: "original-reply", content: encodePersistedAssistantToolMessage({
+    type: "assistant-tool-message", text: "", runId: run.id, tools: [],
+  }) } });
+  const otherResult: UIMessage = { id: "other-reply", role: "assistant", parts: [{ type: "tool-createTask", state: "output-available", toolCallId: "reused-id", input: {}, output: { id: "other" } }] };
+  const select = (visibleHistory: UIMessage[]) => readRestartEvidence(chat.id, "new-message", undefined, [], { runId: run.id, visibleHistory });
+  assert.match((await select([otherResult]))!.text, /briefing-id/);
+  const original: UIMessage = { ...otherResult, id: "original-reply" };
+  const evidence = await select([original, otherResult]);
+  assert.equal(evidence?.sourceRunId, run.id);
+  assert.doesNotMatch(evidence!.text, /briefing-id/);
+  assert.match(evidence!.text, /outcome unknown/);
+});
+
 test("an inference never takes the place of a memory the user accepted", async () => {
   const accepted = await saveKnowledgeEntry({ key: "tool:createTask:milk", value: "the user's own text" });
   assert.equal(accepted.confirmed, true);

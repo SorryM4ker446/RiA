@@ -1,6 +1,7 @@
 import { db } from "@/db";
 import { resolveRunMessage } from "./run-messages";
 import { stopTerminalCommandsForRun } from "@/lib/terminal/runtime";
+import { backgroundLaunchId } from "@/lib/terminal/background-records";
 import type { Prisma } from "@prisma/client";
 import { ApiError } from "@/lib/server/api-error";
 
@@ -203,6 +204,7 @@ export type RunView = {
   goal: string;
   status: RunStatus;
   stopReason: string | null;
+  canResume?: boolean;
   startedAt: string;
   finishedAt: string | null;
   budget: RunBudget & { spentCostUsd: number };
@@ -229,7 +231,7 @@ export type RunView = {
  * record says the turn stopped and waits for a decision, instead of the next
  * request picking up where an answer that never finished left off.
  */
-function currentProcessStart() {
+export function currentProcessStart() {
   // Derived from the process itself, not remembered from the first call: a
   // remembered "now" is later than every run started since the server booted, so
   // the first look at the records marked a run that is still in flight as
@@ -269,11 +271,15 @@ export async function listRuns(chatId: string, limit = 20): Promise<RunView[]> {
   // Cheap and self-healing: a stale "running" row is corrected the first time
   // anyone looks at the records after a restart.
   await reconcileInterruptedRuns().catch(() => 0);
+  const processStart = new Date(currentProcessStart());
   const runs = await db.agentRun.findMany({
     where: { chatId },
     orderBy: { startedAt: "desc" },
     take: limit,
-    include: { steps: { orderBy: { position: "asc" } } },
+    include: {
+      steps: { orderBy: { position: "asc" } },
+      backgroundCommands: { where: { startedAt: { lt: processStart } }, select: { id: true }, take: 1 },
+    },
   });
   const messages = await Promise.all(runs.map(run => resolveRunMessage(chatId, run)));
   return runs.map((run, index) => ({
@@ -283,6 +289,8 @@ export async function listRuns(chatId: string, limit = 20): Promise<RunView[]> {
     goal: run.goal,
     status: run.status as RunStatus,
     stopReason: run.stopReason,
+    canResume: (run.status === "paused" && run.stopReason === RESTART_INTERRUPTION)
+      || (run.finishedAt !== null && run.startedAt < processStart && (run.backgroundCommands.length > 0 || run.steps.slice(-8).some(backgroundLaunchId))),
     startedAt: run.startedAt.toISOString(),
     finishedAt: run.finishedAt?.toISOString() ?? null,
     budget: { ...budgetOf(run), spentCostUsd: run.spentCostUsd },

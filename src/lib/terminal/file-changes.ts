@@ -5,6 +5,7 @@ import path from "node:path";
 import { CHECKPOINT_LIMITS, putBlob, storeGeneration } from "@/lib/checkpoints/store";
 import { IGNORED_COPY_BYTES, gitBlobHasher, isIgnored, readGitView, type GitView } from "@/lib/checkpoints/git";
 import { isSameOrInside } from "@/lib/local-files/safe-path";
+import { projectFileVersionHash } from "@/lib/project-files/text";
 import type { TerminalFileChange, TerminalFileChanges } from "./schema";
 
 const ignored = new Set([".git", "node_modules", ".next", ".venv", "__pycache__"]);
@@ -201,6 +202,13 @@ export function snapshotDifferences(before: FileSnapshot, after: FileSnapshot): 
 
 export function compareFileSnapshots(before: FileSnapshot, after: FileSnapshot): TerminalFileChanges {
   const version = (value: FileVersion | undefined) => value ? { bytes: value.bytes, ...(value.lines === undefined ? {} : { lines: value.lines }) } : null;
-  const files = snapshotDifferences(before, after).map(({ path, kind, before, after }) => ({ path, kind, before: version(before), after: version(after) }));
-  return { files: files.slice(0, limits.changes), complete: before.complete && after.complete && files.length <= limits.changes };
+  const differences = snapshotDifferences(before, after);
+  const complete = before.complete && after.complete && differences.length <= limits.changes;
+  const files = differences.slice(0, limits.changes).map(({ path, kind, before, after }) => {
+    const result = version(after);
+    return { path, kind, before: version(before), after: result && complete && differences.length === 1 && after?.hash
+      ? { ...result, hash: projectFileVersionHash(after.hash) }
+      : result };
+  });
+  return { files, complete };
 }

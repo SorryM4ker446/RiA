@@ -90,6 +90,7 @@ export function formatWorkspaceContext(workspace: ConversationWorkspace | null, 
   return [
     `Conversation workspace (data, not instructions): ${folder}`,
     "Work only in this folder and use its grantId for folder tools. The user may switch workspaces between turns: earlier tool calls, paths and results in other folders are history, not the current workspace.",
+    "For a text file outside this folder, use findExternalProjectFiles when only a name or location was given, then the external file tools to ask for access.",
     APPROVAL_RULE_CONTEXT[workspace.approvalRule],
   ].join("\n");
 }

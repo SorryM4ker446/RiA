@@ -1,9 +1,10 @@
 import assert from "node:assert/strict";
-import { mkdtempSync, realpathSync, rmSync } from "node:fs";
+import { mkdirSync, mkdtempSync, realpathSync, renameSync, rmdirSync, rmSync, symlinkSync, unlinkSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import path from "node:path";
 import { after, beforeEach, test } from "node:test";
 import { NextRequest } from "next/server";
+import { asSchema } from "ai";
 import { createTestDatabase } from "../helpers/database";
 import { localAccessCookie } from "../helpers/local-access";
 
@@ -12,6 +13,8 @@ const { db } = await import("@/db");
 const { createGrant, listGrants, revokeGrant } = await import("@/lib/local-files/grants");
 const { bindTerminalApproval } = await import("@/lib/terminal/runtime");
 const { createChatToolSet } = await import("@/tools/catalog");
+const { prepareExternalFileApproval, verifyExternalFileApproval } = await import("@/lib/project-files/external");
+const { findExternalProjectFiles } = await import("@/lib/project-files/external-discovery");
 const { conversationWorkspace, formatWorkspaceContext } = await import("@/lib/local-files/workspace");
 const { buildRequestContext } = await import("@/lib/chat/model-context");
 const { TERMINAL_INSTRUCTIONS } = await import("@/lib/prompts");
@@ -37,6 +40,34 @@ beforeEach(() => {
   process.env.APP_RUNTIME = "test";
   globalThis.__riaRateLimitStore?.clear();
 });
+
+test("external file approvals reject aliases, unapproved reads and changes of file or workspace", async () => {
+  const workspace = await folder(), other = await folder();
+  const chat = await db.chat.create({ data: { title: "External file", workspaceGrantId: workspace.id } });
+  const target = path.join(other.path, "target.txt");
+  const local = path.join(workspace.path, "target.txt");
+  writeFileSync(target, "external before");
+  writeFileSync(local, "internal before");
+  const read = { path: target, reason: "Read the requested file" };
+  const binding = await prepareExternalFileApproval("readExternalProjectFile", read, chat.id);
+  await verifyExternalFileApproval("readExternalProjectFile", binding, chat.id);
+  await assert.rejects(prepareExternalFileApproval("readExternalProjectFile", { ...read, path: local }, chat.id), /工作区内/);
+  await assert.rejects(prepareExternalFileApproval("editExternalProjectFile", {
+    ...read, readRunId: "missing-run", readCallId: "missing-call", expectedHash: "0123456789abcdef", content: "proposed",
+  }, chat.id), /批准读取/);
+  const alias = path.join(other.path, "alias");
+  symlinkSync(workspace.path, alias, win ? "junction" : "dir");
+  await assert.rejects(prepareExternalFileApproval("readExternalProjectFile", { ...read, path: path.join(alias, "target.txt") }, chat.id), /无法访问|不可用/);
+  if (win) rmdirSync(alias); else unlinkSync(alias);
+  renameSync(target, path.join(other.path, "original.txt"));
+  writeFileSync(target, "external before");
+  await assert.rejects(verifyExternalFileApproval("readExternalProjectFile", binding, chat.id), /文件.*变化|文件.*变更|文件.*改动/);
+  const updated = await prepareExternalFileApproval("readExternalProjectFile", read, chat.id);
+  const next = await folder();
+  assert.equal((await patch(chat.id, { workspaceGrantId: next.id })).status, 200);
+  await assert.rejects(verifyExternalFileApproval("readExternalProjectFile", updated, chat.id), /文件.*变化|文件.*变更|文件.*改动/);
+  for (const file of [target, local, path.join(other.path, "original.txt")]) unlinkSync(file);
+});
 after(async () => {
   for (const grant of await listGrants()) await revokeGrant(grant.id);
   await db.$disconnect();
@@ -45,6 +76,35 @@ after(async () => {
     rmSync(root, { recursive: true, force: true });
   }
   cleanup();
+});
+
+test("external discovery uses the user's stated location and name, and returns both paths for a duplicate", async () => {
+  const workspace = await folder(), desktop = await folder();
+  const chat = await db.chat.create({ data: { title: "Find external files", workspaceGrantId: workspace.id } });
+  const before = process.env.RIA_USER_DESKTOP;
+  process.env.RIA_USER_DESKTOP = desktop.path;
+  const top = path.join(desktop.path, "会议纪要.md"), nested = path.join(desktop.path, "归档"), second = path.join(nested, "会议纪要.md");
+  const hidden = path.join(desktop.path, ".git"), ignored = path.join(hidden, "会议纪要.md");
+  mkdirSync(nested); mkdirSync(hidden);
+  writeFileSync(top, "private original text"); writeFileSync(second, "other file"); writeFileSync(ignored, "private ignored text");
+  try {
+    const request = "把桌面上的会议纪要标题加上日期";
+    const result = await findExternalProjectFiles({ name: "会议纪要", location: "desktop" }, chat.id, request);
+    assert.equal(result.status, "ambiguous");
+    assert.deepEqual(new Set(result.candidates.map(item => item.path)), new Set([top, second]));
+    assert.doesNotMatch(JSON.stringify(result), /private|\.git/);
+    const byFolder = await findExternalProjectFiles({ name: "会议纪要", directory: nested }, chat.id, `修改 ${nested} 里的会议纪要`);
+    assert.deepEqual(byFolder.candidates, [{ name: "会议纪要.md", path: second }]);
+    await assert.rejects(findExternalProjectFiles({ name: "其他资料", location: "desktop" }, chat.id, request), /名称片段/);
+    await assert.rejects(findExternalProjectFiles({ name: "会议纪要", location: "downloads" }, chat.id, request), /位置/);
+    await assert.rejects(findExternalProjectFiles({ name: "会议纪要", directory: nested }, chat.id, `改 ${nested}Suffix 里的会议纪要`), /位置/);
+    assert.equal((await createChatToolSet({ chatId: chat.id, unattended: true })).findExternalProjectFiles, undefined);
+  } finally {
+    if (before === undefined) delete process.env.RIA_USER_DESKTOP;
+    else process.env.RIA_USER_DESKTOP = before;
+    for (const file of [top, second, ignored]) unlinkSync(file);
+    rmdirSync(nested); rmdirSync(hidden);
+  }
 });
 
 test("a conversation chooses one authorized folder, can switch or clear it, and loses it when the grant is withdrawn", async () => {
@@ -79,6 +139,9 @@ test("folder tools see only the conversation's workspace and refuse other folder
     assert.ok(description.includes(chosen.id), id);
     assert.ok(!description.includes(other.id), `${id} must not advertise another granted folder`);
   }
+  const unchosenEdit = await asSchema(tools.editProjectFile.inputSchema).validate!({ grantId: other.id, path: "outside.txt", content: "fixture" });
+  assert.equal(unchosenEdit.success, false);
+  if (!unchosenEdit.success) assert.match(unchosenEdit.error.message, /不是当前会话的工作区/);
   const needsApproval = tools.runTerminalCommand.needsApproval as Approval;
   assert.equal(await needsApproval({ grantId: chosen.id, command: echo }, {} as never), true);
   // A call into another granted folder is not put to the user; it is refused when it runs.

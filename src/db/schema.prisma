@@ -182,10 +182,26 @@ model AgentRun {
   updatedAt    DateTime @updatedAt
   steps        AgentStep[]
   fileCheckpoints FileCheckpoint[]
+  backgroundCommands BackgroundTerminalCommand[]
 
   @@index([chatId, startedAt])
   @@index([status, startedAt])
   @@map("agent_runs")
+}
+
+/// The outcome of a background shell process can arrive after its chat turn ends.
+model BackgroundTerminalCommand {
+  id            String   @id
+  runId         String
+  run           AgentRun @relation(fields: [runId], references: [id], onDelete: Cascade)
+  grantId       String
+  grantRevision String
+  command       String
+  startedAt     DateTime
+  result        Json?
+
+  @@index([runId, startedAt])
+  @@map("background_terminal_commands")
 }
 
 /// A task sub-agent: one piece of work the model handed off with runSubagent.

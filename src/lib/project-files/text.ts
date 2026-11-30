@@ -9,7 +9,8 @@ export type Eol = "lf" | "crlf" | "mixed" | "none";
 export type ProjectText = { text: string; eol: Eol; bom: boolean };
 
 /** Short content version handed to the model and bound into approvals. */
-export const contentHash = (bytes: Uint8Array) => createHash("sha256").update(bytes).digest("hex").slice(0, 16);
+export const projectFileVersionHash = (sha256: string) => sha256.slice(0, 16);
+export const contentHash = (bytes: Uint8Array) => projectFileVersionHash(createHash("sha256").update(bytes).digest("hex"));
 
 export function decodeProjectText(bytes: Buffer): ProjectText {
   if ((bytes[0] === 0xff && bytes[1] === 0xfe) || (bytes[0] === 0xfe && bytes[1] === 0xff)) {

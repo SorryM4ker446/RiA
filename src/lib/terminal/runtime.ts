@@ -12,6 +12,9 @@ import { encodedPowerShellCommand } from "./powershell";
 import { captureFileSnapshot, compareFileSnapshots, snapshotDifferences } from "./file-changes";
 import { recordCommandCheckpoints } from "@/lib/checkpoints/record";
 import { openTerminalLog, type TerminalLogWriter } from "./logs";
+import { registerBackgroundCommand, recordBackgroundCommandResult } from "./background-records";
+import { createTerminalOutputReview } from "./native-output";
+import { resolveTerminalEnvironment } from "./environment";
 import { TERMINAL_LIMITS, TERMINAL_UNATTENDED_TIMEOUT_SECONDS, terminalInputSchema, terminalRuntimeAllowed, type TerminalInput, type TerminalSessionView } from "./schema";
 
 /** Output printed since the model last checked a command; the oldest is dropped past the capture's head size. */
@@ -133,7 +136,7 @@ export type TerminalCommandUpdate = ReturnType<typeof takeUpdate>;
  */
 export async function checkTerminalCommand(id: string, chatId: string | null | undefined, waitSeconds = 0, signal?: AbortSignal) {
   const session = ownSession(id, chatId);
-  if (waitSeconds > 0 && session.view.status === "running") await Promise.race([session.done, delay(waitSeconds * 1000, signal)]);
+  if (waitSeconds > 0 && !session.view.finishedAt) await Promise.race([session.done, delay(waitSeconds * 1000, signal)]);
   return takeUpdate(session);
 }
 
@@ -173,7 +176,7 @@ export function takeBackgroundCommandContext(chatId: string): string {
 export function terminalEnvironment(environment: NodeJS.ProcessEnv = process.env): NodeJS.ProcessEnv {
   // Inherit executable discovery and development-tool locations, rather than
   // the service's credentials, Node preload options or production-only mode.
-  const allowed = /^(PATH|PATHEXT|SYSTEMROOT|WINDIR|COMSPEC|TEMP|TMP|USERPROFILE|HOMEDRIVE|HOMEPATH|APPDATA|LOCALAPPDATA|PROGRAMFILES|PROGRAMFILES\(X86\)|PROGRAMDATA|HOME|LANG|LC_ALL|PSMODULEPATH|GOROOT|GOPATH|GOBIN|GOCACHE|GOMODCACHE|GOENV|GOWORK|GOTOOLCHAIN|PYTHONHOME|PYTHONPATH|PYTHONIOENCODING|PYTHONUTF8|PYTHONNOUSERSITE|VIRTUAL_ENV|CONDA_PREFIX|CONDA_DEFAULT_ENV|CONDA_EXE|PYENV_ROOT|PYENV_HOME|PYENV_VERSION|NODE_PATH|NODE_EXTRA_CA_CERTS|NVM_HOME|NVM_SYMLINK|VOLTA_HOME|NPM_CONFIG_PREFIX|NPM_CONFIG_CACHE|COREPACK_HOME|JAVA_HOME|JDK_HOME|DOTNET_ROOT|DOTNET_ROOT_X64|CARGO_HOME|RUSTUP_HOME|RUSTUP_TOOLCHAIN)$/i;
+  const allowed = /^(PATH|PATHEXT|SYSTEMROOT|SYSTEMDRIVE|WINDIR|COMSPEC|TEMP|TMP|USERPROFILE|HOMEDRIVE|HOMEPATH|APPDATA|LOCALAPPDATA|PROGRAMFILES|PROGRAMFILES\(X86\)|PROGRAMW6432|COMMONPROGRAMFILES|COMMONPROGRAMFILES\(X86\)|COMMONPROGRAMW6432|PROGRAMDATA|ALLUSERSPROFILE|PUBLIC|HOME|LANG|LC_ALL|PSMODULEPATH|INCLUDE|LIB|LIBPATH|VCINSTALLDIR|VCTOOLSINSTALLDIR|WINDOWSSDKDIR|WINDOWSSDKVERSION|GOROOT|GOPATH|GOBIN|GOCACHE|GOMODCACHE|GOENV|GOWORK|GOTOOLCHAIN|PYTHONHOME|PYTHONPATH|PYTHONIOENCODING|PYTHONUTF8|PYTHONNOUSERSITE|VIRTUAL_ENV|CONDA_PREFIX|CONDA_DEFAULT_ENV|CONDA_EXE|PYENV_ROOT|PYENV_HOME|PYENV_VERSION|NODE_PATH|NODE_EXTRA_CA_CERTS|NVM_HOME|NVM_SYMLINK|VOLTA_HOME|NPM_CONFIG_PREFIX|NPM_CONFIG_CACHE|COREPACK_HOME|JAVA_HOME|JDK_HOME|DOTNET_ROOT|DOTNET_ROOT_X64|CARGO_HOME|RUSTUP_HOME|RUSTUP_TOOLCHAIN)$/i;
   // Next augments ProcessEnv with a required NODE_ENV for its own service;
   // an ordinary child process can correctly omit it.
   return Object.fromEntries(Object.entries(environment).filter(([key, value]) => allowed.test(key) && value !== undefined)) as NodeJS.ProcessEnv;
@@ -184,7 +187,7 @@ export function terminalEnvironment(environment: NodeJS.ProcessEnv = process.env
  * scheduled task): a command that names no time of its own is stopped after
  * TERMINAL_UNATTENDED_TIMEOUT_SECONDS there, since no one can stop it by hand.
  */
-export async function runTerminalCommand(raw: TerminalInput, signal?: AbortSignal, runId?: string | null, options: { unattended?: boolean; chatId?: string | null } = {}): Promise<TerminalSessionView> {
+export async function runTerminalCommand(raw: TerminalInput, signal?: AbortSignal, runId?: string | null, options: { unattended?: boolean; chatId?: string | null; verifyWorkspaceTarget?: () => Promise<void> } = {}): Promise<TerminalSessionView> {
   const input = terminalInputSchema.parse(raw);
   const binding = input.binding;
   if (!binding || binding.grantId !== input.grantId) throw refuse(t("server.terminal.notConfirmed"));
@@ -201,6 +204,7 @@ export async function runTerminalCommand(raw: TerminalInput, signal?: AbortSigna
     if (logWriter) { view.log = await logWriter.close(finished).catch(() => ({ ...logWriter!.reference(), complete: false })); logWriter = null; }
   };
   const background = input.runInBackground === true;
+  let backgroundRecorded = false;
   const view: TerminalSessionView = { id: binding.sessionId, grantId: input.grantId, command: input.command, cwd: binding.cwd, shell: process.platform === "win32" ? "Windows PowerShell" : "sh (test)", status: "running", stdout: "", stderr: "", truncated: false, exitCode: null, startedAt: new Date().toISOString(), finishedAt: null, ...(timeoutSeconds ? { timeoutSeconds } : {}), ...(background ? { background: true as const } : {}) };
   // Resolved once the process exists: a background command is handed back from there on.
   let started!: () => void;
@@ -235,9 +239,20 @@ export async function runTerminalCommand(raw: TerminalInput, signal?: AbortSigna
       view.finishedAt = new Date().toISOString();
       return { ...view };
     }
+    if (background && runId) {
+      await registerBackgroundCommand(runId, binding.revision, view);
+      backgroundRecorded = true;
+    }
     const command = process.platform === "win32" ? path.join(process.env.SystemRoot || "C:/Windows", "System32/WindowsPowerShell/v1.0/powershell.exe") : "/bin/sh";
     const args = process.platform === "win32" ? ["-NoLogo", "-NoProfile", "-NonInteractive", "-EncodedCommand", encodedPowerShellCommand()] : ["-s"];
-    const env = terminalEnvironment();
+    let env = terminalEnvironment();
+    if (process.platform === "win32") env = await resolveTerminalEnvironment(command, grant.realPath, input.command, env, signal);
+    if (options.verifyWorkspaceTarget) await options.verifyWorkspaceTarget();
+    if (signal?.aborted || stopping) {
+      view.status = stopping ?? "stopped";
+      view.finishedAt = new Date().toISOString();
+      return { ...view };
+    }
     // Send scripts through a pipe to avoid Windows environment and command-line
     // length limits. EOF leaves no interactive input for the executed command.
     child = spawn(command, args, { cwd: grant.realPath, env, windowsHide: true, detached: process.platform !== "win32", stdio: ["pipe", "pipe", "pipe"] });
@@ -257,6 +272,7 @@ export async function runTerminalCommand(raw: TerminalInput, signal?: AbortSigna
     const headLimit = TERMINAL_LIMITS.outputBytes - 2 * TERMINAL_LIMITS.tailBytes;
     let headBytes = 0, seenBytes = 0, logRequested = false;
     const captured = { stdout: { head: "", tail: Buffer.alloc(0), omitted: 0 }, stderr: { head: "", tail: Buffer.alloc(0), omitted: 0 } };
+    const outputReview = createTerminalOutputReview(input.command);
     let pending: { field: "stdout" | "stderr"; text: string }[] | null = null;
     const render = (field: "stdout" | "stderr") => {
       const { head, tail, omitted } = captured[field];
@@ -270,6 +286,7 @@ export async function runTerminalCommand(raw: TerminalInput, signal?: AbortSigna
     const append = (field: "stdout" | "stderr", text: string) => {
       const clean = stripVTControlCharacters(text).replace(/[\x00-\x08\x0b\x0c\x0e-\x1f\x7f]/g, "");
       if (!clean) return;
+      outputReview.append(field, clean);
       if (logWriter) logWriter.write(field, clean);
       else pending?.push({ field, text: clean });
       const bytes = Buffer.from(clean);
@@ -329,6 +346,7 @@ export async function runTerminalCommand(raw: TerminalInput, signal?: AbortSigna
     });
     append("stdout", stdout.end()); append("stderr", stderr.end());
     await closeLog(true);
+    Object.assign(view, outputReview.finish(stopping ? null : exitCode));
     view.exitCode = exitCode;
     view.status = stopping ?? (exitCode === 0 ? "completed" : "failed");
     try {
@@ -354,6 +372,9 @@ export async function runTerminalCommand(raw: TerminalInput, signal?: AbortSigna
     signal?.removeEventListener("abort", abort);
     if (view.status === "running") view.status = stopping ?? "failed";
     view.finishedAt ??= new Date().toISOString();
+    if (backgroundRecorded) {
+      await recordBackgroundCommandResult(view).catch(() => console.error("terminal.background.result.save.failed"));
+    }
   } };
   const finished = execute();
   session.done = finished.then(() => undefined, () => undefined);
