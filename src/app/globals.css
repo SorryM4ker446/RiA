@@ -1829,9 +1829,7 @@ article:focus-within .chat-assistant-actions .message-actions,
 }
 @media (max-height: 700px) { .chat-welcome { gap: .5rem; padding: .5rem 0 2rem; } }
 /*
- * The rail tightens on short windows instead of scrolling: at the desktop
- * window's 640px minimum every entry still fits. It can still scroll if a
- * larger system text scale needs it, but never shows a scrollbar.
+ * The rail tightens on short windows to leave more room for conversation history.
  */
 .workspace-sidebar-body { scrollbar-width: none; transition: gap var(--dur-slow) var(--ease-out); }
 .workspace-sidebar-body::-webkit-scrollbar { display: none; }
@@ -1950,7 +1948,7 @@ article:focus-within .chat-assistant-actions .message-actions,
    label with a + to start one, slim one-line rows that brighten when pointed at,
    a dot at a row's end when it needs attention, giving way to its menu. */
 @property --sidebar-title-cut { syntax: "<length>"; inherits: true; initial-value: -16px; }
-.sidebar-chats { display: flex; flex: 1; min-height: 10rem; flex-direction: column; gap: 2px; margin-top: -.75rem; }
+.sidebar-chats { --sidebar-fade: 20px; --sidebar-chat-row-height: 28px; --sidebar-chat-row-gap: 1px; display: flex; flex: 1; min-height: 0; flex-direction: column; gap: 2px; margin-top: -.75rem; }
 @media (max-height: 800px) { .sidebar-chats { margin-top: 0; } }
 /* A short window gives the conversations the room: the navigation keeps its
    links but drops its small group names (still read out) and sits tighter. */
@@ -1958,7 +1956,6 @@ article:focus-within .chat-assistant-actions .message-actions,
   .workspace-nav-label { position: absolute; width: 1px; height: 1px; overflow: hidden; clip-path: inset(50%); white-space: nowrap; }
   .workspace-navigation { gap: .5rem; }
   .workspace-nav-link { min-height: 28px; padding-block: 3px; }
-  .sidebar-chats { min-height: 8rem; }
 }
 .sidebar-chats-header { display: flex; align-items: center; justify-content: space-between; padding: 0 2px 2px 12px; }
 .sidebar-chats-title { color: hsl(var(--muted-foreground)); font-size: 11px; font-weight: 500; letter-spacing: .04em; }
@@ -1967,12 +1964,13 @@ article:focus-within .chat-assistant-actions .message-actions,
 .sidebar-chats-new:hover, .sidebar-chats-new:focus-visible { color: hsl(var(--foreground)); background: hsl(var(--accent)); }
 .sidebar-chats-new:hover svg { transform: rotate(90deg); }
 .sidebar-chats-new:active { transform: scale(.92); }
-.sidebar-chats-scroll { --sidebar-fade: 20px; flex: 1; min-height: 0; overflow-y: auto; overscroll-behavior: contain; scrollbar-width: none; margin-inline: -4px; padding: 2px 4px 8px; }
-.sidebar-chats-scroll::-webkit-scrollbar { display: none; }
+.sidebar-chats-scroll { flex: 1; min-height: 0; overscroll-behavior: contain; margin-inline: -4px; padding-block: 2px 8px; padding-inline: 2px 8px; }
+:is(.sidebar-chats-scroll, .sidebar-chat-group-scroll) { overflow-y: auto; scrollbar-width: none; }
+:is(.sidebar-chats-scroll, .sidebar-chat-group-scroll)::-webkit-scrollbar { display: none; }
 /* More above or below fades out rather than cutting a row in half. */
-.sidebar-chats-scroll[data-edges="top"] { mask-image: linear-gradient(to bottom, transparent, #000 var(--sidebar-fade)); }
-.sidebar-chats-scroll[data-edges="bottom"] { mask-image: linear-gradient(to top, transparent, #000 var(--sidebar-fade)); }
-.sidebar-chats-scroll[data-edges="top bottom"] { mask-image: linear-gradient(to bottom, transparent, #000 var(--sidebar-fade), #000 calc(100% - var(--sidebar-fade)), transparent); }
+:is(.sidebar-chats-scroll, .sidebar-chat-group-scroll)[data-edges="top"] { mask-image: linear-gradient(to bottom, transparent, #000 var(--sidebar-fade)); }
+:is(.sidebar-chats-scroll, .sidebar-chat-group-scroll)[data-edges="bottom"] { mask-image: linear-gradient(to top, transparent, #000 var(--sidebar-fade)); }
+:is(.sidebar-chats-scroll, .sidebar-chat-group-scroll)[data-edges="top bottom"] { mask-image: linear-gradient(to bottom, transparent, #000 var(--sidebar-fade), #000 calc(100% - var(--sidebar-fade)), transparent); }
 .sidebar-chat-label { display: flex; width: 100%; height: 24px; align-items: center; gap: 4px; padding: 0 12px; border-radius: var(--radius-inner); font-size: 11px; text-align: left; color: hsl(var(--muted-foreground) / .72); transition: color var(--dur-fast) var(--ease-out); }
 .sidebar-chat-label[data-foldable]:hover, .sidebar-chat-label[data-foldable]:focus-visible { color: hsl(var(--foreground)); }
 .sidebar-chat-label > svg { opacity: 0; transition: opacity var(--dur-fast) var(--ease-out), transform var(--dur-base) var(--ease-out); }
@@ -1981,18 +1979,44 @@ article:focus-within .chat-assistant-actions .message-actions,
 /* Folding eases the group shut by its own height, and open again. */
 .sidebar-chat-fold { display: grid; grid-template-rows: 1fr; opacity: 1; transition: grid-template-rows var(--dur-base) var(--ease-out), opacity var(--dur-fast) var(--ease-out); }
 .sidebar-chat-fold[data-folded] { grid-template-rows: 0fr; opacity: 0; }
+.sidebar-chat-list { gap: var(--sidebar-chat-row-gap); }
 .sidebar-chat-row { position: relative; display: flex; align-items: center; border-radius: var(--radius-inner); color: hsl(var(--muted-foreground)); transition: background-color var(--dur-fast) var(--ease-out), color var(--dur-fast) var(--ease-out); animation: content-in var(--dur-base) var(--ease-out) both; }
 .sidebar-chat-row:hover, .sidebar-chat-row:focus-within, .sidebar-chat-row:has(.sidebar-chat-actions[data-state="open"]) { --sidebar-title-cut: 22px; background: hsl(var(--accent)); color: hsl(var(--foreground)); }
 .sidebar-chat-row[data-active] { background: hsl(var(--card)); color: hsl(var(--foreground)); }
 /* White on the nearly white rail needs an edge to read as chosen; the dark rail has the contrast already. */
 html:not(.dark) :is(.workspace-nav-link[aria-current="page"], .sidebar-chat-row[data-active]) { box-shadow: 0 0 0 1px hsl(var(--border)), 0 1px 2px hsl(var(--shadow) / .05); }
 .sidebar-chat-row:has(.sidebar-chat-open:focus-visible) { box-shadow: inset 0 0 0 1.5px hsl(var(--ring)); }
-.sidebar-chat-open { display: flex; min-width: 0; flex: 1; align-items: center; gap: 6px; height: 28px; padding: 0 12px; font-size: 13px; text-align: left; color: inherit; outline: none; }
+.sidebar-chat-open { display: flex; min-width: 0; flex: 1; align-items: center; gap: 6px; height: var(--sidebar-chat-row-height); padding: 0 12px; font-size: 13px; text-align: left; color: inherit; outline: none; }
 .sidebar-chat-row[data-attention] .sidebar-chat-open { padding-right: 26px; }
 .sidebar-chat-row[data-active] .sidebar-chat-open { font-weight: 500; }
 /* Pointed at, the title's end fades under the menu button instead of being covered. */
 .sidebar-chat-title { min-width: 0; flex: 1; overflow: hidden; white-space: nowrap; text-overflow: ellipsis; mask-image: linear-gradient(to left, transparent var(--sidebar-title-cut), #000 calc(var(--sidebar-title-cut) + 16px)); transition: --sidebar-title-cut var(--dur-fast) var(--ease-out); }
-.sidebar-chat-task { order: -1; width: 12px; height: 12px; flex-shrink: 0; color: hsl(var(--muted-foreground)); }
+@media (prefers-reduced-motion: no-preference) {
+  .sidebar-project-group { overflow: clip; }
+  .sidebar-project-group:not([inert]) { interpolate-size: allow-keywords; height: auto; opacity: 1; transition: height var(--dur-base) var(--ease-out), opacity var(--dur-fast) var(--ease-out); }
+  @starting-style { .sidebar-project-group:not([inert]) { height: 0; opacity: 0; } }
+}
+.sidebar-project-header { position: relative; display: flex; align-items: center; border-radius: var(--radius-inner); transition: background-color var(--dur-fast) var(--ease-out); }
+.sidebar-project-header:hover, .sidebar-project-header:focus-within, .sidebar-project-header[data-selected] { background: hsl(var(--accent)); }
+.sidebar-project-toggle { display: flex; width: 100%; min-height: 28px; align-items: center; justify-content: space-between; gap: 30px; padding: 0 10px 0 12px; border-radius: var(--radius-inner); color: hsl(var(--muted-foreground)); font-size: 13px; text-align: left; }
+.sidebar-project-header:hover .sidebar-project-toggle, .sidebar-project-header:focus-within .sidebar-project-toggle, .sidebar-project-header[data-selected] .sidebar-project-toggle { color: hsl(var(--foreground)); }
+.sidebar-project-toggle > svg { flex: none; opacity: .75; transition: transform var(--dur-base) var(--ease-out); }
+.sidebar-project-toggle[aria-expanded="false"] > svg { transform: rotate(-90deg); }
+.sidebar-project-new { position: absolute; top: 50%; right: 26px; translate: 0 -50%; opacity: 0; pointer-events: none; }
+.sidebar-project-header:is(:hover, :focus-within, [data-selected], [data-creating]) .sidebar-project-new { opacity: 1; pointer-events: auto; }
+.sidebar-project-children { padding-left: 11px; }
+.sidebar-chat-group-scroll { --sidebar-visible-rows: 4; --sidebar-group-max-height: 28vh; max-height: min(calc(var(--sidebar-visible-rows) * (var(--sidebar-chat-row-height) + var(--sidebar-chat-row-gap)) - var(--sidebar-chat-row-gap)), var(--sidebar-group-max-height)); }
+.sidebar-chat-group-scroll[data-ordinary] { --sidebar-visible-rows: 8; --sidebar-group-max-height: 45vh; }
+.sidebar-chat-group-scroll[data-edges] { overscroll-behavior-y: contain; }
+:is(.sidebar-chats-scroll, .sidebar-chat-group-scroll):focus-visible { outline: 1px solid hsl(var(--ring)); outline-offset: -1px; border-radius: var(--radius-inner); }
+.conversation-workspace-options [role="option"] { padding-left: 10px; padding-right: 30px; }
+.conversation-workspace-options [role="option"] > span:first-child { left: auto; right: 10px; }
+.conversation-results { transition: opacity var(--dur-fast) var(--ease-out); }
+.conversation-results[data-changing] { opacity: .6; }
+@media (prefers-reduced-motion: reduce) {
+  .sidebar-project-header, .sidebar-project-toggle > svg, .sidebar-chat-fold, .conversation-results { transition: none; }
+  .sidebar-chat-row { animation: none; }
+}
 .sidebar-chat-dot { position: absolute; top: 50%; right: 12px; width: 6px; height: 6px; margin-top: -3px; border-radius: 999px; opacity: 0; transition: opacity var(--dur-fast) var(--ease-out); }
 .sidebar-chat-dot[data-state] { opacity: 1; }
 .sidebar-chat-dot[data-state="working"], .sidebar-chat-dot[data-state="task"] { background: hsl(var(--primary)); animation: sidebar-dot-pulse var(--dur-loop) var(--ease-out) infinite; }
@@ -2011,6 +2035,8 @@ html:not(.dark) :is(.workspace-nav-link[aria-current="page"], .sidebar-chat-row[
 .sidebar-chat-rename { width: 100%; height: 28px; padding: 0 11px; border-radius: var(--radius-inner); font-size: 13px; color: hsl(var(--foreground)); background: hsl(var(--card)); box-shadow: 0 0 0 1px hsl(var(--ring) / .55), 0 0 0 3px hsl(var(--ring) / .12); outline: none; animation: content-in var(--dur-fast) var(--ease-out) both; }
 .sidebar-chat-empty { padding: 2px 12px; font-size: 12px; color: hsl(var(--muted-foreground) / .8); }
 .sidebar-chat-more { display: flex; min-height: 4px; align-items: center; gap: 6px; padding: 0 12px; font-size: 11px; color: hsl(var(--muted-foreground)); }
+.sidebar-chat-more-button { min-height: 24px; text-align: left; }
+.sidebar-chat-more-button:hover, .sidebar-chat-more-button:focus-visible { color: hsl(var(--foreground)); }
 .sidebar-chat-manage { display: inline-flex; align-self: flex-start; align-items: center; gap: 4px; padding: 6px 12px; border-radius: var(--radius-inner); font-size: 12px; color: hsl(var(--muted-foreground)); transition: color var(--dur-fast) var(--ease-out); }
 .sidebar-chat-manage > svg { opacity: .55; transition: opacity var(--dur-fast) var(--ease-out), transform var(--dur-base) var(--ease-out); }
 .sidebar-chat-manage:hover, .sidebar-chat-manage:focus-visible { color: hsl(var(--foreground)); }

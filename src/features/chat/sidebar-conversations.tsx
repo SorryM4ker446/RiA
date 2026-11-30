@@ -2,8 +2,8 @@
 
 import Link from "next/link";
 import { usePathname, useRouter } from "next/navigation";
-import { useEffect, useRef, useState, type KeyboardEvent, type ReactNode } from "react";
-import { Archive, CalendarClock, ChevronDown, ChevronRight, MoreHorizontal, PencilLine, Pin, PinOff, Plus, Trash2 } from "lucide-react";
+import { useCallback, useEffect, useId, useLayoutEffect, useRef, useState, type KeyboardEvent, type ReactNode } from "react";
+import { Archive, ChevronDown, ChevronRight, MoreHorizontal, PencilLine, Pin, PinOff, Plus, Trash2 } from "lucide-react";
 import { Spinner } from "@/components/ui/spinner";
 import { Button } from "@/components/ui/button";
 import { useConfirm } from "@/components/ui/confirm-dialog";
@@ -17,20 +17,14 @@ import { sendChatCommand } from "@/features/commands/chat-commands";
 import { t, tf } from "@/lib/locale";
 import { useLocale } from "@/lib/locale/client";
 import { removalKey } from "@/lib/ui/removal";
+import { sidebarWorkspaces, workspacePathDetails } from "./workspace-labels";
 
 /*
  * The conversations in the sidebar, on every page.
  *
- * Laid out as Claude Code lays out its sessions: what is pinned first, then the
- * conversations scheduled tasks write into, then every other conversation; each
- * group most recently active first. A quiet header names the list and starts a new
- * conversation; each row is one line, its title, with a dot at its end when it
- * needs attention, which gives way to its menu when the row is pointed at.
- * More rows are read as the list is scrolled.
+ * Pinned and scheduled chats take precedence. The remaining conversations are
+ * grouped by their authorized directory or listed under Conversations.
  */
-
-type FoldKey = "pinned" | "tasks";
-const COLLAPSED_KEY = "sidebar:collapsed-sections";
 
 /**
  * Most recently active first, the order the service pages the list in. A
@@ -40,18 +34,19 @@ const COLLAPSED_KEY = "sidebar:collapsed-sections";
 const byActivity = (chats: ChatSummary[]) => [...chats].sort((a, b) =>
   Date.parse(b.lastMessageAt) - Date.parse(a.lastMessageAt) || (a.id < b.id ? 1 : a.id > b.id ? -1 : 0));
 
-function readCollapsed(): Set<FoldKey> {
-  try { return new Set(JSON.parse(window.localStorage.getItem(COLLAPSED_KEY) ?? "[]")); } catch { return new Set(); }
-}
+const hasScrollOverflow = (node: Element) => node.scrollHeight > node.clientHeight + 1;
 
 /**
  * Which edges of a scrolling list have more beyond them, so they can fade
  * instead of cutting a row in half. Measured on scroll and whenever the list or
- * its content changes size.
+ * its content changes size. Reaching the end can load the next history page.
  */
-function useScrollEdges() {
+function useConversationScroll({ cursor, loadMore, fillShortHistory = false }: {
+  cursor?: string | null; loadMore: () => Promise<unknown>; fillShortHistory?: boolean;
+}) {
   const scroller = useRef<HTMLDivElement>(null);
   const content = useRef<HTMLDivElement>(null);
+  const end = useRef<HTMLDivElement>(null);
   const [edges, setEdges] = useState("");
   useEffect(() => {
     const node = scroller.current;
@@ -68,71 +63,140 @@ function useScrollEdges() {
     if (content.current) observer.observe(content.current);
     return () => { node.removeEventListener("scroll", measure); observer.disconnect(); };
   }, []);
-  return { scroller, content, edges };
+  useEffect(() => {
+    const node = end.current;
+    const scroll = scroller.current;
+    if (!node || !scroll || !cursor) return;
+    const observer = new IntersectionObserver(([entry]) => {
+      if (!entry.isIntersecting) return;
+      // A short history can fill its viewport if none of its lists has more rows to scroll through.
+      if (hasScrollOverflow(scroll) || (fillShortHistory && !Array.from(scroll.querySelectorAll(".sidebar-chat-group-scroll")).some(hasScrollOverflow))) void loadMore();
+    }, { root: scroll });
+    observer.observe(node);
+    return () => observer.disconnect();
+  }, [cursor, loadMore, fillShortHistory]);
+  return { scroller, content, end, edges };
 }
 
 export function SidebarConversations() {
   useLocale();
   const store = useConversationStore();
-  const { chats, activeId, workingId, isLoading, nextCursor, isLoadingMore, isCreating } = store;
+  const { chats, workspaces, sidebarFolds, setSidebarFold, activeId, selectedId, workingId, isLoading, nextCursor, loadMore, isLoadingMore, isCreating, creatingWorkspaceId } = store;
   const pathname = usePathname();
   const router = useRouter();
   const onChatPage = pathname === "/chat";
-  const [collapsed, setCollapsed] = useState<Set<FoldKey>>(() => new Set());
-  // Browser storage is read after mount, so the server render and the first client render agree.
-  // eslint-disable-next-line react-hooks/set-state-in-effect
-  useEffect(() => { setCollapsed(readCollapsed()); }, []);
-  const toggle = (key: FoldKey) => setCollapsed(current => {
-    const next = new Set(current);
-    if (!next.delete(key)) next.add(key);
-    try { window.localStorage.setItem(COLLAPSED_KEY, JSON.stringify([...next])); } catch { /* Folding still applies for this visit. */ }
-    return next;
-  });
-  const { scroller, content, edges } = useScrollEdges();
-
-  // More rows are read once the end of the list comes into view.
-  const end = useRef<HTMLDivElement>(null);
-  const { loadMore } = store;
-  useEffect(() => {
-    const node = end.current;
-    if (!node || !nextCursor) return;
-    const observer = new IntersectionObserver(([entry]) => { if (entry.isIntersecting) void loadMore(); });
-    observer.observe(node);
-    return () => observer.disconnect();
-  }, [nextCursor, loadMore]);
+  const projects = sidebarWorkspaces(workspaces, chats);
+  const { scroller, content, end, edges } = useConversationScroll({ cursor: nextCursor, loadMore, fillShortHistory: !projects.length });
+  const selection = chats.find(chat => chat.id === selectedId);
+  const selectedWorkspace = selection?.workspaceGrantId ?? null;
+  const selectedGroup = selection?.pinned ? "pinned" : selection?.task ? "tasks" : selectedWorkspace ? `workspace:${selectedWorkspace}` : null;
+  const selectedChatId = selection?.id ?? null;
+  const lastSelection = useRef<{ id: string; workspace: string | null; group: string | null } | null>(null);
+  const previousPositions = useRef(new Map<HTMLElement, number>());
+  useLayoutEffect(() => {
+    const scroll = scroller.current;
+    if (!scroll || scroll.closest("[inert]")) return;
+    const previous = lastSelection.current;
+    const changed = Boolean(selectedChatId && previous && (previous.id !== selectedChatId || previous.group !== selectedGroup || previous.workspace !== selectedWorkspace));
+    const moved = changed && previous?.id === selectedChatId && previous.workspace !== selectedWorkspace;
+    if (selectedChatId) lastSelection.current = { id: selectedChatId, workspace: selectedWorkspace, group: selectedGroup };
+    const reduced = window.matchMedia("(prefers-reduced-motion: reduce)").matches;
+    const positions = new Map([...scroll.querySelectorAll<HTMLElement>("[data-conversation-layout], .sidebar-chat-row")]
+      .filter(node => !node.closest("[inert]")).map(node => {
+        const groupOffset = node.closest(".sidebar-chat-group-scroll")?.scrollTop ?? 0;
+        return [node, node.getBoundingClientRect().top + scroll.scrollTop + groupOffset];
+      }));
+    if (moved && !reduced) {
+      const style = getComputedStyle(document.documentElement);
+      const duration = Number.parseFloat(style.getPropertyValue("--dur-base"));
+      const easing = style.getPropertyValue("--ease-out").trim();
+      for (const [node, position] of positions) {
+        const offset = (previousPositions.current.get(node) ?? position) - position;
+        if (Math.abs(offset) > 1) node.animate([{ translate: `0 ${offset}px` }, { translate: "0 0" }], { duration, easing });
+      }
+    }
+    previousPositions.current = positions;
+    if (!changed || !selectedChatId) return;
+    const row = scroll.querySelector<HTMLElement>(`[data-removal-key="${CSS.escape(selectedChatId)}"]`);
+    const fold = row?.closest(".sidebar-chat-fold");
+    const reveal = () => row?.scrollIntoView({ block: "nearest" });
+    if (selectedGroup && fold) {
+      setSidebarFold(selectedGroup, false);
+    }
+    if (fold?.hasAttribute("inert")) {
+      // The destination may be outside the viewport until the fold has opened.
+      if (!reduced && typeof ResizeObserver !== "undefined") {
+        const observer = new ResizeObserver(reveal);
+        observer.observe(fold);
+        const finished = () => { reveal(); observer.disconnect(); };
+        fold.addEventListener("transitionend", finished, { once: true });
+        return () => { observer.disconnect(); fold.removeEventListener("transitionend", finished); };
+      }
+      const frame = requestAnimationFrame(reveal);
+      return () => cancelAnimationFrame(frame);
+    }
+    reveal();
+  }, [chats, workspaces, selectedChatId, selectedGroup, selectedWorkspace, scroller, setSidebarFold]);
 
   const open = (id: string) => {
     openConversationFromHref(conversationHref(id));
     if (!onChatPage) router.push("/chat");
   };
-  const newChat = () => sendChatCommand({ type: "new-conversation" }, { onChatPage, navigate: href => router.push(href) });
+  const newChat = (workspaceGrantId?: string) => sendChatCommand({ type: "new-conversation", workspaceGrantId }, { onChatPage, navigate: href => router.push(href) });
 
   const sorted = byActivity(chats);
   const pinned = sorted.filter(chat => chat.pinned);
   const tasks = sorted.filter(chat => !chat.pinned && chat.task);
   const others = sorted.filter(chat => !chat.pinned && !chat.task);
-  const rows = (list: ChatSummary[]) => <Rows chats={list} activeId={activeId} workingId={workingId} onOpen={open} />;
-  const fold = (key: FoldKey) => ({ folded: collapsed.has(key), onToggle: () => toggle(key) });
+  const grouped = new Map(projects.map(workspace => [workspace.id, [] as ChatSummary[]]));
+  const ordinary: ChatSummary[] = [];
+  for (const chat of others) (grouped.get(chat.workspaceGrantId ?? "") ?? ordinary).push(chat);
+  const paths = workspacePathDetails(projects);
+  const conversationRows = (list: ChatSummary[]) => <Rows chats={list} activeId={activeId} selectedId={selectedId} workingId={workingId} onOpen={open} />;
+  const rows = (list: ChatSummary[], { folded = false, ordinary = false } = {}) => (
+    <ScrollableConversationRows cursor={nextCursor} loadMore={loadMore} folded={folded} ordinary={ordinary}>
+      {conversationRows(list)}
+    </ScrollableConversationRows>
+  );
+  const fold = (key: string, fallback = false) => {
+    const folded = sidebarFolds?.[key] ?? fallback;
+    return { folded, onToggle: () => setSidebarFold(key, !folded) };
+  };
+  const pinnedFold = fold("pinned");
+  const taskFold = fold("tasks");
 
   return (
-    // Only the list scrolls: the navigation above, and the header and the way to
-    // every conversation around it, stay where they are.
     <aside className="sidebar-chats" aria-label={t("chat.conversations.title")}>
-      <div className="sidebar-chats-header">
-        <span className="sidebar-chats-title">{t("sidebar.conversations")}</span>
-        <Button type="button" variant="ghost" size="icon-sm" className="sidebar-chats-new" aria-label={t("sidebar.newChat")} title={t("sidebar.newChat")} disabled={isCreating} onClick={newChat}>
-          {isCreating ? <Spinner aria-hidden="true" /> : <Plus aria-hidden="true" />}
-        </Button>
-      </div>
-      <div ref={scroller} className="sidebar-chats-scroll" data-edges={edges || undefined}>
+      <div ref={scroller} className="sidebar-chats-scroll" data-edges={edges || undefined} tabIndex={edges ? 0 : undefined}>
         <div ref={content} className="flex flex-col gap-3">
-          {pinned.length ? <Group label={t("chat.conversations.pinned")} {...fold("pinned")}>{rows(pinned)}</Group> : null}
-          {tasks.length ? <Group label={t("sidebar.tasks")} {...fold("tasks")}>{rows(tasks)}</Group> : null}
-          {/* The rest needs a name only to set it apart from a group above it. */}
-          {others.length ? <Group label={t("sidebar.recent")} hideLabel={!pinned.length && !tasks.length}>{rows(others)}</Group> : null}
-          {!chats.length && !isLoading ? <p className="sidebar-chat-empty">{t("sidebar.empty")}</p> : null}
+          {pinned.length ? <Group label={t("chat.conversations.pinned")} {...pinnedFold}>{rows(pinned, pinnedFold)}</Group> : null}
+          {tasks.length ? <Group label={t("sidebar.tasks")} {...taskFold}>{rows(tasks, taskFold)}</Group> : null}
+          {projects.length > 0 && <section aria-label={t("sidebar.projects")} className="sidebar-project-group flex flex-col" {...removalKey("workspace:")}>
+            <p className="sidebar-chat-label" data-conversation-layout="">{t("sidebar.projects")}</p>
+            {projects.map(workspace => {
+              const projectFold = fold(`workspace:${workspace.id}`, workspace.id !== selectedWorkspace);
+              return <Group key={workspace.id} label={workspace.label} description={paths.get(workspace.id)}
+                projectId={workspace.id} selected={workspace.id === selectedWorkspace} createDisabled={isCreating}
+                creating={workspace.id === creatingWorkspaceId} onCreate={() => newChat(workspace.id)} {...projectFold}>
+                <ProjectConversationRows workspaceId={workspace.id} folded={projectFold.folded}>
+                  {conversationRows(grouped.get(workspace.id)!)}
+                </ProjectConversationRows>
+              </Group>;
+            })}
+          </section>}
+          <section aria-label={t("sidebar.conversations")} className="flex flex-col">
+            <div className="sidebar-chats-header" data-conversation-layout="">
+              <span className="sidebar-chats-title">{t("sidebar.conversations")}</span>
+              <Button type="button" variant="ghost" size="icon-sm" className="sidebar-chats-new" aria-label={t("sidebar.newChat")} title={t("sidebar.newChat")} disabled={isCreating} onClick={() => newChat()}>
+                {isCreating && !creatingWorkspaceId ? <Spinner aria-hidden="true" /> : <Plus aria-hidden="true" />}
+              </Button>
+            </div>
+            {rows(ordinary, { ordinary: true })}
+            {!chats.length && !isLoading ? <p className="sidebar-chat-empty">{t("sidebar.empty")}</p> : null}
+          </section>
           {nextCursor ? <div ref={end} className="sidebar-chat-more" aria-live="polite">
-            {isLoadingMore ? <><Spinner aria-hidden="true" className="size-3" />{t("chat.conversations.loadingMore")}</> : null}
+            {isLoadingMore ? <><Spinner aria-hidden="true" className="size-3" />{t("chat.conversations.loadingMore")}</>
+              : <button type="button" className="sidebar-chat-more-button" onClick={() => void loadMore()}>{t("sidebar.loadOlder")}</button>}
           </div> : null}
         </div>
       </div>
@@ -145,27 +209,71 @@ export function SidebarConversations() {
 }
 
 /** A labelled group of rows. Given `onToggle`, its label folds it away, easing closed. */
-function Group({ label, hideLabel = false, folded = false, onToggle, children }: { label: string; hideLabel?: boolean; folded?: boolean; onToggle?: () => void; children: ReactNode }) {
+function Group({ label, description, projectId, selected, createDisabled, creating, folded, onToggle, onCreate, children }: {
+  label: string; description?: string; projectId?: string; selected?: boolean; createDisabled?: boolean; creating?: boolean;
+  folded: boolean; onToggle: () => void; onCreate?: () => void; children: ReactNode;
+}) {
+  const panel = useId();
+  const project = projectId !== undefined;
+  const createLabel = tf("sidebar.newProjectChat", { name: label });
   return (
-    <section aria-label={label} className="flex flex-col">
-      {onToggle ? (
-        <button type="button" className="sidebar-chat-label" data-foldable="" aria-expanded={!folded} onClick={onToggle}>
-          <span>{label}</span>
+    <section aria-label={description ? `${label} · ${description}` : label} className={project ? "sidebar-project-group flex flex-col" : "flex flex-col"}
+      data-removal-group={!project || undefined} {...(project && removalKey(`workspace:${projectId}`))}>
+      <div className={project ? "sidebar-project-header" : undefined} data-selected={selected || undefined} data-creating={creating || undefined} data-conversation-layout="">
+        <button type="button" className={project ? "sidebar-project-toggle" : "sidebar-chat-label"} data-foldable=""
+          title={project ? label : undefined} aria-label={description ? `${label} · ${description}` : undefined}
+          aria-expanded={!folded} aria-controls={panel} aria-current={selected ? "true" : undefined} onClick={onToggle}>
+          <span className={project ? "truncate" : undefined}>{label}</span>
           <ChevronDown aria-hidden="true" className="size-3" />
         </button>
-      ) : hideLabel ? null : <p className="sidebar-chat-label">{label}</p>}
-      {/* Kept in place while folded, so it can ease shut and open again. */}
-      <div className="sidebar-chat-fold" data-folded={folded || undefined} inert={folded || undefined} aria-hidden={folded || undefined}>
+        {onCreate && <Button type="button" variant="ghost" size="icon-sm" className="sidebar-chats-new sidebar-project-new"
+          aria-label={description ? `${createLabel} · ${description}` : createLabel} title={createLabel} disabled={createDisabled} onClick={onCreate}>
+          {creating ? <Spinner aria-hidden="true" /> : <Plus aria-hidden="true" />}
+        </Button>}
+      </div>
+      <div id={panel} className={project ? "sidebar-chat-fold sidebar-project-children" : "sidebar-chat-fold"}
+        data-folded={folded || undefined} inert={folded || undefined} aria-hidden={folded || undefined}>
         <div className="min-h-0 overflow-hidden">{children}</div>
       </div>
     </section>
   );
 }
 
+function ProjectConversationRows({ workspaceId, folded, children }: { workspaceId: string; folded: boolean; children: ReactNode }) {
+  const { projectPages, loadProjectPage } = useConversationStore();
+  const page = projectPages[workspaceId];
+  const cursor = page?.cursor ?? null;
+  const loadMore = useCallback(() => loadProjectPage(workspaceId, cursor ?? undefined), [loadProjectPage, workspaceId, cursor]);
+  useEffect(() => {
+    if (!folded && !page) void loadProjectPage(workspaceId);
+  }, [folded, page, loadProjectPage, workspaceId]);
+
+  return <ScrollableConversationRows cursor={page?.loading || page?.error ? null : cursor} loadMore={loadMore} folded={folded}>
+    {children}
+    {page?.loading && <div className="sidebar-chat-more" role="status"><Spinner aria-hidden="true" className="size-3" />{t("chat.conversations.loadingMore")}</div>}
+    {page?.error && <div className="sidebar-chat-more flex-wrap" role="status">
+      <span>{page.error}</span>
+      <button type="button" className="sidebar-chat-more-button" onClick={() => void loadMore()}>{t("ui.chat.chat-toolbar.retry")}</button>
+    </div>}
+  </ScrollableConversationRows>;
+}
+
+function ScrollableConversationRows({ cursor, loadMore, folded, ordinary = false, children }: {
+  cursor: string | null; loadMore: () => Promise<unknown>; folded: boolean; ordinary?: boolean; children: ReactNode;
+}) {
+  const { scroller, content, end, edges } = useConversationScroll({ cursor: folded ? null : cursor, loadMore });
+  return <div ref={scroller} className="sidebar-chat-group-scroll" data-ordinary={ordinary || undefined} data-edges={edges || undefined} tabIndex={edges && !folded ? 0 : undefined}>
+    <div ref={content} className="relative">
+      {children}
+      {cursor && <div ref={end} aria-hidden="true" className="pointer-events-none absolute inset-x-0 bottom-0 h-px" />}
+    </div>
+  </div>;
+}
+
 const STATE_LABEL: Record<Exclude<ConversationState, null>, string> = { queued: "sidebar.state.queued", working: "sidebar.state.working", task: "sidebar.state.task", approval: "sidebar.state.approval", unread: "sidebar.state.unread" };
 
-function Rows({ chats, activeId, workingId, onOpen }: { chats: ChatSummary[]; activeId: string | null; workingId: string | null; onOpen: (id: string) => void }) {
-  return <ul className="flex flex-col gap-px">{chats.map(chat => <Row key={chat.id} chat={chat} active={chat.id === activeId} state={conversationState(chat, workingId, activeId)} onOpen={onOpen} />)}</ul>;
+function Rows({ chats, activeId, selectedId, workingId, onOpen }: { chats: ChatSummary[]; activeId: string | null; selectedId: string | null; workingId: string | null; onOpen: (id: string) => void }) {
+  return <ul className="sidebar-chat-list flex flex-col">{chats.map(chat => <Row key={chat.id} chat={chat} active={chat.id === selectedId} state={conversationState(chat, workingId, activeId)} onOpen={onOpen} />)}</ul>;
 }
 
 function Row({ chat, active, state, onOpen }: { chat: ChatSummary; active: boolean; state: ConversationState; onOpen: (id: string) => void }) {
@@ -175,6 +283,7 @@ function Row({ chat, active, state, onOpen }: { chat: ChatSummary; active: boole
   const toast = useToast();
   const [editing, setEditing] = useState(false);
   const [draft, setDraft] = useState(chat.title);
+  const row = useRef<HTMLLIElement>(null);
   const stateLabel = state ? t(STATE_LABEL[state] as Parameters<typeof t>[0]) : null;
 
   const failed = (cause: unknown) => toast({ title: t("sidebar.failed"), description: cause instanceof Error ? cause.message : undefined, tone: "error" });
@@ -190,13 +299,28 @@ function Row({ chat, active, state, onOpen }: { chat: ChatSummary; active: boole
   async function archive() {
     try {
       await chatApi.setArchived(chat.id, true);
-      await store.remove(chat.id);
+      await removeRow();
       toast({ title: t("sidebar.archived"), description: t("sidebar.archivedHint") });
     } catch (cause) { failed(cause); }
   }
   async function remove() {
     if (!await confirm({ title: t("chat.delete.titleChat"), description: t("chat.delete.bodyChat"), action: t("chat.delete.confirm"), destructive: true })) return;
-    try { await chatApi.deleteConversation(chat.id); await store.remove(chat.id); } catch (cause) { failed(cause); }
+    try { await chatApi.deleteConversation(chat.id); await removeRow(); } catch (cause) { failed(cause); }
+  }
+  async function removeRow() {
+    const item = row.current;
+    const sameGroup = item?.closest("section");
+    const next = [item?.nextElementSibling, item?.previousElementSibling].flatMap(sibling => sibling?.querySelector<HTMLButtonElement>(".sidebar-chat-open") ?? []);
+    const groupButton = sameGroup?.querySelector<HTMLButtonElement>(".sidebar-project-toggle");
+    const sidebar = item?.closest(".sidebar-chats");
+    await store.remove(chat.id);
+    requestAnimationFrame(() => {
+      if (document.activeElement !== document.body && !item?.contains(document.activeElement)) return;
+      const target = [...next, sidebar?.querySelector<HTMLButtonElement>('.sidebar-chat-open[aria-current="true"]'),
+        groupButton, sidebar?.querySelector<HTMLButtonElement>(".sidebar-chats-header .sidebar-chats-new")]
+        .find(button => button?.isConnected && !button.closest("[inert]"));
+      target?.focus({ preventScroll: true });
+    });
   }
   const onKey = (event: KeyboardEvent<HTMLInputElement>) => {
     if (event.key === "Enter") { event.preventDefault(); void rename(); }
@@ -204,7 +328,7 @@ function Row({ chat, active, state, onOpen }: { chat: ChatSummary; active: boole
   };
 
   return (
-    <li {...removalKey(chat.id)} className="sidebar-chat-row" data-active={active || undefined} data-attention={state ?? undefined}>
+    <li ref={row} {...removalKey(chat.id)} className="sidebar-chat-row" data-active={active || undefined} data-attention={state ?? undefined}>
       {editing ? (
         <input autoFocus className="sidebar-chat-rename" aria-label={t("chat.conversations.rename")} value={draft}
           onChange={event => setDraft(event.target.value)} onKeyDown={onKey} onBlur={() => void rename()} onFocus={event => event.currentTarget.select()} maxLength={200} />
@@ -213,8 +337,7 @@ function Row({ chat, active, state, onOpen }: { chat: ChatSummary; active: boole
           onClick={() => onOpen(chat.id)}>
           {/* Cut short, the whole title shows on hover; the end the menu button covers counts as cut. */}
           <span className="sidebar-chat-title truncate" data-tip-reserve="38">{chat.title}</span>
-          {/* After the title, so it is heard second; shown before it. */}
-          {chat.task ? <CalendarClock aria-label={t("sidebar.taskConversation")} className="sidebar-chat-task" /> : null}
+          {chat.task && <span className="sr-only">{t("sidebar.taskConversation")}</span>}
           {stateLabel ? <span className="sr-only">{stateLabel}</span> : null}
           <span aria-hidden="true" className="sidebar-chat-dot" data-state={state ?? undefined} />
         </button>

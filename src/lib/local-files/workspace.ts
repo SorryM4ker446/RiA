@@ -39,7 +39,7 @@ export async function conversationWorkspace(chatId: string | null | undefined, c
   const chat = await client.chat.findUnique({ where: { id: chatId }, select: {
     approvalRule: true,
     workspaceGrant: { select: workspaceSelect },
-    scheduledJobs: { select: { approvalRule: true, workspaceGrant: { select: workspaceSelect } }, take: 1 },
+    scheduledJobs: { select: { approvalRule: true, workspaceGrant: { select: workspaceSelect } }, orderBy: { id: "asc" }, take: 1 },
   } });
   // A task's conversation works in the folder the task chose, so its first run
   // already has one and a new conversation after a deletion keeps it.
@@ -60,9 +60,9 @@ export async function requireConversationWorkspace(chatId: string | null | undef
 }
 
 /** Checks a requested choice: null clears it, anything else must be an active grant. */
-export async function assertSelectableWorkspace(grantId: string | null): Promise<void> {
+export async function assertSelectableWorkspace(grantId: string | null, client: Pick<typeof db, "directoryGrant"> = db): Promise<void> {
   if (grantId === null) return;
-  const grant = await db.directoryGrant.findFirst({ where: { id: grantId, revokedAt: null }, select: { id: true } });
+  const grant = await client.directoryGrant.findFirst({ where: { id: grantId, revokedAt: null }, select: { id: true } });
   if (!grant) throw new ApiError({ code: "CONFLICT", message: t("server.workspace.notGranted") });
 }
 

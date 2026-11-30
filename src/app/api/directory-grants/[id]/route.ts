@@ -6,6 +6,7 @@ import { identifierSchema } from "@/lib/server/request-schemas";
 import { ApiError, createApiErrorResponse } from "@/lib/server/api-error";
 import { enforceRateLimit } from "@/lib/server/rate-limit";
 import { t } from "@/lib/locale";
+import { announceConversationsChanged } from "@/lib/conversations/events";
 type Params = {
   params: Promise<{ id: string }>;
 };
@@ -26,6 +27,7 @@ async function DELETEHandler(req: NextRequest, context: Params) {
     if (!parsed.success) throw new ApiError({ code: "VALIDATION_ERROR", message: t("server.request.invalidId") });
     if (req.nextUrl.searchParams.size) throw new ApiError({ code: "VALIDATION_ERROR", message: t("server.request.unexpectedQuery") });
     const data = await revokeGrant(parsed.data);
+    announceConversationsChanged();
     return Response.json({ data }, { headers: { "Cache-Control": "no-store" } });
   } catch (error) {
     return createApiErrorResponse(error, t("api.directoryGrants.revokeFailed"));

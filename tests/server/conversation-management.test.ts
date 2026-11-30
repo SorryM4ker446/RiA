@@ -42,6 +42,7 @@ beforeEach(async (t: TestContext) => {
   await db.chat.deleteMany({});
   await db.memory.deleteMany({});
   await db.scheduledJob.deleteMany({});
+  await db.directoryGrant.deleteMany({});
   await db.knowledgeDocument.deleteMany({});
   await db.mediaAsset.deleteMany({});
   await db.modelRequest.deleteMany({});
@@ -124,6 +125,60 @@ test("conversation metadata and query validation reject malformed updates atomic
   for (const query of ["q=Original", "state=archived"]) {
     assert.equal((await routes.list.GET(request(`?${query}`, "GET", undefined, ""))).status, 401, query);
   }
+});
+
+test("creating in a project and filtering before pagination use the effective authorized workspace", async () => {
+  const project = await db.directoryGrant.create({ data: { label: "Project", path: "/project-a", realPath: "/project-a" } });
+  const other = await db.directoryGrant.create({ data: { label: "Project", path: "/project-b", realPath: "/project-b" } });
+  const olderProject = await db.directoryGrant.create({ data: { label: "Older project", path: "/older", realPath: "/older" } });
+  const revoked = await db.directoryGrant.create({ data: { label: "Old", path: "/old", realPath: "/old", revokedAt: new Date() } });
+  const created = await data(await routes.list.POST(request("", "POST", { id: "in-project", title: "Workspace marker", workspaceGrantId: project.id })), 201);
+  assert.equal(created.workspaceGrantId, project.id);
+  await data(await routes.list.POST(request("", "POST", { id: created.id, workspaceGrantId: other.id })), 409);
+  await data(await routes.list.POST(request("", "POST", { workspaceGrantId: revoked.id })), 409);
+  await data(await routes.list.POST(request("", "POST", { workspaceGrantId: "missing" })), 409);
+  assert.equal(await db.chat.count(), 1);
+
+  const task = await create("Workspace marker task", { workspaceGrantId: other.id, pinned: true });
+  await db.scheduledJob.create({ data: { kind: "prompt", title: "Scheduled", timeZone: "UTC", chatId: task.id, workspaceGrantId: project.id } });
+  const taskWithoutWorkspace = await create("Workspace marker unscoped task", { workspaceGrantId: project.id });
+  await db.scheduledJob.create({ data: { kind: "prompt", title: "Unscoped", timeZone: "UTC", chatId: taskWithoutWorkspace.id } });
+  const ordinary = await create("Workspace marker legacy", { workspaceGrantId: revoked.id });
+  const archived = await create("Workspace marker archived", { workspaceGrantId: project.id, archived: true });
+  await create("Archived only", { workspaceGrantId: other.id, archived: true });
+  await create("An older project conversation", { workspaceGrantId: olderProject.id, lastMessageAt: new Date(0) });
+  for (const chat of [created, task, ordinary, archived]) await data(await update(chat.id, { tags: ["review"] }));
+  const firstQuery = `?workspace=id:${project.id}&limit=1&q=Workspace%20marker&tag=review`;
+  const first = await (await routes.list.GET(request(firstQuery))).json();
+  assert.deepEqual(first.data.map(chat => chat.id), [task.id]);
+  const cursor = first.pageInfo.nextCursor;
+  assert.ok(cursor);
+  assert.deepEqual((await data(await routes.list.GET(request(`${firstQuery}&cursor=${cursor}`)))).map(chat => chat.id), [created.id]);
+  await data(await routes.list.GET(request(`?workspace=id:${other.id}&q=Workspace%20marker&tag=review&cursor=${cursor}`)), 400);
+  assert.deepEqual((await data(await routes.list.GET(request(`?workspace=id:${project.id}&state=archived`)))).map(chat => chat.id), [archived.id]);
+  const without = await data(await routes.list.GET(request("?workspace=none")));
+  assert.deepEqual(new Set(without.map(chat => chat.id)), new Set([ordinary.id, taskWithoutWorkspace.id]));
+  assert.ok(without.every(chat => chat.workspaceGrantId === null));
+  const all = await (await routes.list.GET(request("?limit=1"))).json();
+  assert.deepEqual(all.data.map(chat => chat.id), [task.id]);
+  assert.deepEqual(new Map(all.workspaces.map(workspace => [workspace.id, workspace.hasActiveConversations])), new Map([
+    [project.id, true], [other.id, false], [olderProject.id, true],
+  ]));
+  const older = await create("Older sidebar conversation", { workspaceGrantId: project.id, lastMessageAt: new Date(0) });
+  await create("Pinned project conversation", { workspaceGrantId: project.id, pinned: true });
+  const scheduled = await create("Scheduled project conversation", { workspaceGrantId: project.id });
+  await db.scheduledJob.create({ data: { kind: "prompt", title: "Scheduled sidebar", timeZone: "UTC", chatId: scheduled.id, workspaceGrantId: project.id } });
+  const scoped = `?workspace=id:${project.id}&limit=1&group=project`;
+  const projectPage = await (await routes.list.GET(request(scoped))).json();
+  assert.deepEqual(projectPage.data.map(chat => chat.id), [created.id]);
+  assert.ok(projectPage.pageInfo.nextCursor);
+  assert.deepEqual((await data(await routes.list.GET(request(`${scoped}&cursor=${projectPage.pageInfo.nextCursor}`)))).map(chat => chat.id), [older.id]);
+  await data(await routes.list.GET(request(`?workspace=id:${project.id}&cursor=${projectPage.pageInfo.nextCursor}`)), 400);
+  await data(await routes.list.GET(request("?workspace=none&group=project")), 400);
+  await db.directoryGrant.delete({ where: { id: project.id } });
+  assert.deepEqual(await data(await routes.list.GET(request(scoped))), []);
+  const afterRevoke = await data(await routes.list.GET(request("?workspace=none")));
+  assert.ok(afterRevoke.some(chat => chat.id === task.id && chat.workspaceGrantId === null));
 });
 
 test("bulk deletion requires explicit confirmation and retains shared private media", async () => {

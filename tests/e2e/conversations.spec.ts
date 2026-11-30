@@ -2,6 +2,7 @@ import { test as base, expect, type Page } from "@playwright/test";
 import { NO_CREDENTIAL_STATE, localHostOrigin, openWorkspace } from "../helpers/workspace-entry";
 import { randomUUID } from "node:crypto";
 import { mkdir, readFile } from "node:fs/promises";
+import { mkdirSync, mkdtempSync, realpathSync, rmSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { startStandaloneServer } from "../helpers/standalone-server";
@@ -9,6 +10,7 @@ import { browserApi, browserData } from "../helpers/browser-api";
 import { chooseOption } from "../helpers/select";
 import { configureOfflineModels } from "../helpers/model-fixture";
 import { openRecentConversations } from "../helpers/conversations";
+import { chatTitle } from "../helpers/chat-header";
 
 const test = base.extend<{ app: Awaited<ReturnType<typeof startStandaloneServer>> }>({
   app: async ({}, runTest) => {
@@ -36,6 +38,213 @@ async function filter(page: Page) {
   await response;
   await expect(page.getByLabel("搜索标题和消息正文")).toBeEnabled();
 }
+
+test("project chats keep their selection, move after a workspace change, and exit in place", async ({ page, app }) => {
+  const root = realpathSync.native(mkdtempSync(join(tmpdir(), "ria-conversation-projects-")));
+  try {
+    await page.setViewportSize({ width: 1440, height: 960 });
+    await register(page, app.origin);
+    async function grant(label: string) {
+      const path = join(root, label);
+      mkdirSync(path);
+      const response = await browserApi(page, "/api/directory-grants", "POST", { path, label });
+      expect(response.status).toBe(201);
+      return response.body.data.id as string;
+    }
+    const ria = await grant("RiA"), blog = await grant("Blog-Studio");
+    await grant("Yume");
+    const existing = await create(page, "项目已有会话");
+    await browserApi(page, `/api/conversations/${existing}`, "PATCH", { workspaceGrantId: blog });
+    const ordinary = await create(page, "普通对话");
+    const firstRia = await create(page, "RiA 首条会话");
+    await manage(page, app.origin);
+    const sidebar = await openRecentConversations(page);
+    const projects = sidebar.getByRole("region", { name: "项目", exact: true });
+    const riaGroup = projects.getByRole("region", { name: "RiA", exact: true });
+    const blogGroup = projects.getByRole("region", { name: "Blog-Studio", exact: true });
+    const riaHeader = riaGroup.getByRole("button", { name: "RiA", exact: true });
+    const blogHeader = blogGroup.getByRole("button", { name: "Blog-Studio", exact: true });
+    const riaPlus = riaGroup.getByRole("button", { name: "在 RiA 中新建会话" });
+    const blogPlus = blogGroup.getByRole("button", { name: "在 Blog-Studio 中新建会话" });
+    const ordinaryGroup = sidebar.getByRole("region", { name: "会话", exact: true });
+    await expect(riaGroup).toHaveCount(0);
+    await expect(projects.getByRole("region", { name: "Yume", exact: true })).toHaveCount(0);
+    await ordinaryGroup.getByRole("button", { name: "RiA 首条会话", exact: true }).click();
+    await expect(chatTitle(page)).toHaveText("RiA 首条会话");
+    const enters = page.evaluate(key => new Promise<boolean>(resolve => {
+      document.addEventListener("transitionrun", function check(event) {
+        if (event.propertyName !== "height" || (event.target as HTMLElement).dataset.removalKey !== key) return;
+        document.removeEventListener("transitionrun", check);
+        resolve(true);
+      });
+    }), `workspace:${ria}`);
+    await page.getByRole("button", { name: /工作区：/ }).click();
+    await page.getByRole("menuitemradio", { name: /RiA/ }).click();
+    expect(await enters).toBe(true);
+    await expect(riaHeader).toHaveAttribute("aria-expanded", "true");
+    expect((await browserData(page, `/api/conversations/${firstRia}`)).workspaceGrantId).toBe(ria);
+    await ordinaryGroup.getByRole("button", { name: "普通对话", exact: true }).click();
+    await expect(chatTitle(page)).toHaveText("普通对话");
+    await expect(riaPlus).toHaveCSS("opacity", "0");
+    await riaHeader.focus();
+    await expect(riaPlus).toHaveCSS("opacity", "1");
+    await expect(blogPlus).toHaveCSS("opacity", "0");
+    const createResponse = page.waitForResponse(response => new URL(response.url()).pathname === "/api/conversations" && response.request().method() === "POST");
+    await riaPlus.click();
+    const created = (await (await createResponse).json()).data;
+    expect(created.workspaceGrantId).toBe(ria);
+    await expect(page).toHaveURL(/\/chat$/);
+    await expect(riaHeader).toHaveAttribute("aria-current", "true");
+    await expect(riaHeader).toHaveAttribute("aria-expanded", "true");
+    await blogHeader.hover();
+    await expect(riaPlus).toHaveCSS("opacity", "1");
+    await expect(blogPlus).toHaveCSS("opacity", "1");
+
+    const switcher = page.getByRole("button", { name: "工作区：RiA", exact: true });
+    await switcher.click();
+    await page.getByRole("menuitemradio", { name: /Blog-Studio/ }).click();
+    await expect(blogHeader).toHaveAttribute("aria-current", "true");
+    await expect(blogHeader).toHaveAttribute("aria-expanded", "true");
+    await expect(riaGroup.locator(".sidebar-chat-open")).toHaveText(["RiA 首条会话"]);
+    const current = blogGroup.locator(".sidebar-chat-open[aria-current=true]");
+    await expect(current).toBeVisible();
+    expect((await browserData(page, `/api/conversations/${created.id}`)).workspaceGrantId).toBe(blog);
+
+    await current.hover();
+    await blogGroup.locator(`[data-removal-key="${created.id}"] .sidebar-chat-actions`).click();
+    await page.getByRole("menuitem", { name: "删除", exact: true }).click();
+    await page.getByRole("alertdialog").getByRole("button", { name: "确认删除", exact: true }).click();
+    await expect(blogGroup.locator(`[data-removal-key="${created.id}"]`)).toHaveCount(0);
+    await expect(chatTitle(page)).toHaveText("项目已有会话");
+    await expect(blogGroup.getByRole("button", { name: "项目已有会话", exact: true })).toBeFocused();
+
+    await page.emulateMedia({ reducedMotion: "reduce" });
+    await blogHeader.click();
+    await expect(blogGroup.locator(".sidebar-chat-fold")).toHaveCSS("transition-duration", "0s");
+    await expect(blogHeader).toHaveAttribute("aria-expanded", "false");
+    await page.reload();
+    await expect(blogHeader).toHaveAttribute("aria-expanded", "false");
+    await expect(blogPlus).toHaveCSS("opacity", "1");
+    await expect(ordinaryGroup.getByRole("button", { name: "普通对话", exact: true })).toBeVisible();
+
+    await sidebar.getByRole("link", { name: "管理全部会话" }).click();
+    const workspaceFilter = page.getByRole("combobox", { name: "按工作区筛选" });
+    await chooseOption(workspaceFilter, "Blog-Studio");
+    await expect(page.getByRole("article")).toHaveCount(1);
+    await expect(page.getByRole("article").first()).toHaveAccessibleName("项目已有会话");
+    await chooseOption(workspaceFilter, "无工作区");
+    await expect(page.getByRole("article").first()).toHaveAccessibleName("普通对话");
+    await page.getByRole("checkbox", { name: "选择 普通对话", exact: true }).check();
+    await page.getByRole("button", { name: "删除所选", exact: true }).click();
+    await page.getByRole("dialog").getByRole("button", { name: "确认永久删除", exact: true }).click();
+    await expect(ordinaryGroup.getByRole("button", { name: "普通对话", exact: true })).toHaveCount(0);
+    await expect(page.getByRole("article")).toHaveCount(0);
+    await expect(page.getByRole("textbox", { name: "搜索标题和消息正文" })).toBeFocused();
+    expect((await browserApi(page, `/api/conversations/${ordinary}`)).status).toBe(404);
+
+    await chooseOption(workspaceFilter, "Blog-Studio");
+    await expect(page.getByRole("article")).toHaveCount(1);
+    await page.emulateMedia({ reducedMotion: "no-preference" });
+    const exits = page.evaluate(key => new Promise<boolean>(resolve => {
+      const target = document.querySelector<HTMLElement>(`[data-removal-key="${CSS.escape(key)}"]`);
+      if (!target) { resolve(false); return; }
+      const observer = new MutationObserver(() => {
+        if (!target.inert && target.isConnected) return;
+        observer.disconnect();
+        resolve(target.isConnected && target.getAnimations().some(animation => animation.playState === "running"));
+      });
+      observer.observe(target.parentElement!, { subtree: true, childList: true, attributes: true, attributeFilter: ["inert"] });
+    }), `workspace:${blog}`);
+    expect((await browserApi(page, `/api/directory-grants/${blog}`, "DELETE")).status).toBe(200);
+    expect(await exits).toBe(true);
+    await expect(blogGroup).toHaveCount(0);
+    await expect(workspaceFilter).toContainText("全部");
+    await expect(ordinaryGroup.getByRole("button", { name: "项目已有会话", exact: true })).toBeVisible();
+    expect((await browserData(page, `/api/conversations/${existing}`)).workspaceGrantId).toBeNull();
+    const ordinaryResponse = page.waitForResponse(response => new URL(response.url()).pathname === "/api/conversations" && response.request().method() === "POST");
+    await ordinaryGroup.getByRole("button", { name: "新会话", exact: true }).click();
+    const unscoped = (await (await ordinaryResponse).json()).data;
+    expect(unscoped.workspaceGrantId).toBeNull();
+    await expect(ordinaryGroup.locator(`[data-removal-key="${unscoped.id}"] .sidebar-chat-open`)).toHaveAttribute("aria-current", "true");
+
+    await riaGroup.getByRole("button", { name: "RiA 首条会话", exact: true }).click();
+    await expect(chatTitle(page)).toHaveText("RiA 首条会话");
+    const riaWorkspace = page.getByRole("button", { name: "工作区：RiA", exact: true });
+    await riaWorkspace.click();
+    await page.getByRole("menuitemradio", { name: "不使用工作区", exact: true }).click();
+    await expect(projects).toHaveCount(0);
+    await expect(ordinaryGroup.getByRole("button", { name: "RiA 首条会话", exact: true })).toHaveAttribute("aria-current", "true");
+    await page.getByRole("button", { name: /工作区：/ }).click();
+    await expect(page.getByRole("menuitemradio", { name: /RiA/ })).toBeVisible();
+  } finally { rmSync(root, { recursive: true, force: true }); }
+});
+
+test("expanding a project loads its own history beyond the sidebar page and scrolls within the group", async ({ page, app }) => {
+  const root = realpathSync.native(mkdtempSync(join(tmpdir(), "ria-project-scroll-")));
+  try {
+    await page.setViewportSize({ width: 1440, height: 960 });
+    await register(page, app.origin);
+    const result = await browserApi(page, "/api/directory-grants", "POST", { label: "RiA", path: root });
+    expect(result.status).toBe(201);
+    const workspaceId = result.body.data.id;
+    for (let i = 0; i < 33; i++) {
+      const response = await browserApi(page, "/api/conversations", "POST", { title: `项目记录 ${i + 1}`, workspaceGrantId: workspaceId });
+      expect(response.status).toBe(201);
+    }
+    for (let i = 0; i < 32; i++) await create(page, `更新的普通对话 ${i + 1}`);
+    await manage(page, app.origin);
+    const sidebar = await openRecentConversations(page);
+    const project = sidebar.getByRole("region", { name: "RiA", exact: true });
+    const header = project.getByRole("button", { name: "RiA", exact: true });
+    const projectResponse = (older: boolean) => page.waitForResponse(response => {
+      const url = new URL(response.url());
+      return url.pathname === "/api/conversations" && url.searchParams.get("workspace") === `id:${workspaceId}`
+        && url.searchParams.get("group") === "project" && url.searchParams.has("cursor") === older;
+    });
+    await expect(header).toHaveAttribute("aria-expanded", "false");
+    await expect(project.locator(".sidebar-chat-open")).toHaveCount(0);
+    const firstPage = projectResponse(false);
+    await header.click();
+    expect((await firstPage).status()).toBe(200);
+    const scroller = project.locator(".sidebar-chat-group-scroll");
+    await expect(scroller).toHaveAttribute("data-edges", "bottom");
+    const ordinary = sidebar.getByRole("region", { name: "会话", exact: true }).getByRole("button", { name: "新会话", exact: true });
+    await expect(ordinary).toBeInViewport();
+    const geometry = async () => ({
+      heading: (await header.boundingBox())!.y,
+      ordinary: (await ordinary.boundingBox())!.y,
+      railScroll: await sidebar.locator(".sidebar-chats-scroll").evaluate(node => node.scrollTop),
+    });
+    // Wait until the expansion is complete before measuring the fixed headings.
+    await expect.poll(() => project.locator(".sidebar-chat-fold").evaluate(node => node.getBoundingClientRect().height)).toBe(115);
+    const before = await geometry();
+    await expect(project.locator(".sidebar-chat-open")).toHaveCount(30);
+    const nextPage = projectResponse(true);
+    await scroller.hover();
+    await page.mouse.wheel(0, 1_800);
+    expect((await nextPage).status()).toBe(200);
+    await expect(project.locator(".sidebar-chat-open")).toHaveCount(33);
+    await expect(scroller).toHaveAttribute("data-edges", /top/);
+    expect(await geometry()).toEqual(before);
+  } finally { rmSync(root, { recursive: true, force: true }); }
+});
+
+test("resetting an empty result allows the same filter to be selected again", async ({ page, app }) => {
+  await register(page, app.origin);
+  await create(page, "未归档的会话");
+  await manage(page, app.origin);
+  const state = page.getByLabel("会话状态");
+  const rows = page.getByRole("article");
+  const empty = page.getByText("没有符合条件的会话。", { exact: true });
+  await expect(rows).toHaveCount(1);
+  await chooseOption(state, "已归档");
+  await expect(empty).toBeVisible();
+  await page.locator(".empty-state").getByRole("button", { name: "重置", exact: true }).click();
+  await expect(rows).toHaveCount(1);
+  await chooseOption(state, "已归档");
+  await expect(empty).toBeVisible();
+  await expect(rows).toHaveCount(0);
+});
 
 test("compact conversation rows keep actions accessible at desktop and mobile sizes", async ({ page, app }) => {
   const errors: string[] = [], consoleErrors: string[] = [];

@@ -100,7 +100,7 @@ function SidebarBody({ pathname, action }: { pathname: string; action: React.Rea
   useLocale();
   const openSettings = useOpenSettings();
   return (
-    <div className="workspace-sidebar-body flex h-full min-h-0 flex-col gap-7 overflow-y-auto px-3 pb-4">
+    <div className="workspace-sidebar-body flex h-full min-h-0 flex-col gap-7 overflow-hidden px-3 pb-4">
       {/* The same height as the page's top row: the brand on the left, the sidebar
           button at the right edge, quiet until pointed at. */}
       <div className="workspace-sidebar-header desktop-titlebar-drag flex h-11 shrink-0 items-center justify-between gap-2 pl-1">
@@ -114,7 +114,6 @@ function SidebarBody({ pathname, action }: { pathname: string; action: React.Rea
         {action}
       </div>
       <NavLinks pathname={pathname} />
-      {/* The conversations, on every page: the chat page works in one of them. */}
       <SidebarConversations />
       {/* Everything that configures the app lives in one settings overlay, opened over the current page. */}
       <div className="mt-auto flex flex-col gap-1 border-t pt-3">

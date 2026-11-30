@@ -28,9 +28,15 @@ export function removalKey(key: string) {
   return { "data-removal-key": key };
 }
 
-function findItem(key: string): HTMLElement | null {
-  if (typeof document === "undefined") return null;
-  return document.querySelector<HTMLElement>(`[data-removal-key="${CSS.escape(key)}"]`);
+function findItems(keys: string[]): HTMLElement[] {
+  if (typeof document === "undefined") return [];
+  const rows = [...document.querySelectorAll<HTMLElement>(keys.map(key => `[data-removal-key="${CSS.escape(key)}"]`).join(","))];
+  const requested = new Set(keys);
+  const groups = new Set(rows.flatMap(row => {
+    const section = row.closest<HTMLElement>("[data-removal-group]");
+    return section && [...section.querySelectorAll<HTMLElement>("[data-removal-key]")].every(child => requested.has(child.dataset.removalKey ?? "")) ? [section] : [];
+  }));
+  return [...groups, ...rows.filter(row => !row.closest("[inert]") && !groups.has(row.closest<HTMLElement>("[data-removal-group]")!))];
 }
 
 /** A grid placing items side by side, where collapsing one does not close its gap. */
@@ -56,7 +62,7 @@ function collapse(item: HTMLElement): Animation {
   const style = getComputedStyle(item);
   const margins = collapsedMargins(item);
   return item.animate([
-    { height: `${item.offsetHeight}px`, opacity: 1, transform: "scale(1)",
+    { height: `${item.offsetHeight}px`, opacity: style.opacity, transform: "scale(1)",
       marginTop: style.marginTop, marginBottom: style.marginBottom,
       paddingTop: style.paddingTop, paddingBottom: style.paddingBottom, borderTopWidth: style.borderTopWidth, borderBottomWidth: style.borderBottomWidth },
     { opacity: 0, transform: "scale(0.98)", offset: 0.45 },
@@ -74,8 +80,12 @@ function fadeOut(item: HTMLElement): Animation {
 const nextFrame = () => new Promise<void>(resolve => requestAnimationFrame(() => resolve()));
 
 /** Removes every listed item together, then commits once. */
-export async function animateRemoval(keys: string | string[], commit: () => unknown): Promise<void> {
-  const items = (Array.isArray(keys) ? keys : [keys]).map(findItem).filter((item): item is HTMLElement => item !== null);
+export async function animateRemoval(keys: string | string[], commit: () => unknown, { signal, disableFocus = false }: {
+  signal?: AbortSignal; disableFocus?: boolean;
+} = {}): Promise<void> {
+  if (signal?.aborted) return;
+  const requested = Array.isArray(keys) ? keys : [keys];
+  const items = requested.length ? findItems(requested) : [];
   const reduced = typeof window !== "undefined" && window.matchMedia("(prefers-reduced-motion: reduce)").matches;
   if (!items.length || reduced || typeof items[0].animate !== "function") { await commit(); return; }
   // Cards beside and after the removed ones, with where they are before the removal.
@@ -83,12 +93,30 @@ export async function animateRemoval(keys: string | string[], commit: () => unkn
   const neighbours = [...new Set(items.filter(inColumns).flatMap(item => [...item.parentElement!.children] as HTMLElement[]))]
     .filter(item => !removed.has(item)).map(item => ({ item, before: item.getBoundingClientRect() }));
   const running = items.map(item => {
+    const animation = inColumns(item) ? fadeOut(item) : collapse(item);
+    const inert = item.inert;
+    if (disableFocus) item.inert = true;
     item.style.overflow = "hidden";
     item.style.pointerEvents = "none";
-    return { item, animation: inColumns(item) ? fadeOut(item) : collapse(item) };
+    return { item, animation, inert };
   });
+  let restored = false;
+  const restore = () => {
+    if (restored) return;
+    restored = true;
+    // An item that is still there was not removed: show it again.
+    for (const { item, animation, inert } of running) {
+      if (!item.isConnected) continue;
+      animation.cancel();
+      if (disableFocus) item.inert = inert;
+      item.style.overflow = "";
+      item.style.pointerEvents = "";
+    }
+  };
+  signal?.addEventListener("abort", restore, { once: true });
   try {
     await Promise.all(running.map(({ animation }) => animation.finished.catch(() => {})));
+    if (signal?.aborted) return;
     await commit();
     if (neighbours.length) {
       await nextFrame();
@@ -100,12 +128,7 @@ export async function animateRemoval(keys: string | string[], commit: () => unkn
       }
     }
   } finally {
-    // An item that is still there was not removed: show it again.
-    for (const { item, animation } of running) {
-      if (!item.isConnected) continue;
-      animation.cancel();
-      item.style.overflow = "";
-      item.style.pointerEvents = "";
-    }
+    signal?.removeEventListener("abort", restore);
+    restore();
   }
 }

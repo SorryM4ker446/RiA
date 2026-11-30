@@ -2,7 +2,7 @@
 
 Open the management page with **Manage all conversations** below the conversations in the sidebar, or from the command palette. Browser and Electron share the same page and authenticated APIs. No search service, model key or paid API call is needed.
 
-The management page uses compact rows and an inline search/filter bar. Changing **Conversation status** immediately applies the visible filters and loads that status; text and tag searches can also be submitted with **Search**. Click a conversation title to open it; pinning remains beside the title. Each row's **More actions** menu contains archive/restore, tag editing and Markdown/JSON export. Selection, the 50-item bulk-delete limit and explicit deletion confirmation are unchanged. Menus retain keyboard dismissal and focus restoration; tag editing focuses its input.
+The management page uses compact rows and an inline search/filter bar. Changing the status or workspace applies the visible filters immediately. Choose all workspaces, an authorized workspace, or **No workspace**, and combine the choice with search, tags and archive status. The workspace filter applies before paging, including the assigned workspace of a scheduled task. Click a conversation title to open it. Each row's **More actions** menu contains archive/restore, tag editing and Markdown/JSON export. Menus support keyboard dismissal and focus restoration, and tag editing focuses its input.
 
 ## Organizing history
 
@@ -12,7 +12,7 @@ The management page uses compact rows and an inline search/filter bar. Changing 
 - Archived conversations disappear from the sidebar and the default list and can be searched with **Archived** or **All**. **Restore and open** makes one active again. Archiving does not delete messages or revoke API access. It does not make a conversation read-only or stop its independent tasks/reminders.
 - Select up to 50 loaded conversations to delete. The confirmation dialog lists exactly those titles. Changing filters or refreshing clears selection. Deletion is irreversible; an invalid, missing or foreign ID rejects the entire batch without deleting any conversation. Shared media references are retained, and unreferenced files still require the separate storage-cleanup confirmation.
 
-The manager loads 30 conversations at a time. Pinning, archiving and new messages can move rows between requests, so refresh to see concurrent changes. A loaded page is not a frozen snapshot; changes from another browser window are not pushed live.
+The manager loads 30 conversations at a time. It refreshes after conversation changes and when the window regains focus. Pinning, archiving and new messages can change the order between requests.
 
 ## In-conversation navigation
 
@@ -57,13 +57,16 @@ All operations require normal ownership/session and desktop Host/Cookie checks. 
 
 | Endpoint | Input and response |
 | --- | --- |
-| `GET /api/conversations` | Optional `q`, `tag`, `state=active\|archived\|all`, `limit=1..100` and opaque `cursor`; defaults to active, 30 rows; returns `data` and `pageInfo` |
+| `GET /api/conversations` | Optional `q`, `tag`, `state=active\|archived\|all`, `workspace=none\|id:<grant-id>`, `limit=1..100` and opaque `cursor`. Defaults to active in all workspaces, 30 rows. The first unfiltered active page includes authorized `workspaces` with `hasActiveConversations` calculated across all pages. |
+| `POST /api/conversations` | Optional `workspaceGrantId` assigns an active directory grant as part of creation. An unavailable grant returns `409 CONFLICT`. |
 | `GET /api/conversations/:id` | Summary with `pinned`, `archived`, `tags`, timestamps and `messageCount` |
 | `PATCH /api/conversations/:id` | At least one of `title`, boolean `pinned`, boolean `archived`, string-array `tags`, or `workspaceGrantId` (an active directory grant ID, or `null` to clear; an unknown or withdrawn grant returns `409 CONFLICT`); returns updated `data`, including `workspaceGrantId`; title keeps the existing 60-character display truncation, and a `title` is the user's name for it (`titleSource: "manual"`) unless sent with `titleSource: "auto"` (the page's placeholder from the first message) |
 | `POST /api/conversations/bulk-delete` | `{ "ids": ["chat-id"], "confirm": true }`; 1–50 unique IDs, 16 KiB body; returns `data.deletedCount` |
 | `GET /api/conversations/:id/export?format=markdown` | `markdown` (default) or `json`; attachment response with safe filename, `Cache-Control: no-store` and `X-Content-Type-Options: nosniff` |
 
-Unknown/duplicate query parameters and invalid fields return the shared error envelope. Search, export and bulk-delete have separate per-instance quotas of 30, 6 and 10 requests per minute. Default list reads are not charged as searches. Cursor scope includes user, query, tag and archive state. Refresh after upgrading from older cursors or changing filters; never reuse one across scopes.
+Unknown/duplicate query parameters and invalid fields return the shared error envelope. Search, export and bulk-delete have separate per-instance quotas of 30, 6 and 10 requests per minute. Default list reads are not charged as searches. Cursor scope includes query, tag, archive status and workspace. Start at the first page when changing a filter.
+
+The sidebar reads a project's own pages with `group=project` and `workspace=id:<grant-id>`. This scope lists active conversations assigned to the project and skips the pinned and scheduled sections. Its cursors are scoped to the project list.
 
 ## SQLite migration and maintenance
 
@@ -77,17 +80,18 @@ Desktop startup backs up an existing database before applying pending migrations
 
 ## Conversations in the sidebar
 
-The sidebar lists the conversations on every page, below the navigation, under a **Conversations** label whose **+** starts a new one. **Manage all conversations** sits below the list; only the list itself scrolls, and its edges fade when there is more above or below. The list is grouped:
+The conversation area scrolls independently below the fixed navigation links. Scroll over a section heading, between sections, or along the right edge to move through all sections. **Manage all conversations** stays below this area. Each conversation appears once, in this order:
 
 - **Pinned** — pinned conversations. Can be folded.
-- **Scheduled tasks** — conversations a scheduled task writes into, marked with a calendar icon. Can be folded.
-- **Recent** — every other conversation. The name shows only when a group sits above it.
+- **Scheduled tasks** — conversations a scheduled task writes into. Can be folded.
+- **Projects** — authorized workspaces with at least one unarchived conversation, including pinned and scheduled conversations. To start using a newly authorized workspace, choose it in a conversation's workspace picker. The project then expands into place. Its **+** creates a conversation already bound to that workspace and shows when the project is selected, hovered or focused. The sidebar uses project names. The management filter includes all authorized workspaces and displays paths below duplicate names.
+- **Conversations** — conversations without a workspace. Its **+** always starts a conversation without a workspace.
 
-Each group lists its conversations most recently active first, without dates. Folding eases a group shut and is remembered in this browser. A title cut short shows in full when pointed at.
+Each group lists its conversations most recently active first, without dates. Pinned, scheduled and per-project lists show up to four rows at once. The regular Conversations list shows up to eight. In shorter windows there can be less room. Opening a project loads its conversations even when they are older than the current sidebar page. Project lists load their own older conversations as they scroll. Lists with more rows scroll independently and fade at their edges. Hitting the end of an inner list keeps the surrounding sections in place. Folding is remembered in this browser. A title cut short shows in full when pointed at.
 
 On a window too short for everything, the navigation drops its small group names and tightens, so the list keeps room; on a window narrower than 1024 px the sidebar folds and shows over the page when its button is pointed at, or stays when pinned.
 
-Each row is one line: its title, with a dot at its end when the conversation needs attention. Pointing at a row brings up its **⋯** menu in the dot's place, with rename (inline; Enter saves, Escape cancels), pin or unpin, archive and delete. Deleting asks for confirmation; archiving says where to restore it. When the conversation open in chat is archived or deleted, the next one opens.
+Each row shows its title and a dot when the conversation needs attention. The **⋯** menu offers rename, pin, archive and delete. Deleted rows collapse in place. If the open conversation is deleted or archived, the next available conversation from its workspace opens first. Only projects with active conversations remain in the sidebar. Changing the workspace keeps the current conversation open and reveals its new position. Revoking a workspace collapses its group and clears the workspace association while retaining the conversations. Pinned and scheduled conversations keep their sections, and the rest return to **Conversations** in activity order.
 
 The dot means one of five things, also read out to screen readers:
 

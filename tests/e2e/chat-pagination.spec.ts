@@ -34,7 +34,7 @@ test("conversation and history controls fetch only requested pages and deduplica
   await expect(sidebar.getByRole("button", { name: /^Conversation a/ })).toHaveCount(1);
 });
 
-test("recent conversations grow only as the list is scrolled down", async ({ page }) => {
+test("scrolling the regular conversation list loads older rows without moving the navigation", async ({ page }) => {
   await panels(page);
   // Only requests for a further page count: the first page may be read again when the list refreshes.
   const nextPages: string[] = [];
@@ -54,11 +54,22 @@ test("recent conversations grow only as the list is scrolled down", async ({ pag
   await expect(rows).toHaveCount(40);
   await page.waitForTimeout(500);
   expect(nextPages).toEqual([]);
-  // Scrolled to its end, the sidebar asks the service for the next page.
-  await sidebar.locator(".sidebar-chats-scroll").evaluate(node => { node.scrollTop = node.scrollHeight; });
-  await expect(sidebar.getByRole("button", { name: /^Conversation next/ })).toBeVisible();
-  expect(nextPages).toEqual(["page-2"]);
+  const home = page.getByRole("link", { name: "首页", exact: true });
+  await expect(sidebar.getByRole("region", { name: "项目", exact: true })).toHaveCount(0);
+  await home.hover();
+  const navPosition = await home.boundingBox();
+  await page.mouse.wheel(0, 2_000);
+  await expect(home).toBeInViewport();
+  expect(await home.boundingBox()).toEqual(navPosition);
+  const history = sidebar.locator(".sidebar-chats-scroll");
+  const list = sidebar.getByRole("region", { name: "会话", exact: true }).locator(".sidebar-chat-group-scroll");
+  await list.hover();
+  await page.mouse.wheel(0, 2_000);
+  await expect.poll(() => nextPages).toEqual(["page-2"]);
   await expect(rows).toHaveCount(41);
+  await page.mouse.wheel(0, 2_000);
+  await expect(sidebar.getByRole("button", { name: /^Conversation next/ })).toBeInViewport();
+  expect(await history.evaluate(node => node.scrollTop)).toBe(0);
 });
 
 test("reload restores an active conversation outside the first list page", async ({ page }) => {

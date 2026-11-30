@@ -38,7 +38,7 @@ export default function ChatPage() {
   const [executionPanel, setExecutionPanel] = useState<{ chatId: string; messageId?: string } | null>(null);
   // Commands from the palette and keyboard shortcuts; one sent from another page runs once chat is ready.
   useChatCommands(command => {
-    if (command.type === "new-conversation") void chat.createNewChat();
+    if (command.type === "new-conversation") void chat.createNewChat(command.workspaceGrantId);
     else if (command.type === "ask") void chat.askInNewChat(command.text);
     else if (command.type === "open-conversation") void chat.switchActiveChat(command.id);
     else if (command.type === "focus-composer") chat.textareaRef.current?.focus();

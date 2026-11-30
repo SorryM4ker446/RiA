@@ -10,8 +10,8 @@ import { DropdownMenu, DropdownMenuContent, DropdownMenuItem, DropdownMenuLabel,
 import { Sheet, SheetContent, SheetDescription, SheetTitle } from "@/components/ui/sheet";
 import { useToast } from "@/components/ui/toast";
 import { DirectoryGrantSettings } from "@/features/settings/directory-grants";
-
-export type WorkspaceGrant = { id: string; label: string; realPath: string };
+import type { WorkspaceGrant } from "@/features/chat/api-client";
+export type { WorkspaceGrant } from "@/features/chat/api-client";
 
 /** The authorized folders, or null when they could not be read; the server checks every choice anyway. */
 export async function fetchGrants(): Promise<WorkspaceGrant[] | null> {

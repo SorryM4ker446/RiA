@@ -1,8 +1,10 @@
 "use client";
 
 import { createContext, useCallback, useContext, useEffect, useMemo, useRef, useState, type Dispatch, type ReactNode, type SetStateAction } from "react";
-import { chatApi } from "@/features/chat/api-client";
+import { chatApi, type ConversationWorkspace } from "@/features/chat/api-client";
+import { sidebarWorkspaces } from "@/features/chat/workspace-labels";
 import type { ChatSummary } from "@/features/chat/page-utils";
+import { LAST_ACTIVE_CHAT_STORAGE_KEY } from "@/features/chat/types";
 import { t } from "@/lib/locale";
 import { animateRemoval } from "@/lib/ui/removal";
 import { useRefreshOnReturn } from "@/lib/use-refresh-on-return";
@@ -26,6 +28,16 @@ import { useRefreshOnReturn } from "@/lib/use-refresh-on-return";
 
 /** Changes arriving together are read once: a turn ending saves its answer and marks it unread at nearly the same moment. */
 const COALESCE_MS = 120;
+const SIDEBAR_FOLDS = "sidebar:collapsed-sections";
+
+function readSidebarFolds(): Record<string, boolean> {
+  try {
+    const value: unknown = JSON.parse(window.localStorage.getItem(SIDEBAR_FOLDS) ?? "{}");
+    if (Array.isArray(value)) return Object.fromEntries(value.filter(key => key === "pinned" || key === "tasks").map(key => [key, true]));
+    if (value && typeof value === "object") return Object.fromEntries(Object.entries(value).filter(([, folded]) => typeof folded === "boolean"));
+  } catch { /* Use the standard sections if a saved preference cannot be read. */ }
+  return {};
+}
 
 export type TurnNotice = { type: "turn-started" | "turn-finished"; chatId: string; source: "chat" | "task"; outcome?: string; title?: string | null };
 /** What a background note-taking run did for a conversation (see announceMemoryWrite). */
@@ -33,9 +45,14 @@ export type SubagentNotice = { chatId: string; id: string; toolCallId: string; s
 export type MemoryNotice = { chatId: string; outcome: "updated" | "unchanged" | "full" | "failed"; added: number; updated: number; removed: number; dropped: number };
 
 export type ReloadOutcome = { status: "read"; list: ChatSummary[] } | { status: "superseded" } | { status: "failed"; message: string };
+type RemovedListener = (id: string, remaining: ChatSummary[], removed: ChatSummary | undefined) => void;
+type ProjectPage = { cursor?: string | null; loading?: boolean; error?: string };
 
 type Store = {
   chats: ChatSummary[];
+  workspaces: ConversationWorkspace[];
+  sidebarFolds: Record<string, boolean> | null;
+  setSidebarFold: (group: string, folded: boolean) => void;
   setChats: Dispatch<SetStateAction<ChatSummary[]>>;
   /** Until the list has been read once. Reading it again keeps showing what it has. */
   isLoading: boolean;
@@ -51,14 +68,16 @@ type Store = {
   /** Counts the reads that landed, so a page can act on each new list whoever asked for it. */
   readVersion: number;
   loadMore: () => Promise<string | null>;
+  projectPages: Record<string, ProjectPage | undefined>;
+  loadProjectPage: (workspaceId: string, cursor?: string) => Promise<void>;
   /** Makes reads already under way stale: they started before a change and must not land after it. */
   invalidate: () => void;
   /** Replaces one conversation with what the service returned for it. */
   update: (chat: ChatSummary) => void;
   /** Takes a conversation out of the list (deleted or archived) and tells whoever has it open. */
-  remove: (id: string) => Promise<void>;
+  remove: (id: string | string[]) => Promise<void>;
   /** `remaining` is the list without it, for a page that has to open another. */
-  onRemoved: (listener: (id: string, remaining: ChatSummary[]) => void) => () => void;
+  onRemoved: (listener: RemovedListener) => () => void;
   /**
    * Hears that the service changed conversations or tasks (a run starting or
    * ending, a task edited elsewhere), as the service says it, and again on
@@ -67,12 +86,14 @@ type Store = {
   onChanged: (listener: () => void) => () => void;
   /** The conversation the chat page has open, and the one answering in this window. */
   activeId: string | null;
+  selectedId: string | null;
   setActiveId: (id: string | null) => void;
   workingId: string | null;
   setWorkingId: (id: string | null) => void;
   /** While the chat page creates a conversation, so a second click cannot ask for another. */
   isCreating: boolean;
-  setCreating: (creating: boolean) => void;
+  creatingWorkspaceId: string | undefined;
+  setCreating: (creating: boolean, workspaceGrantId?: string) => void;
   /** Hears a turn start or end in any conversation, whoever started it. */
   onTurn: (listener: (notice: TurnNotice) => void) => () => void;
   /** Hears what each background note-taking run did, until the returned function is called. */
@@ -85,20 +106,33 @@ const ConversationStoreContext = createContext<Store | null>(null);
 
 export function ConversationStoreProvider({ children }: { children: ReactNode }) {
   const [chats, setChats] = useState<ChatSummary[]>([]);
+  const [workspaces, setWorkspaces] = useState<ConversationWorkspace[]>([]);
+  const workspacesRef = useRef(workspaces);
+  const workspaceExit = useRef<AbortController | null>(null);
+  const [projectPages, setProjectPages] = useState<Store["projectPages"]>({});
+  const projectRequests = useRef(new Map<string, AbortController>());
+  const [sidebarFolds, setSidebarFolds] = useState<Record<string, boolean> | null>(null);
   const [isLoading, setIsLoading] = useState(true);
   const [nextCursor, setNextCursor] = useState<string | null>(null);
   const [isLoadingMore, setIsLoadingMore] = useState(false);
-  const [activeId, setActiveId] = useState<string | null>(null);
+  const [activeId, setOpenId] = useState<string | null>(null);
+  const [selectedId, setSelectedId] = useState<string | null>(null);
   const [workingId, setWorkingId] = useState<string | null>(null);
-  const [isCreating, setCreating] = useState(false);
+  const [creation, setCreation] = useState<{ workspaceGrantId?: string } | null>(null);
+  const isCreating = creation !== null;
+  const creatingWorkspaceId = creation?.workspaceGrantId;
+  const setCreating = useCallback((creating: boolean, workspaceGrantId?: string) => {
+    setCreation(creating ? { workspaceGrantId } : null);
+  }, []);
   const [readVersion, setReadVersion] = useState(0);
   const request = useRef(0);
   const inFlight = useRef(0);
-  const activeIdRef = useRef(activeId);
-  useEffect(() => { activeIdRef.current = activeId; }, [activeId]);
+  const visibleIdRef = useRef(activeId ?? selectedId);
+  useEffect(() => { visibleIdRef.current = activeId ?? selectedId; }, [activeId, selectedId]);
   const loadingMore = useRef(false);
   const cursorRef = useRef<string | null>(null);
-  const removedListeners = useRef(new Set<(id: string, remaining: ChatSummary[]) => void>());
+  const removedListeners = useRef(new Set<RemovedListener>());
+  const removing = useRef(new Set<string>());
   const chatsRef = useRef(chats);
   useEffect(() => { chatsRef.current = chats; }, [chats]);
   const turnListeners = useRef(new Set<(notice: TurnNotice) => void>());
@@ -108,11 +142,42 @@ export function ConversationStoreProvider({ children }: { children: ReactNode })
   // A change heard while a read is under way is read after it, not dropped.
   const readAgain = useRef(false);
 
-  const invalidate = useCallback(() => { request.current += 1; }, []);
+  const invalidate = useCallback(() => {
+    request.current += 1;
+    workspaceExit.current?.abort();
+    for (const controller of projectRequests.current.values()) controller.abort();
+  }, []);
+  const clearProjectRequests = useCallback(() => {
+    for (const controller of projectRequests.current.values()) controller.abort();
+    projectRequests.current.clear();
+  }, []);
+  useEffect(() => () => {
+    workspaceExit.current?.abort();
+    clearProjectRequests();
+  }, [clearProjectRequests]);
+  const setActiveId = useCallback((id: string | null) => {
+    setOpenId(id);
+    if (id) setSelectedId(id);
+  }, []);
+  const setSidebarFold = useCallback((group: string, folded: boolean) => {
+    setSidebarFolds(current => current?.[group] === folded ? current : { ...current, [group]: folded });
+  }, []);
+
+  // The docked rail and the temporarily expanded rail share the same choices.
+  useEffect(() => { setSidebarFolds(readSidebarFolds()); }, []);
+  useEffect(() => {
+    if (!sidebarFolds) return;
+    try { window.localStorage.setItem(SIDEBAR_FOLDS, JSON.stringify(sidebarFolds)); } catch { /* Folding still applies in this window. */ }
+  }, [sidebarFolds]);
 
   const reload = useCallback(async ({ include = null, background = false }: { include?: string | null; background?: boolean } = {}): Promise<ReloadOutcome> => {
+    if (removing.current.size) {
+      readAgain.current = true;
+      return { status: "superseded" };
+    }
     if (background && inFlight.current > 0) return { status: "superseded" };
-    const id = ++request.current;
+    invalidate();
+    const id = request.current;
     inFlight.current += 1;
     loadingMore.current = false;
     setIsLoadingMore(false);
@@ -124,11 +189,32 @@ export function ConversationStoreProvider({ children }: { children: ReactNode })
         if (kept.data && !kept.data.archived) list.push(kept.data);
       }
       if (id !== request.current) return { status: "superseded" };
-      setChats(list);
-      cursorRef.current = payload.pageInfo?.nextCursor ?? null;
-      setNextCursor(cursorRef.current);
-      setIsLoading(false);
-      setReadVersion(version => version + 1);
+      const grants = payload.workspaces;
+      const commit = () => {
+        // The scoped cursors belong to the old contents, which this reread replaces.
+        clearProjectRequests();
+        setProjectPages({});
+        setChats(list);
+        if (grants) {
+          workspacesRef.current = grants;
+          setWorkspaces(grants);
+        }
+        cursorRef.current = payload.pageInfo?.nextCursor ?? null;
+        setNextCursor(cursorRef.current);
+        setIsLoading(false);
+        setReadVersion(version => version + 1);
+      };
+      const visible = grants ? sidebarWorkspaces(grants, list) : null;
+      const remainingProjects = new Set(visible?.map(workspace => workspace.id));
+      const removed = visible ? sidebarWorkspaces(workspacesRef.current, chatsRef.current).filter(workspace => !remainingProjects.has(workspace.id)) : [];
+      if (visible && removed.length) {
+        const exit = new AbortController();
+        workspaceExit.current = exit;
+        const keys = visible.length ? removed.map(workspace => `workspace:${workspace.id}`) : ["workspace:"];
+        try { await animateRemoval(keys, commit, { signal: exit.signal, disableFocus: true }); }
+        finally { if (workspaceExit.current === exit) workspaceExit.current = null; }
+        if (exit.signal.aborted) return { status: "superseded" };
+      } else commit();
       return { status: "read", list };
     } catch (error) {
       if (id !== request.current) return { status: "superseded" };
@@ -137,18 +223,18 @@ export function ConversationStoreProvider({ children }: { children: ReactNode })
       return { status: "failed", message: error instanceof Error ? error.message : t("chatApi.listConversationsFailed") };
     } finally {
       inFlight.current -= 1;
-      if (inFlight.current === 0 && readAgain.current) {
+      if (inFlight.current === 0 && !removing.current.size && readAgain.current) {
         readAgain.current = false;
-        void reloadRef.current({ include: activeIdRef.current, background: true });
+        void reloadRef.current({ include: visibleIdRef.current, background: true });
       }
     }
-  }, []);
+  }, [clearProjectRequests, invalidate]);
   const reloadRef = useRef(reload);
   useEffect(() => { reloadRef.current = reload; }, [reload]);
 
   const loadMore = useCallback(async (): Promise<string | null> => {
     const cursor = cursorRef.current;
-    if (!cursor || loadingMore.current) return null;
+    if (!cursor || loadingMore.current || removing.current.size || workspaceExit.current) return null;
     const id = request.current;
     loadingMore.current = true;
     setIsLoadingMore(true);
@@ -166,19 +252,64 @@ export function ConversationStoreProvider({ children }: { children: ReactNode })
     }
   }, []);
 
+  const loadProjectPage = useCallback(async (workspaceId: string, cursor?: string) => {
+    if (projectRequests.current.has(workspaceId) || !workspacesRef.current.some(workspace => workspace.id === workspaceId)) return;
+    const controller = new AbortController();
+    const id = request.current;
+    projectRequests.current.set(workspaceId, controller);
+    setProjectPages(current => ({ ...current, [workspaceId]: { cursor, loading: true } }));
+    let next: ProjectPage | undefined = cursor ? { cursor } : undefined;
+    try {
+      const page = await chatApi.listProjectConversations(workspaceId, cursor, controller.signal);
+      if (controller.signal.aborted || id !== request.current) return;
+      setChats(current => {
+        const ids = new Set(current.map(chat => chat.id));
+        const additions = page.data.filter(chat => !ids.has(chat.id) && !removing.current.has(chat.id));
+        return additions.length ? [...current, ...additions] : current;
+      });
+      next = { cursor: page.pageInfo?.nextCursor ?? null };
+    } catch (error) {
+      if (!controller.signal.aborted && id === request.current) {
+        next = { cursor, error: error instanceof Error ? error.message : t("conversationsHook.loadMoreFailed") };
+      }
+    } finally {
+      if (projectRequests.current.get(workspaceId) === controller) {
+        projectRequests.current.delete(workspaceId);
+        setProjectPages(current => ({ ...current, [workspaceId]: next }));
+      }
+    }
+  }, []);
+
   const update = useCallback((chat: ChatSummary) => setChats(current => current.map(item => item.id === chat.id ? chat : item)), []);
 
-  const remove = useCallback(async (id: string) => {
-    request.current += 1;
+  const remove = useCallback(async (ids: string | string[]) => {
+    const targets = [...new Set(Array.isArray(ids) ? ids : [ids])].filter(id => !removing.current.has(id));
+    if (!targets.length) return;
+    for (const id of targets) removing.current.add(id);
+    invalidate();
     loadingMore.current = false;
     setIsLoadingMore(false);
     // The row folds away wherever it is shown before it leaves the list.
-    const remaining = chatsRef.current.filter(chat => chat.id !== id);
-    await animateRemoval(id, () => setChats(current => current.filter(chat => chat.id !== id)));
-    for (const listener of removedListeners.current) listener(id, remaining);
-  }, []);
+    try {
+      await animateRemoval(targets, () => {
+        const previous = chatsRef.current;
+        const remaining = previous.filter(chat => !removing.current.has(chat.id));
+        setChats(current => current.filter(chat => !targets.includes(chat.id)));
+        setSelectedId(current => current && targets.includes(current) ? null : current);
+        for (const id of targets) {
+          for (const listener of removedListeners.current) listener(id, remaining, previous.find(chat => chat.id === id));
+        }
+      });
+    } finally {
+      for (const id of targets) removing.current.delete(id);
+      if (!removing.current.size && !inFlight.current && readAgain.current) {
+        readAgain.current = false;
+        void reloadRef.current({ include: visibleIdRef.current, background: true });
+      }
+    }
+  }, [invalidate]);
 
-  const onRemoved = useCallback((listener: (id: string, remaining: ChatSummary[]) => void) => {
+  const onRemoved = useCallback((listener: RemovedListener) => {
     removedListeners.current.add(listener);
     return () => { removedListeners.current.delete(listener); };
   }, []);
@@ -204,8 +335,12 @@ export function ConversationStoreProvider({ children }: { children: ReactNode })
   // The list is read when the app opens, and again when the window comes back
   // into view. A page below that reads the list on mount (chat) has already
   // asked by the time this runs; only a page that does not leaves the first read to the store.
-  useEffect(() => { if (request.current === 0) void reload({ background: true }); }, [reload]);
-  useRefreshOnReturn(() => { void reload({ include: activeIdRef.current, background: true }); });
+  useEffect(() => {
+    const remembered = window.localStorage.getItem(LAST_ACTIVE_CHAT_STORAGE_KEY);
+    if (remembered) setSelectedId(current => current ?? remembered);
+    if (request.current === 0) void reload({ include: remembered, background: true });
+  }, [reload]);
+  useRefreshOnReturn(() => { void reload({ include: visibleIdRef.current, background: true }); });
   // Whatever changes the conversations elsewhere (a task, another window, the
   // service finishing an answer) is heard here and read again. The browser
   // reconnects a dropped connection by itself; `ready` on each connection reads
@@ -218,7 +353,7 @@ export function ConversationStoreProvider({ children }: { children: ReactNode })
       window.clearTimeout(timer);
       timer = window.setTimeout(() => {
         if (inFlight.current > 0) { readAgain.current = true; return; }
-        void reloadRef.current({ include: activeIdRef.current, background: true });
+        void reloadRef.current({ include: visibleIdRef.current, background: true });
       }, COALESCE_MS);
     };
     // The first connection's `ready` comes while the page's own first read is under way.
@@ -256,9 +391,9 @@ export function ConversationStoreProvider({ children }: { children: ReactNode })
   }, []);
 
   const value = useMemo<Store>(() => ({
-    chats, setChats, isLoading, nextCursor, isLoadingMore, reload, readVersion, loadMore, invalidate, update, remove, onRemoved, onChanged,
-    activeId, setActiveId, workingId, setWorkingId, isCreating, setCreating, onTurn, onMemory, onSubagent,
-  }), [chats, isLoading, nextCursor, isLoadingMore, reload, readVersion, loadMore, invalidate, update, remove, onRemoved, onChanged, activeId, workingId, isCreating, onTurn, onMemory, onSubagent]);
+    chats, workspaces, sidebarFolds, setSidebarFold, setChats, isLoading, nextCursor, isLoadingMore, reload, readVersion, loadMore, projectPages, loadProjectPage, invalidate, update, remove, onRemoved, onChanged,
+    activeId, selectedId, setActiveId, workingId, setWorkingId, isCreating, creatingWorkspaceId, setCreating, onTurn, onMemory, onSubagent,
+  }), [chats, workspaces, sidebarFolds, setSidebarFold, isLoading, nextCursor, isLoadingMore, reload, readVersion, loadMore, projectPages, loadProjectPage, invalidate, update, remove, onRemoved, onChanged, activeId, selectedId, setActiveId, workingId, isCreating, creatingWorkspaceId, setCreating, onTurn, onMemory, onSubagent]);
   return <ConversationStoreContext.Provider value={value}>{children}</ConversationStoreContext.Provider>;
 }
 

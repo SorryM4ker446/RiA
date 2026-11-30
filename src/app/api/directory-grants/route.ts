@@ -8,6 +8,7 @@ import { ApiError, createApiErrorResponse } from "@/lib/server/api-error";
 import { enforceRateLimit } from "@/lib/server/rate-limit";
 import { readJsonBody } from "@/lib/server/request-body";
 import { t } from "@/lib/locale";
+import { announceConversationsChanged } from "@/lib/conversations/events";
 const createGrantSchema = z.strictObject({
   label: z.string().trim().max(200).optional(),
   path: z.string().min(1).max(4000)
@@ -59,6 +60,7 @@ async function POSTHandler(req: NextRequest) {
     const parsed = createGrantSchema.safeParse(await readJsonBody(req));
     if (!parsed.success) throw new ApiError({ code: "VALIDATION_ERROR", message: t("server.grants.labelAndPathRequired") });
     const data = await createGrant(parsed.data);
+    announceConversationsChanged();
     return Response.json({ data }, { status: 201, headers: { "Cache-Control": "no-store" } });
   } catch (error) {
     return createApiErrorResponse(grantError(error), t("api.directoryGrants.createFailed"));
