@@ -566,7 +566,7 @@ test("an ambiguous edit without a bound original reaches neither approval nor th
   const chat = await db.chat.create({ data: { title: "Ambiguous edit", approvalRule: "ask" } });
   const originals = await Promise.all([65, 66].map(num => storage.createMediaAsset({ bytes: distinctPng(num), mediaType: "image/png", kind: "attachment" })));
   await saveChatMessage({ chatId: chat.id, role: "user", content: encodePersistedUserMessage({ type: "user-message", text: "Here are two plates", files: originals.map(item => ({ url: mediaUrl(item.id), mediaType: "image/png" })) }) });
-  drawsOnce(t, { prompt: "Make a blue version", operation: "create", referenceImages: [originals[0].id] });
+  drawsOnce(t, { prompt: "Make a blue version", operation: "edit", referenceImages: [originals[0].id] });
   await wireText(await route.POST(request({ chatId: chat.id, messages: [ui("edit-which", "Edit the previous picture to be blue.")] })));
   const { payload, row } = await savedAnswer(chat.id);
   assert.equal(payload.tools[0].state, "output-available");
@@ -699,12 +699,121 @@ test("a generation request that refers to an earlier image still requires its or
 test("editing only the second attachment sends exactly that attachment", async t => {
   const chat = await db.chat.create({ data: { title: "Select second plate", approvalRule: "full" } });
   const [first, second] = await Promise.all([87, 88].map(number => storage.createMediaAsset({ bytes: distinctPng(number), kind: "attachment", mediaType: "image/png" })));
-  drawsOnce(t, { prompt: "Color the plate blue", operation: "edit", referenceImages: [second.id] });
+  drawsOnce(t, { prompt: "Color the plate blue", operation: "edit", referenceImages: [first.id] });
   const files = [first, second].map(asset => ({ url: mediaUrl(asset.id), mediaType: "image/png" }));
   await wireText(await route.POST(request({ chatId: chat.id, messages: [ui("select-second", "把第二张图改成蓝色，只改这一张。", files)] })));
   assert.equal(providerState.imageCalls.length, 1);
   assert.deepEqual(providerState.imageCalls[0].files.map(file => Buffer.from(file.data)), [distinctPng(88)]);
 });
+
+for (const [language, text] of Object.entries({ Chinese: "把画面里有拱桥和纸船的那张图加一个白边，并去掉所有文字。", English: "Add a white border to the photo showing a paper boat under an arch." })) {
+  test(`editing an attachment identified by its contents keeps the selected reference in ${language}`, async t => {
+    const chat = await db.chat.create({ data: { title: "Select by picture contents", approvalRule: "full" } });
+    const [first, second] = await Promise.all([87, 88].map(number => storage.createMediaAsset({ bytes: distinctPng(number), kind: "attachment", mediaType: "image/png" })));
+    drawsOnce(t, { prompt: "Add a white border", operation: "edit", referenceImages: [second.id] });
+    const files = [first, second].map(asset => ({ url: mediaUrl(asset.id), mediaType: "image/png" }));
+    await wireText(await route.POST(request({ chatId: chat.id, messages: [ui("select-by-content", text, files)] })));
+    assert.equal(providerState.imageCalls.length, 1);
+    assert.deepEqual(providerState.imageCalls[0].files.map(file => Buffer.from(file.data)), [distinctPng(88)]);
+  });
+}
+
+test("a visual description can select an older picture even when newer pictures exist", async t => {
+  const chat = await db.chat.create({ data: { title: "Edit a described picture", approvalRule: "full" } });
+  const [earlier, latest] = await Promise.all([87, 88].map(number => storage.createMediaAsset({ bytes: distinctPng(number), kind: "attachment", mediaType: "image/png" })));
+  for (const [image, caption] of [[earlier, "A boat under a bridge"], [latest, "A mountain"]] as const) {
+    await saveChatMessage({ chatId: chat.id, role: "user", content: encodePersistedUserMessage({
+      type: "user-message", text: caption, files: [{ url: mediaUrl(image.id), mediaType: "image/png" }],
+    }) });
+  }
+  drawsOnce(t, { prompt: "Add a white border to the boat photo", operation: "edit", referenceImages: [earlier.id] });
+  await wireText(await route.POST(request({ chatId: chat.id, messages: [ui("older-by-content", "Edit that picture with the paper boat under a bridge, and add a white border.")] })));
+  assert.equal(providerState.imageCalls.length, 1);
+  assert.deepEqual(providerState.imageCalls[0].files.map(file => Buffer.from(file.data)), [distinctPng(87)]);
+});
+
+test("a named attachment remains authoritative when the model nominates a different one", async t => {
+  const chat = await db.chat.create({ data: { title: "Edit by filename", approvalRule: "full" } });
+  const [first, second] = await Promise.all([87, 88].map(number => storage.createMediaAsset({ bytes: distinctPng(number), kind: "attachment", mediaType: "image/png" })));
+  drawsOnce(t, { prompt: "Add a white border", operation: "edit", referenceImages: [first.id] });
+  const files = [
+    { url: mediaUrl(first.id), mediaType: "image/png", filename: "first.png" },
+    { url: mediaUrl(second.id), mediaType: "image/png", filename: "boat.png" },
+  ];
+  await wireText(await route.POST(request({ chatId: chat.id, messages: [ui("by-filename", "Add a white border to boat.png.", files)] })));
+  assert.equal(providerState.imageCalls.length, 1);
+  assert.deepEqual(providerState.imageCalls[0].files.map(file => Buffer.from(file.data)), [distinctPng(88)]);
+});
+
+test("a request to edit all attachments sends them in attachment order", async t => {
+  const chat = await db.chat.create({ data: { title: "Edit all attachments", approvalRule: "full" } });
+  const [first, second] = await Promise.all([87, 88].map(number => storage.createMediaAsset({ bytes: distinctPng(number), kind: "attachment", mediaType: "image/png" })));
+  drawsOnce(t, { prompt: "Add a white border", operation: "edit", referenceImages: [second.id] });
+  const files = [first, second].map(asset => ({ url: mediaUrl(asset.id), mediaType: "image/png" }));
+  await wireText(await route.POST(request({ chatId: chat.id, messages: [ui("all-attachments", "全部加上白边。", files)] })));
+  assert.equal(providerState.imageCalls.length, 1);
+  assert.deepEqual(providerState.imageCalls[0].files.map(file => Buffer.from(file.data)), [distinctPng(87), distinctPng(88)]);
+});
+
+for (const selector of ["Add a white border to one of these pictures.", "Add a white border to the third picture."]) {
+  test(`an unresolved attachment selection requests clarification for ${selector}`, async t => {
+    const chat = await db.chat.create({ data: { title: "Unresolved attachment selection", approvalRule: "full" } });
+    const originals = await Promise.all([87, 88].map(number => storage.createMediaAsset({ bytes: distinctPng(number), kind: "attachment", mediaType: "image/png" })));
+    drawsOnce(t, { prompt: "Add a white border", operation: "edit",
+      ...(selector.includes("third") ? { referenceImages: [originals[0].id] } : {}) });
+    const files = originals.map(asset => ({ url: mediaUrl(asset.id), mediaType: "image/png" }));
+    const output = await wireText(await route.POST(request({ chatId: chat.id, messages: [ui("unresolved-selection", selector, files)] })));
+    assert.match(output, /referenceRequired/);
+    assert.equal(providerState.imageCalls.length, 0);
+  });
+}
+
+test("an image described by its contents cannot use a reference from another conversation", async t => {
+  const chat = await db.chat.create({ data: { title: "Current conversation", approvalRule: "ask" } });
+  const other = await db.chat.create({ data: { title: "Separate conversation" } });
+  const original = await storage.createMediaAsset({ bytes: distinctPng(87), kind: "generated-image", sourceChatId: other.id, mediaType: "image/png" });
+  drawsOnce(t, { prompt: "Add a white border", operation: "edit", referenceImages: [original.id] });
+  const output = await wireText(await route.POST(request({ chatId: chat.id, messages: [ui("foreign-picture", "Edit that photo of the paper boat and add a white border.")] })));
+  assert.match(output, /reference images are unavailable in this conversation/);
+  assert.doesNotMatch(output, /tool-approval-request/);
+  assert.equal(providerState.imageCalls.length, 0);
+});
+
+test("selecting among new attachments requires every nominated image to belong to that attachment set", async t => {
+  const chat = await db.chat.create({ data: { title: "Constrain the attachment set", approvalRule: "full" } });
+  const [older, first, second] = await Promise.all([86, 87, 88].map(number => storage.createMediaAsset({ bytes: distinctPng(number), kind: "attachment", mediaType: "image/png" })));
+  await saveChatMessage({ chatId: chat.id, role: "user", content: encodePersistedUserMessage({
+    type: "user-message", text: "An older photo", files: [{ url: mediaUrl(older.id), mediaType: "image/png" }],
+  }) });
+  drawsOnce(t, { prompt: "Add a white border", operation: "edit", referenceImages: [older.id, second.id] });
+  const files = [first, second].map(asset => ({ url: mediaUrl(asset.id), mediaType: "image/png" }));
+  const output = await wireText(await route.POST(request({ chatId: chat.id, messages: [ui("outside-attachment-set", "Add a white border to the photo showing the paper boat.", files)] })));
+  assert.match(output, /referenceRequired/);
+  assert.equal(providerState.imageCalls.length, 0);
+});
+
+for (const available of [true, false]) {
+  test(`approval of an attachment selected by contents ${available ? "uses the selected original" : "refuses if the selected original disappeared"}`, async t => {
+    const chat = await db.chat.create({ data: { title: "Approve a picture selected by its contents", approvalRule: "ask" } });
+    const [first, selected] = await Promise.all([87, 88].map(number => storage.createMediaAsset({ bytes: distinctPng(number), kind: "attachment", mediaType: "image/png" })));
+    t.mock.method(languageModel, "doGenerate", async () => reply(verdict("ask", "请确认原图。")));
+    drawsOnce(t, { prompt: "Add a border to the paper boat picture", operation: "edit", referenceImages: [selected.id] });
+    const files = [first, selected].map(asset => ({ url: mediaUrl(asset.id), mediaType: "image/png" }));
+    const proposal = await wireText(await route.POST(request({ chatId: chat.id, messages: [ui("approve-contents", "把有纸船的那张图加上白边。", files)] })));
+    const { messages } = await storedFromSummary(chat.id);
+    const pending = messages.at(-1)?.parts.find(item => item.type === "tool-generateImage" && "state" in item && item.state === "approval-requested");
+    assert.ok(pending && "input" in pending && "approval" in pending && pending.approval);
+    assert.deepEqual((pending.input as { referenceImages: string[] }).referenceImages, [selected.id]);
+    const displayed = proposal.split("\n").filter(line => line.startsWith("data: {")).map(line => JSON.parse(line.slice(6)))
+      .filter(event => event.type === "tool-input-available" && event.toolCallId === pending.toolCallId).at(-1);
+    assert.deepEqual(displayed?.input, pending.input);
+    assert.equal(providerState.imageCalls.length, 0);
+    if (!available) await unlink(await storage.locateMediaAsset(selected));
+    Object.assign(pending, { state: "approval-responded", approval: { ...pending.approval, approved: true } });
+    await wireText(await route.POST(request({ chatId: chat.id, messages })));
+    assert.deepEqual(providerState.imageCalls.map(call => call.files.map(file => Buffer.from(file.data))), available ? [[distinctPng(88)]] : []);
+  });
+}
 
 test("bound references over the combined limit are rejected before a media attempt", async t => {
   const chat = await db.chat.create({ data: { title: "Reference byte limit", approvalRule: "full" } });

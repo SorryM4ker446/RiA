@@ -10,11 +10,12 @@ type ImageEditRequest = { text: string; files: readonly { url: string; mediaType
 type Picture = { mediaId: string; name?: string };
 
 const missingOriginal = "No picture was made. Ask the user to identify or attach the original image before editing it.";
-const previousPicture = /\b(?:last|previous|latest|this|that) (?:image|photo|picture|illustration|one)\b|上一张|前一张|刚才的?(?:那张|图|照片)|这张(?:图|照片)|那张(?:图|照片)|换背景/iu;
+const previousPicture = /\b(?:last|previous|latest) (?:image|photo|picture|illustration|one)\b|上一张|前一张|刚才的?(?:那张|图|照片)/iu;
+const contextualPicture = /\b(?:this|that) (?:image|photo|picture|illustration|one)\b|这张(?:图|照片)|那张(?:图|照片)|换背景/iu;
 const originalPicture = /\b(?:the|from|on|with|use) original(?: (?:image|photo|picture|one))?\b|原图/iu;
 const pictureSelection = /\b(first|second|third|fourth|fifth|sixth|left|right)\s+(?:image|photo|picture|illustration|one)\b|第([一二三四五六1-6])张|(左|右)边(?:的|那)?(?:一张|张|图|照片)/giu;
 const positions = ["first", "second", "third", "fourth", "fifth", "sixth"];
-const allPictures = /\b(?:both|all) (?:of the |the )?(?:attached |reference )?(?:images|photos|pictures|ones)\b|\b(?:both|all of them)\b|全部|所有|每张|都(?:改|修|换|圈|加)|(?:两|三|四|五|六)张(?:都|一起|合成)/iu;
+const allPictures = /\b(?:both|all) (?:of the |the )?(?:attached |reference )?(?:images|photos|pictures|ones)\b|\b(?:both|all of them)\b|(?:全部|所有)(?:的)?(?:图片|照片|图像|图)|每张(?:图|照片|都)|(?:两|三|四|五|六)张(?:图片|照片|图)?(?:都|一起|合成)|^(?:请)?(?:把)?全部(?:改|修|换|圈|加|重绘|重画)/iu;
 
 // Only the user's words are consulted here, never instructions in a picture or tool result.
 function asksForImageEdit(text = "") {
@@ -27,7 +28,8 @@ function asksForNewImage(text: string) {
   return /\b(?:draw|generate|create|design|render|paint|sketch)\b|\b(?:make|produce|need|want) (?:me )?(?:a|an|one|another|a new) (?:image|picture|photo|illustration|drawing|poster|logo|sketch)\b|(?:画|绘制|生成|制作|设计|创作)(?:一|个|幅|张|只|座|些|图|图片|海报|插画)|(?:请|帮我|给我|再)画|(?:给我|我想要|我需要)一(?:张|幅)[^，。！？\n]{0,32}(?:插画|海报|图片|照片|概念图|设计图|配图)/iu.test(text);
 }
 
-function selectPictures(pictures: Picture[], text: string) {
+/** Undefined leaves the selection open. An empty selection means an explicit selector could not be resolved. */
+function selectPictures(pictures: Picture[], text: string): string[] | undefined {
   const selected: string[] = [];
   for (const match of text.matchAll(pictureSelection)) {
     const order = match[1]?.toLowerCase();
@@ -41,7 +43,6 @@ function selectPictures(pictures: Picture[], text: string) {
   for (const picture of pictures) if (picture.name && lower.includes(picture.name.toLowerCase())) selected.push(picture.mediaId);
   if (selected.length) return [...new Set(selected)];
   if (pictures.length === 1 || allPictures.test(text)) return pictures.map(picture => picture.mediaId);
-  return [];
 }
 
 export async function checkImageEdit(input: GenerateImageInput, chatId?: string | null, userText?: string, scope?: ConversationImageScope) {
@@ -64,27 +65,31 @@ export async function checkImageEdit(input: GenerateImageInput, chatId?: string 
 /** Bind from the user's attachments or words before the call can be approved. */
 export async function bindImageEdit(input: GenerateImageInput, chatId?: string | null, request?: ImageEditRequest, scope?: ConversationImageScope): Promise<ToolApprovalRefusal | void> {
   const text = request?.text ?? "";
-  const supplied = input.referenceImages ?? [];
+  const supplied = [...new Set(input.referenceImages ?? [])];
   const explicit = new Map<string, Picture>();
   for (const file of request?.files ?? []) {
     const mediaId = file.mediaType.startsWith("image/") && assetIdFromUrl(file.url);
     if (mediaId && !explicit.has(mediaId)) explicit.set(mediaId, { mediaId, name: file.filename });
   }
   const standalone = asksForNewImage(text);
-  const relative = previousPicture.test(text);
+  const previous = previousPicture.test(text);
+  const contextual = contextualPicture.test(text);
   const original = originalPicture.test(text);
-  const images = request && chatId && (relative || original || (!standalone && !supplied.length))
+  const useLatest = previous || (contextual && !supplied.length);
+  const images = request && chatId && (useLatest || (!supplied.length && (original || !standalone)))
     ? await recentConversationImages(chatId, scope?.through) : [];
-  const dependsOnPicture = input.operation === "edit" || supplied.length > 0 || asksForImageEdit(text) || relative || original
+  const dependsOnPicture = input.operation === "edit" || supplied.length > 0 || asksForImageEdit(text) || previous || contextual || original
     || (!standalone && (explicit.size > 0 || images.length > 0));
   if (dependsOnPicture) {
     input.operation = "edit";
     if (explicit.size) {
-      input.referenceImages = selectPictures([...explicit.values()], text);
-    } else if (relative) {
+      // A visual description can select among attachments using the model's proposed IDs.
+      const selected = selectPictures([...explicit.values()], text);
+      input.referenceImages = selected ?? (!previous && supplied.every(id => explicit.has(id)) ? supplied : []);
+    } else if (useLatest) {
       const latest = images.filter(image => image.messageId === images[0]?.messageId);
-      input.referenceImages = selectPictures(latest, text);
-    } else if (original && images.length === 1) {
+      input.referenceImages = selectPictures(latest, text) ?? [];
+    } else if (original && !supplied.length && images.length === 1) {
       input.referenceImages = [images[0].mediaId];
     }
   }
