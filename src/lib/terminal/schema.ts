@@ -22,6 +22,25 @@ export const terminalLogReferenceSchema = z.object({
   complete: z.boolean(), expiresAt: z.string(),
 });
 export type TerminalLogReference = z.infer<typeof terminalLogReferenceSchema>;
+const testCount = z.number().int().nonnegative();
+export const terminalTestRunnerSchema = z.enum(["pytest", "go", "node", "unittest", "jest", "vitest", "playwright", "cargo", "ctest", "dotnet", "maven"]);
+const terminalTestCountsSchema = z.object({ passed: testCount, failed: testCount, cancelled: testCount.optional(), skipped: testCount.optional(),
+  todo: testCount.optional(), deselected: testCount.optional(), xfailed: testCount.optional(), xpassed: testCount.optional(), flaky: testCount.optional() });
+export const terminalTestSummarySchema = z.object({
+  runner: terminalTestRunnerSchema, stream: z.enum(["stdout", "stderr"]), line: z.number().int().positive(),
+  scope: z.enum(["invocation", "package"]), package: z.string().max(2_048).optional(),
+  counts: terminalTestCountsSchema.optional(),
+}).refine(summary => summary.runner === "go" ? summary.scope === "package" && Boolean(summary.package) && !summary.counts
+  : summary.scope === "invocation" && !summary.package && Boolean(summary.counts && summary.counts.passed > 0 &&
+    summary.counts.failed === 0 && !summary.counts.cancelled));
+export type TerminalTestRunner = z.infer<typeof terminalTestRunnerSchema>;
+export type TerminalTestCounts = z.infer<typeof terminalTestCountsSchema>;
+export type TerminalTestSummary = z.infer<typeof terminalTestSummarySchema>;
+export const terminalBuildRunnerSchema = z.enum(["maven", "gradle", "ant", "cargo", "dotnet"]);
+export const terminalBuildSummarySchema = z.object({
+  runner: terminalBuildRunnerSchema, stream: z.enum(["stdout", "stderr"]), line: z.number().int().positive(), scope: z.literal("build"),
+});
+export type TerminalBuildSummary = z.infer<typeof terminalBuildSummarySchema>;
 export const terminalBindingSchema = z.strictObject({
   sessionId: z.uuid(), grantId: z.string().min(1).max(200), revision: z.string().min(1), cwd: z.string().min(1).max(4000),
 });
@@ -36,7 +55,7 @@ export const terminalInputSchema = z.strictObject({
   autoReview: autoReviewSchema.optional(),
 });
 export type TerminalInput = z.infer<typeof terminalInputSchema>;
-const fileVersionSchema = z.object({ bytes: z.number().nonnegative(), lines: z.number().int().nonnegative().optional() });
+const fileVersionSchema = z.object({ bytes: z.number().nonnegative(), lines: z.number().int().nonnegative().optional(), hash: z.string().optional() });
 export const terminalFileChangeSchema = z.object({
   path: z.string().min(1).max(4000),
   kind: z.enum(["created", "modified", "deleted"]),
@@ -51,6 +70,9 @@ export type TerminalSessionView = {
   stdout: string; stderr: string; exitCode: number | null; truncated: boolean;
   startedAt: string; finishedAt: string | null;
   fileChanges?: TerminalFileChanges;
+  testSummary?: TerminalTestSummary;
+  buildSummary?: TerminalBuildSummary;
+  outputReportsFailure?: true;
   /** The time limit the command ran under, when it had one. */
   timeoutSeconds?: number;
   /** Started in the background: the call returned while the command kept running. */

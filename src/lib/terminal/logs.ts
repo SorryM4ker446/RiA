@@ -126,10 +126,11 @@ export const readTerminalLogInputSchema = z.strictObject({
   startLine: z.number().int().min(1).default(1).describe("First 1-based line to return."),
   lineCount: z.number().int().min(1).max(TERMINAL_LOG_LIMITS.readLines).default(200).describe(`Lines to return; with search, the most matching lines to return (at most ${TERMINAL_LOG_LIMITS.searchMatches}).`),
   search: z.string().min(1).max(200).optional().describe("Case-insensitive text to find; returns matching line numbers from startLine instead of a range."),
-});
+  tail: z.literal(true).optional().describe("Read the last lineCount saved lines. Omit search and startLine."),
+}).refine(input => !input.tail || (!input.search && input.startLine === 1), "A tail read cannot also specify search or a starting line.");
 export type ReadTerminalLogInput = z.infer<typeof readTerminalLogInputSchema>;
 
-/** Bounded reads only: a page of lines or a list of matching lines, with where to continue. */
+/** Bounded page, search or tail. Every returned line keeps its original number. */
 export async function readTerminalLog(input: ReadTerminalLogInput, authorize: (grantId: string) => Promise<unknown>, signal?: AbortSignal) {
   const meta = await readMeta(input.logId);
   if (!meta || Date.parse(meta.expiresAt) <= Date.now()) throw notFound();
@@ -138,9 +139,11 @@ export async function readTerminalLog(input: ReadTerminalLogInput, authorize: (g
   const size = (await stat(file).catch(() => null))?.size;
   if (size === undefined) throw notFound();
   const needle = input.search?.toLocaleLowerCase();
+  const complete = meta.complete && meta.finishedAt !== null;
   const lines: { line: number; text: string; truncated?: true }[] = [];
   let lineNumber = 0, bytes = 0, nextLine: number | null = null, matches = 0;
-  const reader = createInterface({ input: createReadStream(file, { encoding: "utf8" }), crlfDelay: Infinity });
+  if (size === 0) return { logId: meta.id, stream: input.stream, totalLines: 0, totalBytes: 0, complete, ...(needle ? { search: input.search } : {}), lines, nextLine };
+  const reader = createInterface({ input: createReadStream(file, { encoding: "utf8", end: size - 1 }), crlfDelay: Infinity });
   try {
     for await (const raw of reader) {
       signal?.throwIfAborted();
@@ -151,17 +154,20 @@ export async function readTerminalLog(input: ReadTerminalLogInput, authorize: (g
         matches++;
         // As many matches as were asked for, and never more than a search returns; the next one is where to continue.
         if (matches > Math.min(input.lineCount, TERMINAL_LOG_LIMITS.searchMatches)) { nextLine = lineNumber; continue; }
-      } else if (lines.length >= input.lineCount) { nextLine = lineNumber; continue; }
+      } else if (!input.tail && lines.length >= input.lineCount) { nextLine = lineNumber; continue; }
       const truncated = raw.length > TERMINAL_LOG_LIMITS.lineCharacters;
       const text = truncated ? `${raw.slice(0, TERMINAL_LOG_LIMITS.lineCharacters)} … [line truncated]` : raw;
       bytes += Buffer.byteLength(text) + 1;
-      if (bytes > TERMINAL_LOG_LIMITS.readBytes && lines.length) { nextLine = lineNumber; continue; }
+      if (!input.tail && bytes > TERMINAL_LOG_LIMITS.readBytes && lines.length) { nextLine = lineNumber; continue; }
       lines.push({ line: lineNumber, text, ...(truncated ? { truncated: true } : {}) });
+      while (input.tail && (lines.length > input.lineCount || bytes > TERMINAL_LOG_LIMITS.readBytes)) {
+        bytes -= Buffer.byteLength(lines.shift()!.text) + 1;
+      }
     }
   } finally { reader.close(); }
   return {
     logId: meta.id, stream: input.stream, totalLines: lineNumber, totalBytes: size,
-    complete: meta.complete && meta.finishedAt !== null, ...(needle ? { search: input.search } : {}), lines, nextLine,
+    complete, ...(needle ? { search: input.search } : {}), lines, nextLine,
   };
 }
 

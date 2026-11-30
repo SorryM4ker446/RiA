@@ -118,6 +118,11 @@ test("output longer than the model is sent keeps a log, and the model reads its 
   // The left-out middle is in the log.
   const found = await readTerminalLog({ logId: result.log!.id, stream: "stdout", startLine: 1, lineCount: 5, search: "FAIL" }, allow);
   assert.deepEqual(found.lines.map(line => line.line), [600]);
+  const last = await readTerminalLog({ logId: result.log!.id, stream: "stdout", startLine: 1, lineCount: 3, tail: true }, allow);
+  assert.deepEqual(last.lines.map(line => line.line), [1198, 1199, 1200]);
+  assert.equal(last.totalLines, 1200);
+  assert.equal(last.nextLine, null);
+  assert.equal(last.complete, true);
   // A short error stream beside a long log is shown whole.
   const both = terminalResultForModel({ ...result, stderr: "Error: one line on stderr" });
   assert.equal(both.stderr, "Error: one line on stderr");
