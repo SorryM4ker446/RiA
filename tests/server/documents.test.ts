@@ -84,13 +84,57 @@ test("incremental updates retain unchanged chunk IDs, retries deduplicate, reind
   assert.deepEqual(await searchDocuments("蓝鲸"), []);
 });
 
+test("editing saved text preserves document identity, page numbers and unaffected chunks", async () => {
+  const { document } = await indexDocument({ filename: "travel.pdf", collection: "Operations", format: "pdf", byteSize: 123,
+    pages: [{ pageNumber: 1, text: "Travel manager approves expenses." }, { pageNumber: 2, text: "Keep receipts for one year." }] });
+  const params = context(document.id);
+  const original = await data(await detail.GET(request(), params));
+  const patch = (pages: string[], contentHash = original.contentHash) => detail.PATCH(request("PATCH", cookie, { contentHash, pages }), params);
+  for (const invalid of [["one page"], ["", " "], [original.chunks[0].text, "This contains a null\u0000"]]) await data(await patch(invalid), 400);
+  assert.equal((await data(await detail.GET(request(), params))).contentHash, original.contentHash);
+
+  const updated = await data(await patch([original.chunks[0].text, "Archive receipts under Magnolia."]));
+  assert.equal(updated.id, document.id);
+  assert.equal(updated.filename, "travel.pdf");
+  assert.equal(updated.collection, "Operations");
+  assert.equal(updated.format, "pdf");
+  assert.equal(updated.byteSize, 123);
+  assert.notEqual(updated.contentHash, original.contentHash);
+  assert.deepEqual(updated.chunks.map(chunk => chunk.pageNumber), [1, 2]);
+  assert.equal(updated.chunks[0].id, original.chunks[0].id);
+  assert.ok((await searchDocuments("Magnolia")).some(source => source.contentHash === updated.contentHash && source.pageNumber === 2));
+  assert.deepEqual(await searchDocuments("year"), []);
+  await data(await patch([original.chunks[0].text, "An obsolete draft."]), 409);
+  assert.equal((await data(await detail.GET(request(), params))).contentHash, updated.contentHash);
+});
+
+test("the save endpoint respects synced folders and unfinished scans", async () => {
+  const { document } = await indexDocument({ filename: "Handbook/manual.pdf", format: "pdf", byteSize: 10,
+    pages: [{ pageNumber: 1, text: "Text already available." }] });
+  const params = context(document.id);
+  const save = () => detail.PATCH(request("PATCH", cookie, { contentHash: document.contentHash, pages: ["A manual edit."] }), params);
+  const job = await db.documentOcr.create({ data: { documentId: document.id, sourceHash: "a".repeat(64), contentHash: document.contentHash, status: "failed", pages: [1], results: {} } });
+  assert.equal((await data(await detail.GET(request(), params))).editRestriction, "ocr");
+  await data(await save(), 409);
+  await db.documentOcr.update({ where: { id: job.id }, data: { status: "done" } });
+  assert.equal((await data(await detail.GET(request(), params))).editRestriction, null);
+  const folder = await db.knowledgeFolder.create({ data: { label: "Handbook", path: "Handbook", realPath: "Handbook", status: "synced" } });
+  try {
+    await db.knowledgeFolderFile.create({ data: { folderId: folder.id, documentId: document.id, relativePath: "manual.pdf", byteSize: 10, modifiedAt: 0, status: "synced" } });
+    assert.equal((await data(await detail.GET(request(), params))).editRestriction, "folder");
+    await data(await save(), 409);
+    assert.equal((await data(await detail.GET(request(), params))).contentHash, document.contentHash);
+  } finally { await db.knowledgeFolder.delete({ where: { id: folder.id } }); }
+  await data(await save());
+});
+
 test("document APIs require the local access credential for list, text, search, reindex and delete", async () => {
   assert.equal((await upload("a.txt", "private", "")).status, 401);
   assert.equal((await collection.GET(request("GET", ""))).status, 401);
   assert.equal((await search.POST(request("POST", "", { query: "private" }))).status, 401);
   const { document } = await data(await upload("private.txt", "猎户座内部发行口令使用测试占位符。"), 201);
   assert.equal((await collection.GET(request("GET", ""))).status, 401);
-  for (const method of ["GET", "POST", "DELETE"]) {
+  for (const method of ["GET", "POST", "PATCH", "DELETE"]) {
     assert.equal((await detail[method](request(method, ""), context(document.id))).status, 401);
   }
   assert.equal((await search.POST(request("POST", "", { query: "猎户座" }))).status, 401);

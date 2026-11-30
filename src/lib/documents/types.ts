@@ -30,6 +30,11 @@ export const DOCUMENT_LIMITS = {
 
 export const documentPageSchema = z.strictObject({ pageNumber: z.number().int().min(1).max(DOCUMENT_LIMITS.pages).nullable(), text: z.string().max(DOCUMENT_LIMITS.characters) });
 export const documentPagesSchema = z.array(documentPageSchema).min(1).max(DOCUMENT_LIMITS.pages);
+export const documentEditSchema = z.strictObject({
+  contentHash: z.string().regex(/^[a-f0-9]{64}$/),
+  pages: z.array(z.string().max(DOCUMENT_LIMITS.characters)).min(1).max(DOCUMENT_LIMITS.pages),
+});
+export type DocumentEditRestriction = "folder" | "ocr";
 export type DocumentPage = z.infer<typeof documentPageSchema>;
 export type DocumentFormat = "pdf" | "docx" | "md" | "txt";
 export const documentIdSchema = z.string().regex(/^[a-zA-Z0-9_-]{1,128}$/);

@@ -8,7 +8,7 @@ import { startStandaloneServer } from "../helpers/standalone-server";
 import { browserApi, browserData } from "../helpers/browser-api";
 import { configureOfflineModels } from "../helpers/model-fixture";
 import { chooseOption } from "../helpers/select";
-import { textPdf, wordTableDocument } from "../helpers/document-fixtures";
+import { scannedPdf, wordTableDocument } from "../helpers/document-fixtures";
 import { chooseFromSlashMenu } from "../helpers/slash-menu";
 
 const test = base.extend<{ app: Awaited<ReturnType<typeof startStandaloneServer>> }>({ app: async ({}, provide) => {
@@ -30,7 +30,7 @@ async function importFile(page: Page, name: string, bytes: Buffer) {
 async function importKnowledge(page: Page, content: string) { return importFile(page, "差旅标准.md", Buffer.from(content)); }
 async function openCopy(page: Page, app: { origin: string }, id: string) {
   await page.goto(`${app.origin}/knowledge/documents/${id}`);
-  await page.getByRole("button", { name: "编辑副本", exact: true }).click();
+  await page.getByRole("button", { name: "编辑内容", exact: true }).click();
   await expect(page.getByLabel("文档内容", { exact: true })).toBeVisible();
 }
 async function exportAs(page: Page, format: string, label: string, copy = true) {
@@ -52,7 +52,7 @@ test("document details integrate compact copy editing and export while legacy li
   await expect(page.getByRole("heading", { name: "差旅标准.md", exact: true })).toBeVisible();
   await expect(page.getByLabel("文档内容", { exact: true })).toHaveCount(0);
   await expect(page.getByText("导出选项", { exact: true })).toHaveCount(0);
-  const edit = page.getByRole("button", { name: "编辑副本", exact: true });
+  const edit = page.getByRole("button", { name: "编辑内容", exact: true });
   const box = (await edit.boundingBox())!; expect(box.y + box.height).toBeLessThan(844);
   await edit.click();
   const content = page.getByLabel("文档内容", { exact: true });
@@ -60,12 +60,12 @@ test("document details integrate compact copy editing and export while legacy li
   await content.fill("# 整理后的副本\n\n保留这次编辑。");
   await page.getByRole("button", { name: "返回原文", exact: true }).click();
   await expect(page.getByText("保留本次修改。", { exact: false }).last()).toBeVisible();
-  await page.getByRole("button", { name: "继续编辑副本", exact: true }).click();
+  await page.getByRole("button", { name: "继续编辑", exact: true }).click();
   await expect(content).toHaveValue("# 整理后的副本\n\n保留这次编辑。");
   const source = await browserData(page, `/api/documents/${document.id}`);
   await page.evaluate(chunkId => { window.location.hash = chunkId; }, source.chunks[0].id);
   await expect(page.locator(`[id="${source.chunks[0].id}"]`)).toBeVisible();
-  await page.getByRole("button", { name: "继续编辑副本", exact: true }).click();
+  await page.getByRole("button", { name: "继续编辑", exact: true }).click();
   await expect(content).toHaveValue("# 整理后的副本\n\n保留这次编辑。");
   await expect(page.getByLabel("文件名称", { exact: true })).toBeHidden();
   await page.getByText("导出选项", { exact: true }).click();
@@ -86,6 +86,39 @@ test("document details integrate compact copy editing and export while legacy li
   await page.emulateMedia({ reducedMotion: "reduce" });
   await page.getByRole("tab", { name: "编辑内容", exact: true }).click();
   await expect(page.getByRole("tabpanel").filter({ has: content })).toHaveCSS("animation-name", "none");
+  expect(errors).toEqual([]);
+});
+
+test("saving in the document viewer persists edits and keeps a conflicting draft", async ({ page, app }) => {
+  const errors: string[] = [];
+  page.on("pageerror", error => errors.push(error.message));
+  await page.setViewportSize({ width: 1280, height: 900 });
+  await page.goto(`${app.origin}/knowledge`);
+  const document = await importKnowledge(page, "# 旧规则\n\n差旅报销需要主管审批。");
+  await openCopy(page, app, document.id);
+  const field = page.getByLabel("文档内容", { exact: true });
+  const save = page.getByRole("button", { name: "保存到知识库", exact: true });
+  await expect(save).toBeDisabled();
+  await field.fill(" ");
+  await expect(save).toBeDisabled();
+  await field.fill("# 新规则\n\n差旅报销需要财务复核。");
+  await mkdir(screenshots, { recursive: true });
+  await page.screenshot({ path: join(screenshots, "save-to-knowledge.png"), animations: "disabled" });
+  await save.click();
+  await expect(page.getByRole("status").filter({ hasText: "已保存到知识库" })).toBeVisible();
+  await expect(page.getByText("差旅报销需要财务复核。", { exact: true })).toBeVisible();
+  await page.reload();
+  await expect(page.getByText("差旅报销需要财务复核。", { exact: true })).toBeVisible();
+  const url = `/api/documents/${document.id}`;
+  const latest = await browserData(page, url);
+  expect(latest.contentHash).not.toBe(document.contentHash);
+  await page.getByRole("button", { name: "编辑内容", exact: true }).click();
+  await field.fill("需要保留的本地草稿。");
+  expect((await browserApi(page, url, "PATCH", { contentHash: latest.contentHash, pages: ["来自另一窗口的新内容。"] })).status).toBe(200);
+  await save.click();
+  await expect(page.getByRole("alert").filter({ hasText: /已更新/ })).toBeVisible();
+  await expect(field).toHaveValue("需要保留的本地草稿。");
+  expect((await browserData(page, url)).chunks[0].text).toBe("来自另一窗口的新内容。");
   expect(errors).toEqual([]);
 });
 
@@ -233,7 +266,7 @@ test("document details preview safely and export original or edited copies in al
   await page.goto(`${app.origin}/knowledge/documents/${document.id}`);
   const original = await exportAs(page, "txt", "纯文本", false);
   expect((await readFile((await original.path())!)).toString()).toContain("500 元");
-  await page.getByRole("button", { name: "编辑副本", exact: true }).click();
+  await page.getByRole("button", { name: "编辑内容", exact: true }).click();
   const edited = sample.replaceAll("500 元", "550 元");
   await page.getByLabel("文档内容", { exact: true }).fill(edited);
   await page.getByRole("tab", { name: "版式预览", exact: true }).click();
@@ -268,9 +301,18 @@ test("document details preview safely and export original or edited copies in al
 
 test("PDF and Word knowledge documents support copy editing and version-bound original export", async ({ page, app }) => {
   await page.setViewportSize({ width: 390, height: 844 }); await page.goto(`${app.origin}/knowledge`);
-  const pdf = await importFile(page, "standards.pdf", textPdf("Invoice amount is 500 USD."));
+  const pdf = await importFile(page, "standards.pdf", await scannedPdf([{ text: "Invoice amount is 500 USD." }, { text: "Keep the original receipt." }]));
   await openCopy(page, app, pdf.id);
-  await expect(page.getByLabel("文档内容", { exact: true })).toHaveValue(/Invoice amount is 500 USD\./);
+  const pdfText = page.getByLabel("文档内容", { exact: true });
+  await expect(pdfText).toHaveValue(/Invoice amount is 500 USD\./);
+  await chooseOption(page.getByLabel("编辑页码"), "第 2 页");
+  await expect(pdfText).toHaveValue("Keep the original receipt.");
+  await pdfText.fill("Keep the digital receipt.");
+  await chooseOption(page.getByLabel("编辑页码"), "第 1 页");
+  await expect(pdfText).toHaveValue("Invoice amount is 500 USD.");
+  await page.getByRole("button", { name: "保存到知识库", exact: true }).click();
+  await expect(page.getByText("Keep the digital receipt.", { exact: true })).toBeVisible();
+  expect((await browserData(page, `/api/documents/${pdf.id}`)).chunks.map((chunk: { pageNumber: number }) => chunk.pageNumber)).toEqual([1, 2]);
   const word = await importFile(page, "费用标准.docx", await wordTableDocument());
   await openCopy(page, app, word.id);
   await expect(page.getByLabel("文档内容", { exact: true })).toHaveValue(/主管审批/);
@@ -295,10 +337,10 @@ test("cancelled source reads cannot replace a newer copy and failed preview or e
     const response = await route.fetch(); received(); await gate;
     try { await route.fulfill({ response }); } catch {} finally { delivered(); }
   }, { times: 1 });
-  await page.getByRole("button", { name: "编辑副本", exact: true }).click(); await entered;
+  await page.getByRole("button", { name: "编辑内容", exact: true }).click(); await entered;
   await page.getByRole("button", { name: "取消操作", exact: true }).click();
-  await expect(page.getByRole("button", { name: "编辑副本", exact: true })).toBeEnabled();
-  await page.getByRole("button", { name: "编辑副本", exact: true }).click();
+  await expect(page.getByRole("button", { name: "编辑内容", exact: true })).toBeEnabled();
+  await page.getByRole("button", { name: "编辑内容", exact: true }).click();
   const content = page.getByLabel("文档内容", { exact: true });
   await expect(content).toBeVisible(); await content.fill("新的编辑内容"); release(); await ended;
   await expect(content).toHaveValue("新的编辑内容");

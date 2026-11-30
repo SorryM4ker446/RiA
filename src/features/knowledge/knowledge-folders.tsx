@@ -5,7 +5,7 @@ import { Button } from "@/components/ui/button";
 import { useConfirm } from "@/components/ui/confirm-dialog";
 import { DropdownMenu, DropdownMenuContent, DropdownMenuItem, DropdownMenuSeparator, DropdownMenuTrigger } from "@/components/ui/dropdown-menu";
 import { Field, FieldGroup, FieldLabel } from "@/components/ui/field";
-import { Input } from "@/components/ui/input";
+import { DocumentTopicField } from "./document-topic-field";
 import { Reveal } from "@/components/ui/reveal";
 import { Spinner } from "@/components/ui/spinner";
 import { Status } from "@/components/ui/status";
@@ -122,7 +122,7 @@ export function KnowledgeFolders({ collections, onChanged }: { collections: stri
     <Reveal className="-mt-2">{chosen ? <form className="knowledge-import-card mt-2" aria-label={t("knowledgeFolders.addTitle")} onSubmit={event => { event.preventDefault(); add(); }}>
       <FieldGroup className="grid items-end gap-3 sm:grid-cols-[minmax(0,1.4fr)_minmax(0,1fr)_auto]">
         <Field className="min-w-0 gap-2"><FieldLabel className="text-xs">{t("knowledgeFolders.folderLabel")}</FieldLabel><p className="truncate text-sm leading-9" title={chosen}>{chosen}</p></Field>
-        <Field className="min-w-0 gap-2"><FieldLabel className="text-xs" htmlFor="knowledge-folder-collection">{t("documents.collectionLabel")}</FieldLabel><Input id="knowledge-folder-collection" list="knowledge-folder-collections" maxLength={40} disabled={busy} value={collection} onChange={event => setCollection(event.target.value)} placeholder={t("documents.collectionPlaceholder")} /><datalist id="knowledge-folder-collections">{collections.map(value => <option key={value} value={value} />)}</datalist></Field>
+        <DocumentTopicField id="knowledge-folder-collection" value={collection} topics={collections} disabled={busy} onChange={setCollection} />
         <div className="flex items-center gap-1">
           <Button type="submit" disabled={busy}>{busy ? <Spinner data-icon="inline-start" /> : <FolderSync data-icon="inline-start" />}{t("knowledgeFolders.start")}</Button>
           <Button type="button" variant="ghost" disabled={busy} onClick={() => setChosen(null)}>{t("knowledge.cancelEdit")}</Button>
