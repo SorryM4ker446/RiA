@@ -2,6 +2,8 @@ import { test as base, expect, type Page } from "@playwright/test";
 import { openWorkspace } from "../helpers/workspace-entry";
 import { browserApi } from "../helpers/browser-api";
 import { startStandaloneServer } from "../helpers/standalone-server";
+import { chooseTemplate } from "../helpers/chat-header";
+import { configureOfflineModels } from "../helpers/model-fixture";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 
@@ -170,6 +172,143 @@ test("the top bar shows a short title in full at desktop and compact widths", as
     const { clientWidth, scrollWidth } = await title.evaluate(node => ({ clientWidth: node.clientWidth, scrollWidth: node.scrollWidth }));
     expect(clientWidth, `${width}px`).toBeGreaterThanOrEqual(scrollWidth);
   }
+});
+
+test("short chat and template names fit at the desktop minimum width with the sidebar pinned", async ({ page, app }, info) => {
+  const errors: string[] = [];
+  page.on("pageerror", error => errors.push(error.message));
+  await openWorkspace(page, app.origin);
+  await configureOfflineModels(page, { chat: "anthropic/claude-opus-4.6" });
+  const created = await browserApi(page, "/api/conversations", "POST", { title: "你好啊", assistantTemplateId: "builtin_writing" });
+  expect(created.status).toBe(201);
+  await page.goto(`${app.origin}/chat?conversationId=${created.body.data.id}`);
+  await expect(page).toHaveTitle("RiA");
+  await expect(page.getByRole("main")).toBeVisible();
+  await page.setViewportSize({ width: 900, height: 800 });
+  await page.getByRole("button", { name: "展开侧边栏", exact: true }).click();
+  await expect(page.locator("html")).toHaveAttribute("data-rail-pinned", "true");
+
+  const header = page.locator(".workspace-topbar .chat-header");
+  const title = header.locator(".chat-title");
+  const template = header.locator(".chat-header-meta");
+  const search = page.locator(".command-search");
+  const measurements = () => header.evaluate(node => {
+    const button = node.querySelector<HTMLButtonElement>(".chat-title")!;
+    const text = button.querySelector<HTMLElement>(".chat-title-text")!;
+    const arrow = button.querySelector("svg")!;
+    const name = node.querySelector<HTMLElement>(".chat-header-meta")!;
+    const box = button.getBoundingClientRect();
+    const icon = arrow.getBoundingClientRect();
+    return {
+      slot: node.parentElement!.clientWidth,
+      pill: box.width, trailingSpace: box.right - icon.right,
+      titleWidth: text.clientWidth, titleTextWidth: text.scrollWidth,
+      templateWidth: name.clientWidth, templateTextWidth: name.scrollWidth,
+    };
+  });
+
+  await expect(title.locator(".chat-title-text")).toHaveText("你好啊");
+  for (const name of ["写作助理", "知识问答助理", "资料研究助理"]) {
+    await expect(template).toBeVisible();
+    if (await template.textContent() !== name) await chooseTemplate(page, name);
+    await expect(template).toHaveText(name);
+    const layout = await measurements();
+    expect(layout.templateWidth, `${name}: ${JSON.stringify(layout)}`).toBeGreaterThanOrEqual(layout.templateTextWidth);
+    expect(layout.titleWidth).toBeGreaterThanOrEqual(layout.titleTextWidth);
+    expect(layout.trailingSpace).toBeLessThanOrEqual(10);
+  }
+
+  const closed = await title.boundingBox();
+  await title.click();
+  const menu = page.getByRole("menu");
+  await expect(menu.getByRole("menuitemradio", { name: "资料研究助理", exact: true })).toHaveAttribute("aria-checked", "true");
+  await expect(title.locator("svg")).toHaveCSS("rotate", "180deg");
+  expect(await title.boundingBox()).toEqual(closed);
+  await info.attach("narrow-title-menu", { body: await page.screenshot(), contentType: "image/png" });
+  await page.keyboard.press("Escape");
+  await expect(menu).toBeHidden();
+  await expect(title).toBeFocused();
+  await expect(title.locator("svg")).toHaveCSS("rotate", "0deg");
+  await title.press("Enter");
+  await expect(menu).toBeVisible();
+  await page.keyboard.press("Escape");
+  expect((await header.boundingBox())!.x + (await header.boundingBox())!.width).toBeLessThan((await search.boundingBox())!.x);
+  await search.click();
+  await expect(page.locator(".command-palette")).toBeVisible();
+  await page.keyboard.press("Escape");
+
+  await page.setViewportSize({ width: 1280, height: 800 });
+  await page.getByPlaceholder(/输入你的问题/).fill("OFFLINE_SLOW_PROVIDER 检查标题布局");
+  await page.getByRole("button", { name: "发送", exact: true }).click();
+  const generating = header.getByText("生成中", { exact: true });
+  await expect(generating).toBeVisible();
+  for (const state of ["generating", "finished"]) {
+    if (state === "finished") await expect(generating).toBeHidden();
+    const layout = await measurements();
+    expect(layout.titleWidth).toBe(layout.titleTextWidth);
+    expect(layout.templateWidth).toBe(layout.templateTextWidth);
+  }
+  expect(errors).toEqual([]);
+});
+
+test("the top bar displays both names when they fit and keeps a long English template accessible", async ({ page, app }) => {
+  await page.addInitScript(() => localStorage.setItem("ui:locale", "en-US"));
+  await openWorkspace(page, app.origin);
+  const chat = await browserApi(page, "/api/conversations", "POST", { title: "Hi", assistantTemplateId: "builtin_writing" });
+  expect(chat.status).toBe(201);
+  await page.setViewportSize({ width: 900, height: 800 });
+  await page.goto(`${app.origin}/chat?conversationId=${chat.body.data.id}`);
+  await expect(page.locator("html")).toHaveAttribute("lang", "en-US");
+  const header = page.locator(".workspace-topbar .chat-header");
+  const template = header.locator(".chat-header-meta");
+  await expect(template).toHaveText("Writing assistant");
+  expect(await template.evaluate(node => node.clientWidth >= node.scrollWidth)).toBe(true);
+
+  const name = "Archive and primary-source research assistant for reports";
+  const created = await browserApi(page, "/api/assistants", "POST", { name, instructions: "Help with research.", tools: [] });
+  expect(created.status).toBe(201);
+  const long = await browserApi(page, "/api/conversations", "POST", {
+    title: "Summarize quarterly sales and identify the fastest segment",
+    assistantTemplateId: created.body.data.id,
+  });
+  expect(long.status).toBe(201);
+  await page.goto(`${app.origin}/chat?conversationId=${long.body.data.id}`);
+  await expect(template).toHaveText(name);
+  expect(await template.evaluate(node => node.clientWidth < node.scrollWidth)).toBe(true);
+  const title = header.locator(".chat-title");
+  await expect(title.locator(".chat-title-text")).toHaveText(long.body.data.title);
+  expect((await title.locator(".chat-title-text").boundingBox())!.width).toBeGreaterThan(24);
+  await page.emulateMedia({ reducedMotion: "reduce" });
+  await title.focus();
+  await title.press("Enter");
+  await expect(title.locator("svg")).toHaveCSS("transition-duration", "0s");
+  const menu = page.getByRole("menu");
+  await expect(menu.getByRole("menuitemradio", { name, exact: true })).toHaveAttribute("aria-checked", "true");
+  await expect(menu).toContainText(long.body.data.title);
+  expect(await page.evaluate(() => document.documentElement.scrollWidth <= innerWidth)).toBe(true);
+});
+
+test("an automatic title stays readable when the generating badge disappears and the new title arrives", async ({ page, app }) => {
+  await openWorkspace(page, app.origin);
+  await configureOfflineModels(page, { chat: "anthropic/claude-opus-4.6" });
+  const created = await browserApi(page, "/api/conversations", "POST", { title: "你好", titleSource: "auto" });
+  expect(created.status).toBe(201);
+  await page.setViewportSize({ width: 900, height: 800 });
+  await page.goto(`${app.origin}/chat?conversationId=${created.body.data.id}`);
+  const header = page.locator(".workspace-topbar .chat-header");
+  const title = header.locator(".chat-title-text");
+  const generating = header.getByText("生成中", { exact: true });
+  const readable = () => title.evaluate(node => node.clientWidth >= node.scrollWidth);
+  await expect(title).toHaveText("你好");
+  expect(await readable()).toBe(true);
+  await page.getByPlaceholder(/输入你的问题/).fill("OFFLINE_SLOW_PROVIDER OFFLINE_TITLE 整理销售数据");
+  await page.getByRole("button", { name: "发送", exact: true }).click();
+  await expect(generating).toBeVisible();
+  expect(await readable()).toBe(true);
+  await expect(generating).toBeHidden();
+  expect(await readable()).toBe(true);
+  await expect(title).toHaveText("离线标题·整理销售数据");
+  expect(await readable()).toBe(true);
 });
 
 test("a long conversation title keeps room to be read in a narrow window, can be read in full, and leaves the row to move the window", async ({ page, app }) => {

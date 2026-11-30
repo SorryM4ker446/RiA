@@ -288,7 +288,7 @@ export function AppShell({ children }: { children: React.ReactNode }) {
           rail's brand and the section name line up in the same row. */}
       <div className="workspace-main flex min-h-0 min-w-0 flex-1 flex-col">
         <div
-          className={cn("workspace-topbar desktop-titlebar-drag relative z-30 flex h-11 shrink-0 items-center gap-2 border-b pl-5", !isDesktopRuntime && "desktop-titlebar-plain")}
+          className={cn("workspace-topbar desktop-titlebar-drag relative z-30 flex h-11 shrink-0 items-center gap-2 border-b", !isDesktopRuntime && "desktop-titlebar-plain")}
           onDoubleClick={() => window.riaDesktop?.windowControls?.toggleMaximize()}
         >
           {/* The chat page puts its conversation's title and menu here; other pages show their section's name.

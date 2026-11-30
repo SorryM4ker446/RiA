@@ -248,24 +248,9 @@ export const MessageRow = memo(function MessageRow({
   const hasCopyBody = !isEditing && Boolean(text || imageUrl || pieces || savedPictures.length || fileParts.some(file => file.mediaType.startsWith("image/")));
   const [viewing, setViewing] = useState<{ image: ViewedImage; returnTo: () => HTMLElement | null } | null>(null);
   const openPicture = (image: ViewedImage, returnTo: () => HTMLElement | null) => setViewing({ image, returnTo });
-  const articleRef = useRef<HTMLElement>(null);
   const editTextareaRef = useRef<HTMLTextAreaElement>(null);
   const foldBodyRef = useRef<HTMLDivElement>(null);
   const fold = useAnswerFold(!isUser && !isLast, foldBodyRef);
-
-  // Clicking empty space outside an active inline edit cancels it cleanly.
-  useEffect(() => {
-    if (!isEditing) return;
-    const onPointerDown = (event: PointerEvent) => {
-      const target = event.target;
-      if (!(target instanceof Element)) return;
-      if (articleRef.current?.contains(target)) return;
-      if (target.closest('[role="dialog"], [role="alertdialog"], [role="menu"], [data-radix-popper-content-wrapper], .toast-stack, .message-actions')) return;
-      actions.current?.cancelEditingMessage();
-    };
-    document.addEventListener("pointerdown", onPointerDown);
-    return () => document.removeEventListener("pointerdown", onPointerDown);
-  }, [isEditing, actions]);
 
   // Place caret at the end when entering edit mode and auto-fit the textarea height to its content.
   useLayoutEffect(() => {
@@ -319,7 +304,6 @@ export const MessageRow = memo(function MessageRow({
   return (
     <><div className={cn("flex w-full", isUser ? "justify-end pb-4" : "justify-start")} {...removalKey(message.id)} data-message-id={message.id} data-message-role={message.role} data-arriving={arriving || undefined}>
       <article
-        ref={articleRef}
         className={cn(
           "group min-w-0 text-sm",
           isUser

@@ -125,6 +125,47 @@ test("the chat image menu restores a backward selection on Escape and closes whe
   expect(await transcript.evaluate(node => node.scrollTop)).toBe(scrolledTo);
 });
 
+test("portrait and landscape attachments keep their controls over the image at different window widths", async ({ page }) => {
+  const sizes = [{ width: 240, height: 480 }, { width: 480, height: 240 }];
+  const files = sizes.map((_, index) => ({ url: `/api/media/11111111-1111-4111-8111-11111111111${index}`, mediaType: "image/png" }));
+  const pngs = await page.evaluate(dimensions => dimensions.map(({ width, height }) => {
+    const canvas = document.createElement("canvas");
+    canvas.width = width;
+    canvas.height = height;
+    return canvas.toDataURL().split(",")[1];
+  }), sizes);
+  await mockHistory(page, [
+    { ...userMessage, content: "__USER_MESSAGE__:" + JSON.stringify({ type: "user-message", text: "Two pictures", files }) },
+    assistantMessage,
+  ]);
+  for (const [index, file] of files.entries()) {
+    await page.route(`**${file.url}`, route => route.fulfill({ contentType: file.mediaType, body: Buffer.from(pngs[index], "base64") }));
+  }
+  await page.goto("/chat");
+  const pictures = page.getByTestId("message-image");
+  await expect(pictures).toHaveCount(sizes.length);
+  for (const width of [1440, 390]) {
+    await page.setViewportSize({ width, height: 900 });
+    for (const [index, size] of sizes.entries()) {
+      const picture = pictures.nth(index);
+      const image = picture.getByRole("img");
+      await expect.poll(() => image.evaluate((node: HTMLImageElement) => {
+        const bounds = node.getBoundingClientRect();
+        return bounds.width / bounds.height;
+      })).toBeCloseTo(size.width / size.height, 2);
+      await image.hover();
+      const toolbar = picture.locator(".chat-picture-actions");
+      await expect(toolbar).toHaveCSS("opacity", "1");
+      const [imageBox, toolbarBox] = await Promise.all([image.boundingBox(), toolbar.boundingBox()]);
+      expect(imageBox!.height).toBeLessThanOrEqual(420);
+      expect(toolbarBox!.x).toBeGreaterThanOrEqual(imageBox!.x);
+      expect(toolbarBox!.x + toolbarBox!.width).toBeLessThanOrEqual(imageBox!.x + imageBox!.width);
+      expect(toolbarBox!.y).toBeGreaterThanOrEqual(imageBox!.y);
+      expect(toolbarBox!.y + toolbarBox!.height).toBeLessThanOrEqual(imageBox!.y + imageBox!.height);
+    }
+  }
+});
+
 test("the chat context menu preserves table columns and reports excess pasted images", async ({ page }) => {
   await page.addInitScript(() => {
     navigator.clipboard.writeText = async text => { document.documentElement.dataset.copiedText = text; };
@@ -700,10 +741,19 @@ for (const width of [1440, 390]) {
     await expect(bubble.locator("textarea")).toHaveCount(0);
     await bubble.hover();
     await bubble.getByRole("button", { name: "编辑消息", exact: true }).click();
-    await expect(bubble.locator("textarea")).toBeVisible();
-    const listBox = (await page.getByTestId("message-list").boundingBox())!;
-    await page.mouse.click(listBox.x + 12, listBox.y + 12);
-    await expect(bubble.locator("textarea")).toHaveCount(0);
+    const editor = bubble.locator("textarea");
+    await editor.fill("Unsaved replacement");
+    await page.getByText("Original answer", { exact: true }).click();
+    await expect(editor).toHaveValue("Unsaved replacement");
+    await page.getByRole("button", { name: /选择工作区|工作区：/ }).first().click();
+    await expect(page.getByRole("menu")).toBeVisible();
+    await page.keyboard.press("Escape");
+    await expect(page.getByRole("menu")).toBeHidden();
+    await expect(editor).toHaveValue("Unsaved replacement");
+    const list = page.getByTestId("message-list");
+    const listBox = (await list.boundingBox())!;
+    await list.click({ position: { x: listBox.width / 2, y: 8 } });
+    await expect(editor).toHaveCount(0);
     expect(await page.evaluate(() => document.documentElement.scrollWidth <= innerWidth)).toBe(true);
   });
 }

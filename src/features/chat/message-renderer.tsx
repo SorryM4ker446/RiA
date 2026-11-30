@@ -283,7 +283,16 @@ export function MessageRenderer({
   let lastUserIndex = -1;
   for (let index = messages.length - 1; index >= 0; index--) if (messages[index].role === "user") { lastUserIndex = index; break; }
   return (<div className="chat-transcript-frame relative flex min-h-0 flex-1" data-navigation={showNavigation}>
-  <div ref={scrollRef} className="chat-transcript relative min-h-0 flex-1 overflow-y-auto overflow-x-hidden overscroll-contain px-4 py-6 sm:px-7" data-testid="message-list">
+  <div ref={scrollRef} className="chat-transcript relative min-h-0 flex-1 overflow-y-auto overflow-x-hidden overscroll-contain px-4 py-6 sm:px-7" data-testid="message-list"
+    onClick={event => {
+      if (!editingMessageId || event.defaultPrevented) return;
+      const target = event.target;
+      // The transcript, its column and the space beside a message bubble are blank areas.
+      if (target === event.currentTarget || target === contentRef.current ||
+        (target instanceof HTMLElement && target.parentElement === contentRef.current && target.hasAttribute("data-message-id"))) {
+        cancelEditingMessage();
+      }
+    }}>
   <div ref={contentRef} className="chat-transcript-content flex min-h-full flex-col gap-5">
     {/* Same rule as the conversation list: the label stays put while older
         messages load, so the button does not resize and the scroll position

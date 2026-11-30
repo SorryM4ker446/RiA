@@ -2,7 +2,7 @@
 
 import { AlertCircle, Check, Copy, Maximize2 } from "lucide-react";
 import Image from "next/image";
-import { useEffect, useRef, useState } from "react";
+import { useEffect, useRef, useState, type CSSProperties } from "react";
 import { Button } from "@/components/ui/button";
 import { Spinner } from "@/components/ui/spinner";
 import type { ViewedImage } from "@/components/media/image-viewer";
@@ -20,8 +20,7 @@ export function viewedImage(src: string, alt: string): ViewedImage {
 /**
  * A picture in a conversation. Click it or use the corner toolbar to open the
  * viewer, copy the image, or reuse it. Focus returns to the zoom control when
- * the viewer closes. `url` absent: it is still being made, and its place
- * already holds the room it will take, so arriving never shifts layout.
+ * the viewer closes. A square placeholder reserves room while the picture is made.
  */
 export function ChatPicture({ url, alt, testId, open, children }: {
   url: string | null;
@@ -36,6 +35,8 @@ export function ChatPicture({ url, alt, testId, open, children }: {
   const imageRef = useRef<HTMLImageElement>(null);
   const copyTimer = useRef<number | null>(null);
   const [copyState, setCopyState] = useState<"idle" | "copied" | "refused">("idle");
+  const [loadedPicture, setLoadedPicture] = useState<{ url: string; ratio: number } | null>(null);
+  const pictureRatio = loadedPicture && loadedPicture.url === url ? loadedPicture.ratio : 1;
   useEffect(() => () => {
     if (copyTimer.current !== null) window.clearTimeout(copyTimer.current);
   }, []);
@@ -65,11 +66,14 @@ export function ChatPicture({ url, alt, testId, open, children }: {
   return (
     <figure className="chat-picture mt-3 flex flex-col items-center" data-chat-copy-ignore={!url || undefined} data-testid={url ? testId : "generating-picture"}>
       {url ? (
-        <div className="chat-picture-frame">
+        <div className="chat-picture-frame" style={{ "--chat-picture-ratio": pictureRatio } as CSSProperties}>
           <button type="button" className="block w-full cursor-zoom-in select-text" tabIndex={-1} data-chat-image-preview aria-label={`${t("asset.openViewer")} · ${alt}`} onClick={() => {
             if (!window.getSelection()?.toString()) show();
           }}>
-            <Image ref={imageRef} alt={alt} className="chat-picture-image block max-h-[420px] w-full rounded-lg object-contain" src={url} unoptimized width={1024} height={1024} draggable={false} />
+            <Image key={url} ref={imageRef} alt={alt} className="chat-picture-image block h-full w-full rounded-lg object-contain" src={url} unoptimized width={1024} height={1024} draggable={false}
+              onLoad={({ currentTarget: { naturalWidth, naturalHeight } }) => {
+                if (naturalWidth && naturalHeight) setLoadedPicture({ url, ratio: naturalWidth / naturalHeight });
+              }} />
           </button>
           <div className="chat-picture-actions" data-chat-copy-ignore>
             <Button asChild size="icon-sm" variant="ghost" className="chat-picture-action">

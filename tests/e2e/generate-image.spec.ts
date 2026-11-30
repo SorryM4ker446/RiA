@@ -196,11 +196,15 @@ test("a picture in the conversation opens with one click or its button, Esc retu
   await figure.hover();
   await expect(openViewer).toBeVisible();
   await expect(copyImage).toBeVisible();
-  const [imageBox, buttonBox] = await Promise.all([image.boundingBox(), openViewer.boundingBox()]);
-  expect(buttonBox!.x).toBeGreaterThanOrEqual(imageBox!.x);
-  expect(buttonBox!.y).toBeGreaterThanOrEqual(imageBox!.y);
-  expect(buttonBox!.x + buttonBox!.width).toBeLessThanOrEqual(imageBox!.x + imageBox!.width);
-  expect(buttonBox!.y + buttonBox!.height).toBeLessThanOrEqual(imageBox!.y + imageBox!.height);
+  const toolbar = figure.locator(".chat-picture-actions");
+  await expect(toolbar).toHaveCSS("opacity", "1");
+  const [imageBox, toolbarBox] = await Promise.all([image.boundingBox(), toolbar.boundingBox()]);
+  // The fixture is square, so the element box and the painted image must both be square.
+  expect(imageBox!.width).toBeCloseTo(imageBox!.height, 0);
+  expect(toolbarBox!.x).toBeGreaterThanOrEqual(imageBox!.x);
+  expect(toolbarBox!.y).toBeGreaterThanOrEqual(imageBox!.y);
+  expect(toolbarBox!.x + toolbarBox!.width).toBeLessThanOrEqual(imageBox!.x + imageBox!.width);
+  expect(toolbarBox!.y + toolbarBox!.height).toBeLessThanOrEqual(imageBox!.y + imageBox!.height);
   const scroller = page.getByTestId("message-list");
   const scrolled = await scroller.evaluate(node => node.scrollTop);
   await expect(figure.getByRole("button", { name: "继续编辑", exact: true })).toHaveCount(0);
@@ -244,7 +248,6 @@ test("adding a picture to the next question grows the message box smoothly: the 
   const input = page.getByPlaceholder(/描述你想生成的图片/);
   const attachments = page.getByRole("list", { name: "已添加的附件" });
   // Its name changes while it works ("加入中..."), so use its place inside the corner toolbar.
-  await figure.hover();
   const actions = figure.locator(".chat-picture-actions").getByRole("button");
   const reuse = actions.nth(2);
   await expect(reuse).toHaveAttribute("aria-label", "继续编辑");
@@ -261,6 +264,14 @@ test("adding a picture to the next question grows the message box smoothly: the 
     // Where the reader is: how far the transcript is from its end, which stays the same as the box grows.
     return { bottom: Math.round(form.getBoundingClientRect().bottom), fromEnd: Math.round(list.scrollHeight - list.scrollTop - list.clientHeight) };
   });
+  const readAtBottom = async () => {
+    // Establish the reading position after the composer settles, before measuring any reuse layout changes.
+    await settleComposer();
+    await page.getByTestId("message-list").evaluate(node => node.scrollTo({ top: node.scrollHeight, behavior: "instant" }));
+    await expect(reuse).toBeInViewport({ ratio: 1 });
+    await expect.poll(async () => (await layout()).fromEnd).toBeLessThanOrEqual(2);
+    return layout();
+  };
   const watchStop = () => page.evaluate(() => {
     const seen = { stop: false };
     new MutationObserver(() => { if (document.querySelector('button[aria-label="停止"]')) seen.stop = true; }).observe(document.body, { subtree: true, childList: true, attributes: true });
@@ -276,12 +287,7 @@ test("adding a picture to the next question grows the message box smoothly: the 
   for (const draft of ["", "这张图里"]) {
     if (draft) { await attachments.getByRole("button", { name: "移除这张图片" }).click(); await expect(attachments).toHaveCount(0); }
     await input.fill(draft);
-    // Finish the previous resize before taking a reading position. Otherwise
-    // Playwright can scroll the moving reuse button into view during the click.
-    await settleComposer();
-    await expect(reuse).toBeInViewport({ ratio: 1 });
-    await expect.poll(async () => (await layout()).fromEnd).toBeLessThanOrEqual(2);
-    const before = await layout();
+    const before = await readAtBottom();
     await watchStop();
     await reuse.click();
     await expect(reuse).toHaveAttribute("aria-label", "加入中...");
@@ -301,9 +307,8 @@ test("adding a picture to the next question grows the message box smoothly: the 
     gate = new Promise<void>(resolve => { release = resolve; });
   }
   await attachments.getByRole("button", { name: "移除这张图片" }).click();
-  await settleComposer();
   fail = true;
-  const before = await layout();
+  const before = await readAtBottom();
   await reuse.click();
   release();
   await expect(page.getByRole("alert").filter({ hasText: "读取图片失败" }).first()).toBeVisible();

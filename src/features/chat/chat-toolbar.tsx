@@ -97,36 +97,41 @@ export function ChatHeader({
     // These controls depend on the conversation: its template and its memory switch. Until the list
     // says which conversation is open they hold back, then appear once in place.
     <div className="chat-header desktop-titlebar-interactive" data-waiting={awaitingConversation || undefined}>
-      <DropdownMenu modal={false} open={menuOpen} onOpenChange={setMenuOpen}>
-        <DropdownMenuTrigger asChild>
-          {/* Named for what it opens: a conversation may be called anything, including the name of another button. */}
-          <button ref={titleButton} type="button" className="chat-title" aria-label={tf("chat.header.menuLabel", { title: title ?? "" })}><span className="chat-title-text truncate">{title}</span><ChevronDown aria-hidden="true" /></button>
-        </DropdownMenuTrigger>
-        <DropdownMenuContent align="start" className="chat-header-menu">
-          {title ? <DropdownMenuLabel className="break-words text-popover-foreground">{title}</DropdownMenuLabel> : null}
-          <DropdownMenuLabel>{t("ui.assistants.assistantTemplates")}</DropdownMenuLabel>
-          <DropdownMenuRadioGroup value={snapshot?.templateId ?? ""} onValueChange={value => void applyAssistant(value || null)}>
-            <DropdownMenuRadioItem value="" disabled={choosing}>{t("ui.chat.chat-toolbar.generalAssistant")}</DropdownMenuRadioItem>
-            {snapshot && !currentTemplate ? <DropdownMenuRadioItem value={snapshot.templateId} disabled={choosing}>{templateName}</DropdownMenuRadioItem> : null}
-            {assistants.map(item => <DropdownMenuRadioItem key={item.id} value={item.id} disabled={choosing}>{item.builtin ? localizeMessage(item.config.name) : item.config.name}</DropdownMenuRadioItem>)}
-          </DropdownMenuRadioGroup>
-          {ownedByTask ? <p className="chat-header-menu-note">{t("chat.toolbar.taskGeneralAssistant")}</p> : null}
-          {snapshot ? <DropdownMenuItem onSelect={() => setDetailsOpen(true)}><Info aria-hidden="true" />{t("ui.assistants.template-details.templateDetails")}</DropdownMenuItem> : null}
-          {activeChat ? <>
+      <div className="chat-header-labels">
+        <DropdownMenu modal={false} open={menuOpen} onOpenChange={setMenuOpen}>
+          <DropdownMenuTrigger asChild>
+            {/* Named for what it opens: a conversation may be called anything, including the name of another button. */}
+            <button ref={titleButton} type="button" className="chat-title" aria-label={tf("chat.header.menuLabel", { title: title ?? "" })}>
+              <span className="chat-title-text truncate">{title}</span>
+              <ChevronDown className="chat-title-chevron" aria-hidden="true" />
+            </button>
+          </DropdownMenuTrigger>
+          <DropdownMenuContent align="start" className="chat-header-menu">
+            {title ? <DropdownMenuLabel className="break-words text-popover-foreground">{title}</DropdownMenuLabel> : null}
+            <DropdownMenuLabel>{t("ui.assistants.assistantTemplates")}</DropdownMenuLabel>
+            <DropdownMenuRadioGroup value={snapshot?.templateId ?? ""} onValueChange={value => void applyAssistant(value || null)}>
+              <DropdownMenuRadioItem value="" disabled={choosing}>{t("ui.chat.chat-toolbar.generalAssistant")}</DropdownMenuRadioItem>
+              {snapshot && !currentTemplate ? <DropdownMenuRadioItem value={snapshot.templateId} disabled={choosing}>{templateName}</DropdownMenuRadioItem> : null}
+              {assistants.map(item => <DropdownMenuRadioItem key={item.id} value={item.id} disabled={choosing}>{item.builtin ? localizeMessage(item.config.name) : item.config.name}</DropdownMenuRadioItem>)}
+            </DropdownMenuRadioGroup>
+            {ownedByTask ? <p className="chat-header-menu-note">{t("chat.toolbar.taskGeneralAssistant")}</p> : null}
+            {snapshot ? <DropdownMenuItem onSelect={() => setDetailsOpen(true)}><Info aria-hidden="true" />{t("ui.assistants.template-details.templateDetails")}</DropdownMenuItem> : null}
+            {activeChat ? <>
+              <DropdownMenuSeparator />
+              {/* Toggling keeps the menu open, so the switch is seen to move. */}
+              <DropdownMenuCheckboxItem ref={memoryItem} className="chat-memory-item" checked={!memoryOff} disabled={isPending}
+                onSelect={event => event.preventDefault()} onCheckedChange={on => setMemory(on !== true)}>
+                <Brain aria-hidden="true" />
+                <span className="chat-memory-item-text">{t("chat.memory.label")}<small>{t("chat.memory.scope")}</small></span>
+                <span className="ui-switch" data-state={memoryOff ? "unchecked" : "checked"} aria-hidden="true"><span className="ui-switch-thumb" /></span>
+              </DropdownMenuCheckboxItem>
+            </> : null}
             <DropdownMenuSeparator />
-            {/* Toggling keeps the menu open, so the switch is seen to move. */}
-            <DropdownMenuCheckboxItem ref={memoryItem} className="chat-memory-item" checked={!memoryOff} disabled={isPending}
-              onSelect={event => event.preventDefault()} onCheckedChange={on => setMemory(on !== true)}>
-              <Brain aria-hidden="true" />
-              <span className="chat-memory-item-text">{t("chat.memory.label")}<small>{t("chat.memory.scope")}</small></span>
-              <span className="ui-switch" data-state={memoryOff ? "unchecked" : "checked"} aria-hidden="true"><span className="ui-switch-thumb" /></span>
-            </DropdownMenuCheckboxItem>
-          </> : null}
-          <DropdownMenuSeparator />
-          <DropdownMenuItem asChild><Link href="/assistants"><LayoutTemplate aria-hidden="true" />{t("ui.chat.chat-toolbar.manageTemplates")}<ArrowUpRight aria-hidden="true" className="chat-header-menu-trailing" /></Link></DropdownMenuItem>
-        </DropdownMenuContent>
-      </DropdownMenu>
-      {templateName ? <span className="chat-header-meta">{templateName}</span> : null}
+            <DropdownMenuItem asChild><Link href="/assistants"><LayoutTemplate aria-hidden="true" />{t("ui.chat.chat-toolbar.manageTemplates")}<ArrowUpRight aria-hidden="true" className="chat-header-menu-trailing" /></Link></DropdownMenuItem>
+          </DropdownMenuContent>
+        </DropdownMenu>
+        {templateName ? <span className="chat-header-meta">{templateName}</span> : null}
+      </div>
       {memoryOff ? (
         <button type="button" className="chat-memory-off" aria-label={t("chat.memory.offTagLabel")} onClick={() => { focusMemory.current = true; setMenuOpen(true); }}>
           <BrainOff />{t("chat.memory.offTag")}

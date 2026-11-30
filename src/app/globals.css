@@ -651,7 +651,7 @@ button:not(:disabled), summary, [role="tab"] { cursor: pointer; }
 .workspace-shell[data-desktop="true"][data-chat-page="true"] .workspace-content { background: transparent; }
 .workspace-shell[data-desktop="true"][data-chat-page="true"] .workspace-main { background: hsl(var(--background) / .88); }
 .workspace-shell[data-desktop="true"] .chat-canvas { background: transparent; }
-.workspace-topbar { border-color: hsl(var(--border)); }
+.workspace-topbar { --topbar-leading-inset: 20px; padding-left: var(--topbar-leading-inset); border-color: hsl(var(--border)); }
 .workspace-shell .workspace-topbar, .workspace-shell .chat-rail { border-color: transparent; }
 .workspace-rail > div > .border-t, .conversation-rail-body > footer { border-color: transparent; }
 .workspace-rail { background: hsl(var(--rail-bg)); border-color: transparent; }
@@ -696,7 +696,7 @@ html[data-rail-dragging], html[data-rail-dragging] * { cursor: col-resize !impor
   html[data-rail-collapsed="true"] .workspace-rail-docked::after { opacity: 0; }
   html[data-rail-collapsed="true"] .workspace-rail-docked > .workspace-rail-inner { opacity: 0; translate: -16px 0; }
   html[data-rail-collapsed="true"]:not([data-rail-dragging]) .rail-resizer { display: none; }
-  html[data-rail-collapsed="true"] .workspace-main > .workspace-topbar { padding-left: 52px; }
+  html[data-rail-collapsed="true"] .workspace-main > .workspace-topbar { --topbar-leading-inset: 52px; }
   /* Folded, the title's hover pill keeps a little clear of the sidebar button instead of touching it. */
   html[data-rail-collapsed="true"] .chat-header { margin-left: -4px; }
   html:not([data-rail-collapsed="true"]) .rail-toggle { opacity: 0; visibility: hidden; pointer-events: none; }
@@ -707,7 +707,7 @@ html[data-rail-dragging], html[data-rail-dragging] * { cursor: col-resize !impor
   html:not([data-rail-pinned="true"]) .workspace-rail-docked::after { opacity: 0; }
   html:not([data-rail-pinned="true"]) .workspace-rail-docked > .workspace-rail-inner { opacity: 0; translate: -16px 0; }
   html:not([data-rail-pinned="true"]):not([data-rail-dragging]) .rail-resizer { display: none; }
-  html:not([data-rail-pinned="true"]) .workspace-main > .workspace-topbar { padding-left: 52px; }
+  html:not([data-rail-pinned="true"]) .workspace-main > .workspace-topbar { --topbar-leading-inset: 52px; }
   html:not([data-rail-pinned="true"]) .chat-header { margin-left: -4px; }
   html[data-rail-pinned="true"] .rail-toggle { opacity: 0; visibility: hidden; pointer-events: none; }
   html[data-rail-animating][data-rail-pinned="true"] .rail-toggle { transition: opacity var(--dur-fast) var(--ease-out), visibility var(--dur-fast) allow-discrete; }
@@ -966,21 +966,22 @@ body:has(.alert-dialog-content) :is(.dialog-overlay, .dialog-content)[data-state
 .conversation-editor { animation: content-in var(--dur-fast) var(--ease-out); }
 .chat-canvas { background: hsl(var(--background)); }
 /* Held back, not removed: hidden controls cannot be reached, and nothing moves when they appear. */
-.chat-header[data-waiting] > :not(.chat-title) { visibility: hidden; opacity: 0; }
+.chat-header[data-waiting] > :not(.chat-header-labels), .chat-header[data-waiting] .chat-header-meta { visibility: hidden; opacity: 0; }
 /* The conversation's heading in the window's top row. The title is the menu's trigger; beside it only what
    differs from the default. Fills are tints of the text colour, so they read on the translucent chat page. */
 /* Only as wide as what it holds: it opts out of the window's drag region, and stretched across the row it
    left the conversation's top bar impossible to drag the window by. */
 /* Align the whole header so the offset does not shrink the title's intrinsic width. */
-.chat-header { display: flex; width: fit-content; max-width: 100%; min-width: 0; align-items: center; gap: 8px; margin-left: -8px; }
-/* The title keeps room to be read (about seven characters) however narrow the row: what sits beside it gives way first. */
-.chat-title { display: inline-flex; flex: 0 1 auto; min-width: min(7.5em, 100%); max-width: min(28rem, 100%); align-items: center; gap: 4px; padding: 4px 6px 4px 8px; border-radius: var(--radius-control); font-size: 13px; font-weight: 600; letter-spacing: -0.006em; color: hsl(var(--foreground)); outline: none; }
+.chat-header { display: flex; width: max-content; max-width: 100%; min-width: 0; align-items: center; gap: 8px; margin-left: -8px; }
+.chat-header-labels { display: flex; min-width: 0; align-items: center; gap: 8px; }
+.chat-title { display: inline-flex; flex: 0 1 auto; min-width: 0; min-height: 28px; max-width: min(28rem, 100%); align-items: center; gap: 4px; padding: 4px 6px 4px 8px; border-radius: var(--radius-control); font-size: 13px; font-weight: 600; letter-spacing: -0.006em; color: hsl(var(--foreground)); outline: none; }
 .chat-title-text { min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
-.chat-title svg { width: 14px; height: 14px; flex-shrink: 0; color: hsl(var(--muted-foreground)); transition: rotate var(--dur-base) var(--ease-out); }
+.chat-title-chevron { width: 16px; height: 16px; flex-shrink: 0; color: hsl(var(--muted-foreground)); rotate: 0deg; transition: rotate var(--dur-base) var(--ease-out); }
 .chat-title:hover, .chat-title[data-state="open"] { background: hsl(var(--foreground) / .06); }
-.chat-title[data-state="open"] svg { rotate: 180deg; }
+.chat-title[data-state="open"] .chat-title-chevron { rotate: 180deg; }
 .chat-title:focus-visible, .chat-memory-off:focus-visible { outline: 2px solid hsl(var(--ring)); outline-offset: 1px; }
-.chat-header-meta { flex: 0 100 auto; min-width: 0; max-width: 12rem; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; font-size: 12px; color: hsl(var(--muted-foreground)); }
+/* Size long template names against the slot and leave room for the title trigger and gap. */
+.chat-header-meta { flex: 0 0 auto; min-width: 0; max-width: min(12rem, 60cqi, max(0px, calc(100% - 42px))); overflow: hidden; text-overflow: ellipsis; white-space: nowrap; font-size: 12px; color: hsl(var(--muted-foreground)); }
 /* Memory off: a small tag, readable at a glance; clicking it opens the menu on the memory switch. */
 .chat-memory-off { display: inline-flex; height: 20px; flex-shrink: 0; align-items: center; gap: 4px; padding: 0 7px 0 6px; border-radius: 999px; font-size: 11px; font-weight: 500; color: hsl(var(--muted-foreground)); background: hsl(var(--foreground) / .06); box-shadow: inset 0 0 0 1px hsl(var(--foreground) / .06); transition: background-color var(--dur-fast) var(--ease-out), color var(--dur-fast) var(--ease-out); }
 .chat-memory-off svg { width: 12px; height: 12px; }
@@ -1754,9 +1755,8 @@ article:focus-within .chat-assistant-actions .message-actions,
 .command-palette[data-pinned]:not(:focus-within, :hover) > * { opacity: .55; }
 /* The title-bar search: centred over the content column, quiet until pointed at. */
 .command-search { position: absolute; left: 50%; top: 50%; translate: -50% -50%; display: flex; width: min(22rem, 44%); height: 26px; align-items: center; justify-content: center; gap: 6px; border-radius: 7px; padding: 0 8px; font-size: 12px; color: hsl(var(--muted-foreground)); background: hsl(var(--foreground) / .04); box-shadow: inset 0 0 0 1px hsl(var(--foreground) / .06); cursor: pointer; transition: background-color var(--dur-fast) var(--ease-out), color var(--dur-fast) var(--ease-out); }
-/* The conversation's title ends before the search box centred in the same row, whichever inset the row has
-   (the margin covers the wider one, with the rail collapsed); without the box (narrow windows) it may use the row. */
-.workspace-topbar-slot { max-width: calc(50% - min(11rem, 22%) - 48px); }
+/* Leave a gap before the centered search box and reclaim space when the sidebar is visible. */
+.workspace-topbar-slot { container-type: inline-size; max-width: calc(50% - min(11rem, 22%) - var(--topbar-leading-inset) - 8px); }
 @media (max-width: 639px) { .workspace-topbar-slot { max-width: none; } }
 .command-search:hover { color: hsl(var(--foreground)); background: hsl(var(--foreground) / .07); }
 .command-search:focus-visible { outline: none; box-shadow: inset 0 0 0 1px hsl(var(--ring)), 0 0 0 3px hsl(var(--ring) / .2); }
@@ -1803,7 +1803,7 @@ article:focus-within .chat-assistant-actions .message-actions,
      usually has the history within a few frames, and a placeholder painted for those frames and
      then replaced reads as a flicker. It keeps its space throughout, so nothing moves either way. */
   .chat-transcript-skeleton { animation: content-in var(--dur-base) var(--ease-out) var(--delay-placeholder) both; }
-  .chat-header > :not(.chat-title) { transition: opacity var(--dur-base) var(--ease-out); }
+  .chat-header > :not(.chat-header-labels), .chat-header-meta { transition: opacity var(--dur-base) var(--ease-out); }
   .chat-welcome > * { animation: panel-in-up var(--dur-slow) var(--ease-out) both; }
   .chat-welcome > :nth-child(2) { animation-delay: calc(var(--stagger-step) * 1.5); }
   dialog { transition: opacity var(--dur-fast) var(--ease-out), transform var(--dur-base) var(--ease-out); opacity: 0; transform: translateY(8px) scale(.99); }
@@ -1846,7 +1846,7 @@ article:focus-within .chat-assistant-actions .message-actions,
 }
 @media (hover: none) { .conversation-actions, .task-delete { opacity: 1; } }
 @media (prefers-reduced-motion: reduce) {
-  .approval-details, .reveal { transition: none; }
+  .approval-details, .reveal, .chat-title-chevron { transition: none; }
   .workspace-sidebar-body, .workspace-sidebar-header, .workspace-navigation, .workspace-nav-link { transition: none; }
   .workspace-content { scroll-behavior: auto; }
   .sheet-overlay, .sheet-content, .dialog-overlay, .dialog-content, .ui-select-content, .ui-tabs-content, .run-records > :not(summary) { animation: none; }
@@ -2048,8 +2048,10 @@ html:not(.dark) :is(.workspace-nav-link[aria-current="page"], .sidebar-chat-row[
 @media (prefers-reduced-motion: reduce) { .image-viewer-overlay { animation: none; } }
 
 /* A picture being made holds the room the picture will take (square, as tall as it will be at most), so it lands in place. */
-.chat-picture-pending { display: flex; width: 100%; aspect-ratio: 1; max-height: 420px; align-items: center; justify-content: center; gap: 8px; border-radius: var(--radius-card); background: hsl(var(--muted) / .6); color: hsl(var(--muted-foreground)); font-size: 13px; }
-.chat-picture-frame { position: relative; width: 100%; overflow: hidden; border-radius: var(--radius-card); }
+.chat-picture { --chat-picture-max-height: 420px; }
+.chat-picture-pending { display: flex; width: min(100%, var(--chat-picture-max-height)); aspect-ratio: 1; align-items: center; justify-content: center; gap: 8px; border-radius: var(--radius-card); background: hsl(var(--muted) / .6); color: hsl(var(--muted-foreground)); font-size: 13px; }
+.chat-picture-frame { position: relative; width: min(100%, calc(var(--chat-picture-max-height) * var(--chat-picture-ratio))); }
+.chat-picture-frame > [data-chat-image-preview] { aspect-ratio: var(--chat-picture-ratio); }
 .chat-picture-actions { position: absolute; bottom: 8px; right: 8px; z-index: 2; display: inline-flex; align-items: center; gap: 2px; padding: 3px; border-radius: var(--radius-control); background: hsl(var(--popover) / .84); color: hsl(var(--popover-foreground)); box-shadow: 0 0 0 1px hsl(var(--border) / .75), 0 6px 20px -6px hsl(var(--shadow) / .38); backdrop-filter: blur(12px) saturate(1.3); opacity: 0; transform: translateY(2px); transition: opacity var(--dur-fast) var(--ease-out), transform var(--dur-fast) var(--ease-out); }
 .chat-picture-frame:hover .chat-picture-actions, .chat-picture-frame:focus-within .chat-picture-actions { opacity: 1; transform: none; }
 .chat-picture-action { width: 28px; height: 28px; border-radius: var(--radius-inner); color: hsl(var(--popover-foreground)); }
