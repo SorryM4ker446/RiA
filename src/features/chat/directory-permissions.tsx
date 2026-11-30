@@ -27,9 +27,8 @@ export async function fetchGrants(): Promise<WorkspaceGrant[] | null> {
  * The conversation's workspace, and the folders it is chosen from.
  *
  * Authorizing a folder (工作区权限) is a standing, machine-wide permission to
- * read, write and run commands there; choosing one here says which single
- * authorized folder this conversation works in, and the conversation's approval
- * rule says what waits for the user. The choice can change between turns but
+ * read, write and run commands there. Choose one for the conversation. Its
+ * approval rule says what waits for the user. The choice can change between turns but
  * not while a reply is generating, and the server restates it to the model on
  * every request. The folders are managed from the same menu.
  */
@@ -45,6 +44,7 @@ export function DirectoryPermissions({ workspaceGrantId, locked, saving, onSelec
   const [grants, setGrants] = useState<WorkspaceGrant[]>([]);
   const [managing, setManaging] = useState(false);
   const loadRequest = useRef(0);
+  const picker = useRef<HTMLButtonElement>(null);
   // Only the latest read is shown; a failed one keeps the folders already listed.
   const load = useCallback(async () => {
     const request = ++loadRequest.current;
@@ -71,7 +71,7 @@ export function DirectoryPermissions({ workspaceGrantId, locked, saving, onSelec
 
   return <>
     <DropdownMenu onOpenChange={open => { if (open) void load(); }}>
-      <DropdownMenuTrigger asChild>
+      <DropdownMenuTrigger asChild ref={picker}>
         <Button size="sm" variant="ghost" className="chat-workspace-picker max-w-[7.5rem] sm:max-w-[14rem]" data-selected={Boolean(selected) || undefined} disabled={locked}
           aria-label={tf("ui.chat.workspace.current", { v0: name })} title={locked ? t("ui.chat.workspace.lockedWhileGenerating") : selected?.realPath ?? t("ui.chat.workspace.choose")}>
           <Folder aria-hidden="true" data-icon="inline-start" />
@@ -100,7 +100,7 @@ export function DirectoryPermissions({ workspaceGrantId, locked, saving, onSelec
     </DropdownMenu>
     <Sheet open={managing} onOpenChange={setManaging}>
       <SheetContent side="right" className="directory-permissions-sheet flex flex-col gap-5 p-5 sm:p-6" closeLabel={t("ui.chat.directory-permissions.closeFilePermissions")}
-        onCloseAutoFocus={event => { event.preventDefault(); document.querySelector<HTMLElement>(".chat-workspace-picker")?.focus(); }}>
+        onCloseAutoFocus={event => { event.preventDefault(); picker.current?.focus(); }}>
         <header className="flex flex-col gap-2 pr-7">
           <SheetTitle>{t("ui.settings.filePermissions")}</SheetTitle>
           <SheetDescription>{t("ui.chat.directory-permissions.manageLocalDirectoriesAvailableToAll")}</SheetDescription>

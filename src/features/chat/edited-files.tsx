@@ -250,6 +250,8 @@ export function EditedFiles({ parts, chatId = null, runIds = [] }: { parts: read
           const key = `${file.grantId}:${file.cwd}:${file.path}`;
           const filename = nameOf(file.path);
           const directory = file.path.includes("/") ? file.path.slice(0, file.path.lastIndexOf("/")) : "";
+          const separator = file.cwd.includes("\\") ? "\\" : "/";
+          const parent = file.external ? (directory ? `${file.cwd.replace(/[\\/]+$/, "")}${separator}${directory.replaceAll("/", separator)}` : file.cwd) : directory;
           const Icon = /\.(md|txt|csv|json)$/i.test(filename) ? FileText : FileCode2;
           const state = stateOf(file);
           const undone = !!state?.undone;
@@ -262,15 +264,16 @@ export function EditedFiles({ parts, chatId = null, runIds = [] }: { parts: read
             : null;
           const blocked = !menu && state && !undone ? blockedLine(state) : null;
           return <li key={key} className="edited-files-row" data-undone={undone ? "" : undefined}>
-            <Button type="button" variant="ghost" className="h-auto min-w-0 flex-1 justify-start gap-2 px-2 py-2" disabled={!canOpen || !(undone ? file.before : file.after) || opening !== null} aria-label={tf("ui.chat.edited-files.openFile", { v0: file.path })} title={`${file.cwd}/${file.path} · ${canOpen ? t("ui.chat.edited-files.openInDefaultApplication") : t("ui.chat.edited-files.openInDesktopApp")}`} onClick={() => void open(file)}>
+            <Button type="button" variant="ghost" className="h-auto min-w-0 flex-1 justify-start gap-2 px-2 py-2" disabled={!canOpen || !(undone ? file.before : file.after) || opening !== null} aria-label={tf("ui.chat.edited-files.openFile", { v0: file.external ? `${parent.replace(/[\\/]+$/, "")}${separator}${filename}` : file.path })} title={`${file.cwd}/${file.path} · ${canOpen ? t("ui.chat.edited-files.openInDefaultApplication") : t("ui.chat.edited-files.openInDesktopApp")}`} onClick={() => void open(file)}>
               <Icon data-icon="inline-start" />
               <span className="flex min-w-0 flex-1 flex-col items-start gap-0.5 text-left">
                 <span className="flex w-full min-w-0 items-center gap-2">
                   <span className={cn("truncate font-medium", undone && "text-muted-foreground")}>{filename}</span>
+                  {file.external ? <Badge variant="secondary" className="shrink-0">{t("ui.chat.edited-files.outsideWorkspace")}</Badge> : null}
                   {undone ? <Badge variant="secondary">{t("ui.chat.edited-files.undoneBadge")}</Badge>
                     : <Badge variant={file.kind === "created" ? "success" : file.kind === "deleted" ? "danger" : "outline"}>{labels()[file.kind]}</Badge>}
                 </span>
-                <span className="max-w-full truncate text-xs font-normal text-muted-foreground">{directory ? `${directory} · ` : ""}{undone ? t("ui.chat.edited-files.undoneMeta") : describe(file)}</span>
+                <span className={cn("max-w-full text-xs font-normal text-muted-foreground", file.external ? "break-all whitespace-normal" : "truncate")}>{parent ? `${parent} · ` : ""}{undone ? t("ui.chat.edited-files.undoneMeta") : describe(file)}</span>
               </span>
               {opening === refKey(file) || rowBusy ? <Spinner data-icon="inline-end" /> : (undone ? file.before : file.after) && canOpen ? <ExternalLink data-icon="inline-end" /> : null}
             </Button>

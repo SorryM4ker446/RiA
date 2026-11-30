@@ -44,6 +44,8 @@ function ApprovalRequest({ part, count, disabled: busyElsewhere, modelCannotCont
   // still be given up without the model, or the model changed so the request can be answered.
   const disabled = busyElsewhere;
   const terminal = part.type === "tool-runTerminalCommand";
+  const externalRead = part.type === "tool-readExternalProjectFile";
+  const externalEdit = part.type === "tool-editExternalProjectFile";
   const entry = part.type === "tool-saveKnowledgeEntry" ? part.input as { key?: unknown; value?: unknown; binding?: { replaces?: { value?: unknown } | null; stale?: unknown } } | undefined : undefined;
   // The server found the entry this would replace; its text is what the user is agreeing to lose.
   const replaced = typeof entry?.binding?.replaces?.value === "string" ? entry.binding.replaces.value : null;
@@ -51,16 +53,18 @@ function ApprovalRequest({ part, count, disabled: busyElsewhere, modelCannotCont
   const picture = part.type === "tool-generateImage" ? part.input as { prompt?: unknown; referenceImages?: unknown; aspectRatio?: unknown } | undefined : undefined;
   const pictureReferences = Array.isArray(picture?.referenceImages) ? picture.referenceImages.filter((id): id is string => typeof id === "string" && ASSET_ID_PATTERN.test(id)) : [];
   // A terminal command, an entry's text being replaced, or a picture's description is what is being approved, so it is shown from the start.
-  const [detailsState, setDetailsState] = useState<"unopened" | "open" | "closed">(terminal || replaced !== null || picture ? "open" : "unopened");
+  const [detailsState, setDetailsState] = useState<"unopened" | "open" | "closed">(terminal || externalEdit || replaced !== null || picture ? "open" : "unopened");
   const expanded = detailsState === "open";
   const [submitting, setSubmitting] = useState(false);
   const [error, setError] = useState<string | null>(null);
   const detailsId = useId();
   const busy = useRef(false);
   const approval = "approval" in part ? part.approval : undefined;
-  const input = part.input as { command?: unknown; timeoutSeconds?: unknown; runInBackground?: unknown; autoReview?: { reason?: unknown }; binding?: { cwd?: unknown; path?: unknown; diff?: unknown; added?: unknown; removed?: unknown; stale?: unknown }; arguments?: unknown } | undefined;
+  const input = part.input as { command?: unknown; path?: unknown; reason?: unknown; timeoutSeconds?: unknown; runInBackground?: unknown; autoReview?: { reason?: unknown }; binding?: { absolutePath?: unknown; cwd?: unknown; path?: unknown; diff?: unknown; added?: unknown; removed?: unknown; stale?: unknown }; arguments?: unknown } | undefined;
+  const externalPath = input?.binding?.absolutePath ?? input?.path;
+  const externalTitle = externalRead ? t("ui.chat.externalFile.read") : externalEdit ? t("ui.chat.externalFile.edit") : undefined;
   // An edit is approved by the diff the server computed from the file, never by its raw arguments.
-  const edit = part.type === "tool-editProjectFile" && typeof input?.binding?.diff === "string" ? input.binding as { path?: unknown; diff: string; added?: unknown; removed?: unknown; stale?: unknown } : null;
+  const edit = (externalEdit || part.type === "tool-editProjectFile") && typeof input?.binding?.diff === "string" ? input.binding as { cwd?: unknown; path?: unknown; diff: string; added?: unknown; removed?: unknown; stale?: unknown } : null;
   const entryText = typeof entry?.value === "string" ? entry.value : "";
   const command = detailsState === "unopened" ? "" : terminal && typeof input?.command === "string" ? input.command : edit ? edit.diff
     : picture ? String(picture.prompt ?? "")
@@ -81,12 +85,15 @@ function ApprovalRequest({ part, count, disabled: busyElsewhere, modelCannotCont
   return <Card id="chat-approval-card" role="region" aria-label={t("ui.chat.approval-dock.actionApproval")} tabIndex={-1} className="approval-card mx-auto w-full max-w-[42rem] shrink-0">
     <CardHeader className="flex-row items-center gap-2 px-3 py-2">
       <div className="flex min-w-0 flex-1 flex-col gap-1">
-        <div className="flex min-w-0 items-center gap-2"><Badge variant="warning">{t("ui.chat.approval-dock.pendingApproval")}</Badge><CardTitle className="min-w-0 truncate text-sm">{localizeMessage(part.title ?? (terminal ? t("ui.chat.approval-dock.runTerminalCommand") : part.type.replace(/^tool-/, "")))}</CardTitle></div>
+        <div className="flex min-w-0 items-center gap-2"><Badge variant="warning">{t("ui.chat.approval-dock.pendingApproval")}</Badge><CardTitle className="min-w-0 truncate text-sm">{externalTitle ?? localizeMessage(part.title ?? (terminal ? t("ui.chat.approval-dock.runTerminalCommand") : part.type.replace(/^tool-/, "")))}</CardTitle></div>
         <CardDescription role="status" className="sr-only">{t("chat.messages.approvalPending")}</CardDescription>
+        {externalTitle && typeof externalPath === "string" ? <p className="select-text break-all font-mono text-xs">{externalPath}</p> : null}
+        {externalTitle && typeof input?.reason === "string" ? <p className="break-words text-xs text-muted-foreground">{input.reason}</p> : null}
         {terminal ? <p className="truncate text-xs text-muted-foreground" title={typeof input?.binding?.cwd === "string" ? input.binding.cwd : undefined}>{t("ui.chat.approval-dock.workingDirectory")}{typeof input?.binding?.cwd === "string" ? input.binding.cwd : t("ui.chat.approval-dock.waitingForDirectoryValidation")}{input?.runInBackground === true ? ` · ${t("ui.chat.terminal-result.background")}` : ""}{terminalLimitLabel(input?.timeoutSeconds) ? ` · ${terminalLimitLabel(input?.timeoutSeconds)}` : ""}</p> : null}
         {input?.autoReview ? <p className="text-xs text-muted-foreground">{typeof input.autoReview.reason === "string" && input.autoReview.reason.trim()
           ? tf("ui.chat.approval-dock.autoReviewAsked", { reason: input.autoReview.reason.trim() }) : t("ui.chat.approval-dock.autoReviewFailed")}</p> : null}
-        {edit ? <p className="truncate text-xs text-muted-foreground" title={String(edit.path ?? "")}>{t("ui.chat.approval-dock.file")}{String(edit.path ?? "")} {tf("ui.chat.approval-dock.changeCounts", { added: Number(edit.added ?? 0), removed: Number(edit.removed ?? 0) })}</p> : null}
+        {edit && !externalEdit && typeof edit.cwd === "string" ? <p className="truncate text-xs text-muted-foreground" title={edit.cwd}>{t("ui.chat.approval-dock.workingDirectory")}{edit.cwd}</p> : null}
+        {edit ? <p className="truncate text-xs text-muted-foreground" title={typeof edit.path === "string" ? edit.path : undefined}>{externalEdit ? null : `${t("ui.chat.approval-dock.file")}${String(edit.path ?? "")} `}{tf("ui.chat.approval-dock.changeCounts", { added: Number(edit.added ?? 0), removed: Number(edit.removed ?? 0) })}</p> : null}
         {edit?.stale ? <p role="alert" className="text-xs text-destructive">{t("ui.chat.approval-dock.staleEdit")}</p> : null}
         {entry ? <p className="truncate text-xs text-muted-foreground" title={String(entry.key ?? "")}>{t(replaced !== null ? "ui.chat.approval-dock.replacesEntry" : "ui.chat.approval-dock.newEntry")}{String(entry.key ?? "")}</p> : null}
         {entry?.binding?.stale ? <p role="alert" className="text-xs text-destructive">{t("ui.chat.approval-dock.staleEntry")}</p> : null}
@@ -120,7 +127,7 @@ function ApprovalRequest({ part, count, disabled: busyElsewhere, modelCannotCont
     {modelCannotContinue ? <p role="status" className="px-3 pb-1 text-xs text-muted-foreground">{t("chat.approval.modelCannotContinue")}</p> : null}
     {error ? <p role="alert" className="px-3 pb-1 text-xs text-destructive">{localizeMessage(error)}</p> : null}
     <CardFooter className="flex-wrap gap-1 px-2 pb-1 pt-0">
-      <Button size="sm" variant="ghost" aria-controls={detailsId} aria-expanded={expanded} onClick={() => setDetailsState(value => value === "open" ? "closed" : "open")}><ChevronDown data-icon="inline-start" className={cn("transition-transform duration-[--dur-fast] motion-reduce:transition-none", expanded && "rotate-180")} />{expanded ? t("ui.chat.approval-dock.collapseDetails") : t("media.viewDetails")}</Button>
+      {externalRead ? null : <Button size="sm" variant="ghost" aria-controls={detailsId} aria-expanded={expanded} onClick={() => setDetailsState(value => value === "open" ? "closed" : "open")}><ChevronDown data-icon="inline-start" className={cn("transition-transform duration-[--dur-fast] motion-reduce:transition-none", expanded && "rotate-180")} />{expanded ? t("ui.chat.approval-dock.collapseDetails") : t("media.viewDetails")}</Button>}
       {count > 1 ? <span className="text-xs text-muted-foreground">{tf("ui.chat.approval-dock.more", { count: count - 1 })}</span> : null}
       <Button size="sm" variant="ghost" className="ml-auto" onClick={onDetails}>{t("ui.chat.approval-dock.executionDetails")}</Button>
     </CardFooter>

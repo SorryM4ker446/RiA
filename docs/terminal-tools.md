@@ -1,6 +1,6 @@
 # Desktop terminal tool
 
-RiA provides one general terminal tool, `runTerminalCommand`, for non-interactive Windows PowerShell commands. It replaces the separate directory-listing, file-reading and new-file tools. The model receives the ID and canonical path of the conversation's selected workspace and chooses commands for the user request. File creation, reading, editing, search, copying, moving, renaming, deletion and installed development tools are examples, not an operation allowlist.
+RiA provides `runTerminalCommand` for non-interactive Windows PowerShell and dedicated tools for reading and editing project text. The model receives the ID and canonical path of the conversation's primary workspace and chooses tools for the request. PowerShell supports file operations and installed development tools subject to the conversation's approval rule and the Windows user's permissions.
 It uses the same tool registry, assistant tool restrictions, approval workflow
 and execution records as other chat tools. It is unavailable in the web runtime.
 
@@ -84,7 +84,7 @@ from the user's messages, or cannot be told. A reply that is not one of those tw
 answers, or a failed call, waits for the user; Auto can only save an approval,
 never remove one.
 
-Commands that only read skip the review: every step of the command (split at `;`,
+Commands that only read skip the review when every step of the command (split at `;`,
 `|` and line breaks) starts with a reading cmdlet such as `Get-ChildItem`,
 `Get-Content`, `Select-String`, `Test-Path` or `Get-Command`, or with `git status`,
 `log`, `diff`, `show`, `rev-parse`, `ls-files`, `blame`, `shortlog` or `describe`,
@@ -160,16 +160,16 @@ holds the choice. The choice is stored with the conversation
 next message. It cannot change while a reply is generating, and sending waits
 for a switch in progress.
 
-The terminal and project-file tools are told only the selected workspace, never
-other granted folders. Every request also restates the current workspace to the
-model with the latest user message, noting that earlier tool calls in other
-folders are history after a switch. Without a selection the model is told no
-workspace is selected and that the user must choose one.
+The selected workspace supplies project instructions and the folder for commands
+and project-file operations. Every request restates it to the model
+with the latest user message. Earlier tool calls in other folders are historical
+evidence after a switch. Without a selection, the model asks the user to choose a workspace.
 
-Execution reads the conversation's workspace when each folder tool call runs. A
-call for any other folder is refused without asking for approval, and an
-approval given before a switch is refused rather than running in the previous
-folder; the model is told to retry in the current workspace. Withdrawing a grant
+Execution checks the selected workspace before preparing an edit or command and
+again before running it. An approval stays bound to its original directory, grant
+revision and command or diff. If the folder falls out of scope, the action is
+refused before the approval is claimed. Choose the folder again or reject the
+pending action and send a fresh request. Withdrawing a grant
 clears it as the workspace of every conversation that selected it. Like grants,
 the selection is machine-local: workspace backups omit it and conversations
 restored from a backup have none. Conversations from before this change start
@@ -181,18 +181,29 @@ Granting a folder is what lets commands run in it; choosing it as a conversation
 workspace is what lets that conversation use it, and the conversation's approval
 rule decides what waits for you. Commands run as the current Windows user. The working directory is **not a filesystem or network sandbox**;
 a command can access files outside it or start programs. There is no file-extension or fixed-operation allowlist for PowerShell. Do not put credentials into commands.
-The child receives an allowlist of OS environment variables, excluding RiA's
-API keys, database configuration and local service credentials. This does not
-prevent a command from reading files or other resources available to the user.
+The terminal prepares an environment at each command launch. It combines active
+Windows user and system paths with development-specific paths RiA inherited and
+uses PowerShell to identify the effective executable for recognized tools. An
+existing project `.venv` can supply Python. For tools missing from `PATH`, it
+checks known installation locations. Initialization, installation and machine
+configuration changes are separate actions.
 
-Executable discovery inherits `PATH`/`PATHEXT`, together with development-tool
-locations such as `GOROOT`, `GOPATH`, `NODE_PATH`, NVM, Python and virtual-environment
-paths, Java, .NET and Rust locations. Installed `python`, `go`, `node`, package
-managers and other commands can be discovered with `Get-Command` or `where.exe`.
-RiA does not install missing runtimes automatically. Restart RiA after changing
-system environment variables so its inherited environment reflects those changes.
-The service's `NODE_ENV=production`, `NODE_OPTIONS` and Electron Node-mode flags
-are not imposed on developer commands.
+RiA reads eligible Windows system environment variables at each launch, so a
+script can use them even when its invocation does not mention their names. It
+also looks up variables referenced by the command or declared in a public
+workspace template such as `.env.example`. A Windows user setting takes priority
+over the matching system value. The launch environment can override the standard
+runtime configuration, including MSVC `INCLUDE`, `LIB` and `LIBPATH`. RiA resolves
+references in expandable registry values against eligible settings and leaves
+plain registry strings literal. RiA reads current Windows settings on the next
+command and preserves launch-only paths until the app is restarted. A running
+background command keeps the environment it started
+with. The command can override values in its own PowerShell process.
+
+Variable values go directly to the command process. RiA service configuration,
+provider credentials and variables with sensitive names are
+excluded. A command can still read resources available to the Windows user and
+anything it explicitly prints becomes terminal output.
 
 Each command starts a fresh Windows PowerShell process without a profile or
 interactive input. Shell variables and current-directory changes do not persist
@@ -256,27 +267,37 @@ the capture. Compared with a real model on a test log whose one failure sat in t
 16 KiB found the failure every time with about a quarter of the input, while 64 KiB hid the
 gap and the model reported no failure. Earlier results are replayed to the model the same way.
 
-A zero exit code records that the process exited normally. For a completed command whose
-model-facing output had gaps, RiA checks whether the preview already contains a recognized
-test or build success summary at its end. A later explicit verification can also establish
-the result after abbreviated output from earlier commands. If the preview lacks that evidence,
-RiA requires a recognized outcome and coverage of the finalized log from both non-empty streams.
-Filtered searches are useful leads and an empty result leaves the outcome unverified.
-When the evidence is insufficient, the answer says so and the run does not record success.
-Retrieved diagnostic matches can still appear beside that status. Commands with custom
-output can remain unverified even after a complete read if their output has no recognized outcome.
-Codex's execution result keeps the process status separate from bounded output. Claude Code
-exposes a `Stop` hook for projects that want a completion check. RiA applies its evidence
-check in the chat stream and reports what it could verify within the current turn.
-[Codex execution result](https://github.com/openai/codex/blob/main/codex-rs/core/src/tools/context.rs) · [Claude Code Stop hooks](https://code.claude.com/docs/en/hooks#stop-decision-control)
+A zero exit code records that the process exited normally. RiA ties process status, output,
+and the log to the same command ID. The answer uses the evidence that covers the requested
+result. A direct build can provide a `buildSummary` for supported Maven, Gradle, Ant, Cargo,
+and .NET output. A `testSummary` can report pytest, unittest, Node test, Jest, Vitest,
+Playwright, Cargo, CTest, VSTest, or Maven Surefire counts, or a Go single-package status.
+These summaries carry the runner, stream, line, and scope through context excerpting.
+
+For an export, an untruncated `readProjectFile` result can verify the contents of a single
+observed output file with a matching version in the same workspace, including its CSV records.
+For an ordinary command or a result that needs more evidence, read the end of the saved log,
+a specific line range, or search for a diagnostic. Partial reads can establish individual
+facts with their line numbers. An overall conclusion that depends on omitted output needs
+additional coverage. Compacted log excerpts preserve selected lines and cannot establish
+coverage for the rest of the log. An unresolved result remains visible as unverified.
+A recognized failure from an invoked runner takes precedence over exit code zero.
+Text printed by ordinary commands, such as a historical report, remains output to interpret.
+For Node test, pytest, unittest, Go, Cargo and Playwright, a quoted failure in a
+test's own output is interpreted in context alongside the runner's result.
+
+Codex includes process state alongside its bounded output. Claude Code can save large shell
+output to a file and return a preview and path. RiA uses the same principles with numbered
+log reads and its chat completion check.
+[Codex execution output](https://github.com/openai/codex/blob/main/codex-rs/core/src/tools/context.rs) · [Claude Code shell output limit](https://code.claude.com/docs/en/env-vars)
 
 When output exceeds what the model is sent (16 KiB), its complete stdout and stderr are also saved as
 a terminal log in the cache folder (`terminal-logs/<command id>`, beside the local database unless a cache folder was chosen; see [Data and cache location](data-location.md)), and the
 result carries a `log` reference with byte counts and `complete`. The
-`readTerminalLog` tool, available wherever `runTerminalCommand` is, reads a log
-by 1-based line range (up to 400 lines and 48 KiB per call, continuing at
-`nextLine`) or lists matching lines for a case-insensitive search (as many as
-`lineCount` asks for, at most 50, with `nextLine` at the next match). History
+`readTerminalLog` tool, available wherever `runTerminalCommand` is, reads a 1-based
+line range or, with `tail: true`, the last saved lines. Both reads return up to 400 lines
+and 48 KiB per call. Case-insensitive searches return up to 50 matching lines. Page and
+search reads continue at `nextLine` when present. History
 records and summaries keep the reference, so later steps and requests can read
 the omitted middle. Logs are bounded to 64 MiB per command and 512 MiB in total;
 beyond either, or on a write failure such as a full disk, a log is marked
@@ -298,8 +319,11 @@ This is process cleanup, not a security sandbox; processes created indirectly by
 external services are outside that ordinary descendant relationship.
 
 Live session records are process-local, limited to 24 and retained for up to
-30 minutes after completion. After restart the chat's persisted result remains
-readable; interrupted commands never resume automatically. Restoring a portable
+30 minutes after completion. After restart, RiA can recover the final result
+of a background command from its durable record, including when the command
+ended after the chat turn. A launch without a saved result is marked as having
+an unknown outcome. Use **Continue this execution** in [execution records](execution-history.md#chat-tool-details)
+to resume the original task after other turns. Restoring a portable
 backup revokes directory permissions, including terminal permission, so old
 approvals cannot execute against restored grants.
 
@@ -343,6 +367,36 @@ terminal itself can reach them. Binary, UTF-16, non-UTF-8 and files over 8 MiB
 are refused with a pointer to the terminal. Rename, move, delete and running
 programs stay with `runTerminalCommand`. Exact edits appear in the files-changed
 summary and execution records with their diff.
+
+### Files outside the workspace
+
+When a task needs an existing local UTF-8 file outside its workspace, describe it
+in the chat, for example “Add the date to the title of the meeting notes on my
+Desktop.” RiA can search by filename in Desktop, Documents, Downloads or a local
+directory named by its exact path. The search looks only at directory entries and
+returns matching names and paths. When several files match, choose which one to
+use. If the scope is too large, give a more specific filename or location.
+
+You can also paste the absolute path or use **Choose a local file path** in the
+desktop composer to put that path in your draft. The task uses `readExternalProjectFile`
+to ask to read the file and `editExternalProjectFile` to ask to apply a specific
+diff. Both use the chat approval card, including in Full Access mode. Read
+approval applies to the displayed file version and the edit approval shows the
+full path and diff. After the decision, RiA continues the same task.
+
+RiA matches the decision to the conversation, tool call, workspace permission
+and file version. A pending request can be resumed after refreshing or restarting
+the app. If the file or workspace changes, reject the stale request and review a
+fresh one. External edits and their undo and redo respect the file's read-only
+attribute. When replacing an existing Windows file, RiA preserves its owner,
+group, access rules, mandatory integrity label and named data streams. If it
+cannot verify that the replacement preserves them, it leaves the edit unapplied.
+If recording the change fails after publication and the file has changed again,
+RiA leaves the latest file in place and retains the prior copy beside it.
+The files-changed list shows the external label and parent directory.
+Undo and redo also check the recorded content version. This workflow covers existing
+files individually. It keeps the selected workspace and its project instructions
+for the task. PowerShell continues to use the authority of the Windows user.
 
 ## Files changed by a reply
 

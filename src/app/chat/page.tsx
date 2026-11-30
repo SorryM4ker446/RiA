@@ -118,6 +118,8 @@ export default function ChatPage() {
                     onOpenChange={open => setExecutionPanel(previous => open && chat.activeChatId ? { chatId: chat.activeChatId, ...(previous?.chatId === chat.activeChatId ? { messageId: previous.messageId } : {}) } : null)}
                     activeChatId={chat.confirmedChatId}
                     refreshKey={chat.messages.length}
+                    canResume={chat.canResumeExecution}
+                    onResume={runId => void chat.resumeExecution(runId)}
                   />
                 </div>
               </div>

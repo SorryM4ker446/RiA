@@ -1,6 +1,7 @@
 import { Chat } from "@ai-sdk/react";
 import { lastAssistantMessageIsCompleteWithApprovalResponses, type ChatTransport, type UIMessage } from "ai";
 import { chatApi } from "@/features/chat/api-client";
+import { isApprovalRetained } from "@/lib/api-error-message";
 import { clearChatDraft, readChatDraft, writeChatDraft } from "@/features/chat/draft";
 import { mapStoredMessagesToUI, type TurnNotice, type UploadableFilePart } from "@/features/chat/page-utils";
 
@@ -159,6 +160,9 @@ export class ConversationSession {
         reconnectToStream: request => { reading(null, null); return transport.reconnectToStream(request); },
       },
       sendAutomaticallyWhen: lastAssistantMessageIsCompleteWithApprovalResponses,
+      onError: error => {
+        if (isApprovalRetained(error.message)) void this.loadHistory({ quiet: true });
+      },
       onData: part => {
         if (part.type === "data-turn-identity" && typeof part.data === "string") this.turnId = part.data;
         if (part.type === "data-turn-status") this.noteNotice(part.data as TurnNotice | { state: "running" });

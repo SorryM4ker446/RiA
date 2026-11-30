@@ -66,12 +66,22 @@ unknown outcome and may already have changed state. Older interruption records
 without that distinction are treated as unknown. Approval requests already
 saved in a conversation remain available through the usual approval flow.
 
-The first follow-up in the same conversation that continues the interrupted
-task can use recent saved steps and result excerpts in its first model request.
-RiA skips results already in the model's history and includes workspace evidence
-only for the currently authorized folder. The model can use the recorded results
-and verify unknown outcomes before taking further action. A restart never
-replays a command or transfers its approval to a new call.
+The first follow-up in the same conversation can use recent saved steps and
+result excerpts in its first model request. To return to that task after other
+messages, open **Execution records**, expand the original entry, and select
+**Continue this execution**. It sends a new chat message linked to that run ID.
+RiA checks that the record belongs to the conversation and that its workspace
+evidence is still authorized. Results already available in the selected run's
+reply are reused. The model receives the recovered evidence for the request
+without adding it to persistent summaries.
+
+Background terminal commands keep their own launch and final-result records
+under the run that started them. The final result stores the terminal status,
+exit code, bounded output and any full-log reference. It may be saved after the
+chat run has finished. After a restart, a launch without a final result is
+presented as an unknown outcome. The model checks current state before
+repeating an uncertain action. Commands remain stopped after restart and
+new actions follow the current approval rule.
 
 ## Task runs
 
@@ -96,7 +106,9 @@ this change does not add an agent retention policy.
 Run history is local operational evidence, excluded from portable backups.
 Existing history stays on the restoring machine, links to replaced conversations
 are cleared and tasks are switched off. Old version-1 archives remain supported.
-The execution-history migration creates only the execution table and indexes.
+The background terminal records are attached to their execution and follow
+its retention and deletion. The migration adds a table and index. Existing
+records can supply only the launch or results they previously recorded.
 Close the service and keep a full data-directory copy before rolling back to an
 older application version.
 

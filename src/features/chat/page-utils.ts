@@ -258,7 +258,11 @@ export function mapStoredMessagesToUI(messages: StoredMessage[]): {
       return {
         id: uiMessageId,
         role: message.role,
-        ...(parsedUserMessage.invocation || parsedUserMessage.notice ? { metadata: { ...(parsedUserMessage.invocation ? { invocation: parsedUserMessage.invocation } : {}), ...(parsedUserMessage.notice ? { notice: parsedUserMessage.notice } : {}) } } : {}),
+        ...(parsedUserMessage.invocation || parsedUserMessage.notice || parsedUserMessage.resumeRunId ? { metadata: {
+          ...(parsedUserMessage.invocation ? { invocation: parsedUserMessage.invocation } : {}),
+          ...(parsedUserMessage.notice ? { notice: parsedUserMessage.notice } : {}),
+          ...(parsedUserMessage.resumeRunId ? { resumeRunId: parsedUserMessage.resumeRunId } : {}),
+        } } : {}),
         parts: parts.length > 0 ? parts : [{ type: "text", text: t("chat.messages.attachmentOnlyFallback") }],
       } satisfies UIMessage;
     }

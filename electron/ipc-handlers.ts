@@ -186,17 +186,19 @@ export function registerIpcHandlers() {
     return openLocalFile(target, path => shell.openPath(path));
   });
 
-  ipcMain.handle("desktop:folder:choose", async (event) => {
+  const choosePath = (kind: "openDirectory" | "openFile") => async (event: Electron.IpcMainInvokeEvent) => {
     assertTrustedIpcSender(event);
     const parent = BrowserWindow.fromWebContents(event.sender);
     if (!parent) return { canceled: true, path: "" };
     const result = await dialog.showOpenDialog(parent, {
       title: PRODUCT_NAME,
-      properties: ["openDirectory", "dontAddToRecent"],
+      properties: [kind, "dontAddToRecent"],
     });
     if (result.canceled || result.filePaths.length === 0) return { canceled: true, path: "" };
     return { canceled: false, path: result.filePaths[0] };
-  });
+  };
+  ipcMain.handle("desktop:folder:choose", choosePath("openDirectory"));
+  ipcMain.handle("desktop:file:choose", choosePath("openFile"));
 
   ipcMain.handle("desktop:settings:save", async (event, input: DesktopSettingsInput) => {
     assertTrustedIpcSender(event);

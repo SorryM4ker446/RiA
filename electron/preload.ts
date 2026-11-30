@@ -27,6 +27,7 @@ contextBridge.exposeInMainWorld("riaDesktop", {
   // A folder the user chose with the operating system dialog. There is no other
   // way to obtain one: the assistant has no channel that could add a grant.
   chooseFolder: () => ipcRenderer.invoke("desktop:folder:choose") as Promise<{ canceled: boolean; path: string }>,
+  chooseLocalFile: () => ipcRenderer.invoke("desktop:file:choose") as Promise<{ canceled: boolean; path: string }>,
   // Point a file manager at something the service has already resolved inside a
   // granted folder. The path is never composed here; the shell only selects it.
   revealPath: (target: string) => ipcRenderer.invoke("desktop:folder:reveal", target) as Promise<{ revealed: boolean }>,

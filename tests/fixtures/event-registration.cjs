@@ -1,10 +1,17 @@
 const fs = require('node:fs/promises');
 
 async function main() {
-  if (process.argv[2] === 'apply') {
+  const operation = process.argv[2];
+  if (operation === 'apply' || operation === 'apply-background') {
     await fs.appendFile('ledger.txt', 'REG-63\n');
+    if (operation === 'apply-background') {
+      while (!await fs.stat('finish-background.txt').then(() => true, error => {
+        if (error.code === 'ENOENT') return false;
+        throw error;
+      })) await new Promise(done => setTimeout(done, 50));
+    }
     console.log('Registered REG-63');
-  } else if (process.argv[2] === 'verify') {
+  } else if (operation === 'verify') {
     const first = await fs.writeFile('verification-started.txt', 'started', { flag: 'wx' }).then(() => true, error => {
       if (error.code === 'EEXIST') return false;
       throw error;

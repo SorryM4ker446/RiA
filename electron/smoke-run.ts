@@ -23,14 +23,16 @@ export async function runSmokeAssertion() {
         body: JSON.stringify({ title: 'Desktop restart smoke test' })
       }).then(async (response) => ({ status: response.status, body: await response.json() })),
       window.riaDesktop.getRuntimeInfo(),
-      window.riaDesktop.getSettings()
-    ]).then(([health, conversation, runtime, settings]) => ({ health, conversation, runtime, settings }))`,
+      window.riaDesktop.getSettings(),
+      typeof window.riaDesktop.chooseLocalFile === 'function'
+    ]).then(([health, conversation, runtime, settings, canChooseLocalFile]) => ({ health, conversation, runtime, settings, canChooseLocalFile }))`,
     true,
   )) as {
     health?: { status?: number; body?: { status?: string } };
     conversation?: { status?: number; body?: { data?: { id?: string } } };
     runtime?: { packaged?: boolean; dataDirectory?: string; dataMoved?: boolean; cacheDirectory?: string; cacheSeparate?: boolean; logFile?: string };
     settings?: { hasOpenrouterApiKey?: boolean; hasDeepseekApiKey?: boolean; encryptionAvailable?: boolean };
+    canChooseLocalFile?: boolean;
   };
   const updates = await runtime.mainWindow.webContents.executeJavaScript("window.riaDesktop.updates.state()", true) as { supported?: boolean; currentVersion?: string; phase?: string };
   if (updates.supported !== false || updates.currentVersion !== applicationVersion || updates.phase !== "idle") {
@@ -43,6 +45,7 @@ export async function runSmokeAssertion() {
   if (
     result.conversation?.status !== 201 ||
     !conversationId ||
+    result.canChooseLocalFile !== true ||
     result.runtime?.packaged !== packagedRuntime ||
     result.settings?.hasOpenrouterApiKey !== true ||
     result.settings?.hasDeepseekApiKey !== true ||

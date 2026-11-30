@@ -385,6 +385,28 @@ export function useChatState() {
     }
   }
 
+  const canResumeExecution = Boolean(confirmedChatId && isConversationReady && isHistoryReady && modelMode === "chat"
+    && selectedModel && !isPending && !isDocumentScopeSaving && !isWorkspaceSaving && !activeChat?.answering && !activeChat?.awaitingApproval);
+
+  async function resumeExecution(runId: string) {
+    if (!canResumeExecution || !confirmedChatId) return;
+    const source = session;
+    setPageError(null);
+    setStartingSend(true);
+    try {
+      const failed = await source.send({
+        id: crypto.randomUUID(), role: "user", metadata: { resumeRunId: runId, createdAt: new Date().toISOString() },
+        parts: [{ type: "text", text: t("chat.run.resumeRequest") }],
+      }, { body: { chatId: confirmedChatId, ...(sentChatModel ? { model: sentChatModel } : {}), mode: "chat" } },
+      { onStarted: () => setStartingSend(false) });
+      if (!failed) await loadChats();
+    } catch (error) {
+      if (sessionRef.current === source) setPageError(error instanceof Error ? error.message : t("chatState.sendFailed"));
+    } finally {
+      setStartingSend(false);
+    }
+  }
+
   // --- the message box, the queue, and message actions ------------------------------------------
 
   const composer = useComposer({
@@ -548,7 +570,7 @@ export function useChatState() {
     onModelSelect, modelHint, inputNotice, dismissInputNotice: () => setInputNotice(null), isModelMenuOpen, setIsModelMenuOpen, isHistoryReady: historyShown, isLoadingHistory, confirmedChatId, messages, imageByMessageId: state.images, videoByMessageId: state.videos,
     status, editingMessageId: actions.editingMessageId, startEditingMessage: actions.startEditingMessage, regenerateMessage: actions.regenerateMessage, requestDeleteMessage: actions.requestDeleteMessage,
     setEditingMessageText: actions.setEditingMessageText, editingMessageText: actions.editingMessageText, saveEditedMessage: actions.saveEditedMessage, cancelEditingMessage: actions.cancelEditingMessage,
-    attachingImageKey, onReuseImageForEditing, reuseImageActionLabel, addToolApprovalResponse, onStop, onSubmit,
+    attachingImageKey, onReuseImageForEditing, reuseImageActionLabel, addToolApprovalResponse, onStop, onSubmit, canResumeExecution, resumeExecution,
     removeAttachmentAt: (index: number) => { setInputNotice(null); removeAttachmentAt(index); }, isUploadingAttachments, isDraggingFiles: composer.isDraggingFiles, onComposerDragOver: composer.onComposerDragOver, onComposerDragLeave: composer.onComposerDragLeave, onComposerDrop: composer.onComposerDrop,
     tools, skills, choice, chooseTool, toggleSkill, removeLastChoice, removeTool, setToolDocument, setToolFormat, toolCatalogError: withoutGlobalEcho(toolCatalogError), loadToolCatalog,
     setInput, handleTextareaKeyDown: composer.handleTextareaKeyDown, onTextareaPaste: composer.onTextareaPaste,

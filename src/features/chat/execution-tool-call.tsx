@@ -38,9 +38,12 @@ export function ExecutionToolCall({ call, isLatest, waiting, onReviewApproval, n
   const { part, step } = call;
   const terminal = part?.type === "tool-runTerminalCommand";
   // Edits show the diff that was approved or written rather than their raw arguments.
-  const editSource = part?.type === "tool-editProjectFile"
-    ? (part.state === "output-available" ? part.output : (part.input as { binding?: unknown } | undefined)?.binding) as { path?: unknown; diff?: unknown } | undefined : undefined;
+  const editSource = part?.type === "tool-editProjectFile" || part?.type === "tool-editExternalProjectFile"
+    ? (part.state === "output-available" ? part.output : (part.input as { binding?: unknown } | undefined)?.binding) as { cwd?: unknown; path?: unknown; diff?: unknown } | undefined : undefined;
   const edit = typeof editSource?.diff === "string" ? { path: String(editSource.path ?? ""), diff: editSource.diff } : null;
+  const fileRead = part?.type === "tool-readProjectFile" && part.state === "output-available"
+    ? part.output as { path?: unknown; workspaceFolder?: { path?: unknown } } | undefined : undefined;
+  const referencePath = fileRead?.workspaceFolder?.path;
   const pendingApproval = part?.state === "approval-requested" && "approval" in part && part.approval;
   const executing = part?.state === "input-available" || (part?.state === "approval-responded" && "approval" in part && !!part.approval?.approved);
   const stoppedStep = step && ["cancelled", "failed", "denied"].includes(step.state) && part?.state !== "output-available";
@@ -55,7 +58,9 @@ export function ExecutionToolCall({ call, isLatest, waiting, onReviewApproval, n
   // A command that ran but did not succeed says how it ended, so a folded call
   // reads "stopped" rather than "finished" (the call itself did return).
   const terminalStatus = terminal && part?.state === "output-available" && part.output && typeof part.output === "object" && "status" in part.output ? String(part.output.status) : "";
-  const state = startedInBackground ? t("ui.chat.terminal-result.startedInBackground")
+  const state = step?.errorCode === "OUTCOME_UNKNOWN" ? t("runs.step.outcomeUnknown")
+    : step?.errorCode === "INTERRUPTED" ? t("runs.step.interruptedBeforeExecution")
+    : startedInBackground ? t("ui.chat.terminal-result.startedInBackground")
     : ["stopped", "failed", "timed-out"].includes(terminalStatus) ? terminalStatusLabels()[terminalStatus as "stopped" | "failed" | "timed-out"]
     : part && !stoppedStep
     ? (part.state === "output-available" && part.output && typeof part.output === "object" && "skipped" in part.output && part.output.skipped
@@ -85,7 +90,9 @@ export function ExecutionToolCall({ call, isLatest, waiting, onReviewApproval, n
           : autoReview.reason ? tf("ui.chat.approval-dock.autoReviewAsked", { reason: autoReview.reason }) : t("ui.chat.approval-dock.autoReviewFailed")}</p> : null}
         {terminal ? <TerminalResult input={part.input} output={part.state === "output-available" ? part.output : undefined} active={!!executing} /> : null}
         {edit ? <div className="flex min-w-0 flex-col gap-1">
-          <p className="text-[11px] text-muted-foreground">{t("ui.chat.approval-dock.file")}{edit.path}</p>
+          <p className="break-all text-[11px] text-muted-foreground">{typeof editSource?.cwd === "string"
+            ? tf("ui.chat.workspace.fileSource", { folder: editSource.cwd, file: edit.path })
+            : `${t("ui.chat.approval-dock.file")}${edit.path}`}</p>
           <pre aria-label={t("ui.chat.approval-dock.changesAwaitingApproval")} className="execution-code chat-list-scroll"><DiffText diff={edit.diff} /></pre>
         </div> : null}
         {!terminal && !edit && !subagent && part.input !== undefined ? <div className="flex min-w-0 flex-col gap-1">
@@ -96,6 +103,9 @@ export function ExecutionToolCall({ call, isLatest, waiting, onReviewApproval, n
         {subagent && part.state === "output-available" && part.output && typeof part.output === "object" ? <SubagentResult output={part.output as SubagentOutput} /> : null}
         {!terminal && !edit && !subagent && part.state === "output-available" && part.output !== undefined ? <div className="flex min-w-0 flex-col gap-1">
           <p className="text-[11px] text-muted-foreground">{t("ui.chat.execution-turn-details.executionResult")}</p>
+          {typeof referencePath === "string" && typeof fileRead?.path === "string" ? <p className="break-all text-[11px] text-muted-foreground">
+            {tf("ui.chat.workspace.fileSource", { folder: referencePath, file: fileRead.path })}
+          </p> : null}
           <pre className="execution-code chat-list-scroll">{safeJson(part.output)}</pre>
         </div> : null}
         {part.state === "output-error" && part.errorText ? <p className="break-words leading-5 text-destructive">{readToolError(part.errorText)}</p> : null}
@@ -107,7 +117,8 @@ export function ExecutionToolCall({ call, isLatest, waiting, onReviewApproval, n
           <pre className="execution-code chat-list-scroll">{safeJson({ input: step?.input, output: step?.output })}</pre>
         </> : null}
       </>}
-      {step?.errorCode ? <p className="break-words leading-5 text-destructive">{executionGuidance(step.errorCode)}</p> : null}
+      {step?.errorCode ? <p className="break-words leading-5 text-destructive">{step.errorCode === "OUTCOME_UNKNOWN"
+        ? t("runs.step.outcomeUnknownGuidance") : executionGuidance(step.errorCode)}</p> : null}
       {call.children?.length ? <section className="execution-subagent-steps flex min-w-0 flex-col gap-1 border-l border-border pl-3" aria-label={t("ui.chat.subagent.steps")}>
         <p className="text-[11px] text-muted-foreground">{tf("ui.chat.subagent.stepCount", { count: call.children.length })}</p>
         {call.children.map(child => <ExecutionToolCall key={child.key} call={child} isLatest={isLatest} waiting={waiting} onReviewApproval={onReviewApproval} nested />)}

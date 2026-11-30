@@ -33,6 +33,8 @@ type Props = Pick<ChatState, "messages"> & {
   open: boolean;
   onOpenChange: (open: boolean) => void;
   focusedMessageId?: string;
+  canResume: boolean;
+  onResume: (runId: string) => void;
   /** Changes when the caller adds or removes messages from the history. */
   refreshKey?: number;
 };
@@ -48,7 +50,7 @@ const ACTIVE_RUN_POLL_MS = 1500;
  * something is running, something is waiting, something was skipped, or the run
  * stopped on purpose.
  */
-export function RunRecords({ activeChatId, refreshKey, messages, open, onOpenChange: setOpen, focusedMessageId }: Props) {
+export function RunRecords({ activeChatId, refreshKey, messages, open, onOpenChange: setOpen, focusedMessageId, canResume, onResume }: Props) {
   useLocale();
   const [detail, setDetail] = useState<{ key: string; message?: UIMessage; error?: string } | null>(null);
   const [runs, setRuns] = useState<RunView[]>([]);
@@ -252,8 +254,19 @@ export function RunRecords({ activeChatId, refreshKey, messages, open, onOpenCha
                   <div className="min-h-0 overflow-hidden">
                     <div className="flex min-w-0 flex-col gap-3 px-3 pb-3 pt-2">
                       {goal.length > 80 || goal.includes("\n") ? <p className="whitespace-pre-wrap break-words leading-5 text-muted-foreground" data-testid="run-full-goal">{goal}</p> : null}
-                      {run?.stopReason ? <p className="text-warning">{`${t("chat.run.stopReason")}: ${run.stopReason}`}</p> : null}
-                      {run?.status === "failed" || run?.status === "paused" ? <p className="text-muted-foreground">{executionGuidance(run.stopReason)}</p> : null}
+                      {run?.stopReason === "interrupted-by-restart" ? <p className="text-warning">{t("chat.run.serviceRestarted")}</p>
+                        : run?.stopReason ? <p className="text-warning">{`${t("chat.run.stopReason")}: ${run.stopReason}`}</p> : null}
+                      {(run?.status === "failed" || run?.status === "paused") && !entry.resumeRunId
+                        ? <p className="text-muted-foreground">{executionGuidance(run.stopReason)}</p> : null}
+                      {isExpanded && entry.resumeRunId ? (
+                        <div className="flex flex-col gap-2">
+                          <p id={`run-resume-${entry.resumeRunId}`} className="text-muted-foreground">{t("chat.run.resumeGuidance")}</p>
+                          <Button className="w-fit" aria-describedby={`run-resume-${entry.resumeRunId}`} disabled={!canResume} variant="outline" size="sm" onClick={() => {
+                            setOpen(false);
+                            onResume(entry.resumeRunId!);
+                          }}>{t("chat.run.resume")}</Button>
+                        </div>
+                      ) : null}
                       {isExpanded ? <ExecutionTurnDetails message={message} run={run} loading={!!run && !message && detail?.key !== entry.key} isLatest={messages.at(-1)?.id === message?.id} onReviewApproval={() => setOpen(false)} /> : null}
                       {isExpanded && run && !message && !run.steps.length && detail?.key !== entry.key ? <p role="status" className="text-muted-foreground">{t("ui.chat.run-records.loadingDetails")}</p> : null}
                       {isExpanded && detail?.key === entry.key && detail.error ? <p role="alert" className="text-destructive">{detail.error}</p> : null}
