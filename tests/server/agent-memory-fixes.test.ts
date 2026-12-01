@@ -180,17 +180,25 @@ test("restart evidence distinguishes recorded results, unstarted approvals and u
   await db.agentStep.update({ where: { runId_position: { runId: run.id, position: 1 } }, data: { toolCallId: "saved-edit" } });
   await recordStep({ runId: run.id, position: 2, kind: "tool", toolName: "runTerminalCommand", input: { grantId: "report-folder", command: "verify report" } });
   await recordStep({ runId: run.id, position: 3, kind: "tool", toolName: "createTask", state: "waiting_approval", input: { title: "Notify reviewer" } });
+  const logId = "8d9c6f0e-4b7a-4c1d-9e2f-3a5b6c7d8e9f";
+  await recordStep({ runId: run.id, position: 4, kind: "tool", toolName: "runTerminalCommand", state: "done", finished: true,
+    input: { grantId: "report-folder", command: "read report" }, output: {
+      id: logId, status: "completed", exitCode: 0, stdout: "Previous run: 1 failed", outputReportsFailure: true,
+      testSummary: { counts: { passed: 5, failed: 0 } }, log: { id: logId, stdoutBytes: 17_000, stderrBytes: 0, complete: true, expiresAt: "2100-01-01T00:00:00Z" },
+    } });
 
   const restored = await readRestartEvidence(chat.id, "follow-up", "report-folder", []);
   assert.equal(restored?.workspaceId, "report-folder");
   assert.match(restored!.text, /Step 1 \(editProjectFile\): done.*saved-hash/);
   assert.match(restored!.text, /Step 2 \(runTerminalCommand\): interrupted; outcome unknown/);
   assert.match(restored!.text, /Step 3 \(createTask\): interrupted before execution/);
-  assert.doesNotMatch(restored!.text, /private-binding/);
+  assert.match(restored!.text, /Step 4 \(runTerminalCommand\): done.*"exitCode":0.*Previous run: 1 failed.*Saved terminal log:/);
+  assert.ok(restored!.text.includes(logId));
+  assert.doesNotMatch(restored!.text, /private-binding|testSummary|outputReportsFailure/);
 
   const elsewhere = await readRestartEvidence(chat.id, "follow-up", "another-folder", []);
   assert.match(elsewhere!.text, /Notify reviewer/);
-  assert.doesNotMatch(elsewhere!.text, /report\.md|saved-hash|verify report/);
+  assert.doesNotMatch(elsewhere!.text, /report\.md|saved-hash|verify report|Saved terminal log/);
   assert.equal(elsewhere!.workspaceId, undefined);
   const editResult = { role: "tool" as const, content: [{ type: "tool-result" as const, toolCallId: "saved-edit", toolName: "editProjectFile", output: { type: "text" as const, value: "Visible edit result" } }] };
   const originalRequest = { role: "user" as const, content: "Update the report and notify me" };

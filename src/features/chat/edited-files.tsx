@@ -277,7 +277,7 @@ export function EditedFiles({ parts, chatId = null, runIds = [] }: { parts: read
               </span>
               {opening === refKey(file) || rowBusy ? <Spinner data-icon="inline-end" /> : (undone ? file.before : file.after) && canOpen ? <ExternalLink data-icon="inline-end" /> : null}
             </Button>
-            {canUndo ? <DropdownMenu modal={false}>
+            {canUndo && (!file.observed || state) ? <DropdownMenu modal={false}>
               <DropdownMenuTrigger asChild><Button type="button" size="icon-sm" variant="ghost" className="edited-files-more shrink-0 text-muted-foreground" disabled={rowBusy || !states} aria-label={tf("ui.chat.edited-files.fileActions", { path: file.path })}><MoreHorizontal aria-hidden="true" /></Button></DropdownMenuTrigger>
               <DropdownMenuContent align="end" className="max-w-72"><DropdownMenuGroup>
                 {menu ? <DropdownMenuItem onSelect={menu.act}><menu.icon aria-hidden="true" />{menu.label}</DropdownMenuItem>
@@ -287,9 +287,11 @@ export function EditedFiles({ parts, chatId = null, runIds = [] }: { parts: read
             <Reveal className="edited-files-note">{note ? <p className="px-2 pb-1 text-xs text-muted-foreground">{note}</p> : null}</Reveal>
           </li>;
   };
-  return <div ref={cardRef} className="mt-5"><Card className="edited-files" role="region" aria-label={t("ui.chat.edited-files.recentlyEditedFiles")}>
+  const observed = files.some(file => file.observed);
+  const title = t(observed ? "ui.chat.edited-files.observedFiles" : "ui.chat.edited-files.recentlyEditedFiles");
+  return <div ref={cardRef} className="mt-5"><Card className="edited-files" role="region" aria-label={title}>
     <CardHeader className="gap-0 px-3 pb-1 pt-3">
-      <CardTitle className="flex min-h-7 items-center gap-2 text-[13px] font-medium"><Files aria-hidden="true" className="size-4 text-muted-foreground" />{t("ui.chat.edited-files.recentlyEditedFiles")}<Badge variant="secondary">{files.length}</Badge>
+      <CardTitle className="flex min-h-7 items-center gap-2 text-[13px] font-medium"><Files aria-hidden="true" className="size-4 text-muted-foreground" />{title}<Badge variant="secondary">{files.length}</Badge>
         {undoneCount ? <span className="text-xs font-normal text-muted-foreground">{tf("ui.chat.edited-files.undoneCount", { count: undoneCount })}</span> : null}
         {headerAction ? <Button type="button" variant="ghost" size="sm" className="ml-auto h-7 text-xs font-normal text-muted-foreground" disabled={busy || !!dialog} onClick={headerAction.act}>
           {busy ? <Spinner data-icon="inline-start" /> : <headerAction.icon data-icon="inline-start" />}{headerAction.label}
@@ -307,6 +309,7 @@ export function EditedFiles({ parts, chatId = null, runIds = [] }: { parts: read
       {/* The rest unfold under the first three rather than jumping in. */}
       <Reveal>{expanded && files.length > 3 ? <ul className="flex min-w-0 flex-col gap-1 pt-1">{files.slice(3).map(renderRow)}</ul> : null}</Reveal>
       {files.length > 3 ? <Button type="button" variant="ghost" size="sm" onClick={() => setExpanded(value => !value)}>{expanded ? <ChevronUp data-icon="inline-start" /> : <ChevronDown data-icon="inline-start" />}{expanded ? t("ui.chat.edited-files.collapse") : tf("ui.chat.edited-files.showMoreFiles", { v0: files.length - 3 })}</Button> : null}
+      {observed ? <p className="px-2 py-1 text-xs text-muted-foreground">{t("ui.chat.edited-files.observationScope")}</p> : null}
       {!complete || !canOpen ? <p className="px-2 py-1 text-xs text-muted-foreground">{!complete ? t("ui.chat.edited-files.statsIncomplete") : t("ui.chat.edited-files.openFilesInTheDesktopApp")}</p> : null}
       <Reveal>{error ? <Alert variant="destructive"><AlertDescription>{localizeMessage(error)}</AlertDescription></Alert> : null}</Reveal>
     </CardContent>

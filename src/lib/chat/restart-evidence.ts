@@ -5,6 +5,8 @@ import { resolveRunMessage } from "@/lib/agent/run-messages";
 import { conversationWorkspace } from "@/lib/local-files/workspace";
 import { backgroundLaunchId, backgroundTerminalResultSchema } from "@/lib/terminal/background-records";
 import { terminalGrant } from "@/lib/terminal/runtime";
+import { isTerminalOutputTool, stripLegacyTerminalFields } from "@/lib/terminal/model-output";
+import { terminalLogReferenceSchema } from "@/lib/terminal/schema";
 import { ApiError } from "@/lib/server/api-error";
 import { t } from "@/lib/locale";
 import { EXTERNAL_FILE_TOOLS, TERMINAL_COMPANION_TOOLS, TERMINAL_FOLDER_TOOLS } from "@/tools/terminal-companions";
@@ -155,9 +157,11 @@ export async function readRestartEvidence(chatId: string, messageId: string | un
       scopedWorkspace = workspaceId;
     }
     const input = excerpt(step.input, 220);
-    const output = excerpt(step.output, 400);
+    const terminal = isTerminalOutputTool(step.toolName);
+    const output = excerpt(terminal ? stripLegacyTerminalFields(step.output) : step.output, 400);
+    const log = terminal ? terminalLogReferenceSchema.safeParse(record(step.output)?.log).data : undefined;
     const external = EXTERNAL_FILE_TOOLS.has(step.toolName) && step.state !== "done";
-    lines.push(`Step ${step.position} (${historyTextExcerpt(step.toolName, 100)}): ${outcome(step)}.${input ? ` Input excerpt: ${input}` : ""}${output ? ` Recorded result excerpt: ${output}` : ""}${external ? " Request a fresh read of the external file to verify its current version before attempting an edit." : ""}`);
+    lines.push(`Step ${step.position} (${historyTextExcerpt(step.toolName, 100)}): ${outcome(step)}.${input ? ` Input excerpt: ${input}` : ""}${output ? ` Recorded result excerpt: ${output}` : ""}${log ? ` Saved terminal log: ${JSON.stringify(log)}` : ""}${external ? " Request a fresh read of the external file to verify its current version before attempting an edit." : ""}`);
   }
   if (!source && !lines.length && !backgroundLines.length) return;
   const text = [

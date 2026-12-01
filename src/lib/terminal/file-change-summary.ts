@@ -1,6 +1,6 @@
 import { terminalFileChangesSchema, type TerminalFileChange } from "./schema";
 
-export type EditedFile = TerminalFileChange & { grantId: string; cwd: string; external?: true };
+export type EditedFile = TerminalFileChange & { grantId: string; cwd: string; external?: true; observed?: true };
 
 /** Merge observations from this reply without carrying a second persisted list. */
 export function collectEditedFiles(parts: readonly unknown[]): { files: EditedFile[]; complete: boolean } {
@@ -24,7 +24,9 @@ export function collectEditedFiles(parts: readonly unknown[]): { files: EditedFi
       files.delete(key);
       if (!before && !change.after) continue;
       const external = part.type === "tool-editExternalProjectFile" || previous?.external;
-      files.set(key, { ...change, before, kind: !before ? "created" : !change.after ? "deleted" : "modified", grantId, cwd, ...(external ? { external: true } : {}) });
+      const observed = part.type === "tool-runTerminalCommand" || previous?.observed;
+      files.set(key, { ...change, before, kind: !before ? "created" : !change.after ? "deleted" : "modified", grantId, cwd,
+        ...(external ? { external: true } : {}), ...(observed ? { observed: true } : {}) });
     }
   }
   return { files: [...files.values()].reverse(), complete };

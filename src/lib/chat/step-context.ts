@@ -9,7 +9,6 @@ import { stepImageStats } from "./step-images";
 import type { RestoredContextSnapshot } from "./compaction-state";
 import type { ProjectInstructionFile } from "@/lib/local-files/project-instructions";
 import type { RestartEvidence } from "./restart-evidence";
-import { terminalEvidenceExcerpt } from "@/lib/terminal/model-output";
 
 type ToolResult = Extract<Extract<ModelMessage, { role: "tool" }>["content"][number], { type: "tool-result" }>;
 /** A result as the record forms read it, whichever way its output is encoded. */
@@ -290,11 +289,8 @@ export function createStepContext(params: {
         const text = historicalToolText({ type: `tool-${part.toolName}`, toolCallId: part.toolCallId, state: resultState(part), output: value } as UIMessage["parts"][number], shownExcerptCharacters(budget.inputTokens));
         const longInput = input.length > TOOL_HISTORY_CHARACTERS;
         if (longInput) inputExcerpts.set(part.toolCallId, { excerpt: historyTextExcerpt(input, TOOL_HISTORY_CHARACTERS) });
-        const terminal = terminalEvidenceExcerpt(part.toolName, value);
-        const excerpt: ToolResult["output"] = terminal ? { type: "json", value: { ...terminal, excerpt: text } } : { type: "text", value: text };
-        const length = excerpt.type === "text" ? excerpt.value.length : JSON.stringify(excerpt.value).length;
-        if (length >= (JSON.stringify(value)?.length ?? 0)) { changed ||= longInput; continue; }
-        excerpts.set(part.toolCallId, excerpt);
+        if (text.length >= (JSON.stringify(value)?.length ?? 0)) { changed ||= longInput; continue; }
+        excerpts.set(part.toolCallId, { type: "text", value: text });
         changed = true;
         repeats = repeatedReads(messages, covered);
         if (estimate(render(messages)) <= budget.targetTokens) return true;

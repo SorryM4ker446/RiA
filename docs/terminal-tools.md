@@ -84,12 +84,9 @@ from the user's messages, or cannot be told. A reply that is not one of those tw
 answers, or a failed call, waits for the user; Auto can only save an approval,
 never remove one.
 
-Commands that only read skip the review when every step of the command (split at `;`,
-`|` and line breaks) starts with a reading cmdlet such as `Get-ChildItem`,
-`Get-Content`, `Select-String`, `Test-Path` or `Get-Command`, or with `git status`,
-`log`, `diff`, `show`, `rev-parse`, `ls-files`, `blame`, `shortlog` or `describe`,
-and the command has no script block, subexpression, variable, call operator,
-redirection or encoded command.
+Auto reviews terminal commands that read files too. For exact text, the assistant
+can use the scoped `readProjectFile` tool without sending a shell command for
+approval. File reads outside the workspace use their own approval flow.
 
 Reviews are kept few and short. The calls the model makes in one step are reviewed
 together in one model call, with a verdict for each. A turn has at most one review
@@ -181,24 +178,20 @@ Granting a folder is what lets commands run in it; choosing it as a conversation
 workspace is what lets that conversation use it, and the conversation's approval
 rule decides what waits for you. Commands run as the current Windows user. The working directory is **not a filesystem or network sandbox**;
 a command can access files outside it or start programs. There is no file-extension or fixed-operation allowlist for PowerShell. Do not put credentials into commands.
-The terminal prepares an environment at each command launch. It combines active
-Windows user and system paths with development-specific paths RiA inherited and
-uses PowerShell to identify the effective executable for recognized tools. An
-existing project `.venv` can supply Python. For tools missing from `PATH`, it
-checks known installation locations. Initialization, installation and machine
-configuration changes are separate actions.
+The terminal prepares an environment at each command launch. It keeps the
+inherited `PATH` order and appends Windows system and user paths that are missing
+from it. PowerShell resolves executables through its normal lookup rules. Use an
+explicit executable path such as `& './.venv/Scripts/python.exe'`, or activate a
+project environment in the same command that uses it. Each call starts a fresh
+shell, and a running background command keeps the environment it started with.
 
-RiA reads eligible Windows system environment variables at each launch, so a
-script can use them even when its invocation does not mention their names. It
-also looks up variables referenced by the command or declared in a public
-workspace template such as `.env.example`. A Windows user setting takes priority
-over the matching system value. The launch environment can override the standard
-runtime configuration, including MSVC `INCLUDE`, `LIB` and `LIBPATH`. RiA resolves
-references in expandable registry values against eligible settings and leaves
-plain registry strings literal. RiA reads current Windows settings on the next
-command and preserves launch-only paths until the app is restarted. A running
-background command keeps the environment it started
-with. The command can override values in its own PowerShell process.
+RiA reads eligible Windows system variables and standard runtime settings at
+each launch. A Windows user setting takes priority over the matching system
+value. For standard runtime settings, values already in the launch environment,
+including an active virtual environment or MSVC `INCLUDE`, `LIB` and `LIBPATH`,
+take priority. RiA expands references in expandable registry values and keeps
+plain registry strings literal. Set project-specific variables explicitly in
+the command or use the project's own initialization script.
 
 Variable values go directly to the command process. RiA service configuration,
 provider credentials and variables with sensitive names are
@@ -267,43 +260,32 @@ the capture. Compared with a real model on a test log whose one failure sat in t
 16 KiB found the failure every time with about a quarter of the input, while 64 KiB hid the
 gap and the model reported no failure. Earlier results are replayed to the model the same way.
 
-A zero exit code records that the process exited normally. RiA ties process status, output,
-and the log to the same command ID. The answer uses the evidence that covers the requested
-result. A direct build can provide a `buildSummary` for supported Maven, Gradle, Ant, Cargo,
-and .NET output. A `testSummary` can report pytest, unittest, Node test, Jest, Vitest,
-Playwright, Cargo, CTest, VSTest, or Maven Surefire counts, or a Go single-package status.
-These summaries carry the runner, stream, line, and scope through context excerpting.
-For direct unittest runs, the final report comes from stderr and ordinary test output
-can appear on stdout.
+Process status and exit code record how each command ended. The model interprets the
+command and its captured stdout and stderr in the scope of the user's request. A zero
+exit code can accompany a reported failure, and a failure-looking line can be a quoted
+report. If the preview leaves out evidence needed for a conclusion, the model can read
+the relevant log tail or line range. It can also verify a produced artifact directly
+with its file tools and describe any uncertainty that remains.
 
-For an export, an untruncated `readProjectFile` result can verify the contents of a single
-observed output file with a matching version in the same workspace, including its CSV records.
-For an ordinary command or a result that needs more evidence, read the end of the saved log,
-a specific line range, or search for a diagnostic. Partial reads can establish individual
-facts with their line numbers. An overall conclusion that depends on omitted output needs
-additional coverage. Compacted log excerpts preserve selected lines and cannot establish
-coverage for the rest of the log. RiA identifies the commands whose evidence is still
-incomplete so the model can read the missing ranges. An unresolved result remains
-visible as unverified.
-A recognized failure from an invoked runner takes precedence over exit code zero.
-Text printed by ordinary commands, such as a historical report, remains output to interpret.
-For Node test, pytest, unittest, Go, Cargo and Playwright, a quoted failure in a
-test's own output is interpreted in context alongside the runner's result.
+For long logs, `diagnostics: true` locates candidate diagnostic and summary lines using
+the same original line numbers as an unfiltered read. Use the surrounding source lines
+to establish whether a match is relevant. Filtering can miss important lines.
+Both live and historical tool results preserve the process status and log reference.
+Historical excerpts identify themselves as partial and retain selected raw lines.
 
-Codex includes process state alongside its bounded output. Claude Code can save large shell
-output to a file and return a preview and path. RiA uses the same principles with numbered
-log reads and its chat completion check.
-[Codex execution output](https://github.com/openai/codex/blob/main/codex-rs/core/src/tools/context.rs) · [Claude Code shell output limit](https://code.claude.com/docs/en/env-vars)
+RiA follows the pattern of providing bounded output alongside process state and making
+the rest available on demand.
+[Codex execution output](https://github.com/openai/codex/blob/main/codex-rs/core/src/tools/context.rs) · [Claude Code output limits](https://code.claude.com/docs/en/tools-reference#output-limits)
 
 When output exceeds what the model is sent (16 KiB), its complete stdout and stderr are also saved as
 a terminal log in the cache folder (`terminal-logs/<command id>`, beside the local database unless a cache folder was chosen; see [Data and cache location](data-location.md)), and the
 result carries a `log` reference with byte counts and `complete`. The
 `readTerminalLog` tool, available wherever `runTerminalCommand` is, reads a 1-based
 line range or, with `tail: true`, the last saved lines. Both reads return up to 400 lines
-and 48 KiB per call. Case-insensitive searches return up to 50 matching lines. Page and
-search reads continue at `nextLine` when present. History
-records and summaries keep the reference, so later steps and requests can read
-the omitted middle. Logs are bounded to 64 MiB per command and 512 MiB in total;
+and 48 KiB per call. Case-insensitive searches and diagnostic lookups return up to 50 matching lines. Page and
+filtered reads continue at `nextLine` when present. Saved tool results and
+their historical excerpts carry the reference so a later turn can recover it
+from conversation history and read the omitted middle. Logs are bounded to 64 MiB per command and 512 MiB in total;
 beyond either, or on a write failure such as a full disk, a log is marked
 incomplete and the command result is unaffected. Reading requires the folder to
 still be granted. A folder's logs are deleted when its permission is
@@ -323,10 +305,12 @@ This is process cleanup, not a security sandbox; processes created indirectly by
 external services are outside that ordinary descendant relationship.
 
 Live session records are process-local, limited to 24 and retained for up to
-30 minutes after completion. After restart, RiA can recover the final result
-of a background command from its durable record, including when the command
-ended after the chat turn. A launch without a saved result is marked as having
-an unknown outcome. Use **Continue this execution** in [execution records](execution-history.md#chat-tool-details)
+30 minutes after completion. A finished terminal step's execution record
+keeps its process status, numeric exit code and saved log reference so a resumed
+turn can use them even if the reply was interrupted before it was saved.
+After restart, RiA can also recover the final result of a background command
+from its durable record, including when it ended after the chat turn. A launch
+without a saved result has an unknown outcome. Use **Continue this execution** in [execution records](execution-history.md#chat-tool-details)
 to resume the original task after other turns. Restoring a portable
 backup revokes directory permissions, including terminal permission, so old
 approvals cannot execute against restored grants.
@@ -404,12 +388,12 @@ for the task. PowerShell continues to use the authority of the Windows user.
 
 ## Files changed by a reply
 
-After the assistant finishes, **Recently edited files** appears below its reply when
-terminal results contain detected changes. Each row shows a relative path,
-created/modified/deleted status and a line-count or size summary. These are
-filesystem observations rather than a model-generated description of intent.
-Repeated edits in the reply are merged; creating then deleting a file leaves no
-net row. Three compact rows are shown initially, with an expand control for longer lists.
+After the assistant finishes, **Recently edited files** lists writes recorded by
+the file tools. When the reply also includes differences observed during a
+terminal command, the card is titled **File changes**. Each row shows a relative
+path, created/modified/deleted status and a line-count or size summary. Repeated
+changes in the reply are merged; creating then deleting a file leaves no net row.
+Three compact rows are shown initially, with an expand control for longer lists.
 Approval pauses and active generation do not display a completed change card.
 
 Each terminal command compares working-directory snapshots before and after
@@ -431,15 +415,16 @@ most 100 change rows are shown per command.
 These are observation budgets, not command input or execution restrictions.
 Interrupted, unreadable or truncated observations are explicitly labeled as
 partial. Partial walks do not treat an unobserved file as proof of absence.
-Concurrent external edits may be observed during the same window; the card is
-not a forensic audit of every file touched. Changes outside the working directory
-are not claimed. Revoking permission prevents a new post-command observation.
+Concurrent manual edits or writes from other programs can appear in the same window.
+The snapshots supply observations for the card and preserve no file contents for undo.
+Observation covers the working directory. Revoking permission prevents a new
+post-command observation.
 
 ### Undoing a reply's file changes
 
-Undo puts a file the reply changed back as it was before the reply: earlier content
-restored, a file the reply created deleted, a file it deleted written again. Every
-undo can be redone, so none of it asks for confirmation beyond choosing the files:
+Undo restores the contents replaced by a file tool or removes a file it created.
+A recorded undo can be redone while its version is still available. The card offers
+these actions for eligible checkpoint records:
 
 - **Undo changes** at the top of the card opens a list of the reply's files, checked
   against the files as they are now. Every file that can be undone is ticked; untick
@@ -452,9 +437,7 @@ undo can be redone, so none of it asks for confirmation beyond choosing the file
   once nothing is left to undo. The card shows how many files are undone, and keeps
   showing it after a reload.
 
-A rename shows as a deleted and a created file; the two are marked as one rename and
-are undone and redone together, since one alone would leave both names or neither. A
-file that changed again since the reply (by you, another program or a later reply) is
+A file that changed again since the reply (by you, another program or a later reply) is
 left alone, and its row says so; so is one whose earlier content was not kept, with
 the reason. Redo likewise leaves a file that changed after the undo. Before an undo
 replaces or deletes a file it keeps what the file held (up to 64 MiB), which is what
@@ -474,38 +457,22 @@ over. The moved-aside file is removed only once the change is recorded; a change
 cannot be recorded is taken back. RiA's own writes to one file take turns
 (`src/lib/local-files/file-writes.ts`): an undo and an `editProjectFile` edit of the
 same file never interleave, and the edit's own hash check refuses an edit planned
-against content an undo replaced. Content restored from git is written to a new
-temporary file, and the restore settles only after git has exited and the file is
-closed; a failed write stops git, and only a file the restore created is removed.
+against content an undo replaced.
 
-What makes this possible is a checkpoint per changed file, recorded for edits made
-with `editProjectFile` and for changes a command made in a conversation. The content
-before the change is kept by its SHA-256 in `checkpoints/blobs/` in the cache folder (beside the database unless one was chosen),
-once however many files or replies share it; the `file_checkpoints` table
-(`20261119100000_file_checkpoints`) names the hashes, the folder and the run. For
-commands the content comes from the walk before the command, which makes each file
-recoverable as it was first seen and again whenever it changes:
-
-- **Git.** In a git repository (the workspace or a folder inside one), a file whose
-  bytes are exactly its blob in the index needs no copy, whatever its size: undo
-  takes it back from git (`git cat-file`) and checks it against the recorded SHA-256.
-  Git is used only if it is installed; a blob git no longer has falls back to a copy,
-  if there is one.
-- **Copies.** Other files up to 64 MiB are copied, gzip-compressed when a sample shows
-  that saves space (media and archives are stored as they are).
-- **Not copied.** Files git ignores and larger than 1 MiB (build output, caches; a
-  small ignored file such as `.env` is still copied), files over 64 MiB that git does
-  not hold, files the walk did not reach in time, and new files once the store is
-  full. Their changes are listed as not undoable, with the reason.
+Both `editProjectFile` and `editExternalProjectFile` record which version they
+replaced. Earlier contents up to 64 MiB are kept by SHA-256 in `checkpoints/blobs/`
+in the cache folder (beside the database unless one was chosen). Identical content
+is stored once; it is compressed when that saves space. Records in
+`file_checkpoints` name the hashes, the folder and the run. Existing terminal-
+snapshot checkpoints are excluded from new undos. Already completed undos remain
+eligible for redo using their saved contents and the same version checks.
 
 Checkpoints are kept for 14 days. The store holds up to 2 GiB unless changed in
 **Settings → Workspace permissions → Undo storage limit** (1, 2, 5, 10 or 20 GB),
-which also shows how much it holds. When the store is full, new files are not
-copied: each is noted once and not read again until room opens up, so a full store
-does not keep reading, copying and dropping. Content an undo needs is always written.
-Past the limit, copies kept only in case a file changes later go first, then the
-content needed by the oldest changes, which become not undoable. A lower limit is
-applied at once. Content that no checkpoint or remembered folder needs is removed at
+which also shows how much it holds. Past the limit, unreferenced copies go first,
+followed by the oldest retained versions. Checkpoints whose required content was
+removed are shown as unavailable. A lower limit is
+applied at once. Content that no checkpoint needs is removed at
 start-up and shortly after new checkpoints. Revoking a folder removes its
 checkpoints. Deleting a conversation removes its checkpoints with it. Checkpoints
 are not part of backups. The new tables (`file_checkpoints`, `checkpoint_preferences`)

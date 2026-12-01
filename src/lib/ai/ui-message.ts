@@ -8,6 +8,7 @@ import { currentToolId } from "@/tools/legacy-names";
 import { documentSourceSchema, type DocumentSource } from "@/lib/documents/types";
 import { contextReportSchema, type ContextReport } from "@/lib/chat/context-report";
 import { modelRefSchema, type ModelRef } from "@/lib/models/preferences-schema";
+import { isTerminalOutputTool, stripLegacyTerminalFields } from "@/lib/terminal/model-output";
 
 export type PersistedFilePart = {
   url: string;
@@ -254,12 +255,7 @@ export function decodePersistedAssistantToolMessage(
       )
       .map((tool) => {
         const toolName = currentToolId(tool.toolName);
-        let output = tool.output;
-        if (["runTerminalCommand", "checkTerminalCommand", "stopTerminalCommand"].includes(toolName) &&
-          output && typeof output === "object" && "environment" in output) {
-          const { environment: _legacyEnvironment, ...result } = output;
-          output = result;
-        }
+        const output = isTerminalOutputTool(toolName) ? stripLegacyTerminalFields(tool.output) : tool.output;
         return {
           ...(typeof tool.title === "string" ? { title: tool.title.slice(0, 500) } : {}),
           toolName,

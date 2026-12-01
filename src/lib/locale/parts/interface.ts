@@ -293,6 +293,8 @@ export const interfaceMessages = {
   "ui.chat.edited-files.couldNotOpenFile": "无法打开文件。",
   "ui.chat.edited-files.theSystemCouldNotOpenThis": "系统未能打开此文件，请检查默认应用或文件是否仍然存在。",
   "ui.chat.edited-files.recentlyEditedFiles": "最近编辑的文件",
+  "ui.chat.edited-files.observedFiles": "文件改动",
+  "ui.chat.edited-files.observationScope": "列表包含终端运行期间观察到的差异。撤销仅适用于文件工具记录的写入。",
   "ui.chat.edited-files.items": "{v0} {v1} 个",
   "ui.chat.edited-files.statsIncomplete": "文件变更统计不完整",
   "ui.chat.edited-files.openFile": "打开文件 {v0}",

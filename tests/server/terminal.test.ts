@@ -108,7 +108,7 @@ test("expandable registry values resolve eligible references while literal value
   const literal = (value: string) => ({ value, expandable: false });
   const expand = (value: string) => ({ value, expandable: true });
   const { env, search } = mergeConfiguredTerminalEnvironment({
-    PATH: "C:/launch;C:/machine/tools", Java_Home: "C:/active-java", "ProgramFiles(x86)": "C:/programs-x86", SystemDrive: "C:",
+    PATH: "C:/launch;C:/machine/tools;C:/local-tools", Java_Home: "C:/active-java", "ProgramFiles(x86)": "C:/programs-x86", SystemDrive: "C:",
   }, {
     PATH: { machine: expand("%INSTALL_ROOT%/tools"), user: expand("%ProgramFiles(x86)%/tools") },
     INSTALL_ROOT: { machine: expand("%SystemDrive%/machine"), user: null },
@@ -120,8 +120,8 @@ test("expandable registry values resolve eligible references while literal value
     UNKNOWN: { machine: expand("%MISSING%;%OPENROUTER_API_KEY%"), user: null },
     LOOP_A: { machine: expand("%LOOP_B%"), user: null },
     LOOP_B: { machine: expand("%LOOP_A%"), user: null },
-  }, []);
-  assert.deepEqual(search, ["C:/launch", "C:/machine/tools", "C:/programs-x86/tools"]);
+  });
+  assert.deepEqual(search, ["C:/launch", "C:/machine/tools", "C:/local-tools", "C:/programs-x86/tools"]);
   assert.equal(env.TOOL_PATH, "C:/machine/user/bin;C:/active-java");
   assert.equal(env.USER_TOOL, undefined);
   assert.equal(env.JAVA_HOME, "C:/active-java");
@@ -131,7 +131,7 @@ test("expandable registry values resolve eligible references while literal value
   assert.equal(env.LOOP_A, "%LOOP_A%");
 });
 
-test("actual CTest results preserve labeled summaries and failures with long lists", async t => {
+test("actual CTest results preserve process status and raw output from both streams", async t => {
   if (spawnSync("ctest", ["--version"], { windowsHide: true }).status !== 0) return t.skip("CTest is not installed");
   const grant = await folder();
   const fixture = path.join(grant.path, "CTestTestfile.cmake");
@@ -148,58 +148,90 @@ test("actual CTest results preserve labeled summaries and failures with long lis
   assert.match(passed.stderr, /Errors while running CTest/);
   assert.match(passed.stdout, /Label Time Summary:/);
   assert.equal(passed.exitCode, 0);
-  assert.notEqual(passed.outputReportsFailure, true);
-  assert.deepEqual(passed.testSummary?.counts, { passed: 1, failed: 0 });
+  assert.match(passed.stdout, /100% tests passed, 0 tests failed out of 1/);
   for (const [count, labeled] of [[1, true], [15, false]] as const) {
     const failed = await run("--ria-invalid-test-option", count, labeled);
     assert.equal(failed.status, "failed");
     assert.notEqual(failed.exitCode, 0);
     assert.match(failed.stdout, new RegExp(`${count} tests failed out of ${count}`));
-    assert.equal(failed.outputReportsFailure, true);
-    assert.equal(failed.testSummary, undefined);
   }
 });
 
-test("quoted PowerShell invocation uses the workspace virtual environment", { skip: !win }, async () => {
+test("PowerShell selects a project interpreter through an explicit path or activation", { skip: !win }, async () => {
   const grant = await folder();
   const venv = path.join(grant.path, ".venv");
   const scripts = path.join(venv, "Scripts");
   mkdirSync(scripts, { recursive: true });
   writeFileSync(path.join(venv, "pyvenv.cfg"), "home = fixture\n");
-  // Use a small native executable to exercise discovery on Windows without depending on a Python installation.
+  // The native executable makes this test independent of an installed Python.
   copyFileSync(path.join(process.env.SystemRoot || "C:/Windows", "System32", "where.exe"), path.join(scripts, "python.exe"));
-  for (const quoted of ["'python.exe'", '"python.exe"']) {
-    const result = await runTerminalCommand(await prepared(grant.id, `& ${quoted} node.exe; if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }; $env:VIRTUAL_ENV`));
-    assert.equal(result.exitCode, 0, result.stderr);
-    assert.ok(result.stdout.split(/\r?\n/).includes(venv));
+  const run = async (command: string) => {
+    const result = await runTerminalCommand(await prepared(grant.id, command));
+    assert.equal(result.status, "completed", result.stderr);
+    return result.stdout.trim().split(/\r?\n/);
+  };
+  const pathKey = Object.keys(process.env).find(key => key.toUpperCase() === "PATH") ?? "PATH";
+  const previous = process.env[pathKey];
+  const previousEnvironment = process.env.VIRTUAL_ENV;
+  const activeEnvironment = path.join(grant.path, "already-active");
+  const activeScripts = path.join(activeEnvironment, "Scripts");
+  mkdirSync(activeScripts, { recursive: true });
+  copyFileSync(path.join(scripts, "python.exe"), path.join(activeScripts, "python.exe"));
+  try {
+    process.env[pathKey] = activeScripts + ";" + (previous ?? "");
+    process.env.VIRTUAL_ENV = activeEnvironment;
+    const environment = "$env:VIRTUAL_ENV; (Get-Command python.exe).Path";
+    const inherited = [activeEnvironment, path.join(activeScripts, "python.exe")];
+    assert.deepEqual(await run("Write-Output 'sample; python --version'; " + environment), ["sample; python --version", ...inherited]);
+
+    const explicit = await run("& './.venv/Scripts/python.exe' node.exe");
+    assert.ok(explicit.some(line => line.toLowerCase().endsWith("node.exe")));
+
+    writeFileSync(path.join(venv, "activate-test.ps1"), "$env:VIRTUAL_ENV = $PSScriptRoot; $env:PATH = (Join-Path $PSScriptRoot 'Scripts') + ';' + $env:PATH");
+    const activated = await run("$env:PSExecutionPolicyPreference = 'Bypass'; . './.venv/activate-test.ps1'; " + environment);
+    assert.deepEqual(activated, [venv, path.join(scripts, "python.exe")]);
+    assert.deepEqual(await run(environment), inherited);
+  } finally {
+    if (previous === undefined) delete process.env[pathKey]; else process.env[pathKey] = previous;
+    if (previousEnvironment === undefined) delete process.env.VIRTUAL_ENV; else process.env.VIRTUAL_ENV = previousEnvironment;
   }
 });
 
-test("saved terminal results omit obsolete environment details when read", () => {
-  const output = { stdout: "ready", exitCode: 0, environment: { tools: [{ path: "C:/old/node.exe" }] } };
+test("saved terminal results keep exit status and source text when obsolete fields are present", () => {
+  const evidence = { stdout: "Tests: 1 failed in a saved example", exitCode: 0, id: "previous-command" };
+  const output = { ...evidence, environment: { tools: [{ path: "C:/old/node.exe" }] },
+    testSummary: { runner: "node", counts: { passed: 3, failed: 0 } }, buildSummary: { runner: "ant" }, outputReportsFailure: true };
   const stored = encodePersistedAssistantToolMessage({ type: "assistant-tool-message", text: "", tools: [
     { toolName: "runTerminalCommand", toolCallId: "previous-terminal", state: "output-available", output },
   ] });
-  assert.deepEqual(decodePersistedAssistantToolMessage(stored)?.tools[0].output, { stdout: "ready", exitCode: 0 });
+  assert.deepEqual(decodePersistedAssistantToolMessage(stored)?.tools[0].output, evidence);
 });
 
-test("Node's spec reporter distinguishes a test's printed failure counter from the actual result", async () => {
+test("a reporter's TAP footer is returned as output without inventing verified counts", async () => {
   const grant = await folder();
   writeFileSync(path.join(grant.path, "history.test.cjs"), `
     const { test } = require("node:test");
-    test("echo historical report", () => {
-      console.log("ℹ fail 1");
-      console.log("# fail 1");
-    });
+    test("passes", () => {});
+    test.skip("skipped", () => {});
+  `);
+  const footer = "# tests 2\n# suites 0\n# pass 2\n# fail 0\n# cancelled 0\n# skipped 0\n# todo 0\n# duration_ms 1\n";
+  writeFileSync(path.join(grant.path, "history-reporter.mjs"), `
+    export default async function* (events) {
+      for await (const event of events) {
+        if (event.type === "test:summary") yield ${JSON.stringify(footer)};
+      }
+    }
   `);
   const executable = process.execPath.replaceAll("'", win ? "''" : "'\\''");
-  const command = `${win ? "& " : ""}'${executable}' --test --test-reporter=spec ./history.test.cjs`;
+  const command = `${win ? "& " : ""}'${executable}' --test --test-reporter=./history-reporter.mjs ./history.test.cjs`;
+  const baseline = await runTerminalCommand(await prepared(grant.id, command.replace("./history-reporter.mjs", "tap")));
+  assert.equal(baseline.exitCode, 0);
+  assert.match(baseline.stdout, /# pass 1\b/);
+  assert.match(baseline.stdout, /# skipped 1\b/);
   const result = await runTerminalCommand(await prepared(grant.id, command));
-  assert.match(result.stdout, /ℹ fail 1/);
-  assert.equal(result.exitCode, 0);
-  assert.notEqual(result.outputReportsFailure, true);
-  assert.equal(result.testSummary?.counts?.passed, 1);
-  assert.equal(result.testSummary?.counts?.failed, 0);
+  assert.equal(result.exitCode, 0, result.stderr);
+  assert.match(result.stdout, /# pass 2\b/, result.stderr);
+  assert.ok(!("testSummary" in result || "outputReportsFailure" in result || "buildSummary" in result));
 });
 
 test("a command that reaches its own time limit is stopped and reports timed-out with its output so far", async () => {

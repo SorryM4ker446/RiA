@@ -7,6 +7,7 @@ import { db } from "@/db";
 import { localCacheDirectory } from "@/lib/local/data-directory";
 import { ApiError } from "@/lib/server/api-error";
 import { terminalLogReferenceSchema, type TerminalLogReference } from "./schema";
+import { isTerminalDiagnosticLine } from "./diagnostic-lines";
 
 import { t } from "@/lib/locale";
 /**
@@ -126,8 +127,10 @@ export const readTerminalLogInputSchema = z.strictObject({
   startLine: z.number().int().min(1).default(1).describe("First 1-based line to return."),
   lineCount: z.number().int().min(1).max(TERMINAL_LOG_LIMITS.readLines).default(200).describe(`Lines to return; with search, the most matching lines to return (at most ${TERMINAL_LOG_LIMITS.searchMatches}).`),
   search: z.string().min(1).max(200).optional().describe("Case-insensitive text to find; returns matching line numbers from startLine instead of a range."),
-  tail: z.literal(true).optional().describe("Read the last lineCount saved lines. Omit search and startLine."),
-}).refine(input => !input.tail || (!input.search && input.startLine === 1), "A tail read cannot also specify search or a starting line.");
+  diagnostics: z.literal(true).optional().describe("Locate candidate diagnostic and summary lines with their original numbers. Read nearby unfiltered lines to check what they refer to."),
+  tail: z.literal(true).optional().describe("Read the last lineCount saved lines. Omit search, diagnostics and startLine."),
+}).refine(input => [input.search, input.diagnostics, input.tail].filter(Boolean).length <= 1 && (!input.tail || input.startLine === 1),
+  "Choose at most one of search, diagnostics and tail. A tail read cannot specify a starting line.");
 export type ReadTerminalLogInput = z.infer<typeof readTerminalLogInputSchema>;
 
 /** Bounded page, search or tail. Every returned line keeps its original number. */
@@ -139,18 +142,20 @@ export async function readTerminalLog(input: ReadTerminalLogInput, authorize: (g
   const size = (await stat(file).catch(() => null))?.size;
   if (size === undefined) throw notFound();
   const needle = input.search?.toLocaleLowerCase();
+  const matchesLine = needle ? (line: string) => line.toLocaleLowerCase().includes(needle) : input.diagnostics ? isTerminalDiagnosticLine : undefined;
+  const filter = needle ? { search: input.search } : input.diagnostics ? { diagnostics: true as const } : {};
   const complete = meta.complete && meta.finishedAt !== null;
   const lines: { line: number; text: string; truncated?: true }[] = [];
   let lineNumber = 0, bytes = 0, nextLine: number | null = null, matches = 0;
-  if (size === 0) return { logId: meta.id, stream: input.stream, totalLines: 0, totalBytes: 0, complete, ...(needle ? { search: input.search } : {}), lines, nextLine };
+  if (size === 0) return { logId: meta.id, stream: input.stream, totalLines: 0, totalBytes: 0, complete, ...filter, lines, nextLine };
   const reader = createInterface({ input: createReadStream(file, { encoding: "utf8", end: size - 1 }), crlfDelay: Infinity });
   try {
     for await (const raw of reader) {
       signal?.throwIfAborted();
       lineNumber++;
       if (lineNumber < input.startLine || nextLine !== null) continue;
-      if (needle) {
-        if (!raw.toLocaleLowerCase().includes(needle)) continue;
+      if (matchesLine) {
+        if (!matchesLine(raw)) continue;
         matches++;
         // As many matches as were asked for, and never more than a search returns; the next one is where to continue.
         if (matches > Math.min(input.lineCount, TERMINAL_LOG_LIMITS.searchMatches)) { nextLine = lineNumber; continue; }
@@ -167,7 +172,7 @@ export async function readTerminalLog(input: ReadTerminalLogInput, authorize: (g
   } finally { reader.close(); }
   return {
     logId: meta.id, stream: input.stream, totalLines: lineNumber, totalBytes: size,
-    complete, ...(needle ? { search: input.search } : {}), lines, nextLine,
+    complete, ...filter, lines, nextLine,
   };
 }
 

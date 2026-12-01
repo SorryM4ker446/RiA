@@ -7,6 +7,8 @@ import { ApiError } from "@/lib/server/api-error";
 import { reserveRunStep, updateStep, type StepState } from "@/lib/agent/runs";
 import { logToolExecution } from "@/lib/server/tool-log";
 import { LOCAL_WORKSPACE_ID } from "@/lib/local/workspace";
+import { isTerminalOutputTool } from "@/lib/terminal/model-output";
+import { terminalLogReferenceSchema } from "@/lib/terminal/schema";
 import { asSchema, jsonSchema, type ModelMessage, type ToolSet } from "ai";
 import { modelRefKey, type ModelRef } from "@/lib/models/preferences-schema";
 import { contextBudget } from "@/lib/models/context-budget";
@@ -55,6 +57,21 @@ export function summarizeForRecord(value: unknown): Record<string, unknown> {
       : typeof item === "string" ? item.slice(0, 200) : item === null || item === undefined ? null : typeof item,
   ]);
   return Object.fromEntries(entries);
+}
+
+function summarizeToolResult(toolId: string, output: unknown) {
+  const summary = summarizeForRecord(output);
+  if (!isTerminalOutputTool(toolId) || !output || typeof output !== "object" || Array.isArray(output)) return summary;
+  const { status, exitCode, log } = output as Record<string, unknown>;
+  const reference = terminalLogReferenceSchema.safeParse(log).data;
+  const { status: _status, exitCode: _exitCode, log: _log, ...rest } = summary;
+  // These values must survive when the run record is the only saved evidence.
+  return {
+    ...(typeof status === "string" ? { status } : {}),
+    ...(typeof exitCode === "number" || exitCode === null ? { exitCode } : {}),
+    ...rest,
+    ...(reference ? { log: reference } : {}),
+  };
 }
 
 function capNumericInputValue(input: unknown, key: string, maxValue: number): unknown {
@@ -339,7 +356,7 @@ export async function executeRegisteredTool(tool: AnyToolDescriptor, input: unkn
     // The step carries the same facts as the log, plus the artifact when
     // the step produced one, so the record and the log cannot disagree.
     const skipped = output && typeof output === "object" && "skipped" in output && typeof output.skipped === "string";
-    await settleStep({ state: skipped ? "skipped" : "done", output: summarizeForRecord(output) });
+    await settleStep({ state: skipped ? "skipped" : "done", output: summarizeToolResult(tool.id, output) });
 
     return { output, input: preparedParsedInput.data };
   } catch (error) {

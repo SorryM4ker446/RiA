@@ -81,9 +81,11 @@ may be up to 8,000 characters: for a model's question (`askUser`) it carries the
 `{ "answers": [{ "selected": [labels], "other"?: text }] }`, checked against the question
 ([Checklists and questions](plans-and-questions.md)). There is no
 `PATCH /api/directory-grants/:id`: a folder has no terminal switch. Completed replies can show observed
-file changes from terminal results and exact edits, and
-`POST /api/conversations/:id/undo` reads, previews, undoes or redoes them, all or chosen files,
-and `GET`/`PUT /api/checkpoint-preferences` reads and sets the undo storage limit
+file changes from terminal results and exact edits.
+`POST /api/conversations/:id/undo` reads checkpoint status and previews or applies
+undo or redo for eligible records, for all or chosen files.
+New undos apply to writes recorded by the file tools.
+`GET`/`PUT /api/checkpoint-preferences` reads and sets the undo storage limit
 ([Undoing a reply's file changes](terminal-tools.md#undoing-a-replys-file-changes)).
 `POST /api/terminal/files/resolve` accepts `{ grantId, path }` and resolves an
 existing regular file inside a currently granted folder; the desktop

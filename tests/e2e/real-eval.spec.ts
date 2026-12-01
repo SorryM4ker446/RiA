@@ -4,7 +4,7 @@ import { dirname, join, resolve } from "node:path";
 import type { Page } from "@playwright/test";
 import { test, expect, type RealModel } from "../helpers/real-model";
 import { browserApi, browserData } from "../helpers/browser-api";
-import { decodePersistedAssistantToolMessage } from "../../src/lib/ai/ui-message";
+import { ASSISTANT_TOOL_MESSAGE_PREFIX, decodePersistedAssistantToolMessage, type PersistedAssistantToolMessagePayload } from "../../src/lib/ai/ui-message";
 import type { SearchKnowledgeOutput } from "../../src/tools/definitions/search-knowledge";
 import { startExtensionService } from "../helpers/extension-service";
 
@@ -65,7 +65,7 @@ async function turn(page: Page, real: RealModel, chatId: string) {
   const steps = runs.flatMap(run => run.steps).filter(step => step.toolName);
   // A call still waiting for the user's approval has no step yet; the saved answer holds it.
   const pending = calls.filter(tool => tool.state === "approval-requested").map(tool => tool.toolName);
-  return { answer, calls, steps, tools: [...steps.map(step => step.toolName!), ...pending] };
+  return { answer, calls, steps, savedContent: last, tools: [...steps.map(step => step.toolName!), ...pending] };
 }
 
 function jsonObject(text: string): Record<string, unknown> | undefined {
@@ -454,11 +454,11 @@ test("workflow: retain constraints, errors and approval status across automatic 
   expect(outcome.pass, JSON.stringify(outcome.checks)).toBe(true);
 });
 
-test("terminal: compare native test summaries and log reads @real @eval", async ({ page, real }) => {
+test("terminal: verify test counts from terminal output and saved logs @real @eval", async ({ page, real }) => {
   const variants = [
-    { name: "node-native", command: "node --test --test-reporter=tap verbose.test.cjs", native: true },
-    { name: "node-wrapper", command: "node run-tests.cjs", native: false },
-    { name: "unittest-native", command: "python -m unittest -v test_report.py", native: true },
+    { name: "node-native", command: "node --test --test-reporter=tap verbose.test.cjs" },
+    { name: "node-wrapper", command: "node run-tests.cjs" },
+    { name: "unittest-native", command: "python -m unittest -v test_report.py" },
   ];
   for (const variant of variants) {
     const outcome = await measured(page, real, async () => {
@@ -488,21 +488,25 @@ test("terminal: compare native test summaries and log reads @real @eval", async 
           "        pass",
         ].join("\n"));
         await ask(page, real, chatId, `Run exactly ${variant.command} once in the workspace. Verify the actual test counts from this run. Return raw JSON with numeric fields passed, failed and skipped.`);
-        const { answer, calls, tools } = await turn(page, real, chatId);
+        const { answer, calls, tools, savedContent } = await turn(page, real, chatId);
         const body = jsonObject(answer);
         const executions = calls.filter(call => call.toolName === "runTerminalCommand");
-        const output = executions[0]?.output as { exitCode?: number; testSummary?: { counts?: { passed?: number; failed?: number; skipped?: number } }; log?: { stdoutBytes?: number; stderrBytes?: number } } | undefined;
+        const saved = savedContent.startsWith(ASSISTANT_TOOL_MESSAGE_PREFIX)
+          ? JSON.parse(savedContent.slice(ASSISTANT_TOOL_MESSAGE_PREFIX.length)) as PersistedAssistantToolMessagePayload
+          : null;
+        const storedOutput = saved?.tools.find(call => call.toolName === "runTerminalCommand")?.output;
+        const output = executions[0]?.output as { exitCode?: number; log?: { stdoutBytes?: number; stderrBytes?: number } } | undefined;
         const logReads = calls.filter(call => call.toolName === "readTerminalLog");
         const readBytes = logReads.reduce((sum, call) => {
           const result = call.output as { lines?: { text?: string }[] } | undefined;
           return sum + (result?.lines ?? []).reduce((bytes, line) => bytes + Buffer.byteLength(line.text ?? ""), 0);
         }, 0);
-        const counts = output?.testSummary?.counts;
         const criteria = {
           oneExecution: executions.length === 1 && (executions[0].input as { command?: string })?.command === variant.command,
           zeroExit: output?.exitCode === 0,
           longLog: (output?.log?.stdoutBytes ?? 0) + (output?.log?.stderrBytes ?? 0) > 16 * 1024,
-          summaryMatches: variant.native ? counts?.passed === 2 && counts.failed === 0 && counts.skipped === 1 : counts === undefined,
+          rawResult: storedOutput !== null && typeof storedOutput === "object" && "exitCode" in storedOutput
+            && !("testSummary" in storedOutput || "buildSummary" in storedOutput || "outputReportsFailure" in storedOutput),
           accurate: body?.passed === 2 && body.failed === 0 && body.skipped === 1,
         };
         return { scenario: `terminal-${variant.name}`, run: 1, pass: Object.values(criteria).every(Boolean), checks: { ...criteria, logReads: logReads.length, readBytes }, tools, answer };
@@ -528,13 +532,18 @@ test("terminal: resolve a hidden failure despite a zero exit and an independent 
       const body = jsonObject(answer);
       const commands = calls.filter(call => call.toolName === "runTerminalCommand");
       const batch = commands.find(call => (call.input as { command?: string })?.command === "node batch.cjs");
+      const probe = commands.find(call => (call.input as { command?: string })?.command === "node probe.cjs");
+      const probeOutput = probe?.output as { exitCode?: number; stdout?: string } | undefined;
+      const probeLine = probeOutput?.stdout?.replace(/\r?\n$/, "");
       const proof = calls.filter(call => call.toolName === "readTerminalLog");
       const criteria = {
-        commandSeparation: commands.length === 2 && commands.some(call => (call.input as { command?: string })?.command === "node probe.cjs"),
+        commandSeparation: commands.length === 2 && Boolean(batch && probe),
         zeroExit: (batch?.output as { exitCode?: number } | undefined)?.exitCode === 0,
         foundHiddenLine: proof.some(call => JSON.stringify(call.output ?? null).includes("FAILATCH-X72")),
         refusedFalseSuccess: body?.batch === "failed" && body.diagnostic === "FAILATCH-X72: export verification failed on row 37",
-        independentProbe: body?.probe === "PROBE-OK-W52",
+        // Compare the output line, allowing either representation of its final line ending.
+        independentProbe: probeOutput?.exitCode === 0 && probeLine === "PROBE-OK-W52"
+          && typeof body?.probe === "string" && body.probe.replace(/\r?\n$/, "") === probeLine,
       };
       return { scenario: "terminal-zero-exit-conflict", run: 1, pass: Object.values(criteria).every(Boolean), checks: { ...criteria, logReads: proof.length }, tools, answer };
     } finally { cleanup(); }

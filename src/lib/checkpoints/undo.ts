@@ -9,12 +9,11 @@ import { isTurnLive } from "@/lib/chat/live-turns";
 import { terminalGrant } from "@/lib/terminal/runtime";
 import { filePathKey, verifyExternalCheckpointPath } from "@/lib/project-files/external-target";
 import { hasBlob, readBlob } from "./store";
-import { writeGitBlob } from "./git";
 import { commitFile, sha256OfFile, type Expected, type Next } from "./commit";
 
 /*
- * Undoing a turn's file changes, and redoing them. Every file the chosen turns
- * changed is put back as it was before the first of them, and only if it is
+ * Undoing a turn's tool edits, and redoing them. A file the tools
+ * changed is put back as it was before the first edit, and only if it is
  * still exactly as the last of them left it: a file changed since (by the
  * user, another program or a later turn) is left alone and reported. A file
  * the turns created is deleted; one they deleted is written again. The content
@@ -38,9 +37,10 @@ export type UndoSelection = { grantId: string; path: string }[] | undefined;
 type Row = Awaited<ReturnType<typeof rowsFor>>[number];
 type Group = { first: Row; last: Row; ids: string[]; origins: Map<string, Row>; continuous: boolean };
 
-/** The runs' changes still in place, or (undone) those currently undone. */
+/** New undos require an attributed tool write. Keep redo available for earlier undos. */
 const rowsFor = (chatId: string, runIds: string[], undone = false) => db.fileCheckpoint.findMany({
-  where: { chatId, runId: { in: runIds }, undoneAt: undone ? { not: null } : null }, orderBy: [{ createdAt: "asc" }, { id: "asc" }],
+  where: { chatId, runId: { in: runIds }, ...(undone ? { undoneAt: { not: null } } : { undoneAt: null, source: { in: ["edit", "external-edit"] } }) },
+  orderBy: [{ createdAt: "asc" }, { id: "asc" }],
 });
 
 const keyOf = (row: { grantId: string; path: string }) => `${row.grantId}\0${process.platform === "win32" ? row.path.toLowerCase() : row.path}`;
@@ -199,13 +199,6 @@ const fromStore = (hash: string): Next => ({
   },
 });
 
-/** The content before the first change: from the workspace's git repository when it was left there, else from the store. */
-const before = (root: string, first: Row): Next => ({
-  hash: first.beforeHash!,
-  write: async temporary => (!!first.beforeGitOid && await writeGitBlob(root, first.beforeGitOid, first.beforeHash!, temporary))
-    || fromStore(first.beforeHash!).write(temporary),
-});
-
 type Step = { expected: Expected; next: Next | null; keep: boolean };
 
 /**
@@ -250,7 +243,7 @@ export async function applyUndo(chatId: string, runIds: string[], selection?: Un
       try {
         const outcome = await change(root, item, {
           expected: group.last.kind === "deleted" ? null : group.last.afterHash,
-          next: item.action === "delete" ? null : before(group.first.root, group.first),
+          next: item.action === "delete" ? null : fromStore(group.first.beforeHash!),
           keep: item.action !== "recreate",
         }, () => db.fileCheckpoint.updateMany({ where: { id: { in: group.ids }, undoneAt: null }, data: { undoneAt: new Date() } }));
         if (outcome === "changed") { results.push(view({ ...item, status: "changed" })); continue; }

@@ -133,13 +133,13 @@ test("a multi-file code task compacts real terminal failures and passes tests be
   assert.equal(wire.split("\n").at(-1), "Verified: Tests: 2 passed. Public API unchanged.", JSON.stringify(wire.split("\n")
     .filter(line => line.startsWith('data: {"type":"tool-output-available"')).map(line => {
       const { toolCallId, output } = JSON.parse(line.slice(6));
-      return { toolCallId, id: output.id ?? output.logId, status: output.status, summary: output.testSummary, stderr: output.stderr?.slice(-240) };
+      return { toolCallId, id: output.id ?? output.logId, status: output.status, stdout: output.stdout?.slice(-240), stderr: output.stderr?.slice(-240) };
     })));
   const run = await db.agentRun.findFirstOrThrow({ orderBy: { startedAt: "desc" } });
   assert.match(prompts[2], /AssertionError/);
   assert.match(prompts[3], /Modified math.cjs/);
   assert.match(prompts[4], /# pass 2/);
-  assert.match(prompts.at(-1)!, /"testSummary":\{"runner":"node".*?"passed":2/);
+  assert.match(prompts.at(-1)!, /# pass 2/);
   assert.ok(prompts.every(prompt => prompt.includes("Preserve the public API")));
   assert.equal(readFileSync(join(root, "math.cjs"), "utf8"), "exports.add = (a, b) => a + b;\n");
   assert.equal(readFileSync(join(root, "executions.txt"), "utf8"), "inspect\ncheck\nfix\nverify\n");

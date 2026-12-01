@@ -1,7 +1,7 @@
 import { z } from "zod";
 import { Prisma } from "@prisma/client";
 import { db } from "@/db";
-import { terminalBuildSummarySchema, terminalLogReferenceSchema, terminalTestSummarySchema, type TerminalSessionView } from "./schema";
+import { terminalLogReferenceSchema, type TerminalSessionView } from "./schema";
 
 export const backgroundTerminalResultSchema = z.object({
   status: z.enum(["completed", "failed", "stopped", "timed-out"]),
@@ -11,9 +11,6 @@ export const backgroundTerminalResultSchema = z.object({
   stderr: z.string(),
   outputOmitted: z.boolean(),
   log: terminalLogReferenceSchema.optional(),
-  testSummary: terminalTestSummarySchema.optional(),
-  buildSummary: terminalBuildSummarySchema.optional(),
-  outputReportsFailure: z.literal(true).optional(),
 });
 
 export function backgroundLaunchId(step: { toolName: string | null; output: unknown }) {
@@ -37,9 +34,6 @@ export async function recordBackgroundCommandResult(command: TerminalSessionView
     status: command.status, exitCode: command.exitCode, finishedAt: command.finishedAt,
     stdout, stderr, outputOmitted: command.truncated || stdout !== command.stdout || stderr !== command.stderr,
     ...(command.log ? { log: command.log } : {}),
-    ...(command.testSummary ? { testSummary: command.testSummary } : {}),
-    ...(command.buildSummary ? { buildSummary: command.buildSummary } : {}),
-    ...(command.outputReportsFailure ? { outputReportsFailure: true } : {}),
   };
   await db.backgroundTerminalCommand.updateMany({ where: { id: command.id, result: { equals: Prisma.DbNull } }, data: { result } });
 }

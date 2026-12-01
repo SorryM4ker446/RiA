@@ -538,8 +538,10 @@ test("completed replies show real file changes, persist them and open validated 
   // work can outlast a UI assertion without the turn being stuck.
   await waitForChatStream(page);
   await expect(page.getByRole("button", { name: "发送", exact: true })).toBeVisible();
-  const files = page.getByRole("region", { name: "最近编辑的文件", exact: true });
+  const files = page.getByRole("region", { name: "文件改动", exact: true });
   await expect(files).toBeVisible();
+  await expect(files.getByText(/终端运行期间观察到的差异/)).toBeVisible();
+  await expect(files.getByRole("button", { name: "撤销修改", exact: true })).toHaveCount(0);
   await expect(files.getByText("新增 2 个 · 修改 1 个 · 删除 1 个", { exact: true })).toHaveCount(1);
   await expect(files.getByRole("button", { name: "打开文件 old-draft.txt", exact: true })).toHaveCount(0);
   await files.getByRole("button", { name: "展开其余 1 个文件", exact: true }).click();
@@ -575,7 +577,7 @@ test("completed replies show real file changes, persist them and open validated 
   expect(errors).toEqual([]);
 });
 
-test("a reply's file changes are undone from a list or one by one, each undo can be redone, and a file changed since is left alone", async ({ page, app }) => {
+test("undo and redo cover tool edits while terminal observations and later manual edits stay out", async ({ page, app }) => {
   const errors: string[] = []; page.on("pageerror", error => errors.push(error.message));
   await page.setViewportSize({ width: 1440, height: 1000 });
   const grant = await setup(page, app, true, "full");
@@ -586,10 +588,10 @@ test("a reply's file changes are undone from a list or one by one, each undo can
   await browserApi(page, `/api/conversations/${chat.id}`, "PATCH", { workspaceGrantId: grant.id });
   await page.goto(`${app.origin}/chat?conversationId=${chat.id}`);
   await trackChatStreams(page);
-  await page.getByPlaceholder(/输入你的问题/).fill("请整理个人资料卡片：统一配色，新增资料卡组件和使用说明，并移除旧草稿。");
+  await page.getByPlaceholder(/输入你的问题/).fill("用文件工具整理个人资料卡片，并通过终端移除旧草稿。");
   await page.getByRole("button", { name: "发送", exact: true }).click();
   await waitForChatStream(page);
-  const files = page.getByRole("region", { name: "最近编辑的文件", exact: true });
+  const files = page.getByRole("region", { name: "文件改动", exact: true });
   await expect(files.getByText("新增 2 个 · 修改 1 个 · 删除 1 个", { exact: true })).toHaveCount(1);
   const notices = page.getByRole("region", { name: "通知", exact: true });
   const themeAfter = readFileSync(join(app.folder, "src", "theme.ts"), "utf8");
@@ -600,31 +602,31 @@ test("a reply's file changes are undone from a list or one by one, each undo can
   await files.getByRole("button", { name: "撤销修改", exact: true }).click();
   const dialog = page.getByRole("alertdialog");
   await expect(dialog).toContainText("撤销这次回答的文件修改");
-  const confirm = dialog.getByRole("button", { name: "撤销 3 个文件", exact: true });
+  const confirm = dialog.getByRole("button", { name: "撤销 2 个文件", exact: true });
   await expect(confirm).toBeEnabled();
-  await expect(dialog).toContainText("恢复（这次删除的）");
+  await expect(dialog.getByText("old-draft.txt", { exact: true })).toHaveCount(0);
   await expect(dialog).toContainText("之后被改动过，不撤销");
   await expect(dialog.getByRole("checkbox", { name: "README.md", exact: true })).toBeDisabled();
   await dialog.getByRole("checkbox", { name: "src/theme.ts", exact: true }).click();
-  await expect(dialog.getByRole("button", { name: "撤销 2 个文件", exact: true })).toBeEnabled();
+  await expect(dialog.getByRole("button", { name: "撤销 1 个文件", exact: true })).toBeEnabled();
   await page.screenshot({ path: join(tmpdir(), "ria-undo-dialog.png"), animations: "disabled" });
   // Nothing changes until it is confirmed.
   expect(existsSync(join(app.folder, "old-draft.txt"))).toBe(false);
-  await dialog.getByRole("button", { name: "撤销 2 个文件", exact: true }).click();
-  await expect(notices).toContainText("已撤销 2 个文件的修改");
-  expect(readFileSync(join(app.folder, "old-draft.txt"), "utf8")).toBe("旧草稿\n");
+  await dialog.getByRole("button", { name: "撤销 1 个文件", exact: true }).click();
+  await expect(notices).toContainText("已撤销 profile-card.tsx 的修改");
+  expect(existsSync(join(app.folder, "old-draft.txt"))).toBe(false);
   expect(existsSync(join(app.folder, "src", "components", "profile-card.tsx"))).toBe(false);
   expect(readFileSync(join(app.folder, "README.md"), "utf8")).toBe("我自己改过的说明\n");
   expect(readFileSync(join(app.folder, "src", "theme.ts"), "utf8")).toBe(themeAfter);
-  await expect(files.getByText("已撤销 2 个", { exact: true })).toBeVisible();
+  await expect(files.getByText("已撤销 1 个", { exact: true })).toBeVisible();
   await expect(files.getByRole("button", { name: "打开文件 src/components/profile-card.tsx", exact: true })).toContainText("已撤销");
 
   // The toast takes it back.
   await notices.getByRole("button", { name: "重做", exact: true }).click();
-  await expect(notices).toContainText("已重做 2 个文件的修改");
+  await expect(notices).toContainText("已重做 profile-card.tsx 的修改");
   expect(existsSync(join(app.folder, "old-draft.txt"))).toBe(false);
   expect(existsSync(join(app.folder, "src", "components", "profile-card.tsx"))).toBe(true);
-  await expect(files.getByText("已撤销 2 个", { exact: true })).toHaveCount(0);
+  await expect(files.getByText("已撤销 1 个", { exact: true })).toHaveCount(0);
 
   // One file at a time from its row, at once: it can be redone, so nothing is asked.
   await files.getByRole("button", { name: "src/theme.ts 的更多操作", exact: true }).click();
@@ -720,7 +722,7 @@ test("a reply's file-change card says when its count is incomplete, and never re
   await page.goto(`${app.origin}/chat?conversationId=${chat.id}`);
   const answer = (name: string) => page.locator('[data-message-role="assistant"]').filter({ hasText: `完成 ${name}` });
   await expect(answer("incomplete-some")).toBeVisible();
-  const card = (name: string) => answer(name).getByRole("region", { name: "最近编辑的文件", exact: true });
+  const card = (name: string) => answer(name).getByRole("region", { name: "文件改动", exact: true });
   // Complete, nothing changed: no card at all.
   await expect(card("complete-none")).toHaveCount(0);
   await expect(answer("complete-none")).not.toContainText("文件变更统计不完整");

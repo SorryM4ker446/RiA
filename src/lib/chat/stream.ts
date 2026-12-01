@@ -43,7 +43,6 @@ import { UNSEEN_IMAGE_REPLY_INSTRUCTION } from "@/lib/prompts";
 import { pendingSubagentReports } from "@/lib/agents/subagents";
 import { activeToolIds } from "@/tools/deferred";
 import { createTurnFailureReader } from "./tool-failure";
-import { createTerminalEvidenceReview } from "./terminal-evidence";
 import { projectReasoning } from "@/lib/models/reasoning-replay";
 /** OpenRouter passes along reasoning it cannot show as encrypted details. */
 function hasEncryptedReasoning(metadata: unknown) {
@@ -133,7 +132,6 @@ type ChatAnswer = { input: ChatRequest; conversation: ChatPersistence; systemPro
   /** Whose calls these are: a turn the user is waiting on, or a task that started on its own and is held to the background limits. */
   callSource?: CallSource };
 const LOOKUP_HINT = "Original messages, pictures and tool results stay saved. For an exact quotation or diagnostic line, verify it against the original saved record using readConversationHistory. Copy the source text and punctuation verbatim, keeping exit codes and other metadata outside the quotation unless they were in the line itself. When asked for the current state of an earlier approval, check the saved tool record for its decision. Also consult the original when an earlier constraint is unclear. Use a recorded messageId or toolCallId when available, or search a short literal phrase, identifier or command. For saved picture pixels, use imageIds.";
-const TERMINAL_REVIEW_GUIDANCE = "Review terminal evidence separately for each command and claim. A buildSummary confirms the build invocation. A testSummary gives the counts or package for a test invocation. Report only what that evidence covers, including skipped or flaky tests when relevant. When the user asks to verify a file listed in fileChanges, use readProjectFile to check its contents and version. If the requested conclusion still depends on omitted output and the log is available, use readTerminalLog before writing the final answer. A preview or search match can locate a result but does not cover missing log ranges. Read the finalized unfiltered pages of the command's non-empty streams, following nextLine and using smaller pages if the model saw only an excerpt. Keep the results of separate commands distinct. If outputReportsFailure is set, report the conflict with the process exit code. State what remains unverified when evidence is insufficient.";
 const streamError = (error: unknown) => JSON.stringify(apiErrorPayload(normalizeApiError(error, t("lib.chat.generateFailed"))));
 
 /**
@@ -228,7 +226,6 @@ async function openChatAnswer(params: ChatAnswer) {
   }
   let generationFailed = false;
   let contextLimitFailed = false;
-  let terminalEvidenceMissing = false;
   let skippedTool: string | undefined;
   // An approval resume continues the same turn, so its reasoning time adds up.
   const earlierThinking = input.isApprovalResume ? thinkingRecordSchema.safeParse((messages.at(-1)?.metadata as { thinking?: unknown } | undefined)?.thinking) : null;
@@ -236,50 +233,6 @@ async function openChatAnswer(params: ChatAnswer) {
   const runId = params.runId ?? null;
   let runIds = [...new Set([...(conversation.previousRunIds ?? []), ...(runId ? [runId] : [])])];
   const stepCeiling = await runStepCeiling(runId);
-  const terminalReview = createTerminalEvidenceReview();
-  if (input.isApprovalResume) for (const part of messages.at(-1)?.parts ?? []) {
-    if (part.type.startsWith("tool-") && "state" in part && part.state === "output-available") terminalReview.observe(part.type.slice(5), part.output);
-  }
-  function reviewTerminalCoverage(stepMessages: ModelMessage[]) {
-    if (!terminalReview.hasCommands()) return;
-    terminalReview.clearVisibleCoverage();
-    for (const message of stepMessages) if (message.role === "tool") for (const part of message.content) {
-      if (part.type === "tool-result" && part.output.type === "json") terminalReview.observeVisible(part.toolName, part.output.value);
-    }
-  }
-
-  // Keep unverified prose out of the stream and the saved answer. The model may still use tools to obtain evidence.
-  const guardTerminalAnswer = () => {
-    let pendingAtStart = false, awaitingApproval = false, incomplete = false;
-    return new TransformStream<TextStreamPart<ToolSet>, TextStreamPart<ToolSet>>({
-      transform(chunk, controller) {
-        if (chunk.type === "start-step") {
-          pendingAtStart = terminalReview.pending().length > 0;
-          awaitingApproval = false;
-        }
-        if (chunk.type === "tool-result" && !chunk.preliminary) terminalReview.observe(chunk.toolName, chunk.output, false);
-        if (chunk.type === "tool-approval-request") awaitingApproval = true;
-        if (chunk.type === "abort" || chunk.type === "error") incomplete = true;
-        if (pendingAtStart && (chunk.type === "text-start" || chunk.type === "text-delta" || chunk.type === "text-end")) return;
-        if (chunk.type === "finish" && !awaitingApproval && !incomplete && !signal.aborted && chunk.finishReason !== "error") {
-          const pending = terminalReview.pending();
-          if (pending.length) {
-            terminalEvidenceMissing = true;
-            const id = generateId();
-            const text = pending.map(command => [
-              `\`${command.id}\` ${t(command.reportedFailure ? "chat.terminalEvidenceReportedFailure" : "chat.terminalEvidenceUnverified")}`,
-              ...command.matchedLines.map(line => `> ${line}`),
-            ].join("\n\n")).join("\n\n");
-            controller.enqueue({ type: "text-start", id });
-            controller.enqueue({ type: "text-delta", id, text });
-            controller.enqueue({ type: "text-end", id });
-          }
-        }
-        controller.enqueue(chunk);
-      },
-    });
-  };
-
   /**
    * Close the run, and account for what it spent. Both are best-effort: a
    * bookkeeping failure must not be the reason an answer fails.
@@ -379,14 +332,6 @@ async function openChatAnswer(params: ChatAnswer) {
   });
   function setStepInstructions(projected: ModelMessage[]) {
     activeSystem = hasUnseenGeneratedImage(projected) ? `${systemPrompt}\n${UNSEEN_IMAGE_REPLY_INSTRUCTION}` : systemPrompt;
-    if (terminalReview.hasCommands()) {
-      reviewTerminalCoverage(projected);
-      activeSystem += `\n${TERMINAL_REVIEW_GUIDANCE}`;
-      const readable = terminalReview.pending().filter(command => command.hasCompleteLog && !command.reportedFailure).slice(-8);
-      if (readable.length && tools?.readTerminalLog) {
-        activeSystem += `\nRiA terminal review: these commands have saved logs but still lack complete verification: ${readable.map(command => command.id).join(", ")}. If the requested verdict or counts depend on these results, read the missing unfiltered ranges before finishing. Do not rerun commands merely to recover their logs.`;
-      }
-    }
     stepContext.setSystem(activeSystem + projectPrompt);
   }
   // A provider that refuses a step's input as over its window means the local
@@ -395,9 +340,7 @@ async function openChatAnswer(params: ChatAnswer) {
   // The model answering this request: the selected one, or the fallback once
   // it has taken over. Cost and calibration are recorded for it.
   const toPrompt = async (stepMessages: ModelMessage[]): Promise<LanguageModelV3Prompt> => {
-    const prompt = await convertToLanguageModelPrompt({ prompt: await standardizePrompt({ system: activeSystem + projectPrompt, messages: stepMessages }), supportedUrls: await observed.supportedUrls, download: undefined });
-    reviewTerminalCoverage(stepMessages);
-    return prompt;
+    return convertToLanguageModelPrompt({ prompt: await standardizePrompt({ system: activeSystem + projectPrompt, messages: stepMessages }), supportedUrls: await observed.supportedUrls, download: undefined });
   };
   const observed: ReturnType<typeof getChatModel> = withModelCallSource(params.callSource ?? "chat", () => getChatModel(modelRef, {
     reasoning: input.reasoning,
@@ -490,7 +433,6 @@ async function openChatAnswer(params: ChatAnswer) {
         stepContext.setTools(sent, sent?.filter(tool => externalToolIdPattern.test(tool.name)));
       }
       const prepared = await stepContext.prepare(projected);
-      reviewTerminalCoverage(prepared.messages);
       thinkingClock.stepStarted();
       // Background sub-agents that ended since the last step: their reports join the turn here and stay
       // with every later step of it. A later turn reads them with checkSubagents.
@@ -525,7 +467,6 @@ async function openChatAnswer(params: ChatAnswer) {
     // does not hold the answer back.
     experimental_transform: [
       showBoundImageCalls,
-      guardTerminalAnswer,
       smoothStream({ delayInMs: 6, chunking: new Intl.Segmenter(undefined, { granularity: "word" }) }),
       endsWhenStopped(signal),
     ],
@@ -568,18 +509,18 @@ async function openChatAnswer(params: ChatAnswer) {
     onError: (error) => streamError(readFailure(error)),
     originalMessages: messages,
     messageMetadata: ({ part }) => part.type === "start" ? { ...answeredAt(), runId: params.runId ?? undefined, runIds, modelLabel: `${input.modelRef.providerId}/${input.modelRef.modelId}` }
-      : part.type === "finish" ? { ...answeredAt(), runId: params.runId ?? undefined, runIds, modelLabel: `${input.modelRef.providerId}/${input.modelRef.modelId}`, contextBudget: contextReport(), ...(terminalEvidenceMissing ? { terminalEvidenceUnverified: true } : {}), ...(skippedTool ? { skippedTool } : {}), ...(thinkingClock.report() ? { thinking: thinkingClock.report() } : {}) } : undefined,
+      : part.type === "finish" ? { ...answeredAt(), runId: params.runId ?? undefined, runIds, modelLabel: `${input.modelRef.providerId}/${input.modelRef.modelId}`, contextBudget: contextReport(), ...(skippedTool ? { skippedTool } : {}), ...(thinkingClock.report() ? { thinking: thinkingClock.report() } : {}) } : undefined,
     onFinish: async ({ responseMessage, isAborted }) => {
       let persistenceFailed = false;
       try {
         await persistChatResponse({
           // Ended by a stop, whether or not the stream got as far as saying so.
-          input, conversation, responseMessage, isAborted: isAborted || signal.aborted, generationFailed: generationFailed || terminalEvidenceMissing, skippedTool, thinking: thinkingClock.report(),
+          input, conversation, responseMessage, isAborted: isAborted || signal.aborted, generationFailed, skippedTool, thinking: thinkingClock.report(),
           answeredBy: !awaitsDecision(responseMessage) && completedTurn?.outcome.finishReason === "stop" ? activeRef : undefined,
           unavailableTools: params.unavailableTools, scheduled,
           runId: params.runId,
           contextReport: contextReport(),
-            heldReports: !generationFailed && !terminalEvidenceMissing && !isAborted && !signal.aborted && !awaitsDecision(responseMessage) ? heldReports : [],
+          heldReports: !generationFailed && !isAborted && !signal.aborted && !awaitsDecision(responseMessage) ? heldReports : [],
         });
       } catch (error) {
         persistenceFailed = true;
@@ -589,9 +530,9 @@ async function openChatAnswer(params: ChatAnswer) {
         await recordContextCalibration(activeRef, stepContext.observedRatio()).catch(() => console.error("chat.calibration.record.failed"));
         await closeRun({
           finishReason: completedTurn?.outcome.finishReason ?? null,
-          generationFailed: generationFailed || terminalEvidenceMissing || persistenceFailed,
+          generationFailed: generationFailed || persistenceFailed,
           aborted: isAborted || signal.aborted,
-        }, completedTurn?.cost ?? null, persistenceFailed && !isAborted && !signal.aborted ? "persistence-error" : contextLimitFailed ? "context-limit" : terminalEvidenceMissing ? "terminal-evidence-incomplete" : undefined);
+        }, completedTurn?.cost ?? null, persistenceFailed && !isAborted && !signal.aborted ? "persistence-error" : contextLimitFailed ? "context-limit" : undefined);
       }
       await foldWrites;
       // Runs after the answer is saved, and nothing here waits for it.
