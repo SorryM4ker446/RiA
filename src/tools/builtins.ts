@@ -340,16 +340,16 @@ const TOOL_CATALOG: Record<string, AnyToolDescriptor> = {
     ...approvalGate("generate"),
     bindForApproval: async (input, context) => {
       const { bindImageEdit } = await import("@/tools/definitions/image-edit-binding");
-      return bindImageEdit(input as GenerateImageInput, context?.chatId, context?.imageRequest, context?.imageScope);
+      return bindImageEdit(input as GenerateImageInput, context?.chatId, context?.imageScope);
     },
-    reviewAction: input => ({ kind: "image", prompt: input.prompt, referenceImages: input.referenceImages ?? [], ...(input.aspectRatio ? { aspectRatio: input.aspectRatio } : {}) }),
+    reviewAction: input => ({ kind: "image", operation: input.operation, prompt: input.prompt, referenceImages: input.referenceImages ?? [], ...(input.aspectRatio ? { aspectRatio: input.aspectRatio } : {}) }),
     buildUnavailableOutput: ({ reason, error }) => ({
       skipped: reason,
       note: reason === "notConfigured" ? "No picture was made. Tell the user to choose a default image model in Settings → Models."
         : reason === "temporarilyUnavailable" && error instanceof ApiError ? `No picture was made. ${error.message}`
           : "No picture was made.",
     }),
-    execute: async ({ input, chatId, signal, scheduled, userText, imageScope }) => runGenerateImage(input, { chatId, signal, background: scheduled, userText: userText?.at(-1), imageScope }),
+    execute: async ({ input, chatId, signal, scheduled, imageScope }) => runGenerateImage(input, { chatId, signal, background: scheduled, imageScope }),
     modelOutput: generatedImageForModel,
   },
   readWebPage: {

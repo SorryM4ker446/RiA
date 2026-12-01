@@ -320,7 +320,7 @@ if (process.env.RIA_HTTP_FIXTURE === "1") {
         if (prompt.includes("[Automatic notice from RiA")) content = "离线回答：后台子代理的报告到了。";
         // OFFLINE_DRAW_TEXT: a few words, a picture made in the same step, then more words once it is back.
         if (prompt.includes("OFFLINE_DRAW_TEXT") && !sinceRequest.some(message => message.role === "tool")) {
-          const args = { prompt: "A slow picture of a lighthouse at dusk", aspectRatio: "1:1" };
+          const args = { prompt: "A slow picture of a lighthouse at dusk", operation: "create", aspectRatio: "1:1" };
           return [
             { ...base, choices: [{ index: 0, delta: { role: "assistant", content: "先说明一下：要画一座灯塔。" }, finish_reason: null }] },
             { ...base, choices: [{ index: 0, delta: { tool_calls: [{ index: 0, id: `draw-text-call-${Date.now()}`, type: "function", function: { name: "generateImage", arguments: JSON.stringify(args) } }] }, finish_reason: "tool_calls" }] },
@@ -330,7 +330,7 @@ if (process.env.RIA_HTTP_FIXTURE === "1") {
         // OFFLINE_DRAW: one picture made with generateImage, then an answer that says whether the picture came back to look at.
         if (prompt.includes("OFFLINE_DRAW") && !sinceRequest.some(message => message.role === "tool")) {
           if (!body.tools?.some(tool => tool.function?.name === "generateImage")) throw new Error("generateImage was not offered to the fixture model");
-          const args = { prompt: "A cat in a white spacesuit floating above the Moon, studio light", aspectRatio: "1:1" };
+          const args = { prompt: "A cat in a white spacesuit floating above the Moon, studio light", operation: "create", aspectRatio: "1:1" };
           return `data: ${JSON.stringify({ ...base, choices: [{ index: 0, delta: { role: "assistant", tool_calls: [{ index: 0, id: `draw-call-${Date.now()}`, type: "function", function: { name: "generateImage", arguments: JSON.stringify(args) } }] }, finish_reason: "tool_calls" }] })}\n\ndata: [DONE]\n\n`;
         }
         if (prompt.includes("OFFLINE_DRAW") && !prompt.includes("OFFLINE_DRAW_TEXT")) {

@@ -315,8 +315,7 @@ async function openChatAnswer(params: ChatAnswer) {
       ? [part.toolCallId] : []) : []);
   const approvedExternalFileCalls = new Set<string>();
   const tools = toolsEnabled ? await createChatToolSet({ modelRef, chatId: chat.id, runId, toolIds: input.assistant?.tools, usesMemory: params.usesMemory !== false, documentCollections: conversationCollections(input.conversationPolicy ?? chat), unattended, scheduled, compactionAllowance: params.compactionAllowance,
-    activeModel: () => activeRef, reviewMessages: () => reviewMessages, reviewUserText, deferImageOutput: true, imageScope, approvedImageCalls, approvedExternalFileCalls,
-    imageRequest: input.latestUserMessage ? { text: input.latestUserMessage.text, files: input.latestUserMessage.files } : undefined }) : undefined;
+    activeModel: () => activeRef, reviewMessages: () => reviewMessages, reviewUserText, deferImageOutput: true, imageScope, approvedImageCalls, approvedExternalFileCalls }) : undefined;
   // An assistant's tools can all be unavailable this turn, leaving none to send.
   const modelMessages = tools && !Object.keys(tools).length && !input.isApprovalResume ? withoutToolRecords(params.modelMessages) : params.modelMessages;
   const budget = contextBudget(input.model, preferences.contextLimits[modelRefKey(modelRef)]);

@@ -15,7 +15,7 @@ import type { ConversationImageScope } from "@/lib/media/conversation-images";
  * image and shown in the answer; the call's result says where it is.
  */
 
-export const GENERATE_IMAGE_DESCRIPTION = "Make a picture with the user's image model when the user wants a picture created or changed. For a new picture (e.g. draw a cat in a spacesuit), use operation create. For a change or another picture based on an existing image (e.g. now make the background night), use operation edit and pass the actual media ids in referenceImages. If the target is unclear, ask which picture to use. A visual question about an existing picture only needs readConversationHistory with imageIds. Write a complete description for the image model, which sees only the prompt and the chosen references. Each call can cost money and follows the conversation's approval rule. The result gives the new picture's media id. The picture is shown in the conversation. A generation receipt confirms the picture was made; visual inspection requires the pixels of the result.";
+export const GENERATE_IMAGE_DESCRIPTION = "Make a picture with the user's image model when the user wants a picture created or changed. For a new picture (e.g. draw a cat in a spacesuit), use operation create. For a change or another picture based on an existing image (e.g. now make the background night), use operation edit and pass the actual media ids in referenceImages. Interpret the user's full request, including exclusions, attachment order, filenames, visual descriptions and references to earlier pictures. Use readConversationHistory with imageIds when you need to inspect earlier pictures. If the target is unclear or unavailable, ask the user to identify or attach it before calling. Never start a new picture to substitute for a missing edit reference. A visual question about an existing picture only needs readConversationHistory with imageIds. Write a complete description for the image model, which sees only the prompt and the chosen references. Each call can cost money and follows the conversation's approval rule. The result gives the new picture's media id. The picture is shown in the conversation. A generation receipt confirms the picture was made; visual inspection requires the pixels of the result.";
 
 const generateImageFields = z.strictObject({
   prompt: z.string().trim().min(1).max(4000).describe("The complete description for the image model, with everything from the conversation it needs."),
@@ -25,7 +25,7 @@ const generateImageFields = z.strictObject({
   aspectRatio: imageAspectRatioSchema.optional().describe("Width to height, such as 16:9, 1:1 or 9:16. Leave it out for the model's default."),
 });
 /** What the model writes; the review's verdict is added by this server only. */
-export const generateImageModelFields = generateImageFields;
+export const generateImageModelFields = generateImageFields.required({ operation: true });
 /** A call as it is run and stored: with the review's verdict when one was given, which a resumed approval carries back. */
 export const generateImageInput = generateImageFields.extend({ autoReview: autoReviewSchema.optional() });
 export type GenerateImageInput = z.infer<typeof generateImageInput>;
@@ -52,14 +52,14 @@ export function hasUnseenGeneratedImage(messages: ModelMessage[]) {
 }
 
 /** Runs one generation for the conversation, through the same service the image mode uses. */
-export async function runGenerateImage(input: GenerateImageInput, context: { chatId?: string | null; signal?: AbortSignal; background?: boolean; userText?: string; imageScope?: ConversationImageScope }): Promise<GenerateImageOutput | { skipped: "referenceRequired"; note: string }> {
+export async function runGenerateImage(input: GenerateImageInput, context: { chatId?: string | null; signal?: AbortSignal; background?: boolean; imageScope?: ConversationImageScope }): Promise<GenerateImageOutput | { skipped: "referenceRequired"; note: string }> {
   context.signal?.throwIfAborted();
   // Loaded here: the generation service reads the request schemas, which list the built-in tools.
   const { generateStoredMedia } = await import("@/lib/media/generation");
   const { mediaUrl } = await import("@/lib/media/message-codec");
   const { checkImageEdit } = await import("./image-edit-binding");
   const referenceImages = [...new Set(input.referenceImages ?? [])];
-  const issue = await checkImageEdit(input, context.chatId, context.userText, context.imageScope);
+  const issue = await checkImageEdit(input, context.chatId, context.imageScope);
   if (issue && referenceImages.length) throw new ApiError({ code: "VALIDATION_ERROR", message: issue });
   if (issue) return { skipped: "referenceRequired", note: issue };
   const result = await generateStoredMedia("image", {

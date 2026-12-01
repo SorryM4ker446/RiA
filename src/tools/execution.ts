@@ -18,7 +18,7 @@ import { EXTERNAL_FILE_DISCOVERY, EXTERNAL_FILE_TOOLS, TERMINAL_FOLDER_TOOLS } f
 import { prepareExternalFileApproval } from "@/lib/project-files/external";
 import { templateAllowsTool } from "./template-access";
 import { conversationApprovalRule, conversationWorkspace, requireConversationWorkspace } from "@/lib/local-files/workspace";
-import { isReadOnlyCommand, reviewAction, userWords } from "@/lib/approvals/auto-review";
+import { reviewAction, userWords } from "@/lib/approvals/auto-review";
 import { approvalReasonFor } from "@/tools/definitions/ask-user";
 import { autoReviewSchema } from "@/lib/approvals/auto-review-schema";
 import { currentTurn } from "@/lib/models/call-slots";
@@ -387,7 +387,6 @@ export async function createChatToolSet(options?: { modelRef?: ModelRef; chatId?
   approvedImageCalls?: ReadonlySet<string>;
   approvedExternalFileCalls?: Set<string>;
   imageScope?: ConversationImageScope;
-  imageRequest?: { text: string; files: readonly { url: string; mediaType: string; filename?: string }[] };
   subagent?: { parentToolCallId: string; userText: readonly string[] } }): Promise<ToolSet> {
   const resultBudgetUsed = new Map<string, number>();
   const preflightRefusals = new WeakMap<object, ToolApprovalRefusal>();
@@ -451,7 +450,7 @@ export async function createChatToolSet(options?: { modelRef?: ModelRef; chatId?
       // Only this server's review sets it; whatever the model put there goes.
       if (input && typeof input === "object") delete (input as { autoReview?: unknown }).autoReview;
       if (TERMINAL_FOLDER_TOOLS.has(tool.id) && (await conversationWorkspace(options?.chatId))?.id !== (input as { grantId?: unknown } | null)?.grantId) return false;
-      const refusal = await tool.bindForApproval?.(input, { chatId: options?.chatId, imageRequest: options?.imageRequest, imageScope: options?.imageScope });
+      const refusal = await tool.bindForApproval?.(input, { chatId: options?.chatId, imageScope: options?.imageScope });
       if (refusal) {
         // The SDK executes with this same parsed input when no approval is requested.
         // Carry the refusal through that path without re-admitting the call.
@@ -461,7 +460,6 @@ export async function createChatToolSet(options?: { modelRef?: ModelRef; chatId?
       const asks = typeof tool.requiresApproval === "function" ? await tool.requiresApproval(input, { chatId: options?.chatId }) : true;
       if (!asks || !tool.reviewAction || !tool.approval || approvalFor(await conversationApprovalRule(options?.chatId), tool.approval) !== "review") return asks;
       const action = tool.reviewAction(input);
-      if (action.kind === "command" && isReadOnlyCommand(action.command)) return false;
       const chatId = options?.chatId ?? null;
       // The turn says it is checking the call while the review runs.
       const turn = currentTurn();
