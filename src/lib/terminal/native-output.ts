@@ -157,8 +157,9 @@ export function createTerminalOutputReview(command: string) {
       : counts && (counts.failed > 0 || ("cancelled" in counts && counts.cancelled));
     const result: { outputReportsFailure?: true; testSummary?: TerminalTestSummary; buildSummary?: TerminalBuildSummary } =
       failed || summaryFailed ? { outputReportsFailure: true } : {};
-    // CTest's configuration can print diagnostics on stderr independently of its stdout report.
-    if (result.outputReportsFailure || (hasOtherOutput && runner !== "ctest") || exitCode !== 0 || !invocation) return result;
+    // CTest can write diagnostics to stderr. unittest writes its report to stderr
+    // while test code can write ordinary output to stdout.
+    if (result.outputReportsFailure || (hasOtherOutput && runner !== "ctest" && runner !== "unittest") || exitCode !== 0 || !invocation) return result;
     if (invocation.build) {
       const line = buildSummaryLine(invocation.build, footer);
       if (line) result.buildSummary = { runner: invocation.build, stream: reportStream, line, scope: "build" };

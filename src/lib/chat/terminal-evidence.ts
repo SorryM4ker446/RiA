@@ -134,7 +134,7 @@ export function createTerminalEvidenceReview() {
   function pending() {
     return [...commands].flatMap(([id, { log, reportedFailure }]) => {
       if (!reportedFailure && (visibleSummaries.has(id) || (reviewedArtifacts.has(id) && !changedArtifacts.has(id)) || reviewed(log))) return [];
-      return [{ id, reportedFailure, matchedLines: [...(matches.get(id) ?? visibleLines.get(id) ?? [])] }];
+      return [{ id, reportedFailure, hasCompleteLog: log?.complete === true, matchedLines: [...(matches.get(id) ?? visibleLines.get(id) ?? [])] }];
     });
   }
   function clearVisibleCoverage() {

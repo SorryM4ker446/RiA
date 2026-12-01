@@ -273,6 +273,8 @@ result. A direct build can provide a `buildSummary` for supported Maven, Gradle,
 and .NET output. A `testSummary` can report pytest, unittest, Node test, Jest, Vitest,
 Playwright, Cargo, CTest, VSTest, or Maven Surefire counts, or a Go single-package status.
 These summaries carry the runner, stream, line, and scope through context excerpting.
+For direct unittest runs, the final report comes from stderr and ordinary test output
+can appear on stdout.
 
 For an export, an untruncated `readProjectFile` result can verify the contents of a single
 observed output file with a matching version in the same workspace, including its CSV records.
@@ -280,7 +282,9 @@ For an ordinary command or a result that needs more evidence, read the end of th
 a specific line range, or search for a diagnostic. Partial reads can establish individual
 facts with their line numbers. An overall conclusion that depends on omitted output needs
 additional coverage. Compacted log excerpts preserve selected lines and cannot establish
-coverage for the rest of the log. An unresolved result remains visible as unverified.
+coverage for the rest of the log. RiA identifies the commands whose evidence is still
+incomplete so the model can read the missing ranges. An unresolved result remains
+visible as unverified.
 A recognized failure from an invoked runner takes precedence over exit code zero.
 Text printed by ordinary commands, such as a historical report, remains output to interpret.
 For Node test, pytest, unittest, Go, Cargo and Playwright, a quoted failure in a

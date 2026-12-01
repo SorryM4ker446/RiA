@@ -119,6 +119,7 @@ export function historicalToolText(part: UIMessage["parts"][number], limit = TOO
   const terminal = isTerminalOutputTool(tool);
   const metadata = {
     tool: historyTextExcerpt(tool, 160), state: "state" in part ? part.state : undefined,
+    approved: "approval" in part ? part.approval?.approved : undefined,
     toolCallId: "toolCallId" in part ? historyTextExcerpt(String(part.toolCallId), 128) : undefined,
     ...(terminal && result ? {
       sessionId: typeof result.id === "string" ? historyTextExcerpt(result.id, 128) : undefined,

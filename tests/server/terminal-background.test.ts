@@ -252,6 +252,9 @@ for (const scenario of terminalReviewCases) {
           .find(part => part.type === "tool-result" && part.toolName === "checkTerminalCommand");
         assert.ok(checked?.type === "tool-result" && checked.output.type === "json");
         const data = checked.output.value as { newStdout: string; modelOutputOmitted: boolean; log: { id: string } };
+        const system = options.prompt.find(message => message.role === "system")?.content ?? "";
+        if (scenario.reportedFailure) assert.doesNotMatch(system, /RiA terminal review: these commands/);
+        else assert.match(system, new RegExp(`RiA terminal review: [^\n]*${id}`));
         if (scenario.short) {
           assert.notEqual(data.modelOutputOmitted, true);
           assert.ok(data.newStdout.includes(summary));
@@ -346,13 +349,15 @@ test("each terminal log resolves only its own command", () => {
     logId: second, stream: "stdout", totalLines: 1, totalBytes: log.stdoutBytes, complete: true,
     lines: [{ line: 1, text: "Tests: 2 passed, 0 failed" }],
   });
-  assert.deepEqual(review.pending(), [{ id: first, reportedFailure: false, matchedLines: [] }]);
+  assert.deepEqual(review.pending(), [{ id: first, reportedFailure: false, hasCompleteLog: false, matchedLines: [] }]);
   review.observe("checkTerminalCommand", { ...completed, id: first, log: { ...log, id: first, complete: false } });
   review.observe("readTerminalLog", {
     logId: first, stream: "stdout", totalLines: 1, totalBytes: log.stdoutBytes, complete: false,
     lines: [{ line: 1, text: "Exported 12 records" }],
   });
-  assert.deepEqual(review.pending().map(command => command.id), [first]);
+  assert.deepEqual(review.pending().map(command => [command.id, command.hasCompleteLog]), [[first, false]]);
+  review.observe("checkTerminalCommand", { ...completed, id: first, log: { ...log, id: first } });
+  assert.deepEqual(review.pending().map(command => [command.id, command.hasCompleteLog]), [[first, true]]);
 });
 
 test("compacted log excerpts never cover the omitted lines of a finalized page", () => {

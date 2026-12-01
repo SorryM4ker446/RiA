@@ -111,6 +111,9 @@ test("unittest and CTest distinguish a completed run from no tests or a failure"
   const separator = "----------------------------------------------------------------------";
   assert.deepEqual(review("python -m unittest", "", `${separator}\nRan 2 tests in 0.000s\n\nOK (skipped=1)`).testSummary?.counts,
     { passed: 1, failed: 0, skipped: 1 });
+  assert.deepEqual(review("python -m unittest -v test_report.py", "test application output\n".repeat(400),
+    `${separator}\nRan 3 tests in 0.001s\n\nOK (skipped=1)`).testSummary,
+    { runner: "unittest", stream: "stderr", scope: "invocation", line: 4, counts: { passed: 2, failed: 0, skipped: 1 } });
   assert.deepEqual(review("python -m unittest", "", `${separator}\nRan 0 tests in 0.000s\nOK`), {});
   assert.deepEqual(review("python -m unittest", "", `${separator}\nRan 1 test in 0.000s\nFAILED (failures=1)`), { outputReportsFailure: true });
   assert.equal(review("python -m unittest", "", `FAILED (failures=1)\n.\n${separator}\nRan 1 test in 0.000s\nOK`)

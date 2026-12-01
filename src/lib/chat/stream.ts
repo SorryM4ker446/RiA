@@ -132,7 +132,8 @@ type ChatAnswer = { input: ChatRequest; conversation: ChatPersistence; systemPro
   onModelFold?: () => void;
   /** Whose calls these are: a turn the user is waiting on, or a task that started on its own and is held to the background limits. */
   callSource?: CallSource };
-const LOOKUP_HINT = "Original messages, pictures and tool results stay saved. Use readConversationHistory for exact history or to look at saved picture pixels by imageIds.";
+const LOOKUP_HINT = "Original messages, pictures and tool results stay saved. For an exact quotation or diagnostic line, verify it against the original saved record using readConversationHistory. Copy the source text and punctuation verbatim, keeping exit codes and other metadata outside the quotation unless they were in the line itself. When asked for the current state of an earlier approval, check the saved tool record for its decision. Also consult the original when an earlier constraint is unclear. Use a recorded messageId or toolCallId when available, or search a short literal phrase, identifier or command. For saved picture pixels, use imageIds.";
+const TERMINAL_REVIEW_GUIDANCE = "Review terminal evidence separately for each command and claim. A buildSummary confirms the build invocation. A testSummary gives the counts or package for a test invocation. Report only what that evidence covers, including skipped or flaky tests when relevant. When the user asks to verify a file listed in fileChanges, use readProjectFile to check its contents and version. If the requested conclusion still depends on omitted output and the log is available, use readTerminalLog before writing the final answer. A preview or search match can locate a result but does not cover missing log ranges. Read the finalized unfiltered pages of the command's non-empty streams, following nextLine and using smaller pages if the model saw only an excerpt. Keep the results of separate commands distinct. If outputReportsFailure is set, report the conflict with the process exit code. State what remains unverified when evidence is insufficient.";
 const streamError = (error: unknown) => JSON.stringify(apiErrorPayload(normalizeApiError(error, t("lib.chat.generateFailed"))));
 
 /**
@@ -377,6 +378,18 @@ async function openChatAnswer(params: ChatAnswer) {
       }).catch(() => console.error("chat.fold.save.failed"));
     },
   });
+  function setStepInstructions(projected: ModelMessage[]) {
+    activeSystem = hasUnseenGeneratedImage(projected) ? `${systemPrompt}\n${UNSEEN_IMAGE_REPLY_INSTRUCTION}` : systemPrompt;
+    if (terminalReview.hasCommands()) {
+      reviewTerminalCoverage(projected);
+      activeSystem += `\n${TERMINAL_REVIEW_GUIDANCE}`;
+      const readable = terminalReview.pending().filter(command => command.hasCompleteLog && !command.reportedFailure).slice(-8);
+      if (readable.length && tools?.readTerminalLog) {
+        activeSystem += `\nRiA terminal review: these commands have saved logs but still lack complete verification: ${readable.map(command => command.id).join(", ")}. If the requested verdict or counts depend on these results, read the missing unfiltered ranges before finishing. Do not rerun commands merely to recover their logs.`;
+      }
+    }
+    stepContext.setSystem(activeSystem + projectPrompt);
+  }
   // A provider that refuses a step's input as over its window means the local
   // count was low. The step is compacted and sent again once; the SDK's own
   // messages stay whole, and later steps keep the folded state.
@@ -404,9 +417,7 @@ async function openChatAnswer(params: ChatAnswer) {
       imageBudget = nextBudget.inputTokens;
       stepContext.retarget(nextBudget, await contextCalibration(ref));
       const projected = await projectStep(reviewMessages ?? modelMessages);
-      activeSystem = activeSystem.replace(`\n${UNSEEN_IMAGE_REPLY_INSTRUCTION}`, "");
-      if (hasUnseenGeneratedImage(projected)) activeSystem += `\n${UNSEEN_IMAGE_REPLY_INSTRUCTION}`;
-      stepContext.setSystem(activeSystem + projectPrompt);
+      setStepInstructions(projected);
       return toPrompt((await stepContext.prepare(projected)).messages);
     },
   }));
@@ -472,9 +483,7 @@ async function openChatAnswer(params: ChatAnswer) {
       // The approval reviewer reads the actual conversation before app reminders are appended.
       reviewMessages = stepMessages;
       const projected = await projectStep(stepMessages);
-      activeSystem = hasUnseenGeneratedImage(projected) ? `${systemPrompt}\n${UNSEEN_IMAGE_REPLY_INSTRUCTION}` : systemPrompt;
-      if (terminalReview.hasCommands()) activeSystem += "\nReview terminal evidence for each command and claim. A buildSummary confirms the build invocation. A testSummary gives the counts or package for a test invocation. Report only what that evidence covers, including skipped or flaky tests when relevant. When the user wants to verify one output file listed in fileChanges, use readProjectFile to check its contents and version. Use readTerminalLog to locate missing results, errors, or diagnostics. If the claim still depends on omitted output, review the finalized unfiltered pages of both non-empty streams. Search matches are leads. Compacted log excerpts cover only the displayed lines; read smaller pages if the needed lines were omitted. If outputReportsFailure is set, report the conflict with the process exit code. State what remains unverified when evidence is insufficient.";
-      stepContext.setSystem(activeSystem + projectPrompt);
+      setStepInstructions(projected);
       // Tools loaded on demand in an earlier step are offered, in full, from this one.
       if (tools) {
         activeTools = activeToolIds(tools, stepMessages);

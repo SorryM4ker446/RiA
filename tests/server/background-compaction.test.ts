@@ -1047,11 +1047,37 @@ test("an exact record of what was done travels under the summary, written by no 
   const state = foldIntoState({ ...EMPTY_SUMMARY_STATE, restored: { version: 1, text: "from the summary before", workspaceId: null } }, { toolCalls: toolCallsIn(messages) });
   assert.equal(state.restored, undefined, "what was put back belonged to the summary before");
   assert.equal(state.files[0].hash, "h1");
-  assert.match(recordedFacts(state), /ran: npm test -> exit 2/);
+  assert.match(recordedFacts(state), /ran: npm test -> exit 2; toolCallId=/);
   assert.match(recordedFacts(state), /edited: a\.ts \(\+3 -1\)/);
   assert.equal(recordedFacts(EMPTY_SUMMARY_STATE), "");
   const manager = createStepContext({ budget: contextBudget({ contextLength: 200_000 }), system: "system", summarize: async () => "unused", handoff: { state: "the summary", calls: [] }, recorded: () => recordedFacts(state) });
   assert.match((await manager.prepare([{ role: "user", content: "go" }])).messages[0].content as string, /the summary\n\nRecorded by the application[\s\S]*npm test/);
+  const requested = foldIntoState(EMPTY_SUMMARY_STATE, { toolCalls: [
+    { toolName: "runTerminalCommand", toolCallId: "waiting", input: { command: "npm run release-check" } },
+    { toolName: "runTerminalCommand", toolCallId: "declined", input: { command: "npm run release" }, output: "Approval denied" },
+  ] });
+  assert.match(recordedFacts(requested), /requested: npm run release-check -> no result recorded; toolCallId=waiting/);
+  assert.match(recordedFacts(requested), /requested: npm run release -> no result recorded; toolCallId=declined/);
+});
+
+test("old approval records preserve the decision separately from execution", async () => {
+  const chat = await db.chat.create({ data: { title: "Approval evidence" } });
+  for (const approved of [undefined, false, true]) {
+    const tool = {
+      toolName: "runTerminalCommand", toolCallId: `approval-${approved}`,
+      state: approved === undefined ? "approval-requested" : "approval-responded",
+      input: { command: "node check.cjs" }, approval: { id: "approval-id", ...(approved !== undefined ? { approved } : {}) },
+    };
+    await db.message.create({ data: { chatId: chat.id, role: "assistant", content: encodePersistedAssistantToolMessage({
+      type: "assistant-tool-message", text: "", tools: [tool],
+    }) } });
+    const reply = await lookupConversationHistory(chat.id, { toolCallId: tool.toolCallId });
+    assert.ok("text" in reply);
+    assert.deepEqual(JSON.parse(reply.text), { state: tool.state, ...(approved !== undefined ? { approved } : {}), input: tool.input });
+    const excerpt = historicalToolText({ ...tool, type: "tool-runTerminalCommand" } as UIMessage["parts"][number]);
+    if (approved === undefined) assert.doesNotMatch(excerpt, /"approved":/);
+    else assert.ok(excerpt.includes(`"approved":${approved}`));
+  }
 });
 
 test("the model can look up what a summary left out, only in its own conversation", async () => {

@@ -318,10 +318,10 @@ nothing.
 ## Task state and recovery
 
 Task handoffs suit any conversation. They cover what applies of the user's goal,
-preferences and constraints, every user message in their own words, confirmed facts
-and decisions, work done and what it produced, errors and how they were resolved,
-and what is open, including anything still running or waiting for approval. They keep exact names and numbers the conversation depends on, such as
-paths, commands, exit codes and failed tests. Instructions explicitly distinguish
+preferences and constraints, confirmed decisions, completed work, unresolved errors,
+and anything still running or awaiting approval. They preserve exact identifiers,
+diagnostic lines and source references when needed. Routine updates can be combined
+to keep room for binding constraints and pending decisions. Instructions distinguish
 planned work from completed work and what was checked from what was only claimed. A
 fold during a turn is told what the user asked for, since that message stays in the
 conversation and so appears in no evidence; without it a summary cannot say what the
@@ -334,9 +334,11 @@ request. It is scoped to the preceding interrupted run and the current
 workspace authorization. The excerpt is omitted from persisted summaries.
 See [execution history and recovery](execution-history.md#chat-tool-details).
 
-Under the summary travels a record no model wrote: the commands run with their exit
-codes and the files edited or created, the latest forty, so those survive even when the
-summary leaves them out. A conversation has one summary, however it was written. A fold during a tool loop
+Under the summary travels an application record of the latest forty commands and file
+edits. Recorded terminal calls can carry the original tool call ID as well as the exit
+code, so the model can recover the exact output with `readConversationHistory`.
+That lookup exposes a saved approval decision separately from the execution state.
+A conversation has one summary, however it was written. A fold during a tool loop
 goes straight into it, with the tool calls it stands in for, so the next request, or
 this turn resuming after an approval, neither resends that work nor summarizes it
 again. If the fold had to fall back to labelled excerpts, those stand in for this

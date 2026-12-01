@@ -36,7 +36,7 @@ export function readSummaryState(stored: string | null | undefined): SummaryStat
   try { return summaryStateSchema.parse(JSON.parse(stored)); } catch { return EMPTY_SUMMARY_STATE; }
 }
 
-type ToolCall = { toolName: string; input: unknown; output?: unknown };
+type ToolCall = { toolCallId?: string; toolName: string; input: unknown; output?: unknown };
 
 /** The tool calls in model messages, in order, each with its result when it has one. */
 export function toolCallsIn(messages: ModelMessage[]): ToolCall[] {
@@ -45,7 +45,7 @@ export function toolCallsIn(messages: ModelMessage[]): ToolCall[] {
     if (part.type === "tool-result" && (part.output.type === "json" || part.output.type === "text" || part.output.type === "error-text")) results.set(part.toolCallId, part.output.value);
   }
   return messages.flatMap(message => typeof message.content === "string" ? [] : message.content.flatMap(part =>
-    part.type === "tool-call" ? [{ toolName: part.toolName, input: part.input, output: results.get(part.toolCallId) }] : []));
+    part.type === "tool-call" ? [{ toolCallId: part.toolCallId, toolName: part.toolName, input: part.input, output: results.get(part.toolCallId) }] : []));
 }
 
 /** Newest last, each entry once. */
@@ -56,12 +56,14 @@ const latestFirstSeen = <T>(items: T[], key: (item: T) => string, limit: number)
 };
 
 /** What a call did, for those whose effects outlast the conversation. */
-function logLine({ toolName, input, output }: ToolCall): string | null {
+function logLine({ toolCallId, toolName, input, output }: ToolCall): string | null {
   const fields = (input ?? {}) as { path?: unknown; command?: unknown };
   const result = (output ?? {}) as { exitCode?: unknown; status?: unknown; created?: unknown; added?: unknown; removed?: unknown; path?: unknown };
   if (toolName === "runTerminalCommand" && typeof fields.command === "string") {
-    const outcome = typeof result.exitCode === "number" ? `exit ${result.exitCode}` : typeof result.status === "string" ? result.status : "no result recorded";
-    return `ran: ${fields.command} -> ${outcome}`.slice(0, LOG_LINE_CHARACTERS);
+    const outcome = typeof result.exitCode === "number" ? `exit ${result.exitCode}` : typeof result.status === "string" ? result.status.slice(0, 80) : "no result recorded";
+    const prefix = typeof result.exitCode === "number" || typeof result.status === "string" ? "ran: " : "requested: ";
+    const suffix = ` -> ${outcome}${toolCallId && toolCallId.length <= 128 ? `; toolCallId=${toolCallId}` : ""}`;
+    return prefix + fields.command.slice(0, LOG_LINE_CHARACTERS - prefix.length - suffix.length) + suffix;
   }
   if ((toolName === "editProjectFile" || toolName === "editExternalProjectFile") && typeof fields.path === "string") {
     if (output === undefined || typeof result.path !== "string") return `edit of ${fields.path} did not complete`.slice(0, LOG_LINE_CHARACTERS);
