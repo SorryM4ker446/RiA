@@ -1687,7 +1687,7 @@ export const enUS = {
   "ui.chat.document-attachment.removeAttachment": "Remove attachment {v0}",
   "ui.chat.document-attachment.downloadAttachment": "Download attachment {v0}",
   "ui.knowledge.document-sources.thisExcerptWasCitedInThe": "This excerpt was cited in the answer (verify its content)",
-  "ui.knowledge.document-sources.retrievedReferenceNotCitedInThe": "Retrieved reference: not cited in the answer",
+  "ui.knowledge.document-sources.retrievedReferenceNotCitedInThe": "Retrieved reference · No inline citation link detected",
   "ui.knowledge.document-sources.collection": "{v0}Topic: {v1}{v2}{v3}",
   "ui.knowledge.document-sources.checkingCitationVersion": "Checking citation version…",
   "ui.knowledge.document-sources.citationVersionCouldNotBeChecked": "Citation version could not be checked. Do not assume the source is still current.",

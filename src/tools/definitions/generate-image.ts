@@ -15,7 +15,7 @@ import type { ConversationImageScope } from "@/lib/media/conversation-images";
  * image and shown in the answer; the call's result says where it is.
  */
 
-export const GENERATE_IMAGE_DESCRIPTION = "Make a picture with the user's image model when the user wants a picture created or changed. For a new picture (e.g. draw a cat in a spacesuit), use operation create. For a change or another picture based on an existing image (e.g. now make the background night), use operation edit and pass the actual media ids in referenceImages. If the target is unclear, ask which picture to use. A visual question about an existing picture only needs readConversationHistory with imageIds. Write a complete description for the image model, which sees only the prompt and the chosen references. Each call can cost money and follows the conversation's approval rule. The result gives the new picture's media id. If pixels reach you, check the result when the user asks. When you received only the receipt, confirm generation and say you cannot verify visual details if asked. The user already sees the picture, so keep the reply brief and omit its link and prompt.";
+export const GENERATE_IMAGE_DESCRIPTION = "Make a picture with the user's image model when the user wants a picture created or changed. For a new picture (e.g. draw a cat in a spacesuit), use operation create. For a change or another picture based on an existing image (e.g. now make the background night), use operation edit and pass the actual media ids in referenceImages. If the target is unclear, ask which picture to use. A visual question about an existing picture only needs readConversationHistory with imageIds. Write a complete description for the image model, which sees only the prompt and the chosen references. Each call can cost money and follows the conversation's approval rule. The result gives the new picture's media id. The picture is shown in the conversation. A generation receipt confirms the picture was made; visual inspection requires the pixels of the result.";
 
 const generateImageFields = z.strictObject({
   prompt: z.string().trim().min(1).max(4000).describe("The complete description for the image model, with everything from the conversation it needs."),
@@ -84,7 +84,7 @@ export function generatedImageReceipt(output: unknown) {
   }
   return {
     mediaId: value.mediaId, status: "generated", imageAttached: false,
-    note: "You did not receive the image. Briefly confirm that the picture is ready. If asked to inspect it, say that you cannot verify the contents without the image. Omit the drawing prompt, requested composition and visual details from your reply.",
+    note: "The image pixels were not included with this result. You cannot verify the contents from this receipt.",
   };
 }
 

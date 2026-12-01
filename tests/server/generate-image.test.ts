@@ -221,15 +221,20 @@ test("a checklist reminder never replaces the user's image request in the approv
 test("a model that cannot see images gets the facts without the picture", { timeout: 30_000 }, async (t: TestContext) => {
   const chat = await db.chat.create({ data: { title: "Text only", approvalRule: "full" } });
   const prompts = drawsOnce(t, { prompt: "A lighthouse at dusk" });
-  const response = await route.POST(request({ chatId: chat.id, model: TEXT_ONLY, messages: [ui("text-user", "Draw a lighthouse at dusk")] }));
+  const response = await route.POST(request({ chatId: chat.id, model: TEXT_ONLY, messages: [ui("text-user", "Draw a lighthouse at dusk. Explain the intended composition and check the finished picture.")] }));
   assert.equal(response.status, 200);
   await response.text();
   const { payload } = await savedAnswer(chat.id);
   const id = payload.tools.find(tool => tool.toolName === "generateImage")!.output!.mediaId!;
   assert.match(prompts[1], new RegExp(id));
   assert.match(prompts[1], /"imageAttached":false/);
-  assert.match(prompts[1], /You did not receive the image/);
-  assert.match(prompts[1], /Do not offer to inspect it by having the user send it again/);
+  assert.match(prompts[1], /cannot verify the contents from this receipt/);
+  assert.match(prompts[1], /Briefly confirm generation when that is all the user wants/);
+  assert.match(prompts[1], /do not claim to have seen or verified that picture/);
+  assert.match(prompts[1], /If asked to inspect it, say what could not be verified/);
+  assert.match(prompts[1], /say explicitly that the user must use a model or mode that accepts images/);
+  assert.match(prompts[1], /discuss the requested design as a plan or checklist, clearly separate from observations/);
+  assert.doesNotMatch(prompts[1], /Omit the drawing prompt, requested composition/);
   assert.doesNotMatch(prompts[0], /A picture just generated in this turn/);
   assert.doesNotMatch(prompts[1], /"prompt":"A lighthouse at dusk"[^}]*"imageAttached"/);
   assert.doesNotMatch(prompts[1], /image-data/);

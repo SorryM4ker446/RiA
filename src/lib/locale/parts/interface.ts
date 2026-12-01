@@ -118,7 +118,7 @@ export const interfaceMessages = {
   "ui.chat.document-attachment.removeAttachment": "移除附件 {v0}",
   "ui.chat.document-attachment.downloadAttachment": "下载附件 {v0}",
   "ui.knowledge.document-sources.thisExcerptWasCitedInThe": "回答已引用此片段（仍需核对内容）",
-  "ui.knowledge.document-sources.retrievedReferenceNotCitedInThe": "检索参考：回答未引用此片段",
+  "ui.knowledge.document-sources.retrievedReferenceNotCitedInThe": "检索参考 · 未检测到行内引用链接",
   "ui.knowledge.document-sources.collection": "{v0}主题：{v1}{v2}{v3}",
   "ui.knowledge.document-sources.checkingCitationVersion": "正在核对引用版本…",
   "ui.knowledge.document-sources.citationVersionCouldNotBeChecked": "引用版本暂时无法核对，请勿据此认定来源仍有效。",

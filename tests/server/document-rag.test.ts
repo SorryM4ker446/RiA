@@ -223,7 +223,10 @@ test("the rules for relying on search results are stated in the system prompt", 
   const prompt = buildSystemPrompt(true) + formatDocumentContext([]);
   assert.match(prompt, /say when evidence for a requested workspace fact is missing/);
   assert.match(prompt, /Leave unresolved details open/);
-  assert.match(prompt, /cite it as a Markdown link with the reference's file name and url/);
+  assert.match(prompt, /In ordinary chat, use a Markdown link with the reference's filename and exact URL/);
+  assert.match(prompt, /keep that format and schema/);
+  assert.match(prompt, /exact source URL when it fits.*allowed field, column or plain-text location/);
+  assert.match(prompt, /no place for sources.*without adding fields, rows, Markdown wrappers or trailing citations/);
 });
 
 test("citation status requires the actual versioned source link and never implies verified claim support", async () => {

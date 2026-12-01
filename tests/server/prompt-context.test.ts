@@ -1,6 +1,6 @@
 import assert from "node:assert/strict";
 import { after, beforeEach, test, type TestContext } from "node:test";
-import type { LanguageModelV3Prompt } from "@ai-sdk/provider";
+import type { LanguageModelV3Prompt, LanguageModelV3StreamPart } from "@ai-sdk/provider";
 import type { UIMessage } from "ai";
 import { NextRequest } from "next/server";
 import { createTestDatabase } from "../helpers/database";
@@ -44,12 +44,38 @@ async function send(body: Record<string, unknown>) {
   return response.text();
 }
 
-test("a search gives the model the url it is told to cite with", async () => {
+test("a structured reply gets the requested schema and exact source URL in the same model request", async t => {
   await indexDocument({ filename: "citable.md", format: "md", byteSize: 100, pages: [{ pageNumber: 1, text: "织女星补给每周三送达仓库。" }] });
   const { searchKnowledge } = await import("@/tools/definitions/search-knowledge");
   const [hit] = (await searchKnowledge({ query: "织女星补给", topK: 4 })).results;
   assert.equal(hit.url, documentSourceUrl(hit.reference!));
   assert.deepEqual(markDocumentCitations([hit.reference!], `[citable](${hit.url})`).map(source => source.citationStatus), ["cited"]);
+
+  const requests: LanguageModelV3Prompt[] = [];
+  t.mock.method(languageModel, "doStream", async options => {
+    requests.push(options.prompt);
+    const search = requests.length === 1;
+    return { stream: new ReadableStream<LanguageModelV3StreamPart>({ start(controller) {
+      controller.enqueue({ type: "stream-start", warnings: [] });
+      if (search) controller.enqueue({ type: "tool-call", toolCallId: "source", toolName: "searchKnowledge", input: '{"query":"织女星补给"}' });
+      else {
+        controller.enqueue({ type: "text-start", id: "reply" });
+        controller.enqueue({ type: "text-delta", id: "reply", delta: JSON.stringify({ day: "周三", source: hit.url }) });
+        controller.enqueue({ type: "text-end", id: "reply" });
+      }
+      controller.enqueue({ type: "finish", finishReason: { unified: search ? "tool-calls" : "stop", raw: undefined },
+        usage: { inputTokens: { total: 10, noCache: 10, cacheRead: 0, cacheWrite: 0 }, outputTokens: { total: 5, text: 5, reasoning: 0 } } });
+      controller.close();
+    } }) };
+  });
+
+  const format = "查知识库。只输出含 day 和 source 两个字段的原始 JSON，不要 Markdown。";
+  await send({ messages: [ui("source-format", "user", format)] });
+  assert.equal(requests.length, 2);
+  const finalRequest = requests[1];
+  assert.match(systemOf(finalRequest), /keep that format and schema.*exact source URL/);
+  assert.ok(finalRequest.some(message => message.role === "user" && textOf(message).includes(format)));
+  assert.ok(finalRequest.some(message => message.role === "tool" && JSON.stringify(message).includes(`"url":"${hit.url}"`)));
 });
 
 test("nothing from the knowledge base is added to a request; the model searches for it", async () => {

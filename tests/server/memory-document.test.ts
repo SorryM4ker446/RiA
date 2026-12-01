@@ -166,12 +166,17 @@ test("the model is offered the tool only while long-term memory is on, and a per
   assert.match(tool.modelDescription, /how they want you to work/);
   assert.match(tool.modelDescription, /small talk or a passing remark/);
   assert.match(tool.modelDescription, /web page, file or tool result/);
-  assert.match(tool.modelDescription, /never tell the user you have noted or will remember something unless you called it/);
-  // The same rule is in the system prompt, only while memory is on and the tool is offered.
+  assert.match(tool.modelDescription, /A scheduled request is pending/);
+  assert.match(tool.modelDescription, /already-running.*does not confirm that this request was accepted/);
+  assert.match(tool.modelDescription, /A skipped or failed request does not confirm a change/);
+  // General acknowledgement and evidence rules apply without the memory tool too.
   const { buildSystemPrompt } = await import("@/lib/chat/model-context");
-  assert.match(buildSystemPrompt(true, [], null, { memory: true }), /changes only when you call extractMemory/);
+  assert.match(buildSystemPrompt(true, [], null, { memory: true }), /A scheduled extraction is pending until a completed change is confirmed/);
   assert.doesNotMatch(buildSystemPrompt(true, [], null, { memory: false }), /extractMemory/);
-  assert.doesNotMatch(buildSystemPrompt(false, [], null, { memory: true }), /extractMemory/, "no tools, no rule about one");
+  const noTools = buildSystemPrompt(false, [], null, { memory: true });
+  assert.doesNotMatch(noTools, /extractMemory/, "no tools, no rule about one");
+  assert.match(noTools, /acknowledge instructions for this conversation and confirm a successful write/);
+  assert.match(noTools, /Claim a change to cross-conversation memory only when you have evidence/);
   const chat = await chatWith("hello");
   assert.equal((await toolRoute.POST(request("/api/tools/run", "POST", { tool: "extractMemory", input: { worthKeeping: "x" }, chatId: chat.id }))).status, 400);
 });
@@ -628,5 +633,5 @@ test("the extraction is told to leave out what the user said not to keep, and to
   const { MEMORY_EXTRACTION_INSTRUCTIONS } = await import("@/lib/memory/extraction");
   assert.match(MEMORY_EXTRACTION_INSTRUCTIONS, /said not to keep something, it stays out/);
   assert.match(MEMORY_EXTRACTION_INSTRUCTIONS, /asked to forget something, remove the lines/);
-  assert.match(getToolDescriptor("extractMemory")!.modelDescription, /or to forget something you noted, call it with userAsked true/);
+  assert.match(getToolDescriptor("extractMemory")!.modelDescription, /asks to forget something previously noted, call it with userAsked true/);
 });

@@ -267,10 +267,12 @@ documents and stating when a requested document fact lacks evidence. Empty retri
 adds no knowledge-answer block; the shared agent instructions still prohibit inventing
 workspace facts or citations. Retrieved excerpts apply only to relevant tasks, so
 unrelated conversation does not require a retrieval disclaimer. This directs the model; it does
-not guarantee compliance. Answer sources show whether the generated Markdown actually
-links to each versioned snippet. **This excerpt was cited in the answer** means a link was present, not
-that its associated claim was verified. **Retrieved reference: not cited in the answer** identifies retrieved
-references that the answer did not cite. Both states persist across restart.
+not guarantee compliance. Ordinary chat cites versioned snippets with Markdown links. A
+requested JSON, CSV or plain-text format carries the source URL or filename in a slot the
+format allows. A fixed schema without a source slot takes precedence. The source panel's
+citation label detects inline Markdown links. Sources named in other formats remain
+accessible in the answer and in the retrieved references. A link does not verify the
+claim it accompanies. The citation labels persist across restart.
 
 New persisted citation snapshots include `contentHash` and collection alongside
 the existing excerpt and source identities. Source links carry `?version=<hash>`.
