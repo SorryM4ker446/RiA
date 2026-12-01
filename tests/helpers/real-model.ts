@@ -30,6 +30,8 @@ export type RealModel = {
   chatImageInput: boolean;
   /** The image model chosen as the default, when the run was given one (`--image-model`). */
   imageModelId: string | null;
+  /** Restarts only this scenario's service while retaining its temporary database. */
+  restart(): Promise<void>;
   /** Simulates an unavailable vision input path in this scenario's temporary library. */
   disableChatImageInput(): void;
   /** The model's usage in this scenario's service so far. */
@@ -66,18 +68,46 @@ async function startService(provider: Provider, key: string) {
     LOCAL_ACCESS_TOKEN: TEST_ACCESS_TOKEN, DESKTOP_SERVER_HOST: "", DESKTOP_SESSION_TOKEN: "",
     HOSTNAME: "127.0.0.1", PORT: String(port), LOCAL_DATABASE_FILE: database,
     DATABASE_URL: `file:${database.replaceAll("\\", "/")}`, MEDIA_DIRECTORY: join(root, "media"), LEGACY_VIDEO_DIRECTORY: join(root, "legacy-videos"),
-    OPENROUTER_API_KEY: "", DEEPSEEK_API_KEY: "", [KEY_VARIABLES[provider]]: key,
+    OPENROUTER_API_KEY: "", DEEPSEEK_API_KEY: "",
     RIA_HTTP_FIXTURE: "0", RIA_EXTENSION_KEY: randomBytes(32).toString("base64"),
   };
-  execFileSync(process.execPath, ["scripts/run-with-local-db.mjs", "--migrate", "node", "--version"], { env, windowsHide: true, stdio: "pipe" });
-  const server: ChildProcess = spawn(process.execPath, [".desktop-runtime/server.js"], { env, windowsHide: true, stdio: "ignore" });
   const origin = `http://localhost:${port}`;
-  await expect.poll(() => fetch(`${origin}/api/health`).then(response => response.status).catch(() => 0), { timeout: 30_000 }).toBe(200);
+  let server: ChildProcess | undefined;
+  async function start() {
+    const child = spawn(process.execPath, [".desktop-runtime/server.js"], {
+      env: { ...env, [KEY_VARIABLES[provider]]: key }, windowsHide: true, stdio: "ignore",
+    });
+    server = child;
+    let launchError: Error | undefined;
+    child.on("error", error => { launchError = error; });
+    await expect.poll(() => {
+      if (launchError) throw launchError;
+      if (child.exitCode !== null || child.signalCode !== null) throw new Error("Isolated model server exited before readiness");
+      return fetch(`${origin}/api/health`, { signal: AbortSignal.timeout(2000) }).then(response => response.status).catch(() => 0);
+    }, { timeout: 30_000 }).toBe(200);
+  }
+  async function stop() {
+    const child = server;
+    if (!child?.pid || child.exitCode !== null || child.signalCode !== null) return;
+    await new Promise<void>((resolve, reject) => {
+      const timer = setTimeout(() => reject(new Error("Isolated model server did not stop")), 10_000);
+      child.once("exit", () => { clearTimeout(timer); resolve(); });
+      child.kill();
+    });
+  }
+  try {
+    execFileSync(process.execPath, ["scripts/run-with-local-db.mjs", "--migrate", "node", "--version"], { env, windowsHide: true, stdio: "pipe" });
+    await start();
+  } catch (error) {
+    await stop();
+    rmSync(root, { recursive: true, force: true });
+    throw error;
+  }
   return {
     origin, database,
+    async restart() { await stop(); await start(); },
     async close() {
-      server.kill();
-      await new Promise(done => server.once("exit", done));
+      await stop();
       rmSync(root, { recursive: true, force: true });
     },
   };
@@ -112,6 +142,7 @@ export const test = base.extend<{ real: RealModel }>({
       }
       expect((await browserApi(page, `${service.origin}/api/models`, "PUT", preferences)).status).toBe(200);
       await runTest({ origin: service.origin, provider, modelId, imageModelId, chatImageInput: registered.body.data.supportsImageInput === true,
+        restart: service.restart,
         usage: target => readUsage(target, service.origin),
         disableChatImageInput() {
           const db = new DatabaseSync(service.database, { timeout: 5000 });
