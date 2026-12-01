@@ -1,4 +1,5 @@
 import { ApiError } from "@/lib/server/api-error";
+import { t } from "@/lib/locale";
 import {
   editApprovedExternalFile, externalEditInput, externalEditModelInput,
   externalReadInput, externalReadModelInput, readApprovedExternalFile,
@@ -26,7 +27,7 @@ export const readExternalProjectFileTool: ToolDescriptor<z.infer<typeof external
   inputSchema: externalReadInput,
   modelInputSchema: externalReadModelInput,
   execute: ({ input, chatId, runId, toolCallId, signal }) => {
-    if (!chatId || !runId || !toolCallId) throw new ApiError({ code: "FORBIDDEN", message: "A conversation approval is required." });
+    if (!chatId || !runId || !toolCallId) throw new ApiError({ code: "FORBIDDEN", message: t("server.approval.decisionRequired") });
     return readApprovedExternalFile(input, { chatId, runId, toolCallId }, signal);
   },
 };
@@ -39,7 +40,7 @@ export const editExternalProjectFileTool: ToolDescriptor<z.infer<typeof external
   inputSchema: externalEditInput,
   modelInputSchema: externalEditModelInput,
   execute: ({ input, chatId, runId, signal }) => {
-    if (!chatId || !runId) throw new ApiError({ code: "FORBIDDEN", message: "A conversation approval is required." });
+    if (!chatId || !runId) throw new ApiError({ code: "FORBIDDEN", message: t("server.approval.decisionRequired") });
     return editApprovedExternalFile(input, { chatId, runId }, signal);
   },
 };

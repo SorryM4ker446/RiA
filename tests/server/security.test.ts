@@ -1,5 +1,7 @@
 import assert from "node:assert/strict";
 import { randomUUID } from "node:crypto";
+import { dirname } from "node:path";
+import { fileURLToPath } from "node:url";
 import { after, beforeEach, test, type TestContext } from "node:test";
 import { NextRequest } from "next/server";
 import { createTestDatabase } from "../helpers/database";
@@ -19,6 +21,7 @@ const { createChatToolSet, executeRegisteredTool, getToolDescriptor } = await im
 const { saveChatMessage } = await import("@/lib/chat/store");
 const { proxy, config: proxyConfig } = await import("@/proxy");
 const { readChatRequest } = await import("@/lib/chat/request");
+const { createGrant } = await import("@/lib/local-files/grants");
 const routes: Record<string, any> = {};
 for (const name of ["backups", "backups/[id]", "backups/import", "backups/import/[id]", "models", "usage"]) routes[name] = await import(`@/app/api/${name}/route`);
 for (const name of ["chat", "image", "video", "tools/run", "tools", "memory", "retrieval", "knowledge", "knowledge/[id]", "tasks", "tasks/[id]", "tasks/[id]/run", "tasks/[id]/stop", "tasks/runs", "tasks/notifications", "conversations", "conversations/bulk-delete", "conversations/[id]/export", "conversations/[id]", "conversations/[id]/messages", "conversations/[id]/messages/[messageId]", "media", "media/library", "media/[id]/details", "media/[id]/regenerate", "media/[id]/locate", "media/upload", "media/cleanup", "media/[id]", "local-access", "health"]) {
@@ -100,13 +103,14 @@ test("chat bypasses Proxy body cloning while other API and legacy video paths st
 
 test("chat accepts complete terminal scripts beyond 2 MiB in approvals and later history with or without Content-Length", async () => {
   await seedTestModelPreferences(db);
-  const chat = await db.chat.create({ data: { title: "Long terminal history" } });
+  const grant = await createGrant({ path: dirname(fileURLToPath(process.env.DATABASE_URL!)) });
+  const chat = await db.chat.create({ data: { title: "Long terminal history", workspaceGrantId: grant.id } });
   const command = `# ${"长脚本🙂".repeat(300_000)}\nWrite-Output 'end'`;
   assert.ok(Buffer.byteLength(command) > 2 * 1024 * 1024);
   for (const approved of [true, false]) {
     const part = {
       type: "tool-runTerminalCommand", toolCallId: "terminal-large", state: "approval-responded",
-      input: { grantId: "fixture-folder", command, timeoutSeconds: 120 },
+      input: { grantId: grant.id, command, timeoutSeconds: 120 },
       approval: { id: "large-approval", approved },
     };
     for (const resume of [true, false]) {
