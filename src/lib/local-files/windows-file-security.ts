@@ -17,12 +17,13 @@ ${script}
   try {
     const { stdout } = await exec(shell, ["-NoLogo", "-NoProfile", "-NonInteractive", "-EncodedCommand", encoded], {
       env: { NODE_ENV: process.env.NODE_ENV, SystemRoot: systemRoot, WINDIR: systemRoot, TEMP: process.env.TEMP, TMP: process.env.TMP,
-        RIA_FILE_SECURITY_PATHS: Buffer.from(JSON.stringify(paths), "utf8").toString("base64") },
+        // PowerShell's .NET file APIs otherwise impose legacy limits on the staged sibling names.
+        RIA_FILE_SECURITY_PATHS: Buffer.from(JSON.stringify(paths.map(file => path.toNamespacedPath(file))), "utf8").toString("base64") },
       windowsHide: true, timeout: 5_000,
     });
     return stdout.trim();
-  } catch {
-    throw Object.assign(new Error("Could not preserve the file's Windows access permissions."), { code: "EACCES" });
+  } catch (cause) {
+    throw Object.assign(new Error("Could not preserve the file's Windows access permissions.", { cause }), { code: "EACCES" });
   }
 }
 
@@ -112,9 +113,17 @@ Read-Metadata $paths[0] | ConvertTo-Json -Compress
 `, [absolute]));
 }
 
-/** The names are siblings, so the same parent supplies inherited access rules. */
+/** Verify that the staged file has the original's owner, group, access rules and integrity label. */
 export async function preserveWindowsFileSecurity(original: string, replacement: string): Promise<{ original: WindowsFileMetadata; replacement: WindowsFileMetadata }> {
   return JSON.parse(await run(`${metadataScript}
+# SetAccessControl can mark an existing file DACL as auto-inherited.
+# Keep every access rule and the inheritance protection flag in the comparison.
+function Access-Rules($sddl) {
+  $descriptor = [Security.AccessControl.RawSecurityDescriptor]::new($sddl)
+  $autoInherited = [Security.AccessControl.ControlFlags]::DiscretionaryAclAutoInherited
+  $descriptor.SetFlags($descriptor.ControlFlags -band (-bnot $autoInherited))
+  return $descriptor.GetSddlForm($sections)
+}
 $sidType = [Security.Principal.SecurityIdentifier]
 $source = [IO.File]::GetAccessControl($paths[0], $sections)
 $target = [IO.File]::GetAccessControl($paths[1], $sections)
@@ -125,7 +134,7 @@ if ($target.GetOwner($sidType) -ne $source.GetOwner($sidType)) { $target.SetOwne
 if ($target.GetGroup($sidType) -ne $source.GetGroup($sidType)) { $target.SetGroup($source.GetGroup($sidType)) }
 [IO.File]::SetAccessControl($paths[1], $target)
 $after = Read-Metadata $paths[1]
-if ($after.access -cne $before.access -or $after.label -cne $before.label -or
+if ((Access-Rules $after.access) -cne (Access-Rules $before.access) -or $after.label -cne $before.label -or
     [IO.File]::GetAccessControl($paths[0], $sections).GetSecurityDescriptorSddlForm($sections) -cne $before.access -or
     [RiAIntegrityLabel]::Read($paths[0]) -cne $before.label) {
   throw 'File permissions differ'

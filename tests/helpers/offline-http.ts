@@ -250,7 +250,7 @@ if (process.env.RIA_HTTP_FIXTURE === "1") {
             const locating = naturalExternal && !results.length;
             const name = locating ? "findExternalProjectFiles" : clarifying ? "askUser" : read ? "editExternalProjectFile" : "readExternalProjectFile";
             if (!body.tools?.some(tool => tool.function?.name === name)) throw new Error(`${name} was not offered to the fixture model`);
-            const args = locating ? { name: "会议纪要", location: "desktop" } : clarifying ? { questions: [{ question: "你想改哪一份会议纪要？", options: results[0].candidates.map((item: { path: string }, index: number) => ({ label: `候选 ${index + 1}`, description: item.path })) }] }
+            const args = locating ? { name: "会议纪要", location: "desktop" } : clarifying ? { questions: [{ question: "你想改哪一份会议纪要？", options: results[0].candidates.map((item: { path: string }, index: number) => ({ label: `候选 ${index + 1}`, description: item.path.length > 200 ? "…" + item.path.slice(-199) : item.path })) }] }
               : { path: target, reason: "更新请求指定的文件", ...(read ? {
               expectedHash: read.hash, readRunId: read.readRunId, readCallId: read.readCallId,
               edits: [{ oldText: "external before", newText: "external after" }],

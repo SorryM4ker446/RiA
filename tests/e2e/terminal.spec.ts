@@ -148,8 +148,8 @@ for (const decision of ["approve", "reject", "changed", "natural language", "dup
   const firstReadRequest = duplicate ? 2 : 1;
   if (duplicate) {
     const choices = page.getByRole("region", { name: "需要你回答的问题", exact: true });
-    await expect(choices).toContainText(other);
-    await expect(choices).toContainText(target);
+    await expect(choices).toContainText(other.slice(-199));
+    await expect(choices).toContainText(target.slice(-199));
     await expect(approval.getByRole("button", { name: "批准", exact: true })).toHaveCount(0);
     await waitForChatStream(page, 1);
     await choices.getByRole("radio", { name: /候选 2/ }).click();

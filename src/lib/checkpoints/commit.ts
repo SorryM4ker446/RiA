@@ -49,12 +49,16 @@ export async function sha256OfFile(absolute: string) {
   return hash.digest("hex");
 }
 
-async function metadataFingerprint(absolute: string, metadata: WindowsFileMetadata, signal?: AbortSignal) {
+async function streamFingerprint(absolute: string, names: string[], signal?: AbortSignal) {
   const streams: [string, string][] = [];
-  for (const name of metadata.streams.sort()) {
+  for (const name of [...names].sort()) {
     signal?.throwIfAborted();
     streams.push([name, await sha256OfFile(`${absolute}:${name}`)]);
   }
+  return JSON.stringify(streams);
+}
+
+function metadataFingerprint(metadata: WindowsFileMetadata, streams: string) {
   return JSON.stringify([metadata.access, metadata.label, streams]);
 }
 
@@ -133,9 +137,9 @@ export async function commitFile(absolute: string, expected: Expected, next: Nex
       // the original's access rules under the same parent directory.
       await placeNewFile(draft, replacement, { allowCopy: false });
       const metadata = await preserveWindowsFileSecurity(absolute, replacement);
-      const fingerprint = await metadataFingerprint(replacement, metadata.replacement, options.signal);
-      if (fingerprint !== await metadataFingerprint(absolute, metadata.original, options.signal)) return { status: "changed" };
-      publishedMetadata = fingerprint;
+      const streams = await streamFingerprint(replacement, metadata.replacement.streams, options.signal);
+      if (streams !== await streamFingerprint(absolute, metadata.original.streams, options.signal)) return { status: "changed" };
+      publishedMetadata = metadataFingerprint(metadata.replacement, streams);
       replacementIdentity = await lstat(replacement, { bigint: true });
       options.signal?.throwIfAborted();
     }
@@ -192,7 +196,7 @@ export async function commitFile(absolute: string, expected: Expected, next: Nex
             if (!current.isFile() || !sameFile(published, current) || await sha256OfFile(ours) !== next.hash) return false;
             if (publishedMetadata === undefined) return true;
             const metadata = await readWindowsFileMetadata(ours);
-            return publishedMetadata === await metadataFingerprint(ours, metadata);
+            return publishedMetadata === metadataFingerprint(metadata, await streamFingerprint(ours, metadata.streams));
           })().catch(() => false);
           if (!unchanged) { await restore(ours); return keepOriginal(); }
           if (movedAside && !await restore(movedAside)) { console.error("checkpoints.commit.kept-aside", ours); return false; }

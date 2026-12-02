@@ -1,6 +1,6 @@
 import assert from "node:assert/strict";
 import { execFileSync } from "node:child_process";
-import { chmodSync, existsSync, mkdtempSync, readFileSync, readdirSync, realpathSync, rmSync, statSync, utimesSync, writeFileSync } from "node:fs";
+import { chmodSync, existsSync, mkdirSync, mkdtempSync, readFileSync, readdirSync, realpathSync, rmSync, statSync, utimesSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import path from "node:path";
 import { after, beforeEach, test, type TestContext } from "node:test";
@@ -183,7 +183,11 @@ test("workspace and external edits of the same file share one undo and redo chai
 test("Windows external edits, undo and redo keep access rules, integrity labels and data streams", { skip: !win }, async () => {
   const where = await workspace();
   const outside = await workspace();
-  const file = path.join(outside.root, "外部 notes.txt");
+  // The target is short enough for ordinary file tools, but the protected staging directory's
+  // random suffix makes it longer than the legacy Windows directory limit.
+  const directory = path.join(outside.root, "nested-" + "x".repeat(Math.max(1, 215 - outside.root.length - 8)));
+  mkdirSync(directory);
+  const file = path.join(directory, "外部 notes.txt");
   const stream = `${file}:ria-属性`;
   const original = "original content\n", edited = "edited\n", metadata = "stream contents";
   writeFileSync(file, original);
@@ -231,7 +235,7 @@ test("Windows external edits, undo and redo keep access rules, integrity labels 
   await verify(original);
   assert.deepEqual((await applyRedo(where.chatId, [where.runId])).map(item => item.status), ["redone"]);
   await verify(edited);
-  assert.deepEqual(readdirSync(outside.root), ["外部 notes.txt"]);
+  assert.deepEqual(readdirSync(directory), ["外部 notes.txt"]);
 });
 
 test("Windows checkpoint rollback preserves later access rules and same-length stream changes", { skip: !win }, async () => {
@@ -241,6 +245,7 @@ test("Windows checkpoint rollback preserves later access rules and same-length s
     const stream = `${file}:ria-checkpoint-test`;
     writeFileSync(file, "original");
     writeFileSync(stream, "old");
+    const originalAccess = (await readWindowsFileMetadata(file)).access;
     const commit = await commitFile(file, sha256(Buffer.from("original")), {
       hash: sha256(Buffer.from("edited")),
       write: async temporary => { writeFileSync(temporary, "edited", { flag: "wx" }); return true; },
@@ -251,7 +256,7 @@ test("Windows checkpoint rollback preserves later access rules and same-length s
     if (changed === "stream") writeFileSync(stream, "new");
     const { access } = await readWindowsFileMetadata(file);
     assert.equal(await commit.revert(), changed === "none");
-    assert.equal((await readWindowsFileMetadata(file)).access, access);
+    assert.equal((await readWindowsFileMetadata(file)).access, changed === "none" ? originalAccess : access);
     assert.equal(readFileSync(file, "utf8"), changed === "none" ? "original" : "edited");
     assert.equal(readFileSync(stream, "utf8"), changed === "stream" ? "new" : "old");
     const kept = leftovers(where.root);
