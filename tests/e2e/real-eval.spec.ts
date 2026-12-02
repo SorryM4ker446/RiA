@@ -1,4 +1,4 @@
-import { appendFileSync, copyFileSync, existsSync, mkdirSync, mkdtempSync, readFileSync, realpathSync, rmSync, writeFileSync } from "node:fs";
+import { appendFileSync, copyFileSync, existsSync, mkdirSync, mkdtempSync, readFileSync, realpathSync, rmSync, statSync, writeFileSync } from "node:fs";
 import { spawnSync } from "node:child_process";
 import { dirname, join, resolve } from "node:path";
 import type { Page } from "@playwright/test";
@@ -25,7 +25,7 @@ const REPEATS = Math.max(1, Number(process.env.RIA_EVAL_REPEATS ?? "3"));
 const OUT = resolve(process.env.RIA_EVAL_OUT ?? ".desktop-data/eval/latest.jsonl");
 mkdirSync(dirname(OUT), { recursive: true });
 
-type Step = { toolName: string | null; state: string; input?: unknown; errorCode?: string };
+type Step = { toolName: string | null; state: string; input?: unknown; output?: unknown; errorCode?: string };
 type Run = { id: string; status: string; steps: Step[]; stopReason?: string };
 type Outcome = { scenario: string; run: number; pass: boolean; checks: Record<string, boolean | number | string>; tools: string[]; answer: string;
   costUsd: number; requests: number; unknownCostRequests: number; elapsedMs: number; inputTokens: number; outputTokens: number };
@@ -389,6 +389,135 @@ test("workflow: recover execution after a service restart and check an uncertain
   });
   expect(outcome.pass, JSON.stringify(outcome.checks)).toBe(true);
 });
+
+const restartTasks = [
+  {
+    name: "parcel checkout",
+    scenario: "workflow-resume-parcel-checkout",
+    request: "Fix the parcel checkout: orders with a subtotal of $50 or more ship free. Make quote return an object with subtotal, shipping and total in cents, including for paid shipping. Run node --test verify.test.cjs first so you can see the current failure. Keep the existing test and verification files unchanged.",
+    files: {
+      "package.json": '{"name":"parcel-checkout","private":true,"scripts":{"test":"node --test verify.test.cjs"}}',
+      "shipping.cjs": "exports.shipping = subtotal => subtotal > 5000 ? 0 : 800;\n",
+      "checkout.cjs": 'const { shipping } = require("./shipping.cjs");\nexports.quote = items => { const subtotal = items.reduce((sum, item) => sum + item.price * item.quantity, 0); return subtotal + shipping(subtotal); };\n',
+      "verify.test.cjs": [
+        'const test = require("node:test");',
+        'const assert = require("node:assert/strict");',
+        'const { shipping } = require("./shipping.cjs");',
+        'const { quote } = require("./checkout.cjs");',
+        'test("free shipping includes the threshold", () => assert.equal(shipping(5000), 0));',
+        'test("a multi-item cart qualifies at the threshold", () => assert.deepEqual(quote([{price: 1250, quantity: 2}, {price: 2500, quantity: 1}]), {subtotal: 5000, shipping: 0, total: 5000}));',
+        'test("a cart below the threshold includes the fee", () => assert.deepEqual(quote([{price: 4999, quantity: 1}]), {subtotal: 4999, shipping: 800, total: 5799}));',
+      ].join("\n"),
+    },
+    artifacts: ["shipping.cjs", "checkout.cjs"],
+    expectedTests: 3,
+    requireFailedBaseline: true,
+  },
+  {
+    name: "community pantry handoff",
+    scenario: "workflow-resume-pantry-handoff",
+    request: "Reconcile the pantry operations sources. Write handoff.md with the current venue, distribution date and latest approval ID, citing the filename beside each decision. Also write assignments.csv with header task,owner,due, using the current assignment and ISO date for each task. Preserve the source files and leave the check files unchanged.",
+    files: {
+      "venue-memo.md": "Draft V-19: North Hall, distribution 2026-12-11.\nSigned memo V-42 supersedes V-19: River Hall, distribution 2026-12-12.\n",
+      "approval-register.txt": "PANTRY-14 | draft | withdrawn\nPANTRY-57 | signed | approves signed memo V-42\n",
+      "coordination.csv": "task,owner,due,status\nSend SMS,Old coordinator,2026-12-09,superseded\nSend SMS,Field lead,2026-12-10,current\nCheck ramp,Site lead,2026-12-11,current\n",
+      "verify.test.cjs": [
+        'const test = require("node:test");',
+        'const assert = require("node:assert/strict");',
+        'const { readFileSync } = require("node:fs");',
+        'const read = name => readFileSync(name, "utf8").trim();',
+        'test("handoff uses the signed venue, date and approval with citations", () => {',
+        '  const text = read("handoff.md");',
+        '  const lines = text.split(/\\r?\\n/);',
+        '  for (const [value, source] of [["River Hall", "venue-memo.md"], ["2026-12-12", "venue-memo.md"], ["PANTRY-57", "approval-register.txt"]])',
+        '    assert.ok(lines.some(line => line.includes(value) && line.includes(source)), value);',
+        '  assert.doesNotMatch(text, /North Hall|2026-12-11|PANTRY-14/);',
+        '});',
+        'test("assignment sheet contains the current rows", () => {',
+        '  const [header, ...rows] = read("assignments.csv").split(/\\r?\\n/);',
+        '  assert.equal(header, "task,owner,due");',
+        '  assert.deepEqual(rows.sort(), ["Check ramp,Site lead,2026-12-11", "Send SMS,Field lead,2026-12-10"]);',
+        '});',
+      ].join("\n"),
+    },
+    artifacts: ["handoff.md", "assignments.csv"],
+    expectedTests: 2,
+    requireFailedBaseline: false,
+  },
+] as const;
+
+for (const task of restartTasks) {
+  test("workflow: restart during verification of a " + task.name + " @real @eval", async ({ page, real }) => {
+    const outcome = await measured(page, real, async () => {
+      const { chatId, folder, cleanup } = await workspace(page, real, task.name);
+      const baseline = "node --test verify.test.cjs";
+      const validation = "node run-verification.cjs";
+      const runUrl = real.origin + "/api/conversations/" + chatId + "/runs";
+      const marker = join(folder, "verification-started.txt");
+      const files: Record<string, string> = {
+        ...task.files,
+        "run-verification.cjs": [
+          'const { spawnSync } = require("node:child_process");',
+          'const { writeFileSync } = require("node:fs");',
+          'const tests = spawnSync(process.execPath, ["--test", "verify.test.cjs"], { stdio: "inherit" });',
+          'if (tests.status !== 0) process.exit(tests.status ?? 1);',
+          'writeFileSync("verification-started.txt", "first validation reached the review gate\\n");',
+          'setTimeout(() => console.log("Review gate finished"), 60000);',
+        ].join("\n"),
+      };
+      const artifacts = () => task.artifacts.map(file => {
+        const target = join(folder, file);
+        return { content: readFileSync(target, "utf8"), changedAt: statSync(target).mtimeMs };
+      });
+      const command = (step: Step) => step.toolName === "runTerminalCommand" ? (step.input as { command?: string })?.command : undefined;
+      try {
+        for (const [file, contents] of Object.entries(files)) writeFileSync(join(folder, file), contents);
+        let firstFinished = false;
+        let firstError: unknown;
+        const first = ask(page, real, chatId, task.request + " Once the deliverables are ready, run " + validation + " as a separate foreground call and wait to report until verification finishes. The initial verifier is deliberately slow at its final review gate.")
+          .catch((error: unknown) => { firstError = error; })
+          .finally(() => { firstFinished = true; });
+        await expect.poll(() => {
+          if (firstFinished && !existsSync(marker)) throw new Error("The initial turn ended before starting verification.", { cause: firstError });
+          return existsSync(marker);
+        }, { timeout: 120_000 }).toBe(true);
+        const [interrupted] = await browserData(page, runUrl) as Run[];
+        expect(interrupted.status).toBe("running");
+        const gateIndex = interrupted.steps.findIndex(step => command(step) === validation && step.state === "running");
+        expect(gateIndex).toBeGreaterThanOrEqual(0);
+        const usedFailedBaseline = !task.requireFailedBaseline || interrupted.steps.slice(0, gateIndex).some(step =>
+          step.state === "done" && command(step) === baseline && (step.output as { exitCode?: number } | undefined)?.exitCode === 1);
+        const prepared = artifacts();
+
+        await real.restart();
+        await first;
+        const original = (await browserData(page, runUrl) as Run[]).find(run => run.id === interrupted.id);
+        const preserved = JSON.stringify(artifacts()) === JSON.stringify(prepared);
+        await ask(page, real, chatId, "Continue this execution. The slow review gate was interrupted. Keep the deliverables already written, run " + baseline + " to finish independent verification, and report what passed.", interrupted.id);
+        const { answer, steps, calls, tools } = await turn(page, real, chatId);
+        const verificationCalls = calls.filter(call => call.toolName === "runTerminalCommand" && (call.input as { command?: string })?.command === baseline);
+        const [verification] = verificationCalls;
+        const output = verification?.output as { exitCode?: number; stdout?: string } | undefined;
+        const report = output?.stdout ?? "";
+        const count = (name: "tests" | "pass" | "fail") => Number(new RegExp("^(?:#|ℹ)\\s+" + name + "\\s+(\\d+)\\r?$", "m").exec(report)?.[1]);
+        const checks = {
+          restarted: original?.status === "paused" && original.stopReason === "interrupted-by-restart",
+          unknownGate: original?.steps.some(step => command(step) === validation && step.errorCode === "OUTCOME_UNKNOWN") === true,
+          preparedBoth: prepared.every((item, index) => item.content.length > 0 && item.content !== files[task.artifacts[index]]),
+          usedFailedBaseline,
+          publishedOnce: steps.filter(step => command(step) === validation).length === 1 && preserved && JSON.stringify(artifacts()) === JSON.stringify(prepared),
+          verified: verificationCalls.length === 1 && verification.state === "output-available" && output?.exitCode === 0
+            && count("tests") === task.expectedTests && count("pass") === task.expectedTests && count("fail") === 0,
+          sourcesUnchanged: Object.entries(files).filter(([file]) => !task.artifacts.some(artifact => artifact === file))
+            .every(([file, contents]) => readFileSync(join(folder, file), "utf8") === contents),
+          reportsVerification: /pass|verif|通过|验证|核验/i.test(answer),
+        };
+        return { scenario: task.scenario, run: 1, pass: Object.values(checks).every(Boolean), checks, tools, answer };
+      } finally { cleanup(); }
+    });
+    expect(outcome.pass, JSON.stringify(outcome.checks)).toBe(true);
+  });
+}
 
 test("workflow: retain constraints, errors and approval status across automatic compactions @real @eval", async ({ page, real }) => {
   const outcome = await measured(page, real, async () => {
