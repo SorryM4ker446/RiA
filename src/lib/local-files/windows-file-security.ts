@@ -1,6 +1,8 @@
 import { execFile } from "node:child_process";
 import path from "node:path";
 import { promisify } from "node:util";
+import { t } from "@/lib/locale";
+import { ApiError } from "@/lib/server/api-error";
 
 const exec = promisify(execFile);
 
@@ -23,6 +25,12 @@ ${script}
     });
     return stdout.trim();
   } catch (cause) {
+    const failure = cause as { code?: unknown; killed?: boolean; signal?: string } | undefined;
+    // execFile has no external cancellation here. A signal with no exit code
+    // after it killed the child is the timeout, not a file access error.
+    if (failure?.code === null && failure.killed && failure.signal === "SIGTERM") {
+      throw Object.assign(new ApiError({ code: "TIMEOUT", message: t("server.request.timeout") }), { cause });
+    }
     throw Object.assign(new Error("Could not preserve the file's Windows access permissions.", { cause }), { code: "EACCES" });
   }
 }
@@ -47,59 +55,63 @@ if ($applied.GetSecurityDescriptorSddlForm($access) -cne $security.GetSecurityDe
 // The integrity label is fetched separately from audit rules, which require
 // different privileges. Copy the actual label ACE, including its policy mask.
 const metadataScript = String.raw`
-Add-Type -TypeDefinition @'
-using System;
-using System.ComponentModel;
-using System.Runtime.InteropServices;
-using System.Security.AccessControl;
-public static class RiAIntegrityLabel {
-  private const int FileObject = 1;
-  private const uint Label = 0x10;
-  [DllImport("advapi32.dll", ExactSpelling = true, CharSet = CharSet.Unicode)]
-  private static extern int GetNamedSecurityInfoW(string file, int type, uint info, IntPtr owner, IntPtr group, IntPtr dacl, out IntPtr acl, out IntPtr descriptor);
-  [DllImport("advapi32.dll", ExactSpelling = true, CharSet = CharSet.Unicode)]
-  private static extern int SetNamedSecurityInfoW(string file, int type, uint info, IntPtr owner, IntPtr group, IntPtr dacl, byte[] acl);
-  [DllImport("kernel32.dll", ExactSpelling = true)]
-  private static extern IntPtr LocalFree(IntPtr handle);
-
-  public static string Read(string file) {
-    IntPtr acl, descriptor;
-    int error = GetNamedSecurityInfoW(file, FileObject, Label, IntPtr.Zero, IntPtr.Zero, IntPtr.Zero, out acl, out descriptor);
-    if (error != 0) throw new Win32Exception(error);
-    try {
-      if (acl == IntPtr.Zero) return "";
-      byte[] buffer = new byte[(ushort)Marshal.ReadInt16(acl, 2)];
-      Marshal.Copy(acl, buffer, 0, buffer.Length);
-      var raw = new RawAcl(buffer, 0);
-      var labels = new RawAcl(raw.Revision, raw.Count);
-      foreach (GenericAce ace in raw) {
-        if ((int)ace.AceType == 0x11) labels.InsertAce(labels.Count, ace);
-      }
-      if (labels.Count == 0) return "";
-      var bytes = new byte[labels.BinaryLength];
-      labels.GetBinaryForm(bytes, 0);
-      return Convert.ToBase64String(bytes);
-    } finally { LocalFree(descriptor); }
-  }
-
-  public static void Write(string file, string label) {
-    byte[] bytes;
-    if (label.Length == 0) {
-      var empty = new RawAcl(2, 0);
-      bytes = new byte[empty.BinaryLength];
-      empty.GetBinaryForm(bytes, 0);
-    } else bytes = Convert.FromBase64String(label);
-    int error = SetNamedSecurityInfoW(file, FileObject, Label, IntPtr.Zero, IntPtr.Zero, IntPtr.Zero, bytes);
-    if (error != 0) throw new Win32Exception(error);
-  }
+# Declare just the Win32 signatures in memory. Add-Type launches a compiler on
+# every Windows PowerShell invocation, so an edit can spend seconds compiling
+# the same signatures before it reads or applies any metadata.
+$assembly = [AppDomain]::CurrentDomain.DefineDynamicAssembly([Reflection.AssemblyName]::new('RiAFileSecurity'), 'Run')
+$builder = $assembly.DefineDynamicModule('Native').DefineType('FileSecurityNative', 'Public,Abstract,Sealed')
+function Add-NativeMethod($name, $library, [type]$result, [type[]]$parameters) {
+  $method = $builder.DefinePInvokeMethod($name, $library, $name, 'Public,Static,PinvokeImpl', 'Standard',
+    $result, $parameters, 'Winapi', 'Unicode')
+  $method.SetImplementationFlags('PreserveSig')
 }
-'@
+$pointerRef = [IntPtr].MakeByRefType()
+$securityParameters = @([string], [int], [uint32], [IntPtr], [IntPtr], [IntPtr])
+Add-NativeMethod GetNamedSecurityInfoW advapi32.dll ([int]) ($securityParameters + $pointerRef + $pointerRef)
+Add-NativeMethod SetNamedSecurityInfoW advapi32.dll ([int]) ($securityParameters + [byte[]])
+Add-NativeMethod LocalFree kernel32.dll ([IntPtr]) @([IntPtr])
+$native = $builder.CreateType()
+$fileObject = 1
+$labelInformation = 0x10
+$zero = [IntPtr]::Zero
+
+function Read-IntegrityLabel([string]$file) {
+  $acl = $zero
+  $descriptor = $zero
+  $result = $native::GetNamedSecurityInfoW($file, $fileObject, $labelInformation, $zero, $zero, $zero, [ref]$acl, [ref]$descriptor)
+  if ($result -ne 0) { throw [ComponentModel.Win32Exception]::new($result) }
+  try {
+    if ($acl -eq $zero) { return '' }
+    $length = [Runtime.InteropServices.Marshal]::ReadInt16($acl, 2) -band 0xffff
+    $buffer = [byte[]]::new($length)
+    [Runtime.InteropServices.Marshal]::Copy($acl, $buffer, 0, $buffer.Length)
+    $raw = [Security.AccessControl.RawAcl]::new($buffer, 0)
+    $labels = [Security.AccessControl.RawAcl]::new($raw.Revision, $raw.Count)
+    foreach ($ace in $raw) {
+      if ([int]$ace.AceType -eq 0x11) { $labels.InsertAce($labels.Count, $ace) }
+    }
+    if ($labels.Count -eq 0) { return '' }
+    $bytes = [byte[]]::new($labels.BinaryLength)
+    $labels.GetBinaryForm($bytes, 0)
+    return [Convert]::ToBase64String($bytes)
+  } finally { $native::LocalFree($descriptor) | Out-Null }
+}
+
+function Write-IntegrityLabel([string]$file, [string]$label) {
+  if ($label.Length -eq 0) {
+    $empty = [Security.AccessControl.RawAcl]::new(2, 0)
+    $bytes = [byte[]]::new($empty.BinaryLength)
+    $empty.GetBinaryForm($bytes, 0)
+  } else { $bytes = [Convert]::FromBase64String($label) }
+  $result = $native::SetNamedSecurityInfoW($file, $fileObject, $labelInformation, $zero, $zero, $zero, $bytes)
+  if ($result -ne 0) { throw [ComponentModel.Win32Exception]::new($result) }
+}
 $sections = [Security.AccessControl.AccessControlSections]'Access,Owner,Group'
 function Read-Metadata($file) {
   $streams = @(Get-Item -LiteralPath $file -Stream '*' | Where-Object { $_.Stream -ne ':$DATA' } | ForEach-Object { $_.Stream })
   return @{
     access = [IO.File]::GetAccessControl($file, $sections).GetSecurityDescriptorSddlForm($sections)
-    label = [RiAIntegrityLabel]::Read($file)
+    label = Read-IntegrityLabel $file
     streams = $streams
   }
 }
@@ -128,7 +140,7 @@ $sidType = [Security.Principal.SecurityIdentifier]
 $source = [IO.File]::GetAccessControl($paths[0], $sections)
 $target = [IO.File]::GetAccessControl($paths[1], $sections)
 $before = Read-Metadata $paths[0]
-if ([RiAIntegrityLabel]::Read($paths[1]) -cne $before.label) { [RiAIntegrityLabel]::Write($paths[1], $before.label) }
+if ((Read-IntegrityLabel $paths[1]) -cne $before.label) { Write-IntegrityLabel $paths[1] $before.label }
 $target.SetSecurityDescriptorSddlForm($before.access, [Security.AccessControl.AccessControlSections]::Access)
 if ($target.GetOwner($sidType) -ne $source.GetOwner($sidType)) { $target.SetOwner($source.GetOwner($sidType)) }
 if ($target.GetGroup($sidType) -ne $source.GetGroup($sidType)) { $target.SetGroup($source.GetGroup($sidType)) }
@@ -136,7 +148,7 @@ if ($target.GetGroup($sidType) -ne $source.GetGroup($sidType)) { $target.SetGrou
 $after = Read-Metadata $paths[1]
 if ((Access-Rules $after.access) -cne (Access-Rules $before.access) -or $after.label -cne $before.label -or
     [IO.File]::GetAccessControl($paths[0], $sections).GetSecurityDescriptorSddlForm($sections) -cne $before.access -or
-    [RiAIntegrityLabel]::Read($paths[0]) -cne $before.label) {
+    (Read-IntegrityLabel $paths[0]) -cne $before.label) {
   throw 'File permissions differ'
 }
 @{original = $before; replacement = $after} | ConvertTo-Json -Compress -Depth 4
