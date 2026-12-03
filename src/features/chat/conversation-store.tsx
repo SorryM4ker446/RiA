@@ -69,7 +69,7 @@ type Store = {
   readVersion: number;
   loadMore: () => Promise<string | null>;
   projectPages: Record<string, ProjectPage | undefined>;
-  loadProjectPage: (workspaceId: string, cursor?: string) => Promise<void>;
+  loadProjectPage: (workspaceId: string, cursor?: string) => Promise<string | null>;
   /** Makes reads already under way stale: they started before a change and must not land after it. */
   invalidate: () => void;
   /** Replaces one conversation with what the service returned for it. */
@@ -252,8 +252,8 @@ export function ConversationStoreProvider({ children }: { children: ReactNode })
     }
   }, []);
 
-  const loadProjectPage = useCallback(async (workspaceId: string, cursor?: string) => {
-    if (projectRequests.current.has(workspaceId) || !workspacesRef.current.some(workspace => workspace.id === workspaceId)) return;
+  const loadProjectPage = useCallback(async (workspaceId: string, cursor?: string): Promise<string | null> => {
+    if (projectRequests.current.has(workspaceId) || !workspacesRef.current.some(workspace => workspace.id === workspaceId)) return null;
     const controller = new AbortController();
     const id = request.current;
     projectRequests.current.set(workspaceId, controller);
@@ -261,17 +261,19 @@ export function ConversationStoreProvider({ children }: { children: ReactNode })
     let next: ProjectPage | undefined = cursor ? { cursor } : undefined;
     try {
       const page = await chatApi.listProjectConversations(workspaceId, cursor, controller.signal);
-      if (controller.signal.aborted || id !== request.current) return;
+      if (controller.signal.aborted || id !== request.current) return null;
       setChats(current => {
         const ids = new Set(current.map(chat => chat.id));
         const additions = page.data.filter(chat => !ids.has(chat.id) && !removing.current.has(chat.id));
         return additions.length ? [...current, ...additions] : current;
       });
       next = { cursor: page.pageInfo?.nextCursor ?? null };
+      return null;
     } catch (error) {
-      if (!controller.signal.aborted && id === request.current) {
-        next = { cursor, error: error instanceof Error ? error.message : t("conversationsHook.loadMoreFailed") };
-      }
+      if (controller.signal.aborted || id !== request.current) return null;
+      const failure = error instanceof Error ? error.message : t("conversationsHook.loadMoreFailed");
+      next = { cursor, error: failure };
+      return failure;
     } finally {
       if (projectRequests.current.get(workspaceId) === controller) {
         projectRequests.current.delete(workspaceId);

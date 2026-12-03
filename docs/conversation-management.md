@@ -101,7 +101,7 @@ The dot means one of five things, also read out to screen readers:
 - **Waiting for your approval** — its latest answer asks for an approval.
 - **New answer** — an answer ended there that has not been opened yet. Opening the conversation clears it; the conversation open in chat never shows it.
 
-Clicking a row opens that conversation in chat and keeps the loaded sidebar pages. Long lists fetch more rows when scrolled to the end, and the load control stays the same size during the request. The sidebar refreshes the list after changes to conversations or tasks and when the window returns to view. A read receipt refreshes the affected row. There is no polling. The chat page and the sidebar share one list.
+Clicking a row opens that conversation in chat and keeps the loaded sidebar pages. Scroll down at the bottom of the sidebar or a project list to fetch older conversations. For a slow request, a small progress indicator appears over the list without moving existing rows. If a request fails, scroll down again to retry. The sidebar refreshes the list after changes to conversations or tasks and when the window returns to view. A read receipt refreshes the affected row. There is no polling. The chat page and the sidebar share one list.
 
 ## Several conversations at once
 

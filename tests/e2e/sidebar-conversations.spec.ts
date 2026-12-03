@@ -190,6 +190,64 @@ test("project headers only fold while opening a loaded conversation keeps the si
   } finally { release(); }
 });
 
+test("a short sidebar loads older conversations only on downward input and keeps existing rows steady", async ({ page }) => {
+  await panels(page);
+  await page.emulateMedia({ reducedMotion: "reduce" });
+  const current = summary("current", "当前会话");
+  const older = summary("older", "更早的会话", { lastMessageAt: "2020-01-01T00:00:00.000Z" });
+  await service(page, [current, older]);
+  let olderRequests = 0;
+  let release!: () => void;
+  const held = new Promise<void>(resolve => { release = resolve; });
+  await page.route(/\/api\/conversations(?:\?.*)?$/, async route => {
+    const { searchParams } = new URL(route.request().url());
+    if (!searchParams.has("cursor")) {
+      return route.fulfill({ json: { data: [current], pageInfo: { nextCursor: "older-page" } } });
+    }
+    olderRequests++;
+    if (olderRequests === 1) return route.fulfill({ status: 500, json: { error: { message: "page unavailable" } } });
+    await held;
+    return route.fulfill({ json: { data: [older], pageInfo: { nextCursor: null } } });
+  });
+
+  try {
+    await page.goto("/chat");
+    const sidebar = await openRecentConversations(page);
+    const scroller = sidebar.locator(".sidebar-chats-scroll");
+    const progress = sidebar.locator(".sidebar-chats-viewport > .sidebar-chat-paging-progress");
+    const row = sidebar.getByRole("button", { name: "当前会话", exact: true });
+    await expect(chatTitle(page)).toHaveText("当前会话");
+    await expect(sidebar.getByRole("button", { name: "加载更早会话", exact: true })).toHaveCount(0);
+    await row.click();
+    expect(await scroller.evaluate(node => node.scrollHeight - node.clientHeight)).toBe(0);
+    await scroller.press("Home");
+    expect(olderRequests).toBe(0);
+
+    const rowBefore = await row.boundingBox();
+    const viewportBefore = await scroller.boundingBox();
+    await scroller.press("End");
+    await expect.poll(() => olderRequests).toBe(1);
+    await expect(page.getByText("page unavailable", { exact: true })).toBeVisible();
+    await expect(scroller).not.toHaveAttribute("aria-busy", "true");
+
+    await scroller.press("End");
+    await expect(scroller).toHaveAttribute("aria-busy", "true");
+    await expect(progress).toHaveCSS("opacity", "1");
+    await expect(progress.locator("svg")).toHaveCSS("animation-name", "none");
+    expect(await row.boundingBox()).toEqual(rowBefore);
+    expect(await scroller.boundingBox()).toEqual(viewportBefore);
+    await scroller.press("End");
+    expect(olderRequests).toBe(2);
+
+    release();
+    await expect(sidebar.getByRole("button", { name: "更早的会话", exact: true })).toBeVisible();
+    await expect(progress).toHaveCSS("opacity", "0");
+    expect(await row.boundingBox()).toEqual(rowBefore);
+    await scroller.press("End");
+    expect(olderRequests).toBe(2);
+  } finally { release(); }
+});
+
 test("group lists stop at their edges while the sidebar gutter scrolls the full conversation area", async ({ page }) => {
   await page.setViewportSize({ width: 1440, height: 960 });
   await panels(page);
