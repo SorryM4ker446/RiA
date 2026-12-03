@@ -37,12 +37,12 @@ database, so an unchanged lockfile can fail after a new advisory or affected
 version range is published. Repair the affected dependency and retain the audit
 gate rather than ignoring it.
 
-Run the three server shards with the workflow's test concurrency and empty
+Run the four server shards with the workflow's test concurrency and empty
 provider keys; check each exit status:
 
 ```powershell
-foreach ($shard in 1..3) {
-  node --import ./tests/helpers/register-typescript.ts --test --test-concurrency=2 --test-shard="$shard/3" tests/server/*.test.ts
+foreach ($shard in 1..4) {
+  node --import ./tests/helpers/register-typescript.ts --test --test-concurrency=2 --test-shard="$shard/4" tests/server/*.test.ts
   if ($LASTEXITCODE) { throw "Server shard $shard failed" }
 }
 ```

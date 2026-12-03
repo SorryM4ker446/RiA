@@ -242,7 +242,6 @@ export const enUS = {
   "chat.conversations.yesterday": "Yesterday",
   "chat.conversations.manageAll": "Manage all conversations",
   "sidebar.newChat": "New conversation",
-  "sidebar.loadOlder": "Load older conversations",
   "sidebar.tasks": "Scheduled tasks",
   "sidebar.recent": "Recent",
   "sidebar.conversations": "Conversations",

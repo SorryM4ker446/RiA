@@ -130,6 +130,8 @@ test(`a restarted service lets the user finish verification ${crossTurn ? "after
   // Restarting the process can cut the old stream before its final message is saved.
   const initial = send("begin-registration", `OFFLINE_REGISTRATION_START GRANT_ID=${grantId} Register once, then verify separately.`).catch(() => null);
   expect((await initialResponse).status()).toBe(200);
+  // These markers belong to separate terminal invocations, each with its own startup.
+  await expect.poll(() => existsSync(ledger) ? readFileSync(ledger, "utf8") : null).toBe("REG-63\n");
   await expect.poll(() => existsSync(join(folder, "verification-started.txt"))).toBe(true);
   expect(readFileSync(ledger, "utf8")).toBe("REG-63\n");
   expect(existsSync(receipt)).toBe(false);

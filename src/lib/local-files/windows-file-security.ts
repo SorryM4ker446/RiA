@@ -1,56 +1,25 @@
-import { execFile } from "node:child_process";
+import { spawn } from "node:child_process";
+import { Socket } from "node:net";
 import path from "node:path";
-import { promisify } from "node:util";
+import { createInterface } from "node:readline";
 import { t } from "@/lib/locale";
 import { ApiError } from "@/lib/server/api-error";
 
-const exec = promisify(execFile);
-
-async function run(script: string, paths: string[]) {
-  const systemRoot = process.env.SystemRoot || "C:/Windows";
-  const shell = path.join(systemRoot, "System32/WindowsPowerShell/v1.0/powershell.exe");
-  const encoded = Buffer.from(`
-$ErrorActionPreference = 'Stop'
-$ProgressPreference = 'SilentlyContinue'
-[Console]::OutputEncoding = [Text.UTF8Encoding]::new($false)
-$paths = [Text.Encoding]::UTF8.GetString([Convert]::FromBase64String($env:RIA_FILE_SECURITY_PATHS)) | ConvertFrom-Json
-${script}
-`, "utf16le").toString("base64");
-  try {
-    const { stdout } = await exec(shell, ["-NoLogo", "-NoProfile", "-NonInteractive", "-EncodedCommand", encoded], {
-      env: { NODE_ENV: process.env.NODE_ENV, SystemRoot: systemRoot, WINDIR: systemRoot, TEMP: process.env.TEMP, TMP: process.env.TMP,
-        // PowerShell's .NET file APIs otherwise impose legacy limits on the staged sibling names.
-        RIA_FILE_SECURITY_PATHS: Buffer.from(JSON.stringify(paths.map(file => path.toNamespacedPath(file))), "utf8").toString("base64") },
-      windowsHide: true, timeout: 5_000,
-    });
-    return stdout.trim();
-  } catch (cause) {
-    const failure = cause as { code?: unknown; killed?: boolean; signal?: string } | undefined;
-    // execFile has no external cancellation here. A signal with no exit code
-    // after it killed the child is the timeout, not a file access error.
-    if (failure?.code === null && failure.killed && failure.signal === "SIGTERM") {
-      throw Object.assign(new ApiError({ code: "TIMEOUT", message: t("server.request.timeout") }), { cause });
-    }
-    throw Object.assign(new Error("Could not preserve the file's Windows access permissions.", { cause }), { code: "EACCES" });
-  }
-}
-
-/** Stage contents under a directory whose permissions are restricted at creation. */
-export function createPrivateWindowsDirectory(directory: string) {
-  return run(`
+const privateDirectoryScript = String.raw`
+function New-PrivateDirectory([string]$directory) {
 $security = [Security.AccessControl.DirectorySecurity]::new()
 $sid = [Security.Principal.WindowsIdentity]::GetCurrent().User.Value
 $security.SetSecurityDescriptorSddlForm("D:P(A;OICI;FA;;;$sid)")
-if ([IO.Directory]::Exists($paths[0])) { throw 'Staging directory already exists' }
-[IO.Directory]::CreateDirectory($paths[0], $security) | Out-Null
+if ([IO.Directory]::Exists($directory)) { throw 'Staging directory already exists' }
+[void][IO.Directory]::CreateDirectory($directory, $security)
 $access = [Security.AccessControl.AccessControlSections]::Access
-$applied = [IO.Directory]::GetAccessControl($paths[0], $access)
+$applied = [IO.Directory]::GetAccessControl($directory, $access)
 if ($applied.GetSecurityDescriptorSddlForm($access) -cne $security.GetSecurityDescriptorSddlForm($access)) {
-  [IO.Directory]::Delete($paths[0])
+  [IO.Directory]::Delete($directory)
   throw 'The directory could not be secured'
 }
-`, [directory]);
 }
+`;
 
 // The integrity label is fetched separately from audit rules, which require
 // different privileges. Copy the actual label ACE, including its policy mask.
@@ -94,7 +63,7 @@ function Read-IntegrityLabel([string]$file) {
     $bytes = [byte[]]::new($labels.BinaryLength)
     $labels.GetBinaryForm($bytes, 0)
     return [Convert]::ToBase64String($bytes)
-  } finally { $native::LocalFree($descriptor) | Out-Null }
+  } finally { [void]$native::LocalFree($descriptor) }
 }
 
 function Write-IntegrityLabel([string]$file, [string]$label) {
@@ -119,15 +88,7 @@ function Read-Metadata($file) {
 
 export type WindowsFileMetadata = { access: string; label: string; streams: string[] };
 
-export async function readWindowsFileMetadata(absolute: string): Promise<WindowsFileMetadata> {
-  return JSON.parse(await run(`${metadataScript}
-Read-Metadata $paths[0] | ConvertTo-Json -Compress
-`, [absolute]));
-}
-
-/** Verify that the staged file has the original's owner, group, access rules and integrity label. */
-export async function preserveWindowsFileSecurity(original: string, replacement: string): Promise<{ original: WindowsFileMetadata; replacement: WindowsFileMetadata }> {
-  return JSON.parse(await run(`${metadataScript}
+const preserveScript = String.raw`
 # SetAccessControl can mark an existing file DACL as auto-inherited.
 # Keep every access rule and the inheritance protection flag in the comparison.
 function Access-Rules($sddl) {
@@ -136,6 +97,7 @@ function Access-Rules($sddl) {
   $descriptor.SetFlags($descriptor.ControlFlags -band (-bnot $autoInherited))
   return $descriptor.GetSddlForm($sections)
 }
+function Copy-FileSecurity([string[]]$paths) {
 $sidType = [Security.Principal.SecurityIdentifier]
 $source = [IO.File]::GetAccessControl($paths[0], $sections)
 $target = [IO.File]::GetAccessControl($paths[1], $sections)
@@ -151,11 +113,160 @@ if ((Access-Rules $after.access) -cne (Access-Rules $before.access) -or $after.l
     (Read-IntegrityLabel $paths[0]) -cne $before.label) {
   throw 'File permissions differ'
 }
-@{original = $before; replacement = $after} | ConvertTo-Json -Compress -Depth 4
-`, [original, replacement]));
+return @{original = $before; replacement = $after}
+}
+`;
+
+const workerScript = `
+$ErrorActionPreference = 'Stop'
+$ProgressPreference = 'SilentlyContinue'
+[Console]::InputEncoding = [Console]::OutputEncoding = [Text.UTF8Encoding]::new($false)
+# Use only the modules shipped with Windows PowerShell for this private pipe.
+Import-Module ([IO.Path]::Combine($PSHOME, 'Modules/Microsoft.PowerShell.Utility'))
+Import-Module ([IO.Path]::Combine($PSHOME, 'Modules/Microsoft.PowerShell.Management'))
+$PSModuleAutoLoadingPreference = 'None'
+${privateDirectoryScript}
+${metadataScript}
+${preserveScript}
+[Console]::WriteLine('ready')
+while ($null -ne ($line = [Console]::ReadLine())) {
+  try {
+    $request = ConvertFrom-Json -InputObject $line
+    $paths = $request.paths
+    $result = switch ($request.operation) {
+      'stage' { New-PrivateDirectory $paths[0] }
+      'read' { Read-Metadata $paths[0] }
+      'preserve' { Copy-FileSecurity $paths }
+      'move' { [IO.File]::Move($paths[0], $paths[1]) }
+      default { throw 'Unknown file security operation' }
+    }
+    $reply = @{ok = $true; result = $result}
+  } catch { $reply = @{ok = $false; error = $_.Exception.Message} }
+  [Console]::WriteLine((ConvertTo-Json -InputObject $reply -Compress -Depth 5))
+}
+`;
+
+class FileSecurityTimeout extends Error {}
+type FileSecurityOperation = "stage" | "read" | "preserve" | "move";
+const MAX_REPLY_BYTES = 1024 * 1024;
+
+function readWithin(lines: AsyncIterator<string>, milliseconds: number, phase: string) {
+  let timer: NodeJS.Timeout;
+  return Promise.race([
+    lines.next().then(line => {
+      if (line.done) throw new Error(`The Windows file security helper exited during ${phase}.`);
+      return line.value;
+    }),
+    new Promise<never>((_, reject) => {
+      timer = setTimeout(() => reject(new FileSecurityTimeout(`Windows file security ${phase} timed out.`)), milliseconds);
+    }),
+  ]).finally(() => clearTimeout(timer));
+}
+
+function launchWorker() {
+  const systemRoot = process.env.SystemRoot || "C:/Windows";
+  const shell = path.join(systemRoot, "System32/WindowsPowerShell/v1.0/powershell.exe");
+  const encoded = Buffer.from(workerScript, "utf16le").toString("base64");
+  const child = spawn(shell, ["-NoLogo", "-NoProfile", "-NonInteractive", "-EncodedCommand", encoded], {
+    env: { NODE_ENV: process.env.NODE_ENV, SystemRoot: systemRoot, WINDIR: systemRoot, TEMP: process.env.TEMP, TMP: process.env.TMP, LOCALAPPDATA: process.env.LOCALAPPDATA,
+      PSModulePath: path.join(path.dirname(shell), "Modules") },
+    windowsHide: true,
+    stdio: ["pipe", "pipe", "ignore"],
+  });
+  let failure: Error | undefined;
+  let stopping = false;
+  let replyBytes = 0;
+  child.stdout.on("data", (chunk: Buffer | string) => {
+    replyBytes += Buffer.byteLength(chunk);
+    if (replyBytes > MAX_REPLY_BYTES && !failure) {
+      failure = new Error("The Windows file security helper exceeded its response limit.");
+      child.kill();
+    }
+  });
+  const lines = createInterface({ input: child.stdout, crlfDelay: Infinity })[Symbol.asyncIterator]();
+  child.on("error", error => { failure ??= error; });
+  child.stdin.on("error", error => { failure ??= error; child.kill(); });
+  const closed = new Promise<void>(resolve => child.once("close", () => { stopping = true; resolve(); }));
+  let idleTimer: NodeJS.Timeout | undefined;
+  // A retained helper must let a CLI or test exit when it has no outstanding work.
+  const pipes = [child.stdin, child.stdout].filter(pipe => pipe instanceof Socket);
+  const ready = readWithin(lines, 30_000, "startup").then(line => {
+    if (line !== "ready") throw new Error("Invalid handshake from the Windows file security helper.");
+  });
+
+  async function stop() {
+    clearTimeout(idleTimer);
+    if (!stopping) {
+      stopping = true;
+      child.kill();
+    }
+    await closed;
+  }
+
+  return {
+    isStopped: () => stopping,
+    async request(operation: FileSecurityOperation, paths: string[]) {
+      clearTimeout(idleTimer);
+      child.ref();
+      for (const pipe of pipes) pipe.ref();
+      try {
+        await ready;
+        replyBytes = 0;
+        child.stdin.write(JSON.stringify({ operation, paths: paths.map(file => path.toNamespacedPath(file)) }) + "\n");
+        const line = await readWithin(lines, 5_000, operation);
+        if (failure) throw failure;
+        return JSON.parse(line) as { ok: true; result: unknown } | { ok: false; error: string };
+      } catch (error) {
+        await stop();
+        throw error instanceof FileSecurityTimeout ? error : failure ?? error;
+      } finally {
+        if (!stopping) {
+          child.unref();
+          for (const pipe of pipes) pipe.unref();
+          idleTimer = setTimeout(() => { void stop(); }, 30_000).unref();
+        }
+      }
+    },
+  };
+}
+
+let worker: ReturnType<typeof launchWorker> | undefined;
+let previousRequest: Promise<unknown> = Promise.resolve();
+
+async function run<T>(operation: FileSecurityOperation, paths: string[]): Promise<T> {
+  // Each request owns the reply pipe until it finishes. The deadline starts
+  // after the helper is ready and after earlier work has left the pipe.
+  const result = previousRequest.then(async () => {
+    if (!worker || worker.isStopped()) worker = launchWorker();
+    const reply = await worker.request(operation, paths);
+    if (reply.ok === false) throw new Error(reply.error);
+    return reply.result as T;
+  });
+  previousRequest = result.catch(() => {});
+  try { return await result; }
+  catch (cause) {
+    if (cause instanceof FileSecurityTimeout) {
+      throw Object.assign(new ApiError({ code: "TIMEOUT", message: t("server.request.timeout") }), { cause });
+    }
+    throw Object.assign(new Error("Could not preserve the file's Windows access permissions.", { cause }), { code: "EACCES" });
+  }
+}
+
+/** Stage contents under a directory whose permissions are restricted at creation. */
+export function createPrivateWindowsDirectory(directory: string) {
+  return run<void>("stage", [directory]);
+}
+
+export function readWindowsFileMetadata(absolute: string) {
+  return run<WindowsFileMetadata>("read", [absolute]);
+}
+
+/** Verify that the staged file has the original's owner, group, access rules and integrity label. */
+export function preserveWindowsFileSecurity(original: string, replacement: string) {
+  return run<{ original: WindowsFileMetadata; replacement: WindowsFileMetadata }>("preserve", [original, replacement]);
 }
 
 /** A same-directory move can publish a file without recreating its permissions. */
 export function moveWindowsFileWithoutReplacement(source: string, destination: string) {
-  return run("[IO.File]::Move($paths[0], $paths[1])", [source, destination]);
+  return run<void>("move", [source, destination]);
 }

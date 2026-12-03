@@ -212,10 +212,14 @@ test("continuing a stopped verification gives a new command its own terminal ses
   const stop = () => chatStream.DELETE(new NextRequest(`http://localhost/api/chat/${chat.id}/stream?runId=${runId}`, {
     method: "DELETE", headers: { cookie: localAccessCookie() },
   }), { params: Promise.resolve({ id: chat.id }) });
-  try {
+  const waitForMarker = async (file: string, message: string) => {
     const deadline = Date.now() + 10_000;
-    while (!existsSync(join(folder, "verification-started.txt")) && Date.now() < deadline) await delay(25);
-    assert.ok(existsSync(join(folder, "verification-started.txt")), "the verification actually started before it was stopped");
+    while (!existsSync(file) && Date.now() < deadline) await delay(25);
+    assert.ok(existsSync(file), message);
+  };
+  try {
+    await waitForMarker(ledger, "the registration wrote its ledger");
+    await waitForMarker(join(folder, "verification-started.txt"), "the verification actually started before it was stopped");
     assert.equal(readFileSync(ledger, "utf8"), "REG-63\n");
     const stopped = await stop();
     assert.equal((await stopped.json()).data.stopped, true);

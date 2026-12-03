@@ -130,7 +130,6 @@ export const chatMessages = {
   "chat.conversations.yesterday": "昨天",
   "chat.conversations.manageAll": "管理全部会话",
   "sidebar.newChat": "新会话",
-  "sidebar.loadOlder": "加载更早会话",
   "sidebar.tasks": "定时任务",
   "sidebar.recent": "最近",
   "sidebar.conversations": "会话",

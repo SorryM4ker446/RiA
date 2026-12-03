@@ -223,9 +223,11 @@ test("expanding a project loads its own history beyond the sidebar page and scro
     // Wait until the expansion is complete before measuring the fixed headings.
     await expect.poll(() => project.locator(".sidebar-chat-fold").evaluate(node => node.getBoundingClientRect().height)).toBe(115);
     const before = await geometry();
-    await expect(project.locator(".sidebar-chat-open")).toHaveCount(30);
-    const more = project.getByRole("button", { name: "加载更早会话", exact: true });
-    const actionBefore = await more.boundingBox();
+    const rows = project.locator(".sidebar-chat-open");
+    const progress = project.locator(".sidebar-chat-paging-progress");
+    await expect(rows).toHaveCount(30);
+    await expect(project.getByRole("button", { name: "加载更早会话", exact: true })).toHaveCount(0);
+    const viewportBefore = await scroller.boundingBox();
     let release!: () => void;
     const held = new Promise<void>(resolve => { release = resolve; });
     await page.route(/\/api\/conversations\?/, async route => {
@@ -233,20 +235,25 @@ test("expanding a project loads its own history beyond the sidebar page and scro
       if (searchParams.get("workspace") === `id:${workspaceId}` && searchParams.has("cursor")) await held;
       await route.continue();
     });
+    let lastRowDuring;
     try {
       const nextPage = projectResponse(true);
       await scroller.hover();
       await page.mouse.wheel(0, 1_800);
-      await expect(more).toHaveAttribute("aria-disabled", "true");
-      const actionDuring = await more.boundingBox();
-      expect(actionDuring?.width).toBe(actionBefore?.width);
-      expect(actionDuring?.height).toBe(actionBefore?.height);
+      await expect(scroller).toHaveAttribute("aria-busy", "true");
+      await expect(progress).toHaveCSS("opacity", "1");
+      await expect(rows).toHaveCount(30);
+      expect(await scroller.boundingBox()).toEqual(viewportBefore);
+      lastRowDuring = await rows.nth(29).boundingBox();
       expect(await geometry()).toEqual(before);
       release();
       expect((await nextPage).status()).toBe(200);
     } finally { release(); }
-    await expect(project.locator(".sidebar-chat-open")).toHaveCount(33);
+    await expect(rows).toHaveCount(33);
+    await expect(scroller).not.toHaveAttribute("aria-busy", "true");
+    await expect(progress).toHaveCSS("opacity", "0");
     await expect(scroller).toHaveAttribute("data-edges", /top/);
+    expect(await rows.nth(29).boundingBox()).toEqual(lastRowDuring);
     expect(await geometry()).toEqual(before);
   } finally { rmSync(root, { recursive: true, force: true }); }
 });

@@ -41,13 +41,13 @@ Before accepting a change, run lint, the type check, the server suite, the brows
 
 ## Continuous integration
 
-CI runs static and database checks, three server-test shards and three browser shards as separate jobs, then the desktop packaging and smoke job. A server shard is reproduced locally with:
+CI runs static and database checks, four server-test shards, three browser shards, and desktop packaging and smoke tests as separate jobs. A server shard is reproduced locally with:
 
 ```bash
-node --import ./tests/helpers/register-typescript.ts --test --test-concurrency=2 --test-shard=1/3 tests/server/*.test.ts
+node --import ./tests/helpers/register-typescript.ts --test --test-concurrency=2 --test-shard=1/4 tests/server/*.test.ts
 ```
 
-Run shards 1 to 3 for the whole suite; one shard is not a full pass. Browser jobs use two workers, no retries and the same timeouts as local runs. A local pass is not a hosted result: report the two separately, and see [ci-validation.md](ci-validation.md) for matching CI's Node, npm and environment.
+Run shards 1 to 4 for the whole server suite. Browser jobs use two workers, no retries and the same timeouts as local runs. Report local and hosted results separately. See [CI validation](ci-validation.md) for matching CI's Node, npm and environment.
 
 ## Writing reliable tests
 

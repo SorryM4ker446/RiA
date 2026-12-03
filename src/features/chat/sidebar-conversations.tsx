@@ -34,15 +34,13 @@ import { sidebarWorkspaces, workspacePathDetails } from "./workspace-labels";
 const byActivity = (chats: ChatSummary[]) => [...chats].sort((a, b) =>
   Date.parse(b.lastMessageAt) - Date.parse(a.lastMessageAt) || (a.id < b.id ? 1 : a.id > b.id ? -1 : 0));
 
-const hasScrollOverflow = (node: Element) => node.scrollHeight > node.clientHeight + 1;
-
 /**
  * Which edges of a scrolling list have more beyond them, so they can fade
  * instead of cutting a row in half. Measured on scroll and whenever the list or
  * its content changes size. Reaching the end can load the next history page.
  */
-function useConversationScroll({ cursor, loadMore }: {
-  cursor?: string | null; loadMore: () => Promise<unknown>;
+function useConversationScroll({ canPage, loadMore }: {
+  canPage: boolean; loadMore: () => Promise<unknown>;
 }) {
   const scroller = useRef<HTMLDivElement>(null);
   const content = useRef<HTMLDivElement>(null);
@@ -64,13 +62,14 @@ function useConversationScroll({ cursor, loadMore }: {
   }, []);
   useEffect(() => {
     const node = scroller.current;
-    if (!node || !cursor) return;
+    if (!node || !canPage) return;
     const selector = ".sidebar-chats-scroll, .sidebar-chat-group-scroll";
     let scrollingDown = false;
     let lastTop = node.scrollTop;
+    let touchY: number | undefined;
     const owns = (event: Event) => event.target instanceof Element && event.target.closest(selector) === node;
     const loadAtEnd = () => {
-      if (!scrollingDown || node.closest("[inert]") || !hasScrollOverflow(node) || node.scrollTop + node.clientHeight < node.scrollHeight - 2) return;
+      if (!scrollingDown || node.closest("[inert]") || node.scrollTop + node.clientHeight < node.scrollHeight - 2) return;
       scrollingDown = false;
       void loadMore();
     };
@@ -79,7 +78,16 @@ function useConversationScroll({ cursor, loadMore }: {
       scrollingDown = event.deltaY > 0 && !event.ctrlKey;
       loadAtEnd();
     };
-    const onTouchMove = (event: TouchEvent) => { if (owns(event)) scrollingDown = true; };
+    const onTouchStart = (event: TouchEvent) => {
+      if (owns(event)) touchY = event.touches[0]?.clientY;
+    };
+    const onTouchMove = (event: TouchEvent) => {
+      if (!owns(event)) return;
+      const y = event.touches[0]?.clientY;
+      scrollingDown = event.touches.length === 1 && y !== undefined && touchY !== undefined && y < touchY;
+      touchY = y;
+      loadAtEnd();
+    };
     const onKeyDown = (event: globalThis.KeyboardEvent) => {
       if (event.target !== node) return;
       scrollingDown = ["ArrowDown", "PageDown", "End"].includes(event.key) || (event.key === " " && !event.shiftKey);
@@ -91,6 +99,7 @@ function useConversationScroll({ cursor, loadMore }: {
       lastTop = node.scrollTop;
     };
     node.addEventListener("wheel", onWheel, { passive: true });
+    node.addEventListener("touchstart", onTouchStart, { passive: true });
     node.addEventListener("touchmove", onTouchMove, { passive: true });
     node.addEventListener("keydown", onKeyDown);
     node.addEventListener("pointerdown", clearIntent);
@@ -98,13 +107,14 @@ function useConversationScroll({ cursor, loadMore }: {
     node.addEventListener("scroll", onScroll, { passive: true });
     return () => {
       node.removeEventListener("wheel", onWheel);
+      node.removeEventListener("touchstart", onTouchStart);
       node.removeEventListener("touchmove", onTouchMove);
       node.removeEventListener("keydown", onKeyDown);
       node.removeEventListener("pointerdown", clearIntent);
       node.removeEventListener("scrollend", clearIntent);
       node.removeEventListener("scroll", onScroll);
     };
-  }, [cursor, loadMore]);
+  }, [canPage, loadMore]);
   return { scroller, content, edges };
 }
 
@@ -127,18 +137,8 @@ export function SidebarConversations() {
     const failure = await loadMore();
     if (failure) toast({ title: t("sidebar.failed"), description: failure, tone: "error" });
   }, [loadMore, toast]);
-  const pagingCursor = isLoadingMore ? null : nextCursor;
-  const { scroller, content, edges } = useConversationScroll({ cursor: pagingCursor, loadMore: loadOlder });
-  const lastFilledCursor = useRef<string | null>(null);
-  useEffect(() => {
-    const scroll = scroller.current;
-    if (isLoading || !nextCursor || projects.length || !scroll || scroll.closest("[inert]") || lastFilledCursor.current === nextCursor) return;
-    // A genuinely short initial page can fill the viewport. Observer and focus
-    // changes while opening conversations do not start more reads.
-    if (hasScrollOverflow(scroll) || Array.from(scroll.querySelectorAll(".sidebar-chat-group-scroll")).some(hasScrollOverflow)) return;
-    lastFilledCursor.current = nextCursor;
-    void loadOlder();
-  }, [isLoading, nextCursor, projects.length, scroller, loadOlder]);
+  const canPage = Boolean(nextCursor);
+  const { scroller, content, edges } = useConversationScroll({ canPage, loadMore: loadOlder });
   const selection = chats.find(chat => chat.id === selectedId);
   const selectedWorkspace = selection?.workspaceGrantId ?? null;
   const selectedGroup = selection?.pinned ? "pinned" : selection?.task ? "tasks" : selectedWorkspace ? `workspace:${selectedWorkspace}` : null;
@@ -211,7 +211,7 @@ export function SidebarConversations() {
   const paths = workspacePathDetails(projects);
   const conversationRows = (list: ChatSummary[]) => <Rows chats={list} activeId={activeId} selectedId={selectedId} workingId={workingId} onOpen={open} />;
   const rows = (list: ChatSummary[], { folded = false, ordinary = false } = {}) => (
-    <ScrollableConversationRows cursor={pagingCursor} loadMore={loadOlder} folded={folded} ordinary={ordinary}>
+    <ScrollableConversationRows canPage={canPage && list.length > 0} loadMore={loadOlder} folded={folded} ordinary={ordinary}>
       {conversationRows(list)}
     </ScrollableConversationRows>
   );
@@ -224,39 +224,42 @@ export function SidebarConversations() {
 
   return (
     <aside className="sidebar-chats" aria-label={t("chat.conversations.title")}>
-      <div ref={scroller} className="sidebar-chats-scroll" data-edges={edges || undefined} tabIndex={edges ? 0 : undefined}>
-        <div ref={content} className="flex flex-col gap-3">
-          {pinned.length ? <Group label={t("chat.conversations.pinned")} {...pinnedFold}>{rows(pinned, pinnedFold)}</Group> : null}
-          {tasks.length ? <Group label={t("sidebar.tasks")} {...taskFold}>{rows(tasks, taskFold)}</Group> : null}
-          {projects.length > 0 && <section aria-label={t("sidebar.projects")} className="sidebar-project-group flex flex-col" {...removalKey("workspace:")}>
-            <p className="sidebar-chat-label" data-conversation-layout="">{t("sidebar.projects")}</p>
-            {projects.map(workspace => {
-              const projectFold = fold(`workspace:${workspace.id}`, workspace.id !== selectedWorkspace);
-              const projectChats = grouped.get(workspace.id)!;
-              const page = projectPages[workspace.id];
-              const loading = !projectFold.folded && (!page || (page.loading && page.cursor === undefined));
-              return <Group key={workspace.id} label={workspace.label} description={paths.get(workspace.id)}
-                projectId={workspace.id} createDisabled={isCreating}
-                creating={workspace.id === creatingWorkspaceId} loading={loading} waitingForRows={loading && !projectChats.length}
-                onCreate={() => newChat(workspace.id)} {...projectFold}>
-                <ProjectConversationRows workspaceId={workspace.id} folded={projectFold.folded}>
-                  {conversationRows(projectChats)}
-                </ProjectConversationRows>
-              </Group>;
-            })}
-          </section>}
-          <section aria-label={t("sidebar.conversations")} className="flex flex-col">
-            <div className="sidebar-chats-header" data-conversation-layout="">
-              <span className="sidebar-chats-title">{t("sidebar.conversations")}</span>
-              <Button type="button" variant="ghost" size="icon-sm" className="sidebar-chats-new" aria-label={t("sidebar.newChat")} title={t("sidebar.newChat")} disabled={isCreating} onClick={() => newChat()}>
-                {isCreating && !creatingWorkspaceId ? <Spinner aria-hidden="true" /> : <Plus aria-hidden="true" />}
-              </Button>
-            </div>
-            {rows(ordinary, { ordinary: true })}
-            {!chats.length && !isLoading ? <p className="sidebar-chat-empty">{t("sidebar.empty")}</p> : null}
-          </section>
-          {nextCursor && <ConversationPageAction loading={isLoadingMore} onLoad={loadOlder} />}
+      <div className="sidebar-chat-viewport sidebar-chats-viewport">
+        <div ref={scroller} className="sidebar-chats-scroll" data-edges={edges || undefined}
+          aria-busy={isLoadingMore || undefined} tabIndex={edges || canPage ? 0 : undefined}>
+          <div ref={content} className="flex flex-col gap-3">
+            {pinned.length ? <Group label={t("chat.conversations.pinned")} {...pinnedFold}>{rows(pinned, pinnedFold)}</Group> : null}
+            {tasks.length ? <Group label={t("sidebar.tasks")} {...taskFold}>{rows(tasks, taskFold)}</Group> : null}
+            {projects.length > 0 && <section aria-label={t("sidebar.projects")} className="sidebar-project-group flex flex-col" {...removalKey("workspace:")}>
+              <p className="sidebar-chat-label" data-conversation-layout="">{t("sidebar.projects")}</p>
+              {projects.map(workspace => {
+                const projectFold = fold(`workspace:${workspace.id}`, workspace.id !== selectedWorkspace);
+                const projectChats = grouped.get(workspace.id)!;
+                const page = projectPages[workspace.id];
+                const loading = !projectFold.folded && (!page || (page.loading && page.cursor === undefined));
+                return <Group key={workspace.id} label={workspace.label} description={paths.get(workspace.id)}
+                  projectId={workspace.id} createDisabled={isCreating}
+                  creating={workspace.id === creatingWorkspaceId} loading={loading} waitingForRows={loading && !projectChats.length}
+                  onCreate={() => newChat(workspace.id)} {...projectFold}>
+                  <ProjectConversationRows workspaceId={workspace.id} folded={projectFold.folded}>
+                    {conversationRows(projectChats)}
+                  </ProjectConversationRows>
+                </Group>;
+              })}
+            </section>}
+            <section aria-label={t("sidebar.conversations")} className="flex flex-col">
+              <div className="sidebar-chats-header" data-conversation-layout="">
+                <span className="sidebar-chats-title">{t("sidebar.conversations")}</span>
+                <Button type="button" variant="ghost" size="icon-sm" className="sidebar-chats-new" aria-label={t("sidebar.newChat")} title={t("sidebar.newChat")} disabled={isCreating} onClick={() => newChat()}>
+                  {isCreating && !creatingWorkspaceId ? <Spinner aria-hidden="true" /> : <Plus aria-hidden="true" />}
+                </Button>
+              </div>
+              {rows(ordinary, { ordinary: true })}
+              {!chats.length && !isLoading ? <p className="sidebar-chat-empty">{t("sidebar.empty")}</p> : null}
+            </section>
+          </div>
         </div>
+        <ConversationPagingProgress loading={isLoadingMore} />
       </div>
       <Link href="/conversations" className="sidebar-chat-manage" aria-current={pathname === "/conversations" ? "page" : undefined}>
         <span>{t("chat.conversations.manageAll")}</span>
@@ -283,7 +286,7 @@ function Group({ label, description, projectId, createDisabled, creating, loadin
         <button type="button" className={project ? "sidebar-project-toggle" : "sidebar-chat-label"} data-foldable=""
           title={description} aria-label={description ? `${label} · ${description}` : undefined}
           aria-expanded={!folded} aria-controls={panel} onClick={onToggle}>
-          {project && <PageIndicator project loading={loading && !folded} />}
+          {project && <ProjectIndicator loading={loading && !folded} />}
           <span className={project ? "truncate" : undefined}>{label}</span>
           {!project && <ChevronDown aria-hidden="true" className="size-3" />}
         </button>
@@ -304,42 +307,48 @@ function Group({ label, description, projectId, createDisabled, creating, loadin
 function ProjectConversationRows({ workspaceId, folded, children }: { workspaceId: string; folded: boolean; children: ReactNode }) {
   const { projectPages, loadProjectPage } = useConversationStore();
   const page = projectPages[workspaceId];
-  const cursor = page?.cursor ?? null;
-  const loadMore = useCallback(() => loadProjectPage(workspaceId, cursor ?? undefined), [loadProjectPage, workspaceId, cursor]);
+  const cursor = page?.cursor;
+  const toast = useToast();
+  const loadMore = useCallback(async () => {
+    const failure = await loadProjectPage(workspaceId, cursor ?? undefined);
+    if (failure) toast({ title: t("sidebar.failed"), description: failure, tone: "error" });
+  }, [loadProjectPage, workspaceId, cursor, toast]);
+  const wasFolded = useRef(folded);
   useEffect(() => {
-    if (!folded && !page) void loadProjectPage(workspaceId);
-  }, [folded, page, loadProjectPage, workspaceId]);
+    const reopened = wasFolded.current && !folded;
+    wasFolded.current = folded;
+    if (!folded && (!page || (reopened && page.error && cursor === undefined))) void loadMore();
+  }, [folded, page, cursor, loadMore]);
 
-  return <ScrollableConversationRows cursor={page?.loading || page?.error ? null : cursor} loadMore={loadMore} folded={folded}>
-    {children}
-    {(cursor || page?.error) && <ConversationPageAction loading={page?.loading} error={page?.error} onLoad={loadMore} />}
-  </ScrollableConversationRows>;
-}
-
-function ConversationPageAction({ loading, error, onLoad }: { loading?: boolean; error?: string; onLoad: () => Promise<unknown> }) {
-  const errorId = useId();
-  return <div className="sidebar-chat-more">
-    <button type="button" className="sidebar-chat-more-button" aria-disabled={loading || undefined}
-      aria-describedby={error ? errorId : undefined} title={error} onClick={() => { if (!loading) void onLoad(); }}>
-      <PageIndicator loading={loading} />
-      {error ? t("ui.chat.chat-toolbar.retry") : t("sidebar.loadOlder")}
-    </button>
-    <span id={errorId} className="sr-only" role="status">{loading ? t("chat.conversations.loadingMore") : error}</span>
+  const loadingOlder = Boolean(cursor && page?.loading);
+  return <div className="sidebar-chat-viewport">
+    <ScrollableConversationRows canPage={Boolean(cursor || page?.error)} loadMore={loadMore} folded={folded} loading={loadingOlder}>
+      {children}
+    </ScrollableConversationRows>
+    <ConversationPagingProgress loading={loadingOlder && !folded} />
   </div>;
 }
 
-function PageIndicator({ loading, project = false }: { loading?: boolean; project?: boolean }) {
+function ConversationPagingProgress({ loading }: { loading: boolean }) {
+  return <>
+    <span className="sidebar-chat-paging-progress" data-loading={loading || undefined} aria-hidden="true"><Spinner className="size-3" /></span>
+    <span className="sr-only" aria-live="polite">{loading ? t("chat.conversations.loadingMore") : null}</span>
+  </>;
+}
+
+function ProjectIndicator({ loading }: { loading?: boolean }) {
   return <span className="sidebar-page-indicator" data-loading={loading || undefined} aria-hidden="true">
-    <ChevronDown className={project ? "sidebar-project-chevron size-3" : "size-3"} />
+    <ChevronDown className="sidebar-project-chevron size-3" />
     {loading && <span className="sidebar-page-spinner"><Spinner className="size-3" /></span>}
   </span>;
 }
 
-function ScrollableConversationRows({ cursor, loadMore, folded, ordinary = false, children }: {
-  cursor: string | null; loadMore: () => Promise<unknown>; folded: boolean; ordinary?: boolean; children: ReactNode;
+function ScrollableConversationRows({ canPage, loadMore, folded, loading, ordinary = false, children }: {
+  canPage: boolean; loadMore: () => Promise<unknown>; folded: boolean; loading?: boolean; ordinary?: boolean; children: ReactNode;
 }) {
-  const { scroller, content, edges } = useConversationScroll({ cursor: folded ? null : cursor, loadMore });
-  return <div ref={scroller} className="sidebar-chat-group-scroll" data-ordinary={ordinary || undefined} data-edges={edges || undefined} tabIndex={edges && !folded ? 0 : undefined}>
+  const { scroller, content, edges } = useConversationScroll({ canPage: canPage && !folded, loadMore });
+  return <div ref={scroller} className="sidebar-chat-group-scroll" data-ordinary={ordinary || undefined} data-edges={edges || undefined}
+    aria-busy={loading || undefined} tabIndex={!folded && (edges || canPage) ? 0 : undefined}>
     <div ref={content}>{children}</div>
   </div>;
 }
