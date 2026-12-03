@@ -297,15 +297,56 @@ for (const variant of variants) test.describe(`${variant.theme} theme, ${variant
     const index = await rows.evaluateAll((items, id) => items.findIndex(item => item.textContent?.includes(id as string)), "google/gemini-3-flash-preview");
     expect(index).toBeLessThan(count - 1);
     const removed = (await target.boundingBox())!;
-    const layout = await watchLayout(page, { following: rows.nth(index + 1) });
+    const reduced = variant.reducedMotion === "reduce";
+    const layout = reduced ? await watchLayout(page, { following: rows.nth(index + 1) }) : null;
+    if (!reduced) {
+      // Drive the actual removal animation at known times. A slow browser can
+      // skip painted frames even when the interpolation itself is continuous.
+      await target.evaluate(row => {
+        const animate = row.animate.bind(row);
+        row.animate = (...args) => {
+          const animation = animate(...args);
+          animation.pause();
+          return animation;
+        };
+      });
+    }
     await chooseRowAction(page, target, "移除");
+    let sampled: { slotStart: number; positions: number[] } | null = null;
+    if (!reduced) {
+      await expect.poll(() => target.evaluate(row => row.getAnimations().some(animation => animation.playState === "paused"))).toBe(true);
+      sampled = await target.evaluate(row => {
+        const animation = row.getAnimations().find(item => item.playState === "paused")!;
+        const duration = Number(animation.effect!.getComputedTiming().duration);
+        const following = row.nextElementSibling!;
+        const list = row.parentElement!;
+        // Measure within the list so scroll anchoring in the settings panel
+        // cannot add to or subtract from the row's movement.
+        const topInList = (item: Element) => Math.round(item.getBoundingClientRect().top - list.getBoundingClientRect().top);
+        animation.currentTime = 0;
+        const slotStart = topInList(row);
+        const positions = [0, 0.2, 0.4, 0.6, 0.8, 1].map(progress => {
+          animation.currentTime = progress * duration;
+          return topInList(following);
+        });
+        animation.finish();
+        return { slotStart, positions };
+      });
+    }
     await expect(rows).toHaveCount(count - 1);
-    await page.waitForTimeout(300);
-    const tops = (await layout.read()).frames.following.map(box => box.top);
+    const tops = sampled ? [...sampled.positions, await rows.nth(index).evaluate(row =>
+      Math.round(row.getBoundingClientRect().top - row.parentElement!.getBoundingClientRect().top))]
+      : (await layout!.read()).frames.following.map(box => box.top);
     const steps = tops.slice(1).map((top, index) => Math.abs(top - tops[index])).filter(step => step > 0);
-    expect(Math.abs(tops.at(-1)! - tops[0]), tops.join(",")).toBeGreaterThan(removed.height * 0.9);
+    const travel = sampled ? tops[0] - sampled.slotStart : removed.height;
+    expect(Math.abs(tops.at(-1)! - tops[0]), tops.join(",")).toBeGreaterThan(travel * 0.9);
     // With reduced motion the row takes its place in one step; otherwise it eases there.
-    if (variant.reducedMotion === "reduce") expect(steps, tops.join(",")).toHaveLength(1);
-    else expect(Math.max(...steps), tops.join(",")).toBeLessThan(removed.height * 0.6);
+    if (sampled) {
+      expect(Math.max(...steps), tops.join(",")).toBeLessThan(travel * 0.6);
+      expect(Math.abs(tops.at(-1)! - sampled.positions.at(-1)!)).toBeLessThanOrEqual(1);
+      expect(Math.abs(tops.at(-1)! - sampled.slotStart)).toBeLessThanOrEqual(1);
+    } else {
+      expect(steps, tops.join(",")).toHaveLength(1);
+    }
   });
 });
