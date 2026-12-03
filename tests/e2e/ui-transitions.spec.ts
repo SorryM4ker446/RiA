@@ -128,7 +128,7 @@ test("moving between a page and chat in the desktop app does not fade the see-th
   expect(await page.evaluate(() => (window as unknown as { motion: string[] }).motion)).toEqual([]);
 });
 
-type ReturnRecord = { welcome: boolean; stop: boolean; generating: boolean; newChatTitle: boolean; modelPlaceholder: boolean; earlySkeleton: boolean };
+type ReturnRecord = { welcome: boolean; stop: boolean; generating: boolean; newChatTitle: boolean; modelPlaceholder: boolean; skeleton: boolean };
 
 /**
  * Watches the chat page from the moment it mounts: every DOM state it commits
@@ -144,8 +144,7 @@ async function recordChatReturn(page: Page) {
     title: ".chat-title",
   }, { allowShiftsIn: ["[data-testid=message-list]"] });
   await page.evaluate(() => {
-    const seen = { welcome: false, stop: false, generating: false, newChatTitle: false, modelPlaceholder: false, earlySkeleton: false };
-    let skeletonSince: number | null = null;
+    const seen = { welcome: false, stop: false, generating: false, newChatTitle: false, modelPlaceholder: false, skeleton: false };
     (window as unknown as { chatReturn: typeof seen }).chatReturn = seen;
     const check = () => {
       if (document.querySelector(".chat-welcome")) seen.welcome = true;
@@ -155,101 +154,81 @@ async function recordChatReturn(page: Page) {
       if (header?.querySelector(".chat-title-text")?.textContent === "新会话") seen.newChatTitle = true;
       // The model is already chosen; "选择模型" in its place would be a claim that it is not.
       if (document.querySelector('.chat-workspace [aria-label="选择模型"]')?.textContent?.includes("选择模型")) seen.modelPlaceholder = true;
-      // The placeholder's age counts from when it was inserted. Counted from the first frame
-      // that saw it, a busy runner's late first frame made a reveal held back on time look early.
-      skeletonSince = document.querySelector("[data-testid=message-skeleton]") ? skeletonSince ?? performance.now() : null;
+      if (document.querySelector("[data-testid=message-skeleton]")) seen.skeleton = true;
     };
     new MutationObserver(check).observe(document.body, { childList: true, subtree: true, characterData: true });
-    const frame = () => {
-      check();
-      // A placeholder painted within a quick load's first frames is the flash being avoided.
-      const skeleton = document.querySelector<HTMLElement>("[data-testid=message-skeleton]");
-      if (!skeleton) skeletonSince = null;
-      else {
-        skeletonSince ??= performance.now();
-        const style = getComputedStyle(skeleton);
-        if (performance.now() - skeletonSince < 150 && style.visibility === "visible" && Number(style.opacity) > 0) seen.earlySkeleton = true;
-      }
-      requestAnimationFrame(frame);
-    };
-    requestAnimationFrame(frame);
+    check();
   });
   return async () => ({ ...await page.evaluate(() => (window as unknown as { chatReturn: ReturnRecord }).chatReturn), layout: await layout.read() });
 }
 
 for (const reducedMotion of [false, true]) {
-  test(`returning to chat goes straight from the placeholder to the restored conversation${reducedMotion ? " with reduced motion" : ""}`, async ({ page }) => {
+  test(`chat reserves space on a cold load and shows kept history on return${reducedMotion ? " with reduced motion" : ""}`, async ({ page }) => {
     await page.emulateMedia({ reducedMotion: reducedMotion ? "reduce" : "no-preference" });
     // As stored: every conversation carries its approval rule.
     const chat = { id: "returning-conversation", title: "Returning conversation", lastMessageAt: "2026-10-24T00:00:00Z", messageCount: 4, approvalRule: "ask" };
     const history = Array.from({ length: 4 }, (_, index) => ({ id: `return-${index}`, clientMessageId: null, role: index % 2 ? "assistant" : "user", content: `Returning message ${index}. `.repeat(16), status: "success" }));
     const modelSettings = modelsRouteFixture([fixtureLibraryItem("anthropic/claude-opus-4.6", ["chat"])], { chat: "anthropic/claude-opus-4.6" });
-    // Open gates on the first visit; the return visit holds each read so every
-    // state chat passes through on the way back can be looked at.
-    const gates = { settings: Promise.resolve(), list: Promise.resolve(), history: Promise.resolve() };
+    const release = { settings: () => {}, history: () => {} };
+    const gates = { settings: Promise.resolve(), history: new Promise<void>(resolve => { release.history = resolve; }) };
+    let refreshed = false;
     await page.route("**/api/models", async route => { await gates.settings; await route.fulfill({ json: modelSettings }); });
-    await page.route("**/api/conversations", async route => { await gates.list; await route.fulfill({ json: { data: [chat] } }); });
+    await page.route("**/api/conversations", route => route.fulfill({ json: { data: [chat] } }));
     let historyRequests = 0;
-    await page.route("**/api/conversations/*/messages", async route => { historyRequests++; await gates.history; await route.fulfill({ json: { data: history } }); });
+    await page.route("**/api/conversations/*/messages", async route => {
+      historyRequests++;
+      await gates.history;
+      const data = refreshed ? [...history.slice(0, -1), { ...history[3], content: "Updated while away." }] : history;
+      await route.fulfill({ json: { data } });
+    });
     await page.route("**/api/conversations/*/runs**", route => route.fulfill({ json: { data: [] } }));
     await page.route("**/api/tasks**", route => route.fulfill({ json: { data: [] } }));
     await page.route("**/api/tools?*", route => route.fulfill({ json: { data: [] } }));
     const navigation = page.getByRole("navigation", { name: "工作区导航" });
-    await page.goto("/chat");
-    await expect(page.getByText("Returning message 3.", { exact: false }).first()).toBeVisible();
-    await navigation.getByRole("link", { name: "任务", exact: true }).click();
-    await expect(page).toHaveURL(/\/tasks$/);
-
-    const release = { settings: () => {}, list: () => {}, history: () => {} };
-    gates.settings = new Promise(resolve => { release.settings = resolve; });
-    gates.list = new Promise(resolve => { release.list = resolve; });
-    gates.history = new Promise(resolve => { release.history = resolve; });
+    const skeleton = page.getByTestId("message-skeleton");
+    const keptMessage = page.getByText("Returning message 3.", { exact: false }).first();
     try {
+      await page.goto("/chat");
+      await expect(skeleton).toBeAttached();
+      if (reducedMotion) {
+        await expect(skeleton).toHaveAttribute("data-late", "true");
+        await expect(skeleton).toBeVisible();
+        expect(await skeleton.evaluate(node => node.getAnimations().length)).toBe(0);
+      } else await expect(skeleton).toHaveCSS("animation-delay", "0.2s");
+      await expect.poll(() => skeleton.evaluate(node => getComputedStyle(node).opacity)).toBe("1");
+      release.history();
+      await expect(keptMessage).toBeVisible();
+      await navigation.getByRole("link", { name: "任务", exact: true }).click();
+      await expect(page).toHaveURL(/\/tasks$/);
+
+      gates.settings = new Promise(resolve => { release.settings = resolve; });
+      gates.history = new Promise(resolve => { release.history = resolve; });
+      refreshed = true;
       const read = await recordChatReturn(page);
       const historyBefore = historyRequests;
       await navigation.getByRole("link", { name: "聊天", exact: true }).click();
       await expect(page).toHaveURL(/\/chat$/);
 
-      // Nothing is known yet: the transcript is reserved, not declared empty, and
-      // reading the saved settings is not presented as a running turn.
-      const skeleton = page.getByTestId("message-skeleton");
-      await expect(skeleton).toBeAttached();
-      // The app already holds the list the sidebar shows, so the remembered conversation is named at once.
+      await expect(keptMessage).toBeVisible();
+      await expect(skeleton).toHaveCount(0);
       await expect(chatTitle(page)).toHaveText(chat.title);
-      await expect(page.getByRole("button", { name: "发送", exact: true })).toBeDisabled();
-      // A load that is quick enough never paints the placeholder; a slow one still does.
-      const reveal = await skeleton.evaluate(node => ({ delay: getComputedStyle(node).animationDelay, animations: node.getAnimations().length }));
-      if (reducedMotion) {
-        // Animations are off, so the delay is a timer: hidden until it marks the placeholder late.
-        expect(reveal.animations).toBe(0);
-        await expect(skeleton).toHaveAttribute("data-late", "true");
-        await expect(skeleton).toBeVisible();
-      } else expect(reveal.delay).toBe("0.2s");
-      // The conversation is known, so its controls are there with its title rather than appearing one by one.
       await expect(page.locator(".chat-header")).not.toHaveAttribute("data-waiting", /.*/);
-      await expect.poll(() => skeleton.evaluate(node => getComputedStyle(node).opacity)).toBe("1");
-      // The remembered conversation's history is asked for while the list is still outstanding,
-      // rather than after it answers.
+      // The kept history is visible while the fresh history is held.
       await expect.poll(() => historyRequests).toBe(historyBefore + 1);
 
-      // The list read again still names it. This window kept the conversation as it
-      // was last seen, so it is shown as soon as it is known to exist, without waiting
-      // for its history, which is read meanwhile to check it against what is saved.
       release.settings();
-      release.list();
       await expect(chatTitle(page)).toHaveText(chat.title);
-      await expect(page.getByText("Returning message 3.", { exact: false }).first()).toBeVisible();
-      await expect(skeleton).toHaveCount(0);
-      await expect(page.locator(".chat-welcome")).toHaveCount(0);
+      await expect(keptMessage).toBeVisible();
 
       release.history();
-      await expect(page.getByText("Returning message 3.", { exact: false }).first()).toBeVisible();
+      await expect(page.getByText("Updated while away.", { exact: true })).toBeVisible();
+      await expect(keptMessage).toHaveCount(0);
       await expect(skeleton).toHaveCount(0);
       await expect.poll(() => page.getByTestId("message-list").evaluate(node => node.scrollHeight - node.scrollTop - node.clientHeight)).toBeLessThanOrEqual(2);
       await expect(page.locator(".chat-header")).not.toHaveAttribute("data-waiting", /.*/);
 
       const { layout, ...seen } = await read();
-      expect(seen).toMatchObject({ welcome: false, stop: false, generating: false, newChatTitle: false, modelPlaceholder: false, earlySkeleton: false });
+      expect(seen).toEqual({ welcome: false, stop: false, generating: false, newChatTitle: false, modelPlaceholder: false, skeleton: false });
       // Content changed inside the transcript; nothing around it moved.
       expectSteady(layout, "composer", "top");
       expectSteady(layout, "transcript");
@@ -257,7 +236,7 @@ for (const reducedMotion of [false, true]) {
       expectSteady(layout, "model", "left");
       expectSteady(layout, "title", "left");
       expectNoUnexpectedShift(layout);
-    } finally { release.settings(); release.list(); release.history(); }
+    } finally { release.settings(); release.history(); }
   });
 }
 

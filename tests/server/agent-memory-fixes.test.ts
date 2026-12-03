@@ -1,4 +1,6 @@
 import assert from "node:assert/strict";
+import { randomUUID } from "node:crypto";
+import { realpathSync } from "node:fs";
 import { after, beforeEach, test } from "node:test";
 import type { TestContext } from "node:test";
 import type { UIMessage } from "ai";
@@ -233,6 +235,39 @@ test("explicit restart evidence deduplicates results only against the selected r
   assert.equal(evidence?.sourceRunId, run.id);
   assert.doesNotMatch(evidence!.text, /briefing-id/);
   assert.match(evidence!.text, /outcome unknown/);
+});
+
+test("restart evidence keeps unknown outcomes when completed background commands fill the excerpt", async () => {
+  const startedAt = new Date(Date.now() - 3_600_000);
+  const folder = realpathSync.native("tests/fixtures");
+  const grant = await db.directoryGrant.create({ data: {
+    label: "Restart evidence", path: folder, realPath: folder, updatedAt: startedAt,
+  } });
+  const chat = await db.chat.create({ data: { title: "Interrupted file edit", workspaceGrantId: grant.id } });
+  await db.message.create({ data: {
+    chatId: chat.id, role: "user", content: "Update the report", createdAt: new Date(+startedAt - 1_000),
+  } });
+  const run = await db.agentRun.create({ data: { chatId: chat.id, goal: "Update the report", startedAt } });
+  await recordStep({ runId: run.id, position: 9, kind: "tool", toolName: "editProjectFile",
+    input: { grantId: grant.id, path: "report.md" } });
+
+  const unfinished = { id: randomUUID(), runId: run.id, grantId: grant.id, grantRevision: grant.updatedAt.toISOString(),
+    command: "Write report receipt", startedAt };
+  await db.backgroundTerminalCommand.create({ data: unfinished });
+  await db.backgroundTerminalCommand.createMany({ data: Array.from({ length: 8 }, (_, index) => ({
+    ...unfinished, id: randomUUID(), command: `Read report ${index + 1}`, startedAt: new Date(+startedAt + index + 1),
+    result: { status: "completed", exitCode: 0, finishedAt: new Date(+startedAt + 1_000).toISOString(), stdout: "", stderr: "", outputOmitted: false },
+  })) });
+
+  for (const source of [undefined, { runId: run.id, visibleHistory: [] }]) {
+    const evidence = await readRestartEvidence(chat.id, "follow-up", grant.id, [], source);
+    assert.ok(evidence);
+    assert.match(evidence.text, /Step 9 \(editProjectFile\): interrupted; outcome unknown.*report\.md/);
+    assert.ok(evidence.text.includes(`Background command ${unfinished.id}: interrupted by service restart; outcome unknown.`));
+    assert.equal(evidence.text.match(/recorded status: completed/g)?.length, 6);
+    assert.match(evidence.text, /Read report 8/);
+    assert.doesNotMatch(evidence.text, /Read report 1"/);
+  }
 });
 
 test("an inference never takes the place of a memory the user accepted", async () => {

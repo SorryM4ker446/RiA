@@ -167,8 +167,10 @@ for (const narrow of [false, true]) {
     const sidebar = await openRecentConversations(page);
     await expect(sidebar.getByRole("region", { name: "置顶", exact: true }).locator(".sidebar-chat-open")).toHaveText(["本周工作计划"]);
     // Every other conversation in one list, most recently active first, with no dates.
-    await expect(sidebar.locator(".sidebar-chat-label")).toHaveText(["置顶", "最近"]);
-    await expect(sidebar.getByRole("region", { name: "最近", exact: true }).locator(".sidebar-chat-open"))
+    await expect(sidebar.getByRole("region")).toHaveCount(2);
+    const ordinary = sidebar.getByRole("region", { name: "会话", exact: true });
+    await expect(ordinary.getByRole("button", { name: "新会话", exact: true })).toBeVisible();
+    await expect(ordinary.locator(".sidebar-chat-open"))
       .toHaveText([longTitle, "读书笔记", "下周学习安排", "项目需求讨论", "知识库文档总结"]);
     // A long title stays on one line, cut short, with the whole of it on hover.
     const long = sidebar.getByRole("button", { name: new RegExp(`^${longTitle}`) });

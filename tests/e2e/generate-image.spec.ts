@@ -252,9 +252,12 @@ test("a picture in the conversation opens with one click or its button, Esc retu
   await expect(viewer.getByRole("button", { name: "适应窗口", exact: true })).toHaveAttribute("aria-pressed", "true");
   await page.keyboard.press("Escape");
   await expect(viewer).toBeHidden();
+  // Let the viewer restore the viewport before opening a menu that dismisses on scroll.
+  await expect(page.locator(".image-viewer-overlay")).toHaveCount(0);
   await expect(openViewer).toBeFocused();
   expect(await scroller.evaluate(node => node.scrollTop)).toBe(scrolled);
   await page.locator("textarea[data-chat-draft]").fill("这张图表现了什么？");
+  await image.scrollIntoViewIfNeeded();
   await image.click({ button: "right" });
   const reused = page.waitForResponse(response => response.url().endsWith(src) && response.request().method() === "HEAD");
   await page.getByRole("menuitem", { name: "附加到输入栏", exact: true }).click();

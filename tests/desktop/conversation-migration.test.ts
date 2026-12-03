@@ -43,8 +43,9 @@ test("upgrading restores naming eligibility for legacy unused chats with stock t
       for (let turn = 1; turn <= 3; turn++) message.run(`after-${turn}`, cutoff + turn * 6000);
     } finally { previous.close(); }
 
-    assert.deepEqual(runDesktopMigrations(options).applied, ["20261128100000_chat_title_attempts"]);
-    assert.deepEqual(runDesktopMigrations(options).applied, []);
+    const titleUpgrade = { ...options, upToMigration: "20261128100000_chat_title_attempts" };
+    assert.deepEqual(runDesktopMigrations(titleUpgrade).applied, [titleUpgrade.upToMigration]);
+    assert.deepEqual(runDesktopMigrations(titleUpgrade).applied, []);
     const upgraded = new DatabaseSync(databaseFile, { readOnly: true });
     try {
       const titles = upgraded.prepare('SELECT id,titleSource,titleAttempts FROM chats ORDER BY id').all();

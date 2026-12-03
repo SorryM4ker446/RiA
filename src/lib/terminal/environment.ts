@@ -50,10 +50,13 @@ try {
   }));
 }
 
-const pathEntries = (value: string | null | undefined) => (value ?? "").split(";")
-  .map(entry => entry.trim().replace(/^"|"$/g, "")).filter(entry => /^[a-z]:[\\/]/i.test(entry));
-const pathKey = (entry: string) => path.win32.normalize(entry).replace(/\\+$/, "").toLowerCase();
-const mergePaths = (...lists: string[][]) => [...new Map(lists.flat().map(entry => [pathKey(entry), entry])).values()];
+const unquotePath = (entry: string) => entry.trim().replace(/^"|"$/g, "");
+const configuredPathEntries = (value: string | undefined) => (value ?? "").split(";")
+  .map(unquotePath).filter(entry => /^[a-z]:[\\/]/i.test(entry));
+const pathKey = (entry: string) => {
+  const normalized = path.win32.normalize(unquotePath(entry)).toLowerCase();
+  return normalized === path.win32.parse(normalized).root ? normalized : normalized.replace(/\\+$/, "");
+};
 export function mergeConfiguredTerminalEnvironment(launch: Readonly<Record<string, string | undefined>>, configured: Configured) {
   const inherited = Object.fromEntries(Object.entries(launch).map(([key, value]) => [key.toUpperCase(), value])) as NodeJS.ProcessEnv;
   const env = { ...inherited };
@@ -92,8 +95,18 @@ export function mergeConfiguredTerminalEnvironment(launch: Readonly<Record<strin
     const value = expand(name, setting.user ?? setting.machine);
     if (value !== undefined) env[name] = value;
   }
-  const persisted = mergePaths(pathEntries(expand("PATH", configured.PATH?.machine)), pathEntries(expand("PATH", configured.PATH?.user)));
-  const search = mergePaths(pathEntries(inherited.PATH), persisted);
+  const search = inherited.PATH ? inherited.PATH.split(";") : [];
+  const seen = new Set(search.map(pathKey));
+  const persisted = [
+    ...configuredPathEntries(expand("PATH", configured.PATH?.machine)),
+    ...configuredPathEntries(expand("PATH", configured.PATH?.user)),
+  ];
+  for (const entry of persisted) {
+    const key = pathKey(entry);
+    if (seen.has(key)) continue;
+    seen.add(key);
+    search.push(entry);
+  }
   return { env, search };
 }
 

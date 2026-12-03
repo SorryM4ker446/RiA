@@ -126,28 +126,34 @@ export async function readRestartEvidence(chatId: string, messageId: string | un
     throw new ApiError({ code: "FORBIDDEN", message: t("server.run.resumeWorkspace") });
   }
   const backgroundCommands = run.backgroundCommands.filter(command => command.grantId === workspaceId && command.grantRevision === grantRevision);
-  const backgroundLines = backgroundCommands.slice(0, STEPS).map(command => {
+  const backgroundEvidence = backgroundCommands.map(command => {
     const result = backgroundTerminalResultSchema.safeParse(command.result).data;
     const state = result ? `recorded status: ${result.status}, exit code: ${result.exitCode ?? "unavailable"}.`
       : "interrupted by service restart; outcome unknown.";
-    return `Background command ${command.id}: ${state} Command excerpt: ${JSON.stringify(command.command)}${result ? ` Recorded result: ${JSON.stringify(result)}` : ""}`;
+    return {
+      unconfirmed: !result,
+      text: `Background command ${command.id}: ${state} Command excerpt: ${JSON.stringify(command.command)}${result ? ` Recorded result: ${JSON.stringify(result)}` : ""}`,
+    };
   });
   for (const { id, step } of legacyStarts) {
-    if (backgroundLines.length >= STEPS || !grant) break;
+    if (!grant) break;
     if (record(step.output)?.grantId !== workspaceId || grant.updatedAt > step.startedAt
       || run.steps.some(candidate => candidate.position > step.position && ["checkTerminalCommand", "stopTerminalCommand"].includes(candidate.toolName ?? "")
         && record(candidate.output)?.id === id && ["completed", "failed", "stopped", "timed-out"].includes(String(record(candidate.output)?.status)))) continue;
-    backgroundLines.push(`Background command ${id}: outcome unknown. Only its launch was recorded in this execution. Input excerpt: ${excerpt(step.input, 220)}`);
+    backgroundEvidence.push({
+      unconfirmed: true,
+      text: `Background command ${id}: outcome unknown. Only its launch was recorded in this execution. Input excerpt: ${excerpt(step.input, 220)}`,
+    });
   }
-  if (!interrupted && !backgroundLines.length) {
+  if (!interrupted && !backgroundEvidence.length) {
     if (source) throw new ApiError({ code: "CONFLICT", message: t("server.run.resumeUnavailable") });
     return;
   }
 
   const visibleResults = source ? await visibleRunResults(chatId, run, source.visibleHistory) : previousExchangeResults(messages);
-  let scopedWorkspace = backgroundLines.length || explicitGrants.size ? workspaceId : undefined;
-  const lines: string[] = [];
-  for (const step of interrupted ? run.steps.slice(0, STEPS - backgroundLines.length).reverse() : []) {
+  let scopedWorkspace = backgroundEvidence.length || explicitGrants.size ? workspaceId : undefined;
+  const stepEvidence: typeof backgroundEvidence = [];
+  for (const step of interrupted ? run.steps : []) {
     if (!step.toolName || (step.state === "done" && step.toolCallId && visibleResults.has(step.toolCallId))) continue;
     if (backgroundCommands.some(command => command.id === record(step.output)?.id)) continue;
     const grants = stepGrantIds(step);
@@ -161,8 +167,21 @@ export async function readRestartEvidence(chatId: string, messageId: string | un
     const output = excerpt(terminal ? stripLegacyTerminalFields(step.output) : step.output, 400);
     const log = terminal ? terminalLogReferenceSchema.safeParse(record(step.output)?.log).data : undefined;
     const external = EXTERNAL_FILE_TOOLS.has(step.toolName) && step.state !== "done";
-    lines.push(`Step ${step.position} (${historyTextExcerpt(step.toolName, 100)}): ${outcome(step)}.${input ? ` Input excerpt: ${input}` : ""}${output ? ` Recorded result excerpt: ${output}` : ""}${log ? ` Saved terminal log: ${JSON.stringify(log)}` : ""}${external ? " Request a fresh read of the external file to verify its current version before attempting an edit." : ""}`);
+    stepEvidence.push({
+      unconfirmed: step.state === "cancelled" && step.errorCode !== "INTERRUPTED",
+      text: `Step ${step.position} (${historyTextExcerpt(step.toolName, 100)}): ${outcome(step)}.${input ? ` Input excerpt: ${input}` : ""}${output ? ` Recorded result excerpt: ${output}` : ""}${log ? ` Saved terminal log: ${JSON.stringify(log)}` : ""}${external ? " Request a fresh read of the external file to verify its current version before attempting an edit." : ""}`,
+    });
   }
+  // Keep the operations the model needs to verify before repeating, even when
+  // completed background commands could fill the whole excerpt.
+  const selected = new Set([
+    ...stepEvidence.filter(entry => entry.unconfirmed),
+    ...backgroundEvidence.filter(entry => entry.unconfirmed),
+    ...backgroundEvidence.filter(entry => !entry.unconfirmed),
+    ...stepEvidence.filter(entry => !entry.unconfirmed),
+  ].slice(0, STEPS));
+  const lines = stepEvidence.filter(entry => selected.has(entry)).reverse().map(entry => entry.text);
+  const backgroundLines = backgroundEvidence.filter(entry => selected.has(entry)).map(entry => entry.text);
   if (!source && !lines.length && !backgroundLines.length) return;
   const text = [
     REQUEST_CONTEXT_HEADER,
