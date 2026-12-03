@@ -1,6 +1,6 @@
 import { db } from "@/db";
 import { t } from "@/lib/locale";
-import { getLatestUserMessage } from "@/lib/ai/ui-message";
+import { decodePersistedUserMessage, getLatestUserMessage } from "@/lib/ai/ui-message";
 import { isToolApprovalContinuation } from "@/lib/chat/context";
 import { resolveChatAttachments } from "@/lib/media/messages";
 import { ApiError } from "@/lib/server/api-error";
@@ -12,6 +12,9 @@ import { externalInputSchema, externalToolIdPattern } from "@/lib/extensions/sch
 import { resolveToolDescriptor, toolAvailability } from "@/tools/registry";
 import { templateAllowsTool } from "@/tools/template-access";
 import { conversationModel, conversationModelSelect } from "@/lib/chat/conversation-model";
+import { requireConversationWorkspace } from "@/lib/local-files/workspace";
+import { terminalInputSchema } from "@/lib/terminal/schema";
+import { TERMINAL_FOLDER_TOOLS } from "@/tools/terminal-companions";
 
 export async function readChatRequest(req: Request) {
   // Terminal scripts are echoed in approvals and later history. Read them in
@@ -43,10 +46,38 @@ export async function parseChatRequest(raw: unknown) {
   const reasoning = thinking ?? settings.thinking;
   const latestUserMessage = getLatestUserMessage(messages);
   const isApprovalResume = isToolApprovalContinuation(messages);
+  if (latestUserMessage?.id && existing && (isApprovalResume || body.trigger === "regenerate-message")) {
+    const chatId = existing.id;
+    const messageId = isApprovalResume ? messages.at(-1)!.id : latestUserMessage.id;
+    const identity = { OR: [{ id: messageId }, { clientMessageId: messageId }] };
+    const reply = isApprovalResume ? await db.message.findFirst({
+      where: { chatId, role: "assistant", ...identity }, select: { id: true, createdAt: true },
+    }) : null;
+    const stored = reply ? await db.message.findFirst({
+      where: { chatId, role: "user", OR: [{ createdAt: { lt: reply.createdAt } }, { createdAt: reply.createdAt, id: { lt: reply.id } }] },
+      orderBy: [{ createdAt: "desc" }, { id: "desc" }], select: { content: true },
+    }) : !isApprovalResume ? await db.message.findFirst({
+      where: { chatId, role: "user", ...identity }, select: { content: true },
+    }) : null;
+    const resumeRunId = stored ? decodePersistedUserMessage(stored.content)?.resumeRunId : undefined;
+    if (resumeRunId) latestUserMessage.resumeRunId = resumeRunId;
+    else delete latestUserMessage.resumeRunId;
+  }
+  if (latestUserMessage?.resumeRunId && !existing) {
+    throw new ApiError({ code: "NOT_FOUND", message: t("server.conversation.notFound") });
+  }
   if (isApprovalResume) {
     for (const part of messages.at(-1)!.parts) {
       if (!part.type.startsWith("tool-") || !("state" in part) || part.state !== "approval-responded" || !("approval" in part) || !part.approval?.approved) continue;
       const id = part.type.slice(5);
+      if (existing && TERMINAL_FOLDER_TOOLS.has(id)) {
+        const input = "input" in part ? part.input : undefined;
+        if (id === "runTerminalCommand" && !terminalInputSchema.safeParse(input).success) {
+          throw new ApiError({ code: "CONFLICT", message: t("server.terminal.approvalInputExpired") });
+        }
+        const grantId = (input as { grantId?: unknown } | null | undefined)?.grantId;
+        if (typeof grantId === "string") await requireConversationWorkspace(existing.id, grantId);
+      }
       if (!externalToolIdPattern.test(id)) continue;
       const tool = await resolveToolDescriptor(id);
       const parsed = "input" in part ? externalInputSchema.safeParse(part.input) : null;

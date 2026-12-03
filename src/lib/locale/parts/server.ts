@@ -17,6 +17,13 @@
  * that merely closes a fixed phrase stays inside that phrase's key.
  */
 export const serverMessages = {
+  "server.externalFile.unavailable": "无法访问此文件。请选择一个可用的本机文本文件。",
+  "server.externalFile.changed": "文件或工作区授权已变化。请拒绝原请求，重新读取并检查差异。",
+  "server.externalFile.readFirst": "请先在本会话中批准读取这个文件的当前版本。",
+  "server.externalFile.useWorkspace": "该文件在当前工作区内，请使用项目文件工具。",
+  "server.externalFile.locked": "该文件为只读或正在被占用，无法写入。",
+  "server.externalFile.discoveryName": "请使用用户这条消息里实际提到的文件名或名称片段。",
+  "server.externalFile.discoveryScope": "请使用用户说到的位置，或按名称在常用目录中查找。",
   // --- shared error rendering ---------------------------------------------
   "lib.error.fallback": "请求失败，请稍后重试。",
   // The retry hint wraps a computed number, so both halves live outside the key.
@@ -265,6 +272,7 @@ export const serverMessages = {
   "server.extension.http": "扩展接口返回 HTTP {status}。",
   "server.workspace.notChosen": "此会话尚未选择工作区，请先在输入框上方选择一个已授权的工作区。",
   "server.workspace.notCurrent": "此目录不是当前会话的工作区。工作区可能已切换，请在当前工作区中重新提出操作。",
+  "server.terminal.approvalInputExpired": "这条终端审批已失效。请拒绝它，再让 RiA 重新准备命令。",
   "server.workspace.notGranted": "该目录尚未授权或授权已撤销，无法选为工作区。",
   "server.attachment.unsupportedDocument": "不支持的文档附件。",
   "server.attachment.tooMany": "附件过多。",
@@ -319,6 +327,8 @@ export const serverMessages = {
   "server.message.notFound": "找不到这条消息。",
   "server.run.invalidId": "执行记录 ID 无效。",
   "server.run.recordNotFound": "找不到这条执行记录。",
+  "server.run.resumeWorkspace": "请选择原先授权的工作区，再继续这次执行。",
+  "server.run.resumeUnavailable": "这次执行没有可用于重启接续的记录。",
   "server.run.invalidAction": "执行记录操作无效。",
   "server.request.unexpectedQuery": "包含不支持的查询参数。",
   "server.grants.includeRevokedBoolean": "includeRevoked 只能是 true 或 false。",

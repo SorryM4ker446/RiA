@@ -42,9 +42,22 @@ function excerpt(text: string, budget: number, logId: string | null) {
   return `${start}\n… [${left} bytes of this output are not shown here${where}] …\n${end}`;
 }
 
+export function isTerminalOutputTool(name: string) {
+  return name === "runTerminalCommand" || name === "checkTerminalCommand" || name === "stopTerminalCommand";
+}
+
+/** Old records can still contain verdicts inferred from the text they captured. */
+export function stripLegacyTerminalFields(output: unknown) {
+  if (!output || typeof output !== "object" || Array.isArray(output)) return output;
+  if (!("testSummary" in output || "buildSummary" in output || "outputReportsFailure" in output || "environment" in output)) return output;
+  const { testSummary: _test, buildSummary: _build, outputReportsFailure: _failure, environment: _environment, ...result } = output as Record<string, unknown>;
+  return result;
+}
+
 /** The command result as the model reads it. */
-export function terminalResultForModel<T>(result: T): T {
-  if (!result || typeof result !== "object") return result;
+export function terminalResultForModel(output: unknown) {
+  const result = stripLegacyTerminalFields(output);
+  if (!result || typeof result !== "object" || Array.isArray(result)) return result;
   const view = result as Streams;
   const update = "newStdout" in view;
   const outField = update ? "newStdout" : "stdout", errField = update ? "newStderr" : "stderr";
@@ -57,8 +70,4 @@ export function terminalResultForModel<T>(result: T): T {
   const errBudget = Math.min(errBytes, Math.max(Math.floor(budget * errBytes / (outBytes + errBytes)), Math.min(errBytes, 2048)));
   const logId = typeof view.log?.id === "string" ? view.log.id : null;
   return { ...result, [outField]: excerpt(out, budget - errBudget, logId), [errField]: excerpt(err, errBudget, logId), modelOutputOmitted: true };
-}
-
-export function isTerminalOutputTool(name: string) {
-  return name === "runTerminalCommand" || name === "checkTerminalCommand" || name === "stopTerminalCommand";
 }

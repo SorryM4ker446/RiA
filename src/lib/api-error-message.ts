@@ -12,8 +12,15 @@ export function getApiErrorMessage(payload: unknown, fallback = t("lib.error.fal
   if ("code" in error && error.code === "RATE_LIMITED" && "details" in error && error.details && typeof error.details === "object" && "retryAfterSeconds" in error.details && typeof error.details.retryAfterSeconds === "number") {
     return `${localizeMessage(error.message)} ${t("lib.error.retryAfterOpen")}${Math.max(1, Math.ceil(error.details.retryAfterSeconds))}${t("lib.error.retryAfterClose")}`;
   }
-  if ("code" in error && error.code === "CONFLICT") return `${localizeMessage(error.message)}${t("lib.error.conflictHint")}`;
+  if ("code" in error && error.code === "CONFLICT" && !isApprovalRetained(payload)) return `${localizeMessage(error.message)}${t("lib.error.conflictHint")}`;
   return localizeMessage(error.message);
+}
+
+export function isApprovalRetained(payload: unknown): boolean {
+  if (typeof payload === "string") {
+    try { return isApprovalRetained(JSON.parse(payload)); } catch { return false; }
+  }
+  return (payload as { error?: { details?: { approvalRetained?: unknown } } } | null)?.error?.details?.approvalRetained === true;
 }
 
 /** Where the person can fix a failure, when the service named a place in the error's `details.fix`. */

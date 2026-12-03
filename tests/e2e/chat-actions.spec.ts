@@ -125,6 +125,47 @@ test("the chat image menu restores a backward selection on Escape and closes whe
   expect(await transcript.evaluate(node => node.scrollTop)).toBe(scrolledTo);
 });
 
+test("portrait and landscape attachments keep their controls over the image at different window widths", async ({ page }) => {
+  const sizes = [{ width: 240, height: 480 }, { width: 480, height: 240 }];
+  const files = sizes.map((_, index) => ({ url: `/api/media/11111111-1111-4111-8111-11111111111${index}`, mediaType: "image/png" }));
+  const pngs = await page.evaluate(dimensions => dimensions.map(({ width, height }) => {
+    const canvas = document.createElement("canvas");
+    canvas.width = width;
+    canvas.height = height;
+    return canvas.toDataURL().split(",")[1];
+  }), sizes);
+  await mockHistory(page, [
+    { ...userMessage, content: "__USER_MESSAGE__:" + JSON.stringify({ type: "user-message", text: "Two pictures", files }) },
+    assistantMessage,
+  ]);
+  for (const [index, file] of files.entries()) {
+    await page.route(`**${file.url}`, route => route.fulfill({ contentType: file.mediaType, body: Buffer.from(pngs[index], "base64") }));
+  }
+  await page.goto("/chat");
+  const pictures = page.getByTestId("message-image");
+  await expect(pictures).toHaveCount(sizes.length);
+  for (const width of [1440, 390]) {
+    await page.setViewportSize({ width, height: 900 });
+    for (const [index, size] of sizes.entries()) {
+      const picture = pictures.nth(index);
+      const image = picture.getByRole("img");
+      await expect.poll(() => image.evaluate((node: HTMLImageElement) => {
+        const bounds = node.getBoundingClientRect();
+        return bounds.width / bounds.height;
+      })).toBeCloseTo(size.width / size.height, 2);
+      await image.hover();
+      const toolbar = picture.locator(".chat-picture-actions");
+      await expect(toolbar).toHaveCSS("opacity", "1");
+      const [imageBox, toolbarBox] = await Promise.all([image.boundingBox(), toolbar.boundingBox()]);
+      expect(imageBox!.height).toBeLessThanOrEqual(420);
+      expect(toolbarBox!.x).toBeGreaterThanOrEqual(imageBox!.x);
+      expect(toolbarBox!.x + toolbarBox!.width).toBeLessThanOrEqual(imageBox!.x + imageBox!.width);
+      expect(toolbarBox!.y).toBeGreaterThanOrEqual(imageBox!.y);
+      expect(toolbarBox!.y + toolbarBox!.height).toBeLessThanOrEqual(imageBox!.y + imageBox!.height);
+    }
+  }
+});
+
 test("the chat context menu preserves table columns and reports excess pasted images", async ({ page }) => {
   await page.addInitScript(() => {
     navigator.clipboard.writeText = async text => { document.documentElement.dataset.copiedText = text; };
@@ -228,14 +269,20 @@ test(`compact terminal approval expands above the permission toolbar in ${theme}
   const code = card.locator("pre");
   await expect(code).toBeVisible();
   await expect(code).toHaveText(command);
-  const permissions = (await page.getByRole("button", { name: /选择工作区|工作区：/ }).first().boundingBox())!;
+  const permissionsButton = page.getByRole("button", { name: /选择工作区|工作区：/ }).first();
+  const permissions = (await permissionsButton.boundingBox())!;
+  const composer = (await page.locator(".composer-surface").boundingBox())!;
   const initial = (await card.boundingBox())!;
   expect(initial.y + initial.height).toBeLessThanOrEqual(permissions.y);
+  expect(permissions.y + permissions.height).toBeLessThanOrEqual(composer.y);
   await card.getByRole("button", { name: "收起详情", exact: true }).click();
   await expect(card.locator(".approval-details")).toHaveCSS("visibility", "hidden");
   const collapsed = (await card.boundingBox())!;
   expect(collapsed.height).toBeLessThanOrEqual(100);
   expect(collapsed.y + collapsed.height).toBeLessThanOrEqual(permissions.y);
+  // The context/records bar stays anchored above the composer while the approval card folds.
+  expect((await permissionsButton.boundingBox())!.y).toBeCloseTo(permissions.y, 1);
+  expect((await page.locator(".composer-surface").boundingBox())!.y).toBeCloseTo(composer.y, 1);
   await expect(card.getByRole("button", { name: "批准", exact: true })).toBeEnabled();
   await expect(page.getByRole("dialog", { name: "执行记录", exact: true })).toBeHidden();
   await page.screenshot({ path: testInfo.outputPath(`approval-compact-${theme}-desktop.png`) });
@@ -686,6 +733,27 @@ for (const width of [1440, 390]) {
     await expect(bubble.locator("textarea")).toHaveValue("Original question");
     await bubble.getByRole("button", { name: "取消", exact: true }).click();
     await expect(bubble.locator("textarea")).toHaveCount(0);
+    // Re-open and verify Escape and clicking empty space outside both cancel editing.
+    await bubble.hover();
+    await bubble.getByRole("button", { name: "编辑消息", exact: true }).click();
+    await expect(bubble.locator("textarea")).toBeFocused();
+    await page.keyboard.press("Escape");
+    await expect(bubble.locator("textarea")).toHaveCount(0);
+    await bubble.hover();
+    await bubble.getByRole("button", { name: "编辑消息", exact: true }).click();
+    const editor = bubble.locator("textarea");
+    await editor.fill("Unsaved replacement");
+    await page.getByText("Original answer", { exact: true }).click();
+    await expect(editor).toHaveValue("Unsaved replacement");
+    await page.getByRole("button", { name: /选择工作区|工作区：/ }).first().click();
+    await expect(page.getByRole("menu")).toBeVisible();
+    await page.keyboard.press("Escape");
+    await expect(page.getByRole("menu")).toBeHidden();
+    await expect(editor).toHaveValue("Unsaved replacement");
+    const list = page.getByTestId("message-list");
+    const listBox = (await list.boundingBox())!;
+    await list.click({ position: { x: listBox.width / 2, y: 8 } });
+    await expect(editor).toHaveCount(0);
     expect(await page.evaluate(() => document.documentElement.scrollWidth <= innerWidth)).toBe(true);
   });
 }

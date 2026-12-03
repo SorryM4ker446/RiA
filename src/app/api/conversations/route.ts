@@ -18,6 +18,7 @@ const createConversationSchema = z.strictObject({
   titleSource: z.literal("auto").optional(),
   assistantTemplateId: assistantIdSchema.optional(),
   modelPreferences: chatModelPreferencesSchema.optional(),
+  workspaceGrantId: z.string().trim().min(1).max(200).optional(),
 });
 
 async function GETHandler(req: NextRequest) {
@@ -45,6 +46,7 @@ async function POSTHandler(req: NextRequest) {
       chatId: parsed.data.id,
       assistantTemplateId: parsed.data.assistantTemplateId,
       modelPreferences: parsed.data.modelPreferences,
+      workspaceGrantId: parsed.data.workspaceGrantId,
       ...(parsed.data.title ? { title: truncateTitle(parsed.data.title) } : {}),
       titleSource: !parsed.data.title || parsed.data.titleSource === "auto" ? "auto" : "manual",
     });

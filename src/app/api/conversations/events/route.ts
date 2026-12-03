@@ -28,7 +28,7 @@ const KEEPALIVE_MS = 25_000;
  *   turn     — a turn started or finished somewhere ({ type, chatId, source,
  *              outcome?, title? }); a finished one names its conversation, for
  *              a notification about it.
- *   changed  — something about the conversations changed; read them again.
+ *   changed  — read the list again, or refresh the named read receipts.
  *   subagent — a sub-agent started, began a step or ended ({ chatId, id,
  *              toolCallId, status, currentStep }); its card reads it.
  *
@@ -57,7 +57,7 @@ export async function GET(req: NextRequest) {
         send("turn", { ...event, title: await titleOf(event) });
       };
       const offTurn = onTurnEvent(event => { void onTurn(event); });
-      const offChanged = onConversationsChanged(() => send("changed", {}));
+      const offChanged = onConversationsChanged(readIds => send("changed", readIds ? { readIds } : {}));
       const offMemory = onMemoryWrite(event => send("memory", event));
       const offSubagent = onSubagentEvent(event => send("subagent", event));
       const keepalive = setInterval(() => {

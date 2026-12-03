@@ -7,6 +7,9 @@ import { Button } from "@/components/ui/button";
 import { isDocumentAttachment } from "@/lib/media/limits";
 import { attachmentLabel } from "@/features/chat/draft";
 import type { ChatState } from "@/features/chat/use-chat-state";
+import { useState } from "react";
+import { ImageViewer } from "@/components/media/image-viewer";
+import { viewedImage } from "./answer-picture";
 
 /** Written while the answer was still coming: sent in order once the conversation is free. */
 export function QueuedMessages({ queuedMessages, queueHeldBy, editQueued, removeQueued }: Pick<ChatState, "queuedMessages" | "queueHeldBy" | "editQueued" | "removeQueued">) {
@@ -47,6 +50,8 @@ export function QueuedMessages({ queuedMessages, queueHeldBy, editQueued, remove
  */
 export function ComposerAttachments({ attachments, removeAttachmentAt, isUploadingAttachments }: Pick<ChatState, "attachments" | "removeAttachmentAt" | "isUploadingAttachments">) {
   useLocale();
+  const [preview, setPreview] = useState<{ attachment: typeof attachments[number]; button: HTMLButtonElement } | null>(null);
+  const viewing = preview && attachments.includes(preview.attachment) ? preview : null;
   if (!attachments.length && !isUploadingAttachments) return null;
   /*
    * One row of tiles the same height, an image as its thumbnail and a document as
@@ -55,7 +60,7 @@ export function ComposerAttachments({ attachments, removeAttachmentAt, isUploadi
    * nothing else; sending takes them all.
    */
   return (
-    <ul className="composer-attachments" aria-label={t("chat.composer.attachmentListLabel")}>
+    <><ul className="composer-attachments" aria-label={t("chat.composer.attachmentListLabel")}>
       {attachments.map((attachment, index) => {
         const name = attachmentLabel(attachment);
         const document = isDocumentAttachment(attachment.mediaType);
@@ -69,8 +74,11 @@ export function ComposerAttachments({ attachments, removeAttachmentAt, isUploadi
               </span>
             </div>
           ) : (
-            // eslint-disable-next-line @next/next/no-img-element -- the asset lives behind the local credential, which a next/image loader would fetch without it.
-            <img alt={name} title={name} className="composer-thumbnail" src={attachment.url} />
+            <button type="button" className="composer-thumbnail-preview" aria-label={`${t("asset.openViewer")} · ${name}`}
+              aria-haspopup="dialog" title={name} onClick={event => setPreview({ attachment, button: event.currentTarget })}>
+              {/* eslint-disable-next-line @next/next/no-img-element -- the asset uses the local credential. */}
+              <img alt={name} className="composer-thumbnail" src={attachment.url} draggable={false} />
+            </button>
           )}
           <button aria-label={document ? tf("ui.chat.document-attachment.removeAttachment", { v0: name }) : t("chat.composer.removeAttachment")} className="composer-attachment-remove" onClick={() => removeAttachmentAt(index)} type="button">
             <X aria-hidden="true" />
@@ -82,5 +90,8 @@ export function ComposerAttachments({ attachments, removeAttachmentAt, isUploadi
         <p className="composer-file composer-file-pending" role="status"><Spinner aria-hidden="true" className="size-3.5" /><span className="composer-file-name">{t("chat.composer.uploadingAttachment")}</span></p>
       </li> : null}
     </ul>
+      <ImageViewer image={viewing ? viewedImage(viewing.attachment.url, attachmentLabel(viewing.attachment)) : null}
+        returnFocus={() => preview?.button.isConnected ? preview.button : null} onClose={() => setPreview(null)} />
+    </>
   );
 }

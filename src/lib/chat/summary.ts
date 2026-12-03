@@ -108,7 +108,7 @@ export async function attemptOlderTurnSummary(params: {
     // A request may show only excerpts or skip intervening turns. Summarize the
     // stored interval whose end this write will mark as covered.
     const { state: summary, modelRef: chosen } = await summarizeWithInternalAgent({ main, previous, previousModel: snapshot.previousModel,
-      records: delta.map(message => `${message.role}: ${summaryText(message, folded, recordCharacters)}`), signal: params.signal, allowance: params.allowance, focus: params.focus });
+      records: delta.map(message => `${message.role}: [messageId ${message.id}] ${summaryText(message, folded, recordCharacters)}`), signal: params.signal, allowance: params.allowance, focus: params.focus });
     if (!summary) return null;
     params.signal?.throwIfAborted();
     const saved = await db.chat.updateMany({
@@ -171,7 +171,7 @@ export async function commitTurnFold(params: { chatId: string; historyRevision: 
   });
 }
 
-const storedToolCalls = (message: { content: string }) => decodePersistedAssistantToolMessage(message.content)?.tools.map(tool => ({ toolName: tool.toolName, input: tool.input, output: tool.output })) ?? [];
+const storedToolCalls = (message: { content: string }) => decodePersistedAssistantToolMessage(message.content)?.tools.map(tool => ({ toolCallId: tool.toolCallId, toolName: tool.toolName, input: tool.input, output: tool.output })) ?? [];
 
 /**
  * Keeps the restored content while it still belongs to this summary and workspace.
@@ -208,7 +208,7 @@ function summaryText(message: { id: string; role: string; content: string }, fol
   if (assistant) return historicalText({ id: message.id, role: "assistant", parts: [
     { type: "text", text: assistant.text },
     ...assistant.tools.filter(tool => !folded.has(tool.toolCallId)).map(tool => ({ type: `tool-${tool.toolName}`, toolCallId: tool.toolCallId, state: tool.state,
-      input: tool.input, output: tool.output, errorText: tool.errorText,
+      input: tool.input, output: tool.output, errorText: tool.errorText, approval: tool.approval,
     })),
   ] as UIMessage["parts"] }, undefined, recordCharacters);
   const media = decodeMediaMessage(message.content);

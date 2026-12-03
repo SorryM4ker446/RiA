@@ -40,6 +40,7 @@ function inputProblems(error: unknown) {
 export function describeTurnFailure(error: unknown, providerName?: string): ApiError {
   if (error instanceof ApiError) return error;
   if (InvalidToolInputError.isInstance(error)) {
+    if (error.cause instanceof ApiError) return error.cause;
     const problems = inputProblems(error);
     return new ApiError({ code: "VALIDATION_ERROR", message: problems ? tf("chat.toolFailure.invalidInputDetail", { detail: problems }) : t("chat.toolFailure.invalidInput") });
   }

@@ -12,6 +12,7 @@ const { encodePersistedAssistantToolMessage, decodePersistedAssistantToolMessage
 const { saveChatMessage, claimToolApproval } = await import("@/lib/chat/store");
 const { prepareChatPersistence } = await import("@/lib/chat/persistence");
 const { startRun, finishRun, checkRunAllowance, reconcileInterruptedRuns, recordStep } = await import("@/lib/agent/runs");
+const { readRestartEvidence } = await import("@/lib/chat/restart-evidence");
 const { saveKnowledgeEntry } = await import("@/lib/knowledge/entries");
 const { reindexStaleEmbeddings, currentEmbeddingRef } = await import("@/lib/knowledge/entry-reindex");
 const { defaultModelPreferences } = await import("@/lib/models/preferences-schema");
@@ -167,6 +168,71 @@ test("a run left behind by an earlier process is still reconciled as interrupted
   assert.equal(stored.status, "paused");
   assert.equal(stored.stopReason, "interrupted-by-restart");
   assert.equal((await db.agentStep.findUnique({ where: { id: step.id } })).state, "cancelled");
+});
+
+test("restart evidence distinguishes recorded results, unstarted approvals and unknown outcomes within the next turn and workspace", async () => {
+  const chat = await db.chat.create({ data: { title: "Interrupted work" } });
+  const started = Date.now() - 3_600_000;
+  await db.message.create({ data: { chatId: chat.id, role: "user", content: "Update the report and notify me", createdAt: new Date(started - 1_000) } });
+  const run = await db.agentRun.create({ data: { chatId: chat.id, goal: "Update the report and notify me", startedAt: new Date(started) } });
+  await recordStep({ runId: run.id, position: 1, kind: "tool", toolName: "editProjectFile", state: "done", finished: true,
+    input: { grantId: "report-folder", path: "report.md", binding: "private-binding" }, output: { hash: "saved-hash", path: "report.md" } });
+  await db.agentStep.update({ where: { runId_position: { runId: run.id, position: 1 } }, data: { toolCallId: "saved-edit" } });
+  await recordStep({ runId: run.id, position: 2, kind: "tool", toolName: "runTerminalCommand", input: { grantId: "report-folder", command: "verify report" } });
+  await recordStep({ runId: run.id, position: 3, kind: "tool", toolName: "createTask", state: "waiting_approval", input: { title: "Notify reviewer" } });
+  const logId = "8d9c6f0e-4b7a-4c1d-9e2f-3a5b6c7d8e9f";
+  await recordStep({ runId: run.id, position: 4, kind: "tool", toolName: "runTerminalCommand", state: "done", finished: true,
+    input: { grantId: "report-folder", command: "read report" }, output: {
+      id: logId, status: "completed", exitCode: 0, stdout: "Previous run: 1 failed", outputReportsFailure: true,
+      testSummary: { counts: { passed: 5, failed: 0 } }, log: { id: logId, stdoutBytes: 17_000, stderrBytes: 0, complete: true, expiresAt: "2100-01-01T00:00:00Z" },
+    } });
+
+  const restored = await readRestartEvidence(chat.id, "follow-up", "report-folder", []);
+  assert.equal(restored?.workspaceId, "report-folder");
+  assert.match(restored!.text, /Step 1 \(editProjectFile\): done.*saved-hash/);
+  assert.match(restored!.text, /Step 2 \(runTerminalCommand\): interrupted; outcome unknown/);
+  assert.match(restored!.text, /Step 3 \(createTask\): interrupted before execution/);
+  assert.match(restored!.text, /Step 4 \(runTerminalCommand\): done.*"exitCode":0.*Previous run: 1 failed.*Saved terminal log:/);
+  assert.ok(restored!.text.includes(logId));
+  assert.doesNotMatch(restored!.text, /private-binding|testSummary|outputReportsFailure/);
+
+  const elsewhere = await readRestartEvidence(chat.id, "follow-up", "another-folder", []);
+  assert.match(elsewhere!.text, /Notify reviewer/);
+  assert.doesNotMatch(elsewhere!.text, /report\.md|saved-hash|verify report|Saved terminal log/);
+  assert.equal(elsewhere!.workspaceId, undefined);
+  const editResult = { role: "tool" as const, content: [{ type: "tool-result" as const, toolCallId: "saved-edit", toolName: "editProjectFile", output: { type: "text" as const, value: "Visible edit result" } }] };
+  const originalRequest = { role: "user" as const, content: "Update the report and notify me" };
+  const followUp = { role: "user" as const, content: "Continue the report" };
+  const alreadyVisible = await readRestartEvidence(chat.id, "follow-up", "report-folder", [originalRequest, editResult, followUp]);
+  assert.doesNotMatch(alreadyVisible!.text, /saved-hash/);
+  const reusedCallId = await readRestartEvidence(chat.id, "follow-up", "report-folder", [editResult, originalRequest, followUp]);
+  assert.match(reusedCallId!.text, /saved-hash/);
+
+  await db.message.create({ data: { chatId: chat.id, role: "user", content: "A new conversation topic", clientMessageId: "follow-up" } });
+  assert.equal(await readRestartEvidence(chat.id, "later", "report-folder", []), undefined);
+  assert.match((await readRestartEvidence(chat.id, "follow-up", "report-folder", []))!.text, /saved-hash/);
+});
+
+test("explicit restart evidence deduplicates results only against the selected run's saved reply", async () => {
+  const chat = await db.chat.create({ data: { title: "Resume one execution" } });
+  const startedAt = new Date(Date.now() - 60_000);
+  const run = await db.agentRun.create({ data: {
+    chatId: chat.id, goal: "Send briefing", status: "paused", stopReason: "interrupted-by-restart", startedAt,
+  } });
+  const step = await recordStep({ runId: run.id, position: 1, kind: "tool", toolName: "createTask", state: "done", finished: true, output: { id: "briefing-id" } });
+  await db.agentStep.update({ where: { id: step.id }, data: { toolCallId: "reused-id" } });
+  await recordStep({ runId: run.id, position: 2, kind: "tool", toolName: "createTask", state: "cancelled", errorCode: "OUTCOME_UNKNOWN", finished: true });
+  await db.message.create({ data: { chatId: chat.id, role: "assistant", clientMessageId: "original-reply", content: encodePersistedAssistantToolMessage({
+    type: "assistant-tool-message", text: "", runId: run.id, tools: [],
+  }) } });
+  const otherResult: UIMessage = { id: "other-reply", role: "assistant", parts: [{ type: "tool-createTask", state: "output-available", toolCallId: "reused-id", input: {}, output: { id: "other" } }] };
+  const select = (visibleHistory: UIMessage[]) => readRestartEvidence(chat.id, "new-message", undefined, [], { runId: run.id, visibleHistory });
+  assert.match((await select([otherResult]))!.text, /briefing-id/);
+  const original: UIMessage = { ...otherResult, id: "original-reply" };
+  const evidence = await select([original, otherResult]);
+  assert.equal(evidence?.sourceRunId, run.id);
+  assert.doesNotMatch(evidence!.text, /briefing-id/);
+  assert.match(evidence!.text, /outcome unknown/);
 });
 
 test("an inference never takes the place of a memory the user accepted", async () => {

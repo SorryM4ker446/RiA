@@ -9,6 +9,6 @@ import { t } from "@/lib/locale";
 export const GET = protectDataOperation(async (req: NextRequest, context: { params: Promise<{ id: string }> }) => {
   try {
     await requireLocalWorkspace(req);
-    return Response.json({ data: await loadProcessorDocument(documentIdSchema.parse((await context.params).id)) }, { headers: { "Cache-Control": "no-store" } });
+    return Response.json({ data: await loadProcessorDocument(documentIdSchema.parse((await context.params).id), { forEditing: true }) }, { headers: { "Cache-Control": "no-store" } });
   } catch (error) { return createApiErrorResponse(error, t("server.fallback.processorSource")); }
 });

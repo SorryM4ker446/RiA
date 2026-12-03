@@ -28,6 +28,7 @@
   --context-part-6: #008300;
   --context-part-7: #6250d6;
   --context-part-8: #e34948;
+  --context-part-9: #167f94;
   --success: 152 62% 26%;
   --success-foreground: 0 0% 100%;
   --warning: 32 84% 32%;
@@ -39,6 +40,7 @@
   --shadow: 240 10% 8%;
   --selection: 240 6% 90%;
   --surface: 240 6% 98.4%;
+  --rail-bg: 240 5% 97.4%;
   /* A filled control or quiet panel on the workspace surface: one step darker than --surface, so it reads without an outline. */
   --field: 240 5% 94.8%;
   --elevated: 0 0% 100%;
@@ -73,6 +75,7 @@
   --context-part-6: #008300;
   --context-part-7: #9085e9;
   --context-part-8: #e66767;
+  --context-part-9: #4ab2c6;
   --success: 152 45% 63%;
   --success-foreground: 225 8% 9%;
   --warning: 38 72% 66%;
@@ -83,6 +86,7 @@
   --shadow: 225 14% 2%;
   --selection: 225 10% 26%;
   --surface: 225 7% 10.5%;
+  --rail-bg: 225 7% 9.8%;
   --field: 225 6% 14%;
   --elevated: 225 6% 15%;
   --chat-user-bg: 225 6% 17%;
@@ -647,16 +651,18 @@ button:not(:disabled), summary, [role="tab"] { cursor: pointer; }
 .workspace-shell[data-desktop="true"][data-chat-page="true"] .workspace-content { background: transparent; }
 .workspace-shell[data-desktop="true"][data-chat-page="true"] .workspace-main { background: hsl(var(--background) / .88); }
 .workspace-shell[data-desktop="true"] .chat-canvas { background: transparent; }
-.workspace-topbar { border-color: hsl(var(--border)); }
-.workspace-shell .workspace-topbar, .workspace-shell .workspace-rail, .workspace-shell .chat-rail { border-color: transparent; }
+.workspace-topbar { --topbar-leading-inset: 20px; padding-left: var(--topbar-leading-inset); border-color: hsl(var(--border)); }
+.workspace-shell .workspace-topbar, .workspace-shell .chat-rail { border-color: transparent; }
 .workspace-rail > div > .border-t, .conversation-rail-body > footer { border-color: transparent; }
-.workspace-rail { background: hsl(var(--surface)); border-color: hsl(var(--border)); }
+.workspace-rail { background: hsl(var(--rail-bg)); border-color: transparent; }
 /* Sidebar. The docked rail and its content share `--rail-width`; folding takes the rail to nothing while the
    content keeps its width and slides a little aside, so nothing re-wraps on the way out. Motion is opt-in: a
    change the person makes (fold, pin, a snap while dragging, a reset) sets `data-rail-animating` for its
    duration, and every moving part (rail, title padding, corner button) then moves on one curve. Anything else
    (the pointer during a drag, the window crossing the boundary, the first paint) lands at once. */
-.workspace-rail-docked { width: var(--rail-width, 13rem); overflow: hidden; }
+.workspace-rail-docked { position: relative; width: var(--rail-width, 13rem); overflow: hidden; }
+.workspace-rail-docked::after { content: ""; position: absolute; top: 12px; bottom: 12px; right: 0; width: 1px; pointer-events: none; background: linear-gradient(to bottom, transparent, hsl(var(--border) / .52) 10%, hsl(var(--border) / .52) 90%, transparent); transition: opacity var(--dur-base) var(--ease-out); }
+.dark .workspace-rail-docked::after { background: linear-gradient(to bottom, transparent, hsl(var(--border) / .3) 10%, hsl(var(--border) / .3) 90%, transparent); }
 .workspace-rail-inner { width: var(--rail-width, 13rem); }
 html[data-rail-animating] .workspace-rail-docked { transition: width var(--dur-base) var(--ease-out); }
 html[data-rail-animating] .workspace-rail-inner { transition: opacity var(--dur-base) var(--ease-out), translate var(--dur-base) var(--ease-out); }
@@ -687,9 +693,10 @@ html[data-rail-dragging], html[data-rail-dragging] * { cursor: col-resize !impor
    the same frame, not one frame later. The width matches RAIL_NARROW_QUERY. */
 @media (min-width: 1024px) {
   html[data-rail-collapsed="true"] .workspace-rail-docked { width: 0; }
+  html[data-rail-collapsed="true"] .workspace-rail-docked::after { opacity: 0; }
   html[data-rail-collapsed="true"] .workspace-rail-docked > .workspace-rail-inner { opacity: 0; translate: -16px 0; }
   html[data-rail-collapsed="true"]:not([data-rail-dragging]) .rail-resizer { display: none; }
-  html[data-rail-collapsed="true"] .workspace-main > .workspace-topbar { padding-left: 52px; }
+  html[data-rail-collapsed="true"] .workspace-main > .workspace-topbar { --topbar-leading-inset: 52px; }
   /* Folded, the title's hover pill keeps a little clear of the sidebar button instead of touching it. */
   html[data-rail-collapsed="true"] .chat-header { margin-left: -4px; }
   html:not([data-rail-collapsed="true"]) .rail-toggle { opacity: 0; visibility: hidden; pointer-events: none; }
@@ -697,9 +704,10 @@ html[data-rail-dragging], html[data-rail-dragging] * { cursor: col-resize !impor
 }
 @media (max-width: 1023px) {
   html:not([data-rail-pinned="true"]) .workspace-rail-docked { width: 0; }
+  html:not([data-rail-pinned="true"]) .workspace-rail-docked::after { opacity: 0; }
   html:not([data-rail-pinned="true"]) .workspace-rail-docked > .workspace-rail-inner { opacity: 0; translate: -16px 0; }
   html:not([data-rail-pinned="true"]):not([data-rail-dragging]) .rail-resizer { display: none; }
-  html:not([data-rail-pinned="true"]) .workspace-main > .workspace-topbar { padding-left: 52px; }
+  html:not([data-rail-pinned="true"]) .workspace-main > .workspace-topbar { --topbar-leading-inset: 52px; }
   html:not([data-rail-pinned="true"]) .chat-header { margin-left: -4px; }
   html[data-rail-pinned="true"] .rail-toggle { opacity: 0; visibility: hidden; pointer-events: none; }
   html[data-rail-animating][data-rail-pinned="true"] .rail-toggle { transition: opacity var(--dur-fast) var(--ease-out), visibility var(--dur-fast) allow-discrete; }
@@ -707,7 +715,7 @@ html[data-rail-dragging], html[data-rail-dragging] * { cursor: col-resize !impor
 /* The sidebar over the page while folded: the docked rail's twin, so pinning can swap one for the other unseen.
    It slides out on the shared curve and back a little faster. Pinning holds it still and lets its shadow go while
    the rail opens beneath; then it is removed outright. */
-.rail-peek { position: absolute; inset-block: 0; left: 0; z-index: 45; width: var(--rail-width, 13rem); overflow: hidden; background: hsl(var(--surface)); box-shadow: 0 0 0 1px hsl(var(--border) / .6), 16px 0 40px -18px hsl(var(--shadow) / .45); transition: box-shadow var(--dur-base) var(--ease-out); animation: rail-peek-in var(--dur-base) var(--ease-out); }
+.rail-peek { position: absolute; inset-block: 0; left: 0; z-index: 45; width: var(--rail-width, 13rem); overflow: hidden; background: hsl(var(--rail-bg)); box-shadow: 0 0 0 1px hsl(var(--border) / .6), 16px 0 40px -18px hsl(var(--shadow) / .45); transition: box-shadow var(--dur-base) var(--ease-out); animation: rail-peek-in var(--dur-base) var(--ease-out); }
 /* The desktop window treats a drag region as its title bar and stops reporting the pointer there, which would
    read as the pointer leaving. Shown over the page, the sidebar is all page: its header does not drag the window,
    and, coming last, it cuts the top row's drag region away beneath it. */
@@ -958,21 +966,22 @@ body:has(.alert-dialog-content) :is(.dialog-overlay, .dialog-content)[data-state
 .conversation-editor { animation: content-in var(--dur-fast) var(--ease-out); }
 .chat-canvas { background: hsl(var(--background)); }
 /* Held back, not removed: hidden controls cannot be reached, and nothing moves when they appear. */
-.chat-header[data-waiting] > :not(.chat-title) { visibility: hidden; opacity: 0; }
+.chat-header[data-waiting] > :not(.chat-header-labels), .chat-header[data-waiting] .chat-header-meta { visibility: hidden; opacity: 0; }
 /* The conversation's heading in the window's top row. The title is the menu's trigger; beside it only what
    differs from the default. Fills are tints of the text colour, so they read on the translucent chat page. */
 /* Only as wide as what it holds: it opts out of the window's drag region, and stretched across the row it
    left the conversation's top bar impossible to drag the window by. */
 /* Align the whole header so the offset does not shrink the title's intrinsic width. */
-.chat-header { display: flex; width: fit-content; max-width: 100%; min-width: 0; align-items: center; gap: 8px; margin-left: -8px; }
-/* The title keeps room to be read (about seven characters) however narrow the row: what sits beside it gives way first. */
-.chat-title { display: inline-flex; flex: 0 1 auto; min-width: min(7.5em, 100%); max-width: min(28rem, 100%); align-items: center; gap: 4px; padding: 4px 6px 4px 8px; border-radius: var(--radius-control); font-size: 13px; font-weight: 600; letter-spacing: -0.006em; color: hsl(var(--foreground)); outline: none; }
+.chat-header { display: flex; width: max-content; max-width: 100%; min-width: 0; align-items: center; gap: 8px; margin-left: -8px; }
+.chat-header-labels { display: flex; min-width: 0; align-items: center; gap: 8px; }
+.chat-title { display: inline-flex; flex: 0 1 auto; min-width: 0; min-height: 28px; max-width: min(28rem, 100%); align-items: center; gap: 4px; padding: 4px 6px 4px 8px; border-radius: var(--radius-control); font-size: 13px; font-weight: 600; letter-spacing: -0.006em; color: hsl(var(--foreground)); outline: none; }
 .chat-title-text { min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
-.chat-title svg { width: 14px; height: 14px; flex-shrink: 0; color: hsl(var(--muted-foreground)); transition: rotate var(--dur-base) var(--ease-out); }
+.chat-title-chevron { width: 16px; height: 16px; flex-shrink: 0; color: hsl(var(--muted-foreground)); rotate: 0deg; transition: rotate var(--dur-base) var(--ease-out); }
 .chat-title:hover, .chat-title[data-state="open"] { background: hsl(var(--foreground) / .06); }
-.chat-title[data-state="open"] svg { rotate: 180deg; }
+.chat-title[data-state="open"] .chat-title-chevron { rotate: 180deg; }
 .chat-title:focus-visible, .chat-memory-off:focus-visible { outline: 2px solid hsl(var(--ring)); outline-offset: 1px; }
-.chat-header-meta { flex: 0 100 auto; min-width: 0; max-width: 12rem; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; font-size: 12px; color: hsl(var(--muted-foreground)); }
+/* Size long template names against the slot and leave room for the title trigger and gap. */
+.chat-header-meta { flex: 0 0 auto; min-width: 0; max-width: min(12rem, 60cqi, max(0px, calc(100% - 42px))); overflow: hidden; text-overflow: ellipsis; white-space: nowrap; font-size: 12px; color: hsl(var(--muted-foreground)); }
 /* Memory off: a small tag, readable at a glance; clicking it opens the menu on the memory switch. */
 .chat-memory-off { display: inline-flex; height: 20px; flex-shrink: 0; align-items: center; gap: 4px; padding: 0 7px 0 6px; border-radius: 999px; font-size: 11px; font-weight: 500; color: hsl(var(--muted-foreground)); background: hsl(var(--foreground) / .06); box-shadow: inset 0 0 0 1px hsl(var(--foreground) / .06); transition: background-color var(--dur-fast) var(--ease-out), color var(--dur-fast) var(--ease-out); }
 .chat-memory-off svg { width: 12px; height: 12px; }
@@ -1016,24 +1025,48 @@ body:has(.alert-dialog-content) :is(.dialog-overlay, .dialog-content)[data-state
   .thinking-live { animation: none; color: hsl(var(--muted-foreground)); background: none; }
 }
 .chat-transcript-frame[data-navigation="true"] .chat-transcript { padding-inline: 3rem; }
-.chat-user-actions button { width: 28px; height: 28px; }
-.message-navigator { position: absolute; left: 8px; top: 50%; transform: translateY(-50%); display: flex; width: 28px; max-height: min(14rem, calc(100% - 24px)); flex-direction: column; align-items: center; gap: 2px; }
+.chat-user-actions button, .chat-assistant-actions button { width: 28px; height: 28px; color: hsl(var(--muted-foreground)); }
+.chat-user-actions button:hover, .chat-assistant-actions button:hover { color: hsl(var(--foreground)); }
+.chat-user-editor { overflow: hidden; border: 1px solid hsl(var(--ring) / .5); border-radius: 16px; background: hsl(var(--card)); color: hsl(var(--card-foreground)); box-shadow: 0 0 0 3px hsl(var(--ring) / .08), 0 8px 24px -10px hsl(var(--shadow) / .18); animation: pop-in var(--dur-fast) var(--ease-out) both; }
+.chat-user-editor-body { display: flex; flex-direction: column; }
+.chat-user-editor-input { scrollbar-gutter: stable; }
+.chat-user-editor-foot { display: flex; align-items: center; justify-content: flex-end; gap: 6px; padding: 4px 10px 10px; }
+.chat-assistant-actions { margin-left: -6px; }
+.chat-assistant-actions[data-has-fold="true"] { margin-left: -8px; }
+.chat-assistant-actions .answer-fold-toggle { width: auto; height: 28px; margin: 0; }
+.chat-assistant-actions .message-actions { opacity: 0; transition: opacity var(--dur-fast) var(--ease-out); }
+.chat-assistant-actions .message-actions[data-persistent="true"] { opacity: .6; }
+article:hover .chat-assistant-actions .message-actions,
+article:focus-within .chat-assistant-actions .message-actions,
+.chat-assistant-actions .message-actions:hover { opacity: 1; }
+.chat-jump-latest { position: absolute; left: 50%; bottom: 12px; z-index: 20; translate: -50% 0; pointer-events: none; animation: panel-in-up var(--dur-base) var(--ease-out) both; }
+.chat-jump-latest[data-state="closing"] { animation: jump-latest-out var(--dur-fast) var(--ease-in-out) forwards; }
+.chat-jump-latest-button { pointer-events: auto; border-radius: 999px; background: hsl(var(--popover) / .88); color: hsl(var(--popover-foreground)); box-shadow: 0 0 0 1px hsl(var(--border) / .85), 0 6px 20px -6px hsl(var(--shadow) / .32); backdrop-filter: blur(14px) saturate(1.3); }
+.chat-jump-latest[data-state="closing"] .chat-jump-latest-button { pointer-events: none; }
+.chat-jump-latest-button:hover { background: hsl(var(--popover)); }
+@keyframes jump-latest-out { from { opacity: 1; transform: none; } to { opacity: 0; transform: translateY(6px) scale(.97); } }
+@keyframes copy-check-in { from { opacity: 0; transform: scale(.65); } to { opacity: 1; transform: none; } }
+.copy-confirm-icon { animation: copy-check-in var(--dur-fast) var(--ease-spring) both; }
+.message-navigator { position: absolute; left: 10px; top: 50%; transform: translateY(-50%); display: flex; width: 24px; max-height: min(14rem, calc(100% - 24px)); flex-direction: column; align-items: center; gap: 3px; }
 .message-navigator > button { color: hsl(var(--muted-foreground)); }
-.message-nav-control { width: 28px; height: 28px; }
-/* The rail draws no hover plate: the marks themselves answer the pointer. Scoped to the rail so it outranks the
-   ghost button's own hover background. */
-.message-navigator :is(.message-nav-control, .message-nav-mark):hover { background: transparent; }
-.message-nav-track { display: flex; min-height: 0; flex-direction: column; align-items: center; gap: 2px; }
+.message-nav-control { width: 24px; height: 24px; border-radius: var(--radius-inner); }
+.message-nav-control svg { width: 14px; height: 14px; }
+.message-nav-control:hover, .message-nav-control[data-state="open"] { color: hsl(var(--foreground)); }
+/* The rail draws no hover plate on ticks: the ticks themselves answer the pointer. */
+.message-navigator .message-nav-mark:hover { background: transparent; }
+.message-nav-track { display: flex; min-height: 0; flex-direction: column; align-items: center; gap: 1px; }
 .message-nav-marks { display: flex; min-height: 0; flex-direction: column; overflow-y: auto; overscroll-behavior: contain; scrollbar-width: none; }
 .message-nav-marks::-webkit-scrollbar { display: none; }
-.message-nav-mark { width: 28px; height: 14px; }
-/* Marks grow by scaling a full-length bar, so marking the current place never moves layout. */
-.message-nav-mark > span { display: block; width: 24px; height: 2px; border-radius: 999px; background: hsl(var(--muted-foreground) / .4); transform: scaleX(.5833); transition: transform var(--dur-fast) var(--ease-out), background-color var(--dur-fast) var(--ease-out); }
-/* Pointing at the rail brings all its marks up a little; the mark pointed at reaches full length and its
-   neighbours lean out after it, like a magnifier passing over a ruler. At rest the rail keeps its short marks. */
-.message-nav-marks:hover > .message-nav-mark > span { background: hsl(var(--muted-foreground) / .6); }
+.message-nav-marks[data-edges="top"] { mask-image: linear-gradient(to bottom, transparent, #000 12px); }
+.message-nav-marks[data-edges="bottom"] { mask-image: linear-gradient(to top, transparent, #000 12px); }
+.message-nav-marks[data-edges="top bottom"] { mask-image: linear-gradient(to bottom, transparent, #000 12px, #000 calc(100% - 12px), transparent); }
+.message-nav-mark { width: 24px; height: 9px; flex: none; justify-content: flex-start; padding-left: 4px; }
+/* Ticks extend from the left edge without changing layout. */
+.message-nav-mark > span { display: block; width: 16px; height: 2px; border-radius: 999px; background: hsl(var(--muted-foreground) / .38); transform-origin: left center; transform: scaleX(.5); transition: transform var(--dur-fast) var(--ease-out), background-color var(--dur-fast) var(--ease-out); }
+/* Pointing at the rail gently raises all ticks; the pointed tick extends full length and its neighbours lean out behind it. */
+.message-nav-marks:hover > .message-nav-mark > span { background: hsl(var(--muted-foreground) / .58); }
 .message-nav-mark:is(:hover, :focus-visible) + .message-nav-mark > span,
-.message-nav-mark:has(+ .message-nav-mark:is(:hover, :focus-visible)) > span { transform: scaleX(.75); }
+.message-nav-mark:has(+ .message-nav-mark:is(:hover, :focus-visible)) > span { transform: scaleX(.72); }
 .message-nav-marks > .message-nav-mark:is(:hover, :focus-visible) > span { transform: none; background: hsl(var(--foreground)); }
 .message-nav-marks > .message-nav-mark[aria-current="location"] > span { transform: none; background: hsl(var(--foreground)); }
 /* Frosted glass, the one material for everything that floats over content (menus, pickers, popovers,
@@ -1062,6 +1095,18 @@ body:has(.alert-dialog-content) :is(.dialog-overlay, .dialog-content)[data-state
 .chat-welcome-title { max-width: 35rem; font-size: clamp(1.5rem, 2.5vw, 2rem); font-weight: 600; line-height: 1.5; letter-spacing: -.035em; text-wrap: balance; }
 .chat-welcome-description { max-width: 29rem; font-size: 14px; line-height: 1.8; color: hsl(var(--muted-foreground)); text-wrap: balance; }
 .chat-dock { background: transparent; }
+.chat-dock > form { margin-top: 0.375rem; }
+.chat-dock-meta { display: inline-flex; max-width: 100%; flex-wrap: wrap; align-items: center; gap: 2px; padding-inline: 2px; }
+.chat-dock-meta:empty { display: none; }
+.chat-dock-meta > .chat-workspace-picker, .chat-dock-meta .run-records > button { height: 26px; padding-inline: 8px; border-radius: var(--radius-inner); font-size: 12px; font-weight: 400; color: hsl(var(--muted-foreground)); }
+.chat-dock-meta > .chat-workspace-picker[data-selected="true"] { color: hsl(var(--foreground) / .88); font-weight: 500; }
+.chat-dock-meta > .chat-workspace-picker:hover, .chat-dock-meta .run-records > button:hover { color: hsl(var(--foreground)); background: hsl(var(--accent)); }
+.chat-dock-meta > .chat-workspace-picker + .run-records { position: relative; margin-left: 4px; padding-left: 6px; }
+.chat-dock-meta > .chat-workspace-picker + .run-records::before { content: ""; position: absolute; left: 0; top: 50%; width: 1px; height: 11px; translate: 0 -50%; background: hsl(var(--border) / .75); pointer-events: none; }
+.chat-dock-tray { display: flex; min-height: 0; max-height: min(22rem, 42dvh); flex-direction: column; overflow-y: auto; overscroll-behavior: contain; }
+.chat-dock-tray > .reveal, .chat-dock-tray > .chat-dock-notice { transition: grid-template-rows var(--dur-base) var(--ease-out), opacity var(--dur-fast) var(--ease-out), visibility var(--dur-base) var(--ease-out), margin-bottom var(--dur-base) var(--ease-out); }
+.chat-dock-tray > .reveal[data-state="open"], .chat-dock-tray > .chat-dock-notice[data-state="open"], .chat-dock-tray > .chat-error { margin-bottom: 0.5rem; }
+.chat-dock-tray > .reveal[data-state="closed"], .chat-dock-tray > .chat-dock-notice[data-state="closed"] { margin-bottom: 0; }
 .composer-surface { border: 1px solid hsl(var(--input)); border-radius: 18px; background: hsl(var(--card)); box-shadow: 0 4px 24px hsl(var(--shadow) / .05); transition: border-color var(--dur-fast) var(--ease-out), box-shadow var(--dur-base) var(--ease-out); }
 .composer-surface:focus-within { border-color: hsl(var(--ring) / .6); box-shadow: 0 0 0 3px hsl(var(--ring) / .08), 0 8px 28px hsl(var(--shadow) / .06); }
 .composer-input { scrollbar-gutter: stable; }
@@ -1360,11 +1405,8 @@ body:has(.alert-dialog-content) :is(.dialog-overlay, .dialog-content)[data-state
 .question-record-a { font-weight: 500; }
 @media (prefers-reduced-motion: reduce) { .question-card { animation: none; } }
 /* The step being worked on, above the composer while the answer runs. */
-.plan-strip { display: flex; align-items: center; gap: 8px; width: fit-content; max-width: min(42rem, 100%); margin: 2px auto 8px; padding: 5px 12px 5px 10px; border-radius: 999px; font-size: 12px; color: hsl(var(--foreground) / .85); background: hsl(var(--popover) / .9); box-shadow: 0 0 0 1px hsl(var(--foreground) / .08), 0 4px 12px -6px hsl(var(--shadow) / .25); animation: content-in var(--dur-base) var(--ease-out); }
+.plan-strip { display: flex; align-items: center; gap: 8px; width: fit-content; max-width: min(42rem, 100%); margin: 2px auto 4px; padding: 5px 12px 5px 10px; border-radius: 999px; font-size: 12px; color: hsl(var(--foreground) / .85); background: hsl(var(--popover) / .9); box-shadow: 0 0 0 1px hsl(var(--foreground) / .08), 0 4px 12px -6px hsl(var(--shadow) / .25); animation: content-in var(--dur-base) var(--ease-out); }
 .plan-strip:hover { background: hsl(var(--popover)); }
-/* A fold in the dock above the composer takes no room while closed: it gives back the dock's gap, smoothly. */
-.chat-dock > .reveal { transition: grid-template-rows var(--dur-base) var(--ease-out), opacity var(--dur-fast) var(--ease-out), visibility var(--dur-base) var(--ease-out), margin var(--dur-base) var(--ease-out); }
-.chat-dock > .reveal[data-state="closed"] { margin-bottom: -0.75rem; }
 .plan-strip .task-plan-mark { margin-top: 0; }
 .plan-strip-count { color: hsl(var(--muted-foreground)); font-variant-numeric: tabular-nums; }
 @media (prefers-reduced-motion: reduce) { .task-plan-mark[data-status="in_progress"] { animation: none; border-color: hsl(var(--foreground)); } .plan-strip { animation: none; } }
@@ -1386,7 +1428,12 @@ body:has(.alert-dialog-content) :is(.dialog-overlay, .dialog-content)[data-state
 /* The composer's attachments: one row of tiles the same height; each one's remove sits in its corner, shown on hover or focus. */
 .composer-attachments { display: flex; flex-wrap: wrap; align-items: center; gap: 8px; padding: 8px 12px 0; }
 .composer-attachment { position: relative; }
+.composer-thumbnail-preview { display: block; border-radius: 10px; cursor: zoom-in; transition: box-shadow var(--dur-fast) var(--ease-out), transform var(--dur-fast) var(--ease-out); }
+.composer-thumbnail-preview:hover { box-shadow: 0 0 0 2px hsl(var(--ring) / .35); }
+.composer-thumbnail-preview:focus-visible { outline: 2px solid hsl(var(--ring)); outline-offset: 2px; }
+.composer-thumbnail-preview:active { transform: scale(.96); }
 .composer-thumbnail { width: 48px; height: 48px; border-radius: 10px; object-fit: cover; box-shadow: 0 0 0 1px hsl(var(--border)); }
+@media (prefers-reduced-motion: reduce) { .composer-thumbnail-preview { transition: none; } .composer-thumbnail-preview:active { transform: none; } }
 .composer-file { display: flex; height: 48px; max-width: 13rem; align-items: center; gap: 8px; padding: 0 12px 0 10px; border-radius: 10px; box-shadow: inset 0 0 0 1px hsl(var(--border)); background: hsl(var(--foreground) / .03); }
 .composer-file-icon { flex: none; width: 18px; height: 18px; color: hsl(var(--muted-foreground)); }
 .composer-file-text { display: flex; min-width: 0; flex-direction: column; }
@@ -1397,7 +1444,7 @@ body:has(.alert-dialog-content) :is(.dialog-overlay, .dialog-content)[data-state
 .composer-attachment-remove { position: absolute; top: -6px; right: -6px; display: grid; width: 18px; height: 18px; place-items: center; border-radius: 999px; color: hsl(var(--muted-foreground)); background: hsl(var(--popover)); box-shadow: 0 0 0 1px hsl(var(--border)), 0 1px 3px hsl(var(--shadow) / .2); opacity: 0; transition: opacity var(--dur-fast) var(--ease-out), color var(--dur-fast) var(--ease-out); }
 .composer-attachment-remove svg { width: 11px; height: 11px; }
 .composer-attachment-remove:hover { color: hsl(var(--foreground)); }
-.composer-attachment:is(:hover, :focus-within) .composer-attachment-remove, .composer-attachment-remove:focus-visible { opacity: 1; }
+.composer-attachment:is(:hover, :has(:focus-visible)) .composer-attachment-remove { opacity: 1; }
 .composer-attachment-remove:focus-visible { outline: none; box-shadow: 0 0 0 2px hsl(var(--ring) / .45); }
 @media (hover: none) { .composer-attachment-remove { opacity: 1; } }
 /* A sub-agent in the answer that started it: one quiet card with its title, how it stands and a stop; its report folds open once it ends. */
@@ -1482,9 +1529,6 @@ body:has(.alert-dialog-content) :is(.dialog-overlay, .dialog-content)[data-state
    native select a styled one keeps for forms) would otherwise answer to a box further out, escape the clip
    and leave the page or dialog scrolling over space nothing occupies. */
 .reveal > * { position: relative; }
-/* A closed notice in the chat dock gives back the dock's gap too, so it takes no room until it opens. */
-.chat-dock > .chat-dock-notice { transition: grid-template-rows var(--dur-base) var(--ease-out), opacity var(--dur-fast) var(--ease-out), visibility var(--dur-base) var(--ease-out), margin-top var(--dur-base) var(--ease-out); }
-.chat-dock > .chat-dock-notice[data-state="closed"] { margin-top: -0.75rem; }
 .run-detail, .approval-details { display: grid; grid-template-rows: 0fr; opacity: 0; visibility: hidden; transition: grid-template-rows var(--dur-base) var(--ease-out), opacity var(--dur-fast) var(--ease-out), visibility var(--dur-base) var(--ease-out); }
 .run-detail[data-state="open"], .approval-details[data-state="open"] { grid-template-rows: 1fr; opacity: 1; visibility: visible; }
 .approval-details .execution-code { max-height: 12rem; }
@@ -1682,10 +1726,11 @@ body:has(.alert-dialog-content) :is(.dialog-overlay, .dialog-content)[data-state
 }
 
 
-/* A long earlier answer shows its opening (28rem) and fades out; the toggle unfolds it. */
+/* A long earlier answer shows its opening (28rem) and fades out; the toggle unfolds it smoothly. */
 .answer-fold[data-folded] > .answer-fold-body { max-height: 28rem; overflow: hidden; }
+.answer-fold-body[data-animating] { max-height: none !important; overflow: hidden; transition: height var(--dur-base) var(--ease-out); }
 .answer-fold[data-folded][data-overflows] > .answer-fold-body { mask-image: linear-gradient(to bottom, #000 70%, transparent); }
-.answer-fold-toggle { margin-top: 6px; border-radius: var(--radius-control); padding: 4px 8px; margin-left: -8px; font-size: 12px; font-weight: 500; color: hsl(var(--muted-foreground)); transition: background-color var(--dur-instant) var(--ease-out), color var(--dur-instant) var(--ease-out); }
+.answer-fold-toggle { display: inline-flex; align-items: center; border-radius: var(--radius-inner); padding: 4px 8px; font-size: 12px; font-weight: 500; color: hsl(var(--muted-foreground)); transition: background-color var(--dur-instant) var(--ease-out), color var(--dur-instant) var(--ease-out); }
 .answer-fold-toggle:hover { background: hsl(var(--accent)); color: hsl(var(--foreground)); }
 .answer-fold-toggle:focus-visible { outline: 2px solid hsl(var(--ring)); outline-offset: 2px; }
 
@@ -1718,9 +1763,8 @@ body:has(.alert-dialog-content) :is(.dialog-overlay, .dialog-content)[data-state
 .command-palette[data-pinned]:not(:focus-within, :hover) > * { opacity: .55; }
 /* The title-bar search: centred over the content column, quiet until pointed at. */
 .command-search { position: absolute; left: 50%; top: 50%; translate: -50% -50%; display: flex; width: min(22rem, 44%); height: 26px; align-items: center; justify-content: center; gap: 6px; border-radius: 7px; padding: 0 8px; font-size: 12px; color: hsl(var(--muted-foreground)); background: hsl(var(--foreground) / .04); box-shadow: inset 0 0 0 1px hsl(var(--foreground) / .06); cursor: pointer; transition: background-color var(--dur-fast) var(--ease-out), color var(--dur-fast) var(--ease-out); }
-/* The conversation's title ends before the search box centred in the same row, whichever inset the row has
-   (the margin covers the wider one, with the rail collapsed); without the box (narrow windows) it may use the row. */
-.workspace-topbar-slot { max-width: calc(50% - min(11rem, 22%) - 48px); }
+/* Leave a gap before the centered search box and reclaim space when the sidebar is visible. */
+.workspace-topbar-slot { container-type: inline-size; max-width: calc(50% - min(11rem, 22%) - var(--topbar-leading-inset) - 8px); }
 @media (max-width: 639px) { .workspace-topbar-slot { max-width: none; } }
 .command-search:hover { color: hsl(var(--foreground)); background: hsl(var(--foreground) / .07); }
 .command-search:focus-visible { outline: none; box-shadow: inset 0 0 0 1px hsl(var(--ring)), 0 0 0 3px hsl(var(--ring) / .2); }
@@ -1767,7 +1811,7 @@ body:has(.alert-dialog-content) :is(.dialog-overlay, .dialog-content)[data-state
      usually has the history within a few frames, and a placeholder painted for those frames and
      then replaced reads as a flicker. It keeps its space throughout, so nothing moves either way. */
   .chat-transcript-skeleton { animation: content-in var(--dur-base) var(--ease-out) var(--delay-placeholder) both; }
-  .chat-header > :not(.chat-title) { transition: opacity var(--dur-base) var(--ease-out); }
+  .chat-header > :not(.chat-header-labels), .chat-header-meta { transition: opacity var(--dur-base) var(--ease-out); }
   .chat-welcome > * { animation: panel-in-up var(--dur-slow) var(--ease-out) both; }
   .chat-welcome > :nth-child(2) { animation-delay: calc(var(--stagger-step) * 1.5); }
   dialog { transition: opacity var(--dur-fast) var(--ease-out), transform var(--dur-base) var(--ease-out); opacity: 0; transform: translateY(8px) scale(.99); }
@@ -1786,15 +1830,14 @@ body:has(.alert-dialog-content) :is(.dialog-overlay, .dialog-content)[data-state
   .settings-field > [data-slot="field-content"], .settings-field > [data-slot="field-label"] { flex-basis: auto; }
   .settings-field.settings-check-field { flex-direction: row; }
   .workspace-content > main:not(.chat-workspace) { padding: 1.5rem 1rem; }
-  .chat-dock { max-height: 55%; padding: .5rem .75rem .75rem; }
+  .chat-dock { padding: .5rem .75rem .75rem; }
+  .chat-dock-tray { max-height: min(18rem, 36dvh); }
   .chat-welcome-description { font-size: 13px; }
   .chat-welcome [data-slot="empty-content"] { margin-top: .5rem; }
 }
 @media (max-height: 700px) { .chat-welcome { gap: .5rem; padding: .5rem 0 2rem; } }
 /*
- * The rail tightens on short windows instead of scrolling: at the desktop
- * window's 640px minimum every entry still fits. It can still scroll if a
- * larger system text scale needs it, but never shows a scrollbar.
+ * The rail tightens on short windows to leave more room for conversation history.
  */
 .workspace-sidebar-body { scrollbar-width: none; transition: gap var(--dur-slow) var(--ease-out); }
 .workspace-sidebar-body::-webkit-scrollbar { display: none; }
@@ -1809,7 +1852,7 @@ body:has(.alert-dialog-content) :is(.dialog-overlay, .dialog-content)[data-state
 }
 @media (hover: none) { .conversation-actions, .task-delete { opacity: 1; } }
 @media (prefers-reduced-motion: reduce) {
-  .approval-details, .reveal { transition: none; }
+  .approval-details, .reveal, .chat-title-chevron { transition: none; }
   .workspace-sidebar-body, .workspace-sidebar-header, .workspace-navigation, .workspace-nav-link { transition: none; }
   .workspace-content { scroll-behavior: auto; }
   .sheet-overlay, .sheet-content, .dialog-overlay, .dialog-content, .ui-select-content, .ui-tabs-content, .run-records > :not(summary) { animation: none; }
@@ -1841,6 +1884,7 @@ body:has(.alert-dialog-content) :is(.dialog-overlay, .dialog-content)[data-state
 .context-part-6 { background: var(--context-part-6); }
 .context-part-7 { background: var(--context-part-7); }
 .context-part-8 { background: var(--context-part-8); }
+.context-part-9 { background: var(--context-part-9); }
 .context-part-buffer { background: hsl(var(--foreground) / .22); }
 .context-part-free { background: hsl(var(--foreground) / .1); }
 
@@ -1912,7 +1956,7 @@ body:has(.alert-dialog-content) :is(.dialog-overlay, .dialog-content)[data-state
    label with a + to start one, slim one-line rows that brighten when pointed at,
    a dot at a row's end when it needs attention, giving way to its menu. */
 @property --sidebar-title-cut { syntax: "<length>"; inherits: true; initial-value: -16px; }
-.sidebar-chats { display: flex; flex: 1; min-height: 10rem; flex-direction: column; gap: 2px; margin-top: -.75rem; }
+.sidebar-chats { --sidebar-fade: 20px; --sidebar-chat-row-height: 28px; --sidebar-chat-row-gap: 1px; display: flex; flex: 1; min-height: 0; flex-direction: column; gap: 2px; margin-top: -.75rem; }
 @media (max-height: 800px) { .sidebar-chats { margin-top: 0; } }
 /* A short window gives the conversations the room: the navigation keeps its
    links but drops its small group names (still read out) and sits tighter. */
@@ -1920,7 +1964,6 @@ body:has(.alert-dialog-content) :is(.dialog-overlay, .dialog-content)[data-state
   .workspace-nav-label { position: absolute; width: 1px; height: 1px; overflow: hidden; clip-path: inset(50%); white-space: nowrap; }
   .workspace-navigation { gap: .5rem; }
   .workspace-nav-link { min-height: 28px; padding-block: 3px; }
-  .sidebar-chats { min-height: 8rem; }
 }
 .sidebar-chats-header { display: flex; align-items: center; justify-content: space-between; padding: 0 2px 2px 12px; }
 .sidebar-chats-title { color: hsl(var(--muted-foreground)); font-size: 11px; font-weight: 500; letter-spacing: .04em; }
@@ -1929,12 +1972,13 @@ body:has(.alert-dialog-content) :is(.dialog-overlay, .dialog-content)[data-state
 .sidebar-chats-new:hover, .sidebar-chats-new:focus-visible { color: hsl(var(--foreground)); background: hsl(var(--accent)); }
 .sidebar-chats-new:hover svg { transform: rotate(90deg); }
 .sidebar-chats-new:active { transform: scale(.92); }
-.sidebar-chats-scroll { --sidebar-fade: 20px; flex: 1; min-height: 0; overflow-y: auto; overscroll-behavior: contain; scrollbar-width: none; margin-inline: -4px; padding: 2px 4px 8px; }
-.sidebar-chats-scroll::-webkit-scrollbar { display: none; }
+.sidebar-chats-scroll { flex: 1; min-height: 0; overscroll-behavior: contain; margin-inline: -4px; padding-block: 2px 8px; padding-inline: 2px 8px; }
+:is(.sidebar-chats-scroll, .sidebar-chat-group-scroll) { overflow-y: auto; scrollbar-width: none; }
+:is(.sidebar-chats-scroll, .sidebar-chat-group-scroll)::-webkit-scrollbar { display: none; }
 /* More above or below fades out rather than cutting a row in half. */
-.sidebar-chats-scroll[data-edges="top"] { mask-image: linear-gradient(to bottom, transparent, #000 var(--sidebar-fade)); }
-.sidebar-chats-scroll[data-edges="bottom"] { mask-image: linear-gradient(to top, transparent, #000 var(--sidebar-fade)); }
-.sidebar-chats-scroll[data-edges="top bottom"] { mask-image: linear-gradient(to bottom, transparent, #000 var(--sidebar-fade), #000 calc(100% - var(--sidebar-fade)), transparent); }
+:is(.sidebar-chats-scroll, .sidebar-chat-group-scroll)[data-edges="top"] { mask-image: linear-gradient(to bottom, transparent, #000 var(--sidebar-fade)); }
+:is(.sidebar-chats-scroll, .sidebar-chat-group-scroll)[data-edges="bottom"] { mask-image: linear-gradient(to top, transparent, #000 var(--sidebar-fade)); }
+:is(.sidebar-chats-scroll, .sidebar-chat-group-scroll)[data-edges="top bottom"] { mask-image: linear-gradient(to bottom, transparent, #000 var(--sidebar-fade), #000 calc(100% - var(--sidebar-fade)), transparent); }
 .sidebar-chat-label { display: flex; width: 100%; height: 24px; align-items: center; gap: 4px; padding: 0 12px; border-radius: var(--radius-inner); font-size: 11px; text-align: left; color: hsl(var(--muted-foreground) / .72); transition: color var(--dur-fast) var(--ease-out); }
 .sidebar-chat-label[data-foldable]:hover, .sidebar-chat-label[data-foldable]:focus-visible { color: hsl(var(--foreground)); }
 .sidebar-chat-label > svg { opacity: 0; transition: opacity var(--dur-fast) var(--ease-out), transform var(--dur-base) var(--ease-out); }
@@ -1943,18 +1987,48 @@ body:has(.alert-dialog-content) :is(.dialog-overlay, .dialog-content)[data-state
 /* Folding eases the group shut by its own height, and open again. */
 .sidebar-chat-fold { display: grid; grid-template-rows: 1fr; opacity: 1; transition: grid-template-rows var(--dur-base) var(--ease-out), opacity var(--dur-fast) var(--ease-out); }
 .sidebar-chat-fold[data-folded] { grid-template-rows: 0fr; opacity: 0; }
+.sidebar-chat-list { gap: var(--sidebar-chat-row-gap); }
 .sidebar-chat-row { position: relative; display: flex; align-items: center; border-radius: var(--radius-inner); color: hsl(var(--muted-foreground)); transition: background-color var(--dur-fast) var(--ease-out), color var(--dur-fast) var(--ease-out); animation: content-in var(--dur-base) var(--ease-out) both; }
-.sidebar-chat-row:hover, .sidebar-chat-row:focus-within, .sidebar-chat-row:has(.sidebar-chat-actions[data-state="open"]) { --sidebar-title-cut: 22px; background: hsl(var(--accent)); color: hsl(var(--foreground)); }
+.sidebar-chat-row:hover, .sidebar-chat-row:has(:focus-visible, .sidebar-chat-actions[data-state="open"]) { --sidebar-title-cut: 22px; background: hsl(var(--accent)); color: hsl(var(--foreground)); }
 .sidebar-chat-row[data-active] { background: hsl(var(--card)); color: hsl(var(--foreground)); }
 /* White on the nearly white rail needs an edge to read as chosen; the dark rail has the contrast already. */
 html:not(.dark) :is(.workspace-nav-link[aria-current="page"], .sidebar-chat-row[data-active]) { box-shadow: 0 0 0 1px hsl(var(--border)), 0 1px 2px hsl(var(--shadow) / .05); }
 .sidebar-chat-row:has(.sidebar-chat-open:focus-visible) { box-shadow: inset 0 0 0 1.5px hsl(var(--ring)); }
-.sidebar-chat-open { display: flex; min-width: 0; flex: 1; align-items: center; gap: 6px; height: 28px; padding: 0 12px; font-size: 13px; text-align: left; color: inherit; outline: none; }
+.sidebar-chat-open { display: flex; min-width: 0; flex: 1; align-items: center; gap: 6px; height: var(--sidebar-chat-row-height); padding: 0 12px; font-size: 13px; text-align: left; color: inherit; outline: none; }
 .sidebar-chat-row[data-attention] .sidebar-chat-open { padding-right: 26px; }
 .sidebar-chat-row[data-active] .sidebar-chat-open { font-weight: 500; }
 /* Pointed at, the title's end fades under the menu button instead of being covered. */
 .sidebar-chat-title { min-width: 0; flex: 1; overflow: hidden; white-space: nowrap; text-overflow: ellipsis; mask-image: linear-gradient(to left, transparent var(--sidebar-title-cut), #000 calc(var(--sidebar-title-cut) + 16px)); transition: --sidebar-title-cut var(--dur-fast) var(--ease-out); }
-.sidebar-chat-task { order: -1; width: 12px; height: 12px; flex-shrink: 0; color: hsl(var(--muted-foreground)); }
+@media (prefers-reduced-motion: no-preference) {
+  .sidebar-project-group { overflow: clip; }
+  .sidebar-project-group:not([inert]) { interpolate-size: allow-keywords; height: auto; opacity: 1; transition: height var(--dur-base) var(--ease-out), opacity var(--dur-fast) var(--ease-out); }
+  @starting-style { .sidebar-project-group:not([inert]) { height: 0; opacity: 0; } }
+}
+.sidebar-project-header { position: relative; display: grid; grid-template-columns: minmax(0, 1fr) 24px; align-items: center; gap: 2px; padding-right: 4px; border-radius: var(--radius-inner); transition: background-color var(--dur-fast) var(--ease-out); }
+.sidebar-project-toggle { display: flex; min-width: 0; min-height: 28px; align-items: center; gap: 7px; padding: 0 4px 0 10px; border-radius: var(--radius-inner); color: hsl(var(--muted-foreground)); font-size: 13px; text-align: left; transition: color var(--dur-fast) var(--ease-out); }
+.sidebar-project-toggle:focus-visible { outline: 1px solid hsl(var(--ring)); outline-offset: -1px; }
+.sidebar-project-chevron { opacity: .85; transition: transform var(--dur-base) var(--ease-out); }
+.sidebar-project-toggle[aria-expanded="false"] .sidebar-project-chevron { transform: rotate(-90deg); }
+.sidebar-project-new { opacity: 0; pointer-events: none; transition: opacity var(--dur-fast) var(--ease-out), color var(--dur-fast) var(--ease-out), background-color var(--dur-fast) var(--ease-out), transform var(--dur-fast) var(--ease-out); }
+.sidebar-project-header:is(:has(:focus-visible), [data-creating]) .sidebar-project-new { opacity: 1; pointer-events: auto; }
+@media (hover: hover) {
+  .sidebar-project-header:hover { background: hsl(var(--accent)); }
+  .sidebar-project-header:hover .sidebar-project-toggle { color: hsl(var(--foreground)); }
+  .sidebar-project-header:hover .sidebar-project-new { opacity: 1; pointer-events: auto; }
+}
+.sidebar-project-children { margin-left: 15px; padding-left: 3px; border-left: 1px solid hsl(var(--border) / .8); }
+.sidebar-chat-group-scroll { --sidebar-visible-rows: 4; --sidebar-group-max-height: 28vh; max-height: min(calc(var(--sidebar-visible-rows) * (var(--sidebar-chat-row-height) + var(--sidebar-chat-row-gap)) - var(--sidebar-chat-row-gap)), var(--sidebar-group-max-height)); }
+.sidebar-chat-group-scroll[data-ordinary] { --sidebar-visible-rows: 8; --sidebar-group-max-height: 45vh; }
+.sidebar-chat-group-scroll[data-edges] { overscroll-behavior-y: contain; }
+:is(.sidebar-chats-scroll, .sidebar-chat-group-scroll):focus-visible { outline: 1px solid hsl(var(--ring)); outline-offset: -1px; border-radius: var(--radius-inner); }
+.conversation-workspace-options [role="option"] { padding-left: 10px; padding-right: 30px; }
+.conversation-workspace-options [role="option"] > span:first-child { left: auto; right: 10px; }
+.conversation-results { transition: opacity var(--dur-fast) var(--ease-out); }
+.conversation-results[data-changing] { opacity: .6; }
+@media (prefers-reduced-motion: reduce) {
+  .sidebar-project-header, .sidebar-project-toggle, .sidebar-project-chevron, .sidebar-project-new, .sidebar-chat-fold, .conversation-results { transition: none; }
+  .sidebar-chat-row { animation: none; }
+}
 .sidebar-chat-dot { position: absolute; top: 50%; right: 12px; width: 6px; height: 6px; margin-top: -3px; border-radius: 999px; opacity: 0; transition: opacity var(--dur-fast) var(--ease-out); }
 .sidebar-chat-dot[data-state] { opacity: 1; }
 .sidebar-chat-dot[data-state="working"], .sidebar-chat-dot[data-state="task"] { background: hsl(var(--primary)); animation: sidebar-dot-pulse var(--dur-loop) var(--ease-out) infinite; }
@@ -1965,20 +2039,32 @@ html:not(.dark) :is(.workspace-nav-link[aria-current="page"], .sidebar-chat-row[
 .sidebar-chat-dot[data-state="unread"] { background: hsl(var(--primary)); }
 .sidebar-chat-row[data-attention="unread"] .sidebar-chat-title { color: hsl(var(--foreground)); font-weight: 500; }
 @keyframes sidebar-dot-pulse { 0% { box-shadow: 0 0 0 0 hsl(var(--primary) / .35); } 70%, 100% { box-shadow: 0 0 0 5px hsl(var(--primary) / 0); } }
-.sidebar-chat-row:hover .sidebar-chat-dot, .sidebar-chat-row:focus-within .sidebar-chat-dot, .sidebar-chat-row:has(.sidebar-chat-actions[data-state="open"]) .sidebar-chat-dot { opacity: 0; }
+.sidebar-chat-row:hover .sidebar-chat-dot, .sidebar-chat-row:has(:focus-visible, .sidebar-chat-actions[data-state="open"]) .sidebar-chat-dot { opacity: 0; }
 .sidebar-chat-actions { position: absolute; top: 50%; right: 2px; width: 24px; height: 24px; translate: 0 -50%; border-radius: var(--radius-inner); color: hsl(var(--muted-foreground)); opacity: 0; transition: opacity var(--dur-fast) var(--ease-out), color var(--dur-fast) var(--ease-out), background-color var(--dur-fast) var(--ease-out); }
 .sidebar-chat-actions svg { width: 14px; height: 14px; }
 .sidebar-chat-actions:hover, .sidebar-chat-actions[data-state="open"] { color: hsl(var(--foreground)); background: hsl(var(--foreground) / .06); }
-.sidebar-chat-row:hover .sidebar-chat-actions, .sidebar-chat-row:focus-within .sidebar-chat-actions, .sidebar-chat-actions[data-state="open"] { opacity: 1; }
+.sidebar-chat-row:hover .sidebar-chat-actions, .sidebar-chat-row:has(:focus-visible) .sidebar-chat-actions, .sidebar-chat-actions[data-state="open"] { opacity: 1; }
 .sidebar-chat-rename { width: 100%; height: 28px; padding: 0 11px; border-radius: var(--radius-inner); font-size: 13px; color: hsl(var(--foreground)); background: hsl(var(--card)); box-shadow: 0 0 0 1px hsl(var(--ring) / .55), 0 0 0 3px hsl(var(--ring) / .12); outline: none; animation: content-in var(--dur-fast) var(--ease-out) both; }
 .sidebar-chat-empty { padding: 2px 12px; font-size: 12px; color: hsl(var(--muted-foreground) / .8); }
-.sidebar-chat-more { display: flex; min-height: 4px; align-items: center; gap: 6px; padding: 0 12px; font-size: 11px; color: hsl(var(--muted-foreground)); }
+.sidebar-chat-more { padding-inline: 8px; font-size: 11px; color: hsl(var(--muted-foreground)); }
+.sidebar-chat-more-button { display: inline-flex; min-height: 24px; align-items: center; gap: 5px; padding-inline: 4px; border-radius: var(--radius-inner); text-align: left; }
+.sidebar-chat-more-button[aria-disabled="true"] { cursor: progress; }
+.sidebar-page-indicator { display: grid; width: 12px; height: 12px; flex: none; place-items: center; }
+.sidebar-page-indicator > * { grid-area: 1 / 1; }
+.sidebar-page-spinner { opacity: 0; animation: overlay-in var(--dur-fast) var(--ease-out) var(--dur-fast) forwards; }
+.sidebar-page-indicator[data-loading] > svg { animation: overlay-out var(--dur-fast) var(--ease-out) var(--dur-fast) forwards; }
+@media (prefers-reduced-motion: reduce) {
+  .sidebar-page-spinner, .sidebar-page-spinner > svg, .sidebar-page-indicator[data-loading] > svg { animation: none; }
+  .sidebar-page-spinner { opacity: 1; }
+  .sidebar-page-indicator[data-loading] > svg { opacity: 0; }
+}
+.sidebar-chat-more-button:hover, .sidebar-chat-more-button:focus-visible { color: hsl(var(--foreground)); }
 .sidebar-chat-manage { display: inline-flex; align-self: flex-start; align-items: center; gap: 4px; padding: 6px 12px; border-radius: var(--radius-inner); font-size: 12px; color: hsl(var(--muted-foreground)); transition: color var(--dur-fast) var(--ease-out); }
 .sidebar-chat-manage > svg { opacity: .55; transition: opacity var(--dur-fast) var(--ease-out), transform var(--dur-base) var(--ease-out); }
 .sidebar-chat-manage:hover, .sidebar-chat-manage:focus-visible { color: hsl(var(--foreground)); }
 .sidebar-chat-manage:hover > svg, .sidebar-chat-manage:focus-visible > svg { opacity: 1; transform: translateX(2px); }
 .sidebar-chat-manage[aria-current="page"] { color: hsl(var(--foreground)); font-weight: 500; }
-@media (hover: none) { .sidebar-chat-actions { opacity: 1; } .sidebar-chat-dot { opacity: 0; } .sidebar-chat-row .sidebar-chat-open { padding-right: 30px; } }
+@media (hover: none) { .sidebar-chat-actions, .sidebar-project-new { opacity: 1; pointer-events: auto; } .sidebar-chat-dot { opacity: 0; } .sidebar-chat-row .sidebar-chat-open { padding-right: 30px; } }
 
 /* The composer's own controls, in one quiet row: attach, mode, model, approval
    rule and context ring sit close together, small and grey until pointed at. */
@@ -2001,19 +2087,33 @@ html:not(.dark) :is(.workspace-nav-link[aria-current="page"], .sidebar-chat-row[
 /* The image viewer: the picture alone over a dimmed window, its controls in one bar at the top. */
 .image-viewer-overlay { position: fixed; inset: 0; z-index: 60; background: hsl(0 0% 4% / .82); animation: overlay-in var(--dur-fast) var(--ease-out); }
 .image-viewer { position: fixed; inset: 0; z-index: 61; display: flex; flex-direction: column; outline: none; }
+.image-viewer-overlay[data-state="closed"] { animation: overlay-out var(--dur-fast) var(--ease-out) both; }
+.image-viewer[data-state="open"] { animation: image-viewer-in var(--dur-base) var(--ease-out) both; }
+@keyframes image-viewer-in { from { opacity: 0; scale: .985; } to { opacity: 1; scale: 1; } }
 .image-viewer-toolbar { display: flex; align-self: center; align-items: center; gap: 2px; margin-top: 12px; padding: 4px; border-radius: var(--radius-card); background: hsl(var(--popover) / .92); color: hsl(var(--popover-foreground)); box-shadow: 0 1px 2px hsl(0 0% 0% / .2), 0 0 0 1px hsl(var(--border) / .6); max-width: calc(100% - 32px); flex-wrap: wrap; justify-content: center; }
 .image-viewer-scale { min-width: 3.25rem; text-align: center; font-size: 12px; font-variant-numeric: tabular-nums; color: hsl(var(--muted-foreground)); }
 .image-viewer-stage { position: relative; flex: 1; min-height: 0; margin: 12px 16px 16px; overflow: hidden; touch-action: none; user-select: none; }
 .image-viewer-stage[data-movable] { cursor: grab; }
 .image-viewer-stage[data-dragging] { cursor: grabbing; }
 .image-viewer-picture { position: absolute; left: 50%; top: 50%; max-width: none; border-radius: 4px; }
-@media (prefers-reduced-motion: reduce) { .image-viewer-overlay { animation: none; } }
+@media (prefers-reduced-motion: reduce) { .image-viewer-overlay, .image-viewer-overlay[data-state="closed"], .image-viewer[data-state="open"] { animation: none; } }
 
 /* A picture being made holds the room the picture will take (square, as tall as it will be at most), so it lands in place. */
-.chat-picture-pending { display: flex; width: 100%; aspect-ratio: 1; max-height: 420px; align-items: center; justify-content: center; gap: 8px; border-radius: var(--radius-card); background: hsl(var(--muted) / .6); color: hsl(var(--muted-foreground)); font-size: 13px; }
-.chat-picture-actions-space { height: 2rem; }
-.chat-picture-actions { display: flex; flex-wrap: wrap; align-self: flex-end; justify-content: flex-end; max-width: 100%; gap: 6px; }
-.chat-picture-actions > button { min-width: 7rem; }
-.chat-picture-actions > button:not(:only-child) { flex: 1 0 max-content; }
+.chat-picture { --chat-picture-max-height: 420px; }
+.chat-picture-pending { display: flex; width: min(100%, var(--chat-picture-max-height)); aspect-ratio: 1; align-items: center; justify-content: center; gap: 8px; border-radius: var(--radius-card); background: hsl(var(--muted) / .6); color: hsl(var(--muted-foreground)); font-size: 13px; }
+.chat-picture-frame { position: relative; width: min(100%, calc(var(--chat-picture-max-height) * var(--chat-picture-ratio))); }
+.chat-picture-frame > [data-chat-image-preview] { aspect-ratio: var(--chat-picture-ratio); }
+.chat-picture-actions { position: absolute; bottom: 8px; right: 8px; z-index: 2; display: inline-flex; align-items: center; gap: 2px; padding: 3px; border-radius: var(--radius-control); background: hsl(var(--popover) / .84); color: hsl(var(--popover-foreground)); box-shadow: 0 0 0 1px hsl(var(--border) / .75), 0 6px 20px -6px hsl(var(--shadow) / .38); backdrop-filter: blur(12px) saturate(1.3); opacity: 0; transform: translateY(2px); transition: opacity var(--dur-fast) var(--ease-out), transform var(--dur-fast) var(--ease-out); }
+.chat-picture-frame:hover .chat-picture-actions, .chat-picture-frame:has(:focus-visible) .chat-picture-actions { opacity: 1; transform: none; }
+.chat-picture-action { width: 28px; height: 28px; border-radius: var(--radius-inner); color: hsl(var(--popover-foreground)); }
+.chat-picture-action svg { width: 14px; height: 14px; }
+.chat-picture-action:hover { background: hsl(var(--foreground) / .08); }
 .chat-picture-image { animation: overlay-in var(--dur-base) var(--ease-out); }
-@media (prefers-reduced-motion: reduce) { .chat-picture-image { animation: none; } }
+@media (hover: none) { .chat-picture-actions { opacity: 1; transform: none; } }
+@media (prefers-reduced-motion: reduce) { .chat-picture-image, .chat-jump-latest, .chat-jump-latest[data-state="closing"], .chat-user-editor, .copy-confirm-icon, .page-notice { animation: none; } .chat-picture-actions, .answer-fold-body[data-animating] { transition: none; transform: none; } }
+
+/* Structured inline notice banner shared across non-chat workspace pages. */
+.page-notice { display: flex; align-items: flex-start; gap: 10px; padding: 10px 14px; border-radius: var(--radius-control); font-size: 13px; line-height: 1.55; color: hsl(var(--foreground)); background: hsl(var(--field) / .7); box-shadow: inset 0 0 0 1px hsl(var(--border)); animation: row-in var(--dur-base) var(--ease-out) both; }
+.page-notice > svg { width: 15px; height: 15px; margin-top: 2px; flex-shrink: 0; color: hsl(var(--muted-foreground)); }
+.page-notice[data-tone="warning"] { color: hsl(var(--warning)); background: hsl(var(--warning) / .08); box-shadow: inset 0 0 0 1px hsl(var(--warning) / .24); }
+.page-notice[data-tone="warning"] > svg { color: hsl(var(--warning)); }

@@ -8,6 +8,7 @@ import { currentToolId } from "@/tools/legacy-names";
 import { documentSourceSchema, type DocumentSource } from "@/lib/documents/types";
 import { contextReportSchema, type ContextReport } from "@/lib/chat/context-report";
 import { modelRefSchema, type ModelRef } from "@/lib/models/preferences-schema";
+import { isTerminalOutputTool, stripLegacyTerminalFields } from "@/lib/terminal/model-output";
 
 export type PersistedFilePart = {
   url: string;
@@ -23,9 +24,12 @@ export type PersistedUserMessagePayload = {
   files: PersistedFilePart[];
   /** What the user chose in the composer for this message. */
   invocation?: MessageInvocation;
+  resumeRunId?: string;
   /** RiA wrote it, as an automatic notice; see messageNoticeSchema. */
   notice?: MessageNotice;
 };
+
+export const resumeRunIdSchema = z.string().regex(/^[a-zA-Z0-9_-]{1,128}$/);
 
 export type PersistedAssistantToolItem = {
   title?: string;
@@ -118,6 +122,7 @@ export function getLatestUserMessage(messages: UIMessage[]): {
   text: string;
   files: PersistedFilePart[];
   invocation: MessageInvocation | null;
+  resumeRunId?: string;
   notice: MessageNotice | null;
 } | null {
   const userMessages = messages.filter((message) => message.role === "user");
@@ -134,7 +139,9 @@ export function getLatestUserMessage(messages: UIMessage[]): {
     }));
 
   if (!text && files.length === 0) return null;
-  return { id: latest.id, text, files, invocation: readMessageInvocation(latest.metadata), notice: readMessageNotice(latest.metadata) };
+  const resumeRunId = resumeRunIdSchema.safeParse((latest.metadata as { resumeRunId?: unknown } | undefined)?.resumeRunId).data;
+  return { id: latest.id, text, files, invocation: readMessageInvocation(latest.metadata), notice: readMessageNotice(latest.metadata),
+    ...(resumeRunId ? { resumeRunId } : {}) };
 }
 
 export function encodePersistedUserMessage(payload: PersistedUserMessagePayload): string {
@@ -161,11 +168,13 @@ export function decodePersistedUserMessage(content: string): PersistedUserMessag
 
     const invocation = messageInvocationSchema.safeParse(parsed.invocation);
     const notice = messageNoticeSchema.safeParse(parsed.notice);
+    const resumeRunId = resumeRunIdSchema.safeParse(parsed.resumeRunId).data;
     return {
       type: "user-message",
       text: parsed.text,
       ...(invocation.success ? { invocation: invocation.data } : {}),
       ...(notice.success ? { notice: notice.data } : {}),
+      ...(resumeRunId ? { resumeRunId } : {}),
       files: validFiles.map((file) => ({
         url: file.url,
         mediaType: file.mediaType,
@@ -244,22 +253,26 @@ export function decodePersistedAssistantToolMessage(
           typeof tool.state === "string" &&
           tool.state.length > 0,
       )
-      .map((tool) => ({
-        ...(typeof tool.title === "string" ? { title: tool.title.slice(0, 500) } : {}),
-        toolName: currentToolId(tool.toolName),
-        toolCallId: tool.toolCallId,
-        state: tool.state,
-        ...(tool.input !== undefined ? { input: tool.input } : {}),
-        ...(tool.output !== undefined ? { output: tool.output } : {}),
-        ...(typeof tool.errorText === "string" ? { errorText: tool.errorText } : {}),
-        ...(tool.approval && typeof tool.approval.id === "string" ? {
-          approval: {
-            id: tool.approval.id,
-            ...(typeof tool.approval.approved === "boolean" ? { approved: tool.approval.approved } : {}),
-            ...(typeof tool.approval.reason === "string" ? { reason: tool.approval.reason } : {}),
-          },
-        } : {}),
-      }));
+      .map((tool) => {
+        const toolName = currentToolId(tool.toolName);
+        const output = isTerminalOutputTool(toolName) ? stripLegacyTerminalFields(tool.output) : tool.output;
+        return {
+          ...(typeof tool.title === "string" ? { title: tool.title.slice(0, 500) } : {}),
+          toolName,
+          toolCallId: tool.toolCallId,
+          state: tool.state,
+          ...(tool.input !== undefined ? { input: tool.input } : {}),
+          ...(output !== undefined ? { output } : {}),
+          ...(typeof tool.errorText === "string" ? { errorText: tool.errorText } : {}),
+          ...(tool.approval && typeof tool.approval.id === "string" ? {
+            approval: {
+              id: tool.approval.id,
+              ...(typeof tool.approval.approved === "boolean" ? { approved: tool.approval.approved } : {}),
+              ...(typeof tool.approval.reason === "string" ? { reason: tool.approval.reason } : {}),
+            },
+          } : {}),
+        };
+      });
 
     const answeredBy = modelRefSchema.safeParse(parsed.answeredBy);
     return {

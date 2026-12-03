@@ -1,5 +1,7 @@
 import { constants } from "node:fs";
-import { copyFile, link, rm } from "node:fs/promises";
+import { copyFile, link, lstat, rm } from "node:fs/promises";
+import path from "node:path";
+import { moveWindowsFileWithoutReplacement } from "./windows-file-security";
 
 /*
  * Writes RiA makes to workspace files: the file tool's edits and undo/redo.
@@ -31,15 +33,24 @@ const isExists = (error: unknown) => (error as NodeJS.ErrnoException).code === "
 /**
  * Gives a finished temporary file its final name only if nothing has that
  * name yet, in one step: a file created there in the meantime is never
- * replaced. A hard link is tried first; where the drive has none (FAT, some
- * network shares) an exclusive copy does the same. The temporary name is
- * removed once the file is in place.
+ * replaced. A hard link is tried first, with an exclusive copy as the ordinary
+ * fallback. Metadata-sensitive Windows siblings can use an exclusive move
+ * instead. The temporary name is removed once the file is in place.
  */
-export async function placeNewFile(temporary: string, target: string) {
+export async function placeNewFile(temporary: string, target: string, { allowCopy = true } = {}) {
   try {
     await link(temporary, target);
   } catch (error) {
     if (isExists(error)) throw new TargetExists(target);
+    if (!allowCopy) {
+      if (process.platform !== "win32" || path.dirname(temporary) !== path.dirname(target)) throw error;
+      try { await moveWindowsFileWithoutReplacement(temporary, target); }
+      catch (moveError) {
+        if (await lstat(target).then(() => true, () => false)) throw new TargetExists(target);
+        throw moveError;
+      }
+      return;
+    }
     try { await copyFile(temporary, target, constants.COPYFILE_EXCL); } catch (copyError) {
       if (isExists(copyError)) throw new TargetExists(target);
       throw copyError;

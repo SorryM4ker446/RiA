@@ -1,0 +1,110 @@
+import { execFile } from "node:child_process";
+import path from "node:path";
+import { promisify } from "node:util";
+
+const exec = promisify(execFile);
+const standardNames = "PATH PATHEXT JAVA_HOME JDK_HOME DOTNET_ROOT GOROOT GOPATH GOBIN CARGO_HOME RUSTUP_HOME RUSTUP_TOOLCHAIN NVM_HOME NVM_SYMLINK VOLTA_HOME PYENV_ROOT PYENV_HOME VIRTUAL_ENV CONDA_PREFIX INCLUDE LIB LIBPATH VCINSTALLDIR VCTOOLSINSTALLDIR WINDOWSSDKDIR WINDOWSSDKVERSION".split(" ");
+const credentialName = /KEY|TOKEN|SECRET|PASSWORD|PASSWD|(?:^|_)PWD(?:$|_)|CREDENTIAL|AUTHORIZATION|COOKIE|DATABASE|CONNECTION_STRING|PRIVATE|SESSION/i;
+const reservedName = /^(?:RIA_|APP_RUNTIME$|APP_ORIGIN$|OUTBOUND_PROXY_URL$|DESKTOP_|ELECTRON_|NEXT_|OPENROUTER_|OPENAI_|DEEPSEEK_|NODE_|NPM_CONFIG_|GIT_CONFIG|GIT_SSH|RUSTC_WRAPPER$|BASH_ENV$|PYTHONSTARTUP$|PSMODULEPATH$|COMSPEC$|SYSTEMROOT$|SYSTEMDRIVE$|WINDIR$|HOME$|USERPROFILE$|APPDATA$|LOCALAPPDATA$|TEMP$|TMP$|PYTHONPATH$|PYTHONHOME$)/i;
+type RegistryValue = { value: string; expandable: boolean };
+type Configured = Record<string, { user: RegistryValue | null; machine: RegistryValue | null }>;
+
+async function configuredEnvironment(shell: string, launch: NodeJS.ProcessEnv, signal?: AbortSignal): Promise<Configured> {
+  const script = String.raw`
+$ErrorActionPreference = 'Stop'
+$selected = @{}
+$machine = [Microsoft.Win32.Registry]::LocalMachine.OpenSubKey('SYSTEM\CurrentControlSet\Control\Session Manager\Environment')
+$user = [Microsoft.Win32.Registry]::CurrentUser.OpenSubKey('Environment')
+function Encode-Value($key, $name) {
+  if ($null -eq $key) { return '-' }
+  $value = $key.GetValue($name, $null, [Microsoft.Win32.RegistryValueOptions]::DoNotExpandEnvironmentNames)
+  if ($value -isnot [string]) { return '-' }
+  $prefix = if ($key.GetValueKind($name) -eq [Microsoft.Win32.RegistryValueKind]::ExpandString) { 'e' } else { 's' }
+  return $prefix + [Convert]::ToBase64String([Text.Encoding]::UTF8.GetBytes($value))
+}
+try {
+  foreach ($key in @($machine, $user)) {
+    if ($null -eq $key) { continue }
+    foreach ($name in $key.GetValueNames()) {
+      if ($name -match '^[a-z_][a-z0-9_]{0,79}$' -and $name -notmatch '${credentialName.source}' -and $name -notmatch '${reservedName.source}') {
+        $selected[$name] = $true
+      }
+    }
+  }
+  foreach ($name in $selected.Keys) {
+    [Console]::WriteLine(('{0}|{1}|{2}' -f $name.ToUpperInvariant(), (Encode-Value $user $name), (Encode-Value $machine $name)))
+  }
+} finally {
+  if ($null -ne $user) { $user.Close() }
+  if ($null -ne $machine) { $machine.Close() }
+}
+`;
+  const { stdout } = await exec(shell, ["-NoLogo", "-NoProfile", "-NonInteractive", "-EncodedCommand", Buffer.from(script, "utf16le").toString("base64")],
+    { env: launch, windowsHide: true, signal, timeout: 4_000, maxBuffer: 1_000_000 });
+  // All records are ASCII. The marker distinguishes an unset value from an empty one.
+  const decode = (value: string): RegistryValue | null => value === "-" ? null :
+    { value: Buffer.from(value.slice(1), "base64").toString("utf8"), expandable: value.startsWith("e") };
+  return Object.fromEntries(stdout.trimEnd().split(/\r?\n/).filter(Boolean).map(line => {
+    const [name, user, machine] = line.split("|");
+    return [name, { user: decode(user), machine: decode(machine) }];
+  }));
+}
+
+const pathEntries = (value: string | null | undefined) => (value ?? "").split(";")
+  .map(entry => entry.trim().replace(/^"|"$/g, "")).filter(entry => /^[a-z]:[\\/]/i.test(entry));
+const pathKey = (entry: string) => path.win32.normalize(entry).replace(/\\+$/, "").toLowerCase();
+const mergePaths = (...lists: string[][]) => [...new Map(lists.flat().map(entry => [pathKey(entry), entry])).values()];
+export function mergeConfiguredTerminalEnvironment(launch: Readonly<Record<string, string | undefined>>, configured: Configured) {
+  const inherited = Object.fromEntries(Object.entries(launch).map(([key, value]) => [key.toUpperCase(), value])) as NodeJS.ProcessEnv;
+  const env = { ...inherited };
+  const selected = (name: string) => configured[name]?.user ?? configured[name]?.machine;
+  const usesLaunch = (name: string) => standardNames.includes(name) && inherited[name] !== undefined;
+  function expand(name: string, setting: RegistryValue | null | undefined) {
+    let substitutions = 128;
+    const active = new Set<string>([name]);
+    function resolve(entry: RegistryValue): string {
+      if (!entry.expandable) return entry.value;
+      let output = "", end = 0;
+      for (const match of entry.value.matchAll(/%([a-z_][a-z0-9_()]{0,79})%/gi)) {
+        if (--substitutions < 0) return entry.value;
+        const reference = match[1].toUpperCase();
+        let value = inherited[reference] ?? match[0];
+        if (!active.has(reference) && !usesLaunch(reference) && !credentialName.test(reference) && !reservedName.test(reference)) {
+          const dependency = selected(reference);
+          if (dependency) {
+            active.add(reference);
+            value = resolve(dependency);
+            active.delete(reference);
+          }
+        }
+        output += entry.value.slice(end, match.index) + value;
+        if (output.length > 32_767) return entry.value;
+        end = match.index + match[0].length;
+      }
+      const tail = entry.value.slice(end);
+      return output.length + tail.length <= 32_767 ? output + tail : entry.value;
+    }
+    return setting ? resolve(setting) : undefined;
+  }
+  for (const [name, setting] of Object.entries(configured)) {
+    // User-only settings can resolve references without becoming ambient variables.
+    if (name === "PATH" || (!setting.machine && !standardNames.includes(name)) || usesLaunch(name)) continue;
+    const value = expand(name, setting.user ?? setting.machine);
+    if (value !== undefined) env[name] = value;
+  }
+  const persisted = mergePaths(pathEntries(expand("PATH", configured.PATH?.machine)), pathEntries(expand("PATH", configured.PATH?.user)));
+  const search = mergePaths(pathEntries(inherited.PATH), persisted);
+  return { env, search };
+}
+
+/** Windows settings are inherited independently of the command and working directory. */
+export async function resolveTerminalEnvironment(shell: string, launch: NodeJS.ProcessEnv, signal?: AbortSignal) {
+  signal?.throwIfAborted();
+  const configured = await configuredEnvironment(shell, launch, signal).catch(() => {
+    signal?.throwIfAborted();
+    return {} as Configured;
+  });
+  const { env, search } = mergeConfiguredTerminalEnvironment(launch, configured);
+  if (search.length) env.PATH = search.join(";");
+  return env;
+}

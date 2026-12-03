@@ -36,7 +36,7 @@ export const terminalInputSchema = z.strictObject({
   autoReview: autoReviewSchema.optional(),
 });
 export type TerminalInput = z.infer<typeof terminalInputSchema>;
-const fileVersionSchema = z.object({ bytes: z.number().nonnegative(), lines: z.number().int().nonnegative().optional() });
+const fileVersionSchema = z.object({ bytes: z.number().nonnegative(), lines: z.number().int().nonnegative().optional(), hash: z.string().optional() });
 export const terminalFileChangeSchema = z.object({
   path: z.string().min(1).max(4000),
   kind: z.enum(["created", "modified", "deleted"]),

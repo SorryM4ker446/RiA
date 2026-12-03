@@ -1,6 +1,6 @@
 # Desktop terminal tool
 
-RiA provides one general terminal tool, `runTerminalCommand`, for non-interactive Windows PowerShell commands. It replaces the separate directory-listing, file-reading and new-file tools. The model receives the ID and canonical path of the conversation's selected workspace and chooses commands for the user request. File creation, reading, editing, search, copying, moving, renaming, deletion and installed development tools are examples, not an operation allowlist.
+RiA provides `runTerminalCommand` for non-interactive Windows PowerShell and dedicated tools for reading and editing project text. The model receives the ID and canonical path of the conversation's primary workspace and chooses tools for the request. PowerShell supports file operations and installed development tools subject to the conversation's approval rule and the Windows user's permissions.
 It uses the same tool registry, assistant tool restrictions, approval workflow
 and execution records as other chat tools. It is unavailable in the web runtime.
 
@@ -84,12 +84,9 @@ from the user's messages, or cannot be told. A reply that is not one of those tw
 answers, or a failed call, waits for the user; Auto can only save an approval,
 never remove one.
 
-Commands that only read skip the review: every step of the command (split at `;`,
-`|` and line breaks) starts with a reading cmdlet such as `Get-ChildItem`,
-`Get-Content`, `Select-String`, `Test-Path` or `Get-Command`, or with `git status`,
-`log`, `diff`, `show`, `rev-parse`, `ls-files`, `blame`, `shortlog` or `describe`,
-and the command has no script block, subexpression, variable, call operator,
-redirection or encoded command.
+Auto reviews terminal commands that read files too. For exact text, the assistant
+can use the scoped `readProjectFile` tool without sending a shell command for
+approval. File reads outside the workspace use their own approval flow.
 
 Reviews are kept few and short. The calls the model makes in one step are reviewed
 together in one model call, with a verdict for each. A turn has at most one review
@@ -160,16 +157,16 @@ holds the choice. The choice is stored with the conversation
 next message. It cannot change while a reply is generating, and sending waits
 for a switch in progress.
 
-The terminal and project-file tools are told only the selected workspace, never
-other granted folders. Every request also restates the current workspace to the
-model with the latest user message, noting that earlier tool calls in other
-folders are history after a switch. Without a selection the model is told no
-workspace is selected and that the user must choose one.
+The selected workspace supplies project instructions and the folder for commands
+and project-file operations. Every request restates it to the model
+with the latest user message. Earlier tool calls in other folders are historical
+evidence after a switch. Without a selection, the model asks the user to choose a workspace.
 
-Execution reads the conversation's workspace when each folder tool call runs. A
-call for any other folder is refused without asking for approval, and an
-approval given before a switch is refused rather than running in the previous
-folder; the model is told to retry in the current workspace. Withdrawing a grant
+Execution checks the selected workspace before preparing an edit or command and
+again before running it. An approval stays bound to its original directory, grant
+revision and command or diff. If the folder falls out of scope, the action is
+refused before the approval is claimed. Choose the folder again or reject the
+pending action and send a fresh request. Withdrawing a grant
 clears it as the workspace of every conversation that selected it. Like grants,
 the selection is machine-local: workspace backups omit it and conversations
 restored from a backup have none. Conversations from before this change start
@@ -181,18 +178,25 @@ Granting a folder is what lets commands run in it; choosing it as a conversation
 workspace is what lets that conversation use it, and the conversation's approval
 rule decides what waits for you. Commands run as the current Windows user. The working directory is **not a filesystem or network sandbox**;
 a command can access files outside it or start programs. There is no file-extension or fixed-operation allowlist for PowerShell. Do not put credentials into commands.
-The child receives an allowlist of OS environment variables, excluding RiA's
-API keys, database configuration and local service credentials. This does not
-prevent a command from reading files or other resources available to the user.
+The terminal prepares an environment at each command launch. It keeps the
+inherited `PATH` order and appends Windows system and user paths that are missing
+from it. PowerShell resolves executables through its normal lookup rules. Use an
+explicit executable path such as `& './.venv/Scripts/python.exe'`, or activate a
+project environment in the same command that uses it. Each call starts a fresh
+shell, and a running background command keeps the environment it started with.
 
-Executable discovery inherits `PATH`/`PATHEXT`, together with development-tool
-locations such as `GOROOT`, `GOPATH`, `NODE_PATH`, NVM, Python and virtual-environment
-paths, Java, .NET and Rust locations. Installed `python`, `go`, `node`, package
-managers and other commands can be discovered with `Get-Command` or `where.exe`.
-RiA does not install missing runtimes automatically. Restart RiA after changing
-system environment variables so its inherited environment reflects those changes.
-The service's `NODE_ENV=production`, `NODE_OPTIONS` and Electron Node-mode flags
-are not imposed on developer commands.
+RiA reads eligible Windows system variables and standard runtime settings at
+each launch. A Windows user setting takes priority over the matching system
+value. For standard runtime settings, values already in the launch environment,
+including an active virtual environment or MSVC `INCLUDE`, `LIB` and `LIBPATH`,
+take priority. RiA expands references in expandable registry values and keeps
+plain registry strings literal. Set project-specific variables explicitly in
+the command or use the project's own initialization script.
+
+Variable values go directly to the command process. RiA service configuration,
+provider credentials and variables with sensitive names are
+excluded. A command can still read resources available to the Windows user and
+anything it explicitly prints becomes terminal output.
 
 Each command starts a fresh Windows PowerShell process without a profile or
 interactive input. Shell variables and current-directory changes do not persist
@@ -219,6 +223,11 @@ cancelled or permission is revoked. New execution stages have no step-count,
 failure-count or aggregate duration cap (see [Execution history](execution-history.md)
 for retries). There is no cap on how many commands run at once, background ones
 included.
+
+Each new command gets its own terminal session, including commands issued after
+stopping an answer and continuing the task. Terminal call arguments replayed to
+the model omit their saved approval binding. When the user approves a pending
+command, RiA executes it once using the original binding.
 
 ### Background commands
 
@@ -251,29 +260,32 @@ the capture. Compared with a real model on a test log whose one failure sat in t
 16 KiB found the failure every time with about a quarter of the input, while 64 KiB hid the
 gap and the model reported no failure. Earlier results are replayed to the model the same way.
 
-A zero exit code records that the process exited normally. For a completed command whose
-model-facing output had gaps, RiA checks whether the preview already contains a recognized
-test or build success summary at its end. A later explicit verification can also establish
-the result after abbreviated output from earlier commands. If the preview lacks that evidence,
-RiA requires a recognized outcome and coverage of the finalized log from both non-empty streams.
-Filtered searches are useful leads and an empty result leaves the outcome unverified.
-When the evidence is insufficient, the answer says so and the run does not record success.
-Retrieved diagnostic matches can still appear beside that status. Commands with custom
-output can remain unverified even after a complete read if their output has no recognized outcome.
-Codex's execution result keeps the process status separate from bounded output. Claude Code
-exposes a `Stop` hook for projects that want a completion check. RiA applies its evidence
-check in the chat stream and reports what it could verify within the current turn.
-[Codex execution result](https://github.com/openai/codex/blob/main/codex-rs/core/src/tools/context.rs) · [Claude Code Stop hooks](https://code.claude.com/docs/en/hooks#stop-decision-control)
+Process status and exit code record how each command ended. The model interprets the
+command and its captured stdout and stderr in the scope of the user's request. A zero
+exit code can accompany a reported failure, and a failure-looking line can be a quoted
+report. If the preview leaves out evidence needed for a conclusion, the model can read
+the relevant log tail or line range. It can also verify a produced artifact directly
+with its file tools and describe any uncertainty that remains.
+
+For long logs, `diagnostics: true` locates candidate diagnostic and summary lines using
+the same original line numbers as an unfiltered read. Use the surrounding source lines
+to establish whether a match is relevant. Filtering can miss important lines.
+Both live and historical tool results preserve the process status and log reference.
+Historical excerpts identify themselves as partial and retain selected raw lines.
+
+RiA follows the pattern of providing bounded output alongside process state and making
+the rest available on demand.
+[Codex execution output](https://github.com/openai/codex/blob/main/codex-rs/core/src/tools/context.rs) · [Claude Code output limits](https://code.claude.com/docs/en/tools-reference#output-limits)
 
 When output exceeds what the model is sent (16 KiB), its complete stdout and stderr are also saved as
 a terminal log in the cache folder (`terminal-logs/<command id>`, beside the local database unless a cache folder was chosen; see [Data and cache location](data-location.md)), and the
 result carries a `log` reference with byte counts and `complete`. The
-`readTerminalLog` tool, available wherever `runTerminalCommand` is, reads a log
-by 1-based line range (up to 400 lines and 48 KiB per call, continuing at
-`nextLine`) or lists matching lines for a case-insensitive search (as many as
-`lineCount` asks for, at most 50, with `nextLine` at the next match). History
-records and summaries keep the reference, so later steps and requests can read
-the omitted middle. Logs are bounded to 64 MiB per command and 512 MiB in total;
+`readTerminalLog` tool, available wherever `runTerminalCommand` is, reads a 1-based
+line range or, with `tail: true`, the last saved lines. Both reads return up to 400 lines
+and 48 KiB per call. Case-insensitive searches and diagnostic lookups return up to 50 matching lines. Page and
+filtered reads continue at `nextLine` when present. Saved tool results and
+their historical excerpts carry the reference so a later turn can recover it
+from conversation history and read the omitted middle. Logs are bounded to 64 MiB per command and 512 MiB in total;
 beyond either, or on a write failure such as a full disk, a log is marked
 incomplete and the command result is unaffected. Reading requires the folder to
 still be granted. A folder's logs are deleted when its permission is
@@ -293,8 +305,13 @@ This is process cleanup, not a security sandbox; processes created indirectly by
 external services are outside that ordinary descendant relationship.
 
 Live session records are process-local, limited to 24 and retained for up to
-30 minutes after completion. After restart the chat's persisted result remains
-readable; interrupted commands never resume automatically. Restoring a portable
+30 minutes after completion. A finished terminal step's execution record
+keeps its process status, numeric exit code and saved log reference so a resumed
+turn can use them even if the reply was interrupted before it was saved.
+After restart, RiA can also recover the final result of a background command
+from its durable record, including when it ended after the chat turn. A launch
+without a saved result has an unknown outcome. Use **Continue this execution** in [execution records](execution-history.md#chat-tool-details)
+to resume the original task after other turns. Restoring a portable
 backup revokes directory permissions, including terminal permission, so old
 approvals cannot execute against restored grants.
 
@@ -339,14 +356,44 @@ are refused with a pointer to the terminal. Rename, move, delete and running
 programs stay with `runTerminalCommand`. Exact edits appear in the files-changed
 summary and execution records with their diff.
 
+### Files outside the workspace
+
+When a task needs an existing local UTF-8 file outside its workspace, describe it
+in the chat, for example “Add the date to the title of the meeting notes on my
+Desktop.” RiA can search by filename in Desktop, Documents, Downloads or a local
+directory named by its exact path. The search looks only at directory entries and
+returns matching names and paths. When several files match, choose which one to
+use. If the scope is too large, give a more specific filename or location.
+
+You can also paste the absolute path or use **Choose a local file path** in the
+desktop composer to put that path in your draft. The task uses `readExternalProjectFile`
+to ask to read the file and `editExternalProjectFile` to ask to apply a specific
+diff. Both use the chat approval card, including in Full Access mode. Read
+approval applies to the displayed file version and the edit approval shows the
+full path and diff. After the decision, RiA continues the same task.
+
+RiA matches the decision to the conversation, tool call, workspace permission
+and file version. A pending request can be resumed after refreshing or restarting
+the app. If the file or workspace changes, reject the stale request and review a
+fresh one. External edits and their undo and redo respect the file's read-only
+attribute. When replacing an existing Windows file, RiA preserves its owner,
+group, access rules, mandatory integrity label and named data streams. If it
+cannot verify that the replacement preserves them, it leaves the edit unapplied.
+If recording the change fails after publication and the file has changed again,
+RiA leaves the latest file in place and retains the prior copy beside it.
+The files-changed list shows the external label and parent directory.
+Undo and redo also check the recorded content version. This workflow covers existing
+files individually. It keeps the selected workspace and its project instructions
+for the task. PowerShell continues to use the authority of the Windows user.
+
 ## Files changed by a reply
 
-After the assistant finishes, **Recently edited files** appears below its reply when
-terminal results contain detected changes. Each row shows a relative path,
-created/modified/deleted status and a line-count or size summary. These are
-filesystem observations rather than a model-generated description of intent.
-Repeated edits in the reply are merged; creating then deleting a file leaves no
-net row. Three compact rows are shown initially, with an expand control for longer lists.
+After the assistant finishes, **Recently edited files** lists writes recorded by
+the file tools. When the reply also includes differences observed during a
+terminal command, the card is titled **File changes**. Each row shows a relative
+path, created/modified/deleted status and a line-count or size summary. Repeated
+changes in the reply are merged; creating then deleting a file leaves no net row.
+Three compact rows are shown initially, with an expand control for longer lists.
 Approval pauses and active generation do not display a completed change card.
 
 Each terminal command compares working-directory snapshots before and after
@@ -368,15 +415,16 @@ most 100 change rows are shown per command.
 These are observation budgets, not command input or execution restrictions.
 Interrupted, unreadable or truncated observations are explicitly labeled as
 partial. Partial walks do not treat an unobserved file as proof of absence.
-Concurrent external edits may be observed during the same window; the card is
-not a forensic audit of every file touched. Changes outside the working directory
-are not claimed. Revoking permission prevents a new post-command observation.
+Concurrent manual edits or writes from other programs can appear in the same window.
+The snapshots supply observations for the card and preserve no file contents for undo.
+Observation covers the working directory. Revoking permission prevents a new
+post-command observation.
 
 ### Undoing a reply's file changes
 
-Undo puts a file the reply changed back as it was before the reply: earlier content
-restored, a file the reply created deleted, a file it deleted written again. Every
-undo can be redone, so none of it asks for confirmation beyond choosing the files:
+Undo restores the contents replaced by a file tool or removes a file it created.
+A recorded undo can be redone while its version is still available. The card offers
+these actions for eligible checkpoint records:
 
 - **Undo changes** at the top of the card opens a list of the reply's files, checked
   against the files as they are now. Every file that can be undone is ticked; untick
@@ -389,9 +437,7 @@ undo can be redone, so none of it asks for confirmation beyond choosing the file
   once nothing is left to undo. The card shows how many files are undone, and keeps
   showing it after a reload.
 
-A rename shows as a deleted and a created file; the two are marked as one rename and
-are undone and redone together, since one alone would leave both names or neither. A
-file that changed again since the reply (by you, another program or a later reply) is
+A file that changed again since the reply (by you, another program or a later reply) is
 left alone, and its row says so; so is one whose earlier content was not kept, with
 the reason. Redo likewise leaves a file that changed after the undo. Before an undo
 replaces or deletes a file it keeps what the file held (up to 64 MiB), which is what
@@ -411,38 +457,22 @@ over. The moved-aside file is removed only once the change is recorded; a change
 cannot be recorded is taken back. RiA's own writes to one file take turns
 (`src/lib/local-files/file-writes.ts`): an undo and an `editProjectFile` edit of the
 same file never interleave, and the edit's own hash check refuses an edit planned
-against content an undo replaced. Content restored from git is written to a new
-temporary file, and the restore settles only after git has exited and the file is
-closed; a failed write stops git, and only a file the restore created is removed.
+against content an undo replaced.
 
-What makes this possible is a checkpoint per changed file, recorded for edits made
-with `editProjectFile` and for changes a command made in a conversation. The content
-before the change is kept by its SHA-256 in `checkpoints/blobs/` in the cache folder (beside the database unless one was chosen),
-once however many files or replies share it; the `file_checkpoints` table
-(`20261119100000_file_checkpoints`) names the hashes, the folder and the run. For
-commands the content comes from the walk before the command, which makes each file
-recoverable as it was first seen and again whenever it changes:
-
-- **Git.** In a git repository (the workspace or a folder inside one), a file whose
-  bytes are exactly its blob in the index needs no copy, whatever its size: undo
-  takes it back from git (`git cat-file`) and checks it against the recorded SHA-256.
-  Git is used only if it is installed; a blob git no longer has falls back to a copy,
-  if there is one.
-- **Copies.** Other files up to 64 MiB are copied, gzip-compressed when a sample shows
-  that saves space (media and archives are stored as they are).
-- **Not copied.** Files git ignores and larger than 1 MiB (build output, caches; a
-  small ignored file such as `.env` is still copied), files over 64 MiB that git does
-  not hold, files the walk did not reach in time, and new files once the store is
-  full. Their changes are listed as not undoable, with the reason.
+Both `editProjectFile` and `editExternalProjectFile` record which version they
+replaced. Earlier contents up to 64 MiB are kept by SHA-256 in `checkpoints/blobs/`
+in the cache folder (beside the database unless one was chosen). Identical content
+is stored once; it is compressed when that saves space. Records in
+`file_checkpoints` name the hashes, the folder and the run. Existing terminal-
+snapshot checkpoints are excluded from new undos. Already completed undos remain
+eligible for redo using their saved contents and the same version checks.
 
 Checkpoints are kept for 14 days. The store holds up to 2 GiB unless changed in
 **Settings → Workspace permissions → Undo storage limit** (1, 2, 5, 10 or 20 GB),
-which also shows how much it holds. When the store is full, new files are not
-copied: each is noted once and not read again until room opens up, so a full store
-does not keep reading, copying and dropping. Content an undo needs is always written.
-Past the limit, copies kept only in case a file changes later go first, then the
-content needed by the oldest changes, which become not undoable. A lower limit is
-applied at once. Content that no checkpoint or remembered folder needs is removed at
+which also shows how much it holds. Past the limit, unreferenced copies go first,
+followed by the oldest retained versions. Checkpoints whose required content was
+removed are shown as unavailable. A lower limit is
+applied at once. Content that no checkpoint needs is removed at
 start-up and shortly after new checkpoints. Revoking a folder removes its
 checkpoints. Deleting a conversation removes its checkpoints with it. Checkpoints
 are not part of backups. The new tables (`file_checkpoints`, `checkpoint_preferences`)

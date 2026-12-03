@@ -1,3 +1,4 @@
+import { createHash } from "node:crypto";
 import { fetch as undiciFetch, MockAgent, setGlobalDispatcher } from "undici";
 import { registryFixtureEntries } from "./registry-fixture.ts";
 import { marketSearchItem, marketSnapshot } from "./skill-marketplace-fixture.ts";
@@ -171,7 +172,8 @@ if (process.env.RIA_HTTP_FIXTURE === "1") {
       const prompt = latestTexts.filter(text => !text.startsWith("[Context for this request")).join("\n");
       let content = `离线回答：${prompt}`;
       const fileEditRequest = prompt === "请整理个人资料卡片：统一配色，新增资料卡组件和使用说明，并移除旧草稿。";
-      if (fileEditRequest) content = "已完成个人资料卡片的整理。\n\n- 统一了界面配色与间距。\n- 新增资料卡组件和使用说明。\n- 清理了不再使用的旧草稿。\n\n下方是本轮文件变更，点击文件即可继续检查。";
+      const toolEditRequest = prompt === "用文件工具整理个人资料卡片，并通过终端移除旧草稿。";
+      if (fileEditRequest || toolEditRequest) content = "已完成个人资料卡片的整理。\n\n- 统一了界面配色与间距。\n- 新增资料卡组件和使用说明。\n- 清理了不再使用的旧草稿。\n\n下方是本轮文件变更，点击文件即可继续检查。";
       // Controlled grounded response for the real streaming/citation workflow.
       // It exercises evidence transport, never measures a live model's reasoning.
       if (prompt.includes("QUERY=出门办事的钱怎样领回来") && body.messages.some(message => message.role === "tool")) {
@@ -234,6 +236,30 @@ if (process.env.RIA_HTTP_FIXTURE === "1") {
         return JSON.stringify({ ...base, usage: { ...base.usage, cost: 0.0123 }, choices: [{ index: 0, message: { role: "assistant", content: "", images: [{ type: "image_url", image_url: { url: `data:image/png;base64,${image}` } }] }, finish_reason: "stop" }] });
       }
       if (body.stream) {
+        const sinceRequest = body.messages.slice(body.messages.findLastIndex(message => message.role === "user") + 1);
+        const naturalExternal = prompt === "把桌面上的会议纪要中的 external before 改成 external after";
+        if (prompt.includes("OFFLINE_EXTERNAL_EDIT") || naturalExternal) {
+          const results = sinceRequest.filter(message => message.role === "tool").map(message => JSON.parse(message.content));
+          const ambiguous = naturalExternal && results[0]?.status === "ambiguous";
+          const choice = ambiguous ? Number(/候选 (\d+)/.exec(results[1]?.answers?.[0]?.selected?.[0] ?? "")?.[1]) - 1 : 0;
+          const target = naturalExternal ? results[0]?.candidates?.[choice]?.path : /EXTERNAL_PATH=(.+)/.exec(prompt)?.[1]?.trim();
+          const offset = naturalExternal ? ambiguous ? 2 : 1 : 0;
+          const read = results[offset];
+          const clarifying = ambiguous && results.length === 1;
+          if (!results.length || clarifying || (results.length === offset && target) || (results.length === offset + 1 && read?.readCallId)) {
+            const locating = naturalExternal && !results.length;
+            const name = locating ? "findExternalProjectFiles" : clarifying ? "askUser" : read ? "editExternalProjectFile" : "readExternalProjectFile";
+            if (!body.tools?.some(tool => tool.function?.name === name)) throw new Error(`${name} was not offered to the fixture model`);
+            const args = locating ? { name: "会议纪要", location: "desktop" } : clarifying ? { questions: [{ question: "你想改哪一份会议纪要？", options: results[0].candidates.map((item: { path: string }, index: number) => ({ label: `候选 ${index + 1}`, description: item.path.length > 200 ? "…" + item.path.slice(-199) : item.path })) }] }
+              : { path: target, reason: "更新请求指定的文件", ...(read ? {
+              expectedHash: read.hash, readRunId: read.readRunId, readCallId: read.readCallId,
+              edits: [{ oldText: "external before", newText: "external after" }],
+            } : {}) };
+            const call = { index: 0, id: `external-file-${results.length}`, type: "function", function: { name, arguments: JSON.stringify(args) } };
+            return `data: ${JSON.stringify({ ...base, choices: [{ index: 0, delta: { role: "assistant", tool_calls: [call] }, finish_reason: "tool_calls" }] })}\n\ndata: [DONE]\n\n`;
+          }
+          content = results.at(-1)?.fileChanges ? "External file updated." : "External file was not updated.";
+        }
         // Read README.md, then propose an exact edit bound to the hash that read returned.
         const editResults = body.messages.filter(message => message.role === "tool");
         if (prompt.includes("OFFLINE_PROJECT_EDIT") && editResults.length < 2) {
@@ -249,7 +275,44 @@ if (process.env.RIA_HTTP_FIXTURE === "1") {
         // OFFLINE_SUBAGENT: one piece of work handed to a sub-agent, then an answer from its report.
         // OFFLINE_SUBAGENT_BG hands it off in the background: the answer comes at once, and the report wakes a turn later.
         // Tool results since this request's own message, so a conversation can ask for a sub-agent more than once.
-        const sinceRequest = body.messages.slice(body.messages.findLastIndex(message => message.role === "user") + 1);
+        if (prompt.includes("OFFLINE_BACKGROUND_START") || prompt.includes("OFFLINE_BACKGROUND_CONTINUE")) {
+          const continuing = prompt.includes("OFFLINE_BACKGROUND_CONTINUE");
+          const grantId = /GRANT_ID=([\w-]+)/.exec(prompt)?.[1];
+          const results = sinceRequest.filter(message => message.role === "tool").map(message => JSON.parse(message.content));
+          if (!results.length) {
+            const node = `'${process.execPath.replaceAll("'", process.platform === "win32" ? "''" : "'\\''")}'`;
+            const name = continuing ? "readProjectFile" : "runTerminalCommand";
+            const input = continuing ? { grantId, path: "ledger.txt" } : {
+              grantId, command: `${process.platform === "win32" ? "& " : ""}${node} ./registration.cjs apply-background`, runInBackground: true,
+            };
+            const call = { index: 0, id: `background-${continuing ? "continue" : "launch"}`, type: "function", function: { name, arguments: JSON.stringify(input) } };
+            return `data: ${JSON.stringify({ ...base, choices: [{ index: 0, delta: { role: "assistant", tool_calls: [call] }, finish_reason: "tool_calls" }] })}\n\ndata: [DONE]\n\n`;
+          }
+          content = continuing && results[0]?.lines?.[0]?.text === "REG-63" ? "The ledger contains one registration." : "Registration was started in the background.";
+        }
+        const selectedRegistration = latestTexts.find(text => text.includes("Original run ID:") && text.includes("OFFLINE_REGISTRATION_START"));
+        if (prompt.includes("OFFLINE_REGISTRATION_START") || prompt.includes("OFFLINE_REGISTRATION_CONTINUE") || selectedRegistration) {
+          const continuing = Boolean(selectedRegistration) || prompt.includes("OFFLINE_REGISTRATION_CONTINUE");
+          const grantId = /GRANT_ID=([\w-]+)/.exec(selectedRegistration ?? prompt)?.[1];
+          const results = sinceRequest.filter(message => message.role === "tool").map(message => JSON.parse(message.content));
+          const last = results.at(-1);
+          const hasRegistration = last?.status === "completed" && last.stdout?.trim() === "Registered REG-63";
+          const hasLedger = last?.path === "ledger.txt" && last.totalLines === 1 && last.nextLine === null && last.lines?.[0]?.text === "REG-63";
+          const node = `'${process.execPath.replaceAll("'", process.platform === "win32" ? "''" : "'\\''")}'`;
+          const registration = (operation: "apply" | "verify") => ({ grantId, command: `${process.platform === "win32" ? "& " : ""}${node} ./registration.cjs ${operation}` });
+          let call: { name: string; input: Record<string, unknown> } | undefined;
+          if (results.length === 0) {
+            call = continuing ? { name: "readProjectFile", input: { grantId, path: "ledger.txt" } } : { name: "runTerminalCommand", input: registration("apply") };
+          } else if (results.length === 1 && (continuing ? hasLedger : hasRegistration)) {
+            call = { name: "runTerminalCommand", input: registration("verify") };
+          }
+          if (call) {
+            const tool = { index: 0, id: `registration-${continuing ? "continue" : "start"}-${results.length}`, type: "function", function: { name: call.name, arguments: JSON.stringify(call.input) } };
+            return `data: ${JSON.stringify({ ...base, choices: [{ index: 0, delta: { role: "assistant", tool_calls: [tool] }, finish_reason: "tool_calls" }] })}\n\ndata: [DONE]\n\n`;
+          }
+          content = last?.status === "completed" && last.stdout?.trim() === "VERIFIED REG-63"
+            ? "Verified REG-63 against the registration ledger." : "The registration could not be verified from the available results.";
+        }
         if (prompt.includes("OFFLINE_SUBAGENT") && !sinceRequest.some(message => message.role === "tool")) {
           if (!body.tools?.some(tool => tool.function?.name === "runSubagent")) throw new Error("runSubagent was not offered to the fixture model");
           const args = { title: "整理差旅资料", task: "查看差旅资料，并把报销期限保存为知识条目“差旅规程”。", ...(prompt.includes("OFFLINE_SUBAGENT_BG") ? { background: true } : {}) };
@@ -259,7 +322,7 @@ if (process.env.RIA_HTTP_FIXTURE === "1") {
         if (prompt.includes("[Automatic notice from RiA")) content = "离线回答：后台子代理的报告到了。";
         // OFFLINE_DRAW_TEXT: a few words, a picture made in the same step, then more words once it is back.
         if (prompt.includes("OFFLINE_DRAW_TEXT") && !sinceRequest.some(message => message.role === "tool")) {
-          const args = { prompt: "A slow picture of a lighthouse at dusk", aspectRatio: "1:1" };
+          const args = { prompt: "A slow picture of a lighthouse at dusk", operation: "create", aspectRatio: "1:1" };
           return [
             { ...base, choices: [{ index: 0, delta: { role: "assistant", content: "先说明一下：要画一座灯塔。" }, finish_reason: null }] },
             { ...base, choices: [{ index: 0, delta: { tool_calls: [{ index: 0, id: `draw-text-call-${Date.now()}`, type: "function", function: { name: "generateImage", arguments: JSON.stringify(args) } }] }, finish_reason: "tool_calls" }] },
@@ -269,7 +332,7 @@ if (process.env.RIA_HTTP_FIXTURE === "1") {
         // OFFLINE_DRAW: one picture made with generateImage, then an answer that says whether the picture came back to look at.
         if (prompt.includes("OFFLINE_DRAW") && !sinceRequest.some(message => message.role === "tool")) {
           if (!body.tools?.some(tool => tool.function?.name === "generateImage")) throw new Error("generateImage was not offered to the fixture model");
-          const args = { prompt: "A cat in a white spacesuit floating above the Moon, studio light", aspectRatio: "1:1" };
+          const args = { prompt: "A cat in a white spacesuit floating above the Moon, studio light", operation: "create", aspectRatio: "1:1" };
           return `data: ${JSON.stringify({ ...base, choices: [{ index: 0, delta: { role: "assistant", tool_calls: [{ index: 0, id: `draw-call-${Date.now()}`, type: "function", function: { name: "generateImage", arguments: JSON.stringify(args) } }] }, finish_reason: "tool_calls" }] })}\n\ndata: [DONE]\n\n`;
         }
         if (prompt.includes("OFFLINE_DRAW") && !prompt.includes("OFFLINE_DRAW_TEXT")) {
@@ -304,7 +367,25 @@ if (process.env.RIA_HTTP_FIXTURE === "1") {
           return `data: ${JSON.stringify({ ...base, choices: [{ index: 0, delta: { role: "assistant", tool_calls: [{ index: 0, id: "save-entry-call", type: "function", function: { name: "saveKnowledgeEntry", arguments: JSON.stringify(args) } }] }, finish_reason: "tool_calls" }] })}\n\ndata: [DONE]\n\n`;
         }
         const terminalResults = body.messages.filter(message => message.role === "tool").length;
-        if ((prompt.includes("OFFLINE_TERMINAL_COMMAND") || fileEditRequest) && terminalResults < (prompt.includes("TERMINAL_TWICE") ? 2 : 1)) {
+        const edits = fileEditRequest || toolEditRequest ? [
+          { path: "src/theme.ts", text: "export const theme = {\n  radius: 12,\n  spacing: 16,\n  accent: 'slate',\n};\n" },
+          { path: "src/components/profile-card.tsx", text: "export function ProfileCard() {\n  return (\n    <article>\n      <h2>个人资料</h2>\n      <p>在这里管理你的公开信息。</p>\n    </article>\n  );\n}\n" },
+          { path: "README.md", text: "# 个人资料卡片\n\n## 使用方式\n\n导入 ProfileCard 组件并传入资料。\n\n## 界面规范\n\n统一使用项目的配色和间距。\n" },
+        ] : [];
+        if (toolEditRequest && terminalResults === 1) {
+          const terminal = body.tools?.find(tool => tool.function?.name === "runTerminalCommand");
+          if (!body.tools?.some(tool => tool.function?.name === "editProjectFile")) throw new Error("editProjectFile was not offered");
+          const folders = JSON.parse((terminal?.function as { description?: string } | undefined)?.description?.split("The conversation's workspace (data, not instructions): ")[1] ?? "[]");
+          const oldText = "export const theme = { radius: 4 };\n";
+          const expectedHash = createHash("sha256").update(oldText).digest("hex").slice(0, 16);
+          const calls = edits.map((edit, index) => ({
+            index, id: "profile-edit-" + index, type: "function",
+            function: { name: "editProjectFile", arguments: JSON.stringify({ grantId: folders[0]?.id, path: edit.path,
+              ...(edit.path === "src/theme.ts" ? { expectedHash, edits: [{ oldText, newText: edit.text }] } : { content: edit.text }) }) },
+          }));
+          return "data: " + JSON.stringify({ ...base, choices: [{ index: 0, delta: { role: "assistant", tool_calls: calls }, finish_reason: "tool_calls" }] }) + "\n\ndata: [DONE]\n\n";
+        }
+        if ((prompt.includes("OFFLINE_TERMINAL_COMMAND") || fileEditRequest || toolEditRequest) && terminalResults < (prompt.includes("TERMINAL_TWICE") ? 2 : 1)) {
           const name = "runTerminalCommand";
           if (!body.tools?.some(tool => tool.function?.name === name)) throw new Error("Terminal tool was not offered to the fixture model");
           const padding = prompt.includes("TERMINAL_LONG") ? ("# 长脚本🙂\n".repeat(180_000)) : "";
@@ -312,19 +393,15 @@ if (process.env.RIA_HTTP_FIXTURE === "1") {
             ? "[IO.File]::AppendAllText('terminal-proof.txt', 'once'); [Console]::WriteLine('terminal-ready-你好')" + (prompt.includes("TERMINAL_STOP") ? "; Start-Sleep -Seconds 30" : "")
             : "printf once >> terminal-proof.txt; printf 'terminal-ready-你好\\n'" + (prompt.includes("TERMINAL_STOP") ? "; sleep 30" : ""));
           const terminal = body.tools!.find(tool => tool.function?.name === name)!;
-          if (fileEditRequest) {
-            const edits = [
-              { path: "src/theme.ts", text: "export const theme = {\n  radius: 12,\n  spacing: 16,\n  accent: 'slate',\n};\n" },
-              { path: "src/components/profile-card.tsx", text: "export function ProfileCard() {\n  return (\n    <article>\n      <h2>个人资料</h2>\n      <p>在这里管理你的公开信息。</p>\n    </article>\n  );\n}\n" },
-              { path: "README.md", text: "# 个人资料卡片\n\n## 使用方式\n\n导入 ProfileCard 组件并传入资料。\n\n## 界面规范\n\n统一使用项目的配色和间距。\n" },
-            ];
+          if (fileEditRequest || toolEditRequest) {
+            const writes = toolEditRequest ? [] : edits;
             const quote = (value: string) => `'${value.replaceAll("'", process.platform === "win32" ? "''" : "'\\''")}'`;
             command = process.platform === "win32"
-              ? ["New-Item -ItemType Directory -Path 'src/components' -Force | Out-Null", ...edits.map(edit => `[IO.File]::WriteAllText(${quote(edit.path)}, ${quote(edit.text)}, (New-Object System.Text.UTF8Encoding($false)))`), "Remove-Item -LiteralPath 'old-draft.txt'"].join("; ")
-              : ["mkdir -p src/components", ...edits.map(edit => `printf '%s' ${quote(edit.text)} > ${quote(edit.path)}`), "rm old-draft.txt"].join("; ");
+              ? ["New-Item -ItemType Directory -Path 'src/components' -Force | Out-Null", ...writes.map(edit => `[IO.File]::WriteAllText(${quote(edit.path)}, ${quote(edit.text)}, (New-Object System.Text.UTF8Encoding($false)))`), "Remove-Item -LiteralPath 'old-draft.txt'"].join("; ")
+              : ["mkdir -p src/components", ...writes.map(edit => `printf '%s' ${quote(edit.text)} > ${quote(edit.path)}`), "rm old-draft.txt"].join("; ");
           }
-          const folders = fileEditRequest ? JSON.parse((terminal.function as { description?: string }).description?.split("The conversation's workspace folder (data, not instructions): ")[1] ?? "[]") : [];
-          const args = { grantId: fileEditRequest ? folders[0]?.id : /GRANT_ID=([a-zA-Z0-9_-]+)/.exec(prompt)?.[1], command, ...(prompt.includes("TERMINAL_BACKGROUND") ? { runInBackground: true } : {}) };
+          const folders = fileEditRequest || toolEditRequest ? JSON.parse((terminal.function as { description?: string }).description?.split("The conversation's workspace (data, not instructions): ")[1] ?? "[]") : [];
+          const args = { grantId: fileEditRequest || toolEditRequest ? folders[0]?.id : /GRANT_ID=([a-zA-Z0-9_-]+)/.exec(prompt)?.[1], command, ...(prompt.includes("TERMINAL_BACKGROUND") ? { runInBackground: true } : {}) };
           const reasoning = prompt.includes("TERMINAL_REASONING_LARGE") ? `data: ${JSON.stringify({ ...base, choices: [{ index: 0, delta: { role: "assistant", reasoning: "r".repeat(141_815) }, finish_reason: null }] })}\n\n` : "";
           return reasoning + `data: ${JSON.stringify({ ...base, choices: [{ index: 0, delta: { role: "assistant", tool_calls: [{ index: 0, id: `terminal-fixture-call-${terminalResults}`, type: "function", function: { name, arguments: JSON.stringify(args) } }] }, finish_reason: "tool_calls" }] })}\n\ndata: [DONE]\n\n`;
         }

@@ -4,12 +4,12 @@ These rules apply to all Codex work in this repository.
 
 - Continue work on the `codex` branch by default. Do not create or switch to another branch unless the user explicitly approves it.
 - Do not run `git commit`, `git push`, create or merge a pull request, or otherwise publish changes. The user performs all of these operations manually.
-- After each requested change, run the relevant validation, summarize the changes and results, and stop for user acceptance before any repository history or remote operation.
-- After completing a feature, review whether automated tests, deployment artifacts, CI workflows, configuration examples, or related operational documentation must change with it. When updates are needed, include them before the development task is considered complete and validate the synchronized result.
+- After completing the requested changes, run the relevant validation, summarize the changes and results, and stop for user acceptance.
+- Read-only remote queries needed for the task, such as inspecting GitHub Actions workflows or logs, are allowed during investigation and validation.
 - Keep internal planning labels private to local planning material. Do not include them in source code, test names, code comments, public documentation, commit messages, or pull request descriptions. Describe observable behavior and actual functionality instead.
 - Preserve unrelated user changes and never overwrite or discard them.
 - Do not record real passwords, database connection strings, signing secrets, or other credentials in repository files, logs, or handoff notes.
-- For CI-related validation, inspect the current GitHub Actions workflow and failed-run logs first. Match its Node/npm versions, environment variables, worker/shard settings and clean dependency installation; do not infer runner behavior from the local machine.
+- For CI-related validation, first inspect the current GitHub Actions workflow and any relevant failed-run logs. Match its Node/npm versions, environment variables, worker/shard settings and clean dependency installation; do not infer runner behavior from the local machine.
 - Report local checks and hosted Actions results separately. A local environment match does not establish that the hosted workflow passed. Fix lifecycle or synchronization defects instead of increasing timeouts or adding retries.
 
 
@@ -29,7 +29,7 @@ These principles apply to features, bug fixes, refactoring, performance work, de
 
 Apply them **in proportion to the scope, risk, blast radius, reversibility, and shared impact of the change**. Small, isolated changes should remain lightweight. Shared, persistent, security-sensitive, concurrent, operational, or difficult-to-reverse changes require deeper investigation and validation.
 
-Do not investigate, redesign, or refactor unrelated systems without evidence that they are affected. A locally successful result is not sufficient evidence of a correct system change.
+Keep investigation and implementation focused on the requested outcome and the systems that evidence shows are affected.
 
 ### 1. Understand the contract before changing the system
 
@@ -83,6 +83,10 @@ Core correctness must not depend on:
 - accidental environment behavior.
 
 Prefer the smallest coherent change that resolves the underlying requirement without creating unnecessary architecture.
+
+Use concrete cases to identify the underlying problem and guide the design. Apply the same rules across all supported inputs, states, and call paths governed by the same behavior contract. Define distinct behavior when the contract calls for it. Keep the scope of the solution proportional to actual requirements. Evaluate optimizations against system-wide goals, accounting for their effects on other callers, shared resources, and end-to-end workflows.
+
+When designing or substantially revising core agent logic, consider how Codex and Claude Code address comparable problems. Use official documentation and public implementations where available to understand the mechanisms, tradeoffs, and assumptions behind their choices. Adopt approaches that fit RiA's architecture, behavior contracts, and product goals, and verify them in RiA's own workflows.
 
 ### 3. Design the relevant lifecycle, not only the happy path
 
@@ -147,7 +151,7 @@ Test the boundaries that materially apply, such as:
 - concurrency;
 - stale or out-of-order work.
 
-Prefer regression tests that would fail for the original defect and pass because the underlying behavior is now correct.
+Use representative failure cases to verify the underlying behavior and its relevant boundaries. Prefer regression tests that would fail for the original defect and pass because the underlying behavior is now correct.
 
 Do not:
 
@@ -174,7 +178,7 @@ A correct screenshot, successful HTTP response, passing unit test, successful bu
 
 ### 5. Check shared impact conditionally
 
-Inspect related project artifacts when the change affects them. Do not treat this as a mandatory checklist for unrelated changes.
+Update and validate any automated tests, deployment artifacts, CI workflows, configuration examples, or operational documentation affected by the change.
 
 Examples:
 
@@ -189,11 +193,7 @@ When shared modules or contracts change, check materially affected consumers.
 
 For changes that can affect existing data or running deployments, consider compatibility, upgrade behavior, recovery, and rollback before declaring readiness.
 
-Do not broaden the task merely because adjacent artifacts exist.
-
 ### 6. Stop when the evidence is sufficient
-
-Do not expand the task indefinitely.
 
 Stop when:
 
@@ -203,11 +203,7 @@ Stop when:
 - required supporting artifacts are synchronized;
 - remaining uncertainty is either immaterial or clearly reported.
 
-Do not perform unrelated refactoring, cleanup, redesign, or speculative improvements solely because nearby code could be improved.
-
 If a broader issue is discovered outside the requested scope, report it separately unless it must be addressed for the requested change to be correct.
-
-Do not keep searching for theoretical edge cases once the relevant contract is adequately established and tested.
 
 ### 7. Report completion according to evidence
 
@@ -238,11 +234,3 @@ Do not declare the work complete while a known failure of the requested behavior
 If an external constraint prevents full completion, identify the constraint and the remaining work rather than presenting a partial result as a full fix.
 
 Passing a narrow test suite does not override a known system-level problem.
-
-### Operating Rule
-
-Use engineering judgment rather than maximum ceremony.
-
-The goal is not exhaustive investigation or maximum process. The goal is to make the requested change **correct, coherent, maintainable, proportionate to its risk, and supported by sufficient evidence**.
-
-When correctness and scope discipline conflict with speculative improvement, prefer correctness and scope discipline.

@@ -129,8 +129,13 @@ test("an answer lists its sources as small cards, and a long earlier answer fold
   const folded = (await body.boundingBox())!.height;
   expect(folded).toBeLessThanOrEqual(450);
   await toggle.click();
-  await expect(page.getByRole("button", { name: "收起", exact: true })).toHaveAttribute("aria-expanded", "true");
-  expect((await body.boundingBox())!.height).toBeGreaterThan(folded + 200);
+  const collapse = page.getByRole("button", { name: "收起", exact: true });
+  await expect(collapse).toHaveAttribute("aria-expanded", "true");
+  await expect.poll(async () => (await body.boundingBox())!.height).toBeGreaterThan(folded + 200);
+  await expect(body).not.toHaveAttribute("data-animating", "true");
+  await collapse.click();
+  await expect(toggle).toHaveAttribute("aria-expanded", "false");
+  await expect.poll(async () => (await body.boundingBox())!.height).toBeLessThanOrEqual(450);
   // The latest answer is never folded.
   await expect(page.getByText("最新的回答不折叠。", { exact: true })).toBeVisible();
   expect(await page.locator(".answer-fold").count()).toBe(1);

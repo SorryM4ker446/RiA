@@ -4,7 +4,7 @@ import type { ModelMode, UploadableFilePart } from "@/features/chat/page-utils";
 import { isDocumentAttachment } from "@/lib/media/limits";
 import { getApiErrorFix, getApiErrorMessage as readApiErrorMessage } from "@/lib/api-error-message";
 import { usePanelVisibility } from "./use-panel-visibility";
-import { FormEvent, useCallback, useEffect, useRef, useState, useSyncExternalStore } from "react";
+import { FormEvent, useCallback, useEffect, useEffectEvent, useRef, useState, useSyncExternalStore } from "react";
 import { chatApi, createChatTransport, isNotFoundError } from "@/features/chat/api-client";
 import type { ModelLibraryItem } from "@/lib/models/preferences-schema";
 import type { InputNotice } from "@/features/chat/composer-notice";
@@ -49,6 +49,7 @@ function usePageVisible() {
  */
 export function useChatState() {
   const [activeChatId, setActiveChatId] = useState<string | null>(null);
+  const [sentMessage, setSentMessage] = useState<{ chatId: string; id: string } | null>(null);
   const activeChatIdRef = useRef(activeChatId);
   activeChatIdRef.current = activeChatId;
   const [pageError, setPageError] = useState<string | null>(null);
@@ -176,7 +177,7 @@ export function useChatState() {
     isGeneratingImage, isGeneratingVideo, isUploadingAttachments, attachments,
     attachingImageKey, fileInputRef, attachmentNames, reuseImageActionLabel, clearAttachments, removeAttachmentAt,
     appendAttachments, onReuseImageForEditing, onAttachmentInputChange, generateImage, generateVideo,
-  } = useMediaGeneration({ session, activeChatId, isConversationReady, isHistoryReady, setMessages, reloadMessages, ensureActiveChatId, loadChats, setPageError, modelMode, selectedImageModel, selectedVideoModel, textareaRef });
+  } = useMediaGeneration({ session, activeChatId, isConversationReady, isHistoryReady, setMessages, reloadMessages, ensureActiveChatId, loadChats, setPageError, modelMode, selectedImageModel, selectedVideoModel, textareaRef, onUserMessage: setSentMessage });
   const {
     tools, skills, toolCatalogError, loadToolCatalog, choice, setChoice, chooseTool, toggleSkill, removeLastChoice, removeTool,
     setToolDocument, setToolFormat, clearChoice, isConverting, convertDocuments, compactContext,
@@ -372,7 +373,10 @@ export function useChatState() {
       // is made empty and ready here, before it opens: it has no history to wait for.
       const chatId = await ensureActiveChatId(content || t("chatState.defaultChatTitle"), undefined, created => { sessionFor(created, () => makeSession(created, true)); });
       target = chatId === source.id ? source : keptSession(chatId) ?? sessionFor(chatId, () => makeSession(chatId)).session;
-      const failed = await target.send(message, { body: { chatId, ...(sentChatModel ? { model: sentChatModel } : {}), mode: "chat" } }, { onStarted: () => setStartingSend(false) });
+      const failed = await target.send(message, { body: { chatId, ...(sentChatModel ? { model: sentChatModel } : {}), mode: "chat" } }, { onStarted: () => {
+        if (!queued && (sessionRef.current === source || sessionRef.current === target)) setSentMessage({ chatId, id: message.id });
+        setStartingSend(false);
+      } });
       if (failed) { putBack(); return; }
       await loadChats();
     } catch (submitError) {
@@ -380,6 +384,28 @@ export function useChatState() {
       if (sessionRef.current === target || sessionRef.current === source) {
         setPageError(submitError instanceof HistoryUnavailableError ? t("chatState.sendContextLost") : submitError instanceof Error ? submitError.message : t("chatState.sendFailed"));
       }
+    } finally {
+      setStartingSend(false);
+    }
+  }
+
+  const canResumeExecution = Boolean(confirmedChatId && isConversationReady && isHistoryReady && modelMode === "chat"
+    && selectedModel && !isPending && !isDocumentScopeSaving && !isWorkspaceSaving && !activeChat?.answering && !activeChat?.awaitingApproval);
+
+  async function resumeExecution(runId: string) {
+    if (!canResumeExecution || !confirmedChatId) return;
+    const source = session;
+    setPageError(null);
+    setStartingSend(true);
+    try {
+      const failed = await source.send({
+        id: crypto.randomUUID(), role: "user", metadata: { resumeRunId: runId, createdAt: new Date().toISOString() },
+        parts: [{ type: "text", text: t("chat.run.resumeRequest") }],
+      }, { body: { chatId: confirmedChatId, ...(sentChatModel ? { model: sentChatModel } : {}), mode: "chat" } },
+      { onStarted: () => setStartingSend(false) });
+      if (!failed) await loadChats();
+    } catch (error) {
+      if (sessionRef.current === source) setPageError(error instanceof Error ? error.message : t("chatState.sendFailed"));
     } finally {
       setStartingSend(false);
     }
@@ -462,22 +488,27 @@ export function useChatState() {
     if (nextChatId === activeChatId) return;
     setActiveChatId(nextChatId);
   }
-  const switchRef = useRef(switchActiveChat);
-  useEffect(() => { switchRef.current = switchActiveChat; });
+  const openRequestedConversation = useEffectEvent((id: string) => {
+    void switchActiveChat(id);
+    // Sidebar rows already have their summary. Only a link to an unloaded
+    // conversation needs another read of the list and the named conversation.
+    if (!chats.some(chat => chat.id === id)) void loadChats({ include: id });
+  });
   // Another page, a notice or a system notification asked for a conversation.
   useEffect(() => {
     const open = (event: Event) => {
-      const id = (event as CustomEvent<string>).detail;
-      void switchRef.current(id).then(() => loadChats());
+      openRequestedConversation((event as CustomEvent<string>).detail);
     };
     window.addEventListener(OPEN_CONVERSATION_EVENT, open);
     return () => window.removeEventListener(OPEN_CONVERSATION_EVENT, open);
-    // eslint-disable-next-line react-hooks/exhaustive-deps
   }, []);
+  const previousStatus = useRef({ chatId: activeChatId, status });
   useEffect(() => {
-    if (status === "ready") void loadChats();
+    const previous = previousStatus.current;
+    previousStatus.current = { chatId: activeChatId, status };
+    if (previous.chatId === activeChatId && previous.status !== status && status === "ready") void loadChats();
     // eslint-disable-next-line react-hooks/exhaustive-deps
-  }, [status]);
+  }, [activeChatId, status]);
 
   async function loadOlderMessages() {
     if (isPending || isLoadingHistory) return;
@@ -545,10 +576,10 @@ export function useChatState() {
     freedByCompaction: freedByCompaction?.chatId === activeChatId && freedByCompaction.lastMessageId === messages.at(-1)?.id ? freedByCompaction.tokens : 0,
     queuedMessages: composer.queuedMessages, queueHeldBy: composer.queueHeldBy, canQueue: composer.canQueue, queueMessage: composer.queueMessage, removeQueued: composer.removeQueued, editQueued: composer.editQueued,
     isOrganizing, turnNotice, isCompacting: compactingChatId !== null && compactingChatId === activeChatId, activeChat, isPending, isWorking, isLoadingPreferences, isOpeningConversation, arrivingQuestion: askArriving ? arrivingQuestion : null, isConversationReady, isConverting, modelMode, selectedModel, selectedModelInfo, defaultChatModel, onModeSelect,
-    onModelSelect, modelHint, inputNotice, dismissInputNotice: () => setInputNotice(null), isModelMenuOpen, setIsModelMenuOpen, isHistoryReady: historyShown, isLoadingHistory, confirmedChatId, messages, imageByMessageId: state.images, videoByMessageId: state.videos,
+    onModelSelect, modelHint, inputNotice, dismissInputNotice: () => setInputNotice(null), isModelMenuOpen, setIsModelMenuOpen, isHistoryReady: historyShown, isLoadingHistory, confirmedChatId, messages, sentMessage, imageByMessageId: state.images, videoByMessageId: state.videos,
     status, editingMessageId: actions.editingMessageId, startEditingMessage: actions.startEditingMessage, regenerateMessage: actions.regenerateMessage, requestDeleteMessage: actions.requestDeleteMessage,
     setEditingMessageText: actions.setEditingMessageText, editingMessageText: actions.editingMessageText, saveEditedMessage: actions.saveEditedMessage, cancelEditingMessage: actions.cancelEditingMessage,
-    attachingImageKey, onReuseImageForEditing, reuseImageActionLabel, addToolApprovalResponse, onStop, onSubmit,
+    attachingImageKey, onReuseImageForEditing, reuseImageActionLabel, addToolApprovalResponse, onStop, onSubmit, canResumeExecution, resumeExecution,
     removeAttachmentAt: (index: number) => { setInputNotice(null); removeAttachmentAt(index); }, isUploadingAttachments, isDraggingFiles: composer.isDraggingFiles, onComposerDragOver: composer.onComposerDragOver, onComposerDragLeave: composer.onComposerDragLeave, onComposerDrop: composer.onComposerDrop,
     tools, skills, choice, chooseTool, toggleSkill, removeLastChoice, removeTool, setToolDocument, setToolFormat, toolCatalogError: withoutGlobalEcho(toolCatalogError), loadToolCatalog,
     setInput, handleTextareaKeyDown: composer.handleTextareaKeyDown, onTextareaPaste: composer.onTextareaPaste,

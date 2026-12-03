@@ -14,13 +14,17 @@ import { isContextOverflow } from "@/lib/models/context-overflow";
 import { claimChatApproval, persistChatResponse, type ChatPersistence } from "@/lib/chat/persistence";
 import type { ChatRequest } from "@/lib/chat/request";
 import { retainDataOperation } from "@/lib/server/data-operations";
-import { addRunCost, finishRun, runStillAllowsStep, runStepCeiling } from "@/lib/agent/runs";
+import { addRunCost, currentProcessStart, finishRun, runStillAllowsStep, runStepCeiling } from "@/lib/agent/runs";
+import { readBackgroundTerminalOutcomes } from "@/lib/terminal/background-records";
 import { usageCost } from "@/lib/models/usage";
 import { getModelPreferences, modelInLibrary } from "@/lib/models/preferences";
 import { conversationCollections } from "@/lib/conversations/document-scope";
 import { contextBudget } from "@/lib/models/context-budget";
 import { modelRefKey } from "@/lib/models/preferences-schema";
 import { createStepContext, withoutToolRecords, type PartialHistory } from "./step-context";
+import { restartEvidenceWorkspace, type RestartEvidence } from "./restart-evidence";
+import { verifyExternalFileApproval } from "@/lib/project-files/external";
+import { EXTERNAL_FILE_TOOLS } from "@/tools/terminal-companions";
 import { createThinkingClock, thinkingRecordSchema } from "./thinking";
 import { summarizeWithInternalAgent, type CompactionAllowance } from "./task-summary";
 import { commitTurnFold, keepRestoredContext } from "./summary";
@@ -29,7 +33,8 @@ import { prepareStepImages, stepImageStats } from "./step-images";
 import type { ConversationImageScope } from "@/lib/media/conversation-images";
 import { EMPTY_SUMMARY_STATE, foldIntoState, recordedFacts, toolCallsIn, type SummaryState } from "./compaction-state";
 import { restoredContext } from "./compaction-restore";
-import { conversationWorkspace } from "@/lib/local-files/workspace";
+import { conversationWorkspace, requireConversationWorkspace } from "@/lib/local-files/workspace";
+import type { ProjectInstructions } from "@/lib/local-files/project-instructions";
 import { externalToolIdPattern } from "@/lib/extensions/schema";
 import { contextCalibration, conversationCalibration, recordContextCalibration } from "@/lib/models/context-calibration";
 import { compactAfterTurn } from "./compaction";
@@ -39,7 +44,6 @@ import { UNSEEN_IMAGE_REPLY_INSTRUCTION } from "@/lib/prompts";
 import { pendingSubagentReports } from "@/lib/agents/subagents";
 import { activeToolIds } from "@/tools/deferred";
 import { createTurnFailureReader } from "./tool-failure";
-import { createTerminalEvidenceReview } from "./terminal-evidence";
 import { projectReasoning } from "@/lib/models/reasoning-replay";
 /** OpenRouter passes along reasoning it cannot show as encrypted details. */
 function hasEncryptedReasoning(metadata: unknown) {
@@ -118,6 +122,8 @@ async function costOfTurn(params: { usage: unknown; providerMetadata: unknown; m
 type ChatAnswer = { input: ChatRequest; conversation: ChatPersistence; systemPrompt: string; modelMessages: ModelMessage[]; toolsEnabled: boolean; signal: AbortSignal; unavailableTools?: string[]; runId?: string | null; usesMemory?: boolean; compactionAllowance?: CompactionAllowance; chosenTool?: string | null;
   /** The part of the system prompt listing skills, which the usage view counts separately. */
   skillsPrompt?: string;
+  projectInstructions: ProjectInstructions;
+  restartEvidence?: RestartEvidence;
   historyAttachments?: { count: number; bytes: number };
   approvalMessage?: UIMessage;
   partialHistory?: PartialHistory;
@@ -126,7 +132,7 @@ type ChatAnswer = { input: ChatRequest; conversation: ChatPersistence; systemPro
   onModelFold?: () => void;
   /** Whose calls these are: a turn the user is waiting on, or a task that started on its own and is held to the background limits. */
   callSource?: CallSource };
-const LOOKUP_HINT = "Original messages, pictures and tool results stay saved. Use readConversationHistory for exact history or to look at saved picture pixels by imageIds.";
+const LOOKUP_HINT = "Original messages, pictures and tool results stay saved. For an exact quotation or diagnostic line, verify it against the original saved record using readConversationHistory. Copy the source text and punctuation verbatim, keeping exit codes and other metadata outside the quotation unless they were in the line itself. When asked for the current state of an earlier approval, check the saved tool record for its decision. Also consult the original when an earlier constraint is unclear. Use a recorded messageId or toolCallId when available, or search a short literal phrase, identifier or command. For saved picture pixels, use imageIds.";
 const streamError = (error: unknown) => JSON.stringify(apiErrorPayload(normalizeApiError(error, t("lib.chat.generateFailed"))));
 
 /**
@@ -221,7 +227,6 @@ async function openChatAnswer(params: ChatAnswer) {
   }
   let generationFailed = false;
   let contextLimitFailed = false;
-  let terminalEvidenceMissing = false;
   let skippedTool: string | undefined;
   // An approval resume continues the same turn, so its reasoning time adds up.
   const earlierThinking = input.isApprovalResume ? thinkingRecordSchema.safeParse((messages.at(-1)?.metadata as { thinking?: unknown } | undefined)?.thinking) : null;
@@ -229,38 +234,6 @@ async function openChatAnswer(params: ChatAnswer) {
   const runId = params.runId ?? null;
   let runIds = [...new Set([...(conversation.previousRunIds ?? []), ...(runId ? [runId] : [])])];
   const stepCeiling = await runStepCeiling(runId);
-  const terminalReview = createTerminalEvidenceReview();
-  if (input.isApprovalResume) for (const part of messages.at(-1)?.parts ?? []) {
-    if (part.type.startsWith("tool-") && "state" in part && part.state === "output-available") terminalReview.observe(part.type.slice(5), part.output);
-  }
-
-  // Keep unverified prose out of the stream and the saved answer. The model may still use tools to obtain evidence.
-  const guardTerminalAnswer = () => {
-    let pendingAtStart = false, awaitingApproval = false, incomplete = false;
-    return new TransformStream<TextStreamPart<ToolSet>, TextStreamPart<ToolSet>>({
-      transform(chunk, controller) {
-        if (chunk.type === "start-step") {
-          pendingAtStart = terminalReview.pending().length > 0;
-          awaitingApproval = false;
-        }
-        if (chunk.type === "tool-result" && !chunk.preliminary) terminalReview.observe(chunk.toolName, chunk.output, false);
-        if (chunk.type === "tool-approval-request") awaitingApproval = true;
-        if (chunk.type === "abort" || chunk.type === "error") incomplete = true;
-        if (pendingAtStart && (chunk.type === "text-start" || chunk.type === "text-delta" || chunk.type === "text-end")) return;
-        if (chunk.type === "finish" && !awaitingApproval && !incomplete && !signal.aborted && chunk.finishReason !== "error" && terminalReview.pending().length) {
-          terminalEvidenceMissing = true;
-          const id = generateId();
-          const matches = terminalReview.matchedLines();
-          const text = [t(terminalReview.reportedFailure() ? "chat.terminalEvidenceReportedFailure" : "chat.terminalEvidenceUnverified"), ...matches.map(line => `> ${line}`)].join("\n\n");
-          controller.enqueue({ type: "text-start", id });
-          controller.enqueue({ type: "text-delta", id, text });
-          controller.enqueue({ type: "text-end", id });
-        }
-        controller.enqueue(chunk);
-      },
-    });
-  };
-
   /**
    * Close the run, and account for what it spent. Both are best-effort: a
    * bookkeeping failure must not be the reason an answer fails.
@@ -279,6 +252,9 @@ async function openChatAnswer(params: ChatAnswer) {
   };
 
   const preferences = await getModelPreferences();
+  const { projectInstructions } = params;
+  const projectPrompt = projectInstructions?.status === "loaded" ? projectInstructions.prompt : "";
+  const projectFile = projectInstructions?.status === "loaded" ? projectInstructions.file : undefined;
   const unattended = params.callSource === "scheduled";
   const scheduled = unattended || conversation.scheduledApproval === true;
   let activeRef = modelRef;
@@ -291,9 +267,9 @@ async function openChatAnswer(params: ChatAnswer) {
   const approvedImageCalls = new Set(input.isApprovalResume ? messages.at(-1)?.parts.flatMap(part =>
     part.type === "tool-generateImage" && "toolCallId" in part && "state" in part && part.state === "approval-responded" && part.approval?.approved
       ? [part.toolCallId] : []) : []);
+  const approvedExternalFileCalls = new Set<string>();
   const tools = toolsEnabled ? await createChatToolSet({ modelRef, chatId: chat.id, runId, toolIds: input.assistant?.tools, usesMemory: params.usesMemory !== false, documentCollections: conversationCollections(input.conversationPolicy ?? chat), unattended, scheduled, compactionAllowance: params.compactionAllowance,
-    activeModel: () => activeRef, reviewMessages: () => reviewMessages, reviewUserText, deferImageOutput: true, imageScope, approvedImageCalls,
-    imageRequest: input.latestUserMessage ? { text: input.latestUserMessage.text, files: input.latestUserMessage.files } : undefined }) : undefined;
+    activeModel: () => activeRef, reviewMessages: () => reviewMessages, reviewUserText, deferImageOutput: true, imageScope, approvedImageCalls, approvedExternalFileCalls }) : undefined;
   // An assistant's tools can all be unavailable this turn, leaving none to send.
   const modelMessages = tools && !Object.keys(tools).length && !input.isApprovalResume ? withoutToolRecords(params.modelMessages) : params.modelMessages;
   const budget = contextBudget(input.model, preferences.contextLimits[modelRefKey(modelRef)]);
@@ -308,18 +284,28 @@ async function openChatAnswer(params: ChatAnswer) {
   const sentDefinitions = () => activeTools ? toolDefinitions?.filter(tool => activeTools!.includes(tool.name)) : toolDefinitions;
   const sentTools = () => tools && activeTools ? Object.fromEntries(Object.entries(tools).filter(([name]) => activeTools!.includes(name))) : tools;
   const calibration = await conversationCalibration(modelRef, messages);
-  const contextReport = () => ({ ...stepContext.report, ...(params.compactionAllowance?.exhausted ? { compactionAllowanceExhausted: true } : {}) });
+  const contextReport = () => ({ ...stepContext.report,
+    ...(projectInstructions?.status === "unreadable" ? { projectInstructionsStatus: projectInstructions.status } : {}),
+    ...(params.compactionAllowance?.exhausted ? { compactionAllowanceExhausted: true } : {}) });
   // The conversation's one summary. A fold during this turn updates it, so the next
   // request, or this turn resuming after an approval, does not pay for the work again.
   const stored = await storedSummary(chat.id);
   let keptSummary = stored?.summary ?? null, summaryModel = "", foldState = stored?.state ?? EMPTY_SUMMARY_STATE;
   let foldWrites: Promise<unknown> = Promise.resolve();
   let restoredSeen: SummaryState["files"] = [];
-  const stepContext = createStepContext({ budget, system: systemPrompt, tools: sentDefinitions(), signal, calibration, onModelFold: params.onModelFold,
-    sizes: { skills: params.skillsPrompt, extensionTools: sentDefinitions()?.filter(tool => externalToolIdPattern.test(tool.name)) },
+  const stepContext = createStepContext({ budget, system: systemPrompt + projectPrompt, tools: sentDefinitions(), signal, calibration, onModelFold: params.onModelFold, projectInstructionsFile: projectFile,
+    sizes: { skills: params.skillsPrompt, projectInstructions: projectPrompt, extensionTools: sentDefinitions()?.filter(tool => externalToolIdPattern.test(tool.name)) },
     handoff: stored ? { state: stored.summary, calls: stored.state.calls, restored: toolsEnabled ? stored.state.restored : undefined } : null,
     partialHistory: params.partialHistory,
-    recorded: () => [recordedFacts(foldState), tools?.readConversationHistory ? LOOKUP_HINT : ""].filter(Boolean).join("\n"),
+    restartEvidence: params.restartEvidence && { ...params.restartEvidence, currentWorkspace: () => restartEvidenceWorkspace(chat.id, params.restartEvidence!) },
+    recorded: async () => {
+      const backgroundIds = foldState.log.flatMap(entry => typeof entry !== "string" && entry.background ? [entry.id] : []);
+      const outcomes = await readBackgroundTerminalOutcomes(chat.id, backgroundIds).catch(error => {
+        console.error("chat.compaction.terminal-outcomes.failed", normalizeApiError(error).code);
+        return undefined;
+      });
+      return [recordedFacts(foldState, outcomes, currentProcessStart()), tools?.readConversationHistory ? LOOKUP_HINT : ""].filter(Boolean).join("\n");
+    },
     summarize: async (records, previous, sent) => {
       const { state, modelRef: used } = await summarizeWithInternalAgent({ main: activeRef, records, previous, signal, allowance: params.compactionAllowance, request: getLatestUserMessage(messages)?.text,
         ...(sent && !stepImageStats(sent.messages).count && params.foldHistory?.complete() !== false ? { conversation: { system: activeSystem, tools: sentTools(), beforeSubmit: stepContext.authorizeRestoredContext, ...sent } } : {}) });
@@ -330,7 +316,7 @@ async function openChatAnswer(params: ChatAnswer) {
       restoreWorkspace: async () => tools?.readProjectFile ? (await conversationWorkspace(chat.id))?.id ?? null : null,
       restoreAfterFold: async (inUse: Set<string>, workspaceId: string | null) => {
         const { text, seen } = await restoredContext({ state: foldState, inUse, signal, inputTokens: budget.inputTokens, allowSkills: true,
-          workspaceId, allowFiles: workspaceId !== null });
+          workspaceId, allowFiles: workspaceId !== null, projectInstructions: projectFile });
         restoredSeen = seen;
         return text;
       },
@@ -340,7 +326,8 @@ async function openChatAnswer(params: ChatAnswer) {
       },
     } : {}),
     onFold: fold => {
-      foldState = foldIntoState(foldState, { toolCalls: toolCallsIn(fold.evidence) });
+      const toolCalls = toolCallsIn(fold.evidence);
+      foldState = foldIntoState(foldState, { toolCalls });
       // A later fold can build on excerpts from an earlier failed fold. Neither
       // may replace the persisted summary, even if the later model call succeeds.
       if (stepContext.report.degraded) return;
@@ -348,19 +335,28 @@ async function openChatAnswer(params: ChatAnswer) {
       const firstKept = history.flatMap((message, index) => message.role === "user" ? [index] : [])[fold.coveredTurns];
       const coveredMessageIds = fold.coveredTurns > 0 && firstKept > 0 && params.foldHistory?.complete() ? history.slice(0, firstKept).map(message => message.id) : undefined;
       foldWrites = foldWrites.then(async () => {
-        if (await commitTurnFold({ chatId: chat.id, historyRevision: params.foldHistory?.revision ?? chat.historyRevision, expected: keptSummary, summary: fold.state, change: { calls: fold.calls, toolCalls: toolCallsIn(fold.evidence) }, coveredMessageIds, modelId: summaryModel })) keptSummary = fold.state;
+        if (await commitTurnFold({ chatId: chat.id, historyRevision: params.foldHistory?.revision ?? chat.historyRevision, expected: keptSummary, summary: fold.state, change: { calls: fold.calls, toolCalls }, coveredMessageIds, modelId: summaryModel })) keptSummary = fold.state;
       }).catch(() => console.error("chat.fold.save.failed"));
     },
   });
+  function setStepInstructions(projected: ModelMessage[]) {
+    activeSystem = hasUnseenGeneratedImage(projected) ? `${systemPrompt}\n${UNSEEN_IMAGE_REPLY_INSTRUCTION}` : systemPrompt;
+    stepContext.setSystem(activeSystem + projectPrompt);
+  }
   // A provider that refuses a step's input as over its window means the local
   // count was low. The step is compacted and sent again once; the SDK's own
   // messages stay whole, and later steps keep the folded state.
   // The model answering this request: the selected one, or the fallback once
   // it has taken over. Cost and calibration are recorded for it.
-  const toPrompt = async (stepMessages: ModelMessage[]): Promise<LanguageModelV3Prompt> => convertToLanguageModelPrompt({ prompt: await standardizePrompt({ system: activeSystem, messages: stepMessages }), supportedUrls: await observed.supportedUrls, download: undefined });
+  const toPrompt = async (stepMessages: ModelMessage[]): Promise<LanguageModelV3Prompt> => {
+    return convertToLanguageModelPrompt({ prompt: await standardizePrompt({ system: activeSystem + projectPrompt, messages: stepMessages }), supportedUrls: await observed.supportedUrls, download: undefined });
+  };
   const observed: ReturnType<typeof getChatModel> = withModelCallSource(params.callSource ?? "chat", () => getChatModel(modelRef, {
     reasoning: input.reasoning,
-    beforeSubmit: stepContext.authorizeRestoredContext,
+    beforeSubmit: async () => {
+      await stepContext.authorizeRestoredContext();
+      if (projectFile) await requireConversationWorkspace(chat.id, projectFile.grantId);
+    },
     // Whichever model answers takes the request as it stands — same tools, same
     // messages — and the rest of it is planned for that model's own window: the
     // step it takes over is fitted again, and later steps compact against it.
@@ -372,9 +368,7 @@ async function openChatAnswer(params: ChatAnswer) {
       imageBudget = nextBudget.inputTokens;
       stepContext.retarget(nextBudget, await contextCalibration(ref));
       const projected = await projectStep(reviewMessages ?? modelMessages);
-      activeSystem = activeSystem.replace(`\n${UNSEEN_IMAGE_REPLY_INSTRUCTION}`, "");
-      if (hasUnseenGeneratedImage(projected)) activeSystem += `\n${UNSEEN_IMAGE_REPLY_INSTRUCTION}`;
-      stepContext.setSystem(activeSystem);
+      setStepInstructions(projected);
       return toPrompt((await stepContext.prepare(projected)).messages);
     },
   }));
@@ -388,10 +382,29 @@ async function openChatAnswer(params: ChatAnswer) {
     },
   } });
   try {
-    await stepContext.prepare(projectReasoning(modelMessages, activeRef));
+    if (projectInstructions?.status === "too-large") {
+      throw new ApiError({ code: "PAYLOAD_TOO_LARGE", message: t("chat.context.projectInstructionsExceedReadLimit") });
+    }
+    const initialMessages = projectPrompt && input.isApprovalResume ? await projectStep(modelMessages) : projectReasoning(modelMessages, activeRef);
+    await stepContext.prepare(initialMessages);
     signal.throwIfAborted();
     if (input.isApprovalResume && conversation.approvalDeferred) {
+      const approvedFiles: string[] = [];
+      for (const part of messages.at(-1)!.parts) {
+        const id = part.type.slice(5);
+        if (!EXTERNAL_FILE_TOOLS.has(id) || !("state" in part) || part.state !== "approval-responded" || !part.approval?.approved) continue;
+        try {
+          if (scheduled || !tools?.[id]) throw new ApiError({ code: "FORBIDDEN", message: t("server.externalFile.unavailable") });
+          await verifyExternalFileApproval(id, part.input, chat.id);
+        } catch (error) {
+          if (error instanceof ApiError) error.details = { approvalRetained: true };
+          throw error;
+        }
+        approvedFiles.push(part.toolCallId);
+      }
+      signal.throwIfAborted();
       const previous = await claimChatApproval(chat.id, messages.at(-1)!);
+      for (const id of approvedFiles) approvedExternalFileCalls.add(id);
       conversation.previousRunIds = previous;
       runIds = [...new Set([...previous, ...(runId ? [runId] : [])])];
     }
@@ -421,9 +434,7 @@ async function openChatAnswer(params: ChatAnswer) {
       // The approval reviewer reads the actual conversation before app reminders are appended.
       reviewMessages = stepMessages;
       const projected = await projectStep(stepMessages);
-      activeSystem = hasUnseenGeneratedImage(projected) ? `${systemPrompt}\n${UNSEEN_IMAGE_REPLY_INSTRUCTION}` : systemPrompt;
-      if (terminalReview.hasCompleted()) activeSystem += "\nA command exited with code zero but its output was abbreviated. Before concluding it succeeded, use readTerminalLog to find a test or build outcome and review the rest of both non-empty streams. A filtered search or a log without a result summary does not establish success. If you cannot verify the result, leave it unverified.";
-      stepContext.setSystem(activeSystem);
+      setStepInstructions(projected);
       // Tools loaded on demand in an earlier step are offered, in full, from this one.
       if (tools) {
         activeTools = activeToolIds(tools, stepMessages);
@@ -431,12 +442,6 @@ async function openChatAnswer(params: ChatAnswer) {
         stepContext.setTools(sent, sent?.filter(tool => externalToolIdPattern.test(tool.name)));
       }
       const prepared = await stepContext.prepare(projected);
-      if (terminalReview.hasCompleted()) {
-        terminalReview.clearVisibleEvidence();
-        for (const message of prepared.messages) if (message.role === "tool") for (const part of message.content) {
-          if (part.type === "tool-result" && part.toolName === "readTerminalLog" && part.output.type === "json") terminalReview.observe(part.toolName, part.output.value);
-        }
-      }
       thinkingClock.stepStarted();
       // Background sub-agents that ended since the last step: their reports join the turn here and stay
       // with every later step of it. A later turn reads them with checkSubagents.
@@ -453,7 +458,7 @@ async function openChatAnswer(params: ChatAnswer) {
       // A reminder about the checklist rides on this step only, after everything else, so the prompt before it stays as it was.
       const reminder = tools && "updatePlan" in tools ? planReminder(stepMessages) : null;
       const messages = [...prepared.messages, ...[...subagentReports, ...(reminder ? [reminder] : [])].map(text => ({ role: "user" as const, content: [{ type: "text" as const, text }] }))];
-      return { ...prepared, messages, system: activeSystem, ...(stepNumber === 0 && params.chosenTool ? { activeTools: [params.chosenTool] } : activeTools ? { activeTools } : {}) };
+      return { ...prepared, messages, system: activeSystem + projectPrompt, ...(stepNumber === 0 && params.chosenTool ? { activeTools: [params.chosenTool] } : activeTools ? { activeTools } : {}) };
     },
     onStepFinish: ({ usage, toolCalls, stepNumber, reasoning, providerMetadata }) => {
       stepContext.observeUsage(usage.inputTokens);
@@ -471,7 +476,6 @@ async function openChatAnswer(params: ChatAnswer) {
     // does not hold the answer back.
     experimental_transform: [
       showBoundImageCalls,
-      guardTerminalAnswer,
       smoothStream({ delayInMs: 6, chunking: new Intl.Segmenter(undefined, { granularity: "word" }) }),
       endsWhenStopped(signal),
     ],
@@ -514,18 +518,18 @@ async function openChatAnswer(params: ChatAnswer) {
     onError: (error) => streamError(readFailure(error)),
     originalMessages: messages,
     messageMetadata: ({ part }) => part.type === "start" ? { ...answeredAt(), runId: params.runId ?? undefined, runIds, modelLabel: `${input.modelRef.providerId}/${input.modelRef.modelId}` }
-      : part.type === "finish" ? { ...answeredAt(), runId: params.runId ?? undefined, runIds, modelLabel: `${input.modelRef.providerId}/${input.modelRef.modelId}`, contextBudget: contextReport(), ...(terminalEvidenceMissing ? { terminalEvidenceUnverified: true } : {}), ...(skippedTool ? { skippedTool } : {}), ...(thinkingClock.report() ? { thinking: thinkingClock.report() } : {}) } : undefined,
+      : part.type === "finish" ? { ...answeredAt(), runId: params.runId ?? undefined, runIds, modelLabel: `${input.modelRef.providerId}/${input.modelRef.modelId}`, contextBudget: contextReport(), ...(skippedTool ? { skippedTool } : {}), ...(thinkingClock.report() ? { thinking: thinkingClock.report() } : {}) } : undefined,
     onFinish: async ({ responseMessage, isAborted }) => {
       let persistenceFailed = false;
       try {
         await persistChatResponse({
           // Ended by a stop, whether or not the stream got as far as saying so.
-          input, conversation, responseMessage, isAborted: isAborted || signal.aborted, generationFailed: generationFailed || terminalEvidenceMissing, skippedTool, thinking: thinkingClock.report(),
+          input, conversation, responseMessage, isAborted: isAborted || signal.aborted, generationFailed, skippedTool, thinking: thinkingClock.report(),
           answeredBy: !awaitsDecision(responseMessage) && completedTurn?.outcome.finishReason === "stop" ? activeRef : undefined,
           unavailableTools: params.unavailableTools, scheduled,
           runId: params.runId,
           contextReport: contextReport(),
-            heldReports: !generationFailed && !terminalEvidenceMissing && !isAborted && !signal.aborted && !awaitsDecision(responseMessage) ? heldReports : [],
+          heldReports: !generationFailed && !isAborted && !signal.aborted && !awaitsDecision(responseMessage) ? heldReports : [],
         });
       } catch (error) {
         persistenceFailed = true;
@@ -535,9 +539,9 @@ async function openChatAnswer(params: ChatAnswer) {
         await recordContextCalibration(activeRef, stepContext.observedRatio()).catch(() => console.error("chat.calibration.record.failed"));
         await closeRun({
           finishReason: completedTurn?.outcome.finishReason ?? null,
-          generationFailed: generationFailed || terminalEvidenceMissing || persistenceFailed,
+          generationFailed: generationFailed || persistenceFailed,
           aborted: isAborted || signal.aborted,
-        }, completedTurn?.cost ?? null, persistenceFailed && !isAborted && !signal.aborted ? "persistence-error" : contextLimitFailed ? "context-limit" : terminalEvidenceMissing ? "terminal-evidence-incomplete" : undefined);
+        }, completedTurn?.cost ?? null, persistenceFailed && !isAborted && !signal.aborted ? "persistence-error" : contextLimitFailed ? "context-limit" : undefined);
       }
       await foldWrites;
       // Runs after the answer is saved, and nothing here waits for it.

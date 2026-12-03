@@ -15,7 +15,7 @@ import { useOpenSettings } from "@/features/settings/settings-context";
 import { Textarea } from "@/components/ui/textarea";
 import { CHAT_ATTACHMENT_TYPES, DOCUMENT_ATTACHMENT_TYPES, IMAGE_MEDIA_TYPES } from "@/lib/media/limits";
 import { cn } from "@/lib/utils/cn";
-import { ArrowUp, ListPlus, Paperclip, Square } from "lucide-react";
+import { ArrowUp, FileInput, ListPlus, Paperclip, Square } from "lucide-react";
 import { Spinner } from "@/components/ui/spinner";
 import { DocumentToolBar } from "@/features/chat/document-tool-bar";
 import { ComposerChoices, type ChoiceWord } from "@/features/chat/composer-choices";
@@ -214,6 +214,13 @@ export function Composer({
   ];
   const choicesRef = useRef<HTMLDivElement>(null);
   const keepDraftFocus = useRef(false);
+  const draftOwner = useRef(activeChatId);
+  useLayoutEffect(() => { draftOwner.current = activeChatId; }, [activeChatId]);
+  const canChooseLocalFile = useSyncExternalStore(noSubscription, () => Boolean(window.riaDesktop?.chooseLocalFile), () => false);
+  async function chooseLocalFile() {
+    const result = await window.riaDesktop?.chooseLocalFile?.().catch(() => undefined);
+    if (result && !result.canceled && draftOwner.current === activeChatId) setInput(current => `${current}${current ? "\n" : ""}${result.path}`);
+  }
   const bindDraft = useCallback((node: HTMLTextAreaElement | null) => {
     textareaRef.current = node;
     if (!node) return;
@@ -349,6 +356,9 @@ export function Composer({
                 type="file"
               />
             </label>
+            {canChooseLocalFile && modelMode === "chat" && !isDocumentTool ? <Button type="button" variant="ghost" size="icon-sm"
+              className="size-7 text-muted-foreground" title={t("ui.chat.externalFile.choose")} aria-label={t("ui.chat.externalFile.choose")}
+              disabled={!isConversationReady} onClick={() => void chooseLocalFile()}><FileInput aria-hidden="true" className="size-3.5" /></Button> : null}
             {/* Choosing a document tool already says what kind of work this is, and a
               conversion needs no model, so their controls make way for its own. */}
             {isDocumentTool ? null : <Select

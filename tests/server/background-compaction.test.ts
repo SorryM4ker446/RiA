@@ -1,5 +1,5 @@
 import assert from "node:assert/strict";
-import { createHash } from "node:crypto";
+import { createHash, randomUUID } from "node:crypto";
 import { mkdtempSync, readFileSync, realpathSync, rmSync, utimesSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
@@ -25,7 +25,7 @@ const { preferencesSchema } = await import("@/lib/models/preferences-schema");
 const { commitTurnFold, keepRestoredContext } = await import("@/lib/chat/summary");
 const { buildChatContext } = await import("@/lib/chat/context");
 const { EMPTY_SUMMARY_STATE, foldIntoState, readSummaryState } = await import("@/lib/chat/compaction-state");
-const { changedFiles, restoredContext, RESTORED_SHARE } = await import("@/lib/chat/compaction-restore");
+const { changedFiles, restoreReferencedFiles, restoredContext, RESTORED_SHARE } = await import("@/lib/chat/compaction-restore");
 const restoredText = async (params: Parameters<typeof restoredContext>[0]) => (await restoredContext(params)).text;
 const { lookupConversationHistory } = await import("@/lib/chat/history-lookup");
 const { recordedFacts, toolCallsIn } = await import("@/lib/chat/compaction-state");
@@ -623,6 +623,34 @@ test("a step that still does not fit gives up what was put back, then shortens t
   assert.ok(manager.report.estimatedInputTokens <= manager.report.budget.inputTokens);
 });
 
+test("restart evidence is visible in the answer request, stays out of summaries and follows workspace authorization", async () => {
+  let grant: string | null = "original-folder";
+  const evidence = "RESTART-FILE-RESULT";
+  const messages: ModelMessage[] = [
+    { role: "user", content: "Earlier work" },
+    { role: "assistant", content: "An earlier answer" },
+    { role: "user", content: "Work interrupted by restart" },
+    { role: "user", content: "Continue" },
+  ];
+  const manager = createStepContext({ budget: contextBudget({ contextLength: 40_000 }), system: "system",
+    restartEvidence: { text: evidence, workspaceId: "original-folder", currentWorkspace: async () => grant },
+    summarize: async (records, _previous, sent) => {
+      assert.doesNotMatch(JSON.stringify({ records, sent }), /RESTART-FILE-RESULT/);
+      return "Earlier exchange summary";
+    },
+  });
+  const prepared = await manager.prepare(messages, { force: true });
+  assert.equal(manager.report.compactions, 1);
+  assert.equal(manager.report.degraded, false);
+  assert.match(JSON.stringify(prepared.messages.at(-1)), /RESTART-FILE-RESULT.*Continue/);
+  assert.doesNotMatch(JSON.stringify(messages), /RESTART-FILE-RESULT/);
+  await manager.authorizeRestoredContext();
+
+  grant = "different-folder";
+  await assert.rejects(manager.authorizeRestoredContext(), { code: "FORBIDDEN" });
+  assert.doesNotMatch(JSON.stringify((await manager.prepare(messages)).messages), /RESTART-FILE-RESULT/);
+});
+
 test("an optional summary draft does not push a fitting prompt into another fold", async () => {
   const budget = contextBudget({ contextLength: 4096, maxOutputTokens: 512 });
   const system = "system";
@@ -972,6 +1000,45 @@ test("the next chat request restores the five most recently modified files from 
   }
 });
 
+test("a legacy restore that repeats AGENTS.md is rebuilt without losing other files", async t => {
+  const root = realpathSync.native(mkdtempSync(join(tmpdir(), "ria-restore-")));
+  const grant = await createGrant({ path: root });
+  try {
+    writeFileSync(join(root, "AGENTS.md"), "CURRENT-AGENTS-BODY\n");
+    writeFileSync(join(root, "contract.txt"), "OTHER-RESTORED-BODY\n");
+    const files = ["AGENTS.md", "contract.txt"].map(path => ({ path, grantId: grant.id }));
+    const source = { ...files[0], hash: readProjectHash(root, "AGENTS.md") };
+    const draft = await restoreReferencedFiles({ files, workspaceId: grant.id, request: "Check AGENTS.md and contract.txt.", inputTokens: 32_000, projectInstructions: source });
+    assert.doesNotMatch(draft, /CURRENT-AGENTS-BODY/);
+    assert.match(draft, /OTHER-RESTORED-BODY/);
+
+    const chat = await db.chat.create({ data: { title: "Restore with AGENTS.md", workspaceGrantId: grant.id, ephemeral: true } });
+    const boundary = await db.message.create({ data: { chatId: chat.id, role: "assistant", content: "Earlier work completed.", createdAt: new Date(1000) } });
+    const summary = "[Task state v1]\nEarlier work completed.";
+    await db.chat.update({ where: { id: chat.id }, data: { summary, summaryRevision: 0, summaryUpToMessageId: boundary.id,
+      summaryState: JSON.stringify({ ...EMPTY_SUMMARY_STATE, files, restored: { version: 1, workspaceId: grant.id, text: "LEGACY-AGENTS-REPETITION" } }) } });
+    const prompts = answers(t);
+    const response = await post({ chatId: chat.id, messages: [{ ...latest("Continue the project."), id: "restore-project-once" }] });
+    assert.match(await wireText(response), /Answered/);
+    assert.equal(prompts.at(-1)!.split("CURRENT-AGENTS-BODY").length - 1, 1);
+    assert.match(prompts.at(-1)!, /OTHER-RESTORED-BODY/);
+    assert.doesNotMatch(prompts.at(-1)!, /LEGACY-AGENTS-REPETITION/);
+    const cached = readSummaryState((await db.chat.findUniqueOrThrow({ where: { id: chat.id } })).summaryState).restored;
+    assert.equal(cached?.projectInstructionsPath, "AGENTS.md");
+    assert.doesNotMatch(cached?.text ?? "", /CURRENT-AGENTS-BODY/);
+
+    rmSync(join(root, "AGENTS.md"));
+    const next = await post({ chatId: chat.id, messages: [{ ...latest("Continue after the file was removed."), id: "restore-after-project-removal" }] });
+    assert.match(await wireText(next), /Answered/);
+    assert.doesNotMatch(prompts.at(-1)!, /CURRENT-AGENTS-BODY|LEGACY-AGENTS-REPETITION/);
+    assert.match(prompts.at(-1)!, /OTHER-RESTORED-BODY/);
+    assert.equal(readSummaryState((await db.chat.findUniqueOrThrow({ where: { id: chat.id } })).summaryState).restored?.projectInstructionsPath, undefined);
+  } finally {
+    await revokeGrant(grant.id);
+    rmSync(root, { recursive: true, force: true });
+  }
+});
+
 test("an exact record of what was done travels under the summary, written by no model", async () => {
   const messages: ModelMessage[] = [
     { role: "assistant", content: [{ type: "tool-call", toolName: "runTerminalCommand", toolCallId: "run", input: { command: "npm test" } }, { type: "tool-call", toolName: "editProjectFile", toolCallId: "edit", input: { grantId: "g", path: "a.ts" } }] },
@@ -980,11 +1047,122 @@ test("an exact record of what was done travels under the summary, written by no 
   const state = foldIntoState({ ...EMPTY_SUMMARY_STATE, restored: { version: 1, text: "from the summary before", workspaceId: null } }, { toolCalls: toolCallsIn(messages) });
   assert.equal(state.restored, undefined, "what was put back belonged to the summary before");
   assert.equal(state.files[0].hash, "h1");
-  assert.match(recordedFacts(state), /ran: npm test -> exit 2/);
+  assert.match(recordedFacts(state), /ran: npm test -> exit 2; toolCallId=/);
   assert.match(recordedFacts(state), /edited: a\.ts \(\+3 -1\)/);
   assert.equal(recordedFacts(EMPTY_SUMMARY_STATE), "");
   const manager = createStepContext({ budget: contextBudget({ contextLength: 200_000 }), system: "system", summarize: async () => "unused", handoff: { state: "the summary", calls: [] }, recorded: () => recordedFacts(state) });
   assert.match((await manager.prepare([{ role: "user", content: "go" }])).messages[0].content as string, /the summary\n\nRecorded by the application[\s\S]*npm test/);
+  const requested = foldIntoState(EMPTY_SUMMARY_STATE, { toolCalls: [
+    { toolName: "runTerminalCommand", toolCallId: "waiting", input: { command: "npm run release-check" } },
+    { toolName: "runTerminalCommand", toolCallId: "declined", input: { command: "npm run release" }, output: "Approval denied" },
+  ] });
+  assert.match(recordedFacts(requested), /requested: npm run release-check -> no result recorded; toolCallId=waiting/);
+  assert.match(recordedFacts(requested), /requested: npm run release -> no result recorded; toolCallId=declined/);
+});
+
+test("successive folds preserve command identities, final status and log references", () => {
+  const [first, second, third, foreground] = Array.from({ length: 4 }, () => randomUUID());
+  const startedAt = "2026-01-01T00:00:00.000Z", restart = Date.parse(startedAt) + 1;
+  const launch = (id: string) => ({ toolName: "runTerminalCommand", toolCallId: `launch-${id}`,
+    input: { command: "node same-job.cjs", runInBackground: true }, output: { id, startedAt, status: "running", exitCode: null } });
+  const firstFold = foldIntoState(readSummaryState(JSON.stringify({ log: ["ran: old command -> exit 0"] })), { toolCalls: [launch(first), launch(second), launch(third)] });
+  const secondFold = foldIntoState(readSummaryState(JSON.stringify(firstFold)), { toolCalls: [
+    { toolName: "checkTerminalCommand", input: { id: first }, output: { id: first, status: "running", log: { id: first, expiresAt: "2999-01-01T00:00:00Z" } } },
+    { toolName: "stopTerminalCommand", input: { id: first }, output: { id: first, status: "stopped", exitCode: null } },
+    { toolName: "checkTerminalCommand", input: { id: second }, output: { id: second, status: "timed-out", exitCode: 1, log: { id: second, expiresAt: startedAt } } },
+    { toolName: "checkTerminalCommand", input: { id: third }, output: "Command unavailable" },
+    { toolName: "runTerminalCommand", input: { command: "node preparation.cjs" }, output: { id: foreground, status: "failed", exitCode: 4 } },
+    launch(first),
+  ] });
+  const lines = recordedFacts(readSummaryState(JSON.stringify(secondFold)), undefined, restart).split("\n");
+  const lineFor = (id: string) => lines.filter(line => line.startsWith(`- Terminal command ${id}:`));
+  assert.equal(lineFor(first).length, 1);
+  assert.match(lineFor(first)[0], new RegExp(`stopped.*node same-job\\.cjs.*toolCallId=launch-${first}.*saved log ${first} \\(readTerminalLog`));
+  assert.match(lineFor(second)[0], new RegExp(`timed-out; exit code 1;.*saved log ${second} expired`));
+  assert.match(lineFor(third)[0], /outcome unknown after service restart \(last observed running\)/);
+  assert.match(lineFor(foreground)[0], /failed; exit code 4/);
+  assert.ok(lines.includes("- ran: old command -> exit 0"));
+});
+
+test("two automatic compactions carry background command evidence into a later request", async t => {
+  await capacity(32_000);
+  const { chat } = await longChat();
+  const startedAt = "2026-01-01T00:00:00.000Z";
+  const [completed, stopped, interrupted, short] = Array.from({ length: 4 }, () => randomUUID());
+  const command = "node check.cjs";
+  const log = (id: string) => ({ id, stdoutBytes: 32_000, stderrBytes: 0, complete: true, expiresAt: "2999-01-01T00:00:00Z" });
+  await db.message.updateMany({ where: { chatId: chat.id, clientMessageId: "assistant-0" }, data: { content: encodePersistedAssistantToolMessage({
+    type: "assistant-tool-message", text: words("Started the commands"), tools: [completed, stopped, interrupted, short].map(id => ({
+      toolCallId: `launch-${id}`, toolName: "runTerminalCommand", state: "output-available", input: { command, runInBackground: true },
+      output: { id, status: "running", startedAt, exitCode: null, background: true },
+    })),
+  }) } });
+  t.mock.method(languageModel, "doGenerate", async () => summaryAnswer("The user asked to verify independent jobs."));
+  assert.ok(await compactAfterTurn({ chatId: chat.id, modelRef: CHAT_MODEL_REF }));
+  const saved = () => db.chat.findUniqueOrThrow({ where: { id: chat.id } });
+  const first = await saved();
+  assert.match(recordedFacts(readSummaryState(first.summaryState)), new RegExp(`${completed}: last observed running`));
+
+  const run = await db.agentRun.create({ data: { chatId: chat.id, goal: "Verify jobs", status: "succeeded", startedAt } });
+  await db.backgroundTerminalCommand.create({ data: {
+    id: completed, runId: run.id, grantId: "test-folder", grantRevision: startedAt, command, startedAt,
+    result: { status: "completed", exitCode: 0, finishedAt: startedAt, stdout: "saved tail", stderr: "", outputOmitted: true, log: log(completed) },
+  } });
+  for (let turn = 8; turn < 16; turn++) {
+    await db.message.create({ data: { chatId: chat.id, role: "user", content: words(`user turn ${turn}`), createdAt: new Date(2026, 10, 1, 0, turn) } });
+    const content = turn === 8 ? encodePersistedAssistantToolMessage({ type: "assistant-tool-message", text: words("Stopped one command"), tools: [{
+      toolName: "stopTerminalCommand", toolCallId: `stop-${stopped}`, state: "output-available", input: { id: stopped },
+      output: { id: stopped, status: "stopped", exitCode: null, log: log(stopped) },
+    }, ...["short-output", "empty-check"].map((toolCallId, index) => ({
+      toolName: "checkTerminalCommand", toolCallId, state: "output-available" as const, input: { id: short },
+      output: { id: short, status: "completed", exitCode: 0, newStdout: index === 0 ? "SHORT-RESULT-731" : "", newStderr: "" },
+    }))] }) : words(`assistant turn ${turn}`);
+    await db.message.create({ data: { chatId: chat.id, role: "assistant", content, createdAt: new Date(2026, 10, 1, 0, turn, 1) } });
+  }
+  assert.ok(await compactAfterTurn({ chatId: chat.id, modelRef: CHAT_MODEL_REF }));
+  const second = await saved();
+  assert.notEqual(second.summaryUpToMessageId, first.summaryUpToMessageId);
+  const facts = recordedFacts(readSummaryState(second.summaryState));
+  assert.match(facts, new RegExp(`${stopped}: stopped`));
+  const outputId = facts.match(new RegExp(`${short}: completed;[^\\n]*; toolCallId=([^;\\n]+)`))?.[1];
+  assert.equal(outputId, "short-output", "a later empty check does not replace the useful output reference");
+  const recovered = await lookupConversationHistory(chat.id, { toolCallId: outputId });
+  assert.equal(recovered.found, true);
+  assert.match(JSON.stringify(recovered), /SHORT-RESULT-731/);
+
+  await capacity(200_000);
+  const prompts = answers(t);
+  const response = await post({ chatId: chat.id, messages: [latest("Audit the previous commands without repeating them.")] });
+  assert.equal(response.status, 200);
+  await response.text();
+  assert.equal(prompts.length, 1);
+  const messages = JSON.parse(prompts[0]) as { content: string | { text?: string }[] }[];
+  const prompt = messages.flatMap(({ content }) => typeof content === "string" ? [content] : content.map(part => part.text ?? "")).join("\n");
+  assert.match(prompt, new RegExp(`${completed}: completed; exit code 0;[^\\n]*saved log ${completed}`));
+  assert.match(prompt, new RegExp(`${stopped}: stopped;[^\\n]*saved log ${stopped}`));
+  assert.match(prompt, new RegExp(`${interrupted}: outcome unknown after service restart`));
+  assert.match(prompt, new RegExp(`${short}: completed;[^\\n]*; toolCallId=short-output; initialToolCallId=launch-${short}`));
+  assert.doesNotMatch(prompt, /saved tail/, "the summary carries the log reference without injecting new raw output");
+});
+
+test("old approval records preserve the decision separately from execution", async () => {
+  const chat = await db.chat.create({ data: { title: "Approval evidence" } });
+  for (const approved of [undefined, false, true]) {
+    const tool = {
+      toolName: "runTerminalCommand", toolCallId: `approval-${approved}`,
+      state: approved === undefined ? "approval-requested" : "approval-responded",
+      input: { command: "node check.cjs" }, approval: { id: "approval-id", ...(approved !== undefined ? { approved } : {}) },
+    };
+    await db.message.create({ data: { chatId: chat.id, role: "assistant", content: encodePersistedAssistantToolMessage({
+      type: "assistant-tool-message", text: "", tools: [tool],
+    }) } });
+    const reply = await lookupConversationHistory(chat.id, { toolCallId: tool.toolCallId });
+    assert.ok("text" in reply);
+    assert.deepEqual(JSON.parse(reply.text), { state: tool.state, ...(approved !== undefined ? { approved } : {}), input: tool.input });
+    const excerpt = historicalToolText({ ...tool, type: "tool-runTerminalCommand" } as UIMessage["parts"][number]);
+    if (approved === undefined) assert.doesNotMatch(excerpt, /"approved":/);
+    else assert.ok(excerpt.includes(`"approved":${approved}`));
+  }
 });
 
 test("the model can look up what a summary left out, only in its own conversation", async () => {
@@ -1208,7 +1386,7 @@ test("the rules for writing a summary are not passed off as rules for the conver
 
 test("the model is told to use its judgment on tools unless the user said not to", () => {
   const prompt = buildSystemPrompt(true);
-  assert.match(prompt, /the user does not have to ask/);
+  assert.match(prompt, /the user does not have to ask/i);
   assert.match(prompt, /says in this conversation not to use a tool/);
-  assert.doesNotMatch(buildSystemPrompt(false), /the user does not have to ask/);
+  assert.doesNotMatch(buildSystemPrompt(false), /the user does not have to ask/i);
 });

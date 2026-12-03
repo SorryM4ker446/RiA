@@ -11,7 +11,7 @@ type Entry = { messageId: string; role: string; text: string; tools: { toolCallI
 function entryOf(row: { id: string; role: string; content: string }): Entry {
   const assistant = decodePersistedAssistantToolMessage(row.content);
   if (assistant) return { messageId: row.id, role: row.role, text: assistant.text, tools: assistant.tools.map(tool => ({ toolCallId: tool.toolCallId, toolName: tool.toolName,
-    record: JSON.stringify({ state: tool.state, input: tool.input, output: tool.output, errorText: tool.errorText }) })) };
+    record: JSON.stringify({ state: tool.state, approved: tool.approval?.approved, input: tool.input, output: tool.output, errorText: tool.errorText }) })) };
   return { messageId: row.id, role: row.role, text: decodePersistedUserMessage(row.content)?.text ?? decodeMediaMessage(row.content)?.text ?? row.content, tools: [] };
 }
 

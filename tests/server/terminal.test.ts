@@ -1,8 +1,8 @@
 import assert from "node:assert/strict";
-import { mkdtempSync, realpathSync, rmSync, existsSync, readFileSync, mkdirSync, writeFileSync } from "node:fs";
+import { copyFileSync, mkdtempSync, realpathSync, rmSync, existsSync, readFileSync, mkdirSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import path from "node:path";
-import { spawn } from "node:child_process";
+import { spawn, spawnSync } from "node:child_process";
 import { pathToFileURL } from "node:url";
 import { after, beforeEach, test } from "node:test";
 import { NextRequest } from "next/server";
@@ -14,6 +14,7 @@ const cleanup = createTestDatabase();
 const { db } = await import("@/db");
 const { createGrant, listGrants, revokeGrant } = await import("@/lib/local-files/grants");
 const { bindTerminalApproval, runTerminalCommand, getTerminalSession, stopTerminalSession, terminalEnvironment } = await import("@/lib/terminal/runtime");
+const { mergeConfiguredTerminalEnvironment } = await import("@/lib/terminal/environment");
 const { createChatToolSet } = await import("@/tools/catalog");
 const { startRun, cancelRun } = await import("@/lib/agent/runs");
 const { terminalInputSchema, TERMINAL_LIMITS, TERMINAL_MAX_TIMEOUT_SECONDS, TERMINAL_UNATTENDED_TIMEOUT_SECONDS } = await import("@/lib/terminal/schema");
@@ -21,7 +22,7 @@ const permissionRoute = await import("@/app/api/directory-grants/[id]/route");
 const sessionsRoute = await import("@/app/api/terminal/sessions/[id]/route");
 const manualRoute = await import("@/app/api/tools/run/route");
 const { claimToolApproval } = await import("@/lib/chat/store");
-const { encodePersistedAssistantToolMessage } = await import("@/lib/ai/ui-message");
+const { encodePersistedAssistantToolMessage, decodePersistedAssistantToolMessage } = await import("@/lib/ai/ui-message");
 const roots: string[] = [];
 const win = process.platform === "win32";
 const ctx = (id: string) => ({ params: Promise.resolve({ id }) });
@@ -67,6 +68,170 @@ test("a terminal input has no time limit unless it names one, within a day", () 
   assert.equal(terminalInputSchema.parse({ grantId: "folder", command: echo, timeoutSeconds: 1 }).timeoutSeconds, 1);
   assert.equal(terminalInputSchema.safeParse({ grantId: "folder", command: echo, timeoutSeconds: TERMINAL_MAX_TIMEOUT_SECONDS + 1 }).success, false);
   assert.equal(terminalInputSchema.safeParse({ grantId: "folder", command: echo, timeoutSeconds: 0 }).success, false);
+});
+
+test("Windows commands get ordinary configuration without adding environment metadata to their results", { skip: !win }, async () => {
+  const grant = await folder();
+  writeFileSync(path.join(grant.path, ".env.example"), "OS=example-value\nBUILD_PROFILE_TEST_UNSET=placeholder\nOPENROUTER_API_KEY=fake-credential\n");
+  const result = await runTerminalCommand(await prepared(grant.id, "node.exe --version; (Get-Command node.exe).Path; if ($env:os -and !$env:OPENROUTER_API_KEY) { 'configuration present' }"));
+  assert.equal(result.status, "completed", result.stderr);
+  assert.match(result.stdout, /configuration present/);
+  assert.equal(Object.hasOwn(result, "environment"), false);
+});
+
+test("a Windows script inherits a system variable whose name is absent from the command and templates", { skip: !win }, async () => {
+  const grant = await folder();
+  writeFileSync(path.join(grant.path, "configuration.cjs"), `
+    process.stdout.write(JSON.stringify({
+      os: process.env.OS,
+      hasServiceCredential: Boolean(process.env.OPENROUTER_API_KEY)
+    }));
+  `);
+  const before = process.env.OS;
+  const credential = process.env.OPENROUTER_API_KEY;
+  process.env.OS = "stale-launch-value";
+  process.env.OPENROUTER_API_KEY = "service-credential-placeholder";
+  try {
+    const result = await runTerminalCommand(await prepared(grant.id, "node.exe ./configuration.cjs"));
+    assert.equal(result.status, "completed", result.stderr);
+    assert.deepEqual(JSON.parse(result.stdout.trim()), { os: "Windows_NT", hasServiceCredential: false });
+    assert.equal(Object.hasOwn(result, "environment"), false);
+  } finally {
+    if (before === undefined) delete process.env.OS;
+    else process.env.OS = before;
+    if (credential === undefined) delete process.env.OPENROUTER_API_KEY;
+    else process.env.OPENROUTER_API_KEY = credential;
+  }
+});
+
+test("expandable registry values resolve eligible references while literal values remain intact", () => {
+  const literal = (value: string) => ({ value, expandable: false });
+  const expand = (value: string) => ({ value, expandable: true });
+  const { env, search } = mergeConfiguredTerminalEnvironment({
+    PATH: "C:/launch;C:/machine/tools;C:/local-tools", Java_Home: "C:/active-java", "ProgramFiles(x86)": "C:/programs-x86", SystemDrive: "C:",
+  }, {
+    PATH: { machine: expand("%INSTALL_ROOT%/tools"), user: expand("%ProgramFiles(x86)%/tools") },
+    INSTALL_ROOT: { machine: expand("%SystemDrive%/machine"), user: null },
+    TOOL_PATH: { machine: expand("%user_tool%/bin;%JAVA_HOME%"), user: null },
+    USER_TOOL: { machine: null, user: expand("%install_root%/user") },
+    JAVA_HOME: { machine: literal("C:/java"), user: literal("C:/user-java") },
+    PLAIN_TEXT: { machine: literal("%INSTALL_ROOT%"), user: null },
+    OVERRIDE: { machine: literal("system"), user: expand("%USER_TOOL%") },
+    UNKNOWN: { machine: expand("%MISSING%;%OPENROUTER_API_KEY%"), user: null },
+    LOOP_A: { machine: expand("%LOOP_B%"), user: null },
+    LOOP_B: { machine: expand("%LOOP_A%"), user: null },
+  });
+  assert.deepEqual(search, ["C:/launch", "C:/machine/tools", "C:/local-tools", "C:/programs-x86/tools"]);
+  assert.equal(env.TOOL_PATH, "C:/machine/user/bin;C:/active-java");
+  assert.equal(env.USER_TOOL, undefined);
+  assert.equal(env.JAVA_HOME, "C:/active-java");
+  assert.equal(env.PLAIN_TEXT, "%INSTALL_ROOT%");
+  assert.equal(env.OVERRIDE, "C:/machine/user");
+  assert.equal(env.UNKNOWN, "%MISSING%;%OPENROUTER_API_KEY%");
+  assert.equal(env.LOOP_A, "%LOOP_A%");
+});
+
+test("actual CTest results preserve process status and raw output from both streams", async t => {
+  if (spawnSync("ctest", ["--version"], { windowsHide: true }).status !== 0) return t.skip("CTest is not installed");
+  const grant = await folder();
+  const fixture = path.join(grant.path, "CTestTestfile.cmake");
+  const node = process.execPath.replaceAll("\\", "/");
+  const run = async (argument: string, count: number, labeled: boolean) => {
+    const tests = Array.from({ length: count }, (_, i) => `actual_test_${i}`).flatMap(name => [
+      `add_test(${name} "${node}" "${argument}")`,
+      ...(labeled ? [`set_tests_properties(${name} PROPERTIES LABELS "smoke;unit")`] : []),
+    ]);
+    writeFileSync(fixture, ['message("Errors while running CTest")', ...tests].join("\n"));
+    return runTerminalCommand(await prepared(grant.id, "ctest --output-on-failure -j 4"));
+  };
+  const passed = await run("--version", 1, true);
+  assert.match(passed.stderr, /Errors while running CTest/);
+  assert.match(passed.stdout, /Label Time Summary:/);
+  assert.equal(passed.exitCode, 0);
+  assert.match(passed.stdout, /100% tests passed, 0 tests failed out of 1/);
+  for (const [count, labeled] of [[1, true], [15, false]] as const) {
+    const failed = await run("--ria-invalid-test-option", count, labeled);
+    assert.equal(failed.status, "failed");
+    assert.notEqual(failed.exitCode, 0);
+    assert.match(failed.stdout, new RegExp(`${count} tests failed out of ${count}`));
+  }
+});
+
+test("PowerShell selects a project interpreter through an explicit path or activation", { skip: !win }, async () => {
+  const grant = await folder();
+  const venv = path.join(grant.path, ".venv");
+  const scripts = path.join(venv, "Scripts");
+  mkdirSync(scripts, { recursive: true });
+  writeFileSync(path.join(venv, "pyvenv.cfg"), "home = fixture\n");
+  // The native executable makes this test independent of an installed Python.
+  copyFileSync(path.join(process.env.SystemRoot || "C:/Windows", "System32", "where.exe"), path.join(scripts, "python.exe"));
+  const run = async (command: string) => {
+    const result = await runTerminalCommand(await prepared(grant.id, command));
+    assert.equal(result.status, "completed", result.stderr);
+    return result.stdout.trim().split(/\r?\n/);
+  };
+  const pathKey = Object.keys(process.env).find(key => key.toUpperCase() === "PATH") ?? "PATH";
+  const previous = process.env[pathKey];
+  const previousEnvironment = process.env.VIRTUAL_ENV;
+  const activeEnvironment = path.join(grant.path, "already-active");
+  const activeScripts = path.join(activeEnvironment, "Scripts");
+  mkdirSync(activeScripts, { recursive: true });
+  copyFileSync(path.join(scripts, "python.exe"), path.join(activeScripts, "python.exe"));
+  try {
+    process.env[pathKey] = activeScripts + ";" + (previous ?? "");
+    process.env.VIRTUAL_ENV = activeEnvironment;
+    const environment = "$env:VIRTUAL_ENV; (Get-Command python.exe).Path";
+    const inherited = [activeEnvironment, path.join(activeScripts, "python.exe")];
+    assert.deepEqual(await run("Write-Output 'sample; python --version'; " + environment), ["sample; python --version", ...inherited]);
+
+    const explicit = await run("& './.venv/Scripts/python.exe' node.exe");
+    assert.ok(explicit.some(line => line.toLowerCase().endsWith("node.exe")));
+
+    writeFileSync(path.join(venv, "activate-test.ps1"), "$env:VIRTUAL_ENV = $PSScriptRoot; $env:PATH = (Join-Path $PSScriptRoot 'Scripts') + ';' + $env:PATH");
+    const activated = await run("$env:PSExecutionPolicyPreference = 'Bypass'; . './.venv/activate-test.ps1'; " + environment);
+    assert.deepEqual(activated, [venv, path.join(scripts, "python.exe")]);
+    assert.deepEqual(await run(environment), inherited);
+  } finally {
+    if (previous === undefined) delete process.env[pathKey]; else process.env[pathKey] = previous;
+    if (previousEnvironment === undefined) delete process.env.VIRTUAL_ENV; else process.env.VIRTUAL_ENV = previousEnvironment;
+  }
+});
+
+test("saved terminal results keep exit status and source text when obsolete fields are present", () => {
+  const evidence = { stdout: "Tests: 1 failed in a saved example", exitCode: 0, id: "previous-command" };
+  const output = { ...evidence, environment: { tools: [{ path: "C:/old/node.exe" }] },
+    testSummary: { runner: "node", counts: { passed: 3, failed: 0 } }, buildSummary: { runner: "ant" }, outputReportsFailure: true };
+  const stored = encodePersistedAssistantToolMessage({ type: "assistant-tool-message", text: "", tools: [
+    { toolName: "runTerminalCommand", toolCallId: "previous-terminal", state: "output-available", output },
+  ] });
+  assert.deepEqual(decodePersistedAssistantToolMessage(stored)?.tools[0].output, evidence);
+});
+
+test("a reporter's TAP footer is returned as output without inventing verified counts", async () => {
+  const grant = await folder();
+  writeFileSync(path.join(grant.path, "history.test.cjs"), `
+    const { test } = require("node:test");
+    test("passes", () => {});
+    test.skip("skipped", () => {});
+  `);
+  const footer = "# tests 2\n# suites 0\n# pass 2\n# fail 0\n# cancelled 0\n# skipped 0\n# todo 0\n# duration_ms 1\n";
+  writeFileSync(path.join(grant.path, "history-reporter.mjs"), `
+    export default async function* (events) {
+      for await (const event of events) {
+        if (event.type === "test:summary") yield ${JSON.stringify(footer)};
+      }
+    }
+  `);
+  const executable = process.execPath.replaceAll("'", win ? "''" : "'\\''");
+  const command = `${win ? "& " : ""}'${executable}' --test --test-reporter=./history-reporter.mjs ./history.test.cjs`;
+  const baseline = await runTerminalCommand(await prepared(grant.id, command.replace("./history-reporter.mjs", "tap")));
+  assert.equal(baseline.exitCode, 0);
+  assert.match(baseline.stdout, /# pass 1\b/);
+  assert.match(baseline.stdout, /# skipped 1\b/);
+  const result = await runTerminalCommand(await prepared(grant.id, command));
+  assert.equal(result.exitCode, 0, result.stderr);
+  assert.match(result.stdout, /# pass 2\b/, result.stderr);
+  assert.ok(!("testSummary" in result || "outputReportsFailure" in result || "buildSummary" in result));
 });
 
 test("a command that reaches its own time limit is stopped and reports timed-out with its output so far", async () => {
@@ -312,6 +477,7 @@ test("terminal approval inputs are immutable and cannot be claimed twice", async
   const revalidated = await schema.validate!(input);
   assert.equal(revalidated.success, true);
   if (revalidated.success) assert.deepEqual(revalidated.value, input);
+  assert.equal((await schema.validate!({ ...input, environmentNames: ["BUILD_PROFILE"] })).success, false);
   const chat = await db.chat.create({ data: { title: "Terminal approval" } });
   const part = { type: "tool-runTerminalCommand", toolCallId: "terminal-call", state: "approval-requested", input, approval: { id: "terminal-approval" } };
   await db.message.create({ data: { chatId: chat.id, role: "assistant", clientMessageId: "assistant-terminal", content: encodePersistedAssistantToolMessage({ type: "assistant-tool-message", text: "", tools: [{ ...part, toolName: "runTerminalCommand" }] }) } });
@@ -415,6 +581,11 @@ test("terminal environment preserves installed-tool discovery and runtime paths 
   for (const [key, expected] of Object.entries({ GOPATH: "C:/work/go", GOROOT: "C:/Go", NODE_PATH: "C:/modules", NVM_HOME: "C:/nvm", PYTHONPATH: "C:/python-modules", VIRTUAL_ENV: "C:/project/.venv", JAVA_HOME: "C:/jdk" })) assert.equal(inherited[key], expected);
   for (const key of ["NODE_ENV", "NODE_OPTIONS", "ELECTRON_RUN_AS_NODE", "OPENROUTER_API_KEY", "DEEPSEEK_API_KEY", "DATABASE_URL", "LOCAL_ACCESS_TOKEN", "CUSTOM_SECRET"]) assert.equal(inherited[key], undefined);
   assert.deepEqual(terminalEnvironment({ NODE_ENV: "production" }), {});
+});
+
+test("terminal commands inherit the developer shell's compiler and linker search paths", () => {
+  const paths = { INCLUDE: "C:/SDK/include", Lib: "C:/MSVC/lib;C:/SDK/lib", LIBPATH: "C:/SDK/references" };
+  assert.deepEqual(terminalEnvironment({ ...paths, NODE_ENV: "test", LINK: "compiler flags", CL: "compiler flags" }), paths);
 });
 
 test("approved PowerShell discovers optional installed runtimes without requiring a particular toolchain", { skip: !win }, async () => {

@@ -11,6 +11,8 @@ import type { ChatScopedPreferences, SkillCatalogItem, ToolCatalogItem } from "@
 
 type Data<T> = { data: T };
 type Page<T> = Data<T[]> & { pageInfo?: { nextCursor: string | null; hasMore: boolean } };
+export type WorkspaceGrant = { id: string; label: string; realPath: string };
+export type ConversationWorkspace = WorkspaceGrant & { hasActiveConversations: boolean };
 type GeneratedMedia = { asset: MediaReference; modelId?: string };
 type ToolResult = { data: unknown; assistantText?: string };
 class ApiClientError extends Error {
@@ -35,7 +37,12 @@ const messagePath = (chatId: string, messageId: string) => `${conversationPath(c
 const withCursor = (path: string, cursor?: string) => cursor ? `${path}?${new URLSearchParams({ cursor })}` : path;
 
 export const chatApi = {
-  listConversations: (cursor?: string) => requestJson<Page<ChatSummary>>(withCursor("/api/conversations", cursor), t("chatApi.listConversationsFailed")),
+  listConversations: (cursor?: string) => requestJson<Page<ChatSummary> & { workspaces?: ConversationWorkspace[] }>(withCursor("/api/conversations", cursor), t("chatApi.listConversationsFailed")),
+  listProjectConversations: (workspaceId: string, cursor?: string, signal?: AbortSignal) => {
+    const query = new URLSearchParams({ workspace: `id:${workspaceId}`, group: "project" });
+    if (cursor) query.set("cursor", cursor);
+    return requestJson<Page<ChatSummary>>(`/api/conversations?${query}`, t("conversationsHook.loadMoreFailed"), { signal });
+  },
   async getConversation(id: string): Promise<Data<ChatSummary | null>> {
     try { return await requestJson<Data<ChatSummary>>(conversationPath(id), t("chatApi.getConversationFailed")); }
     catch (error) {
@@ -44,7 +51,7 @@ export const chatApi = {
     }
   },
   // The page names a conversation only from its first message, which a model-written title may replace.
-  createConversation: (title?: string, assistantTemplateId?: string, modelPreferences?: ChatScopedPreferences) => requestJson<Data<ChatSummary>>("/api/conversations", t("chatApi.createConversationFailed"), jsonBody("POST", { title, assistantTemplateId, modelPreferences, ...(title ? { titleSource: "auto" } : {}) })),
+  createConversation: (title?: string, assistantTemplateId?: string, modelPreferences?: ChatScopedPreferences, workspaceGrantId?: string) => requestJson<Data<ChatSummary>>("/api/conversations", t("chatApi.createConversationFailed"), jsonBody("POST", { title, assistantTemplateId, modelPreferences, workspaceGrantId, ...(title ? { titleSource: "auto" } : {}) })),
   listAssistants: (signal?: AbortSignal) => requestJson<Data<AssistantTemplate[]>>("/api/assistants", t("ui.chat.api-client.couldNotLoadAssistantTemplates"), { signal }),
   setAssistant: (id: string, assistantTemplateId: string | null) => requestJson<Data<ChatSummary>>(conversationPath(id), t("ui.chat.api-client.couldNotApplyAssistantTemplate"), jsonBody("PATCH", { assistantTemplateId })),
   setModelPreferences: (id: string, modelPreferences: ChatScopedPreferences) => requestJson<Data<ChatSummary>>(conversationPath(id), t("chatPrefs.saveFailed"), jsonBody("PATCH", { modelPreferences })),

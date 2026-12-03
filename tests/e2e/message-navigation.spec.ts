@@ -52,8 +52,8 @@ test("desktop markers preview and locate messages with mouse and keyboard while 
   await expect(nav).not.toContainText(/\d+\s*\/\s*\d+/);
   await expect(nav).toHaveCSS("background-color", "rgba(0, 0, 0, 0)");
   // Painted length: the current mark is the long one (it is scaled, so its layout never changes).
-  await expect.poll(async () => Math.round((await mark(page, "a-22").locator("span").boundingBox())!.width)).toBe(24);
-  await expect.poll(async () => Math.round((await mark(page, "a-20").locator("span").boundingBox())!.width)).toBe(14);
+  await expect.poll(async () => Math.round((await mark(page, "a-22").locator("span").boundingBox())!.width)).toBe(16);
+  await expect.poll(async () => Math.round((await mark(page, "a-20").locator("span").boundingBox())!.width)).toBe(8);
   const rail = (await nav.boundingBox())!, frame = (await page.locator(".chat-transcript-frame").boundingBox())!;
   expect(rail.x - frame.x).toBeLessThan(16); expect(rail.width).toBeLessThanOrEqual(28); expect(rail.height).toBeLessThanOrEqual(224);
   await mark(page, "a-0").hover();
@@ -203,11 +203,9 @@ test("switching conversations removes old locations during loading and ignores a
   } finally { release(); }
 });
 
-test("locating an earlier message during streaming preserves reading position and returning to latest resumes following", async ({ page }) => {
-  await panels(page); await page.setViewportSize({ width: 1440, height: 960 });
-  await page.route("**/api/conversations", route => route.fulfill({ json: { data: [summary("a")] } }));
-  await page.route("**/api/conversations/a/messages", route => route.fulfill({ json: { data: history() } }));
-  type StreamWindow = Window & { navigationStream: { started: boolean; emit: (chunks: object[], finish?: boolean) => void } };
+type StreamWindow = Window & { navigationStream: { started: boolean; emit: (chunks: object[], finish?: boolean) => void } };
+
+async function delayedReply(page: Page) {
   await page.addInitScript(() => {
     const original = window.fetch.bind(window), encoder = new TextEncoder();
     let controller: ReadableStreamDefaultController<Uint8Array>;
@@ -223,18 +221,46 @@ test("locating an earlier message during streaming preserves reading position an
       return new Response(new ReadableStream<Uint8Array>({ start(value) { controller = value; } }), { headers: { "content-type": "text/event-stream", "x-vercel-ai-ui-message-stream": "v1" } });
     };
   });
+}
+
+test("locating an earlier message during streaming preserves reading position and returning to latest resumes following", async ({ page }) => {
+  await panels(page); await page.setViewportSize({ width: 1440, height: 960 });
+  await page.route("**/api/conversations", route => route.fulfill({ json: { data: [summary("a")] } }));
+  await page.route("**/api/conversations/a/messages", route => route.fulfill({ json: { data: history() } }));
+  await delayedReply(page);
   await page.goto("/chat"); await expect(mark(page, "a-22")).toBeVisible();
+  const latest = page.getByRole("button", { name: "回到最新", exact: true });
+  const transcript = page.getByTestId("message-list");
+  await transcript.hover();
+  await page.mouse.wheel(0, -1000);
+  await expect(mark(page, "a-22")).not.toHaveAttribute("aria-current", "location");
+  await expect(latest).toHaveCount(0);
   await page.getByPlaceholder(/输入你的问题/).fill("继续完善这个方案");
+  const shortLanded = transcript.evaluate(panel => new Promise<void>(resolve => {
+    const onEnd = () => {
+      if (!panel.textContent?.includes("继续完善这个方案") || panel.scrollHeight - panel.clientHeight - panel.scrollTop > 2) return;
+      panel.removeEventListener("scrollend", onEnd);
+      resolve();
+    };
+    panel.addEventListener("scrollend", onEnd);
+  }));
   await page.getByRole("button", { name: "发送", exact: true }).click();
   await expect.poll(() => page.evaluate(() => (window as unknown as StreamWindow).navigationStream.started)).toBe(true);
+  await shortLanded;
+  const shortMessage = transcript.getByText("继续完善这个方案", { exact: true });
+  await expect(shortMessage).toBeInViewport({ ratio: 1 });
+  const bottomGap = () => transcript.evaluate(panel => panel.scrollHeight - panel.clientHeight - panel.scrollTop);
+  await expect.poll(bottomGap).toBeLessThanOrEqual(2);
   await page.evaluate(() => (window as unknown as StreamWindow).navigationStream.emit([
     { type: "start", messageId: "live-answer" }, { type: "text-start", id: "text" },
     { type: "text-delta", id: "text", delta: "正在继续整理方案。\n\n".repeat(15) },
   ]));
   await expect(anchor(page, "live-answer")).toBeVisible();
+  await expect.poll(bottomGap).toBeLessThanOrEqual(2);
   await expect(mark(page, "live-answer")).toHaveCount(0);
   const latestQuestion = page.getByRole("button", { name: /定位提问 13：继续完善这个方案/ });
   await mark(page, "a-2").click(); await expectLocated(page, "a-2");
+  await expect(latest).toHaveCount(0);
   const top = await page.locator(".chat-transcript").evaluate(panel => panel.scrollTop);
   const readingPosition = () => anchor(page, "a-2").evaluate(element => element.getBoundingClientRect().top - element.closest(".chat-transcript")!.getBoundingClientRect().top);
   const reading = await readingPosition();
@@ -246,9 +272,333 @@ test("locating an earlier message during streaming preserves reading position an
   await expect(mark(page, "a-2")).toHaveAttribute("aria-current", "location");
   await page.getByRole("button", { name: "回到最新", exact: true }).click();
   await expect(latestQuestion).toHaveAttribute("aria-current", "location");
+  await expect.poll(bottomGap).toBeLessThanOrEqual(2);
+  await page.evaluate(() => (window as unknown as StreamWindow).navigationStream.emit([
+    { type: "text-delta", id: "text", delta: "回到底部后继续跟随。\n\n".repeat(25) },
+  ]));
+  await expect(transcript).toContainText("回到底部后继续跟随。");
+  await expect.poll(bottomGap).toBeLessThanOrEqual(2);
   await page.evaluate(() => (window as unknown as StreamWindow).navigationStream.emit([
     { type: "text-end", id: "text" }, { type: "finish", finishReason: "stop" },
   ], true));
+});
+
+for (const overflows of [false, true]) {
+  test(`sending stays in place when the ${overflows ? "long message starts" : "short message fits"} in the viewport`, async ({ page }) => {
+    await panels(page);
+    await page.setViewportSize({ width: 1120, height: 760 });
+    await page.route("**/api/conversations", route => route.fulfill({ json: { data: [summary("a")] } }));
+    const messages = history("a", 0, 2);
+    messages[1].content = "之前的回复";
+    await page.route("**/api/conversations/a/messages", route => route.fulfill({ json: { data: messages } }));
+    await delayedReply(page);
+    await page.goto("/chat");
+    const transcript = page.getByTestId("message-list");
+    const priorReply = anchor(page, "a-1");
+    await expect(priorReply).toBeVisible();
+    // Leave room at the bottom for the new message's opening while still
+    // letting the waiting row or a tall message extend past the viewport.
+    await priorReply.evaluate(row => {
+      const panel = row.closest(".chat-transcript")!;
+      row.style.minHeight = `${panel.getBoundingClientRect().bottom - row.getBoundingClientRect().top - 84}px`;
+    });
+    const scrollTop = () => transcript.evaluate(panel => panel.scrollTop);
+    expect(await scrollTop()).toBe(0);
+    const text = "一个视窗里的新消息";
+    const message = overflows ? text + "\n\n" + "这一段超过视窗。\n\n".repeat(45) : text;
+    await page.getByPlaceholder(/输入你的问题/).fill(message);
+    await page.getByRole("button", { name: "发送", exact: true }).click();
+    await expect.poll(() => page.evaluate(() => (window as unknown as StreamWindow).navigationStream.started)).toBe(true);
+    const row = transcript.locator('[data-message-role="user"]').last();
+    await expect(row).toContainText(text);
+    const geometry = await row.evaluate(element => {
+      const panel = element.closest(".chat-transcript")!.getBoundingClientRect();
+      const start = element.getBoundingClientRect().top;
+      return { spaceBelowStart: panel.bottom - start, end: start + element.querySelector("article")!.offsetHeight - panel.bottom };
+    });
+    expect(geometry.spaceBelowStart).toBeGreaterThan(0);
+    expect(geometry.spaceBelowStart).toBeLessThan(84);
+    if (overflows) expect(geometry.end).toBeGreaterThan(500);
+    else expect(geometry.end).toBeLessThanOrEqual(0);
+    expect(await scrollTop()).toBe(0);
+    const latest = page.getByRole("button", { name: "回到最新", exact: true });
+    await expect(latest).toHaveCount(0);
+
+    await page.evaluate(() => (window as unknown as StreamWindow).navigationStream.emit([
+      { type: "start", messageId: "reply-after-visible-send" }, { type: "text-start", id: "text" },
+      { type: "text-delta", id: "text", delta: "延迟回复。\n\n".repeat(30) },
+      { type: "text-end", id: "text" }, { type: "finish", finishReason: "stop" },
+    ], true));
+    await expect(anchor(page, "reply-after-visible-send")).toContainText("延迟回复。");
+    if (overflows) {
+      await expect(latest).toBeVisible();
+      expect(await scrollTop()).toBe(0);
+    } else {
+      await expect.poll(() => transcript.evaluate(panel => panel.scrollHeight - panel.clientHeight - panel.scrollTop)).toBeLessThanOrEqual(2);
+      await expect(latest).toHaveCount(0);
+    }
+  });
+}
+
+for (const reducedMotion of ["no-preference", "reduce"] as const) {
+  test(`sending a long message holds its start through a delayed reply with motion set to ${reducedMotion}`, async ({ page }) => {
+    await panels(page);
+    await page.setViewportSize({ width: 1120, height: 760 });
+    await page.emulateMedia({ reducedMotion });
+    await page.route("**/api/conversations", route => route.fulfill({ json: { data: [summary("a")] } }));
+    await page.route("**/api/conversations/a/messages", route => route.fulfill({ json: { data: history() } }));
+    await delayedReply(page);
+    await page.goto("/chat");
+    await expect(mark(page, "a-22")).toHaveAttribute("aria-current", "location");
+    const transcript = page.getByTestId("message-list");
+    const latest = page.getByRole("button", { name: "回到最新", exact: true });
+    const bottomGap = () => transcript.evaluate(panel => panel.scrollHeight - panel.clientHeight - panel.scrollTop);
+    await transcript.evaluate(panel => { panel.scrollTop -= 1000; });
+    await expect(mark(page, "a-22")).not.toHaveAttribute("aria-current", "location");
+    await expect(latest).toHaveCount(0);
+
+    const ended = transcript.evaluate(panel => new Promise<number>(resolve => {
+      const onEnd = () => {
+        if (!panel.textContent?.includes("长消息开头")) return;
+        panel.removeEventListener("scrollend", onEnd);
+        resolve(panel.scrollTop);
+      };
+      panel.addEventListener("scrollend", onEnd);
+    }));
+    const requests = await transcript.evaluateHandle(panel => {
+      const behaviors: (ScrollBehavior | undefined)[] = [];
+      const scroll = panel.scrollTo.bind(panel);
+      panel.scrollTo = (options?: ScrollToOptions | number, y?: number) => {
+        if (typeof options === "number") scroll(options, y ?? 0);
+        else {
+          behaviors.push(options?.behavior);
+          scroll(options);
+        }
+      };
+      return behaviors;
+    });
+    await page.getByPlaceholder(/输入你的问题/).fill("长消息开头\n\n" + "这一段需要完整保留。\n\n".repeat(45) + "长消息结尾");
+    await page.getByRole("button", { name: "发送", exact: true }).click();
+    await expect.poll(() => page.evaluate(() => (window as unknown as StreamWindow).navigationStream.started)).toBe(true);
+    const row = transcript.locator('[data-message-role="user"]').last();
+    const offset = () => row.evaluate(node => node.getBoundingClientRect().top - node.closest(".chat-transcript")!.getBoundingClientRect().top);
+    await expect.poll(offset).toBeCloseTo(20, 0);
+    const landed = await ended;
+    expect(await requests.jsonValue()).toEqual([reducedMotion === "reduce" ? "instant" : "smooth"]);
+    await expect.poll(bottomGap).toBeGreaterThan(500);
+    expect(await transcript.evaluate(panel => panel.scrollTop)).toBeCloseTo(landed, 0);
+    await expect(latest).toHaveCount(0);
+    await expect(anchor(page, "delayed-answer")).toHaveCount(0);
+
+    await page.evaluate(() => (window as unknown as StreamWindow).navigationStream.emit([
+      { type: "start", messageId: "delayed-answer" }, { type: "text-start", id: "text" },
+    ]));
+    await expect(latest).toHaveCount(0);
+    await page.evaluate(() => (window as unknown as StreamWindow).navigationStream.emit([
+      { type: "text-delta", id: "text", delta: "延迟到达的回复。\n\n".repeat(12) },
+    ]));
+    await expect(anchor(page, "delayed-answer")).toContainText("延迟到达的回复。");
+    await expect(latest).toBeVisible();
+    expect(await offset()).toBeCloseTo(20, 0);
+    expect(await transcript.evaluate(panel => panel.scrollTop)).toBeCloseTo(landed, 0);
+
+    await transcript.hover();
+    await page.mouse.wheel(0, 10000);
+    await expect.poll(bottomGap).toBeLessThanOrEqual(2);
+    await expect(latest).toHaveCount(0);
+    await page.evaluate(() => (window as unknown as StreamWindow).navigationStream.emit([
+      { type: "text-delta", id: "text", delta: "手动滚到底后继续跟随。\n\n".repeat(25) },
+      { type: "text-end", id: "text" }, { type: "finish", finishReason: "stop" },
+    ], true));
+    await expect(anchor(page, "delayed-answer")).toContainText("手动滚到底后继续跟随。");
+    await expect.poll(bottomGap).toBeLessThanOrEqual(2);
+  });
+}
+
+test("a long send at the bottom reveals the first line even if its bubble starts in view", async ({ page }) => {
+  await panels(page);
+  await page.setViewportSize({ width: 1120, height: 760 });
+  await page.route("**/api/conversations", route => route.fulfill({ json: { data: [summary("a")] } }));
+  await page.route("**/api/conversations/a/messages", route => route.fulfill({ json: { data: history() } }));
+  await delayedReply(page);
+  await page.goto("/chat");
+  await expect(mark(page, "a-22")).toHaveAttribute("aria-current", "location");
+  const panel = page.getByTestId("message-list");
+  const before = await panel.evaluate(node => ({ top: node.scrollTop, inset: node.scrollHeight - node.clientHeight - node.scrollTop }));
+  expect(before.inset).toBeLessThanOrEqual(2);
+  await page.getByPlaceholder(/输入你的问题/).fill("贴底发送的第一行\n\n" + "查看下面更长的请求。\n\n".repeat(38));
+  await page.getByRole("button", { name: "发送", exact: true }).click();
+  await expect.poll(() => page.evaluate(() => (window as unknown as StreamWindow).navigationStream.started)).toBe(true);
+  const firstLine = panel.getByText("贴底发送的第一行", { exact: true });
+  await expect(firstLine).toBeInViewport({ ratio: 1 });
+  const row = panel.locator('[data-message-role="user"]').last();
+  await expect.poll(() => row.evaluate(node => node.getBoundingClientRect().top - node.closest(".chat-transcript")!.getBoundingClientRect().top)).toBeCloseTo(20, 0);
+  const landed = await panel.evaluate(node => node.scrollTop);
+  expect(landed).toBeGreaterThan(before.top);
+  const latest = page.getByRole("button", { name: "回到最新", exact: true });
+  await expect(latest).toHaveCount(0);
+  await page.evaluate(() => (window as unknown as StreamWindow).navigationStream.emit([
+    { type: "start", messageId: "pinned-answer" }, { type: "text-start", id: "text" },
+    { type: "text-delta", id: "text", delta: "回复在消息下方。" },
+    { type: "text-end", id: "text" }, { type: "finish", finishReason: "stop" },
+  ], true));
+  await expect(latest).toBeVisible();
+  expect(await panel.evaluate(node => node.scrollTop)).toBeCloseTo(landed, 0);
+  await expect(firstLine).toBeInViewport({ ratio: 1 });
+});
+
+test("returning to a growing reply moves smoothly and can be interrupted", async ({ page }) => {
+  await panels(page);
+  await page.setViewportSize({ width: 1120, height: 760 });
+  await page.route("**/api/conversations", route => route.fulfill({ json: { data: [summary("a")] } }));
+  await page.route("**/api/conversations/a/messages", route => route.fulfill({ json: { data: history() } }));
+  await delayedReply(page);
+  await page.goto("/chat");
+  await expect(mark(page, "a-22")).toHaveAttribute("aria-current", "location");
+  await page.getByPlaceholder(/输入你的问题/).fill("继续检查聊天滚动");
+  await page.getByRole("button", { name: "发送", exact: true }).click();
+  await expect.poll(() => page.evaluate(() => (window as unknown as StreamWindow).navigationStream.started)).toBe(true);
+  await page.evaluate(() => (window as unknown as StreamWindow).navigationStream.emit([
+    { type: "start", messageId: "growing-answer" }, { type: "text-start", id: "text" },
+    { type: "text-delta", id: "text", delta: "还在回复中。\n\n".repeat(28) },
+  ]));
+  await expect(anchor(page, "growing-answer")).toContainText("还在回复中。");
+  const panel = page.getByTestId("message-list");
+  const bottomGap = () => panel.evaluate(node => node.scrollHeight - node.clientHeight - node.scrollTop);
+  await expect.poll(bottomGap).toBeLessThanOrEqual(2);
+
+  const latest = page.getByRole("button", { name: "回到最新", exact: true });
+  const moveToHistory = async () => {
+    await mark(page, "a-2").click(); await expectLocated(page, "a-2");
+    await page.evaluate(() => (window as unknown as StreamWindow).navigationStream.emit([
+      { type: "text-delta", id: "text", delta: "继续补充。\n\n".repeat(6) },
+    ]));
+    await expect(latest).toBeVisible();
+  };
+  await moveToHistory();
+  const intermediate = await panel.evaluateHandle(node => {
+    const start = node.scrollTop;
+    const sample = { moved: false };
+    const onScroll = () => {
+      if (node.scrollTop <= start + 20 || node.scrollHeight - node.clientHeight - node.scrollTop <= 20) return;
+      node.removeEventListener("scroll", onScroll);
+      sample.moved = true;
+      (window as unknown as StreamWindow).navigationStream.emit([
+        { type: "text-delta", id: "text", delta: "滚动中到达的新内容。\n\n".repeat(45) },
+      ]);
+    };
+    node.addEventListener("scroll", onScroll);
+    return sample;
+  });
+  await latest.click();
+  await expect.poll(async () => (await intermediate.jsonValue()).moved).toBe(true);
+  await expect(anchor(page, "growing-answer")).toContainText("滚动中到达的新内容。");
+  await expect.poll(bottomGap).toBeLessThanOrEqual(2);
+  await expect(latest).toHaveCount(0);
+
+  await moveToHistory();
+  const moving = panel.evaluate(node => new Promise<void>(resolve => {
+    const start = node.scrollTop;
+    const onScroll = () => {
+      if (node.scrollTop <= start + 20 || node.scrollHeight - node.clientHeight - node.scrollTop <= 20) return;
+      node.removeEventListener("scroll", onScroll);
+      resolve();
+    };
+    node.addEventListener("scroll", onScroll);
+  }));
+  await latest.press("Enter");
+  await moving;
+  await expect(panel).toBeFocused();
+  await page.keyboard.press("Home");
+  await expect.poll(() => panel.evaluate(node => node.scrollTop)).toBe(0);
+  await expect(latest).toBeVisible();
+
+  await page.emulateMedia({ reducedMotion: "reduce" });
+  const scrollRequests = await panel.evaluateHandle(node => {
+    const scrollTo = node.scrollTo.bind(node);
+    const behaviors: ScrollBehavior[] = [];
+    node.scrollTo = (options?: ScrollToOptions | number, y?: number) => {
+      if (typeof options === "number") scrollTo(options, y ?? 0);
+      else {
+        if (options?.behavior) behaviors.push(options.behavior);
+        scrollTo(options);
+      }
+    };
+    return behaviors;
+  });
+  await latest.click();
+  expect((await scrollRequests.jsonValue())[0]).toBe("instant");
+  await expect.poll(bottomGap).toBeLessThanOrEqual(2);
+  await page.evaluate(() => (window as unknown as StreamWindow).navigationStream.emit([
+    { type: "text-delta", id: "text", delta: "返回底部后继续跟随。\n\n".repeat(12) },
+    { type: "text-end", id: "text" }, { type: "finish", finishReason: "stop" },
+  ], true));
+  await expect(anchor(page, "growing-answer")).toContainText("返回底部后继续跟随。");
+  await expect.poll(bottomGap).toBeLessThanOrEqual(2);
+});
+
+test("manually scrolling interrupts the send animation and keeps the resulting reading position", async ({ page }) => {
+  await panels(page);
+  await page.setViewportSize({ width: 1120, height: 760 });
+  await page.route("**/api/conversations", route => route.fulfill({ json: { data: [summary("a")] } }));
+  await page.route("**/api/conversations/a/messages", route => route.fulfill({ json: { data: history() } }));
+  await delayedReply(page);
+  await page.goto("/chat");
+  await expect(mark(page, "a-22")).toHaveAttribute("aria-current", "location");
+  const transcript = page.getByTestId("message-list");
+  await transcript.evaluate(panel => { panel.scrollTop = 0; });
+  await expect(mark(page, "a-0")).toHaveAttribute("aria-current", "location");
+  await page.getByPlaceholder(/输入你的问题/).fill("可打断的长消息\n\n" + "检查滚动是否已经停止。\n\n".repeat(45));
+  const moving = transcript.evaluate(panel => new Promise<void>(resolve => {
+    const onScroll = () => {
+      if (panel.scrollTop <= 10 || !panel.textContent?.includes("可打断的长消息")) return;
+      panel.removeEventListener("scroll", onScroll);
+      resolve();
+    };
+    panel.addEventListener("scroll", onScroll);
+  }));
+  await page.getByRole("button", { name: "发送", exact: true }).click();
+  await moving;
+  await page.mouse.move(800, 220);
+  await page.mouse.wheel(0, -10000);
+  const scrollTop = () => transcript.evaluate(panel => panel.scrollTop);
+  await expect.poll(scrollTop).toBe(0);
+  const row = transcript.locator('[data-message-role="user"]').last();
+  expect(await row.evaluate(node => node.getBoundingClientRect().top - node.closest(".chat-transcript")!.getBoundingClientRect().top)).toBeGreaterThan(600);
+  await page.evaluate(() => (window as unknown as StreamWindow).navigationStream.emit([
+    { type: "start", messageId: "interrupted-answer" }, { type: "text-start", id: "text" },
+    { type: "text-delta", id: "text", delta: "回复在下方。" },
+    { type: "text-end", id: "text" }, { type: "finish", finishReason: "stop" },
+  ], true));
+  await expect(page.getByRole("button", { name: "回到最新", exact: true })).toBeVisible();
+  expect(await scrollTop()).toBe(0);
+});
+
+test("a long ruler keeps its compact left-aligned ticks inside the centered scrolling rail", async ({ page }) => {
+  await panels(page);
+  await page.setViewportSize({ width: 1280, height: 760 });
+  await page.route("**/api/conversations", route => route.fulfill({ json: { data: [summary("a")] } }));
+  await page.route("**/api/conversations/a/messages", route => route.fulfill({ json: { data: history("a", 0, 72) } }));
+  await page.goto("/chat");
+  const marks = page.locator(".message-nav-marks");
+  await expect(mark(page, "a-70")).toHaveAttribute("aria-current", "location");
+  await expect(marks).toHaveAttribute("data-edges", "top");
+  const measurements = await page.locator(".message-navigator").evaluate(node => {
+    const tick = node.querySelector('[data-message-mark]:not([aria-current])')!;
+    const line = tick.querySelector("span")!.getBoundingClientRect();
+    const mark = tick.getBoundingClientRect();
+    const box = node.getBoundingClientRect(), frame = node.parentElement!.getBoundingClientRect();
+    return { inset: line.left - mark.left, tickHeight: mark.height, y: (box.top + box.bottom - frame.top - frame.bottom) / 2, height: box.height };
+  });
+  expect(measurements.inset).toBe(4);
+  expect(measurements.tickHeight).toBe(9);
+  expect(Math.abs(measurements.y)).toBeLessThan(1);
+  expect(measurements.height).toBeLessThanOrEqual(224);
+  await marks.hover();
+  await page.mouse.wheel(0, -1000);
+  await expect(marks).toHaveAttribute("data-edges", "bottom");
+  await mark(page, "a-0").click();
+  await expectLocated(page, "a-0");
 });
 
 test("deleting a located message updates the directory and short or empty conversations do not show a rail", async ({ page }) => {

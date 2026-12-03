@@ -3,36 +3,45 @@ import { useLocale } from "@/lib/locale/client";
 
 import { t, tf } from "@/lib/locale";
 
-import { useEffect, useMemo, useRef, useState, type RefObject } from "react";
+import { memo, useCallback, useEffect, useMemo, useRef, useState, type RefObject } from "react";
 import { ArrowUp, List } from "lucide-react";
 import { Spinner } from "@/components/ui/spinner";
 import type { UIMessage } from "ai";
 import { Button } from "@/components/ui/button";
 import { Popover, PopoverContent, PopoverTrigger } from "@/components/ui/popover";
 import { Tooltip, TooltipContent, TooltipProvider, TooltipTrigger } from "@/components/ui/tooltip";
-import { messageLocations, type MessageLocation } from "./message-locations";
+import { messageLocations } from "./message-locations";
 
-function MessageMark({ entry, index, current, onNavigate }: { entry: MessageLocation; index: number; current: boolean; onNavigate: (id: string) => void }) {
+const MessageMark = memo(function MessageMark({ id, title, response, index, current, onNavigate }: {
+  id: string; title: string; response: string; index: number; current: boolean; onNavigate: (id: string) => void;
+}) {
   useLocale();
   return <Tooltip>
       <TooltipTrigger asChild><Button
         variant="ghost" size="icon-sm" className="message-nav-mark"
-        data-message-mark={entry.id}
-        aria-label={tf("ui.chat.message-navigator.locateQuestion", { v0: index + 1, v1: entry.title })}
+        data-message-mark={id}
+        aria-label={tf("ui.chat.message-navigator.locateQuestion", { v0: index + 1, v1: title })}
         aria-current={current ? "location" : undefined} tabIndex={current ? 0 : -1}
-        onClick={() => onNavigate(entry.id)}
+        onClick={() => onNavigate(id)}
       ><span aria-hidden="true" /></Button></TooltipTrigger>
       <TooltipContent side="right" sideOffset={4} collisionPadding={12} className="message-nav-preview">
-        <p className="line-clamp-3 break-words text-xs leading-5">{entry.title}</p>
-        {entry.response && <p className="mt-1 line-clamp-3 break-words text-xs leading-5 text-muted-foreground">{entry.response}</p>}
+        <p className="line-clamp-3 break-words text-xs leading-5">{title}</p>
+        {response && <p className="mt-1 line-clamp-3 break-words text-xs leading-5 text-muted-foreground">{response}</p>}
       </TooltipContent>
     </Tooltip>;
+});
+
+function revealMark(list: HTMLElement, button: HTMLElement, center = false) {
+  const item = button.getBoundingClientRect(), bounds = list.getBoundingClientRect();
+  if (center) list.scrollTop += (item.top + item.bottom - bounds.top - bounds.bottom) / 2;
+  else if (item.top < bounds.top) list.scrollTop += item.top - bounds.top;
+  else if (item.bottom > bounds.bottom) list.scrollTop += item.bottom - bounds.bottom;
 }
 
 type Props = {
   messages: UIMessage[];
   scrollRef: RefObject<HTMLDivElement | null>;
-  onNavigate: (id: string) => void;
+  onNavigate: (id: string) => boolean;
   hasOlder: boolean;
   loadingOlder: boolean;
   disabled: boolean;
@@ -46,6 +55,7 @@ export function MessageNavigator({ messages, scrollRef, onNavigate, hasOlder, lo
   const messageIdentity = JSON.stringify(messages.map(message => message.id));
   const [activeId, setActiveId] = useState<string | null>(null);
   const [outlineOpen, setOutlineOpen] = useState(false);
+  const [edges, setEdges] = useState("");
   const marksRef = useRef<HTMLDivElement>(null);
   const outlineRef = useRef<HTMLDivElement>(null);
   const navigatingRef = useRef<string | null>(null);
@@ -100,16 +110,27 @@ export function MessageNavigator({ messages, scrollRef, onNavigate, hasOlder, lo
     const list = marksRef.current;
     const current = list?.querySelector<HTMLElement>('[aria-current="location"]');
     if (!list || !current) return;
-    const item = current.getBoundingClientRect(), bounds = list.getBoundingClientRect();
-    if (item.top < bounds.top) list.scrollTop += item.top - bounds.top;
-    else if (item.bottom > bounds.bottom) list.scrollTop += item.bottom - bounds.bottom;
+    if (list.scrollHeight > list.clientHeight + 1) revealMark(list, current, true);
   }, [activeIndex, identity]);
 
-  function navigateTo(id: string) {
-    navigatingRef.current = id;
+  useEffect(() => {
+    const list = marksRef.current;
+    if (!list) return;
+    const measure = () => {
+      const top = list.scrollTop > 1;
+      const bottom = list.scrollTop + list.clientHeight < list.scrollHeight - 1;
+      setEdges([top && "top", bottom && "bottom"].filter(Boolean).join(" "));
+    };
+    const observer = new ResizeObserver(measure);
+    observer.observe(list);
+    list.addEventListener("scroll", measure, { passive: true });
+    return () => { observer.disconnect(); list.removeEventListener("scroll", measure); };
+  }, [identity]);
+
+  const navigateTo = useCallback((id: string) => {
+    navigatingRef.current = onNavigate(id) ? id : null;
     setActiveId(id);
-    onNavigate(id);
-  }
+  }, [onNavigate]);
 
   const loadEarlier = <Button variant="ghost" size="icon-sm" className="message-nav-control" aria-label={t("ui.chat.message-navigator.loadEarlierLocations")} title={t("ui.chat.message-navigator.loadEarlierMessages")} disabled={disabled || loadingOlder} onClick={onLoadOlder}>
     {loadingOlder ? <Spinner data-icon="inline-start" /> : <ArrowUp data-icon="inline-start" />}
@@ -124,7 +145,7 @@ export function MessageNavigator({ messages, scrollRef, onNavigate, hasOlder, lo
           const current = list?.querySelector<HTMLButtonElement>('[aria-current="location"]');
           if (list && current) {
             event.preventDefault(); current.focus({ preventScroll: true });
-            list.scrollTop += current.getBoundingClientRect().top - list.getBoundingClientRect().top - list.clientHeight / 2;
+            revealMark(list, current, true);
           }
         }}
         >
@@ -143,7 +164,7 @@ export function MessageNavigator({ messages, scrollRef, onNavigate, hasOlder, lo
     <div className="message-nav-track">
       {hasOlder && loadEarlier}
       {/* Previews are not hoverable: otherwise Radix ignores the next mark while the pointer could still be heading for the open preview. */}
-      <TooltipProvider delayDuration={150} disableHoverableContent><div ref={marksRef} className="message-nav-marks chat-list-scroll" onKeyDown={event => {
+      <TooltipProvider delayDuration={150} disableHoverableContent><div ref={marksRef} className="message-nav-marks chat-list-scroll" data-edges={edges || undefined} onKeyDown={event => {
         if (!["ArrowUp", "ArrowDown", "Home", "End"].includes(event.key)) return;
         const buttons = [...event.currentTarget.querySelectorAll<HTMLButtonElement>("[data-message-mark]")];
         const index = buttons.indexOf(event.target as HTMLButtonElement);
@@ -152,13 +173,9 @@ export function MessageNavigator({ messages, scrollRef, onNavigate, hasOlder, lo
         const next = event.key === "Home" ? 0 : event.key === "End" ? buttons.length - 1 : Math.max(0, Math.min(buttons.length - 1, index + (event.key === "ArrowUp" ? -1 : 1)));
         buttons[next]?.focus({ preventScroll: true });
         const button = buttons[next], list = event.currentTarget;
-        if (button) {
-          const item = button.getBoundingClientRect(), bounds = list.getBoundingClientRect();
-          if (item.top < bounds.top) list.scrollTop += item.top - bounds.top;
-          else if (item.bottom > bounds.bottom) list.scrollTop += item.bottom - bounds.bottom;
-        }
+        if (button) revealMark(list, button);
       }}>
-        {entries.map((entry, index) => <MessageMark key={entry.id} entry={entry} index={index} current={index === activeIndex} onNavigate={navigateTo} />)}
+        {entries.map((entry, index) => <MessageMark key={entry.id} {...entry} index={index} current={index === activeIndex} onNavigate={navigateTo} />)}
       </div></TooltipProvider>
     </div>
   </nav>;

@@ -17,6 +17,8 @@ type ToolExecutionContext<Input> = {
   trigger: ToolTriggerType;
   signal?: AbortSignal;
   chatId?: string | null;
+  /** Recheck the current conversation's folder access just before a local write or process launch. */
+  verifyWorkspaceTarget?: () => Promise<void>;
   imageScope?: ConversationImageScope;
   runId?: string | null;
   documentCollections?: string[];
@@ -147,7 +149,7 @@ export type ToolDescriptor<Input = unknown, Output = unknown> = {
    * preferred; the SDK stores the caller object, so a tool may also write
    * through the reference it is handed.
    */
-  bindForApproval?: (input: unknown, context?: { chatId?: string | null; imageScope?: ConversationImageScope; imageRequest?: { text: string; files: readonly { url: string; mediaType: string; filename?: string }[] } }) => Promise<void | ToolApprovalRefusal>;
+  bindForApproval?: (input: unknown, context?: { chatId?: string | null; imageScope?: ConversationImageScope }) => Promise<void | ToolApprovalRefusal>;
   /**
    * What a call does, as the Auto rule's review is shown it. A tool that has
    * this is reviewed under auto instead of waiting for the user; one without it

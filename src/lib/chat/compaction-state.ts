@@ -1,7 +1,27 @@
 import type { ModelMessage } from "ai";
 import { z } from "zod";
+import type { BackgroundTerminalOutcome } from "@/lib/terminal/background-records";
+import { isTerminalOutputTool } from "@/lib/terminal/model-output";
+import { terminalLogReferenceSchema } from "@/lib/terminal/schema";
 
-const restoredContextSchema = z.object({ version: z.literal(1), workspaceId: z.string().nullable(), text: z.string() });
+const terminalObservationSchema = z.object({
+  id: z.uuid(),
+  status: z.enum(["running", "completed", "failed", "stopped", "timed-out"]),
+  exitCode: z.number().int().nullable().optional(),
+  startedAt: z.iso.datetime().optional(),
+  background: z.literal(true).optional(),
+  log: terminalLogReferenceSchema.pick({ id: true, expiresAt: true }).optional().catch(undefined),
+});
+const terminalRecordSchema = terminalObservationSchema.extend({
+  command: z.string().optional(),
+  toolCallId: z.string().optional(),
+  outputToolCallId: z.string().optional(),
+});
+type TerminalRecord = z.infer<typeof terminalRecordSchema>;
+
+const restoredContextSchema = z.object({ version: z.literal(1), workspaceId: z.string().nullable(), text: z.string(),
+  /** The path excluded when its full text was supplied as AGENTS.md. */
+  projectInstructionsPath: z.string().optional() });
 export type RestoredContextSnapshot = z.infer<typeof restoredContextSchema>;
 
 /**
@@ -13,7 +33,7 @@ const summaryStateSchema = z.object({
   calls: z.array(z.string()).default([]),
   files: z.array(z.object({ grantId: z.string(), path: z.string(), hash: z.string().optional() })).default([]),
   skills: z.array(z.string()).default([]),
-  log: z.array(z.string()).default([]),
+  log: z.array(z.union([z.string(), terminalRecordSchema])).default([]),
   /**
    * The files and skills put back under this summary, as they were when it was written.
    * Reused while the file grant still matches. Snapshots from earlier restore
@@ -34,7 +54,7 @@ export function readSummaryState(stored: string | null | undefined): SummaryStat
   try { return summaryStateSchema.parse(JSON.parse(stored)); } catch { return EMPTY_SUMMARY_STATE; }
 }
 
-type ToolCall = { toolName: string; input: unknown; output?: unknown };
+type ToolCall = { toolCallId?: string; toolName: string; input: unknown; output?: unknown };
 
 /** The tool calls in model messages, in order, each with its result when it has one. */
 export function toolCallsIn(messages: ModelMessage[]): ToolCall[] {
@@ -43,7 +63,7 @@ export function toolCallsIn(messages: ModelMessage[]): ToolCall[] {
     if (part.type === "tool-result" && (part.output.type === "json" || part.output.type === "text" || part.output.type === "error-text")) results.set(part.toolCallId, part.output.value);
   }
   return messages.flatMap(message => typeof message.content === "string" ? [] : message.content.flatMap(part =>
-    part.type === "tool-call" ? [{ toolName: part.toolName, input: part.input, output: results.get(part.toolCallId) }] : []));
+    part.type === "tool-call" ? [{ toolCallId: part.toolCallId, toolName: part.toolName, input: part.input, output: results.get(part.toolCallId) }] : []));
 }
 
 /** Newest last, each entry once. */
@@ -54,30 +74,75 @@ const latestFirstSeen = <T>(items: T[], key: (item: T) => string, limit: number)
 };
 
 /** What a call did, for those whose effects outlast the conversation. */
-function logLine({ toolName, input, output }: ToolCall): string | null {
+function logLine({ toolCallId, toolName, input, output }: ToolCall): string | null {
   const fields = (input ?? {}) as { path?: unknown; command?: unknown };
   const result = (output ?? {}) as { exitCode?: unknown; status?: unknown; created?: unknown; added?: unknown; removed?: unknown; path?: unknown };
   if (toolName === "runTerminalCommand" && typeof fields.command === "string") {
-    const outcome = typeof result.exitCode === "number" ? `exit ${result.exitCode}` : typeof result.status === "string" ? result.status : "no result recorded";
-    return `ran: ${fields.command} -> ${outcome}`.slice(0, LOG_LINE_CHARACTERS);
+    const outcome = typeof result.exitCode === "number" ? `exit ${result.exitCode}` : typeof result.status === "string" ? result.status.slice(0, 80) : "no result recorded";
+    const prefix = typeof result.exitCode === "number" || typeof result.status === "string" ? "ran: " : "requested: ";
+    const suffix = ` -> ${outcome}${toolCallId && toolCallId.length <= 128 ? `; toolCallId=${toolCallId}` : ""}`;
+    return prefix + fields.command.slice(0, LOG_LINE_CHARACTERS - prefix.length - suffix.length) + suffix;
   }
-  if (toolName === "editProjectFile" && typeof fields.path === "string") {
+  if ((toolName === "editProjectFile" || toolName === "editExternalProjectFile") && typeof fields.path === "string") {
     if (output === undefined || typeof result.path !== "string") return `edit of ${fields.path} did not complete`.slice(0, LOG_LINE_CHARACTERS);
     return `${result.created ? "created" : "edited"}: ${fields.path} (+${String(result.added ?? 0)} -${String(result.removed ?? 0)})`.slice(0, LOG_LINE_CHARACTERS);
   }
   return null;
 }
 
+function terminalRecord(call: ToolCall): TerminalRecord | undefined {
+  if (!isTerminalOutputTool(call.toolName)) return;
+  const result = terminalObservationSchema.safeParse(call.output).data;
+  if (!result) return;
+  const input = call.input as { id?: unknown; command?: unknown; runInBackground?: unknown } | undefined;
+  const streams = call.output as { stdout?: unknown; stderr?: unknown; newStdout?: unknown; newStderr?: unknown };
+  const launch = call.toolName === "runTerminalCommand";
+  if (!launch && input?.id !== result.id) return;
+  const toolCallId = call.toolCallId && call.toolCallId.length <= 128 ? call.toolCallId : undefined;
+  const hasOutput = [streams.stdout, streams.stderr, streams.newStdout, streams.newStderr].some(value => typeof value === "string" && value.length > 0);
+  return {
+    ...result,
+    background: result.background ?? (input?.runInBackground === true || result.status === "running" ? true : undefined),
+    command: launch && typeof input?.command === "string" ? input.command.slice(0, LOG_LINE_CHARACTERS) : undefined,
+    toolCallId,
+    outputToolCallId: hasOutput ? toolCallId : undefined,
+  };
+}
+
 /** Adds what these calls worked with and did, and the calls now folded. What was put back goes, as it belonged to the summary before. */
 export function foldIntoState(state: SummaryState, change: { calls?: string[]; toolCalls?: ToolCall[] }): SummaryState {
-  const files: SummaryState["files"] = [], skills: string[] = [], log: string[] = [];
+  const files: SummaryState["files"] = [], skills: string[] = [];
+  const log = new Map<string | symbol, SummaryState["log"][number]>(state.log.map(entry => [typeof entry === "string" ? Symbol() : entry.id, entry]));
   for (const call of change.toolCalls ?? []) {
     const fields = (call.input ?? {}) as { grantId?: unknown; path?: unknown; packageId?: unknown };
     const hash = (call.output as { hash?: unknown } | undefined)?.hash;
     if ((call.toolName === "readProjectFile" || call.toolName === "editProjectFile") && typeof fields.grantId === "string" && typeof fields.path === "string") files.push({ grantId: fields.grantId, path: fields.path, ...(typeof hash === "string" ? { hash } : {}) });
     if (call.toolName === "readPluginSkill" && typeof fields.packageId === "string") skills.push(fields.packageId);
-    const line = logLine(call);
-    if (line) log.push(line);
+    const terminal = terminalRecord(call);
+    if (terminal) {
+      const previous = log.get(terminal.id);
+      if (previous && typeof previous !== "string") {
+        // A launch may be folded again after a check or stop has already recorded the end.
+        const earlierObservation = previous.status !== "running" && terminal.status === "running";
+        if (earlierObservation) {
+          terminal.status = previous.status;
+          terminal.exitCode = previous.exitCode;
+          terminal.log = previous.log ?? terminal.log;
+        }
+        terminal.startedAt ??= previous.startedAt;
+        terminal.background ??= previous.background;
+        terminal.log ??= previous.log;
+        if (call.toolName !== "runTerminalCommand") terminal.toolCallId = previous.toolCallId ?? terminal.toolCallId;
+        if (earlierObservation || call.toolName === "runTerminalCommand") terminal.outputToolCallId = previous.outputToolCallId ?? terminal.outputToolCallId;
+        terminal.outputToolCallId ??= previous.outputToolCallId;
+        terminal.command ??= previous.command;
+      }
+      log.delete(terminal.id);
+      log.set(terminal.id, terminal);
+    } else {
+      const line = logLine(call);
+      if (line) log.set(Symbol(), line);
+    }
   }
   const planCall = [...(change.toolCalls ?? [])].reverse().find(call => call.toolName === "updatePlan");
   const planItems = (planCall?.input as { items?: unknown } | undefined)?.items;
@@ -89,15 +154,33 @@ export function foldIntoState(state: SummaryState, change: { calls?: string[]; t
     calls: [...new Set([...state.calls, ...(change.calls ?? [])])].slice(-MAX_CALLS),
     files: latestFirstSeen([...state.files, ...files], file => `${file.grantId}\n${file.path}`, MAX_FILES),
     skills: latestFirstSeen([...state.skills, ...skills], skill => skill, MAX_SKILLS),
-    log: [...state.log, ...log].slice(-MAX_LOG),
+    log: [...log.values()].slice(-MAX_LOG),
   };
 }
 
+function terminalLine(entry: TerminalRecord, outcome: BackgroundTerminalOutcome | undefined, processStartedAt: number) {
+  const status = outcome?.status ?? entry.status;
+  const exitCode = outcome ? outcome.exitCode : entry.exitCode;
+  const command = entry.command ?? outcome?.command;
+  const log = outcome?.log ?? entry.log;
+  const interrupted = status === "running" && entry.startedAt && Date.parse(entry.startedAt) < processStartedAt;
+  const state = interrupted ? "outcome unknown after service restart (last observed running)"
+    : status === "running" ? "last observed running" : status;
+  const logText = log && (Date.parse(log.expiresAt) <= Date.now() ? `saved log ${log.id} expired`
+    : `saved log ${log.id} (readTerminalLog; availability and completeness are checked when read)`);
+  const toolCallId = entry.outputToolCallId ?? entry.toolCallId;
+  const initialRef = entry.toolCallId && entry.toolCallId !== toolCallId ? `initialToolCallId=${entry.toolCallId}` : "";
+  return [`Terminal command ${entry.id}: ${state}`, typeof exitCode === "number" ? `exit code ${exitCode}` : "",
+    command ? `command ${JSON.stringify(command)}` : "", toolCallId ? `toolCallId=${toolCallId}` : "", initialRef, logText].filter(Boolean).join("; ");
+}
+
 /** The exact record that travels under a summary. */
-export function recordedFacts(state: Pick<SummaryState, "log"> & Partial<Pick<SummaryState, "plan">>): string {
+export function recordedFacts(state: Pick<SummaryState, "log"> & Partial<Pick<SummaryState, "plan">>,
+  outcomes?: ReadonlyMap<string, BackgroundTerminalOutcome>, processStartedAt = 0): string {
   const mark = { completed: "x", in_progress: ">", pending: " " } as Record<string, string>;
   return [
-    state.log.length ? `Recorded by the application as it happened, not written by a model:\n${state.log.map(line => `- ${line}`).join("\n")}` : "",
+    state.log.length ? `Recorded by the application as it happened, not written by a model:\n${state.log.map(entry =>
+      `- ${typeof entry === "string" ? entry : terminalLine(entry, outcomes?.get(entry.id), processStartedAt)}`).join("\n")}` : "",
     state.plan?.length ? `Your task checklist as you last stated it (updatePlan):\n${state.plan.map(item => `- [${mark[item.status] ?? " "}] ${item.content}`).join("\n")}` : "",
   ].filter(Boolean).join("\n\n");
 }

@@ -34,7 +34,6 @@ const base = {
   "nav.pinSidebar": "固定侧边栏",
   "nav.foldSidebar": "收起侧边栏",
   "nav.resizeSidebar": "调整侧边栏宽度",
-  "nav.resizeSidebarHint": "拖动调整宽度，拖到最窄以下可收起，双击恢复默认",
 
   "window.minimize": "最小化",
   "window.maximize": "最大化",

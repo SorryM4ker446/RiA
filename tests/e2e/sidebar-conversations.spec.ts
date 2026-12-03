@@ -7,7 +7,7 @@ import { openRecentConversations } from "../helpers/conversations";
 // The conversations in the sidebar, against a mocked service: their sections,
 // what their dots say, and what their menu changes, on the chat page and off it.
 
-type Summary = { id: string; title: string; lastMessageAt: string; messageCount: number; pinned?: boolean; archived?: boolean; awaitingApproval?: boolean; answering?: boolean; unread?: boolean; task?: { id: string; model: null; running: boolean } | null };
+type Summary = { id: string; title: string; lastMessageAt: string; messageCount: number; workspaceGrantId?: string; pinned?: boolean; archived?: boolean; awaitingApproval?: boolean; answering?: boolean; unread?: boolean; task?: { id: string; model: null; running: boolean } | null };
 const now = new Date().toISOString();
 const summary = (id: string, title: string, extra: Partial<Summary> = {}): Summary => ({ id, title, lastMessageAt: now, messageCount: 1, ...extra });
 
@@ -56,10 +56,10 @@ test("conversations sort into pinned, scheduled tasks and the rest, and say whic
   await expect(section("置顶").locator(".sidebar-chat-open")).toHaveText(["置顶的会话"]);
   await expect(section("定时任务").locator(".sidebar-chat-open")).toHaveText([/^每日简报/, /^周报/]);
   // The rest in one list, most recently active first.
-  await expect(section("最近").locator(".sidebar-chat-open")).toHaveText([/^刚刚回答的会话/, /^等着批准的会话/, /^普通会话/, /^别处在回答/, /^没看过的回答/]);
-  // A task's conversation carries its marker; the others do not.
-  await expect(section("定时任务").getByRole("img", { name: "定时任务的会话", exact: true })).toHaveCount(2);
-  await expect(section("最近").getByRole("img", { name: "定时任务的会话", exact: true })).toHaveCount(0);
+  await expect(section("会话").locator(".sidebar-chat-open")).toHaveText([/^刚刚回答的会话/, /^等着批准的会话/, /^普通会话/, /^别处在回答/, /^没看过的回答/]);
+  // The group supplies the visual context while the row keeps its accessible description.
+  await expect(section("定时任务").getByRole("img")).toHaveCount(0);
+  await expect(section("定时任务").getByRole("button", { name: /^每日简报/ })).toHaveAccessibleName(/定时任务的会话/);
   // New conversations start from the + beside the list's name.
   await expect(sidebar.getByRole("button", { name: "新会话", exact: true })).toBeVisible();
 
@@ -124,6 +124,115 @@ test("a conversation opens from any page, and its menu pins and archives it", as
   await expect(chatTitle(page)).toHaveText("Alpha");
   await expect(row("Alpha")).toHaveAttribute("aria-current", "true");
   expect(patches.at(-1)).toEqual({ id: "beta", body: { archived: true } });
+});
+
+test("project headers only fold while opening a loaded conversation keeps the sidebar pages", async ({ page }) => {
+  await page.setViewportSize({ width: 1280, height: 850 });
+  await panels(page);
+  const projectChat = summary("inside", "项目会话", { workspaceGrantId: "project" });
+  const other = summary("outside", "普通会话");
+  await service(page, [other, projectChat]);
+  let firstPages = 0, projectPages = 0;
+  let release!: () => void;
+  const held = new Promise<void>(resolve => { release = resolve; });
+  await page.route(/\/api\/conversations(?:\?.*)?$/, async route => {
+    const { searchParams } = new URL(route.request().url());
+    if (searchParams.get("group") === "project") {
+      projectPages++;
+      await held;
+      return route.fulfill({ json: { data: [projectChat], pageInfo: { nextCursor: null } } });
+    }
+    if (!searchParams.has("cursor")) firstPages++;
+    return route.fulfill({ json: { data: [other], pageInfo: { nextCursor: null }, workspaces: [
+      { id: "project", label: "样例项目", realPath: "D:/Project", hasActiveConversations: true },
+    ] } });
+  });
+  try {
+    await page.goto("/chat");
+    const sidebar = await openRecentConversations(page);
+    await expect(chatTitle(page)).toHaveText("普通会话");
+    const resize = page.getByRole("separator", { name: "调整侧边栏宽度" });
+    await expect(resize).not.toHaveAttribute("title", /.+/);
+    await expect(resize).not.toHaveAttribute("data-tip-title", /.+/);
+    const project = sidebar.getByRole("button", { name: "样例项目", exact: true });
+    const header = sidebar.locator(".sidebar-project-header");
+    const create = sidebar.getByRole("button", { name: "在 样例项目 中新建会话", exact: true });
+    await expect(project).toHaveAttribute("aria-expanded", "false");
+    await expect(header).toHaveCSS("background-color", "rgba(0, 0, 0, 0)");
+    const ordinary = sidebar.getByRole("region", { name: "会话", exact: true });
+    const start = await ordinary.boundingBox();
+    await project.hover();
+    await expect(header).not.toHaveCSS("background-color", "rgba(0, 0, 0, 0)");
+    await expect(create).toHaveCSS("opacity", "1");
+    await project.click();
+    await expect.poll(() => projectPages).toBe(1);
+    const loading = sidebar.getByRole("region", { name: "样例项目", exact: true }).getByRole("status");
+    await expect(loading).toHaveText("正在加载项目会话…");
+    await page.getByRole("link", { name: "首页", exact: true }).hover();
+    await expect(project).toBeFocused();
+    await expect(header).toHaveCSS("background-color", "rgba(0, 0, 0, 0)");
+    await expect(create).toHaveCSS("opacity", "0");
+    expect(await ordinary.boundingBox()).toEqual(start);
+    release();
+    const countBefore = firstPages;
+    const row = sidebar.getByRole("button", { name: "项目会话", exact: true });
+    await row.click();
+    await expect(loading).toBeEmpty();
+    await expect(chatTitle(page)).toHaveText("项目会话");
+    await expect(row).toHaveAttribute("aria-current", "true");
+    await expect(project).not.toHaveAttribute("aria-current", /.+/);
+    await expect(header).toHaveCSS("background-color", "rgba(0, 0, 0, 0)");
+    expect(firstPages).toBe(countBefore);
+    expect(projectPages).toBe(1);
+    await project.click();
+    await expect(project).toHaveAttribute("aria-expanded", "false");
+    await expect(chatTitle(page)).toHaveText("项目会话");
+  } finally { release(); }
+});
+
+test("group lists stop at their edges while the sidebar gutter scrolls the full conversation area", async ({ page }) => {
+  await page.setViewportSize({ width: 1440, height: 960 });
+  await panels(page);
+  await service(page, Array.from({ length: 12 }, (_, index) => [
+    summary(`pin-${index}`, `置顶记录 ${index}`, { pinned: true }),
+    summary(`task-${index}`, `定时记录 ${index}`, { task: { id: `job-${index}`, model: null, running: false } }),
+    summary(`chat-${index}`, `普通记录 ${index}`),
+  ]).flat());
+  await page.goto("/chat");
+
+  const sidebar = await openRecentConversations(page);
+  const outer = sidebar.locator(".sidebar-chats-scroll");
+  const offset = () => outer.evaluate(element => element.scrollTop);
+  const home = page.getByRole("link", { name: "首页", exact: true });
+  const navPosition = await home.boundingBox();
+  const newChat = sidebar.getByRole("button", { name: "新会话", exact: true });
+  const pinnedHeading = sidebar.getByRole("button", { name: "置顶", exact: true });
+  await expect(outer).toHaveCSS("scrollbar-width", "none");
+
+  for (const name of ["置顶", "定时任务"]) {
+    const list = sidebar.getByRole("region", { name, exact: true }).locator(".sidebar-chat-group-scroll");
+    await expect(list).toHaveAttribute("data-edges", "bottom");
+    await expect(list).toHaveCSS("scrollbar-width", "none");
+    await list.hover();
+    const before = await offset();
+    await page.mouse.wheel(0, 2_000);
+    await expect(list).toHaveAttribute("data-edges", "top");
+    await page.mouse.wheel(0, 2_000);
+    await page.evaluate(() => new Promise(resolve => requestAnimationFrame(() => requestAnimationFrame(resolve))));
+    expect(await offset()).toBe(before);
+    const frame = (await outer.boundingBox())!;
+    await page.mouse.move(frame.x + frame.width - 5, frame.y + frame.height / 2);
+    await page.mouse.wheel(0, -2_000);
+    await expect.poll(offset).toBe(0);
+  }
+
+  const bounds = (await outer.boundingBox())!;
+  await page.mouse.move(bounds.x + bounds.width - 5, bounds.y + bounds.height / 2);
+  await page.mouse.wheel(0, 2_000);
+  await expect.poll(offset).toBeGreaterThan(0);
+  await expect(pinnedHeading).not.toBeInViewport();
+  await expect(newChat).toBeInViewport();
+  expect(await home.boundingBox()).toEqual(navPosition);
 });
 
 test("the conversation answering in this window shows it, and stops when the answer ends", async ({ page }) => {

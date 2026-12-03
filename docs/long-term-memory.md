@@ -37,6 +37,10 @@ forty messages, in the background, so the answer does not wait. It runs on the i
 sub-agent model when one is chosen, and on the conversation's model if there is none or it fails. It
 follows the conversation's thinking setting.
 
+The reply can confirm a current-conversation instruction or a successful write to a project
+file. For a requested long-term memory change, a scheduled extraction is pending and the
+conversation's memory notification reports the background outcome after it runs.
+
 It reads nothing from before memory was last turned back on, so what was said with the switch
 off stays out. What the user said not to keep stays out too, and when they ask to forget
 something the matching lines are removed.

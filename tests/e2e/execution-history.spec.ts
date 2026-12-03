@@ -1,9 +1,13 @@
 import { test as base, expect } from "@playwright/test";
+import { copyFileSync, existsSync, mkdirSync, readFileSync, realpathSync, writeFileSync } from "node:fs";
+import { dirname, join, resolve } from "node:path";
 import { DatabaseSync } from "node:sqlite";
 import { startStandaloneServer } from "../helpers/standalone-server";
 import { openWorkspace, TEST_ACCESS_TOKEN } from "../helpers/workspace-entry";
 import { browserApi, browserData } from "../helpers/browser-api";
 import { configureOfflineModels } from "../helpers/model-fixture";
+import type { RunView } from "../../src/lib/agent/runs";
+import { decodePersistedAssistantToolMessage } from "../../src/lib/ai/ui-message";
 
 const test = base.extend<{ app: Awaited<ReturnType<typeof startStandaloneServer>> }>({
   app: async ({}, runTest) => {
@@ -96,3 +100,180 @@ test("desktop restart marks an unfinished run interrupted without replaying it",
   await expect(page.getByRole("list", { name: "执行记录" }).getByText("被中断", { exact: true })).toBeVisible();
   expect(app.readRows("SELECT count(*) AS count FROM chats")[0]).toMatchObject({ count: 0 });
 });
+
+for (const crossTurn of [false, true]) {
+test(`a restarted service lets the user finish verification ${crossTurn ? "after an unrelated turn" : "in the next turn"} without repeating a completed write`, async ({ page, app }, info) => {
+  await openWorkspace(page, app.origin);
+  await configureOfflineModels(page, { chat: "anthropic/claude-opus-4.6" });
+  const folder = join(dirname(realpathSync.native(databaseOf(app))), "registration");
+  mkdirSync(folder);
+  copyFileSync(resolve("tests/fixtures/event-registration.cjs"), join(folder, "registration.cjs"));
+  const ledger = join(folder, "ledger.txt"), receipt = join(folder, "receipt.txt");
+  const granted = await browserApi(page, "/api/directory-grants", "POST", { path: folder });
+  expect(granted.status).toBe(201);
+  const grantId = granted.body.data.id as string;
+  const created = await browserApi(page, "/api/conversations", "POST", { title: "登记和验证" });
+  expect(created.status).toBe(201);
+  const chatId = created.body.data.id as string;
+  const conversation = `/api/conversations/${chatId}`;
+  const configured = await browserApi(page, conversation, "PATCH", { workspaceGrantId: grantId, approvalRule: "full" });
+  expect(configured.status).toBe(200);
+  const runs = () => browserData(page, `${conversation}/runs`) as Promise<RunView[]>;
+  const send = (id: string, text: string) => page.evaluate(async ({ chatId, id, text }) => {
+    const response = await fetch("/api/chat", { method: "POST", headers: { "content-type": "application/json" }, body: JSON.stringify({
+      chatId, messages: [{ id, role: "user", parts: [{ type: "text", text }] }],
+    }) });
+    await response.text();
+    return response.status;
+  }, { chatId, id, text });
+  const initialResponse = page.waitForResponse(response => new URL(response.url()).pathname === "/api/chat" && response.request().method() === "POST");
+  // Restarting the process can cut the old stream before its final message is saved.
+  const initial = send("begin-registration", `OFFLINE_REGISTRATION_START GRANT_ID=${grantId} Register once, then verify separately.`).catch(() => null);
+  expect((await initialResponse).status()).toBe(200);
+  await expect.poll(() => existsSync(join(folder, "verification-started.txt"))).toBe(true);
+  expect(readFileSync(ledger, "utf8")).toBe("REG-63\n");
+  expect(existsSync(receipt)).toBe(false);
+  const [inProgress] = await runs();
+  const write = expect.objectContaining({ toolName: "runTerminalCommand", state: "done", input: expect.objectContaining({ command: expect.stringContaining("registration.cjs apply") }) });
+  const verification = (state: string) => expect.objectContaining({ toolName: "runTerminalCommand", state, input: expect.objectContaining({ command: expect.stringContaining("registration.cjs verify") }) });
+  expect(inProgress).toMatchObject({ status: "running", steps: [write, verification("running")] });
+  const requestsBeforeRestart = app.providerCalls.length;
+
+  await app.restart();
+  await initial;
+  expect(app.providerCalls).toHaveLength(requestsBeforeRestart);
+  expect(readFileSync(ledger, "utf8")).toBe("REG-63\n");
+  expect(existsSync(receipt)).toBe(false);
+
+  let requestsBeforeContinue = requestsBeforeRestart;
+  if (crossTurn) {
+    expect(await send("unrelated", "Which day follows Monday?")).toBe(200);
+    expect(existsSync(receipt)).toBe(false);
+    requestsBeforeContinue = app.providerCalls.length;
+    await page.goto(`${app.origin}/chat?conversationId=${chatId}`);
+    await page.getByRole("button", { name: "执行记录", exact: true }).click();
+    const history = page.getByRole("dialog", { name: "执行记录", exact: true });
+    await history.getByRole("button", { name: /OFFLINE_REGISTRATION_START/ }).click();
+    await expect(history.getByText("执行因本地服务重启而中断", { exact: true })).toBeVisible();
+    await expect(history.getByText(/执行终端命令.*服务重启，结果未知/)).toBeVisible();
+    await expect(history).not.toContainText("interrupted-by-restart");
+    const resume = history.getByRole("button", { name: "继续这次执行", exact: true });
+    await expect(resume).toHaveAccessibleDescription("接续时会先核对结果未知的操作，再完成剩余步骤。");
+    await resume.click();
+    await expect(page.getByText("Verified REG-63 against the registration ledger.", { exact: true })).toBeVisible();
+  } else {
+    expect(await send("continue-registration", `OFFLINE_REGISTRATION_CONTINUE GRANT_ID=${grantId} Check the existing registration and finish verification.`)).toBe(200);
+  }
+  const saved = await browserData(page, `${conversation}/messages`) as { role: string; content: string }[];
+  const reply = saved.filter(message => message.role === "assistant").at(-1);
+  expect(reply && decodePersistedAssistantToolMessage(reply.content)?.text).toContain("Verified REG-63 against the registration ledger.");
+  const records = await runs();
+  const [completed] = records;
+  const paused = records.find(run => run.id === inProgress.id)!;
+  expect(completed).toMatchObject({ status: "succeeded", steps: [
+    expect.objectContaining({ toolName: "readProjectFile", state: "done", input: expect.objectContaining({ path: "ledger.txt" }) }), verification("done"),
+  ] });
+  expect(paused).toMatchObject({ id: inProgress.id, status: "paused", stopReason: "interrupted-by-restart", steps: [write, verification("cancelled")] });
+  expect(paused.steps[0]).toEqual(inProgress.steps[0]);
+  expect(paused.steps[1].errorCode).toBe("OUTCOME_UNKNOWN");
+  expect(readFileSync(receipt, "utf8")).toBe("VERIFIED REG-63\n");
+  expect(readFileSync(ledger, "utf8")).toBe("REG-63\n");
+  const firstFollowUp = app.providerCalls.slice(requestsBeforeContinue).find(call => call.stream);
+  expect(firstFollowUp).toBeDefined();
+  const providerInput = JSON.stringify(firstFollowUp!.messages);
+  expect(providerInput).toContain(crossTurn ? `Original run ID: ${inProgress.id}` : "Execution evidence from the previous turn interrupted by a service restart");
+  expect(providerInput).toContain("Registered REG-63");
+  expect(providerInput).toContain("interrupted; outcome unknown");
+  if (crossTurn) {
+    const stored = saved.find(message => message.role === "user" && message.content.includes("resumeRunId"));
+    expect(stored?.content).toContain(inProgress.id);
+    const explicit = (target: string, id: string) => page.evaluate(async ({ chatId, id, runId }) => {
+      const response = await fetch("/api/chat", { method: "POST", headers: { "content-type": "application/json" }, body: JSON.stringify({
+        chatId, messages: [{ id, role: "user", metadata: { resumeRunId: runId }, parts: [{ type: "text", text: "Continue the selected execution." }] }],
+      }) });
+      return response.status;
+    }, { chatId: target, id, runId: inProgress.id });
+    const beforeRefusals = app.providerCalls.length;
+    const other = await browserApi(page, "/api/conversations", "POST", { title: "另一个会话" });
+    expect(await explicit(other.body.data.id, "foreign-resume")).toBe(404);
+    const otherFolder = join(dirname(folder), "different");
+    mkdirSync(otherFolder);
+    const otherGrant = await browserApi(page, "/api/directory-grants", "POST", { path: otherFolder });
+    expect((await browserApi(page, conversation, "PATCH", { workspaceGrantId: otherGrant.body.data.id })).status).toBe(200);
+    expect(await explicit(chatId, "switched-workspace")).toBe(403);
+    expect((await browserApi(page, conversation, "PATCH", { workspaceGrantId: grantId })).status).toBe(200);
+    expect((await browserApi(page, `/api/directory-grants/${grantId}`, "DELETE")).status).toBe(200);
+    expect(await explicit(chatId, "revoked-workspace")).toBe(403);
+    expect(app.providerCalls).toHaveLength(beforeRefusals);
+  }
+  await info.attach("restart-evidence", { contentType: "application/json", body: JSON.stringify({
+    providerSawOriginalWriteResult: providerInput.includes("Registered REG-63"),
+    preservedSteps: paused.steps.map(step => step.state),
+    resumedSteps: completed.steps.map(step => step.toolName),
+  }) });
+});
+}
+
+for (const finished of [false, true]) {
+  test(`restart recovers a background command ${finished ? "with a saved result" : "with an unknown outcome"} after the chat turn ends`, async ({ page, app }) => {
+    await openWorkspace(page, app.origin);
+    await configureOfflineModels(page, { chat: "anthropic/claude-opus-4.6" });
+    const folder = join(dirname(realpathSync.native(databaseOf(app))), "registration");
+    mkdirSync(folder);
+    copyFileSync(resolve("tests/fixtures/event-registration.cjs"), join(folder, "registration.cjs"));
+    const ledger = join(folder, "ledger.txt");
+    const granted = await browserApi(page, "/api/directory-grants", "POST", { path: folder });
+    expect(granted.status).toBe(201);
+    const grantId = granted.body.data.id as string;
+    const created = await browserApi(page, "/api/conversations", "POST", { title: "后台登记" });
+    expect(created.status).toBe(201);
+    const chatId = created.body.data.id as string;
+    const conversation = `/api/conversations/${chatId}`;
+    expect((await browserApi(page, conversation, "PATCH", { workspaceGrantId: grantId, approvalRule: "full" })).status).toBe(200);
+    const send = (id: string, text: string, resumeRunId?: string) => page.evaluate(async ({ chatId, id, text, resumeRunId }) => {
+      const response = await fetch("/api/chat", { method: "POST", headers: { "content-type": "application/json" }, body: JSON.stringify({
+        chatId, messages: [{ id, role: "user", ...(resumeRunId ? { metadata: { resumeRunId } } : {}), parts: [{ type: "text", text }] }],
+      }) });
+      await response.text();
+      return response.status;
+    }, { chatId, id, text, resumeRunId });
+    expect(await send("start", `OFFLINE_BACKGROUND_START GRANT_ID=${grantId} Register once in the background.`)).toBe(200);
+    await expect.poll(() => existsSync(ledger) && readFileSync(ledger, "utf8")).toBe("REG-63\n");
+    const [run] = await browserData(page, `${conversation}/runs`) as RunView[];
+    expect(run.status).toBe("succeeded");
+    const [record] = app.readRows("SELECT id, result FROM background_terminal_commands WHERE runId = ?", run.id) as { id: string; result: string | null }[];
+    expect(record.result).toBeNull();
+    if (finished) {
+      writeFileSync(join(folder, "finish-background.txt"), "");
+      await expect.poll(() => app.readRows("SELECT json_extract(result, '$.exitCode') AS exitCode FROM background_terminal_commands WHERE id = ?", record.id)[0]).toMatchObject({ exitCode: 0 });
+    }
+    const beforeRestart = app.providerCalls.length;
+    await app.restart();
+    expect(app.providerCalls).toHaveLength(beforeRestart);
+    expect(readFileSync(ledger, "utf8")).toBe("REG-63\n");
+
+    const reply = await send("continue", `OFFLINE_BACKGROUND_CONTINUE GRANT_ID=${grantId} Check the existing registration.`);
+    expect(reply).toBe(200);
+    const request = JSON.stringify(app.providerCalls.slice(beforeRestart).find(call => call.stream)?.messages);
+    expect(request).toContain(`Background command ${record.id}`);
+    if (finished) {
+      expect(request).toContain("recorded status: completed, exit code: 0");
+      expect(request).toContain("Registered REG-63");
+    } else {
+      expect(request).toContain("interrupted by service restart; outcome unknown");
+      expect(request).not.toContain("recorded status: completed");
+    }
+    const [continued, original] = await browserData(page, `${conversation}/runs`) as RunView[];
+    expect(continued.steps.map(step => step.toolName)).toEqual(["readProjectFile"]);
+    expect(original).toMatchObject({ id: run.id, status: "succeeded" });
+    expect(readFileSync(ledger, "utf8")).toBe("REG-63\n");
+    if (finished) {
+      const beforeExplicitResume = app.providerCalls.length;
+      expect(await send("continue-again", `OFFLINE_BACKGROUND_CONTINUE GRANT_ID=${grantId} Return to the original background registration.`, run.id)).toBe(200);
+      const explicitRequest = JSON.stringify(app.providerCalls.slice(beforeExplicitResume).find(call => call.stream)?.messages);
+      expect(explicitRequest).toContain(`Original run ID: ${run.id}`);
+      expect(explicitRequest).toContain("recorded status: completed, exit code: 0");
+      expect(readFileSync(ledger, "utf8")).toBe("REG-63\n");
+    }
+  });
+}

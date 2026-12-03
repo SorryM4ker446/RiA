@@ -1,6 +1,7 @@
 import type { UIMessage } from "ai";
 import { terminalLogReferenceSchema } from "@/lib/terminal/schema";
 import { isTerminalOutputTool } from "@/lib/terminal/model-output";
+import { isTerminalDiagnosticLine } from "@/lib/terminal/diagnostic-lines";
 
 const TRUNCATED = "\n… [truncated] …\n";
 export const TOOL_HISTORY_CHARACTERS = 4000;
@@ -60,7 +61,10 @@ export const summaryRecordCharacters = (inputTokens: number) => Math.min(24_000,
  */
 function fileReadExcerpt(result: Record<string, unknown>, room: number): string {
   const lines = (result.lines as { line?: unknown; text?: unknown }[]).map(item => `${String(item.line)}: ${String(item.text)}`);
-  const about = `path=${String(result.path)} hash=${String(result.hash)} totalLines=${String(result.totalLines)} nextLine=${String(result.nextLine)}`;
+  const reference = result.workspaceFolder as { path?: unknown } | undefined;
+  const source = typeof reference?.path === "string"
+    ? `workspaceFolder=${JSON.stringify(historyTextExcerpt(reference.path, 300))} grantId=${String(result.grantId)} ` : "";
+  const about = `${source}path=${String(result.path)} hash=${String(result.hash)} totalLines=${String(result.totalLines)} nextLine=${String(result.nextLine)}`;
   const available = Math.max(0, room - about.length - 200);
   const head: string[] = [], tail: string[] = [];
   let used = 0, from = 0, to = lines.length - 1;
@@ -79,14 +83,13 @@ function fileReadExcerpt(result: Record<string, unknown>, room: number): string 
 function terminalDiagnostics(output: Record<string, unknown>): string[] {
   const first: string[] = [], last: string[] = [];
   let count = 0;
-  const diagnostic = /\b(?:error|exception|traceback|failed|failures?|assertionerror|panic|segmentation fault)\b|\b\d+\s+(?:passed|failed|skipped|errors?|tests?)\b|\b(?:tests?|test suites?):|BUILD SUCCESS|[✖✔✓]|错误|失败|测试.*通过/i;
   for (const stream of ["stderr", "stdout"]) {
     if (typeof output[stream] !== "string") continue;
     // Terminal capture is 64 KiB. Bound scanning of legacy or malformed records too.
     const lines = (output[stream] as string).slice(0, 64 * 1024).split(/\r?\n/);
-    lines.forEach((line, index) => {
-      if (!diagnostic.test(line)) return;
-      const entry = `${stream}:${index + 1}: ${historyTextExcerpt(line, 180)}`;
+    lines.forEach(line => {
+      if (!isTerminalDiagnosticLine(line)) return;
+      const entry = `${stream}: ${historyTextExcerpt(line, 180)}`;
       if (count++ < 2) first.push(entry);
       else { last.push(entry); if (last.length > 3) last.shift(); }
     });
@@ -103,7 +106,9 @@ function fileChangesText(value: unknown): string {
     `captureComplete=${String(changes.complete)}; reportedFiles=${files.length}; omittedFromHistory=${files.length - selected.length}`,
     ...selected.map(item => {
       const file = record(item);
-      return file ? `${String(file.kind)}: ${historyTextExcerpt(String(file.path), 100)}` : "[invalid file observation]";
+      if (!file) return "[invalid file observation]";
+      const hash = record(file.after)?.hash;
+      return `${String(file.kind)}: ${historyTextExcerpt(String(file.path), 100)}${typeof hash === "string" ? ` (after hash ${historyTextExcerpt(hash, 80)})` : ""}`;
     }),
   ].join("\n");
 }
@@ -114,8 +119,10 @@ export function historicalToolText(part: UIMessage["parts"][number], limit = TOO
   const output = "output" in part ? part.output : undefined;
   const result = record(output);
   const terminal = isTerminalOutputTool(tool);
+  const logPage = tool === "readTerminalLog";
   const metadata = {
     tool: historyTextExcerpt(tool, 160), state: "state" in part ? part.state : undefined,
+    approved: "approval" in part ? part.approval?.approved : undefined,
     toolCallId: "toolCallId" in part ? historyTextExcerpt(String(part.toolCallId), 128) : undefined,
     ...(terminal && result ? {
       sessionId: typeof result.id === "string" ? historyTextExcerpt(result.id, 128) : undefined,
@@ -125,6 +132,11 @@ export function historicalToolText(part: UIMessage["parts"][number], limit = TOO
       modelOutputOmitted: result.modelOutputOmitted === true || undefined,
       // Lets a later step read the omitted middle with readTerminalLog.
       fullLog: terminalLogReferenceSchema.safeParse(result.log).data,
+    } : {}),
+    ...(logPage && result ? {
+      logId: result.logId, stream: result.stream, complete: result.complete,
+      totalLines: result.totalLines, nextLine: result.nextLine, diagnostics: result.diagnostics,
+      search: typeof result.search === "string" ? historyTextExcerpt(result.search, 200) : undefined,
     } : {}),
     ...(tool === "editProjectFile" && result ? {
       path: typeof result.path === "string" ? historyTextExcerpt(result.path, 300) : undefined,
@@ -146,10 +158,12 @@ export function historicalToolText(part: UIMessage["parts"][number], limit = TOO
   add("error", "errorText" in part ? part.errorText : undefined, 400);
   if (terminal && result) {
     const stdout = result.stdout ?? result.newStdout, stderr = result.stderr ?? result.newStderr;
-    for (const line of terminalDiagnostics({ stdout, stderr })) add("diagnostic", line, 140, 80);
+    for (const line of terminalDiagnostics({ stdout, stderr })) add("candidate line", line, 140, 80);
     add("stderr", stderr, 600);
     add("file changes", fileChangesText(result.fileChanges), 600);
     add("captured stdout", stdout, 650);
+  } else if (logPage && result) {
+    add("numbered log lines", result.lines, 2200);
   } else if (tool === "editProjectFile" && result && typeof result.diff === "string") {
     // The diff is the record of what changed; the input repeats it.
     add("diff", result.diff, 2800);

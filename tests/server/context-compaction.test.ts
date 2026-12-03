@@ -59,12 +59,21 @@ function summaryAnswer(text: string) { return { content: [{ type: "text" as cons
 test("a multi-file code task compacts real terminal failures and passes tests before a reloaded follow-up without replay", { timeout: 30_000 }, async t => {
   const root = realpathSync.native(mkdtempSync(join(tmpdir(), "ria-context-project-"))); roots.push(root);
   writeFileSync(join(root, "math.cjs"), "exports.add = (a, b) => a - b;\n");
-  writeFileSync(join(root, "test.cjs"), "const assert = require('node:assert/strict'); const {add}=require('./math.cjs'); assert.equal(add(2,3),5); assert.equal(add(-1,1),0); console.log('Tests: 2 passed');\n");
+  writeFileSync(join(root, "test.cjs"), [
+    "const assert = require('node:assert/strict'); const {add}=require('./math.cjs');",
+    "const cases = [[2,3,5], [-1,1,0]];",
+    "const verify = ([a,b,expected]) => assert.equal(add(a,b),expected);",
+    "if (process.env.NODE_TEST_CONTEXT) {",
+    "  require('node:fs').appendFileSync('executions.txt','verify\\n');",
+    "  console.log(('progress '+'0'.repeat(116)+'\\n').repeat(300));",
+    "  cases.forEach(values => require('node:test').test('add '+values.join(','), () => verify(values)));",
+    "} else cases.forEach(verify);",
+  ].join("\n"));
   writeFileSync(join(root, "driver.cjs"), [
     "const fs=require('node:fs'); const action=process.argv[2];",
-    "fs.appendFileSync('executions.txt',action+'\\n'); console.log(('progress '+'0'.repeat(22)+'\\n').repeat(1200));",
+    "fs.appendFileSync('executions.txt',action+'\\n'); console.log(('progress '+'0'.repeat(116)+'\\n').repeat(action==='inspect'||action==='fix' ? 150 : 300));",
     "if(action==='inspect') console.log('API: add(a,b); source: '+fs.readFileSync('math.cjs','utf8'));",
-    "if(action==='check'||action==='verify') require('./test.cjs');",
+    "if(action==='check') require('./test.cjs');",
     "if(action==='fix') { fs.writeFileSync('math.cjs','exports.add = (a, b) => a + b;\\n'); console.log('Modified math.cjs; public API unchanged'); }",
   ].join("\n"));
   const grant = await createGrant({ path: root });
@@ -78,25 +87,42 @@ test("a multi-file code task compacts real terminal failures and passes tests be
       (input.includes("Modified math.cjs") ? "Changes: implementation corrected; still requires verification. " : "") + "Pending: verify the real tests, then report their outcome.");
   });
   let call = 0;
+  const reviewedActions = ["inspect", "fix"];
   const actions = ["inspect", "check", "fix", "verify"];
+  const logIds = new Map<string, string>();
   t.mock.method(languageModel, "doStream", async options => {
     assert.ok(estimateContextTokens({ prompt: options.prompt, tools: options.tools }) <= budget.inputTokens, "every actual model step fits");
     prompts.push(JSON.stringify(options.prompt));
     // Usage matches the uncalibrated estimate, so counting anchors on a realistic size.
     const reported = estimateContextTokens({ prompt: options.prompt, tools: options.tools });
-    const action = actions[call++];
+    const step = call++;
+    const previousAction = actions[step - 1];
+    if (reviewedActions.includes(previousAction)) {
+      const result = options.prompt.flatMap(message => message.role === "tool" ? message.content : []).find(part =>
+        part.type === "tool-result" && part.toolCallId === `project-${previousAction}`);
+      assert.ok(result?.type === "tool-result" && result.output.type === "json");
+      const output = result.output.value as { id: string; log: { id: string } };
+      assert.equal(output.log.id, output.id);
+      logIds.set(previousAction, output.id);
+    }
+    const action = actions[step];
+    const readLogs = step === actions.length;
     return { stream: new ReadableStream<LanguageModelV3StreamPart>({ start(controller) {
       controller.enqueue({ type: "stream-start", warnings: [] });
       if (action) {
         const node = process.execPath.replaceAll("'", process.platform === "win32" ? "''" : "'\\''");
-        const command = `${process.platform === "win32" ? "& " : ""}'${node}' ./driver.cjs ${action}`;
+        const command = `${process.platform === "win32" ? "& " : ""}'${node}' ${action === "verify" ? "--test --test-reporter=tap ./test.cjs" : `./driver.cjs ${action}`}`;
         controller.enqueue({ type: "tool-call", toolName: "runTerminalCommand", toolCallId: `project-${action}`, input: JSON.stringify({ grantId: grant.id, command }) });
+      } else if (readLogs) {
+        for (const action of reviewedActions) {
+          controller.enqueue({ type: "tool-call", toolName: "readTerminalLog", toolCallId: `log-${action}`, input: JSON.stringify({ logId: logIds.get(action), stream: "stdout", startLine: 1, lineCount: 400 }) });
+        }
       } else {
         controller.enqueue({ type: "text-start", id: "answer" });
         controller.enqueue({ type: "text-delta", id: "answer", delta: "Verified: Tests: 2 passed. Public API unchanged." });
         controller.enqueue({ type: "text-end", id: "answer" });
       }
-      controller.enqueue({ type: "finish", finishReason: { unified: action ? "tool-calls" : "stop", raw: undefined }, usage: { inputTokens: { total: reported, noCache: reported, cacheRead: 0, cacheWrite: 0 }, outputTokens: { total: 100, text: 100, reasoning: 0 } } });
+      controller.enqueue({ type: "finish", finishReason: { unified: action || readLogs ? "tool-calls" : "stop", raw: undefined }, usage: { inputTokens: { total: reported, noCache: reported, cacheRead: 0, cacheWrite: 0 }, outputTokens: { total: 100, text: 100, reasoning: 0 } } });
       controller.close();
     } }) };
   });
@@ -104,23 +130,35 @@ test("a multi-file code task compacts real terminal failures and passes tests be
   const response = await route.POST(request({ chatId: await workspaceChat(grant.id), messages: [goal] }));
   assert.equal(response.status, 200);
   const wire = await wireText(response);
-  assert.match(wire, /Tests: 2 passed/);
+  assert.equal(wire.split("\n").at(-1), "Verified: Tests: 2 passed. Public API unchanged.", JSON.stringify(wire.split("\n")
+    .filter(line => line.startsWith('data: {"type":"tool-output-available"')).map(line => {
+      const { toolCallId, output } = JSON.parse(line.slice(6));
+      return { toolCallId, id: output.id ?? output.logId, status: output.status, stdout: output.stdout?.slice(-240), stderr: output.stderr?.slice(-240) };
+    })));
   const run = await db.agentRun.findFirstOrThrow({ orderBy: { startedAt: "desc" } });
-  assert.equal(run.status, "succeeded");
   assert.match(prompts[2], /AssertionError/);
   assert.match(prompts[3], /Modified math.cjs/);
-  assert.match(prompts[4], /Tests: 2 passed/);
+  assert.match(prompts[4], /# pass 2/);
+  assert.match(prompts.at(-1)!, /# pass 2/);
   assert.ok(prompts.every(prompt => prompt.includes("Preserve the public API")));
   assert.equal(readFileSync(join(root, "math.cjs"), "utf8"), "exports.add = (a, b) => a + b;\n");
   assert.equal(readFileSync(join(root, "executions.txt"), "utf8"), "inspect\ncheck\nfix\nverify\n");
   const rows = await db.message.findMany({ where: { chatId: run.chatId! }, orderBy: [{ createdAt: "asc" }, { id: "asc" }] });
   const saved = decodePersistedAssistantToolMessage(rows.find(row => row.role === "assistant")!.content)!;
-  assert.equal(saved.tools.length, 4);
+  assert.equal(saved.tools.length, 6);
+  for (const action of reviewedActions) {
+    const log = saved.tools.find(tool => tool.toolCallId === `log-${action}`)?.output as { logId: string; complete: boolean; nextLine: number | null };
+    assert.ok(log);
+    assert.equal(log.logId, logIds.get(action));
+    assert.equal(log.complete, true);
+    assert.equal(log.nextLine, null);
+  }
+  assert.equal(run.status, "succeeded", run.stopReason ?? undefined);
   assert.ok(saved.contextBudget && saved.contextBudget.excerptedToolResults! >= 1);
   assert.equal(saved.contextBudget.compactions, 0, "shortening older results to excerpts was enough for this loop");
   assert.ok((mapStoredMessagesToUI(rows).uiMessages.at(-1)!.metadata as { contextBudget?: unknown }).contextBudget);
   const outputs = saved.tools.map(tool => tool.output as { exitCode: number; stdout: string; stderr: string });
-  assert.notEqual(outputs[1].exitCode, 0); assert.equal(outputs[3].exitCode, 0); assert.match(outputs[3].stdout, /Tests: 2 passed/);
+  assert.notEqual(outputs[1].exitCode, 0); assert.equal(outputs[3].exitCode, 0); assert.match(outputs[3].stdout, /# pass 2/);
   const steps = await db.agentStep.count({ where: { runId: run.id } });
   await compactionsSettled();
   await db.$disconnect();
@@ -217,7 +255,7 @@ test("pagination gaps are folded from stored evidence and an older request canno
 
 test("a command whose output would not fit reaches the model as an excerpt, runs once and keeps its whole result", { timeout: 15_000 }, async t => {
   const root = realpathSync.native(mkdtempSync(join(tmpdir(), "ria-context-project-"))); roots.push(root);
-  writeFileSync(join(root, "large.cjs"), "require('node:fs').appendFileSync('once.txt','once'); console.log('0'.repeat(45000)); console.log('Tests: 1 passed');\n");
+  writeFileSync(join(root, "large.cjs"), "require('node:test').test('runs once', () => {require('node:fs').appendFileSync('once.txt','once'); console.log('0'.repeat(45000));});\n");
   const grant = await createGrant({ path: root });
   await capacity(40_000);
   let calls = 0;
@@ -226,7 +264,7 @@ test("a command whose output would not fit reaches the model as an excerpt, runs
     const node = process.execPath.replaceAll("'", process.platform === "win32" ? "''" : "'\\''");
     return { stream: new ReadableStream<LanguageModelV3StreamPart>({ start(controller) {
       controller.enqueue({ type: "stream-start", warnings: [] });
-      if (first) controller.enqueue({ type: "tool-call", toolCallId: "large-output", toolName: "runTerminalCommand", input: JSON.stringify({ grantId: grant.id, command: `${process.platform === "win32" ? "& " : ""}'${node}' ./large.cjs` }) });
+      if (first) controller.enqueue({ type: "tool-call", toolCallId: "large-output", toolName: "runTerminalCommand", input: JSON.stringify({ grantId: grant.id, command: `${process.platform === "win32" ? "& " : ""}'${node}' --test --test-reporter=tap ./large.cjs` }) });
       else {
         controller.enqueue({ type: "text-start", id: "recovery" });
         controller.enqueue({ type: "text-delta", id: "recovery", delta: "The saved command completed with exit code 0." });

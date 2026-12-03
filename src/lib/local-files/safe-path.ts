@@ -150,7 +150,7 @@ export function isBlockedLocation(realPath: string): boolean {
 export function isSameOrInside(candidate: string, root: string): boolean {
   const relative = path.relative(root, candidate);
   if (relative === "") return true;
-  return !relative.startsWith("..") && !path.isAbsolute(relative);
+  return relative !== ".." && !relative.startsWith(`..${path.sep}`) && !path.isAbsolute(relative);
 }
 
 function extensionOf(name: string): string {

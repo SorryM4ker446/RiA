@@ -21,12 +21,14 @@ async function storedTerminalStates(page: Page, chatId: string) {
   return (await storedTerminalTools(page, chatId)).map(tool => tool.state);
 }
 
-type App = Awaited<ReturnType<typeof startStandaloneServer>> & { folder: string };
-const test = base.extend<{ app: App }>({ app: async ({}, provide) => {
+type App = Awaited<ReturnType<typeof startStandaloneServer>> & { folder: string; desktop: string };
+const test = base.extend<{ app: App }>({ app: async ({}, provide, testInfo) => {
   // Multi-megabyte approval transport is exercised with a synthetic model large enough to accept it.
-  const runtime = await startStandaloneServer({ modelFixture: true, modelContextLength: 16_000_000 });
+  const desktop = testInfo.outputPath("desktop");
+  mkdirSync(desktop, { recursive: true });
+  const runtime = await startStandaloneServer({ modelFixture: true, modelContextLength: 16_000_000, externalDesktop: desktop });
   const folder = realpathSync.native(mkdtempSync(join(tmpdir(), "ria-terminal-browser-")));
-  try { await provide({ ...runtime, folder }); } finally {
+  try { await provide({ ...runtime, folder, desktop: realpathSync.native(desktop) }); } finally {
     await runtime.close();
     if (dirname(folder) !== realpathSync.native(tmpdir()) || !basename(folder).startsWith("ria-terminal-browser-")) throw new Error("Unexpected terminal test directory");
     rmSync(folder, { recursive: true, force: true });
@@ -117,7 +119,152 @@ async function approveAndFinish(page: Page, request: number) {
   await waitForChatStream(page, request);
 }
 
+for (const decision of ["approve", "reject", "changed", "natural language", "duplicate names"] as const) test(`external file edit handles ${decision} after separate read and diff approvals`, async ({ page, app }, testInfo) => {
+  const duplicate = decision === "duplicate names";
+  const natural = decision === "natural language" || duplicate;
+  const targetDir = testInfo.outputPath("external target");
+  mkdirSync(targetDir, { recursive: true });
+  const target = natural ? join(app.desktop, ...(duplicate ? ["current"] : []), "会议纪要.txt") : join(realpathSync.native(targetDir), "notes.txt");
+  const other = join(app.desktop, "archive", "会议纪要.txt");
+  if (duplicate) {
+    mkdirSync(dirname(target), { recursive: true });
+    mkdirSync(dirname(other), { recursive: true });
+    writeFileSync(other, "external before\n");
+  }
+  writeFileSync(target, "external before\n");
+  const stream = process.platform === "win32" && decision === "approve" ? `${target}:ria-test-metadata` : null;
+  if (stream) writeFileSync(stream, "original metadata");
+  writeFileSync(join(app.folder, "notes.txt"), "workspace original\n");
+  await setup(page, app, false, "full");
+  const chat = (await browserApi(page, "/api/conversations", "POST", { title: "工作区外编辑验证" })).body.data;
+  await page.evaluate(id => localStorage.setItem("chat:last-active-id", id), chat.id);
+  await page.goto(`${app.origin}/chat?conversationId=${chat.id}`);
+  await trackChatStreams(page);
+  await page.getByRole("button", { name: "工作区：选择工作区", exact: true }).click();
+  await page.getByRole("menuitemradio").filter({ hasText: app.folder }).click();
+  await page.getByPlaceholder(/输入你的问题/).fill(natural ? "把桌面上的会议纪要中的 external before 改成 external after" : `OFFLINE_EXTERNAL_EDIT\nEXTERNAL_PATH=${target}`);
+  await page.getByRole("button", { name: "发送", exact: true }).click();
+  const approval = page.locator("#chat-approval-card");
+  const firstReadRequest = duplicate ? 2 : 1;
+  if (duplicate) {
+    const choices = page.getByRole("region", { name: "需要你回答的问题", exact: true });
+    await expect(choices).toContainText(other.slice(-199));
+    await expect(choices).toContainText(target.slice(-199));
+    await expect(approval.getByRole("button", { name: "批准", exact: true })).toHaveCount(0);
+    await waitForChatStream(page, 1);
+    await choices.getByRole("radio", { name: /候选 2/ }).click();
+  }
+  await expect(approval).toContainText("读取工作区外文件");
+  await expect(approval).toContainText(target);
+  await expect(approval).not.toContainText("external before");
+  await waitForChatStream(page, firstReadRequest);
+  await approveAndFinish(page, firstReadRequest + 1);
+  await expect(approval).toContainText("编辑工作区外文件");
+  await expect(approval).toContainText("external after");
+  expect(readFileSync(target, "utf8")).toBe("external before\n");
+  if (decision === "approve") await app.restart();
+  await page.reload();
+  await trackChatStreams(page);
+  await expect(approval).toContainText("编辑工作区外文件");
+  await expect(approval).toContainText(target);
+  await expect(approval).toContainText("external before");
+  await expect(approval).toContainText("external after");
+  if (decision === "changed") {
+    writeFileSync(target, "newer user edit\n");
+    const refused = page.waitForResponse(response => new URL(response.url()).pathname === "/api/chat" && response.request().method() === "POST");
+    await approval.getByRole("button", { name: "批准", exact: true }).click();
+    expect((await refused).status()).toBe(409);
+    await expect(approval.getByRole("button", { name: "拒绝", exact: true })).toBeEnabled();
+  }
+  if (decision === "reject" || decision === "changed") {
+    await approval.getByRole("button", { name: "拒绝", exact: true }).click();
+    await expect(approval).toBeHidden();
+    expect(readFileSync(target, "utf8")).toBe(decision === "changed" ? "newer user edit\n" : "external before\n");
+    return;
+  }
+  await approveAndFinish(page, 1);
+  await expect(approval).toBeHidden();
+  expect(readFileSync(target, "utf8")).toBe("external after\n");
+  if (stream) expect(readFileSync(stream, "utf8")).toBe("original metadata");
+  if (duplicate) expect(readFileSync(other, "utf8")).toBe("external before\n");
+  expect(readFileSync(join(app.folder, "notes.txt"), "utf8")).toBe("workspace original\n");
+  const files = page.getByRole("region", { name: "最近编辑的文件", exact: true });
+  await expect(files.getByText("工作区外", { exact: true })).toBeVisible();
+  await expect(files.getByText(dirname(target), { exact: false })).toBeVisible();
+  const more = files.getByRole("button", { name: `${basename(target)} 的更多操作`, exact: true });
+  for (const [action, label, status, text] of [
+    ["undo", "撤销此文件", "undone", "external before\n"],
+    ["redo", "重做此文件", "redone", "external after\n"],
+  ]) {
+    await more.click();
+    const done = page.waitForResponse(response => new URL(response.url()).pathname === `/api/conversations/${chat.id}/undo`
+      && response.request().method() === "POST" && response.request().postDataJSON()?.action === action);
+    await page.getByRole("menuitem", { name: label, exact: true }).click();
+    const response = await done;
+    expect(response.status()).toBe(200);
+    expect((await response.json()).data.files).toEqual([expect.objectContaining({ path: basename(target), status })]);
+    expect(readFileSync(target, "utf8")).toBe(text);
+    if (stream) expect(readFileSync(stream, "utf8")).toBe("original metadata");
+  }
+});
+
+test("obsolete local tool approvals are refused without consuming the pending action", async ({ page, app }) => {
+  const main = await setup(page, app);
+  const otherPath = join(app.folder, "other");
+  mkdirSync(otherPath);
+  const other = (await browserApi(page, "/api/directory-grants", "POST", { path: otherPath })).body.data;
+  const chat = (await browserApi(page, "/api/conversations", "POST", { title: "历史终端审批" })).body.data;
+  expect((await browserApi(page, `/api/conversations/${chat.id}`, "PATCH", { workspaceGrantId: main.id })).status).toBe(200);
+  await page.goto(`${app.origin}/chat?conversationId=${chat.id}`);
+  const workspace = page.getByRole("button", { name: `工作区：${basename(app.folder)}`, exact: true });
+  await workspace.click();
+  await expect(page.getByRole("menuitem", { name: "管理文件夹…", exact: true })).toBeVisible();
+  await expect(page.getByRole("menuitem", { name: "本机会话访问", exact: true })).toHaveCount(0);
+  await page.keyboard.press("Escape");
+
+  const user = { id: "legacy-user", role: "user", parts: [{ type: "text", text: "Continue the command." }] };
+  const removedSelection = await browserApi(page, "/api/chat", "POST", {
+    id: chat.id, messages: [user], workspaceAccess: { primaryGrantId: main.id, additionalGrantIds: [other.id], environmentNames: [] },
+  });
+  expect(removedSelection.status).toBe(400);
+
+  const command = "[Console]::WriteLine('obsolete command')";
+  const history = [];
+  for (const [caseId, input, refusal] of [
+    ["folder", { grantId: other.id, command }, 403],
+    ["environment", { grantId: main.id, command, environmentNames: ["BUILD_PROFILE"] }, 409],
+  ] as const) {
+    const callId = `legacy-${caseId}`;
+    const part = { type: "tool-runTerminalCommand", toolCallId: callId, state: "approval-requested", input, approval: { id: callId } };
+    const stored = await browserApi(page, `/api/conversations/${chat.id}/messages`, "POST", {
+      role: "assistant", clientMessageId: callId,
+      content: encodePersistedAssistantToolMessage({ type: "assistant-tool-message", text: "", tools: [{ ...part, toolName: "runTerminalCommand" }] }),
+    });
+    expect(stored.status).toBe(201);
+    const result = await browserApi(page, "/api/chat", "POST", {
+      id: chat.id, messages: [user, { id: callId, role: "assistant", parts: [{ ...part,
+        state: "approval-responded", approval: { id: callId, approved: true },
+      }] }],
+    });
+    expect(result.status).toBe(refusal);
+    expect((await storedTerminalTools(page, chat.id)).find(tool => tool.toolCallId === callId)?.state).toBe("approval-requested");
+    const rejected = await browserApi(page, `/api/conversations/${chat.id}/messages/${callId}/decline`, "POST");
+    expect(rejected.status).toBe(200);
+    expect((await storedTerminalTools(page, chat.id)).find(tool => tool.toolCallId === callId)?.state).toBe("output-denied");
+    history.push({ id: callId, role: "assistant", parts: [{ ...part, state: "output-denied", approval: { id: callId, approved: false } }] });
+  }
+  const followUp = { id: "next-message", role: "user", parts: [{ type: "text", text: "Reply without running a command." }] };
+  const followed = await page.evaluate(async body => {
+    const response = await fetch("/api/chat", { method: "POST", headers: { "content-type": "application/json" }, body: JSON.stringify(body) });
+    await response.text();
+    return response.status;
+  }, { id: chat.id, messages: [user, ...history, followUp] });
+  expect(followed).toBe(200);
+  expect((await browserData(page, `/api/conversations/${chat.id}/messages`)).some(message => message.clientMessageId === followUp.id)).toBe(true);
+});
+
 test("desktop folder permission, exact command approval and persisted output survive reload without re-execution", async ({ page, app }) => {
+  writeFileSync(join(app.folder, ".env.example"), "OS=\n");
   const errors: string[] = []; page.on("pageerror", error => errors.push(error.message));
   await page.setViewportSize({ width: 1440, height: 960 });
   const grant = await setup(page, app, true);
@@ -132,7 +279,9 @@ test("desktop folder permission, exact command approval and persisted output sur
   await page.reload();
   await expect(page.getByRole("button", { name: "批准", exact: true })).toBeEnabled();
   expect(existsSync(join(app.folder, "terminal-proof.txt"))).toBe(false);
+  const decision = page.waitForRequest(request => new URL(request.url()).pathname === "/api/chat" && request.method() === "POST");
   await page.getByRole("button", { name: "批准", exact: true }).click();
+  const approvedRequest = (await decision).postDataJSON();
   await openExecutionDetails(page);
   await expect(page.locator(".run-record-trigger")).toHaveCount(1);
   await expect(page.getByLabel("终端输出", { exact: true })).toContainText("terminal-ready-你好");
@@ -141,9 +290,13 @@ test("desktop folder permission, exact command approval and persisted output sur
   await expect(call).not.toHaveAttribute("open");
   await call.locator("summary").click();
   await expect(page.getByText("退出码：0", { exact: true })).toBeVisible();
+  await expect(call.getByText("终端环境", { exact: true })).toHaveCount(0);
   await expect.poll(async () => (await browserData(page, `/api/conversations/${chat.id}/messages`)).some(message => message.content.includes('"state":"output-available"'))).toBe(true);
   expect(readFileSync(join(app.folder, "terminal-proof.txt"), "utf8")).toBe("once");
   await app.restart(); await page.reload();
+  const callsAfterRestart = app.providerCalls.length;
+  expect((await browserApi(page, "/api/chat", "POST", approvedRequest)).status).toBe(409);
+  expect(app.providerCalls).toHaveLength(callsAfterRestart);
   await openExecutionDetails(page);
   await expect(page.getByLabel("终端输出", { exact: true })).toContainText("terminal-ready-你好");
   expect(readFileSync(join(app.folder, "terminal-proof.txt"), "utf8")).toBe("once");
@@ -385,8 +538,10 @@ test("completed replies show real file changes, persist them and open validated 
   // work can outlast a UI assertion without the turn being stuck.
   await waitForChatStream(page);
   await expect(page.getByRole("button", { name: "发送", exact: true })).toBeVisible();
-  const files = page.getByRole("region", { name: "最近编辑的文件", exact: true });
+  const files = page.getByRole("region", { name: "文件改动", exact: true });
   await expect(files).toBeVisible();
+  await expect(files.getByText(/终端运行期间观察到的差异/)).toBeVisible();
+  await expect(files.getByRole("button", { name: "撤销修改", exact: true })).toHaveCount(0);
   await expect(files.getByText("新增 2 个 · 修改 1 个 · 删除 1 个", { exact: true })).toHaveCount(1);
   await expect(files.getByRole("button", { name: "打开文件 old-draft.txt", exact: true })).toHaveCount(0);
   await files.getByRole("button", { name: "展开其余 1 个文件", exact: true }).click();
@@ -422,7 +577,7 @@ test("completed replies show real file changes, persist them and open validated 
   expect(errors).toEqual([]);
 });
 
-test("a reply's file changes are undone from a list or one by one, each undo can be redone, and a file changed since is left alone", async ({ page, app }) => {
+test("undo and redo cover tool edits while terminal observations and later manual edits stay out", async ({ page, app }) => {
   const errors: string[] = []; page.on("pageerror", error => errors.push(error.message));
   await page.setViewportSize({ width: 1440, height: 1000 });
   const grant = await setup(page, app, true, "full");
@@ -433,10 +588,10 @@ test("a reply's file changes are undone from a list or one by one, each undo can
   await browserApi(page, `/api/conversations/${chat.id}`, "PATCH", { workspaceGrantId: grant.id });
   await page.goto(`${app.origin}/chat?conversationId=${chat.id}`);
   await trackChatStreams(page);
-  await page.getByPlaceholder(/输入你的问题/).fill("请整理个人资料卡片：统一配色，新增资料卡组件和使用说明，并移除旧草稿。");
+  await page.getByPlaceholder(/输入你的问题/).fill("用文件工具整理个人资料卡片，并通过终端移除旧草稿。");
   await page.getByRole("button", { name: "发送", exact: true }).click();
   await waitForChatStream(page);
-  const files = page.getByRole("region", { name: "最近编辑的文件", exact: true });
+  const files = page.getByRole("region", { name: "文件改动", exact: true });
   await expect(files.getByText("新增 2 个 · 修改 1 个 · 删除 1 个", { exact: true })).toHaveCount(1);
   const notices = page.getByRole("region", { name: "通知", exact: true });
   const themeAfter = readFileSync(join(app.folder, "src", "theme.ts"), "utf8");
@@ -447,31 +602,31 @@ test("a reply's file changes are undone from a list or one by one, each undo can
   await files.getByRole("button", { name: "撤销修改", exact: true }).click();
   const dialog = page.getByRole("alertdialog");
   await expect(dialog).toContainText("撤销这次回答的文件修改");
-  const confirm = dialog.getByRole("button", { name: "撤销 3 个文件", exact: true });
+  const confirm = dialog.getByRole("button", { name: "撤销 2 个文件", exact: true });
   await expect(confirm).toBeEnabled();
-  await expect(dialog).toContainText("恢复（这次删除的）");
+  await expect(dialog.getByText("old-draft.txt", { exact: true })).toHaveCount(0);
   await expect(dialog).toContainText("之后被改动过，不撤销");
   await expect(dialog.getByRole("checkbox", { name: "README.md", exact: true })).toBeDisabled();
   await dialog.getByRole("checkbox", { name: "src/theme.ts", exact: true }).click();
-  await expect(dialog.getByRole("button", { name: "撤销 2 个文件", exact: true })).toBeEnabled();
+  await expect(dialog.getByRole("button", { name: "撤销 1 个文件", exact: true })).toBeEnabled();
   await page.screenshot({ path: join(tmpdir(), "ria-undo-dialog.png"), animations: "disabled" });
   // Nothing changes until it is confirmed.
   expect(existsSync(join(app.folder, "old-draft.txt"))).toBe(false);
-  await dialog.getByRole("button", { name: "撤销 2 个文件", exact: true }).click();
-  await expect(notices).toContainText("已撤销 2 个文件的修改");
-  expect(readFileSync(join(app.folder, "old-draft.txt"), "utf8")).toBe("旧草稿\n");
+  await dialog.getByRole("button", { name: "撤销 1 个文件", exact: true }).click();
+  await expect(notices).toContainText("已撤销 profile-card.tsx 的修改");
+  expect(existsSync(join(app.folder, "old-draft.txt"))).toBe(false);
   expect(existsSync(join(app.folder, "src", "components", "profile-card.tsx"))).toBe(false);
   expect(readFileSync(join(app.folder, "README.md"), "utf8")).toBe("我自己改过的说明\n");
   expect(readFileSync(join(app.folder, "src", "theme.ts"), "utf8")).toBe(themeAfter);
-  await expect(files.getByText("已撤销 2 个", { exact: true })).toBeVisible();
+  await expect(files.getByText("已撤销 1 个", { exact: true })).toBeVisible();
   await expect(files.getByRole("button", { name: "打开文件 src/components/profile-card.tsx", exact: true })).toContainText("已撤销");
 
   // The toast takes it back.
   await notices.getByRole("button", { name: "重做", exact: true }).click();
-  await expect(notices).toContainText("已重做 2 个文件的修改");
+  await expect(notices).toContainText("已重做 profile-card.tsx 的修改");
   expect(existsSync(join(app.folder, "old-draft.txt"))).toBe(false);
   expect(existsSync(join(app.folder, "src", "components", "profile-card.tsx"))).toBe(true);
-  await expect(files.getByText("已撤销 2 个", { exact: true })).toHaveCount(0);
+  await expect(files.getByText("已撤销 1 个", { exact: true })).toHaveCount(0);
 
   // One file at a time from its row, at once: it can be redone, so nothing is asked.
   await files.getByRole("button", { name: "src/theme.ts 的更多操作", exact: true }).click();
@@ -567,7 +722,7 @@ test("a reply's file-change card says when its count is incomplete, and never re
   await page.goto(`${app.origin}/chat?conversationId=${chat.id}`);
   const answer = (name: string) => page.locator('[data-message-role="assistant"]').filter({ hasText: `完成 ${name}` });
   await expect(answer("incomplete-some")).toBeVisible();
-  const card = (name: string) => answer(name).getByRole("region", { name: "最近编辑的文件", exact: true });
+  const card = (name: string) => answer(name).getByRole("region", { name: "文件改动", exact: true });
   // Complete, nothing changed: no card at all.
   await expect(card("complete-none")).toHaveCount(0);
   await expect(answer("complete-none")).not.toContainText("文件变更统计不完整");

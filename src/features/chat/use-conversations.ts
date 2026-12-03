@@ -28,7 +28,8 @@ export function useConversations({ activeChatId, setActiveChatId, preferences, a
   // The list itself is the app's, shared with the sidebar; this page decides which conversation is open.
   const store = useConversationStore();
   const { chats, setChats, isLoading: isLoadingChats, nextCursor: nextChatsCursor, isLoadingMore: isLoadingMoreChats } = store;
-  const [isCreatingChat, setIsCreatingChat] = useState(false);
+  const [creation, setCreation] = useState<{ workspaceGrantId?: string } | null>(null);
+  const isCreatingChat = creation !== null;
   // The conversation "New chat" is creating, until it is active. A message sent meanwhile
   // belongs to it: creating another would leave two, and the switch to the first would
   // drop the message as sent from a conversation the user had left.
@@ -61,7 +62,7 @@ export function useConversations({ activeChatId, setActiveChatId, preferences, a
   const { setActiveId: publishActive, setCreating: publishCreating, onRemoved, readVersion } = store;
   useEffect(() => { publishActive(activeChatId); }, [activeChatId, publishActive]);
   useEffect(() => () => publishActive(null), [publishActive]);
-  useEffect(() => { publishCreating(isCreatingChat); }, [isCreatingChat, publishCreating]);
+  useEffect(() => { publishCreating(creation !== null, creation?.workspaceGrantId); }, [creation, publishCreating]);
   useEffect(() => () => publishCreating(false), [publishCreating]);
   const settleRestoring = () => { restoringRef.current = null; setRestoringChatId(null); };
   const activeChat = chats.find((chat) => chat.id === activeChatId) ?? null;
@@ -70,8 +71,8 @@ export function useConversations({ activeChatId, setActiveChatId, preferences, a
    * conversation is open is decided below whenever a read lands, whoever asked
    * for it: this page, the sidebar or a refresh.
    */
-  async function loadChats({ silent = false }: { silent?: boolean } = {}) {
-    const preferredId = activeIdRef.current ?? window.localStorage.getItem(LAST_ACTIVE_CHAT_STORAGE_KEY);
+  async function loadChats({ silent = false, include }: { silent?: boolean; include?: string } = {}) {
+    const preferredId = include ?? activeIdRef.current ?? window.localStorage.getItem(LAST_ACTIVE_CHAT_STORAGE_KEY);
     const outcome = await store.reload({ include: preferredId });
     if (outcome.status !== "failed") return;
     if (!silent) setPageError(outcome.message);
@@ -107,9 +108,10 @@ export function useConversations({ activeChatId, setActiveChatId, preferences, a
 
   // A conversation deleted or archived anywhere, the sidebar included: if it is
   // the one open here, the next one opens, or none.
-  useEffect(() => onRemoved((id, remaining) => {
+  useEffect(() => onRemoved((id, remaining, removed) => {
     if (activeIdRef.current !== id) return;
-    const nextActiveId = remaining[0]?.id ?? null;
+    const next = remaining.find(chat => (chat.workspaceGrantId ?? null) === (removed?.workspaceGrantId ?? null)) ?? remaining[0];
+    const nextActiveId = next?.id ?? null;
     activeIdRef.current = nextActiveId;
     setActiveChatId(nextActiveId);
     if (!nextActiveId) {
@@ -125,14 +127,14 @@ export function useConversations({ activeChatId, setActiveChatId, preferences, a
   }
 
   /** Creates and opens a conversation; resolves to its id, or null when it could not be created. */
-  async function createNewChat(): Promise<string | null> {
+  async function createNewChat(workspaceGrantId?: string): Promise<string | null> {
     // A second click while one is being created asks for the same conversation.
     if (creatingChatRef.current) return null;
-    setIsCreatingChat(true);
+    setCreation({ workspaceGrantId });
     setPageError(null);
     const creation = (async () => {
       const defaults = await loadAccountChatDefaults();
-      const payload = await chatApi.createConversation(undefined, undefined, defaults.preferences);
+      const payload = await chatApi.createConversation(undefined, undefined, defaults.preferences, workspaceGrantId);
       const chat = payload.data;
       setChats(previous => [chat, ...previous.filter(item => item.id !== chat.id)]);
       applyChatPreferences(defaults.preferences);
@@ -154,7 +156,7 @@ export function useConversations({ activeChatId, setActiveChatId, preferences, a
       return null;
     } finally {
       creatingChatRef.current = null;
-      setIsCreatingChat(false);
+      setCreation(null);
     }
   }
 
@@ -203,6 +205,15 @@ export function useConversations({ activeChatId, setActiveChatId, preferences, a
     const remembered = window.localStorage.getItem(LAST_ACTIVE_CHAT_STORAGE_KEY);
     const waiting = requested ? null : waitingChatCommand();
     startingFreshRef.current = waiting?.type === "ask" || waiting?.type === "new-conversation";
+    // The sidebar lives across routes. Opening one of its loaded rows can use
+    // that list immediately, including its pages and expanded projects.
+    const known = remembered ? chats.some(chat => chat.id === remembered) : readVersion > 0;
+    if (known && !startingFreshRef.current) {
+      const id = remembered ?? chats[0]?.id ?? null;
+      activeIdRef.current = id;
+      setActiveChatId(current => current ?? id);
+      return;
+    }
     if (remembered && !activeIdRef.current && !startingFreshRef.current) {
       restoringRef.current = remembered;
       activeIdRef.current = remembered;
@@ -298,6 +309,7 @@ export function useConversations({ activeChatId, setActiveChatId, preferences, a
       }
       const chatId = activeChatId ?? await ensureActiveChatId(t("chatState.defaultChatTitle"));
       const payload = await chatApi.setWorkspace(chatId, grantId);
+      invalidateChatReads();
       setChats(previous => previous.map(item => item.id === chatId ? payload.data : item));
       return true;
     } catch (workspaceError) {

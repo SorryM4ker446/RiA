@@ -1,6 +1,6 @@
 /* The local Next.js service the window talks to: launching it, noticing it stop, and restarting it. */
 import { existsSync } from "node:fs";
-import { session } from "electron";
+import { app, session } from "electron";
 import { desktopServiceEnvironment, startNextServer, type NextServerExit, type RunningNextServer } from "./next-server";
 import { toSqliteUrl } from "./paths";
 import { runtime, PRODUCT_NAME, DESKTOP_COOKIE_NAME, packagedRuntime, smokeTest } from "./runtime-state";
@@ -8,7 +8,9 @@ import { applyDesktopPresence, registerGlobalHotkey } from "./desktop-presence";
 
 export async function resolveServerEnvironment(): Promise<Record<string, string>> {
   if (!runtime.settingsStore) throw new Error("Desktop settings store is not ready.");
-  return desktopServiceEnvironment(await runtime.settingsStore.getServerEnvironment());
+  return desktopServiceEnvironment({ ...await runtime.settingsStore.getServerEnvironment(),
+    RIA_USER_DESKTOP: app.getPath("desktop"), RIA_USER_DOCUMENTS: app.getPath("documents"), RIA_USER_DOWNLOADS: app.getPath("downloads"),
+  });
 }
 
 export async function launchNextServer(signal?: AbortSignal): Promise<RunningNextServer> {

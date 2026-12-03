@@ -1,0 +1,46 @@
+import { ApiError } from "@/lib/server/api-error";
+import { t } from "@/lib/locale";
+import {
+  editApprovedExternalFile, externalEditInput, externalEditModelInput,
+  externalReadInput, externalReadModelInput, readApprovedExternalFile,
+} from "@/lib/project-files/external";
+import { z } from "zod";
+import type { ToolDescriptor } from "./types";
+import { externalDiscoveryInput, findExternalProjectFiles } from "@/lib/project-files/external-discovery";
+import { EXTERNAL_FILE_DISCOVERY } from "./terminal-companions";
+
+const surface = { category: "workspace", user: null, template: { follows: "runTerminalCommand" } } as const;
+const approval = { modeSupport: ["chat"] as ["chat"], surface, requiresApproval: true as const };
+
+export const findExternalProjectFilesTool: ToolDescriptor<z.infer<typeof externalDiscoveryInput>, Awaited<ReturnType<typeof findExternalProjectFiles>>> = {
+  id: EXTERNAL_FILE_DISCOVERY, displayName: "定位工作区外文件", description: "按用户描述的名称在常用本机目录中定位文件。",
+  modelDescription: "Locate an external file named in the current user's request, for example 桌面上的会议纪要. Pass its literal filename or distinctive fragment. Searches names only in Desktop, Documents and Downloads, or the exact directory path the user supplied. Use this before asking for an absolute path. For found, use its exact path with readExternalProjectFile. For ambiguous, ask the user to choose by showing the distinguishing parent folders, and wait for the choice before requesting file access. Use askUser when available. If the user skips the question, leave the candidates alone. For incomplete or not-found, ask for a more specific location or filename. Do not scan other drives with the terminal to get around these limits.",
+  modeSupport: ["chat"], surface, inputSchema: externalDiscoveryInput,
+  execute: ({ input, chatId, userText, signal }) => findExternalProjectFiles(input, chatId, userText?.at(-1) ?? "", signal),
+};
+
+export const readExternalProjectFileTool: ToolDescriptor<z.infer<typeof externalReadInput>, Awaited<ReturnType<typeof readApprovedExternalFile>>> = {
+  ...approval,
+  id: "readExternalProjectFile", displayName: "读取工作区外文件",
+  description: "请求读取一个指定的工作区外文本文件。",
+  modelDescription: "Request approval to read one existing local UTF-8 file outside the conversation's workspace. Use the exact absolute path, obtained from findExternalProjectFiles when the user gave only a name or description. Explain why in the user's language. To edit it, use editExternalProjectFile with the returned hash, readRunId and readCallId. Never use PowerShell to bypass this approval.",
+  inputSchema: externalReadInput,
+  modelInputSchema: externalReadModelInput,
+  execute: ({ input, chatId, runId, toolCallId, signal }) => {
+    if (!chatId || !runId || !toolCallId) throw new ApiError({ code: "FORBIDDEN", message: t("server.approval.decisionRequired") });
+    return readApprovedExternalFile(input, { chatId, runId, toolCallId }, signal);
+  },
+};
+
+export const editExternalProjectFileTool: ToolDescriptor<z.infer<typeof externalEditInput>, Awaited<ReturnType<typeof editApprovedExternalFile>>> = {
+  ...approval,
+  id: "editExternalProjectFile", displayName: "编辑工作区外文件",
+  description: "对一个工作区外的文本文件展示差异，并在批准后写入。",
+  modelDescription: "Propose an exact change to one existing local UTF-8 file outside the workspace. Read it with readExternalProjectFile first. Pass the exact absolute path, readRunId, readCallId, and expectedHash from the approved read, plus edits or replacement content. Explain the change in the user's language. The user always reviews the diff before writing. Continue the original task after the result.",
+  inputSchema: externalEditInput,
+  modelInputSchema: externalEditModelInput,
+  execute: ({ input, chatId, runId, signal }) => {
+    if (!chatId || !runId) throw new ApiError({ code: "FORBIDDEN", message: t("server.approval.decisionRequired") });
+    return editApprovedExternalFile(input, { chatId, runId }, signal);
+  },
+};

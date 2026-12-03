@@ -12,7 +12,7 @@ import { useAwaitingFirstLoad } from "@/lib/use-awaiting-first-load";
 import { getFileParts, hasLaterUserMessage, isToolPart, readText } from "@/features/chat/page-utils";
 import { writeToClipboard } from "@/lib/clipboard";
 import { ArrowDown } from "lucide-react";
-import { useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState } from "react";
+import { useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState, type MouseEvent } from "react";
 import type { ChatState } from "@/features/chat/use-chat-state";
 import type { UIMessage } from "ai";
 import { MessageRow, TranscriptSkeleton, type RowActions } from "./message-row";
@@ -27,18 +27,52 @@ const ARRIVING_ROW = "arriving-question";
 // chat's header, which the previous `isLoadingHistory` skeleton had masked.
 const DRAFT_HISTORY_QUERY = "draft";
 
+function messageElement(panel: HTMLElement, id: string) {
+  return panel.querySelector<HTMLElement>(`[data-message-id="${CSS.escape(id)}"]`);
+}
+
+function isBelowViewport(panel: HTMLElement, message: HTMLElement) {
+  return message.getBoundingClientRect().bottom > panel.getBoundingClientRect().bottom + 2;
+}
+
+const scrollPosition = (panel: HTMLElement) => ({ top: panel.scrollTop, end: panel.scrollHeight - panel.clientHeight });
+
+type ScrollMotion = { kind: "send"; top: number } | { kind: "latest"; frame: number };
+
+function openingIsVisible(article: HTMLElement, rowTop: number, viewport: DOMRect) {
+  const markdown = article.querySelector(".markdown-message");
+  if (markdown) {
+    const walker = document.createTreeWalker(markdown, NodeFilter.SHOW_TEXT);
+    const range = document.createRange();
+    for (let node = walker.nextNode(); node; node = walker.nextNode()) {
+      if (!node.textContent?.trim()) continue;
+      range.selectNodeContents(node);
+      const line = Array.from(range.getClientRects()).find(rect => rect.width > 0 && rect.height > 0);
+      if (!line) continue;
+      const bubble = article.getBoundingClientRect();
+      // Undo the entrance transform before comparing the line with the viewport.
+      const scale = article.offsetHeight / bubble.height;
+      return rowTop + (line.top - bubble.top) * scale >= viewport.top - 1
+        && rowTop + (line.bottom - bubble.top) * scale <= viewport.bottom + 1;
+    }
+  }
+  const padding = Number.parseFloat(getComputedStyle(article).paddingTop);
+  const contentTop = rowTop + padding;
+  return contentTop >= viewport.top - 1 && contentTop < viewport.bottom;
+}
+
 /**
- * What the follow-the-answer effect reacts to.
- *
- * Follow visible content as it grows, including reasoning and downloads.
- * Hidden tool and approval transitions belong to execution records and must
- * not move the reader or announce new transcript content.
+ * Count the visible output in the latest row. Tool and approval transitions
+ * do not announce new transcript content unless they produce a visible asset.
  */
-export function messageFollowSignature(messages: UIMessage[]): string {
+export function latestMessageOutput(messages: UIMessage[]) {
   const last = messages.at(-1);
-  if (!last) return "0";
-  const downloads = last.parts.flatMap(part => part.type === "tool-convertDocument" && part.state === "output-available" ? [part.toolCallId] : []).join(",");
-  return `${messages.length}:${last.id}:${readText(last).length}:${(readThinking(last)?.text.length ?? 0)}:${getFileParts(last).length}:${downloads}`;
+  if (!last) return null;
+  if ((last.metadata as { mediaGenerationPending?: boolean } | undefined)?.mediaGenerationPending) {
+    return { id: last.id, counts: [0, 0, 0, 0] };
+  }
+  const assets = last.parts.filter(part => (part.type === "tool-convertDocument" || part.type === "tool-generateImage") && part.state === "output-available");
+  return { id: last.id, counts: [readText(last).length, readThinking(last)?.text.length ?? 0, getFileParts(last).length, assets.length] };
 }
 
 
@@ -80,14 +114,14 @@ type Props = Pick<ChatState,
   | "isPending" | "startEditingMessage" | "regenerateMessage" | "requestDeleteMessage" | "setEditingMessageText" | "editingMessageText"
   | "saveEditedMessage" | "cancelEditingMessage" | "attachingImageKey" | "onReuseImageForEditing" | "reuseImageActionLabel"
   | "addToolApprovalResponse" | "olderMessagesCursor" | "isLoadingOlderMessages" | "loadOlderMessages" | "selectedChatModel"
-  | "memoryNoteByMessageId"
+  | "memoryNoteByMessageId" | "sentMessage"
 > & { onShowSources?: (messageId: string) => void };
 export function MessageRenderer({
   compaction, isOrganizing, turnNotice, isCompacting, tools, selectedModelInfo, onShowSources, modelMode, activeChatId,
   isLoadingHistory, isOpeningConversation, arrivingQuestion, messages, imageByMessageId, videoByMessageId, status, editingMessageId,
   isPending, startEditingMessage, regenerateMessage, requestDeleteMessage, setEditingMessageText, editingMessageText,
   saveEditedMessage, cancelEditingMessage, attachingImageKey, onReuseImageForEditing, reuseImageActionLabel, olderMessagesCursor,
-  isLoadingOlderMessages, loadOlderMessages, memoryNoteByMessageId,
+  isLoadingOlderMessages, loadOlderMessages, memoryNoteByMessageId, sentMessage,
 }: Props) {
   useLocale();
   // Opening counts as loading: before it is known which conversation is open, or
@@ -99,7 +133,14 @@ export function MessageRenderer({
   const scrollRef = useRef<HTMLDivElement>(null);
   const contentRef = useRef<HTMLDivElement>(null);
   const followingRef = useRef(true);
-  const lastScrollTopRef = useRef(0);
+  const waitForSendOutput = useRef(false);
+  const lastScrollRef = useRef({ top: 0, end: 0 });
+  const wheelUp = useRef(false);
+  const unreadMessage = useRef<string | null>(null);
+  const unreadFrame = useRef(0);
+  const positionedSend = useRef<string | null>(null);
+  const scrollMotion = useRef<ScrollMotion | null>(null);
+  const previousOutput = useRef<{ id: string; counts: number[] } | null>(null);
   const olderAnchorRef = useRef<{ height: number; top: number } | null>(null);
   useLayoutEffect(() => {
     const anchor = olderAnchorRef.current;
@@ -112,9 +153,43 @@ export function MessageRenderer({
    * Following the conversation is only right while the reader is already at the
    * bottom. Yanking the viewport down mid-scroll would throw away the place they
    * scrolled to, so the position decides: near the bottom follows new content,
-   * anywhere else stays put and offers a way back.
+   * anywhere else stays put until new output arrives below the viewport.
    */
   const [hasUnreadBelow, setHasUnreadBelow] = useState(false);
+  const clearUnread = useCallback(() => {
+    unreadMessage.current = null;
+    setHasUnreadBelow(false);
+  }, []);
+  const clearVisibleUnread = useCallback((panel: HTMLElement) => {
+    if (!unreadMessage.current) return;
+    const message = messageElement(panel, unreadMessage.current);
+    if (!message || !isBelowViewport(panel, message)) clearUnread();
+  }, [clearUnread]);
+  const publishUnread = useCallback(() => {
+    if (unreadFrame.current) return;
+    unreadFrame.current = requestAnimationFrame(() => {
+      unreadFrame.current = 0;
+      setHasUnreadBelow(unreadMessage.current !== null && scrollMotion.current?.kind !== "latest");
+    });
+  }, []);
+  // Keep the jump button mounted just long enough for its exit transition, then remove it.
+  // Switching conversations hides it at once so the previous chat's pill never lingers over the new one.
+  const [jumpState, setJumpState] = useState<"hidden" | "open" | "closing">("hidden");
+  const [jumpChatId, setJumpChatId] = useState(activeChatId);
+  if (activeChatId !== jumpChatId) {
+    setJumpChatId(activeChatId);
+    if (hasUnreadBelow) setHasUnreadBelow(false);
+    if (jumpState !== "hidden") setJumpState("hidden");
+  } else if (hasUnreadBelow && jumpState !== "open") setJumpState("open");
+  else if (!hasUnreadBelow && jumpState === "open") {
+    const reduced = typeof window !== "undefined" && window.matchMedia("(prefers-reduced-motion: reduce)").matches;
+    setJumpState(reduced ? "hidden" : "closing");
+  }
+  useEffect(() => {
+    if (jumpState !== "closing") return;
+    const timer = window.setTimeout(() => setJumpState(current => (current === "closing" ? "hidden" : current)), 220);
+    return () => window.clearTimeout(timer);
+  }, [jumpState]);
   // Which conversation the transcript was last opened for, so the next one is
   // recognised as new rather than as a conversation already being read. Without it
   // only the first conversation of a session opened at its newest message, and the
@@ -146,34 +221,93 @@ export function MessageRenderer({
       onReuseImageForEditing, copyAnswer, onShowSources,
     };
   });
-  useEffect(() => {
+  const cancelScrollMotion = useCallback(() => {
+    const motion = scrollMotion.current;
+    scrollMotion.current = null;
+    if (motion?.kind === "latest") cancelAnimationFrame(motion.frame);
     const panel = scrollRef.current;
-    if (!panel) return;
-    lastScrollTopRef.current = panel.scrollTop;
-    const onScroll = () => {
-      const gap = panel.scrollHeight - panel.scrollTop - panel.clientHeight;
-      if (gap <= 2) followingRef.current = true;
-      else if (panel.scrollTop < lastScrollTopRef.current - 1) followingRef.current = false;
-      lastScrollTopRef.current = panel.scrollTop;
-      if (followingRef.current) setHasUnreadBelow(false);
-    };
-    panel.addEventListener("scroll", onScroll, { passive: true });
-    return () => panel.removeEventListener("scroll", onScroll);
-  }, [activeChatId]);
+    if (motion?.kind === "send" && panel) panel.scrollTo({ top: panel.scrollTop, behavior: "instant" });
+  }, []);
 
   const followLayout = useCallback(() => {
     const panel = scrollRef.current;
-    if (!panel || !followingRef.current || olderAnchorRef.current) return;
-    // A user scroll may already have moved the viewport before its queued
-    // scroll event runs. Content shrinkage only clamps it to the new bottom.
-    const gap = panel.scrollHeight - panel.scrollTop - panel.clientHeight;
-    if (panel.scrollTop < lastScrollTopRef.current - 1 && gap > 2) {
+    if (!panel || !followingRef.current || waitForSendOutput.current || olderAnchorRef.current || scrollMotion.current) return;
+    // A user scroll may already have moved before its queued scroll event runs.
+    const position = scrollPosition(panel);
+    const previous = lastScrollRef.current;
+    if (position.end === previous.end && position.top < previous.top - 1 && position.end - position.top > 2) {
       followingRef.current = false;
       return;
     }
     panel.scrollTo({ top: panel.scrollHeight, behavior: "instant" });
-    lastScrollTopRef.current = panel.scrollTop;
+    lastScrollRef.current = scrollPosition(panel);
   }, []);
+
+  useLayoutEffect(() => {
+    const panel = scrollRef.current;
+    if (!panel) return;
+    lastScrollRef.current = scrollPosition(panel);
+    const onScroll = () => {
+      const position = scrollPosition(panel);
+      const previous = lastScrollRef.current;
+      const gap = position.end - position.top;
+      if (!scrollMotion.current) {
+        if (gap <= 2 && !wheelUp.current) {
+          followingRef.current = true;
+          waitForSendOutput.current = false;
+        } else if (position.end === previous.end && position.top < previous.top - 1) followingRef.current = false;
+      }
+      if (gap > 2) wheelUp.current = false;
+      lastScrollRef.current = position;
+      clearVisibleUnread(panel);
+    };
+    const onScrollEnd = () => {
+      wheelUp.current = false;
+      const motion = scrollMotion.current;
+      if (motion?.kind !== "send" || Math.abs(panel.scrollTop - Math.min(motion.top, panel.scrollHeight - panel.clientHeight)) > 2) return;
+      scrollMotion.current = null;
+      // Only a send that actually lands at the end can resume following.
+      followingRef.current = panel.scrollHeight - panel.clientHeight - panel.scrollTop <= 2;
+    };
+    const interruptScroll = () => {
+      if (!scrollMotion.current) return;
+      cancelScrollMotion();
+      followingRef.current = false;
+      clearVisibleUnread(panel);
+      publishUnread();
+    };
+    const onWheel = (event: WheelEvent) => {
+      if (event.ctrlKey || !event.deltaY) return;
+      interruptScroll();
+      // The wheel event can arrive before the viewport moves or before a text delta is painted.
+      wheelUp.current = event.deltaY < 0 && panel.scrollTop > 1;
+      if (wheelUp.current) followingRef.current = false;
+      if (event.deltaY > 0 && panel.scrollHeight - panel.scrollTop - panel.clientHeight <= 2) {
+        followingRef.current = true;
+        waitForSendOutput.current = false;
+      }
+    };
+    const interruptWithKey = (event: KeyboardEvent) => {
+      if (["ArrowUp", "ArrowDown", "PageUp", "PageDown", "Home", "End", " "].includes(event.key)) interruptScroll();
+    };
+    panel.addEventListener("scroll", onScroll, { passive: true });
+    panel.addEventListener("scrollend", onScrollEnd);
+    panel.addEventListener("wheel", onWheel, { passive: true });
+    panel.addEventListener("touchstart", interruptScroll, { passive: true });
+    panel.addEventListener("pointerdown", interruptScroll);
+    panel.addEventListener("keydown", interruptWithKey);
+    return () => {
+      cancelScrollMotion();
+      panel.removeEventListener("scroll", onScroll);
+      panel.removeEventListener("scrollend", onScrollEnd);
+      cancelAnimationFrame(unreadFrame.current);
+      unreadFrame.current = 0;
+      panel.removeEventListener("wheel", onWheel);
+      panel.removeEventListener("touchstart", interruptScroll);
+      panel.removeEventListener("pointerdown", interruptScroll);
+      panel.removeEventListener("keydown", interruptWithKey);
+    };
+  }, [activeChatId, cancelScrollMotion, clearVisibleUnread, publishUnread]);
 
   useLayoutEffect(() => {
     const panel = scrollRef.current, content = contentRef.current;
@@ -181,60 +315,163 @@ export function MessageRenderer({
     // Images, wrapping, dock resizing and disclosure animations can change the
     // layout without changing any message text. Keep the existing scroll intent.
     const observer = new ResizeObserver(() => {
-      if (openedChatIdRef.current === activeChatId) followLayout();
+      if (openedChatIdRef.current !== activeChatId) return;
+      followLayout();
+      clearVisibleUnread(panel);
     });
     observer.observe(panel);
     observer.observe(content);
     return () => observer.disconnect();
-  }, [activeChatId, followLayout]);
+  }, [activeChatId, clearVisibleUnread, followLayout]);
 
-  const lastMessageSignature = messageFollowSignature(messages);
   const lastReply = messages.at(-1);
   const completedChanges = !isPending && lastReply?.role === "assistant" && !lastReply.parts.some(part => isToolPart(part) && part.state === "approval-requested")
     ? collectEditedFiles(lastReply.parts) : null;
-  const fileChangesSignature = completedChanges && (completedChanges.files.length || !completedChanges.complete)
-    ? `${completedChanges.files.length}:${completedChanges.complete}` : "";
+  const visibleChanges = completedChanges ? completedChanges.files.length + Number(!completedChanges.complete) : 0;
   useLayoutEffect(() => {
     // Follow the reader's scroll intent. Growing text changes scrollHeight
     // even when they have stayed at the end of the conversation.
-    if (shouldOpenOnLayout({
+    const panel = scrollRef.current;
+    if (!panel || awaitingFirstHistoryLoad) return;
+    const output = latestMessageOutput(messages);
+    if (output) output.counts.push(Number(Boolean(imageByMessageId[output.id] || videoByMessageId[output.id])), visibleChanges);
+    const previous = previousOutput.current;
+    previousOutput.current = output;
+    const newSend = sentMessage?.chatId === activeChatId && positionedSend.current !== sentMessage.id
+      ? messageElement(panel, sentMessage.id) : null;
+    const opening = shouldOpenOnLayout({
       openedChatId: openedChatIdRef.current,
       activeChatId,
       awaitingFirstHistoryLoad,
       messageCount: messages.length,
-    })) {
+    });
+    if (opening) {
       openedChatIdRef.current = activeChatId;
-      scrollRef.current?.scrollTo({ top: scrollRef.current.scrollHeight, behavior: "instant" });
-      lastScrollTopRef.current = scrollRef.current?.scrollTop ?? 0;
-      followingRef.current = true;
-      return;
+      cancelScrollMotion();
+      waitForSendOutput.current = false;
+      wheelUp.current = false;
+      unreadMessage.current = null;
+      if (!newSend) {
+        panel.scrollTo({ top: panel.scrollHeight, behavior: "instant" });
+        lastScrollRef.current = scrollPosition(panel);
+        followingRef.current = true;
+        return;
+      }
     }
     if (openedChatIdRef.current !== activeChatId) return;
-    followLayout();
-  }, [lastMessageSignature, fileChangesSignature, messages.length, activeChatId, awaitingFirstHistoryLoad, followLayout]);
+    const grew = lastReply?.role === "assistant" && output && previous && (output.id === previous.id
+      ? output.counts.some((count, index) => count > previous.counts[index])
+      : messages.some(message => message.id === previous.id) && output.counts.some(Boolean));
+    if (grew) waitForSendOutput.current = false;
+    if (newSend && sentMessage) {
+      positionedSend.current = sentMessage.id;
+      const row = newSend.getBoundingClientRect();
+      const viewport = panel.getBoundingClientRect();
+      // Use the bubble's layout height so its entrance animation and the row's
+      // space for hover actions do not decide whether the message is visible.
+      const article = newSend.querySelector("article");
+      const height = article?.offsetHeight ?? row.height;
+      const fits = height <= panel.clientHeight;
+      const startVisible = row.top >= viewport.top - 1 && row.top < viewport.bottom;
+      const alreadyVisible = fits
+        ? startVisible && row.top + height <= viewport.bottom + 1
+        : !!article && openingIsVisible(article, row.top, viewport);
+      const position = scrollPosition(panel);
+      const wasFollowing = followingRef.current;
+      const inset = fits ? Math.min(20, panel.clientHeight - height) : 20;
+      const revealOffset = fits && startVisible && !wasFollowing
+        ? row.top + height - viewport.bottom
+        : row.top - viewport.top - inset;
+      const next = alreadyVisible ? position.top : Math.max(0, Math.min(position.end, position.top + revealOffset));
+      const stayingAtBottom = wasFollowing && position.end - next <= 2;
+      const animate = !opening && !stayingAtBottom && Math.abs(next - position.top) > 2
+        && !window.matchMedia("(prefers-reduced-motion: reduce)").matches;
+      followingRef.current = false;
+      waitForSendOutput.current = false;
+      wheelUp.current = false;
+      unreadMessage.current = null;
+      publishUnread();
+      cancelScrollMotion();
+      scrollMotion.current = animate ? { kind: "send", top: next } : null;
+      if (!alreadyVisible) panel.scrollTo({ top: next, behavior: animate ? "smooth" : "instant" });
+      lastScrollRef.current = scrollPosition(panel);
+      if (!animate) {
+        const atBottom = lastScrollRef.current.end - lastScrollRef.current.top <= 2;
+        const keepFollowing = alreadyVisible && fits && wasFollowing;
+        followingRef.current = atBottom || keepFollowing;
+        // A waiting indicator can extend below a fully visible prompt. Keep
+        // the position until the assistant actually produces content.
+        waitForSendOutput.current = keepFollowing && !atBottom && !grew;
+      }
+    } else {
+      followLayout();
+    }
+    if (followingRef.current) return;
+    const unread = output && grew ? messageElement(panel, output.id) : null;
+    if (output && unread && isBelowViewport(panel, unread)) {
+      unreadMessage.current = output.id;
+      publishUnread();
+    } else if (unreadMessage.current) {
+      const lastUnread = messageElement(panel, unreadMessage.current);
+      if (!lastUnread || !isBelowViewport(panel, lastUnread)) {
+        unreadMessage.current = null;
+        publishUnread();
+      }
+    }
+  }, [messages, lastReply, visibleChanges, imageByMessageId, videoByMessageId, activeChatId, awaitingFirstHistoryLoad, sentMessage, cancelScrollMotion, followLayout, publishUnread]);
 
-  useEffect(() => {
-    const frame = requestAnimationFrame(() => {
-      if (openedChatIdRef.current === activeChatId) setHasUnreadBelow(messages.length > 0 && !followingRef.current);
-    });
-    return () => cancelAnimationFrame(frame);
-  }, [lastMessageSignature, fileChangesSignature, messages.length, activeChatId, awaitingFirstHistoryLoad]);
-
-  function jumpToLatest() {
-    followingRef.current = true;
-    lastScrollTopRef.current = scrollRef.current?.scrollTop ?? 0;
-    scrollRef.current?.scrollTo({ top: scrollRef.current.scrollHeight, behavior: isPending || window.matchMedia("(prefers-reduced-motion: reduce)").matches ? "instant" : "smooth" });
-    setHasUnreadBelow(false);
-  }
-
-  function jumpToMessage(id: string) {
+  function jumpToLatest(event: MouseEvent<HTMLButtonElement>) {
     const panel = scrollRef.current;
-    const target = [...panel?.querySelectorAll<HTMLElement>("[data-message-id]") ?? []].find(element => element.dataset.messageId === id);
-    if (!panel || !target) return;
+    if (!panel) return;
+    cancelScrollMotion();
+    waitForSendOutput.current = false;
+    wheelUp.current = false;
+    if (!event.detail) panel.focus({ preventScroll: true });
+    const finish = () => {
+      scrollMotion.current = null;
+      followingRef.current = true;
+      lastScrollRef.current = scrollPosition(panel);
+      clearUnread();
+    };
+    const position = scrollPosition(panel);
+    if (position.end - position.top <= 2 || window.matchMedia("(prefers-reduced-motion: reduce)").matches) {
+      panel.scrollTo({ top: position.end, behavior: "instant" });
+      finish();
+      return;
+    }
+    const durationToken = getComputedStyle(panel).getPropertyValue("--dur-base").trim();
+    const duration = Number.parseFloat(durationToken) * (durationToken.endsWith("ms") ? 1 : 1000) || 240;
+    const started = performance.now();
+    const motion: ScrollMotion = { kind: "latest", frame: 0 };
+    scrollMotion.current = motion;
     followingRef.current = false;
-    panel.scrollTo({ top: panel.scrollTop + target.getBoundingClientRect().top - panel.getBoundingClientRect().top - 20,
-      behavior: isPending || window.matchMedia("(prefers-reduced-motion: reduce)").matches ? "auto" : "smooth" });
+    setHasUnreadBelow(false);
+    const advance = (now: number) => {
+      if (scrollMotion.current !== motion) return;
+      const progress = Math.max(0, Math.min(1, (now - started) / duration));
+      const end = panel.scrollHeight - panel.clientHeight;
+      // Follow the moving end for the duration of one animation.
+      panel.scrollTop = position.top + (end - position.top) * (1 - (1 - progress) ** 3);
+      if (progress < 1) motion.frame = requestAnimationFrame(advance);
+      else finish();
+    };
+    motion.frame = requestAnimationFrame(advance);
   }
+
+  const jumpToMessage = useCallback((id: string) => {
+    const panel = scrollRef.current;
+    const target = panel && messageElement(panel, id);
+    if (!panel || !target) return false;
+    cancelScrollMotion();
+    waitForSendOutput.current = false;
+    followingRef.current = false;
+    const top = Math.max(0, Math.min(panel.scrollHeight - panel.clientHeight,
+      panel.scrollTop + target.getBoundingClientRect().top - panel.getBoundingClientRect().top - 20));
+    if (Math.abs(top - panel.scrollTop) <= 1) return false;
+    panel.scrollTo({ top,
+      behavior: isPending || window.matchMedia("(prefers-reduced-motion: reduce)").matches ? "auto" : "smooth" });
+    return true;
+  }, [cancelScrollMotion, isPending]);
 
   function loadEarlier() {
     const panel = scrollRef.current;
@@ -264,18 +501,16 @@ export function MessageRenderer({
   let lastUserIndex = -1;
   for (let index = messages.length - 1; index >= 0; index--) if (messages[index].role === "user") { lastUserIndex = index; break; }
   return (<div className="chat-transcript-frame relative flex min-h-0 flex-1" data-navigation={showNavigation}>
-  <div ref={scrollRef} className="chat-transcript relative min-h-0 flex-1 overflow-y-auto overflow-x-hidden overscroll-contain px-4 py-6 sm:px-7" data-testid="message-list">
-  {/* The control stays inside the transcript and never overlaps the composer. It sits
-      outside the message column: an item of that column, however short, adds the column's
-      gap, which would push what is being read down the page when it appears. */}
-  {hasUnreadBelow ? (
-    <div className="pointer-events-none sticky top-0 z-20 flex h-0 justify-center">
-      <Button className="pointer-events-auto shadow-card" onClick={jumpToLatest} size="sm" type="button" variant="secondary">
-        <ArrowDown aria-hidden="true" className="mr-1.5 h-3.5 w-3.5" />
-        {t("chat.messages.jumpToLatest")}
-      </Button>
-    </div>
-  ) : null}
+  <div ref={scrollRef} className="chat-transcript relative min-h-0 flex-1 overflow-y-auto overflow-x-hidden overscroll-contain px-4 py-6 sm:px-7" data-testid="message-list" tabIndex={-1}
+    onClick={event => {
+      if (!editingMessageId || event.defaultPrevented) return;
+      const target = event.target;
+      // The transcript, its column and the space beside a message bubble are blank areas.
+      if (target === event.currentTarget || target === contentRef.current ||
+        (target instanceof HTMLElement && target.parentElement === contentRef.current && target.hasAttribute("data-message-id"))) {
+        cancelEditingMessage();
+      }
+    }}>
   <div ref={contentRef} className="chat-transcript-content flex min-h-full flex-col gap-5">
     {/* Same rule as the conversation list: the label stays put while older
         messages load, so the button does not resize and the scroll position
@@ -314,7 +549,7 @@ export function MessageRenderer({
           isEditing={isEditing} editingText={isEditing ? editingMessageText : ""} resendsEdited={isEditing && hasLaterUserMessage(messages, message.id)}
           copyState={copiedMessageId === message.id ? "copied" : refusedMessageId === message.id ? "refused" : null}
           imageUrl={imageByMessageId[message.id]} videoUrl={videoByMessageId[message.id]}
-          attachingImageKey={attachingImageKey} reuseImageActionLabel={reuseImageActionLabel}
+          attachingImageKey={attachingImageKey} reuseImageActionLabel={reuseImageActionLabel} canAttachImage={modelMode === "chat" && Boolean(selectedModelInfo?.supportsImageInput)}
           tools={tools} alwaysReasons={alwaysReasons} notice={isLast ? turnNotice : null} canShowSources={!!onShowSources} memoryNote={memoryNoteByMessageId[message.id]}
           compactionSummary={compaction?.coveredIds.includes(message.id) ? compaction.summary : null}
           chatId={activeChatId} day={day} actions={rowActions} />;
@@ -325,6 +560,22 @@ export function MessageRenderer({
     </SubagentsProvider>)}
   </div>
   </div>
+  {/* Floats at the bottom centre of the transcript frame, right above the composer, without shifting scroll geometry. */}
+  {jumpState !== "hidden" ? (
+    <div
+      className="chat-jump-latest"
+      data-state={jumpState}
+      aria-hidden={jumpState === "closing" || undefined}
+      onAnimationEnd={event => {
+        if (event.target === event.currentTarget && jumpState === "closing") setJumpState("hidden");
+      }}
+    >
+      <Button className="chat-jump-latest-button" onClick={jumpToLatest} size="sm" type="button" variant="secondary" tabIndex={jumpState === "closing" ? -1 : undefined}>
+        <ArrowDown aria-hidden="true" className="h-3.5 w-3.5" />
+        {t("chat.messages.jumpToLatest")}
+      </Button>
+    </div>
+  ) : null}
   {showNavigation && <MessageNavigator key={activeChatId ?? "draft"} messages={messages} scrollRef={scrollRef} onNavigate={jumpToMessage}
     hasOlder={!!olderMessagesCursor} loadingOlder={isLoadingOlderMessages} disabled={isPending} onLoadOlder={loadEarlier} />}
   </div>);

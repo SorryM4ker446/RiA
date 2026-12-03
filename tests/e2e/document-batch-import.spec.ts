@@ -4,8 +4,10 @@ import { startStandaloneServer } from "../helpers/standalone-server";
 import { openWorkspace } from "../helpers/workspace-entry";
 import { browserData } from "../helpers/browser-api";
 import { mkdirSync, mkdtempSync, realpathSync, rmSync, writeFileSync } from "node:fs";
+import { mkdir } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { dirname, join } from "node:path";
+import { useDarkTheme, useLightTheme } from "../helpers/theme";
 
 const test = base.extend<{ app: Awaited<ReturnType<typeof startStandaloneServer>> }>({
   app: async ({}, runTest) => {
@@ -62,6 +64,72 @@ test("one chosen document still goes through the preview before it is saved", as
   await form.getByRole("button", { name: "预览导入", exact: true }).click();
   await expect(page.getByRole("button", { name: "确认保存文档", exact: true })).toBeVisible();
   await expect(page.getByRole("region", { name: "批量导入", exact: true })).toHaveCount(0);
+});
+
+test("import topics use a themed suggestion list and still accept a new topic", async ({ page, app }) => {
+  const errors: string[] = [];
+  page.on("pageerror", error => errors.push(error.message));
+  await page.setViewportSize({ width: 1280, height: 900 });
+  await openWorkspace(page, app.origin);
+  await page.goto(`${app.origin}/knowledge?view=documents`);
+  await useDarkTheme(page);
+  const form = await openDocumentImport(page);
+  const topic = form.getByRole("combobox", { name: "所属主题（可选）" });
+  const list = page.getByRole("listbox", { name: "主题选项" });
+  const file = page.getByLabel("选择知识文档");
+  const preview = form.getByRole("button", { name: "预览导入", exact: true });
+  const confirm = page.getByRole("button", { name: "确认保存文档", exact: true });
+  await topic.fill("发布流程");
+  await file.setInputFiles(text("主题示例.txt", "所有发布先按流程核验。"));
+  await preview.click();
+  await confirm.click();
+  await expect(form).toBeHidden();
+
+  await openDocumentImport(page);
+  await file.setInputFiles(text("补充流程.txt", "未完成的发布应回滚。"));
+  await topic.fill("发布");
+  await expect(list.getByRole("option", { name: "发布流程" })).toBeVisible();
+  await expect(list.locator("..")).toHaveCSS("backdrop-filter", /blur/);
+  const screenshots = join(tmpdir(), "ria-document-processor-qa");
+  await mkdir(screenshots, { recursive: true });
+  await page.screenshot({ path: join(screenshots, "topic-dropdown-dark.png"), animations: "disabled" });
+  await topic.press("ArrowDown");
+  await expect(topic).toHaveAttribute("aria-activedescendant", /.+/);
+  await topic.press("Enter");
+  await expect(topic).toHaveValue("发布流程");
+  await expect(list).toBeHidden();
+  await expect(confirm).toBeHidden();
+  await page.setViewportSize({ width: 390, height: 844 });
+  await useLightTheme(page);
+  await form.getByRole("button", { name: "主题选项" }).click();
+  await expect(list).toBeVisible();
+  const box = await list.boundingBox();
+  expect(box && box.x >= 0 && box.x + box.width <= 390).toBe(true);
+  await page.screenshot({ path: join(screenshots, "topic-dropdown-light-narrow.png"), animations: "disabled" });
+  await list.getByRole("option", { name: "发布流程" }).click();
+  await expect(topic).toBeFocused();
+  await preview.click();
+  await confirm.click();
+  await expect(form).toBeHidden();
+  const documents = await browserData(page, "/api/documents");
+  expect(documents.map((document: { collection: string }) => document.collection)).toEqual(["发布流程", "发布流程"]);
+
+  await page.route("**/api/documents", async route => {
+    const response = await route.fetch();
+    const body = await response.json();
+    const extra = Array.from({ length: 16 }, (_, index) => ({ ...body.data[0], id: `topic-${index}`, collection: `其他主题 ${index}` }));
+    await route.fulfill({ response, json: { ...body, data: [...body.data, ...extra] } });
+  });
+  await page.reload();
+  await openDocumentImport(page);
+  await expect(form.getByRole("button", { name: "主题选项" })).toBeVisible();
+  await topic.press("ArrowUp");
+  const last = list.getByRole("option", { name: "其他主题 15", exact: true });
+  await expect(last).toBeInViewport();
+  await expect(topic).toHaveAttribute("aria-activedescendant", (await last.getAttribute("id"))!);
+  await topic.press("Enter");
+  await expect(topic).toHaveValue("其他主题 15");
+  expect(errors).toEqual([]);
 });
 
 test("files of a folder that share a name are kept apart by their path in it, and stay apart when the folder is imported again", async ({ page, app }) => {

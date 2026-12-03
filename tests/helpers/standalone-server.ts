@@ -12,7 +12,7 @@ import { createDesktopLogger, createDesktopLogSink } from "../../electron/logger
 
 type ProviderCall = { stream: boolean; messages: Array<{ role: string; content: unknown }>; toolCount?: number };
 
-export async function startStandaloneServer(options: { modelFixture?: boolean; modelContextLength?: number; desktopScheduler?: boolean; serverEntry?: string; extensionFixtureOrigin?: string } = {}) {
+export async function startStandaloneServer(options: { modelFixture?: boolean; modelContextLength?: number; desktopScheduler?: boolean; serverEntry?: string; extensionFixtureOrigin?: string; externalDesktop?: string } = {}) {
   const parent = resolve(".desktop-data/test");
   mkdirSync(parent, { recursive: true });
   const root = mkdtempSync(join(parent, "http-"));
@@ -43,6 +43,7 @@ export async function startStandaloneServer(options: { modelFixture?: boolean; m
     RIA_HTTP_FIXTURE: options.modelFixture ? "1" : "0",
     RIA_FIXTURE_CONTEXT_LENGTH: String(options.modelContextLength ?? 200_000),
     RIA_EXTENSION_FIXTURE_ORIGIN: options.extensionFixtureOrigin ?? "",
+    ...(options.externalDesktop ? { RIA_USER_DESKTOP: options.externalDesktop } : {}),
     RIA_EXTENSION_KEY: randomBytes(32).toString("base64"),
   };
   let server: ChildProcess | undefined;

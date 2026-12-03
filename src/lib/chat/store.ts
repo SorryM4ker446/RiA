@@ -10,6 +10,7 @@ import { pageResult, type PageOptions } from "@/lib/server/pagination";
 import { deleteConversations } from "@/lib/conversations/mutations";
 import { resolveAssistant } from "@/lib/assistants/store";
 import { announceConversationsChanged } from "@/lib/conversations/events";
+import { assertSelectableWorkspace } from "@/lib/local-files/workspace";
 import type { ChatModelPreferences } from "./model-preferences";
 
 import { readAnswer } from "@/tools/definitions/ask-user";
@@ -60,17 +61,16 @@ export async function getChat(chatId: string) {
  * replace, "manual" for a name someone gave. A conversation with no title of its own yet ("New Chat" or
  * its template's name) is "auto"; any other given title is kept ("named").
  */
-export async function createChat(params: { chatId?: string; title?: string; assistantTemplateId?: string; ephemeral?: boolean; titleSource?: "auto" | "manual"; modelPreferences?: ChatModelPreferences }) {
-  const { chatId, title } = params;
-
-  if (chatId) {
-    const existing = await db.chat.findFirst({ where: { id: chatId } });
+export async function createChat(params: { chatId?: string; title?: string; assistantTemplateId?: string; ephemeral?: boolean; titleSource?: "auto" | "manual"; modelPreferences?: ChatModelPreferences; workspaceGrantId?: string }) {
+  const { chatId, title, workspaceGrantId } = params;
+  const findExisting = async (client: Pick<typeof db, "chat">) => chatId ? client.chat.findUnique({ where: { id: chatId } }) : null;
+  if (!workspaceGrantId) {
+    const existing = await findExisting(db);
     if (existing) return existing;
   }
 
   const assistant = params.assistantTemplateId ? await resolveAssistant(params.assistantTemplateId) : null;
-  const created = await db.chat.create({
-    data: {
+  const data: Prisma.ChatUncheckedCreateInput = {
       // A new conversation starts from the default approval rule; changing the default later leaves it as it is.
       approvalRule: await defaultApprovalRule(),
       ...(assistant ? { assistantConfig: assistant, ephemeral: !assistant.usesMemory } : {}),
@@ -80,8 +80,16 @@ export async function createChat(params: { chatId?: string; title?: string; assi
       title: truncateTitle(title ?? assistant?.name ?? "New Chat"),
       titleSource: params.titleSource ?? (title === undefined ? "auto" : "named"),
       lastMessageAt: new Date(),
-    },
-  });
+      workspaceGrantId,
+  };
+  const created = workspaceGrantId ? await db.$transaction(async tx => {
+    await assertSelectableWorkspace(workspaceGrantId, tx);
+    const existing = await findExisting(tx);
+    if (existing && existing.workspaceGrantId !== workspaceGrantId) {
+      throw new ApiError({ code: "CONFLICT", message: t("server.workspace.notCurrent") });
+    }
+    return existing ?? tx.chat.create({ data });
+  }) : await db.chat.create({ data });
   announceConversationsChanged();
   return created;
 }

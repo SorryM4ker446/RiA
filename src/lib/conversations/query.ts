@@ -20,14 +20,16 @@ const querySchema = z.strictObject({
   q: z.string().trim().max(200).regex(/^[^\u0000-\u001f\u007f]*$/).refine(value => !value || [...value].length >= 2, "Search requires at least two characters").default(""),
   tag: chatTagSchema.optional(),
   state: z.enum(["active", "archived", "all"]).default("active"),
+  workspace: z.string().min(1).max(203).regex(/^(?:none|id:[a-zA-Z0-9_-]{1,200})$/).optional(),
+  group: z.literal("project").optional(),
   limit: z.string().regex(/^[1-9]\d{0,2}$/).transform(Number).pipe(z.number().max(100)).default(30),
   cursor: z.string().min(1).max(1500).regex(/^[A-Za-z0-9_-]+$/).optional(),
-});
+}).refine(input => !input.group || (input.state === "active" && input.workspace?.startsWith("id:")), { path: ["group"] });
 
 function readConversationQuery(params: URLSearchParams) {
   for (const key of new Set(params.keys())) if (params.getAll(key).length !== 1) throw new ApiError({ code: "VALIDATION_ERROR", message: t("server.request.duplicateQuery") });
   const input = querySchema.parse(Object.fromEntries(params));
-  const scope = createHash("sha256").update(JSON.stringify([input.q, input.tag ?? "", input.state])).digest("hex");
+  const scope = createHash("sha256").update(JSON.stringify([input.q, input.tag ?? "", input.state, ...(input.workspace ? [input.workspace] : []), ...(input.group ? [input.group] : [])])).digest("hex");
   let cursor: z.infer<typeof cursorSchema> | undefined;
   if (input.cursor) {
     try {
@@ -42,10 +44,15 @@ function readConversationQuery(params: URLSearchParams) {
 export const conversationInclude = {
   tags: { orderBy: { label: "asc" } },
   _count: { select: { messages: true } },
-  scheduledJobs: { select: { id: true, modelProvider: true, modelId: true, workspaceGrantId: true, approvalRule: true, usesMemory: true, lastStatus: true }, take: 1 },
+  workspaceGrant: { select: { id: true, revokedAt: true } },
+  scheduledJobs: {
+    select: { id: true, modelProvider: true, modelId: true, workspaceGrant: { select: { id: true, revokedAt: true } }, approvalRule: true, usesMemory: true, lastStatus: true },
+    orderBy: { id: "asc" }, take: 1,
+  },
 } as const;
 
-type TaskLink = { id: string; modelProvider: string | null; modelId: string | null; workspaceGrantId: string | null; approvalRule: string; usesMemory: boolean; lastStatus: string | null };
+type WorkspaceLink = { id: string; revokedAt: Date | null } | null;
+type TaskLink = { id: string; modelProvider: string | null; modelId: string | null; workspaceGrant: WorkspaceLink; approvalRule: string; usesMemory: boolean; lastStatus: string | null };
 
 /**
  * The conversations among `chatIds` whose latest answer waits for the user to
@@ -62,14 +69,15 @@ export async function awaitingApproval(chatIds: string[], client: Pick<typeof db
 }
 
 /** `waiting`: whether the conversation's latest answer waits for an approval, from `awaitingApproval`. */
-export function conversationSummary(chat: Chat & { tags: { label: string }[]; _count: { messages: number }; scheduledJobs: TaskLink[] }, waiting = false) {
+export function conversationSummary(chat: Chat & { tags: { label: string }[]; _count: { messages: number }; workspaceGrant: WorkspaceLink; scheduledJobs: TaskLink[] }, waiting = false) {
   const task = chat.scheduledJobs[0] ?? null;
+  const grant = task ? task.workspaceGrant : chat.workspaceGrant;
   return {
     // A task's conversation takes its memory switch and approval rule from the task.
     id: chat.id, title: chat.title, pinned: chat.pinned, archived: chat.archived, ephemeral: task ? !task.usesMemory : chat.ephemeral,
     approvalRule: readApprovalRule(task ? task.approvalRule : chat.approvalRule), documentScope: encodeDocumentScope(conversationCollections(chat)),
     // A task's conversation works in the task's folder and takes no template.
-    workspaceGrantId: task ? task.workspaceGrantId : chat.workspaceGrantId,
+    workspaceGrantId: grant && !grant.revokedAt ? grant.id : null,
     assistantConfig: task ? null : readAssistantSnapshot(chat.assistantConfig),
     modelPreferences: readChatModelPreferences(chat.modelPreferences),
     createdAt: chat.createdAt, updatedAt: chat.updatedAt, lastMessageAt: chat.lastMessageAt,
@@ -98,16 +106,27 @@ function searchCondition(query: string) {
   )`;
 }
 
+const effectiveWorkspaceJoin = Prisma.sql`
+  LEFT JOIN (SELECT chatId, min(id) AS id FROM scheduled_jobs WHERE chatId IS NOT NULL GROUP BY chatId) owner ON owner.chatId = c.id
+  LEFT JOIN scheduled_jobs task ON task.id = owner.id
+  LEFT JOIN directory_grants grant ON grant.id = (CASE WHEN task.id IS NULL THEN c.workspaceGrantId ELSE task.workspaceGrantId END)
+    AND grant.revokedAt IS NULL`;
+
 export async function listConversations(params: URLSearchParams) {
   const options = readConversationQuery(params);
   const cursor = options.cursor;
   const state = options.state === "all" ? Prisma.empty : Prisma.sql`AND c.archived=${options.state === "archived"}`;
   const tags = options.tag ? Prisma.sql`AND EXISTS (SELECT 1 FROM chat_tags t WHERE t.chatId=c.id AND t.label=${options.tag})` : Prisma.empty;
+  const workspaceJoin = options.workspace ? effectiveWorkspaceJoin : Prisma.empty;
+  const workspace = !options.workspace ? Prisma.empty : options.workspace === "none"
+    ? Prisma.sql`AND grant.id IS NULL` : Prisma.sql`AND grant.id=${options.workspace.slice(3)}`;
+  // Pinned and scheduled conversations have their own sidebar sections even when they use this workspace.
+  const group = options.group === "project" ? Prisma.sql`AND c.pinned = 0 AND task.id IS NULL` : Prisma.empty;
   const boundary = cursor ? Prisma.sql`AND (c.pinned < ${cursor.pinned} OR (c.pinned=${cursor.pinned} AND
     (c.lastMessageAt < ${new Date(cursor.date)} OR (c.lastMessageAt=${new Date(cursor.date)} AND c.id < ${cursor.id}))))` : Prisma.empty;
   return db.$transaction(async tx => {
   const ids = await tx.$queryRaw<Array<{ id: string }>>(Prisma.sql`
-    SELECT c.id FROM chats c WHERE 1=1 ${state} ${tags} ${boundary}
+    SELECT c.id FROM chats c ${workspaceJoin} WHERE 1=1 ${state} ${tags} ${workspace} ${group} ${boundary}
     ${options.q ? searchCondition(options.q) : Prisma.empty}
     ORDER BY c.pinned DESC,c.lastMessageAt DESC,c.id DESC LIMIT ${options.limit + 1}`);
   const rows = await tx.chat.findMany({ where: { id: { in: ids.map(row => row.id) } }, include: conversationInclude });
@@ -120,6 +139,14 @@ export async function listConversations(params: URLSearchParams) {
   const nextCursor = ordered.length > options.limit && last ? Buffer.from(JSON.stringify({
     v: 2, scope: options.scope, pinned: last.pinned, date: last.lastMessageAt.toISOString(), id: last.id,
   })).toString("base64url") : null;
-  return { data, pageInfo: { nextCursor, hasMore: nextCursor !== null } };
+  const workspaces = !cursor && !options.q && !options.tag && !options.workspace && options.state === "active"
+    ? await tx.directoryGrant.findMany({ where: { revokedAt: null }, select: { id: true, label: true, realPath: true }, orderBy: [{ label: "asc" }, { id: "asc" }] })
+    : undefined;
+  const occupied = workspaces?.length ? await tx.$queryRaw<Array<{ id: string }>>(Prisma.sql`
+    SELECT DISTINCT grant.id FROM chats c ${effectiveWorkspaceJoin} WHERE c.archived = 0 AND grant.id IS NOT NULL`) : [];
+  const occupiedIds = new Set(occupied.map(({ id }) => id));
+  return { data, pageInfo: { nextCursor, hasMore: nextCursor !== null }, ...(workspaces ? {
+    workspaces: workspaces.map(workspace => ({ ...workspace, hasActiveConversations: occupiedIds.has(workspace.id) })),
+  } : {}) };
   });
 }

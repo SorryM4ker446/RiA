@@ -1,5 +1,5 @@
 import { randomUUID } from "node:crypto";
-import { chmod, readFile, rename, rm, stat, writeFile } from "node:fs/promises";
+import { chmod, open, readFile, rename, rm, stat, writeFile } from "node:fs/promises";
 import path from "node:path";
 import { z } from "zod";
 import { placeNewFile, TargetExists, withFileWriteLock } from "@/lib/local-files/file-writes";
@@ -10,6 +10,8 @@ import { terminalGrant } from "@/lib/terminal/runtime";
 import { prepareEditCheckpoint } from "@/lib/checkpoints/record";
 import { applyEdits, replacementRegion, unifiedDiff, type Region } from "./edits";
 import { contentHash, decodeProjectText, encodeProjectText, lineCount, toWorking, type ProjectText } from "./text";
+import { fileVersionIdentity } from "./external-target";
+import { t } from "@/lib/locale";
 
 /**
  * Line-addressed reads and exact text edits for terminal-enabled folders.
@@ -74,8 +76,25 @@ async function projectGrant(grantId: string) {
   return terminalGrant(grantId);
 }
 
-async function readCurrent(absolutePath: string) {
-  const bytes = await readFile(absolutePath).catch((error: NodeJS.ErrnoException) => {
+async function readBoundVersion(absolutePath: string, identity: string) {
+  const changed = () => refuse(t("server.externalFile.changed"));
+  const file = await open(absolutePath, "r").catch(() => { throw changed(); });
+  try {
+    const info = await file.stat({ bigint: true });
+    if (!info.isFile() || info.nlink > 1 || fileVersionIdentity(info) !== identity || info.size > LOCAL_FILE_LIMITS.fileBytes) throw changed();
+    const bytes = Buffer.alloc(Number(info.size));
+    for (let offset = 0; offset < bytes.length;) {
+      const { bytesRead } = await file.read(bytes, offset, bytes.length - offset, offset);
+      if (!bytesRead) throw changed();
+      offset += bytesRead;
+    }
+    if (fileVersionIdentity(await file.stat({ bigint: true })) !== identity) throw changed();
+    return bytes;
+  } finally { await file.close(); }
+}
+
+async function readCurrent(absolutePath: string, expectedIdentity?: string) {
+  const bytes = await (expectedIdentity ? readBoundVersion(absolutePath, expectedIdentity) : readFile(absolutePath)).catch((error: NodeJS.ErrnoException) => {
     if (error.code === "ENOENT") return null;
     throw error;
   });
@@ -95,22 +114,28 @@ export async function projectFileModifiedAt(input: { grantId: string; path: stri
 export async function readProjectFile(input: ReadProjectFileInput, signal?: AbortSignal) {
   const grant = await projectGrant(input.grantId);
   const target = await resolveProjectFile(grant, input.path, "read");
+  return { grantId: grant.id, ...await readProjectText(target, input, signal) };
+}
+
+export async function readProjectText(target: Pick<Awaited<ReturnType<typeof resolveProjectFile>>, "absolutePath" | "relativePath"> & { expectedIdentity?: string },
+  input: Pick<ReadProjectFileInput, "startLine" | "lineCount">, signal?: AbortSignal) {
   signal?.throwIfAborted();
-  const current = await readCurrent(target.absolutePath);
+  const current = await readCurrent(target.absolutePath, target.expectedIdentity);
   if (!current) throw new LocalFileRefused("not-found", "That file does not exist.");
   const all = current.file.text.split("\n");
   const totalLines = lineCount(current.file.text);
-  const lines: { line: number; text: string }[] = [];
+  const lines: { line: number; text: string; truncated?: true }[] = [];
   let bytes = 0, nextLine: number | null = null;
   for (let index = input.startLine - 1; index < totalLines; index++) {
     if (lines.length >= input.lineCount) { nextLine = index + 1; break; }
     const raw = all[index];
-    const text = raw.length > PROJECT_FILE_LIMITS.lineCharacters ? `${raw.slice(0, PROJECT_FILE_LIMITS.lineCharacters)} … [line truncated; copy oldText only from untruncated lines]` : raw;
+    const truncated = raw.length > PROJECT_FILE_LIMITS.lineCharacters;
+    const text = truncated ? `${raw.slice(0, PROJECT_FILE_LIMITS.lineCharacters)} … [line truncated; copy oldText only from untruncated lines]` : raw;
     bytes += Buffer.byteLength(text) + 1;
     if (bytes > PROJECT_FILE_LIMITS.readBytes && lines.length) { nextLine = index + 1; break; }
-    lines.push({ line: index + 1, text });
+    lines.push({ line: index + 1, text, ...(truncated ? { truncated: true as const } : {}) });
   }
-  return { grantId: grant.id, path: target.relativePath, hash: current.hash, bytes: current.bytes.byteLength, totalLines, eol: current.file.eol, bom: current.file.bom, startLine: input.startLine, lines, nextLine };
+  return { path: target.relativePath, hash: current.hash, bytes: current.bytes.byteLength, totalLines, eol: current.file.eol, bom: current.file.bom, startLine: input.startLine, lines, nextLine };
 }
 
 type Plan = { target: Awaited<ReturnType<typeof resolveProjectFile>>; beforeHash: string | null; before: Buffer | null; after: Buffer; afterHash: string; diff: string; added: number; removed: number; created: boolean; beforeStats: { bytes: number; lines: number } | null; afterLines: number };
@@ -118,9 +143,14 @@ type Plan = { target: Awaited<ReturnType<typeof resolveProjectFile>>; beforeHash
 /** The edit as it would apply to the file now. Throws, with what to do next, when it cannot. */
 async function planEdit(input: EditProjectFileInput, grant: { realPath: string }): Promise<Plan> {
   const target = await resolveProjectFile(grant, input.path, "write");
+  return planProjectTextEdit(input, target);
+}
+
+export async function planProjectTextEdit(input: Pick<EditProjectFileInput, "expectedHash" | "edits" | "content">,
+  target: Awaited<ReturnType<typeof resolveProjectFile>> & { expectedIdentity?: string }): Promise<Plan> {
   const size = (input.content?.length ?? 0) + (input.edits ?? []).reduce((sum, edit) => sum + edit.oldText.length + edit.newText.length, 0);
   if (size > PROJECT_FILE_LIMITS.editCharacters) throw invalid("This edit is larger than file tools accept; split it or use the terminal.");
-  const current = await readCurrent(target.absolutePath);
+  const current = await readCurrent(target.absolutePath, target.expectedIdentity);
   if (current && !input.expectedHash) throw refuse(`${target.relativePath} already exists. Read it with readProjectFile and pass its hash as expectedHash.`);
   if (!current && input.expectedHash) throw refuse(`${target.relativePath} no longer exists. Read the folder again before editing.`);
   if (current && input.expectedHash !== current.hash) throw refuse(`${target.relativePath} changed since it was read (current hash ${current.hash}). Read it again and redo the edit against the current content.`);
@@ -184,7 +214,7 @@ async function writeAtomically(absolutePath: string, bytes: Buffer, created: boo
 }
 
 /** owner: the conversation and run the edit belongs to, so it can be undone from there. */
-export async function applyProjectEdit(input: EditProjectFileInput, signal?: AbortSignal, owner?: { chatId?: string | null; runId?: string | null }) {
+export async function applyProjectEdit(input: EditProjectFileInput, signal?: AbortSignal, owner?: { chatId?: string | null; runId?: string | null; verifyWorkspaceTarget?: () => Promise<void> }) {
   const binding = input.binding;
   if (!binding) throw refuse("This edit was not prepared for execution; propose it again.");
   if (binding.stale) throw refuse(`${binding.path} changed after this edit was proposed. Read it again and propose a new edit.`);
@@ -207,6 +237,8 @@ export async function applyProjectEdit(input: EditProjectFileInput, signal?: Abo
     const recorded = owner?.chatId
       ? await prepareEditCheckpoint({ chatId: owner.chatId, runId: owner.runId, grantId: grant.id, root: grant.realPath }, { path: plan.target.relativePath, before: plan.before, after: plan.after })
       : null;
+    if (owner?.verifyWorkspaceTarget) await owner.verifyWorkspaceTarget();
+    signal?.throwIfAborted();
     await writeAtomically(plan.target.absolutePath, plan.after, plan.created);
     await recorded?.();
     return {

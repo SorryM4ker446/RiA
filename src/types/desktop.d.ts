@@ -105,6 +105,7 @@ interface Window {
       input: DesktopSettingsInput,
     ) => Promise<{ settings: DesktopSettingsView; restarting: boolean }>;
     chooseFolder: () => Promise<{ canceled: boolean; path: string }>;
+    chooseLocalFile?: () => Promise<{ canceled: boolean; path: string }>;
     revealPath: (target: string) => Promise<{ revealed: boolean }>;
     openFile: (target: string) => Promise<{ opened: boolean }>;
     onNavigate?: (listener: (path: string) => void) => () => void;

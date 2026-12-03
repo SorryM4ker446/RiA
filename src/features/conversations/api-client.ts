@@ -3,7 +3,8 @@ import { t } from "@/lib/locale";
 import type { ChatSummary } from "@/features/chat/page-utils";
 
 export type Conversation = ChatSummary & { pinned: boolean; archived: boolean; tags: string[] };
-export type Filters = { q: string; tag: string; state: "active" | "archived" | "all" };
+export type WorkspaceFilter = "all" | "none" | `id:${string}`;
+export type Filters = { q: string; tag: string; state: "active" | "archived" | "all"; workspace: WorkspaceFilter };
 export type ConversationPage = { data: Conversation[]; pageInfo: { nextCursor: string | null } };
 
 async function request<T>(url: string, options?: RequestInit): Promise<T> {
@@ -16,10 +17,11 @@ const path = (id: string) => `/api/conversations/${encodeURIComponent(id)}`;
 const body = (method: string, value: unknown) => ({ method, headers: { "Content-Type": "application/json" }, body: JSON.stringify(value) });
 
 export const conversationsApi = {
-  list(filters: Filters, cursor?: string) {
+  list(filters: Omit<Filters, "workspace"> & { workspace?: WorkspaceFilter }, cursor?: string) {
     const query = new URLSearchParams({ state: filters.state });
     if (filters.q.trim()) query.set("q", filters.q.trim());
     if (filters.tag.trim()) query.set("tag", filters.tag.trim());
+    if (filters.workspace && filters.workspace !== "all") query.set("workspace", filters.workspace);
     if (cursor) query.set("cursor", cursor);
     return request<ConversationPage>(`/api/conversations?${query}`);
   },

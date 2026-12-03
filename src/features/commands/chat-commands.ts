@@ -9,7 +9,7 @@ import { useEffect, useRef } from "react";
  * navigating there (kept for the page to pick up once it is ready).
  */
 export type ChatCommand =
-  | { type: "new-conversation" }
+  | { type: "new-conversation"; workspaceGrantId?: string }
   | { type: "open-conversation"; id: string }
   | { type: "focus-composer" }
   | { type: "toggle-records" }

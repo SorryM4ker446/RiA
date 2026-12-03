@@ -11,12 +11,12 @@ import { localCacheDirectory } from "@/lib/local/data-directory";
  * content, named by its SHA-256, beside the database (`checkpoints/blobs`).
  * The same content is stored once however many files or turns hold it, and
  * compressed when that saves space (`<hash>.gz`). What refers to a blob (a
- * checkpoint row, the workspace backup's current view) is recorded elsewhere;
+ * checkpoint row) is recorded elsewhere;
  * this stores, reads, measures and prunes.
  */
 
 export const CHECKPOINT_LIMITS = {
-  /** The largest file whose content is copied, edited or changed by a command. */
+  /** The largest file whose content is kept for undo or redo. */
   fileBytes: 64 * 1024 * 1024,
   /** All kept content together, unless the user set another limit. */
   totalBytes: 2 * 1024 * 1024 * 1024,
@@ -37,12 +37,10 @@ const compress = promisify(gzip), decompress = promisify(gunzip);
 
 /*
  * What the store holds now, counted once from disk and kept up to date by
- * writes and removals. `generation` moves on whenever room opens up again, so
- * files that were not copied because the store was full are tried again then,
- * and not on every walk before that.
+ * writes and removals.
  */
-type State = { used: number | null; counting: Promise<number> | null; limit: number | null; generation: number };
-const state = (): State => ((globalThis as { __riaCheckpointStore?: State }).__riaCheckpointStore ??= { used: null, counting: null, limit: null, generation: 0 });
+type State = { used: number | null; counting: Promise<number> | null; limit: number | null };
+const state = (): State => ((globalThis as { __riaCheckpointStore?: State }).__riaCheckpointStore ??= { used: null, counting: null, limit: null });
 
 export async function storeUsage(): Promise<number> {
   const current = state();
@@ -61,26 +59,16 @@ export async function storeLimit(): Promise<number> {
 
 export async function saveStoreLimit(limitMb: number) {
   await db.checkpointPreference.upsert({ where: { id: "local" }, create: { id: "local", limitMb }, update: { limitMb } });
-  const current = state();
-  const raised = limitMb * 1024 * 1024 > (current.limit ?? CHECKPOINT_LIMITS.totalBytes);
-  current.limit = limitMb * 1024 * 1024;
-  if (raised) current.generation++;
+  state().limit = limitMb * 1024 * 1024;
 }
 
-export const storeGeneration = () => state().generation;
-/** Room opened up (a prune went well under the limit): copies refused before may be tried again. */
-export function storeHasRoom() { state().generation++; }
-
 /**
- * Keeps content, once; returns its hash. A baseline copy (a file only kept in
- * case a later command changes it) is refused, with null, once the store is
- * full: what undo already needs is never pushed out to make room for it.
+ * Keeps content once and returns its hash.
  * Written to a temporary name first, so a half-written file is never a blob.
  */
-export async function putBlob(bytes: Uint8Array, known?: string, options: { baseline?: boolean } = {}): Promise<string | null> {
+export async function putBlob(bytes: Uint8Array, known?: string): Promise<string> {
   const hash = known ?? sha256(bytes);
   if (await hasBlob(hash)) return hash;
-  if (options.baseline && await storeUsage() + bytes.byteLength > await storeLimit()) return null;
   // Compressed only when a sample shows it pays: media and archives are stored as they are.
   const sample = bytes.subarray(0, 64 * 1024);
   const worthwhile = sample.byteLength > 512 && (await compress(sample)).byteLength < sample.byteLength * 0.9;

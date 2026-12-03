@@ -10,19 +10,20 @@ import { wordDocument } from "./docx";
 import { conversionNotes, contentTypes, exportFilename, exportRequestSchema, processorTextSchema, type ProcessedDocument } from "./schema";
 
 import { t } from "@/lib/locale";
-function processed(filename: string, format: string, pages: DocumentPage[]): ProcessedDocument {
-  const content = processorTextSchema.parse(pages.map(page => page.text).join("\n\n"));
+function processed(filename: string, format: string, pages: DocumentPage[], forEditing = false): ProcessedDocument {
+  const text = pages.map(page => page.text).join("\n\n");
+  const content = forEditing ? text : processorTextSchema.parse(text);
   return { filename, format, pages, content, syntax: ["md", "docx"].includes(format) ? "markdown" : "plain", characterCount: content.length, contentHash: hashDocumentContent(JSON.stringify(pages)), notes: conversionNotes() };
 }
 export async function processUpload(input: { filename: string; format: DocumentFormat; file: File }, signal?: AbortSignal) {
   const pages = await parseDocument(new Uint8Array(await input.file.arrayBuffer()), input.format, signal, { escapeMarkdown: true });
   signal?.throwIfAborted(); return processed(input.filename, input.format, pages);
 }
-export async function loadProcessorDocument(id: string, options: { collections?: string[]; version?: string } = {}) {
+export async function loadProcessorDocument(id: string, options: { collections?: string[]; version?: string; forEditing?: boolean } = {}) {
   const row = await db.knowledgeDocument.findUnique({ where: { id }, select: { id: true, filename: true, format: true, pages: true, contentHash: true, collection: true } });
   if (!row || (options.collections?.length && !options.collections.includes(row.collection ?? ""))) throw new ApiError({ code: "NOT_FOUND", message: t("errors.documentIsMissingOrOutsideTheCurrentAssistant") });
   if (options.version && row.contentHash !== options.version) throw new ApiError({ code: "CONFLICT", message: t("errors.documentUpdatedConvertItAgainBeforeDownloading") });
-  return { ...processed(row.filename, row.format, documentPagesSchema.parse(row.pages)), source: { id: row.id, contentHash: row.contentHash } };
+  return { ...processed(row.filename, row.format, documentPagesSchema.parse(row.pages), options.forEditing), source: { id: row.id, contentHash: row.contentHash } };
 }
 /** A document attached to a conversation, read the way an uploaded document is. */
 export async function loadAttachmentDocument(id: string, signal?: AbortSignal) {

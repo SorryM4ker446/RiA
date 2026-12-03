@@ -12,11 +12,12 @@ const { createGrant, listGrants, revokeGrant } = await import("@/lib/local-files
 const { bindTerminalApproval, runTerminalCommand } = await import("@/lib/terminal/runtime");
 const { TERMINAL_LIMITS } = await import("@/lib/terminal/schema");
 const { terminalResultForModel } = await import("@/lib/terminal/model-output");
-const { TERMINAL_LOG_LIMITS, pruneTerminalLogs, readTerminalLog, terminalLogRoot } = await import("@/lib/terminal/logs");
+const { TERMINAL_LOG_LIMITS, pruneTerminalLogs, readTerminalLog, readTerminalLogInputSchema, terminalLogRoot } = await import("@/lib/terminal/logs");
 const { terminalGrant } = await import("@/lib/terminal/runtime");
 const { createChatToolSet } = await import("@/tools/catalog");
-const { startRun } = await import("@/lib/agent/runs");
+const { RESTART_INTERRUPTION, startRun } = await import("@/lib/agent/runs");
 const { historicalToolText } = await import("@/lib/chat/tool-history");
+const { readRestartEvidence } = await import("@/lib/chat/restart-evidence");
 const { deleteConversations } = await import("@/lib/conversations/mutations");
 
 const roots: string[] = [];
@@ -67,6 +68,20 @@ test("output beyond the capture keeps its beginning and end in memory and all of
   const found = await readTerminalLog({ logId: result.log.id, stream: "stdout", startLine: 1, lineCount: 200, search: "MIDDLE-MARKER" }, allow);
   assert.deepEqual(found.lines.map(line => line.line), [10000]);
   assert.equal(found.totalLines, 20001); assert.equal(found.complete, true); assert.equal(found.nextLine, null);
+  const locate = { logId: result.log.id, stream: "stdout", startLine: 1, lineCount: 1, diagnostics: true } as const;
+  const first = await readTerminalLog(locate, allow);
+  assert.equal(first.diagnostics, true);
+  assert.deepEqual(first.lines, [{ line: 10000, text: "src/app.ts:42 error TS2304: middle-marker" }]);
+  assert.equal(first.nextLine, 20001);
+  const final = await readTerminalLog({ ...locate, startLine: first.nextLine }, allow);
+  assert.deepEqual(final.lines, [{ line: 20001, text: "Tests: 3 failed" }]);
+  assert.equal(final.nextLine, null);
+  assert.equal(readTerminalLogInputSchema.safeParse({ ...locate, search: "error" }).success, false);
+  assert.equal(readTerminalLogInputSchema.safeParse({ ...locate, tail: true }).success, false);
+  const history = historicalToolText({ type: "tool-readTerminalLog", toolCallId: "locate", state: "output-available", input: locate, output: first } as UIMessage["parts"][number]);
+  assert.ok(history.includes(result.log.id));
+  assert.match(history, /"diagnostics":true/);
+  assert.match(history, /"line":10000/);
   // A search returns as many matches as were asked for, and says where the next one is.
   const two = await readTerminalLog({ logId: result.log.id, stream: "stdout", startLine: 1, lineCount: 2, search: "line 1" }, allow);
   assert.deepEqual(two.lines.map(line => line.line), [1, 10]);
@@ -91,6 +106,28 @@ test("output beyond the capture keeps its beginning and end in memory and all of
   assert.ok(record.includes(result.log.id));
 });
 
+test("a completed terminal step keeps its exit code and readable log when its answer was interrupted", async () => {
+  const grant = await folder();
+  const chat = await db.chat.create({ data: { title: "Interrupted terminal turn", workspaceGrantId: grant.id, approvalRule: "full" } });
+  const run = await startRun({ chatId: chat.id, goal: "Run the diagnostic once" });
+  const tools = await createChatToolSet({ chatId: chat.id, runId: run.id, toolIds: ["runTerminalCommand", "readTerminalLog"] });
+  const input = await bindTerminalApproval({ grantId: grant.id, command: bigOutput + "; exit 7" });
+  const output = await tools.runTerminalCommand.execute!(input, { toolCallId: "diagnostic", messages: [] }) as Awaited<ReturnType<typeof runTerminalCommand>>;
+  assert.equal(output.exitCode, 7);
+  assert.ok(output.log?.complete);
+  const step = await db.agentStep.findFirstOrThrow({ where: { runId: run.id, toolCallId: "diagnostic" } });
+  assert.equal(step.state, "done");
+  assert.deepEqual(step.output && typeof step.output === "object" && !Array.isArray(step.output) && step.output.log, output.log);
+
+  await db.agentRun.update({ where: { id: run.id }, data: { status: "paused", stopReason: RESTART_INTERRUPTION } });
+  const recovered = await readRestartEvidence(chat.id, undefined, grant.id, [], { runId: run.id, visibleHistory: [] });
+  assert.match(recovered?.text ?? "", /"status":"failed","exitCode":7/);
+  assert.ok(recovered?.text.includes('Saved terminal log: {"id":"' + output.log.id + '"'));
+  const resumed = await createChatToolSet({ chatId: chat.id, toolIds: ["readTerminalLog"] });
+  const page = await resumed.readTerminalLog.execute!({ logId: output.log.id, stream: "stdout", startLine: 1, lineCount: 2, search: "middle-marker" }, { toolCallId: "read-saved-log", messages: [] });
+  assert.match(JSON.stringify(page), /middle-marker/);
+});
+
 test("short output leaves no log behind and reaches the model whole", async () => {
   const grant = await folder();
   const result = await run(grant.id, win ? "'small output'" : "echo 'small output'");
@@ -109,7 +146,9 @@ test("output longer than the model is sent keeps a log, and the model reads its 
   assert.equal(result.truncated, false, "the card still shows all of it");
   assert.match(result.stdout, /FAIL refunds/);
   assert.ok(result.log, "a log is kept for the part the model is not sent");
-  const shown = terminalResultForModel(result);
+  const shown = terminalResultForModel({ ...result, testSummary: { counts: { passed: 9 } }, outputReportsFailure: true });
+  assert.ok(shown && typeof shown === "object" && "stdout" in shown && typeof shown.stdout === "string");
+  assert.ok(!("testSummary" in shown || "outputReportsFailure" in shown));
   assert.ok(Buffer.byteLength(shown.stdout) <= TERMINAL_LIMITS.modelOutputBytes + 300);
   assert.match(shown.stdout, /^ok line 1 /);
   assert.match(shown.stdout, /ok line 1200 of the test run\s*$/);
@@ -118,8 +157,14 @@ test("output longer than the model is sent keeps a log, and the model reads its 
   // The left-out middle is in the log.
   const found = await readTerminalLog({ logId: result.log!.id, stream: "stdout", startLine: 1, lineCount: 5, search: "FAIL" }, allow);
   assert.deepEqual(found.lines.map(line => line.line), [600]);
+  const last = await readTerminalLog({ logId: result.log!.id, stream: "stdout", startLine: 1, lineCount: 3, tail: true }, allow);
+  assert.deepEqual(last.lines.map(line => line.line), [1198, 1199, 1200]);
+  assert.equal(last.totalLines, 1200);
+  assert.equal(last.nextLine, null);
+  assert.equal(last.complete, true);
   // A short error stream beside a long log is shown whole.
   const both = terminalResultForModel({ ...result, stderr: "Error: one line on stderr" });
+  assert.ok(both && typeof both === "object" && "stderr" in both);
   assert.equal(both.stderr, "Error: one line on stderr");
 });
 

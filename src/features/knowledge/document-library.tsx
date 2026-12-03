@@ -22,7 +22,6 @@ import { Empty, EmptyDescription, EmptyHeader, EmptyMedia, EmptyTitle } from "@/
 import { Field, FieldGroup, FieldLabel } from "@/components/ui/field";
 import { Skeleton } from "@/components/ui/skeleton";
 import { FileInput } from "@/components/ui/file-input";
-import { Input } from "@/components/ui/input";
 import { ToolbarSearch } from "@/components/layout/page-toolbar";
 import { DocumentSources } from "@/components/knowledge/document-sources";
 import { RetrievalEvaluation } from "./retrieval-evaluation";
@@ -34,6 +33,7 @@ import { IndexStatus } from "./index-status";
 import { batchItems, DOCUMENT_EXTENSIONS, importBatch, isDocumentFile, type BatchItem, type BatchStatus } from "./document-batch";
 import { documentReadiness } from "./document-status";
 import { KnowledgeFolders } from "./knowledge-folders";
+import { DocumentTopicField } from "./document-topic-field";
 import { animateRemoval, removalKey } from "@/lib/ui/removal";
 import { useConfirm } from "@/components/ui/confirm-dialog";
 export { documentRequest } from "./document-client";
@@ -214,7 +214,9 @@ export function DocumentLibrary({ mode, importOpen, onImportClose, onShowAll, hi
       <form onSubmit={event => void upload(event)} aria-label={t("ui.knowledge.document-library.importKnowledgeDocuments")}>
         <FieldGroup className="grid items-end gap-3 sm:grid-cols-[minmax(0,1.1fr)_minmax(0,1fr)_auto]">
           <Field className="min-w-0 gap-2"><FieldLabel className="text-xs" htmlFor="knowledge-document-file">{t("documents.fileLabel")}</FieldLabel><FileInput key={fileField} id="knowledge-document-file" accept={DOCUMENT_EXTENSIONS.join(",")} aria-label={t("documents.fileLabel")} buttonLabel={t("documents.fileButton")} placeholder={formatList(["PDF", "Word", "Markdown", "TXT"])} disabled={busy} name="file" multiple required={selected.length === 0} onChange={event => choose(Array.from(event.target.files ?? []))} /></Field>
-          <Field className="min-w-0 gap-2"><FieldLabel className="text-xs" htmlFor="knowledge-document-collection">{t("documents.collectionLabel")}</FieldLabel><Input id="knowledge-document-collection" aria-label={t("documents.collectionLabel")} disabled={busy} list="document-collections" name="collection" onChange={event => { setCollection(event.target.value); setPreview(null); previewData.current = null; }} placeholder={t("documents.collectionPlaceholder")} value={collection} /><datalist id="document-collections">{[...new Set(documents.map(document => document.collection).filter((value): value is string => Boolean(value)))].map(value => <option key={value} value={value} />)}</datalist></Field>
+          <DocumentTopicField id="knowledge-document-collection" name="collection" value={collection} disabled={busy}
+            topics={[...new Set(documents.flatMap(document => document.collection ? [document.collection] : []))]}
+            onChange={value => { setCollection(value); setPreview(null); previewData.current = null; }} />
           <div className="flex items-center gap-1">
             <Button disabled={busy} type="submit">{importing ? <Spinner data-icon="inline-start" /> : <Upload data-icon="inline-start" />}{selected.length > 1 ? tf("documents.batch.importCount", { count: selected.filter(isDocumentFile).length }) : t("documents.previewImport")}</Button>
             {/* A whole folder: its readable documents, subfolders included, go in as one batch. */}

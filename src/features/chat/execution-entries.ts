@@ -16,7 +16,7 @@ export function executionEntries(runs: RunView[], messages: UIMessage[]) {
     const metadata = message.metadata as { runId?: string; runIds?: string[] } | undefined;
     for (const id of [...(metadata?.runIds ?? []), ...(metadata?.runId ? [metadata.runId] : [])]) byRun.set(id, message);
   }
-  type Entry = { key: string; run?: RunView; message?: UIMessage; messageId?: string; goal: string; stages: number };
+  type Entry = { key: string; run?: RunView; message?: UIMessage; messageId?: string; goal: string; stages: number; resumeRunId?: string };
   const entries: Entry[] = [];
   const grouped = new Map<string, Entry>();
   const attached = new Set<string>();
@@ -30,10 +30,11 @@ export function executionEntries(runs: RunView[], messages: UIMessage[]) {
     const entry = grouped.get(groupKey);
     if (entry?.run) {
       entry.run = { ...entry.run, steps: [...run.steps, ...entry.run.steps] };
+      if (run.canResume) entry.resumeRunId ??= run.id;
       entry.key = requestKey;
       entry.stages++;
     } else {
-      const next = { key: requestKey, run, message, messageId, goal: run.goal, stages: 1 };
+      const next = { key: requestKey, run, message, messageId, goal: run.goal, stages: 1, ...(run.canResume ? { resumeRunId: run.id } : {}) };
       grouped.set(groupKey, next);
       entries.push(next);
     }

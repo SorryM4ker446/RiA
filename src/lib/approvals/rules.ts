@@ -15,8 +15,8 @@ import { z } from "zod";
  * | generate | review | review      | review | allow |  making a picture with a paid image model
  *
  * A review is a separate model call that lets the action run only when it
- * plainly serves what the user asked, and otherwise asks (see auto-review.ts);
- * commands that only read skip it. A generation is reviewed under every rule
+ * plainly serves what the user asked, and otherwise asks (see auto-review.ts).
+ * A generation is reviewed under every rule
  * but full access, by a narrower test: it runs when the user's own latest
  * message asks for the picture, and otherwise waits, so a picture the model
  * decides on by itself never costs money unasked. Tools that only read

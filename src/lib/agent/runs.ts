@@ -1,6 +1,7 @@
 import { db } from "@/db";
 import { resolveRunMessage } from "./run-messages";
 import { stopTerminalCommandsForRun } from "@/lib/terminal/runtime";
+import { backgroundLaunchId } from "@/lib/terminal/background-records";
 import type { Prisma } from "@prisma/client";
 import { ApiError } from "@/lib/server/api-error";
 
@@ -20,6 +21,8 @@ import { t } from "@/lib/locale";
 
 export type RunStatus = "running" | "waiting_approval" | "paused" | "succeeded" | "failed" | "cancelled";
 export type StepState = "running" | "waiting_approval" | "done" | "failed" | "skipped" | "denied" | "cancelled";
+export const RESTART_INTERRUPTION = "interrupted-by-restart";
+export const UNKNOWN_STEP_OUTCOME = "OUTCOME_UNKNOWN";
 
 export const DEFAULT_BUDGET = { maxSteps: null, maxFailures: null, deadlineMs: null } as const;
 
@@ -201,6 +204,7 @@ export type RunView = {
   goal: string;
   status: RunStatus;
   stopReason: string | null;
+  canResume?: boolean;
   startedAt: string;
   finishedAt: string | null;
   budget: RunBudget & { spentCostUsd: number };
@@ -227,7 +231,7 @@ export type RunView = {
  * record says the turn stopped and waits for a decision, instead of the next
  * request picking up where an answer that never finished left off.
  */
-function currentProcessStart() {
+export function currentProcessStart() {
   // Derived from the process itself, not remembered from the first call: a
   // remembered "now" is later than every run started since the server booted, so
   // the first look at the records marked a run that is still in flight as
@@ -235,33 +239,47 @@ function currentProcessStart() {
   return Date.now() - process.uptime() * 1000;
 }
 
-export async function reconcileInterruptedRuns() {
+export async function reconcileInterruptedRuns(chatId?: string) {
   const startedAt = currentProcessStart();
+  const open = { in: ["running", "waiting_approval"] };
   const orphans = await db.agentRun.findMany({
-    where: { status: { in: ["running", "waiting_approval"] }, startedAt: { lt: new Date(startedAt) } },
+    where: { chatId, status: open, startedAt: { lt: new Date(startedAt) } },
     select: { id: true },
   });
   if (orphans.length === 0) return 0;
-  await db.agentStep.updateMany({
-    where: { runId: { in: orphans.map((run) => run.id) }, state: { in: ["running", "waiting_approval"] } },
-    data: { state: "cancelled", finishedAt: new Date() },
+  const ids = orphans.map(run => run.id);
+  const finishedAt = new Date();
+  return db.$transaction(async tx => {
+    await tx.agentStep.updateMany({
+      where: { runId: { in: ids }, state: "waiting_approval" },
+      data: { state: "cancelled", errorCode: "INTERRUPTED", finishedAt },
+    });
+    // A tool may have changed something before it could record a result.
+    await tx.agentStep.updateMany({
+      where: { runId: { in: ids }, state: "running" },
+      data: { state: "cancelled", errorCode: UNKNOWN_STEP_OUTCOME, finishedAt },
+    });
+    const { count } = await tx.agentRun.updateMany({
+      where: { id: { in: ids }, status: open },
+      data: { status: "paused", stopReason: RESTART_INTERRUPTION, finishedAt },
+    });
+    return count;
   });
-  await db.agentRun.updateMany({
-    where: { id: { in: orphans.map((run) => run.id) } },
-    data: { status: "paused", stopReason: "interrupted-by-restart", finishedAt: new Date() },
-  });
-  return orphans.length;
 }
 
 export async function listRuns(chatId: string, limit = 20): Promise<RunView[]> {
   // Cheap and self-healing: a stale "running" row is corrected the first time
   // anyone looks at the records after a restart.
   await reconcileInterruptedRuns().catch(() => 0);
+  const processStart = new Date(currentProcessStart());
   const runs = await db.agentRun.findMany({
     where: { chatId },
     orderBy: { startedAt: "desc" },
     take: limit,
-    include: { steps: { orderBy: { position: "asc" } } },
+    include: {
+      steps: { orderBy: { position: "asc" } },
+      backgroundCommands: { where: { startedAt: { lt: processStart } }, select: { id: true }, take: 1 },
+    },
   });
   const messages = await Promise.all(runs.map(run => resolveRunMessage(chatId, run)));
   return runs.map((run, index) => ({
@@ -271,6 +289,8 @@ export async function listRuns(chatId: string, limit = 20): Promise<RunView[]> {
     goal: run.goal,
     status: run.status as RunStatus,
     stopReason: run.stopReason,
+    canResume: (run.status === "paused" && run.stopReason === RESTART_INTERRUPTION)
+      || (run.finishedAt !== null && run.startedAt < processStart && (run.backgroundCommands.length > 0 || run.steps.slice(-8).some(backgroundLaunchId))),
     startedAt: run.startedAt.toISOString(),
     finishedAt: run.finishedAt?.toISOString() ?? null,
     budget: { ...budgetOf(run), spentCostUsd: run.spentCostUsd },

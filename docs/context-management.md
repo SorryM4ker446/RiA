@@ -18,9 +18,8 @@ from provider documentation before relying on large requests.
 
 ## Prompt layout
 
-The system prompt holds only rules that stay the same across a conversation's
-turns: the base instructions, tool rules, capability status, user preferences,
-the assistant template and the skill index. Each rule is stated once. This turn's
+The base system prompt holds the assistant's instructions, tool rules, capability
+status, user preferences, assistant template and skill index. This turn's
 reference data — excerpts of any older turns no summary covers, which files changed,
 and MEMORY.md when this copy has not been sent yet — is sent as one labelled
 context block at the start of the user message it belongs to. The conversation's summary, when there is one, opens
@@ -32,6 +31,26 @@ the new message. The block is saved with its message for this, unless it is over
 64,000 characters, in which case it is sent once. An approval resuming continues the
 same request and sends the block it already had. A file not read back the same way, or
 a turn saved before steps were recorded, simply misses the cache once.
+
+When a conversation has an authorized workspace, RiA reads UTF-8 `AGENTS.md`
+from its root as the answer starts, including when an approval resumes. The
+instructions accompany model requests for that answer and count toward its input
+budget under **AGENTS.md**. RiA checks the workspace again before
+sending the instructions. Its safety rules and the user's explicit request take
+precedence. The instructions cannot change directory access, approvals, or billing.
+
+RiA reads the current file again for the next answer. A missing or empty file
+adds no instructions. The normal project file-read limit applies. Within that
+limit, the complete instructions use the selected model's input budget alongside
+the system prompt, tools and conversation. RiA compacts eligible history to make
+room. If the required context still does not fit, or the file exceeds the general
+read limit, RiA pauses workspace operations and reports the reason before running
+an approved action on resume. The context usage details indicate when the file
+could not be read safely. A tool read of the exact version already loaded as
+instructions sends a reference with the file hash and line range. Its original
+result remains in the execution history. Restoring files after compaction skips
+the file already supplied as current instructions, and a read of another version
+still carries its contents as tool evidence.
 
 ### Prompt caching
 
@@ -299,19 +318,34 @@ nothing.
 ## Task state and recovery
 
 Task handoffs suit any conversation. They cover what applies of the user's goal,
-preferences and constraints, every user message in their own words, confirmed facts
-and decisions, work done and what it produced, errors and how they were resolved,
-and what is open, including anything still running or waiting for approval. They keep exact names and numbers the conversation depends on, such as
-paths, commands, exit codes and failed tests. Instructions explicitly distinguish
+preferences and constraints, confirmed decisions, completed work, unresolved errors,
+and anything still running or awaiting approval. They preserve exact identifiers,
+diagnostic lines and source references when needed. Routine updates can be combined
+to keep room for binding constraints and pending decisions. Instructions distinguish
 planned work from completed work and what was checked from what was only claimed. A
 fold during a turn is told what the user asked for, since that message stays in the
 conversation and so appears in no evidence; without it a summary cannot say what the
 work was for.
 Summaries follow the conversation language independently of the interface language.
 
-Under the summary travels a record no model wrote: the commands run with their exit
-codes and the files edited or created, the latest forty, so those survive even when the
-summary leaves them out. A conversation has one summary, however it was written. A fold during a tool loop
+The first normal follow-up to a conversation interrupted by a restart can
+receive a bounded excerpt of saved execution evidence alongside the user
+request. It is scoped to the preceding interrupted run and the current
+workspace authorization. The excerpt is omitted from persisted summaries.
+See [execution history and recovery](execution-history.md#chat-tool-details).
+
+Under the summary travels an application record of the latest forty commands and file
+edits. Terminal launches, checks and stops for one command share a record by command ID.
+The record keeps the latest known process state, the exit code when available, the saved
+log ID, and a tool call ID for looking up the original output with `readConversationHistory`.
+When a check or stop returned the latest captured output, use the primary `toolCallId`
+to read it. The initial reference is retained separately. For older records or earlier
+chunks, search conversation history by command ID and then open the relevant tool result.
+It uses the recorded final result of a background command even if the assistant never did
+a final check. A launch with an unconfirmed outcome stays unknown after a service restart.
+Use `readTerminalLog` for original line numbers and output while the log is available.
+That lookup exposes a saved approval decision separately from the execution state.
+A conversation has one summary, however it was written. A fold during a tool loop
 goes straight into it, with the tool calls it stands in for, so the next request, or
 this turn resuming after an approval, neither resends that work nor summarizes it
 again. If the fold had to fall back to labelled excerpts, those stand in for this
@@ -415,8 +449,9 @@ marks an execution failed with `output-limit` rather than declaring it complete.
 - The latest mandatory input, active reasoning or approved command may exceed a
   small model's budget. Such requests are refused without shortening the command.
 - A process or service restart interrupts active work; it does not automatically
-  resume a terminal command or replay a write. Persisted messages can be used in
-  a new request with current permissions and applicable approvals.
+  resume a terminal command or replay a write. The follow-up can use saved
+  messages and recorded execution evidence with current permissions and
+  applicable approvals.
 
 Automated code-task coverage runs a temporary multi-file Node project through a
 real terminal: inspect, failing tests, code modification, passing tests, older
