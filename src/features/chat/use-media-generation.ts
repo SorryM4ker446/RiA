@@ -32,6 +32,7 @@ type Options = {
   selectedImageModel: ModelRef | null;
   selectedVideoModel: ModelRef | null;
   textareaRef: RefObject<HTMLTextAreaElement | null>;
+  onUserMessage: (message: { chatId: string; id: string }) => void;
 };
 
 type GenerationOptions = Pick<Options, "ensureActiveChatId" | "loadChats" | "setPageError"> & {
@@ -44,6 +45,7 @@ type GenerationOptions = Pick<Options, "ensureActiveChatId" | "loadChats" | "set
   setAsset: (messageId: string, url: string) => void;
   clearAttachments: () => void;
   setGenerating: (generating: boolean) => void;
+  onUserMessage?: Options["onUserMessage"];
 };
 
 /**
@@ -127,7 +129,7 @@ export async function runAttachmentUpload({ files, isReady, modelMode, existingN
 
 // The request owns its chat ID; only the currently committed view owns UI setters.
 // Keep this operation separate from React so deferred network races are testable.
-export async function runMediaGeneration({ kind, model, content, uploadParts, getView, isOriginView, ensureActiveChatId, loadChats, setPageError, setAsset, clearAttachments, setGenerating }: GenerationOptions) {
+export async function runMediaGeneration({ kind, model, content, uploadParts, getView, isOriginView, ensureActiveChatId, loadChats, setPageError, setAsset, clearAttachments, setGenerating, onUserMessage }: GenerationOptions) {
   if (!model) throw new Error(t("mediaGen.needModel"));
   const label = kind === "image" ? t("mediaGen.kindImage") : t("mediaGen.kindVideo");
   setGenerating(true);
@@ -143,9 +145,7 @@ export async function runMediaGeneration({ kind, model, content, uploadParts, ge
       id: crypto.randomUUID(), role: "user", metadata: { createdAt: new Date().toISOString() },
       parts: [...(content ? [{ type: "text" as const, text: content }] : []), ...uploadParts],
     };
-    const assistantMessage: UIMessage = {
-      id: crypto.randomUUID(), role: "assistant", parts: [{ type: "text", text: `${t("mediaGen.generatingPrefix")}${label}...` }],
-    };
+    const assistantId = crypto.randomUUID();
     // The placeholder has no time; the answer's is when it arrived, as its row says.
     function publish(text: string, url?: string, settled = true) {
       const view = getView();
@@ -154,14 +154,18 @@ export async function runMediaGeneration({ kind, model, content, uploadParts, ge
       // this request's messages, never replay the array captured when it started.
       view.setMessages((current) => {
         if (getView().chatId !== chatId) return current;
-        const result = { ...assistantMessage, ...(settled ? { metadata: { createdAt: new Date().toISOString() } } : {}), parts: [{ type: "text" as const, text }] };
+        const result: UIMessage = {
+          id: assistantId, role: "assistant", parts: [{ type: "text", text }],
+          metadata: settled ? { createdAt: new Date().toISOString() } : { mediaGenerationPending: true },
+        };
         const withUser = current.some((message) => message.id === userMessage.id) ? current : [...current, userMessage];
         return withUser.some((message) => message.id === result.id)
           ? withUser.map((message) => message.id === result.id ? result : message)
           : [...withUser, result];
       });
-      if (url) setAsset(assistantMessage.id, url);
+      if (url) setAsset(assistantId, url);
     }
+    if (isOriginView() || getView().chatId === chatId) onUserMessage?.({ chatId, id: userMessage.id });
     publish(`${t("mediaGen.generatingPrefix")}${label}...`, undefined, false);
     try {
       await persistConversationMessage({
@@ -172,7 +176,7 @@ export async function runMediaGeneration({ kind, model, content, uploadParts, ge
       const text = `${label}${t("mediaGen.completedSuffix")} · ${payload.modelId ?? model.modelId}`;
       const result = { assetId: payload.asset.assetId, relativePath: payload.asset.relativePath, mediaType: payload.asset.mediaType, modelId: payload.modelId ?? model.modelId, text };
       await persistConversationMessage({
-        chatId, role: "assistant", clientMessageId: assistantMessage.id,
+        chatId, role: "assistant", clientMessageId: assistantId,
         content: kind === "image" ? encodeImageMessage({ ...result, type: "image-result" }) : encodeVideoMessage({ ...result, type: "video-result" }),
       });
       publish(text, payload.asset.url);
@@ -185,7 +189,7 @@ export async function runMediaGeneration({ kind, model, content, uploadParts, ge
     } catch (error) {
       const text = `${label}${t("mediaGen.failedSuffix")}`;
       try {
-        await persistConversationMessage({ chatId, role: "assistant", content: text, clientMessageId: assistantMessage.id, status: "error" });
+        await persistConversationMessage({ chatId, role: "assistant", content: text, clientMessageId: assistantId, status: "error" });
         const view = getView();
         if (view.chatId === chatId && !view.ready) await view.reloadMessages(chatId);
         await loadChats({ silent: true });
@@ -211,7 +215,7 @@ export function remainingAttachments(current: UploadableFilePart[], sent: Upload
   return current.filter((part) => !sentParts.has(part));
 }
 
-export function useMediaGeneration({ session, activeChatId, isConversationReady, isHistoryReady, setMessages, reloadMessages, ensureActiveChatId, loadChats, setPageError, modelMode, selectedImageModel, selectedVideoModel, textareaRef }: Options) {
+export function useMediaGeneration({ session, activeChatId, isConversationReady, isHistoryReady, setMessages, reloadMessages, ensureActiveChatId, loadChats, setPageError, modelMode, selectedImageModel, selectedVideoModel, textareaRef, onUserMessage }: Options) {
   const [isGeneratingImage, setIsGeneratingImage] = useState(false);
   const [isGeneratingVideo, setIsGeneratingVideo] = useState(false);
   const [isUploadingAttachments, setIsUploadingAttachments] = useState(false);
@@ -319,7 +323,7 @@ export function useMediaGeneration({ session, activeChatId, isConversationReady,
     return runMediaGeneration({
       kind, content, uploadParts, model: kind === "image" ? selectedImageModel : selectedVideoModel,
       getView: () => viewRef.current, isOriginView: () => version === viewVersionRef.current,
-      ensureActiveChatId, loadChats, setPageError,
+      ensureActiveChatId, loadChats, setPageError, onUserMessage,
       // Only what was sent leaves the draft it came from.
       clearAttachments: () => { setAttachmentsOf(origin, current => remainingAttachments(current, uploadParts)); if (fileInputRef.current) fileInputRef.current.value = ""; },
       setGenerating: kind === "image" ? setIsGeneratingImage : setIsGeneratingVideo,

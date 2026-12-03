@@ -71,7 +71,7 @@ export function RailResizer() {
     <div className="rail-resizer" aria-hidden={rail.folded || undefined}>
       <div
         role="separator" aria-orientation="vertical" tabIndex={rail.folded ? -1 : 0}
-        aria-label={t("nav.resizeSidebar")} title={t("nav.resizeSidebarHint")}
+        aria-label={t("nav.resizeSidebar")}
         aria-valuemin={RAIL_BOUNDS.min} aria-valuemax={RAIL_BOUNDS.max} aria-valuenow={rail.width}
         className="rail-resizer-handle desktop-titlebar-interactive"
         onPointerDown={onPointerDown} onKeyDown={onKeyDown}

@@ -47,7 +47,7 @@ function message(id: string, text: string, partCount = 1): UIMessage {
 }
 
 test("a streaming answer changes what the transcript reacts to", async () => {
-  const { messageFollowSignature } = await import("@/features/chat/message-renderer");
+  const { latestMessageOutput } = await import("@/features/chat/message-renderer");
 
   const streaming = [message("a", "Once upon")];
   const settled = [message("a", "Once upon a time")];
@@ -56,23 +56,27 @@ test("a streaming answer changes what the transcript reacts to", async () => {
   // message count and the part count are identical for the whole answer. A
   // signature built from those two alone never changed while the answer was
   // being written, and the view stopped following it.
-  assert.notEqual(messageFollowSignature(streaming), messageFollowSignature(settled));
+  assert.notDeepEqual(latestMessageOutput(streaming), latestMessageOutput(settled));
 
   // A rerender that changes nothing must not look like new content.
-  assert.equal(messageFollowSignature(settled), messageFollowSignature([message("a", "Once upon a time")]));
+  assert.deepEqual(latestMessageOutput(settled), latestMessageOutput([message("a", "Once upon a time")]));
 
   // Only visible content changes should affect follow behavior.
-  assert.notEqual(messageFollowSignature(settled), messageFollowSignature([...settled, message("b", "")]));
-  assert.equal(messageFollowSignature(settled), messageFollowSignature([message("a", "Once upon a time", 2)]));
+  assert.notDeepEqual(latestMessageOutput(settled), latestMessageOutput([...settled, message("b", "")]));
+  assert.deepEqual(latestMessageOutput(settled), latestMessageOutput([message("a", "Once upon a time", 2)]));
+  assert.deepEqual(latestMessageOutput([message("older", "Earlier answer"), ...settled]), latestMessageOutput(settled));
   const reasoning = message("a", "Once upon a time");
   reasoning.parts.push({ type: "reasoning", text: "Considering options", state: "streaming" });
-  assert.notEqual(messageFollowSignature(settled), messageFollowSignature([reasoning]));
+  assert.notDeepEqual(latestMessageOutput(settled), latestMessageOutput([reasoning]));
   const pending = message("a", "Once upon a time");
   pending.parts.push({ type: "dynamic-tool", toolName: "createTask", toolCallId: "call", state: "approval-requested", input: {}, approval: { id: "approval" } });
-  assert.equal(messageFollowSignature(settled), messageFollowSignature([pending]));
+  assert.deepEqual(latestMessageOutput(settled), latestMessageOutput([pending]));
   pending.parts[1] = { type: "dynamic-tool", toolName: "createTask", toolCallId: "call", state: "output-available", input: {}, output: {} };
-  assert.equal(messageFollowSignature(settled), messageFollowSignature([pending]));
-  assert.equal(messageFollowSignature([]), "0");
+  assert.deepEqual(latestMessageOutput(settled), latestMessageOutput([pending]));
+  const generating = { ...message("image", "Generating image..."), metadata: { mediaGenerationPending: true } };
+  assert.deepEqual(latestMessageOutput([generating]), latestMessageOutput([message("image", "")]));
+  assert.notDeepEqual(latestMessageOutput([generating]), latestMessageOutput([message("image", "Image generated")]));
+  assert.equal(latestMessageOutput([]), null);
 });
 
 test("a conversation opens at its newest message, and only once", async () => {

@@ -12,6 +12,7 @@ import { t } from "@/lib/locale";
 import { UIMessage } from "ai";
 
 export type ChatSummary = {
+  updatedAt?: string;
   id: string;
   title: string;
   lastMessageAt: string;

@@ -7,7 +7,7 @@ import { openRecentConversations } from "../helpers/conversations";
 // The conversations in the sidebar, against a mocked service: their sections,
 // what their dots say, and what their menu changes, on the chat page and off it.
 
-type Summary = { id: string; title: string; lastMessageAt: string; messageCount: number; pinned?: boolean; archived?: boolean; awaitingApproval?: boolean; answering?: boolean; unread?: boolean; task?: { id: string; model: null; running: boolean } | null };
+type Summary = { id: string; title: string; lastMessageAt: string; messageCount: number; workspaceGrantId?: string; pinned?: boolean; archived?: boolean; awaitingApproval?: boolean; answering?: boolean; unread?: boolean; task?: { id: string; model: null; running: boolean } | null };
 const now = new Date().toISOString();
 const summary = (id: string, title: string, extra: Partial<Summary> = {}): Summary => ({ id, title, lastMessageAt: now, messageCount: 1, ...extra });
 
@@ -124,6 +124,70 @@ test("a conversation opens from any page, and its menu pins and archives it", as
   await expect(chatTitle(page)).toHaveText("Alpha");
   await expect(row("Alpha")).toHaveAttribute("aria-current", "true");
   expect(patches.at(-1)).toEqual({ id: "beta", body: { archived: true } });
+});
+
+test("project headers only fold while opening a loaded conversation keeps the sidebar pages", async ({ page }) => {
+  await page.setViewportSize({ width: 1280, height: 850 });
+  await panels(page);
+  const projectChat = summary("inside", "项目会话", { workspaceGrantId: "project" });
+  const other = summary("outside", "普通会话");
+  await service(page, [other, projectChat]);
+  let firstPages = 0, projectPages = 0;
+  let release!: () => void;
+  const held = new Promise<void>(resolve => { release = resolve; });
+  await page.route(/\/api\/conversations(?:\?.*)?$/, async route => {
+    const { searchParams } = new URL(route.request().url());
+    if (searchParams.get("group") === "project") {
+      projectPages++;
+      await held;
+      return route.fulfill({ json: { data: [projectChat], pageInfo: { nextCursor: null } } });
+    }
+    if (!searchParams.has("cursor")) firstPages++;
+    return route.fulfill({ json: { data: [other], pageInfo: { nextCursor: null }, workspaces: [
+      { id: "project", label: "样例项目", realPath: "D:/Project", hasActiveConversations: true },
+    ] } });
+  });
+  try {
+    await page.goto("/chat");
+    const sidebar = await openRecentConversations(page);
+    await expect(chatTitle(page)).toHaveText("普通会话");
+    const resize = page.getByRole("separator", { name: "调整侧边栏宽度" });
+    await expect(resize).not.toHaveAttribute("title", /.+/);
+    await expect(resize).not.toHaveAttribute("data-tip-title", /.+/);
+    const project = sidebar.getByRole("button", { name: "样例项目", exact: true });
+    const header = sidebar.locator(".sidebar-project-header");
+    const create = sidebar.getByRole("button", { name: "在 样例项目 中新建会话", exact: true });
+    await expect(project).toHaveAttribute("aria-expanded", "false");
+    await expect(header).toHaveCSS("background-color", "rgba(0, 0, 0, 0)");
+    const ordinary = sidebar.getByRole("region", { name: "会话", exact: true });
+    const start = await ordinary.boundingBox();
+    await project.hover();
+    await expect(header).not.toHaveCSS("background-color", "rgba(0, 0, 0, 0)");
+    await expect(create).toHaveCSS("opacity", "1");
+    await project.click();
+    await expect.poll(() => projectPages).toBe(1);
+    const loading = sidebar.getByRole("region", { name: "样例项目", exact: true }).getByRole("status");
+    await expect(loading).toHaveText("正在加载项目会话…");
+    await page.getByRole("link", { name: "首页", exact: true }).hover();
+    await expect(project).toBeFocused();
+    await expect(header).toHaveCSS("background-color", "rgba(0, 0, 0, 0)");
+    await expect(create).toHaveCSS("opacity", "0");
+    expect(await ordinary.boundingBox()).toEqual(start);
+    release();
+    const countBefore = firstPages;
+    const row = sidebar.getByRole("button", { name: "项目会话", exact: true });
+    await row.click();
+    await expect(loading).toBeEmpty();
+    await expect(chatTitle(page)).toHaveText("项目会话");
+    await expect(row).toHaveAttribute("aria-current", "true");
+    await expect(project).not.toHaveAttribute("aria-current", /.+/);
+    await expect(header).toHaveCSS("background-color", "rgba(0, 0, 0, 0)");
+    expect(firstPages).toBe(countBefore);
+    expect(projectPages).toBe(1);
+    await project.click();
+    await expect(project).toHaveAttribute("aria-expanded", "false");
+    await expect(chatTitle(page)).toHaveText("项目会话");
+  } finally { release(); }
 });
 
 test("group lists stop at their edges while the sidebar gutter scrolls the full conversation area", async ({ page }) => {

@@ -364,7 +364,21 @@ export function ConversationStoreProvider({ children }: { children: ReactNode })
       }
     };
     source.addEventListener("ready", () => { if (connected) { readSoon(); tellChanged(); } connected = true; });
-    source.addEventListener("changed", () => { readSoon(); tellChanged(); });
+    source.addEventListener("changed", event => {
+      let readIds: unknown;
+      try { readIds = JSON.parse((event as MessageEvent<string>).data)?.readIds; } catch { /* Older notices only request a full read. */ }
+      if (!Array.isArray(readIds)) { readSoon(); tellChanged(); return; }
+      const ids = new Set(readIds);
+      const revision = request.current;
+      for (const chat of chatsRef.current) {
+        if (!chat.unread || !ids.has(chat.id)) continue;
+        void chatApi.getConversation(chat.id).then(({ data }) => {
+          if (!data || request.current !== revision) return;
+          setChats(current => current.map(item => item.id === data.id && (item.updatedAt ?? item.lastMessageAt) <= (data.updatedAt ?? data.lastMessageAt)
+            ? { ...item, unread: data.unread, updatedAt: data.updatedAt } : item));
+        }).catch(() => { /* A reconnect or a later change refreshes unread state. */ });
+      }
+    });
     source.addEventListener("turn", event => {
       let notice: TurnNotice;
       try { notice = JSON.parse((event as MessageEvent<string>).data); } catch { return; }

@@ -85,7 +85,8 @@ export async function updateConversation(id: string, input: z.infer<typeof updat
     }, include: conversationInclude });
     return conversationSummary(chat, (await awaitingApproval([chat.id], tx)).has(chat.id));
   });
-  announceConversationsChanged();
+  const readOnlyUpdate = input.unread === false && Object.keys(input).length === 1;
+  announceConversationsChanged(readOnlyUpdate ? id : undefined);
   // Read the folder now, so its first command does not wait on a full read and its changes can be undone.
   if (input.workspaceGrantId && terminalRuntimeAllowed()) {
     const grant = await db.directoryGrant.findUnique({ where: { id: input.workspaceGrantId }, select: { realPath: true, revokedAt: true } });

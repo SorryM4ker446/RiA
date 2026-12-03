@@ -76,3 +76,17 @@ test("changes written in the same step are announced once", async () => {
   assert.equal(heard, 2, "a later change is announced again");
   off();
 });
+
+test("read receipts identify their rows and do not hide a concurrent list change", async () => {
+  const chat = await db.chat.create({ data: { title: "Receipt", unread: true } });
+  const notices: (readonly string[] | undefined)[] = [];
+  const off = onConversationsChanged(ids => notices.push(ids));
+  try {
+    await updateConversation(chat.id, { unread: false });
+    assert.deepEqual(notices, [[chat.id]]);
+    announceConversationsChanged(chat.id);
+    announceConversationsChanged();
+    await Promise.resolve();
+    assert.deepEqual(notices, [[chat.id], undefined]);
+  } finally { off(); }
+});

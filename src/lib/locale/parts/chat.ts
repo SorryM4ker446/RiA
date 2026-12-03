@@ -152,6 +152,7 @@ export const chatMessages = {
   "chat.conversations.empty": "还没有会话。\n从上方开启一段新的对话。",
   "chat.conversations.rename": "重命名",
   "chat.conversations.loadingMore": "正在加载更多会话…",
+  "chat.conversations.loadingProject": "正在加载项目会话…",
 
   // --- message list ------------------------------------------------------
   "chat.summary.none": "这一轮还没有摘要。",

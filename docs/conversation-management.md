@@ -18,7 +18,7 @@ The manager loads 30 conversations at a time. It refreshes after conversation ch
 
 The transcript's left edge provides a compact question locator when two or more
 messages including a question are loaded. Each mark represents one user question.
-The current mark is longer and follows the reader's position. Hover or focus a mark to preview the question,
+The centered marks grow outward from their midpoint. The current mark is longer and follows the reader's position. Long lists scroll within a fixed-height rail and fade at edges with more marks. Hover or focus a mark to preview the question,
 then click or press Enter to scroll there without focusing or outlining the
 message. Arrow keys move between marks; Home/End select the first/last loaded mark.
 Transparent previews fade and slide on hover. Reduced-motion preferences disable
@@ -38,7 +38,7 @@ position and adds those questions to the locator; opening the locator does not
 fetch history automatically. Attachment-only questions use filenames as excerpts.
 
 Jumping into earlier content during a streamed reply pauses automatic following.
-**Jump to latest** resumes following the answer. Switching conversations hides the old
+**Jump to latest** appears when new output arrives below the viewport and resumes following the answer when clicked. Switching conversations hides the old
 locations while history loads, and editing/deleting messages updates the existing
 locator. Navigation does not change messages, the composer draft or model context,
 and makes no model calls. It adds no persistent state, API or database migration.
@@ -84,7 +84,7 @@ The conversation area scrolls independently below the fixed navigation links. Sc
 
 - **Pinned** — pinned conversations. Can be folded.
 - **Scheduled tasks** — conversations a scheduled task writes into. Can be folded.
-- **Projects** — authorized workspaces with at least one unarchived conversation, including pinned and scheduled conversations. To start using a newly authorized workspace, choose it in a conversation's workspace picker. The project then expands into place. Its **+** creates a conversation already bound to that workspace and shows when the project is selected, hovered or focused. The sidebar uses project names. The management filter includes all authorized workspaces and displays paths below duplicate names.
+- **Projects** — authorized workspaces with at least one unarchived conversation, including pinned and scheduled conversations. To start using a newly authorized workspace, choose it in a conversation's workspace picker. The project then expands into place. Its header toggles the group, and the open conversation carries the selection highlight. Its **+** starts a conversation in that workspace and appears on hover, with keyboard focus or on touch screens. The sidebar uses project names. The management filter includes all authorized workspaces and displays paths below duplicate names.
 - **Conversations** — conversations without a workspace. Its **+** always starts a conversation without a workspace.
 
 Each group lists its conversations most recently active first, without dates. Pinned, scheduled and per-project lists show up to four rows at once. The regular Conversations list shows up to eight. In shorter windows there can be less room. Opening a project loads its conversations even when they are older than the current sidebar page. Project lists load their own older conversations as they scroll. Lists with more rows scroll independently and fade at their edges. Hitting the end of an inner list keeps the surrounding sections in place. Folding is remembered in this browser. A title cut short shows in full when pointed at.
@@ -101,7 +101,7 @@ The dot means one of five things, also read out to screen readers:
 - **Waiting for your approval** — its latest answer asks for an approval.
 - **New answer** — an answer ended there that has not been opened yet. Opening the conversation clears it; the conversation open in chat never shows it.
 
-Clicking a row on another page opens that conversation in chat. More rows are read as the list is scrolled to its end. The sidebar follows the service's account of what happens to the conversations as it happens (an answer starting or ending, a task running, a conversation renamed or deleted in another window) and reads the list again then; it also reads it again when the window comes back into view. There is no polling. The chat page and the sidebar share one list: a change made in either shows in both.
+Clicking a row opens that conversation in chat and keeps the loaded sidebar pages. Long lists fetch more rows when scrolled to the end, and the load control stays the same size during the request. The sidebar refreshes the list after changes to conversations or tasks and when the window returns to view. A read receipt refreshes the affected row. There is no polling. The chat page and the sidebar share one list.
 
 ## Several conversations at once
 
@@ -174,6 +174,7 @@ Another window's changes reach this one when it is not reading a turn of its own
   the bottom right corner on hover or keyboard focus, without changing bubble
   size. Touch devices keep these controls visible.
 - **Enter** sends, **Shift+Enter** adds a line; an Enter that is part of an input-method composition does not send.
+- A draft image thumbnail opens the shared media viewer. Closing it returns focus to the thumbnail and preserves the draft.
 - **Escape** closes the context menu or a delete confirmation. In the composer with those closed, it stops a running turn.
 - Right-click, press the menu key, or press **Shift+F10** in the composer to open its editing menu. It opens by the pointer or caret and adjusts near the window edges. Switching conversations starts a fresh undo history for the draft editor. Paste replaces selected text or inserts at the caret. When the clipboard carries both files and plain text, the files attach and the text goes into the draft.
 - In a message body or code block, the context menu copies the selection or selects that body or code block. Scrolling the chat dismisses the menu. Pressing **Escape** after opening it on an image restores the selection you had before opening it. **Copy image** puts the picture on the system clipboard. Copying a selection with text and pictures supplies rich HTML and plain text, with tabs between table cells. Pasting that selection into RiA inserts the text in the draft and adds the embedded images as attachments. If the images exceed paste limits, the text is kept and RiA reports why the images could not be attached.
@@ -182,7 +183,9 @@ Another window's changes reach this one when it is not reading a turn of its own
 
 ## Following the scroll
 
-New messages are followed while the reader is already at the bottom, and are ignored once they have scrolled up, where a **jump to latest** control appears. The decision is made by measuring the position at the moment content arrives rather than from a remembered scroll event: a scroll that has not been delivered yet would otherwise read as "still following" and pull the view down in the middle of an answer.
+Sending a short message keeps the viewport in place when the message is already fully visible. Otherwise, RiA scrolls to show it. A message taller than the viewport stays in place when its opening is visible. When the opening is offscreen, RiA scrolls to it and holds that position for reading. Manual scrolling can interrupt the positioning animation. Reduced motion makes the positioning immediate.
+
+The transcript follows incoming content while the reader is at the bottom. Scrolling up preserves the reading position. **Jump to latest** appears when new output reaches below the viewport. A pending media-generation indicator keeps the button hidden until a result arrives. The button scrolls smoothly to the latest output, including during a streamed reply. Manual scrolling can interrupt the trip. Reduced motion goes directly to the bottom, and arriving at the bottom resumes following.
 
 ## Summary invalidation
 

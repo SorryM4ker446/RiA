@@ -2,28 +2,34 @@
  * "The conversations changed", said to whoever listens: the sidebar of every
  * open window. Whatever writes a conversation, its messages or the task that
  * owns one says so here, so a list shown elsewhere is read again instead of
- * being polled. What changed is not said; the list is read again whole.
+ * being polled. Read receipts identify their rows because they do not change
+ * the membership or order of any page.
  *
  * It lives as long as the service process, like the turns it sits beside.
  */
 
-type Listener = () => void;
+type Listener = (readIds?: readonly string[]) => void;
 const listeners: Set<Listener> = ((globalThis as { __riaConversationListeners?: Set<Listener> }).__riaConversationListeners ??= new Set());
 
-const state: { pending: boolean } = ((globalThis as { __riaConversationsAnnounce?: { pending: boolean } }).__riaConversationsAnnounce ??= { pending: false });
+type Pending = { scheduled: boolean; full: boolean; readIds: Set<string> };
+const state = ((globalThis as { __riaPendingConversationChanges?: Pending }).__riaPendingConversationChanges ??= { scheduled: false, full: false, readIds: new Set() });
 
 /**
  * Says it once for everything written in the same step: a save that touches a
  * message, its conversation and its task announces three times, and listeners
  * hear one.
  */
-export function announceConversationsChanged() {
-  if (state.pending) return;
-  state.pending = true;
+export function announceConversationsChanged(readId?: string) {
+  if (readId) state.readIds.add(readId);
+  else state.full = true;
+  if (state.scheduled) return;
+  state.scheduled = true;
   queueMicrotask(() => {
-    state.pending = false;
+    const readIds = state.full ? undefined : [...state.readIds];
+    state.readIds.clear();
+    state.full = state.scheduled = false;
     for (const listener of listeners) {
-      try { listener(); } catch { /* One listener failing does not keep the others from hearing it. */ }
+      try { listener(readIds); } catch { /* One listener failing does not keep the others from hearing it. */ }
     }
   });
 }

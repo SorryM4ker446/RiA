@@ -71,8 +71,8 @@ export function useConversations({ activeChatId, setActiveChatId, preferences, a
    * conversation is open is decided below whenever a read lands, whoever asked
    * for it: this page, the sidebar or a refresh.
    */
-  async function loadChats({ silent = false }: { silent?: boolean } = {}) {
-    const preferredId = activeIdRef.current ?? window.localStorage.getItem(LAST_ACTIVE_CHAT_STORAGE_KEY);
+  async function loadChats({ silent = false, include }: { silent?: boolean; include?: string } = {}) {
+    const preferredId = include ?? activeIdRef.current ?? window.localStorage.getItem(LAST_ACTIVE_CHAT_STORAGE_KEY);
     const outcome = await store.reload({ include: preferredId });
     if (outcome.status !== "failed") return;
     if (!silent) setPageError(outcome.message);
@@ -205,6 +205,15 @@ export function useConversations({ activeChatId, setActiveChatId, preferences, a
     const remembered = window.localStorage.getItem(LAST_ACTIVE_CHAT_STORAGE_KEY);
     const waiting = requested ? null : waitingChatCommand();
     startingFreshRef.current = waiting?.type === "ask" || waiting?.type === "new-conversation";
+    // The sidebar lives across routes. Opening one of its loaded rows can use
+    // that list immediately, including its pages and expanded projects.
+    const known = remembered ? chats.some(chat => chat.id === remembered) : readVersion > 0;
+    if (known && !startingFreshRef.current) {
+      const id = remembered ?? chats[0]?.id ?? null;
+      activeIdRef.current = id;
+      setActiveChatId(current => current ?? id);
+      return;
+    }
     if (remembered && !activeIdRef.current && !startingFreshRef.current) {
       restoringRef.current = remembered;
       activeIdRef.current = remembered;

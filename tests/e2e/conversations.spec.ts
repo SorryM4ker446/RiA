@@ -87,6 +87,8 @@ test("project chats keep their selection, move after a workspace change, and exi
     await expect(chatTitle(page)).toHaveText("普通对话");
     await expect(riaPlus).toHaveCSS("opacity", "0");
     await riaHeader.focus();
+    await page.keyboard.press("Tab");
+    await expect(riaPlus).toBeFocused();
     await expect(riaPlus).toHaveCSS("opacity", "1");
     await expect(blogPlus).toHaveCSS("opacity", "0");
     const createResponse = page.waitForResponse(response => new URL(response.url()).pathname === "/api/conversations" && response.request().method() === "POST");
@@ -94,16 +96,17 @@ test("project chats keep their selection, move after a workspace change, and exi
     const created = (await (await createResponse).json()).data;
     expect(created.workspaceGrantId).toBe(ria);
     await expect(page).toHaveURL(/\/chat$/);
-    await expect(riaHeader).toHaveAttribute("aria-current", "true");
+    await expect(riaGroup.locator(`[data-removal-key="${created.id}"] .sidebar-chat-open`)).toHaveAttribute("aria-current", "true");
+    await expect(riaHeader).not.toHaveAttribute("aria-current", /.+/);
     await expect(riaHeader).toHaveAttribute("aria-expanded", "true");
     await blogHeader.hover();
-    await expect(riaPlus).toHaveCSS("opacity", "1");
+    await expect(riaPlus).toHaveCSS("opacity", "0");
     await expect(blogPlus).toHaveCSS("opacity", "1");
 
     const switcher = page.getByRole("button", { name: "工作区：RiA", exact: true });
     await switcher.click();
     await page.getByRole("menuitemradio", { name: /Blog-Studio/ }).click();
-    await expect(blogHeader).toHaveAttribute("aria-current", "true");
+    await expect(blogHeader).not.toHaveAttribute("aria-current", /.+/);
     await expect(blogHeader).toHaveAttribute("aria-expanded", "true");
     await expect(riaGroup.locator(".sidebar-chat-open")).toHaveText(["RiA 首条会话"]);
     const current = blogGroup.locator(".sidebar-chat-open[aria-current=true]");
@@ -124,7 +127,8 @@ test("project chats keep their selection, move after a workspace change, and exi
     await expect(blogHeader).toHaveAttribute("aria-expanded", "false");
     await page.reload();
     await expect(blogHeader).toHaveAttribute("aria-expanded", "false");
-    await expect(blogPlus).toHaveCSS("opacity", "1");
+    await page.getByRole("link", { name: "首页", exact: true }).hover();
+    await expect(blogPlus).toHaveCSS("opacity", "0");
     await expect(ordinaryGroup.getByRole("button", { name: "普通对话", exact: true })).toBeVisible();
 
     await sidebar.getByRole("link", { name: "管理全部会话" }).click();
@@ -219,10 +223,27 @@ test("expanding a project loads its own history beyond the sidebar page and scro
     await expect.poll(() => project.locator(".sidebar-chat-fold").evaluate(node => node.getBoundingClientRect().height)).toBe(115);
     const before = await geometry();
     await expect(project.locator(".sidebar-chat-open")).toHaveCount(30);
-    const nextPage = projectResponse(true);
-    await scroller.hover();
-    await page.mouse.wheel(0, 1_800);
-    expect((await nextPage).status()).toBe(200);
+    const more = project.getByRole("button", { name: "加载更早会话", exact: true });
+    const actionBefore = await more.boundingBox();
+    let release!: () => void;
+    const held = new Promise<void>(resolve => { release = resolve; });
+    await page.route(/\/api\/conversations\?/, async route => {
+      const { searchParams } = new URL(route.request().url());
+      if (searchParams.get("workspace") === `id:${workspaceId}` && searchParams.has("cursor")) await held;
+      await route.continue();
+    });
+    try {
+      const nextPage = projectResponse(true);
+      await scroller.hover();
+      await page.mouse.wheel(0, 1_800);
+      await expect(more).toHaveAttribute("aria-disabled", "true");
+      const actionDuring = await more.boundingBox();
+      expect(actionDuring?.width).toBe(actionBefore?.width);
+      expect(actionDuring?.height).toBe(actionBefore?.height);
+      expect(await geometry()).toEqual(before);
+      release();
+      expect((await nextPage).status()).toBe(200);
+    } finally { release(); }
     await expect(project.locator(".sidebar-chat-open")).toHaveCount(33);
     await expect(scroller).toHaveAttribute("data-edges", /top/);
     expect(await geometry()).toEqual(before);

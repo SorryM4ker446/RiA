@@ -65,6 +65,43 @@ test("image mode and library regeneration each record the provider's charge", as
   })));
 });
 
+test("a pending image below the viewport only offers to return once the result arrives", async ({ page, app }) => {
+  await page.setViewportSize({ width: 1120, height: 760 });
+  const chatId = await open(page, app);
+  for (const role of ["user", "assistant"]) {
+    const saved = await browserApi(page, `/api/conversations/${chatId}/messages`, "POST", { role, content: `Previous ${role}` });
+    expect(saved.status).toBeLessThan(300);
+  }
+  await page.reload();
+  await expect(answer(page)).toContainText("Previous assistant");
+  await page.getByRole("combobox").filter({ hasText: "聊天模式" }).click();
+  await page.getByRole("option", { name: "文生图模式", exact: true }).click();
+  let release!: () => void;
+  const gate = new Promise<void>(resolve => { release = resolve; });
+  await page.route("**/api/image", async route => {
+    await gate;
+    await route.continue();
+  });
+  const requested = page.waitForRequest(request => request.method() === "POST" && new URL(request.url()).pathname === "/api/image");
+  try {
+    await page.getByPlaceholder(/描述你想生成的图片/).fill("Draw a watercolor landscape.\n\n" + "Use a muted background and a small bird.\n\n".repeat(60));
+    await page.getByRole("button", { name: "发送", exact: true }).click();
+    await requested;
+    const pending = answer(page);
+    await expect(pending).toContainText("正在生成图片");
+    const gap = await pending.evaluate(row => row.getBoundingClientRect().bottom - row.closest(".chat-transcript")!.getBoundingClientRect().bottom);
+    expect(gap).toBeGreaterThan(500);
+    await pending.evaluate(() => new Promise<void>(resolve => requestAnimationFrame(() => requestAnimationFrame(() => resolve()))));
+    const latest = page.getByRole("button", { name: "回到最新", exact: true });
+    await expect(latest).toHaveCount(0);
+    release();
+    await expect(answer(page).getByTestId("generated-image")).toBeAttached();
+    await expect(latest).toBeVisible();
+  } finally {
+    release();
+  }
+});
+
 test("image mode continues editing a generated picture over 8 MiB without uploading it again", async ({ page, app }) => {
   const errors: string[] = [];
   page.on("pageerror", error => errors.push(error.message));
@@ -223,6 +260,13 @@ test("a picture in the conversation opens with one click or its button, Esc retu
   await page.getByRole("menuitem", { name: "附加到输入栏", exact: true }).click();
   expect((await reused).ok()).toBe(true);
   await expect(page.getByRole("list", { name: "已添加的附件" }).getByRole("img")).toHaveAttribute("src", src);
+  await expect(page.locator("textarea[data-chat-draft]")).toHaveValue("这张图表现了什么？");
+  const thumbnail = page.getByRole("list", { name: "已添加的附件" }).getByRole("button", { name: /^查看大图/ });
+  await thumbnail.focus();
+  await page.keyboard.press("Enter");
+  await expect(viewer.locator(".image-viewer-picture")).toHaveAttribute("src", src);
+  await page.keyboard.press("Escape");
+  await expect(thumbnail).toBeFocused();
   await expect(page.locator("textarea[data-chat-draft]")).toHaveValue("这张图表现了什么？");
   await openViewer.click();
   await viewer.getByRole("link", { name: "在媒体库中查看", exact: true }).click();
