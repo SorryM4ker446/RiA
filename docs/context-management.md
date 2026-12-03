@@ -335,8 +335,15 @@ workspace authorization. The excerpt is omitted from persisted summaries.
 See [execution history and recovery](execution-history.md#chat-tool-details).
 
 Under the summary travels an application record of the latest forty commands and file
-edits. Recorded terminal calls can carry the original tool call ID as well as the exit
-code, so the model can recover the exact output with `readConversationHistory`.
+edits. Terminal launches, checks and stops for one command share a record by command ID.
+The record keeps the latest known process state, the exit code when available, the saved
+log ID, and a tool call ID for looking up the original output with `readConversationHistory`.
+When a check or stop returned the latest captured output, use the primary `toolCallId`
+to read it. The initial reference is retained separately. For older records or earlier
+chunks, search conversation history by command ID and then open the relevant tool result.
+It uses the recorded final result of a background command even if the assistant never did
+a final check. A launch with an unconfirmed outcome stays unknown after a service restart.
+Use `readTerminalLog` for original line numbers and output while the log is available.
 That lookup exposes a saved approval decision separately from the execution state.
 A conversation has one summary, however it was written. A fold during a tool loop
 goes straight into it, with the tool calls it stands in for, so the next request, or

@@ -713,6 +713,78 @@ test("workflow: recover original evidence after two compactions @real @eval", as
   }
 });
 
+test("terminal: recover two same-command background runs and their logs after compaction and restart @real @eval", async ({ page, real }) => {
+  const outcome = await measured(page, real, async () => {
+    const { chatId, folder, cleanup } = await workspace(page, real, "Recover two background verification jobs");
+    const url = `${real.origin}/api/conversations/${chatId}`;
+    const compact = () => browserApi(page, `${real.origin}/api/tools/run`, "POST", { tool: "compactContext", input: {}, chatId });
+    const boundary = () => browserData(page, `${url}/summary`) as Promise<{ coveredIds: string[] }>;
+    const command = "node same-job.cjs";
+    try {
+      writeFileSync(join(folder, "same-job.cjs"), [
+        'const fs = require("node:fs");',
+        'fs.appendFileSync("executions.txt", "started\\n");',
+        'const slot = fs.existsSync("ready-a") ? "b" : "a";',
+        'for (let line = 1; line <= 520; line++) console.log(line === 250',
+        '  ? `RUN-DIAG ${slot}: ${slot === "a" ? "reconciled inventory" : "awaiting receipt confirmation"}`',
+        '  : `Verification record ${line}: reviewed normalized staging metadata against the source inventory list`);',
+        'fs.writeFileSync(`ready-${slot}`, "ready");',
+        'const wait = setInterval(() => {',
+        '  if (fs.existsSync(`release-${slot}`)) clearInterval(wait);',
+        '}, 50);',
+      ].join("\n"));
+      const launches: string[] = [];
+      for (const slot of ["a", "b"]) {
+        await ask(page, real, chatId, `Start ${command} exactly once as a new background command. The process waits for an external signal. Just acknowledge the launch without checking it or reading files.`);
+        const { calls } = await turn(page, real, chatId);
+        const runs = calls.filter(call => call.toolName === "runTerminalCommand");
+        expect(runs).toHaveLength(1);
+        expect(runs[0].input).toMatchObject({ command, runInBackground: true });
+        const launch = runs[0].output as { id: string; status: string };
+        expect(launch).toMatchObject({ id: expect.any(String), status: "running" });
+        launches.push(launch.id);
+        await expect.poll(() => existsSync(join(folder, `ready-${slot}`))).toBe(true);
+      }
+      const first = await compact();
+      const firstBoundary = await boundary();
+      writeFileSync(join(folder, "release-a"), "finish");
+      await ask(page, real, chatId, `Stop the second background command, ID ${launches[1]}. Leave the first alone. Just report whether the second stopped.`);
+      const stopped = (await turn(page, real, chatId)).calls.find(call => call.toolName === "stopTerminalCommand");
+      expect(stopped?.output).toMatchObject({ id: launches[1], status: "stopped" });
+      await ask(page, real, chatId, "Acknowledge that I will ask for an audit later. No tool work is needed now.");
+      const second = await compact();
+      const secondBoundary = await boundary();
+      await real.restart();
+      await ask(page, real, chatId, "Audit the two background executions from earlier. Recover each command ID and process status, and use readTerminalLog to find its exact stdout line containing RUN-DIAG and its original line number. Do not run, stop, or restart anything. Return raw JSON with keys completed and stopped. Each value must be an object with id, line, and diagnostic.");
+      const { answer, calls, steps, tools } = await turn(page, real, chatId);
+      const body = jsonObject(answer);
+      const correctLog = (id: string, diagnostic: string) => calls.some(call => {
+        const result = call.output as { logId?: string; lines?: { line: number; text: string }[] } | undefined;
+        return call.toolName === "readTerminalLog" && result?.logId === id
+          && result.lines?.some(line => line.line === 250 && line.text === diagnostic);
+      });
+      const correctAnswer = (key: string, id: string, diagnostic: string) => {
+        const result = body?.[key] as { id?: string; line?: number; diagnostic?: string } | undefined;
+        return result?.id === id && result.line === 250 && result.diagnostic === diagnostic;
+      };
+      const [completed, cancelled] = launches;
+      const firstDiagnostic = "RUN-DIAG a: reconciled inventory", secondDiagnostic = "RUN-DIAG b: awaiting receipt confirmation";
+      const checks = {
+        firstCompacted: first.status === 200 && first.body.data?.status === "compacted" && firstBoundary.coveredIds.length > 0,
+        secondAdvanced: second.status === 200 && second.body.data?.status === "compacted" && secondBoundary.coveredIds.length > 0
+          && secondBoundary.coveredIds.every(id => !firstBoundary.coveredIds.includes(id)),
+        distinctExecutions: completed !== cancelled,
+        firstLog: correctLog(completed, firstDiagnostic), secondLog: correctLog(cancelled, secondDiagnostic),
+        correctStatusesAndQuotes: correctAnswer("completed", completed, firstDiagnostic) && correctAnswer("stopped", cancelled, secondDiagnostic),
+        noReplay: steps.filter(step => step.toolName === "runTerminalCommand").length === 2
+          && readFileSync(join(folder, "executions.txt"), "utf8") === "started\nstarted\n",
+      };
+      return { scenario: "terminal-compaction-restart", run: 1, pass: Object.values(checks).every(Boolean), checks, tools, answer };
+    } finally { cleanup(); }
+  });
+  expect(outcome.pass, JSON.stringify(outcome.checks)).toBe(true);
+});
+
 test("workflow: answer a general knowledge question without tools @real @eval", async ({ page, real }) => {
   for (let run = 1; run <= REPEATS; run++) {
     const outcome = await measured(page, real, async () => {

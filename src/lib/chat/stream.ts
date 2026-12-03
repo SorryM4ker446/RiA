@@ -14,7 +14,8 @@ import { isContextOverflow } from "@/lib/models/context-overflow";
 import { claimChatApproval, persistChatResponse, type ChatPersistence } from "@/lib/chat/persistence";
 import type { ChatRequest } from "@/lib/chat/request";
 import { retainDataOperation } from "@/lib/server/data-operations";
-import { addRunCost, finishRun, runStillAllowsStep, runStepCeiling } from "@/lib/agent/runs";
+import { addRunCost, currentProcessStart, finishRun, runStillAllowsStep, runStepCeiling } from "@/lib/agent/runs";
+import { readBackgroundTerminalOutcomes } from "@/lib/terminal/background-records";
 import { usageCost } from "@/lib/models/usage";
 import { getModelPreferences, modelInLibrary } from "@/lib/models/preferences";
 import { conversationCollections } from "@/lib/conversations/document-scope";
@@ -297,7 +298,14 @@ async function openChatAnswer(params: ChatAnswer) {
     handoff: stored ? { state: stored.summary, calls: stored.state.calls, restored: toolsEnabled ? stored.state.restored : undefined } : null,
     partialHistory: params.partialHistory,
     restartEvidence: params.restartEvidence && { ...params.restartEvidence, currentWorkspace: () => restartEvidenceWorkspace(chat.id, params.restartEvidence!) },
-    recorded: () => [recordedFacts(foldState), tools?.readConversationHistory ? LOOKUP_HINT : ""].filter(Boolean).join("\n"),
+    recorded: async () => {
+      const backgroundIds = foldState.log.flatMap(entry => typeof entry !== "string" && entry.background ? [entry.id] : []);
+      const outcomes = await readBackgroundTerminalOutcomes(chat.id, backgroundIds).catch(error => {
+        console.error("chat.compaction.terminal-outcomes.failed", normalizeApiError(error).code);
+        return undefined;
+      });
+      return [recordedFacts(foldState, outcomes, currentProcessStart()), tools?.readConversationHistory ? LOOKUP_HINT : ""].filter(Boolean).join("\n");
+    },
     summarize: async (records, previous, sent) => {
       const { state, modelRef: used } = await summarizeWithInternalAgent({ main: activeRef, records, previous, signal, allowance: params.compactionAllowance, request: getLatestUserMessage(messages)?.text,
         ...(sent && !stepImageStats(sent.messages).count && params.foldHistory?.complete() !== false ? { conversation: { system: activeSystem, tools: sentTools(), beforeSubmit: stepContext.authorizeRestoredContext, ...sent } } : {}) });
@@ -318,7 +326,8 @@ async function openChatAnswer(params: ChatAnswer) {
       },
     } : {}),
     onFold: fold => {
-      foldState = foldIntoState(foldState, { toolCalls: toolCallsIn(fold.evidence) });
+      const toolCalls = toolCallsIn(fold.evidence);
+      foldState = foldIntoState(foldState, { toolCalls });
       // A later fold can build on excerpts from an earlier failed fold. Neither
       // may replace the persisted summary, even if the later model call succeeds.
       if (stepContext.report.degraded) return;
@@ -326,7 +335,7 @@ async function openChatAnswer(params: ChatAnswer) {
       const firstKept = history.flatMap((message, index) => message.role === "user" ? [index] : [])[fold.coveredTurns];
       const coveredMessageIds = fold.coveredTurns > 0 && firstKept > 0 && params.foldHistory?.complete() ? history.slice(0, firstKept).map(message => message.id) : undefined;
       foldWrites = foldWrites.then(async () => {
-        if (await commitTurnFold({ chatId: chat.id, historyRevision: params.foldHistory?.revision ?? chat.historyRevision, expected: keptSummary, summary: fold.state, change: { calls: fold.calls, toolCalls: toolCallsIn(fold.evidence) }, coveredMessageIds, modelId: summaryModel })) keptSummary = fold.state;
+        if (await commitTurnFold({ chatId: chat.id, historyRevision: params.foldHistory?.revision ?? chat.historyRevision, expected: keptSummary, summary: fold.state, change: { calls: fold.calls, toolCalls }, coveredMessageIds, modelId: summaryModel })) keptSummary = fold.state;
       }).catch(() => console.error("chat.fold.save.failed"));
     },
   });

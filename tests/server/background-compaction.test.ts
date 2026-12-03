@@ -1,5 +1,5 @@
 import assert from "node:assert/strict";
-import { createHash } from "node:crypto";
+import { createHash, randomUUID } from "node:crypto";
 import { mkdtempSync, readFileSync, realpathSync, rmSync, utimesSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
@@ -1058,6 +1058,91 @@ test("an exact record of what was done travels under the summary, written by no 
   ] });
   assert.match(recordedFacts(requested), /requested: npm run release-check -> no result recorded; toolCallId=waiting/);
   assert.match(recordedFacts(requested), /requested: npm run release -> no result recorded; toolCallId=declined/);
+});
+
+test("successive folds preserve command identities, final status and log references", () => {
+  const [first, second, third, foreground] = Array.from({ length: 4 }, () => randomUUID());
+  const startedAt = "2026-01-01T00:00:00.000Z", restart = Date.parse(startedAt) + 1;
+  const launch = (id: string) => ({ toolName: "runTerminalCommand", toolCallId: `launch-${id}`,
+    input: { command: "node same-job.cjs", runInBackground: true }, output: { id, startedAt, status: "running", exitCode: null } });
+  const firstFold = foldIntoState(readSummaryState(JSON.stringify({ log: ["ran: old command -> exit 0"] })), { toolCalls: [launch(first), launch(second), launch(third)] });
+  const secondFold = foldIntoState(readSummaryState(JSON.stringify(firstFold)), { toolCalls: [
+    { toolName: "checkTerminalCommand", input: { id: first }, output: { id: first, status: "running", log: { id: first, expiresAt: "2999-01-01T00:00:00Z" } } },
+    { toolName: "stopTerminalCommand", input: { id: first }, output: { id: first, status: "stopped", exitCode: null } },
+    { toolName: "checkTerminalCommand", input: { id: second }, output: { id: second, status: "timed-out", exitCode: 1, log: { id: second, expiresAt: startedAt } } },
+    { toolName: "checkTerminalCommand", input: { id: third }, output: "Command unavailable" },
+    { toolName: "runTerminalCommand", input: { command: "node preparation.cjs" }, output: { id: foreground, status: "failed", exitCode: 4 } },
+    launch(first),
+  ] });
+  const lines = recordedFacts(readSummaryState(JSON.stringify(secondFold)), undefined, restart).split("\n");
+  const lineFor = (id: string) => lines.filter(line => line.startsWith(`- Terminal command ${id}:`));
+  assert.equal(lineFor(first).length, 1);
+  assert.match(lineFor(first)[0], new RegExp(`stopped.*node same-job\\.cjs.*toolCallId=launch-${first}.*saved log ${first} \\(readTerminalLog`));
+  assert.match(lineFor(second)[0], new RegExp(`timed-out; exit code 1;.*saved log ${second} expired`));
+  assert.match(lineFor(third)[0], /outcome unknown after service restart \(last observed running\)/);
+  assert.match(lineFor(foreground)[0], /failed; exit code 4/);
+  assert.ok(lines.includes("- ran: old command -> exit 0"));
+});
+
+test("two automatic compactions carry background command evidence into a later request", async t => {
+  await capacity(32_000);
+  const { chat } = await longChat();
+  const startedAt = "2026-01-01T00:00:00.000Z";
+  const [completed, stopped, interrupted, short] = Array.from({ length: 4 }, () => randomUUID());
+  const command = "node check.cjs";
+  const log = (id: string) => ({ id, stdoutBytes: 32_000, stderrBytes: 0, complete: true, expiresAt: "2999-01-01T00:00:00Z" });
+  await db.message.updateMany({ where: { chatId: chat.id, clientMessageId: "assistant-0" }, data: { content: encodePersistedAssistantToolMessage({
+    type: "assistant-tool-message", text: words("Started the commands"), tools: [completed, stopped, interrupted, short].map(id => ({
+      toolCallId: `launch-${id}`, toolName: "runTerminalCommand", state: "output-available", input: { command, runInBackground: true },
+      output: { id, status: "running", startedAt, exitCode: null, background: true },
+    })),
+  }) } });
+  t.mock.method(languageModel, "doGenerate", async () => summaryAnswer("The user asked to verify independent jobs."));
+  assert.ok(await compactAfterTurn({ chatId: chat.id, modelRef: CHAT_MODEL_REF }));
+  const saved = () => db.chat.findUniqueOrThrow({ where: { id: chat.id } });
+  const first = await saved();
+  assert.match(recordedFacts(readSummaryState(first.summaryState)), new RegExp(`${completed}: last observed running`));
+
+  const run = await db.agentRun.create({ data: { chatId: chat.id, goal: "Verify jobs", status: "succeeded", startedAt } });
+  await db.backgroundTerminalCommand.create({ data: {
+    id: completed, runId: run.id, grantId: "test-folder", grantRevision: startedAt, command, startedAt,
+    result: { status: "completed", exitCode: 0, finishedAt: startedAt, stdout: "saved tail", stderr: "", outputOmitted: true, log: log(completed) },
+  } });
+  for (let turn = 8; turn < 16; turn++) {
+    await db.message.create({ data: { chatId: chat.id, role: "user", content: words(`user turn ${turn}`), createdAt: new Date(2026, 10, 1, 0, turn) } });
+    const content = turn === 8 ? encodePersistedAssistantToolMessage({ type: "assistant-tool-message", text: words("Stopped one command"), tools: [{
+      toolName: "stopTerminalCommand", toolCallId: `stop-${stopped}`, state: "output-available", input: { id: stopped },
+      output: { id: stopped, status: "stopped", exitCode: null, log: log(stopped) },
+    }, ...["short-output", "empty-check"].map((toolCallId, index) => ({
+      toolName: "checkTerminalCommand", toolCallId, state: "output-available" as const, input: { id: short },
+      output: { id: short, status: "completed", exitCode: 0, newStdout: index === 0 ? "SHORT-RESULT-731" : "", newStderr: "" },
+    }))] }) : words(`assistant turn ${turn}`);
+    await db.message.create({ data: { chatId: chat.id, role: "assistant", content, createdAt: new Date(2026, 10, 1, 0, turn, 1) } });
+  }
+  assert.ok(await compactAfterTurn({ chatId: chat.id, modelRef: CHAT_MODEL_REF }));
+  const second = await saved();
+  assert.notEqual(second.summaryUpToMessageId, first.summaryUpToMessageId);
+  const facts = recordedFacts(readSummaryState(second.summaryState));
+  assert.match(facts, new RegExp(`${stopped}: stopped`));
+  const outputId = facts.match(new RegExp(`${short}: completed;[^\\n]*; toolCallId=([^;\\n]+)`))?.[1];
+  assert.equal(outputId, "short-output", "a later empty check does not replace the useful output reference");
+  const recovered = await lookupConversationHistory(chat.id, { toolCallId: outputId });
+  assert.equal(recovered.found, true);
+  assert.match(JSON.stringify(recovered), /SHORT-RESULT-731/);
+
+  await capacity(200_000);
+  const prompts = answers(t);
+  const response = await post({ chatId: chat.id, messages: [latest("Audit the previous commands without repeating them.")] });
+  assert.equal(response.status, 200);
+  await response.text();
+  assert.equal(prompts.length, 1);
+  const messages = JSON.parse(prompts[0]) as { content: string | { text?: string }[] }[];
+  const prompt = messages.flatMap(({ content }) => typeof content === "string" ? [content] : content.map(part => part.text ?? "")).join("\n");
+  assert.match(prompt, new RegExp(`${completed}: completed; exit code 0;[^\\n]*saved log ${completed}`));
+  assert.match(prompt, new RegExp(`${stopped}: stopped;[^\\n]*saved log ${stopped}`));
+  assert.match(prompt, new RegExp(`${interrupted}: outcome unknown after service restart`));
+  assert.match(prompt, new RegExp(`${short}: completed;[^\\n]*; toolCallId=short-output; initialToolCallId=launch-${short}`));
+  assert.doesNotMatch(prompt, /saved tail/, "the summary carries the log reference without injecting new raw output");
 });
 
 test("old approval records preserve the decision separately from execution", async () => {

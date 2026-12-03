@@ -13,6 +13,23 @@ export const backgroundTerminalResultSchema = z.object({
   log: terminalLogReferenceSchema.optional(),
 });
 
+export type BackgroundTerminalOutcome = Pick<z.infer<typeof backgroundTerminalResultSchema>, "status" | "exitCode" | "log"> & { command: string };
+
+/** A completed background process can have a result even if nobody called check or stop. */
+export async function readBackgroundTerminalOutcomes(chatId: string, ids: string[]) {
+  const outcomes = new Map<string, BackgroundTerminalOutcome>();
+  if (!ids.length) return outcomes;
+  const rows = await db.backgroundTerminalCommand.findMany({
+    where: { id: { in: ids }, run: { chatId }, result: { not: Prisma.DbNull } },
+    select: { id: true, command: true, result: true },
+  });
+  for (const row of rows) {
+    const result = backgroundTerminalResultSchema.safeParse(row.result).data;
+    if (result) outcomes.set(row.id, { command: row.command, status: result.status, exitCode: result.exitCode, log: result.log });
+  }
+  return outcomes;
+}
+
 export function backgroundLaunchId(step: { toolName: string | null; output: unknown }) {
   if (step.toolName !== "runTerminalCommand" || !step.output || typeof step.output !== "object") return;
   const { id, status } = step.output as { id?: unknown; status?: unknown };
