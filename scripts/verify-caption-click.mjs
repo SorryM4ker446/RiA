@@ -88,14 +88,29 @@ async function findPage() {
 function connect(url) {
   const socket = new WebSocket(url);
   const pending = new Map();
+  const defaultContexts = new Map();
   let id = 0;
   socket.addEventListener("message", (event) => {
     const message = JSON.parse(event.data);
+    if (message.method === "Runtime.executionContextCreated") {
+      const { context } = message.params;
+      if (context.auxData?.isDefault) defaultContexts.set(context.auxData.frameId, context.id);
+    } else if (message.method === "Runtime.executionContextsCleared") {
+      defaultContexts.clear();
+    } else if (message.method === "Runtime.executionContextDestroyed") {
+      for (const [frame, contextId] of defaultContexts) {
+        if (contextId === message.params.executionContextId) defaultContexts.delete(frame);
+      }
+    }
     const entry = pending.get(message.id);
     if (!entry) return;
     pending.delete(message.id);
-    if (message.error) entry.reject(new Error(JSON.stringify(message.error)));
+    if (message.error) entry.reject(Object.assign(new Error(message.error.message), { code: message.error.code }));
     else entry.resolve(message.result);
+  });
+  socket.addEventListener("close", () => {
+    for (const entry of pending.values()) entry.reject(new Error("the renderer CDP socket closed"));
+    pending.clear();
   });
   const ready = new Promise((resolveOpen, rejectOpen) => {
     socket.addEventListener("open", resolveOpen);
@@ -103,6 +118,7 @@ function connect(url) {
   });
   return {
     ready,
+    defaultContext: frame => defaultContexts.get(frame),
     send: (method, params = {}) =>
       new Promise((resolveCall, rejectCall) => {
         const callId = ++id;
@@ -119,11 +135,16 @@ try {
   const page = await findPage();
   cdp = connect(page.webSocketDebuggerUrl);
   await cdp.ready;
+  const { frameTree } = await cdp.send("Page.getFrameTree");
+  await cdp.send("Runtime.enable");
 
   // Wait for the caption to mount on whichever header this width selects.
   async function readCaption() {
     for (let attempt = 0; attempt < 60; attempt++) {
-      const probe = await cdp.send("Runtime.evaluate", {
+      // A target publishes its URL before its main frame has a JavaScript context.
+      const contextId = cdp.defaultContext(frameTree.frame.id);
+      const probe = contextId === undefined ? null : await cdp.send("Runtime.evaluate", {
+        contextId,
         expression: `(async () => {
           const state = await window.riaDesktop?.windowControls.state();
           if (!state) return null;
@@ -160,8 +181,13 @@ try {
         })()`,
         returnByValue: true,
         awaitPromise: true,
+      }).catch(error => {
+        // Navigation can replace the context between the event and evaluation.
+        if (error.code === -32000 && /^(Cannot find context with specified id|Execution context was destroyed)(\.|$)/.test(error.message)) return null;
+        throw error;
       });
-      if (probe.result.value) return probe.result.value;
+      if (probe?.exceptionDetails) throw new Error(probe.exceptionDetails.exception?.description ?? probe.exceptionDetails.text);
+      if (probe?.result.value) return probe.result.value;
       await sleep(1000);
     }
     throw new Error("the window controls never mounted");
