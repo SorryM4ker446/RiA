@@ -72,13 +72,13 @@ jobs:
         run: npm run test:db
 
   server:
-    name: Server tests (${{ matrix.shard }}/3)
+    name: Server tests (${{ matrix.shard }}/${{ strategy.job-total }})
     runs-on: windows-latest
     timeout-minutes: 20
     strategy:
       fail-fast: false
       matrix:
-        shard: [1, 2, 3]
+        shard: [1, 2, 3, 4]
     env:
       CI: "true"
       APP_RUNTIME: test
@@ -105,7 +105,7 @@ jobs:
       - name: Generate Prisma client
         run: npm run db:generate
       - name: Test server behavior with isolated SQLite
-        run: node --import ./tests/helpers/register-typescript.ts --test --test-concurrency=2 --test-shard=${{ matrix.shard }}/3 tests/server/*.test.ts
+        run: node --import ./tests/helpers/register-typescript.ts --test --test-concurrency=2 --test-shard=${{ matrix.shard }}/${{ strategy.job-total }} tests/server/*.test.ts
 
   browser:
     name: Build and test browser workflows (${{ matrix.shard }}/3)
