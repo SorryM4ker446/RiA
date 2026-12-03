@@ -2,6 +2,9 @@ import type { MessageKey } from "./zh-CN";
 
 /** English interface copy. Keys and placeholders match the Chinese catalog. */
 export const enUS = {
+  "tools.findExternalProjectFiles.description": "Find a file by name in common local folders.",
+  "tools.readExternalProjectFile.description": "Request approval to read a specific text file outside the workspace.",
+  "tools.editExternalProjectFile.description": "Show changes to a text file outside the workspace and write them after approval.",
   "server.externalFile.unavailable": "This file is unavailable. Choose an accessible local text file.",
   "server.externalFile.changed": "The file or workspace permission changed. Reject the old request, read the file again and review a fresh diff.",
   "server.externalFile.readFirst": "Approve reading the current version of this file in this conversation first.",

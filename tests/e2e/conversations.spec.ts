@@ -188,6 +188,8 @@ test("expanding a project loads its own history beyond the sidebar page and scro
   try {
     await page.setViewportSize({ width: 1440, height: 960 });
     await register(page, app.origin);
+    // Seed from the manager so the chat page cannot auto-select the first project conversation.
+    await manage(page, app.origin);
     const result = await browserApi(page, "/api/directory-grants", "POST", { label: "RiA", path: root });
     expect(result.status).toBe(201);
     const workspaceId = result.body.data.id;
@@ -196,7 +198,6 @@ test("expanding a project loads its own history beyond the sidebar page and scro
       expect(response.status).toBe(201);
     }
     for (let i = 0; i < 32; i++) await create(page, `更新的普通对话 ${i + 1}`);
-    await manage(page, app.origin);
     const sidebar = await openRecentConversations(page);
     const project = sidebar.getByRole("region", { name: "RiA", exact: true });
     const header = project.getByRole("button", { name: "RiA", exact: true });

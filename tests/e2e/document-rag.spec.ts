@@ -85,12 +85,14 @@ test("semantic indexing delivers evidence to chat, marks actual citations and su
   await expect(article).not.toContainText("检索诊断");
   const details = await openExecutionDetails(page);
   await expect(details.getByText("回答已引用此片段（仍需核对内容）", { exact: true })).toHaveCount(2);
-  await expect(details.getByText("检索参考：回答未引用此片段", { exact: true })).toHaveCount(1);
+  const uncited = details.getByText("检索参考 · 未检测到行内引用链接", { exact: true });
+  await expect(uncited).toHaveCount(1);
   expect(JSON.stringify(app.providerCalls.filter(call => call.stream).at(-1)?.messages)).toContain("十个工作日");
   expect(JSON.stringify(app.providerCalls.filter(call => call.stream).at(-1)?.messages)).not.toContain("医院接诊");
   await app.restart(); await page.reload();
   await openExecutionDetails(page);
   await expect(details.getByText("回答已引用此片段（仍需核对内容）", { exact: true })).toHaveCount(2);
+  await expect(uncited).toHaveCount(1);
   const summaries = await browserData(page, "/api/documents");
   expect(summaries.find(doc => doc.id === finance.id).semantic.indexed).toBe(progress.total);
   const settings = (await browserApi(page, "/api/models")).body.data;

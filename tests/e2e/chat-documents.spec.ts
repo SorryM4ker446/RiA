@@ -92,7 +92,8 @@ test("mixed chat attachments survive draft reload and restart, send document tex
   await expect(attachments.getByRole("img", { name: "参考图.png" })).toBeVisible();
   await expect(page.getByRole("status").filter({ hasText: "正在上传并处理附件" })).toBeHidden();
   // The thumbnails name and remove themselves; the controls below stay one row, without the file names repeated.
-  await expect(attachments.getByRole("img", { name: "参考图.png" })).toHaveAttribute("title", "参考图.png");
+  const imagePreview = attachments.getByRole("button", { name: "查看大图 · 参考图.png", exact: true });
+  await expect(imagePreview).toHaveAttribute("title", "参考图.png");
   // Nothing beside the tiles: each one's remove shows in its corner when it is pointed at.
   await expect(attachments.getByRole("listitem")).toHaveCount(3);
   const remove = attachments.getByRole("button", { name: "移除附件 支持时间.pdf", exact: true });

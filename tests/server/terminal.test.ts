@@ -148,7 +148,7 @@ test("actual CTest results preserve process status and raw output from both stre
   assert.match(passed.stderr, /Errors while running CTest/);
   assert.match(passed.stdout, /Label Time Summary:/);
   assert.equal(passed.exitCode, 0);
-  assert.match(passed.stdout, /100% tests passed, 0 tests failed out of 1/);
+  assert.match(passed.stdout, /^100% tests passed(?:, 0 tests failed)? out of 1\s*$/m);
   for (const [count, labeled] of [[1, true], [15, false]] as const) {
     const failed = await run("--ria-invalid-test-option", count, labeled);
     assert.equal(failed.status, "failed");
