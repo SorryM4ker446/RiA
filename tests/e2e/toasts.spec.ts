@@ -4,6 +4,7 @@ import { openWorkspace } from "../helpers/workspace-entry";
 import { browserApi } from "../helpers/browser-api";
 import { configureOfflineModels } from "../helpers/model-fixture";
 import { toasts } from "../helpers/toast";
+import { waitForLayoutAnimations } from "../helpers/layout-watch";
 
 /*
  * Notes after an action, as the user meets them: in the bottom-right corner,
@@ -30,8 +31,6 @@ async function chooseRule(page: Page, rule: string) {
   await page.getByRole("menuitemradio", { name: new RegExp(`^${rule}${rule === "自动" ? "(?!接受)" : ""}`) }).click();
   await expect(toasts(page).locator('.toast:not([data-state="leaving"])').last()).toContainText(`审批规则已改为“${rule}”`);
 }
-const settled = (page: Page) => page.evaluate(() => Promise.all(document.getAnimations().map(animation => animation.finished.catch(() => {}))));
-
 test("notes stack in the bottom-right corner above the composer, newest at the bottom, at most three", async ({ page, app }) => {
   await page.setViewportSize({ width: 1280, height: 860 });
   await chat(page, app, "通知位置");
@@ -40,7 +39,7 @@ test("notes stack in the bottom-right corner above the composer, newest at the b
   await expect(notes).toHaveCount(3);
   await expect(notes.last()).toContainText("审批规则已改为“询问”");
   await expect(notes.first()).toContainText("审批规则已改为“自动”");
-  await settled(page);
+  await waitForLayoutAnimations(toasts(page));
   // Each sits above the next, right-aligned 20px from the edge, all above the composer.
   const composer = (await page.locator(".composer-surface").boundingBox())!;
   const boxes = await Promise.all((await notes.all()).map(note => note.boundingBox()));
@@ -102,7 +101,7 @@ test("a failure is marked as one and read out at once", async ({ page, app }) =>
   await expect(note.locator(".toast-description")).toBeVisible();
   // Measured once it has moved into place: it slides in from a slightly smaller scale.
   await expect(note).toHaveAttribute("data-state", "shown");
-  await settled(page);
+  await waitForLayoutAnimations(note);
   expect(Math.round((await note.boundingBox())!.width)).toBe(340);
 });
 
@@ -112,7 +111,7 @@ test("in a narrow window notes run across the bottom, above the composer", async
   await chooseRule(page, "自动");
   const note = toasts(page).locator(".toast").last();
   await expect(note).toHaveAttribute("data-state", "shown");
-  await settled(page);
+  await waitForLayoutAnimations(note);
   const box = (await note.boundingBox())!;
   const composer = (await page.locator(".composer-surface").boundingBox())!;
   expect(Math.round(box.x)).toBe(16);
@@ -161,7 +160,7 @@ test("notes keep one compact size whatever their text, and a wider one only with
   await chooseRule(page, "自动接受编辑");
   const notes = toasts(page).locator('.toast:not([data-state="leaving"])');
   await expect(notes.last()).toHaveAttribute("data-state", "shown");
-  await settled(page);
+  await waitForLayoutAnimations(toasts(page));
   // Different lengths of text, the same width, both on the right edge.
   const boxes = await Promise.all((await notes.all()).map(note => note.boundingBox()));
   expect(boxes.map(box => Math.round(box!.width))).toEqual([280, 280]);

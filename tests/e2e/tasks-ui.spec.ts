@@ -3,7 +3,7 @@ import { closeChatMenu, openChatMenu } from "../helpers/chat-header";
 import { join } from "node:path";
 import { tmpdir } from "node:os";
 import { startStandaloneServer } from "../helpers/standalone-server";
-import { openWorkspace } from "../helpers/workspace-entry";
+import { openWorkspace, setWorkspaceAccessCookie } from "../helpers/workspace-entry";
 import { browserApi, browserData } from "../helpers/browser-api";
 import { configureOfflineModels } from "../helpers/model-fixture";
 import { chooseOption } from "../helpers/select";
@@ -26,6 +26,7 @@ test.use({ locale: "en-US", timezoneId: "America/New_York" });
 
 type Task = { id: string; title: string; cron: string | null; timeZone: string; enabled: boolean; nextRunAt: string; chatId: string | null; lastStatus: string | null };
 const row = (page: Page, title: string) => page.getByTestId("task-item").filter({ hasText: title });
+const configureTaskModels = (page: Page) => configureOfflineModels(page, { chat: "anthropic/claude-opus-4.6" }, ["chat"]);
 async function rowAction(page: Page, title: string, action: string) {
   await page.getByRole("button", { name: `More actions for ${title}`, exact: true }).click();
   const menu = openMenu(page);
@@ -119,7 +120,7 @@ test("a repeating task is made in the form, keeps what was typed when refused, a
 
 test("running a task by hand answers in its one conversation, and every run continues it", async ({ page, app }) => {
   await openWorkspace(page, app.origin);
-  await configureOfflineModels(page, { chat: "anthropic/claude-opus-4.6" });
+  await configureTaskModels(page);
   expect((await browserApi(page, `${app.origin}/api/tasks`, "POST", { kind: "prompt", title: "Water reminder", prompt: "Remind me to drink water", cron: "0 9 * * *", timeZone: "UTC" })).status).toBe(201);
   await page.goto(`${app.origin}/tasks`);
   await expect(row(page, "Water reminder")).toContainText("Paused");
@@ -150,12 +151,14 @@ test("running a task by hand answers in its one conversation, and every run cont
   expect(app.providerCalls.length).toBe(2);
 });
 
-test("a one-off task asks for a new time before it is switched back on, and deleting keeps its conversation", async ({ page, app }) => {
+test("a one-off task stays scheduled after running early, and deleting keeps its conversation", async ({ page, app }) => {
   const year = new Date().getUTCFullYear() + 1;
   // Keep the date in the future for the real service and open the picker in its month.
   await page.clock.setFixedTime(new Date(`${year}-01-01T17:00:00Z`));
-  await openWorkspace(page, app.origin);
-  await configureOfflineModels(page, { chat: "anthropic/claude-opus-4.6" });
+  // Seed the real model catalog from the same origin before opening the task UI.
+  await setWorkspaceAccessCookie(page, app.origin);
+  await page.goto(`${app.origin}/api/health`);
+  await configureTaskModels(page);
   await page.goto(`${app.origin}/tasks`);
   const sheet = await openEditor(page);
   await sheet.getByLabel("Name", { exact: true }).fill("Send the report");
@@ -168,7 +171,13 @@ test("a one-off task asks for a new time before it is switched back on, and dele
   expect(task).toMatchObject({ cron: null, nextRunAt: `${year}-01-15T14:30:00.000Z`, enabled: true });
   await expect(row(page, "Send the report")).toContainText("Once,");
   await rowAction(page, "Send the report", "Run now");
-  await expect.poll(async () => ((await browserData(page, `${app.origin}/api/tasks`)) as Task[])[0].lastStatus, { timeout: 20_000 }).toBe("done");
+  let chatId: string | null = null;
+  await expect.poll(async () => {
+    const [updated] = await browserData(page, `${app.origin}/api/tasks`) as Task[];
+    chatId = updated.chatId;
+    return updated.lastStatus;
+  }, { timeout: 20_000 }).toBe("done");
+  expect(chatId).toBeTruthy();
   // It ran by hand before its time, so its time is still to come and it stays on.
   await page.reload();
   await expect(row(page, "Send the report")).toContainText("Scheduled");
@@ -177,7 +186,6 @@ test("a one-off task asks for a new time before it is switched back on, and dele
   await rowAction(page, "Send the report", "Turn on");
   await expect(row(page, "Send the report")).toContainText("Scheduled");
 
-  const chatId = ((await browserData(page, `${app.origin}/api/tasks`)) as Task[])[0].chatId;
   await rowAction(page, "Send the report", "Delete");
   const confirm = page.getByRole("alertdialog");
   await expect(confirm).toContainText("Its conversation is kept");
@@ -242,7 +250,7 @@ test("the daily brief and weekly summary are templates that fill the form and cr
 
 test("a task's link opens its own conversation, whichever one chat had open last", async ({ page, app }) => {
   await openWorkspace(page, app.origin);
-  await configureOfflineModels(page, { chat: "anthropic/claude-opus-4.6" });
+  await configureTaskModels(page);
   const other = (await browserApi(page, `${app.origin}/api/conversations`, "POST", { title: "Something else entirely" })).body.data as { id: string };
   expect((await browserApi(page, `${app.origin}/api/tasks`, "POST", { kind: "prompt", title: "Stretch reminder", prompt: "Remind me to stretch", cron: "0 9 * * *", timeZone: "UTC" })).status).toBe(201);
   await page.goto(`${app.origin}/tasks`);
@@ -290,7 +298,7 @@ test("a task still worded as a template follows the interface language, and one 
 
 test("a task's conversation keeps the general assistant, and its model picker changes the task's model", async ({ page, app }) => {
   await openWorkspace(page, app.origin);
-  await configureOfflineModels(page, { chat: "anthropic/claude-opus-4.6" });
+  await configureTaskModels(page);
   await page.goto(`${app.origin}/tasks`);
   const sheet = await openEditor(page);
   await sheet.getByLabel("Name", { exact: true }).fill("Morning note");

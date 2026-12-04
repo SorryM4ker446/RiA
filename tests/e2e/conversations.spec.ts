@@ -225,7 +225,9 @@ test("expanding a project loads its own history beyond the sidebar page and scro
     const before = await geometry();
     const rows = project.locator(".sidebar-chat-open");
     const progress = project.locator(".sidebar-chat-paging-progress");
+    const spinner = progress.locator("svg");
     await expect(rows).toHaveCount(30);
+    await expect(spinner).toHaveCSS("animation-name", "none");
     await expect(project.getByRole("button", { name: "加载更早会话", exact: true })).toHaveCount(0);
     const viewportBefore = await scroller.boundingBox();
     let release!: () => void;
@@ -242,6 +244,7 @@ test("expanding a project loads its own history beyond the sidebar page and scro
       await page.mouse.wheel(0, 1_800);
       await expect(scroller).toHaveAttribute("aria-busy", "true");
       await expect(progress).toHaveCSS("opacity", "1");
+      await expect(spinner).toHaveCSS("animation-name", "spinner-turn");
       await expect(rows).toHaveCount(30);
       expect(await scroller.boundingBox()).toEqual(viewportBefore);
       lastRowDuring = await rows.nth(29).boundingBox();
@@ -252,6 +255,7 @@ test("expanding a project loads its own history beyond the sidebar page and scro
     await expect(rows).toHaveCount(33);
     await expect(scroller).not.toHaveAttribute("aria-busy", "true");
     await expect(progress).toHaveCSS("opacity", "0");
+    await expect(spinner).toHaveCSS("animation-name", "none");
     await expect(scroller).toHaveAttribute("data-edges", /top/);
     expect(await rows.nth(29).boundingBox()).toEqual(lastRowDuring);
     expect(await geometry()).toEqual(before);

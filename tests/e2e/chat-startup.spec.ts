@@ -273,29 +273,34 @@ test("a streaming answer does not drag the view away from history, and offers a 
     ].map((chunk) => `data: ${JSON.stringify(chunk)}\n\n`).join("") + "data: [DONE]\n\n" });
   });
 
-  const distanceFromBottom = () => page.getByTestId("message-list").evaluate(element => element.scrollHeight - element.scrollTop - element.clientHeight);
   const scroller = page.getByTestId("message-list");
+  const distanceFromBottom = () => scroller.evaluate(element => element.scrollHeight - element.scrollTop - element.clientHeight);
+  const scrollTop = () => scroller.evaluate(element => element.scrollTop);
   await page.goto("/chat");
   await expect(scroller).toContainText("第 1 条较长的历史回答");
   // A long history opens at the newest message, not at the top.
   await expect.poll(distanceFromBottom, { timeout: 5_000 }).toBeLessThan(120);
 
   await page.getByPlaceholder(/输入你的问题/).fill("接着问");
-  await page.getByRole("button", { name: "发送", exact: true }).click();
-  // Reading history while the answer is still being produced.
-  await page.getByTestId("message-list").evaluate(element => element.scrollTo({ top: 0 }));
-  release();
+  try {
+    const request = page.waitForRequest(request => request.method() === "POST" && new URL(request.url()).pathname === "/api/chat");
+    await page.getByRole("button", { name: "发送", exact: true }).click();
+    await request;
+    await expect(scroller.getByText("接着问", { exact: true })).toBeInViewport();
+    // Scroll as a reader would while the answer is held, then wait for the viewport to reach history.
+    await scroller.hover();
+    await page.mouse.wheel(0, -20_000);
+    await expect.poll(scrollTop).toBeLessThan(120);
+  } finally {
+    release();
+  }
   await expect(page.getByText("最新的一条回答", { exact: true })).toBeAttached();
 
   // The view stayed where the reader put it, and a way back is offered.
-  expect(await scroller.evaluate(element => element.scrollTop)).toBeLessThan(120);
+  expect(await scrollTop()).toBeLessThan(120);
   const wayBack = page.getByRole("button", { name: "回到最新" });
   await expect(wayBack).toBeVisible();
-  // The control is meant to disappear the moment it has done its job, so it
-  // cannot be required to outlive the click that uses it. Activating it in the
-  // page and then asserting where the view went checks the same thing the
-  // harness's own click would, without demanding a departed element stay put.
-  await wayBack.evaluate((element) => (element as HTMLButtonElement).click());
+  await wayBack.press("Enter");
   await expect.poll(distanceFromBottom, { timeout: 5_000 }).toBeLessThan(120);
 });
 
