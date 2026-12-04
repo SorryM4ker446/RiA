@@ -1,8 +1,7 @@
 import assert from "node:assert/strict";
-import { copyFileSync, existsSync, mkdtempSync, readFileSync, realpathSync, rmdirSync, rmSync, symlinkSync, truncateSync, unlinkSync, writeFileSync } from "node:fs";
+import { copyFileSync, existsSync, mkdtempSync, readFileSync, realpathSync, rmdirSync, rmSync, symlinkSync, truncateSync, unlinkSync, watch, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
-import { setTimeout as delay } from "node:timers/promises";
 import { after, test } from "node:test";
 import { NextRequest } from "next/server";
 import type { UIMessage } from "ai";
@@ -194,7 +193,7 @@ function paired(request: typeof bodies[number], id: string) {
 const registrationFixture = new URL("../fixtures/event-registration.cjs", import.meta.url);
 const nodeInTerminal = `${process.platform === "win32" ? "& " : ""}'${process.execPath.replaceAll("'", process.platform === "win32" ? "''" : "'\\''")}'`;
 
-test("continuing a stopped verification gives a new command its own terminal session", { timeout: 30_000 }, async () => {
+test("continuing a stopped verification gives a new command its own terminal session", { timeout: 30_000 }, async t => {
   await configureHistoryModels();
   const folder = mkdtempSync(join(root, "resume-registration-"));
   copyFileSync(registrationFixture, join(folder, "registration.cjs"));
@@ -209,38 +208,44 @@ test("continuing a stopped verification gives a new command its own terminal ses
   assert.ok(runId);
   const stream = initial.text();
   const receipt = join(folder, "receipt.txt"), ledger = join(folder, "ledger.txt");
+  const marker = join(folder, "verification-started.txt");
   const stop = () => chatStream.DELETE(new NextRequest(`http://localhost/api/chat/${chat.id}/stream?runId=${runId}`, {
     method: "DELETE", headers: { cookie: localAccessCookie() },
   }), { params: Promise.resolve({ id: chat.id }) });
-  const waitForMarker = async (file: string, message: string) => {
-    const deadline = Date.now() + 10_000;
-    while (!existsSync(file) && Date.now() < deadline) await delay(25);
-    assert.ok(existsSync(file), message);
-  };
+  let watcher: ReturnType<typeof watch> | undefined;
   try {
-    await waitForMarker(ledger, "the registration wrote its ledger");
-    await waitForMarker(join(folder, "verification-started.txt"), "the verification actually started before it was stopped");
+    const started = new Promise<boolean>((resolve, reject) => {
+      const checkMarker = () => { if (existsSync(marker)) resolve(true); };
+      watcher = watch(folder, { signal: t.signal }, checkMarker);
+      watcher.once("error", reject);
+      watcher.once("close", () => resolve(false));
+      checkMarker();
+    });
+    const verificationStarted = await Promise.race([started, stream.then(() => false)]);
+    assert.equal(verificationStarted, true, "the verification actually started before it was stopped");
+    assert.ok(existsSync(ledger), "the registration wrote its ledger");
     assert.equal(readFileSync(ledger, "utf8"), "REG-63\n");
     const stopped = await stop();
     assert.equal((await stopped.json()).data.stopped, true);
-  } finally { await stop(); await stream; }
+  } finally { watcher?.close(); await stop(); await stream; }
   assert.equal((await db.agentRun.findUniqueOrThrow({ where: { id: runId } })).status, "cancelled");
   assert.equal(existsSync(receipt), false);
 
-  const inspect = "inspect-after-stop", verifyId = "resume-verification";
-  const retry = command(verifyId, verify);
+  const verifyId = "resume-verification";
+  const registered = bodies.at(-1)?.messages.find(message => message.tool_call_id === "register-once");
+  assert.ok(registered?.content, "the verification request received the completed registration result");
+  const previous = JSON.parse(registered.content);
+  assert.equal(previous.status, "completed");
+  const previousSession: unknown = previous.id;
+  assert.ok(typeof previousSession === "string" && previousSession.length > 0);
   const currentGrant = await db.directoryGrant.findUniqueOrThrow({ where: { id: grant.id } });
-  let previousSession = "";
+  const retry = command(verifyId, verify, {
+    binding: { sessionId: previousSession, grantId: grant.id, cwd: currentGrant.realPath, revision: currentGrant.updatedAt.toISOString() },
+  });
   const continued = await answer(chat.id, FLASH, [...await loadHistory(chat.id), user("continue-registration", "Continue the verification without registering again.")], [
-    { call: command(inspect, process.platform === "win32" ? "Get-ChildItem -Name" : "ls") },
-    { call: retry, beforeReply: async () => {
-      const inspection = bodies.at(-1)!.messages.find(message => message.tool_call_id === inspect);
-      previousSession = JSON.parse(inspection!.content!).id;
-      Object.assign(retry.args, { binding: { sessionId: previousSession, grantId: grant.id, cwd: currentGrant.realPath, revision: currentGrant.updatedAt.toISOString() } });
-    } },
+    { call: retry },
     { text: "Verified REG-63." },
   ]);
-  assert.ok(previousSession);
   assert.equal(existsSync(receipt), true, "the resumed verification created its receipt instead of being refused as already executed");
   assert.equal(readFileSync(receipt, "utf8"), "VERIFIED REG-63\n");
   assert.equal(readFileSync(ledger, "utf8"), "REG-63\n");
