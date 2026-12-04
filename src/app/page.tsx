@@ -1,7 +1,7 @@
 "use client";
 import { useLocale } from "@/lib/locale/client";
 import { formatDateTime, localizeMessage, t, tf } from "@/lib/locale";
-import { useEffect, useRef, useState, type FormEvent } from "react";
+import { useEffect, useRef, useState, useSyncExternalStore, type FormEvent } from "react";
 import { useRouter } from "next/navigation";
 import { ArrowUp, Check, ChevronRight, MessageCircle, X } from "lucide-react";
 import { Button } from "@/components/ui/button";
@@ -19,6 +19,7 @@ type Notice = { id: string; kind: string; title: string; detail: string | null; 
 const RECENT_PILLS = 3;
 /** Today's tasks shown in the line at the foot of the page before "N more". */
 const TIMELINE_ITEMS = 4;
+const subscribeToBrowser = () => () => {};
 const RAN_LABEL: Record<string, Parameters<typeof t>[0]> = { done: "home.today.ran.done", failed: "home.today.ran.failed", running: "home.today.ran.running", waiting_approval: "home.today.ran.waiting_approval", skipped: "home.today.ran.skipped", missed: "home.today.ran.missed", interrupted: "home.today.ran.interrupted" };
 
 function greeting(hour: number) {
@@ -41,7 +42,10 @@ export default function HomePage() {
   const router = useRouter();
   const store = useConversationStore();
   const openSettings = useOpenSettings();
-  const [now] = useState(() => new Date());
+  // Prerendered HTML can outlive its build date and time zone.
+  const hasBrowserTime = useSyncExternalStore(subscribeToBrowser, () => true, () => false);
+  const [openedAt] = useState(() => new Date());
+  const now = hasBrowserTime ? openedAt : null;
   const [question, setQuestion] = useState("");
   const [hasModel, setHasModel] = useState<boolean | null>(null);
   const [tasks, setTasks] = useState<TaskView[]>([]);
@@ -98,10 +102,10 @@ export default function HomePage() {
   const recent = states.filter(item => item.state !== "approval")
     .sort((a, b) => Number(Boolean(b.state)) - Number(Boolean(a.state)) || Date.parse(b.chat.lastMessageAt) - Date.parse(a.chat.lastMessageAt))
     .slice(0, RECENT_PILLS);
-  const failedTasks = tasks.filter(task => task.lastStatus === "failed" && task.lastRunAt && now.getTime() - Date.parse(task.lastRunAt) < 86_400_000);
+  const failedTasks = now ? tasks.filter(task => task.lastStatus === "failed" && task.lastRunAt && now.getTime() - Date.parse(task.lastRunAt) < 86_400_000) : [];
   const waiting = approvals.length + failedTasks.length + notices.length;
-  const ranToday = tasks.filter(task => sameDay(task.lastRunAt, now) && !(task.enabled && sameDay(task.nextRunAt, now)));
-  const dueToday = tasks.filter(task => task.enabled && sameDay(task.nextRunAt, now));
+  const ranToday = now ? tasks.filter(task => sameDay(task.lastRunAt, now) && !(task.enabled && sameDay(task.nextRunAt, now))) : [];
+  const dueToday = now ? tasks.filter(task => task.enabled && sameDay(task.nextRunAt, now)) : [];
   const timeline = [...ranToday.map(task => ({ task, at: task.lastRunAt!, ran: true })), ...dueToday.map(task => ({ task, at: task.nextRunAt!, ran: false }))]
     .sort((a, b) => Date.parse(a.at) - Date.parse(b.at));
   const tasksPart = dueToday.length ? tf("home.today.tasksLeft", { count: dueToday.length }) : ranToday.length ? t("home.today.tasksDone") : null;
@@ -111,7 +115,7 @@ export default function HomePage() {
       <div className="home-center">
         <header className="home-hello">
           <span className="home-star" aria-hidden="true" />
-          <h1>{greeting(now.getHours())}</h1>
+          <h1 className="min-h-[1lh]" aria-hidden={!now || undefined}>{now && greeting(now.getHours())}</h1>
           {/* One sentence for the day: what waits on you (it opens the list), and what the tasks still have to do. */}
           <p className="home-summary">
             {waiting ? (
@@ -130,7 +134,7 @@ export default function HomePage() {
             ) : null}
             {waiting && tasksPart ? <span aria-hidden="true">·</span> : null}
             {tasksPart ? <span>{tasksPart}</span> : null}
-            {!waiting && !tasksPart ? <time dateTime={now.toISOString()}>{formatDateTime(now, { month: "long", day: "numeric", weekday: "long" })}</time> : null}
+            {now && !waiting && !tasksPart ? <time dateTime={now.toISOString()}>{formatDateTime(now, { month: "long", day: "numeric", weekday: "long" })}</time> : null}
           </p>
         </header>
 

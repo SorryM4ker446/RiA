@@ -10,6 +10,23 @@ const test = base.extend<{ app: Awaited<ReturnType<typeof startStandaloneServer>
   app: async ({}, runTest) => { const app = await startStandaloneServer({ modelFixture: true }); try { await runTest(app); } finally { await app.close(); } },
 });
 
+base("home renders the browser's date and preserves a folded sidebar when a build is old", async ({ page }) => {
+  const browserTime = new Date(2040, 0, 2, 8);
+  await page.setViewportSize({ width: 1280, height: 800 });
+  await page.clock.setFixedTime(browserTime);
+  await page.addInitScript(() => {
+    localStorage.setItem("ria.sidebar", JSON.stringify({ width: 240, collapsed: true }));
+  });
+  const errors: string[] = [];
+  page.on("pageerror", error => errors.push(error.message));
+
+  await page.goto("/");
+  await expect(page.locator(".home-summary time")).toHaveAttribute("datetime", browserTime.toISOString());
+  await expect(page.getByRole("heading", { name: "早上好", exact: true })).toBeVisible();
+  await expect(page.getByRole("button", { name: "展开侧边栏", exact: true })).toBeVisible();
+  expect(errors).toEqual([]);
+});
+
 test("without a model the home page offers to add one instead of a box that cannot send", async ({ page, app }) => {
   await openWorkspace(page, app.origin);
   await page.goto(`${app.origin}/`);
