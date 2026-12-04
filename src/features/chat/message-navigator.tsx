@@ -162,7 +162,6 @@ export function MessageNavigator({ messages, scrollRef, onNavigate, hasOlder, lo
       </PopoverContent>
     </Popover>
     <div className="message-nav-track">
-      {hasOlder && loadEarlier}
       {/* Previews are not hoverable: otherwise Radix ignores the next mark while the pointer could still be heading for the open preview. */}
       <TooltipProvider delayDuration={150} disableHoverableContent><div ref={marksRef} className="message-nav-marks chat-list-scroll" data-edges={edges || undefined} onKeyDown={event => {
         if (!["ArrowUp", "ArrowDown", "Home", "End"].includes(event.key)) return;
