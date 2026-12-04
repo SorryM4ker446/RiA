@@ -10,9 +10,12 @@ async function panels(page: Page) {
 
 test("conversation and history controls fetch only requested pages and deduplicate boundaries", async ({ page }) => {
   await panels(page);
+  const conversationCursors: string[] = [];
   const messagePages: string[] = [];
   await page.route(/\/api\/conversations(?:\?.*)?$/, (route) => {
-    const older = new URL(route.request().url()).searchParams.has("cursor");
+    const cursor = new URL(route.request().url()).searchParams.get("cursor");
+    const older = cursor !== null;
+    if (older) conversationCursors.push(cursor);
     return route.fulfill({ json: { data: older ? [summary("a"), summary("b")] : [summary("a")], pageInfo: { nextCursor: older ? null : "chats-next", hasMore: !older } } });
   });
   await page.route(/\/api\/conversations\/[^/]+\/messages(?:\?.*)?$/, (route) => {
@@ -29,9 +32,15 @@ test("conversation and history controls fetch only requested pages and deduplica
   await expect(page.getByText("History new", { exact: true })).toHaveCount(1);
   await expect(page.getByRole("button", { name: "加载更早消息", exact: true })).toHaveCount(0);
   const sidebar = await openRecentConversations(page);
-  // A list this short already shows its end, so the next page is read, and the row both pages carry shows once.
+  // A short list still waits for downward input before asking for the next page.
+  await expect(sidebar.getByRole("button", { name: /^Conversation a/ })).toBeVisible();
+  await expect(sidebar.getByRole("button", { name: /^Conversation b/ })).toHaveCount(0);
+  expect(conversationCursors).toEqual([]);
+  await sidebar.getByRole("region", { name: "会话", exact: true }).locator(".sidebar-chat-group-scroll").hover();
+  await page.mouse.wheel(0, 180);
   await expect(sidebar.getByRole("button", { name: /^Conversation b/ })).toBeVisible();
   await expect(sidebar.getByRole("button", { name: /^Conversation a/ })).toHaveCount(1);
+  expect(conversationCursors).toEqual(["chats-next"]);
 });
 
 test("scrolling the regular conversation list loads older rows without moving the navigation", async ({ page }) => {
