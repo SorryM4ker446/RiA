@@ -5,7 +5,7 @@ import { tmpdir } from "node:os";
 import { startStandaloneServer } from "../helpers/standalone-server";
 import { openWorkspace } from "../helpers/workspace-entry";
 import { browserApi, browserData } from "../helpers/browser-api";
-import { expectEased, watchLayout } from "../helpers/layout-watch";
+import { expectEased, waitForLayoutAnimations, watchLayout } from "../helpers/layout-watch";
 
 type App = Awaited<ReturnType<typeof startStandaloneServer>> & { folder: string };
 const test = base.extend<{ app: App }>({ app: async ({}, provide) => {
@@ -142,16 +142,21 @@ test("chat permissions grant a directory without sending the draft, offer its te
   await expect(page.getByRole("combobox", { name: "新对话的审批规则", exact: true })).toContainText("询问");
   await page.goto(`${app.origin}/chat`);
   await expect(page.getByRole("button", { name: "审批规则：完全访问", exact: true })).toBeVisible();
+  await page.emulateMedia({ reducedMotion: "no-preference" });
   await trigger.click();
   await page.getByRole("menuitem", { name: "管理文件夹…", exact: true }).click();
-  await page.emulateMedia({ reducedMotion: "no-preference" });
+  const revoke = sheet.getByRole("button", { name: "撤销", exact: true });
+  // Wait for the grant list to replace its loading row before measuring the removal.
+  await expect(revoke).toBeVisible();
+  await waitForLayoutAnimations(sheet);
   // Follow the form below the list frame by frame while the last folder is withdrawn.
   const layout = await watchLayout(page, { form: sheet.locator("form").last() });
-  await sheet.getByRole("button", { name: "撤销", exact: true }).click();
+  await layout.read();
+  await revoke.click();
   // A withdrawn folder is removed from the list rather than kept as history.
   await expect(sheet.getByRole("list", { name: "目录授权", exact: true })).toHaveCount(0);
   await expect(sheet.getByText("还没有授权任何目录，助手目前读不到本机文件。")).toBeVisible();
-  await page.waitForTimeout(500);
+  await waitForLayoutAnimations(sheet);
   const frames = (await layout.read()).frames.form;
   const folded = frames.findIndex(frame => frame.top === Math.min(...frames.map(box => box.top)));
   // The row folds away and nothing below snaps into place: the form rises over time, not in one frame.
