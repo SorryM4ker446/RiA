@@ -1,4 +1,5 @@
 import { expect, test } from "@playwright/test";
+import { waitForLayoutAnimations } from "../helpers/layout-watch";
 
 // The desktop window can be as short as 640px. The rail tightens instead of
 // scrolling, and it never shows a scrollbar.
@@ -16,7 +17,7 @@ test("the navigation rail fits short windows without a scrollbar", async ({ page
   for (const height of [640, 720, 800, 900]) {
     await page.setViewportSize({ width: 1440, height });
     // The rail eases between densities; measure where it settles.
-    await rail.evaluate(node => Promise.all(node.getAnimations({ subtree: true }).map(animation => animation.finished)));
+    await waitForLayoutAnimations(rail);
     const measured = await rail.evaluate(node => {
       const links = [...node.querySelectorAll(".workspace-nav-link")];
       return {

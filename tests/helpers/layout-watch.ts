@@ -12,6 +12,15 @@ export type LayoutRecord = {
 };
 export type LayoutWatch = { read(): Promise<LayoutRecord> };
 
+/** Waits for transitions in the measured surface, excluding ongoing indicators. */
+export async function waitForLayoutAnimations(scope: Locator) {
+  await scope.evaluate(async node => {
+    const animations = node.getAnimations({ subtree: true }).filter(animation =>
+      animation.playState === "running" && Number.isFinite(animation.effect?.getComputedTiming().endTime));
+    await Promise.allSettled(animations.map(animation => animation.finished));
+  });
+}
+
 type WatchState = LayoutRecord & { stop?: () => void };
 type WatchWindow = Window & { __layoutWatches?: Record<string, WatchState> };
 let nextWatch = 0;
