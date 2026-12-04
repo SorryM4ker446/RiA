@@ -52,7 +52,7 @@ async function setup(page: Page, app: App, ui = false, mode: "ask" | "full" = "a
     } });
   });
   await openWorkspace(page, app.origin);
-  await configureOfflineModels(page, { chat: "anthropic/claude-opus-4.6" });
+  await configureOfflineModels(page, { chat: "anthropic/claude-opus-4.6" }, ["chat"]);
   const response = await browserApi(page, "/api/directory-grants", "POST", { path: app.folder });
   expect(response.status).toBe(201);
   const grant = response.body.data;
@@ -279,11 +279,15 @@ test("desktop folder permission, exact command approval and persisted output sur
   await page.reload();
   await expect(page.getByRole("button", { name: "批准", exact: true })).toBeEnabled();
   expect(existsSync(join(app.folder, "terminal-proof.txt"))).toBe(false);
+  await trackChatStreams(page);
   const decision = page.waitForRequest(request => new URL(request.url()).pathname === "/api/chat" && request.method() === "POST");
   await page.getByRole("button", { name: "批准", exact: true }).click();
   const approvedRequest = (await decision).postDataJSON();
   await openExecutionDetails(page);
   await expect(page.locator(".run-record-trigger")).toHaveCount(1);
+  // The approval POST opens its stream before the terminal starts. Wait for
+  // the result before checking the transcript and restarting the service.
+  await waitForChatStream(page);
   await expect(page.getByLabel("终端输出", { exact: true })).toContainText("terminal-ready-你好");
   // A finished call folds whether or not it was opened while running; reading it is an explicit choice.
   const call = page.locator("details.execution-disclosure").filter({ has: page.getByLabel("终端输出", { exact: true }) });
