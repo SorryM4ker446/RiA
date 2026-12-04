@@ -124,6 +124,26 @@ function revealInList(row: HTMLElement, list: HTMLElement) {
   else if (item.bottom > bounds.bottom) list.scrollTop += item.bottom - bounds.bottom;
 }
 
+function fitGroupToSidebar(frame: HTMLElement, sidebar: HTMLElement) {
+  // Keep the group's space in the outer list fixed while its scrollport fits
+  // the part of that space the sidebar actually shows.
+  const bounds = frame.getBoundingClientRect();
+  const top = sidebar.getBoundingClientRect().top + sidebar.clientTop;
+  const bottom = top + sidebar.clientHeight;
+  const start = Math.min(bounds.height, Math.max(0, top - bounds.top));
+  const end = Math.min(bounds.height - start, Math.max(0, bounds.bottom - bottom));
+  const style = getComputedStyle(frame);
+  const fade = Number.parseFloat(style.getPropertyValue("--sidebar-fade"));
+  const rowHeight = Number.parseFloat(style.getPropertyValue("--sidebar-chat-row-height"));
+  const startFade = sidebar.scrollTop > 1 ? Math.max(0, top + fade - bounds.top - start) : 0;
+  const atBottom = sidebar.scrollTop + sidebar.clientHeight >= sidebar.scrollHeight - 1;
+  const endFade = atBottom ? 0 : Math.max(0, bounds.bottom - end - bottom + fade);
+  // Leave room for a whole row before spending any of the viewport on the fade.
+  const fadeShare = Math.min(1, Math.max(0, bounds.height - start - end - rowHeight) / (startFade + endFade || 1));
+  frame.style.setProperty("--sidebar-scroll-start", `${start + startFade * fadeShare}px`);
+  frame.style.setProperty("--sidebar-scroll-end", `${end + endFade * fadeShare}px`);
+}
+
 export function SidebarConversations() {
   useLocale();
   const store = useConversationStore();
@@ -174,7 +194,14 @@ export function SidebarConversations() {
     const reveal = () => {
       if (!row || row.closest("[inert]")) return;
       const list = row.closest<HTMLElement>(".sidebar-chat-group-scroll");
-      if (list) revealInList(row, list);
+      const frame = list?.parentElement;
+      if (list && frame) {
+        if (list.clientHeight < row.offsetHeight) {
+          revealInList(frame, scroll);
+          fitGroupToSidebar(frame, scroll);
+        }
+        revealInList(row, list);
+      }
       revealInList(row, scroll);
     };
     if (selectedGroup && fold) {
@@ -288,7 +315,6 @@ function Group({ label, description, projectId, createDisabled, creating, loadin
           aria-expanded={!folded} aria-controls={panel} onClick={onToggle}>
           {project && <ProjectIndicator loading={loading && !folded} />}
           <span className={project ? "truncate" : undefined}>{label}</span>
-          {!project && <ChevronDown aria-hidden="true" className="size-3" />}
         </button>
         {onCreate && <Button type="button" variant="ghost" size="icon-sm" className="sidebar-chats-new sidebar-project-new"
           aria-label={description ? `${createLabel} · ${description}` : createLabel} title={createLabel} disabled={createDisabled} onClick={onCreate}>
@@ -320,13 +346,9 @@ function ProjectConversationRows({ workspaceId, folded, children }: { workspaceI
     if (!folded && (!page || (reopened && page.error && cursor === undefined))) void loadMore();
   }, [folded, page, cursor, loadMore]);
 
-  const loadingOlder = Boolean(cursor && page?.loading);
-  return <div className="sidebar-chat-viewport">
-    <ScrollableConversationRows canPage={Boolean(cursor || page?.error)} loadMore={loadMore} folded={folded} loading={loadingOlder}>
-      {children}
-    </ScrollableConversationRows>
-    <ConversationPagingProgress loading={loadingOlder && !folded} />
-  </div>;
+  return <ScrollableConversationRows canPage={Boolean(cursor || page?.error)} loadMore={loadMore} folded={folded} loading={Boolean(cursor && page?.loading)}>
+    {children}
+  </ScrollableConversationRows>;
 }
 
 function ConversationPagingProgress({ loading }: { loading: boolean }) {
@@ -347,9 +369,33 @@ function ScrollableConversationRows({ canPage, loadMore, folded, loading, ordina
   canPage: boolean; loadMore: () => Promise<unknown>; folded: boolean; loading?: boolean; ordinary?: boolean; children: ReactNode;
 }) {
   const { scroller, content, edges } = useConversationScroll({ canPage: canPage && !folded, loadMore });
-  return <div ref={scroller} className="sidebar-chat-group-scroll" data-ordinary={ordinary || undefined} data-edges={edges || undefined}
-    aria-busy={loading || undefined} tabIndex={!folded && (edges || canPage) ? 0 : undefined}>
-    <div ref={content}>{children}</div>
+  const viewport = useRef<HTMLDivElement>(null);
+  useLayoutEffect(() => {
+    const frame = viewport.current;
+    const sidebar = frame?.closest<HTMLElement>(".sidebar-chats-scroll");
+    const rows = content.current;
+    if (!frame || !sidebar || !rows || folded) return;
+    const measure = () => fitGroupToSidebar(frame, sidebar);
+    const fit = () => {
+      frame.style.setProperty("--sidebar-content-height", `${rows.getBoundingClientRect().height}px`);
+      frame.setAttribute("data-measured", "");
+      measure();
+    };
+    const observer = new ResizeObserver(fit);
+    observer.observe(frame);
+    observer.observe(rows);
+    observer.observe(sidebar);
+    if (sidebar.firstElementChild) observer.observe(sidebar.firstElementChild);
+    sidebar.addEventListener("scroll", measure, { passive: true });
+    fit();
+    return () => { observer.disconnect(); sidebar.removeEventListener("scroll", measure); };
+  }, [content, folded]);
+  return <div ref={viewport} className="sidebar-chat-group-frame" data-ordinary={ordinary || undefined}>
+    <div ref={scroller} className="sidebar-chat-group-scroll" data-edges={edges || undefined}
+      aria-busy={loading || undefined} tabIndex={!folded && (edges || canPage) ? 0 : undefined}>
+      <div ref={content}>{children}</div>
+    </div>
+    {loading !== undefined && <ConversationPagingProgress loading={loading && !folded} />}
   </div>;
 }
 
