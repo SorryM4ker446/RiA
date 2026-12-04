@@ -8,6 +8,8 @@ const fixtureModels = {
   video: ["bytedance/seedance-2.0"],
   embedding: ["openai/text-embedding-3-small"],
 } as const;
+type FixtureMode = keyof typeof fixtureModels;
+const fixtureModes = Object.keys(fixtureModels) as FixtureMode[];
 
 // Every fixture model is reached through the same offline provider, which is
 // what the local library stores alongside the id.
@@ -71,11 +73,12 @@ export function modelsRouteFixture(
 export async function configureOfflineModels(
   page: Page,
   options: { chat?: string; chatFallback?: string; image?: string; video?: string; embedding?: string } = {},
+  modes: readonly FixtureMode[] = fixtureModes,
 ) {
-  for (const [mode, ids] of Object.entries(fixtureModels)) {
+  for (const mode of modes) {
     const refreshed = await browserApi(page, "/api/models/catalog", "POST", { mode });
     if (refreshed.status !== 200) throw new Error(`Could not load offline ${mode} catalog (${refreshed.status})`);
-    for (const modelId of ids) {
+    for (const modelId of fixtureModels[mode]) {
       const added = await browserApi(page, "/api/models/library", "POST", { action: "add", model: modelRef(modelId) });
       if (added.status !== 200) throw new Error(`Could not add offline model ${modelId} (${added.status})`);
     }

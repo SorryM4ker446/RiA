@@ -32,6 +32,17 @@ export function localHostOrigin(origin: string) {
   return url.origin;
 }
 
+export async function setWorkspaceAccessCookie(page: Page, origin: string) {
+  await page.context().addCookies([{
+    name: "local_access",
+    value: TEST_ACCESS_TOKEN,
+    domain: new URL(origin).hostname,
+    path: "/",
+    httpOnly: true,
+    sameSite: "Lax",
+  }]);
+}
+
 /**
  * Opens the local workspace and establishes the run's access credential.
  *
@@ -42,16 +53,6 @@ export async function openWorkspace(page: Page, origin: string) {
   await page.goto(`${localHostOrigin(origin)}/chat`);
   await expect(page).toHaveURL(/\/chat$/);
 
-  const landed = new URL(page.url());
-  await page.context().addCookies([
-    {
-      name: "local_access",
-      value: TEST_ACCESS_TOKEN,
-      domain: landed.hostname,
-      path: "/",
-      httpOnly: true,
-      sameSite: "Lax",
-    },
-  ]);
+  await setWorkspaceAccessCookie(page, page.url());
   await page.reload();
 }
