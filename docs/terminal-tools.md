@@ -321,13 +321,26 @@ terminal execution in non-Windows production builds.
 
 ## Project file tools
 
-Wherever `runTerminalCommand` is offered, two file tools come with it, under the
-same granted folder and the conversation's approval rule; they add no permission of
-their own and appear in template tool lists through the terminal tool.
+Project file tools use the conversation's granted workspace. Assistant templates
+can enable **Read project file** to browse, search, and read, and **Edit project
+file** to write under the conversation's approval rule. Terminal commands have
+their own selection. Older templates and conversation snapshots keep the file
+tools they previously received through the terminal selection.
 
+- `listProjectDirectory` lists one directory level and labels files, directories,
+  and links. Continue with `nextOffset` and the directory `version`. Restart at
+  the first page if the directory changes.
+- `searchProjectFiles` finds files by basename (`*` and `?`), extension, or
+  case-sensitive literal text. Results give workspace-relative paths, and text
+  matches include a line, UTF-16 column, snippet, and file hash. Searches skip
+  links and common generated directories such as `node_modules` and `.next`.
+  A truncated or incomplete search can omit other matches.
 - `readProjectFile` reads a UTF-8 text file by 1-based line range (default 400,
   at most 2,000 lines and 64 KiB per call, continuing at `nextLine`). It returns
   numbered lines, the line-ending style, BOM and a 16-hex-digit content hash.
+  Pass `startLine` and `startColumn` to open one line at a search match or resume
+  at its `nextColumn`. Supply `expectedHash` to keep the continuation on the
+  same version. Empty files and positions outside the file are reported separately.
 - `editProjectFile` replaces exact text or writes a whole file. The model passes
   the hash from its read as `expectedHash` (omitted only to create a file whose
   parent folder exists). Every `oldText` is located in the file as read and must
@@ -349,7 +362,7 @@ serialized per file. If a workspace edit is saved and its previous version or
 undo record could not be stored, the edited-files card explains which recovery
 step failed.
 
-Paths are relative to the folder. Dot-named configuration such as `.github` and
+Paths may be relative to the workspace or absolute within it. Dot-named configuration such as `.github` and
 `.gitignore` is available; `.git` internals, `.env` files other than
 example/sample/template/dist variants, SSH/cloud credential folders, `.npmrc`,
 `.netrc` and key or certificate files are refused, including through links.

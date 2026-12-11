@@ -79,7 +79,7 @@ async function editPlan(input: EditInput, chatId: string, target: Target) {
     throw changedEdit(externalEditSource(target.absolute), "server.editRecovery.externalReadStale");
   }
   if (!(target.mode & 0o222)) throw locked();
-  const plan = await planProjectTextEdit(input, asTextTarget(target));
+  const plan = await planProjectTextEdit(input, asTextTarget(target), externalEditSource(target.absolute));
   if ((await externalFileTarget(input.path)).identity !== target.identity) throw externalEditChanged(target.absolute);
   return plan;
 }
@@ -113,7 +113,7 @@ type ReadOwner = { chatId: string; runId: string; toolCallId: string };
 export async function readApprovedExternalFile(input: ReadInput, owner: ReadOwner, signal?: AbortSignal) {
   const target = await targetFor(owner.chatId, input.path);
   requireBinding(target, input.binding);
-  const result = await readProjectText(asTextTarget(target), input, signal);
+  const result = await readProjectText(asTextTarget(target), input, signal, externalEditSource(target.absolute));
   requireBinding(await targetFor(owner.chatId, input.path), input.binding);
   return { path: target.absolute, hash: result.hash, fileProof: proof(target, result.hash),
     readRunId: owner.runId, readCallId: owner.toolCallId, lines: result.lines, totalLines: result.totalLines, nextLine: result.nextLine, startLine: result.startLine };

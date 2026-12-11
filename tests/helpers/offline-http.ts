@@ -273,6 +273,25 @@ if (process.env.RIA_HTTP_FIXTURE === "1") {
           }
           content = results.at(-1)?.fileChanges ? "External file updated." : "External file was not updated.";
         }
+        if (prompt.includes("OFFLINE_PROJECT_BROWSE")) {
+          if (body.tools?.some(tool => tool.function?.name === "runTerminalCommand")) throw new Error("The workspace file template offered a terminal command");
+          const grantId = /GRANT_ID=([\w-]+)/.exec(prompt)?.[1];
+          const results = sinceRequest.filter(message => message.role === "tool").map(message => JSON.parse(message.content));
+          const hit = results[1]?.matches?.[0];
+          const steps = [
+            { name: "listProjectDirectory", input: { grantId } },
+            { name: "searchProjectFiles", input: { grantId, namePattern: results[0]?.entries?.find((item: { name: string }) => item.name === "README.md")?.name, literal: "# 旧标题" } },
+            { name: "readProjectFile", input: { grantId, path: hit?.path, startLine: hit?.line, startColumn: hit?.column, expectedHash: hit?.hash } },
+            { name: "editProjectFile", input: { grantId, path: hit?.path, expectedHash: results[2]?.hash, edits: [{ oldText: results[2]?.lines?.[0]?.text, newText: "# 新标题" }] } },
+          ];
+          const step = steps[results.length];
+          if (step) {
+            if (!body.tools?.some(tool => tool.function?.name === step.name)) throw new Error(`${step.name} was not offered to the fixture model`);
+            const call = { index: 0, id: `project-browse-${results.length}`, type: "function", function: { name: step.name, arguments: JSON.stringify(step.input) } };
+            return `data: ${JSON.stringify({ ...base, choices: [{ index: 0, delta: { role: "assistant", tool_calls: [call] }, finish_reason: "tool_calls" }] })}\n\ndata: [DONE]\n\n`;
+          }
+          content = "已更新工作区文件。";
+        }
         // Read README.md, then propose an exact edit bound to the hash that read returned.
         const editResults = body.messages.filter(message => message.role === "tool");
         if (prompt.includes("OFFLINE_PROJECT_EDIT") && editResults.length < 2) {

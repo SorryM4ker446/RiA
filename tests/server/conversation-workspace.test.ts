@@ -160,8 +160,8 @@ test("a conversation chooses one authorized folder, can switch or clear it, and 
 test("folder tools see only the conversation's workspace and refuse other folders, including after a switch", async () => {
   const chosen = await folder(), other = await folder();
   const chat = await db.chat.create({ data: { title: "Scoped tools", workspaceGrantId: chosen.id } });
-  const tools = await createChatToolSet({ toolIds: ["runTerminalCommand"], chatId: chat.id });
-  for (const id of ["runTerminalCommand", "readProjectFile", "editProjectFile"]) {
+  const tools = await createChatToolSet({ toolIds: ["runTerminalCommand", "readProjectFile", "editProjectFile"], chatId: chat.id });
+  for (const id of ["runTerminalCommand", "listProjectDirectory", "searchProjectFiles", "readProjectFile", "editProjectFile"]) {
     const description = String(tools[id].description);
     assert.ok(description.includes(chosen.id), id);
     assert.ok(!description.includes(other.id), `${id} must not advertise another granted folder`);
@@ -175,10 +175,12 @@ test("folder tools see only the conversation's workspace and refuse other folder
   assert.equal(await needsApproval({ grantId: other.id, command: echo }, {} as never), false);
   await assert.rejects(tools.runTerminalCommand.execute!(await bindTerminalApproval({ grantId: other.id, command: echo }), {} as never), /不是当前会话的工作区/);
   await assert.rejects(tools.readProjectFile.execute!({ grantId: other.id, path: "a.txt" }, {} as never), /不是当前会话的工作区/);
+  await assert.rejects(tools.searchProjectFiles.execute!({ grantId: other.id, literal: "fixture" }, {} as never), /不是当前会话的工作区/);
   // An approval given before the user switched workspaces cannot run in the old folder.
   const approved = await bindTerminalApproval({ grantId: chosen.id, command: echo });
   await db.chat.update({ where: { id: chat.id }, data: { workspaceGrantId: other.id } });
   await assert.rejects(tools.runTerminalCommand.execute!(approved, {} as never), /不是当前会话的工作区/);
+  await assert.rejects(tools.listProjectDirectory.execute!({ grantId: chosen.id }, {} as never), /不是当前会话的工作区/);
   const switched = await createChatToolSet({ toolIds: ["runTerminalCommand"], chatId: chat.id });
   assert.ok(String(switched.runTerminalCommand.description).includes(other.id));
   assert.equal((await switched.runTerminalCommand.execute!(await bindTerminalApproval({ grantId: other.id, command: echo }), {} as never) as { status: string }).status, "completed");

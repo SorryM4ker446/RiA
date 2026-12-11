@@ -19,6 +19,7 @@ import { ApiError } from "@/lib/server/api-error";
 import { setupServerProxy } from "@/lib/server/proxy";
 import { listPublicToolCatalog } from "@/tools/catalog";
 import { templateAllowsTool } from "@/tools/template-access";
+import { TERMINAL_FOLDER_TOOLS } from "@/tools/terminal-companions";
 import { formatAssistantInstructions } from "@/lib/assistants/schema";
 import { formatPluginSkills } from "@/lib/plugins/store";
 import { conversationCollections } from "@/lib/conversations/document-scope";
@@ -107,7 +108,8 @@ export async function answerChatRequest(input: ChatRequest, signal: AbortSignal,
     + skillsPrompt;
   // Which folder this conversation works in is restated on every request, so
   // a switch made between turns is what the model acts on next.
-  const workspace = toolsEnabled && (!input.assistant || input.assistant.tools.includes("runTerminalCommand"))
+  const allowedTools = input.assistant?.tools;
+  const workspace = toolsEnabled && (!allowedTools || [...TERMINAL_FOLDER_TOOLS].some(id => templateAllowsTool(allowedTools, id)))
     ? formatWorkspaceContext(selectedWorkspace, selectedWorkspace !== null || await db.directoryGrant.count({ where: { revokedAt: null } }) > 0)
     : "";
   // Whether the summary and the messages sent leave nothing out between them. A

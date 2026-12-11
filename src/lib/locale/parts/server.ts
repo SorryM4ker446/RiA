@@ -17,6 +17,8 @@
  * that merely closes a fixed phrase stays inside that phrase's key.
  */
 export const serverMessages = {
+  "server.projectBrowse.directoryChanged": "目录内容或位置已变化，请从第一页重新列出目录。",
+  "server.projectBrowse.fileChanged": "文件在读取期间发生了变化。",
   "server.externalFile.unavailable": "无法访问此文件。请选择一个可用的本机文件。",
   "server.externalFile.changed": "文件或工作区授权已变化。请拒绝原请求，重新读取并检查差异。",
   "server.localContent.notFound": "找不到该文件，请检查本地路径。",
@@ -327,6 +329,7 @@ export const serverMessages = {
   "server.skills.hashMismatch": "技能快照的内容校验不一致。",
   "server.tasks.notFound": "找不到这个任务。",
   "server.request.invalidBody": "请求内容无效。",
+  "server.assistants.legacyToolLimit": "旧版模板最多可选 {max} 个工具。",
   "server.record.duplicate": "已存在相同标识的记录。",
   "server.record.notFound": "找不到这条记录。",
   "server.database.busy": "数据库正忙，请稍后重试。",

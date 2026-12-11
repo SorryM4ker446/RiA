@@ -1,5 +1,6 @@
 import assert from "node:assert/strict";
-import { chmodSync, mkdirSync, mkdtempSync, readFileSync, realpathSync, rmSync, writeFileSync } from "node:fs";
+import { chmodSync, mkdirSync, mkdtempSync, readFileSync, realpathSync, rmSync, symlinkSync, writeFileSync, type BigIntStats } from "node:fs";
+import { open } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import path from "node:path";
 import { after, beforeEach, test } from "node:test";
@@ -10,6 +11,9 @@ const cleanup = createTestDatabase();
 const { db } = await import("@/db");
 const { createGrant, listGrants, revokeGrant } = await import("@/lib/local-files/grants");
 const { readProjectFile, bindProjectEdit, applyProjectEdit, editProjectFileInputSchema } = await import("@/lib/project-files/service");
+const { listProjectDirectory, listProjectDirectoryInput, searchProjectFiles, searchProjectFilesInput } = await import("@/lib/project-files/discovery");
+const { LOCAL_FILE_LIMITS } = await import("@/lib/local-files/limits");
+const { readEvidence } = await import("@/lib/chat/tool-read-evidence");
 const { applyEdits, unifiedDiff } = await import("@/lib/project-files/edits");
 const { contentHash } = await import("@/lib/project-files/text");
 const { createChatToolSet } = await import("@/tools/catalog");
@@ -55,6 +59,99 @@ test("reads return numbered line ranges with the hash, line endings and BOM of t
   assert.equal(page.hash, hashOf(path.join(root, "notes.ts")));
   const end = await readProjectFile({ grantId: grant.id, path: "notes.ts", startLine: 9, lineCount: 400 });
   assert.equal(end.nextLine, null); assert.equal(end.lines.length, 2);
+});
+
+test("workspace directory pages keep their version and reject changed, protected, or outside targets", async () => {
+  const { root, grant } = await folder();
+  const outside = await folder();
+  const sub = path.join(root, "资源 目录");
+  mkdirSync(sub);
+  mkdirSync(path.join(root, ".git"));
+  writeFileSync(path.join(root, ".env"), "PRIVATE=test");
+  writeFileSync(path.join(root, ".env.example"), "PRIVATE=");
+  writeFileSync(path.join(outside.root, "outside.txt"), "outside");
+  symlinkSync(outside.root, path.join(root, "linked"), process.platform === "win32" ? "junction" : "dir");
+  const list = (input: Partial<Parameters<typeof listProjectDirectory>[0]> = {}) => listProjectDirectory(listProjectDirectoryInput.parse({ grantId: grant.id, ...input }));
+  const first = await list({ directory: root, limit: 1 });
+  assert.equal(first.nextOffset, 1);
+  assert.equal(first.entries[0].name, ".env.example");
+  const more = await list({ offset: first.nextOffset!, expectedVersion: first.version });
+  assert.deepEqual([...first.entries, ...more.entries].map(entry => entry.name).sort(), [".env.example", "linked", "资源 目录"]);
+  assert.equal(more.nextOffset, null);
+  assert.deepEqual((await list({ directory: sub })).entries, []);
+  await assert.rejects(() => list({ directory: ".git" }), { reason: "sensitive" });
+  await assert.rejects(() => list({ directory: "linked" }), { reason: "symlink-escape" });
+  await assert.rejects(() => list({ directory: outside.root }), { reason: "outside-grant" });
+  await assert.rejects(() => list({ directory: `${root}/资源 目录/../.git` }), { reason: "traversal" });
+  writeFileSync(path.join(root, "new.txt"), "another entry");
+  await assert.rejects(() => list({ offset: first.nextOffset!, expectedVersion: first.version }), { code: "CONFLICT" });
+});
+
+test("search locates duplicate names and exact columns, reports limits, and uses the same version for reading and editing", async () => {
+  const { root, grant } = await folder();
+  const other = await folder();
+  const sub = path.join(root, "代码 文件"), sibling = path.join(root, "测试");
+  mkdirSync(sub); mkdirSync(sibling); mkdirSync(path.join(root, "node_modules"));
+  const file = path.join(sub, "配置.json");
+  const prefix = "x".repeat(1998) + "😀" + "中".repeat(900);
+  const literal = "TARGET + [.]";
+  writeFileSync(file, `"${prefix}${literal}"\n`);
+  writeFileSync(path.join(sibling, "配置.json"), "test\n");
+  writeFileSync(path.join(root, "node_modules", "ignored.json"), literal);
+  writeFileSync(path.join(root, ".env"), literal);
+  writeFileSync(path.join(other.root, "escape.json"), literal);
+  writeFileSync(path.join(root, "empty.txt"), "");
+  symlinkSync(other.root, path.join(root, "escape"), process.platform === "win32" ? "junction" : "dir");
+  const search = (input: Omit<Partial<Parameters<typeof searchProjectFiles>[0]>, "grantId">, signal?: AbortSignal) =>
+    searchProjectFiles(searchProjectFilesInput.parse({ grantId: grant.id, ...input }), { signal });
+  assert.deepEqual((await search({ namePattern: "配?.json" })).matches.map(hit => hit.path).sort(), ["代码 文件/配置.json", "测试/配置.json"]);
+  assert.equal((await search({ namePattern: "*.json", limit: 1 })).status, "truncated");
+  assert.equal((await search({ directory: sibling, literal })).status, "not-found");
+  const { matches: [hit], status } = await search({ literal, extensions: [".json"] });
+  assert.equal(status, "found");
+  assert.equal(hit.path, "代码 文件/配置.json");
+  assert.equal(hit.line, 1); assert.equal(hit.column, prefix.length + 2);
+  assert.match(hit.snippet!, /TARGET \+ \[\.\]/);
+  const read = (startColumn?: number, expectedHash?: string) => readProjectFile({ grantId: grant.id, path: file, startLine: 1, lineCount: 10, startColumn, expectedHash });
+  const start = await read();
+  assert.equal(start.lines[0].text, `"${"x".repeat(1998)}`);
+  assert.equal(start.lines[0].nextColumn, 2000);
+  assert.ok((await read(start.lines[0].nextColumn, start.hash)).lines[0].text.startsWith("😀"));
+  const tail = await read(hit.column, hit.hash);
+  assert.equal(tail.lines[0].text, `${literal}"`);
+  assert.notEqual(readEvidence("readProjectFile", tail)?.key, readEvidence("readProjectFile", start)?.key);
+  assert.equal((await read(9999)).status, "out-of-range");
+  assert.equal((await readProjectFile({ grantId: grant.id, path: "empty.txt", startLine: 1, lineCount: 2 })).status, "empty");
+  const bound = await bindProjectEdit({ grantId: grant.id, path: file, expectedHash: hit.hash, edits: [{ oldText: literal, newText: "FOUND" }] });
+  assert.equal((await applyProjectEdit(bound)).path, hit.path);
+  await assert.rejects(() => read(hit.column, hit.hash), { code: "CONFLICT" });
+  await assert.rejects(() => search({ literal }, AbortSignal.abort()), { name: "AbortError" });
+  await revokeGrant(grant.id);
+  await assert.rejects(() => search({ literal }), { code: "FORBIDDEN" });
+});
+
+test("a search charges the byte budget even if files change during their reads", async t => {
+  const { root, grant } = await folder();
+  const bytes = Buffer.alloc(LOCAL_FILE_LIMITS.fileBytes, 46);
+  for (let index = 0; index < 5; index++) writeFileSync(path.join(root, `${index}.txt`), bytes);
+
+  const sample = await open(path.join(root, "0.txt"), "r");
+  const fileHandles = Object.getPrototypeOf(sample) as typeof sample;
+  const realStat = fileHandles.stat;
+  await sample.close();
+  const measured = new WeakSet<typeof sample>();
+  t.mock.method(fileHandles, "stat", async function(this: typeof sample, options: { bigint: true }) {
+    const stats = await realStat.call(this, options) as BigIntStats;
+    // Model a write that lands after open and before verification of the read.
+    if (measured.has(this)) stats.ctimeNs += 1n;
+    measured.add(this);
+    return stats;
+  });
+
+  const search = await searchProjectFiles(searchProjectFilesInput.parse({ grantId: grant.id, literal: "missing marker" }));
+  assert.equal(search.status, "truncated");
+  assert.equal(search.unavailable, 4);
+  assert.deepEqual(search.matches, []);
 });
 
 test("project paths allow configuration dot-files but refuse internals, credentials, escapes and non-text files", async () => {
@@ -288,7 +385,12 @@ test("diff hunks follow the replaced regions, including joined lines and appends
 test("edit tools come with a granted folder, ask only under the ask rule, and feed summaries and history", async () => {
   const { root, grant } = await folder();
   const chat = await db.chat.create({ data: { title: "Workspace", workspaceGrantId: grant.id } });
-  const tools = await createChatToolSet({ toolIds: ["runTerminalCommand"], chatId: chat.id });
+  const tools = await createChatToolSet({ toolIds: ["readProjectFile", "editProjectFile"], chatId: chat.id });
+  const readOnly = await createChatToolSet({ toolIds: ["readProjectFile"], chatId: chat.id });
+  assert.ok(["listProjectDirectory", "searchProjectFiles", "readProjectFile"].every(id => id in readOnly));
+  assert.ok(!("editProjectFile" in readOnly) && !("runTerminalCommand" in readOnly));
+  const commandOnly = await createChatToolSet({ toolIds: ["runTerminalCommand"], chatId: chat.id });
+  assert.ok(!("editProjectFile" in commandOnly) && !("readProjectFile" in commandOnly));
   assert.ok("readProjectFile" in tools && "editProjectFile" in tools);
   assert.match(String(tools.editProjectFile.description), new RegExp(grant.id));
   assert.ok(!("editProjectFile" in await createChatToolSet({ toolIds: ["searchKnowledge"] })));
@@ -313,7 +415,7 @@ test("edit approvals revalidate to the identical input and cannot be altered or 
   const { root, grant } = await folder();
   writeFileSync(path.join(root, "a.txt"), "one\n");
   const chat = await db.chat.create({ data: { title: "Edit approval", workspaceGrantId: grant.id } });
-  const tools = await createChatToolSet({ toolIds: ["runTerminalCommand"], chatId: chat.id });
+  const tools = await createChatToolSet({ toolIds: ["readProjectFile", "editProjectFile"], chatId: chat.id });
   const schema = asSchema(tools.editProjectFile.inputSchema);
   const proposed = await schema.validate!({ grantId: grant.id, path: "a.txt", expectedHash: hashOf(path.join(root, "a.txt")), edits: [{ oldText: "one", newText: "two" }] });
   assert.equal(proposed.success, true);

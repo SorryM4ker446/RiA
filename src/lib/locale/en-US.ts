@@ -2,6 +2,12 @@ import type { MessageKey } from "./zh-CN";
 
 /** English interface copy. Keys and placeholders match the Chinese catalog. */
 export const enUS = {
+  "server.projectBrowse.directoryChanged": "The directory contents or location changed. List the directory again from the first page.",
+  "server.projectBrowse.fileChanged": "The file changed while it was being read.",
+  "tools.listProjectDirectory.name": "Browse project directory",
+  "tools.listProjectDirectory.description": "Lists one directory in the authorized workspace a page at a time.",
+  "tools.searchProjectFiles.name": "Search project files",
+  "tools.searchProjectFiles.description": "Finds workspace files by name, type, or literal text.",
   "tools.findExternalProjectFiles.description": "Find a file by name in common local folders.",
   "tools.readExternalProjectFile.description": "Request approval to read a specific local text file, image, or document.",
   "tools.editExternalProjectFile.description": "Show changes to a text file outside the workspace and write them after approval.",
@@ -1488,6 +1494,7 @@ export const enUS = {
   "server.skills.hashMismatch": "The skill snapshot's content hash does not match.",
   "server.tasks.notFound": "Task not found.",
   "server.request.invalidBody": "Invalid request body.",
+  "server.assistants.legacyToolLimit": "Legacy templates may select up to {max} tools.",
   "server.record.duplicate": "A record with this identifier already exists.",
   "server.record.notFound": "Record not found.",
   "server.database.busy": "The database is busy. Try again later.",
@@ -2532,7 +2539,7 @@ export const enUS = {
   "ui.tools.skill.name": "Read plugin skill",
   "ui.tools.terminalLog.name": "Read terminal log",
   "ui.tools.projectFileRead.name": "Read project file",
-  "ui.tools.projectFileRead.description": "Reads text files, images, and documents in the workspace.",
+  "ui.tools.projectFileRead.description": "Browse and search the workspace, and read text, images, and documents.",
   "ui.tools.projectFileEdit.name": "Edit project file",
   "ui.tools.projectFileEdit.description": "Edits or creates files precisely, and can show you the changes first.",
   "ui.tools.terminalLog.description": "Looks back through the full log when a command printed too much.",

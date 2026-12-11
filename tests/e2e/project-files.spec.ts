@@ -22,19 +22,23 @@ const test = base.extend<{ app: App }>({ app: async ({}, provide) => {
   }
 } });
 
-async function propose(page: Page, app: App) {
+async function propose(page: Page, app: App, browse = false) {
   writeFileSync(join(app.folder, "README.md"), "# 旧标题\n\n正文保持不变。\n");
   await openWorkspace(page, app.origin);
   await configureOfflineModels(page, { chat: "anthropic/claude-opus-4.6" });
   const grant = (await browserApi(page, "/api/directory-grants", "POST", { path: app.folder })).body.data;
-  const chat = (await browserApi(page, "/api/conversations", "POST", { title: "文件编辑" })).body.data;
+  const assistantTemplateId = browse ? (await browserApi(page, "/api/assistants", "POST", {
+    name: "文件助理", instructions: "只使用已启用的文件工具。", tools: ["readProjectFile", "editProjectFile"], workspaceFileToolsExplicit: true,
+  })).body.data?.id : undefined;
+  if (browse) expect(assistantTemplateId).toBeTruthy();
+  const chat = (await browserApi(page, "/api/conversations", "POST", { title: "文件编辑", assistantTemplateId })).body.data;
   // A new conversation asks before each edit, so the edit waits for approval.
   expect(chat.approvalRule).toBe("ask");
   // File edits act only in the folder chosen as this conversation's workspace.
   expect((await browserApi(page, `/api/conversations/${chat.id}`, "PATCH", { workspaceGrantId: grant.id })).status).toBe(200);
   await page.evaluate(id => localStorage.setItem("chat:last-active-id", id), chat.id);
   await page.goto(`${app.origin}/chat?conversationId=${chat.id}`);
-  await page.getByPlaceholder(/输入你的问题/).fill(`OFFLINE_PROJECT_EDIT GRANT_ID=${grant.id}`);
+  await page.getByPlaceholder(/输入你的问题/).fill(`${browse ? "OFFLINE_PROJECT_BROWSE" : "OFFLINE_PROJECT_EDIT"} GRANT_ID=${grant.id}`);
   await page.getByRole("button", { name: "发送", exact: true }).click();
   const card = page.getByRole("region", { name: "操作审批", exact: true });
   await expect(card.getByRole("button", { name: "批准", exact: true })).toBeEnabled();
@@ -58,10 +62,13 @@ async function storedEdits(page: Page, chatId: string) {
     .filter(tool => tool.toolName === "editProjectFile");
 }
 
-test("an exact edit shows its diff for approval, writes once when approved and is summarized under the reply", async ({ page, app }) => {
+test("workspace tools browse, search, read, approve and undo an edit without offering a terminal", async ({ page, app }) => {
   const errors: string[] = []; page.on("pageerror", error => errors.push(error.message));
   await page.setViewportSize({ width: 1440, height: 960 });
-  const { chat, card } = await propose(page, app);
+  const { chat, card } = await propose(page, app, true);
+  await expect.poll(async () => (await browserData(page, `/api/conversations/${chat.id}/messages`)).flatMap(row => row.role === "assistant"
+    ? (decodePersistedAssistantToolMessage(row.content)?.tools ?? []).map(tool => tool.toolName) : []))
+    .toEqual(["listProjectDirectory", "searchProjectFiles", "readProjectFile", "editProjectFile"]);
   await page.screenshot({ path: join(tmpdir(), "ria-edit-approval-desktop.png"), animations: "disabled" });
   await page.setViewportSize({ width: 390, height: 844 });
   await expect(card).toBeVisible();
@@ -84,6 +91,11 @@ test("an exact edit shows its diff for approval, writes once when approved and i
   await record.getByText(/编辑项目文件/).first().click();
   await expect(record.locator('[data-diff-line="added"]').first()).toHaveText("+# 新标题");
   expect(readFileSync(join(app.folder, "README.md"), "utf8")).toBe("# 新标题\n\n正文保持不变。\n");
+  await record.getByRole("button", { name: "关闭", exact: true }).click();
+  const files = page.getByRole("region", { name: "最近编辑的文件", exact: true });
+  await files.getByRole("button", { name: "README.md 的更多操作", exact: true }).click();
+  await page.getByRole("menuitem", { name: "撤销此文件", exact: true }).click();
+  await expect.poll(() => readFileSync(join(app.folder, "README.md"), "utf8")).toBe("# 旧标题\n\n正文保持不变。\n");
   expect(errors).toEqual([]);
 });
 

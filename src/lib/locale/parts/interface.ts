@@ -936,7 +936,7 @@ export const interfaceMessages = {
   "ui.tools.skill.name": "读取插件技能",
   "ui.tools.terminalLog.name": "读取终端日志",
   "ui.tools.projectFileRead.name": "读取项目文件",
-  "ui.tools.projectFileRead.description": "读取工作区里的文本、图片和文档。",
+  "ui.tools.projectFileRead.description": "浏览和搜索工作区，读取文本、图片和文档。",
   "ui.tools.projectFileEdit.name": "编辑项目文件",
   "ui.tools.projectFileEdit.description": "精确修改或新建文件，改动可以先给你过目。",
   "ui.tools.terminalLog.description": "命令输出太长时，回头翻完整日志。",

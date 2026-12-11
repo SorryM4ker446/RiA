@@ -1,8 +1,8 @@
-import { chmod, open, readFile, stat, writeFile } from "node:fs/promises";
+import { chmod, open, stat, writeFile } from "node:fs/promises";
 import { z } from "zod";
 import { withFileWriteLock } from "@/lib/local-files/file-writes";
 import { LOCAL_FILE_LIMITS, LocalFileRefused } from "@/lib/local-files/limits";
-import { resolveProjectFile } from "@/lib/local-files/safe-path";
+import { fileVersionIdentity, resolveProjectFile } from "@/lib/local-files/safe-path";
 import { ApiError } from "@/lib/server/api-error";
 import { terminalGrant } from "@/lib/terminal/runtime";
 import { prepareEditCheckpoint } from "@/lib/checkpoints/record";
@@ -10,7 +10,7 @@ import { commitFile, type CommitResult } from "@/lib/checkpoints/commit";
 import { sha256 } from "@/lib/checkpoints/store";
 import { applyEdits, changedEdit, editConflict, replacementRegion, unifiedDiff, type EditSource, type Region } from "./edits";
 import { contentHash, decodeProjectText, encodeProjectText, lineCount, toWorking, type ProjectText } from "./text";
-import { externalFileTarget, fileVersionIdentity } from "./external-target";
+import { externalFileTarget } from "./external-target";
 import { t } from "@/lib/locale";
 import { checkDocumentRead, documentReadFields, localFileContentKind, readLocalFileContent, type LocalFileImages } from "./content";
 
@@ -34,12 +34,12 @@ export const PROJECT_FILE_LIMITS = {
 } as const;
 
 const hashSchema = z.string().regex(/^[0-9a-f]{16}$/);
-const grantIdSchema = z.string().min(1).max(200).describe("ID of a terminal-enabled folder.");
-const pathSchema = z.string().min(1).max(2000).describe("File path relative to the folder, using / separators.");
+export const projectGrantId = z.string().min(1).max(200).describe("ID of the conversation's granted workspace.");
+export const projectPath = z.string().min(1).max(2000).describe("Path relative to the workspace, or an absolute path inside it.");
 
 export const readProjectFileInputSchema = z.strictObject({
-  grantId: grantIdSchema,
-  path: pathSchema,
+  grantId: projectGrantId,
+  path: projectPath,
   startLine: z.number().int().min(1).default(1).describe("First 1-based line to return."),
   lineCount: z.number().int().min(1).max(PROJECT_FILE_LIMITS.readLines).default(PROJECT_FILE_LIMITS.defaultLines),
 });
@@ -55,8 +55,8 @@ export const projectEditBindingSchema = z.strictObject({
 export type ProjectEditBinding = z.infer<typeof projectEditBindingSchema>;
 
 export const editProjectFileFields = z.strictObject({
-  grantId: grantIdSchema,
-  path: pathSchema,
+  grantId: projectGrantId,
+  path: projectPath,
   expectedHash: hashSchema.optional().describe("Hash returned by readProjectFile for this file. Required when the file exists; omit to create a new file."),
   edits: z.array(z.strictObject({
     oldText: z.string().min(1).describe("Exact text to replace, copied from the file including indentation and line breaks."),
@@ -77,8 +77,8 @@ async function projectGrant(grantId: string) {
   return terminalGrant(grantId);
 }
 
-export async function readBoundVersion(absolutePath: string, identity: string, signal?: AbortSignal) {
-  const changed = () => refuse(t("server.externalFile.changed"));
+export async function readBoundVersion(absolutePath: string, identity: string, signal?: AbortSignal,
+  changed = () => refuse(t("server.externalFile.changed"))) {
   signal?.throwIfAborted();
   const file = await open(absolutePath, "r").catch(() => { throw changed(); });
   try {
@@ -96,13 +96,9 @@ export async function readBoundVersion(absolutePath: string, identity: string, s
   } finally { await file.close(); }
 }
 
-async function readCurrent(absolutePath: string, expectedIdentity?: string) {
-  const bytes = await (expectedIdentity ? readBoundVersion(absolutePath, expectedIdentity) : readFile(absolutePath)).catch((error: NodeJS.ErrnoException) => {
-    if (error.code === "ENOENT") return null;
-    throw error;
-  });
-  if (!bytes) return null;
-  if (bytes.byteLength > LOCAL_FILE_LIMITS.fileBytes) throw new LocalFileRefused("too-large", "This file is larger than the limit for file tools; use the terminal.");
+async function readCurrent(absolutePath: string, expectedIdentity?: string, signal?: AbortSignal, changed?: () => ApiError) {
+  if (!expectedIdentity) return null;
+  const bytes = await readBoundVersion(absolutePath, expectedIdentity, signal, changed);
   return { bytes, hash: contentHash(bytes), file: decodeProjectText(bytes) };
 }
 
@@ -114,19 +110,34 @@ export async function projectFileModifiedAt(input: { grantId: string; path: stri
   return (await stat(target.absolutePath)).mtimeMs;
 }
 
-export async function readProjectFile(input: ReadProjectFileInput, signal?: AbortSignal) {
+export async function readProjectFile(input: ReadProjectFileInput & TextColumns, signal?: AbortSignal, verifyWorkspace?: () => Promise<void>) {
   const grant = await projectGrant(input.grantId);
   const target = await resolveProjectFile(grant, input.path, "read");
-  return { grantId: grant.id, ...await readProjectText(target, input, signal) };
+  const output = await readProjectText(target, input, signal);
+  await verifyWorkspace?.();
+  await recheckProjectGrant(grant);
+  signal?.throwIfAborted();
+  return { grantId: grant.id, ...output };
 }
 
-export const readProjectFileToolInput = readProjectFileInputSchema.extend(documentReadFields);
+export async function recheckProjectGrant(grant: Awaited<ReturnType<typeof terminalGrant>>) {
+  const current = await terminalGrant(grant.id);
+  if (current.realPath !== grant.realPath || current.updatedAt.getTime() !== grant.updatedAt.getTime()) throw refuse(t("server.terminal.folderChanged"));
+}
+
+const textColumnFields = {
+  startColumn: z.number().int().min(1).max(LOCAL_FILE_LIMITS.fileBytes + 1).optional().describe("Read only startLine from this 1-based UTF-16 column. Use a search result column or a line's nextColumn."),
+  expectedHash: hashSchema.optional().describe("Hash from the search or previous read. Refuses if the file changed."),
+};
+type TextColumns = { startColumn?: number; expectedHash?: string };
+export const readProjectFileToolInput = readProjectFileInputSchema.extend({ ...documentReadFields, ...textColumnFields });
 
 export async function readProjectFileForChat(input: z.infer<typeof readProjectFileToolInput>, images?: LocalFileImages,
   verifyWorkspace?: () => Promise<void>, signal?: AbortSignal) {
   const format = localFileContentKind(input.path);
   checkDocumentRead(format, input);
-  if (!format) return readProjectFile(input, signal);
+  if (!format) return readProjectFile(input, signal, verifyWorkspace);
+  if (input.startColumn !== undefined || input.expectedHash !== undefined) throw invalid(t("server.localContent.invalidRange"));
   const grant = await projectGrant(input.grantId);
   const resolve = async () => {
     await verifyWorkspace?.();
@@ -149,25 +160,40 @@ export async function readProjectFileForChat(input: z.infer<typeof readProjectFi
   return { grantId: grant.id, ...output };
 }
 
-export async function readProjectText(target: Pick<Awaited<ReturnType<typeof resolveProjectFile>>, "absolutePath" | "relativePath"> & { expectedIdentity?: string },
-  input: Pick<ReadProjectFileInput, "startLine" | "lineCount">, signal?: AbortSignal) {
+export async function readProjectText(target: Pick<Awaited<ReturnType<typeof resolveProjectFile>>, "absolutePath" | "relativePath" | "expectedIdentity">,
+  input: Pick<ReadProjectFileInput, "startLine" | "lineCount"> & TextColumns, signal?: AbortSignal,
+  source: EditSource = { path: target.relativePath, readTool: "readProjectFile" }) {
   signal?.throwIfAborted();
-  const current = await readCurrent(target.absolutePath, target.expectedIdentity);
+  const current = await readCurrent(target.absolutePath, target.expectedIdentity, signal, () => changedEdit(source, "server.projectBrowse.fileChanged"));
   if (!current) throw new LocalFileRefused("not-found", "That file does not exist.");
-  const all = current.file.text.split("\n");
-  const totalLines = lineCount(current.file.text);
-  const lines: { line: number; text: string; truncated?: true }[] = [];
+  if (input.expectedHash && input.expectedHash !== current.hash) {
+    throw changedEdit(source, "server.editConflict.versionChanged", { values: { hash: current.hash } });
+  }
+  const textContent = current.file.text;
+  const all = textContent.split("\n");
+  const totalLines = textContent ? all.length - (textContent.endsWith("\n") ? 1 : 0) : 0;
+  const lines: { line: number; text: string; truncated?: true; startColumn?: number; nextColumn?: number }[] = [];
   let bytes = 0, nextLine: number | null = null;
+  const column = input.startColumn === undefined ? 0 : input.startColumn - 1;
   for (let index = input.startLine - 1; index < totalLines; index++) {
+    if (input.startColumn !== undefined && lines.length) break;
     if (lines.length >= input.lineCount) { nextLine = index + 1; break; }
+    signal?.throwIfAborted();
     const raw = all[index];
-    const truncated = raw.length > PROJECT_FILE_LIMITS.lineCharacters;
-    const text = truncated ? `${raw.slice(0, PROJECT_FILE_LIMITS.lineCharacters)} … [line truncated; copy oldText only from untruncated lines]` : raw;
+    if (column > raw.length || (column && column === raw.length)) break;
+    // Do not split a surrogate pair between slices.
+    const start = /[\uDC00-\uDFFF]/.test(raw.charAt(column)) ? Math.max(0, column - 1) : column;
+    let end = Math.min(raw.length, start + PROJECT_FILE_LIMITS.lineCharacters);
+    if (/[\uDC00-\uDFFF]/.test(raw.charAt(end))) end--;
+    const text = raw.slice(start, end);
     bytes += Buffer.byteLength(text) + 1;
     if (bytes > PROJECT_FILE_LIMITS.readBytes && lines.length) { nextLine = index + 1; break; }
-    lines.push({ line: index + 1, text, ...(truncated ? { truncated: true as const } : {}) });
+    lines.push({ line: index + 1, text,
+      ...(input.startColumn !== undefined || end < raw.length ? { startColumn: start + 1 } : {}),
+      ...(end < raw.length ? { truncated: true as const, nextColumn: end + 1 } : {}) });
   }
-  return { path: target.relativePath, hash: current.hash, bytes: current.bytes.byteLength, totalLines, eol: current.file.eol, bom: current.file.bom, startLine: input.startLine, lines, nextLine };
+  return { path: target.relativePath, hash: current.hash, bytes: current.bytes.byteLength, totalLines, eol: current.file.eol,
+    bom: current.file.bom, startLine: input.startLine, lines, nextLine, status: lines.length ? "ok" as const : totalLines ? "out-of-range" as const : "empty" as const };
 }
 
 type Plan = { target: Awaited<ReturnType<typeof resolveProjectFile>>; beforeHash: string | null; before: Buffer | null; after: Buffer; afterHash: string; diff: string; added: number; removed: number; created: boolean; beforeStats: { bytes: number; lines: number } | null; afterLines: number };
@@ -191,12 +217,12 @@ async function planEdit(input: EditProjectFileInput, grant: { realPath: string }
 }
 
 export async function planProjectTextEdit(input: Pick<EditProjectFileInput, "expectedHash" | "edits" | "content">,
-  target: Awaited<ReturnType<typeof resolveProjectFile>> & { expectedIdentity?: string }): Promise<Plan> {
-  const source: EditSource = target.expectedIdentity ? { path: target.absolutePath, readTool: "readExternalProjectFile" }
-    : { path: target.relativePath, readTool: "readProjectFile" };
+  target: Awaited<ReturnType<typeof resolveProjectFile>>,
+  source: EditSource = { path: target.relativePath, readTool: "readProjectFile" }): Promise<Plan> {
   const size = (input.content?.length ?? 0) + (input.edits ?? []).reduce((sum, edit) => sum + edit.oldText.length + edit.newText.length, 0);
   if (size > PROJECT_FILE_LIMITS.editCharacters) throw invalid("This edit is larger than file tools accept; split it or use the terminal.");
-  const current = await readCurrent(target.absolutePath, target.expectedIdentity);
+  const current = await readCurrent(target.absolutePath, target.expectedIdentity, undefined,
+    () => changedEdit(source, "server.editConflict.previewChanged"));
   if (current && !input.expectedHash) throw editConflict(source, "target-changed", "server.editConflict.alreadyExists");
   if (!current && input.expectedHash) throw editConflict(source, "target-changed", "server.localContent.notFound");
   if (current && input.expectedHash !== current.hash) {

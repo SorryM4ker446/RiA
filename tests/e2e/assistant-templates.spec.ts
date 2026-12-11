@@ -49,6 +49,35 @@ test("topics set without the tool that reads them say so, and the tool can be tu
   expect(body.data.config.tools).toContain("searchKnowledge");
 });
 
+test("a template can save workspace reading without enabling terminal commands or edits", async ({ page, app }) => {
+  const errors: string[] = [];
+  page.on("pageerror", error => errors.push(error.message));
+  await openWorkspace(page, app.origin);
+  await page.goto(`${app.origin}/assistants`);
+  await page.getByRole("button", { name: "新建模板", exact: true }).click();
+  await page.getByLabel("模板名称", { exact: true }).fill("工作区只读助理");
+  await page.getByLabel("助理指令", { exact: true }).fill("浏览和读取已授权目录中的文件。");
+  const read = page.getByRole("checkbox", { name: "读取项目文件", exact: true });
+  const edit = page.getByRole("checkbox", { name: "编辑项目文件", exact: true });
+  const terminal = page.getByRole("checkbox", { name: "执行终端命令", exact: true });
+  await read.check();
+  await expect(edit).not.toBeChecked();
+  await expect(terminal).not.toBeChecked();
+  const saved = page.waitForResponse(response => new URL(response.url()).pathname === "/api/assistants" && response.request().method() === "POST");
+  await page.getByRole("button", { name: "保存模板", exact: true }).click();
+  const { data } = await (await saved).json();
+  expect(data.config.tools).toEqual(["readProjectFile"]);
+  await page.reload();
+  await page.getByTestId(`assistant-template-${data.id}`).getByRole("button", { name: /更多操作/ }).click();
+  await page.getByRole("menuitem", { name: "编辑", exact: true }).click();
+  await expect(read).toBeChecked();
+  await expect(edit).not.toBeChecked();
+  await expect(terminal).not.toBeChecked();
+  expect(errors).toEqual([]);
+  await read.focus();
+  await page.screenshot({ path: test.info().outputPath("workspace-read-template.png"), animations: "disabled" });
+});
+
 test("template editing, copying and deletion preserve conversation snapshots across service restart", { tag: "@integration" }, async ({ page, app }) => {
   const errors: string[] = []; page.on("pageerror", error => errors.push(error.message));
   const consoleErrors: string[] = []; page.on("console", message => { if (message.type() === "error") consoleErrors.push(message.text()); });

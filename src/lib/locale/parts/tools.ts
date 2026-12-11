@@ -13,6 +13,10 @@
  * reorder the surrounding words.
  */
 export const toolsMessages = {
+  "tools.listProjectDirectory.name": "浏览项目目录",
+  "tools.listProjectDirectory.description": "分页列出已授权工作区中的一层目录。",
+  "tools.searchProjectFiles.name": "搜索项目文件",
+  "tools.searchProjectFiles.description": "按文件名、类型或文字内容搜索工作区。",
   "tools.findExternalProjectFiles.description": "按用户描述的名称在常用本机目录中定位文件。",
   "tools.readExternalProjectFile.description": "请求读取一个指定的本地文本、图片或文档。",
   "tools.editExternalProjectFile.description": "对一个工作区外的文本文件展示差异，并在批准后写入。",

@@ -60,7 +60,10 @@ export const summaryRecordCharacters = (inputTokens: number) => Math.min(24_000,
  * get them, so the model reads only what it needs and not the whole file again.
  */
 function fileReadExcerpt(result: Record<string, unknown>, room: number): string {
-  const lines = (result.lines as { line?: unknown; text?: unknown }[]).map(item => `${String(item.line)}: ${String(item.text)}`);
+  const lines = (result.lines as { line?: unknown; text?: unknown; startColumn?: number; nextColumn?: number }[]).map(item => {
+    const location = item.startColumn ? `${item.line}:${item.startColumn}` : String(item.line);
+    return `${location}: ${String(item.text)}${item.nextColumn ? ` [continues at column ${item.nextColumn}]` : ""}`;
+  });
   const reference = result.workspaceFolder as { path?: unknown } | undefined;
   const source = typeof reference?.path === "string"
     ? `workspaceFolder=${JSON.stringify(historyTextExcerpt(reference.path, 300))} grantId=${String(result.grantId)} ` : "";

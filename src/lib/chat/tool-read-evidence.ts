@@ -7,9 +7,11 @@ export function readEvidence(tool: string, value: unknown) {
   if (tool === "readProjectFile" && typeof item.grantId === "string" && typeof item.path === "string" && typeof item.hash === "string" && Array.isArray(item.lines) && item.lines.length) {
     const startLine = item.lines[0]?.line, endLine = item.lines.at(-1)?.line;
     if (!Number.isInteger(startLine) || !Number.isInteger(endLine)) return null;
+    const columns = item.lines.flatMap(line => Number.isInteger(line?.startColumn) && typeof line.text === "string"
+      ? [{ line: line.line, startColumn: line.startColumn, endColumn: line.startColumn + line.text.length - 1, nextColumn: line.nextColumn ?? null }] : []);
     return {
-      key: JSON.stringify([tool, item.grantId, item.path, item.hash, item.startLine, startLine, endLine, item.lines.length, item.nextLine ?? null]),
-      location: { path: item.path, hash: item.hash, startLine, endLine, nextLine: item.nextLine ?? null },
+      key: JSON.stringify([tool, item.grantId, item.path, item.hash, item.startLine, startLine, endLine, item.lines.length, item.nextLine ?? null, columns]),
+      location: { path: item.path, hash: item.hash, startLine, endLine, nextLine: item.nextLine ?? null, ...(columns.length ? { columns } : {}) },
     };
   }
   if (tool === "readDocument" && typeof item.documentId === "string" && typeof item.contentHash === "string" && typeof item.offset === "number" && Number.isInteger(item.offset) && typeof item.text === "string" && item.text.length) {

@@ -1,15 +1,13 @@
 import { createHash } from "node:crypto";
-import type { BigIntStats } from "node:fs";
 import { lstat, realpath } from "node:fs/promises";
 import path from "node:path";
-import { isBlockedLocation, isNetworkLocation, isSensitiveProjectPath, resolveGrant } from "@/lib/local-files/safe-path";
+import { fileVersionIdentity, isBlockedLocation, isNetworkLocation, isSensitiveProjectPath, resolveGrant } from "@/lib/local-files/safe-path";
 import { LOCAL_FILE_LIMITS, LocalFileRefused } from "@/lib/local-files/limits";
 import { ApiError } from "@/lib/server/api-error";
 import { t } from "@/lib/locale";
 
 export const filePathKey = (absolute: string) => process.platform === "win32" ? path.normalize(absolute).toLowerCase() : path.normalize(absolute);
 export const externalFileId = (absolute: string) => `file-${createHash("sha256").update(filePathKey(absolute)).digest("hex")}`;
-export const fileVersionIdentity = (stats: BigIntStats) => `${stats.dev}:${stats.ino}:${stats.size}:${stats.mtimeNs}:${stats.ctimeNs}`;
 
 function checkLocalFileName(name: string) {
   const normalized = name.replaceAll("\\", "/");
