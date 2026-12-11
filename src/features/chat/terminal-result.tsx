@@ -80,7 +80,7 @@ export function TerminalResult({ input, output, active }: { input: unknown; outp
       {result?.status === "running" ? <Button size="sm" variant="outline" disabled={stopping} onClick={() => void stop()}>
         {stopping ? <Spinner data-icon="inline-start" /> : <Square data-icon="inline-start" />}{t("ui.chat.terminal-result.stopCommand")}</Button> : null}
     </div>
-    <p className="break-all text-muted-foreground">{t("ui.chat.approval-dock.workingDirectory")}{proposal?.binding?.cwd ?? t("ui.chat.approval-dock.waitingForDirectoryValidation")}</p>
+    <p className="break-all text-muted-foreground">{t("ui.chat.approval-dock.workingDirectory")}{result?.cwd ?? proposal?.binding?.cwd ?? t("ui.chat.approval-dock.waitingForDirectoryValidation")}</p>
     <pre aria-label={t("ui.chat.approval-dock.powerShellCommand")} className="chat-list-scroll max-h-60 overflow-auto whitespace-pre-wrap break-words rounded-md border bg-background p-3 font-mono text-xs"><CommandText command={proposal?.command} /></pre>
     {result ? <>
       <pre aria-label={t("ui.chat.terminal-result.terminalOutput")} aria-live="off" className="chat-list-scroll max-h-80 overflow-auto whitespace-pre-wrap break-words rounded-md border bg-background p-3 font-mono text-xs">{result.stdout || (result.status === "running" ? t("ui.chat.terminal-result.waitingForOutput") : t("ui.chat.terminal-result.noStandardOutput"))}</pre>

@@ -581,6 +581,63 @@ test("completed replies show real file changes, persist them and open validated 
   expect(errors).toEqual([]);
 });
 
+test("a scoped command verifies searched and edited files, with reviewable log lines, run diff and undo", async ({ page, app }, testInfo) => {
+  const errors: string[] = [];
+  page.on("pageerror", error => errors.push(error.message));
+  const grant = await setup(page, app, true);
+  const directory = join(app.folder, "packages", "app one");
+  const other = join(app.folder, "packages", "app two");
+  const files = ["source.txt", "test.txt"];
+  for (const dir of [directory, other]) {
+    mkdirSync(dir, { recursive: true });
+    for (const file of files) writeFileSync(join(dir, file), "before\n");
+  }
+  writeFileSync(join(directory, "AGENTS.md"), "Run the tests in this folder with node --test ./verify.cjs.");
+  writeFileSync(join(directory, "verify.cjs"), `const { readFileSync } = require('node:fs');
+const assert = require('node:assert/strict');
+require('node:test')('app one config and files', () => {
+  assert.equal(readFileSync('source.txt', 'utf8'), 'after\\n');
+  assert.equal(readFileSync('test.txt', 'utf8'), 'after\\n');
+  console.log('x'.repeat(2500) + 'APP-ONE-CONFIG');
+});`);
+  writeFileSync(join(other, "verify.cjs"), "throw new Error('wrong test package');");
+  const chat = (await browserApi(page, "/api/conversations", "POST", { title: "子项目验证" })).body.data;
+  expect((await browserApi(page, `/api/conversations/${chat.id}`, "PATCH", { workspaceGrantId: grant.id })).status).toBe(200);
+  await page.goto(`${app.origin}/chat?conversationId=${chat.id}`);
+  await trackChatStreams(page);
+  await page.getByPlaceholder(/输入你的问题/).fill(`OFFLINE_VERIFY_SUBPROJECT GRANT_ID=${grant.id}`);
+  await page.getByRole("button", { name: "发送", exact: true }).click();
+  const approval = page.getByRole("region", { name: "操作审批", exact: true });
+  await expect(approval.getByLabel("待批准的文件修改")).toContainText("packages/app one/source.txt");
+  expect(readFileSync(join(directory, files[0]), "utf8")).toBe("before\n");
+  await approveAndFinish(page, 2);
+  const shownDirectory = approval.getByText(`工作目录：${directory} · 后台运行`, { exact: true });
+  await expect(shownDirectory).toBeVisible();
+  expect(await shownDirectory.evaluate(element => element.scrollWidth <= element.clientWidth)).toBe(true);
+  await page.screenshot({ path: testInfo.outputPath("subproject-command-approval.png") });
+  await approveAndFinish(page, 3);
+  await expect(page.getByText("已验证 app one 的两个文件、定向测试和本次差异。", { exact: true })).toBeVisible();
+  const run = (await storedTerminalTools(page, chat.id)).at(-1);
+  expect(run?.output).toMatchObject({ cwd: directory, background: true });
+  await page.reload();
+  const execution = await openExecutionDetails(page);
+  const match = execution.locator('details[data-call-id="subproject-4"]');
+  await match.locator("summary").click();
+  await expect(match.getByText(/命中 stdout 第 \d+ 行/)).toBeVisible();
+  await expect(match.getByText(/检查时的进程状态/)).toBeVisible();
+  await page.screenshot({ path: testInfo.outputPath("subproject-output-evidence.png") });
+  await page.keyboard.press("Escape");
+  const edited = page.getByRole("region", { name: "最近编辑的文件" });
+  await edited.getByRole("button", { name: "撤销修改", exact: true }).click();
+  const undo = page.getByRole("alertdialog");
+  await undo.getByRole("button", { name: "撤销 2 个文件", exact: true }).click();
+  for (const name of files) {
+    await expect.poll(() => readFileSync(join(directory, name), "utf8")).toBe("before\n");
+    expect(readFileSync(join(other, name), "utf8")).toBe("before\n");
+  }
+  expect(errors).toEqual([]);
+});
+
 test("undo and redo cover tool edits while terminal observations and later manual edits stay out", async ({ page, app }) => {
   const errors: string[] = []; page.on("pageerror", error => errors.push(error.message));
   await page.setViewportSize({ width: 1440, height: 1000 });

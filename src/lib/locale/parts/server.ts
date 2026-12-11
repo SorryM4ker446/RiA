@@ -195,6 +195,8 @@ export const serverMessages = {
   "server.terminal.desktopOnly": "终端工具仅在 Windows 桌面应用中可用。",
   "server.terminal.grantRevoked": "此目录的授权已撤销。",
   "server.terminal.folderChanged": "终端工作目录已变化，请重新授权。",
+  "server.terminal.workingDirectoryUnavailable": "请选择此工作区内可访问的运行目录。",
+  "server.terminal.workingDirectoryInstructions": "运行目录的指令未读取或已变化。请重新读取目录，再准备命令。",
   "server.terminal.bindingChanged": "终端授权或工作目录已变化，请重新提出命令。",
   "server.terminal.notConfirmed": "终端命令尚未确认。",
   "server.terminal.bindingChangedConfirm": "终端授权或工作目录已变化，请重新提出并确认命令。",

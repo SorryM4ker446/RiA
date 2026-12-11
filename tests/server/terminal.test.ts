@@ -1,5 +1,5 @@
 import assert from "node:assert/strict";
-import { copyFileSync, mkdtempSync, realpathSync, rmSync, existsSync, readFileSync, mkdirSync, writeFileSync } from "node:fs";
+import { copyFileSync, mkdtempSync, realpathSync, renameSync, rmSync, existsSync, readFileSync, mkdirSync, symlinkSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import path from "node:path";
 import { spawn, spawnSync } from "node:child_process";
@@ -68,6 +68,52 @@ test("a terminal input has no time limit unless it names one, within a day", () 
   assert.equal(terminalInputSchema.parse({ grantId: "folder", command: echo, timeoutSeconds: 1 }).timeoutSeconds, 1);
   assert.equal(terminalInputSchema.safeParse({ grantId: "folder", command: echo, timeoutSeconds: TERMINAL_MAX_TIMEOUT_SECONDS + 1 }).success, false);
   assert.equal(terminalInputSchema.safeParse({ grantId: "folder", command: echo, timeoutSeconds: 0 }).success, false);
+});
+
+test("subproject commands use the authorized directory and its current instruction version", async () => {
+  const grant = await folder();
+  const { readScopedProjectInstructions } = await import("@/lib/local-files/project-instructions");
+  const command = win ? "(Get-Location).Path; Get-Content .\\test-config.txt; 'report' | Set-Content .\\report.txt" : "pwd; cat test-config.txt; printf report > report.txt";
+  for (const name of ["App Alpha", "App Beta"]) {
+    const cwd = path.join(grant.realPath, name);
+    mkdirSync(cwd);
+    writeFileSync(path.join(cwd, "AGENTS.md"), `Run the tests for ${name}.`);
+    writeFileSync(path.join(cwd, "test-config.txt"), name);
+    const instructions = (await readScopedProjectInstructions(grant, name))!;
+    await assert.rejects(bindTerminalApproval({ grantId: grant.id, cwd: name, command }), { code: "CONFLICT" });
+    const input = await bindTerminalApproval({ grantId: grant.id, cwd: name, command, instructionsVersion: instructions.instructionsVersion });
+    assert.equal(input.binding.cwd, cwd);
+    const result = await runTerminalCommand(input);
+    assert.equal(result.status, "completed", result.stderr);
+    assert.equal(result.cwd, cwd);
+    assert.equal(result.workspaceRoot, grant.realPath);
+    assert.deepEqual(result.stdout.trim().split(/\r?\n/), [cwd, name]);
+    assert.deepEqual(result.fileChanges?.files.map(file => file.path), [`${name}/report.txt`]);
+  }
+  assert.equal(existsSync(path.join(grant.realPath, "report.txt")), false);
+  const current = (await readScopedProjectInstructions(grant, "App Alpha"))!;
+  const pending = await bindTerminalApproval({ grantId: grant.id, cwd: "App Alpha", command, instructionsVersion: current.instructionsVersion });
+  writeFileSync(path.join(grant.realPath, "App Alpha", "AGENTS.md"), "The test procedure changed.");
+  await assert.rejects(runTerminalCommand(pending), { code: "CONFLICT" });
+});
+
+test("a terminal working directory cannot escape the grant or reuse approval after replacement", async () => {
+  const grant = await folder();
+  const other = await folder();
+  const cwd = path.join(grant.realPath, "pkg");
+  mkdirSync(cwd);
+  const redirect = path.join(grant.realPath, "redirect");
+  symlinkSync(other.realPath, redirect, win ? "junction" : "dir");
+  for (const outside of [other.realPath, "../outside", "redirect"]) {
+    await assert.rejects(bindTerminalApproval({ grantId: grant.id, cwd: outside, command: echo }), { code: "FORBIDDEN" });
+  }
+  const input = await bindTerminalApproval({ grantId: grant.id, cwd, command: echo });
+  renameSync(cwd, path.join(grant.realPath, "old-pkg"));
+  mkdirSync(cwd);
+  await assert.rejects(runTerminalCommand(input), { code: "FORBIDDEN" });
+  const legacy = await prepared(grant.id);
+  const { sessionId, grantId, revision, cwd: root } = legacy.binding;
+  assert.equal((await runTerminalCommand({ ...legacy, binding: { sessionId, grantId, revision, cwd: root } })).status, "completed");
 });
 
 test("Windows commands get ordinary configuration without adding environment metadata to their results", { skip: !win }, async () => {

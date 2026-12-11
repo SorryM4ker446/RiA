@@ -24,9 +24,14 @@ export const terminalLogReferenceSchema = z.object({
 export type TerminalLogReference = z.infer<typeof terminalLogReferenceSchema>;
 export const terminalBindingSchema = z.strictObject({
   sessionId: z.uuid(), grantId: z.string().min(1).max(200), revision: z.string().min(1), cwd: z.string().min(1).max(4000),
+  workspaceRoot: z.string().min(1).max(4000).optional(), directoryIdentity: z.string().optional(),
+  instructionsVersion: z.string().regex(/^[a-f0-9]{16}$/).nullable().optional(),
 });
 export const terminalInputSchema = z.strictObject({
   grantId: z.string().min(1).max(200).describe("grantId of the conversation's workspace folder."),
+  cwd: z.string().trim().min(1).max(4000).optional().describe("Initial directory inside the workspace, as a relative or absolute path. Defaults to the workspace root."),
+  instructionsVersion: z.string().regex(/^[a-f0-9]{16}$/).optional()
+    .describe("Version from listProjectDirectory when the terminal directory has applicable scoped AGENTS.md instructions. Read and follow those instructions before running the command."),
   command: z.string().trim().min(1).refine(value => !value.includes("\0"), "NUL is not allowed").describe("Complete Windows PowerShell command or script. Approval follows the conversation's approval rule. No interactive input is available."),
   timeoutSeconds: z.number().int().min(1).max(TERMINAL_MAX_TIMEOUT_SECONDS).optional()
     .describe("Optional. Stop the command after this many seconds and return what it printed so far with status timed-out. Set it for a command that may not exit on its own or may hang: a server, a watcher, a network call. Leave it out for builds and tests that end by themselves; in a conversation there is no limit, and a scheduled task stops a command after an hour."),
@@ -47,6 +52,8 @@ export const terminalFileChangesSchema = z.object({ files: z.array(terminalFileC
 export type TerminalFileChanges = z.infer<typeof terminalFileChangesSchema>;
 export type TerminalSessionView = {
   id: string; grantId: string; command: string; cwd: string; shell: string;
+  /** Paths in fileChanges are relative to this folder, or to cwd for old records. */
+  workspaceRoot?: string;
   status: "running" | "completed" | "failed" | "stopped" | "timed-out";
   stdout: string; stderr: string; exitCode: number | null; truncated: boolean;
   startedAt: string; finishedAt: string | null;
@@ -55,9 +62,20 @@ export type TerminalSessionView = {
   timeoutSeconds?: number;
   /** Started in the background: the call returned while the command kept running. */
   background?: true;
-  /** Present when output exceeded the capture and a full log was kept. */
+  /** Present when a saved log is available. */
   log?: TerminalLogReference;
 };
+export const terminalOutputConditionSchema = z.strictObject({
+  stream: z.enum(["stdout", "stderr"]).default("stdout"),
+  text: z.string().min(1).max(200).refine(text => !!text.trim() && !/[\r\n\0]/.test(text), "Use a non-empty literal on one line."),
+});
+export type TerminalOutputCondition = z.infer<typeof terminalOutputConditionSchema>;
+export const terminalOutputEvidenceSchema = z.discriminatedUnion("outcome", [
+  z.object({ outcome: z.literal("matched"), logId: z.uuid(), stream: z.enum(["stdout", "stderr"]), line: z.number().int().positive(),
+    column: z.number().int().positive().optional(), text: z.string() }),
+  z.object({ outcome: z.enum(["pending", "wait-expired", "exited", "unavailable"]) }),
+]);
+export type TerminalOutputEvidence = z.infer<typeof terminalOutputEvidenceSchema>;
 // The complete command belongs to the tool input and the live session view.
 // Echoing it in each result duplicates large scripts throughout chat history.
 export type TerminalCommandResult = Omit<TerminalSessionView, "command">;

@@ -499,7 +499,7 @@ export async function createChatToolSet(options?: { modelRef?: ModelRef; chatId?
       turn?.notify({ state: "reviewing" });
       const review = options?.modelRef
         ? await reviewAction({
-          action, workspace: action.kind === "command" || action.kind === "organize" ? action.cwd : (await conversationWorkspace(chatId))?.path ?? null, modelRef: options.modelRef,
+          action, workspace: action.kind === "command" ? action.workspaceRoot ?? action.cwd : action.kind === "organize" ? action.cwd : (await conversationWorkspace(chatId))?.path ?? null, modelRef: options.modelRef,
           messages: options.subagent ? options.subagent.userText.map(text => ({ role: "user" as const, content: text })) : options.reviewMessages?.() ?? approvalOptions?.messages ?? [],
           ...(options.reviewUserText ? { userText: options.reviewUserText } : {}),
           chatId, runId: options.runId ?? null, scheduled: options.scheduled,

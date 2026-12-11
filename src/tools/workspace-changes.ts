@@ -10,7 +10,7 @@ import type { ToolDescriptor } from "./types";
 
 export const readProjectDiffTool: ToolDescriptor<z.infer<typeof projectDiffInput>, Awaited<ReturnType<typeof readProjectDiff>>> = {
   id: "readProjectDiff", displayName: t("tools.readProjectDiff.name"), description: t("tools.readProjectDiff.description"),
-  modelDescription: "Review changes in the current authorized workspace. For workspace scope, see Git's HEAD tree and index versus the working files, with staged, unstaged and untracked entries. Specify a file path to review its diffs. Workspace results include user changes; do not attribute them to RiA. Run scope reports only recorded tool writes in this conversation, defaults to the current run and works without Git. A missing or unchecked result is not evidence of no changes. This tool only reads.",
+  modelDescription: "Review changes in the current authorized workspace. For workspace scope, see Git's HEAD tree and index versus the working files, with staged, unstaged and untracked entries. Specify a file path to review its diffs. Workspace results include user changes; do not attribute them to RiA. Run scope reports only recorded tool writes in this conversation, defaults to the current run and works without Git. If a later approval started another run, pass the runId from the editProjectFiles or organizeProjectFile result to review those writes. A missing or unchecked result is not evidence of no changes. This tool only reads.",
   modeSupport: ["chat"], surface: { category: "workspace", user: null, template: { follows: "readProjectFile" } },
   inputSchema: projectDiffInput,
   execute: ({ input, chatId, runId, signal, verifyWorkspaceTarget }) => readProjectDiff(input, { chatId, runId, signal, verifyWorkspaceTarget }),

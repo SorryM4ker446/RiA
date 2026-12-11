@@ -381,7 +381,7 @@ export async function resolveProjectDirectory(grant: { realPath: string }, suppl
   const relativePath = checkedProjectPath(root, absolutePath) || ".";
   const info = await lstat(absolutePath, { bigint: true });
   if (!info.isDirectory()) throw new LocalFileRefused("not-a-directory", "Only a directory can be used here.");
-  return { absolutePath, relativePath, version: fileVersionIdentity(info) };
+  return { absolutePath, relativePath, version: fileVersionIdentity(info), identity: `${info.dev}:${info.ino}` };
 }
 
 /**

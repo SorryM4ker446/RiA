@@ -1,6 +1,7 @@
 import { createHash } from "node:crypto";
 import type { ModelMessage } from "ai";
 import { z } from "zod";
+import path from "node:path";
 import { autoReviewSchema, type AutoReview } from "./auto-review-schema";
 import { askInternalAgent, readJsonReply } from "@/lib/agents/internal";
 import type { ModelRef } from "@/lib/models/preferences-schema";
@@ -25,7 +26,7 @@ import type { ModelRef } from "@/lib/models/preferences-schema";
 export { autoReviewSchema, type AutoReview };
 
 export type ReviewedAction =
-  | { kind: "command"; command: string; cwd: string; runInBackground?: boolean }
+  | { kind: "command"; command: string; cwd: string; workspaceRoot?: string; runInBackground?: boolean }
   | { kind: "organize"; operation: "mkdir" | "copy" | "rename" | "move" | "delete"; cwd: string; path: string; destination?: string }
   | { kind: "extension"; extension: string; tool: string; arguments: unknown }
   | { kind: "image"; operation?: "create" | "edit"; prompt: string; referenceImages: string[]; aspectRatio?: string };
@@ -153,8 +154,14 @@ const ALLOW_MS = 30 * 60_000;
 const ALLOW_ENTRIES = 500;
 
 /** Whether a call already taken is this same action again: a repeat of it does not change what it means. */
-function sameAction(call: { input: Record<string, unknown> }, action: Exclude<ReviewedAction, { kind: "image" }>) {
-  if (action.kind === "command") return call.input.command === action.command;
+function sameAction(call: { toolName: string; input: Record<string, unknown> }, action: Exclude<ReviewedAction, { kind: "image" }>) {
+  if (action.kind === "command") {
+    if (call.toolName !== "runTerminalCommand" || call.input.command !== action.command || Boolean(call.input.runInBackground) !== Boolean(action.runInBackground)) return false;
+    const relative = typeof call.input.cwd === "string" ? call.input.cwd : ".";
+    const flavor = path.win32.isAbsolute(action.cwd) && /^[a-z]:/i.test(action.cwd) ? path.win32 : path.posix;
+    const priorDirectory = flavor.resolve(action.workspaceRoot ?? action.cwd, relative);
+    return !flavor.relative(action.cwd, priorDirectory);
+  }
   if (action.kind === "organize") return false;
   return JSON.stringify(call.input.arguments) === JSON.stringify(action.arguments);
 }

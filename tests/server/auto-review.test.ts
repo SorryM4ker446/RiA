@@ -161,6 +161,18 @@ test("the review sees what this turn already did, without outputs, and an allow 
   assert.ok(prompts[1].includes("actionsAlreadyTakenThisTurn") && prompts[1].includes("id_rsa"));
 });
 
+test("a repeated command in another working directory changes the auto-review context", async (t: TestContext) => {
+  const calls = t.mock.method(languageModel, "doGenerate", async () => reply(verdicts({ decision: "allow", reason: "ok" })));
+  const action = { kind: "command" as const, command: "npm test", cwd: "C:/work/app one", workspaceRoot: "C:/work" };
+  const request = { ...base, action, chatId: "review-subprojects", runId: "subprojects", messages: [] as ModelMessage[] };
+  const history = (cwd: string): ModelMessage[] => [{ role: "assistant", content: [{ type: "tool-call", toolCallId: "first", toolName: "runTerminalCommand", input: { command: action.command, cwd } }] }];
+  await reviewAction(request);
+  await reviewAction({ ...request, messages: history("app one") });
+  assert.equal(calls.mock.callCount(), 1);
+  await reviewAction({ ...request, messages: history("app two") });
+  assert.equal(calls.mock.callCount(), 2);
+});
+
 test("a long conversation sends the first and latest three messages, with the stored summary standing in for the rest", async (t: TestContext) => {
   const prompts: string[] = [];
   t.mock.method(languageModel, "doGenerate", async (options: { prompt: unknown }) => { prompts.push(JSON.stringify(options.prompt)); return reply(verdicts({ decision: "allow", reason: "ok" })); });

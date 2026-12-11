@@ -10,11 +10,12 @@ export function collectEditedFiles(parts: readonly unknown[]): { files: EditedFi
   let complete = true;
   for (const value of parts) {
     if (!value || typeof value !== "object") continue;
-    const part = value as { type?: unknown; state?: unknown; output?: { grantId?: unknown; cwd?: unknown; fileChanges?: unknown; recovery?: unknown } };
+    const part = value as { type?: unknown; state?: unknown; output?: { grantId?: unknown; cwd?: unknown; workspaceRoot?: unknown; fileChanges?: unknown; recovery?: unknown } };
     // Exact edits report their changes in the same shape as terminal commands.
     if (!["tool-runTerminalCommand", "tool-editProjectFile", "tool-editExternalProjectFile", "tool-editProjectFiles", "tool-organizeProjectFile"].some(type => type === part.type)
       || part.state !== "output-available" || !part.output) continue;
-    const { grantId, cwd, recovery } = part.output;
+    const { grantId, workspaceRoot, recovery } = part.output;
+    const cwd = part.type === "tool-runTerminalCommand" && typeof workspaceRoot === "string" ? workspaceRoot : part.output.cwd;
     if (typeof grantId !== "string" || typeof cwd !== "string" || !part.output.fileChanges) continue;
     const parsed = terminalFileChangesSchema.safeParse(part.output.fileChanges);
     if (!parsed.success) { complete = false; continue; }

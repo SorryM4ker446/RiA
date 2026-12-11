@@ -8,6 +8,7 @@ const terminalObservationSchema = z.object({
   id: z.uuid(),
   status: z.enum(["running", "completed", "failed", "stopped", "timed-out"]),
   exitCode: z.number().int().nullable().optional(),
+  cwd: z.string().max(4000).optional().catch(undefined),
   startedAt: z.iso.datetime().optional(),
   background: z.literal(true).optional(),
   log: terminalLogReferenceSchema.pick({ id: true, expiresAt: true }).optional().catch(undefined),
@@ -135,6 +136,7 @@ export function foldIntoState(state: SummaryState, change: { calls?: string[]; t
         terminal.startedAt ??= previous.startedAt;
         terminal.background ??= previous.background;
         terminal.log ??= previous.log;
+        terminal.cwd ??= previous.cwd;
         if (call.toolName !== "runTerminalCommand") terminal.toolCallId = previous.toolCallId ?? terminal.toolCallId;
         if (earlierObservation || call.toolName === "runTerminalCommand") terminal.outputToolCallId = previous.outputToolCallId ?? terminal.outputToolCallId;
         terminal.outputToolCallId ??= previous.outputToolCallId;
@@ -165,6 +167,7 @@ function terminalLine(entry: TerminalRecord, outcome: BackgroundTerminalOutcome 
   const status = outcome?.status ?? entry.status;
   const exitCode = outcome ? outcome.exitCode : entry.exitCode;
   const command = entry.command ?? outcome?.command;
+  const cwd = outcome?.cwd ?? entry.cwd;
   const log = outcome?.log ?? entry.log;
   const interrupted = status === "running" && entry.startedAt && Date.parse(entry.startedAt) < processStartedAt;
   const state = interrupted ? "outcome unknown after service restart (last observed running)"
@@ -174,7 +177,7 @@ function terminalLine(entry: TerminalRecord, outcome: BackgroundTerminalOutcome 
   const toolCallId = entry.outputToolCallId ?? entry.toolCallId;
   const initialRef = entry.toolCallId && entry.toolCallId !== toolCallId ? `initialToolCallId=${entry.toolCallId}` : "";
   return [`Terminal command ${entry.id}: ${state}`, typeof exitCode === "number" ? `exit code ${exitCode}` : "",
-    command ? `command ${JSON.stringify(command)}` : "", toolCallId ? `toolCallId=${toolCallId}` : "", initialRef, logText].filter(Boolean).join("; ");
+    command ? `command ${JSON.stringify(command)}` : "", cwd ? `cwd ${JSON.stringify(cwd)}` : "", toolCallId ? `toolCallId=${toolCallId}` : "", initialRef, logText].filter(Boolean).join("; ");
 }
 
 /** The exact record that travels under a summary. */

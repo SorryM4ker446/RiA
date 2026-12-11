@@ -229,6 +229,15 @@ stopping an answer and continuing the task. Terminal call arguments replayed to
 the model omit their saved approval binding. When the user approves a pending
 command, RiA executes it once using the original binding.
 
+`runTerminalCommand` defaults to the workspace root. For a package or test suite
+with its own directory, pass `cwd` as a workspace-relative path. The approval,
+PowerShell process, execution record and saved log use the resolved directory.
+Read a subdirectory with `listProjectDirectory` and use the returned
+`instructions.instructionsVersion` when it has applicable `AGENTS.md` files.
+RiA checks the grant, directory identity and instructions again before launch.
+An older pending root approval retains its saved root binding. Commands use the
+Windows user's process permissions.
+
 ### Background commands
 
 A command started with `runInBackground` returns as soon as it is under way,
@@ -239,8 +248,19 @@ not stop it; its card stays live, with its own **Stop command**, and the call's
 summary reads "Started in the background". The model follows it with
 `checkTerminalCommand`, which returns the status and only the output printed
 since the last check (`omittedBytes` counts what was dropped between checks,
-readable through `readTerminalLog` when the result has a log reference) and can
-wait up to 10 minutes for the command to end, and ends it with
+readable through `readTerminalLog`) and can wait up to 10 minutes for the command
+to end. With `waitForOutput`, the same wait ends when the chosen stream contains
+the case-sensitive literal, or when the command exits. A match includes the
+command's log ID, stream and original 1-based line and UTF-16 column. Pass
+the line as `startLine` and the column as `startColumn` to `readTerminalLog`
+to see the match even in a long line. Filtered searches keep the matching text
+in their excerpts. A match can
+arrive while the command is still running. `status` and `exitCode` show its
+process state, and the command and source output establish the verification scope.
+After a new approval, pass the original file change's `runId` to
+`readProjectDiff` with `scope: "run"` to review those writes.
+When the deadline passes or the log is incomplete, the result reports that
+condition. Cancelling the wait leaves the process running. The model ends it with
 `stopTerminalCommand`, which needs no approval. Both reach only the
 conversation's own commands. When a background command ends before the model
 has checked it, the next request's context says how it ended; commands still
@@ -277,21 +297,23 @@ RiA follows the pattern of providing bounded output alongside process state and 
 the rest available on demand.
 [Codex execution output](https://github.com/openai/codex/blob/main/codex-rs/core/src/tools/context.rs) · [Claude Code output limits](https://code.claude.com/docs/en/tools-reference#output-limits)
 
-When output exceeds what the model is sent (16 KiB), its complete stdout and stderr are also saved as
-a terminal log in the cache folder (`terminal-logs/<command id>`, beside the local database unless a cache folder was chosen; see [Data and cache location](data-location.md)), and the
-result carries a `log` reference with byte counts and `complete`. The
+Background commands save stdout and stderr from launch. Foreground commands save
+a log when output exceeds the model's preview (16 KiB). The result carries a `log`
+reference with byte counts and `complete`. Logs live in the cache folder under
+`terminal-logs/<command id>`. [Data and cache location](data-location.md)
+The
 `readTerminalLog` tool, available wherever `runTerminalCommand` is, reads a 1-based
 line range or, with `tail: true`, the last saved lines. Both reads return up to 400 lines
 and 48 KiB per call. Case-insensitive searches and diagnostic lookups return up to 50 matching lines. Page and
 filtered reads continue at `nextLine` when present. Saved tool results and
 their historical excerpts carry the reference so a later turn can recover it
-from conversation history and read the omitted middle. Logs are bounded to 64 MiB per command and 512 MiB in total;
-beyond either, or on a write failure such as a full disk, a log is marked
-incomplete and the command result is unaffected. Reading requires the folder to
+from conversation history and read the omitted middle. A log is marked incomplete
+if output exceeds 64 MiB per command or a write fails. The command result is
+unaffected. Reading requires the folder to
 still be granted. A folder's logs are deleted when its permission is
 revoked or re-granted; logs are also removed with their conversation,
-after a workspace restore, after seven days, and oldest first beyond the total
-size. Logs of commands still running are not removed for space. Logs are not part
+after a workspace restore, after seven days, and oldest first beyond the 512 MiB
+retention budget. Logs of commands still running are not removed for space. Logs are not part
 of workspace backups.
 The complete command is stored in the tool input; tool results contain status,
 output and file changes without echoing the script. This avoids duplicating large
@@ -449,7 +471,7 @@ changes in the reply are merged; creating then deleting a file leaves no net row
 Three compact rows are shown initially, with an expand control for longer lists.
 Approval pauses and active generation do not display a completed change card.
 
-Each terminal command compares working-directory snapshots before and after
+Each terminal command compares workspace snapshots before and after
 execution, including failed commands and stopped commands that wrote files.
 Reads and unchanged files are omitted. File contents are hashed (files up to 8 MiB
 also get a UTF-8 line count) without keeping file text in memory. Each folder's

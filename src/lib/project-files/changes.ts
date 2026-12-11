@@ -17,6 +17,7 @@ export type ChangeOwner = {
 export type ProjectChangeResult = {
   grantId: string;
   cwd: string;
+  runId: string;
   status: "done" | "partial" | "cancelled";
   items: ProjectChangeItems;
   fileChanges: { complete: boolean; files: TerminalFileChange[] };
@@ -29,9 +30,10 @@ export async function runProjectChanges(scope: { grantId: string; cwd: string },
   if (!owner.chatId || !owner.runId || !owner.recordProgress) {
     throw new ApiError({ code: "SERVICE_UNAVAILABLE", message: t("server.projectChange.snapshotRequired") });
   }
+  const { runId } = owner;
   const items: ProjectChangeItems = changes.map(change => ({ path: change.path, outcome: "not-run" }));
   const files: TerminalFileChange[] = [];
-  const report = (status: ProjectChangeResult["status"]): ProjectChangeResult => ({ ...scope, status, items, fileChanges: {
+  const report = (status: ProjectChangeResult["status"]): ProjectChangeResult => ({ ...scope, runId, status, items, fileChanges: {
     complete: items.every(item => item.outcome !== "needs-check"), files,
   } });
   for (const [index, change] of changes.entries()) {

@@ -284,6 +284,39 @@ if (process.env.RIA_HTTP_FIXTURE === "1") {
           }
           content = results.at(-1)?.fileChanges ? "External file updated." : "External file was not updated.";
         }
+        const subprojectRequest = body.messages.findLastIndex(message => message.role === "user" && JSON.stringify(message.content).includes("OFFLINE_VERIFY_SUBPROJECT"));
+        if (subprojectRequest !== -1) {
+          const grantId = /GRANT_ID=([\w-]+)/.exec(JSON.stringify(body.messages[subprojectRequest].content))?.[1];
+          const directory = "packages/app one";
+          const results = body.messages.slice(subprojectRequest + 1).filter(message => message.role === "tool").map(message => JSON.parse(message.content));
+          const instructionsVersion = results[0]?.instructions?.instructionsVersion;
+          const hits: { path: string; hash: string }[] = results[1]?.matches ?? [];
+          const node = `'${process.execPath.replaceAll("'", process.platform === "win32" ? "''" : "'\\''")}'`;
+          const marker = "APP-ONE-CONFIG";
+          const evidence = results[4]?.outputEvidence;
+          const steps = [
+            { name: "listProjectDirectory", input: { grantId, directory } },
+            { name: "searchProjectFiles", input: { grantId, directory, literal: "before", namePattern: "*.txt" } },
+            { name: "editProjectFiles", input: { grantId, changes: hits.map(hit => ({ path: hit.path, expectedHash: hit.hash, instructionsVersion,
+              edits: [{ oldText: "before", newText: "after" }] })) } },
+            { name: "runTerminalCommand", input: { grantId, cwd: directory, instructionsVersion, runInBackground: true,
+              command: `${process.platform === "win32" ? "& " : ""}${node} --test ./verify.cjs` } },
+            { name: "checkTerminalCommand", input: { id: results[3]?.id, waitSeconds: 15, waitForOutput: { text: marker, stream: "stdout" } } },
+            { name: "readTerminalLog", input: { logId: evidence?.logId, stream: evidence?.stream, startLine: evidence?.line, startColumn: evidence?.column, lineCount: 1 } },
+            { name: "checkTerminalCommand", input: { id: results[3]?.id, waitSeconds: 15 } },
+            { name: "readProjectDiff", input: { grantId, scope: "run", runId: results[2]?.runId } },
+          ];
+          const step = steps[results.length];
+          if (step) {
+            if (!body.tools?.some(tool => tool.function?.name === step.name)) throw new Error(`${step.name} was not offered to the fixture model`);
+            const call = { index: 0, id: `subproject-${results.length}`, type: "function", function: { name: step.name, arguments: JSON.stringify(step.input) } };
+            return `data: ${JSON.stringify({ ...base, choices: [{ index: 0, delta: { role: "assistant", tool_calls: [call] }, finish_reason: "tool_calls" }] })}\n\ndata: [DONE]\n\n`;
+          }
+          content = instructionsVersion && hits.length === 2 && results[2]?.status === "done" && evidence?.outcome === "matched"
+            && results[5]?.lines?.[0]?.line === evidence.line && results[5].lines[0].text.includes(marker)
+            && results[6]?.exitCode === 0 && results[7]?.files?.length === 2
+            ? "已验证 app one 的两个文件、定向测试和本次差异。" : "子项目验证仍需核对。";
+        }
         if (prompt.includes("OFFLINE_REVIEW_WORKSPACE_WRITES")) {
           const grantId = /GRANT_ID=([\w-]+)/.exec(prompt)?.[1];
           const results = sinceRequest.filter(message => message.role === "tool").map(message => JSON.parse(message.content));

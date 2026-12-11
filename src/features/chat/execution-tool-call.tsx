@@ -12,8 +12,23 @@ import { formatToolState, safeJson } from "./page-utils";
 import { executionGuidance } from "@/lib/execution-messages";
 import type { ExecutionCall } from "./execution-calls";
 import { ProjectChangeResult, ProjectDiffResult } from "./project-change-result";
+import { terminalOutputEvidenceSchema } from "@/lib/terminal/schema";
 
 type SubagentOutput = { title?: unknown; status?: unknown; report?: unknown; error?: unknown; notRun?: Array<{ tool?: unknown; reason?: unknown }> };
+
+function TerminalOutputMatch({ output }: { output: unknown }) {
+  const result = output as { outputEvidence?: unknown; status?: keyof ReturnType<typeof terminalStatusLabels>; exitCode?: unknown } | null;
+  const evidence = terminalOutputEvidenceSchema.safeParse(result?.outputEvidence).data;
+  if (!evidence) return null;
+  const status = result?.status ? terminalStatusLabels()[result.status] : undefined;
+  return <div className="flex min-w-0 flex-col gap-1">
+    {status ? <p className="text-muted-foreground">{tf("ui.chat.terminal-result.checkedStatus", { status })}{typeof result?.exitCode === "number" ? ` · ${t("ui.chat.terminal-result.exitCode")}${result.exitCode}` : ""}</p> : null}
+    {evidence.outcome === "matched" ? <>
+      <p className="break-words">{tf("ui.chat.terminal-result.matchedLine", { stream: evidence.stream, line: evidence.line })}</p>
+      <pre className="execution-code chat-list-scroll">{evidence.text}</pre>
+    </> : <p>{t(`ui.chat.terminal-result.outputWait.${evidence.outcome}`)}</p>}
+  </div>;
+}
 
 /** A sub-agent's result as it reads: its report, what it could not do, and how it ended. */
 function SubagentResult({ output }: { output: SubagentOutput }) {
@@ -113,6 +128,7 @@ export function ExecutionToolCall({ call, isLatest, waiting, onReviewApproval, n
           {typeof referencePath === "string" && typeof fileRead?.path === "string" ? <p className="break-all text-[11px] text-muted-foreground">
             {tf("ui.chat.workspace.fileSource", { folder: referencePath, file: fileRead.path })}
           </p> : null}
+          {toolId === "checkTerminalCommand" ? <TerminalOutputMatch output={part.output} /> : null}
           {projectDiff ? <ProjectDiffResult output={part.output} />
             : <pre className="execution-code chat-list-scroll">{safeJson(part.output)}</pre>}
         </div> : null}
