@@ -10,8 +10,9 @@ import { terminalGrant } from "@/lib/terminal/runtime";
 import { prepareEditCheckpoint } from "@/lib/checkpoints/record";
 import { applyEdits, replacementRegion, unifiedDiff, type Region } from "./edits";
 import { contentHash, decodeProjectText, encodeProjectText, lineCount, toWorking, type ProjectText } from "./text";
-import { fileVersionIdentity } from "./external-target";
+import { externalFileTarget, fileVersionIdentity } from "./external-target";
 import { t } from "@/lib/locale";
+import { checkDocumentRead, documentReadFields, localFileContentKind, readLocalFileContent, type LocalFileImages } from "./content";
 
 /**
  * Line-addressed reads and exact text edits for terminal-enabled folders.
@@ -76,14 +77,16 @@ async function projectGrant(grantId: string) {
   return terminalGrant(grantId);
 }
 
-async function readBoundVersion(absolutePath: string, identity: string) {
+export async function readBoundVersion(absolutePath: string, identity: string, signal?: AbortSignal) {
   const changed = () => refuse(t("server.externalFile.changed"));
+  signal?.throwIfAborted();
   const file = await open(absolutePath, "r").catch(() => { throw changed(); });
   try {
     const info = await file.stat({ bigint: true });
     if (!info.isFile() || info.nlink > 1 || fileVersionIdentity(info) !== identity || info.size > LOCAL_FILE_LIMITS.fileBytes) throw changed();
     const bytes = Buffer.alloc(Number(info.size));
     for (let offset = 0; offset < bytes.length;) {
+      signal?.throwIfAborted();
       const { bytesRead } = await file.read(bytes, offset, bytes.length - offset, offset);
       if (!bytesRead) throw changed();
       offset += bytesRead;
@@ -115,6 +118,35 @@ export async function readProjectFile(input: ReadProjectFileInput, signal?: Abor
   const grant = await projectGrant(input.grantId);
   const target = await resolveProjectFile(grant, input.path, "read");
   return { grantId: grant.id, ...await readProjectText(target, input, signal) };
+}
+
+export const readProjectFileToolInput = readProjectFileInputSchema.extend(documentReadFields);
+
+export async function readProjectFileForChat(input: z.infer<typeof readProjectFileToolInput>, images?: LocalFileImages,
+  verifyWorkspace?: () => Promise<void>, signal?: AbortSignal) {
+  const format = localFileContentKind(input.path);
+  checkDocumentRead(format, input);
+  if (!format) return readProjectFile(input, signal);
+  const grant = await projectGrant(input.grantId);
+  const resolve = async () => {
+    await verifyWorkspace?.();
+    const currentGrant = await projectGrant(input.grantId);
+    if (currentGrant.realPath !== grant.realPath || currentGrant.updatedAt.getTime() !== grant.updatedAt.getTime()) {
+      throw refuse(t("server.externalFile.changed"));
+    }
+    const target = await resolveProjectFile(currentGrant, input.path, "read");
+    return externalFileTarget(target.absolutePath, { reportReadErrors: true });
+  };
+  const target = await resolve();
+  const output = await readLocalFileContent(format, {
+    path: target.absolute,
+    read: () => readBoundVersion(target.absolute, target.identity, signal),
+    verify: async () => {
+      const current = await resolve();
+      if (current.absolute !== target.absolute || current.identity !== target.identity) throw refuse(t("server.externalFile.changed"));
+    },
+  }, input, images, signal);
+  return { grantId: grant.id, ...output };
 }
 
 export async function readProjectText(target: Pick<Awaited<ReturnType<typeof resolveProjectFile>>, "absolutePath" | "relativePath"> & { expectedIdentity?: string },

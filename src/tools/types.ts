@@ -4,6 +4,7 @@ import type { ModelRef } from "@/lib/models/preferences-schema";
 import type { ReviewedAction } from "@/lib/approvals/auto-review";
 import type { ConversationImageScope } from "@/lib/media/conversation-images";
 import type { ApiError } from "@/lib/server/api-error";
+import type { LocalFileImages } from "@/lib/project-files/content";
 
 export type ToolMode = "chat" | "image" | "video";
 export type ToolTriggerType = "manual" | "auto";
@@ -20,6 +21,7 @@ type ToolExecutionContext<Input> = {
   /** Recheck the current conversation's folder access just before a local write or process launch. */
   verifyWorkspaceTarget?: () => Promise<void>;
   imageScope?: ConversationImageScope;
+  localFileImages?: LocalFileImages;
   runId?: string | null;
   documentCollections?: string[];
   usesMemory?: boolean;

@@ -1,20 +1,22 @@
 import { jsonSchema, zodSchema } from "ai";
 import { approvalGate } from "./approval";
 import {
-  applyProjectEdit, bindProjectEdit, editProjectFileFields, editProjectFileInputSchema, readProjectFile, readProjectFileInputSchema,
-  type EditProjectFileInput, type ProjectEditResult, type ReadProjectFileInput,
+  applyProjectEdit, bindProjectEdit, editProjectFileFields, editProjectFileInputSchema, readProjectFileForChat, readProjectFileToolInput,
+  type EditProjectFileInput, type ProjectEditResult,
 } from "@/lib/project-files/service";
+import type { z } from "zod";
 import type { ToolDescriptor } from "./types";
 
-export const readProjectFileTool: ToolDescriptor<ReadProjectFileInput, Awaited<ReturnType<typeof readProjectFile>>> = {
+export const readProjectFileTool: ToolDescriptor<z.infer<typeof readProjectFileToolInput>, Awaited<ReturnType<typeof readProjectFileForChat>>> = {
   id: "readProjectFile",
   displayName: "读取项目文件",
-  description: "打开项目里的文本文件，改之前先看清楚。",
-  modelDescription: "Read a UTF-8 text file in the workspace folder by line range, before editing it or to inspect code and configuration. Returns numbered lines, totalLines, nextLine (continue there until null) and the file's hash, which editProjectFile requires as expectedHash. To find a function, symbol or text in a file, search for it first with runTerminalCommand (for example Select-String -Pattern or rg -n) and read around the matching lines rather than paging through the file. A read that stopped before the end (nextLine is set) says nothing about the rest of the file: never conclude that something is not there until you have searched for it or read to the end. Use it instead of terminal commands such as Get-Content when you need exact text to edit. Paths are relative to the folder; repository internals (.git) and credential files are not available. Binary, UTF-16 or very large files are refused; use the terminal for those. This only reads; it never changes files.",
+  description: "读取工作区里的文本、图片和文档。",
+  modelDescription: "Read a file in the chosen workspace by path relative to the folder. Use this to inspect a PNG or JPEG as an actual picture, or to extract searchable PDF or DOCX text. For documents, use the returned next range to continue; cite the source path and PDF page where relevant. For images, describe only pixels actually included in the result. Use a vision-capable model for images. UTF-8 text reads return numbered lines, totalLines, nextLine and the hash required by editProjectFile. Search for a symbol first and read the matching lines. Do not infer what is absent from a partial excerpt. This is read-only, including for images and documents. For paths outside the chosen workspace use readExternalProjectFile when offered.",
   modeSupport: ["chat"],
   surface: { category: "workspace", user: null, template: { follows: "runTerminalCommand" } },
-  inputSchema: readProjectFileInputSchema,
-  execute: async ({ input, signal }) => readProjectFile(input, signal),
+  inputSchema: readProjectFileToolInput,
+  execute: ({ input, signal, localFileImages, verifyWorkspaceTarget }) => readProjectFileForChat(input,
+    localFileImages, verifyWorkspaceTarget, signal),
 };
 
 // The model never supplies a binding; the server computes it from the file.

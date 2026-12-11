@@ -358,6 +358,12 @@ summary and execution records with their diff.
 
 ### Files outside the workspace
 
+To inspect a local PNG, JPEG, searchable PDF or DOCX in chat, paste its path, use the desktop file picker, or describe the filename and its location. Files inside the chosen workspace use its existing folder access. For an outside file, including a conversation with no workspace, RiA asks to read that specific file and shows its path and purpose. Use the existing attachment picker if you want to attach a file yourself.
+
+PNG and JPEG reads send the actual picture to a model that accepts images, subject to the conversation's image budget. The execution record keeps a source receipt. PDF reads return excerpts with page numbers and DOCX reads return excerpts from the document text. Both can continue at the returned position. Scanned PDFs without searchable text need OCR first. The read limit is 8 MiB per file and 25 megapixels per image.
+
+If the requested file or workspace access changes while approval is pending, RiA asks for a fresh read. Reading an external file does not authorize edits to it or access to other files. The text editing workflow below still uses a chosen workspace.
+
 When a task needs an existing local UTF-8 file outside its workspace, describe it
 in the chat, for example “Add the date to the title of the meeting notes on my
 Desktop.” RiA can search by filename in Desktop, Documents, Downloads or a local

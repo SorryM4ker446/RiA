@@ -18,6 +18,7 @@ import type { ConversationImageScope } from "@/lib/media/conversation-images";
 import { listAvailableRegisteredTools, toolAvailability, unavailabilityError, skipReasonFor } from "./registry";
 import { EXTERNAL_FILE_DISCOVERY, EXTERNAL_FILE_TOOLS, TERMINAL_FOLDER_TOOLS } from "./terminal-companions";
 import { prepareExternalFileApproval } from "@/lib/project-files/external";
+import type { LocalFileImages } from "@/lib/project-files/content";
 import { templateAllowsTool } from "./template-access";
 import { conversationApprovalRule, conversationWorkspace, requireConversationWorkspace } from "@/lib/local-files/workspace";
 import { reviewAction, userWords } from "@/lib/approvals/auto-review";
@@ -26,7 +27,7 @@ import { autoReviewSchema } from "@/lib/approvals/auto-review-schema";
 import { currentTurn } from "@/lib/models/call-slots";
 import { db } from "@/db";
 
-type ExecutionOptions = { modelRef?: ModelRef; chatId?: string | null; runId?: string | null; toolCallId?: string; parentToolCallId?: string; toolIds?: string[]; compactionAllowance?: CompactionAllowance; usesMemory?: boolean; documentCollections?: string[]; signal?: AbortSignal; trigger: ToolTriggerType; resultBudgetUsed?: Map<string, number>; unattended?: boolean; scheduled?: boolean; userText?: readonly string[]; approvalReason?: string; imageScope?: ConversationImageScope; preflightRefusal?: ToolApprovalRefusal };
+type ExecutionOptions = { modelRef?: ModelRef; chatId?: string | null; runId?: string | null; toolCallId?: string; parentToolCallId?: string; toolIds?: string[]; compactionAllowance?: CompactionAllowance; usesMemory?: boolean; documentCollections?: string[]; signal?: AbortSignal; trigger: ToolTriggerType; resultBudgetUsed?: Map<string, number>; unattended?: boolean; scheduled?: boolean; userText?: readonly string[]; approvalReason?: string; imageScope?: ConversationImageScope; localFileImages?: LocalFileImages; preflightRefusal?: ToolApprovalRefusal };
 
 function skipReasonForRunRefusal(reason: string): ToolSkipReason {
   if (reason === "run-budget-unreadable") return "run-budget-unreadable";
@@ -306,6 +307,7 @@ export async function executeRegisteredTool(tool: AnyToolDescriptor, input: unkn
         chatId: options.chatId,
         verifyWorkspaceTarget,
         imageScope: options.imageScope,
+        localFileImages: options.localFileImages,
         runId: options.runId,
         documentCollections: options.documentCollections,
         usesMemory: options.usesMemory,
@@ -404,6 +406,7 @@ export async function createChatToolSet(options?: { modelRef?: ModelRef; chatId?
   approvedImageCalls?: ReadonlySet<string>;
   approvedExternalFileCalls?: Set<string>;
   imageScope?: ConversationImageScope;
+  localFileImages?: LocalFileImages;
   subagent?: { parentToolCallId: string; userText: readonly string[] } }): Promise<ToolSet> {
   const resultBudgetUsed = new Map<string, number>();
   const preflightRefusals = new WeakMap<object, ToolApprovalRefusal>();

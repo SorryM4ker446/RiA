@@ -17,8 +17,15 @@
  * that merely closes a fixed phrase stays inside that phrase's key.
  */
 export const serverMessages = {
-  "server.externalFile.unavailable": "无法访问此文件。请选择一个可用的本机文本文件。",
+  "server.externalFile.unavailable": "无法访问此文件。请选择一个可用的本机文件。",
   "server.externalFile.changed": "文件或工作区授权已变化。请拒绝原请求，重新读取并检查差异。",
+  "server.localContent.notFound": "找不到该文件，请检查本地路径。",
+  "server.localContent.fileTooLarge": "文件超过 8 MiB 的读取上限。",
+  "server.localContent.invalidImage": "文件内容与 PNG 或 JPEG 格式不符，或图像已损坏。",
+  "server.localContent.imageTooLarge": "图像超过 2500 万像素的读取上限。",
+  "server.localContent.imageBudget": "本次回复可读取的图像已达上限。可以在下一条消息中继续。",
+  "server.localContent.visionRequired": "读取这张图片需要支持图像输入的模型。请切换模型后重试。",
+  "server.localContent.invalidRange": "文档范围无效。PDF 可按页读，DOCX 可从上次给出的偏移量继续。",
   "server.externalFile.readFirst": "请先在本会话中批准读取这个文件的当前版本。",
   "server.externalFile.useWorkspace": "该文件在当前工作区内，请使用项目文件工具。",
   "server.externalFile.locked": "该文件为只读或正在被占用，无法写入。",

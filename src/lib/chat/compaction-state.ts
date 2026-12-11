@@ -115,8 +115,11 @@ export function foldIntoState(state: SummaryState, change: { calls?: string[]; t
   const log = new Map<string | symbol, SummaryState["log"][number]>(state.log.map(entry => [typeof entry === "string" ? Symbol() : entry.id, entry]));
   for (const call of change.toolCalls ?? []) {
     const fields = (call.input ?? {}) as { grantId?: unknown; path?: unknown; packageId?: unknown };
-    const hash = (call.output as { hash?: unknown } | undefined)?.hash;
-    if ((call.toolName === "readProjectFile" || call.toolName === "editProjectFile") && typeof fields.grantId === "string" && typeof fields.path === "string") files.push({ grantId: fields.grantId, path: fields.path, ...(typeof hash === "string" ? { hash } : {}) });
+    const result = call.output as { hash?: unknown; kind?: unknown } | undefined;
+    const textRead = call.toolName === "readProjectFile" && result?.kind !== "local-file-image" && result?.kind !== "local-file-document";
+    if ((textRead || call.toolName === "editProjectFile") && typeof fields.grantId === "string" && typeof fields.path === "string") {
+      files.push({ grantId: fields.grantId, path: fields.path, ...(typeof result?.hash === "string" ? { hash: result.hash } : {}) });
+    }
     if (call.toolName === "readPluginSkill" && typeof fields.packageId === "string") skills.push(fields.packageId);
     const terminal = terminalRecord(call);
     if (terminal) {

@@ -56,6 +56,8 @@ const nextConfig: NextConfig = {
   serverExternalPackages: ["pdfjs-dist", "mammoth", "jszip", "tesseract.js"],
   outputFileTracingIncludes: {
     "/api/documents": documentRuntimeFiles(),
+    // The native decoder loads these DLLs next to the traced Sharp binding on Windows.
+    "/api/chat": ["node_modules/@img/sharp-win32-*/lib/*.dll"],
   },
   // The local-file tools touch filesystem paths the user chooses at run time,
   // which the tracer cannot resolve and answers by globbing the entire

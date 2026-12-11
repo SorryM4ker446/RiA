@@ -9,6 +9,7 @@ import { ApiError } from "@/lib/server/api-error";
 import { t } from "@/lib/locale";
 import { externalFileTarget, filePathKey } from "./external-target";
 import { ASK_LIMITS } from "@/tools/definitions/ask-user";
+import { localFileContentKind } from "./content";
 
 const places = ["desktop", "documents", "downloads"] as const;
 const placeWords = {
@@ -37,8 +38,8 @@ function directlyNamedDirectory(message: string, directory: string) {
 export async function findExternalProjectFiles(input: z.infer<typeof externalDiscoveryInput>, chatId: string | null | undefined,
   userText: string, signal?: AbortSignal) {
   const workspace = await conversationWorkspace(chatId);
-  if (!workspace) throw new ApiError({ code: "FORBIDDEN", message: t("server.workspace.notChosen") });
-  await terminalGrant(workspace.id);
+  if (!chatId) throw new ApiError({ code: "FORBIDDEN", message: t("server.workspace.notChosen") });
+  if (workspace) await terminalGrant(workspace.id);
   const name = compact(input.name);
   if (name.length < 2 || /[\\/:*?\[\]<>|\x00-\x1f]/.test(input.name) || !compact(userText).includes(name)) {
     throw new ApiError({ code: "VALIDATION_ERROR", message: t("server.externalFile.discoveryName") });
@@ -58,7 +59,7 @@ export async function findExternalProjectFiles(input: z.infer<typeof externalDis
     if (!granted || granted.isFile || (input.directory && filePathKey(granted.realPath) !== filePathKey(supplied)) ||
       isNetworkLocation(granted.realPath.replaceAll("\\", "/")) || isSensitiveProjectPath(granted.realPath.replaceAll("\\", "/"))) continue;
     const key = filePathKey(granted.realPath);
-    if (seen.has(key) || isSameOrInside(granted.realPath, workspace.path)) continue;
+    if (seen.has(key) || (workspace && isSameOrInside(granted.realPath, workspace.path))) continue;
     seen.add(key);
     queue.push({ root: granted.realPath, folder: granted.realPath, depth: 0 });
   }
@@ -77,12 +78,12 @@ export async function findExternalProjectFiles(input: z.infer<typeof externalDis
         if (++visited > entriesLimit) { limited = true; break; }
         if (item.name.startsWith(".") || item.isSymbolicLink()) continue;
         const candidate = path.join(folder, item.name);
-        if (isSameOrInside(candidate, workspace.path) || isSensitiveProjectPath(candidate.replaceAll("\\", "/"))) continue;
+        if ((workspace && isSameOrInside(candidate, workspace.path)) || isSensitiveProjectPath(candidate.replaceAll("\\", "/"))) continue;
         if (item.isDirectory() && !skipFolders.has(item.name.toLowerCase()) && !isBlockedLocation(candidate)) {
           if (depth < depthLimit) queue.push({ root, folder: candidate, depth: depth + 1 });
           continue;
         }
-        if (!item.isFile() || !compact(item.name).includes(name)) continue;
+        if (!item.isFile() || (!workspace && !localFileContentKind(item.name)) || !compact(item.name).includes(name)) continue;
         const target = await externalFileTarget(candidate).catch(() => null);
         if (!target || !isSameOrInside(target.absolute, root)) continue;
         const rank = plain(item.name) === plain(input.name) ? 2 : compact(path.parse(item.name).name) === name ? 1 : 0;

@@ -19,18 +19,27 @@ function checkLocalFileName(name: string) {
     || isSensitiveProjectPath(components.join("/"))) throw denied();
 }
 
-export async function externalFileTarget(name: string) {
+export async function externalFileTarget(name: string, { reportReadErrors = false } = {}) {
   try {
     checkLocalFileName(name);
     const { realPath, isFile } = await resolveGrant({ label: "", path: name });
     // Approval identifies one local file, without aliases or directory junctions.
     if (!isFile || filePathKey(realPath) !== filePathKey(name) || isSensitiveProjectPath(realPath.replaceAll("\\", "/"))) throw denied();
     const stats = await lstat(realPath, { bigint: true });
-    if (!stats.isFile() || stats.nlink > 1 || stats.size > LOCAL_FILE_LIMITS.fileBytes) throw denied();
+    if (!stats.isFile() || stats.nlink > 1) throw denied();
+    if (stats.size > LOCAL_FILE_LIMITS.fileBytes) {
+      if (reportReadErrors) throw new ApiError({ code: "PAYLOAD_TOO_LARGE", message: t("server.localContent.fileTooLarge") });
+      throw denied();
+    }
     return { absolute: realPath, root: path.dirname(realPath), name: path.basename(realPath), fileId: `${stats.dev}:${stats.ino}`, mode: Number(stats.mode),
       identity: fileVersionIdentity(stats) };
   } catch (error) {
-    if (error instanceof LocalFileRefused || error instanceof ApiError || (error as NodeJS.ErrnoException).code === "ENOENT") throw denied();
+    if (reportReadErrors && error instanceof ApiError) throw error;
+    const code = (error as NodeJS.ErrnoException).code;
+    if (reportReadErrors && (code === "ENOENT" || code === "ENOTDIR" || (error instanceof LocalFileRefused && error.reason === "not-found"))) {
+      throw new ApiError({ code: "NOT_FOUND", message: t("server.localContent.notFound") });
+    }
+    if (error instanceof LocalFileRefused || error instanceof ApiError || code === "ENOENT" || code === "EACCES" || code === "EPERM") throw denied();
     throw error;
   }
 }

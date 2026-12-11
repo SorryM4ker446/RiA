@@ -75,6 +75,13 @@ function verifyRuntime(directory, { enforceWindowsPathBudget = false } = {}) {
   if (!files.some((path) => path.endsWith(".node") && /[\\/]@napi-rs[\\/]canvas-/.test(path))) {
     throw new Error("The native canvas binding that renders scanned PDF pages is missing from the desktop runtime.");
   }
+  if (process.platform === "win32") {
+    const sharp = join(directory, "node_modules", "@img", `sharp-win32-${process.arch}`, "lib");
+    const binaries = existsSync(sharp) ? readdirSync(sharp) : [];
+    for (const binary of [/^sharp-.*\.node$/, /^libvips-\d+\.dll$/, /^libvips-cpp-.*\.dll$/]) {
+      if (!binaries.some(file => binary.test(file))) throw new Error(`A native image decoder dependency (${binary}) is missing: ${sharp}`);
+    }
+  }
   const forbiddenEnvironmentFile = files.find((path) => /^\.env(?:\.|$)/i.test(relative(directory, path).split(/[\\/]/).pop() || ""));
   if (forbiddenEnvironmentFile) {
     throw new Error(`Environment file must not be packaged: ${forbiddenEnvironmentFile}`);

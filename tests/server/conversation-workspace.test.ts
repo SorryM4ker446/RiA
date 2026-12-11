@@ -7,15 +7,17 @@ import { NextRequest } from "next/server";
 import { asSchema } from "ai";
 import { createTestDatabase } from "../helpers/database";
 import { localAccessCookie } from "../helpers/local-access";
+import { textPdf } from "../helpers/document-fixtures";
 
 const cleanup = createTestDatabase();
 const { db } = await import("@/db");
 const { createGrant, listGrants, revokeGrant } = await import("@/lib/local-files/grants");
 const { bindTerminalApproval } = await import("@/lib/terminal/runtime");
 const { createChatToolSet } = await import("@/tools/catalog");
-const { prepareExternalFileApproval, verifyExternalFileApproval } = await import("@/lib/project-files/external");
+const { externalReadInput, prepareExternalFileApproval, readApprovedExternalFileForChat, verifyExternalFileApproval } = await import("@/lib/project-files/external");
 const { findExternalProjectFiles } = await import("@/lib/project-files/external-discovery");
-const { conversationWorkspace, formatWorkspaceContext } = await import("@/lib/local-files/workspace");
+const { readProjectFileForChat, readProjectFileToolInput } = await import("@/lib/project-files/service");
+const { conversationWorkspace, formatWorkspaceContext, requireConversationWorkspace } = await import("@/lib/local-files/workspace");
 const { buildRequestContext } = await import("@/lib/chat/model-context");
 const { TERMINAL_INSTRUCTIONS } = await import("@/lib/prompts");
 const archive = await import("@/lib/backups/archive");
@@ -67,6 +69,31 @@ test("external file approvals reject aliases, unapproved reads and changes of fi
   assert.equal((await patch(chat.id, { workspaceGrantId: next.id })).status, 200);
   await assert.rejects(verifyExternalFileApproval("readExternalProjectFile", updated, chat.id), /文件.*变化|文件.*变更|文件.*改动/);
   for (const file of [target, local, path.join(other.path, "original.txt")]) unlinkSync(file);
+});
+
+test("document reads bind the chosen file and its version with or without a workspace", async () => {
+  const workspace = await folder();
+  const chat = await db.chat.create({ data: { title: "Read a document" } });
+  const filename = "文件 核验.pdf";
+  const target = path.join(workspace.path, filename);
+  writeFileSync(target, textPdf("The document reads CELADON-481."));
+  const request = { path: target, reason: "Read the document" };
+  const owner = { chatId: chat.id, runId: "run", toolCallId: "read" };
+  await assert.rejects(readApprovedExternalFileForChat(externalReadInput.parse(request), owner), { code: "CONFLICT" });
+  const pending = await prepareExternalFileApproval("readExternalProjectFile", request, chat.id);
+  assert.equal(pending.binding.workspaceId, null);
+  renameSync(target, path.join(workspace.path, "previous.pdf"));
+  writeFileSync(target, textPdf("The document reads CELADON-481."));
+  await assert.rejects(verifyExternalFileApproval("readExternalProjectFile", pending, chat.id), { code: "CONFLICT" });
+  const current = await prepareExternalFileApproval("readExternalProjectFile", request, chat.id);
+  const result = await readApprovedExternalFileForChat(externalReadInput.parse(current), owner);
+  assert.ok("kind" in result && result.kind === "local-file-document");
+  assert.match(result.excerpts[0].text, /CELADON-481/);
+  assert.equal((await patch(chat.id, { workspaceGrantId: workspace.id })).status, 200);
+  await assert.rejects(verifyExternalFileApproval("readExternalProjectFile", current, chat.id));
+  const projectResult = await readProjectFileForChat(readProjectFileToolInput.parse({ grantId: workspace.id, path: filename }), undefined, () => requireConversationWorkspace(chat.id, workspace.id));
+  assert.ok("kind" in projectResult && projectResult.kind === "local-file-document");
+  assert.deepEqual(projectResult.excerpts, result.excerpts);
 });
 after(async () => {
   for (const grant of await listGrants()) await revokeGrant(grant.id);

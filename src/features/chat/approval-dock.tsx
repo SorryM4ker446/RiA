@@ -60,9 +60,12 @@ function ApprovalRequest({ part, count, disabled: busyElsewhere, modelCannotCont
   const detailsId = useId();
   const busy = useRef(false);
   const approval = "approval" in part ? part.approval : undefined;
-  const input = part.input as { command?: unknown; path?: unknown; reason?: unknown; timeoutSeconds?: unknown; runInBackground?: unknown; autoReview?: { reason?: unknown }; binding?: { absolutePath?: unknown; cwd?: unknown; path?: unknown; diff?: unknown; added?: unknown; removed?: unknown; stale?: unknown }; arguments?: unknown } | undefined;
+  const input = part.input as { command?: unknown; path?: unknown; reason?: unknown; timeoutSeconds?: unknown; runInBackground?: unknown; autoReview?: { reason?: unknown }; binding?: { absolutePath?: unknown; cwd?: unknown; path?: unknown; diff?: unknown; added?: unknown; removed?: unknown; stale?: unknown; contentKind?: unknown }; arguments?: unknown } | undefined;
   const externalPath = input?.binding?.absolutePath ?? input?.path;
-  const externalTitle = externalRead ? t("ui.chat.externalFile.read") : externalEdit ? t("ui.chat.externalFile.edit") : undefined;
+  const contentKind = externalRead ? input?.binding?.contentKind : undefined;
+  const externalTitle = externalRead ? t(contentKind ? "ui.chat.externalFile.readLocal" : "ui.chat.externalFile.read") : externalEdit ? t("ui.chat.externalFile.edit") : undefined;
+  const readNotice = contentKind === "png" || contentKind === "jpeg" ? t("ui.chat.externalFile.sendImage")
+    : contentKind === "pdf" || contentKind === "docx" ? t("ui.chat.externalFile.sendDocument") : null;
   // An edit is approved by the diff the server computed from the file, never by its raw arguments.
   const edit = (externalEdit || part.type === "tool-editProjectFile") && typeof input?.binding?.diff === "string" ? input.binding as { cwd?: unknown; path?: unknown; diff: string; added?: unknown; removed?: unknown; stale?: unknown } : null;
   const entryText = typeof entry?.value === "string" ? entry.value : "";
@@ -89,6 +92,7 @@ function ApprovalRequest({ part, count, disabled: busyElsewhere, modelCannotCont
         <CardDescription role="status" className="sr-only">{t("chat.messages.approvalPending")}</CardDescription>
         {externalTitle && typeof externalPath === "string" ? <p className="select-text break-all font-mono text-xs">{externalPath}</p> : null}
         {externalTitle && typeof input?.reason === "string" ? <p className="break-words text-xs text-muted-foreground">{input.reason}</p> : null}
+        {readNotice ? <p className="break-words text-xs text-muted-foreground">{readNotice}</p> : null}
         {terminal ? <p className="truncate text-xs text-muted-foreground" title={typeof input?.binding?.cwd === "string" ? input.binding.cwd : undefined}>{t("ui.chat.approval-dock.workingDirectory")}{typeof input?.binding?.cwd === "string" ? input.binding.cwd : t("ui.chat.approval-dock.waitingForDirectoryValidation")}{input?.runInBackground === true ? ` · ${t("ui.chat.terminal-result.background")}` : ""}{terminalLimitLabel(input?.timeoutSeconds) ? ` · ${terminalLimitLabel(input?.timeoutSeconds)}` : ""}</p> : null}
         {input?.autoReview ? <p className="text-xs text-muted-foreground">{typeof input.autoReview.reason === "string" && input.autoReview.reason.trim()
           ? tf("ui.chat.approval-dock.autoReviewAsked", { reason: input.autoReview.reason.trim() }) : t("ui.chat.approval-dock.autoReviewFailed")}</p> : null}

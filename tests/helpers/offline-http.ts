@@ -237,6 +237,19 @@ if (process.env.RIA_HTTP_FIXTURE === "1") {
       }
       if (body.stream) {
         const sinceRequest = body.messages.slice(body.messages.findLastIndex(message => message.role === "user") + 1);
+        const localFile = /^请(?:查看|读取)本地文件「(.+)」。/.exec(prompt)?.[1];
+        if (localFile) {
+          const read = sinceRequest.find(message => message.role === "tool");
+          if (!read) {
+            const name = "readExternalProjectFile";
+            if (!body.tools?.some(tool => tool.function?.name === name)) throw new Error(`${name} was not offered to the fixture model`);
+            const call = { index: 0, id: "read-local-contents", type: "function", function: { name, arguments: JSON.stringify({ path: localFile, reason: "核对本地样例文件的内容" }) } };
+            return `data: ${JSON.stringify({ ...base, choices: [{ index: 0, delta: { role: "assistant", tool_calls: [call] }, finish_reason: "tool_calls" }] })}\n\ndata: [DONE]\n\n`;
+          }
+          const result = JSON.stringify(read.content);
+          content = /data:image\/(png|jpeg)/.test(result) ? "已查看图片。" : result.includes("ORCHID-7824") ? "第 1 页写的是 ORCHID-7824。"
+            : result.includes("CEDAR-2241") ? "文档写的是 CEDAR-2241。" : "未获得文件内容。";
+        }
         const naturalExternal = prompt === "把桌面上的会议纪要中的 external before 改成 external after";
         if (prompt.includes("OFFLINE_EXTERNAL_EDIT") || naturalExternal) {
           const results = sinceRequest.filter(message => message.role === "tool").map(message => JSON.parse(message.content));

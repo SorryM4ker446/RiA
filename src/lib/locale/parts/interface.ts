@@ -1,6 +1,9 @@
 /** Interface copy shared by pages and feature controls. */
 export const interfaceMessages = {
   "ui.chat.externalFile.read": "读取工作区外文件",
+  "ui.chat.externalFile.readLocal": "读取本地文件",
+  "ui.chat.externalFile.sendImage": "批准后，当前模型将收到图片内容。",
+  "ui.chat.externalFile.sendDocument": "批准后，当前模型将收到文档的文本摘录。",
   "ui.chat.externalFile.edit": "编辑工作区外文件",
   "ui.chat.externalFile.choose": "选择本地文件路径",
   "ui.chat.externalFile.find": "定位工作区外文件",

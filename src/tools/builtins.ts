@@ -33,7 +33,7 @@ import { db } from "@/db";
 import { checkTerminalCommandTool, readTerminalLogTool, stopTerminalCommandTool, terminalTool } from "./terminal";
 import { editProjectFileTool, readProjectFileTool } from "./project-files";
 import { editExternalProjectFileTool, findExternalProjectFilesTool, readExternalProjectFileTool } from "./external-project-files";
-import { TERMINAL_COMPANION_TOOLS } from "./terminal-companions";
+import { EXTERNAL_FILE_DISCOVERY, TERMINAL_COMPANION_TOOLS } from "./terminal-companions";
 import { terminalRuntimeAllowed } from "@/lib/terminal/schema";
 
 import type { AnyToolDescriptor, ToolMode, ToolAvailability } from "./types";
@@ -376,6 +376,9 @@ export function listToolDescriptors(mode?: ToolMode): AnyToolDescriptor[] {
 }
 
 export async function builtinToolAvailability(toolId: string, modelRef?: ModelRef): Promise<ToolAvailability> {
+  if (toolId === "readExternalProjectFile" || toolId === EXTERNAL_FILE_DISCOVERY) {
+    return terminalRuntimeAllowed() ? { available: true, reason: null, configEntry: null } : { available: false, reason: "notConfigured", configEntry: settingsHref("files") };
+  }
   if (toolId === "runTerminalCommand" || TERMINAL_COMPANION_TOOLS.has(toolId)) {
     // A granted folder is one the model may work in, terminal included.
     const enabled = terminalRuntimeAllowed() && await db.directoryGrant.count({ where: { revokedAt: null } });

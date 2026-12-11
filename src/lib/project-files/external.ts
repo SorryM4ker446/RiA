@@ -12,18 +12,21 @@ import { ApiError } from "@/lib/server/api-error";
 import { t } from "@/lib/locale";
 import { terminalGrant } from "@/lib/terminal/runtime";
 import { externalFileId, externalFileTarget, filePathKey } from "./external-target";
-import { editProjectFileFields, planProjectTextEdit, readProjectFileInputSchema, readProjectText } from "./service";
+import { editProjectFileFields, planProjectTextEdit, readBoundVersion, readProjectFileInputSchema, readProjectText } from "./service";
+import { checkDocumentRead, documentReadFields, localFileContentKind, readLocalFileContent, type LocalFileImages } from "./content";
 
 const absolutePath = z.string().min(1).max(4000).describe("Absolute path of the one local text file.");
 const reason = z.string().trim().min(1).max(500).describe("Why the user's current task needs this file.");
 const targetBinding = z.strictObject({ absolutePath, identity: z.string().min(1).max(200), workspaceId: z.string(), workspaceRevision: z.iso.datetime() });
+const readBinding = targetBinding.extend({ workspaceId: z.string().nullable(), workspaceRevision: z.iso.datetime().nullable(),
+  contentKind: z.enum(["png", "jpeg", "pdf", "docx"]).optional() });
 const editBinding = targetBinding.extend({ diff: z.string(), added: z.number(), removed: z.number(), afterHash: z.string() });
-const readFields = readProjectFileInputSchema.omit({ grantId: true }).extend({ path: absolutePath, reason });
+const readFields = readProjectFileInputSchema.omit({ grantId: true }).extend({ path: absolutePath.describe("Absolute path of one local file."), reason, ...documentReadFields });
 const editFields = editProjectFileFields.omit({ grantId: true, binding: true }).extend({
   path: absolutePath, reason, readRunId: z.string().min(1).max(200), readCallId: z.string().min(1).max(200),
   expectedHash: z.string().regex(/^[0-9a-f]{16}$/),
 });
-export const externalReadInput = readFields.extend({ binding: targetBinding.optional() });
+export const externalReadInput = readFields.extend({ binding: readBinding.optional() });
 export const externalEditInput = editFields.extend({ binding: editBinding.optional() })
   .refine(input => (input.edits === undefined) !== (input.content === undefined), "Provide either edits or content.");
 export const externalReadModelInput = readFields;
@@ -40,20 +43,23 @@ const proof = (target: Target, hash: string) => createHash("sha256")
   .update(JSON.stringify([filePathKey(target.absolute), target.identity, hash])).digest("hex");
 const bindingFor = (target: Awaited<ReturnType<typeof targetFor>>) => ({ absolutePath: target.absolute, identity: target.identity,
   workspaceId: target.workspaceId, workspaceRevision: target.workspaceRevision });
-function requireBinding(target: Awaited<ReturnType<typeof targetFor>>, binding?: z.infer<typeof targetBinding>) {
+function requireBinding(target: Awaited<ReturnType<typeof targetFor>>, binding?: z.infer<typeof readBinding>) {
   if (!binding || binding.absolutePath !== target.absolute || binding.identity !== target.identity ||
     binding.workspaceId !== target.workspaceId || binding.workspaceRevision !== target.workspaceRevision) throw changed();
 }
 
-async function targetFor(chatId: string, name: string) {
+async function targetFor(chatId: string, name: string, readMedia = false) {
   const workspace = await conversationWorkspace(chatId);
-  if (!workspace) throw new ApiError({ code: "FORBIDDEN", message: t("server.workspace.notChosen") });
-  const grant = await terminalGrant(workspace.id);
-  const target = await externalFileTarget(name);
-  if (isSameOrInside(target.absolute, workspace.path)) {
+  if (!workspace && !readMedia) throw new ApiError({ code: "FORBIDDEN", message: t("server.workspace.notChosen") });
+  if (!workspace && !await db.chat.findUnique({ where: { id: chatId }, select: { id: true } })) {
+    throw new ApiError({ code: "FORBIDDEN", message: t("server.externalFile.unavailable") });
+  }
+  const grant = workspace ? await terminalGrant(workspace.id) : null;
+  const target = await externalFileTarget(name, { reportReadErrors: readMedia });
+  if (workspace && isSameOrInside(target.absolute, workspace.path)) {
     throw new ApiError({ code: "VALIDATION_ERROR", message: t("server.externalFile.useWorkspace") });
   }
-  return { ...target, workspaceId: grant.id, workspaceRevision: grant.updatedAt.toISOString() };
+  return { ...target, workspaceId: grant?.id ?? null, workspaceRevision: grant?.updatedAt.toISOString() ?? null };
 }
 
 async function editPlan(input: EditInput, chatId: string, target: Target) {
@@ -73,9 +79,11 @@ async function editPlan(input: EditInput, chatId: string, target: Target) {
 export async function prepareExternalFileApproval(id: string, raw: unknown, chatId: string) {
   if (id === "readExternalProjectFile") {
     const input = externalReadInput.parse(raw);
-    const target = await targetFor(chatId, input.path);
+    const format = localFileContentKind(input.path);
+    checkDocumentRead(format, input);
+    const target = await targetFor(chatId, input.path, !!format);
     if (input.binding) requireBinding(target, input.binding);
-    return { ...input, binding: bindingFor(target) };
+    return { ...input, binding: { ...bindingFor(target), ...(format ? { contentKind: format } : {}) } };
   }
   const input = externalEditInput.parse(raw);
   const target = await targetFor(chatId, input.path);
@@ -92,13 +100,27 @@ export async function verifyExternalFileApproval(id: string, raw: unknown, chatI
   await prepareExternalFileApproval(id, raw, chatId);
 }
 
-export async function readApprovedExternalFile(input: ReadInput, owner: { chatId: string; runId: string; toolCallId: string }, signal?: AbortSignal) {
+type ReadOwner = { chatId: string; runId: string; toolCallId: string };
+
+export async function readApprovedExternalFile(input: ReadInput, owner: ReadOwner, signal?: AbortSignal) {
   const target = await targetFor(owner.chatId, input.path);
   requireBinding(target, input.binding);
   const result = await readProjectText(asTextTarget(target), input, signal);
   requireBinding(await targetFor(owner.chatId, input.path), input.binding);
   return { path: target.absolute, hash: result.hash, fileProof: proof(target, result.hash),
     readRunId: owner.runId, readCallId: owner.toolCallId, lines: result.lines, totalLines: result.totalLines, nextLine: result.nextLine, startLine: result.startLine };
+}
+
+export async function readApprovedExternalFileForChat(input: ReadInput, owner: ReadOwner, images?: LocalFileImages, signal?: AbortSignal) {
+  const format = localFileContentKind(input.path);
+  if (!format) return readApprovedExternalFile(input, owner, signal);
+  const target = await targetFor(owner.chatId, input.path, true);
+  requireBinding(target, input.binding);
+  return readLocalFileContent(format, {
+    path: target.absolute,
+    read: () => readBoundVersion(target.absolute, target.identity, signal),
+    verify: async () => requireBinding(await targetFor(owner.chatId, input.path, true), input.binding),
+  }, input, images, signal);
 }
 
 export async function editApprovedExternalFile(input: EditInput, owner: { chatId: string; runId: string }, signal?: AbortSignal) {

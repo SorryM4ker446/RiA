@@ -3,6 +3,7 @@ import { estimateImageTokens } from "@/lib/models/context-budget";
 import type { ConversationImageScope, ImageRead } from "@/lib/media/conversation-images";
 import { MEDIA_LIMITS } from "@/lib/media/limits-constants";
 import { ASSET_ID_PATTERN } from "@/lib/media/message-codec";
+import type { LocalFileImages } from "@/lib/project-files/content";
 
 type MediaStats = { count: number; encodedBytes: number; visualTokens: number };
 type ImageContentPart = Extract<ToolResultPart["output"], { type: "content" }>["value"][number];
@@ -41,8 +42,15 @@ function receiptImages(part: ToolResultPart): { mediaId: string; available: bool
   return [];
 }
 
+function localImageReceipt(part: ToolResultPart) {
+  if (part.output.type !== "json" || (part.toolName !== "readProjectFile" && part.toolName !== "readExternalProjectFile")) return null;
+  const value = part.output.value as { kind?: unknown; imageId?: unknown; path?: unknown; width?: unknown; height?: unknown } | null;
+  if (value?.kind !== "local-file-image" || typeof value.path !== "string" || typeof value.imageId !== "string") return null;
+  return { id: value.imageId, receipt: { path: value.path, width: value.width, height: value.height } };
+}
+
 /** Attach pixels to current-turn tool results only. Stable ids stay with every omitted picture. */
-export async function prepareStepImages(messages: ModelMessage[], options: { chatId: string; supportsImages: boolean; inputTokens: number; historyAttachments?: { count: number; bytes: number }; signal?: AbortSignal; imageScope?: ConversationImageScope }) {
+export async function prepareStepImages(messages: ModelMessage[], options: { chatId: string; supportsImages: boolean; inputTokens: number; historyAttachments?: { count: number; bytes: number }; signal?: AbortSignal; imageScope?: ConversationImageScope; localFileImages?: LocalFileImages }) {
   const latestUser = messages.map(message => message.role).lastIndexOf("user");
   const sent = new Set<string>();
   const input = options.supportsImages ? messages : messages.map(message => message.role === "user" && Array.isArray(message.content)
@@ -60,11 +68,25 @@ export async function prepareStepImages(messages: ModelMessage[], options: { cha
   let encodedBytes = stepImageStats(input).encodedBytes;
   let remainingPixels = Math.floor(options.inputTokens * 0.4);
   let count = options.historyAttachments?.count ?? 0, bytes = options.historyAttachments?.bytes ?? 0;
-  const candidates = input.slice(latestUser + 1).flatMap(message => message.role === "tool" ? message.content.flatMap(part => part.type === "tool-result" ? receiptImages(part) : []) : []);
-  if (!candidates.length) return input;
-  const { conversationImageData, conversationImageIds } = await import("@/lib/media/conversation-images");
-  const allowed = options.supportsImages ? await conversationImageIds(options.chatId, candidates.filter(image => image.available).map(image => image.mediaId), options.imageScope) : new Set<string>();
+  const toolResults = input.slice(latestUser + 1).flatMap(message => message.role === "tool" ? message.content.filter(part => part.type === "tool-result") : []);
+  const candidates = toolResults.flatMap(receiptImages);
+  if (!candidates.length && !toolResults.some(localImageReceipt)) return input;
+  const conversationImages = candidates.length && options.supportsImages ? await import("@/lib/media/conversation-images") : null;
+  const allowed = conversationImages ? await conversationImages.conversationImageIds(options.chatId, candidates.filter(image => image.available).map(image => image.mediaId), options.imageScope) : new Set<string>();
   const result = input.slice();
+  const roomForImage = () => count >= MEDIA_LIMITS.historyAttachmentCount ? 0
+    : Math.min(MEDIA_LIMITS.historyAttachmentBytes - bytes, 3 * Math.floor((MEDIA_LIMITS.modelImageEncodedBytes - encodedBytes) / 4));
+  function appendImage(data: { bytes: Uint8Array; mediaType: string }, value: ImageContentPart[], receipt: object) {
+    const tokens = estimateImageTokens(data.bytes);
+    if (tokens > remainingPixels) return false;
+    value.push({ type: "text", text: JSON.stringify({ ...receipt, imageAttached: true }) },
+      { type: "image-data", data: Buffer.from(data.bytes.buffer, data.bytes.byteOffset, data.bytes.byteLength).toString("base64"), mediaType: data.mediaType });
+    count++;
+    bytes += data.bytes.byteLength;
+    encodedBytes += encoded(data.bytes.byteLength);
+    remainingPixels -= tokens;
+    return true;
+  }
   // Newer requests to inspect a picture get room first. Each comparison retains the requested order.
   for (let index = result.length - 1; index > latestUser; index--) {
     const message = result[index];
@@ -73,6 +95,27 @@ export async function prepareStepImages(messages: ModelMessage[], options: { cha
     for (let partIndex = content.length - 1; partIndex >= 0; partIndex--) {
       const part = content[partIndex];
       if (part.type !== "tool-result") continue;
+      const local = localImageReceipt(part);
+      if (local) {
+        const image = options.localFileImages?.get(local.id);
+        const value: ImageContentPart[] = [];
+        let note = !options.supportsImages ? "this model cannot see images; switch to a model that accepts pictures"
+          : !image ? "pixels are no longer available; read the file again if needed" : "image exceeds the remaining media budget";
+        if (options.supportsImages && image && image.bytes.length <= roomForImage() && remainingPixels > 0) {
+          try {
+            options.signal?.throwIfAborted();
+            await image.verify();
+            options.signal?.throwIfAborted();
+            appendImage(image, value, local.receipt);
+          } catch {
+            options.signal?.throwIfAborted();
+            note = "file or workspace permission changed; read the file again if needed";
+          }
+        }
+        if (!value.length) value.push({ type: "text", text: JSON.stringify({ ...local.receipt, imageAttached: false, note }) });
+        content[partIndex] = { ...part, output: { type: "content", value } };
+        continue;
+      }
       const images = receiptImages(part);
       if (!images.length) continue;
       const value: ImageContentPart[] = [];
@@ -80,22 +123,13 @@ export async function prepareStepImages(messages: ModelMessage[], options: { cha
         options.signal?.throwIfAborted();
         let note = !image.available ? "image unavailable in this conversation" : !options.supportsImages ? "this model cannot see images" :
           !allowed.has(image.mediaId) ? "image no longer available in this conversation" : sent.has(image.mediaId) ? "pixels already included elsewhere in this request" : "image exceeds the remaining media budget";
-        const room = Math.min(MEDIA_LIMITS.historyAttachmentBytes - bytes, 3 * Math.floor((MEDIA_LIMITS.modelImageEncodedBytes - encodedBytes) / 4));
-        if (allowed.has(image.mediaId) && !sent.has(image.mediaId) && count < MEDIA_LIMITS.historyAttachmentCount && room > 0 && remainingPixels > 0) {
+        const room = roomForImage();
+        if (conversationImages && allowed.has(image.mediaId) && !sent.has(image.mediaId) && room > 0 && remainingPixels > 0) {
           try {
-            const data = await conversationImageData(image.mediaId, room);
-            if (data) {
-              const tokens = estimateImageTokens(data.bytes);
-              if (tokens <= remainingPixels) {
-                value.push({ type: "text", text: JSON.stringify({ mediaId: image.mediaId, imageAttached: true, ...(part.toolName === "generateImage" ? { status: "generated" } : {}) }) },
-                  { type: "image-data", data: data.bytes.toString("base64"), mediaType: data.mediaType });
-                sent.add(image.mediaId);
-                count++;
-                bytes += data.bytes.byteLength;
-                encodedBytes += encoded(data.bytes.byteLength);
-                remainingPixels -= tokens;
-                continue;
-              }
+            const data = await conversationImages.conversationImageData(image.mediaId, room);
+            if (data && appendImage(data, value, { mediaId: image.mediaId, ...(part.toolName === "generateImage" ? { status: "generated" } : {}) })) {
+              sent.add(image.mediaId);
+              continue;
             }
           } catch { options.signal?.throwIfAborted(); note = "the saved image could not be read"; }
         }
