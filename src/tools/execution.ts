@@ -19,6 +19,7 @@ import { listAvailableRegisteredTools, toolAvailability, unavailabilityError, sk
 import { EXTERNAL_FILE_DISCOVERY, EXTERNAL_FILE_TOOLS, TERMINAL_FOLDER_TOOLS } from "./terminal-companions";
 import { prepareExternalFileApproval } from "@/lib/project-files/external";
 import type { LocalFileImages } from "@/lib/project-files/content";
+import { localImageReceiptSchema } from "@/lib/project-files/image-receipt";
 import { templateAllowsTool } from "./template-access";
 import { conversationApprovalRule, conversationWorkspace, requireConversationWorkspace } from "@/lib/local-files/workspace";
 import { reviewAction, userWords } from "@/lib/approvals/auto-review";
@@ -61,6 +62,10 @@ export function summarizeForRecord(value: unknown): Record<string, unknown> {
 }
 
 function summarizeToolResult(toolId: string, output: unknown) {
+  if (toolId === "readProjectFile" || toolId === "readExternalProjectFile") {
+    const image = localImageReceiptSchema.safeParse(output).data;
+    if (image) return image;
+  }
   const summary = summarizeForRecord(output);
   if (!isTerminalOutputTool(toolId) || !output || typeof output !== "object" || Array.isArray(output)) return summary;
   const { status, exitCode, log } = output as Record<string, unknown>;
@@ -308,6 +313,7 @@ export async function executeRegisteredTool(tool: AnyToolDescriptor, input: unkn
         verifyWorkspaceTarget,
         imageScope: options.imageScope,
         localFileImages: options.localFileImages,
+        localImageId: step ? `local-${step.id}` : undefined,
         runId: options.runId,
         documentCollections: options.documentCollections,
         usesMemory: options.usesMemory,
@@ -470,7 +476,7 @@ export async function createChatToolSet(options?: { modelRef?: ModelRef; chatId?
       // Only this server's review sets it; whatever the model put there goes.
       if (input && typeof input === "object") delete (input as { autoReview?: unknown }).autoReview;
       if (TERMINAL_FOLDER_TOOLS.has(tool.id) && (await conversationWorkspace(options?.chatId))?.id !== (input as { grantId?: unknown } | null)?.grantId) return false;
-      const refusal = await tool.bindForApproval?.(input, { chatId: options?.chatId, imageScope: options?.imageScope });
+      const refusal = await tool.bindForApproval?.(input, { chatId: options?.chatId, imageScope: options?.imageScope, request: options?.reviewUserText?.at(-1) });
       if (refusal) {
         // The SDK executes with this same parsed input when no approval is requested.
         // Carry the refusal through that path without re-admitting the call.
@@ -500,7 +506,7 @@ export async function createChatToolSet(options?: { modelRef?: ModelRef; chatId?
       if (EXTERNAL_FILE_TOOLS.has(tool.id) && (!callOptions?.toolCallId || !approvedExternalFileCalls.delete(callOptions.toolCallId))) {
         throw new ApiError({ code: "FORBIDDEN", message: "This file operation requires the user's approval." });
       }
-      const userText = tool.id === EXTERNAL_FILE_DISCOVERY ? options?.reviewUserText?.slice(-1) : ownWords(options?.reviewMessages?.() ?? callOptions?.messages ?? []);
+      const userText = tool.id === EXTERNAL_FILE_DISCOVERY || tool.id === "generateImage" ? options?.reviewUserText?.slice(-1) : ownWords(options?.reviewMessages?.() ?? callOptions?.messages ?? []);
       try { return (await executeRegisteredTool(tool, input, { ...options, trigger: "auto", signal: callOptions?.abortSignal, toolCallId: callOptions?.toolCallId, parentToolCallId: options?.subagent?.parentToolCallId, resultBudgetUsed, userText, preflightRefusal: preflightRefusals.get(input as object),
         approvalReason: tool.requiresApproval ? approvalReasonFor(callOptions?.messages ?? [], callOptions?.toolCallId) : undefined })).output; }
       catch (error) {

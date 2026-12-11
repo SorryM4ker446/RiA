@@ -1,6 +1,7 @@
 import { readRenamedStorageItem } from "@/lib/ui-preferences";
 import { t } from "@/lib/locale";
 import type { UploadableFilePart } from "@/features/chat/page-utils";
+import { workspaceReferencesSchema, type WorkspaceReference } from "@/lib/project-files/reference-schema";
 
 /**
  * An unsent message, kept per conversation.
@@ -20,6 +21,7 @@ import type { UploadableFilePart } from "@/features/chat/page-utils";
 export type ChatDraft = {
   text: string;
   attachments: UploadableFilePart[];
+  workspaceReferences?: WorkspaceReference[];
   updatedAt: number;
 };
 
@@ -64,7 +66,7 @@ export function readChatDraft(chatId: string | null): ChatDraft | null {
       clearChatDraft(chatId);
       return null;
     }
-    return { text, attachments, updatedAt };
+    return { text, attachments, updatedAt, workspaceReferences: workspaceReferencesSchema.safeParse(parsed.workspaceReferences).data };
   } catch {
     // A corrupt entry is dropped rather than allowed to break the composer.
     return null;
@@ -82,6 +84,7 @@ export function writeChatDraft(chatId: string | null, draft: Omit<ChatDraft, "up
     const value: ChatDraft = {
       text: draft.text.slice(0, MAX_TEXT),
       attachments: draft.attachments.slice(0, MAX_ATTACHMENTS),
+      workspaceReferences: draft.workspaceReferences,
       updatedAt: Date.now(),
     };
     window.localStorage.setItem(getChatDraftKey(chatId), JSON.stringify(value));

@@ -374,9 +374,11 @@ summary and execution records with their diff.
 
 ### Files outside the workspace
 
-To inspect a local PNG, JPEG, searchable PDF or DOCX in chat, paste its path, use the desktop file picker, or describe the filename and its location. Files inside the chosen workspace use its existing folder access. For an outside file, including a conversation with no workspace, RiA asks to read that specific file and shows its path and purpose. Use the existing attachment picker if you want to attach a file yourself.
+To inspect a local PNG, JPEG, WebP, GIF, searchable PDF or DOCX in chat, paste its path, use the desktop file picker, or describe the filename and its location. Type `@` in a conversation with a selected workspace to choose a file or folder and include a bounded preview with the message. For an outside file, including a conversation with no workspace, RiA asks to read that specific file and shows its path and purpose.
 
-PNG and JPEG reads send the actual picture to a model that accepts images, subject to the conversation's image budget. The execution record keeps a source receipt. PDF reads return excerpts with page numbers and DOCX reads return excerpts from the document text. Both can continue at the returned position. Scanned PDFs without searchable text need OCR first. The read limit is 8 MiB per file and 25 megapixels per image.
+Image reads send pixels to a model that accepts images, subject to the conversation's image budget. For animated WebP and GIF, RiA sends the first frame and labels it. The saved source reference lets you preview the checked frame or open the original from the desktop. Follow-up reads and explicitly named references for chat image edits check the same original and its current authorization. PDF reads return excerpts with page numbers and DOCX reads return excerpts from the document text. Both can continue at the returned position. Scanned PDFs without searchable text need OCR first. The read limit is 8 MiB per file and 25 megapixels per image.
+
+Directory listings and file reads show the applicable nested `AGENTS.md` files in parent-to-child order. An edit in that directory uses the shown instructions version. If those instructions change before approval or publication, RiA asks the model to read them again before it proposes another edit.
 
 If the requested file or workspace access changes while approval is pending, RiA asks for a fresh read. Reading an external file does not authorize edits to it or access to other files. The text editing workflow below still uses a chosen workspace.
 

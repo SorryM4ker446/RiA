@@ -22,6 +22,8 @@ import { isDocumentAttachment } from "@/lib/media/limits";
 import { assetIdFromUrl } from "@/lib/media/message-codec";
 import { answerPieces, generatedPictures } from "./generated-pictures";
 import { ChatPicture } from "./answer-picture";
+import { LocalImageSource } from "./local-image-source";
+import { localImageReceiptSchema } from "@/lib/project-files/image-receipt";
 import { ImageViewer, type ViewedImage } from "@/components/media/image-viewer";
 import { Button } from "@/components/ui/button";
 import { Skeleton } from "@/components/ui/skeleton";
@@ -463,6 +465,11 @@ export const MessageRow = memo(function MessageRow({
         </p> : null}
         {!isUser && !isLastAssistantStreaming && canShowSources ? <AnswerSources message={message} onShowAll={() => actions.current?.onShowSources?.(message.id)} /> : null}
         {toolParts.map(part => part.type === "tool-convertDocument" && part.state === "output-available" ? <DocumentDownload key={`download-${part.toolCallId}`} output={part.output} /> : null)}
+        {chatId ? toolParts.flatMap(part => {
+          if ((part.type !== "tool-readProjectFile" && part.type !== "tool-readExternalProjectFile") || part.state !== "output-available") return [];
+          const image = localImageReceiptSchema.safeParse(part.output).data;
+          return image ? [<LocalImageSource key={image.imageId} chatId={chatId} image={image} />] : [];
+        }) : null}
         </div>
         {savedPictures.map(picture => (
           <ChatPicture key={`picture-${picture.callId}`} url={picture.url} alt={t("chat.messages.generatedImage")} testId="generated-picture" open={openPicture}>

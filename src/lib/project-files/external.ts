@@ -14,13 +14,13 @@ import { terminalGrant } from "@/lib/terminal/runtime";
 import { externalFileId, externalFileTarget, filePathKey } from "./external-target";
 import { editProjectFileFields, planProjectTextEdit, publishEditConflict, readBoundVersion, readProjectFileInputSchema, readProjectText } from "./service";
 import { changedEdit, type EditSource } from "./edits";
-import { checkDocumentRead, documentReadFields, localFileContentKind, readLocalFileContent, type LocalFileImages } from "./content";
+import { checkDocumentRead, documentReadFields, localContentFormats, localFileContentKind, readLocalFileContent, type LocalFileImages } from "./content";
 
 const absolutePath = z.string().min(1).max(4000).describe("Absolute path of the one local text file.");
 const reason = z.string().trim().min(1).max(500).describe("Why the user's current task needs this file.");
 const targetBinding = z.strictObject({ absolutePath, identity: z.string().min(1).max(200), workspaceId: z.string(), workspaceRevision: z.iso.datetime() });
 const readBinding = targetBinding.extend({ workspaceId: z.string().nullable(), workspaceRevision: z.iso.datetime().nullable(),
-  contentKind: z.enum(["png", "jpeg", "pdf", "docx"]).optional() });
+  contentKind: localContentFormats.optional() });
 const editBinding = targetBinding.extend({ diff: z.string(), added: z.number(), removed: z.number(), afterHash: z.string() });
 const readFields = readProjectFileInputSchema.omit({ grantId: true }).extend({ path: absolutePath.describe("Absolute path of one local file."), reason, ...documentReadFields });
 const editFields = editProjectFileFields.omit({ grantId: true, binding: true }).extend({
@@ -119,16 +119,19 @@ export async function readApprovedExternalFile(input: ReadInput, owner: ReadOwne
     readRunId: owner.runId, readCallId: owner.toolCallId, lines: result.lines, totalLines: result.totalLines, nextLine: result.nextLine, startLine: result.startLine };
 }
 
-export async function readApprovedExternalFileForChat(input: ReadInput, owner: ReadOwner, images?: LocalFileImages, signal?: AbortSignal) {
+export async function readApprovedExternalFileForChat(input: ReadInput, owner: ReadOwner, images?: LocalFileImages, signal?: AbortSignal, imageId?: string) {
   const format = localFileContentKind(input.path);
   if (!format) return readApprovedExternalFile(input, owner, signal);
   const target = await targetFor(owner.chatId, input.path, true);
   requireBinding(target, input.binding);
-  return readLocalFileContent(format, {
+  const result = await readLocalFileContent(format, {
     path: target.absolute,
+    version: target.identity,
+    imageId,
     read: () => readBoundVersion(target.absolute, target.identity, signal),
     verify: async () => requireBinding(await targetFor(owner.chatId, input.path, true), input.binding),
   }, input, images, signal);
+  return { ...result, ...(result.kind === "local-file-image" ? { grantId: target.workspaceId, grantRevision: target.workspaceRevision } : {}) };
 }
 
 export async function editApprovedExternalFile(input: EditInput, owner: { chatId: string; runId: string }, signal?: AbortSignal) {

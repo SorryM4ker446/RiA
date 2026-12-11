@@ -15,6 +15,7 @@ import { modelRefKey, type ModelRef } from "@/lib/models/preferences-schema";
 import { beginModelAttempt } from "@/lib/models/call-controls";
 import { canFallback, recordModelAttempt } from "@/lib/models/usage";
 import { enforceRateLimit } from "@/lib/server/rate-limit";
+import { MEDIA_LIMITS } from "./limits-constants";
 
 function admitImageRequest(signal: AbortSignal) {
   return withModelSettingsLock(async () => {
@@ -50,15 +51,20 @@ export async function generationModels(type: "image" | "video", hasReferences: b
   return { candidates, primaryKey, acceptsInputs };
 }
 
-export async function generateStoredMedia(type: "image" | "video", value: unknown, signal: AbortSignal, { allowFallback = true, background = false } = {}) {
+export async function generateStoredMedia(type: "image" | "video", value: unknown, signal: AbortSignal, { allowFallback = true, background = false,
+  loadLocalImages }: { allowFallback?: boolean; background?: boolean; loadLocalImages?: () => Promise<{ bytes: Buffer; verify: () => Promise<void> }[]> } = {}) {
   const preferences = type === "image" ? await admitImageRequest(signal) : await getModelPreferences();
   const body = type === "image" ? imageRequestSchema.parse(value) : videoRequestSchema.parse(value);
   if (body.chatId && !await db.chat.findFirst({ where: { id: body.chatId }, select: { id: true } })) throw new ApiError({ code: "NOT_FOUND", message: t("server.conversation.notFound") });
   const inputs = "inputImages" in body ? body.inputImages : body.inputImage ? [body.inputImage] : [];
   const assets = await resolveImageInputs(inputs);
-  const { candidates, primaryKey, acceptsInputs } = await generationModels(type, assets.length > 0, body.model, allowFallback, preferences);
+  const local = loadLocalImages ? await loadLocalImages() : [];
+  if (assets.length + local.length > MEDIA_LIMITS.referenceCount || local.reduce((total, image) => total + image.bytes.byteLength, assets.reduce((total, asset) => total + asset.byteSize, 0)) > MEDIA_LIMITS.referenceBytes) {
+    throw new ApiError({ code: "PAYLOAD_TOO_LARGE", message: t("server.localContent.imageBudget") });
+  }
+  const { candidates, primaryKey, acceptsInputs } = await generationModels(type, assets.length + local.length > 0, body.model, allowFallback, preferences);
   let model = candidates[0];
-  const bytes = await Promise.all(assets.map(readMediaAsset));
+  const bytes = [...await Promise.all(assets.map(readMediaAsset)), ...local.map(image => image.bytes)];
   setupServerProxy();
   let recipe: GenerationRecipe;
   let output: { uint8Array: Uint8Array; mediaType: string } | undefined;
@@ -73,6 +79,8 @@ export async function generateStoredMedia(type: "image" | "video", value: unknow
         if (!acceptsInputs(authorizedModel)) throw new ApiError({ code: "VALIDATION_ERROR", message: t("lib.media.noImageEndpoint") });
       };
       if (type === "image") {
+        for (const image of local) await image.verify();
+        signal.throwIfAborted();
         const aspectRatio = "aspectRatio" in body ? body.aspectRatio : undefined;
         const generated = await generateImage({ model: getImageModel(model, validateModel), n: 1, abortSignal: signal, maxRetries: 0, prompt: bytes.length ? { images: bytes, ...(body.prompt ? { text: body.prompt } : {}) } : body.prompt, ...(aspectRatio ? { aspectRatio } : {}) });
         output = generated.image;
@@ -96,6 +104,7 @@ export async function generateStoredMedia(type: "image" | "video", value: unknow
   const imageRatio = type === "image" && "aspectRatio" in body ? body.aspectRatio : undefined;
   recipe = video ? { ...common, type: "video", aspectRatio: video.aspectRatio, ...(video.duration !== undefined ? { duration: video.duration } : {}), ...(video.fps !== undefined ? { fps: video.fps } : {}) } : { ...common, type: "image", ...(imageRatio ? { aspectRatio: imageRatio } : {}) };
   const asset = await createMediaAsset({ bytes: output.uint8Array, mediaType: output.mediaType,
-    kind: type === "image" ? "generated-image" : "generated-video", modelId: model.modelId, modelProvider: model.providerId, description: body.prompt, generation: recipe, sourceChatId: body.chatId });
+    kind: type === "image" ? "generated-image" : "generated-video", modelId: model.modelId, modelProvider: model.providerId,
+    description: body.prompt, ...(local.length ? {} : { generation: recipe }), sourceChatId: body.chatId });
   return { modelId: model.modelId, modelProvider: model.providerId, asset: toMediaReference(asset) };
 }

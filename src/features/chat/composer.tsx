@@ -22,6 +22,7 @@ import { DocumentToolBar } from "@/features/chat/document-tool-bar";
 import { ComposerChoices, type ChoiceWord } from "@/features/chat/composer-choices";
 import { SKILL_ICON, SlashMenu, toolIcon } from "@/features/chat/slash-menu";
 import { useSlashMenu } from "@/features/chat/use-slash-menu";
+import { useWorkspaceReferenceMenu } from "@/features/chat/use-workspace-reference-menu";
 import { ComposerAttachments, QueuedMessages } from "@/features/chat/composer-parts";
 import { Reveal } from "@/components/ui/reveal";
 import { DOCUMENT_TOOLS, toolLabel } from "@/features/chat/use-tools";
@@ -78,6 +79,7 @@ type Props = Pick<
   | "applyAssistant"
   | "canApplyAssistant"
   | "setInput"
+  | "insertWorkspaceReference"
   | "handleTextareaKeyDown"
   | "onTextareaPaste"
   | "textareaRef"
@@ -139,6 +141,7 @@ export function Composer({
   applyAssistant,
   canApplyAssistant,
   setInput,
+  insertWorkspaceReference,
   handleTextareaKeyDown,
   onTextareaPaste,
   textareaRef,
@@ -198,10 +201,13 @@ export function Composer({
   useEffect(() => { if (choice.tool?.id === "convertDocument" && sourceIsWord && choice.format === "docx") setToolFormat("md"); }, [choice.tool?.id, choice.format, sourceIsWord, setToolFormat]);
 
   // ---- The slash menu: what the word being typed offers, and moving through it.
-  const menu = useSlashMenu({
+  const slash = useSlashMenu({
     modelMode, input, setInput, tools, skills, assistants, choice, chooseTool, toggleSkill, applyAssistant, canApplyAssistant, isPending, loadToolCatalog,
     removeLastChoice, handleTextareaKeyDown, textareaRef, allowedToolIds, modelCanCallTools, activeTemplateId: activeChat?.assistantConfig?.templateId,
   });
+  const workspaceMenu = useWorkspaceReferenceMenu({ input, chatId: activeChatId,
+    grantId: modelMode === "chat" && !isPending ? activeChat?.workspaceGrantId : null, textarea: textareaRef, insert: insertWorkspaceReference });
+  const menu = workspaceMenu.open ? workspaceMenu : slash;
 
   // ---- The chosen words sit in the box's first line; the text starts right after them.
   const choiceWords: ChoiceWord[] = modelMode !== "chat" ? [] : [
@@ -297,9 +303,9 @@ export function Composer({
               key={activeChatId ?? "draft"}
               data-chat-draft
               className="composer-input block h-full min-h-0 w-full resize-none overflow-y-auto rounded-none px-4 py-3 shadow-none focus-visible:ring-0"
-              onChange={menu.onChange}
-              onKeyDown={menu.onKeyDown}
-              onSelect={event => menu.onCaret(event.currentTarget.selectionStart)}
+              onChange={event => { slash.onChange(event); workspaceMenu.onCaret(event.currentTarget.selectionStart); }}
+              onKeyDown={event => { if (!workspaceMenu.onKeyDown(event)) slash.onKeyDown(event); }}
+              onSelect={event => { slash.onCaret(event.currentTarget.selectionStart); workspaceMenu.onCaret(event.currentTarget.selectionStart); }}
               onScroll={followScroll}
               onPaste={onTextareaPaste}
               placeholder={
@@ -322,7 +328,7 @@ export function Composer({
               aria-expanded={menu.open ? true : undefined}
               aria-controls={menu.open ? menu.listId : undefined}
               aria-autocomplete={menu.open ? "list" : undefined}
-              aria-activedescendant={menu.open ? `${menu.listId}-${menu.activeIndex}` : undefined}
+              aria-activedescendant={menu.open && menu.items.length ? `${menu.listId}-${menu.activeIndex}` : undefined}
             />
           </div>
         </div>

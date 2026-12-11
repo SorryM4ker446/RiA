@@ -7,7 +7,7 @@ import { createLocalFileImages, readLocalFileContent } from "@/lib/project-files
 import { prepareStepImages, stepImageStats } from "@/lib/chat/step-images";
 
 const bytesFor = (format: "png" | "jpeg") => sharp({ create: { width: 24, height: 20, channels: 3, background: "#3863b8" } }).toFormat(format).toBuffer();
-const sourceFor = (path: string, bytes: Buffer, verify = async () => {}) => ({ path, read: async () => bytes, verify });
+const sourceFor = (path: string, bytes: Buffer, verify = async () => {}) => ({ path, version: "fixture-version", read: async () => bytes, verify });
 
 test("PNG and JPEG pixels reach a current model step under the image budget", async () => {
   for (const format of ["png", "jpeg"] as const) {
@@ -39,6 +39,28 @@ test("text-only models are refused before opening an image and invalid PNG data 
   const vision = createLocalFileImages(() => true);
   const corrupt = (await bytesFor("png")).subarray(0, 35);
   await assert.rejects(readLocalFileContent("png", sourceFor("image.png", corrupt), {}, vision), { code: "UNSUPPORTED_MEDIA_TYPE" });
+});
+
+test("WebP and GIF reads send decoded first-frame pixels and label animated originals", async () => {
+  const red = Buffer.from([255, 0, 0]);
+  const blue = Buffer.from([0, 0, 255]);
+  const pixels = Buffer.concat([red, red, red, red, blue, blue, blue, blue]);
+  for (const format of ["webp", "gif"] as const) {
+    for (const animated of [false, true]) {
+      const image = await sharp(animated ? pixels : pixels.subarray(0, 12), {
+        raw: { width: 2, height: animated ? 4 : 2, channels: 3, ...(animated ? { pageHeight: 2 } : {}) },
+      }).toFormat(format, format === "webp" ? { lossless: true } : {}).toBuffer();
+      const images = createLocalFileImages(() => true);
+      const receipt = await readLocalFileContent(format, sourceFor(`sample.${format}`, image), {}, images);
+      assert.equal(receipt.kind, "local-file-image");
+      assert.deepEqual([receipt.format, receipt.frame, receipt.width, receipt.height], [format, animated ? "first" : "still", 2, 2]);
+      const received = images.get(receipt.imageId)!;
+      assert.equal(received.mediaType, "image/png");
+      assert.deepEqual(await sharp(received.bytes).removeAlpha().raw().toBuffer(), pixels.subarray(0, 12));
+    }
+    await assert.rejects(readLocalFileContent(format, sourceFor(`sample.${format}`, await bytesFor("png")), {}, createLocalFileImages(() => true)),
+      { code: "UNSUPPORTED_MEDIA_TYPE" });
+  }
 });
 
 test("document excerpts retain PDF pages and continue long DOCX text at the returned offset", async () => {

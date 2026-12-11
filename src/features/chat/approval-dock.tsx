@@ -18,10 +18,12 @@ import { CommandText } from "./command-text";
 import { terminalLimitLabel } from "./terminal-result";
 import { DiffText } from "./diff-text";
 import { QuestionCard, pendingQuestion } from "./question-card";
+import { recordedLocalImageId } from "@/lib/project-files/image-receipt";
+import { LocalImagePreview } from "./local-image-source";
 
-type Props = Pick<ChatState, "messages" | "isPending" | "addToolApprovalResponse" | "selectedModelInfo" | "declineApprovals" | "setIsModelMenuOpen"> & { onDetails: (messageId: string) => void };
+type Props = Pick<ChatState, "activeChatId" | "messages" | "isPending" | "addToolApprovalResponse" | "selectedModelInfo" | "declineApprovals" | "setIsModelMenuOpen"> & { onDetails: (messageId: string) => void };
 
-export function ApprovalDock({ messages, isPending, addToolApprovalResponse, selectedModelInfo, declineApprovals, setIsModelMenuOpen, onDetails }: Props) {
+export function ApprovalDock({ activeChatId, messages, isPending, addToolApprovalResponse, selectedModelInfo, declineApprovals, setIsModelMenuOpen, onDetails }: Props) {
   useLocale();
   const message = messages.at(-1);
   const tools = message?.role === "assistant" ? message.parts.filter(isToolPart) : [];
@@ -31,11 +33,12 @@ export function ApprovalDock({ messages, isPending, addToolApprovalResponse, sel
   // Answered or approved, the card folds away instead of vanishing.
   return <Reveal>{!message || message.role !== "assistant" ? null
     : question ? <QuestionCard key={`${message.id}:${question.part.toolCallId}`} {...question} count={pending.length} disabled={isPending} respond={addToolApprovalResponse} />
-    : pending.length ? <ApprovalRequest key={`${message.id}:${pending[0].toolCallId}`} part={pending[0]} count={pending.length} disabled={isPending} modelCannotContinue={selectedModelInfo?.supportsTools === false} respond={addToolApprovalResponse} decline={() => declineApprovals(message.id)} changeModel={() => setIsModelMenuOpen(true)} onDetails={() => onDetails(message.id)} />
+    : pending.length ? <ApprovalRequest key={`${message.id}:${pending[0].toolCallId}`} chatId={activeChatId} part={pending[0]} count={pending.length} disabled={isPending} modelCannotContinue={selectedModelInfo?.supportsTools === false} respond={addToolApprovalResponse} decline={() => declineApprovals(message.id)} changeModel={() => setIsModelMenuOpen(true)} onDetails={() => onDetails(message.id)} />
     : null}</Reveal>;
 }
 
-function ApprovalRequest({ part, count, disabled: busyElsewhere, modelCannotContinue, respond, decline, changeModel, onDetails }: {
+function ApprovalRequest({ chatId, part, count, disabled: busyElsewhere, modelCannotContinue, respond, decline, changeModel, onDetails }: {
+  chatId: string | null;
   part: ToolPart; count: number; disabled: boolean; modelCannotContinue: boolean;
   respond: ChatState["addToolApprovalResponse"]; decline: () => Promise<void>; changeModel: () => void; onDetails: () => void;
 }) {
@@ -50,8 +53,10 @@ function ApprovalRequest({ part, count, disabled: busyElsewhere, modelCannotCont
   // The server found the entry this would replace; its text is what the user is agreeing to lose.
   const replaced = typeof entry?.binding?.replaces?.value === "string" ? entry.binding.replaces.value : null;
   // A picture to be made is approved by its description, which the model wrote.
-  const picture = part.type === "tool-generateImage" ? part.input as { prompt?: unknown; referenceImages?: unknown; aspectRatio?: unknown } | undefined : undefined;
+  const picture = part.type === "tool-generateImage" ? part.input as { prompt?: unknown; referenceImages?: unknown; localImageReferences?: unknown; aspectRatio?: unknown } | undefined : undefined;
   const pictureReferences = Array.isArray(picture?.referenceImages) ? picture.referenceImages.filter((id): id is string => typeof id === "string" && ASSET_ID_PATTERN.test(id)) : [];
+  const localReferences = recordedLocalImageId.array().safeParse(picture?.localImageReferences).data ?? [];
+  const referenceCount = pictureReferences.length + localReferences.length;
   // A terminal command, an entry's text being replaced, or a picture's description is what is being approved, so it is shown from the start.
   const [detailsState, setDetailsState] = useState<"unopened" | "open" | "closed">(terminal || externalEdit || replaced !== null || picture ? "open" : "unopened");
   const expanded = detailsState === "open";
@@ -64,7 +69,7 @@ function ApprovalRequest({ part, count, disabled: busyElsewhere, modelCannotCont
   const externalPath = input?.binding?.absolutePath ?? input?.path;
   const contentKind = externalRead ? input?.binding?.contentKind : undefined;
   const externalTitle = externalRead ? t(contentKind ? "ui.chat.externalFile.readLocal" : "ui.chat.externalFile.read") : externalEdit ? t("ui.chat.externalFile.edit") : undefined;
-  const readNotice = contentKind === "png" || contentKind === "jpeg" ? t("ui.chat.externalFile.sendImage")
+  const readNotice = contentKind === "png" || contentKind === "jpeg" || contentKind === "webp" || contentKind === "gif" ? t("ui.chat.externalFile.sendImage")
     : contentKind === "pdf" || contentKind === "docx" ? t("ui.chat.externalFile.sendDocument") : null;
   // An edit is approved by the diff the server computed from the file, never by its raw arguments.
   const edit = (externalEdit || part.type === "tool-editProjectFile") && typeof input?.binding?.diff === "string" ? input.binding as { cwd?: unknown; path?: unknown; diff: string; added?: unknown; removed?: unknown; stale?: unknown } : null;
@@ -102,7 +107,7 @@ function ApprovalRequest({ part, count, disabled: busyElsewhere, modelCannotCont
         {entry ? <p className="truncate text-xs text-muted-foreground" title={String(entry.key ?? "")}>{t(replaced !== null ? "ui.chat.approval-dock.replacesEntry" : "ui.chat.approval-dock.newEntry")}{String(entry.key ?? "")}</p> : null}
         {entry?.binding?.stale ? <p role="alert" className="text-xs text-destructive">{t("ui.chat.approval-dock.staleEntry")}</p> : null}
         {picture ? <p className="text-xs text-muted-foreground">{[
-          pictureReferences.length ? tf("ui.chat.approval-dock.pictureReferences", { count: pictureReferences.length }) : "",
+          referenceCount ? tf("ui.chat.approval-dock.pictureReferences", { count: referenceCount }) : "",
           typeof picture.aspectRatio === "string" ? picture.aspectRatio : "",
           t("ui.chat.approval-dock.pictureCost"),
         ].filter(Boolean).join(" · ")}</p> : null}
@@ -118,11 +123,13 @@ function ApprovalRequest({ part, count, disabled: busyElsewhere, modelCannotCont
     <div id={detailsId} className="approval-details" data-state={expanded ? "open" : "closed"} aria-hidden={!expanded} inert={!expanded}>
       <div className="min-h-0 overflow-hidden">
         <CardContent className="px-3 pb-1 pt-0">
-          {detailsState !== "unopened" && pictureReferences.length ? <div className="mb-2 flex flex-wrap gap-1.5">
+          {detailsState !== "unopened" && referenceCount ? <div className="mb-2 flex flex-wrap gap-1.5">
             {pictureReferences.map((id, index) => (
               // eslint-disable-next-line @next/next/no-img-element -- Only a browser carrying the local session can load a private reference.
               <img key={id} src={mediaUrl(id)} alt={tf("ui.chat.approval-dock.pictureReference", { index: index + 1 })} className="size-12 rounded border bg-muted object-contain" />
             ))}
+            {chatId ? localReferences.map((id, index) => <LocalImagePreview key={id} chatId={chatId} id={id} approval
+              label={tf("ui.chat.approval-dock.pictureReference", { index: pictureReferences.length + index + 1 })} />) : null}
           </div> : null}
           {detailsState !== "unopened" ? <pre aria-label={terminal ? t("ui.chat.approval-dock.powerShellCommand") : edit ? t("ui.chat.approval-dock.changesAwaitingApproval") : entry ? t("ui.chat.approval-dock.entryAwaitingApproval") : picture ? t("ui.chat.approval-dock.pictureAwaitingApproval") : t("ui.chat.approval-dock.parametersAwaitingApproval")} className="execution-code chat-list-scroll" tabIndex={expanded ? 0 : -1}>{terminal ? <CommandText command={command} /> : edit || replaced !== null ? <DiffText diff={command} /> : command}</pre> : null}
         </CardContent>

@@ -6,6 +6,7 @@ import { isSensitiveProjectPath, resolveProjectDirectory, resolveProjectFile } f
 import { terminalGrant } from "@/lib/terminal/runtime";
 import { ApiError } from "@/lib/server/api-error";
 import { t } from "@/lib/locale";
+import { readScopedProjectInstructions } from "@/lib/local-files/project-instructions";
 import { contentHash, decodeProjectText, lineAt, lineStarts } from "./text";
 import { projectGrantId, projectPath, readBoundVersion, recheckProjectGrant } from "./service";
 
@@ -58,6 +59,7 @@ export async function listProjectDirectory(input: z.infer<typeof listProjectDire
   signal?.throwIfAborted();
   const grant = await terminalGrant(input.grantId);
   const directory = await resolveProjectDirectory(grant, input.directory);
+  const instructions = await readScopedProjectInstructions(grant, directory.relativePath, signal);
   if (input.expectedVersion && input.expectedVersion !== directory.version) throw changed();
   const started = performance.now();
   const entries: { name: string; path: string; kind: "file" | "directory" | "link" }[] = [];
@@ -81,7 +83,7 @@ export async function listProjectDirectory(input: z.infer<typeof listProjectDire
   entries.sort((a, b) => a.name < b.name ? -1 : a.name > b.name ? 1 : 0);
   const end = input.offset + input.limit;
   const page = entries.slice(input.offset, end);
-  return { grantId: grant.id, directory: directory.relativePath, version: directory.version, entries: page,
+  return { grantId: grant.id, directory: directory.relativePath, version: directory.version, entries: page, ...(instructions ? { instructions } : {}),
     status: truncated ? "truncated" : page.length ? "ok" : "empty", nextOffset: !truncated && end < entries.length ? end : null };
 }
 
@@ -91,6 +93,7 @@ export async function searchProjectFiles(input: z.infer<typeof searchProjectFile
   signal?.throwIfAborted();
   const grant = await terminalGrant(input.grantId);
   const root = await resolveProjectDirectory(grant, input.directory);
+  const instructions = await readScopedProjectInstructions(grant, root.relativePath, signal);
   const queue = [{ directory: root.relativePath, depth: 0 }];
   const extensions = new Set(input.extensions?.map(extension => extension.replace(/^\./, "").toLowerCase()));
   const matches: SearchHit[] = [];
@@ -162,6 +165,6 @@ export async function searchProjectFiles(input: z.infer<typeof searchProjectFile
   await verifyWorkspace?.();
   await recheckProjectGrant(grant);
   signal?.throwIfAborted();
-  return { grantId: grant.id, directory: root.relativePath, matches: matches.slice(0, input.limit), unavailable,
+  return { grantId: grant.id, directory: root.relativePath, matches: matches.slice(0, input.limit), unavailable, ...(instructions ? { instructions } : {}),
     status: truncated ? "truncated" : unavailable ? "incomplete" : matches.length ? "found" : "not-found" };
 }

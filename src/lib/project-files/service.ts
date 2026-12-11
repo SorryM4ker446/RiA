@@ -1,4 +1,6 @@
 import { chmod, open, stat, writeFile } from "node:fs/promises";
+import { posix } from "node:path";
+import { readScopedProjectInstructions } from "@/lib/local-files/project-instructions";
 import { z } from "zod";
 import { withFileWriteLock } from "@/lib/local-files/file-writes";
 import { LOCAL_FILE_LIMITS, LocalFileRefused } from "@/lib/local-files/limits";
@@ -49,6 +51,7 @@ export const projectEditBindingSchema = z.strictObject({
   grantId: z.string().min(1), revision: z.string().min(1), cwd: z.string().min(1), path: z.string().min(1),
   beforeHash: hashSchema.nullable(), afterHash: hashSchema,
   diff: z.string(), added: z.number().int().nonnegative(), removed: z.number().int().nonnegative(), created: z.boolean(),
+  instructionsVersion: hashSchema.nullable().optional(),
   /** Set when the file no longer matches what was proposed; execution refuses. */
   stale: z.boolean().optional(),
 });
@@ -64,6 +67,7 @@ export const editProjectFileFields = z.strictObject({
     replaceAll: z.boolean().optional().describe("Replace every occurrence instead of requiring exactly one."),
   })).min(1).max(PROJECT_FILE_LIMITS.edits).optional(),
   content: z.string().optional().describe("Complete file content, to create a new file or rewrite an existing one."),
+  instructionsVersion: hashSchema.optional().describe("When the target directory has scoped AGENTS.md instructions, use the version returned with them by listProjectDirectory or readProjectFile."),
   binding: projectEditBindingSchema.optional(),
 });
 export const editProjectFileInputSchema = editProjectFileFields.refine(input => (input.edits === undefined) !== (input.content === undefined), "Provide either edits or content, not both.");
@@ -113,11 +117,12 @@ export async function projectFileModifiedAt(input: { grantId: string; path: stri
 export async function readProjectFile(input: ReadProjectFileInput & TextColumns, signal?: AbortSignal, verifyWorkspace?: () => Promise<void>) {
   const grant = await projectGrant(input.grantId);
   const target = await resolveProjectFile(grant, input.path, "read");
+  const instructions = await readScopedProjectInstructions(grant, posix.dirname(target.relativePath), signal);
   const output = await readProjectText(target, input, signal);
   await verifyWorkspace?.();
   await recheckProjectGrant(grant);
   signal?.throwIfAborted();
-  return { grantId: grant.id, ...output };
+  return { grantId: grant.id, ...output, ...(instructions ? { instructions } : {}) };
 }
 
 export async function recheckProjectGrant(grant: Awaited<ReturnType<typeof terminalGrant>>) {
@@ -133,7 +138,7 @@ type TextColumns = { startColumn?: number; expectedHash?: string };
 export const readProjectFileToolInput = readProjectFileInputSchema.extend({ ...documentReadFields, ...textColumnFields });
 
 export async function readProjectFileForChat(input: z.infer<typeof readProjectFileToolInput>, images?: LocalFileImages,
-  verifyWorkspace?: () => Promise<void>, signal?: AbortSignal) {
+  verifyWorkspace?: () => Promise<void>, signal?: AbortSignal, imageId?: string) {
   const format = localFileContentKind(input.path);
   checkDocumentRead(format, input);
   if (!format) return readProjectFile(input, signal, verifyWorkspace);
@@ -149,15 +154,23 @@ export async function readProjectFileForChat(input: z.infer<typeof readProjectFi
     return externalFileTarget(target.absolutePath, { reportReadErrors: true });
   };
   const target = await resolve();
+  if (localFileContentKind(target.absolute) !== format) {
+    throw new ApiError({ code: "UNSUPPORTED_MEDIA_TYPE", message: t("server.media.unsupportedType") });
+  }
+  const relative = await resolveProjectFile(grant, target.absolute, "read");
+  const instructions = await readScopedProjectInstructions(grant, posix.dirname(relative.relativePath), signal);
   const output = await readLocalFileContent(format, {
     path: target.absolute,
+    version: target.identity,
+    imageId,
     read: () => readBoundVersion(target.absolute, target.identity, signal),
     verify: async () => {
       const current = await resolve();
       if (current.absolute !== target.absolute || current.identity !== target.identity) throw refuse(t("server.externalFile.changed"));
     },
   }, input, images, signal);
-  return { grantId: grant.id, ...output };
+  return { ...output, grantId: grant.id, ...(output.kind === "local-file-image" ? { grantRevision: grant.updatedAt.toISOString() } : {}),
+    ...(instructions ? { instructions } : {}) };
 }
 
 export async function readProjectText(target: Pick<Awaited<ReturnType<typeof resolveProjectFile>>, "absolutePath" | "relativePath" | "expectedIdentity">,
@@ -261,9 +274,17 @@ export async function bindProjectEdit(input: unknown, { preserveStale = false }:
   const parsed = editProjectFileInputSchema.parse(input);
   const grant = await projectGrant(parsed.grantId);
   const previous = parsed.binding;
+  let instructionsVersion: string | null;
   let plan: Plan;
   try {
-    plan = await planEdit(parsed, grant);
+    const target = await resolveEditTarget(parsed, grant);
+    const scoped = await readScopedProjectInstructions(grant, posix.dirname(target.relativePath));
+    instructionsVersion = scoped?.instructionsVersion ?? null;
+    if (!previous && scoped && parsed.instructionsVersion !== instructionsVersion) {
+      throw new ApiError({ code: "CONFLICT", message: t("server.projectBrowse.instructionsChanged"), details: { directory: scoped.directory } });
+    }
+    if (previous && (previous.instructionsVersion ?? null) !== instructionsVersion) throw refuse(t("server.projectBrowse.instructionsChanged"));
+    plan = await planProjectTextEdit(parsed, target).catch(error => { throw editTargetRefusal(parsed, error); });
   } catch (error) {
     // A resume can race with a save after preflight. Keep the old preview so
     // execution can report the conflict against it without writing anything.
@@ -273,7 +294,8 @@ export async function bindProjectEdit(input: unknown, { preserveStale = false }:
     return bound;
   }
   const current: ProjectEditBinding = { grantId: grant.id, revision: grant.updatedAt.toISOString(), cwd: grant.realPath, path: plan.target.relativePath,
-    beforeHash: plan.beforeHash, afterHash: plan.afterHash, diff: plan.diff, added: plan.added, removed: plan.removed, created: plan.created };
+    beforeHash: plan.beforeHash, afterHash: plan.afterHash, diff: plan.diff, added: plan.added, removed: plan.removed, created: plan.created,
+    ...(instructionsVersion ? { instructionsVersion } : {}) };
   const stale = previous && (previous.stale || previous.grantId !== current.grantId || previous.revision !== current.revision || previous.cwd !== current.cwd
     || previous.path !== current.path || previous.beforeHash !== current.beforeHash || previous.afterHash !== current.afterHash);
   const binding = stale ? { ...previous, stale: true } : current;
@@ -313,8 +335,13 @@ export async function applyProjectEdit(input: EditProjectFileInput, signal?: Abo
   };
   verifyGrant(grant);
   const target = await resolveEditTarget(input, grant);
+  const verifyInstructions = async () => {
+    const scoped = await readScopedProjectInstructions(grant, posix.dirname(target.relativePath), signal);
+    if ((scoped?.instructionsVersion ?? null) !== (binding.instructionsVersion ?? null)) throw refuse(t("server.projectBrowse.instructionsChanged"));
+  };
   return withFileWriteLock(target.absolutePath, async () => {
     signal?.throwIfAborted();
+    await verifyInstructions();
     const plan = await planEdit(input, grant);
     if (binding.stale) throw staleEdit(binding);
     if (plan.beforeHash !== binding.beforeHash || plan.afterHash !== binding.afterHash || plan.target.relativePath !== binding.path || plan.target.absolutePath !== target.absolutePath) {
@@ -342,6 +369,7 @@ export async function applyProjectEdit(input: EditProjectFileInput, signal?: Abo
       verifyGrant(await projectGrant(input.grantId));
       const current = await resolveEditTarget(input, grant, plan.target.relativePath);
       if (current.absolutePath !== absolutePath) throw editConflict(source, "target-changed", "server.editConflict.publishChanged");
+      await verifyInstructions();
     } }).catch((error: NodeJS.ErrnoException) => {
       if (["EPERM", "EBUSY", "EACCES"].includes(error.code ?? "")) throw refuse(`${source.path} is locked or read-only. Check its permissions or close programs using it.`);
       throw error;

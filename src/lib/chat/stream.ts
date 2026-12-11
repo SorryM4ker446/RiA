@@ -26,6 +26,7 @@ import { restartEvidenceWorkspace, type RestartEvidence } from "./restart-eviden
 import { verifyExternalFileApproval } from "@/lib/project-files/external";
 import { verifyProjectEditApproval } from "@/lib/project-files/service";
 import { createLocalFileImages } from "@/lib/project-files/content";
+import { latestRecordedImages, selectPriorLocalImages } from "@/lib/project-files/image-reference";
 import { EXTERNAL_FILE_TOOLS } from "@/tools/terminal-companions";
 import { createThinkingClock, thinkingRecordSchema } from "./thinking";
 import { summarizeWithInternalAgent, type CompactionAllowance } from "./task-summary";
@@ -265,7 +266,7 @@ async function openChatAnswer(params: ChatAnswer) {
   const reviewUserText = input.latestUserMessage?.notice ? [] : messages.flatMap(message =>
     message.role === "user" && !readMessageNotice(message.metadata) ? [getTextFromUIMessage(message)] : []);
   const imageScope: ConversationImageScope | undefined = conversation.regenerationSnapshot
-    ? { through: conversation.regenerationSnapshot.from, generated: new Set() } : undefined;
+    ? { through: conversation.regenerationSnapshot.from, generated: new Set(), ...(runId ? { localRunId: runId } : {}) } : undefined;
   const approvedImageCalls = new Set(input.isApprovalResume ? messages.at(-1)?.parts.flatMap(part =>
     part.type === "tool-generateImage" && "toolCallId" in part && "state" in part && part.state === "approval-responded" && part.approval?.approved
       ? [part.toolCallId] : []) : []);
@@ -278,7 +279,10 @@ async function openChatAnswer(params: ChatAnswer) {
   const modelMessages = tools && !Object.keys(tools).length && !input.isApprovalResume ? withoutToolRecords(params.modelMessages) : params.modelMessages;
   const budget = contextBudget(input.model, preferences.contextLimits[modelRefKey(modelRef)]);
   let imageBudget = budget.inputTokens;
-  const projectStep = (stepMessages: ModelMessage[]) => prepareStepImages(projectReasoning(stepMessages, activeRef), { chatId: chat.id, supportsImages: imageInput, inputTokens: imageBudget, historyAttachments: params.historyAttachments, signal, imageScope, localFileImages });
+  const request = input.latestUserMessage?.text ?? "";
+  const priorLocalImages = request && !input.latestUserMessage?.notice && (tools?.readProjectFile || tools?.readExternalProjectFile)
+    ? selectPriorLocalImages(await latestRecordedImages(chat.id, new Date(), imageScope), request, !!tools.readProjectFile, !!tools.readExternalProjectFile) : [];
+  const projectStep = (stepMessages: ModelMessage[]) => prepareStepImages(projectReasoning(stepMessages, activeRef), { chatId: chat.id, supportsImages: imageInput, inputTokens: imageBudget, historyAttachments: params.historyAttachments, signal, imageScope, localFileImages, priorLocalImages, workspaceReferences: input.latestUserMessage?.workspaceReferences });
   const toolDefinitions = tools ? await Promise.all(Object.entries(tools).map(async ([name, tool]) => tool.type === "provider"
     ? { type: "provider", name, id: tool.id, args: tool.args }
     : { type: "function", name, description: tool.description, inputSchema: await asSchema(tool.inputSchema).jsonSchema })) : undefined;

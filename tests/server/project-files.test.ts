@@ -61,6 +61,32 @@ test("reads return numbered line ranges with the hash, line endings and BOM of t
   assert.equal(end.nextLine, null); assert.equal(end.lines.length, 2);
 });
 
+test("directory instructions follow the target, and a changed instruction invalidates a bound edit", async () => {
+  const { root, grant } = await folder();
+  for (const directory of ["one", "two"]) {
+    mkdirSync(path.join(root, directory));
+    writeFileSync(path.join(root, directory, "AGENTS.md"), `Instructions for ${directory}`);
+    writeFileSync(path.join(root, directory, "same.txt"), "before");
+  }
+  mkdirSync(path.join(root, "one", "nested"));
+  writeFileSync(path.join(root, "one", "nested", "AGENTS.md"), "Closer rules");
+  const list = async (directory: string) => listProjectDirectory(listProjectDirectoryInput.parse({ grantId: grant.id, directory }));
+  assert.deepEqual((await list("one/nested")).instructions?.files.map(file => file.path), ["one/AGENTS.md", "one/nested/AGENTS.md"]);
+  const read = await readProjectFile({ grantId: grant.id, path: "one/same.txt", startLine: 1, lineCount: 1 });
+  assert.deepEqual(read.instructions?.files.map(file => file.instructions), ["Instructions for one"]);
+  const proposed = { grantId: grant.id, path: "one/same.txt", expectedHash: read.hash, edits: [{ oldText: "before", newText: "after" }] };
+  await assert.rejects(bindProjectEdit(proposed), { code: "CONFLICT" });
+  await assert.rejects(bindProjectEdit({ ...proposed, instructionsVersion: (await list("two")).instructions?.instructionsVersion }), { code: "CONFLICT" });
+  const edit = await bindProjectEdit({ ...proposed, instructionsVersion: read.instructions?.instructionsVersion });
+  writeFileSync(path.join(root, "one", "AGENTS.md"), "Instructions changed");
+  await assert.rejects(bindProjectEdit(edit), { code: "CONFLICT" });
+  await assert.rejects(applyProjectEdit(edit), { code: "CONFLICT" });
+  assert.equal(readFileSync(path.join(root, "one", "same.txt"), "utf8"), "before");
+  const updated = await bindProjectEdit({ ...proposed, instructionsVersion: (await list("one")).instructions?.instructionsVersion });
+  await applyProjectEdit(updated);
+  assert.equal(readFileSync(path.join(root, "one", "same.txt"), "utf8"), "after");
+});
+
 test("workspace directory pages keep their version and reject changed, protected, or outside targets", async () => {
   const { root, grant } = await folder();
   const outside = await folder();

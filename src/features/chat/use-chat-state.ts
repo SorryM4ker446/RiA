@@ -14,6 +14,7 @@ import { useMediaGeneration } from "@/features/chat/use-media-generation";
 import { DOCUMENT_TOOLS, EMPTY_CHOICE, invocationOf, useTools } from "@/features/chat/use-tools";
 import { useToast } from "@/components/ui/toast";
 import { COMPACT_CONTEXT_TOOL } from "@/lib/chat/compact-context";
+import { workspaceReferenceLimit, workspaceReferenceText, type WorkspaceReference } from "@/lib/project-files/reference-schema";
 import { OPEN_CONVERSATION_EVENT } from "@/features/chat/open-conversation";
 import { waitingChatCommand } from "@/features/commands/chat-commands";
 import { useRefreshOnReturn } from "@/lib/use-refresh-on-return";
@@ -355,12 +356,14 @@ export function useChatState() {
       return;
     }
     // What is sent leaves the message box (or the queue) now, and comes back if the request fails.
-    const taken: ComposerDraft = queued ? { text: queued.text, attachments: queued.attachments } : source.takeDraft();
+    const taken: ComposerDraft = queued ?? source.takeDraft();
     if (queued) source.setQueue(current => current.filter(item => item.id !== queued.id));
     const sentChoice = queued ? EMPTY_CHOICE : choice;
     const invocation = modelMode === "chat" && !queued ? invocationOf(choice, localizeMessage) : null;
     if (!queued) clearChoice();
-    const message = { id: crypto.randomUUID(), role: "user" as const, metadata: { ...(invocation ? { invocation } : {}), createdAt: new Date().toISOString() }, parts: [...uploadParts, ...(hasContent ? [{ type: "text" as const, text: content }] : [])] };
+    const workspaceReferences = taken.workspaceReferences?.filter(ref => content.includes(workspaceReferenceText(ref.path)));
+    const message = { id: crypto.randomUUID(), role: "user" as const, metadata: { ...(invocation ? { invocation } : {}),
+      ...(workspaceReferences?.length ? { workspaceReferences } : {}), createdAt: new Date().toISOString() }, parts: [...uploadParts, ...(hasContent ? [{ type: "text" as const, text: content }] : [])] };
     let target: ConversationSession = source;
     /** The message goes back where it can be seen: the conversation it was meant for. */
     const putBack = () => {
@@ -537,6 +540,17 @@ export function useChatState() {
 
   const setInput = useCallback((text: string | ((current: string) => string)) =>
     sessionRef.current.setDraft(current => ({ ...current, text: typeof text === "function" ? text(current.text) : text })), []);
+  const insertWorkspaceReference = useCallback((reference: WorkspaceReference, start: number, end: number) => {
+    const draft = sessionRef.current.getSnapshot().draft;
+    const selected = draft.workspaceReferences?.filter(ref => ref.path !== reference.path && draft.text.includes(workspaceReferenceText(ref.path))) ?? [];
+    if (selected.length >= workspaceReferenceLimit) {
+      setInputNotice({ key: "chat.workspaceReference.limit" });
+      return false;
+    }
+    const token = workspaceReferenceText(reference.path) + " ";
+    sessionRef.current.setDraft({ ...draft, text: draft.text.slice(0, start) + token + draft.text.slice(end), workspaceReferences: [...selected, reference] });
+    return true;
+  }, []);
 
   // A question asked on another page (the home page's quick ask) starts a new conversation. Once that
   // conversation is open and ready, the question joins its queue, which sends it as soon as it is free
@@ -582,7 +596,7 @@ export function useChatState() {
     attachingImageKey, onReuseImageForEditing, reuseImageActionLabel, addToolApprovalResponse, onStop, onSubmit, canResumeExecution, resumeExecution,
     removeAttachmentAt: (index: number) => { setInputNotice(null); removeAttachmentAt(index); }, isUploadingAttachments, isDraggingFiles: composer.isDraggingFiles, onComposerDragOver: composer.onComposerDragOver, onComposerDragLeave: composer.onComposerDragLeave, onComposerDrop: composer.onComposerDrop,
     tools, skills, choice, chooseTool, toggleSkill, removeLastChoice, removeTool, setToolDocument, setToolFormat, toolCatalogError: withoutGlobalEcho(toolCatalogError), loadToolCatalog,
-    setInput, handleTextareaKeyDown: composer.handleTextareaKeyDown, onTextareaPaste: composer.onTextareaPaste,
+    setInput, insertWorkspaceReference, handleTextareaKeyDown: composer.handleTextareaKeyDown, onTextareaPaste: composer.onTextareaPaste,
     textareaRef, input: draft.text, onAttachmentInputChange, fileInputRef, attachments,
     clearAttachments, attachmentNames, selectedImageModel, selectedVideoModel,
     selectedChatModel, pendingDelete: actions.pendingDelete, isDeleting: actions.isDeleting, closeDeleteDialog: actions.closeDeleteDialog, confirmDelete: actions.confirmDelete,

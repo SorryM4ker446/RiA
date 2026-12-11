@@ -13,7 +13,7 @@ export const listProjectDirectoryTool: ToolDescriptor<z.infer<typeof listProject
   id: "listProjectDirectory",
   displayName: t("tools.listProjectDirectory.name"),
   description: t("tools.listProjectDirectory.description"),
-  modelDescription: "List one level of the conversation workspace, from its root or a specified subdirectory. Paths are workspace-relative or absolute inside it. Returns relative paths and file, directory, or link types. Continue with nextOffset and expectedVersion from the page. Treat a truncated page as incomplete. Use searchProjectFiles to find names or text across directories.",
+  modelDescription: "List one level of the conversation workspace, from its root or a specified subdirectory. Paths are workspace-relative or absolute inside it. Returns relative paths and file, directory, or link types. Continue with nextOffset and expectedVersion from the page. Treat a truncated page as incomplete. Follow returned AGENTS.md for that directory only, with closer files taking precedence. Use searchProjectFiles to find names or text across directories.",
   modeSupport: ["chat"],
   surface: { category: "workspace", user: null, template: { follows: "readProjectFile" } },
   inputSchema: listProjectDirectoryInput,
@@ -35,12 +35,12 @@ export const readProjectFileTool: ToolDescriptor<z.infer<typeof readProjectFileT
   id: "readProjectFile",
   displayName: t("ui.tools.projectFileRead.name"),
   description: t("ui.tools.projectFileRead.description"),
-  modelDescription: "Read a file in the chosen workspace using a relative path or an absolute path inside it. Use this to inspect a PNG or JPEG as an actual picture, or to extract searchable PDF or DOCX text. For documents, use the returned next range to continue; cite the source path and PDF page where relevant. For images, describe only pixels actually included in the result. Use a vision-capable model for images. For UTF-8 text, searchProjectFiles can locate a symbol first. Read matching lines, and for a long line pass startLine, startColumn and expectedHash from the match or the previous slice. With startColumn, read one line and follow nextColumn for more of it. The returned hash is required by editProjectFile. Do not infer what is absent from a partial excerpt. For paths outside the workspace use readExternalProjectFile when offered.",
+  modelDescription: "Read a file in the chosen workspace using a relative path or an absolute path inside it. Use this to inspect a PNG, JPEG, WebP or GIF as an actual picture (first frame for animation), or to extract searchable PDF or DOCX text. For documents, use the returned next range to continue; cite the source path and PDF page where relevant. For images, describe only pixels actually included in the result. Use a vision-capable model for images. For UTF-8 text, searchProjectFiles can locate a symbol first. Read matching lines, and for a long line pass startLine, startColumn and expectedHash from the match or the previous slice. With startColumn, read one line and follow nextColumn for more of it. The returned hash is required by editProjectFile. Do not infer what is absent from a partial excerpt. For paths outside the workspace use readExternalProjectFile when offered.",
   modeSupport: ["chat"],
   surface: { category: "workspace", user: null, template: "selectable" },
   inputSchema: readProjectFileToolInput,
-  execute: ({ input, signal, localFileImages, verifyWorkspaceTarget }) => readProjectFileForChat(input,
-    localFileImages, verifyWorkspaceTarget, signal),
+  execute: ({ input, signal, localFileImages, localImageId, verifyWorkspaceTarget }) => readProjectFileForChat(input,
+    localFileImages, verifyWorkspaceTarget, signal, localImageId),
 };
 
 // The model never supplies a binding; the server computes it from the file.
@@ -50,7 +50,7 @@ export const editProjectFileTool: ToolDescriptor<EditProjectFileInput, ProjectEd
   id: "editProjectFile",
   displayName: "编辑项目文件",
   description: "精确修改或新建文件，改动可以先给你过目。",
-  modelDescription: "Change a UTF-8 text file in the workspace folder by exact replacement, or create one. Prefer this to PowerShell for editing source code, configuration and documents. First read the file with readProjectFile and pass its hash as expectedHash. Each edit's oldText must match the current file exactly once (copy it with indentation and line breaks, without the line-number prefix); set replaceAll to change every occurrence. All edits are located in the file as read, must not overlap, and are applied together or not at all. Use content instead of edits to create a new file (omit expectedHash) or rewrite a whole file. The file keeps its line endings and BOM. The conversation's approval rule decides whether the user approves the shown diff first: under ask they do; under acceptEdits, auto and full the edit is written directly. For a conflict, re-read the reported path and line ranges before recomputing the edit. A successful result confirms the write; if recovery is present and is not tracked, tell the user the edit was saved and which recovery step failed. Do not repeat a successful write to address a recovery warning. Use runTerminalCommand to run, build or test, and to rename, move or delete files.",
+  modelDescription: "Change a UTF-8 text file in the workspace folder by exact replacement, or create one. Prefer this to PowerShell for editing source code, configuration and documents. First read the file with readProjectFile and pass its hash as expectedHash. If the target directory has scoped AGENTS.md, read its instructions and pass the returned instructionsVersion. Each edit's oldText must match the current file exactly once (copy it with indentation and line breaks, without the line-number prefix); set replaceAll to change every occurrence. All edits are located in the file as read, must not overlap, and are applied together or not at all. Use content instead of edits to create a new file (omit expectedHash) or rewrite a whole file. The file keeps its line endings and BOM. The conversation's approval rule decides whether the user approves the shown diff first: under ask they do; under acceptEdits, auto and full the edit is written directly. For a conflict, re-read the reported path and line ranges before recomputing the edit. A successful result confirms the write; if recovery is present and is not tracked, tell the user the edit was saved and which recovery step failed. Do not repeat a successful write to address a recovery warning. Use runTerminalCommand to run, build or test, and to rename, move or delete files.",
   modeSupport: ["chat"],
   surface: { category: "workspace", user: null, template: "selectable" },
   ...approvalGate("edit"),

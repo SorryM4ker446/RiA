@@ -4,6 +4,7 @@ import { chatApi } from "@/features/chat/api-client";
 import { isApprovalRetained } from "@/lib/api-error-message";
 import { clearChatDraft, readChatDraft, writeChatDraft } from "@/features/chat/draft";
 import { mapStoredMessagesToUI, type TurnNotice, type UploadableFilePart } from "@/features/chat/page-utils";
+import type { WorkspaceReference } from "@/lib/project-files/reference-schema";
 
 /*
  * One conversation as this window holds it.
@@ -26,9 +27,9 @@ import { mapStoredMessagesToUI, type TurnNotice, type UploadableFilePart } from 
 export const DRAFT_CHAT = "draft";
 
 /** A message written while its conversation was answering, waiting to be sent. */
-export type QueuedMessage = { id: string; text: string; attachments: UploadableFilePart[] };
+export type QueuedMessage = ComposerDraft & { id: string };
 /** What the message box holds. */
-export type ComposerDraft = { text: string; attachments: UploadableFilePart[] };
+export type ComposerDraft = { text: string; attachments: UploadableFilePart[]; workspaceReferences?: WorkspaceReference[] };
 /** idle: not read yet; loading: the first read is under way; ready: read; error: could not be read. */
 export type HistoryState = "idle" | "loading" | "ready" | "error";
 
@@ -202,7 +203,7 @@ export class ConversationSession {
     const stored = readChatDraft(this.storageId);
     const queue = this.id === DRAFT_CHAT ? [] : readQueues()[this.id] ?? [];
     // Something written before this ran (a draft moved in) is newer than what was stored.
-    const draft = this.hasDraft ? this.state.draft : stored ? { text: stored.text, attachments: stored.attachments } : EMPTY_DRAFT;
+    const draft = this.hasDraft ? this.state.draft : stored ? { text: stored.text, attachments: stored.attachments, workspaceReferences: stored.workspaceReferences } : EMPTY_DRAFT;
     this.set({ draft, queue });
   }
 
@@ -219,7 +220,7 @@ export class ConversationSession {
   /** What the user writes (or attaches); kept in this browser like any draft. */
   setDraft(change: ComposerDraft | ((current: ComposerDraft) => ComposerDraft), options: { typed?: boolean } = {}) {
     const draft = typeof change === "function" ? change(this.state.draft) : change;
-    if (draft.text === this.state.draft.text && draft.attachments === this.state.draft.attachments) return;
+    if (draft.text === this.state.draft.text && draft.attachments === this.state.draft.attachments && draft.workspaceReferences === this.state.draft.workspaceReferences) return;
     if (options.typed !== false) this.typedHere = true;
     this.set({ draft });
     if (draft.text || draft.attachments.length) writeChatDraft(this.storageId, draft);

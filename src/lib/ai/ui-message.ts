@@ -10,6 +10,7 @@ import { contextReportSchema, type ContextReport } from "@/lib/chat/context-repo
 import { modelRefSchema, type ModelRef } from "@/lib/models/preferences-schema";
 import { isTerminalOutputTool, stripLegacyTerminalFields } from "@/lib/terminal/model-output";
 import { localizeApiError } from "@/lib/api-error-message";
+import { readWorkspaceReferences, type WorkspaceReference } from "@/lib/project-files/reference-schema";
 
 export type PersistedFilePart = {
   url: string;
@@ -23,6 +24,7 @@ export type PersistedUserMessagePayload = {
   type: "user-message";
   text: string;
   files: PersistedFilePart[];
+  workspaceReferences?: WorkspaceReference[];
   /** What the user chose in the composer for this message. */
   invocation?: MessageInvocation;
   resumeRunId?: string;
@@ -125,6 +127,7 @@ export function getLatestUserMessage(messages: UIMessage[]): {
   invocation: MessageInvocation | null;
   resumeRunId?: string;
   notice: MessageNotice | null;
+  workspaceReferences?: WorkspaceReference[];
 } | null {
   const userMessages = messages.filter((message) => message.role === "user");
   const latest = userMessages[userMessages.length - 1];
@@ -141,8 +144,9 @@ export function getLatestUserMessage(messages: UIMessage[]): {
 
   if (!text && files.length === 0) return null;
   const resumeRunId = resumeRunIdSchema.safeParse((latest.metadata as { resumeRunId?: unknown } | undefined)?.resumeRunId).data;
+  const workspaceReferences = readWorkspaceReferences(latest.metadata, text);
   return { id: latest.id, text, files, invocation: readMessageInvocation(latest.metadata), notice: readMessageNotice(latest.metadata),
-    ...(resumeRunId ? { resumeRunId } : {}) };
+    ...(resumeRunId ? { resumeRunId } : {}), ...(workspaceReferences?.length ? { workspaceReferences } : {}) };
 }
 
 export function encodePersistedUserMessage(payload: PersistedUserMessagePayload): string {
@@ -170,12 +174,14 @@ export function decodePersistedUserMessage(content: string): PersistedUserMessag
     const invocation = messageInvocationSchema.safeParse(parsed.invocation);
     const notice = messageNoticeSchema.safeParse(parsed.notice);
     const resumeRunId = resumeRunIdSchema.safeParse(parsed.resumeRunId).data;
+    const workspaceReferences = readWorkspaceReferences(parsed, parsed.text);
     return {
       type: "user-message",
       text: parsed.text,
       ...(invocation.success ? { invocation: invocation.data } : {}),
       ...(notice.success ? { notice: notice.data } : {}),
       ...(resumeRunId ? { resumeRunId } : {}),
+      ...(workspaceReferences?.length ? { workspaceReferences } : {}),
       files: validFiles.map((file) => ({
         url: file.url,
         mediaType: file.mediaType,

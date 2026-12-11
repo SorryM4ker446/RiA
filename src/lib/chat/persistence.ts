@@ -97,11 +97,12 @@ export async function prepareChatPersistence(input: ChatRequest, options: { defe
 
   if (latestUserMessage && !isApprovalResume) {
     const userContent =
-      latestUserMessage.files.length > 0 || latestUserMessage.invocation || latestUserMessage.notice || latestUserMessage.resumeRunId
+      latestUserMessage.files.length > 0 || latestUserMessage.invocation || latestUserMessage.notice || latestUserMessage.resumeRunId || latestUserMessage.workspaceReferences?.length
         ? encodePersistedUserMessage({
           type: "user-message",
           text: latestUserMessage.text,
           files: latestUserMessage.files,
+          ...(latestUserMessage.workspaceReferences?.length ? { workspaceReferences: latestUserMessage.workspaceReferences } : {}),
           ...(latestUserMessage.invocation ? { invocation: latestUserMessage.invocation } : {}),
           ...(latestUserMessage.notice ? { notice: latestUserMessage.notice } : {}),
           ...(latestUserMessage.resumeRunId ? { resumeRunId: latestUserMessage.resumeRunId } : {}),

@@ -23,12 +23,12 @@ export const readExternalProjectFileTool: ToolDescriptor<z.infer<typeof external
   ...approval,
   id: "readExternalProjectFile", displayName: t("ui.chat.externalFile.read"),
   description: t("tools.readExternalProjectFile.description"),
-  modelDescription: "Request approval to read one existing local file by absolute path outside the chosen workspace. For PNG, JPEG, searchable PDF and DOCX this also works without a workspace. Use findExternalProjectFiles when the user gave only a name or location. Explain why in the user's language. PNG and JPEG send actual pixels to a vision-capable model; describe only pixels included in the result. PDF and DOCX return bounded excerpts; use the returned next range for a subsequent read and cite the source path and PDF page where relevant. In a chosen workspace, outside UTF-8 files can still be read and edited with the returned hash, readRunId and readCallId. Never use PowerShell to bypass a file approval. Respect denial; a denied result does not contain the file.",
+  modelDescription: "Request approval to read one existing local file by absolute path outside the chosen workspace. For PNG, JPEG, WebP, GIF, searchable PDF and DOCX this also works without a workspace. Use findExternalProjectFiles when the user gave only a name or location. Explain why in the user's language. PNG, JPEG, WebP and GIF send actual pixels (first frame for animation) to a vision-capable model; describe only pixels included in the result. PDF and DOCX return bounded excerpts; use the returned next range for a subsequent read and cite the source path and PDF page where relevant. In a chosen workspace, outside UTF-8 files can still be read and edited with the returned hash, readRunId and readCallId. Never use PowerShell to bypass a file approval. Respect denial; a denied result does not contain the file.",
   inputSchema: externalReadInput,
   modelInputSchema: externalReadModelInput,
-  execute: ({ input, chatId, runId, toolCallId, signal, localFileImages }) => {
+  execute: ({ input, chatId, runId, toolCallId, signal, localFileImages, localImageId }) => {
     if (!chatId || !runId || !toolCallId) throw new ApiError({ code: "FORBIDDEN", message: t("server.approval.decisionRequired") });
-    return readApprovedExternalFileForChat(input, { chatId, runId, toolCallId }, localFileImages, signal);
+    return readApprovedExternalFileForChat(input, { chatId, runId, toolCallId }, localFileImages, signal, localImageId);
   },
 };
 

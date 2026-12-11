@@ -2,6 +2,10 @@ import assert from "node:assert/strict";
 import { after, beforeEach, test, type TestContext } from "node:test";
 import type { LanguageModelV3GenerateResult, LanguageModelV3StreamPart } from "@ai-sdk/provider";
 import type { UIMessage } from "ai";
+import { mkdtemp, realpath, rm, writeFile } from "node:fs/promises";
+import { tmpdir } from "node:os";
+import { basename, dirname, join } from "node:path";
+import sharp from "sharp";
 import { NextRequest } from "next/server";
 import { createTestDatabase } from "../helpers/database";
 import { localAccessCookie } from "../helpers/local-access";
@@ -52,7 +56,8 @@ function script(t: TestContext, parent: Step[], subagent: (call: number, options
   t.mock.method(languageModel, "doGenerate", async (options: { prompt: unknown; tools?: Array<{ name: string }> }): Promise<LanguageModelV3GenerateResult> => {
     if (!isSubagent(options)) return original(options as never);
     const call = seen.subagent.length;
-    seen.subagent.push({ tools: (options.tools ?? []).map(tool => tool.name), prompt: JSON.stringify(options.prompt) });
+    seen.subagent.push({ tools: (options.tools ?? []).map(tool => tool.name), prompt: JSON.stringify(options.prompt,
+      (_key, value: unknown) => value instanceof Uint8Array ? Buffer.from(value).toString("base64") : value) });
     const step = await subagent(call, options);
     const calls = step.tools ?? (step.tool ? [step.tool] : []);
     return {
@@ -75,6 +80,33 @@ async function subagentOutputs(chatId: string) {
   const rows = await db.message.findMany({ where: { chatId, role: "assistant" } });
   return rows.flatMap(row => decodePersistedAssistantToolMessage(row.content)?.tools ?? []).filter(tool => tool.toolName === "runSubagent").map(tool => tool.output as { title: string; status: string; report: string; notRun: Array<{ tool: string }>; toolCalls: number });
 }
+
+test("sub-agents see the authorized first frame with a vision model, but never receive pixels without vision or workspace access", async t => {
+  const { createGrant, revokeGrant } = await import("@/lib/local-files/grants");
+  const root = await realpath(await mkdtemp(join(tmpdir(), "ria-subagent-image-")));
+  const grant = await createGrant({ path: root });
+  try {
+    const webp = await sharp({ create: { width: 3, height: 3, channels: 3, background: "#256faa" } }).webp().toBuffer();
+    await writeFile(join(root, "proof.webp"), webp);
+    const frame = (await sharp(webp).png().toBuffer()).toString("base64");
+    const allowed = await db.chat.create({ data: { title: "Inspect attached workspace", workspaceGrantId: grant.id } });
+    const denied = await db.chat.create({ data: { title: "No workspace" } });
+    const seen = script(t, [], call => call % 2 === 0
+      ? { tool: { name: "readProjectFile", input: { grantId: grant.id, path: "proof.webp" } } } : { text: "Inspection ended." });
+    const ask = (chatId: string, modelRef = CHAT_MODEL_REF) => runTaskAgent({ task: "Read proof.webp", chatId, modelRef,
+      parentToolCallId: `parent-${seen.subagent.length}`, userText: ["Read proof.webp"], toolIds: ["readProjectFile"] });
+    assert.equal((await ask(allowed.id)).status, "done");
+    assert.ok(seen.subagent[1].prompt.includes(frame));
+    assert.equal((await ask(allowed.id, { providerId: "openrouter", modelId: "deepseek/deepseek-v4-flash" })).status, "done");
+    assert.ok(!seen.subagent[3].prompt.includes(frame));
+    assert.equal((await ask(denied.id)).status, "done");
+    assert.ok(!seen.subagent[5].prompt.includes(frame));
+  } finally {
+    await revokeGrant(grant.id);
+    if (dirname(root) !== await realpath(tmpdir()) || !basename(root).startsWith("ria-subagent-image-")) throw new Error("Unexpected test directory");
+    await rm(root, { recursive: true, force: true });
+  }
+});
 const brief = { title: "Check the policy", task: "Find the travel policy and save it as a knowledge entry named Travel policy." };
 
 test("a sub-agent gets the conversation's tools without questions, scheduling, the checklist, memory, history or more sub-agents, and reports back", async t => {

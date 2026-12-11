@@ -22,6 +22,7 @@ type ToolExecutionContext<Input> = {
   verifyWorkspaceTarget?: () => Promise<void>;
   imageScope?: ConversationImageScope;
   localFileImages?: LocalFileImages;
+  localImageId?: string;
   runId?: string | null;
   documentCollections?: string[];
   usesMemory?: boolean;
@@ -151,7 +152,7 @@ export type ToolDescriptor<Input = unknown, Output = unknown> = {
    * preferred; the SDK stores the caller object, so a tool may also write
    * through the reference it is handed.
    */
-  bindForApproval?: (input: unknown, context?: { chatId?: string | null; imageScope?: ConversationImageScope }) => Promise<void | ToolApprovalRefusal>;
+  bindForApproval?: (input: unknown, context?: { chatId?: string | null; imageScope?: ConversationImageScope; request?: string }) => Promise<void | ToolApprovalRefusal>;
   /**
    * What a call does, as the Auto rule's review is shown it. A tool that has
    * this is reviewed under auto instead of waiting for the user; one without it

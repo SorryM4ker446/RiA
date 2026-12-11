@@ -237,6 +237,17 @@ if (process.env.RIA_HTTP_FIXTURE === "1") {
       }
       if (body.stream) {
         const sinceRequest = body.messages.slice(body.messages.findLastIndex(message => message.role === "user") + 1);
+        if (prompt.includes("OFFLINE_WORKSPACE_IMAGE") && !sinceRequest.some(message => message.role === "tool")) {
+          const name = "readProjectFile";
+          if (!body.tools?.some(tool => tool.function?.name === name) || body.tools?.some(tool => tool.function?.name === "runTerminalCommand")) {
+            throw new Error("The fixture expects workspace reading without a terminal tool");
+          }
+          const grantId = /GRANT_ID=([a-zA-Z0-9_-]+)/.exec(prompt)?.[1];
+          const call = { index: 0, id: "read-workspace-image", type: "function", function: { name, arguments: JSON.stringify({ path: "截图.webp", grantId }) } };
+          return `data: ${JSON.stringify({ ...base, choices: [{ index: 0, delta: { role: "assistant", tool_calls: [call] }, finish_reason: "tool_calls" }] })}\n\ndata: [DONE]\n\n`;
+        }
+        if (prompt.includes("OFFLINE_WORKSPACE_IMAGE")) content = "已查看工作区截图。";
+        if (prompt.includes("OFFLINE_WORKSPACE_REFERENCE")) content = "已核对选择的工作区引用。";
         const localFile = /^请(?:查看|读取)本地文件「(.+)」。/.exec(prompt)?.[1];
         if (localFile) {
           const read = sinceRequest.find(message => message.role === "tool");
