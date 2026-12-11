@@ -1,4 +1,5 @@
 import { ApiError } from "@/lib/server/api-error";
+import { formatList, tf, type Locale, type MessageKey } from "@/lib/locale";
 import { lineAt, lineStarts } from "./text";
 
 export type FileEdit = { oldText: string; newText: string; replaceAll?: boolean };
@@ -8,30 +9,59 @@ export type Region = { start: number; end: number; text: string };
 const invalid = (message: string) => new ApiError({ code: "VALIDATION_ERROR", message });
 const CONTEXT = 3;
 
-function occurrences(text: string, needle: string): number[] {
-  const found: number[] = [];
-  for (let index = text.indexOf(needle); index !== -1; index = text.indexOf(needle, index + needle.length)) found.push(index);
-  return found;
+type LineRange = { startLine: number; lineCount: number };
+export type EditSource = { path: string; readTool: "readProjectFile" | "readExternalProjectFile" };
+type EditConflictReason = "version-changed" | "target-changed" | "text-not-found" | "multiple-matches" | "overlapping-edits";
+type MessageValues = Record<string, string | number | string[]>;
+
+export function editConflict(source: EditSource, reason: EditConflictReason, key: MessageKey,
+  { values = {}, ranges = [] }: { values?: MessageValues; ranges?: LineRange[] } = {}) {
+  const spans = ranges.map(({ startLine, lineCount }) => lineCount === 1 ? String(startLine) : `${startLine}–${startLine + lineCount - 1}`);
+  const message = (locale: Locale) => {
+    const rangeHint = spans.length ? tf("server.editConflict.readRanges", { ranges: formatList(spans, locale) }, locale) : "";
+    const args = Object.fromEntries(Object.entries(values).map(([name, value]) => [name, Array.isArray(value) ? formatList(value, locale) : value]));
+    return tf("server.editConflict.readAgain", { path: source.path, reason: tf(key, args, locale), rangeHint, tool: source.readTool }, locale);
+  };
+  return new ApiError({ code: reason === "version-changed" || reason === "target-changed" ? "CONFLICT" : "VALIDATION_ERROR",
+    message: message("zh-CN"), messageEn: message("en-US"),
+    details: { reason, ...source, ranges } });
 }
 
-function lineNumbers(starts: number[], offsets: number[]) {
-  return [...new Set(offsets.map(offset => lineAt(starts, offset) + 1))].slice(0, 8).join(", ");
+function rangesAround(lines: readonly number[], totalLines: number): LineRange[] {
+  const ranges: LineRange[] = [];
+  for (const line of [...new Set(lines)].slice(0, 8)) {
+    const startLine = Math.max(1, line - CONTEXT);
+    const endLine = Math.min(totalLines, line + CONTEXT);
+    const previous = ranges.at(-1);
+    if (previous && startLine <= previous.startLine + previous.lineCount) {
+      previous.lineCount = Math.max(previous.lineCount, endLine - previous.startLine + 1);
+    } else ranges.push({ startLine, lineCount: endLine - startLine + 1 });
+  }
+  return ranges;
 }
 
 /** Where the model's text nearly matches, so it can re-read and copy it exactly. */
-function notFoundHint(text: string, oldText: string): string {
+function nearbyLines(text: string, oldText: string): number[] {
   const first = oldText.split("\n").map(line => line.trim()).find(Boolean);
-  if (!first) return "Re-read the file and copy the exact text to replace.";
+  if (!first) return [];
   const lines = text.split("\n");
   const exact: number[] = [], partial: number[] = [];
   lines.forEach((line, index) => {
-    if (line.trim() === first) exact.push(index + 1);
-    else if (first.length >= 8 && line.includes(first)) partial.push(index + 1);
+    if (line.trim() === first) { if (exact.length < 8) exact.push(index + 1); }
+    else if (partial.length < 8 && first.length >= 8 && line.includes(first)) partial.push(index + 1);
   });
-  const candidates = (exact.length ? exact : partial).slice(0, 8);
-  return candidates.length
-    ? `Lines containing its first line: ${candidates.join(", ")}. Re-read those lines with readProjectFile and copy the exact text, including indentation and line breaks.`
-    : "No line contains its first line. Re-read the file with readProjectFile before editing.";
+  return exact.length ? exact : partial;
+}
+
+export function changedEdit(source: EditSource, key: MessageKey, { text, oldText, values }: { text?: string; oldText?: string; values?: MessageValues } = {}) {
+  if (!text || !oldText) return editConflict(source, "version-changed", key, { values });
+  const starts = lineStarts(text);
+  const anchors: number[] = [];
+  for (let index = text.indexOf(oldText); index !== -1 && anchors.length < 8; index = text.indexOf(oldText, index + oldText.length)) {
+    anchors.push(lineAt(starts, index) + 1);
+  }
+  const totalLines = starts.length - (text.endsWith("\n") ? 1 : 0);
+  return editConflict(source, "version-changed", key, { values, ranges: rangesAround(anchors.length ? anchors : nearbyLines(text, oldText), totalLines) });
 }
 
 /**
@@ -39,23 +69,36 @@ function notFoundHint(text: string, oldText: string): string {
  * on the order edits are listed in, and overlapping edits are refused instead
  * of being applied to each other's output.
  */
-export function applyEdits(text: string, edits: FileEdit[]): { text: string; regions: Region[] } {
+export function applyEdits(text: string, edits: FileEdit[], source: EditSource): { text: string; regions: Region[] } {
   const starts = lineStarts(text);
+  const totalLines = starts.length - (text.endsWith("\n") ? 1 : 0);
   const regions: (Region & { edit: number })[] = [];
   edits.forEach((edit, index) => {
     if (!edit.oldText) throw invalid(`edits[${index}].oldText is empty. To create or rewrite a whole file, use content instead.`);
-    const found = occurrences(text, edit.oldText);
-    if (!found.length) throw invalid(`edits[${index}].oldText was not found. ${notFoundHint(text, edit.oldText)}`);
-    if (found.length > 1 && !edit.replaceAll) {
-      throw invalid(`edits[${index}].oldText matches ${found.length} places (lines ${lineNumbers(starts, found)}). Include more surrounding lines to make it unique, or set replaceAll.`);
+    let count = 0;
+    const locations: number[] = [];
+    // Count overlapping matches when testing uniqueness. Explicit replaceAll uses non-overlapping replacements.
+    const advance = edit.replaceAll ? edit.oldText.length : 1;
+    for (let start = text.indexOf(edit.oldText); start !== -1; start = text.indexOf(edit.oldText, start + advance)) {
+      count++;
+      if (locations.length < 8) locations.push(start);
+      if (edit.replaceAll || count === 1) regions.push({ start, end: start + edit.oldText.length, text: edit.newText, edit: index });
     }
-    for (const start of found) regions.push({ start, end: start + edit.oldText.length, text: edit.newText, edit: index });
+    if (!count) {
+      const lines = nearbyLines(text, edit.oldText);
+      throw editConflict(source, "text-not-found", "server.editConflict.missingText", { values: { index }, ranges: rangesAround(lines, totalLines) });
+    }
+    if (count > 1 && !edit.replaceAll) {
+      const lines = [...new Set(locations.map(offset => lineAt(starts, offset) + 1))];
+      throw editConflict(source, "multiple-matches", "server.editConflict.multipleMatches", { values: { index, count, lines: lines.map(String) }, ranges: rangesAround(lines, totalLines) });
+    }
   });
   regions.sort((a, b) => a.start - b.start);
   for (let index = 1; index < regions.length; index++) {
     const previous = regions[index - 1], current = regions[index];
     if (current.start < previous.end) {
-      throw invalid(`edits[${previous.edit}] and edits[${current.edit}] overlap at line ${lineAt(starts, current.start) + 1}. Combine them into one edit.`);
+      const line = lineAt(starts, current.start) + 1;
+      throw editConflict(source, "overlapping-edits", "server.editConflict.overlappingEdits", { values: { first: previous.edit, second: current.edit, line }, ranges: rangesAround([line], totalLines) });
     }
   }
   let result = "", cursor = 0;

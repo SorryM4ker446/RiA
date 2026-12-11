@@ -13,6 +13,7 @@ import {
 } from "@/components/ui/select";
 import { useOpenSettings } from "@/features/settings/settings-context";
 import { Textarea } from "@/components/ui/textarea";
+import { Tooltip, TooltipContent, TooltipProvider, TooltipTrigger } from "@/components/ui/tooltip";
 import { CHAT_ATTACHMENT_TYPES, DOCUMENT_ATTACHMENT_TYPES, IMAGE_MEDIA_TYPES } from "@/lib/media/limits";
 import { cn } from "@/lib/utils/cn";
 import { ArrowUp, FileInput, ListPlus, Paperclip, Square } from "lucide-react";
@@ -330,35 +331,29 @@ export function Composer({
           ? <ComposerAttachments attachments={attachments} removeAttachmentAt={removeAttachmentAt} isUploadingAttachments={isUploadingAttachments} /> : null}</Reveal>
 
         <div className="flex items-end justify-between gap-2 px-3 pb-3">
-          <div className="composer-controls flex min-w-0 flex-1 flex-wrap items-center">
-            {/* The native control renders untranslated browser chrome inside an
-              otherwise Chinese UI, so the label carries the visible copy and the
-              input names itself. The selected filenames are announced from our
-              own live region rather than left to the browser's default. */}
-            <label
-              className={cn(
-                "inline-flex h-7 w-7 shrink-0 cursor-pointer select-none items-center justify-center rounded-md",
-                "text-xs text-muted-foreground transition-colors focus-within:ring-1 focus-within:ring-ring",
-                "hover:bg-accent hover:text-foreground",
-                (!isConversationReady || isUploadingAttachments) && "pointer-events-none opacity-50",
-              )}
-            >
-              <Paperclip aria-hidden="true" className="h-3.5 w-3.5" />
-              <span className="sr-only">{t("chat.composer.chooseFile")}</span>
-              <input
+          <TooltipProvider delayDuration={300} disableHoverableContent><div className="composer-controls flex min-w-0 flex-1 flex-wrap items-center">
+            <Tooltip><TooltipTrigger asChild>
+              <Button type="button" variant="ghost" size="icon-sm" className="size-7 shrink-0 text-muted-foreground"
+                aria-label={t("chat.composer.chooseFile")} disabled={!isConversationReady || isUploadingAttachments}
+                onClick={() => fileInputRef.current?.click()}>
+                <Paperclip aria-hidden="true" className="size-3.5" />
+              </Button>
+            </TooltipTrigger><TooltipContent side="top">{t(modelMode === "chat" ? "chat.composer.attachHint" : "chat.composer.attachImageHint")}</TooltipContent></Tooltip>
+            <input
                 accept={modelMode === "chat" ? [...CHAT_ATTACHMENT_TYPES, ".pdf", ".docx"].join(",") : IMAGE_MEDIA_TYPES.join(",")}
                 aria-label={t("chat.composer.fileInputLabel")}
                 className="sr-only"
+                tabIndex={-1}
                 disabled={!isConversationReady || isUploadingAttachments}
                 multiple
                 onChange={onAttachmentInputChange}
                 ref={fileInputRef}
                 type="file"
-              />
-            </label>
-            {canChooseLocalFile && modelMode === "chat" && !isDocumentTool ? <Button type="button" variant="ghost" size="icon-sm"
-              className="size-7 text-muted-foreground" title={t("ui.chat.externalFile.choose")} aria-label={t("ui.chat.externalFile.choose")}
-              disabled={!isConversationReady} onClick={() => void chooseLocalFile()}><FileInput aria-hidden="true" className="size-3.5" /></Button> : null}
+            />
+            {canChooseLocalFile && modelMode === "chat" && !isDocumentTool ? <Tooltip><TooltipTrigger asChild>
+              <Button type="button" variant="ghost" size="icon-sm" className="size-7 text-muted-foreground" aria-label={t("ui.chat.externalFile.choose")}
+                disabled={!isConversationReady} onClick={() => void chooseLocalFile()}><FileInput aria-hidden="true" className="size-3.5" /></Button>
+            </TooltipTrigger><TooltipContent side="top">{t("chat.composer.insertFilePathHint")}</TooltipContent></Tooltip> : null}
             {/* Choosing a document tool already says what kind of work this is, and a
               conversion needs no model, so their controls make way for its own. */}
             {isDocumentTool ? null : <Select
@@ -366,14 +361,14 @@ export function Composer({
               onValueChange={(value) => onModeSelect(value as ModelMode)}
               value={modelMode}
             >
-              <SelectTrigger
+              <Tooltip><TooltipTrigger asChild><SelectTrigger
                 aria-label={t("chat.toolbar.modeChat")}
                 variant="ghost"
                 size="sm"
                 className="composer-control w-auto"
               >
                 <SelectValue />
-              </SelectTrigger>
+              </SelectTrigger></TooltipTrigger><TooltipContent side="top">{t("chat.composer.modeHint")}</TooltipContent></Tooltip>
               <SelectContent>
                 <SelectItem value="chat">
                   {t("chat.toolbar.modeChat")}
@@ -399,7 +394,7 @@ export function Composer({
               value={followsDefault ? TASK_DEFAULT_MODEL : selectedModel && !isLoadingPreferences ? modelRefKey(selectedModel) : ""}
             >
               {/* Sized to the name; a different name eases to its width instead of pushing the tools aside. */}
-              <SelectTrigger
+              <Tooltip><TooltipTrigger asChild><SelectTrigger
                 aria-label={t("chat.toolbar.modelSelectLabel")}
                 variant="ghost"
                 size="sm"
@@ -407,7 +402,8 @@ export function Composer({
                 className="composer-control w-auto max-w-[200px]"
               >
                 <SelectValue className="truncate" placeholder={isLoadingPreferences ? rememberedModelLabel : t("chat.toolbar.modelNone")} />
-              </SelectTrigger>
+              </SelectTrigger></TooltipTrigger><TooltipContent side="top">{selectedModelInfo ? tf("chat.composer.modelHint", { model: selectedModelInfo.name })
+                : t("chat.toolbar.modelSelectLabel")}</TooltipContent></Tooltip>
               <SelectContent>
                 {activeChat?.task && modelMode === "chat" ? <>
                   <SelectItem value={TASK_DEFAULT_MODEL}>{tf("chat.toolbar.taskDefaultModel", { name: defaultModelName })}</SelectItem>
@@ -478,7 +474,7 @@ export function Composer({
                   })
                 : ""}
             </span>
-          </div>
+          </div></TooltipProvider>
 
           {/* Stopping replaces sending while a turn is running. The label says
             exactly that: the request to the provider is abandoned, not undone,

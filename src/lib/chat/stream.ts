@@ -24,6 +24,7 @@ import { modelRefKey } from "@/lib/models/preferences-schema";
 import { createStepContext, withoutToolRecords, type PartialHistory } from "./step-context";
 import { restartEvidenceWorkspace, type RestartEvidence } from "./restart-evidence";
 import { verifyExternalFileApproval } from "@/lib/project-files/external";
+import { verifyProjectEditApproval } from "@/lib/project-files/service";
 import { createLocalFileImages } from "@/lib/project-files/content";
 import { EXTERNAL_FILE_TOOLS } from "@/tools/terminal-companions";
 import { createThinkingClock, thinkingRecordSchema } from "./thinking";
@@ -394,15 +395,22 @@ async function openChatAnswer(params: ChatAnswer) {
       const approvedFiles: string[] = [];
       for (const part of messages.at(-1)!.parts) {
         const id = part.type.slice(5);
-        if (!EXTERNAL_FILE_TOOLS.has(id) || !("state" in part) || part.state !== "approval-responded" || !part.approval?.approved) continue;
+        const external = EXTERNAL_FILE_TOOLS.has(id);
+        if ((!external && id !== "editProjectFile") || !("state" in part) || part.state !== "approval-responded" || !part.approval?.approved) continue;
         try {
-          if (scheduled || !tools?.[id]) throw new ApiError({ code: "FORBIDDEN", message: t("server.externalFile.unavailable") });
-          await verifyExternalFileApproval(id, part.input, chat.id);
+          if (external) {
+            if (scheduled || !tools?.[id]) throw new ApiError({ code: "FORBIDDEN", message: t("server.externalFile.unavailable") });
+            await verifyExternalFileApproval(id, part.input, chat.id);
+            approvedFiles.push(part.toolCallId);
+          } else {
+            await verifyProjectEditApproval(part.input, grantId => requireConversationWorkspace(chat.id, grantId));
+          }
         } catch (error) {
-          if (error instanceof ApiError) error.details = { approvalRetained: true };
-          throw error;
+          if (signal.aborted) throw error;
+          const refusal = normalizeApiError(error, t("lib.chat.generateFailed"));
+          refusal.details = { ...(typeof refusal.details === "object" ? refusal.details : {}), approvalRetained: true };
+          throw refusal;
         }
-        approvedFiles.push(part.toolCallId);
       }
       signal.throwIfAborted();
       const previous = await claimChatApproval(chat.id, messages.at(-1)!);

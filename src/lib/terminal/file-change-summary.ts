@@ -1,6 +1,8 @@
 import { terminalFileChangesSchema, type TerminalFileChange } from "./schema";
+import type { EditRecovery } from "@/lib/checkpoints/record";
 
-export type EditedFile = TerminalFileChange & { grantId: string; cwd: string; external?: true; observed?: true };
+type EditRecoveryWarning = Exclude<EditRecovery, "tracked">;
+export type EditedFile = TerminalFileChange & { grantId: string; cwd: string; external?: true; observed?: true; recoveryWarning?: EditRecoveryWarning };
 
 /** Merge observations from this reply without carrying a second persisted list. */
 export function collectEditedFiles(parts: readonly unknown[]): { files: EditedFile[]; complete: boolean } {
@@ -8,10 +10,10 @@ export function collectEditedFiles(parts: readonly unknown[]): { files: EditedFi
   let complete = true;
   for (const value of parts) {
     if (!value || typeof value !== "object") continue;
-    const part = value as { type?: unknown; state?: unknown; output?: { grantId?: unknown; cwd?: unknown; fileChanges?: unknown } };
+    const part = value as { type?: unknown; state?: unknown; output?: { grantId?: unknown; cwd?: unknown; fileChanges?: unknown; recovery?: unknown } };
     // Exact edits report their changes in the same shape as terminal commands.
     if ((part.type !== "tool-runTerminalCommand" && part.type !== "tool-editProjectFile" && part.type !== "tool-editExternalProjectFile") || part.state !== "output-available" || !part.output) continue;
-    const { grantId, cwd } = part.output;
+    const { grantId, cwd, recovery } = part.output;
     if (typeof grantId !== "string" || typeof cwd !== "string" || !part.output.fileChanges) continue;
     const parsed = terminalFileChangesSchema.safeParse(part.output.fileChanges);
     if (!parsed.success) { complete = false; continue; }
@@ -25,8 +27,10 @@ export function collectEditedFiles(parts: readonly unknown[]): { files: EditedFi
       if (!before && !change.after) continue;
       const external = part.type === "tool-editExternalProjectFile" || previous?.external;
       const observed = part.type === "tool-runTerminalCommand" || previous?.observed;
+      const recoveryWarning = part.type !== "tool-runTerminalCommand" && (recovery === "record-failed" || recovery === "snapshot-failed" || recovery === "too-large")
+        ? recovery : previous?.recoveryWarning;
       files.set(key, { ...change, before, kind: !before ? "created" : !change.after ? "deleted" : "modified", grantId, cwd,
-        ...(external ? { external: true } : {}), ...(observed ? { observed: true } : {}) });
+        ...(external ? { external: true } : {}), ...(observed ? { observed: true } : {}), ...(recoveryWarning ? { recoveryWarning } : {}) });
     }
   }
   return { files: [...files.values()].reverse(), complete };

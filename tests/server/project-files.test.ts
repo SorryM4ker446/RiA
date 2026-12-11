@@ -117,10 +117,16 @@ test("ambiguous, missing and overlapping edits are refused with what to do, and 
   const file = path.join(root, "list.txt");
   writeFileSync(file, "alpha\nbeta\nalpha\n    gamma value\n");
   const hash = hashOf(file);
-  await assert.rejects(edit({ grantId: grant.id, path: "list.txt", expectedHash: hash, edits: [{ oldText: "alpha", newText: "A" }] }), /matches 2 places \(lines 1, 3\)/);
-  await assert.rejects(edit({ grantId: grant.id, path: "list.txt", expectedHash: hash, edits: [{ oldText: "gamma value\n  extra", newText: "x" }] }), /Lines containing its first line: 4/);
-  await assert.rejects(edit({ grantId: grant.id, path: "list.txt", expectedHash: hash, edits: [{ oldText: "beta", newText: "B" }, { oldText: "eta\nal", newText: "x" }] }), /overlap at line 2/);
-  await assert.rejects(edit({ grantId: grant.id, path: "list.txt", expectedHash: hash, edits: [{ oldText: "beta", newText: "B" }, { oldText: "missing", newText: "x" }] }), /edits\[1\]\.oldText was not found/);
+  const request = { grantId: grant.id, path: "list.txt", expectedHash: hash };
+  const source = { path: "list.txt", readTool: "readProjectFile" } as const;
+  await assert.rejects(edit({ ...request, edits: [{ oldText: "alpha", newText: "A" }] }), { message: /命中 2 处（行 1、3）/,
+    details: { ...source, reason: "multiple-matches", ranges: [{ startLine: 1, lineCount: 4 }] } });
+  await assert.rejects(edit({ ...request, edits: [{ oldText: "gamma value\n  extra", newText: "x" }] }), { message: /重读.*1–4/,
+    details: { ...source, reason: "text-not-found", ranges: [{ startLine: 1, lineCount: 4 }] } });
+  await assert.rejects(edit({ ...request, edits: [{ oldText: "beta", newText: "B" }, { oldText: "eta\nal", newText: "x" }] }), { message: /第 2 行重叠/,
+    details: { ...source, reason: "overlapping-edits", ranges: [{ startLine: 1, lineCount: 4 }] } });
+  assert.throws(() => applyEdits("aaa\n", [{ oldText: "aa", newText: "x" }], source), /命中 2 处/);
+  await assert.rejects(edit({ grantId: grant.id, path: "list.txt", expectedHash: hash, edits: [{ oldText: "beta", newText: "B" }, { oldText: "missing", newText: "x" }] }), /找不到 edits\[1\]\.oldText/);
   await assert.rejects(edit({ grantId: grant.id, path: "list.txt", expectedHash: hash, edits: [{ oldText: "beta", newText: "beta" }] }), /no change/);
   assert.equal(readFileSync(file, "utf8"), "alpha\nbeta\nalpha\n    gamma value\n");
   const all = await edit({ grantId: grant.id, path: "list.txt", expectedHash: hash, edits: [{ oldText: "alpha", newText: "A", replaceAll: true }] });
@@ -138,9 +144,10 @@ test("creating, rewriting and the expected hash protect against writing over uns
   const createdResult = await create.run();
   assert.equal(readFileSync(path.join(root, "src", "new.ts"), "utf8"), "export {};\r\n", "a new file is written exactly as given");
   assert.equal(createdResult.fileChanges.files[0].kind, "created");
-  await assert.rejects(edit({ grantId: grant.id, path: "src/new.ts", content: "other\n" }), /already exists/);
-  await assert.rejects(edit({ grantId: grant.id, path: "src/new.ts", expectedHash: "0000000000000000", content: "other\n" }), /changed since it was read \(current hash/);
-  await assert.rejects(edit({ grantId: grant.id, path: "src/absent.ts", expectedHash: "0000000000000000", content: "x\n" }), /no longer exists/);
+  await assert.rejects(edit({ grantId: grant.id, path: "src/new.ts", content: "other\n" }), /该文件已存在/);
+  await assert.rejects(edit({ grantId: grant.id, path: "src/new.ts", expectedHash: "0000000000000000", content: "other\n" }), /文件自上次读取后已变化/);
+  await assert.rejects(edit({ grantId: grant.id, path: "src/absent.ts", expectedHash: "0000000000000000", content: "x\n" }), { code: "CONFLICT",
+    details: { path: "src/absent.ts", readTool: "readProjectFile", reason: "target-changed", ranges: [] } });
   await assert.rejects(edit({ grantId: grant.id, path: "src/absent.ts", edits: [{ oldText: "a", newText: "b" }] }), /does not exist/);
   const rewrite = await edit({ grantId: grant.id, path: "src/new.ts", expectedHash: hashOf(path.join(root, "src", "new.ts")), content: "export const value = 1;\n" });
   await rewrite.run();
@@ -154,10 +161,24 @@ test("an approved edit is not written once the file changes, and a resumed appro
   writeFileSync(file, "{\n  \"debug\": false\n}\n");
   const proposed = await edit({ grantId: grant.id, path: "config.json", expectedHash: hashOf(file), edits: [{ oldText: "false", newText: "true" }] });
   writeFileSync(file, "{\n  \"debug\": false,\n  \"other\": 1\n}\n");
-  await assert.rejects(proposed.run(), /changed after this edit was approved/);
+  const conflict = { code: "CONFLICT", message: /config\.json：文件自上次读取后已变化/,
+    details: { reason: "version-changed", path: "config.json", readTool: "readProjectFile", ranges: [{ startLine: 1, lineCount: 4 }] } };
+  await assert.rejects(proposed.run(), conflict);
   assert.equal(readFileSync(file, "utf8"), "{\n  \"debug\": false,\n  \"other\": 1\n}\n");
-  // The SDK validates a resumed approval again; changed content is refused there too.
-  await assert.rejects(bindProjectEdit({ ...proposed.bound }), /changed since it was read/);
+  // Preflight refuses a stale approval before claiming it.
+  await assert.rejects(bindProjectEdit({ ...proposed.bound }), conflict);
+  // A save after preflight still produces the same conflict when the tool runs.
+  const resumed = await bindProjectEdit({ ...proposed.bound }, { preserveStale: true });
+  assert.equal(resumed.binding.stale, true);
+  await assert.rejects(applyProjectEdit(resumed), conflict);
+  const binary = Buffer.from([137, 80, 0, 1]);
+  writeFileSync(file, binary);
+  await assert.rejects(proposed.run(), { code: "CONFLICT", message: /已不是可编辑的 UTF-8 文本/,
+    details: { path: "config.json", readTool: "readProjectFile", reason: "target-changed", ranges: [] } });
+  assert.deepEqual(readFileSync(file), binary);
+  writeFileSync(file, "{\n  \"debug\": false\n}\n");
+  await assert.rejects(applyProjectEdit(resumed), /生成预览后，文件或授权已变化/);
+  assert.equal(readFileSync(file, "utf8"), "{\n  \"debug\": false\n}\n");
 });
 
 test("a preview supplied with the input is replaced by the diff computed from the file", async () => {
@@ -182,7 +203,7 @@ test("re-granting the folder after a proposal invalidates the edit", async () =>
   const resumed = await bindProjectEdit({ ...proposed.bound });
   assert.equal(resumed.binding.stale, true);
   assert.equal(resumed.binding.revision, proposed.bound.binding.revision);
-  await assert.rejects(applyProjectEdit(editProjectFileInputSchema.parse(resumed)), /changed after this edit was proposed/);
+  await assert.rejects(applyProjectEdit(editProjectFileInputSchema.parse(resumed)), /生成预览后，文件或授权已变化/);
   assert.equal(readFileSync(file, "utf8"), "one\n");
 });
 
@@ -212,18 +233,19 @@ test("a read-only file is reported as locked and left unchanged", async () => {
 });
 
 test("diff hunks follow the replaced regions, including joined lines and appends", () => {
+  const source = { path: "f", readTool: "readProjectFile" } as const;
   const before = "a\nb\nc\nd\n";
-  const joined = applyEdits(before, [{ oldText: "b\n", newText: "" }]);
+  const joined = applyEdits(before, [{ oldText: "b\n", newText: "" }], source);
   assert.equal(joined.text, "a\nc\nd\n");
   assert.match(unifiedDiff("f", before, joined.text, joined.regions, 10_000).diff, /@@ -1,4 \+1,3 @@\n a\n-b\n c\n d$/);
-  const merged = applyEdits(before, [{ oldText: "b", newText: "x" }, { oldText: "c", newText: "y" }]);
+  const merged = applyEdits(before, [{ oldText: "b", newText: "x" }, { oldText: "c", newText: "y" }], source);
   const diff = unifiedDiff("f", before, merged.text, merged.regions, 10_000);
   assert.equal(diff.added, 2); assert.equal(diff.removed, 2);
   assert.match(diff.diff, /@@ -1,4 \+1,4 @@\n a\n-b\n\+x\n-c\n\+y\n d$/);
   const long = Array.from({ length: 30 }, (_, index) => `l${index}`).join("\n") + "\n";
-  const far = applyEdits(long, [{ oldText: "l2\n", newText: "L2\n" }, { oldText: "l25\n", newText: "L25\n" }]);
+  const far = applyEdits(long, [{ oldText: "l2\n", newText: "L2\n" }, { oldText: "l25\n", newText: "L25\n" }], source);
   assert.equal(unifiedDiff("f", long, far.text, far.regions, 10_000).diff.match(/^@@/gm)?.length, 2);
-  const join = applyEdits("ax\nb\nc\n", [{ oldText: "x\n", newText: "" }]);
+  const join = applyEdits("ax\nb\nc\n", [{ oldText: "x\n", newText: "" }], source);
   assert.equal(join.text, "ab\nc\n");
   assert.match(unifiedDiff("f", "ax\nb\nc\n", join.text, join.regions, 10_000).diff, /@@ -1,3 \+1,2 @@\n-ax\n-b\n\+ab\n c$/);
 
@@ -252,7 +274,7 @@ test("diff hunks follow the replaced regions, including joined lines and appends
     const oldText = text.slice(start, end);
     if (text.indexOf(oldText) !== start || text.indexOf(oldText, start + 1) !== -1) continue;
     const newText = ["", "Z", "Z\n", "\nZ\nZ", "\n"][random(5)];
-    const applied = applyEdits(text, [{ oldText, newText }]);
+    const applied = applyEdits(text, [{ oldText, newText }], source);
     const { diff } = unifiedDiff("f", text, applied.text, applied.regions, 1_000_000);
     const expected = applied.text.endsWith("\n") ? applied.text.slice(0, -1) : applied.text;
     assert.equal(applyHunks(text, diff), expected, `round ${round}: ${JSON.stringify({ oldText, newText })}`);
@@ -302,7 +324,7 @@ test("edit approvals revalidate to the identical input and cannot be altered or 
   assert.equal(again.success, true);
   if (again.success) assert.equal(JSON.stringify(again.value), JSON.stringify(input));
   const failing = await Promise.resolve(schema.validate!({ grantId: grant.id, path: "a.txt", expectedHash: hashOf(path.join(root, "a.txt")), edits: [{ oldText: "absent", newText: "x" }] })).catch(error => error);
-  assert.match(String(failing?.message ?? failing?.error), /was not found/, "an edit that cannot apply is reported before any approval");
+  assert.match(String(failing?.message ?? failing?.error), /找不到 edits\[0\]\.oldText/, "an edit that cannot apply is reported before any approval");
 
   const part = { type: "tool-editProjectFile", toolCallId: "edit-call", state: "approval-requested", input, approval: { id: "edit-approval" } };
   await db.message.create({ data: { chatId: chat.id, role: "assistant", clientMessageId: "assistant-edit", content: encodePersistedAssistantToolMessage({ type: "assistant-tool-message", text: "", tools: [{ ...part, toolName: "editProjectFile" }] }) } });

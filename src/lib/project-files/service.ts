@@ -1,14 +1,14 @@
-import { randomUUID } from "node:crypto";
-import { chmod, open, readFile, rename, rm, stat, writeFile } from "node:fs/promises";
-import path from "node:path";
+import { chmod, open, readFile, stat, writeFile } from "node:fs/promises";
 import { z } from "zod";
-import { placeNewFile, TargetExists, withFileWriteLock } from "@/lib/local-files/file-writes";
+import { withFileWriteLock } from "@/lib/local-files/file-writes";
 import { LOCAL_FILE_LIMITS, LocalFileRefused } from "@/lib/local-files/limits";
 import { resolveProjectFile } from "@/lib/local-files/safe-path";
 import { ApiError } from "@/lib/server/api-error";
 import { terminalGrant } from "@/lib/terminal/runtime";
 import { prepareEditCheckpoint } from "@/lib/checkpoints/record";
-import { applyEdits, replacementRegion, unifiedDiff, type Region } from "./edits";
+import { commitFile, type CommitResult } from "@/lib/checkpoints/commit";
+import { sha256 } from "@/lib/checkpoints/store";
+import { applyEdits, changedEdit, editConflict, replacementRegion, unifiedDiff, type EditSource, type Region } from "./edits";
 import { contentHash, decodeProjectText, encodeProjectText, lineCount, toWorking, type ProjectText } from "./text";
 import { externalFileTarget, fileVersionIdentity } from "./external-target";
 import { t } from "@/lib/locale";
@@ -172,25 +172,43 @@ export async function readProjectText(target: Pick<Awaited<ReturnType<typeof res
 
 type Plan = { target: Awaited<ReturnType<typeof resolveProjectFile>>; beforeHash: string | null; before: Buffer | null; after: Buffer; afterHash: string; diff: string; added: number; removed: number; created: boolean; beforeStats: { bytes: number; lines: number } | null; afterLines: number };
 
+function editTargetRefusal(input: EditProjectFileInput, error: unknown) {
+  if (!input.binding || !(error instanceof LocalFileRefused)) return error;
+  const key = error.reason === "not-text" ? "server.editConflict.targetNotText"
+    : error.reason === "too-large" ? "server.localContent.fileTooLarge"
+    : error.reason === "not-found" ? "server.localContent.notFound" : "server.editConflict.targetUnavailable";
+  return editConflict({ path: input.binding.path, readTool: "readProjectFile" }, "target-changed", key);
+}
+
+async function resolveEditTarget(input: EditProjectFileInput, grant: { realPath: string }, relativePath = input.path) {
+  return resolveProjectFile(grant, relativePath, "write").catch(error => { throw editTargetRefusal(input, error); });
+}
+
 /** The edit as it would apply to the file now. Throws, with what to do next, when it cannot. */
 async function planEdit(input: EditProjectFileInput, grant: { realPath: string }): Promise<Plan> {
-  const target = await resolveProjectFile(grant, input.path, "write");
-  return planProjectTextEdit(input, target);
+  const target = await resolveEditTarget(input, grant);
+  return planProjectTextEdit(input, target).catch(error => { throw editTargetRefusal(input, error); });
 }
 
 export async function planProjectTextEdit(input: Pick<EditProjectFileInput, "expectedHash" | "edits" | "content">,
   target: Awaited<ReturnType<typeof resolveProjectFile>> & { expectedIdentity?: string }): Promise<Plan> {
+  const source: EditSource = target.expectedIdentity ? { path: target.absolutePath, readTool: "readExternalProjectFile" }
+    : { path: target.relativePath, readTool: "readProjectFile" };
   const size = (input.content?.length ?? 0) + (input.edits ?? []).reduce((sum, edit) => sum + edit.oldText.length + edit.newText.length, 0);
   if (size > PROJECT_FILE_LIMITS.editCharacters) throw invalid("This edit is larger than file tools accept; split it or use the terminal.");
   const current = await readCurrent(target.absolutePath, target.expectedIdentity);
-  if (current && !input.expectedHash) throw refuse(`${target.relativePath} already exists. Read it with readProjectFile and pass its hash as expectedHash.`);
-  if (!current && input.expectedHash) throw refuse(`${target.relativePath} no longer exists. Read the folder again before editing.`);
-  if (current && input.expectedHash !== current.hash) throw refuse(`${target.relativePath} changed since it was read (current hash ${current.hash}). Read it again and redo the edit against the current content.`);
+  if (current && !input.expectedHash) throw editConflict(source, "target-changed", "server.editConflict.alreadyExists");
+  if (!current && input.expectedHash) throw editConflict(source, "target-changed", "server.localContent.notFound");
+  if (current && input.expectedHash !== current.hash) {
+    const oldText = input.edits?.[0]?.oldText;
+    throw changedEdit(source, "server.editConflict.versionChanged", { values: { hash: current.hash }, text: current.file.text,
+      oldText: oldText === undefined ? undefined : toWorking(oldText, current.file.eol) });
+  }
   if (!current && input.edits) throw refuse(`${target.relativePath} does not exist. Use content to create it.`);
   let next: ProjectText, regions: Region[];
   if (current && input.edits) {
     const edits = input.edits.map(edit => ({ ...edit, oldText: toWorking(edit.oldText, current.file.eol), newText: toWorking(edit.newText, current.file.eol) }));
-    const applied = applyEdits(current.file.text, edits);
+    const applied = applyEdits(current.file.text, edits, source);
     next = { ...current.file, text: applied.text };
     regions = applied.regions;
   } else {
@@ -213,69 +231,102 @@ export async function planProjectTextEdit(input: Pick<EditProjectFileInput, "exp
  * remember what was approved, so a resumed approval for content that has since
  * changed is marked stale instead of being re-approved silently.
  */
-export async function bindProjectEdit(input: unknown) {
+export async function bindProjectEdit(input: unknown, { preserveStale = false }: { preserveStale?: boolean } = {}) {
   const parsed = editProjectFileInputSchema.parse(input);
   const grant = await projectGrant(parsed.grantId);
-  const plan = await planEdit(parsed, grant);
+  const previous = parsed.binding;
+  let plan: Plan;
+  try {
+    plan = await planEdit(parsed, grant);
+  } catch (error) {
+    // A resume can race with a save after preflight. Keep the old preview so
+    // execution can report the conflict against it without writing anything.
+    if (!preserveStale || !previous || !(error instanceof ApiError) || error.code !== "CONFLICT") throw error;
+    const bound = { ...parsed, binding: { ...previous, stale: true } };
+    Object.assign(input as object, bound);
+    return bound;
+  }
   const current: ProjectEditBinding = { grantId: grant.id, revision: grant.updatedAt.toISOString(), cwd: grant.realPath, path: plan.target.relativePath,
     beforeHash: plan.beforeHash, afterHash: plan.afterHash, diff: plan.diff, added: plan.added, removed: plan.removed, created: plan.created };
-  const previous = parsed.binding;
-  const stale = previous && (previous.grantId !== current.grantId || previous.revision !== current.revision || previous.cwd !== current.cwd
+  const stale = previous && (previous.stale || previous.grantId !== current.grantId || previous.revision !== current.revision || previous.cwd !== current.cwd
     || previous.path !== current.path || previous.beforeHash !== current.beforeHash || previous.afterHash !== current.afterHash);
   const binding = stale ? { ...previous, stale: true } : current;
   Object.assign(input as object, { ...parsed, binding });
   return { ...parsed, binding };
 }
 
-/** created: the file must not exist yet; one that appeared after the edit was planned is never written over. */
-async function writeAtomically(absolutePath: string, bytes: Buffer, created: boolean) {
-  const temporary = path.join(/*turbopackIgnore: true*/ path.dirname(absolutePath), `.ria-edit-${randomUUID()}.tmp`);
-  const mode = (await stat(absolutePath).catch(() => null))?.mode;
-  try {
-    await writeFile(temporary, bytes, { flag: "wx" });
-    if (mode !== undefined && process.platform !== "win32") await chmod(temporary, mode);
-    if (created) await placeNewFile(temporary, absolutePath);
-    else await rename(temporary, absolutePath);
-  } catch (error) {
-    await rm(temporary, { force: true }).catch(() => {});
-    if (error instanceof TargetExists) throw refuse(`${path.basename(absolutePath)} was created by something else after this edit was planned. Read it and propose a new edit.`);
-    const code = (error as NodeJS.ErrnoException).code;
-    if (code === "EPERM" || code === "EBUSY" || code === "EACCES") throw refuse("The file is locked or read-only; close programs using it or use the terminal.");
-    throw error;
-  }
+export async function verifyProjectEditApproval(raw: unknown, authorize: (grantId: string) => Promise<unknown>) {
+  const input = editProjectFileInputSchema.parse(raw);
+  if (!input.binding) throw refuse("This edit was not prepared for execution; propose it again.");
+  await authorize(input.grantId);
+  const { binding } = await bindProjectEdit(input);
+  if (binding.stale) throw staleEdit(binding);
+}
+
+function staleEdit(binding: ProjectEditBinding) {
+  return changedEdit({ path: binding.path, readTool: "readProjectFile" }, "server.editConflict.previewChanged");
+}
+
+export function publishEditConflict(source: EditSource, result: Exclude<CommitResult, { status: "done" }>) {
+  const retained = result.status === "changed" && result.retainedOriginal;
+  return retained ? editConflict(source, "target-changed", "server.editConflict.originalRetained", { values: { path: retained } })
+    : editConflict(source, "target-changed", "server.editConflict.publishChanged");
 }
 
 /** owner: the conversation and run the edit belongs to, so it can be undone from there. */
 export async function applyProjectEdit(input: EditProjectFileInput, signal?: AbortSignal, owner?: { chatId?: string | null; runId?: string | null; verifyWorkspaceTarget?: () => Promise<void> }) {
   const binding = input.binding;
   if (!binding) throw refuse("This edit was not prepared for execution; propose it again.");
-  if (binding.stale) throw refuse(`${binding.path} changed after this edit was proposed. Read it again and propose a new edit.`);
+  const source: EditSource = { path: binding.path, readTool: "readProjectFile" };
   const grant = await projectGrant(input.grantId);
-  if (grant.id !== binding.grantId || grant.realPath !== binding.cwd || grant.updatedAt.toISOString() !== binding.revision) {
-    throw refuse("The folder's terminal permission changed; propose the edit again.");
-  }
-  const target = await resolveProjectFile(grant, input.path, "write");
+  const verifyGrant = (current: typeof grant) => {
+    if (current.id !== binding.grantId || current.realPath !== binding.cwd || current.updatedAt.toISOString() !== binding.revision) {
+      if (binding.stale) throw staleEdit(binding);
+      throw refuse("The folder's terminal permission changed; propose the edit again.");
+    }
+  };
+  verifyGrant(grant);
+  const target = await resolveEditTarget(input, grant);
   return withFileWriteLock(target.absolutePath, async () => {
     signal?.throwIfAborted();
-    const plan = await planEdit(input, grant).catch(error => {
-      // The approved preview no longer describes this file.
-      if (error instanceof ApiError && error.code === "CONFLICT") throw refuse(`${binding.path} changed after this edit was approved. Read it again and propose a new edit.`);
-      throw error;
-    });
-    if (plan.beforeHash !== binding.beforeHash || plan.afterHash !== binding.afterHash || plan.target.relativePath !== binding.path) {
-      throw refuse(`${binding.path} changed after this edit was approved. Read it again and propose a new edit.`);
+    const plan = await planEdit(input, grant);
+    if (binding.stale) throw staleEdit(binding);
+    if (plan.beforeHash !== binding.beforeHash || plan.afterHash !== binding.afterHash || plan.target.relativePath !== binding.path || plan.target.absolutePath !== target.absolutePath) {
+      throw staleEdit(binding);
     }
     signal?.throwIfAborted();
     const recorded = owner?.chatId
       ? await prepareEditCheckpoint({ chatId: owner.chatId, runId: owner.runId, grantId: grant.id, root: grant.realPath }, { path: plan.target.relativePath, before: plan.before, after: plan.after })
       : null;
-    if (owner?.verifyWorkspaceTarget) await owner.verifyWorkspaceTarget();
-    signal?.throwIfAborted();
-    await writeAtomically(plan.target.absolutePath, plan.after, plan.created);
-    await recorded?.();
+    const { absolutePath } = plan.target;
+    const commit = await commitFile(absolutePath, plan.before ? sha256(plan.before) : null, {
+      hash: sha256(plan.after),
+      write: async temporary => {
+        const mode = process.platform === "win32" || plan.created ? undefined : (await stat(absolutePath)).mode;
+        await writeFile(temporary, plan.after, { flag: "wx" });
+        if (mode !== undefined) await chmod(temporary, mode);
+        await owner?.verifyWorkspaceTarget?.();
+        if ((await resolveEditTarget(input, grant)).absolutePath !== absolutePath) {
+          throw editConflict(source, "target-changed", "server.editConflict.publishChanged");
+        }
+        return true;
+      },
+    }, { signal, respectReadOnly: process.platform === "win32", verifyBeforePublish: async () => {
+      await owner?.verifyWorkspaceTarget?.();
+      verifyGrant(await projectGrant(input.grantId));
+      const current = await resolveEditTarget(input, grant, plan.target.relativePath);
+      if (current.absolutePath !== absolutePath) throw editConflict(source, "target-changed", "server.editConflict.publishChanged");
+    } }).catch((error: NodeJS.ErrnoException) => {
+      if (["EPERM", "EBUSY", "EACCES"].includes(error.code ?? "")) throw refuse(`${source.path} is locked or read-only. Check its permissions or close programs using it.`);
+      throw error;
+    });
+    if (commit.status !== "done") throw publishEditConflict(source, commit);
+    const recovery = await recorded?.record();
+    await commit.finish();
     return {
       grantId: grant.id, cwd: grant.realPath, path: plan.target.relativePath, created: plan.created,
       beforeHash: plan.beforeHash, hash: plan.afterHash, added: plan.added, removed: plan.removed, diff: plan.diff,
+      ...(recovery ? { recovery } : {}),
       fileChanges: { complete: true, files: [{ path: plan.target.relativePath, kind: plan.created ? "created" as const : "modified" as const,
         before: plan.beforeStats, after: { bytes: plan.after.byteLength, lines: plan.afterLines } }] },
     };

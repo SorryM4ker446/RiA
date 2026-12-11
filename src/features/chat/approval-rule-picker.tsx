@@ -5,6 +5,7 @@ import { ChevronDown, ShieldCheck } from "lucide-react";
 import { Button } from "@/components/ui/button";
 import { DropdownMenu, DropdownMenuContent, DropdownMenuLabel, DropdownMenuRadioGroup, DropdownMenuRadioItem, DropdownMenuTrigger } from "@/components/ui/dropdown-menu";
 import { useToast } from "@/components/ui/toast";
+import { Tooltip, TooltipContent, TooltipTrigger } from "@/components/ui/tooltip";
 import { APPROVAL_RULES, readApprovalRule, type ApprovalRule } from "@/lib/approvals/rules";
 import { t, tf } from "@/lib/locale";
 import { useLocale } from "@/lib/locale/client";
@@ -65,15 +66,17 @@ export function ApprovalRulePicker({ rule, locked, saving, onSelect }: {
 
   return (
     <DropdownMenu>
-      <DropdownMenuTrigger asChild>
+      <Tooltip><TooltipTrigger asChild><DropdownMenuTrigger asChild>
         <Button size="sm" variant="ghost" className="approval-rule-picker composer-control max-w-[12rem]" disabled={unavailable}
-          aria-label={tf("approval.current", { rule: name })} title={locked ? t("approval.lockedWhileGenerating") : current ? t(`approval.ruleHint.${current}`) : t("approval.label")}>
+          aria-label={tf("approval.current", { rule: name })}>
           <ShieldCheck aria-hidden="true" data-icon="inline-start" />
           {/* On a phone the row keeps one line: the name folds away and the button keeps it as its label. */}
           <span className="min-w-0 truncate max-sm:sr-only">{name}</span>
           <ChevronDown aria-hidden="true" className="opacity-60 max-sm:hidden" />
         </Button>
-      </DropdownMenuTrigger>
+      </DropdownMenuTrigger></TooltipTrigger><TooltipContent side="top" className="max-w-64">
+        {locked ? t("approval.lockedWhileGenerating") : current ? t(`approval.ruleHint.${current}`) : t("approval.label")}
+      </TooltipContent></Tooltip>
       <DropdownMenuContent side="top" align="start" className="w-72 max-w-[calc(100vw-2rem)]">
         <DropdownMenuLabel>{t("approval.label")}</DropdownMenuLabel>
         <DropdownMenuRadioGroup value={current ?? ""} onValueChange={value => void choose(value)}>

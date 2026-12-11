@@ -45,7 +45,7 @@ function actionLine(item: UndoItem) {
 }
 function blockedLine(item: UndoItem): string | null {
   if (item.status === "not-kept") {
-    const reasons = { "too-large": "ui.chat.edited-files.undoTooLarge", ignored: "ui.chat.edited-files.undoIgnored", "store-full": "ui.chat.edited-files.undoStoreFull", expired: "ui.chat.edited-files.undoExpired" } as const;
+    const reasons = { "too-large": "ui.chat.edited-files.undoTooLarge", "snapshot-failed": "ui.chat.edited-files.undoSnapshotFailed", ignored: "ui.chat.edited-files.undoIgnored", "store-full": "ui.chat.edited-files.undoStoreFull", expired: "ui.chat.edited-files.undoExpired" } as const;
     return t(reasons[item.reason as keyof typeof reasons] ?? "ui.chat.edited-files.undoNotKept");
   }
   if (item.status === "changed") return t(item.undone ? "ui.chat.edited-files.redoChanged" : "ui.chat.edited-files.undoChanged");
@@ -255,7 +255,8 @@ export function EditedFiles({ parts, chatId = null, runIds = [] }: { parts: read
           const Icon = /\.(md|txt|csv|json)$/i.test(filename) ? FileText : FileCode2;
           const state = stateOf(file);
           const undone = !!state?.undone;
-          const note = notes.get(refKey(file));
+          const recoveryNote = file.recoveryWarning ? t(`ui.chat.edited-files.recovery.${file.recoveryWarning}`) : null;
+          const note = notes.get(refKey(file)) ?? recoveryNote;
           const rowBusy = working.has(refKey(file));
           // The row's one menu action: undo while the change stands, redo once it is undone.
           const menu = !canUndo || !state ? null

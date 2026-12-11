@@ -8,25 +8,31 @@ import { pruneCheckpointsSoon } from "./prune";
  */
 
 type Owner = { chatId: string; runId?: string | null; grantId: string; root: string; source?: "external-edit" };
+type SnapshotFailure = "too-large" | "snapshot-failed";
+export type EditRecovery = "tracked" | SnapshotFailure | "record-failed";
 
 /** An edit by the file tool, from the content it replaced. Call before writing; the returned function records it once written. */
 export async function prepareEditCheckpoint(owner: Owner, change: { path: string; before: Buffer | null; after: Buffer }) {
   const beforeHash = change.before ? sha256(change.before) : null;
-  const kept = change.before && change.before.byteLength <= CHECKPOINT_LIMITS.fileBytes
-    ? await putBlob(change.before, beforeHash!).then(() => true, () => false) : !change.before;
-  if (!kept && owner.source === "external-edit") throw new Error("Could not preserve the previous file version.");
-  return async () => {
+  let snapshotFailure: SnapshotFailure | null = null;
+  if (change.before && beforeHash) {
+    if (change.before.byteLength > CHECKPOINT_LIMITS.fileBytes) snapshotFailure = "too-large";
+    else snapshotFailure = await putBlob(change.before, beforeHash).then(() => null, () => "snapshot-failed" as const);
+  }
+  const record = async (): Promise<EditRecovery> => {
     try {
       await db.fileCheckpoint.create({ data: {
         chatId: owner.chatId, runId: owner.runId ?? null, grantId: owner.grantId, root: owner.root, path: change.path, source: owner.source ?? "edit",
         kind: change.before ? "modified" : "created", beforeHash, afterHash: sha256(change.after),
         beforeBytes: change.before?.byteLength ?? null, afterBytes: change.after.byteLength,
-        restorable: kept, reason: kept ? null : "not-kept",
+        restorable: snapshotFailure === null, reason: snapshotFailure,
       } });
-      pruneCheckpointsSoon();
     } catch (error) {
-      if (owner.source === "external-edit") throw error;
       console.error("checkpoints.record.failed", error instanceof Error ? error.message : error);
+      return "record-failed";
     }
+    pruneCheckpointsSoon();
+    return snapshotFailure ?? "tracked";
   };
+  return { snapshotFailure, record };
 }

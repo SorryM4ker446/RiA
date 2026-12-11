@@ -6,6 +6,10 @@ import { zhCN } from "@/lib/locale/zh-CN";
 import { enUS } from "@/lib/locale/en-US";
 import { applyLocale, formatDateTime, formatList, getLocale, localizeMessage, normalizeLocale, subscribeLocale, systemLocale, t, tf } from "@/lib/locale";
 import { ASSISTANT_BASE_PROMPT } from "@/lib/prompts";
+import { getApiErrorMessage } from "@/lib/api-error-message";
+import { readToolError } from "@/lib/ai/ui-message";
+import { editConflict } from "@/lib/project-files/edits";
+import { apiErrorPayload } from "@/lib/server/api-error";
 
 test("lists and counts take the interface language's punctuation", () => {
   assert.equal(formatList(["PDF", "Word", "Markdown", "TXT"], "en-US"), "PDF, Word, Markdown, TXT");
@@ -74,6 +78,7 @@ test("formatted dates read exactly as toLocaleString does, whether the formatter
 });
 
 test("renderer subscriptions update copy and dates without changing unknown or user content", () => {
+  const conflict = apiErrorPayload(editConflict({ path: "docs/notes.txt", readTool: "readProjectFile" }, "target-changed", "server.editConflict.targetNotText"));
   const originalWindow = Object.getOwnPropertyDescriptor(globalThis, "window");
   const originalDocument = Object.getOwnPropertyDescriptor(globalThis, "document");
   Object.defineProperty(globalThis, "window", { configurable: true, value: {} });
@@ -86,10 +91,13 @@ test("renderer subscriptions update copy and dates without changing unknown or u
     assert.equal(t("nav.home"), "Home");
     assert.equal(localizeMessage("无法读取媒体资源库。"), "Could not load the media library.");
     assert.equal(localizeMessage("用户自己的内容 123"), "用户自己的内容 123");
+    assert.match(getApiErrorMessage(conflict), /docs\/notes\.txt: The target is no longer editable UTF-8 text/);
+    assert.match(readToolError(JSON.stringify(conflict)), /docs\/notes\.txt: The target is no longer editable UTF-8 text/);
     applyLocale("en-US");
     assert.equal(calls, 1);
     applyLocale("zh-CN");
     assert.equal(localizeMessage("Could not load the media library."), "无法读取媒体资源库。");
+    assert.match(getApiErrorMessage(conflict), /docs\/notes\.txt：目标已不是可编辑的 UTF-8 文本/);
     assert.equal(calls, 2);
     unsubscribe();
     applyLocale("en-US");

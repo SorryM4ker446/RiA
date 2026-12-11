@@ -52,7 +52,7 @@ test("a model reads, fails an inexact edit, sees why, corrects it and the file c
   const prompts: string[] = [];
   const steps = [
     { name: "readProjectFile", input: { grantId: grant.id, path: "math.ts" } },
-    { name: "editProjectFile", input: { grantId: grant.id, path: "math.ts", expectedHash: hash, edits: [{ oldText: "return a - b;\n", newText: "return a + b;\n" }, { oldText: "  return a-b;", newText: "x" }] } },
+    { name: "editProjectFile", input: { grantId: grant.id, path: "math.ts", expectedHash: hash, edits: [{ oldText: "return a - b;\n", newText: "return a + b;\n" }, { oldText: "    return a - b;", newText: "x" }] } },
     { name: "editProjectFile", input: { grantId: grant.id, path: "math.ts", expectedHash: hash, edits: [{ oldText: "  return a - b;", newText: "  return a + b;" }] } },
   ];
   let call = 0;
@@ -72,12 +72,15 @@ test("a model reads, fails an inexact edit, sees why, corrects it and the file c
   assert.match(await wireText(response), /Fixed add\(\)/);
   assert.equal(readFileSync(join(root, "math.ts"), "utf8"), "export function add(a: number, b: number) {\n  return a + b;\n}\n");
   assert.match(prompts[1], /"line":2,"text":"  return a - b;"/, "the read result reaches the model");
-  assert.match(prompts[2], /edits\[1\]\.oldText was not found/, "the failed edit explains itself to the model");
-  assert.match(prompts[2], /Lines containing its first line|No line contains/);
+  assert.match(prompts[2], /找不到 edits\[1\]\.oldText/, "the failed edit explains itself to the model");
+  assert.match(prompts[2], /math\.ts：.*重读.*1–3.*readProjectFile/);
   const rows = await db.message.findMany({ where: { role: "assistant" } });
   const saved = decodePersistedAssistantToolMessage(rows[0].content)!;
   const edits = saved.tools.filter(tool => tool.toolName === "editProjectFile");
   assert.deepEqual(edits.map(tool => tool.state), ["output-error", "output-available"]);
+  assert.deepEqual(JSON.parse(edits[0].errorText!).error.details, {
+    reason: "text-not-found", path: "math.ts", readTool: "readProjectFile", ranges: [{ startLine: 1, lineCount: 3 }],
+  });
   const summary = collectEditedFiles(saved.tools.map(tool => ({ type: `tool-${tool.toolName}`, state: tool.state, output: tool.output })));
   assert.deepEqual(summary.files.map(file => [file.path, file.kind]), [["math.ts", "modified"]]);
 });

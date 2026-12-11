@@ -518,6 +518,88 @@ test("a file created by something else after the file tool planned a new file is
   assert.deepEqual(leftovers(where.root), []);
 });
 
+test("an outside save during a workspace edit's final checks is preserved", async () => {
+  const where = await workspace();
+  const target = path.join(where.root, "notes.txt");
+  writeFileSync(target, "approved base\n");
+  const planned = await bindProjectEdit({ grantId: where.grantId, path: "notes.txt", expectedHash: contentHash(readFileSync(target)), content: "approved change\n" });
+  const verifyWorkspaceTarget = async () => { writeFileSync(target, "saved by the user\n"); };
+  await assert.rejects(applyProjectEdit(planned, undefined, { ...where, verifyWorkspaceTarget }), { code: "CONFLICT" });
+  assert.equal(readFileSync(target, "utf8"), "saved by the user\n");
+  assert.equal(await db.fileCheckpoint.count({ where: { runId: where.runId } }), 0);
+  assert.deepEqual(leftovers(where.root), []);
+});
+
+test("when a newer file takes the target name, publication preserves it and identifies the retained original", async () => {
+  const where = await workspace();
+  const target = path.join(where.root, "notes.txt");
+  writeFileSync(target, "base version");
+  const planned = await bindProjectEdit({ grantId: where.grantId, path: "notes.txt", expectedHash: contentHash(readFileSync(target)), content: "approved edit" });
+  let checks = 0;
+  const verifyWorkspaceTarget = async () => {
+    if (++checks === 2) writeFileSync(target, "newer version", { flag: "wx" });
+  };
+  const owner = { ...where, verifyWorkspaceTarget };
+  await assert.rejects(applyProjectEdit(planned, undefined, owner), error => {
+    const [retained] = leftovers(where.root);
+    assert.ok(retained);
+    assert.ok(error instanceof Error && error.message.includes(retained));
+    assert.equal(readFileSync(path.join(where.root, retained), "utf8"), "base version");
+    return true;
+  });
+  assert.equal(readFileSync(target, "utf8"), "newer version");
+  assert.equal(await db.fileCheckpoint.count({ where: { runId: where.runId } }), 0);
+});
+
+test("a saved workspace edit reports whether its snapshot or undo record failed", async () => {
+  const where = await workspace();
+  const target = path.join(where.root, "notes.txt");
+  const blobRoot = path.join(checkpointRoot(), "blobs");
+  let before = "Original with a backup failure.";
+  const shard = () => path.join(blobRoot, sha256(Buffer.from(before)).slice(0, 2));
+  while (existsSync(shard())) before += " ";
+  mkdirSync(blobRoot, { recursive: true });
+  const blocker = shard();
+  writeFileSync(blocker, "not a directory", { flag: "wx" });
+  writeFileSync(target, before);
+  const first = await bindProjectEdit({ grantId: where.grantId, path: "notes.txt", expectedHash: contentHash(Buffer.from(before)), content: "first saved edit" });
+  try {
+    const saved = await applyProjectEdit(first, undefined, where);
+    assert.equal(saved.recovery, "snapshot-failed");
+    assert.equal(readFileSync(target, "utf8"), "first saved edit");
+    assert.deepEqual((await undoStates(where.chatId, [where.runId])).map(item => [item.status, item.reason]), [["not-kept", "snapshot-failed"]]);
+  } finally { rmSync(blocker, { force: true }); }
+  const second = await bindProjectEdit({ grantId: where.grantId, path: "notes.txt", expectedHash: contentHash(readFileSync(target)), content: "second saved edit" });
+  await db.$executeRawUnsafe(`CREATE TRIGGER "test_refuse_edit_checkpoint" BEFORE INSERT ON "file_checkpoints" BEGIN SELECT RAISE(ABORT, 'test checkpoint failure'); END`);
+  try {
+    const saved = await applyProjectEdit(second, undefined, where);
+    assert.equal(saved.recovery, "record-failed");
+    assert.equal(readFileSync(target, "utf8"), "second saved edit");
+    assert.equal(await db.fileCheckpoint.count({ where: { runId: where.runId } }), 1);
+    assert.deepEqual(leftovers(where.root), []);
+  } finally { await db.$executeRawUnsafe(`DROP TRIGGER "test_refuse_edit_checkpoint"`); }
+});
+
+test("a failed external edit checkpoint reports a successful rollback", async () => {
+  const where = await workspace();
+  const outside = await workspace();
+  const target = path.join(outside.root, "notes.txt");
+  writeFileSync(target, "original outside version");
+  const owner = { chatId: where.chatId, runId: where.runId, toolCallId: "read-before-failed-edit" };
+  const read = externalReadInput.parse(await prepareExternalFileApproval("readExternalProjectFile", { path: target, reason: "Read" }, where.chatId));
+  const result = await readApprovedExternalFile(read, owner);
+  await db.agentStep.create({ data: { runId: owner.runId, position: 0, kind: "tool", toolName: "readExternalProjectFile", toolCallId: owner.toolCallId, state: "done", output: result } });
+  const edit = externalEditInput.parse(await prepareExternalFileApproval("editExternalProjectFile", {
+    path: target, reason: "Edit", expectedHash: result.hash, readRunId: owner.runId, readCallId: owner.toolCallId, content: "proposed edit",
+  }, where.chatId));
+  await db.$executeRawUnsafe(`CREATE TRIGGER "test_refuse_external_checkpoint" BEFORE INSERT ON "file_checkpoints" BEGIN SELECT RAISE(ABORT, 'test checkpoint failure'); END`);
+  try {
+    await assert.rejects(editApprovedExternalFile(edit, owner), { code: "SERVICE_UNAVAILABLE", details: { path: target, recovery: "record-failed", restored: true } });
+    assert.equal(readFileSync(target, "utf8"), "original outside version");
+    assert.deepEqual(leftovers(outside.root), []);
+  } finally { await db.$executeRawUnsafe(`DROP TRIGGER "test_refuse_external_checkpoint"`); }
+});
+
 test("an undo that cannot be recorded is taken back, so the file and its records still agree", async () => {
   const where = await workspace();
   const file = path.join(where.root, "notes.txt");

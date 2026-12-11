@@ -333,8 +333,8 @@ their own and appear in template tool lists through the terminal tool.
   parent folder exists). Every `oldText` is located in the file as read and must
   match exactly once unless `replaceAll` is set; edits must not overlap and are
   applied together or not at all. A file keeps its line endings and BOM; a new
-  file is written exactly as supplied. Writing uses a temporary file in the same
-  folder and a rename, so a failure leaves the original intact.
+  file is written exactly as supplied. The service stages the replacement in the
+  same folder, checks the version it is replacing, and leaves a newer save in place.
 
 The diff is computed by the service from the file on disk when the model proposes
 the edit, and is what the approval card shows under **View details** with the path and
@@ -343,8 +343,11 @@ revision and to the hashes of the content before and after the edit. If the file
 or permission changes after the proposal, the edit is refused, including after
 approval, and the model is told to read again. A missing, ambiguous or
 overlapping `oldText`, a stale hash or a change that makes no difference is
-reported to the model before any approval is requested, with the line numbers to
-look at. Edits within the service are serialized per file.
+reported before approval. Conflicts identify the file and, when a useful match
+exists, give the model line ranges to reread. Edits within the service are
+serialized per file. If a workspace edit is saved and its previous version or
+undo record could not be stored, the edited-files card explains which recovery
+step failed.
 
 Paths are relative to the folder. Dot-named configuration such as `.github` and
 `.gitignore` is available; `.git` internals, `.env` files other than
@@ -385,8 +388,10 @@ fresh one. External edits and their undo and redo respect the file's read-only
 attribute. When replacing an existing Windows file, RiA preserves its owner,
 group, access rules, mandatory integrity label and named data streams. If it
 cannot verify that the replacement preserves them, it leaves the edit unapplied.
-If recording the change fails after publication and the file has changed again,
-RiA leaves the latest file in place and retains the prior copy beside it.
+If recording an external change fails after publication, RiA tries to restore the
+previous version. The result reports whether it restored the file or needs you to
+check the latest version. A concurrent save is preserved, with the prior copy kept
+beside it if the prior copy cannot be restored.
 The files-changed list shows the external label and parent directory.
 Undo and redo also check the recorded content version. This workflow covers existing
 files individually. It keeps the selected workspace and its project instructions

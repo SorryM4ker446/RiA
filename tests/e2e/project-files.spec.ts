@@ -2,6 +2,7 @@ import { expect, test as base, type Page } from "@playwright/test";
 import { mkdtempSync, readFileSync, realpathSync, rmSync, writeFileSync } from "node:fs";
 import { basename, dirname, join } from "node:path";
 import { tmpdir } from "node:os";
+import { DatabaseSync } from "node:sqlite";
 import { openExecutionDetails } from "../helpers/execution-records";
 import { trackChatStreams, waitForChatStream } from "../helpers/chat-stream";
 import { startStandaloneServer } from "../helpers/standalone-server";
@@ -95,6 +96,68 @@ test("rejecting an edit leaves the file untouched", async ({ page, app }) => {
   await expect(card).toBeHidden();
   await expect.poll(async () => (await storedEdits(page, chat.id)).map(tool => tool.state)).not.toContain("output-available");
   expect(readFileSync(join(app.folder, "README.md"), "utf8")).toBe("# 旧标题\n\n正文保持不变。\n");
+});
+
+test("approving an outdated preview keeps the user's save and reports where to reread", async ({ page, app }) => {
+  const { chat, card } = await propose(page, app);
+  const target = join(app.folder, "README.md");
+  const latest = "# 旧标题\n\n正文保持不变。\n\n用户的新修改。\n";
+  writeFileSync(target, latest);
+  const continuation = page.waitForResponse(response => new URL(response.url()).pathname === "/api/chat" && response.request().method() === "POST");
+  await card.getByRole("button", { name: "批准", exact: true }).click();
+  const refused = await continuation;
+  expect(refused.status()).toBe(409);
+  expect(await refused.json()).toMatchObject({ error: { code: "CONFLICT", details: {
+    reason: "version-changed", path: "README.md", readTool: "readProjectFile", ranges: [{ startLine: 1, lineCount: 4 }], approvalRetained: true,
+  } } });
+  await expect(page.getByText(/README\.md：文件自上次读取后已变化.*重读.*1–4.*readProjectFile/)).toBeVisible();
+  await expect.poll(async () => (await storedEdits(page, chat.id)).map(tool => tool.state)).toEqual(["approval-requested"]);
+  await card.getByRole("button", { name: "拒绝", exact: true }).click();
+  await waitForChatStream(page, 2);
+  await expect(card).toBeHidden();
+  expect(readFileSync(target, "utf8")).toBe(latest);
+});
+
+test("an edit saved without an undo record explains why it cannot be undone after reload", async ({ page, app }) => {
+  const { chat, card } = await propose(page, app);
+  const database = new DatabaseSync(String(app.readRows("PRAGMA database_list")[0].file));
+  try {
+    database.exec("PRAGMA busy_timeout=5000");
+    database.exec("CREATE TRIGGER test_refuse_save_checkpoint BEFORE INSERT ON file_checkpoints BEGIN SELECT RAISE(ABORT, 'checkpoint unavailable in test'); END");
+  } finally { database.close(); }
+  await card.getByRole("button", { name: "批准", exact: true }).click();
+  await waitForChatStream(page);
+  await expect.poll(async () => (await storedEdits(page, chat.id)).map(tool => (tool.output as { recovery?: unknown } | undefined)?.recovery)).toEqual(["record-failed"]);
+  expect(readFileSync(join(app.folder, "README.md"), "utf8")).toBe("# 新标题\n\n正文保持不变。\n");
+  await page.reload();
+  const warning = page.getByText("修改已写入。撤销记录保存失败，相关修改无法撤销。", { exact: true });
+  await expect(warning).toBeVisible();
+});
+
+test("a preview whose target becomes binary can be declined without reloading", async ({ page, app }) => {
+  const { chat, card } = await propose(page, app);
+  const target = join(app.folder, "README.md");
+  const replacement = Buffer.from([137, 80, 0, 1]);
+  writeFileSync(target, replacement);
+  const continuation = page.waitForResponse(response => new URL(response.url()).pathname === "/api/chat" && response.request().method() === "POST");
+  await card.getByRole("button", { name: "批准", exact: true }).click();
+  const refused = await continuation;
+  expect(refused.status()).toBe(409);
+  expect(await refused.json()).toMatchObject({ error: { code: "CONFLICT", details: { reason: "target-changed", path: "README.md", approvalRetained: true } } });
+  await expect(page.getByText(/README\.md.*已不是可编辑的 UTF-8 文本/)).toBeVisible();
+  await expect.poll(async () => (await storedEdits(page, chat.id)).map(tool => tool.state)).toEqual(["approval-requested"]);
+  const settings = await page.context().newPage();
+  try {
+    await settings.goto(`${app.origin}/settings`);
+    await settings.getByRole("combobox", { name: "界面语言", exact: true }).click();
+    await settings.getByRole("option", { name: "English", exact: true }).click();
+    await expect(page.getByText(/README\.md: The target is no longer editable UTF-8 text/)).toBeVisible();
+  } finally { await settings.close(); }
+  const englishCard = page.getByRole("region", { name: "Action approval", exact: true });
+  await englishCard.getByRole("button", { name: "Reject", exact: true }).click();
+  await waitForChatStream(page, 2);
+  await expect(englishCard).toBeHidden();
+  expect(readFileSync(target)).toEqual(replacement);
 });
 
 test("approval continues on the model selected while the edit was waiting", async ({ page, app }) => {

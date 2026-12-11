@@ -9,6 +9,7 @@ import { documentSourceSchema, type DocumentSource } from "@/lib/documents/types
 import { contextReportSchema, type ContextReport } from "@/lib/chat/context-report";
 import { modelRefSchema, type ModelRef } from "@/lib/models/preferences-schema";
 import { isTerminalOutputTool, stripLegacyTerminalFields } from "@/lib/terminal/model-output";
+import { localizeApiError } from "@/lib/api-error-message";
 
 export type PersistedFilePart = {
   url: string;
@@ -316,8 +317,8 @@ export function truncateTitle(input: string, maxLength = 60): string {
 /** A stored or streamed tool error as a sentence; errors are stored as the API's JSON shape. */
 export function readToolError(errorText: string) {
   try {
-    const message = (JSON.parse(errorText) as { error?: { message?: unknown } } | null)?.error?.message;
-    return typeof message === "string" && message ? message : errorText;
+    const error = (JSON.parse(errorText) as { error?: { message?: unknown; messageEn?: unknown } } | null)?.error;
+    return typeof error?.message === "string" && error.message ? localizeApiError({ message: error.message, messageEn: error.messageEn }) : errorText;
   } catch {
     return errorText;
   }

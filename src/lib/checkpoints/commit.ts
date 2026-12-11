@@ -28,7 +28,7 @@ export type Committed = {
   /** Puts the file back as it was, if it is still as this change left it; false when it is not. */
   revert(): Promise<boolean>;
 };
-export type CommitResult = Committed | { status: "changed" } | { status: "missing-content" };
+export type CommitResult = Committed | { status: "changed"; retainedOriginal?: string } | { status: "missing-content" };
 
 const temporaryBeside = (absolute: string, suffix: string) => path.join(path.dirname(absolute), `.ria-undo-${randomUUID()}.${suffix}`);
 const codeOf = (error: unknown) => (error as NodeJS.ErrnoException).code;
@@ -100,6 +100,7 @@ async function putBack(aside: string, absolute: string, allowCopy: boolean) {
  */
 export async function commitFile(absolute: string, expected: Expected, next: Next | null, options: {
   keep?: boolean; fileId?: string; respectReadOnly?: boolean; preserveWindowsMetadata?: boolean; signal?: AbortSignal;
+  verifyBeforePublish?: () => Promise<void>;
 } = {}): Promise<CommitResult> {
   // Stage the requested contents before moving the original file aside.
   const preserve = next !== null && expected !== null && options.preserveWindowsMetadata && process.platform === "win32";
@@ -108,6 +109,10 @@ export async function commitFile(absolute: string, expected: Expected, next: Nex
   const draft = staging ? path.join(staging, "draft") : null;
   const replacement = staging ? temporaryBeside(absolute, "copy") : null;
   const restore = (aside: string) => putBack(aside, absolute, !preserve);
+  const changed = async (aside?: string | null): Promise<CommitResult> => {
+    if (aside && !await restore(aside)) return { status: "changed", retainedOriginal: aside };
+    return { status: "changed" };
+  };
   if (staging) await createPrivateWindowsDirectory(staging);
   try {
     if (next && !await next.write(temporary!)) return { status: "missing-content" };
@@ -153,12 +158,11 @@ export async function commitFile(absolute: string, expected: Expected, next: Nex
         const identity = await lstat(aside, { bigint: true }).catch(async error => { await restore(aside!); throw error; });
         if (!identity.isFile() || identity.nlink > 1 ||
             (original ? !sameFile(original, identity) : `${identity.dev}:${identity.ino}` !== options.fileId)) {
-          await restore(aside);
-          return { status: "changed" };
+          return await changed(aside);
         }
       }
       const current = await read(aside).catch(async error => { await restore(aside!); throw error; });
-      if (current.hash !== expected) { await restore(aside); return { status: "changed" }; }
+      if (current.hash !== expected) return await changed(aside);
       if (options.keep && current.bytes) {
         try { await putBlob(current.bytes, current.hash); } catch (error) {
           await restore(aside);
@@ -168,11 +172,12 @@ export async function commitFile(absolute: string, expected: Expected, next: Nex
     }
     if (temporary) {
       try {
+        await options.verifyBeforePublish?.();
         options.signal?.throwIfAborted();
         await placeNewFile(replacement ?? temporary, absolute, { allowCopy: !preserve });
       } catch (error) {
-        if (aside) await restore(aside);
-        if (error instanceof TargetExists) return { status: "changed" };
+        if (error instanceof TargetExists) return await changed(aside);
+        if (aside && !await restore(aside)) return { status: "changed", retainedOriginal: aside };
         throw error;
       }
     }
