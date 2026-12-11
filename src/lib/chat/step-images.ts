@@ -49,9 +49,11 @@ function receiptImages(part: ToolResultPart): { mediaId: string; available: bool
 
 function localImageReceipt(part: ToolResultPart) {
   if (part.output.type !== "json" || (part.toolName !== "readProjectFile" && part.toolName !== "readExternalProjectFile")) return null;
-  const value = part.output.value as { kind?: unknown; imageId?: unknown; path?: unknown; width?: unknown; height?: unknown; format?: unknown; frame?: unknown; instructions?: unknown } | null;
+  const value = part.output.value as { kind?: unknown; imageId?: unknown; path?: unknown; width?: unknown; height?: unknown; format?: unknown; frame?: unknown;
+    pageNumber?: unknown; totalPages?: unknown; instructions?: unknown } | null;
   if (value?.kind !== "local-file-image" || typeof value.path !== "string" || typeof value.imageId !== "string") return null;
   return { id: value.imageId, receipt: { imageId: value.imageId, path: value.path, width: value.width, height: value.height, format: value.format, frame: value.frame,
+    ...(value.format === "pdf" ? { pageNumber: value.pageNumber, totalPages: value.totalPages } : {}),
     ...(value.instructions ? { instructions: value.instructions } : {}) } };
 }
 

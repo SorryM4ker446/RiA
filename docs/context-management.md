@@ -246,6 +246,9 @@ interaction is untouched (a turn reloaded while waiting for an approval holds al
 calls together, and then what was approved and the result read last count as newest), and a terminal result still names its full log, so the
 model can read the part it needs. The same excerpts are used for the rest of the
 stream, so the prompt prefix stops changing, and stored messages are unaffected.
+When newly read terminal log pages would make a step exceed its input budget,
+RiA first excerpts those pages while keeping their saved log references and line
+numbers. This can leave room for earlier verification results in the same step.
 If the step is still at 90% after that, completed older interactions are folded into
 a task handoff, targeting approximately 60% usage when the retained input allows
 it. While the step still fits, a fold that would free less than a fifth of the input
@@ -349,8 +352,10 @@ A conversation has one summary, however it was written. A fold during a tool loo
 goes straight into it, with the tool calls it stands in for, so the next request, or
 this turn resuming after an approval, neither resends that work nor summarizes it
 again. If the fold had to fall back to labelled excerpts, those stand in for this
-turn only and the stored summary stays as it was. A provider that reuses a call
-identity within the conversation keeps that call in the prompt. Full response
+turn only and shrink to fit around the request and retained records. When a request
+names a file that was read again after an incomplete summary, its current contents
+take priority over the historical draft. A provider that reuses a call identity
+within the conversation keeps that call in the prompt. Full response
 messages and tool records are still persisted. Between requests, the existing chat
 summary fields retain task state together with the covered message and history
 revision. Only new evidence is folded into a current task-state summary. When a

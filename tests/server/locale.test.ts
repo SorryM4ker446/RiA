@@ -91,13 +91,13 @@ test("renderer subscriptions update copy and dates without changing unknown or u
     assert.equal(t("nav.home"), "Home");
     assert.equal(localizeMessage("无法读取媒体资源库。"), "Could not load the media library.");
     assert.equal(localizeMessage("用户自己的内容 123"), "用户自己的内容 123");
-    assert.match(getApiErrorMessage(conflict), /docs\/notes\.txt: The target is no longer editable UTF-8 text/);
-    assert.match(readToolError(JSON.stringify(conflict)), /docs\/notes\.txt: The target is no longer editable UTF-8 text/);
+    assert.match(getApiErrorMessage(conflict), /docs\/notes\.txt: The target is no longer a supported text format/);
+    assert.match(readToolError(JSON.stringify(conflict)), /docs\/notes\.txt: The target is no longer a supported text format/);
     applyLocale("en-US");
     assert.equal(calls, 1);
     applyLocale("zh-CN");
     assert.equal(localizeMessage("Could not load the media library."), "无法读取媒体资源库。");
-    assert.match(getApiErrorMessage(conflict), /docs\/notes\.txt：目标已不是可编辑的 UTF-8 文本/);
+    assert.match(getApiErrorMessage(conflict), /docs\/notes\.txt：目标已不是支持的文本格式/);
     assert.equal(calls, 2);
     unsubscribe();
     applyLocale("en-US");

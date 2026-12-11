@@ -140,6 +140,7 @@ test("a multi-file code task compacts real terminal failures and passes tests be
   assert.match(prompts[3], /Modified math.cjs/);
   assert.match(prompts[4], /# pass 2/);
   assert.match(prompts.at(-1)!, /# pass 2/);
+  assert.match(prompts.at(-1)!, /Historical tool record[\s\S]*readTerminalLog[\s\S]*numbered log lines/, "over-budget log pages are excerpted without losing the earlier verification");
   assert.ok(prompts.every(prompt => prompt.includes("Preserve the public API")));
   assert.equal(readFileSync(join(root, "math.cjs"), "utf8"), "exports.add = (a, b) => a + b;\n");
   assert.equal(readFileSync(join(root, "executions.txt"), "utf8"), "inspect\ncheck\nfix\nverify\n");
@@ -374,14 +375,16 @@ test("a request that uses up its compaction calls keeps labelled excerpts, compl
     } }) };
   });
   await wireText(await route.POST(request({ chatId: await workspaceChat(grant.id), messages: [ui("measure-user", "user", "Run the six steps.")] })));
-  await capacity(fixed + 12_000);
+  const budget = await capacity(fixed + 12_000);
   await saveModelPreferences({ ...await getModelPreferences(), callLimits: { ...(await getModelPreferences()).callLimits, compactionCallsPerTurn: 1 } });
   // The bulk is in the calls, which excerpts leave alone, so summaries are needed.
-  let summaries = 0, calls = 0, summaryPrompt = "";
+  let summaries = 0, calls = 0, summaryPrompt = "", sawFallback = false;
   t.mock.method(languageModel, "doGenerate", async options => { summaries++; summaryPrompt = JSON.stringify(options.prompt); return summaryAnswer("Steps ran; continue with the next step."); });
   t.mock.method(languageModel, "doStream", async options => {
     const step = calls++;
     const reported = estimateContextTokens({ prompt: options.prompt, tools: options.tools });
+    assert.ok(reported + budget.outputTokens <= budget.contextWindow, "provider-counted input and reserved output fit the configured window");
+    sawFallback ||= JSON.stringify(options.prompt).includes("incomplete evidence excerpts");
     const node = process.execPath.replaceAll("'", process.platform === "win32" ? "''" : "'\\''");
     return { stream: new ReadableStream<LanguageModelV3StreamPart>({ start(controller) {
       controller.enqueue({ type: "stream-start", warnings: [] });
@@ -394,6 +397,7 @@ test("a request that uses up its compaction calls keeps labelled excerpts, compl
   const response = await route.POST(request({ chatId: await workspaceChat(grant.id), messages: [ui("allowance-user", "user", "Run the six steps.")] }));
   assert.equal(response.status, 200); assert.match(await wireText(response), /All steps done/);
   assert.equal(summaries, 1, "no summary call beyond the allowance");
+  assert.equal(sawFallback, true, "the continuing request is given labelled fallback evidence");
   assert.match(summaryPrompt, /request being worked on[\s\S]*Run the six steps\./, "a fold during a turn knows what the work is for, though no folded evidence shows it");
   assert.match(summaryPrompt, /are not a user message/, "and its own writing rules are not mistaken for one");
   assert.equal(readFileSync(join(root, "steps.txt"), "utf8"), "xxxxxx");
@@ -404,6 +408,7 @@ test("a request that uses up its compaction calls keeps labelled excerpts, compl
   assert.equal(saved.contextBudget!.compactionAllowanceExhausted, true);
   assert.equal(saved.contextBudget!.degraded, true);
   assert.ok(saved.contextBudget!.compactions >= 2);
+  assert.ok(saved.contextBudget!.estimatedInputTokens <= budget.inputTokens, "the final request also fits the local input budget");
 });
 
 test("stored calibration keeps recent samples only, ignores invalid ratios and lowers the estimate no further than its floor", async () => {

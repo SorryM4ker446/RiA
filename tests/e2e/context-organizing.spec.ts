@@ -32,7 +32,9 @@ test("context usage shows full project instructions and reports when the model h
     await openWorkspace(page, app.origin);
     await configureOfflineModels(page, { chat: "anthropic/claude-opus-4.6" });
     const preferences = await browserData(page, "/api/models");
-    preferences.contextLimits["openrouter:anthropic/claude-opus-4.6"] = { contextLength: 32_000, maxOutputTokens: 2048 };
+    // Allow room for the tool definitions and the first file. The second file
+    // deliberately exceeds this window on its own.
+    preferences.contextLimits["openrouter:anthropic/claude-opus-4.6"] = { contextLength: 48_000, maxOutputTokens: 2048 };
     expect((await browserApi(page, "/api/models", "PUT", preferences)).status).toBe(200);
     const grant = await browserApi(page, "/api/directory-grants", "POST", { path: folder });
     expect(grant.status).toBe(201);
@@ -42,7 +44,9 @@ test("context usage shows full project instructions and reports when the model h
     await page.goto(`${app.origin}/chat?conversationId=${chatId}`);
     const usage = page.getByLabel(/^上下文已用约/);
     const projectRow = page.locator(".context-usage-row").filter({ has: page.getByText("AGENTS.md", { exact: true }) });
+    const started = page.waitForResponse(response => response.url() === `${app.origin}/api/chat` && response.request().method() === "POST");
     await send(page, "检查本地项目设置");
+    expect((await started).status()).toBe(200);
     await usage.hover();
     await expect(projectRow).toBeVisible();
     await expect(projectRow.locator(".context-usage-tokens")).not.toHaveText("0");

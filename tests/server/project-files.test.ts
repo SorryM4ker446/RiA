@@ -5,12 +5,14 @@ import { tmpdir } from "node:os";
 import path from "node:path";
 import { after, beforeEach, test } from "node:test";
 import { asSchema, type UIMessage } from "ai";
+import JSZip from "jszip";
 import { createTestDatabase } from "../helpers/database";
 
 const cleanup = createTestDatabase();
 const { db } = await import("@/db");
 const { createGrant, listGrants, revokeGrant } = await import("@/lib/local-files/grants");
 const { readProjectFile, bindProjectEdit, applyProjectEdit, editProjectFileInputSchema } = await import("@/lib/project-files/service");
+const { readProjectFileForChat, readProjectFileToolInput } = await import("@/lib/project-files/service");
 const { listProjectDirectory, listProjectDirectoryInput, searchProjectFiles, searchProjectFilesInput } = await import("@/lib/project-files/discovery");
 const { LOCAL_FILE_LIMITS } = await import("@/lib/local-files/limits");
 const { readEvidence } = await import("@/lib/chat/tool-read-evidence");
@@ -59,6 +61,75 @@ test("reads return numbered line ranges with the hash, line endings and BOM of t
   assert.equal(page.hash, hashOf(path.join(root, "notes.ts")));
   const end = await readProjectFile({ grantId: grant.id, path: "notes.ts", startLine: 9, lineCount: 400 });
   assert.equal(end.nextLine, null); assert.equal(end.lines.length, 2);
+});
+
+test("CSV ranges preserve record boundaries, literal values and raw text access", async () => {
+  const { root, grant } = await folder();
+  const pathName = "report.csv";
+  writeFileSync(path.join(root, pathName), 'id,notes,formula\r\n1,"first\r\nsecond, with ""quotes""",=A1\r\n2,final,\r\n');
+  const read = (table?: unknown) => readProjectFileForChat(readProjectFileToolInput.parse({ grantId: grant.id, path: pathName, table }));
+  const result = await read({ startRow: 2, startColumn: 2, rowCount: 2, columnCount: 2 });
+  assert.ok("kind" in result && result.kind === "local-file-table");
+  assert.equal(result.path, pathName);
+  assert.equal(result.range, "B2:C3");
+  assert.deepEqual(result.cells.map(cell => [cell.address, cell.value]), [
+    ["B2", 'first\r\nsecond, with "quotes"'], ["C2", "=A1"], ["B3", "final"], ["C3", ""],
+  ]);
+  assert.ok(result.cells.every(cell => cell.type === "string" && cell.formula === undefined));
+  const raw = await read();
+  assert.ok("lines" in raw && raw.lines[1].text.includes('first'));
+  await assert.rejects(read({ sheet: "Other" }), { code: "VALIDATION_ERROR" });
+  writeFileSync(path.join(root, pathName), `value\n${"a".repeat(800)}\n`);
+  const bounded = await read({});
+  assert.ok("kind" in bounded && bounded.kind === "local-file-table");
+  assert.equal(bounded.complete, false);
+  assert.equal(bounded.cells[1].truncated, true);
+});
+
+test("XLSX reads the selected worksheet, merged ranges and stored formula results without evaluation", async () => {
+  const { root, grant } = await folder();
+  const book = new JSZip();
+  const main = "http://schemas.openxmlformats.org/spreadsheetml/2006/main";
+  const rel = "http://schemas.openxmlformats.org/officeDocument/2006/relationships";
+  const packageRel = "http://schemas.openxmlformats.org/package/2006/relationships";
+  book.file("_rels/.rels", `<Relationships xmlns="${packageRel}"><Relationship Id="book" Type="${rel}/officeDocument" Target="xl/workbook.xml"/></Relationships>`);
+  book.file("xl/workbook.xml", `<workbook xmlns="${main}" xmlns:r="${rel}"><sheets><sheet name="First" sheetId="1" r:id="a"/><sheet name="Sales" sheetId="2" r:id="b"/></sheets></workbook>`);
+  book.file("xl/_rels/workbook.xml.rels", `<Relationships xmlns="${packageRel}">
+    <Relationship Id="a" Type="${rel}/worksheet" Target="worksheets/first.xml"/>
+    <Relationship Id="b" Type="${rel}/worksheet" Target="/xl/worksheets/sales.xml"/>
+    <Relationship Id="s" Type="${rel}/sharedStrings" Target="sharedStrings.xml"/>
+  </Relationships>`);
+  book.file("xl/sharedStrings.xml", `<sst xmlns="${main}"><si><r><t>Gross</t></r><r><t xml:space="preserve"> total</t></r></si></sst>`);
+  book.file("xl/worksheets/first.xml", `<worksheet xmlns="${main}"><sheetData><row r="1"><c r="A1" t="inlineStr"><is><t>First sheet</t></is></c></row></sheetData></worksheet>`);
+  const sales = `<worksheet xmlns="${main}"><sheetData>
+    <row r="1"><c r="A1" t="s"><v>0</v></c><c r="B1" t="b"><v>1</v></c></row>
+    <row r="2"><c r="A2"><f>SUM(D1:D4)</f><v>99</v></c><c r="B2"><f>A2*2</f><v/></c><c r="D2"><v>2026</v></c></row>
+    <row r="3"><c r="B3"><f>A2*3</f></c></row>
+  </sheetData><mergeCells><mergeCell ref="A1:A2"/></mergeCells></worksheet>`;
+  book.file("xl/worksheets/sales.xml", sales);
+  const name = "book.xlsx";
+  const filename = path.join(root, name);
+  async function save() { writeFileSync(filename, await book.generateAsync({ type: "nodebuffer", compression: "DEFLATE" })); }
+  const read = (table?: unknown) => readProjectFileForChat(readProjectFileToolInput.parse({ grantId: grant.id, path: name, table }));
+  await save();
+  const first = await read();
+  assert.ok("kind" in first && first.kind === "local-file-table");
+  assert.equal(first.sheet, "First");
+  const result = await read({ sheet: "Sales", rowCount: 3, columnCount: 2 });
+  assert.ok("kind" in result && result.kind === "local-file-table");
+  assert.deepEqual(result.sheets, ["First", "Sales"]);
+  assert.deepEqual(result.merged, ["A1:A2"]);
+  assert.deepEqual(result.cells, [
+    { address: "A1", type: "string", value: "Gross total" }, { address: "B1", type: "boolean", value: true },
+    { address: "A2", type: "number", value: 99, formula: "SUM(D1:D4)", cached: true },
+    { address: "B2", type: "blank", value: null, formula: "A2*2", cached: false },
+    { address: "B3", type: "blank", value: null, formula: "A2*3", cached: false },
+  ]);
+  assert.equal(result.complete, true);
+  await assert.rejects(read({ sheet: "Missing" }), { code: "VALIDATION_ERROR" });
+  book.file("xl/worksheets/sales.xml", sales.replace("</worksheet>", `<!--${"a".repeat(2 * 1024 * 1024)}--></worksheet>`));
+  await save();
+  await assert.rejects(read({ sheet: "Sales" }), { code: "PAYLOAD_TOO_LARGE" });
 });
 
 test("directory instructions follow the target, and a changed instruction invalidates a bound edit", async () => {
@@ -195,7 +266,7 @@ test("project paths allow configuration dot-files but refuse internals, credenti
   await assert.rejects(readProjectFile({ grantId: grant.id, path: "../outside.txt", startLine: 1, lineCount: 10 }), { reason: "traversal" });
   writeFileSync(path.join(root, "image.bin"), Buffer.from([0x89, 0x50, 0x00, 0x01]));
   await assert.rejects(readProjectFile({ grantId: grant.id, path: "image.bin", startLine: 1, lineCount: 10 }), { reason: "not-text" });
-  writeFileSync(path.join(root, "wide.txt"), Buffer.from([0xff, 0xfe, 0x41, 0x00]));
+  writeFileSync(path.join(root, "wide.txt"), Buffer.from([0xff, 0xfe, 0x41]));
   await assert.rejects(readProjectFile({ grantId: grant.id, path: "wide.txt", startLine: 1, lineCount: 10 }), { reason: "not-text" });
   await assert.rejects(edit({ grantId: grant.id, path: ".env", content: "X=1\n" }), { reason: "sensitive" });
 });
@@ -296,7 +367,7 @@ test("an approved edit is not written once the file changes, and a resumed appro
   await assert.rejects(applyProjectEdit(resumed), conflict);
   const binary = Buffer.from([137, 80, 0, 1]);
   writeFileSync(file, binary);
-  await assert.rejects(proposed.run(), { code: "CONFLICT", message: /已不是可编辑的 UTF-8 文本/,
+  await assert.rejects(proposed.run(), { code: "CONFLICT", message: /已不是支持的文本格式/,
     details: { path: "config.json", readTool: "readProjectFile", reason: "target-changed", ranges: [] } });
   assert.deepEqual(readFileSync(file), binary);
   writeFileSync(file, "{\n  \"debug\": false\n}\n");

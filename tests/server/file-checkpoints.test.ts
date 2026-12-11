@@ -127,6 +127,47 @@ test("a file changed after the turn is left alone and reported, while the others
   assert.deepEqual((await previewUndo(where.chatId, [where.runId])).map(item => [item.path, item.status]), [["b.txt", "changed"]]);
 });
 
+test("UTF-16 workspace edits preserve the original encoding and can be undone and redone byte for byte", async () => {
+  const { readProjectFile } = await import("@/lib/project-files/service");
+  const { readProjectDiff, projectDiffInput } = await import("@/lib/project-files/project-diff");
+  const { searchProjectFiles, searchProjectFilesInput } = await import("@/lib/project-files/discovery");
+  for (const encoding of ["utf-16le", "utf-16be"] as const) {
+    const where = await workspace();
+    const filename = "windows.txt";
+    const target = path.join(where.root, filename);
+    const encode = (text: string) => {
+      const bytes = Buffer.from(`\uFEFF${text}`, "utf16le");
+      return encoding === "utf-16be" ? bytes.swap16() : bytes;
+    };
+    const text = encoding === "utf-16le" ? "🌻 before\r\nsecond\r\n" : "🌻 before\r\nsecond\n";
+    const original = encode(text);
+    const edited = encode(text.replace("before", "已更新"));
+    writeFileSync(target, original);
+    const args = { grantId: where.grantId, path: filename };
+    const source = await readProjectFile({ ...args, startLine: 1, lineCount: 2 });
+    assert.equal(source.encoding, encoding);
+    assert.equal(source.bom, true);
+    const found = await searchProjectFiles(searchProjectFilesInput.parse({ grantId: where.grantId, literal: "before" }));
+    assert.deepEqual(found.matches.map(hit => [hit.path, hit.line, hit.column, hit.hash]), [[filename, 1, 4, source.hash]]);
+    for (const newText of ["invalid\0text", "\uD800"]) {
+      await assert.rejects(bindProjectEdit({ ...args, expectedHash: source.hash, edits: [{ oldText: "before", newText }] }), { code: "VALIDATION_ERROR" });
+      assert.deepEqual(readFileSync(target), original);
+    }
+    const bound = await bindProjectEdit({ ...args, expectedHash: source.hash, edits: [{ oldText: "before", newText: "已更新" }] });
+    assert.match(bound.binding!.diff, /已更新/);
+    await applyProjectEdit(bound, undefined, where);
+    assert.deepEqual(readFileSync(target), edited);
+    const diff = await readProjectDiff(projectDiffInput.parse({ ...args, scope: "run", runId: where.runId }), where);
+    assert.ok("files" in diff && JSON.stringify(diff.files).includes("已更新"));
+    assert.equal((await applyUndo(where.chatId, [where.runId]))[0]?.status, "undone");
+    assert.deepEqual(readFileSync(target), original);
+    assert.equal((await applyRedo(where.chatId, [where.runId]))[0]?.status, "redone");
+    assert.deepEqual(readFileSync(target), edited);
+    writeFileSync(target, Buffer.from("before\r\n", "utf16le"));
+    await assert.rejects(readProjectFile({ ...args, startLine: 1, lineCount: 2 }), { reason: "not-text" });
+  }
+});
+
 test("undo combines attributed writes across runs and refuses a later untracked version", async () => {
   const where = await workspace();
   const file = path.join(where.root, "math.ts");

@@ -1,8 +1,11 @@
 import assert from "node:assert/strict";
+import { mkdtemp, rm } from "node:fs/promises";
+import { tmpdir } from "node:os";
+import { join } from "node:path";
 import { test } from "node:test";
 import type { ModelMessage } from "ai";
 import sharp from "sharp";
-import { scannedPdf, wordDocument } from "../helpers/document-fixtures";
+import { scannedPdf, textPdf, wordDocument } from "../helpers/document-fixtures";
 import { createLocalFileImages, readLocalFileContent } from "@/lib/project-files/content";
 import { prepareStepImages, stepImageStats } from "@/lib/chat/step-images";
 
@@ -81,4 +84,60 @@ test("document excerpts retain PDF pages and continue long DOCX text at the retu
   const rest = await readLocalFileContent("docx", docx, excerpt.next!);
   assert.equal(rest.excerpts[0].text, "🌻Verification ended");
   assert.equal(rest.totalPages, null);
+});
+
+test("workspace OCR returns recognized text from only the requested scanned page", async (context) => {
+  const directory = await mkdtemp(join(tmpdir(), "ria-workspace-ocr-"));
+  const previous = process.env.RIA_CACHE_DIRECTORY;
+  process.env.RIA_CACHE_DIRECTORY = directory;
+  context.after(async () => {
+    if (previous === undefined) delete process.env.RIA_CACHE_DIRECTORY;
+    else process.env.RIA_CACHE_DIRECTORY = previous;
+    await rm(directory, { recursive: true, force: true });
+  });
+  const pdf = await scannedPdf([{ text: "Printed text on another page" }, ["WAREHOUSE CHECKLIST", "COUNT 742"]]);
+  let verified = false;
+  const source = sourceFor("mixed.pdf", pdf, async () => { verified = true; });
+  const output = await readLocalFileContent("pdf", source, { pdfView: "ocr", startPage: 2 });
+  assert.ok(output.kind === "local-file-document" && "extraction" in output);
+  assert.equal(output.extraction, "ocr");
+  assert.equal(output.totalPages, 2);
+  assert.equal(output.excerpts.length, 1);
+  assert.equal(output.excerpts[0].page, 2);
+  assert.match(output.excerpts[0].text, /COUNT\s+742/i);
+  assert.doesNotMatch(output.excerpts[0].text, /another page/);
+  assert.equal(verified, true);
+  await assert.rejects(readLocalFileContent("pdf", source, { pdfView: "ocr", startPage: 3 }), { code: "VALIDATION_ERROR" });
+  await assert.rejects(readLocalFileContent("pdf", source, { pdfView: "ocr" }, undefined, AbortSignal.abort()), { name: "AbortError" });
+});
+
+test("a PDF chart returns the actual page marks through the image path", async () => {
+  const pdf = textPdf("Two recorded series", "q 1 0 0 rg 40 500 40 100 re f 0 0 1 rg 100 500 40 170 re f Q");
+  const images = createLocalFileImages(() => true);
+  const result = await readLocalFileContent("pdf", sourceFor("chart.pdf", pdf), { pdfView: "image", startPage: 1 }, images);
+  assert.ok(result.kind === "local-file-image");
+  assert.deepEqual([result.pageNumber, result.totalPages], [1, 1]);
+  const image = images.get(result.imageId)!;
+  const pixel = (left: number, top: number) => sharp(image.bytes).extract({ left, top, width: 1, height: 1 }).removeAlpha().raw().toBuffer();
+  assert.deepEqual([...await pixel(150, 600)], [255, 0, 0]);
+  assert.deepEqual([...await pixel(300, 350)], [0, 0, 255]);
+});
+
+test("static SVGs reach the model as bounded PNG pixels and reject active content", async () => {
+  const svg = (body: string, size = 24) => Buffer.from(`<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 ${size} ${size}">${body}</svg>`);
+  const files = createLocalFileImages(() => true);
+  const fixture = svg('<defs><linearGradient id="color"><stop stop-color="#ff0000"/></linearGradient></defs><rect width="24" height="24" fill="url(#color)"/>');
+  const result = await readLocalFileContent("svg", sourceFor("icon.svg", fixture), { svgView: "image" }, files);
+  assert.ok(result.kind === "local-file-image");
+  const pixels = files.get(result.imageId)!;
+  const raw = await sharp(pixels.bytes).removeAlpha().raw().toBuffer();
+  assert.deepEqual([...raw.subarray(0, 3)], [255, 0, 0]);
+  const messages: ModelMessage[] = [{ role: "user", content: "Inspect the icon" }, { role: "tool", content: [
+    { type: "tool-result", toolName: "readProjectFile", toolCallId: "icon", output: { type: "json", value: JSON.parse(JSON.stringify(result)) } },
+  ] }];
+  assert.equal(stepImageStats(await prepareStepImages(messages, { chatId: "test", supportsImages: true, inputTokens: 100_000, localFileImages: files })).count, 1);
+  for (const body of ['<image href="other.svg"/>', '<script/>', '<style>rect { fill: red }</style>', '<rect fill="url(other.svg)"/>']) {
+    await assert.rejects(readLocalFileContent("svg", sourceFor("unsafe.svg", svg(body)), { svgView: "image" }, files), { code: "UNSUPPORTED_MEDIA_TYPE" });
+  }
+  await assert.rejects(readLocalFileContent("svg", sourceFor("large.svg", svg('<path d="M0 0"/>', 100_000)), { svgView: "image" }, files), { code: "PAYLOAD_TOO_LARGE" });
 });

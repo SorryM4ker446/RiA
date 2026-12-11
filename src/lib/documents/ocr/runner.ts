@@ -1,5 +1,5 @@
 import { createHash } from "node:crypto";
-import { copyFile, mkdir, readFile, readdir, rename, rm, stat, writeFile } from "node:fs/promises";
+import { mkdir, readFile, readdir, rename, rm, writeFile } from "node:fs/promises";
 import { dirname, join } from "node:path";
 import { Worker } from "node:worker_threads";
 import { db } from "@/db";
@@ -11,6 +11,8 @@ import { ApiError } from "@/lib/server/api-error";
 import { t, tf } from "@/lib/locale";
 import { runBackgroundDataOperation } from "@/lib/server/data-operations";
 import { DOCUMENT_OCR_WORKER } from "./worker";
+import { OCR_LANGUAGES, OCR_MAX_PIXELS, OCR_PAGE_TIMEOUT_MS, OCR_RENDER_SCALE, cleanOcrText, ocrLanguageDirectory } from "./resources";
+export { OCR_LANGUAGES, cleanOcrText } from "./resources";
 
 /*
  * Reads the scanned pages of imported PDFs in the background.
@@ -26,18 +28,6 @@ import { DOCUMENT_OCR_WORKER } from "./worker";
  * imported again meanwhile, the job is dropped rather than writing old text over
  * the new version. One job runs at a time.
  */
-
-/**
- * English first: loaded as "chi_sim+eng", Tesseract.js 7 never loads the English
- * model and logs a garbled language name, while "eng+chi_sim" reads both English
- * and Chinese pages correctly.
- */
-export const OCR_LANGUAGES = "eng+chi_sim";
-/** Render at about 200 dpi (PDF units are 1/72 inch), at most 12 megapixels a page. */
-const RENDER_SCALE = 200 / 72;
-const MAX_PIXELS = 12_000_000;
-/** How long one page may take to render and read before the job stops as failed. */
-const PAGE_TIMEOUT_MS = 180_000;
 
 export type OcrStatus = "pending" | "running" | "failed" | "done";
 type Results = Record<string, string>;
@@ -60,39 +50,6 @@ function withKeptFiles<T>(change: () => Promise<T>): Promise<T> {
 const ocrRoot = () => join(localCacheDirectory("Document OCR"), "ocr");
 export const ocrSourcePath = (documentId: string) => join(ocrRoot(), `${documentId}.pdf`);
 export const sourceDigest = (bytes: Uint8Array) => createHash("sha256").update(bytes).digest("hex");
-
-/**
- * Tesseract.js reads every language from one folder; the bundled languages ship
- * in a package each, so they are copied together once into the cache.
- */
-async function languageDirectory() {
-  const directory = join(ocrRoot(), "languages");
-  await mkdir(directory, { recursive: true });
-  for (const language of OCR_LANGUAGES.split("+")) {
-    const source = join(dirname(runtimeRequire.resolve(`@tesseract.js-data/${language}/package.json`)), "4.0.0_best_int", `${language}.traineddata.gz`);
-    const target = join(directory, `${language}.traineddata.gz`);
-    const [from, to] = await Promise.all([stat(source), stat(target).catch(() => null)]);
-    if (to?.size !== from.size) {
-      const partial = `${target}.${process.pid}.partial`;
-      await copyFile(source, partial);
-      await rename(partial, target);
-    }
-  }
-  return directory;
-}
-
-/**
- * Tesseract separates every Chinese character with a space; those spaces go,
- * while the ones between Latin words and around mixed text stay.
- */
-export function cleanOcrText(text: string) {
-  const wide = "\\p{Script=Han}\\u3000-\\u303f\\uff00-\\uffef";
-  return text
-    .replace(new RegExp(`(?<=[${wide}])[ \\t]+(?=[${wide}])`, "gu"), "")
-    .replace(/[ \t]+\n/g, "\n")
-    .replace(/\n{3,}/g, "\n\n")
-    .trim();
-}
 
 /**
  * The pages as they read once the recognized text replaces the scanned ones. A page
@@ -265,7 +222,7 @@ async function readPages(job: Job, bytes: Buffer, pages: number[], onPage: (page
   const worker = new Worker(DOCUMENT_OCR_WORKER, {
     eval: true, execArgv: [], env: { DISABLE_SYSTEM_FONTS_LOAD: "1" }, stdout: true, stderr: true,
     workerData: {
-      bytes, pages, languages: OCR_LANGUAGES, scale: RENDER_SCALE, maxPixels: MAX_PIXELS, langPath: await languageDirectory(),
+      bytes, pages, languages: OCR_LANGUAGES, scale: OCR_RENDER_SCALE, maxPixels: OCR_MAX_PIXELS, langPath: await ocrLanguageDirectory(),
       pdfPath: runtimeRequire.resolve("pdfjs-dist/legacy/build/pdf.mjs"), pdfWorkerPath: runtimeRequire.resolve("pdfjs-dist/legacy/build/pdf.worker.mjs"),
       canvasPath: runtimeRequire.resolve("@napi-rs/canvas"), tesseractPath: runtimeRequire.resolve("tesseract.js"),
     },
@@ -277,7 +234,7 @@ async function readPages(job: Job, bytes: Buffer, pages: number[], onPage: (page
     return await new Promise<string>(resolve => {
       let settled = false, chain = Promise.resolve();
       const finish = (outcome: string) => { if (!settled) { settled = true; clearTimeout(timer); resolve(outcome); } };
-      let timer = setTimeout(() => finish(t("server.documents.ocrPageTimeout")), PAGE_TIMEOUT_MS);
+      let timer = setTimeout(() => finish(t("server.documents.ocrPageTimeout")), OCR_PAGE_TIMEOUT_MS);
       worker.on("message", message => {
         chain = chain.then(async () => {
           if (settled) return;
@@ -285,7 +242,7 @@ async function readPages(job: Job, bytes: Buffer, pages: number[], onPage: (page
           if (message?.done) { finish("done"); return; }
           if (typeof message?.page !== "number" || typeof message.text !== "string") return;
           clearTimeout(timer);
-          timer = setTimeout(() => finish(t("server.documents.ocrPageTimeout")), PAGE_TIMEOUT_MS);
+          timer = setTimeout(() => finish(t("server.documents.ocrPageTimeout")), OCR_PAGE_TIMEOUT_MS);
           if (!(await onPage(message.page, message.text))) finish("dropped");
         }).catch(error => finish(error instanceof Error ? error.message : String(error)));
       });

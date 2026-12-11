@@ -12,6 +12,7 @@ import { localAccessCookie } from "../helpers/local-access";
 import { seedTestModelPreferences } from "../helpers/model-library";
 import { languageModel, providerState, resetProviderState } from "../helpers/model-provider";
 import { wireText } from "../helpers/wire-text";
+import { scannedPdf } from "../helpers/document-fixtures";
 
 const cleanup = createTestDatabase();
 process.env.RIA_TEST_PROVIDER = "1";
@@ -107,6 +108,67 @@ test("a saved local image is sent again for a follow-up and an explicit image ed
   assert.ok(!calls.at(-1)?.includes(original.toString("base64")));
   await assert.rejects(runGenerateImage(edit, { chatId: chat.id, request: "Change diagram.png again" }), { code: "VALIDATION_ERROR" });
   assert.equal(providerState.imageCalls.length, 1);
+});
+
+test("a selected PDF page reaches the model as pixels and is reread only from its current file and page", async t => {
+  const { loadRecordedImage } = await import("@/lib/project-files/image-reference");
+  const { localImageReceiptSchema } = await import("@/lib/project-files/image-receipt");
+  const { createLocalFileImages } = await import("@/lib/project-files/content");
+  const { readProjectFileForChat } = await import("@/lib/project-files/service");
+  const { renderPdfPageImage } = await import("@/lib/documents/pdf-page-image");
+  const root = realpathSync.native(mkdtempSync(join(tmpdir(), "ria-edit-chat-"))); roots.push(root);
+  const file = join(root, "manual.pdf");
+  const pdf = await scannedPdf([{ text: "Original text layer" }, ["Scan of the checklist", "Page two"]]);
+  writeFileSync(file, pdf);
+  const grant = await createGrant({ path: root });
+  const chat = await db.chat.create({ data: { title: "PDF page", workspaceGrantId: grant.id, approvalRule: "full" } });
+  const imageArgs = { grantId: grant.id, path: "manual.pdf", pdfView: "image" as const, startPage: 2 };
+  const text = await readProjectFileForChat({ grantId: grant.id, path: "manual.pdf", startLine: 1, lineCount: 200 });
+  assert.ok("excerpts" in text && text.excerpts[0].text.includes("Original text layer"));
+  const images = createLocalFileImages(() => true);
+  await assert.rejects(readProjectFileForChat({ ...imageArgs, startPage: 3, startLine: 1, lineCount: 200 }, images), { code: "VALIDATION_ERROR" });
+  await assert.rejects(readProjectFileForChat({ ...imageArgs, startLine: 1, lineCount: 200 }, createLocalFileImages(() => false)), { code: "VALIDATION_ERROR" });
+  const cancelled = AbortSignal.abort();
+  await assert.rejects(readProjectFileForChat({ ...imageArgs, startLine: 1, lineCount: 200 }, images, undefined, cancelled), { name: "AbortError" });
+  const controller = new AbortController();
+  const rendering = renderPdfPageImage(pdf, 2, controller.signal);
+  controller.abort();
+  await assert.rejects(rendering, { name: "AbortError" });
+
+  const sent: string[] = [];
+  t.mock.method(languageModel, "doStream", async options => {
+    sent.push(JSON.stringify(options.prompt, function(key, value: unknown) {
+      const original = this[key] as unknown;
+      return original instanceof Uint8Array ? Buffer.from(original).toString("base64") : value;
+    }));
+    const first = sent.length === 1;
+    return { stream: new ReadableStream<LanguageModelV3StreamPart>({ start(controller) {
+      controller.enqueue({ type: "stream-start", warnings: [] });
+      if (first) controller.enqueue({ type: "tool-call", toolCallId: "inspect-pdf-page", toolName: "readProjectFile", input: JSON.stringify(imageArgs) });
+      else {
+        controller.enqueue({ type: "text-start", id: "pdf-page" });
+        controller.enqueue({ type: "text-delta", id: "pdf-page", delta: "Page inspected." });
+        controller.enqueue({ type: "text-end", id: "pdf-page" });
+      }
+      controller.enqueue({ type: "finish", finishReason: { unified: first ? "tool-calls" : "stop", raw: undefined }, usage });
+      controller.close();
+    } }) };
+  });
+  const response = await route.POST(request({ chatId: chat.id, messages: [ui("pdf-page-user", "Inspect page 2 of manual.pdf as an image")] }));
+  assert.equal(response.status, 200);
+  assert.match(await wireText(response), /Page inspected/);
+  const step = await db.agentStep.findFirstOrThrow({ where: { run: { chatId: chat.id }, toolName: "readProjectFile", state: "done" } });
+  const receipt = localImageReceiptSchema.parse(step.output);
+  assert.equal(receipt.format, "pdf");
+  assert.equal(receipt.pageNumber, 2);
+  assert.equal(receipt.totalPages, 2);
+  const image = await loadRecordedImage(chat.id, receipt.imageId);
+  assert.ok(sent.at(-1)?.includes(image.bytes.toString("base64")), "the source page's bytes reached the model");
+  assert.match(sent.at(-1)!, /"pageNumber\\?":2/);
+  assert.equal((await sharp(image.bytes).metadata()).height, 300, "page 2 has the scanned page's dimensions");
+  await assert.rejects(loadRecordedImage("different-conversation", receipt.imageId), { code: "NOT_FOUND" });
+  writeFileSync(file, await scannedPdf([{ text: "A replacement document" }]));
+  await assert.rejects(loadRecordedImage(chat.id, receipt.imageId), { code: "NOT_FOUND" });
 });
 
 test("a model reads, fails an inexact edit, sees why, corrects it and the file changes once", { timeout: 30_000 }, async t => {

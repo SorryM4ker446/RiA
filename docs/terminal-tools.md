@@ -357,18 +357,27 @@ tools they previously received through the terminal selection.
   matches include a line, UTF-16 column, snippet, and file hash. Searches skip
   links and common generated directories such as `node_modules` and `.next`.
   A truncated or incomplete search can omit other matches.
-- `readProjectFile` reads a UTF-8 text file by 1-based line range (default 400,
+- `readProjectFile` reads UTF-8 and BOM-marked UTF-16 text by 1-based line range (default 400,
   at most 2,000 lines and 64 KiB per call, continuing at `nextLine`). It returns
-  numbered lines, the line-ending style, BOM and a 16-hex-digit content hash.
+  numbered lines, the encoding, line-ending style, BOM and a 16-hex-digit content hash.
   Pass `startLine` and `startColumn` to open one line at a search match or resume
   at its `nextColumn`. Supply `expectedHash` to keep the continuation on the
   same version. Empty files and positions outside the file are reported separately.
+- In an authorized workspace, ask to read a PDF page as embedded text, a page image,
+  or locally recognized OCR text. Page images require a model that accepts images.
+  OCR results include the page number and a confidence score. Ask for an SVG as
+  an image to render supported static shapes and text, or read its source as text.
+  SVGs with scripts, stylesheets or linked resources are declined for rendering.
+- Ask for a worksheet and range to read XLSX cells, or a range to read CSV as
+  cells. XLSX defaults to the first sheet and `A1:L20`. A range can contain up to
+  40 rows and 20 columns. Excel formulas and their last saved results are shown
+  separately. Some formulas have no saved result. CSV can also be read as raw text.
 - `editProjectFile` replaces exact text or writes a whole file. The model passes
   the hash from its read as `expectedHash` (omitted only to create a file whose
   parent folder exists). Every `oldText` is located in the file as read and must
   match exactly once unless `replaceAll` is set; edits must not overlap and are
-  applied together or not at all. A file keeps its line endings and BOM; a new
-  file is written exactly as supplied. The service stages the replacement in the
+  applied together or not at all. A file keeps its encoding, line endings and BOM.
+  New text files are written as UTF-8. The service stages the replacement in the
   same folder, checks the version it is replacing, and leaves a newer save in place.
 - `readProjectDiff` lists staged, unstaged and untracked files for a Git repository
   whose root and metadata are in the authorized workspace. Specify `path` for a
@@ -416,10 +425,9 @@ Paths may be relative to the workspace or absolute within it. Dot-named configur
 example/sample/template/dist variants, SSH/cloud credential folders, `.npmrc`,
 `.netrc` and key or certificate files are refused, including through links.
 This keeps credentials out of ordinary reads; it is not a boundary, because the
-terminal itself can reach them. Binary, UTF-16, non-UTF-8 and files over 8 MiB
-are refused with a pointer to the terminal. Rename, move, delete and running
-programs stay with `runTerminalCommand`. Exact edits appear in the files-changed
-summary and execution records with their diff.
+terminal itself can reach them. Text edits refuse binary files, unsupported
+encodings and files over 8 MiB. Use `runTerminalCommand` to run programs. Exact
+edits appear in the files-changed summary and execution records with their diff.
 
 ### Files outside the workspace
 

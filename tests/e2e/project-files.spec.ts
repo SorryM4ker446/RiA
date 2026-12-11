@@ -9,6 +9,7 @@ import { startStandaloneServer } from "../helpers/standalone-server";
 import { openWorkspace } from "../helpers/workspace-entry";
 import { configureOfflineModels } from "../helpers/model-fixture";
 import { browserApi, browserData } from "../helpers/browser-api";
+import { scannedPdf } from "../helpers/document-fixtures";
 import { decodePersistedAssistantToolMessage } from "../../src/lib/ai/ui-message";
 
 type App = Awaited<ReturnType<typeof startStandaloneServer>> & { folder: string };
@@ -114,6 +115,36 @@ test("a multi-file preview survives restart and its two writes can be reviewed a
     await expect.poll(() => read(file)).toBe("before\n");
   }
   expect(read("unrelated.txt")).toBe("before\n");
+  expect(errors).toEqual([]);
+});
+
+test("workspace PDF, SVG and CSV evidence reaches the model and remains previewable after reload", async ({ page, app }, testInfo) => {
+  const errors: string[] = [];
+  page.on("pageerror", error => errors.push(error.message));
+  writeFileSync(join(app.folder, "signal.svg"), '<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 60 40"><rect width="60" height="40" fill="#224488"/><circle cx="30" cy="20" r="12" fill="#f6c542"/></svg>');
+  writeFileSync(join(app.folder, "report.csv"), 'id,region\r\n1,"区域, A"\r\n');
+  writeFileSync(join(app.folder, "stock.pdf"), await scannedPdf([{ text: "Printed cover page" }, ["WAREHOUSE CHECKLIST", "COUNT 742"]]));
+  await openWorkspace(page, app.origin);
+  await configureOfflineModels(page, { chat: "anthropic/claude-opus-4.6" });
+  const grant = (await browserApi(page, "/api/directory-grants", "POST", { path: app.folder })).body.data;
+  const chat = (await browserApi(page, "/api/conversations", "POST", { title: "工作区图像和表格" })).body.data;
+  expect((await browserApi(page, `/api/conversations/${chat.id}`, "PATCH", { workspaceGrantId: grant.id })).status).toBe(200);
+  await page.goto(`${app.origin}/chat?conversationId=${chat.id}`);
+  await trackChatStreams(page);
+  await page.getByPlaceholder(/输入你的问题/).fill(`OFFLINE_WORKSPACE_FORMATS GRANT_ID=${grant.id}`);
+  await page.getByRole("button", { name: "发送", exact: true }).click();
+  await waitForChatStream(page);
+  await expect(page.getByText("已核对图像、表格 B2 和 PDF 第 2 页。", { exact: true })).toBeVisible();
+  await page.reload();
+  await page.getByRole("button", { name: "预览图像", exact: true }).click();
+  const image = page.getByRole("img", { name: "signal.svg", exact: true });
+  await expect.poll(async () => image.evaluate(node => [(node as HTMLImageElement).naturalWidth, (node as HTMLImageElement).naturalHeight])).toEqual([60, 40]);
+  await page.screenshot({ path: testInfo.outputPath("workspace-svg-preview.png") });
+  await page.keyboard.press("Escape");
+  await page.getByRole("button", { name: "预览此页", exact: true }).click();
+  const pdf = page.getByRole("img", { name: /stock\.pdf/ });
+  await expect.poll(async () => pdf.evaluate(node => (node as HTMLImageElement).naturalWidth)).toBe(1250);
+  await page.screenshot({ path: testInfo.outputPath("workspace-pdf-preview.png") });
   expect(errors).toEqual([]);
 });
 
@@ -305,14 +336,14 @@ test("a preview whose target becomes binary can be declined without reloading", 
   const refused = await continuation;
   expect(refused.status()).toBe(409);
   expect(await refused.json()).toMatchObject({ error: { code: "CONFLICT", details: { reason: "target-changed", path: "README.md", approvalRetained: true } } });
-  await expect(page.getByText(/README\.md.*已不是可编辑的 UTF-8 文本/)).toBeVisible();
+  await expect(page.getByText(/README\.md.*已不是支持的文本格式/)).toBeVisible();
   await expect.poll(async () => (await storedEdits(page, chat.id)).map(tool => tool.state)).toEqual(["approval-requested"]);
   const settings = await page.context().newPage();
   try {
     await settings.goto(`${app.origin}/settings`);
     await settings.getByRole("combobox", { name: "界面语言", exact: true }).click();
     await settings.getByRole("option", { name: "English", exact: true }).click();
-    await expect(page.getByText(/README\.md: The target is no longer editable UTF-8 text/)).toBeVisible();
+    await expect(page.getByText(/README\.md: The target is no longer a supported text format/)).toBeVisible();
   } finally { await settings.close(); }
   const englishCard = page.getByRole("region", { name: "Action approval", exact: true });
   await englishCard.getByRole("button", { name: "Reject", exact: true }).click();

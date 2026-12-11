@@ -237,6 +237,26 @@ if (process.env.RIA_HTTP_FIXTURE === "1") {
       }
       if (body.stream) {
         const sinceRequest = body.messages.slice(body.messages.findLastIndex(message => message.role === "user") + 1);
+        if (prompt.includes("OFFLINE_WORKSPACE_FORMATS")) {
+          const grantId = /GRANT_ID=([\w-]+)/.exec(prompt)?.[1];
+          const results = sinceRequest.filter(message => message.role === "tool");
+          const args = [
+            { path: "signal.svg", svgView: "image" },
+            { path: "report.csv", table: { startRow: 2, startColumn: 2, rowCount: 1, columnCount: 1 } },
+            { path: "stock.pdf", pdfView: "image", startPage: 2 },
+            { path: "stock.pdf", pdfView: "ocr", startPage: 2 },
+          ][results.length];
+          if (args) {
+            const call = { index: 0, id: `format-${results.length}`, type: "function", function: { name: "readProjectFile", arguments: JSON.stringify({ grantId, ...args }) } };
+            return `data: ${JSON.stringify({ ...base, choices: [{ index: 0, delta: { role: "assistant", tool_calls: [call] }, finish_reason: "tool_calls" }] })}\n\ndata: [DONE]\n\n`;
+          }
+          const table = JSON.parse(results[1].content);
+          const image = JSON.stringify(results[2].content);
+          const ocr = JSON.parse(results[3].content);
+          content = JSON.stringify(results[0].content).includes("data:image/png;base64,") && table.cells?.[0]?.address === "B2" && table.cells[0].value === "区域, A" &&
+            image.includes("data:image/png;base64,") && /pageNumber[^\d]{1,6}2/.test(image) && ocr.extraction === "ocr" && ocr.excerpts?.[0]?.page === 2 &&
+            /COUNT\s+742/i.test(ocr.excerpts[0].text) ? "已核对图像、表格 B2 和 PDF 第 2 页。" : "文件内容仍需核对。";
+        }
         if (prompt.includes("OFFLINE_WORKSPACE_IMAGE") && !sinceRequest.some(message => message.role === "tool")) {
           const name = "readProjectFile";
           if (!body.tools?.some(tool => tool.function?.name === name) || body.tools?.some(tool => tool.function?.name === "runTerminalCommand")) {

@@ -664,6 +664,22 @@ test("an optional summary draft does not push a fitting prompt into another fold
   assert.ok(manager.report.estimatedInputTokens < budget.triggerTokens);
 });
 
+test("budget pressure drops an oversized draft before the current contents of a requested file", async () => {
+  const budget = contextBudget({ contextLength: 4096, maxOutputTokens: 512 });
+  const system = "system";
+  const message: ModelMessage = { role: "user", content: "Verify release.txt. " + " earlier evidence".repeat(400) };
+  while (estimateContextTokens({ system, messages: [message] }) < budget.triggerTokens - 50) message.content += " evidence";
+  const manager = createStepContext({ budget, system, restoreWorkspace: async () => "active-workspace",
+    partialHistory: { draft: "OLD-DRAFT 0123456789 ".repeat(300), files: { text: "File release.txt as read for this request:\nCURRENT-RELEASE-792", workspaceId: "active-workspace" } },
+    summarize: async () => { throw new Error("the draft must not trigger a new summary"); } });
+  const { messages } = await manager.prepare([message]);
+  assert.match(JSON.stringify(messages[0]), /File release\.txt as read for this request.*CURRENT-RELEASE-792/);
+  assert.doesNotMatch(JSON.stringify(messages[0]), /OLD-DRAFT/);
+  assert.equal(messages.at(-1), message);
+  assert.equal(manager.report.compactions, 0);
+  assert.ok(manager.report.estimatedInputTokens <= budget.inputTokens);
+});
+
 test("a workspace switch after preparing a draft prevents submission of restored file contents", async () => {
   let workspaceId: string | null = "first-workspace";
   const manager = createStepContext({ budget: contextBudget({ contextLength: 16_000 }), system: "system", summarize: async () => "unused",

@@ -49,6 +49,8 @@ export const chatMessages = {
   "chat.workspaceReference.unavailable": "无法读取工作区列表，请检查目录或授权。",
   "chat.workspaceReference.limit": "每条消息最多引用 4 个工作区文件或目录。",
   "chat.localImage.preview": "预览原件",
+  "chat.localImage.previewPage": "预览此页",
+  "chat.localImage.previewSvg": "预览图像",
   "chat.localImage.open": "打开原件",
   "chat.localImage.firstFrame": "模型查看了动画首帧",
   "chat.projectChanges.items": "文件变更结果",

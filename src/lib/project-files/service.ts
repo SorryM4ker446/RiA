@@ -15,6 +15,8 @@ import { contentHash, decodeProjectText, encodeProjectText, lineCount, toWorking
 import { externalFileTarget } from "./external-target";
 import { t } from "@/lib/locale";
 import { checkDocumentRead, documentReadFields, localFileContentKind, readLocalFileContent, type LocalFileImages } from "./content";
+import { isSvgPath } from "./svg-image";
+import { readTable, tableFormat, tableRange } from "./table";
 
 /**
  * Line-addressed reads and exact text edits for terminal-enabled folders.
@@ -136,13 +138,20 @@ const textColumnFields = {
   expectedHash: hashSchema.optional().describe("Hash from the search or previous read. Refuses if the file changed."),
 };
 type TextColumns = { startColumn?: number; expectedHash?: string };
-export const readProjectFileToolInput = readProjectFileInputSchema.extend({ ...documentReadFields, ...textColumnFields });
+export const readProjectFileToolInput = readProjectFileInputSchema.extend({ ...documentReadFields, ...textColumnFields,
+  pdfView: z.enum(["image", "ocr"]).optional().describe("Render one PDF page as a picture or read a scanned page with OCR. Choose startPage (default 1). Omit pdfView for embedded text."),
+  svgView: z.literal("image").optional().describe("Render a static SVG as a picture. Omit svgView to read the SVG source."),
+  table: tableRange.optional().describe("Read a bounded CSV or XLSX range as cells. XLSX defaults to the first sheet and range A1:L20. CSV defaults to raw text when table is omitted."),
+});
 
 export async function readProjectFileForChat(input: z.infer<typeof readProjectFileToolInput>, images?: LocalFileImages,
   verifyWorkspace?: () => Promise<void>, signal?: AbortSignal, imageId?: string) {
-  const format = localFileContentKind(input.path);
+  const formatFor = (name: string) => input.svgView && isSvgPath(name) ? "svg" as const : localFileContentKind(name);
+  const format = formatFor(input.path);
+  const structured = tableFormat(input.path, input.table !== undefined);
+  if (input.table && !structured) throw invalid(t("server.localContent.invalidTableRange"));
   checkDocumentRead(format, input);
-  if (!format) return readProjectFile(input, signal, verifyWorkspace);
+  if (!format && !structured) return readProjectFile(input, signal, verifyWorkspace);
   if (input.startColumn !== undefined || input.expectedHash !== undefined) throw invalid(t("server.localContent.invalidRange"));
   const grant = await projectGrant(input.grantId);
   const resolve = async () => {
@@ -155,12 +164,12 @@ export async function readProjectFileForChat(input: z.infer<typeof readProjectFi
     return externalFileTarget(target.absolutePath, { reportReadErrors: true });
   };
   const target = await resolve();
-  if (localFileContentKind(target.absolute) !== format) {
+  if (formatFor(target.absolute) !== format || tableFormat(target.absolute, input.table !== undefined) !== structured) {
     throw new ApiError({ code: "UNSUPPORTED_MEDIA_TYPE", message: t("server.media.unsupportedType") });
   }
   const relative = await resolveProjectFile(grant, target.absolute, "read");
   const instructions = await readScopedProjectInstructions(grant, posix.dirname(relative.relativePath), signal);
-  const output = await readLocalFileContent(format, {
+  const source = {
     path: target.absolute,
     version: target.identity,
     imageId,
@@ -169,7 +178,14 @@ export async function readProjectFileForChat(input: z.infer<typeof readProjectFi
       const current = await resolve();
       if (current.absolute !== target.absolute || current.identity !== target.identity) throw refuse(t("server.externalFile.changed"));
     },
-  }, input, images, signal);
+  };
+  if (structured) {
+    const output = await readTable(await source.read(), structured, input.table ?? tableRange.parse({}), signal);
+    await source.verify();
+    signal?.throwIfAborted();
+    return { ...output, path: relative.relativePath, grantId: grant.id, ...(instructions ? { instructions } : {}) };
+  }
+  const output = await readLocalFileContent(format!, source, input, images, signal);
   return { ...output, grantId: grant.id, ...(output.kind === "local-file-image" ? { grantRevision: grant.updatedAt.toISOString() } : {}),
     ...(instructions ? { instructions } : {}) };
 }
@@ -207,7 +223,7 @@ export async function readProjectText(target: Pick<Awaited<ReturnType<typeof res
       ...(end < raw.length ? { truncated: true as const, nextColumn: end + 1 } : {}) });
   }
   return { path: target.relativePath, hash: current.hash, bytes: current.bytes.byteLength, totalLines, eol: current.file.eol,
-    bom: current.file.bom, startLine: input.startLine, lines, nextLine, status: lines.length ? "ok" as const : totalLines ? "out-of-range" as const : "empty" as const };
+    bom: current.file.bom, encoding: current.file.encoding, startLine: input.startLine, lines, nextLine, status: lines.length ? "ok" as const : totalLines ? "out-of-range" as const : "empty" as const };
 }
 
 type Plan = { target: Awaited<ReturnType<typeof resolveProjectFile>>; beforeHash: string | null; before: Buffer | null; after: Buffer; afterHash: string; diff: string; added: number; removed: number; created: boolean; beforeStats: { bytes: number; lines: number } | null; afterLines: number };
@@ -254,9 +270,10 @@ export async function planProjectTextEdit(input: Pick<EditProjectFileInput, "exp
   } else {
     // An existing file keeps its own line endings and BOM; a new file is written exactly as given.
     const text = current ? toWorking(input.content!, current.file.eol) : input.content!;
-    next = current ? { ...current.file, text } : { text, eol: "mixed", bom: false };
+    next = current ? { ...current.file, text } : { text, eol: "mixed", bom: false, encoding: "utf-8" };
     regions = current ? [replacementRegion(current.file.text, text)] : [];
   }
+  if (next.text.includes("\0") || /[\uD800-\uDFFF]/u.test(next.text)) throw invalid("The edit contains a NUL or an unpaired UTF-16 surrogate. Provide valid Unicode text.");
   if (current && next.text === current.file.text) throw invalid("This edit makes no change to the file.");
   const after = encodeProjectText(next);
   if (after.byteLength > LOCAL_FILE_LIMITS.fileBytes) throw invalid("The edited file would be larger than file tools accept; use the terminal.");

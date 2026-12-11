@@ -1,8 +1,8 @@
 import JSZip from "jszip";
 
-export function textPdf(text = "Aurora support hours are 09:00 to 18:00.") {
+export function textPdf(text = "Aurora support hours are 09:00 to 18:00.", graphics = "") {
   const escaped = text.replaceAll("\\", "\\\\").replaceAll("(", "\\(").replaceAll(")", "\\)");
-  const stream = `BT /F1 12 Tf 40 700 Td (${escaped}) Tj ET`;
+  const stream = `${graphics}\nBT /F1 12 Tf 40 700 Td (${escaped}) Tj ET`;
   const objects = [
     "<< /Type /Catalog /Pages 2 0 R >>", "<< /Type /Pages /Kids [3 0 R] /Count 1 >>",
     "<< /Type /Page /Parent 2 0 R /MediaBox [0 0 612 792] /Resources << /Font << /F1 4 0 R >> >> /Contents 5 0 R >>",

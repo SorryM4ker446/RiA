@@ -4,10 +4,12 @@ import { resolveProjectFile } from "@/lib/local-files/safe-path";
 import { requireConversationWorkspace } from "@/lib/local-files/workspace";
 import { ApiError } from "@/lib/server/api-error";
 import { terminalGrant } from "@/lib/terminal/runtime";
+import { renderPdfPageImage } from "@/lib/documents/pdf-page-image";
 import { decodeLocalImage, localFileContentKind } from "./content";
 import { verifyExternalFileApproval } from "./external";
 import { localImageReceiptSchema, recordedLocalImageId, type LocalImageReceipt } from "./image-receipt";
 import { readBoundVersion } from "./service";
+import { isSvgPath, renderWorkspaceSvg } from "./svg-image";
 
 type ReplayScope = { through: { createdAt: Date }; localRunId?: string };
 const tools = ["readProjectFile", "readExternalProjectFile"];
@@ -19,9 +21,10 @@ export async function recordedImageSource(chatId: string, id: string, scope?: Re
     ...(scope ? { OR: [{ startedAt: { lt: scope.through.createdAt } }, ...(scope.localRunId ? [{ runId: scope.localRunId }] : [])] } : {}),
   }, select: { toolName: true, output: true } });
   const receipt = localImageReceiptSchema.safeParse(step?.output).data;
-  if (!receipt || receipt.imageId !== id || localFileContentKind(receipt.path) !== receipt.format) throw unavailable();
+  if (!receipt || receipt.imageId !== id || (receipt.format === "svg" ? !isSvgPath(receipt.path) : localFileContentKind(receipt.path) !== receipt.format)) throw unavailable();
   const verify = async () => {
     if (step?.toolName === "readExternalProjectFile") {
+      if (receipt.format === "pdf" || receipt.format === "svg") throw unavailable();
       await verifyExternalFileApproval(step.toolName, { path: receipt.path, reason: "Read the previously approved image", binding: {
         absolutePath: receipt.path, identity: receipt.version, workspaceId: receipt.grantId, workspaceRevision: receipt.grantRevision, contentKind: receipt.format,
       } }, chatId);
@@ -41,7 +44,9 @@ export async function recordedImageSource(chatId: string, id: string, scope?: Re
 export async function loadRecordedImage(chatId: string, id: string, scope?: ReplayScope, signal?: AbortSignal) {
   signal?.throwIfAborted();
   const { receipt, verify } = await recordedImageSource(chatId, id, scope);
-  const image = await decodeLocalImage(receipt.format, await readBoundVersion(receipt.path, receipt.version, signal));
+  const bytes = await readBoundVersion(receipt.path, receipt.version, signal);
+  const image = receipt.format === "pdf" ? await renderPdfPageImage(bytes, receipt.pageNumber, signal)
+    : receipt.format === "svg" ? await renderWorkspaceSvg(bytes, signal) : await decodeLocalImage(receipt.format, bytes);
   await verify();
   signal?.throwIfAborted();
   return { ...image, receipt, verify };
@@ -49,7 +54,8 @@ export async function loadRecordedImage(chatId: string, id: string, scope?: Repl
 
 export function imageReceiptForModel(receipt: LocalImageReceipt) {
   const { imageId, path, width, height, format, frame } = receipt;
-  return { imageId, path, width, height, format, frame };
+  return { imageId, path, width, height, format, frame,
+    ...(receipt.format === "pdf" ? { pageNumber: receipt.pageNumber, totalPages: receipt.totalPages } : {}) };
 }
 
 export async function latestRecordedImages(chatId: string, before: Date, scope?: ReplayScope) {
@@ -99,7 +105,7 @@ export function selectPriorLocalImages(images: Awaited<ReturnType<typeof latestR
   }
   const named = matchNamedLocalImages([...paths.values()], request);
   if (named.length) return named.slice(0, 4);
-  if (/\.(?:png|jpe?g|webp|gif)\b/i.test(request)) return [];
+  if (/\.(?:png|jpe?g|webp|gif|pdf|svg)\b/i.test(request)) return [];
   if (/\b(?:that|this|previous|earlier|last)\s+(?:image|picture|screenshot|photo)\b|(?:这|那|上一|刚才|前面).{0,6}(?:图|截图|照片)/i.test(request)) {
     return [...paths.values()].slice(0, 1);
   }

@@ -117,7 +117,7 @@ export function foldIntoState(state: SummaryState, change: { calls?: string[]; t
   for (const call of change.toolCalls ?? []) {
     const fields = (call.input ?? {}) as { grantId?: unknown; path?: unknown; packageId?: unknown };
     const result = call.output as { hash?: unknown; kind?: unknown } | undefined;
-    const textRead = call.toolName === "readProjectFile" && result?.kind !== "local-file-image" && result?.kind !== "local-file-document";
+    const textRead = call.toolName === "readProjectFile" && result?.kind !== "local-file-image" && result?.kind !== "local-file-document" && result?.kind !== "local-file-table";
     if ((textRead || call.toolName === "editProjectFile") && typeof fields.grantId === "string" && typeof fields.path === "string") {
       files.push({ grantId: fields.grantId, path: fields.path, ...(typeof result?.hash === "string" ? { hash: result.hash } : {}) });
     }

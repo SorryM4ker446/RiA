@@ -2,11 +2,13 @@ import path from "node:path";
 import { randomUUID } from "node:crypto";
 import { z } from "zod";
 import { parseDocument } from "@/lib/documents/parser";
+import { recognizePdfPage, renderPdfPageImage } from "@/lib/documents/pdf-page-image";
 import { DOCUMENT_LIMITS } from "@/lib/documents/types";
 import { t } from "@/lib/locale";
 import { MEDIA_LIMITS } from "@/lib/media/limits-constants";
 import { validateMediaBytes } from "@/lib/media/storage";
 import { ApiError } from "@/lib/server/api-error";
+import { renderWorkspaceSvg } from "./svg-image";
 
 const formats = { ".png": "png", ".jpg": "jpeg", ".jpeg": "jpeg", ".webp": "webp", ".gif": "gif", ".pdf": "pdf", ".docx": "docx" } as const;
 type Format = (typeof formats)[keyof typeof formats];
@@ -23,10 +25,11 @@ export const documentReadFields = {
   startPage: z.number().int().min(1).max(DOCUMENT_LIMITS.pages).optional().describe("First PDF page (1-based). Omit for DOCX."),
   startOffset: z.number().int().min(0).max(DOCUMENT_LIMITS.characters).optional().describe("Character offset returned by the previous excerpt, within the selected page or the DOCX text."),
 };
-type DocumentReadInput = { startPage?: number; startOffset?: number };
+type DocumentReadInput = { startPage?: number; startOffset?: number; pdfView?: "image" | "ocr"; svgView?: "image" };
 
-export function checkDocumentRead(format: Format | null, input: DocumentReadInput) {
-  if ((input.startPage !== undefined && format !== "pdf") || (input.startOffset !== undefined && format !== "pdf" && format !== "docx")) {
+export function checkDocumentRead(format: Format | "svg" | null, input: DocumentReadInput) {
+  if ((input.startPage !== undefined && format !== "pdf") || (input.startOffset !== undefined && format !== "pdf" && format !== "docx") ||
+    (input.pdfView !== undefined && format !== "pdf") || (input.pdfView === "image" && input.startOffset !== undefined) || (input.svgView && format !== "svg")) {
     throw new ApiError({ code: "VALIDATION_ERROR", message: t("server.localContent.invalidRange") });
   }
 }
@@ -76,12 +79,28 @@ export async function decodeLocalImage(format: ImageFormat, original: Buffer) {
   return { bytes: original, mediaType: `image/${format}` as const, width: info.width, height, frame };
 }
 
-export async function readLocalFileContent(format: Format, source: { path: string; version: string; imageId?: string; read: () => Promise<Buffer>; verify: () => Promise<void> },
+export async function readLocalFileContent(format: Format | "svg", source: { path: string; version: string; imageId?: string; read: () => Promise<Buffer>; verify: () => Promise<void> },
   input: DocumentReadInput, images?: LocalFileImages, signal?: AbortSignal) {
   checkDocumentRead(format, input);
-  if (isLocalImage(format)) {
+  if (input.pdfView === "ocr") {
+    const page = input.startPage ?? 1;
+    const result = await recognizePdfPage(await source.read(), page, signal);
+    await source.verify();
+    signal?.throwIfAborted();
+    const offset = input.startOffset ?? 0;
+    if (offset > result.text.length) throw new ApiError({ code: "VALIDATION_ERROR", message: t("server.localContent.invalidRange") });
+    let end = Math.min(result.text.length, offset + excerptCharacters);
+    if (/[\uDC00-\uDFFF]/.test(result.text.charAt(end))) end--;
+    return { kind: "local-file-document" as const, path: source.path, format: "pdf" as const, extraction: "ocr" as const,
+      totalPages: result.totalPages, confidence: result.confidence, excerpts: [{ page, offset, text: result.text.slice(offset, end) }],
+      next: end < result.text.length ? { pdfView: "ocr" as const, startPage: page, startOffset: end } : null };
+  }
+  if (format === "svg" || isLocalImage(format) || (format === "pdf" && input.pdfView === "image")) {
     if (!images?.supportsImages()) throw new ApiError({ code: "VALIDATION_ERROR", message: t("server.localContent.visionRequired") });
-    const image = await decodeLocalImage(format, await source.read());
+    const bytes = await source.read();
+    const pageNumber = input.startPage ?? 1;
+    const image = format === "pdf" ? await renderPdfPageImage(bytes, pageNumber, signal)
+      : format === "svg" ? await renderWorkspaceSvg(bytes, signal) : await decodeLocalImage(format, bytes);
     signal?.throwIfAborted();
     await source.verify();
     signal?.throwIfAborted();
@@ -91,6 +110,7 @@ export async function readLocalFileContent(format: Format, source: { path: strin
     }
     return { kind: "local-file-image" as const, path: source.path, imageId, format, version: source.version,
       width: image.width, height: image.height, frame: image.frame, byteSize: image.bytes.byteLength,
+      ...("totalPages" in image ? { pageNumber, totalPages: image.totalPages } : {}),
       note: image.frame === "first" ? "Only the first frame of this animated image is included." : "Describe the picture only if its pixels accompany this receipt." };
   }
 
