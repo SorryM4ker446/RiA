@@ -131,7 +131,8 @@ export function unifiedDiff(path: string, before: string | null, after: string, 
   let added = 0, removed = 0;
   if (before === null) {
     const lines = splitLines(after);
-    out.push(`@@ -0,0 +1,${lines.length} @@`, ...lines.map(line => `+${line}`));
+    out.push(`@@ -0,0 +1,${lines.length} @@`);
+    for (const line of lines) out.push(`+${line}`);
     added = lines.length;
   } else {
     const starts = lineStarts(before);
@@ -170,14 +171,16 @@ export function unifiedDiff(path: string, before: string | null, after: string, 
       for (let item = index; item <= end; item++) {
         const block = blocks[item];
         for (; cursor < block.first && cursor <= contextEnd; cursor++) { body.push(` ${lines[cursor]}`); oldCount++; newCount++; }
-        body.push(...block.oldLines.map(line => `-${line}`), ...block.newLines.map(line => `+${line}`));
+        for (const line of block.oldLines) body.push(`-${line}`);
+        for (const line of block.newLines) body.push(`+${line}`);
         oldCount += block.oldLines.length; newCount += block.newLines.length;
         removed += block.oldLines.length; added += block.newLines.length;
         delta += block.newLines.length - block.oldLines.length;
         cursor = Math.max(cursor, block.last + 1);
       }
       for (; cursor <= contextEnd; cursor++) { body.push(` ${lines[cursor]}`); oldCount++; newCount++; }
-      out.push(`@@ -${contextStart + 1},${oldCount} +${contextStart + 1 + hunkDelta},${newCount} @@`, ...body);
+      out.push(`@@ -${contextStart + 1},${oldCount} +${contextStart + 1 + hunkDelta},${newCount} @@`);
+      for (const line of body) out.push(line);
       index = end + 1;
     }
   }

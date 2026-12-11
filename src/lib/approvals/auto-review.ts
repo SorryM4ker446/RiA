@@ -26,6 +26,7 @@ export { autoReviewSchema, type AutoReview };
 
 export type ReviewedAction =
   | { kind: "command"; command: string; cwd: string; runInBackground?: boolean }
+  | { kind: "organize"; operation: "mkdir" | "copy" | "rename" | "move" | "delete"; cwd: string; path: string; destination?: string }
   | { kind: "extension"; extension: string; tool: string; arguments: unknown }
   | { kind: "image"; operation?: "create" | "edit"; prompt: string; referenceImages: string[]; aspectRatio?: string };
 
@@ -154,6 +155,7 @@ const ALLOW_ENTRIES = 500;
 /** Whether a call already taken is this same action again: a repeat of it does not change what it means. */
 function sameAction(call: { input: Record<string, unknown> }, action: Exclude<ReviewedAction, { kind: "image" }>) {
   if (action.kind === "command") return call.input.command === action.command;
+  if (action.kind === "organize") return false;
   return JSON.stringify(call.input.arguments) === JSON.stringify(action.arguments);
 }
 

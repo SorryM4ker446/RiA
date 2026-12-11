@@ -368,6 +368,11 @@ function checkedProjectPath(root: string, absolute: string) {
   return relative;
 }
 
+/** A scoped lexical name, also for a removed entry that no longer resolves on disk. */
+export function projectRelativeName(root: string, supplied: string) {
+  return checkedProjectPath(root, path.resolve(root, projectName(root, supplied)));
+}
+
 export async function resolveProjectDirectory(grant: { realPath: string }, supplied: string) {
   const root = grant.realPath;
   const candidate = path.resolve(root, supplied === "." ? "" : projectName(root, supplied));

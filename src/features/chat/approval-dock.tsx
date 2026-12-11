@@ -49,6 +49,8 @@ function ApprovalRequest({ chatId, part, count, disabled: busyElsewhere, modelCa
   const terminal = part.type === "tool-runTerminalCommand";
   const externalRead = part.type === "tool-readExternalProjectFile";
   const externalEdit = part.type === "tool-editExternalProjectFile";
+  const batchEdit = part.type === "tool-editProjectFiles";
+  const organize = part.type === "tool-organizeProjectFile";
   const entry = part.type === "tool-saveKnowledgeEntry" ? part.input as { key?: unknown; value?: unknown; binding?: { replaces?: { value?: unknown } | null; stale?: unknown } } | undefined : undefined;
   // The server found the entry this would replace; its text is what the user is agreeing to lose.
   const replaced = typeof entry?.binding?.replaces?.value === "string" ? entry.binding.replaces.value : null;
@@ -58,21 +60,22 @@ function ApprovalRequest({ chatId, part, count, disabled: busyElsewhere, modelCa
   const localReferences = recordedLocalImageId.array().safeParse(picture?.localImageReferences).data ?? [];
   const referenceCount = pictureReferences.length + localReferences.length;
   // A terminal command, an entry's text being replaced, or a picture's description is what is being approved, so it is shown from the start.
-  const [detailsState, setDetailsState] = useState<"unopened" | "open" | "closed">(terminal || externalEdit || replaced !== null || picture ? "open" : "unopened");
+  const [detailsState, setDetailsState] = useState<"unopened" | "open" | "closed">(terminal || externalEdit || batchEdit || replaced !== null || picture ? "open" : "unopened");
   const expanded = detailsState === "open";
   const [submitting, setSubmitting] = useState(false);
   const [error, setError] = useState<string | null>(null);
   const detailsId = useId();
   const busy = useRef(false);
   const approval = "approval" in part ? part.approval : undefined;
-  const input = part.input as { command?: unknown; path?: unknown; reason?: unknown; timeoutSeconds?: unknown; runInBackground?: unknown; autoReview?: { reason?: unknown }; binding?: { absolutePath?: unknown; cwd?: unknown; path?: unknown; diff?: unknown; added?: unknown; removed?: unknown; stale?: unknown; contentKind?: unknown }; arguments?: unknown } | undefined;
+  const input = part.input as { command?: unknown; path?: unknown; operation?: string; reason?: unknown; timeoutSeconds?: unknown; runInBackground?: unknown; autoReview?: { reason?: unknown }; binding?: { absolutePath?: unknown; cwd?: unknown; path?: unknown; destination?: unknown; diff?: unknown; added?: unknown; removed?: unknown; stale?: unknown; contentKind?: unknown }; arguments?: unknown } | undefined;
   const externalPath = input?.binding?.absolutePath ?? input?.path;
   const contentKind = externalRead ? input?.binding?.contentKind : undefined;
   const externalTitle = externalRead ? t(contentKind ? "ui.chat.externalFile.readLocal" : "ui.chat.externalFile.read") : externalEdit ? t("ui.chat.externalFile.edit") : undefined;
   const readNotice = contentKind === "png" || contentKind === "jpeg" || contentKind === "webp" || contentKind === "gif" ? t("ui.chat.externalFile.sendImage")
     : contentKind === "pdf" || contentKind === "docx" ? t("ui.chat.externalFile.sendDocument") : null;
   // An edit is approved by the diff the server computed from the file, never by its raw arguments.
-  const edit = (externalEdit || part.type === "tool-editProjectFile") && typeof input?.binding?.diff === "string" ? input.binding as { cwd?: unknown; path?: unknown; diff: string; added?: unknown; removed?: unknown; stale?: unknown } : null;
+  const edit = (externalEdit || batchEdit || part.type === "tool-editProjectFile") && typeof input?.binding?.diff === "string" ? input.binding as { cwd?: unknown; path?: unknown; diff: string; added?: unknown; removed?: unknown; stale?: unknown } : null;
+  const fileAction = input?.operation as "mkdir" | "copy" | "rename" | "move" | "delete" | undefined;
   const entryText = typeof entry?.value === "string" ? entry.value : "";
   const command = detailsState === "unopened" ? "" : terminal && typeof input?.command === "string" ? input.command : edit ? edit.diff
     : picture ? String(picture.prompt ?? "")
@@ -102,7 +105,11 @@ function ApprovalRequest({ chatId, part, count, disabled: busyElsewhere, modelCa
         {input?.autoReview ? <p className="text-xs text-muted-foreground">{typeof input.autoReview.reason === "string" && input.autoReview.reason.trim()
           ? tf("ui.chat.approval-dock.autoReviewAsked", { reason: input.autoReview.reason.trim() }) : t("ui.chat.approval-dock.autoReviewFailed")}</p> : null}
         {edit && !externalEdit && typeof edit.cwd === "string" ? <p className="truncate text-xs text-muted-foreground" title={edit.cwd}>{t("ui.chat.approval-dock.workingDirectory")}{edit.cwd}</p> : null}
-        {edit ? <p className="truncate text-xs text-muted-foreground" title={typeof edit.path === "string" ? edit.path : undefined}>{externalEdit ? null : `${t("ui.chat.approval-dock.file")}${String(edit.path ?? "")} `}{tf("ui.chat.approval-dock.changeCounts", { added: Number(edit.added ?? 0), removed: Number(edit.removed ?? 0) })}</p> : null}
+        {edit && !batchEdit ? <p className="truncate text-xs text-muted-foreground" title={typeof edit.path === "string" ? edit.path : undefined}>{externalEdit ? null : `${t("ui.chat.approval-dock.file")}${String(edit.path ?? "")} `}{tf("ui.chat.approval-dock.changeCounts", { added: Number(edit.added ?? 0), removed: Number(edit.removed ?? 0) })}</p> : null}
+        {organize && fileAction && ["mkdir", "copy", "rename", "move", "delete"].includes(fileAction) ? <p className="break-all text-xs">
+          {t(`chat.projectChanges.${fileAction}`)} · {String(input?.binding?.path ?? "")}{typeof input?.binding?.destination === "string" ? ` → ${input.binding.destination}` : ""}
+        </p> : null}
+        {organize && typeof input?.binding?.cwd === "string" ? <p className="truncate text-xs text-muted-foreground" title={input.binding.cwd}>{input.binding.cwd}</p> : null}
         {edit?.stale ? <p role="alert" className="text-xs text-destructive">{t("ui.chat.approval-dock.staleEdit")}</p> : null}
         {entry ? <p className="truncate text-xs text-muted-foreground" title={String(entry.key ?? "")}>{t(replaced !== null ? "ui.chat.approval-dock.replacesEntry" : "ui.chat.approval-dock.newEntry")}{String(entry.key ?? "")}</p> : null}
         {entry?.binding?.stale ? <p role="alert" className="text-xs text-destructive">{t("ui.chat.approval-dock.staleEntry")}</p> : null}
@@ -138,7 +145,7 @@ function ApprovalRequest({ chatId, part, count, disabled: busyElsewhere, modelCa
     {modelCannotContinue ? <p role="status" className="px-3 pb-1 text-xs text-muted-foreground">{t("chat.approval.modelCannotContinue")}</p> : null}
     {error ? <p role="alert" className="px-3 pb-1 text-xs text-destructive">{localizeMessage(error)}</p> : null}
     <CardFooter className="flex-wrap gap-1 px-2 pb-1 pt-0">
-      {externalRead ? null : <Button size="sm" variant="ghost" aria-controls={detailsId} aria-expanded={expanded} onClick={() => setDetailsState(value => value === "open" ? "closed" : "open")}><ChevronDown data-icon="inline-start" className={cn("transition-transform duration-[--dur-fast] motion-reduce:transition-none", expanded && "rotate-180")} />{expanded ? t("ui.chat.approval-dock.collapseDetails") : t("media.viewDetails")}</Button>}
+      {externalRead || organize ? null : <Button size="sm" variant="ghost" aria-controls={detailsId} aria-expanded={expanded} onClick={() => setDetailsState(value => value === "open" ? "closed" : "open")}><ChevronDown data-icon="inline-start" className={cn("transition-transform duration-[--dur-fast] motion-reduce:transition-none", expanded && "rotate-180")} />{expanded ? t("ui.chat.approval-dock.collapseDetails") : t("media.viewDetails")}</Button>}
       {count > 1 ? <span className="text-xs text-muted-foreground">{tf("ui.chat.approval-dock.more", { count: count - 1 })}</span> : null}
       <Button size="sm" variant="ghost" className="ml-auto" onClick={onDetails}>{t("ui.chat.approval-dock.executionDetails")}</Button>
     </CardFooter>

@@ -1,5 +1,5 @@
 import { expect, test as base, type Page } from "@playwright/test";
-import { mkdtempSync, readFileSync, realpathSync, rmSync, writeFileSync } from "node:fs";
+import { existsSync, mkdtempSync, readFileSync, realpathSync, rmSync, writeFileSync } from "node:fs";
 import { basename, dirname, join } from "node:path";
 import { tmpdir } from "node:os";
 import { DatabaseSync } from "node:sqlite";
@@ -61,6 +61,155 @@ async function storedEdits(page: Page, chatId: string) {
     .flatMap(row => decodePersistedAssistantToolMessage(row.content)?.tools ?? [])
     .filter(tool => tool.toolName === "editProjectFile");
 }
+
+async function proposeBatch(page: Page, app: App) {
+  for (const file of ["source.txt", "test.txt", "unrelated.txt"]) writeFileSync(join(app.folder, file), "before\n");
+  await openWorkspace(page, app.origin);
+  await configureOfflineModels(page, { chat: "anthropic/claude-opus-4.6" });
+  const grant = (await browserApi(page, "/api/directory-grants", "POST", { path: app.folder })).body.data;
+  const chat = (await browserApi(page, "/api/conversations", "POST", { title: "审阅相关文件" })).body.data;
+  expect((await browserApi(page, `/api/conversations/${chat.id}`, "PATCH", { workspaceGrantId: grant.id })).status).toBe(200);
+  await page.goto(`${app.origin}/chat?conversationId=${chat.id}`);
+  await page.getByPlaceholder(/输入你的问题/).fill(`OFFLINE_REVIEW_WORKSPACE_WRITES GRANT_ID=${grant.id}`);
+  await page.getByRole("button", { name: "发送", exact: true }).click();
+  const card = page.getByRole("region", { name: "操作审批", exact: true });
+  const diff = card.getByLabel("待批准的文件修改", { exact: true });
+  await expect(diff).toContainText("b/test.txt");
+  return { card, chat, diff, grant };
+}
+
+test("a multi-file preview survives restart and its two writes can be reviewed and undone", async ({ page, app }, testInfo) => {
+  const errors: string[] = [];
+  page.on("pageerror", error => errors.push(error.message));
+  const read = (file: string) => readFileSync(join(app.folder, file), "utf8");
+  await page.setViewportSize({ width: 1366, height: 900 });
+  const { card, chat, diff } = await proposeBatch(page, app);
+  await expect(diff).toContainText("b/source.txt");
+  await expect(diff).toContainText("b/test.txt");
+  await expect(diff.locator('[data-diff-line="added"]')).toHaveCount(2);
+  await page.screenshot({ path: testInfo.outputPath("workspace-approval-desktop.png") });
+  expect(read("source.txt")).toBe("before\n");
+  expect(read("test.txt")).toBe("before\n");
+  await expect.poll(async () => JSON.stringify(await browserData(page, `/api/conversations/${chat.id}/messages`))).toContain("approval-requested");
+  await app.restart();
+  await page.reload();
+  await page.setViewportSize({ width: 390, height: 844 });
+  await expect(diff).toContainText("b/test.txt");
+  await page.screenshot({ path: testInfo.outputPath("workspace-approval-mobile.png") });
+  await trackChatStreams(page);
+  await card.getByRole("button", { name: "批准", exact: true }).click();
+  await waitForChatStream(page);
+  await expect(page.getByText("已核对两个文件的写入。", { exact: true })).toBeVisible();
+  expect(read("source.txt")).toBe("after\n");
+  expect(read("test.txt")).toBe("after\n");
+  expect(read("unrelated.txt")).toBe("before\n");
+  await app.restart();
+  await page.reload();
+  const result = page.getByRole("region", { name: "文件变更结果" });
+  await expect(result.getByText("已执行", { exact: true })).toHaveCount(2);
+  const edited = page.getByRole("region", { name: "最近编辑的文件", exact: true });
+  for (const file of ["source.txt", "test.txt"]) {
+    await edited.getByRole("button", { name: `${file} 的更多操作`, exact: true }).click();
+    await page.getByRole("menuitem", { name: "撤销此文件", exact: true }).click();
+    await expect.poll(() => read(file)).toBe("before\n");
+  }
+  expect(read("unrelated.txt")).toBe("before\n");
+  expect(errors).toEqual([]);
+});
+
+test("a checkpoint saved just before interruption can be undone from the execution record", async ({ page, app }) => {
+  const { card, chat, grant } = await proposeBatch(page, app);
+  await trackChatStreams(page);
+  await card.getByRole("button", { name: "批准", exact: true }).click();
+  await waitForChatStream(page);
+  await expect(page.getByText("已核对两个文件的写入。", { exact: true })).toBeVisible();
+
+  // Recreate the persisted boundary immediately after the first checkpoint,
+  // before the progress update or assistant reply could reach storage.
+  await app.restart(() => {
+    const database = new DatabaseSync(String(app.readRows("PRAGMA database_list")[0].file));
+    try {
+      const row = database.prepare("SELECT id FROM agent_steps WHERE toolName = 'editProjectFiles' AND state = 'done'").get();
+      expect(row?.id).toBeTruthy();
+      database.prepare("UPDATE agent_steps SET state = 'running', errorCode = NULL, finishedAt = NULL, output = ? WHERE id = ?").run(JSON.stringify({
+        grantId: grant.id, cwd: app.folder, status: "partial", fileChanges: { complete: false, files: [] },
+        items: [{ path: "source.txt", outcome: "needs-check" }, { path: "test.txt", outcome: "not-run" }],
+      }), String(row?.id));
+      database.prepare("UPDATE agent_runs SET status = 'running', finishedAt = NULL WHERE id IN (SELECT runId FROM agent_steps WHERE id = ?)").run(String(row?.id));
+      database.prepare("DELETE FROM file_checkpoints WHERE chatId = ? AND path = 'test.txt'").run(chat.id);
+      database.prepare("DELETE FROM messages WHERE chatId = ? AND role = 'assistant'").run(chat.id);
+      writeFileSync(join(app.folder, "test.txt"), "before\n");
+    } finally { database.close(); }
+  });
+  await page.reload();
+  const detail = await openExecutionDetails(page);
+  const edited = detail.getByRole("region", { name: "最近编辑的文件", exact: true });
+  await expect(edited.getByText("source.txt", { exact: true })).toBeVisible();
+  await expect(edited.getByText("test.txt", { exact: true })).toHaveCount(0);
+  await edited.getByRole("button", { name: "source.txt 的更多操作", exact: true }).click();
+  await page.getByRole("menuitem", { name: "撤销此文件", exact: true }).click();
+  await expect.poll(() => readFileSync(join(app.folder, "source.txt"), "utf8")).toBe("before\n");
+  expect(readFileSync(join(app.folder, "test.txt"), "utf8")).toBe("before\n");
+});
+
+test("workspace diff status offers guidance in Chinese and English for a folder without Git", async ({ page, app }) => {
+  const errors: string[] = [];
+  page.on("pageerror", error => errors.push(error.message));
+  await openWorkspace(page, app.origin);
+  await configureOfflineModels(page, { chat: "anthropic/claude-opus-4.6" });
+  const grant = (await browserApi(page, "/api/directory-grants", "POST", { path: app.folder })).body.data;
+  const chat = (await browserApi(page, "/api/conversations", "POST", { title: "审阅普通目录" })).body.data;
+  expect((await browserApi(page, `/api/conversations/${chat.id}`, "PATCH", { workspaceGrantId: grant.id })).status).toBe(200);
+  await page.goto(`${app.origin}/chat?conversationId=${chat.id}`);
+  await page.getByPlaceholder(/输入你的问题/).fill(`OFFLINE_WORKSPACE_DIFF_STATUS GRANT_ID=${grant.id}`);
+  await trackChatStreams(page);
+  await page.getByRole("button", { name: "发送", exact: true }).click();
+  await waitForChatStream(page);
+
+  const detail = await openExecutionDetails(page);
+  const details = detail.locator('details[data-call-id="workspace-diff-status"]');
+  await details.locator(":scope > summary").click();
+  await expect(details.getByRole("status")).toHaveText("当前目录没有 Git 仓库。可查看本次执行的写入。");
+
+  await page.evaluate(() => localStorage.setItem("ui:locale", "en-US"));
+  await page.reload();
+  await page.getByRole("button", { name: "Execution records", exact: true }).click();
+  const english = page.getByRole("dialog", { name: "Execution records", exact: true });
+  const entry = english.locator(".run-record-trigger").first();
+  if (await entry.getAttribute("aria-expanded") !== "true") await entry.click();
+  const englishDetails = english.locator('details[data-call-id="workspace-diff-status"]');
+  await englishDetails.locator(":scope > summary").click();
+  await expect(englishDetails.getByRole("status")).toHaveText("No Git repository found here. You can review this run's writes.");
+  expect(errors).toEqual([]);
+});
+
+for (const approvalRule of ["ask", "full"] as const) test(`a managed rename follows the ${approvalRule} approval rule and reports both paths`, async ({ page, app }) => {
+  const source = join(app.folder, "source.txt"), destination = join(app.folder, "renamed.txt");
+  writeFileSync(source, "bytes to retain\n");
+  await openWorkspace(page, app.origin);
+  await configureOfflineModels(page, { chat: "anthropic/claude-opus-4.6" });
+  const grant = (await browserApi(page, "/api/directory-grants", "POST", { path: app.folder })).body.data;
+  const chat = (await browserApi(page, "/api/conversations", "POST", { title: "整理文件" })).body.data;
+  expect((await browserApi(page, `/api/conversations/${chat.id}`, "PATCH", { workspaceGrantId: grant.id, approvalRule })).status).toBe(200);
+  await page.goto(`${app.origin}/chat?conversationId=${chat.id}`);
+  await page.getByPlaceholder(/输入你的问题/).fill(`OFFLINE_ORGANIZE_WORKSPACE_FILE GRANT_ID=${grant.id}`);
+  if (approvalRule === "full") await trackChatStreams(page);
+  await page.getByRole("button", { name: "发送", exact: true }).click();
+  const card = page.getByRole("region", { name: "操作审批", exact: true });
+  if (approvalRule === "ask") {
+    await expect(card.getByText("改名 · source.txt → renamed.txt", { exact: true })).toBeVisible();
+    expect(readFileSync(source, "utf8")).toBe("bytes to retain\n");
+    expect(existsSync(destination)).toBe(false);
+    await trackChatStreams(page);
+    await card.getByRole("button", { name: "批准", exact: true }).click();
+  }
+  await waitForChatStream(page);
+  await expect(card).toBeHidden();
+  await expect(page.getByText("已完成改名。", { exact: true })).toBeVisible();
+  expect(existsSync(source)).toBe(false);
+  expect(readFileSync(destination, "utf8")).toBe("bytes to retain\n");
+  await expect(page.getByRole("region", { name: "文件变更结果" }).getByText("已执行", { exact: true })).toHaveCount(2);
+});
 
 test("workspace tools browse, search, read, approve and undo an edit without offering a terminal", async ({ page, app }) => {
   const errors: string[] = []; page.on("pageerror", error => errors.push(error.message));

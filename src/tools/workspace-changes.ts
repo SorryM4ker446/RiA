@@ -1,0 +1,45 @@
+import { jsonSchema, zodSchema } from "ai";
+import { t } from "@/lib/locale";
+import { applyBatchEdit, batchEditInput, bindBatchEdit, modelBatchEdit } from "@/lib/project-files/batch-edit";
+import { applyOrganize, bindOrganize, modelOrganize, organizeInput } from "@/lib/project-files/organize";
+import { projectDiffInput, readProjectDiff } from "@/lib/project-files/project-diff";
+import type { ProjectChangeResult } from "@/lib/project-files/changes";
+import type { z } from "zod";
+import { approvalGate } from "./approval";
+import type { ToolDescriptor } from "./types";
+
+export const readProjectDiffTool: ToolDescriptor<z.infer<typeof projectDiffInput>, Awaited<ReturnType<typeof readProjectDiff>>> = {
+  id: "readProjectDiff", displayName: t("tools.readProjectDiff.name"), description: t("tools.readProjectDiff.description"),
+  modelDescription: "Review changes in the current authorized workspace. For workspace scope, see Git's HEAD tree and index versus the working files, with staged, unstaged and untracked entries. Specify a file path to review its diffs. Workspace results include user changes; do not attribute them to RiA. Run scope reports only recorded tool writes in this conversation, defaults to the current run and works without Git. A missing or unchecked result is not evidence of no changes. This tool only reads.",
+  modeSupport: ["chat"], surface: { category: "workspace", user: null, template: { follows: "readProjectFile" } },
+  inputSchema: projectDiffInput,
+  execute: ({ input, chatId, runId, signal, verifyWorkspaceTarget }) => readProjectDiff(input, { chatId, runId, signal, verifyWorkspaceTarget }),
+};
+
+export const editProjectFilesTool: ToolDescriptor<z.infer<typeof batchEditInput>, ProjectChangeResult> = {
+  id: "editProjectFiles", displayName: t("tools.editProjectFiles.name"), description: t("tools.editProjectFiles.description"),
+  modelDescription: "Preview and apply one related change across 2 to 8 UTF-8 files in the current workspace, such as code and its test. Supply the same exact replacements, read hashes, and directory instructions versions as editProjectFile. All targets are checked before any write. Writes proceed in the given order and are tracked individually. After a conflict, cancel or uncertain item, inspect the results and the current file versions before proposing another edit. Never repeat a written item. The conversation approval rule applies.",
+  ...approvalGate("edit"),
+  modeSupport: ["chat"], surface: { category: "workspace", user: null, template: { follows: "editProjectFile" } },
+  inputSchema: batchEditInput,
+  modelInputSchema: jsonSchema(() => zodSchema(modelBatchEdit).jsonSchema, { validate: async raw => {
+    const parsed = batchEditInput.safeParse(raw);
+    return parsed.success ? { success: true, value: await bindBatchEdit(parsed.data) } : { success: false, error: parsed.error };
+  } }),
+  execute: ({ input, ...owner }) => applyBatchEdit(input, owner, owner.signal),
+};
+
+export const organizeProjectFileTool: ToolDescriptor<z.infer<typeof organizeInput>, ProjectChangeResult> = {
+  id: "organizeProjectFile", displayName: t("tools.organizeProjectFile.name"), description: t("tools.organizeProjectFile.description"),
+  modelDescription: "Create one directory or copy, rename, move or recoverably delete one regular file in the current workspace. The conversation's approval rule for terminal operations also governs this tool. The parent must exist. A destination must be absent; choose a different name for a conflict. Rename stays in the same directory. Move verifies the copied file before deleting the original. Use the applicable AGENTS.md versions from a directory listing. After any incomplete outcome check the remaining files before proposing the next action. Do not bypass a refusal with the terminal.",
+  modeSupport: ["chat"], surface: { category: "workspace", user: null, template: "selectable" },
+  ...approvalGate("command"),
+  reviewAction: input => ({ kind: "organize", operation: input.operation, cwd: input.binding?.cwd ?? "",
+    path: input.binding?.path ?? input.path, destination: input.binding?.destination ?? input.destination }),
+  inputSchema: organizeInput,
+  modelInputSchema: jsonSchema(() => zodSchema(modelOrganize).jsonSchema, { validate: async raw => {
+    const parsed = organizeInput.safeParse(raw);
+    return parsed.success ? { success: true, value: await bindOrganize(parsed.data) } : { success: false, error: parsed.error };
+  } }),
+  execute: ({ input, ...owner }) => applyOrganize(input, owner, owner.signal),
+};

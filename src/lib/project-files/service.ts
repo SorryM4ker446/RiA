@@ -52,6 +52,7 @@ export const projectEditBindingSchema = z.strictObject({
   beforeHash: hashSchema.nullable(), afterHash: hashSchema,
   diff: z.string(), added: z.number().int().nonnegative(), removed: z.number().int().nonnegative(), created: z.boolean(),
   instructionsVersion: hashSchema.nullable().optional(),
+  fileVersion: z.string().max(200).nullable().optional(),
   /** Set when the file no longer matches what was proposed; execution refuses. */
   stale: z.boolean().optional(),
 });
@@ -295,9 +296,11 @@ export async function bindProjectEdit(input: unknown, { preserveStale = false }:
   }
   const current: ProjectEditBinding = { grantId: grant.id, revision: grant.updatedAt.toISOString(), cwd: grant.realPath, path: plan.target.relativePath,
     beforeHash: plan.beforeHash, afterHash: plan.afterHash, diff: plan.diff, added: plan.added, removed: plan.removed, created: plan.created,
+    fileVersion: plan.target.expectedIdentity ?? null,
     ...(instructionsVersion ? { instructionsVersion } : {}) };
   const stale = previous && (previous.stale || previous.grantId !== current.grantId || previous.revision !== current.revision || previous.cwd !== current.cwd
-    || previous.path !== current.path || previous.beforeHash !== current.beforeHash || previous.afterHash !== current.afterHash);
+    || previous.path !== current.path || previous.beforeHash !== current.beforeHash || previous.afterHash !== current.afterHash
+    || (previous.fileVersion !== undefined && previous.fileVersion !== current.fileVersion));
   const binding = stale ? { ...previous, stale: true } : current;
   Object.assign(input as object, { ...parsed, binding });
   return { ...parsed, binding };
@@ -322,7 +325,9 @@ export function publishEditConflict(source: EditSource, result: Exclude<CommitRe
 }
 
 /** owner: the conversation and run the edit belongs to, so it can be undone from there. */
-export async function applyProjectEdit(input: EditProjectFileInput, signal?: AbortSignal, owner?: { chatId?: string | null; runId?: string | null; verifyWorkspaceTarget?: () => Promise<void> }) {
+export async function applyProjectEdit(input: EditProjectFileInput, signal?: AbortSignal, owner?: {
+  chatId?: string | null; runId?: string | null; verifyWorkspaceTarget?: () => Promise<void>; requireRecovery?: boolean;
+}) {
   const binding = input.binding;
   if (!binding) throw refuse("This edit was not prepared for execution; propose it again.");
   const source: EditSource = { path: binding.path, readTool: "readProjectFile" };
@@ -344,13 +349,15 @@ export async function applyProjectEdit(input: EditProjectFileInput, signal?: Abo
     await verifyInstructions();
     const plan = await planEdit(input, grant);
     if (binding.stale) throw staleEdit(binding);
-    if (plan.beforeHash !== binding.beforeHash || plan.afterHash !== binding.afterHash || plan.target.relativePath !== binding.path || plan.target.absolutePath !== target.absolutePath) {
+    if (plan.beforeHash !== binding.beforeHash || plan.afterHash !== binding.afterHash || plan.target.relativePath !== binding.path || plan.target.absolutePath !== target.absolutePath
+      || (binding.fileVersion !== undefined && binding.fileVersion !== (plan.target.expectedIdentity ?? null))) {
       throw staleEdit(binding);
     }
     signal?.throwIfAborted();
     const recorded = owner?.chatId
       ? await prepareEditCheckpoint({ chatId: owner.chatId, runId: owner.runId, grantId: grant.id, root: grant.realPath }, { path: plan.target.relativePath, before: plan.before, after: plan.after })
       : null;
+    if (owner?.requireRecovery && (!recorded || recorded.snapshotFailure)) throw new ApiError({ code: "SERVICE_UNAVAILABLE", message: t("server.projectChange.snapshotRequired") });
     const { absolutePath } = plan.target;
     const commit = await commitFile(absolutePath, plan.before ? sha256(plan.before) : null, {
       hash: sha256(plan.after),
@@ -364,18 +371,24 @@ export async function applyProjectEdit(input: EditProjectFileInput, signal?: Abo
         }
         return true;
       },
-    }, { signal, respectReadOnly: process.platform === "win32", verifyBeforePublish: async () => {
+    }, { signal, fileVersion: binding.fileVersion ?? undefined, respectReadOnly: process.platform === "win32", preserveWindowsMetadata: true,
+      verifyBeforeClaim: verifyInstructions, verifyBeforePublish: async () => {
       await owner?.verifyWorkspaceTarget?.();
       verifyGrant(await projectGrant(input.grantId));
       const current = await resolveEditTarget(input, grant, plan.target.relativePath);
       if (current.absolutePath !== absolutePath) throw editConflict(source, "target-changed", "server.editConflict.publishChanged");
-      await verifyInstructions();
+      if (posix.basename(binding.path).toLowerCase() !== "agents.md") await verifyInstructions();
     } }).catch((error: NodeJS.ErrnoException) => {
       if (["EPERM", "EBUSY", "EACCES"].includes(error.code ?? "")) throw refuse(`${source.path} is locked or read-only. Check its permissions or close programs using it.`);
       throw error;
     });
     if (commit.status !== "done") throw publishEditConflict(source, commit);
     const recovery = await recorded?.record();
+    if (owner?.requireRecovery && recovery !== "tracked") {
+      const restored = await commit.revert().catch(() => false);
+      throw new ApiError({ code: "SERVICE_UNAVAILABLE", message: t(restored ? "server.projectChange.restored" : "server.projectChange.unverified"),
+        details: { unverified: !restored } });
+    }
     await commit.finish();
     return {
       grantId: grant.id, cwd: grant.realPath, path: plan.target.relativePath, created: plan.created,

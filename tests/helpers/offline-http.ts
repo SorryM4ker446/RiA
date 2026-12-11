@@ -284,6 +284,48 @@ if (process.env.RIA_HTTP_FIXTURE === "1") {
           }
           content = results.at(-1)?.fileChanges ? "External file updated." : "External file was not updated.";
         }
+        if (prompt.includes("OFFLINE_REVIEW_WORKSPACE_WRITES")) {
+          const grantId = /GRANT_ID=([\w-]+)/.exec(prompt)?.[1];
+          const results = sinceRequest.filter(message => message.role === "tool").map(message => JSON.parse(message.content));
+          const paths = ["source.txt", "test.txt"];
+          const steps = [
+            { name: "editProjectFiles", input: { grantId, changes: paths.map(path => ({
+              path, expectedHash: createHash("sha256").update("before\n").digest("hex").slice(0, 16),
+              edits: [{ oldText: "before", newText: "after" }],
+            })) } },
+            { name: "readProjectDiff", input: { grantId, scope: "run", path: paths[0] } },
+          ];
+          const step = steps[results.length];
+          if (step) {
+            if (!body.tools?.some(tool => tool.function?.name === step.name)) throw new Error(`${step.name} was not offered to the fixture model`);
+            const call = { index: 0, id: `workspace-write-${results.length}`, type: "function", function: { name: step.name, arguments: JSON.stringify(step.input) } };
+            return `data: ${JSON.stringify({ ...base, choices: [{ index: 0, delta: { role: "assistant", tool_calls: [call] }, finish_reason: "tool_calls" }] })}\n\ndata: [DONE]\n\n`;
+          }
+          content = results[0]?.status === "done" && results[1]?.files?.[0]?.current ? "已核对两个文件的写入。" : "文件写入仍需核对。";
+        }
+        if (prompt.includes("OFFLINE_WORKSPACE_DIFF_STATUS")) {
+          const result = sinceRequest.find(message => message.role === "tool");
+          if (!result) {
+            const name = "readProjectDiff";
+            if (!body.tools?.some(tool => tool.function?.name === name)) throw new Error(`${name} was not offered to the fixture model`);
+            const grantId = /GRANT_ID=([\w-]+)/.exec(prompt)?.[1];
+            const call = { index: 0, id: "workspace-diff-status", type: "function", function: { name, arguments: JSON.stringify({ grantId, scope: "workspace" }) } };
+            return `data: ${JSON.stringify({ ...base, choices: [{ index: 0, delta: { role: "assistant", tool_calls: [call] }, finish_reason: "tool_calls" }] })}\n\ndata: [DONE]\n\n`;
+          }
+          content = "已审阅工作区。";
+        }
+        if (prompt.includes("OFFLINE_ORGANIZE_WORKSPACE_FILE")) {
+          const result = sinceRequest.find(message => message.role === "tool");
+          if (!result) {
+            const name = "organizeProjectFile";
+            if (!body.tools?.some(tool => tool.function?.name === name)) throw new Error(`${name} was not offered to the fixture model`);
+            const grantId = /GRANT_ID=([\w-]+)/.exec(prompt)?.[1];
+            const args = { grantId, operation: "rename", path: "source.txt", destination: "renamed.txt" };
+            const call = { index: 0, id: "workspace-rename", type: "function", function: { name, arguments: JSON.stringify(args) } };
+            return `data: ${JSON.stringify({ ...base, choices: [{ index: 0, delta: { role: "assistant", tool_calls: [call] }, finish_reason: "tool_calls" }] })}\n\ndata: [DONE]\n\n`;
+          }
+          content = JSON.parse(result.content)?.status === "done" ? "已完成改名。" : "需检查改名结果。";
+        }
         if (prompt.includes("OFFLINE_PROJECT_BROWSE")) {
           if (body.tools?.some(tool => tool.function?.name === "runTerminalCommand")) throw new Error("The workspace file template offered a terminal command");
           const grantId = /GRANT_ID=([\w-]+)/.exec(prompt)?.[1];

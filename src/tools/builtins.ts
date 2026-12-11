@@ -32,6 +32,7 @@ import { activeSkillPackages } from "@/lib/plugins/store";
 import { db } from "@/db";
 import { checkTerminalCommandTool, readTerminalLogTool, stopTerminalCommandTool, terminalTool } from "./terminal";
 import { editProjectFileTool, listProjectDirectoryTool, readProjectFileTool, searchProjectFilesTool } from "./project-files";
+import { editProjectFilesTool, organizeProjectFileTool, readProjectDiffTool } from "./workspace-changes";
 import { editExternalProjectFileTool, findExternalProjectFilesTool, readExternalProjectFileTool } from "./external-project-files";
 import { EXTERNAL_FILE_DISCOVERY, TERMINAL_COMPANION_TOOLS } from "./terminal-companions";
 import { terminalRuntimeAllowed } from "@/lib/terminal/schema";
@@ -85,6 +86,9 @@ const TOOL_CATALOG: Record<string, AnyToolDescriptor> = {
   listProjectDirectory: listProjectDirectoryTool,
   searchProjectFiles: searchProjectFilesTool,
   editProjectFile: editProjectFileTool,
+  readProjectDiff: readProjectDiffTool,
+  editProjectFiles: editProjectFilesTool,
+  organizeProjectFile: organizeProjectFileTool,
   readExternalProjectFile: readExternalProjectFileTool,
   findExternalProjectFiles: findExternalProjectFilesTool,
   editExternalProjectFile: editExternalProjectFileTool,

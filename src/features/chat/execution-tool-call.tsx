@@ -11,6 +11,7 @@ import { DiffText } from "./diff-text";
 import { formatToolState, safeJson } from "./page-utils";
 import { executionGuidance } from "@/lib/execution-messages";
 import type { ExecutionCall } from "./execution-calls";
+import { ProjectChangeResult, ProjectDiffResult } from "./project-change-result";
 
 type SubagentOutput = { title?: unknown; status?: unknown; report?: unknown; error?: unknown; notRun?: Array<{ tool?: unknown; reason?: unknown }> };
 
@@ -37,9 +38,14 @@ export function ExecutionToolCall({ call, isLatest, waiting, onReviewApproval, n
   useLocale();
   const { part, step } = call;
   const terminal = part?.type === "tool-runTerminalCommand";
+  const toolId = part?.type.replace(/^tool-/, "") ?? step?.toolName;
+  const batch = toolId === "editProjectFiles";
+  const organize = toolId === "organizeProjectFile";
+  const projectDiff = toolId === "readProjectDiff";
+  const changeOutput = batch || organize ? (part?.state === "output-available" ? part.output : step?.output) : null;
   // Edits show the diff that was approved or written rather than their raw arguments.
-  const editSource = part?.type === "tool-editProjectFile" || part?.type === "tool-editExternalProjectFile"
-    ? (part.state === "output-available" ? part.output : (part.input as { binding?: unknown } | undefined)?.binding) as { cwd?: unknown; path?: unknown; diff?: unknown } | undefined : undefined;
+  const editSource = part && (part.type === "tool-editProjectFile" || part.type === "tool-editExternalProjectFile" || batch)
+    ? (part.state === "output-available" && !batch ? part.output : (part.input as { binding?: unknown } | undefined)?.binding) as { cwd?: unknown; path?: unknown; diff?: unknown } | undefined : undefined;
   const edit = typeof editSource?.diff === "string" ? { path: String(editSource.path ?? ""), diff: editSource.diff } : null;
   const fileRead = part?.type === "tool-readProjectFile" && part.state === "output-available"
     ? part.output as { path?: unknown; workspaceFolder?: { path?: unknown } } | undefined : undefined;
@@ -73,7 +79,7 @@ export function ExecutionToolCall({ call, isLatest, waiting, onReviewApproval, n
   const subagent = part?.type === "tool-runSubagent";
   const subagentTitle = subagent && part?.input && typeof part.input === "object" && typeof (part.input as { title?: unknown }).title === "string" ? (part.input as { title: string }).title : "";
   // A step recorded without its message part (a sub-agent's own call) still reads by the tool's name.
-  const builtinName = (t(`tools.${toolName}.displayName` as Parameters<typeof t>[0]) as string | undefined) ?? toolName;
+  const builtinName = t(`tools.${toolName}.displayName` as Parameters<typeof t>[0]) ?? t(`tools.${toolName}.name` as Parameters<typeof t>[0]) ?? toolName;
   const name = subagentTitle ? tf("ui.chat.subagent.name", { title: subagentTitle })
     : localizeMessage(part?.title ?? (toolName === "runTerminalCommand" ? t("ui.chat.approval-dock.runTerminalCommand") : part ? toolName : builtinName));
 
@@ -84,6 +90,7 @@ export function ExecutionToolCall({ call, isLatest, waiting, onReviewApproval, n
       setExpanded(current => !(current ?? defaultExpanded));
     }}><ChevronRight aria-hidden="true" /><span className="min-w-0 truncate">{tf("chat.messages.toolDetails", { name, state, extra: "" })}</span></summary>
     <div className="flex min-w-0 flex-col gap-2 py-2">
+      {changeOutput ? <ProjectChangeResult output={changeOutput} /> : null}
       {part ? <>
         {autoReview ? <p className="text-[11px] text-muted-foreground">{autoReview.decision === "allow"
           ? tf("ui.chat.execution-tool-call.autoReviewAllowed", { reason: autoReview.reason })
@@ -101,12 +108,13 @@ export function ExecutionToolCall({ call, isLatest, waiting, onReviewApproval, n
         </div> : null}
         {pendingApproval ? <Button disabled={!isLatest || !!stoppedStep} onClick={onReviewApproval} size="sm" type="button" variant="outline" className="w-fit">{t("ui.chat.execution-turn-details.returnToChatToApprove")}</Button> : null}
         {subagent && part.state === "output-available" && part.output && typeof part.output === "object" ? <SubagentResult output={part.output as SubagentOutput} /> : null}
-        {!terminal && !edit && !subagent && part.state === "output-available" && part.output !== undefined ? <div className="flex min-w-0 flex-col gap-1">
+        {!terminal && !edit && !subagent && !changeOutput && part.state === "output-available" && part.output !== undefined ? <div className="flex min-w-0 flex-col gap-1">
           <p className="text-[11px] text-muted-foreground">{t("ui.chat.execution-turn-details.executionResult")}</p>
           {typeof referencePath === "string" && typeof fileRead?.path === "string" ? <p className="break-all text-[11px] text-muted-foreground">
             {tf("ui.chat.workspace.fileSource", { folder: referencePath, file: fileRead.path })}
           </p> : null}
-          <pre className="execution-code chat-list-scroll">{safeJson(part.output)}</pre>
+          {projectDiff ? <ProjectDiffResult output={part.output} />
+            : <pre className="execution-code chat-list-scroll">{safeJson(part.output)}</pre>}
         </div> : null}
         {part.state === "output-error" && part.errorText ? <p className="break-words leading-5 text-destructive">{readToolError(part.errorText)}</p> : null}
       </> : <>

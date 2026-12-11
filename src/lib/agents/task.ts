@@ -11,6 +11,7 @@ import { modelRefKey, type ModelRef } from "@/lib/models/preferences-schema";
 import { usageCost } from "@/lib/models/usage";
 import { activeToolIds } from "@/tools/deferred";
 import { createChatToolSet, summarizeForRecord } from "@/tools/execution";
+import { TERMINAL_FOLDER_TOOLS } from "@/tools/terminal-companions";
 import { createLocalFileImages } from "@/lib/project-files/content";
 import { prepareStepImages } from "@/lib/chat/step-images";
 import { conversationWorkspace, requireConversationWorkspace } from "@/lib/local-files/workspace";
@@ -90,7 +91,7 @@ export async function runTaskAgent(params: {
   // The offered set keeps its on-demand plan (activeToolIds reads it); the wrapped set has the same names.
   const definitions = await Promise.all(Object.entries(tools).map(async ([name, tool]) => ({ type: "function", name, description: tool.description, inputSchema: tool.inputSchema ? await asSchema(tool.inputSchema).jsonSchema : {} })));
 
-  const workspace = offered.readProjectFile || offered.editProjectFile || offered.runTerminalCommand ? await conversationWorkspace(params.chatId) : null;
+  const workspace = Object.keys(offered).some(id => TERMINAL_FOLDER_TOOLS.has(id)) ? await conversationWorkspace(params.chatId) : null;
   const project = await readProjectInstructions(workspace);
   if (project?.status === "too-large") return { status: "failed", report: "", notRun, toolCalls: 0, error: "The workspace AGENTS.md exceeds the file-read limit." };
   const system = instructions(new Date()) + (project?.status === "loaded" ? project.prompt : "");

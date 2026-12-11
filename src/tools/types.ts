@@ -20,6 +20,7 @@ type ToolExecutionContext<Input> = {
   chatId?: string | null;
   /** Recheck the current conversation's folder access just before a local write or process launch. */
   verifyWorkspaceTarget?: () => Promise<void>;
+  recordProgress?: (output: unknown) => Promise<void>;
   imageScope?: ConversationImageScope;
   localFileImages?: LocalFileImages;
   localImageId?: string;

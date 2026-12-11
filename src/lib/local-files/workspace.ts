@@ -92,5 +92,6 @@ export function formatWorkspaceContext(workspace: ConversationWorkspace | null, 
     "Work only in this folder and use its grantId for folder tools. The user may switch workspaces between turns: earlier tool calls, paths and results in other folders are history, not the current workspace.",
     "For a file outside this folder, use findExternalProjectFiles when only a name or location was given, then readExternalProjectFile to ask for access.",
     APPROVAL_RULE_CONTEXT[workspace.approvalRule],
+    "When available, editProjectFiles follows the same rule as editProjectFile, and organizeProjectFile follows the same rule as runTerminalCommand.",
   ].join("\n");
 }

@@ -1,5 +1,5 @@
 import assert from "node:assert/strict";
-import { mkdtempSync, realpathSync, rmSync } from "node:fs";
+import { existsSync, mkdtempSync, realpathSync, rmSync } from "node:fs";
 import { tmpdir } from "node:os";
 import path from "node:path";
 import { after, beforeEach, test, type TestContext } from "node:test";
@@ -14,6 +14,7 @@ const { db } = await import("@/db");
 const { reviewAction, toolsRead, turnActions, userWords } = await import("@/lib/approvals/auto-review");
 const { createGrant, listGrants, revokeGrant } = await import("@/lib/local-files/grants");
 const { createChatToolSet } = await import("@/tools/catalog");
+const { bindOrganize } = await import("@/lib/project-files/organize");
 const { REQUEST_CONTEXT_HEADER } = await import("@/lib/chat/model-context");
 
 const roots: string[] = [];
@@ -224,4 +225,31 @@ test("under auto even a terminal read is reviewed; bounded file reads and other 
   const unavailableReview = { grantId: grant.id, command: "Get-ChildItem -Directory" };
   assert.equal(await needsApproval(unavailableReview, { messages: conversation }), true);
   assert.equal((unavailableReview as { autoReview?: { decision: string } }).autoReview?.decision, "ask");
+});
+
+test("auto reviews the bound folder operation before it can execute", async t => {
+  const root = realpathSync.native(mkdtempSync(path.join(tmpdir(), "ria-auto-review-"))); roots.push(root);
+  const grant = await createGrant({ path: root });
+  const chat = await db.chat.create({ data: { title: "Organize files", workspaceGrantId: grant.id, approvalRule: "auto" } });
+  const run = await db.agentRun.create({ data: { chatId: chat.id, goal: "Create a reports directory" } });
+  const tools = await createChatToolSet({ toolIds: ["organizeProjectFile"], chatId: chat.id, modelRef: CHAT_MODEL_REF, runId: run.id });
+  const needsApproval = tools.organizeProjectFile.needsApproval as Approval;
+  const prompts: string[] = [];
+  let decision = "ask";
+  t.mock.method(languageModel, "doGenerate", async (options: { prompt: unknown }) => {
+    prompts.push(JSON.stringify(options.prompt));
+    return reply(verdicts({ decision, reason: "Check the requested directory." }));
+  });
+  const unrelated = await bindOrganize({ grantId: grant.id, operation: "mkdir", path: "unrelated" });
+  assert.equal(await needsApproval(unrelated, { messages: conversation }), true);
+  assert.equal(unrelated.autoReview?.decision, "ask");
+  assert.equal(existsSync(path.join(root, "unrelated")), false);
+
+  decision = "allow";
+  const requested = await bindOrganize({ grantId: grant.id, operation: "mkdir", path: path.join(root, "reports") });
+  assert.equal(await needsApproval(requested, { messages: [{ role: "user", content: "Create a reports directory in this workspace." }] }), false);
+  assert.equal(requested.autoReview?.decision, "allow");
+  assert.match(prompts[1], /kind.*organize.*operation.*mkdir.*path.*reports/);
+  await tools.organizeProjectFile.execute!(requested, { toolCallId: "mkdir-reports", messages: [] });
+  assert.equal(existsSync(path.join(root, "reports")), true);
 });

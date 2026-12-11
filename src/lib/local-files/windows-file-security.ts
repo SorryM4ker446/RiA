@@ -78,15 +78,18 @@ function Write-IntegrityLabel([string]$file, [string]$label) {
 $sections = [Security.AccessControl.AccessControlSections]'Access,Owner,Group'
 function Read-Metadata($file) {
   $streams = @(Get-Item -LiteralPath $file -Stream '*' | Where-Object { $_.Stream -ne ':$DATA' } | ForEach-Object { $_.Stream })
+  $access = [IO.File]::GetAccessControl($file, $sections).GetSecurityDescriptorSddlForm($sections)
   return @{
-    access = [IO.File]::GetAccessControl($file, $sections).GetSecurityDescriptorSddlForm($sections)
+    access = $access
+    rules = Access-Rules $access
     label = Read-IntegrityLabel $file
     streams = $streams
   }
 }
 `;
 
-export type WindowsFileMetadata = { access: string; label: string; streams: string[] };
+type WindowsFileSecurity = { rules: string; label: string };
+export type WindowsFileMetadata = WindowsFileSecurity & { access: string; streams: string[] };
 
 const preserveScript = String.raw`
 # SetAccessControl can mark an existing file DACL as auto-inherited.
@@ -97,19 +100,23 @@ function Access-Rules($sddl) {
   $descriptor.SetFlags($descriptor.ControlFlags -band (-bnot $autoInherited))
   return $descriptor.GetSddlForm($sections)
 }
-function Copy-FileSecurity([string[]]$paths) {
+function Apply-FileSecurity([string]$file, $security) {
 $sidType = [Security.Principal.SecurityIdentifier]
-$source = [IO.File]::GetAccessControl($paths[0], $sections)
-$target = [IO.File]::GetAccessControl($paths[1], $sections)
+$source = [Security.AccessControl.RawSecurityDescriptor]::new($security.rules)
+$target = [IO.File]::GetAccessControl($file, $sections)
+if ((Read-IntegrityLabel $file) -cne $security.label) { Write-IntegrityLabel $file $security.label }
+$target.SetSecurityDescriptorSddlForm($security.rules, [Security.AccessControl.AccessControlSections]::Access)
+if ($target.GetOwner($sidType) -ne $source.Owner) { $target.SetOwner($source.Owner) }
+if ($target.GetGroup($sidType) -ne $source.Group) { $target.SetGroup($source.Group) }
+[IO.File]::SetAccessControl($file, $target)
+$after = Read-Metadata $file
+if ($after.rules -cne $security.rules -or $after.label -cne $security.label) { throw 'File permissions differ' }
+return $after
+}
+function Copy-FileSecurity([string[]]$paths) {
 $before = Read-Metadata $paths[0]
-if ((Read-IntegrityLabel $paths[1]) -cne $before.label) { Write-IntegrityLabel $paths[1] $before.label }
-$target.SetSecurityDescriptorSddlForm($before.access, [Security.AccessControl.AccessControlSections]::Access)
-if ($target.GetOwner($sidType) -ne $source.GetOwner($sidType)) { $target.SetOwner($source.GetOwner($sidType)) }
-if ($target.GetGroup($sidType) -ne $source.GetGroup($sidType)) { $target.SetGroup($source.GetGroup($sidType)) }
-[IO.File]::SetAccessControl($paths[1], $target)
-$after = Read-Metadata $paths[1]
-if ((Access-Rules $after.access) -cne (Access-Rules $before.access) -or $after.label -cne $before.label -or
-    [IO.File]::GetAccessControl($paths[0], $sections).GetSecurityDescriptorSddlForm($sections) -cne $before.access -or
+$after = Apply-FileSecurity $paths[1] $before
+if ([IO.File]::GetAccessControl($paths[0], $sections).GetSecurityDescriptorSddlForm($sections) -cne $before.access -or
     (Read-IntegrityLabel $paths[0]) -cne $before.label) {
   throw 'File permissions differ'
 }
@@ -137,6 +144,7 @@ while ($null -ne ($line = [Console]::ReadLine())) {
       'stage' { New-PrivateDirectory $paths[0] }
       'read' { Read-Metadata $paths[0] }
       'preserve' { Copy-FileSecurity $paths }
+      'apply' { Apply-FileSecurity $paths[0] $request.security }
       'move' { [IO.File]::Move($paths[0], $paths[1]) }
       default { throw 'Unknown file security operation' }
     }
@@ -147,7 +155,7 @@ while ($null -ne ($line = [Console]::ReadLine())) {
 `;
 
 class FileSecurityTimeout extends Error {}
-type FileSecurityOperation = "stage" | "read" | "preserve" | "move";
+type FileSecurityOperation = "stage" | "read" | "preserve" | "apply" | "move";
 const MAX_REPLY_BYTES = 1024 * 1024;
 
 function readWithin(lines: AsyncIterator<string>, milliseconds: number, phase: string) {
@@ -205,14 +213,14 @@ function launchWorker() {
 
   return {
     isStopped: () => stopping,
-    async request(operation: FileSecurityOperation, paths: string[]) {
+    async request(operation: FileSecurityOperation, paths: string[], security?: WindowsFileSecurity) {
       clearTimeout(idleTimer);
       child.ref();
       for (const pipe of pipes) pipe.ref();
       try {
         await ready;
         replyBytes = 0;
-        child.stdin.write(JSON.stringify({ operation, paths: paths.map(file => path.toNamespacedPath(file)) }) + "\n");
+        child.stdin.write(JSON.stringify({ operation, paths: paths.map(file => path.toNamespacedPath(file)), security }) + "\n");
         const line = await readWithin(lines, 5_000, operation);
         if (failure) throw failure;
         return JSON.parse(line) as { ok: true; result: unknown } | { ok: false; error: string };
@@ -233,12 +241,12 @@ function launchWorker() {
 let worker: ReturnType<typeof launchWorker> | undefined;
 let previousRequest: Promise<unknown> = Promise.resolve();
 
-async function run<T>(operation: FileSecurityOperation, paths: string[]): Promise<T> {
+async function run<T>(operation: FileSecurityOperation, paths: string[], security?: WindowsFileSecurity): Promise<T> {
   // Each request owns the reply pipe until it finishes. The deadline starts
   // after the helper is ready and after earlier work has left the pipe.
   const result = previousRequest.then(async () => {
     if (!worker || worker.isStopped()) worker = launchWorker();
-    const reply = await worker.request(operation, paths);
+    const reply = await worker.request(operation, paths, security);
     if (reply.ok === false) throw new Error(reply.error);
     return reply.result as T;
   });
@@ -264,6 +272,10 @@ export function readWindowsFileMetadata(absolute: string) {
 /** Verify that the staged file has the original's owner, group, access rules and integrity label. */
 export function preserveWindowsFileSecurity(original: string, replacement: string) {
   return run<{ original: WindowsFileMetadata; replacement: WindowsFileMetadata }>("preserve", [original, replacement]);
+}
+
+export function restoreWindowsFileSecurity(absolute: string, security: WindowsFileSecurity) {
+  return run<WindowsFileMetadata>("apply", [absolute], security);
 }
 
 /** A same-directory move can publish a file without recreating its permissions. */

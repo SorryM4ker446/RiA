@@ -25,6 +25,8 @@ import { createStepContext, withoutToolRecords, type PartialHistory } from "./st
 import { restartEvidenceWorkspace, type RestartEvidence } from "./restart-evidence";
 import { verifyExternalFileApproval } from "@/lib/project-files/external";
 import { verifyProjectEditApproval } from "@/lib/project-files/service";
+import { batchEditInput, verifyBatchEdit } from "@/lib/project-files/batch-edit";
+import { organizeInput, verifyOrganize } from "@/lib/project-files/organize";
 import { createLocalFileImages } from "@/lib/project-files/content";
 import { latestRecordedImages, selectPriorLocalImages } from "@/lib/project-files/image-reference";
 import { EXTERNAL_FILE_TOOLS } from "@/tools/terminal-companions";
@@ -400,12 +402,16 @@ async function openChatAnswer(params: ChatAnswer) {
       for (const part of messages.at(-1)!.parts) {
         const id = part.type.slice(5);
         const external = EXTERNAL_FILE_TOOLS.has(id);
-        if ((!external && id !== "editProjectFile") || !("state" in part) || part.state !== "approval-responded" || !part.approval?.approved) continue;
+        if ((!external && !["editProjectFile", "editProjectFiles", "organizeProjectFile"].includes(id)) || !("state" in part) || part.state !== "approval-responded" || !part.approval?.approved) continue;
         try {
           if (external) {
             if (scheduled || !tools?.[id]) throw new ApiError({ code: "FORBIDDEN", message: t("server.externalFile.unavailable") });
             await verifyExternalFileApproval(id, part.input, chat.id);
             approvedFiles.push(part.toolCallId);
+          } else if (id === "editProjectFiles") {
+            await verifyBatchEdit(batchEditInput.parse(part.input), grantId => requireConversationWorkspace(chat.id, grantId), signal);
+          } else if (id === "organizeProjectFile") {
+            await verifyOrganize(organizeInput.parse(part.input), grantId => requireConversationWorkspace(chat.id, grantId));
           } else {
             await verifyProjectEditApproval(part.input, grantId => requireConversationWorkspace(chat.id, grantId));
           }

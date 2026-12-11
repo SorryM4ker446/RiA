@@ -27,6 +27,7 @@ import { approvalReasonFor } from "@/tools/definitions/ask-user";
 import { autoReviewSchema } from "@/lib/approvals/auto-review-schema";
 import { currentTurn } from "@/lib/models/call-slots";
 import { db } from "@/db";
+import { t } from "@/lib/locale";
 
 type ExecutionOptions = { modelRef?: ModelRef; chatId?: string | null; runId?: string | null; toolCallId?: string; parentToolCallId?: string; toolIds?: string[]; compactionAllowance?: CompactionAllowance; usesMemory?: boolean; documentCollections?: string[]; signal?: AbortSignal; trigger: ToolTriggerType; resultBudgetUsed?: Map<string, number>; unattended?: boolean; scheduled?: boolean; userText?: readonly string[]; approvalReason?: string; imageScope?: ConversationImageScope; localFileImages?: LocalFileImages; preflightRefusal?: ToolApprovalRefusal };
 
@@ -62,6 +63,7 @@ export function summarizeForRecord(value: unknown): Record<string, unknown> {
 }
 
 function summarizeToolResult(toolId: string, output: unknown) {
+  if (toolId === "editProjectFiles" || toolId === "organizeProjectFile") return output;
   if (toolId === "readProjectFile" || toolId === "readExternalProjectFile") {
     const image = localImageReceiptSchema.safeParse(output).data;
     if (image) return image;
@@ -311,6 +313,11 @@ export async function executeRegisteredTool(tool: AnyToolDescriptor, input: unkn
         signal,
         chatId: options.chatId,
         verifyWorkspaceTarget,
+        ...(step && (tool.id === "editProjectFiles" || tool.id === "organizeProjectFile") ? {
+          recordProgress: async (output: unknown) => {
+            if (!(await updateStep(step.id, { output })).count) throw new ApiError({ code: "CONFLICT", message: t("server.projectChange.snapshotRequired") });
+          },
+        } : {}),
         imageScope: options.imageScope,
         localFileImages: options.localFileImages,
         localImageId: step ? `local-${step.id}` : undefined,
@@ -492,7 +499,7 @@ export async function createChatToolSet(options?: { modelRef?: ModelRef; chatId?
       turn?.notify({ state: "reviewing" });
       const review = options?.modelRef
         ? await reviewAction({
-          action, workspace: action.kind === "command" ? action.cwd : (await conversationWorkspace(chatId))?.path ?? null, modelRef: options.modelRef,
+          action, workspace: action.kind === "command" || action.kind === "organize" ? action.cwd : (await conversationWorkspace(chatId))?.path ?? null, modelRef: options.modelRef,
           messages: options.subagent ? options.subagent.userText.map(text => ({ role: "user" as const, content: text })) : options.reviewMessages?.() ?? approvalOptions?.messages ?? [],
           ...(options.reviewUserText ? { userText: options.reviewUserText } : {}),
           chatId, runId: options.runId ?? null, scheduled: options.scheduled,

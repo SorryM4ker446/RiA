@@ -348,6 +348,33 @@ tools they previously received through the terminal selection.
   applied together or not at all. A file keeps its line endings and BOM; a new
   file is written exactly as supplied. The service stages the replacement in the
   same folder, checks the version it is replacing, and leaves a newer save in place.
+- `readProjectDiff` lists staged, unstaged and untracked files for a Git repository
+  whose root and metadata are in the authorized workspace. Specify `path` for a
+  file's diff. The review uses the HEAD tree, index and on-disk bytes, without
+  running Git filters or external diff drivers. The comparison consults Git's
+  per-file line-ending attributes. Files that need unsupported conversions are
+  marked unverified. A missing Git installation, unavailable
+  repository or bounded preview is reported. The `run` scope works in ordinary
+  folders too and shows net writes with attributable, active undo records for
+  the current run or a known run in this conversation.
+- `editProjectFiles` previews related edits to two to eight files under the
+  conversation's approval rule. Each edit uses the same input as `editProjectFile`.
+  RiA checks all the targets before writing and applies them in the supplied order.
+  A conflict or interruption stops further writes. The result lists the completed,
+  skipped and uncertain items. Use the edited-files card to review and undo
+  individual writes. If the chat result was interrupted, open the execution record
+  to see the saved progress and available undo records.
+- `organizeProjectFile` creates a directory or copies, renames, moves or
+  recoverably deletes one regular file. It follows the terminal approval rule.
+  Ask and Accept edits require confirmation, Auto reviews the operation, and
+  Full access runs it directly. Parent folders must
+  already exist, and destination names must be free. Rename stays within the
+  source directory. Rename and move verify the destination copy before removing
+  the source. File recovery uses saved contents and permission metadata. On
+  Windows this includes the owner, group, access rules and integrity label.
+  Undo and redo leave a file in place if its recorded permissions changed.
+  Folder creation has no automatic undo. Windows files with named data streams
+  are declined.
 
 The diff is computed by the service from the file on disk when the model proposes
 the edit, and is what the approval card shows under **View details** with the path and

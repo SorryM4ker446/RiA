@@ -17,6 +17,7 @@ import { useToast } from "@/components/ui/toast";
 import { Card, CardContent, CardDescription, CardHeader, CardTitle } from "@/components/ui/card";
 import { cn } from "@/lib/utils/cn";
 import { collectEditedFiles, type EditedFile } from "@/lib/terminal/file-change-summary";
+import type { UndoItem } from "@/lib/checkpoints/undo";
 
 const labels = () => ({ created: t("ui.chat.edited-files.added"), modified: t("ui.chat.edited-files.modified"), deleted: t("documents.delete") } as const);
 const bytes = (size: number) => size < 1024 ? `${size} B` : size < 1024 * 1024 ? `${(size / 1024).toFixed(1)} KB` : `${(size / (1024 * 1024)).toFixed(1)} MB`;
@@ -27,11 +28,6 @@ function describe(file: EditedFile) {
   return `${bytes(file.before.bytes)} → ${bytes(file.after.bytes)}`;
 }
 
-type UndoItem = {
-  grantId: string; path: string; action: "restore" | "delete" | "recreate";
-  status: "ready" | "changed" | "not-kept" | "folder-unavailable" | "undone" | "redone" | "failed";
-  reason?: string | null; pairedWith?: string; undone?: boolean; redoable?: boolean;
-};
 type FileRef = { grantId: string; path: string };
 type UndoRequest = "status" | "preview" | "undo" | "redo-preview" | "redo";
 const refKey = (file: FileRef) => `${file.grantId}\0${file.path}`;
@@ -118,9 +114,9 @@ function UndoDialog({ open, items, loading, onCancel, onConfirm }: {
   </AlertDialog>;
 }
 
-export function EditedFiles({ parts, chatId = null, runIds = [] }: { parts: readonly unknown[]; chatId?: string | null; runIds?: string[] }) {
+export function EditedFiles({ parts, chatId = null, runIds = [], fromRecords = false }: { parts: readonly unknown[]; chatId?: string | null; runIds?: string[]; fromRecords?: boolean }) {
   useLocale();
-  const { files, complete } = collectEditedFiles(parts);
+  const { files: messageFiles, complete } = collectEditedFiles(parts);
   const toast = useToast();
   const [expanded, setExpanded] = useState(false);
   const [opening, setOpening] = useState<string | null>(null);
@@ -134,13 +130,22 @@ export function EditedFiles({ parts, chatId = null, runIds = [] }: { parts: read
   const [dialog, setDialog] = useState<{ items: UndoItem[]; loading: boolean } | null>(null);
   const cardRef = useRef<HTMLDivElement>(null);
   const runKey = runIds.join(",");
-  const canUndo = !!chatId && runIds.length > 0 && files.length > 0;
+  const canUndo = !!chatId && runIds.length > 0 && (fromRecords || messageFiles.length > 0);
+  const files = fromRecords ? [...(states?.values() ?? [])].flatMap((item): EditedFile[] => {
+    const file = item.file;
+    if (!file) return [];
+    return [{ grantId: item.grantId, path: item.path, cwd: file.cwd,
+      kind: item.action === "delete" ? "created" : item.action === "recreate" ? "deleted" : "modified",
+      before: file.beforeBytes === null ? null : { bytes: file.beforeBytes }, after: file.afterBytes === null ? null : { bytes: file.afterBytes },
+      ...(file.external ? { external: true } : {}) }];
+  }) : messageFiles;
 
   const refresh = useCallback(async () => {
     if (!chatId || !runKey) return;
     const items = await requestUndo(chatId, runKey.split(","), "status").catch(() => null);
     if (items) setStates(new Map(items.map(item => [refKey(item), item])));
-  }, [chatId, runKey]);
+    else if (fromRecords) setError(t("ui.chat.edited-files.undoFailed"));
+  }, [chatId, runKey, fromRecords]);
 
   useEffect(() => {
     const node = cardRef.current;
@@ -153,8 +158,11 @@ export function EditedFiles({ parts, chatId = null, runIds = [] }: { parts: read
     });
     observer.observe(node);
     return () => observer.disconnect();
-  }, [canUndo, refresh]);
+  }, [canUndo, refresh, files.length]);
 
+  if (fromRecords && !files.length) return states ? null : <div ref={cardRef} className="text-xs text-muted-foreground" role="status">
+    {error ? <Button variant="ghost" size="sm" onClick={() => { setError(null); void refresh(); }}>{error} · {t("ui.chat.chat-toolbar.retry")}</Button> : t("ui.chat.edited-files.undoChecking")}
+  </div>;
   if (!files.length && complete) return null;
   // Nothing confirmed changed, but the count could not be finished: a "0" would read as "nothing changed".
   if (!files.length) return <p className="edited-files-incomplete mt-5 text-xs text-muted-foreground" role="status">{t("ui.chat.edited-files.statsIncomplete")}</p>;

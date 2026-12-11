@@ -1,5 +1,6 @@
 import { lstat, mkdir, realpath, stat, writeFile } from "node:fs/promises";
 import path from "node:path";
+import { isDeepStrictEqual } from "node:util";
 import { db } from "@/db";
 import { withFileWriteLock } from "@/lib/local-files/file-writes";
 import { isSameOrInside } from "@/lib/local-files/safe-path";
@@ -10,6 +11,7 @@ import { terminalGrant } from "@/lib/terminal/runtime";
 import { filePathKey, verifyExternalCheckpointPath } from "@/lib/project-files/external-target";
 import { hasBlob, readBlob } from "./store";
 import { commitFile, sha256OfFile, type Expected, type Next } from "./commit";
+import { checkpointMetadata, matchesFileRecoveryMetadata, type FileRecoveryMetadata } from "./file-metadata";
 
 /*
  * Undoing a turn's tool edits, and redoing them. A file the tools
@@ -30,16 +32,18 @@ export type UndoStatus = "ready" | "changed" | "not-kept" | "folder-unavailable"
  * created elsewhere). undone: the file's change is currently undone; redoable:
  * that undo can be taken back.
  */
-export type UndoItem = { grantId: string; path: string; action: UndoAction; status: UndoStatus; reason?: string | null; pairedWith?: string; undone?: boolean; redoable?: boolean };
+export type UndoItem = { grantId: string; path: string; action: UndoAction; status: UndoStatus; reason?: string | null; pairedWith?: string; undone?: boolean; redoable?: boolean;
+  file?: { cwd: string; beforeBytes: number | null; afterBytes: number | null; external: boolean } };
 /** The files to undo; all of them when absent. */
 export type UndoSelection = { grantId: string; path: string }[] | undefined;
 
 type Row = Awaited<ReturnType<typeof rowsFor>>[number];
-type Group = { first: Row; last: Row; ids: string[]; origins: Map<string, Row>; continuous: boolean };
+type Group = { first: Row; last: Row; ids: string[]; origins: Map<string, Row>; continuous: boolean;
+  beforeMetadata?: FileRecoveryMetadata | null; afterMetadata?: FileRecoveryMetadata | null };
 
 /** New undos require an attributed tool write. Keep redo available for earlier undos. */
 const rowsFor = (chatId: string, runIds: string[], undone = false) => db.fileCheckpoint.findMany({
-  where: { chatId, runId: { in: runIds }, ...(undone ? { undoneAt: { not: null } } : { undoneAt: null, source: { in: ["edit", "external-edit"] } }) },
+  where: { chatId, runId: { in: runIds }, ...(undone ? { undoneAt: { not: null } } : { undoneAt: null, source: { in: ["edit", "external-edit", "organize"] } }) },
   orderBy: [{ createdAt: "asc" }, { id: "asc" }],
 });
 
@@ -51,30 +55,43 @@ function groups(rows: Row[], selection?: UndoSelection): Group[] {
   for (const row of rows) {
     const identity = filePathKey(path.join(row.root, row.path));
     const group = found.get(identity);
+    const saved = checkpointMetadata.safeParse(row.fileMetadata).data;
+    const metadataReadable = row.fileMetadata === null || saved !== undefined;
     if (group) {
+      group.continuous &&= metadataReadable;
       group.continuous &&= group.last.kind === "deleted" ? row.kind === "created" : group.last.afterHash !== null && row.beforeHash === group.last.afterHash;
+      if (saved && group.afterMetadata !== undefined) group.continuous &&= isDeepStrictEqual(group.afterMetadata, saved.before);
+      if (saved?.before && group.beforeMetadata === undefined && group.first.kind === "modified" && group.last.kind === "modified") {
+        group.beforeMetadata = saved.before;
+      }
+      if (saved || row.kind !== "modified") group.afterMetadata = saved?.after;
       group.last = row;
       group.ids.push(row.id);
       group.origins.set(keyOf(row), row);
-    } else found.set(identity, { first: row, last: row, ids: [row.id], origins: new Map([[keyOf(row), row]]), continuous: true });
+    } else found.set(identity, { first: row, last: row, ids: [row.id], origins: new Map([[keyOf(row), row]]), continuous: metadataReadable,
+      beforeMetadata: saved?.before, afterMetadata: saved?.after });
   }
   // A file the turns created and then removed again, or put back as it was, has nothing to undo.
-  return [...found.values()].filter(({ first, last, origins, continuous }) => !continuous || (!(first.kind === "created" && last.kind === "deleted")
-    && !(first.kind !== "created" && last.kind !== "deleted" && first.beforeHash && first.beforeHash === last.afterHash)
+  return [...found.values()].filter(({ first, last, continuous, beforeMetadata, afterMetadata }) => !continuous || (!(first.kind === "created" && last.kind === "deleted")
+    && !(first.kind !== "created" && last.kind !== "deleted" && first.beforeHash && first.beforeHash === last.afterHash
+      && (!beforeMetadata || !afterMetadata || isDeepStrictEqual(beforeMetadata, afterMetadata)))
     )).filter(group => !chosen || [...group.origins.keys()].some(key => chosen.has(key)));
 }
 
 /** Renames: a file the turns deleted whose content they created under another name in the same folder. */
 function pairRenames(items: UndoItem[], all: Group[]) {
-  const byKey = new Map(all.map(group => [keyOf(group.last), group]));
-  const created = all.filter(group => actionOf(group) === "delete");
+  // Managed copies and deletes are individually attributed. Equal contents do
+  // not prove that two operations in the same turn were a rename.
+  const inferred = all.filter(group => group.first.source !== "organize" && group.last.source !== "organize");
+  const byKey = new Map(inferred.map(group => [keyOf(group.last), group]));
+  const created = inferred.filter(group => actionOf(group) === "delete");
   for (const item of items) {
     const group = byKey.get(keyOf(item));
     if (!group) continue;
     const action = actionOf(group);
     const match = action === "recreate"
       ? created.find(other => other.first.grantId === group.first.grantId && !!group.first.beforeHash && other.last.afterHash === group.first.beforeHash)
-      : action === "delete" ? all.find(other => actionOf(other) === "recreate" && other.first.grantId === group.first.grantId && !!other.first.beforeHash && other.first.beforeHash === group.last.afterHash)
+      : action === "delete" ? inferred.find(other => actionOf(other) === "recreate" && other.first.grantId === group.first.grantId && !!other.first.beforeHash && other.first.beforeHash === group.last.afterHash)
       : undefined;
     if (match) item.pairedWith = match.last.path;
   }
@@ -127,11 +144,15 @@ async function check(group: Group, roots: Map<string, string | null>): Promise<C
   const place = await groupPlace(group, roots);
   if (!place) return { ...base, status: "folder-unavailable" };
   // Still exactly as the last change left it?
-  const asLeft = last.kind === "deleted" ? !place.exists : !!last.afterHash && place.exists && await sha256OfFile(place.absolute).catch(() => null) === last.afterHash;
+  const asLeft = last.kind === "deleted" ? !place.exists : place.exists && await matchesFile(place.absolute, last.afterHash, group.afterMetadata);
   return { ...base, absolute: place.absolute, status: asLeft ? "ready" : "changed" };
 }
 
 const view = ({ group: _group, absolute: _absolute, ...item }: Checked): UndoItem => item;
+
+async function matchesFile(absolute: string, hash: string | null, metadata?: FileRecoveryMetadata | null) {
+  return !!hash && await sha256OfFile(absolute).catch(() => null) === hash && (!metadata || await matchesFileRecoveryMetadata(absolute, metadata));
+}
 
 /** Whether an undone change can be redone: the content the undo replaced is kept, or there was none (the change was a deletion). */
 const redoable = async (group: Group) => group.last.kind === "deleted" || (!!group.last.afterHash && await hasBlob(group.last.afterHash));
@@ -144,7 +165,7 @@ async function checkRedo(group: Group, roots: Map<string, string | null>): Promi
   if (!await redoable(group)) return { ...base, status: "not-kept", reason: "expired", redoable: false };
   const place = await groupPlace(group, roots);
   if (!place) return { ...base, status: "folder-unavailable", redoable: false };
-  const asUndone = first.kind === "created" ? !place.exists : place.exists && await sha256OfFile(place.absolute).catch(() => null) === first.beforeHash;
+  const asUndone = first.kind === "created" ? !place.exists : place.exists && await matchesFile(place.absolute, first.beforeHash, group.beforeMetadata);
   return { ...base, absolute: place.absolute, status: asUndone ? "ready" : "changed", redoable: asUndone };
 }
 
@@ -159,14 +180,19 @@ export async function undoStates(chatId: string, runIds: string[]): Promise<Undo
   const undone = groups(await rowsFor(chatId, runIds, true));
   const items: UndoItem[] = active.flatMap(group => {
     const kept = group.first.kind === "created" || (group.first.restorable && !!group.first.beforeHash);
-    return [...group.origins.values()].map(({ grantId, path }) => ({ grantId, path, action: actionOf(group),
+    return [...group.origins.values()].map(row => ({ grantId: row.grantId, path: row.path, action: actionOf(group), file: fileDetails(group, row),
       status: !group.continuous ? "changed" : kept ? "ready" : "not-kept", ...(kept ? {} : { reason: group.first.reason }) }));
   });
   for (const group of undone) {
     const canRedo = await redoable(group);
-    for (const { grantId, path } of group.origins.values()) items.push({ grantId, path, action: actionOf(group), status: "undone", undone: true, redoable: canRedo });
+    for (const row of group.origins.values()) items.push({ grantId: row.grantId, path: row.path, action: actionOf(group), file: fileDetails(group, row), status: "undone", undone: true, redoable: canRedo });
   }
   return pairRenames(items, [...active, ...undone]);
+}
+
+function fileDetails({ first, last }: Group, row: Row) {
+  return { cwd: row.root, beforeBytes: first.kind === "created" ? null : first.beforeBytes ?? 0,
+    afterBytes: last.kind === "deleted" ? null : last.afterBytes ?? 0, external: row.source === "external-edit" };
 }
 
 /** What undoing the turns would do, file by file, without changing anything. */
@@ -189,8 +215,9 @@ async function prepareFolder(root: string, absolute: string) {
 }
 
 /** Content from the store, as a new file at the temporary path. */
-const fromStore = (hash: string): Next => ({
+const fromStore = (hash: string, metadata?: FileRecoveryMetadata | null): Next => ({
   hash,
+  metadata: metadata ?? undefined,
   write: async temporary => {
     const bytes = await readBlob(hash);
     if (!bytes) return false;
@@ -199,7 +226,7 @@ const fromStore = (hash: string): Next => ({
   },
 });
 
-type Step = { expected: Expected; next: Next | null; keep: boolean };
+type Step = { expected: Expected; expectedMetadata?: FileRecoveryMetadata | null; next: Next | null; keep: boolean };
 
 /**
  * Changes one file and records it, or leaves it as it is. The file is checked
@@ -214,7 +241,8 @@ async function change(root: string, item: Checked, step: Step, record: () => Pro
     if (step.next) await prepareFolder(root, absolute);
     const external = [...item.group.origins.values()].some(row => row.source === "external-edit");
     const result = await commitFile(absolute, step.expected, step.next, {
-      keep: step.keep, respectReadOnly: external, preserveWindowsMetadata: external,
+      keep: step.keep, respectReadOnly: external || !!step.expectedMetadata, preserveWindowsMetadata: true,
+      expectedMetadata: step.expectedMetadata ?? undefined,
     });
     if (result.status !== "done") return result.status;
     try { await record(); } catch (error) {
@@ -243,7 +271,8 @@ export async function applyUndo(chatId: string, runIds: string[], selection?: Un
       try {
         const outcome = await change(root, item, {
           expected: group.last.kind === "deleted" ? null : group.last.afterHash,
-          next: item.action === "delete" ? null : fromStore(group.first.beforeHash!),
+          expectedMetadata: group.afterMetadata,
+          next: item.action === "delete" ? null : fromStore(group.first.beforeHash!, group.beforeMetadata),
           keep: item.action !== "recreate",
         }, () => db.fileCheckpoint.updateMany({ where: { id: { in: group.ids }, undoneAt: null }, data: { undoneAt: new Date() } }));
         if (outcome === "changed") { results.push(view({ ...item, status: "changed" })); continue; }
@@ -285,7 +314,8 @@ export async function applyRedo(chatId: string, runIds: string[], selection?: Un
       try {
         const outcome = await change(root, item, {
           expected: group.first.kind === "created" ? null : group.first.beforeHash,
-          next: group.last.kind === "deleted" ? null : fromStore(group.last.afterHash!),
+          expectedMetadata: group.beforeMetadata,
+          next: group.last.kind === "deleted" ? null : fromStore(group.last.afterHash!, group.afterMetadata),
           keep: false,
         }, () => db.fileCheckpoint.updateMany({ where: { id: { in: group.ids }, undoneAt: { not: null } }, data: { undoneAt: null } }));
         if (outcome === "changed") { results.push(view({ ...item, status: "changed", redoable: false })); continue; }

@@ -6,6 +6,7 @@ import { AnswerSources } from "@/features/chat/answer-sources";
 import { DocumentAttachment } from "@/components/chat/document-attachment";
 import { DocumentDownload } from "@/features/document-processor/document-download";
 import { EditedFiles } from "./edited-files";
+import { ProjectChangeResult } from "./project-change-result";
 import { TaskPlan, shownPlan } from "./task-plan";
 import { Reveal } from "@/components/ui/reveal";
 import { QuestionRecords } from "./question-card";
@@ -529,6 +530,8 @@ export const MessageRow = memo(function MessageRow({
           );
         })}
         </div>
+        {toolParts.map(part => (part.type === "tool-editProjectFiles" || part.type === "tool-organizeProjectFile") && part.state === "output-available"
+          ? <ProjectChangeResult key={part.toolCallId} output={part.output} /> : null)}
         {!isUser && !pendingHere && !toolParts.some(part => part.state === "approval-requested") ? <EditedFiles parts={toolParts} chatId={chatId} runIds={readRunIds(message.metadata)} /> : null}
         {!isUser ? (
           <footer className="chat-assistant-actions mt-2 flex flex-wrap items-center gap-1" data-has-fold={fold.overflows || undefined} data-chat-copy-ignore>
