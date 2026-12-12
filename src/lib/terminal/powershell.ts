@@ -50,7 +50,20 @@ public static class RiATerminalJob {
 }
 `;
 
-export function encodedPowerShellCommand() {
+export function encodedPowerShellCommand(scriptBytes?: number) {
+  // Read exactly the UTF-8 script frame with no read-ahead. A buffered text
+  // reader could consume input intended for a native program the script starts.
+  const script = scriptBytes === undefined ? "$command = [Console]::In.ReadToEnd()" : `
+  $stream = [Console]::OpenStandardInput()
+  $bytes = New-Object byte[] ${scriptBytes}
+  $offset = 0
+  while ($offset -lt $bytes.Length) {
+    $count = $stream.Read($bytes, $offset, $bytes.Length - $offset)
+    if ($count -le 0) { throw 'Incomplete command' }
+    $offset += $count
+  }
+  $command = [Text.Encoding]::UTF8.GetString($bytes)
+  `;
   const source = Buffer.from(jobSource, "utf8").toString("base64");
   return Buffer.from(`
 $ErrorActionPreference = 'Stop'
@@ -60,7 +73,7 @@ $OutputEncoding = [Console]::OutputEncoding = New-Object System.Text.UTF8Encodin
 try {
   Add-Type -TypeDefinition ([Text.Encoding]::UTF8.GetString([Convert]::FromBase64String('${source}')))
   [RiATerminalJob]::Attach(${process.pid})
-  $command = [Console]::In.ReadToEnd()
+  ${script}
   $global:LASTEXITCODE = 0
   # Formatted here, inside the statement: left to the host, a table of objects (Select-Object Name,Length)
   # was still waiting to be written when the script exited, and the command printed nothing.

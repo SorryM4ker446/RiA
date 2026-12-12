@@ -37,6 +37,7 @@ import { createThinkingClock, thinkingRecordSchema } from "./thinking";
 import { summarizeWithInternalAgent, type CompactionAllowance } from "./task-summary";
 import { commitTurnFold, keepRestoredContext } from "./summary";
 import { storedSummary } from "./model-context";
+import { repetitionAdvice } from "./repeated-tools";
 import { prepareStepImages, stepImageStats } from "./step-images";
 import type { ConversationImageScope } from "@/lib/media/conversation-images";
 import { EMPTY_SUMMARY_STATE, foldIntoState, recordedFacts, toolCallsIn, type SummaryState } from "./compaction-state";
@@ -424,7 +425,7 @@ async function openChatAnswer(params: ChatAnswer) {
           } else if (id === "editProjectFiles") {
             await verifyBatchEdit(batchEditInput.parse(part.input), grantId => requireConversationWorkspace(chat.id, grantId), signal);
           } else if (id === "organizeProjectFile") {
-            await verifyOrganize(organizeInput.parse(part.input), grantId => requireConversationWorkspace(chat.id, grantId));
+            await verifyOrganize(organizeInput.parse(part.input), grantId => requireConversationWorkspace(chat.id, grantId), signal);
           } else {
             await verifyProjectEditApproval(part.input, grantId => requireConversationWorkspace(chat.id, grantId));
           }
@@ -463,6 +464,7 @@ async function openChatAnswer(params: ChatAnswer) {
    */
   const subagentReports: string[] = [];
   const heldReports: string[] = [];
+  let finalAnswerOnly = false;
   const result = withModelCallSource(params.callSource ?? "chat", () => streamText({
     model,
     maxRetries: 0,
@@ -473,7 +475,7 @@ async function openChatAnswer(params: ChatAnswer) {
     // The tool the user chose is the only one on offer at first, which needs no
     // provider's support for forcing a call and cannot be refused for reasoning.
     // The model may still answer without it; the turn records that when it does.
-    prepareStep: async ({ messages: stepMessages, stepNumber }) => {
+    prepareStep: async ({ messages: stepMessages, stepNumber, steps }) => {
       // The approval reviewer reads the actual conversation before app reminders are appended.
       reviewMessages = stepMessages;
       const projected = await projectStep(stepMessages);
@@ -501,7 +503,16 @@ async function openChatAnswer(params: ChatAnswer) {
       // A reminder about the checklist rides on this step only, after everything else, so the prompt before it stays as it was.
       const reminder = tools && "updatePlan" in tools ? planReminder(stepMessages) : null;
       const messages = [...prepared.messages, ...[...subagentReports, ...(reminder ? [reminder] : [])].map(text => ({ role: "user" as const, content: [{ type: "text" as const, text }] }))];
-      return { ...prepared, messages, system: activeSystem + projectPrompt, ...(stepNumber === 0 && params.chosenTool ? { activeTools: [params.chosenTool] } : activeTools ? { activeTools } : {}) };
+      const advice = repetitionAdvice(steps);
+      messages.push(...advice.messages);
+      if (advice.stop && tools) {
+        // The provider can ignore toolChoice. Remove executable entries from
+        // this turn's private registry before requesting the final answer.
+        finalAnswerOnly = true;
+        for (const id of Object.keys(tools)) delete tools[id];
+        activeTools = [];
+      }
+      return { ...prepared, messages, system: activeSystem + projectPrompt, ...(advice.stop ? { toolChoice: "none" as const } : {}), ...(stepNumber === 0 && params.chosenTool ? { activeTools: [params.chosenTool] } : activeTools ? { activeTools } : {}) };
     },
     onStepFinish: ({ usage, toolCalls, stepNumber, reasoning, providerMetadata }) => {
       stepContext.observeUsage(usage.inputTokens);
@@ -529,7 +540,7 @@ async function openChatAnswer(params: ChatAnswer) {
       : {}),
     // An explicit stop condition also replaces the SDK's default one-step cap.
     // Historical bounded runs keep their recorded ceiling; new runs have none.
-    stopWhen: [...(stepCeiling !== null ? [stepCountIs(stepCeiling)] : []), async () => !(await runStillAllowsStep(runId))],
+    stopWhen: [...(stepCeiling !== null ? [stepCountIs(stepCeiling)] : []), async () => finalAnswerOnly || !(await runStillAllowsStep(runId))],
     onError: ({ error }) => { generationFailed = true; contextLimitFailed = error instanceof ApiError && error.code === "CONTEXT_LIMIT"; },
     onFinish: async ({ model, finishReason, totalUsage, response }) => {
       if (finishReason === "error" || finishReason === "length") generationFailed = true;

@@ -211,6 +211,10 @@ model BackgroundTerminalCommand {
 /// running then was cut off with the process, and is marked interrupted.
 model SubagentRun {
   id          String   @id
+  /// Follow-ups link to a finished run without replacing its report or delivery state.
+  previousId  String?
+  /// Bound to the workspace, document collections and attended/unattended context.
+  scopeHash   String?
   chatId      String
   chat        Chat     @relation(fields: [chatId], references: [id], onDelete: Cascade)
   /// The run of the turn that started it, where its tool calls are recorded.

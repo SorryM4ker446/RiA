@@ -18,7 +18,7 @@ export const readProjectDiffTool: ToolDescriptor<z.infer<typeof projectDiffInput
 
 export const editProjectFilesTool: ToolDescriptor<z.infer<typeof batchEditInput>, ProjectChangeResult> = {
   id: "editProjectFiles", displayName: t("tools.editProjectFiles.name"), description: t("tools.editProjectFiles.description"),
-  modelDescription: "Preview and apply one related change across 2 to 8 UTF-8 or BOM-marked UTF-16 files in the current workspace, such as code and its test. Supply the same exact replacements, context patches or format option, read hashes, and directory instructions versions as editProjectFile. All targets are checked before any write. Writes proceed in the given order and are tracked individually. After a conflict, cancel or uncertain item, inspect the results and the current file versions before proposing another edit. Never repeat a written item. The conversation approval rule applies.",
+  modelDescription: "Preview and apply one related change across 2 to 8 text files or notebook cells in the current workspace, such as code and its test. Supply the same exact replacements, context patches or format option, read hashes, and directory instructions versions as editProjectFile. All targets are checked before any write. Writes proceed in the given order and are tracked individually. After a conflict, cancel or uncertain item, inspect the results and the current file versions before proposing another edit. Never repeat a written item. The conversation approval rule applies.",
   ...approvalGate("edit"),
   modeSupport: ["chat"], surface: { category: "workspace", user: null, template: { follows: "editProjectFile" } },
   inputSchema: batchEditInput,
@@ -31,11 +31,13 @@ export const editProjectFilesTool: ToolDescriptor<z.infer<typeof batchEditInput>
 
 export const organizeProjectFileTool: ToolDescriptor<z.infer<typeof organizeInput>, ProjectChangeResult> = {
   id: "organizeProjectFile", displayName: t("tools.organizeProjectFile.name"), description: t("tools.organizeProjectFile.description"),
-  modelDescription: "Create one directory or copy, rename, move or recoverably delete one regular file in the current workspace. The conversation's approval rule for terminal operations also governs this tool. The parent must exist. A destination must be absent; choose a different name for a conflict. Rename stays in the same directory. Move verifies the copied file before deleting the original. Use the applicable AGENTS.md versions from a directory listing. After any incomplete outcome check the remaining files before proposing the next action. Do not bypass a refusal with the terminal.",
+  modelDescription: "Create a directory or copy, rename, move or delete a file in the current workspace. The conversation's terminal approval rule applies. Include up to seven independent operations in additional. Use disjoint paths. Set recursive=true to act on an entire directory tree (up to 48 total entries, depth 8, 32 MiB combined; no links, protected entries or nested AGENTS.md). Undo restores files only, not empty folders or folder attributes. Parents must exist. Destinations must be absent unless the user explicitly requests overwriting an existing regular file with another file; then set overwrite=true on that operation. Rename stays in the same directory. Move verifies the copied file before deleting the original. Use the applicable AGENTS.md versions from a directory listing. After any incomplete outcome check the remaining files before proposing the next action. Do not bypass a refusal with the terminal.",
   modeSupport: ["chat"], surface: { category: "workspace", user: null, template: "selectable" },
   ...approvalGate("command"),
   reviewAction: input => ({ kind: "organize", operation: input.operation, cwd: input.binding?.cwd ?? "",
-    path: input.binding?.path ?? input.path, destination: input.binding?.destination ?? input.destination }),
+    path: input.binding?.path ?? input.path, destination: input.binding?.destination ?? input.destination,
+    entries: input.binding?.entries?.map(({ operation, path, destination, directory, replaces }) =>
+      ({ operation, path, destination, directory, overwrite: !!replaces })) }),
   inputSchema: organizeInput,
   modelInputSchema: jsonSchema(() => zodSchema(modelOrganize).jsonSchema, { validate: async raw => {
     const parsed = organizeInput.safeParse(raw);

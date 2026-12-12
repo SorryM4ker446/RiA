@@ -1,3 +1,4 @@
+import iconv from "iconv-lite";
 import { createHash } from "node:crypto";
 import { LocalFileRefused } from "@/lib/local-files/limits";
 
@@ -6,21 +7,50 @@ import { LocalFileRefused } from "@/lib/local-files/limits";
  * working copy per file, and an exact way back to the bytes on disk.
  */
 export type Eol = "lf" | "crlf" | "mixed" | "none";
-export type ProjectTextEncoding = "utf-8" | "utf-16le" | "utf-16be";
+export type ProjectTextEncoding = "utf-8" | "utf-16le" | "utf-16be" | "gbk" | "windows-1252" | "shift_jis";
 export type ProjectText = { text: string; eol: Eol; bom: boolean; encoding: ProjectTextEncoding };
 
 /** Short content version handed to the model and bound into approvals. */
 export const projectFileVersionHash = (sha256: string) => sha256.slice(0, 16);
 export const contentHash = (bytes: Uint8Array) => projectFileVersionHash(createHash("sha256").update(bytes).digest("hex"));
 
-export function decodeProjectText(bytes: Buffer): ProjectText {
-  const encoding = bytes[0] === 0xff && bytes[1] === 0xfe ? "utf-16le"
-    : bytes[0] === 0xfe && bytes[1] === 0xff ? "utf-16be" : "utf-8";
-  const bomLength = encoding !== "utf-8" ? 2 : bytes[0] === 0xef && bytes[1] === 0xbb && bytes[2] === 0xbf ? 3 : 0;
+// Infer byte order only when a consistent NUL lane accompanies several
+// printable ASCII characters. Ambiguous text needs an explicit encoding.
+function byteOrder(bytes: Buffer) {
+  if (bytes.length < 8 || bytes.length % 2) return;
+  let le = 0, be = 0;
+  const sample = Math.min(bytes.length, 8192);
+  const ascii = (v: number) => (v >= 32 && v <= 126) || v === 9 || v === 10 || v === 13;
+  for (let i = 0; i < sample; i += 2) {
+    if (!bytes[i] && ascii(bytes[i + 1])) be++;
+    if (!bytes[i + 1] && ascii(bytes[i])) le++;
+  }
+  const min = Math.max(4, sample / 5);
+  if (le >= min && !be) return "utf-16le";
+  if (be >= min && !le) return "utf-16be";
+}
+const refused = () => new LocalFileRefused("not-text", "Cannot safely round-trip this text. Check the encoding and character set.");
+const legacy = (encoding: ProjectTextEncoding) => !encoding.startsWith("utf-");
+
+function signature(bytes: Buffer) {
+  return bytes[0] === 0xff && bytes[1] === 0xfe ? "utf-16le"
+    : bytes[0] === 0xfe && bytes[1] === 0xff ? "utf-16be" : bytes[0] === 0xef && bytes[1] === 0xbb && bytes[2] === 0xbf ? "utf-8" : undefined;
+}
+
+export function decodeProjectText(bytes: Buffer, hint?: ProjectTextEncoding): ProjectText {
+  const marked = signature(bytes);
+  if (marked && hint && hint !== marked) throw refused();
+  const encoding = marked ?? hint ?? byteOrder(bytes) ?? "utf-8";
+  const bomLength = !marked ? 0 : marked === "utf-8" ? 3 : 2;
   let raw: string;
+
   // Strip exactly one BOM. A second U+FEFF belongs to the source text.
-  try { raw = new TextDecoder(encoding, { fatal: true, ignoreBOM: true }).decode(bytes.subarray(bomLength)); }
+  if (legacy(encoding)) {
+    raw = iconv.decode(bytes, encoding);
+    if (raw.includes("\uFFFD") || !iconv.encode(raw, encoding).equals(bytes)) throw refused();
+  } else try { raw = new TextDecoder(encoding, { fatal: true, ignoreBOM: true }).decode(bytes.subarray(bomLength)); }
   catch { throw new LocalFileRefused("not-text", `This file is not valid ${encoding.toUpperCase()}; use the terminal.`); }
+  if (!marked && encoding !== "utf-8" && /[\x01-\x08\x0e-\x1f\x7f]/.test(raw)) throw refused();
   if (raw.includes("\0")) throw new LocalFileRefused("not-text", "This looks like a binary file; use the terminal.");
   const crlf = (raw.match(/\r\n/g) ?? []).length;
   const lf = (raw.match(/\n/g) ?? []).length - crlf;
@@ -35,9 +65,18 @@ export const toWorking = (value: string, eol: Eol) => eol === "mixed" ? value : 
 
 export function encodeProjectText(file: ProjectText): Buffer {
   const text = file.eol === "crlf" ? file.text.replace(/\n/g, "\r\n") : file.text;
-  if (file.encoding === "utf-8") return Buffer.from(file.bom ? `\uFEFF${text}` : text, "utf8");
-  const bytes = Buffer.from(`\uFEFF${text}`, "utf16le");
-  return file.encoding === "utf-16be" ? bytes.swap16() : bytes;
+  const checked = (bytes: Buffer) => {
+    if (!file.bom && signature(bytes)) throw refused();
+    return bytes;
+  };
+  if (file.encoding === "utf-8") return checked(Buffer.from(file.bom ? `\uFEFF${text}` : text, "utf8"));
+  if (legacy(file.encoding)) {
+    const bytes = iconv.encode(text, file.encoding);
+    if (iconv.decode(bytes, file.encoding) !== text) throw refused();
+    return checked(bytes);
+  }
+  const bytes = Buffer.from(file.bom ? "\uFEFF" + text : text, "utf16le");
+  return checked(file.encoding === "utf-16be" ? bytes.swap16() : bytes);
 }
 
 export const lineCount = (text: string) => text === "" ? 0 : text.split("\n").length - (text.endsWith("\n") ? 1 : 0);

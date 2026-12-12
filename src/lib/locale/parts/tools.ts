@@ -26,7 +26,7 @@ export const toolsMessages = {
   "tools.organizeExternalProjectFile.name": "整理本地文件",
   "tools.organizeExternalProjectFile.description": "按会话命令审批规则新建、复制、改名、移动或可恢复删除一个本地文件。",
   "tools.organizeProjectFile.name": "整理项目文件",
-  "tools.organizeProjectFile.description": "按会话审批模式在工作区内创建目录、复制、改名、移动或可恢复删除文件。",
+  "tools.organizeProjectFile.description": "按会话审批规则批量整理工作区文件和目录，支持复制、移动、改名、删除和显式覆盖文件。",
   "tools.findExternalProjectFiles.description": "按用户描述的名称在常用本机目录中定位文件。",
   "tools.readExternalProjectFile.description": "读取指定的本地文本、图片或文档，内容将发送给当前模型。",
   "tools.editExternalProjectFile.description": "按会话编辑规则修改指定的本地文本文件。",

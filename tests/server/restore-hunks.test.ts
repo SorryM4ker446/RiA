@@ -40,6 +40,21 @@ test("impractical or incomplete previews fail closed even when the changes are f
   assert.equal(plan.apply([1]), "x\n" + middle + "Z");
 });
 
+test("terminal diffs support larger complete previews and paired lines without joining unterminated text", () => {
+  const plan = (current: string, baseline: string) =>
+    planTextRestore(decodeProjectText(Buffer.from(current)), decodeProjectText(Buffer.from(baseline)));
+  const large = plan(("x".repeat(60) + "\n").repeat(600), ("y".repeat(60) + "\n").repeat(600));
+  assert.ok(large.hunks[0].diff.length > 60_000);
+  assert.equal(large.hunks[0].lines?.length, 600);
+  assert.equal(plan("x\nsame\n".repeat(120), "y\nsame\n".repeat(120)).hunks.length, 120);
+  const extra = plan("here\n", "there\nthen\nlast\n");
+  assert.equal(extra.apply([extra.hunks[0].lines![2].id]).toString(), "here\nlast\n");
+  const joined = plan("here", "there\nlast\n");
+  assert.throws(() => joined.apply([joined.hunks[0].lines![1].id]), RangeError);
+  assert.equal(joined.apply([0]).toString(), "there\nlast\n");
+  assert.throws(() => plan("x".repeat(145000), "y".repeat(145000)), RangeError);
+});
+
 test("mixed line endings preserve unselected bytes and apply replacements with the original file's encoding", () => {
   const before = "手动\r\nkeep\nscript\r\nscript2\nkeep\r\nend";
   const baseline = decodeProjectText(Buffer.from("old\nkeep\r\none\ntwo\r\nthree\nkeep\nend\n"));

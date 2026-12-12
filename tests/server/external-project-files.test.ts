@@ -41,8 +41,8 @@ async function fixture(t: TestContext, initial = "\uFEFF记录\r\n状态：待�
   };
   const read = async (range: object = {}) =>
     externalReadInput.parse(await prepareExternalFileApproval(readTool, { ...request, ...range }, chatId));
-  const readForEdit = async () => {
-    const output = await readApprovedExternalFileForChat(await read(), owner);
+  const readForEdit = async (range: object = {}) => {
+    const output = await readApprovedExternalFileForChat(await read(range), owner);
     assert.ok("fileProof" in output);
     await db.agentStep.create({ data: { runId: run.id, position: 1, kind: "tool", toolName: readTool,
       state: "done", toolCallId: owner.toolCallId, output } });
@@ -204,4 +204,24 @@ test("local text requests reject missing files, sensitive paths, hard links and 
   await assert.rejects(readApprovedExternalFileForChat(await f.read(), f.owner), { reason: "not-text" });
   await link(f.file, path.join(f.root, "alias.md"));
   await assert.rejects(f.read(), { code: "FORBIDDEN" });
+});
+
+test("a legacy-encoded external read cannot authorize an implicit UTF-8 rewrite", async t => {
+  const f = await fixture(t, "abc");
+  const proof = await f.readForEdit({encoding:"windows-1252"});
+  const edit = { ...proof, edits:[{oldText:"abc",newText:"café"}] };
+  await assert.rejects(prepareExternalFileApproval(editTool,edit,f.chatId),{code:"FORBIDDEN"});
+  const bound = externalEditInput.parse(await prepareExternalFileApproval(editTool,{ ...edit,encoding:"windows-1252" },f.chatId));
+  await editApprovedExternalFile(bound,f.owner);
+  assert.deepEqual(await readFile(f.file),Buffer.from("636166e9","hex"));
+});
+
+test("the execution record retains an explicit read encoding beyond the generic summary limit", async t => {
+  const f = await fixture(t,"abc");
+  const { createChatToolSet } = await import("@/tools/execution");
+  const tools = await createChatToolSet({chatId:f.chatId,runId:f.owner.runId,toolIds:[readTool,editTool]});
+  const input = await f.read({encoding:"windows-1252"});
+  await tools[readTool].execute!(input,{toolCallId:f.owner.toolCallId,messages:[]});
+  const step = await db.agentStep.findFirstOrThrow({where:{runId:f.owner.runId,toolCallId:f.owner.toolCallId}});
+  assert.equal((step.output as {encoding?:string}).encoding,"windows-1252");
 });

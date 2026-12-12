@@ -63,6 +63,80 @@ after(async () => {
   cleanup();
 });
 
+test("interactive terminals separate the script from user lines and reject stale input", async () => {
+  const grant = await folder(), chatId = await workspaceChat(grant.id);
+  const command = win ? "[Console]::WriteLine('开始'); while ($null -ne ($answer = [Console]::ReadLine())) { [Console]::WriteLine($answer.Length) }"
+    : "printf '开始\\n'; while IFS= read -r line; do printf '%s\\n' \"$line\" | wc -c; done";
+  const input = await bindTerminalApproval({ command, interactive: true, grantId: grant.id, timeoutSeconds: 30 });
+  await assert.rejects(runTerminalCommand(input, undefined, null, { unattended: true, chatId }), { code: "FORBIDDEN" });
+  const session = await runTerminalCommand(input, undefined, null, { chatId });
+  assert.equal(session.background, true);
+  assert.equal(session.stdin?.state, "open");
+  const id = session.id;
+  const send = (revision: number, line: string | null) => sessionsRoute.PATCH(request(`/api/terminal/sessions/${id}`, "PATCH", { revision, line }), ctx(id));
+  try {
+    for (const line of ["one\ntwo", "x".repeat(4097), "\0"]) assert.equal((await send(0, line)).status, 400);
+    // Write while the shell may still be decoding the launch command.
+    const replies = await Promise.all([send(0, "answer"), send(0, "answer")]);
+    assert.deepEqual(replies.map(r => r.status).sort(), [200, 409]);
+    await eventually(() => getTerminalSession(id).stdout.includes(win ? "6" : "7"));
+    assert.equal(getTerminalSession(id).stdout.includes("开始"), true);
+    assert.equal(JSON.stringify(getTerminalSession(id)).includes('"answer"'), false);
+    await db.chat.update({ where: { id: chatId }, data: { workspaceGrantId: null } });
+    assert.equal((await send(1, "")).status, 403);
+    await db.chat.update({ where: { id: chatId }, data: { workspaceGrantId: grant.id } });
+    assert.equal((await send(1, "")).status, 200);
+    await eventually(() => getTerminalSession(id).stdin?.state === "open");
+    assert.equal((await send(2, null)).status, 200);
+    assert.equal((await send(3, "extra")).status, 409);
+    await eventually(() => !!getTerminalSession(id).finishedAt);
+    const final = getTerminalSession(id);
+    assert.equal(final.status, "completed", final.stderr);
+    assert.deepEqual(final.stdout.trim().split(/\r?\n/).map(s => s.trim()), ["开始", win ? "6" : "7", win ? "0" : "1"]);
+    assert.equal(final.stdin?.state, "closed");
+  } finally { stopTerminalSession(id); }
+});
+
+test("a waiting interactive child can be stopped and its pipe cannot be reused", async () => {
+  const grant = await folder(), chatId = await workspaceChat(grant.id);
+  writeFileSync(path.join(grant.realPath, "interactive.cjs"), "console.log('ready');process.stdin.on('data', data => console.log(data.length))");
+  const command = "node interactive.cjs";
+  const input = await bindTerminalApproval({ command, interactive: true, grantId: grant.id, timeoutSeconds: 30 });
+  const { id } = await runTerminalCommand(input, undefined, null, { chatId });
+  try {
+    await eventually(() => getTerminalSession(id).stdout.includes("ready") || !!getTerminalSession(id).finishedAt);
+    assert.match(getTerminalSession(id).stdout, /ready/, getTerminalSession(id).stderr);
+    assert.equal((await sessionsRoute.PATCH(request(`/api/terminal/sessions/${id}`, "PATCH", { revision: 0, line: "hello" }), ctx(id))).status, 200);
+    await eventually(() => getTerminalSession(id).stdout.includes("6"));
+  } finally { stopTerminalSession(id); }
+  await eventually(() => !!getTerminalSession(id).finishedAt);
+  assert.equal(getTerminalSession(id).status, "stopped");
+  assert.equal(getTerminalSession(id).stdin?.state, "closed");
+  assert.equal((await sessionsRoute.PATCH(request(`/api/terminal/sessions/${id}`, "PATCH", { revision: 0, line: "x" }), ctx(id))).status, 409);
+});
+
+test("a restarted terminal card retrieves only recorded exits and never reopens stdin", async () => {
+  const grant = await folder(), chatId = await workspaceChat(grant.id);
+  const { randomUUID } = await import("node:crypto");
+  const id = randomUUID();
+  const run = await db.agentRun.create({ data: { chatId, goal: "Interactive command" } });
+  const bound = await bindTerminalApproval({ command: echo, grantId: grant.id, interactive: true });
+  await db.backgroundTerminalCommand.create({ data: {
+    id, runId: run.id, grantId: grant.id, command: echo, grantRevision: bound.binding.revision, startedAt: new Date(),
+  } });
+  const url = `/api/terminal/sessions/${id}`;
+  assert.equal((await sessionsRoute.GET(request(url), ctx(id))).status, 404);
+  await db.backgroundTerminalCommand.update({ where: { id }, data: { result: {
+    status: "completed", exitCode: 0, stdout: "done", stderr: "", finishedAt: new Date().toISOString(), outputOmitted: false,
+  } } });
+  const { data } = await (await sessionsRoute.GET(request(url), ctx(id))).json();
+  assert.equal(data.status, "completed");
+  assert.equal(data.stdin, undefined);
+  assert.equal((await sessionsRoute.PATCH(request(url, "PATCH", { revision: 0, line: "more" }), ctx(id))).status, 404);
+  await db.chat.update({ where: { id: chatId }, data: { workspaceGrantId: null } });
+  assert.equal((await sessionsRoute.GET(request(url), ctx(id))).status, 403);
+});
+
 test("a terminal input has no time limit unless it names one, within a day", () => {
   assert.equal(terminalInputSchema.parse({ grantId: "folder", command: echo }).timeoutSeconds, undefined);
   assert.equal(terminalInputSchema.parse({ grantId: "folder", command: echo, timeoutSeconds: 1 }).timeoutSeconds, 1);

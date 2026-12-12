@@ -154,3 +154,22 @@ test("concurrent analysis is bounded and cancelled requests do not occupy later 
   }
   assert.equal((await run(input)).items[0].code, 2322);
 });
+
+test("JavaScript navigation resolves imported declarations and refreshes when types change", async t => {
+  const { root, input } = await fixture(t);
+  const pkg = path.join(root, "node_modules/lib-demo");
+  mkdirSync(pkg, { recursive: true });
+  writeFileSync(path.join(pkg, "package.json"), '{"types":"types.d.ts","main":"unsafe.js"}');
+  writeFileSync(path.join(pkg, "unsafe.js"), 'throw Error("never run package code")');
+  const types = path.join(pkg, "types.d.ts");
+  writeFileSync(types, "export declare const value: number;");
+  writeFileSync(path.join(root, "main.js"), "import { value } from 'lib-demo';\nvalue.toFixed();");
+  const target = { ...input, path: "main.js" };
+  const result = await run({ ...target, operation: "definition", line: 2, column: 2 });
+  assert.equal(result.items[0]?.path, "node_modules/lib-demo/types.d.ts");
+  assert.deepEqual((await run(target)).items, []);
+  writeFileSync(types, "export declare const value: string;");
+  const next = await run(target);
+  assert.notEqual(next.version, result.version);
+  assert.ok(next.items.some(i => i.code === 2551 && i.line === 2 && i.message?.includes("toFixed")));
+});

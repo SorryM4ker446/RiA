@@ -1,4 +1,5 @@
 "use client";
+import { z } from "zod";
 import { Reveal } from "@/components/ui/reveal";
 import { useLocale } from "@/lib/locale/client";
 
@@ -20,6 +21,11 @@ import { DiffText } from "./diff-text";
 import { QuestionCard, pendingQuestion } from "./question-card";
 import { recordedLocalImageId } from "@/lib/project-files/image-receipt";
 import { LocalImagePreview } from "./local-image-source";
+
+const organizedEntries = z.object({ entries: z.array(z.object({
+  operation: z.enum(["mkdir", "copy", "rename", "move", "delete"]), directory: z.boolean(),
+  path: z.string(), destination: z.string().optional(), replaces: z.object({ bytes: z.number() }).optional(),
+})).min(1) });
 
 type Props = Pick<ChatState, "activeChatId" | "messages" | "isPending" | "addToolApprovalResponse" | "selectedModelInfo" | "declineApprovals" | "setIsModelMenuOpen"> & { onDetails: (messageId: string) => void };
 
@@ -69,7 +75,7 @@ function ApprovalRequest({ chatId, part, count, disabled: busyElsewhere, modelCa
   const detailsId = useId();
   const busy = useRef(false);
   const approval = "approval" in part ? part.approval : undefined;
-  const input = part.input as { command?: unknown; path?: unknown; startLine?: number; lineCount?: number; startColumn?: number; operation?: string; reason?: unknown; timeoutSeconds?: unknown; runInBackground?: unknown; autoReview?: { reason?: unknown }; binding?: { workspaceId?: string | null; bytes?: number; absolutePath?: unknown; cwd?: unknown; path?: unknown; destination?: unknown; diff?: unknown; added?: unknown; removed?: unknown; stale?: unknown; contentKind?: unknown }; arguments?: unknown } | undefined;
+  const input = part.input as { command?: unknown; path?: unknown; startLine?: number; lineCount?: number; startColumn?: number; operation?: string; reason?: unknown; timeoutSeconds?: unknown; interactive?: unknown; runInBackground?: unknown; autoReview?: { reason?: unknown }; binding?: { workspaceId?: string | null; bytes?: number; absolutePath?: unknown; cwd?: unknown; path?: unknown; destination?: unknown; diff?: unknown; added?: unknown; removed?: unknown; stale?: unknown; contentKind?: unknown }; arguments?: unknown } | undefined;
   const externalPath = input?.binding?.absolutePath ?? input?.path;
   const contentKind = externalRead ? input?.binding?.contentKind : undefined;
   const standalone = input?.binding?.workspaceId === null;
@@ -82,6 +88,7 @@ function ApprovalRequest({ chatId, part, count, disabled: busyElsewhere, modelCa
     : tf("ui.chat.externalFile.sendText", { line: input.startLine, count: input.lineCount });
   // An edit is approved by the diff the server computed from the file, never by its raw arguments.
   const edit = (externalEdit || createFile || batchEdit || part.type === "tool-editProjectFile") && typeof input?.binding?.diff === "string" ? input.binding as { cwd?: unknown; path?: unknown; diff: string; added?: unknown; removed?: unknown; stale?: unknown } : null;
+  const organized = organize ? organizedEntries.safeParse(input?.binding).data : undefined;
   const fileAction = input?.operation as "create" | "mkdir" | "copy" | "rename" | "move" | "delete" | undefined;
   const entryText = typeof entry?.value === "string" ? entry.value : "";
   const command = detailsState === "unopened" ? "" : terminal && typeof input?.command === "string" ? input.command : edit ? edit.diff
@@ -101,7 +108,7 @@ function ApprovalRequest({ chatId, part, count, disabled: busyElsewhere, modelCa
     finally { busy.current = false; setSubmitting(false); }
   }
   return <Card id="chat-approval-card" role="region" aria-label={t("ui.chat.approval-dock.actionApproval")} tabIndex={-1} className="approval-card mx-auto w-full max-w-[42rem] shrink-0">
-    <CardHeader className={cn("gap-2 px-3 py-2", externalOrganize ? "flex-col items-stretch sm:flex-row sm:items-center" : "flex-row items-center")}>
+    <CardHeader className={cn("gap-2 px-3 py-2", externalOrganize || organize ? "flex-col items-stretch sm:flex-row sm:items-center" : "flex-row items-center")}>
       <div className="flex min-w-0 flex-1 flex-col gap-1">
         <div className="flex min-w-0 items-center gap-2"><Badge variant="warning">{t("ui.chat.approval-dock.pendingApproval")}</Badge><CardTitle className="min-w-0 truncate text-sm">{externalTitle ?? localizeMessage(part.title ?? (terminal ? t("ui.chat.approval-dock.runTerminalCommand") : part.type.replace(/^tool-/, "")))}</CardTitle></div>
         <CardDescription role="status" className="sr-only">{t("chat.messages.approvalPending")}</CardDescription>
@@ -124,12 +131,23 @@ function ApprovalRequest({ chatId, part, count, disabled: busyElsewhere, modelCa
           {createFile && input?.binding?.bytes === 0 ? <p className="text-xs">{t("chat.projectChanges.emptyFile")}</p> : null}
         </> : null}
         {readNotice ? <p className="break-words text-xs text-muted-foreground">{readNotice}</p> : null}
-        {terminal ? <p className="break-all text-xs text-muted-foreground" title={typeof input?.binding?.cwd === "string" ? input.binding.cwd : undefined}>{t("ui.chat.approval-dock.workingDirectory")}{typeof input?.binding?.cwd === "string" ? input.binding.cwd : t("ui.chat.approval-dock.waitingForDirectoryValidation")}{input?.runInBackground === true ? ` · ${t("ui.chat.terminal-result.background")}` : ""}{terminalLimitLabel(input?.timeoutSeconds) ? ` · ${terminalLimitLabel(input?.timeoutSeconds)}` : ""}</p> : null}
+        {terminal ? <p className="break-all text-xs text-muted-foreground" title={typeof input?.binding?.cwd === "string" ? input.binding.cwd : undefined}>{t("ui.chat.approval-dock.workingDirectory")}{typeof input?.binding?.cwd === "string" ? input.binding.cwd : t("ui.chat.approval-dock.waitingForDirectoryValidation")}{input?.interactive === true ? ` · ${t("ui.chat.terminal-result.interactive")}` : input?.runInBackground === true ? ` · ${t("ui.chat.terminal-result.background")}` : ""}{terminalLimitLabel(input?.timeoutSeconds) ? ` · ${terminalLimitLabel(input?.timeoutSeconds)}` : ""}</p> : null}
         {input?.autoReview ? <p className="text-xs text-muted-foreground">{typeof input.autoReview.reason === "string" && input.autoReview.reason.trim()
           ? tf("ui.chat.approval-dock.autoReviewAsked", { reason: input.autoReview.reason.trim() }) : t("ui.chat.approval-dock.autoReviewFailed")}</p> : null}
         {edit && !externalEdit && typeof edit.cwd === "string" ? <p className="truncate text-xs text-muted-foreground" title={edit.cwd}>{t("ui.chat.approval-dock.workingDirectory")}{edit.cwd}</p> : null}
         {edit && !batchEdit && !createFile ? <p className="truncate text-xs text-muted-foreground" title={typeof edit.path === "string" ? edit.path : undefined}>{externalEdit ? null : `${t("ui.chat.approval-dock.file")}${String(edit.path ?? "")} `}{tf("ui.chat.approval-dock.changeCounts", { added: Number(edit.added ?? 0), removed: Number(edit.removed ?? 0) })}</p> : null}
-        {organize && fileAction && ["mkdir", "copy", "rename", "move", "delete"].includes(fileAction) ? <p className="break-all text-xs">
+        {organized && (organized.entries.length > 1 || organized.entries[0].directory || organized.entries[0].replaces) ? <>
+          <ul tabIndex={0} className="chat-list-scroll max-h-36 space-y-1 overflow-y-auto rounded-md bg-muted/50 p-2 text-xs">
+            {organized.entries.map(item => <li key={item.path} className="select-text break-all">
+              <span className={cn("font-medium", (item.replaces || item.operation === "delete") && "text-destructive")}>
+                {item.directory && item.operation !== "mkdir" ? t(`chat.projectChanges.folder.${item.operation}`) : t(`chat.projectChanges.${item.operation}`)}{item.replaces ? ` · ${t("chat.projectChanges.overwrite")} (${item.replaces.bytes} B)` : ""}
+              </span>
+              {" · "}<bdi className="font-mono">{item.path}{item.directory ? "/" : ""}</bdi>
+              {item.destination ? <> → <bdi className="font-mono">{item.destination}{item.directory ? "/" : ""}</bdi></> : null}
+            </li>)}
+          </ul>
+          {organized.entries.some(item => item.directory) ? <p className="text-xs text-muted-foreground">{t("chat.projectChanges.directoryUndo")}</p> : null}
+        </> : organize && fileAction && ["mkdir", "copy", "rename", "move", "delete"].includes(fileAction) ? <p className="break-all text-xs">
           {t(`chat.projectChanges.${fileAction}`)} · {String(input?.binding?.path ?? "")}{typeof input?.binding?.destination === "string" ? ` → ${input.binding.destination}` : ""}
         </p> : null}
         {organize && typeof input?.binding?.cwd === "string" ? <p className="truncate text-xs text-muted-foreground" title={input.binding.cwd}>{input.binding.cwd}</p> : null}

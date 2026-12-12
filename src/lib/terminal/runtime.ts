@@ -7,15 +7,16 @@ import { stripVTControlCharacters } from "node:util";
 import { db } from "@/db";
 import { resolveGrant, resolveProjectDirectory } from "@/lib/local-files/safe-path";
 import { readScopedProjectInstructions } from "@/lib/local-files/project-instructions";
+import { requireConversationWorkspace } from "@/lib/local-files/workspace";
 import { LocalFileRefused } from "@/lib/local-files/limits";
 import { ApiError } from "@/lib/server/api-error";
 import { t, tf } from "@/lib/locale";
 import { encodedPowerShellCommand } from "./powershell";
 import { captureFileSnapshot, compareFileSnapshots } from "./file-changes";
 import { findTerminalOutput, openTerminalLog, type TerminalLogWriter } from "./logs";
-import { registerBackgroundCommand, recordBackgroundCommandResult } from "./background-records";
+import { registerBackgroundCommand, recordBackgroundCommandResult, backgroundTerminalResultSchema } from "./background-records";
 import { resolveTerminalEnvironment } from "./environment";
-import { TERMINAL_LIMITS, TERMINAL_UNATTENDED_TIMEOUT_SECONDS, terminalInputSchema, terminalRuntimeAllowed, type TerminalInput, type TerminalOutputCondition, type TerminalOutputEvidence, type TerminalSessionView } from "./schema";
+import { type TerminalWrite, TERMINAL_LIMITS, TERMINAL_UNATTENDED_TIMEOUT_SECONDS, terminalInputSchema, terminalRuntimeAllowed, type TerminalInput, type TerminalOutputCondition, type TerminalOutputEvidence, type TerminalSessionView } from "./schema";
 
 /** Output printed since the model last checked a command; the oldest is dropped past the capture's head size. */
 type Unread = { stdout: string; stderr: string; omittedBytes: number };
@@ -26,6 +27,7 @@ type Session = {
   done: Promise<void>;
   unread: Unread;
   grantRevision: string;
+  write?: (input: TerminalWrite, signal: AbortSignal) => Promise<void>;
   outputRevision: number;
   observers: Set<() => void>;
   logProgress: (stream: TerminalOutputCondition["stream"]) => { bytes: number; complete: boolean } | undefined;
@@ -63,10 +65,10 @@ async function resolveCommandDirectory(input: TerminalInput, signal?: AbortSigna
   const instructionsVersion = instructions?.instructionsVersion ?? null;
   if ((input.instructionsVersion ?? null) !== instructionsVersion) throw new ApiError({ code: "CONFLICT",
     message: t("server.terminal.workingDirectoryInstructions"), details: { directory: directory.relativePath } });
-  const binding = { sessionId: input.binding?.sessionId ?? randomUUID(), grantId: grant.id, revision: grant.updatedAt.toISOString(),
+  const binding = { ...(input.interactive ? { interactive: true as const } : {}), sessionId: input.binding?.sessionId ?? randomUUID(), grantId: grant.id, revision: grant.updatedAt.toISOString(),
     cwd: directory.absolutePath, workspaceRoot: grant.realPath, directoryIdentity: directory.identity, instructionsVersion };
   const previous = input.binding;
-  if (previous && (previous.grantId !== binding.grantId || previous.revision !== binding.revision || previous.cwd !== binding.cwd ||
+  if (previous && (previous.interactive !== binding.interactive || previous.grantId !== binding.grantId || previous.revision !== binding.revision || previous.cwd !== binding.cwd ||
       (previous.directoryIdentity === undefined ? directory.relativePath !== "." || previous.workspaceRoot !== undefined :
         previous.workspaceRoot !== binding.workspaceRoot || previous.directoryIdentity !== binding.directoryIdentity || previous.instructionsVersion !== binding.instructionsVersion))) {
     throw refuse(t("server.terminal.bindingChangedConfirm"));
@@ -105,6 +107,37 @@ export function getTerminalSession(id: string): TerminalSessionView {
   pruneSessions();
   const session = sessions().get(id);
   if (!session) throw new ApiError({ code: "NOT_FOUND", message: t("errors.thisTerminalSessionEndedOrTheServiceRestarted") });
+  return { ...session.view };
+}
+
+/** After a service restart, a recorded exit can still be displayed. An
+ * unfinished launch is never presented as a writable or running process. */
+export async function terminalCardStatus(id: string): Promise<TerminalSessionView> {
+  try { return getTerminalSession(id); }
+  catch (error) {
+    if (!(error instanceof ApiError) || error.code !== "NOT_FOUND") throw error;
+    const record = await db.backgroundTerminalCommand.findUnique({ where: { id }, include: { run: { select: { chatId: true } } } });
+    const saved = backgroundTerminalResultSchema.safeParse(record?.result).data;
+    if (!record || !saved) throw error;
+    const grant = await terminalGrant(record.grantId);
+    if (grant.updatedAt.toISOString() !== record.grantRevision) throw refuse(t("server.terminal.bindingChanged"));
+    await requireConversationWorkspace(record.run.chatId, grant.id);
+    const { outputOmitted, ...result } = saved;
+    return { ...result, exitCode: saved.exitCode, id, grantId: grant.id, cwd: saved.cwd ?? grant.realPath, command: record.command,
+      startedAt: record.startedAt.toISOString(), truncated: outputOmitted, background: true,
+      shell: process.platform === "win32" ? "Windows PowerShell" : "sh (test)" };
+  }
+}
+
+const staleInput = () => new ApiError({ code: "CONFLICT", message: t("server.terminal.inputUnavailable") });
+
+/** The local terminal card is the only writer. Never record the line in a tool
+ * call, session snapshot, log, or error. Process output can still echo it. */
+export async function writeTerminalSession(id: string, input: TerminalWrite, signal: AbortSignal) {
+  getTerminalSession(id);
+  const session = sessions().get(id)!;
+  if (!session.write) throw staleInput();
+  await session.write(input, signal);
   return { ...session.view };
 }
 
@@ -279,7 +312,8 @@ export async function runTerminalCommand(raw: TerminalInput, signal?: AbortSigna
     await logOpening;
     if (logWriter) { view.log = await logWriter.close(finished).catch(() => ({ ...logWriter!.reference(), complete: false })); logWriter = null; }
   };
-  const background = input.runInBackground === true;
+  if (input.interactive && (options.unattended || !options.chatId)) throw refuse(t("server.terminal.interactiveChat"));
+  const background = input.runInBackground === true || !!input.interactive;
   let backgroundRecorded = false;
   const view: TerminalSessionView = { id: binding.sessionId, grantId: input.grantId, command: input.command, cwd: binding.cwd, shell: process.platform === "win32" ? "Windows PowerShell" : "sh (test)", status: "running", stdout: "", stderr: "", truncated: false, exitCode: null, startedAt: new Date().toISOString(), finishedAt: null, ...(timeoutSeconds ? { timeoutSeconds } : {}), ...(background ? { background: true as const } : {}) };
   const finishBeforeLaunch = async () => {
@@ -291,9 +325,14 @@ export async function runTerminalCommand(raw: TerminalInput, signal?: AbortSigna
   // Resolved once the process exists: a background command is handed back from there on.
   let started!: () => void;
   const spawned = new Promise<void>(resolve => { started = resolve; });
+  const closeInput = () => {
+    delete session.write;
+    if (view.stdin) view.stdin = { revision: view.stdin.revision, state: "closed" };
+  };
   const stop = (reason: "stopped" | "timed-out" = "stopped") => {
     if (view.status !== "running" || stopping) return;
     stopping = reason;
+    closeInput();
     if (!child?.pid) return;
     if (process.platform === "win32") { if (child.exitCode === null && child.signalCode === null) child.kill(); }
     else { try { process.kill(-child.pid, "SIGKILL"); } catch (error) { if ((error as NodeJS.ErrnoException).code !== "ESRCH") throw error; } }
@@ -325,16 +364,18 @@ export async function runTerminalCommand(raw: TerminalInput, signal?: AbortSigna
       backgroundRecorded = true;
     }
     const command = process.platform === "win32" ? path.join(process.env.SystemRoot || "C:/Windows", "System32/WindowsPowerShell/v1.0/powershell.exe") : "/bin/sh";
-    const args = process.platform === "win32" ? ["-NoLogo", "-NoProfile", "-NonInteractive", "-EncodedCommand", encodedPowerShellCommand()] : ["-s"];
+    const args = process.platform === "win32" ? ["-NoLogo", "-NoProfile", "-NonInteractive", "-EncodedCommand", encodedPowerShellCommand(input.interactive ? Buffer.byteLength(input.command) : undefined)]
+      : input.interactive ? ["-c", input.command] : ["-s"];
     let env = terminalEnvironment();
     if (process.platform === "win32") env = await resolveTerminalEnvironment(command, env, signal);
     if (signal?.aborted || stopping) return await finishBeforeLaunch();
     if (background) logWriter = await openLog("", "").catch(() => null);
     if (signal?.aborted || stopping) return await finishBeforeLaunch();
-    // Send scripts through a pipe to avoid Windows environment and command-line
-    // length limits. EOF leaves no interactive input for the executed command.
+    // A Windows command uses a pipe to avoid command-line length limits.
+    // An interactive launch leaves the same pipe open for line input.
     await resolveCommandDirectory(input, signal);
     await options.verifyWorkspaceTarget?.();
+    if (input.interactive) await requireConversationWorkspace(options.chatId, input.grantId);
     if (signal?.aborted || stopping) return await finishBeforeLaunch();
     child = spawn(command, args, { cwd: binding.cwd, env, windowsHide: true, detached: process.platform !== "win32", stdio: ["pipe", "pipe", "pipe"] });
     // Counted from the start of the command itself, not from the folder snapshot before it.
@@ -417,11 +458,39 @@ export async function runTerminalCommand(raw: TerminalInput, signal?: AbortSigna
     const exitCode = await new Promise<number | null>((resolve, reject) => {
       child!.once("error", reject);
       child!.once("close", code => resolve(code));
-      child!.stdin!.on("error", error => {
-        // Stopping during transfer can close the pipe before all input is sent.
-        if (!stopping) { stop(); reject(error); }
+      const pipe = child!.stdin!;
+      pipe.on("error", error => {
+        // Programs may close their input and continue to produce output.
+        if (input.interactive) closeInput();
+        else if (!stopping) { stop(); reject(error); }
       });
-      child!.stdin!.end(input.command, "utf8");
+      if (!input.interactive) {
+        pipe.end(input.command, "utf8");
+        return;
+      }
+      child!.once("exit", closeInput);
+      pipe.once("close", closeInput);
+      if (process.platform === "win32") pipe.write(input.command, "utf8");
+      view.stdin = { state: "open", revision: 0 };
+      session.write = async ({ revision, line }, request) => {
+        await resolveCommandDirectory(input, request);
+        await requireConversationWorkspace(options.chatId, input.grantId);
+        request.throwIfAborted();
+        // Check and claim synchronously after the last await. A stale card or
+        // duplicated request cannot submit the same answer twice.
+        if (stopping || !pipe.writable || view.stdin?.state !== "open" || view.stdin.revision !== revision) throw staleInput();
+        view.stdin = { state: "sending", revision: revision + 1 };
+        if (line === null) {
+          closeInput();
+          pipe.end();
+        } else {
+          // Keep at most one outstanding write even if the process stops reading.
+          pipe.write(line + "\n", "utf8", error => {
+            if (error) closeInput();
+            else if (view.stdin?.state === "sending") view.stdin = { revision: revision + 1, state: "open" };
+          });
+        }
+      };
     });
     append("stdout", stdout.end()); append("stderr", stderr.end());
     view.exitCode = exitCode;
@@ -446,6 +515,7 @@ export async function runTerminalCommand(raw: TerminalInput, signal?: AbortSigna
     await closeLog(false);
     throw error;
   } finally {
+    closeInput();
     if (timer) clearTimeout(timer);
     signal?.removeEventListener("abort", abort);
     if (view.status === "running") view.status = stopping ?? "failed";

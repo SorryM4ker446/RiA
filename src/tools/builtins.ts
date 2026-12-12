@@ -209,7 +209,7 @@ const TOOL_CATALOG: Record<string, AnyToolDescriptor> = {
       const { watchSubagentReports } = await import("@/lib/agents/subagent-continuation");
       watchSubagentReports();
       const background = input.background === true;
-      const started = await startSubagent({ task: input.task, title: input.title, background, chatId, runId, modelRef, toolIds, documentCollections, unattended, compactionAllowance,
+      const started = await startSubagent({ task: input.task, title: input.title, previousId: input.previousId, background, chatId, runId, modelRef, toolIds, documentCollections, unattended, compactionAllowance,
         turnSignal: signal, parentToolCallId: toolCallId ?? `subagent-${Date.now()}`, userText: userText ?? [] });
       if (background) return { id: started.id, title: input.title, background: true, status: "running" as const,
         note: "Running in the background. Its report reaches you by itself when it ends; do not wait or poll for it." };
@@ -234,10 +234,10 @@ const TOOL_CATALOG: Record<string, AnyToolDescriptor> = {
       if (input.id) {
         const view = await readSubagent(chatId, input.id);
         if (!view) throw new ApiError({ code: "NOT_FOUND", message: t("server.subagent.notFound") });
-        return { id: view.id, title: view.title, status: view.status, background: view.background, seconds: seconds(view), currentStep: view.currentStep, toolCalls: view.toolCalls,
+        return { id: view.id, previousId: view.previousId, title: view.title, status: view.status, background: view.background, seconds: seconds(view), currentStep: view.currentStep, toolCalls: view.toolCalls,
           ...(view.status === "running" ? {} : { report: view.report, notRun: view.notRun, error: view.error }) };
       }
-      return { subagents: (await listSubagents(chatId)).map(view => ({ id: view.id, title: view.title, status: view.status, background: view.background, seconds: seconds(view), currentStep: view.currentStep })) };
+      return { subagents: (await listSubagents(chatId)).map(view => ({ id: view.id, previousId: view.previousId, title: view.title, status: view.status, background: view.background, seconds: seconds(view), currentStep: view.currentStep })) };
     },
   },
   // Offered only when extension tools are deferred; each request then gives it the deferred tools of that request.

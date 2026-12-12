@@ -15,7 +15,7 @@ import { collectEditedFiles } from "@/lib/terminal/file-change-summary";
 import { isTerminalOutputTool } from "@/lib/terminal/model-output";
 import { terminalGrant } from "@/lib/terminal/runtime";
 import { readRestoreIndex } from "./project-diff";
-import { planRestoreHunks, planTextRestore } from "./restore-hunks";
+import { planRestoreHunks, planTextRestore, type RestoreHunk } from "./restore-hunks";
 import { projectGrantId, readBoundVersion, recheckProjectGrant } from "./service";
 import { decodeProjectText } from "./text";
 
@@ -27,7 +27,7 @@ export const terminalRecoveryInput = z.discriminatedUnion("action", [
   z.strictObject({ ...fileRef, action: z.literal("preview") }),
   z.strictObject({ ...fileRef, action: z.enum(["undo", "redo"]), token: z.uuid() }),
   z.strictObject({ ...fileRef, action: z.literal("apply"), version: z.string().regex(/^[a-f0-9]{64}$/),
-    hunkIds: z.array(z.number().int().nonnegative()).min(1).max(100).refine(ids => new Set(ids).size === ids.length) }),
+    hunkIds: z.array(z.number().int().nonnegative()).min(1).max(4352).refine(ids => new Set(ids).size === ids.length) }),
 ]);
 type Input = z.infer<typeof terminalRecoveryInput>;
 type Grant = Awaited<ReturnType<typeof terminalGrant>>;
@@ -35,16 +35,21 @@ export type TerminalRecoveryResult = {
   status: "ready" | "applied" | "changed" | "no-git" | "untracked" | "unsupported" | "git-unavailable"
     | "deleted" | "unchanged" | "unavailable" | "unverified"
     | "undone" | "redone" | "not-kept";
-  history?: { action: "undo" | "redo"; token: string; recreate: boolean };
+  history?: { action: "undo" | "redo"; token: string; recreate: boolean; other?: { action: "undo" | "redo"; recreate: boolean } };
   recreate?: boolean;
   baseline?: "index" | "checkpoint";
   checkpointAt?: string;
   staged?: boolean;
-  hunks?: { id: number; diff: string }[];
+  hunks?: RestoreHunk[];
   version?: string;
 };
 
 const maxBytes = 2 * 1024 * 1024;
+const historyLimit = 32;
+const recoveryMetadata = z.object({
+  token: z.uuid(), parent: z.string(), revision: z.string(), identity: z.string().nullable(),
+  earlier: z.array(z.string()).max(historyLimit - 1).optional(), cursor: z.number().int().min(0).max(historyLimit).optional(),
+});
 class StalePreview extends Error {}
 
 // A command only observed the change. Require the stored result for this
@@ -134,19 +139,32 @@ export async function recoverTerminalFile(chatId: string, input: Input, signal?:
       const bytes = file.expectedIdentity ? await readBoundVersion(absolutePath, file.expectedIdentity, signal, () => new StalePreview()) : null;
       const hash = bytes && sha256(bytes);
       const row = await latest();
-      const saved = z.object({ token: z.uuid(), parent: z.string(), revision: z.string(), identity: z.string().nullable() })
-        .safeParse(row?.fileMetadata).data;
+      const saved = recoveryMetadata.safeParse(row?.fileMetadata).data;
       const revision = grant.updatedAt.toISOString();
-      const reverseHash = row?.undoneAt ? row.afterHash : row?.beforeHash;
-      let history: TerminalRecoveryResult["history"];
-      let reverse: Buffer | null = null;
-      if (row && saved && saved.revision === revision && saved.parent === parent && saved.identity === (file.expectedIdentity ?? null)
-        && (row.undoneAt ? row.beforeHash : row.afterHash) === hash && (row.undoneAt || row.restorable)) {
-        reverse = reverseHash ? await readBlob(reverseHash) : null;
-        if (reverse || (!row.undoneAt && row.kind === "created")) {
-          history = { token: saved.token, action: row.undoneAt ? "redo" : "undo", recreate: row.kind === "created" };
-        }
+      // The newest checkpoint owns the cursor. Earlier rows carry the inverse
+      // blobs for their own direction under the normal checkpoint pruning rules.
+      // Pre-existing records without a cursor are single-step histories.
+      const chain = row && saved && saved.revision === revision && saved.parent === parent
+        && saved.identity === (file.expectedIdentity ?? null) ? [...(saved.earlier ?? []), row.id] : [];
+      const cursor = chain.length ? saved?.cursor ?? (row?.undoneAt ? 0 : 1) : 0;
+      async function candidate(action: "undo" | "redo", at: number, current: string | null) {
+        const undo = action === "undo";
+        const id = chain[undo ? at - 1 : at];
+        if (!id) return;
+        const target = await db.fileCheckpoint.findFirst({ where: { ...scope, id } });
+        if (!target || !!target.undoneAt === undo || (undo ? target.afterHash : target.beforeHash) !== current
+          || (undo && !target.restorable)) return;
+        const digest = undo ? target.beforeHash : target.afterHash;
+        const reverse = digest ? await readBlob(digest) : null;
+        const recreate = target.kind === "created";
+        if (!reverse && !(undo && recreate && !digest)) return;
+        return { target, digest, reverse, entry: { action, recreate } };
       }
+      const undo = await candidate("undo", cursor, hash);
+      const redo = await candidate("redo", cursor, hash);
+      const history = saved && (redo || undo) ? { token: saved.token, ...(redo ?? undo)!.entry,
+        ...(undo && redo ? { other: undo.entry } : {}) } : undefined;
+      const transition = input.action === "undo" ? undo : input.action === "redo" ? redo : undefined;
 
       async function publish(next: Buffer | null, validate: () => Promise<void>): Promise<TerminalRecoveryResult> {
         // Retain the inverse before every transition. Pruning only protects the
@@ -162,7 +180,8 @@ export async function recoverTerminalFile(chatId: string, input: Input, signal?:
         const check = async () => {
           await validate();
           const last = await latest();
-          if (last?.id !== row?.id || last?.undoneAt?.getTime() !== row?.undoneAt?.getTime()) throw new StalePreview();
+          if (last?.id !== row?.id || last?.undoneAt?.getTime() !== row?.undoneAt?.getTime()
+            || recoveryMetadata.safeParse(last?.fileMetadata).data?.token !== saved?.token) throw new StalePreview();
           await verify();
         };
         const result = await commitFile(absolutePath, hash, next && {
@@ -179,17 +198,28 @@ export async function recoverTerminalFile(chatId: string, input: Input, signal?:
         if (result.status !== "done") return stale;
         const token = randomUUID();
         const fileMetadata = { identity: result.publishedVersion ?? null, parent, revision, token };
+        const position = cursor + (input.action === "undo" ? -1 : 1);
+        const nextHash = next && sha256(next);
+        let other: NonNullable<TerminalRecoveryResult["history"]>["other"];
         try {
           const after = await verify();
           if (after.expectedIdentity !== result.publishedVersion || !!next !== !!after.expectedIdentity) throw new StalePreview();
           if (input.action === "apply" && next) {
-            await db.fileCheckpoint.create({ data: { ...scope, kind: bytes ? "modified" : "created", fileMetadata,
-              beforeHash: hash, beforeBytes: bytes?.length, afterHash: sha256(next), afterBytes: next.length } });
+            const earlier = undo ? chain.slice(0, cursor).slice(1 - historyLimit) : [];
+            await db.fileCheckpoint.create({ data: { ...scope, kind: bytes ? "modified" : "created",
+              fileMetadata: { ...fileMetadata, earlier, cursor: earlier.length + 1 },
+              beforeHash: hash, beforeBytes: bytes?.length, afterHash: nextHash, afterBytes: next.length } });
           } else {
-            if (!row) throw new StalePreview();
-            const updated = await db.fileCheckpoint.updateMany({ where: { id: row.id, undoneAt: row.undoneAt },
-              data: { fileMetadata, undoneAt: input.action === "undo" ? new Date() : null, restorable: true, reason: null } });
-            if (updated.count !== 1) throw new StalePreview();
+            if (!row || !transition) throw new StalePreview();
+            const { target, entry } = transition;
+            other = (await candidate(entry.action, position, nextHash))?.entry;
+            await db.$transaction(async tx => {
+              const updated = await tx.fileCheckpoint.updateMany({ where: { ...scope, id: target.id, undoneAt: target.undoneAt },
+                data: { undoneAt: entry.action === "undo" ? new Date() : null, restorable: true, reason: null } });
+              if (updated.count !== 1) throw new StalePreview();
+              await tx.fileCheckpoint.update({ where: { id: row.id },
+                data: { fileMetadata: { ...fileMetadata, earlier: chain.slice(0, -1), cursor: position } } });
+            });
           }
         } catch {
           return { status: await result.revert().catch(() => false) ? "not-kept" : "unverified" };
@@ -197,13 +227,13 @@ export async function recoverTerminalFile(chatId: string, input: Input, signal?:
         await result.finish();
         pruneCheckpointsSoon();
         return { status: input.action === "undo" ? "undone" : input.action === "redo" ? "redone" : "applied",
-          history: { token, action: input.action === "undo" ? "redo" : "undo", recreate: !bytes || !next } };
+          history: { token, action: input.action === "undo" ? "redo" : "undo", recreate: !bytes || !next, ...(other ? { other } : {}) } };
       }
 
       if (input.action !== "preview" && input.action !== "apply") {
-        if (history?.action !== input.action || input.token !== history.token) return stale;
-        return publish(reverse, async () => {
-          if (reverseHash && !(await readBlob(reverseHash))) throw new StalePreview();
+        if (!transition || input.token !== history?.token) return stale;
+        return publish(transition.reverse, async () => {
+          if (transition.digest && !(await readBlob(transition.digest))) throw new StalePreview();
         });
       }
       if (!bytes && !source.deleted) return preview ? { status: "deleted" } : stale;
@@ -227,7 +257,13 @@ export async function recoverTerminalFile(chatId: string, input: Input, signal?:
         if ((await verify()).expectedIdentity !== file.expectedIdentity) return stale;
         return plan.hunks.length ? { status: "ready", ...info, version, hunks: plan.hunks } : { status: "unchanged", ...info };
       }
-      if (input.version !== version || input.hunkIds.some(id => !plan.hunks.some(hunk => hunk.id === id))) return stale;
+      if (input.version !== version) return stale;
+      const valid = new Set<number>();
+      for (const hunk of plan.hunks as RestoreHunk[]) {
+        valid.add(hunk.id);
+        if (!input.hunkIds.includes(hunk.id)) for (const line of hunk.lines ?? []) valid.add(line.id);
+      }
+      if (input.hunkIds.some(id => !valid.has(id))) return stale;
       const next = plan.apply(input.hunkIds);
       if (bytes?.equals(next) || next.length > maxBytes) return { status: "unsupported" };
       return publish(next, async () => {

@@ -101,7 +101,10 @@ async function editPlan(input: EditInput, chatId: string, target: Target, signal
     runId: input.readRunId, toolCallId: input.readCallId, toolName: "readExternalProjectFile",
     state: "done", run: { chatId },
   }, select: { output: true } });
-  const previousProof = (read?.output as { fileProof?: unknown } | null)?.fileProof;
+  const prior = read?.output as { fileProof?: unknown; encoding?: string } | null;
+  const previousProof = prior?.fileProof;
+  if (prior?.encoding && (input.encoding ? input.encoding !== prior.encoding :
+    !["utf-8", "utf-16le", "utf-16be"].includes(prior.encoding))) throw referenceRequired();
   if (typeof previousProof !== "string") throw referenceRequired();
   if (previousProof !== proof(target, input.expectedHash)) {
     throw changedEdit(externalEditSource(target.absolute), "server.editRecovery.externalReadStale");
@@ -117,7 +120,7 @@ export async function prepareExternalFileApproval(id: string, raw: unknown, chat
     const input = externalReadInput.parse(raw);
     const format = localFileContentKind(input.path);
     checkDocumentRead(format, input);
-    if (format && (input.startColumn !== undefined || input.expectedHash !== undefined)) {
+    if (format && (input.notebook || input.encoding || input.startColumn !== undefined || input.expectedHash !== undefined)) {
       throw new ApiError({ code: "VALIDATION_ERROR", message: t("server.localContent.invalidRange") });
     }
     const target = await targetFor(chatId, input.path, true);

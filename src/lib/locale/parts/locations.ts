@@ -172,4 +172,6 @@ export const locationMessages = {
   "server.subagent.noModel": "没有可以运行子代理的模型。",
   "server.subagent.noConversation": "子代理只能在对话里运行。",
   "server.subagent.notFound": "这个对话里没有这个子代理。",
+  "server.subagent.unavailableHistory": "只能续问已完成的子代理。原记录必须具有相同的工作区、资料范围和运行方式。",
+  "server.subagent.alreadyContinued": "该记录已有后续任务。请通过 checkSubagents 查看最新进度，再使用最新完成的编号续问。",
 } as const;

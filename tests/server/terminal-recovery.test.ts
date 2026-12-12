@@ -102,6 +102,40 @@ test("a fresh preview retrieves independent undo and redo, even after pruning un
   assert.equal(await readFile(f.file, "utf8"), "generated\n");
 });
 
+test("line selections retain manual content across several undos, redos and a new branch", async t => {
+  const f = await fixture(t, Buffer.from("old\nsecond\nthird\n"));
+  await writeFile(f.file, "generated\r\nmanual\r\nother\r\n");
+  const p = await f.request();
+  const part = p.hunks![0].lines![0];
+  assert.equal(part.diff, "-generated\n+old");
+  assert.equal((await f.apply(p.version, [0, part.id])).status, "changed");
+  const first = await f.apply(p.version, [part.id]);
+  assert.equal(first.status, "applied");
+  assert.equal(await readFile(f.file, "utf8"), "old\r\nmanual\r\nother\r\n");
+  const q = await f.request();
+  const second = await f.apply(q.version, [q.hunks![0].lines![1].id]);
+  assert.equal(await readFile(f.file, "utf8"), "old\r\nmanual\r\nthird\r\n");
+  const undone = await f.request(historyRequest(second, "undo"));
+  assert.equal(undone.history?.other?.action, "undo");
+  const prev = await f.request();
+  assert.equal(prev.history?.other?.action, "undo");
+  const original = await f.request({ action: "undo", token: prev.history!.token });
+  assert.equal(await readFile(f.file, "utf8"), "generated\r\nmanual\r\nother\r\n");
+  assert.equal((await f.request(historyRequest(first, "undo"))).status, "changed");
+  await pruneCheckpoints(Date.now() + 15 * 60_000);
+  const once = await f.request(historyRequest(original, "redo"));
+  assert.equal(once.history?.other?.action, "redo");
+  assert.equal(await readFile(f.file, "utf8"), "old\r\nmanual\r\nother\r\n");
+  const twice = await f.request({ action: "redo", token: once.history!.token });
+  assert.equal(await readFile(f.file, "utf8"), "old\r\nmanual\r\nthird\r\n");
+  await f.request(historyRequest(twice, "undo"));
+  const changed = await f.request();
+  const branched = await f.apply(changed.version, [changed.hunks![0].lines![0].id]);
+  assert.equal(await readFile(f.file, "utf8"), "old\r\nsecond\r\nother\r\n");
+  assert.equal(branched.history?.other, undefined);
+  assert.equal((await f.request({ action: "redo", token: changed.history!.token })).status, "changed");
+});
+
 test("history rejects a replacement file even when it has the expected bytes", async t => {
   const f = await fixture(t, Buffer.from("old"));
   await writeFile(f.file, "generated");

@@ -9,14 +9,42 @@ import { Checkbox } from "@/components/ui/checkbox";
 import { Spinner } from "@/components/ui/spinner";
 import { formatDateTime, t, tf } from "@/lib/locale";
 import { useLocale } from "@/lib/locale/client";
+import type { RestoreHunk } from "@/lib/project-files/restore-hunks";
 import type { TerminalRecoveryResult } from "@/lib/project-files/terminal-recovery";
 import type { EditHunkResult } from "@/lib/checkpoints/undo";
 import { DiffText } from "./diff-text";
 
 /** Recovery always starts with a fresh comparison. No observed change is selected by default. */
 type RecoveryView = Omit<TerminalRecoveryResult, "hunks"> & {
-  hunks?: { id: number; diff: string; undone?: boolean }[]; skipped?: number;
+  hunks?: (RestoreHunk & { undone?: boolean })[]; skipped?: number;
 };
+
+function RecoveryLines({ lines, disabled, selected, toggle }: {
+  lines: NonNullable<RestoreHunk["lines"]>; disabled: boolean; selected: Set<number>;
+  toggle: (id: number, on: boolean) => void;
+}) {
+  const [open, setOpen] = useState(false);
+  const [start, setStart] = useState(0);
+  const page = 40;
+  const count = lines.filter(line => selected.has(line.id)).length;
+  return <div className="p-1">
+    <Button size="sm" type="button" variant="ghost" disabled={disabled} aria-expanded={open}
+      onClick={() => setOpen(!open)}>{tf("ui.chat.terminalRecovery.lines", { count, total: lines.length })}</Button>
+    {open ? <>
+      {lines.slice(start, start + page).map(({ id, diff }, index) => <label key={id}
+        className="flex cursor-pointer items-start gap-2 rounded-md p-1 text-xs transition-colors hover:bg-muted/60 motion-reduce:transition-none">
+        <Checkbox disabled={disabled} className="mt-0.5 shrink-0" checked={selected.has(id)}
+          aria-label={tf("ui.chat.terminalRecovery.line", { number: start + index + 1 })} onCheckedChange={on => toggle(id, !!on)} />
+        <span className="min-w-0 flex-1 whitespace-pre-wrap break-all font-mono leading-5"><DiffText diff={diff} /></span>
+      </label>)}
+      {lines.length > page ? <div className="flex items-center gap-2">
+        <Button variant="outline" size="sm" disabled={disabled || !start} onClick={() => setStart(start - page)}>{t("ui.chat.terminalRecovery.prev")}</Button>
+        <span className="text-xs text-muted-foreground">{start + 1}–{Math.min(start + page, lines.length)}</span>
+        <Button variant="outline" size="sm" disabled={disabled || start + page >= lines.length} onClick={() => setStart(start + page)}>{t("ui.chat.terminalRecovery.next")}</Button>
+      </div> : null}
+    </> : null}
+  </div>;
+}
 export function FileRecovery({ chatId, runIds, grantId, path, disabled, onApplied, edits = false, displayPath }: {
   edits?: boolean; displayPath?: string;
   chatId: string; runIds: string[]; grantId: string; path: string; disabled: boolean; onApplied: () => Promise<void>;
@@ -40,6 +68,8 @@ export function FileRecovery({ chatId, runIds, grantId, path, disabled, onApplie
     return () => animation.cancel();
   }, [view]);
   const [picked, setPicked] = useState<number[]>([]);
+  const selected = new Set(picked);
+  const toggle = (id: number, on: boolean) => setPicked(previous => on ? [...previous, id] : previous.filter(value => value !== id));
   const pending = useRef<AbortController | null>(null);
   useEffect(() => () => pending.current?.abort(), []);
 
@@ -80,6 +110,7 @@ export function FileRecovery({ chatId, runIds, grantId, path, disabled, onApplie
   const result = typeof view === "object" ? view : null;
   const ready = result?.status === "ready";
   const reapply = !!result?.hunks?.find(hunk => hunk.id === picked[0])?.undone;
+  const steps = result?.history ? [result.history, ...(result.history.other ? [result.history.other] : [])] : [];
   const feedback = typeof view === "string" ? view : view?.status;
   return <AlertDialog open={!!view} onOpenChange={open => {
     if (open) void request("preview");
@@ -105,14 +136,21 @@ export function FileRecovery({ chatId, runIds, grantId, path, disabled, onApplie
         <p className="text-[13px]">{edits ? t("ui.chat.editHunks.intro") : result.baseline === "index" ? t("ui.chat.terminalRecovery.index")
           : tf("ui.chat.terminalRecovery.checkpoint", { time: result.checkpointAt ? formatDateTime(result.checkpointAt) : "" })}</p>
         <ul className="chat-list-scroll flex min-h-24 flex-col gap-3 overflow-y-auto p-1">
-          {result.hunks?.map(({ id, diff, undone }, index) => <li key={id} className={`min-w-0 rounded-lg ring-primary/35 transition-[box-shadow,background-color] motion-reduce:transition-none ${picked.includes(id) ? "bg-primary/5 ring-2" : ""}`}>
+          {result.hunks?.map(({ id, diff, undone, lines }, index) => <li key={id} className={`min-w-0 rounded-lg ring-primary/35 transition-[box-shadow,background-color] motion-reduce:transition-none ${selected.has(id) || lines?.some(line => selected.has(line.id)) ? "bg-primary/5 ring-2" : ""}`}>
             <label className="flex cursor-pointer items-center px-2 py-1.5 gap-2 text-xs font-medium">
-              <Checkbox disabled={saving || (edits && !!picked.length && reapply !== !!undone)} checked={picked.includes(id)} onCheckedChange={on =>
-                setPicked(previous => on ? [...previous, id] : previous.filter(value => value !== id))} />
+              <Checkbox disabled={saving || (edits && !!picked.length && reapply !== !!undone)}
+                checked={lines?.some(line => selected.has(line.id)) ? "indeterminate" : selected.has(id)}
+                onCheckedChange={on => {
+                  if (lines?.some(line => selected.has(line.id))) {
+                    const children = new Set(lines.map(line => line.id));
+                    setPicked(previous => previous.filter(key => !children.has(key)));
+                  } else toggle(id, !!on);
+                }} />
               {edits ? tf(undone ? "ui.chat.editHunks.redo" : "ui.chat.editHunks.undo", { number: id + 1 })
                 : tf("ui.chat.terminalRecovery.hunk", { number: index + 1 })}
             </label>
             <pre className="overflow-x-auto rounded-lg bg-muted/50 p-2 text-xs leading-5"><DiffText diff={diff} /></pre>
+            {lines ? <RecoveryLines lines={lines} disabled={saving || selected.has(id)} selected={selected} toggle={toggle} /> : null}
           </li>)}
         </ul>
         <p className="text-xs leading-relaxed text-muted-foreground">{edits ? result.skipped
@@ -121,18 +159,18 @@ export function FileRecovery({ chatId, runIds, grantId, path, disabled, onApplie
         {view === "preview" ? <Spinner className="shrink-0" /> : null}
         {edits && feedback === "unavailable" ? t("ui.chat.editHunks.unavailable") : t(`ui.chat.terminalRecovery.${feedback}`)}
       </p> : null}
-      {result?.history?.recreate ? <p className="text-xs text-muted-foreground">
-        {t(result.history.action === "undo" ? "ui.chat.terminalRecovery.remove" : "ui.chat.terminalRecovery.rebuild")}
-      </p> : null}
+      {steps.map(step => step.recreate ? <p key={step.action} className="text-xs text-muted-foreground">
+        {t(step.action === "undo" ? "ui.chat.terminalRecovery.remove" : "ui.chat.terminalRecovery.rebuild")}
+      </p> : null)}
       <AlertDialogFooter className="shrink-0 sm:flex-wrap">
-        {result?.history ? <Button size="sm" variant="outline" className="sm:mr-auto" disabled={saving || !!picked.length}
-          onClick={() => void request(result.history!.action)}>
-          {result.history.action === "undo" ? <Undo2 /> : <Redo2 />}
-          {t(`ui.chat.terminalRecovery.${result.history.action}`)}
-        </Button> : null}
+        {steps.map(({ action }) => <Button key={action} size="sm" variant="outline" className="sm:mr-auto" disabled={saving || !!picked.length}
+          onClick={() => void request(action)}>
+          {action === "undo" ? <Undo2 /> : <Redo2 />}
+          {t(`ui.chat.terminalRecovery.${action}`)}
+        </Button>)}
         <AlertDialogCancel disabled={saving}>{t(ready ? "ui.confirm.cancel" : "commands.hint.close")}</AlertDialogCancel>
         {ready ? <Button size="sm" disabled={saving || !picked.length} onClick={() => void request("apply")}>
-          {tf(edits ? "ui.chat.editHunks.confirm" : "ui.chat.terminalRecovery.confirm", { count: picked.length })}
+          {tf(edits ? "ui.chat.editHunks.confirm" : picked.some(id => id >= 1000) ? "ui.chat.terminalRecovery.confirmParts" : "ui.chat.terminalRecovery.confirm", { count: picked.length })}
         </Button> : result?.status === "changed" || view === "error" ?
           <Button size="sm" onClick={() => void request("preview")}>{t("ui.chat.terminalRecovery.refresh")}</Button> : null}
       </AlertDialogFooter>

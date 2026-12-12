@@ -298,7 +298,12 @@ test("UTF-16 workspace edits preserve the original encoding and can be undone an
     assert.deepEqual(readFileSync(target), original);
     assert.equal((await applyRedo(where.chatId, [where.runId]))[0]?.status, "redone");
     assert.deepEqual(readFileSync(target), edited);
-    writeFileSync(target, Buffer.from("before\r\n", "utf16le"));
+    writeFileSync(target, encode("before\r\n").subarray(2));
+    const unmarked = await readProjectFile({ ...args, startLine: 1, lineCount: 2 });
+    assert.equal(unmarked.bom, false);
+    assert.equal(unmarked.encoding, encoding);
+    assert.equal(unmarked.lines[0].text, "before");
+    writeFileSync(target, Buffer.from([0, 1, 2, 3, 4]));
     await assert.rejects(readProjectFile({ ...args, startLine: 1, lineCount: 2 }), { reason: "not-text" });
   }
 });

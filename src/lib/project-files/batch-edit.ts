@@ -11,6 +11,7 @@ const target = editProjectFileFields.omit({ grantId: true, binding: true })
   .refine(singleEditMode, editModeMessage);
 const fields = { grantId: projectGrantId, changes: z.array(target).min(2).max(limit) };
 const withinBudget = ({ changes }: { changes: z.infer<typeof target>[] }) => changes.reduce((sum, file) => sum
+  + (file.cells?.reduce((n, cell) => n + cell.source.length, 0) ?? 0)
   + (file.content?.length ?? 0) + (file.edits?.reduce((size, edit) => size + editSize(edit), 0) ?? 0), 0) <= 1_000_000;
 const budgetMessage = "The combined edit contents exceed one million characters.";
 export const modelBatchEdit = z.strictObject(fields).refine(withinBudget, budgetMessage);

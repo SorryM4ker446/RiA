@@ -877,7 +877,7 @@ test("terminal recovery refreshes a stale preview and restores only selected wor
   await expect(apply).toBeDisabled();
   await changes.first().click();
   await expect(apply).toBeEnabled();
-  const newer = written + "// newer manual edit\n";
+  const newer = written + "// newer manual edit\n// keep this line\n";
   writeFileSync(file, newer);
   await apply.click();
   await expect(dialog).toContainText("文件或恢复基线已变化");
@@ -888,7 +888,7 @@ test("terminal recovery refreshes a stale preview and restores only selected wor
   await changes.first().click();
   await apply.click();
   await expect(dialog).toContainText("已恢复选中的差异块");
-  expect(readFileSync(file, "utf8")).toBe(staged + "// newer manual edit\n");
+  expect(readFileSync(file, "utf8")).toBe(staged + "// newer manual edit\n// keep this line\n");
   await dialog.getByRole("button", { name: "关闭", exact: true }).click();
   await page.reload();
   await files.getByRole("button", { name: "查看差异并恢复 src/theme.ts" }).click();
@@ -897,7 +897,20 @@ test("terminal recovery refreshes a stale preview and restores only selected wor
   expect(readFileSync(file, "utf8")).toBe(newer);
   await dialog.getByRole("button", { name: "重做此次恢复" }).click();
   await expect(dialog).toContainText("已重做此次恢复");
-  expect(readFileSync(file, "utf8")).toBe(staged + "// newer manual edit\n");
+  expect(readFileSync(file, "utf8")).toBe(staged + "// newer manual edit\n// keep this line\n");
+  await dialog.getByRole("button", { name: "关闭", exact: true }).click();
+  await files.getByRole("button", { name: "查看差异并恢复 src/theme.ts" }).click();
+  await dialog.getByRole("button", { name: /按行选择/ }).click();
+  await dialog.getByRole("checkbox", { name: "第 1 行变更" }).click();
+  await apply.click();
+  await expect(dialog).toContainText("已恢复选中的差异块");
+  expect(readFileSync(file, "utf8")).toBe(staged + "// keep this line\n");
+  await dialog.getByRole("button", { name: "撤销此次恢复" }).click();
+  await expect(dialog.getByRole("button", { name: "重做此次恢复" })).toBeVisible();
+  expect(readFileSync(file, "utf8")).toBe(staged + "// newer manual edit\n// keep this line\n");
+  await dialog.getByRole("button", { name: "撤销此次恢复" }).click();
+  await expect(dialog.getByRole("button", { name: "撤销此次恢复" })).toHaveCount(0);
+  expect(readFileSync(file, "utf8")).toBe(newer);
   expect(git("show", ":src/theme.ts")).toBe(staged);
   await dialog.getByRole("button", { name: "关闭", exact: true }).click();
   await expect(files.getByRole("button", { name: "撤销修改" })).toHaveCount(0);
@@ -1058,6 +1071,30 @@ test("rejection executes nothing and a long command exposes live output and can 
   await expectStopped(page);
   await expect(page.getByRole("button", { name: "停止命令", exact: true })).toHaveCount(0);
   await expect.poll(async () => (await browserData(page, `/api/conversations/${chat.id}/messages`)).some(message => message.content.includes('"status":"stopped"'))).toBe(true);
+  expect(readFileSync(join(app.folder, "terminal-proof.txt"), "utf8")).toBe("once");
+});
+
+test("interactive terminal input survives a page reload and closes with EOF", async ({ page, app }) => {
+  const grant = await setup(page, app, false, "full");
+  const chat = (await browserApi(page, "/api/conversations", "POST", { title: "交互终端" })).body.data;
+  await browserApi(page, `/api/conversations/${chat.id}`, "PATCH", { workspaceGrantId: grant.id });
+  await page.goto(`${app.origin}/chat?conversationId=${chat.id}`);
+  await page.getByPlaceholder(/输入你的问题/).fill(`OFFLINE_TERMINAL_COMMAND GRANT_ID=${grant.id} TERMINAL_INTERACTIVE`);
+  await page.getByRole("button", { name: "发送", exact: true }).click();
+  await expect(page.getByRole("button", { name: "发送", exact: true })).toBeVisible();
+  const dialog = await openExecutionDetails(page);
+  const output = dialog.getByLabel("终端输出", { exact: true });
+  await expect(output).toContainText("terminal-ready-你好");
+  await page.reload();
+  await openExecutionDetails(page);
+  const line = dialog.getByRole("textbox", { name: "终端输入" });
+  await line.fill("local-only-answer");
+  await line.press("Enter");
+  await expect(output).toContainText("received");
+  await dialog.getByRole("button", { name: "关闭输入" }).click();
+  await expect(output).toContainText("finished");
+  await expect(line).toHaveCount(0);
+  expect(JSON.stringify(await storedTerminalTools(page, chat.id))).not.toContain("local-only-answer");
   expect(readFileSync(join(app.folder, "terminal-proof.txt"), "utf8")).toBe("once");
 });
 

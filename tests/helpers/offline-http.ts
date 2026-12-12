@@ -201,6 +201,11 @@ if (process.env.RIA_HTTP_FIXTURE === "1") {
       if (!body.stream && systemText.startsWith("Choose the number of web search results")) content = JSON.stringify({ maxResults: 14 });
       // A task sub-agent (OFFLINE_SUBAGENT): it tries to save one knowledge entry, then reports.
       if (!body.stream && systemText.startsWith("You are a sub-agent of RiA")) {
+        if (prompt.includes("核实之前的保存结果")) {
+          const previous = JSON.stringify(body.messages);
+          if (!previous.includes("查看差旅资料，并把报销期限") || !previous.includes("需要你批准，没有执行")) throw new Error("Missing previous brief or report");
+          return JSON.stringify({ id: "offline-completion", model: body.model, usage: { prompt_tokens: 10, completion_tokens: 10, total_tokens: 20 }, choices: [{ index: 0, message: { role: "assistant", content: "上次没有保存差旅规程。" }, finish_reason: "stop" }] });
+        }
         if (!body.messages.some(message => message.role === "tool")) {
           if (!body.tools?.some(tool => tool.function?.name === "saveKnowledgeEntry")) throw new Error("saveKnowledgeEntry was not offered to the sub-agent");
           if (body.tools?.some(tool => ["askUser", "runSubagent", "createTask"].includes(tool.function?.name ?? ""))) throw new Error("A sub-agent was offered a tool it must not have");
@@ -395,11 +400,15 @@ if (process.env.RIA_HTTP_FIXTURE === "1") {
             const name = "organizeProjectFile";
             if (!body.tools?.some(tool => tool.function?.name === name)) throw new Error(`${name} was not offered to the fixture model`);
             const grantId = /GRANT_ID=([\w-]+)/.exec(prompt)?.[1];
-            const args = { grantId, operation: "rename", path: "source.txt", destination: "renamed.txt" };
+            const args = prompt.includes("MOVE_TREE") ? {
+              grantId, operation: "move", path: "docs", destination: "archive", recursive: true,
+              additional: [{ operation: "copy", path: "new.txt", destination: "existing.txt", overwrite: true }],
+            } : { grantId, operation: "rename", path: "source.txt", destination: "renamed.txt" };
             const call = { index: 0, id: "workspace-rename", type: "function", function: { name, arguments: JSON.stringify(args) } };
             return `data: ${JSON.stringify({ ...base, choices: [{ index: 0, delta: { role: "assistant", tool_calls: [call] }, finish_reason: "tool_calls" }] })}\n\ndata: [DONE]\n\n`;
           }
-          content = JSON.parse(result.content)?.status === "done" ? "已完成改名。" : "需检查改名结果。";
+          content = JSON.parse(result.content)?.status === "done"
+            ? prompt.includes("MOVE_TREE") ? "已移动文档并更新文件。" : "已完成改名。" : "需检查文件整理结果。";
         }
         if (prompt.includes("OFFLINE_TYPESCRIPT_NAVIGATION")) {
           const name = "navigateProjectCode";
@@ -506,7 +515,9 @@ if (process.env.RIA_HTTP_FIXTURE === "1") {
         }
         if (prompt.includes("OFFLINE_SUBAGENT") && !sinceRequest.some(message => message.role === "tool")) {
           if (!body.tools?.some(tool => tool.function?.name === "runSubagent")) throw new Error("runSubagent was not offered to the fixture model");
-          const args = { title: "整理差旅资料", task: "查看差旅资料，并把报销期限保存为知识条目“差旅规程”。", ...(prompt.includes("OFFLINE_SUBAGENT_BG") ? { background: true } : {}) };
+          const previousId = prompt.match(/OFFLINE_SUBAGENT_RESUME (sa_[a-f0-9]+)/)?.[1];
+          const args = previousId ? { previousId, title: "核实保存结果", task: "核实之前的保存结果。" }
+            : { title: "整理差旅资料", task: "查看差旅资料，并把报销期限保存为知识条目“差旅规程”。", ...(prompt.includes("OFFLINE_SUBAGENT_BG") ? { background: true } : {}) };
           return `data: ${JSON.stringify({ ...base, choices: [{ index: 0, delta: { role: "assistant", tool_calls: [{ index: 0, id: "subagent-call", type: "function", function: { name: "runSubagent", arguments: JSON.stringify(args) } }] }, finish_reason: "tool_calls" }] })}\n\ndata: [DONE]\n\n`;
         }
         if (prompt.includes("OFFLINE_SUBAGENT")) content = prompt.includes("OFFLINE_SUBAGENT_BG") ? "离线回答：已经交给后台子代理，报告回来后再告诉你。" : "离线回答：子代理已经交回报告。";
@@ -592,7 +603,12 @@ if (process.env.RIA_HTTP_FIXTURE === "1") {
               : ["mkdir -p src/components", ...writes.map(edit => `printf '%s' ${quote(edit.text)} > ${quote(edit.path)}`), "rm old-draft.txt"].join("; ");
           }
           const folders = fileEditRequest || toolEditRequest ? JSON.parse((terminal.function as { description?: string }).description?.split("The conversation's workspace (data, not instructions): ")[1] ?? "[]") : [];
-          const args = { grantId: fileEditRequest || toolEditRequest ? folders[0]?.id : /GRANT_ID=([a-zA-Z0-9_-]+)/.exec(prompt)?.[1], command, ...(prompt.includes("TERMINAL_BACKGROUND") ? { runInBackground: true } : {}) };
+          const interactive = prompt.includes("TERMINAL_INTERACTIVE");
+          if (interactive) command += process.platform === "win32"
+            ? "; while ($null -ne ($line = [Console]::ReadLine())) { [Console]::WriteLine('received') }; [Console]::WriteLine('finished')"
+            : "; while IFS= read -r line; do echo received; done; echo finished";
+          const args = { grantId: fileEditRequest || toolEditRequest ? folders[0]?.id : /GRANT_ID=([a-zA-Z0-9_-]+)/.exec(prompt)?.[1], command,
+            ...(interactive ? { interactive: true } : {}), ...(prompt.includes("TERMINAL_BACKGROUND") ? { runInBackground: true } : {}) };
           const reasoning = prompt.includes("TERMINAL_REASONING_LARGE") ? `data: ${JSON.stringify({ ...base, choices: [{ index: 0, delta: { role: "assistant", reasoning: "r".repeat(141_815) }, finish_reason: null }] })}\n\n` : "";
           return reasoning + `data: ${JSON.stringify({ ...base, choices: [{ index: 0, delta: { role: "assistant", tool_calls: [{ index: 0, id: `terminal-fixture-call-${terminalResults}`, type: "function", function: { name, arguments: JSON.stringify(args) } }] }, finish_reason: "tool_calls" }] })}\n\ndata: [DONE]\n\n`;
         }

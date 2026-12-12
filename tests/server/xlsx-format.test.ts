@@ -113,3 +113,33 @@ test("display text counts against the result budget", async () => {
   assert.ok(table.cells.length && table.cells.length < 240);
   assert.ok(Buffer.byteLength(JSON.stringify(table.cells)) <= 32768);
 });
+
+test("numeric formula recalculation follows sheet references without reusing stale caches", async () => {
+  const zip = await JSZip.loadAsync(await workbook(
+    '<row><c><f>SUM(\'Prior year\'!$A$1:B1)*2</f><v>1</v></c><c><f>A1/4</f></c><c><f>C1</f></c>' +
+    '<c><f>IF(1,2,3)</f><v>42</v></c><c><f>D1+1</f></c><c><f>1/0</f></c><c><f>2+3*4</f><v>14</v></c>' +
+    '<c><f>Unknown!A1</f></c><c><f>SUM(A2:XFD9999)</f></c></row>', ""));
+  for (const [file, tag, addition] of [
+    ["xl/workbook.xml", "</sheets>", '<sheet name="Prior year" sheetId="2" r:id="b"/>'],
+    ["xl/_rels/workbook.xml.rels", "</Relationships>", '<Relationship Id="b" Type="' + rel + '/worksheet" Target="worksheets/b.xml"/>'],
+  ]) zip.file(file, (await zip.file(file)!.async("string")).replace(tag, addition + tag));
+  zip.file("xl/worksheets/b.xml", '<worksheet xmlns="' + main + '"><sheetData><row><c><v>2</v></c><c><f>3+5</f></c></row></sheetData></worksheet>');
+  const bytes = await zip.generateAsync({ type: "nodebuffer" });
+  assert.ok((await readTable(bytes,"xlsx",range)).cells.every(c => !c.calculation));
+  const { cells } = await readTable(bytes, "xlsx", { ...range, recalculate: true });
+  assert.equal(cells[0].value, 1);
+  assert.equal(cells[1].cached, false);
+  assert.deepEqual(cells.map(c => c.calculation), [
+    { status: "calculated", value: 20, cache: "differs" }, { status: "calculated", value: 5, cache: "missing" },
+    { status: "cycle" }, { status: "unsupported" }, { status: "unsupported" }, { status: "division-by-zero" },
+    { status: "calculated", value: 14, cache: "matches" }, { status: "invalid-reference" }, { status: "limit" },
+  ]);
+});
+
+test("array caches never become fresh dependencies and floating point rounding does not flag stale values", async () => {
+  const bytes = await workbook('<row><c><f t="array" ref="A1:B1">1</f><v>1</v></c><c><v>2</v></c>' +
+    '<c><f>B1+1</f></c><c><f>0.1+0.2</f><v>0.3</v></c></row>', "");
+  const { cells } = await readTable(bytes, "xlsx", { ...range, recalculate:true });
+  assert.equal(cells[2].calculation?.status,"unsupported");
+  assert.equal(cells[3].calculation?.cache,"matches");
+});

@@ -343,6 +343,39 @@ for (const approvalRule of ["ask", "full"] as const) test(`a managed rename foll
   await expect(page.getByRole("region", { name: "文件变更结果" }).getByText("已执行", { exact: true })).toHaveCount(2);
 });
 
+test("workspace organization shows all recursive targets and explicit overwrites before approval after restart", async ({ page, app }) => {
+  mkdirSync(join(app.folder, "docs", "drafts"), { recursive: true });
+  writeFileSync(join(app.folder, "docs", "drafts", "sample.txt"), "content");
+  writeFileSync(join(app.folder, "new.txt"), "new");
+  const existing = join(app.folder, "existing.txt");
+  writeFileSync(existing, "old");
+  await openWorkspace(page, app.origin);
+  await configureOfflineModels(page, { chat: "anthropic/claude-opus-4.6" });
+  const grant = (await browserApi(page, "/api/directory-grants", "POST", { path: app.folder })).body.data;
+  const chat = (await browserApi(page, "/api/conversations", "POST", { title: "整理目录" })).body.data;
+  expect((await browserApi(page, `/api/conversations/${chat.id}`, "PATCH", { workspaceGrantId: grant.id, approvalRule: "ask" })).status).toBe(200);
+  await page.goto(`${app.origin}/chat?conversationId=${chat.id}`);
+  await page.getByPlaceholder(/输入你的问题/).fill(`OFFLINE_ORGANIZE_WORKSPACE_FILE MOVE_TREE GRANT_ID=${grant.id}`);
+  await page.getByRole("button", { name: "发送", exact: true }).click();
+  const card = page.getByRole("region", { name: "操作审批", exact: true });
+  await expect(card.getByRole("listitem")).toHaveCount(4);
+  await expect(card.getByText("archive/drafts/sample.txt", { exact: true })).toBeVisible();
+  await expect(card.getByRole("listitem").filter({ hasText: "existing.txt" })).toContainText("覆盖现有文件");
+  expect(readFileSync(existing, "utf8")).toBe("old");
+  expect(existsSync(join(app.folder, "archive"))).toBe(false);
+  await expect.poll(async () => JSON.stringify(await browserData(page, `/api/conversations/${chat.id}/messages`))).toContain("approval-requested");
+  await app.restart();
+  await page.reload();
+  await expect(card.getByRole("listitem")).toHaveCount(4);
+  await trackChatStreams(page);
+  await card.getByRole("button", { name: "批准", exact: true }).click();
+  await waitForChatStream(page);
+  await expect(page.getByText("已移动文档并更新文件。", { exact: true })).toBeVisible();
+  expect(readFileSync(existing, "utf8")).toBe("new");
+  expect(existsSync(join(app.folder, "docs"))).toBe(false);
+  expect(readFileSync(join(app.folder, "archive", "drafts", "sample.txt"), "utf8")).toBe("content");
+});
+
 test("workspace tools browse, search, read, approve and undo an edit without offering a terminal", async ({ page, app }) => {
   const errors: string[] = []; page.on("pageerror", error => errors.push(error.message));
   await page.setViewportSize({ width: 1440, height: 960 });

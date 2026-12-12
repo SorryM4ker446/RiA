@@ -23,6 +23,7 @@ export const terminalLogReferenceSchema = z.object({
 });
 export type TerminalLogReference = z.infer<typeof terminalLogReferenceSchema>;
 export const terminalBindingSchema = z.strictObject({
+  interactive: z.literal(true).optional(),
   sessionId: z.uuid(), grantId: z.string().min(1).max(200), revision: z.string().min(1), cwd: z.string().min(1).max(4000),
   workspaceRoot: z.string().min(1).max(4000).optional(), directoryIdentity: z.string().optional(),
   instructionsVersion: z.string().regex(/^[a-f0-9]{16}$/).nullable().optional(),
@@ -32,14 +33,22 @@ export const terminalInputSchema = z.strictObject({
   cwd: z.string().trim().min(1).max(4000).optional().describe("Initial directory inside the workspace, as a relative or absolute path. Defaults to the workspace root."),
   instructionsVersion: z.string().regex(/^[a-f0-9]{16}$/).optional()
     .describe("Version from listProjectDirectory when the terminal directory has applicable scoped AGENTS.md instructions. Read and follow those instructions before running the command."),
-  command: z.string().trim().min(1).refine(value => !value.includes("\0"), "NUL is not allowed").describe("Complete Windows PowerShell command or script. Approval follows the conversation's approval rule. No interactive input is available."),
+  command: z.string().trim().min(1).refine(value => !value.includes("\0"), "NUL is not allowed").describe("Complete Windows PowerShell command or script. Approval follows the conversation's approval rule."),
   timeoutSeconds: z.number().int().min(1).max(TERMINAL_MAX_TIMEOUT_SECONDS).optional()
     .describe("Optional. Stop the command after this many seconds and return what it printed so far with status timed-out. Set it for a command that may not exit on its own or may hang: a server, a watcher, a network call. Leave it out for builds and tests that end by themselves; in a conversation there is no limit, and a scheduled task stops a command after an hour."),
+  interactive: z.boolean().optional()
+    .describe("For a program that needs non-secret user input from a pipe. Runs in the background. Only the user can send lines or EOF on its terminal card. No TTY or Read-Host. Unavailable in unattended tasks."),
   runInBackground: z.boolean().optional()
     .describe("Optional. Start the command and return at once with its id while it keeps running: for a server, a watcher, or a long build or test run you want to keep working beside. Read what it printed with checkTerminalCommand (it can wait for the command to end), stop it with stopTerminalCommand; the next turn is told when it ends. Leave it out for commands whose result you need before going on."),
   binding: terminalBindingSchema.optional(),
   autoReview: autoReviewSchema.optional(),
 });
+export const terminalLineLimit = 4096;
+export const terminalWriteSchema = z.strictObject({
+  revision: z.number().int().nonnegative(),
+  line: z.string().max(terminalLineLimit).refine(text => !/[\r\n\0]/.test(text)).nullable(),
+});
+export type TerminalWrite = z.infer<typeof terminalWriteSchema>;
 export type TerminalInput = z.infer<typeof terminalInputSchema>;
 const fileVersionSchema = z.object({ bytes: z.number().nonnegative(), lines: z.number().int().nonnegative().optional(), hash: z.string().optional() });
 export const terminalFileChangeSchema = z.object({
@@ -62,6 +71,8 @@ export type TerminalSessionView = {
   timeoutSeconds?: number;
   /** Started in the background: the call returned while the command kept running. */
   background?: true;
+  /** A single-use revision guards against retries and simultaneous sends. */
+  stdin?: { revision: number; state: "open" | "sending" | "closed" };
   /** Present when a saved log is available. */
   log?: TerminalLogReference;
 };

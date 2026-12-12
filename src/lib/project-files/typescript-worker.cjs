@@ -6,7 +6,8 @@ const { parentPort, workerData } = require("node:worker_threads");
 
 const root = "/workspace";
 const absolute = name => posix.resolve(root, name);
-const source = /\.(?:tsx?|[cm]ts)$/i;
+const source = /\.(?:[jt]sx?|[cm][jt]s)$/i;
+const projectSource = file => source.test(file) && !file.includes("/node_modules/");
 const maxResults = 80;
 const maxProjects = 6;
 
@@ -74,7 +75,7 @@ function navigate(ts, input) {
   // unrelated packages into the target's type checking environment.
   if (input.operation === "references") {
     projects.push(...names.filter(file => file !== primary && posix.basename(file) === "tsconfig.json").sort());
-    if (primary && names.some(file => source.test(file) && !nearest(file))) projects.push(undefined);
+    if (primary && names.some(file => projectSource(file) && !nearest(file))) projects.push(undefined);
   }
   if (projects.length > maxProjects) result.partial = true;
   for (const config of projects.slice(0, maxProjects)) {
@@ -92,9 +93,13 @@ function navigate(ts, input) {
       if (roots.length !== parsed.fileNames.length || parsed.projectReferences?.length) result.partial = true;
       options = parsed.options;
     } else {
-      roots = names.filter(file => source.test(file) && !nearest(file));
+      roots = names.filter(file => projectSource(file) && !nearest(file));
       options = { strict: true, module: ts.ModuleKind.ESNext, moduleResolution: ts.ModuleResolutionKind.Bundler,
         jsx: ts.JsxEmit.Preserve, target: ts.ScriptTarget.ES2022 };
+    }
+    if (/\.(?:[cm]?js|jsx)$/.test(target)) {
+      options = { ...options, allowJs: true, checkJs: options.checkJs ?? true, noEmit: true };
+      if (!options.checkJs) result.partial = true;
     }
     if (config === primary && !roots.includes(target)) {
       roots.push(target);

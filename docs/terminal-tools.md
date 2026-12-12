@@ -1,6 +1,6 @@
 # Desktop terminal tool
 
-RiA provides `runTerminalCommand` for non-interactive Windows PowerShell and dedicated tools for reading and editing project text. The model receives the ID and canonical path of the conversation's primary workspace and chooses tools for the request. PowerShell supports file operations and installed development tools subject to the conversation's approval rule and the Windows user's permissions.
+RiA provides `runTerminalCommand` for Windows PowerShell and dedicated tools for reading and editing project text. The model receives the ID and canonical path of the conversation's primary workspace and chooses tools for the request. PowerShell supports file operations and installed development tools subject to the conversation's approval rule and the Windows user's permissions.
 It uses the same tool registry, assistant tool restrictions, approval workflow
 and execution records as other chat tools. It is unavailable in the web runtime.
 
@@ -204,10 +204,15 @@ provider credentials and variables with sensitive names are
 excluded. A command can still read resources available to the Windows user and
 anything it explicitly prints becomes terminal output.
 
-Each command starts a fresh Windows PowerShell process without a profile or
-interactive input. Shell variables and current-directory changes do not persist
-between calls. Administrator prompts and interactive terminal programs are not
-supported. The command's output is formatted inside the run (`Out-Default`), so
+Each command starts a fresh Windows PowerShell process without a profile.
+Shell variables and directory changes do not persist between calls. Standard
+input is closed by default. With `interactive: true`, the command runs in the
+background. Its card lets you send lines, close input or stop the process.
+Reloading the page reconnects to the running process. Restarting the service
+ends the session. Input is excluded from the chat transcript, but programs
+can echo it to their logs. Avoid secrets. Administrator prompts and programs
+that require a pseudo-terminal are unsupported. Scheduled tasks and sub-agents
+cannot start interactive commands. The command's output is formatted inside the run (`Out-Default`), so
 objects printed as a table (for example `Get-ChildItem | Select-Object Name,Length`)
 reach stdout before the process exits; the exit code still follows the command
 (`$?` and `$LASTEXITCODE`). There is no terminal-specific command character limit. Scripts travel
@@ -389,7 +394,7 @@ tools they previously received through the terminal selection.
   each text match carries the hash of the version it came from.
 - `navigateProjectCode` is a read-only companion to workspace file reads. It uses
   the bundled TypeScript language service for the lowercase extensions
-  `.ts`, `.tsx`, `.mts` and `.cts`.
+  `.ts`, `.tsx`, `.mts`, `.cts`, `.js`, `.jsx`, `.mjs` and `.cjs`.
   For `definition` or `references`, pass a path and the 1-based line and UTF-16
   column of the symbol. Pass the search hit's hash as `expectedHash` to reject
   stale positions. Returned ranges have an exclusive end. References can include
@@ -398,9 +403,13 @@ tools they previously received through the terminal selection.
   after edits. The result includes the target hash and a snapshot version.
   Each call checks an in-memory snapshot against the current workspace before
   returning. It uses the nearest tsconfig.json, including path aliases, or
-  strict ES2022 settings by default. It reads TypeScript sources, tsconfig*.json
-  and package.json within the grant. It skips linked entries and node_modules,
-  never loads workspace plugins and stops the worker after each call.
+  strict ES2022 settings by default. It reads JS and TS sources, tsconfig*.json
+  and package.json within the grant. For up to 32 imported package names it
+  checks declarations under the workspace root's node_modules and @types,
+  with an additional cap of 2,000 entries and 8 MiB for dependencies.
+  It skips links, never loads workspace plugins and stops the worker after
+  each call. The single-file edit tool returns up to ten diagnostics after
+  saving a JS or TS source. A diagnostic failure leaves the saved edit intact.
   Missing dependencies can produce extra errors or incomplete results.
   Diagnostics also report `partial` when a file skips type checking.
   Treat `partial` or `truncated` as incomplete. Confirm project-wide conclusions
@@ -408,7 +417,17 @@ tools they previously received through the terminal selection.
   directory entries, 8 directory levels, 32 MiB of input and 15 seconds.
   A query returns up to 80 locations or diagnostics and searches references
   across up to six projects. Use file search and reads if analysis is unavailable.
-- `readProjectFile` reads UTF-8 and BOM-marked UTF-16 text by 1-based line range (default 400,
+- For a Jupyter v4 notebook, request `notebook: { startCell: 1, count: 10 }`
+  to read cell sources and saved output counts. Pass `cells` with one-based
+  `cell` and replacement `source` to edit up to 30 cells in an existing file.
+  Only source tokens change. Metadata and outputs remain intact. Saved outputs
+  may be stale. RiA does not run cells. Notebook mode accepts up to two million
+  characters and 10,000 cells, with 32 KiB per cell preview page.
+- For text without a BOM, RiA recognizes UTF-16 by repeated ASCII byte pairs.
+  Use an explicit `encoding` for ambiguous UTF-16LE/BE, GBK, Shift_JIS or
+  Windows-1252. Repeat the encoding when editing. Unrepresentable changes
+  are refused. Search still requires UTF-8 or BOM-marked UTF-16.
+- `readProjectFile` reads UTF-8 and UTF-16 text by 1-based line range (default 400,
   at most 2,000 lines and 64 KiB per call, continuing at `nextLine`). It returns
   numbered lines, the encoding, line-ending style, BOM and a 16-hex-digit content hash.
   Pass `startLine` and `startColumn` to open one line at a search match or resume
@@ -439,8 +458,14 @@ tools they previously received through the terminal selection.
   A null display means the format could not be reproduced, for example a fraction
   or a conditional number code. Color, column widths, conditional styling and
   cell alignment are outside the text preview. Formulas and their saved results
-  are shown separately. No formula runs during reads and its cache may be missing
-  or stale.
+  are shown separately. By default only the saved cache is read. Set
+  `table.recalculate` to compare the cache with an independent numeric
+  calculation. Arithmetic and SUM, COUNT, MIN, MAX and AVERAGE can use internal
+  sheet references and ranges. The selected sheet and up to seven other
+  sheets are indexed, within 50,000 cells. Unsupported expressions, cycles,
+  missing sheets and calculation limits are reported separately. Results use
+  JavaScript numeric precision. A different result alone cannot prove a stale
+  cache. No external links, macros or workbook writes are involved.
 - `editProjectFile` accepts one of `edits`, `content` or `format`. The model passes
   the hash from its read as `expectedHash` (omitted only to create a file whose
   parent folder exists). For a context patch, include `contextBefore` or
@@ -479,10 +504,17 @@ tools they previously received through the terminal selection.
   individual writes. If the chat result was interrupted, open the execution record
   to see the saved progress and available undo records.
 - `organizeProjectFile` creates a directory or copies, renames, moves or
-  recoverably deletes one regular file. It follows the terminal approval rule.
+  recoverably deletes files. Use `additional` for up to seven further operations.
+  Set `recursive` to handle a directory tree and `overwrite` to explicitly
+  replace a regular file. Directory destinations must be new. The preview
+  binds up to 48 entries, eight levels of subdirectories and 32 MiB including
+  overwritten files. Linked entries and trees containing nested AGENTS.md
+  are refused. Check progress before retrying interrupted work. Checkpoints
+  cover files only. Empty folders and folder attributes have no automatic undo.
+  It follows the terminal approval rule.
   Ask and Accept edits require confirmation, Auto reviews the operation, and
   Full access runs it directly. Parent folders must
-  already exist, and destination names must be free. Rename stays within the
+  already exist, and destination names must be free unless overwrite was requested. Rename stays within the
   source directory. Rename and move verify the destination copy before removing
   the source. File recovery uses saved contents and permission metadata. On
   Windows this includes the owner, group, access rules and integrity label.
@@ -532,7 +564,7 @@ a successful read of the same file version in this conversation. Reading a file
 does not select its parent directory or grant folder access. Folder operations
 and terminal commands still require a selected workspace.
 
-For a local UTF-8 or BOM-marked UTF-16 file, describe it
+For a supported local text file, describe it
 in the chat, for example “Add the date to the title of the meeting notes on my
 Desktop.” RiA can search by filename in Desktop, Documents, Downloads or a local
 directory named by its exact path. The search looks only at directory entries and
@@ -660,10 +692,11 @@ and line endings, even when LF and CRLF occur in the same file. Inserted lines
 use a nearby line ending. Switching between LF and CRLF alone produces no
 block. Adding or removing the final newline does. Conflicted index entries,
 custom checkout filters and excessively complex or large diffs cannot be
-applied here. The preview is limited to 100 blocks and 60,000 characters.
+applied here. The preview is limited to 256 blocks and 262,144 characters.
+Expand a multi-line change to select individual lines within the block.
 If the file or source changes, reopen the preview and choose the blocks again.
 
-You can undo or redo the latest recovery for each file in a given conversation,
+You can undo or redo up to 32 retained recovery steps per file in a given conversation,
 run and workspace grant. Undoing a recreation removes the file. Redo puts it
 back. If the file changes again, RiA leaves it alone. If RiA cannot save the
 recovery record, it rolls back the change. These actions are separate from
@@ -759,3 +792,20 @@ summary without offering native file opening.
 
 Execution details retain the reviewed command, directory, output and result.
 Historical standalone file-tool references remain readable in these details.
+
+## Continuing work
+
+To follow up on a completed sub-agent task, pass its ID as `previousId` to
+`runSubagent`. Find the ID in the expanded card or through `checkSubagents`.
+Each follow-up gets a new ID. Continue from the most recent successful task.
+The conversation, workspace, document scope and unattended status must match.
+RiA rechecks current permissions and rebuilds up to eight turns of briefs,
+reports and recent activity summaries within about 24,000 characters. Tool
+payloads and approvals do not transfer. Older tasks with no recorded scope
+remain available as reports only.
+
+The main agent and task sub-agents compare successive tool calls and results
+within each turn. When a sequence of one to four steps repeats three times
+without change, RiA prompts the model to change approach. A fourth identical
+cycle requests a final answer with no further tools. Waiting and status checks
+are excluded.

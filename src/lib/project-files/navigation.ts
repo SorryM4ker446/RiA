@@ -26,7 +26,7 @@ export const navigateProjectCodeInput = z.strictObject({
 type Input = z.infer<typeof navigateProjectCodeInput>;
 type Grant = Awaited<ReturnType<typeof terminalGrant>>;
 type Directory = Awaited<ReturnType<typeof resolveProjectDirectory>>;
-const sourceName = /\.(?:[cm]?ts|tsx)$/;
+export const sourceName = /\.(?:[cm]?[jt]s|[jt]sx)$/;
 const configName = /^(?:tsconfig[^/]*|package)\.json$/i;
 const excluded = new Set(["node_modules", ".next", ".venv", "__pycache__"]);
 const failure = (code: ApiErrorCode, reason: "position" | "config" | "unavailable" | "failed" | "changed" | "timeout" | "limit" | "busy" | "unsupported") =>
@@ -60,11 +60,13 @@ async function snapshot(grant: Grant, target: string, check: () => number, signa
   const versions = new Map<string, { identity: string; hash: string }>();
   const directories: Directory[] = [];
   let bytes = 0, scanned = 0, partial = false;
-  async function collect(directory: Directory, depth: number) {
+  let dependencyEntries = 0, dependencyBytes = 0;
+  async function collect(directory: Directory, depth: number, dependency = false) {
     directories.push(directory);
     const handle = await opendir(directory.absolutePath).catch(() => { throw changed(); });
     for await (const entry of handle) {
       check();
+      if (dependency && ++dependencyEntries > 2000) { partial = true; return; }
       if (++scanned > LOCAL_FILE_LIMITS.filesPerWalk) throw limit();
       const name = directory.relativePath === "." ? entry.name : directory.relativePath + "/" + entry.name;
       if (isSensitiveProjectPath(name) || excluded.has(entry.name.toLowerCase())) continue;
@@ -73,8 +75,9 @@ async function snapshot(grant: Grant, target: string, check: () => number, signa
         if (depth >= LOCAL_FILE_LIMITS.depth) { partial = true; continue; }
         const child = await resolveProjectDirectory(grant, name);
         if (child.relativePath !== name) throw changed();
-        await collect(child, depth + 1);
+        await collect(child, depth + 1, dependency);
       } else if (entry.isFile()) {
+        if (dependency && !/\.d\.[cm]?ts$/.test(name) && entry.name !== "package.json") continue;
         if (!sourceName.test(name) && !configName.test(entry.name)) {
           if (sourceName.test(name.toLowerCase())) partial = true;
           continue;
@@ -82,6 +85,7 @@ async function snapshot(grant: Grant, target: string, check: () => number, signa
         try {
           const file = await resolveProjectFile(grant, name, "read");
           if (file.relativePath !== name || !file.expectedIdentity) throw changed();
+          if (dependency && (dependencyBytes += file.byteSize) > 8 * 1024 * 1024) { partial = true; return; }
           bytes += file.byteSize;
           if (bytes > 32 * 1024 * 1024) throw limit();
           const buffer = await readBoundVersion(file.absolutePath, file.expectedIdentity, signal, changed);
@@ -96,6 +100,28 @@ async function snapshot(grant: Grant, target: string, check: () => number, signa
   }
   try {
     await collect(await resolveProjectDirectory(grant, "."), 0);
+    // Only snapshot declarations of imported packages. Never execute package
+    // entry points or let the language service read the live filesystem.
+    const packages = new Set<string>();
+    const imports = /(?:\bfrom\s*|\bimport\s*(?:\(\s*)?|\brequire\s*\(\s*)["']((?:@[\w.-]+\/)?[\w-][\w.-]*)(?=\/|["'])/g;
+    for (const text of [files[target], ...Object.values(files)]) {
+      if (!text) continue;
+      for (const match of text.matchAll(imports)) {
+        packages.add(match[1]);
+        if (packages.size > 32) break;
+      }
+      if (packages.size > 32) { partial = true; break; }
+    }
+    for (const pkg of [...packages].slice(0,32)) {
+      for (const name of [pkg, "@types/" + pkg.replace(/^@/, "").replace("/", "__")]) {
+        check();
+        const relative = "node_modules/" + name;
+        if (isSensitiveProjectPath(relative)) continue;
+        const directory = await resolveProjectDirectory(grant, relative).catch(() => undefined);
+        if (!directory || directory.relativePath !== relative) continue;
+        await collect(directory, relative.split("/").length, true);
+      }
+    }
   } catch (error) {
     signal?.throwIfAborted();
     if (error instanceof ApiError || error instanceof LocalFileRefused) throw error;

@@ -11,7 +11,7 @@ process.env.APP_RUNTIME = "test";
 const { db } = await import("@/db");
 const { createGrant, revokeGrant } = await import("@/lib/local-files/grants");
 const { bindBatchEdit, applyBatchEdit } = await import("@/lib/project-files/batch-edit");
-const { bindOrganize, applyOrganize, organizeInput } = await import("@/lib/project-files/organize");
+const { bindOrganize, applyOrganize, organizeInput, verifyOrganize } = await import("@/lib/project-files/organize");
 const { readProjectDiff, projectDiffInput } = await import("@/lib/project-files/project-diff");
 const { contentHash } = await import("@/lib/project-files/text");
 const { applyUndo, applyRedo, previewUndo } = await import("@/lib/checkpoints/undo");
@@ -419,4 +419,142 @@ test("Windows recovery keeps the permissions of an organized file through a late
   assert.equal((await applyRedo(ws.chatId, [ws.runId], onlyCopy))[0].status, "redone");
   assert.deepEqual(await readFileRecoveryMetadata(file), original);
   assert.equal(await readFile(file, "utf8"), "after\n");
+});
+
+test("pending single-file organization approvals remain scoped to the same file after upgrading", async () => {
+  const ws = await fixture();
+  const request = { grantId: ws.grant.id, operation: "copy", path: "source", destination: "destination" };
+  await writeFile(ws.file("source"), "contents");
+  const { binding } = await bindOrganize(request);
+  const entry = binding.entries[0];
+  const legacy = { ...request, binding: { cwd: binding.cwd, revision: binding.revision, path: entry.path,
+    destination: entry.destination, parent: entry.parent, destinationParent: entry.destinationParent, version: entry.version,
+    bytes: entry.bytes, contentHash: entry.contentHash, metadataVersion: entry.metadataVersion,
+    instructions: entry.instructions, destinationInstructions: entry.destinationInstructions } };
+  await verifyOrganize(organizeInput.parse(legacy));
+  await assert.rejects(verifyOrganize(organizeInput.parse(legacy), undefined, AbortSignal.abort()), { name: "AbortError" });
+  await assert.rejects(verifyOrganize(organizeInput.parse({ ...legacy, overwrite: true })), { code: "CONFLICT" });
+  await assert.rejects(verifyOrganize(organizeInput.parse({ ...legacy, additional: [{ operation: "mkdir", path: "other" }] })), { code: "CONFLICT" });
+  assert.equal((await applyOrganize(organizeInput.parse(legacy), ws)).status, "done");
+  assert.equal(await readFile(ws.file("destination"), "utf8"), "contents");
+});
+
+test("a directory move and explicit replacement are approved together, tracked and reversible by file", async () => {
+  const ws = await fixture();
+  await mkdir(ws.file("src/sub"), { recursive: true });
+  await mkdir(ws.file("src/empty"));
+  await writeFile(ws.file("src/sub/data.bin"), Buffer.from([0, 42, 255]));
+  await writeFile(ws.file("new.txt"), "new");
+  await writeFile(ws.file("target.txt"), "previous");
+  const request = { grantId: ws.grant.id, operation: "move", path: "src", destination: "dst", recursive: true,
+    additional: [{ operation: "copy", path: "new.txt", destination: "target.txt", overwrite: true }] };
+  const bound = await bindOrganize(request);
+  assert.equal(bound.binding.entries.length, 5);
+  assert.equal(bound.binding.entries.at(-1)?.replaces?.bytes, 8);
+  const result = await applyOrganize(organizeInput.parse(JSON.parse(JSON.stringify(bound))), ws);
+  assert.equal(result.status, "done", JSON.stringify(result.items));
+  assert.deepEqual(await readFile(ws.file("dst/sub/data.bin")), Buffer.from([0, 42, 255]));
+  await assert.rejects(readFile(ws.file("src")), { code: "ENOENT" });
+  assert.equal(await readFile(ws.file("target.txt"), "utf8"), "new");
+  assert.deepEqual((await applyUndo(ws.chatId, [ws.runId])).map(item => item.status), ["undone", "undone", "undone"]);
+  assert.equal(await readFile(ws.file("target.txt"), "utf8"), "previous");
+  assert.deepEqual(await readFile(ws.file("src/sub/data.bin")), Buffer.from([0, 42, 255]));
+  assert.deepEqual((await applyRedo(ws.chatId, [ws.runId])).map(item => item.status), ["redone", "redone", "redone"]);
+  assert.equal(await readFile(ws.file("target.txt"), "utf8"), "new");
+});
+
+test("recursive proposals reject collisions, descendants, rules and changed contents before any writes", async () => {
+  const ws = await fixture();
+  await mkdir(ws.file("tree"));
+  await writeFile(ws.file("tree/file"), "old");
+  const request = { grantId: ws.grant.id, operation: "copy", path: "tree", destination: "archive", recursive: true };
+  await assert.rejects(bindOrganize({ ...request, destination: "tree/nested" }));
+  await assert.rejects(bindOrganize({ ...request, overwrite: true }));
+  await assert.rejects(bindOrganize({ ...request, additional: [{ operation: "delete", path: "tree/file" }] }));
+  const stale = await bindOrganize(request);
+  await writeFile(ws.file("tree/late"), "new");
+  await assert.rejects(applyOrganize(stale, ws), { code: "CONFLICT" });
+  await assert.rejects(readFile(ws.file("archive")), { code: "ENOENT" });
+  assert.equal((await applyOrganize(await bindOrganize(request), ws)).status, "done");
+  assert.equal(await readFile(ws.file("archive/late"), "utf8"), "new");
+  await writeFile(ws.file("tree/AGENTS.md"), "regulations");
+  await assert.rejects(bindOrganize({ ...request, destination: "other" }), { code: "VALIDATION_ERROR" });
+});
+
+test("late saves prevent overwrites and a new child is never swept up during recursive deletion", async () => {
+  const ws = await fixture();
+  await writeFile(ws.file("src"), "source");
+  await writeFile(ws.file("dst"), "current");
+  const request = { grantId: ws.grant.id, operation: "move", path: "src", destination: "dst", overwrite: true };
+  const bound = await bindOrganize(request);
+  await writeFile(ws.file("dst"), "saved");
+  await assert.rejects(applyOrganize(bound, ws), { code: "CONFLICT" });
+  const interrupted = await applyOrganize(await bindOrganize(request), { ...ws, recordProgress: async output => {
+    if ((output as Result).items[0].outcome === "needs-check") await writeFile(ws.file("dst"), "newer");
+  } });
+  assert.equal(interrupted.status, "partial");
+  assert.equal(await readFile(ws.file("dst"), "utf8"), "newer");
+  assert.equal(await readFile(ws.file("src"), "utf8"), "source");
+  await mkdir(ws.file("folder"));
+  await writeFile(ws.file("folder/old"), "before");
+  const remove = await bindOrganize({ grantId: ws.grant.id, operation: "delete", path: "folder", recursive: true });
+  const partial = await applyOrganize(remove, { ...ws, recordProgress: async output => {
+    if ((output as Result).items[0].outcome === "written") await writeFile(ws.file("folder/user"), "manual");
+  } });
+  assert.equal(partial.status, "partial");
+  assert.equal(await readFile(ws.file("folder/user"), "utf8"), "manual");
+  assert.equal((await applyUndo(ws.chatId, [ws.runId]))[0].status, "undone");
+  assert.equal(await readFile(ws.file("folder/old"), "utf8"), "before");
+});
+
+test("notebook and legacy text edits bind the read hash, preserve outputs and undo the exact original bytes", async () => {
+  const { readProjectFileForChat, readProjectFileToolInput, bindProjectEdit, applyProjectEdit } = await import("@/lib/project-files/service");
+  const ws = await fixture();
+  const original = Buffer.from('{"nbformat":4,"cells":[{"cell_type":"code","metadata":{},"source":"print(1)","outputs":[{"text":"1"}]}]}');
+  const legacy = Buffer.from("636166e90d0a","hex");
+  for (const [path, bytes] of [["a.ipynb",original],["b.txt",legacy]] as const) {
+    const args = { path, grantId: ws.grant.id };
+    await writeFile(ws.file(path),bytes);
+    const result = await readProjectFileForChat(readProjectFileToolInput.parse({ ...args,
+      ...(path === "a.ipynb" ? { notebook:{} } : { encoding:"windows-1252" }) }));
+    assert.ok("hash" in result);
+    if (path === "a.ipynb") {
+      assert.ok("notebook" in result);
+      assert.equal(result.notebook?.cells[0].source,"print(1)");
+    }
+    const change = path === "a.ipynb" ? {cells:[{cell:1,source:"print(2)"}]} :
+      {encoding:"windows-1252",edits:[{oldText:"café",newText:"été"}]};
+    const bound = await bindProjectEdit({ ...args, expectedHash:result.hash,...change });
+    await applyProjectEdit(bound,undefined,ws);
+    assert.deepEqual(await readFile(ws.file(path)),path === "a.ipynb" ?
+      Buffer.from(original.toString().replace("print(1)","print(2)")) : Buffer.from("e974e90d0a","hex"));
+    await assert.rejects(bindProjectEdit({ ...args,expectedHash:result.hash,...change }));
+  }
+  assert.equal((await applyUndo(ws.chatId,[ws.runId])).filter(row=>row.status === "undone").length,2);
+  assert.deepEqual(await readFile(ws.file("a.ipynb")),original);
+  assert.deepEqual(await readFile(ws.file("b.txt")),legacy);
+});
+
+test("the batch budget includes notebook sources across files", async () => {
+  const { modelBatchEdit } = await import("@/lib/project-files/batch-edit");
+  const cells = [{ cell:1,source:"a".repeat(500001) }];
+  assert.equal(modelBatchEdit.safeParse({ grantId:"test",changes:["a.ipynb","b.ipynb"].map(path=>({path,cells})) }).success,false);
+});
+
+test("the single edit tool reports diagnostics for the saved version and never retries writes on analysis failure", async () => {
+  const ws = await fixture();
+  const { bindProjectEdit } = await import("@/lib/project-files/service");
+  await db.chat.update({ where: {id:ws.chatId}, data: {approvalRule:"full"} });
+  const tools = await createChatToolSet({ chatId:ws.chatId, runId:ws.runId, toolIds:["editProjectFile"] });
+  for (const name of ["ok.ts","broken.ts"]) {
+    if (name === "broken.ts") await writeFile(ws.file("tsconfig.json"), '{"extends":"./missing.json"}');
+    const content = 'const n: number = "wrong";';
+    const request = await bindProjectEdit({grantId:ws.grant.id,path:name,content});
+    const output = await tools.editProjectFile.execute!(request,{toolCallId:name,messages:[]}) as {
+      hash:string; diagnostics:{items:{code:number}[]; unavailable?:boolean} };
+    assert.equal(output.hash,contentHash(Buffer.from(content)));
+    assert.equal(await readFile(ws.file(name),"utf8"),content);
+    if (name === "ok.ts") assert.ok(output.diagnostics.items.some(item=>item.code === 2322));
+    else assert.equal(output.diagnostics.unavailable,true);
+  }
 });

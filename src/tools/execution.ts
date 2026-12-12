@@ -73,7 +73,10 @@ function summarizeToolResult(toolId: string, output: unknown) {
   // A later edit verifies the recorded read using this receipt, even if the
   // result grows beyond the fields retained by the generic summary.
   if (toolId === "readExternalProjectFile" && output && typeof output === "object" && "fileProof" in output
-    && typeof output.fileProof === "string" && /^[0-9a-f]{64}$/.test(output.fileProof)) summary.fileProof = output.fileProof;
+    && typeof output.fileProof === "string" && /^[0-9a-f]{64}$/.test(output.fileProof)) {
+    summary.fileProof = output.fileProof;
+    if ("encoding" in output && typeof output.encoding === "string") summary.encoding = output.encoding;
+  }
   if (!isTerminalOutputTool(toolId) || !output || typeof output !== "object" || Array.isArray(output)) return summary;
   const { status, exitCode, log } = output as Record<string, unknown>;
   const reference = terminalLogReferenceSchema.safeParse(log).data;
@@ -239,6 +242,10 @@ export async function executeRegisteredTool(tool: AnyToolDescriptor, input: unkn
       ? () => requireConversationWorkspace(options.chatId, (parsedInput.data as { grantId: string }).grantId)
       : undefined;
     if (verifyWorkspaceTarget) await verifyWorkspaceTarget();
+    if (tool.id === "runTerminalCommand" && (options.parentToolCallId || options.scheduled) &&
+      (parsedInput.data as { interactive?: boolean }).interactive) {
+      throw new ApiError({ code: "FORBIDDEN", message: t("server.terminal.interactiveChat") });
+    }
     const preparedInput = tool.prepareInput
       ? await tool.prepareInput({
           workspaceId,

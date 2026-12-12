@@ -6,6 +6,7 @@ import { t } from "@/lib/locale";
 import { ApiError } from "@/lib/server/api-error";
 import { decodeProjectText } from "./text";
 import { parseFileXml } from "./xml";
+import { calculator } from "./xlsx-calculate";
 import { xlsxDisplay } from "./xlsx-format";
 
 const maxInputBytes = 8 * 1024 * 1024;
@@ -20,6 +21,7 @@ const relationshipNamespaces = [
 ];
 
 export const tableRange = z.strictObject({
+  recalculate: z.boolean().optional().describe("XLSX only. Recompute numeric arithmetic, SUM, AVERAGE, COUNT, MIN and MAX with internal sheet references. Compare calculation with the saved cache."),
   sheet: z.string().min(1).max(31).optional().describe("XLSX worksheet name. Omit to read the first worksheet."),
   startRow: z.number().int().min(1).max(1_048_576).default(1),
   startColumn: z.number().int().min(1).max(16_384).default(1),
@@ -30,7 +32,7 @@ export const tableRange = z.strictObject({
 type TableRange = z.infer<typeof tableRange>;
 type Format = "csv" | "xlsx";
 type Cell = { address: string; type: "string" | "number" | "boolean" | "date" | "error" | "blank"; value: string | number | boolean | null;
-  display?: string | null; formula?: string | null; cached?: boolean; truncated?: true };
+  calculation?: ReturnType<ReturnType<typeof calculator>>; display?: string | null; formula?: string | null; cached?: boolean; truncated?: true };
 type SheetRead = { sheets: string[]; sheet: string | null; cells: Cell[]; merged: string[] };
 
 export function tableFormat(filename: string, requested: boolean): Format | undefined {
@@ -298,6 +300,60 @@ async function xlsxSelection(bytes: Buffer, range: TableRange, signal?: AbortSig
       if (text !== undefined) cell.display = text;
     }
   }
+  if (range.recalculate && cells.some(cell => cell.formula !== undefined)) {
+    const book = new Map<string, Map<string, Cell>>();
+    let count = 0;
+    for (const page of [selected, ...sheets.filter(s => s !== selected)].slice(0, 8)) {
+      const data = page === selected ? table : child(await workbookXml(zip, page.filename, "worksheet", signal), "sheetData");
+      const index = new Map<string, Cell>();
+      const spill = new Set<string>();
+      const key = page.name.toUpperCase();
+      if (book.has(key)) throw invalidTable();
+      book.set(key, index);
+      let previous = 0;
+      for (const row of data ? children(data, "row") : []) {
+        signal?.throwIfAborted();
+        const entries = children(row, "c");
+        const first = entries[0]?.getAttribute("r");
+        const n = row.getAttribute("r");
+        previous = n !== null ? coordinates("A" + n).row : first ? coordinates(first).row : previous + 1;
+        let column = 0;
+        for (const entry of entries) {
+          if (++count > 50_000) throw tooLarge();
+          const ref = entry.getAttribute("r") ?? address(previous, column + 1);
+          const coord = coordinates(ref);
+          if (coord.row !== previous || index.has(ref)) throw invalidTable();
+          column = coord.column;
+          const formula = child(entry, "f");
+          const unsupported = formula && ![null, "normal"].includes(formula.getAttribute("t"));
+          const area = unsupported && formula.getAttribute("ref");
+          if (area) {
+            const ends = area.split(":");
+            if (ends.length > 2) throw invalidTable();
+            const a = coordinates(ends[0]), b = coordinates(ends.at(-1)!);
+            if (b.row < a.row || b.column < a.column) throw invalidTable();
+            for (let r = a.row; r <= b.row; r++) for (let c = a.column; c <= b.column; c++) {
+              if (++count > 50_000) throw tooLarge();
+              spill.add(address(r,c));
+            }
+          }
+          const cell: Cell = unsupported ? { address: ref, type: "blank", value: null, formula: null }
+            : entry.getAttribute("t") === "s" ? { address: ref, type: "string", value: null } : xlsxCell(entry, ref, []);
+          index.set(ref, cell);
+        }
+      }
+      // Values in a saved array range are derived from the parent formula.
+      for (const ref of spill) index.set(ref, { address: ref, type: "blank", value: null, formula: null });
+    }
+    const compute = calculator(({sheet,row,column}) => {
+      const page = book.get(sheet.toUpperCase());
+      if (!page) return sheets.some(s => s.name.toUpperCase() === sheet.toUpperCase()) ? "limit" : "invalid";
+      return page.get(address(row,column));
+    });
+    for (const cell of cells) if (cell.formula !== undefined) {
+      cell.calculation = compute({ sheet: selected.name, ...coordinates(cell.address) }, cell.value);
+    }
+  }
   const mergedXml = child(worksheet, "mergeCells");
   const merged = (mergedXml ? children(mergedXml, "mergeCell") : []).flatMap(entry => {
     const ref = entry.getAttribute("ref");
@@ -322,6 +378,7 @@ function previewCell(cell: Cell): Cell {
 
 export async function readTable(bytes: Buffer, format: Format, range: TableRange, signal?: AbortSignal) {
   signal?.throwIfAborted();
+  if (range.recalculate && format !== "xlsx") throw invalidTable();
   if (bytes.length > maxInputBytes) throw tooLarge();
   try {
     const { cells, merged, ...sheet } = format === "csv" ? csvSelection(bytes, range, signal) : await xlsxSelection(bytes, range, signal);

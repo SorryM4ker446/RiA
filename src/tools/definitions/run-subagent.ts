@@ -5,6 +5,7 @@ export const RUN_SUBAGENT_DESCRIPTION = [
   "Use it for: \"go through these forty log files and find what failed first\" (much reading whose details you will not need); \"find the worst error in svc-auth, svc-billing and svc-search\" (independent pieces: one call each, at the same time); \"have this checked properly while we talk about the design\" or \"split this up and do the parts in parallel\" (the user wants it handed off; in the background when they want to carry on meanwhile).",
   "Skip it for: \"what is in config.json?\" (one read you can do); \"fix this typo\" (one quick edit); a question you can answer from what you already have; work that has to ask the user along the way; and a question about sub-agents themselves, such as what they are or whether RiA has them, which is not a request to start one.",
   "Call it several times in one step for independent pieces; they run at the same time.",
+  "To follow up on finished work, set previousId to the latest successful run's id in this conversation. Supply the new task, including limits on changes. Recent briefs, reports and action names carry over, not raw results or permissions. Each follow-up returns a new id. Do not resume a running or stopped task.",
   "The sub-agent sees nothing of this conversation, so write task as a complete brief: the goal, what you already know, where to look, what the report should contain, and whether it should change anything (edit files, run commands that change things) or only look and report.",
   "It cannot ask the user anything, and an action this conversation's approval rule would ask the user about is not run: its report lists such actions, and you do them yourself.",
   "It cannot see or update your checklist: if you keep one with updatePlan, mark the step in_progress before handing it off, and update the checklist as soon as the report comes back.",
@@ -23,8 +24,9 @@ export const checkSubagentsInput = z.strictObject({
 });
 
 export const runSubagentInput = z.strictObject({
+  previousId: z.string().trim().min(1).max(40).optional().describe("Latest completed sub-agent run id from runSubagent or checkSubagents. Omit for an independent task."),
   title: z.string().trim().min(1).max(80).describe("A few words naming the work, shown to the user."),
-  task: z.string().trim().min(1).max(50_000).describe("The complete brief: everything the sub-agent needs, since it sees nothing else."),
+  task: z.string().trim().min(1).max(50_000).describe("The complete brief or follow-up. Include relevant information from the main conversation."),
   background: z.boolean().optional().describe("true to carry on while it works; its report comes to you by itself when it ends."),
 });
 export type RunSubagentInput = z.infer<typeof runSubagentInput>;

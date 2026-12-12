@@ -2,7 +2,9 @@ import { decodeProjectText, encodeProjectText, type ProjectText } from "./text";
 
 type Change = { start: number; end: number; from: number; to: number };
 const tooLarge = () => new RangeError("Restore diff exceeds preview limits");
-const maxDistance = 1024;
+export type RestoreHunk = { id: number; diff: string; lines?: { id: number; diff: string }[] };
+const defaultLimits = { distance: 1024, hunks: 100, chars: 60_000 };
+const terminalLimits = { distance: 2048, hunks: 256, chars: 256 * 1024 };
 
 // Keep terminators in the compared lines. "a" and "a\n" are different versions.
 function lines(text: string) {
@@ -25,7 +27,8 @@ function insertion(previous: Int32Array, i: number) {
   return i === 0 || (i < previous.length && previous[i] > previous[i - 1]);
 }
 
-function changes(current: string[], baseline: string[]): Change[] {
+function changes(current: string[], baseline: string[], limits = defaultLimits): Change[] {
+  const maxDistance = limits.distance;
   let start = 0, end = current.length, to = baseline.length;
   while (start < end && start < to && current[start] === baseline[start]) start++;
   while (end > start && to > start && current[end - 1] === baseline[to - 1]) { end--; to--; }
@@ -45,7 +48,7 @@ function changes(current: string[], baseline: string[]): Change[] {
   const left = current.slice(start, end).map(intern), right = baseline.slice(start, to).map(intern);
   const trace = [Int32Array.of(start)];
   let work = 0;
-  // At most ~2 MiB of trace rows. Abort rather than coalesce an expensive
+  // At most ~2 MiB of trace rows (~8 MiB for terminal recovery). Abort rather than coalesce an expensive
   // comparison into a file-wide replacement which may include unrelated edits.
   for (let d = 1; d <= maxDistance; d++) {
     const previous = trace[d - 1], row = new Int32Array(d + 1);
@@ -59,13 +62,13 @@ function changes(current: string[], baseline: string[]): Change[] {
         y++;
       }
       row[i] = x;
-      if (x === end && y === to) return retrace(trace, i);
+      if (x === end && y === to) return retrace(trace, i, limits.hunks);
     }
   }
   throw tooLarge();
 }
 
-function retrace(trace: Int32Array[], i: number) {
+function retrace(trace: Int32Array[], i: number, maxHunks: number) {
   const result: Change[] = [];
   for (let d = trace.length - 1; d > 0; d--) {
     const previous = trace[d - 1];
@@ -78,7 +81,7 @@ function retrace(trace: Int32Array[], i: number) {
       next.start = start;
       next.from = from;
     } else {
-      if (result.length >= 100) throw tooLarge();
+      if (result.length >= maxHunks) throw tooLarge();
       result.push({ start, end, from, to });
     }
   }
@@ -94,8 +97,9 @@ export function planRestoreHunks(current: string, baseline: string) {
 }
 
 function planLines(before: string[], after: string[], source = before,
-  replacement = (span: Change) => after.slice(span.from, span.to).join(""), spans = changes(before, after)) {
-  let remaining = 60_000;
+  replacement = (span: Change) => after.slice(span.from, span.to).join(""), spans = changes(before, after), terminal = false) {
+  let remaining = terminal ? terminalLimits.chars : defaultLimits.chars;
+  const parts = new Map<number, { hunk: number; span: Change }>();
   const hunks = spans.map(({ start, end, from, to }, id) => {
     const leading = Math.min(3, start - (spans[id - 1]?.end ?? 0));
     const trailing = Math.min(3, (spans[id + 1]?.start ?? before.length) - end);
@@ -112,21 +116,49 @@ function planLines(before: string[], after: string[], source = before,
     for (let i = start; i < end; i++) emit("-", before[i]);
     for (let i = from; i < to; i++) emit("+", after[i]);
     for (let i = end; i < end + trailing; i++) emit(" ", before[i]);
-    return { id, diff: body.join("\n") };
+    const hunk: RestoreHunk = { id, diff: body.join("\n") };
+    const count = Math.max(end - start, to - from);
+    // Pair the corresponding source and replacement lines in their displayed
+    // order. Extra lines are pure insertions or deletions at the same boundary.
+    if (terminal && count > 1 && parts.size + count <= 4096) {
+      const show = (prefix: string, text: string) => prefix + (text.endsWith("\n") ? text.slice(0, -1) : text + "\n\\ No newline at end of file");
+      hunk.lines = Array.from({ length: count }, (_, i) => {
+        const lineId = 1000 + parts.size;
+        const span = { start: Math.min(start + i, end), end: Math.min(start + i + 1, end),
+          from: Math.min(from + i, to), to: Math.min(from + i + 1, to) };
+        parts.set(lineId, { hunk: id, span });
+        return { id: lineId, diff: [
+          ...(start + i < end ? [show("-", before[start + i])] : []),
+          ...(from + i < to ? [show("+", after[from + i])] : []),
+        ].join("\n") };
+      });
+    }
+    return hunk;
   });
 
   function apply(ids: number[]) {
     const selected = new Set(ids);
-    if (selected.size !== ids.length || ids.some(id => !Number.isInteger(id) || id < 0 || id >= spans.length)) {
+    if (selected.size !== ids.length || ids.some(id => !Number.isInteger(id) || id < 0 ||
+      (id >= spans.length && (!parts.has(id) || selected.has(parts.get(id)!.hunk))))) {
       throw new RangeError("Invalid restore selection");
     }
     let cursor = 0, result = "";
-    for (const [id, span] of spans.entries()) {
-      if (!selected.has(id)) continue;
-      result += source.slice(cursor, span.start).join("") + replacement(span);
+    function append(text: string) {
+      if (!text) return;
+      if (terminal && result && !result.endsWith("\n")) throw new RangeError("Selection joins unterminated lines");
+      result += text;
+    }
+    function splice(span: Change) {
+      append(source.slice(cursor, span.start).join(""));
+      append(replacement(span));
       cursor = span.end;
     }
-    return result + source.slice(cursor).join("");
+    for (const [id, span] of spans.entries()) {
+      if (selected.has(id)) splice(span);
+      else for (const line of hunks[id].lines ?? []) if (selected.has(line.id)) splice(parts.get(line.id)!.span);
+    }
+    append(source.slice(cursor).join(""));
+    return result;
   }
   return { hunks, apply };
 }
@@ -240,7 +272,7 @@ export function planTextRestore(current: ProjectText, baseline: ProjectText) {
       const eol = ending(source[at]) ?? ending(source[at - 1]) ?? ending(source[end]) ?? "\n";
       return line.slice(0, -1) + eol;
     }).join("");
-  });
+  }, changes(before, after, terminalLimits), true);
   return {
     hunks: plan.hunks,
     apply: (ids: number[]) => encodeProjectText({ ...current, text: plan.apply(ids),

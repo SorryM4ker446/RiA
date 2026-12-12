@@ -18,6 +18,7 @@ import { subagentNoticeText } from "@/lib/chat/subagent-notice";
 
 type Status = SubagentNotice["status"];
 export type SubagentView = {
+  previousId?: string;
   id: string; runId: string | null; toolCallId: string; title: string; background: boolean; status: Status; startedAt: string; finishedAt: string | null;
   currentStep: string | null; toolCalls: number; report: string | null; notRun: Array<{ tool: string }>; error: string | null;
 };
@@ -112,6 +113,10 @@ export function SubagentCard({ part, runIds, toolName }: { part: CallPart; runId
     {!running && (report || error) ? <details className="subagent-card-report">
       <summary><ChevronRight aria-hidden="true" />{t(report ? "chat.subagent.report" : "chat.subagent.error")}{view?.notRun.length ? ` · ${tf("chat.subagent.notRun", { count: view.notRun.length })}` : ""}</summary>
       <p className="whitespace-pre-wrap">{report ?? error}</p>
+      {view ? <div className="mt-1 pl-4 text-xs text-muted-foreground [overflow-wrap:anywhere]">
+        {tf("chat.subagent.runId", { id: view.id })}
+        {view.previousId ? ` · ${tf("chat.subagent.previous", { id: view.previousId })}` : null}
+      </div> : null}
     </details> : null}
   </div>;
 }
