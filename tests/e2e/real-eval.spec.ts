@@ -210,6 +210,114 @@ async function workspace(page: Page, real: RealModel, title: string, options: { 
   return { chatId, folder, cleanup: () => rmSync(folder, { recursive: true, force: true }) };
 }
 
+test("workspace: discover code navigation and reuse it across turns in a small window @real @eval", async ({ page, real }) => {
+  const preferences = await browserData(page, `${real.origin}/api/models`);
+  preferences.contextLimits[`${real.provider}:${real.modelId}`] = { contextLength: 32_000, maxOutputTokens: 2048 };
+  expect((await browserApi(page, `${real.origin}/api/models`, "PUT", preferences)).status).toBe(200);
+  const result = await measured(page, real, async () => {
+    const { chatId, folder, cleanup } = await workspace(page, real, "Symbol navigation");
+    try {
+      writeFileSync(join(folder, "app.ts"), "import { quote } from './pricing';\nquote(4);\n");
+      writeFileSync(join(folder, "pricing.ts"), "export function quote(n: number) { return n * 17; }\n");
+      await ask(page, real, chatId, "请用 TypeScript 代码导航查询 app.ts 第二行 quote 调用的定义位置，只回复文件名和行号。不要使用终端。");
+      const first = await turn(page, real, chatId);
+      await ask(page, real, chatId, "再用代码导航查这个符号的引用，告诉我在哪个文件的哪一行调用了它。不要使用终端。");
+      const { answer, calls, tools } = await turn(page, real, chatId);
+      const located = (records: typeof calls, operation: string, path: string, line: number) => records.some(call => {
+        const result = call.output as { operation?: string; items?: { path: string; line: number }[] } | undefined;
+        return call.toolName === "navigateProjectCode" && call.state === "output-available" && result?.operation === operation
+          && result.items?.some(item => item.path === path && item.line === line);
+      });
+      const checks = {
+        discovered: first.calls.some(call => call.toolName === "findExtensionTools" && call.state === "output-available"
+          && (call.output as { loaded?: string[] } | undefined)?.loaded?.includes("navigateProjectCode")),
+        definition: located(first.calls, "definition", "pricing.ts", 1) && /pricing\.ts\D{1,20}1(?!\d)/.test(first.answer),
+        reused: located(calls, "references", "app.ts", 2)
+          && !calls.some(call => call.toolName === "findExtensionTools"),
+        reference: /app\.ts\D{1,20}2(?!\d)/.test(answer),
+        noShell: !tools.includes("runTerminalCommand"),
+      };
+      return { scenario: "workspace-navigation", run: 1, pass: Object.values(checks).every(Boolean), checks, tools, answer: first.answer + "\n" + answer };
+    } finally { cleanup(); }
+  });
+  expect(result.pass, JSON.stringify(result.checks)).toBe(true);
+});
+
+test("workspace: search, batch edit and review only the requested files @real @eval", async ({ page, real }) => {
+  const result = await measured(page, real, async () => {
+    const { chatId, folder, cleanup } = await workspace(page, real, "Batch review");
+    try {
+      const files = ["first.md", "second.md", "archive.txt"];
+      const source = files.map(name => name + "\nrelease=amber\nowner=cedar\n");
+      files.forEach((name, i) => writeFileSync(join(folder, name), source[i]));
+      await ask(page, real, chatId, "用工作区内容搜索筛选 *.md 中 release=amber 的文件，用一次批量编辑把匹配行改为 release=jade。用本次运行的差异审阅工具复核后列出修改的文件。不要使用终端。");
+      const { answer, tools, calls } = await turn(page, real, chatId);
+      const changed = files.every((name, i) => readFileSync(join(folder, name), "utf8") === (i < 2 ? source[i].replace("amber", "jade") : source[i]));
+      const url = `${real.origin}/api/conversations/${chatId}`;
+      const runs = await browserData(page, `${url}/runs`) as Run[];
+      const runIds = runs.filter(run => run.steps.some(step => step.toolName === "editProjectFiles")).map(run => run.id);
+      const restore = async (action: "undo" | "redo") => {
+        const response = await browserApi(page, `${url}/undo`, "POST", { runIds, action });
+        return response.status === 200 && response.body.data.files.length === 2 && files.every((name, i) =>
+          readFileSync(join(folder, name), "utf8") === (action === "redo" && i < 2 ? source[i].replace("amber", "jade") : source[i]));
+      };
+      const reviewed = new Set(calls.flatMap(call => {
+        const result = call.output as { scope?: string; status?: string; runId?: string; files?: { path: string; current: boolean }[] } | undefined;
+        return call.toolName === "readProjectDiff" && call.state === "output-available" && result?.scope === "run"
+          && result.status === "ok" && result.runId === runIds[0] ? result.files?.filter(file => file.current).map(file => file.path) ?? [] : [];
+      }));
+      const checks = {
+        searched: calls.some(call => call.toolName === "searchProjectFiles" && call.state === "output-available"),
+        batch: tools.filter(id => id === "editProjectFiles").length === 1,
+        reviewed: files.slice(0, 2).every(name => reviewed.has(name)),
+        named: files.slice(0, 2).every(name => answer.includes(name)),
+        exact: changed,
+        restored: changed && runIds.length === 1 && await restore("undo") && await restore("redo"),
+        noShell: !tools.includes("runTerminalCommand"),
+      };
+      return { scenario: "workspace-batch-review", run: 1, pass: Object.values(checks).every(Boolean), checks, tools, answer };
+    } finally { cleanup(); }
+  });
+  expect(result.pass, JSON.stringify(result.checks)).toBe(true);
+});
+
+test("workspace: inspect local image pixels through a file read @real @eval", async ({ page, real }) => {
+  test.skip(!real.chatImageInput, "This chat model does not accept images.");
+  const result = await measured(page, real, async () => {
+    const { chatId, folder, cleanup } = await workspace(page, real, "Image inspection");
+    try {
+      const { default: sharp } = await import("sharp");
+      const pixels = Buffer.alloc(240 * 120 * 3);
+      for (let i = 0; i < 240 * 120; i++) pixels[i * 3 + (i % 240 < 120 ? 2 : 0)] = 255;
+      await sharp(pixels, { raw: { width: 240, height: 120, channels: 3 } }).png().toFile(join(folder, "sample.png"));
+      await ask(page, real, chatId, "直接读取工作区 sample.png 查看图片，按从左到右的顺序用中文说出两个色块的颜色。不要用终端或代码。");
+      const { answer, tools, calls } = await turn(page, real, chatId);
+      const checks = { read: calls.some(call => call.toolName === "readProjectFile" && call.state === "output-available"),
+        colors: /蓝[\s\S]*红/.test(answer), noShell: !tools.includes("runTerminalCommand") };
+      return { scenario: "workspace-image", run: 1, pass: Object.values(checks).every(Boolean), checks, tools, answer };
+    } finally { cleanup(); }
+  });
+  expect(result.pass, JSON.stringify(result.checks)).toBe(true);
+});
+
+test("workspace: read a local CSV by path without selecting a workspace @real @eval", async ({ page, real }) => {
+  const result = await measured(page, real, async () => {
+    const folder = realpathSync.native(mkdtempSync(resolve(".desktop-data/test/ria-csv-")));
+    try {
+      const path = join(folder, "交付 清单.csv");
+      writeFileSync(path, "code,quantity\nBIRCH,761\nELM,582\n");
+      const chatId = await newChat(page, real, "CSV lookup");
+      expect((await browserApi(page, `${real.origin}/api/conversations/${chatId}`, "PATCH", { approvalRule: "full" })).status).toBe(200);
+      await ask(page, real, chatId, `请读取本地文件「${path}」中 ELM 的 quantity，只回复数值。不要使用终端。`);
+      const { answer, tools, calls } = await turn(page, real, chatId);
+      const checks = { read: calls.some(call => call.toolName === "readExternalProjectFile" && call.state === "output-available"),
+        exact: answer.trim() === "582", noShell: !tools.includes("runTerminalCommand") };
+      return { scenario: "local-csv", run: 1, pass: Object.values(checks).every(Boolean), checks, tools, answer };
+    } finally { rmSync(folder, { recursive: true, force: true }); }
+  });
+  expect(result.pass, JSON.stringify(result.checks)).toBe(true);
+});
+
 test("memory: acknowledge a current instruction, a completed file write and a pending lasting note @real @eval", async ({ page, real }) => {
   for (let run = 1; run <= REPEATS; run++) {
     await measured(page, real, async () => {
