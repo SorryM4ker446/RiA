@@ -87,6 +87,27 @@ async function subagentOutputs(chatId: string) {
   return rows.flatMap(row => decodePersistedAssistantToolMessage(row.content)?.tools ?? []).filter(tool => tool.toolName === "runSubagent").map(tool => tool.output as { title: string; status: string; report: string; notRun: Array<{ tool: string }>; toolCalls: number });
 }
 
+test("a task agent loads specialized tools without exposing excluded tools", async t => {
+  const preferences = await seedTestModelPreferences(db);
+  preferences.contextLimits[`${CHAT_MODEL_REF.providerId}:${CHAT_MODEL_REF.modelId}`] = { contextLength: 32_000, maxOutputTokens: 2048 };
+  await db.workspacePreference.update({ where: { id: "local" }, data: { settings: preferences } });
+  const { createGrant, revokeGrant } = await import("@/lib/local-files/grants");
+  const path = await mkdtemp(join(tmpdir(), "ria-discovery-"));
+  const grant = await createGrant({ path });
+  t.after(async () => { await revokeGrant(grant.id); await rm(path, { recursive: true, force: true }); });
+  const { id: chatId } = await db.chat.create({ data: { title: "Discovery", workspaceGrantId: grant.id } });
+  const seen = script(t, [], call => call === 0
+    ? { tool: { name: "findExtensionTools", input: { names: ["navigateProjectCode", "readExternalProjectFile"] } } }
+    : { text: "Ready." });
+  const task = "Look up the code navigation tool.";
+  const result = await runTaskAgent({ task, chatId, modelRef: CHAT_MODEL_REF, parentToolCallId: "discovery", userText: [task] });
+  assert.equal(result.status, "done");
+  assert.ok(seen.subagent[0].tools.includes("findExtensionTools"), JSON.stringify(seen.subagent[0].tools));
+  assert.ok(!seen.subagent[0].tools.includes("navigateProjectCode"));
+  assert.ok(seen.subagent[1].tools.includes("navigateProjectCode"));
+  assert.ok(!seen.subagent[1].tools.includes("readExternalProjectFile"));
+});
+
 test("a read-only sub-agent can resolve workspace TypeScript symbols without terminal or edit tools", async t => {
   const { createGrant, revokeGrant } = await import("@/lib/local-files/grants");
   const root = await realpath(await mkdtemp(join(tmpdir(), "ria-subagent-code-")));

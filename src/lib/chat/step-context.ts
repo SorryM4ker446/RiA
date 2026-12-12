@@ -340,7 +340,10 @@ export function createStepContext(params: {
    * once usage is back under the target; a forced one folds every completed
    * interaction it may.
    */
-  async function prepare(messages: ModelMessage[], options: { force?: boolean } = {}) {
+  async function prepare(messages: ModelMessage[], options: {
+    force?: boolean;
+    selectTools?: (covered: ReadonlySet<string>) => { tools?: unknown; extensionTools?: unknown };
+  } = {}) {
     params.signal?.throwIfAborted();
     // History cannot free room already needed by the system instructions and offered tools.
     const lastUser = [...messages].reverse().find(message => message.role === "user");
@@ -353,7 +356,6 @@ export function createStepContext(params: {
     }) : [];
     if (rules.length !== scopedRules.length || rules.some((rule, i) => scopedRules[i] !== rule)) version++;
     scopedRules = rules;
-    if (projectInstructions && estimate([]) > budget.inputTokens) throw projectContextLimit(estimate([]));
     report.checks++;
     steps++;
     lastMessages = messages;
@@ -368,6 +370,17 @@ export function createStepContext(params: {
       for (const message of messages) if (typeof message.content !== "string") for (const part of message.content) if (part.type === "tool-call") seen.set(part.toolCallId, (seen.get(part.toolCallId) ?? 0) + 1);
       for (const [id, count] of seen) if (count > 1) coveredCalls.delete(id);
     }
+    // Select after resolving reused call IDs and again after a committed fold.
+    // Provider retries omit the selector to preserve the already dispatched tools.
+    const refreshTools = () => {
+      if (!options.selectTools) return;
+      const next = options.selectTools(coveredCalls);
+      if (JSON.stringify(next.tools) !== JSON.stringify(tools)) version++;
+      tools = next.tools;
+      extensionTools = next.extensionTools;
+    };
+    refreshTools();
+    if (projectInstructions && estimate([]) > budget.inputTokens) throw projectContextLimit(estimate([]));
     if (state) {
       await refreshRecorded();
       await refreshRestored(messages);
@@ -518,6 +531,7 @@ export function createStepContext(params: {
         let firstKept = 0, coveredTurns = 0;
         while (covered.has(firstKept)) { if (messages[firstKept].role === "user") coveredTurns++; firstKept++; }
         params.onFold?.({ state, calls: [...coveredCalls], coveredTurns, evidence: delta, degraded });
+        refreshTools();
         await refreshRecorded();
         await refreshRestored(messages, true);
         prepared = render(messages);
@@ -583,16 +597,6 @@ export function createStepContext(params: {
     setSystem(next: string) {
       if (system === next) return;
       system = next;
-      version++;
-    },
-    /**
-     * The tool definitions the next step sends, when they differ from the last: a tool
-     * loaded on demand adds its own. The provider's count of the last step no longer
-     * covers them, so the next step is estimated whole.
-     */
-    setTools(next: unknown, nextExtensionTools?: unknown) {
-      if (JSON.stringify(next ?? null) === JSON.stringify(tools ?? null)) return;
-      tools = next; extensionTools = nextExtensionTools;
       version++;
     },
     /**

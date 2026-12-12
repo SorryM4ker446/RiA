@@ -11,7 +11,7 @@ import { contextCalibration } from "@/lib/models/context-calibration";
 import { getModelPreferences, modelInLibrary } from "@/lib/models/preferences";
 import { modelRefKey, type ModelRef } from "@/lib/models/preferences-schema";
 import { usageCost } from "@/lib/models/usage";
-import { activeToolIds } from "@/tools/deferred";
+import { stepToolOffer } from "@/tools/deferred";
 import { createChatToolSet, summarizeForRecord } from "@/tools/execution";
 import { TERMINAL_FOLDER_TOOLS } from "@/tools/terminal-companions";
 import { createLocalFileImages } from "@/lib/project-files/content";
@@ -74,7 +74,8 @@ export async function runTaskAgent(params: {
   if (!model) return { status: "failed", report: "", notRun, toolCalls: 0, error: "The conversation's model is not available." };
 
   const localFileImages = createLocalFileImages(() => model.supportsImageInput);
-  const offered = await createChatToolSet({ modelRef: params.modelRef, chatId: params.chatId, runId: params.runId, toolIds: params.toolIds, usesMemory: false,
+  const budget = contextBudget(model, preferences.contextLimits[modelRefKey(params.modelRef)]);
+  const offered = await createChatToolSet({ budget, modelRef: params.modelRef, chatId: params.chatId, runId: params.runId, toolIds: params.toolIds, usesMemory: false,
     documentCollections: params.documentCollections, unattended: params.unattended ?? false, localFileImages,
     subagent: { parentToolCallId: params.parentToolCallId, userText: params.userText } });
   // A call the rule would ask about is answered "not run" instead of waiting for an approval nobody can give.
@@ -95,9 +96,8 @@ export async function runTaskAgent(params: {
       return { notRun: true, reason: NOT_RUN_REASON };
     } }];
   }));
-  // The offered set keeps its on-demand plan (activeToolIds reads it); the wrapped set has the same names.
-  const budget = contextBudget(model, preferences.contextLimits[modelRefKey(params.modelRef)]);
-  const definitions = await prepareToolDefinitions(tools, budget);
+  // The offered set keeps its on-demand plan; the wrapped set has the same names.
+  const definitions = await prepareToolDefinitions(tools);
 
   const selected = await conversationWorkspace(params.chatId);
   if (params.expectedGrantId !== undefined && (selected?.id ?? null) !== params.expectedGrantId) {
@@ -108,7 +108,7 @@ export async function runTaskAgent(params: {
   if (project?.status === "too-large") return { status: "failed", report: "", notRun, toolCalls: 0, error: "The workspace AGENTS.md exceeds the file-read limit." };
   const system = instructions(new Date(), !!params.history?.length) + (project?.status === "loaded" ? project.prompt : "");
   const context = createStepContext({
-    budget, system, tools: definitions, signal: params.signal,
+    budget, system, signal: params.signal,
     ...(project?.status === "loaded" ? { projectInstructionsFile: project.file, sizes: { projectInstructions: project.prompt } } : {}),
     calibration: await contextCalibration(params.modelRef),
     summarize: async (records, previous) => (await summarizeWithInternalAgent({ main: params.modelRef, records, previous, signal: params.signal, allowance: params.compactionAllowance })).state,
@@ -125,19 +125,21 @@ export async function runTaskAgent(params: {
       prepareStep: async ({ messages: stepMessages, steps }) => {
         if (selected) await requireConversationWorkspace(params.chatId, selected.id);
         else if (params.expectedGrantId === null && await conversationWorkspace(params.chatId)) throw new Error("The workspace changed while the sub-agent was running.");
-        const active = activeToolIds(offered, stepMessages);
-        const sent = active ? definitions.filter(tool => active.includes(tool.name)) : definitions;
-        context.setTools(sent);
+        const advice = repetitionAdvice(steps);
         const projected = await prepareStepImages(stepMessages, { chatId: params.chatId ?? "", supportsImages: model.supportsImageInput,
           inputTokens: budget.inputTokens, localFileImages, signal: params.signal });
-        const advice = repetitionAdvice(steps);
         if (advice.stop) {
           finalAnswerOnly = true;
           for (const id of Object.keys(tools)) delete tools[id];
         }
-        const { messages: prepared } = await context.prepare(projected);
+        let active: string[] | null = null;
+        const { messages: prepared } = await context.prepare(projected, { selectTools: covered => {
+          const offer = stepToolOffer(offered, definitions, stepMessages, covered, advice.stop ? [] : undefined);
+          active = offer.activeTools;
+          return offer;
+        } });
         return { messages: [...prepared, ...advice.messages], ...(advice.stop ? { toolChoice: "none" as const } : {}),
-          ...(advice.stop ? { activeTools: [] } : active ? { activeTools: active } : {}) };
+          ...(active ? { activeTools: active } : {}) };
       },
       onStepFinish: step => {
         context.observeUsage(step.usage.inputTokens);
