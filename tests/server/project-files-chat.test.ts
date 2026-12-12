@@ -231,6 +231,64 @@ test("under the ask rule the edit waits with its diff and nothing is written unt
   assert.equal(readFileSync(join(root, "README.md"), "utf8"), "# Old title\n");
 });
 
+test("successive approvals submitted alone preserve earlier reads and writes in the same reply", async t => {
+  const root = realpathSync.native(mkdtempSync(join(tmpdir(), "ria-edit-chat-"))); roots.push(root);
+  for (const name of ["one.txt", "two.txt"]) writeFileSync(join(root, name), "before\n");
+  const grant = await createGrant({ path: root });
+  const chat = await db.chat.create({ data: { title: "Continue approved edits", workspaceGrantId: grant.id, approvalRule: "ask" } });
+  const edits = [{ id: "edit-one", path: "one.txt" }, { id: "edit-two", path: "two.txt" }];
+  const plan = [
+    { name: "readProjectFile", id: "initial-read", input: { grantId: grant.id, path: "one.txt" } },
+    ...edits.map(({ id, path }) => ({ name: "editProjectFile", id,
+      input: { grantId: grant.id, path, expectedHash: contentHash(Buffer.from("before\n")), content: "after\n" } })),
+  ];
+  const prompts: string[] = [];
+  t.mock.method(languageModel, "doStream", async options => {
+    const next = plan[prompts.length];
+    prompts.push(JSON.stringify(options.prompt));
+    return { stream: new ReadableStream<LanguageModelV3StreamPart>({ start(controller) {
+      controller.enqueue({ type: "stream-start", warnings: [] });
+      if (next) controller.enqueue({ type: "tool-call", toolName: next.name, toolCallId: next.id, input: JSON.stringify(next.input) });
+      else {
+        controller.enqueue({ type: "text-start", id: "finished" });
+        controller.enqueue({ type: "text-delta", id: "finished", delta: "Both files changed." });
+        controller.enqueue({ type: "text-end", id: "finished" });
+      }
+      controller.enqueue({ type: "finish", finishReason: { unified: next ? "tool-calls" : "stop", raw: undefined }, usage });
+      controller.close();
+    } }) };
+  });
+  const message = ui("approval-history", "Update both files after reading the first one");
+  await wireText(await route.POST(request({ chatId: chat.id, messages: [message] })));
+  const saved = () => db.message.findFirstOrThrow({ where: { chatId: chat.id, role: "assistant" } });
+  for (const { id, path } of edits) {
+    const row = await saved();
+    const tool = decodePersistedAssistantToolMessage(row.content)!.tools.find(tool => tool.toolCallId === id)!;
+    assert.equal(tool.state, "approval-requested");
+    const part = { type: "tool-editProjectFile", toolCallId: id, state: "approval-responded", input: tool.input, approval: { id: tool.approval!.id, approved: true } };
+    const submit = (parts: (typeof part)[]) => route.POST(request({ chatId: chat.id, messages: [
+      message, { role: "assistant", id: row.clientMessageId ?? row.id, parts },
+    ] }));
+    if (id === "edit-one") {
+      const duplicate = await submit([part, part]);
+      assert.ok([400, 409].includes(duplicate.status));
+      assert.equal(readFileSync(join(root, path), "utf8"), "before\n");
+    }
+    const response = await submit([part]);
+    assert.equal(response.status, 200, await response.clone().text());
+    await wireText(response);
+    assert.equal(readFileSync(join(root, path), "utf8"), "after\n");
+  }
+  const answer = decodePersistedAssistantToolMessage((await saved()).content)!;
+  assert.equal(answer.text, "Both files changed.");
+  assert.deepEqual(answer.tools.map(tool => [tool.toolCallId, tool.state]), [
+    ["initial-read", "output-available"], ["edit-one", "output-available"], ["edit-two", "output-available"],
+  ]);
+  const seen = JSON.parse(prompts.at(-1)!) as { role: string; content: { type: string; toolCallId?: string }[] }[];
+  assert.deepEqual(seen.filter(message => message.role === "tool").flatMap(message => message.content.map(part => part.toolCallId)),
+    ["initial-read", "edit-one", "edit-two"]);
+});
+
 test("a template allowing the terminal describes its file tools truthfully and an edit it proposed can be approved", { timeout: 30_000 }, async t => {
   const root = realpathSync.native(mkdtempSync(join(tmpdir(), "ria-edit-chat-"))); roots.push(root);
   writeFileSync(join(root, "README.md"), "# Old title\n");

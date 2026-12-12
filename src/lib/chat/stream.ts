@@ -429,7 +429,7 @@ async function openChatAnswer(params: ChatAnswer) {
         }
       }
       signal.throwIfAborted();
-      const previous = await claimChatApproval(chat.id, messages.at(-1)!);
+      const previous = await claimChatApproval(chat.id, input.messages.at(-1)!);
       for (const id of approvedFiles) approvedExternalFileCalls.add(id);
       conversation.previousRunIds = previous;
       runIds = [...new Set([...previous, ...(runId ? [runId] : [])])];
