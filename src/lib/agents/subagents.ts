@@ -3,6 +3,9 @@ import { Prisma } from "@prisma/client";
 import { db } from "@/db";
 import { onTurnEvent, onTurnStopRequested } from "@/lib/chat/live-turns";
 import { runTaskAgent, type NotRun } from "@/lib/agents/task";
+import { subagentHistory, subagentScope } from "./subagent-history";
+import { ApiError } from "@/lib/server/api-error";
+import { t } from "@/lib/locale";
 
 /*
  * The task sub-agents of each conversation, while they run and after.
@@ -27,6 +30,7 @@ import { runTaskAgent, type NotRun } from "@/lib/agents/task";
 
 export type SubagentStatus = "running" | "done" | "failed" | "stopped" | "interrupted";
 export type SubagentView = {
+  previousId?: string;
   id: string; chatId: string; runId: string | null; toolCallId: string; title: string; background: boolean; status: SubagentStatus;
   startedAt: string; finishedAt: string | null; currentStep: string | null; toolCalls: number;
   report: string | null; notRun: NotRun[]; error: string | null;
@@ -74,7 +78,8 @@ function watchTurns() {
 const newId = () => `sa_${randomBytes(6).toString("hex")}`;
 const json = (value: unknown) => value === undefined ? Prisma.DbNull : (value as Prisma.InputJsonValue);
 
-export type StartSubagent = Omit<Parameters<typeof runTaskAgent>[0], "signal" | "onStep" | "chatId"> & {
+export type StartSubagent = Omit<Parameters<typeof runTaskAgent>[0], "signal" | "onStep" | "chatId" | "history" | "expectedGrantId"> & {
+  previousId?: string;
   chatId: string; title: string; background: boolean;
   /** The turn's own stop. A foreground sub-agent ends with its step; a background one is stopped with the conversation's turns instead. */
   turnSignal?: AbortSignal;
@@ -93,15 +98,26 @@ export async function startSubagent(params: StartSubagent): Promise<{ id: string
   // In the registry before the record exists, so nothing reads the record as one this process is not running.
   registry.live.set(id, live);
   const stopWithTurn = () => controller.abort(params.turnSignal?.reason);
-  if (!params.background) {
-    if (params.turnSignal?.aborted) stopWithTurn();
-    params.turnSignal?.addEventListener("abort", stopWithTurn, { once: true });
-  }
+  if (params.turnSignal?.aborted) stopWithTurn();
+  if (!params.background) params.turnSignal?.addEventListener("abort", stopWithTurn, { once: true });
+  let history: Awaited<ReturnType<typeof subagentHistory>> | undefined;
+  let grantId: string | null;
   try {
-    await db.subagentRun.create({ data: { id, chatId: params.chatId, runId: params.runId ?? null, toolCallId: params.parentToolCallId, title: params.title, task: params.task, background: params.background } });
+    const scope = await subagentScope(params);
+    grantId = scope.grantId;
+    if (params.previousId) {
+      await settleInterrupted(params.chatId);
+      history = await subagentHistory(params.chatId, params.previousId, scope.scopeHash);
+    }
+    controller.signal.throwIfAborted();
+    await db.subagentRun.create({ data: { id, previousId: params.previousId, scopeHash: scope.scopeHash,
+      chatId: params.chatId, runId: params.runId ?? null, toolCallId: params.parentToolCallId, title: params.title, task: params.task, background: params.background } });
   } catch (error) {
     registry.live.delete(id);
     params.turnSignal?.removeEventListener("abort", stopWithTurn);
+    if (params.previousId && error instanceof Prisma.PrismaClientKnownRequestError && error.code === "P2002") {
+      throw new ApiError({ code: "CONFLICT", message: t("server.subagent.alreadyContinued") });
+    }
     throw error;
   }
   emit({ chatId: params.chatId, id, toolCallId: live.toolCallId, status: "running", currentStep: null });
@@ -110,15 +126,15 @@ export async function startSubagent(params: StartSubagent): Promise<{ id: string
     let result: SubagentOutcome;
     try {
       const { title: _title, background: _background, turnSignal: _turnSignal, ...task } = params;
-      const ran = await runTaskAgent({ ...task, chatId: params.chatId, signal: controller.signal, onStep: tool => {
+      const ran = await runTaskAgent({ ...task, history, expectedGrantId: grantId, chatId: params.chatId, signal: controller.signal, onStep: tool => {
         live.currentStep = tool;
         emit({ chatId: params.chatId, id, toolCallId: live.toolCallId, status: "running", currentStep: tool });
       } });
       result = ran.status === "done" ? { status: "done", report: ran.report, notRun: ran.notRun, toolCalls: ran.toolCalls }
         : { status: "failed", report: ran.report, notRun: ran.notRun, toolCalls: ran.toolCalls, ...(ran.error ? { error: ran.error } : {}) };
-    } catch {
-      // runTaskAgent throws only when it was stopped.
-      result = { status: "stopped", report: "", notRun: [], toolCalls: 0 };
+    } catch (error) {
+      result = controller.signal.aborted ? { status: "stopped", report: "", notRun: [], toolCalls: 0 }
+        : { status: "failed", report: "", notRun: [], toolCalls: 0, error: (error instanceof Error ? error.message : String(error)).slice(0, 500) };
     } finally {
       params.turnSignal?.removeEventListener("abort", stopWithTurn);
     }
@@ -170,6 +186,7 @@ type Row = Awaited<ReturnType<typeof db.subagentRun.findMany>>[number];
 const notRunOf = (value: unknown): NotRun[] => Array.isArray(value) ? value as NotRun[] : [];
 function view(row: Row): SubagentView {
   return {
+    ...(row.previousId ? { previousId: row.previousId } : {}),
     id: row.id, chatId: row.chatId, runId: row.runId, toolCallId: row.toolCallId, title: row.title, background: row.background, status: row.status as SubagentStatus,
     startedAt: row.startedAt.toISOString(), finishedAt: row.finishedAt?.toISOString() ?? null, currentStep: registry.live.get(row.id)?.currentStep ?? null,
     toolCalls: row.toolCalls, report: row.report, notRun: notRunOf(row.notRun), error: row.error,

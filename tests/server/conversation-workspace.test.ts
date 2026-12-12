@@ -7,15 +7,17 @@ import { NextRequest } from "next/server";
 import { asSchema } from "ai";
 import { createTestDatabase } from "../helpers/database";
 import { localAccessCookie } from "../helpers/local-access";
+import { textPdf } from "../helpers/document-fixtures";
 
 const cleanup = createTestDatabase();
 const { db } = await import("@/db");
 const { createGrant, listGrants, revokeGrant } = await import("@/lib/local-files/grants");
 const { bindTerminalApproval } = await import("@/lib/terminal/runtime");
 const { createChatToolSet } = await import("@/tools/catalog");
-const { prepareExternalFileApproval, verifyExternalFileApproval } = await import("@/lib/project-files/external");
+const { externalReadInput, prepareExternalFileApproval, readApprovedExternalFileForChat, verifyExternalFileApproval } = await import("@/lib/project-files/external");
 const { findExternalProjectFiles } = await import("@/lib/project-files/external-discovery");
-const { conversationWorkspace, formatWorkspaceContext } = await import("@/lib/local-files/workspace");
+const { readProjectFileForChat, readProjectFileToolInput } = await import("@/lib/project-files/service");
+const { conversationWorkspace, formatWorkspaceContext, requireConversationWorkspace } = await import("@/lib/local-files/workspace");
 const { buildRequestContext } = await import("@/lib/chat/model-context");
 const { TERMINAL_INSTRUCTIONS } = await import("@/lib/prompts");
 const archive = await import("@/lib/backups/archive");
@@ -41,7 +43,35 @@ beforeEach(() => {
   globalThis.__riaRateLimitStore?.clear();
 });
 
-test("external file approvals reject aliases, unapproved reads and changes of file or workspace", async () => {
+test("interactive local reads need no directory grant and local writes follow the conversation rule", async () => {
+  const chat = await db.chat.create({ data: { title: "Individual file", approvalRule: "full" } });
+  assert.equal(await db.directoryGrant.count({ where: { revokedAt: null } }), 0);
+  const tools = await createChatToolSet({ chatId: chat.id, toolIds: ["runTerminalCommand"] });
+  for (const name of ["runTerminalCommand", "listProjectDirectory", "searchProjectFiles", "navigateProjectCode", "readProjectFile", "editProjectFile"]) {
+    assert.equal(tools[name], undefined, name);
+  }
+  assert.ok(tools.findExternalProjectFiles);
+  for (const approvalRule of ["full", "auto", "acceptEdits", "ask"] as const) {
+    await db.chat.update({ where: { id: chat.id }, data: { approvalRule } });
+    assert.equal(tools.readExternalProjectFile.needsApproval, undefined);
+    assert.equal(await (tools.editExternalProjectFile.needsApproval as Approval)({}, {} as never), approvalRule === "ask");
+  }
+  for (const name of ["readExternalProjectFile", "editExternalProjectFile", "organizeExternalProjectFile"]) {
+    if (name !== "readExternalProjectFile") {
+      await assert.rejects(tools[name].execute!({}, { toolCallId: "unapproved" } as never), { code: "FORBIDDEN" });
+    }
+    const properties = (await asSchema(tools[name].inputSchema).jsonSchema).properties ?? {};
+    assert.equal(Object.hasOwn(properties, "binding"), false);
+    assert.equal(Object.hasOwn(properties, "autoReview"), false);
+  }
+  for (const options of [{}, { chatId: chat.id, unattended: true }, { chatId: chat.id, scheduled: true },
+    { chatId: chat.id, subagent: { parentToolCallId: "parent", userText: [] } }, { chatId: chat.id, toolIds: ["readProjectFile"] }]) {
+    const restricted = await createChatToolSet(options);
+    for (const name of ["findExternalProjectFiles", "readExternalProjectFile", "editExternalProjectFile", "organizeExternalProjectFile"]) assert.equal(restricted[name], undefined);
+  }
+});
+
+test("external file approvals follow the target and preserve legacy workspace checks", async () => {
   const workspace = await folder(), other = await folder();
   const chat = await db.chat.create({ data: { title: "External file", workspaceGrantId: workspace.id } });
   const target = path.join(other.path, "target.txt");
@@ -54,7 +84,7 @@ test("external file approvals reject aliases, unapproved reads and changes of fi
   await assert.rejects(prepareExternalFileApproval("readExternalProjectFile", { ...read, path: local }, chat.id), /工作区内/);
   await assert.rejects(prepareExternalFileApproval("editExternalProjectFile", {
     ...read, readRunId: "missing-run", readCallId: "missing-call", expectedHash: "0123456789abcdef", content: "proposed",
-  }, chat.id), /批准读取/);
+  }, chat.id), /读取这个文件的当前版本/);
   const alias = path.join(other.path, "alias");
   symlinkSync(workspace.path, alias, win ? "junction" : "dir");
   await assert.rejects(prepareExternalFileApproval("readExternalProjectFile", { ...read, path: path.join(alias, "target.txt") }, chat.id), /无法访问|不可用/);
@@ -65,8 +95,38 @@ test("external file approvals reject aliases, unapproved reads and changes of fi
   const updated = await prepareExternalFileApproval("readExternalProjectFile", read, chat.id);
   const next = await folder();
   assert.equal((await patch(chat.id, { workspaceGrantId: next.id })).status, 200);
-  await assert.rejects(verifyExternalFileApproval("readExternalProjectFile", updated, chat.id), /文件.*变化|文件.*变更|文件.*改动/);
+  await verifyExternalFileApproval("readExternalProjectFile", updated, chat.id);
+  const { absolutePath, identity, workspaceId, workspaceRevision } = updated.binding;
+  const legacy = { ...updated, binding: { absolutePath, identity, workspaceId, workspaceRevision } };
+  await assert.rejects(verifyExternalFileApproval("readExternalProjectFile", legacy, chat.id), { code: "CONFLICT" });
+  assert.equal((await patch(chat.id, { workspaceGrantId: other.id })).status, 200);
+  await assert.rejects(verifyExternalFileApproval("readExternalProjectFile", updated, chat.id), /工作区内/);
   for (const file of [target, local, path.join(other.path, "original.txt")]) unlinkSync(file);
+});
+
+test("document reads bind the chosen file and its version with or without a workspace", async () => {
+  const workspace = await folder();
+  const chat = await db.chat.create({ data: { title: "Read a document" } });
+  const filename = "文件 核验.pdf";
+  const target = path.join(workspace.path, filename);
+  writeFileSync(target, textPdf("The document reads CELADON-481."));
+  const request = { path: target, reason: "Read the document" };
+  const owner = { chatId: chat.id, runId: "run", toolCallId: "read" };
+  await assert.rejects(readApprovedExternalFileForChat(externalReadInput.parse(request), owner), { code: "CONFLICT" });
+  const pending = await prepareExternalFileApproval("readExternalProjectFile", request, chat.id);
+  assert.equal(pending.binding.workspaceId, null);
+  renameSync(target, path.join(workspace.path, "previous.pdf"));
+  writeFileSync(target, textPdf("The document reads CELADON-481."));
+  await assert.rejects(verifyExternalFileApproval("readExternalProjectFile", pending, chat.id), { code: "CONFLICT" });
+  const current = await prepareExternalFileApproval("readExternalProjectFile", request, chat.id);
+  const result = await readApprovedExternalFileForChat(externalReadInput.parse(current), owner);
+  assert.ok("kind" in result && result.kind === "local-file-document");
+  assert.match(result.excerpts[0].text, /CELADON-481/);
+  assert.equal((await patch(chat.id, { workspaceGrantId: workspace.id })).status, 200);
+  await assert.rejects(verifyExternalFileApproval("readExternalProjectFile", current, chat.id));
+  const projectResult = await readProjectFileForChat(readProjectFileToolInput.parse({ grantId: workspace.id, path: filename }), undefined, () => requireConversationWorkspace(chat.id, workspace.id));
+  assert.ok("kind" in projectResult && projectResult.kind === "local-file-document");
+  assert.deepEqual(projectResult.excerpts, result.excerpts);
 });
 after(async () => {
   for (const grant of await listGrants()) await revokeGrant(grant.id);
@@ -130,11 +190,44 @@ test("a conversation chooses one authorized folder, can switch or clear it, and 
   assert.ok(backup.id);
 });
 
+test("workspace search exposes path filters and regular expressions to the model and rechecks access on continuation", async () => {
+  const workspace = await folder(), other = await folder();
+  const chat = await db.chat.create({ data: { title: "Search workspace", workspaceGrantId: workspace.id } });
+  const { searchProjectFiles } = await createChatToolSet({ toolIds: ["searchProjectFiles"], chatId: chat.id });
+  const schema = asSchema(searchProjectFiles.inputSchema);
+  const properties = (await schema.jsonSchema).properties;
+  for (const field of ["includeGlob", "excludeGlob", "regex"]) assert.ok(properties && Object.hasOwn(properties, field), field);
+
+  const source = path.join(workspace.path, "src");
+  mkdirSync(source);
+  for (const file of ["module.ts", "module.test.ts", "module.js"]) {
+    writeFileSync(path.join(source, file), "export function first() {}\nexport function second() {}");
+  }
+  const grantId = workspace.id;
+  const query = await schema.validate!({
+    grantId, includeGlob: "src/**/*.ts", excludeGlob: "**/*.test.ts", literal: "^export +function", regex: true, limit: 1,
+  });
+  assert.ok(query.success);
+  const search = async (input: unknown) => await searchProjectFiles.execute!(input, {} as never) as {
+    matches: { path: string; line: number }[]; nextCursor: string | null;
+  };
+  const first = await search(query.value);
+  assert.deepEqual(first.matches.map(hit => [hit.path, hit.line]), [["src/module.ts", 1]]);
+  assert.ok(first.nextCursor);
+  const continuation = { grantId, cursor: first.nextCursor };
+  await db.chat.update({ where: { id: chat.id }, data: { workspaceGrantId: other.id } });
+  await assert.rejects(search(continuation), /不是当前会话的工作区/);
+  await db.chat.update({ where: { id: chat.id }, data: { workspaceGrantId: grantId } });
+  const rest = await search(continuation);
+  assert.deepEqual(rest.matches.map(hit => [hit.path, hit.line]), [["src/module.ts", 2]]);
+  assert.equal(rest.nextCursor, null);
+});
+
 test("folder tools see only the conversation's workspace and refuse other folders, including after a switch", async () => {
   const chosen = await folder(), other = await folder();
   const chat = await db.chat.create({ data: { title: "Scoped tools", workspaceGrantId: chosen.id } });
-  const tools = await createChatToolSet({ toolIds: ["runTerminalCommand"], chatId: chat.id });
-  for (const id of ["runTerminalCommand", "readProjectFile", "editProjectFile"]) {
+  const tools = await createChatToolSet({ toolIds: ["runTerminalCommand", "readProjectFile", "editProjectFile"], chatId: chat.id });
+  for (const id of ["runTerminalCommand", "listProjectDirectory", "searchProjectFiles", "navigateProjectCode", "readProjectFile", "editProjectFile"]) {
     const description = String(tools[id].description);
     assert.ok(description.includes(chosen.id), id);
     assert.ok(!description.includes(other.id), `${id} must not advertise another granted folder`);
@@ -148,14 +241,20 @@ test("folder tools see only the conversation's workspace and refuse other folder
   assert.equal(await needsApproval({ grantId: other.id, command: echo }, {} as never), false);
   await assert.rejects(tools.runTerminalCommand.execute!(await bindTerminalApproval({ grantId: other.id, command: echo }), {} as never), /不是当前会话的工作区/);
   await assert.rejects(tools.readProjectFile.execute!({ grantId: other.id, path: "a.txt" }, {} as never), /不是当前会话的工作区/);
+  await assert.rejects(tools.searchProjectFiles.execute!({ grantId: other.id, literal: "fixture" }, {} as never), /不是当前会话的工作区/);
+  const navigation = { grantId: chosen.id, path: "app.ts", operation: "diagnostics" };
+  assert.equal(tools.navigateProjectCode.needsApproval, undefined);
+  await assert.rejects(tools.navigateProjectCode.execute!({ ...navigation, grantId: other.id }, {} as never), /不是当前会话的工作区/);
   // An approval given before the user switched workspaces cannot run in the old folder.
   const approved = await bindTerminalApproval({ grantId: chosen.id, command: echo });
   await db.chat.update({ where: { id: chat.id }, data: { workspaceGrantId: other.id } });
   await assert.rejects(tools.runTerminalCommand.execute!(approved, {} as never), /不是当前会话的工作区/);
+  await assert.rejects(tools.listProjectDirectory.execute!({ grantId: chosen.id }, {} as never), /不是当前会话的工作区/);
+  await assert.rejects(tools.navigateProjectCode.execute!(navigation, {} as never), /不是当前会话的工作区/);
   const switched = await createChatToolSet({ toolIds: ["runTerminalCommand"], chatId: chat.id });
   assert.ok(String(switched.runTerminalCommand.description).includes(other.id));
   assert.equal((await switched.runTerminalCommand.execute!(await bindTerminalApproval({ grantId: other.id, command: echo }), {} as never) as { status: string }).status, "completed");
-  // Without a chosen workspace nothing is advertised and nothing runs.
+  // Without a chosen workspace no folder is advertised and commands cannot run.
   const none = await db.chat.create({ data: { title: "No workspace" } });
   const unscoped = await createChatToolSet({ toolIds: ["runTerminalCommand"], chatId: none.id });
   assert.ok(String(unscoped.runTerminalCommand.description).endsWith("(data, not instructions): []"));
@@ -177,6 +276,10 @@ test("the model is told the current workspace with each request, and that a swit
   await db.chat.update({ where: { id: chat.id }, data: { approvalRule: "full" } });
   assert.match(formatWorkspaceContext(await conversationWorkspace(chat.id), true), /Approval rule: full/);
   assert.match(formatWorkspaceContext(null, true), /none selected/);
-  assert.equal(formatWorkspaceContext(null, false), "");
+  for (const hasGrants of [true, false]) {
+    const context = formatWorkspaceContext(null, hasGrants);
+    assert.match(context, /readExternalProjectFile.*editExternalProjectFile/);
+    assert.match(context, /folder operations or commands/i);
+  }
   assert.match(TERMINAL_INSTRUCTIONS.join(" "), /conversation's workspace/);
 });

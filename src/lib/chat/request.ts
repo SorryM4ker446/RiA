@@ -15,6 +15,7 @@ import { conversationModel, conversationModelSelect } from "@/lib/chat/conversat
 import { requireConversationWorkspace } from "@/lib/local-files/workspace";
 import { terminalInputSchema } from "@/lib/terminal/schema";
 import { TERMINAL_FOLDER_TOOLS } from "@/tools/terminal-companions";
+import { bindWorkspaceReference } from "@/lib/project-files/references";
 
 export async function readChatRequest(req: Request) {
   // Terminal scripts are echoed in approvals and later history. Read them in
@@ -46,6 +47,12 @@ export async function parseChatRequest(raw: unknown) {
   const reasoning = thinking ?? settings.thinking;
   const latestUserMessage = getLatestUserMessage(messages);
   const isApprovalResume = isToolApprovalContinuation(messages);
+  if (body.chatOnly) {
+    if (!latestUserMessage || latestUserMessage.notice || latestUserMessage.resumeRunId || latestUserMessage.invocation || isApprovalResume) {
+      throw new ApiError({ code: "VALIDATION_ERROR", message: t("server.chat.invalidParts") });
+    }
+    delete latestUserMessage.workspaceReferences;
+  }
   if (latestUserMessage?.id && existing && (isApprovalResume || body.trigger === "regenerate-message")) {
     const chatId = existing.id;
     const messageId = isApprovalResume ? messages.at(-1)!.id : latestUserMessage.id;
@@ -59,9 +66,11 @@ export async function parseChatRequest(raw: unknown) {
     }) : !isApprovalResume ? await db.message.findFirst({
       where: { chatId, role: "user", ...identity }, select: { content: true },
     }) : null;
-    const resumeRunId = stored ? decodePersistedUserMessage(stored.content)?.resumeRunId : undefined;
+    const savedUser = stored ? decodePersistedUserMessage(stored.content) : null;
+    const resumeRunId = savedUser?.resumeRunId;
     if (resumeRunId) latestUserMessage.resumeRunId = resumeRunId;
     else delete latestUserMessage.resumeRunId;
+    latestUserMessage.workspaceReferences = savedUser?.workspaceReferences;
   }
   if (latestUserMessage?.resumeRunId && !existing) {
     throw new ApiError({ code: "NOT_FOUND", message: t("server.conversation.notFound") });
@@ -96,6 +105,10 @@ export async function parseChatRequest(raw: unknown) {
     throw new ApiError({ code: "VALIDATION_ERROR", message: t("errors.theCurrentAssistantTemplateDoesNotAllowThis") });
   }
   if (!isApprovalResume && latestUserMessage?.files.length) await resolveChatAttachments(latestUserMessage.files);
+  if (!isApprovalResume && body.trigger !== "regenerate-message" && latestUserMessage?.workspaceReferences?.length) {
+    if (!existing) throw new ApiError({ code: "FORBIDDEN", message: t("server.workspace.notChosen") });
+    latestUserMessage.workspaceReferences = await Promise.all(latestUserMessage.workspaceReferences.map(ref => bindWorkspaceReference(existing.id, ref)));
+  }
 
   if (!isApprovalResume && latestUserMessage?.files.some(file => file.mediaType.startsWith("image/")) && !model?.supportsImageInput) {
     throw new ApiError({

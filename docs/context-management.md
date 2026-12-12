@@ -117,8 +117,16 @@ from their dimensions: scaled to a long edge of at most 2048 pixels, as common
 providers resize them, at one token per 750 pixels and never more than their
 byte size. A 4000x3000 photo therefore counts about 4,200 tokens instead of its
 millions of bytes. Other binary attachments still count one token per byte.
+Adjacent OpenRouter summary fragments with the same response index count as a single
+summary for planning. The original reasoning replay blocks still go to the provider.
 This is a planning estimate, not a provider tokenizer or billing
 count, and provider-added hidden context cannot be counted locally.
+
+When tool definitions would crowd out recent history at the compaction target,
+chat and task sub-agents omit the draft identifier and repeated local tool
+parameter hints from built-in schemas for that request. The model receives
+the same schemas used for estimation. Tool descriptions, constraints, runtime
+validation, approval checks and extension definitions remain unchanged.
 
 Picture IDs and source messages stay available after compaction. Earlier pictures
 generally travel as references. A visual question can read their saved pixels with
@@ -246,6 +254,9 @@ interaction is untouched (a turn reloaded while waiting for an approval holds al
 calls together, and then what was approved and the result read last count as newest), and a terminal result still names its full log, so the
 model can read the part it needs. The same excerpts are used for the rest of the
 stream, so the prompt prefix stops changing, and stored messages are unaffected.
+When newly read terminal log pages would make a step exceed its input budget,
+RiA first excerpts those pages while keeping their saved log references and line
+numbers. This can leave room for earlier verification results in the same step.
 If the step is still at 90% after that, completed older interactions are folded into
 a task handoff, targeting approximately 60% usage when the retained input allows
 it. While the step still fits, a fold that would free less than a fifth of the input
@@ -349,8 +360,10 @@ A conversation has one summary, however it was written. A fold during a tool loo
 goes straight into it, with the tool calls it stands in for, so the next request, or
 this turn resuming after an approval, neither resends that work nor summarizes it
 again. If the fold had to fall back to labelled excerpts, those stand in for this
-turn only and the stored summary stays as it was. A provider that reuses a call
-identity within the conversation keeps that call in the prompt. Full response
+turn only and shrink to fit around the request and retained records. When a request
+names a file that was read again after an incomplete summary, its current contents
+take priority over the historical draft. A provider that reuses a call identity
+within the conversation keeps that call in the prompt. Full response
 messages and tool records are still persisted. Between requests, the existing chat
 summary fields retain task state together with the covered message and history
 revision. Only new evidence is folded into a current task-state summary. When a

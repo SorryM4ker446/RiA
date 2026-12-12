@@ -6,7 +6,7 @@ import { t } from "@/lib/locale";
 import { cn } from "@/lib/utils/cn";
 
 export type SlashIcon = ComponentType<{ className?: string; "aria-hidden"?: boolean }>;
-export type SlashGroup = "recent" | "tools" | "skills" | "plugins" | "templates";
+export type SlashGroup = "recent" | "tools" | "skills" | "plugins" | "templates" | "workspace";
 export type SlashItem = {
   key: string;
   group: SlashGroup;
@@ -116,7 +116,7 @@ export function SlashMenu({ open, notice: liveNotice, items: liveItems, activeIn
         onEscapeKeyDown={event => event.preventDefault()}
         onInteractOutside={event => { if (!(event.target as Element | null)?.closest?.(".composer-input")) onDismiss(); else event.preventDefault(); }}
       >
-        <div ref={listRef} id={listId} role="listbox" aria-label={t("chat.slash.label")} className="slash-menu-list">
+        <div ref={listRef} id={listId} role="listbox" aria-label={t(items[0]?.group === "workspace" ? "chat.slash.group.workspace" : "chat.slash.label")} className="slash-menu-list">
           <div ref={contentRef} className="slash-menu-content">
             <div ref={markerRef} aria-hidden="true" className="slash-menu-marker" />
             {notice ? <p role="status" className="slash-menu-notice">{notice}</p> : null}

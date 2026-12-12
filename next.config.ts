@@ -55,7 +55,24 @@ const nextConfig: NextConfig = {
   allowedDevOrigins: ["127.0.0.1", "[::1]"],
   serverExternalPackages: ["pdfjs-dist", "mammoth", "jszip", "tesseract.js"],
   outputFileTracingIncludes: {
+    // The shared workspace search tool starts this executable directly at runtime.
+    "/*": [
+      `node_modules/@vscode/ripgrep-${process.platform}-${process.arch}/package.json`,
+      `node_modules/@vscode/ripgrep-${process.platform}-${process.arch}/LICENSE`,
+      `node_modules/@vscode/ripgrep-${process.platform}-${process.arch}/bin/${process.platform === "win32" ? "rg.exe" : "rg"}`,
+    ],
     "/api/documents": documentRuntimeFiles(),
+    "/api/chat": [
+      // The native decoder loads these DLLs next to the traced Sharp binding on Windows.
+      "node_modules/@img/sharp-win32-*/lib/*.dll",
+      // The isolated navigation worker requires the bundled compiler and its standard libraries.
+      "src/lib/project-files/typescript-worker.cjs",
+      "node_modules/typescript/package.json",
+      "node_modules/typescript/LICENSE.txt",
+      "node_modules/typescript/ThirdPartyNoticeText.txt",
+      "node_modules/typescript/lib/typescript.js",
+      "node_modules/typescript/lib/lib*.d.ts",
+    ],
   },
   // The local-file tools touch filesystem paths the user chooses at run time,
   // which the tracer cannot resolve and answers by globbing the entire
@@ -72,18 +89,37 @@ const nextConfig: NextConfig = {
   // `verify-desktop-package` still fails the build if a required one is absent.
   outputFileTracingExcludes: {
     "*": [
+      ".agents/**",
+      ".claude/**",
+      ".commit-batches/**",
+      ".desktop-data/**",
+      ".desktop-runtime/**",
+      ".env",
+      ".env.*",
+      ".git",
+      ".git/**",
+      ".github/**",
+      ".idea/**",
+      ".tmp-verify/**",
+      ".visual-baseline/**",
+      ".vscode/**",
       "AGENTS.md",
       "README.md",
+      "README.zh-CN.md",
       "assets/**",
+      "blob-report/**",
       "components.json",
+      "coverage/**",
       "dev*.log",
       "docs/**",
       "electron/**",
       "electron-dist/**",
       "eslint.config.mjs",
       "forge.config.ts",
+      "installer/**",
       "next.config.ts",
       "out/**",
+      "output/**",
       "package-lock.json",
       "playwright.config.ts",
       "playwright-report/**",

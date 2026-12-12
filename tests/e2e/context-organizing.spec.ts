@@ -32,7 +32,9 @@ test("context usage shows full project instructions and reports when the model h
     await openWorkspace(page, app.origin);
     await configureOfflineModels(page, { chat: "anthropic/claude-opus-4.6" });
     const preferences = await browserData(page, "/api/models");
-    preferences.contextLimits["openrouter:anthropic/claude-opus-4.6"] = { contextLength: 32_000, maxOutputTokens: 2048 };
+    // Allow room for the tool definitions and the first file. The second file
+    // deliberately exceeds this window on its own.
+    preferences.contextLimits["openrouter:anthropic/claude-opus-4.6"] = { contextLength: 48_000, maxOutputTokens: 2048 };
     expect((await browserApi(page, "/api/models", "PUT", preferences)).status).toBe(200);
     const grant = await browserApi(page, "/api/directory-grants", "POST", { path: folder });
     expect(grant.status).toBe(201);
@@ -42,7 +44,9 @@ test("context usage shows full project instructions and reports when the model h
     await page.goto(`${app.origin}/chat?conversationId=${chatId}`);
     const usage = page.getByLabel(/^上下文已用约/);
     const projectRow = page.locator(".context-usage-row").filter({ has: page.getByText("AGENTS.md", { exact: true }) });
+    const started = page.waitForResponse(response => response.url() === `${app.origin}/api/chat` && response.request().method() === "POST");
     await send(page, "检查本地项目设置");
+    expect((await started).status()).toBe(200);
     await usage.hover();
     await expect(projectRow).toBeVisible();
     await expect(projectRow.locator(".context-usage-tokens")).not.toHaveText("0");
@@ -51,8 +55,24 @@ test("context usage shows full project instructions and reports when the model h
     await writeFile(instructions, "0".repeat(120_000));
     const refusal = page.waitForResponse(response => response.url() === `${app.origin}/api/chat` && response.request().method() === "POST");
     await send(page, "再次检查本地项目设置");
-    expect((await refusal).status()).toBe(413);
+    const refused = await refusal;
+    expect(refused.status()).toBe(413);
+    const { details } = (await refused.json()).error;
+    expect(details.projectLimit).toBe("budget");
+    expect(details.used).toBeGreaterThan(details.limit);
     await expect(page.getByText(/当前模型的上下文放不下完整的 AGENTS\.md.*工作区操作已暂停/).first()).toBeVisible();
+    await expect(composerInput(page)).toHaveValue("再次检查本地项目设置");
+    const retry = page.waitForResponse(response => response.url() === `${app.origin}/api/chat` && response.request().method() === "POST");
+    await page.getByRole("button", { name: "本轮仅聊天", exact: true }).click();
+    const resumed = await retry;
+    expect(resumed.request().postDataJSON().chatOnly).toBe(true);
+    expect(resumed.status()).toBe(200);
+    const responseText = page.getByText("离线回答：再次检查本地项目设置", { exact: true });
+    await expect(responseText).toBeVisible();
+    await page.reload();
+    await expect(responseText).toBeVisible();
+    await expect(page.getByText("再次检查本地项目设置", { exact: true })).toHaveCount(1);
+    await expect(page.getByRole("button", { name: "本轮仅聊天" })).toHaveCount(0);
     expect(errors).toEqual([]);
   } finally {
     await unlink(instructions).catch(error => { if (error.code !== "ENOENT") throw error; });

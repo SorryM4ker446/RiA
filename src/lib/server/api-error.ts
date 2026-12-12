@@ -24,6 +24,7 @@ export type ApiErrorPayload = {
   error: {
     code: ApiErrorCode;
     message: string;
+    messageEn?: string;
     details?: unknown;
   };
 };
@@ -52,10 +53,12 @@ export class ApiError extends Error {
   status: number;
   details?: unknown;
   headers?: HeadersInit;
+  messageEn?: string;
 
   constructor(params: {
     code: ApiErrorCode;
     message: string;
+    messageEn?: string;
     details?: unknown;
     headers?: HeadersInit;
   }) {
@@ -65,6 +68,7 @@ export class ApiError extends Error {
     this.status = DEFAULT_STATUS_BY_CODE[params.code];
     this.details = params.details;
     this.headers = params.headers;
+    this.messageEn = params.messageEn;
   }
 }
 
@@ -84,7 +88,7 @@ export function normalizeApiError(error: unknown, fallbackMessage = "Request fai
 }
 
 export function apiErrorPayload(error: ApiError): ApiErrorPayload {
-  return { error: { code: error.code, message: error.message, details: error.details ?? {} } };
+  return { error: { code: error.code, message: error.message, ...(error.messageEn ? { messageEn: error.messageEn } : {}), details: error.details ?? {} } };
 }
 
 export function createApiErrorResponse(error: unknown, fallbackMessage = "Request failed") {

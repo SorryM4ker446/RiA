@@ -12,6 +12,13 @@ These rules apply to all Codex work in this repository.
 - For CI-related validation, first inspect the current GitHub Actions workflow and any relevant failed-run logs. Match its Node/npm versions, environment variables, worker/shard settings and clean dependency installation; do not infer runner behavior from the local machine.
 - Report local checks and hosted Actions results separately. A local environment match does not establish that the hosted workflow passed. Fix lifecycle or synchronization defects instead of increasing timeouts or adding retries.
 
+## Subagent delegation
+
+- Use subagents when independent investigation, review, or targeted validation can run alongside the main task and materially improve speed or coverage. Keep small fixes and tightly coupled steps in the main thread.
+- For RiA changes spanning layers, split by behavior. Useful assignments include workspace authorization and approval recovery, model input and context compaction, or UI behavior and targeted regression coverage.
+- Give each subagent a concrete question, the relevant files or behavior, and the evidence to return. Default to read-only investigation and review. Delegate implementation only when file ownership is disjoint and the shared contract is clear.
+- Keep integration and final verification in the main thread. Verify findings against the final diff and coordinate builds and test runs on shared resources.
+
 
 <!-- BEGIN:nextjs-agent-rules -->
 

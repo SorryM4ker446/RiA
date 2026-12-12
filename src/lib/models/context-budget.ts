@@ -157,6 +157,91 @@ function estimateBase64ImageTokens(base64: string): number {
   } catch { return byteLength; }
 }
 
+function objectRecord(value: unknown): Record<string, unknown> | undefined {
+  return value !== null && typeof value === "object" && !Array.isArray(value) ? value as Record<string, unknown> : undefined;
+}
+
+const summaryFields = new Set(["type", "format", "id", "index", "summary"]);
+function summaryChunk(value: unknown): (Record<string, unknown> & { summary: string }) | undefined {
+  const part = objectRecord(value);
+  return part?.type === "reasoning.summary" && part.format === "openai-responses-v1" &&
+    Number.isInteger(part.index) && typeof part.summary === "string" && Object.keys(part).every(key => summaryFields.has(key))
+    ? part as Record<string, unknown> & { summary: string } : undefined;
+}
+
+/** Price adjacent text fragments as a summary. The provider still receives its original replay blocks. */
+function optionsForEstimate(value: unknown): unknown {
+  const options = objectRecord(value);
+  const openrouter = objectRecord(options?.openrouter);
+  const details = openrouter?.reasoning_details;
+  if (!Array.isArray(details) || details.length < 2) return value;
+  const packed: unknown[] = [];
+  let previous: ReturnType<typeof summaryChunk>;
+  for (const detail of details) {
+    const current = summaryChunk(detail);
+    if (previous && current && previous.id === current.id && previous.index === current.index) {
+      previous = { ...previous, summary: previous.summary + current.summary };
+      packed[packed.length - 1] = previous;
+    } else {
+      packed.push(detail);
+      previous = current;
+    }
+  }
+  return packed.length === details.length ? value : { ...options, openrouter: { ...openrouter, reasoning_details: packed } };
+}
+
+function replayDetails(options: Record<string, unknown> | undefined): unknown[] | undefined {
+  const details = objectRecord(options?.openrouter)?.reasoning_details;
+  return Array.isArray(details) && details.length ? details : undefined;
+}
+
+function messagesForEstimate(messages: unknown[]) {
+  return messages.map(value => {
+    const message = objectRecord(value);
+    if (message?.role !== "assistant") return value;
+    const selected = objectRecord(message.providerOptions);
+    const messageDetails = replayDetails(selected);
+    const responses = new Map<string, { reasoning?: unknown[]; call?: unknown[] }>();
+    const content = Array.isArray(message.content) ? message.content.map(value => {
+      const part = objectRecord(value);
+      if (part?.type !== "reasoning" && part?.type !== "tool-call") return value;
+      const options = objectRecord(part.providerOptions);
+      const details = replayDetails(options);
+      const origin = objectRecord(options?.riaReasoning);
+      if (details && origin?.providerId === "openrouter" && origin.protocol === "openrouter-chat-completions-v1" &&
+        typeof origin.responseId === "string") {
+        const response = responses.get(origin.responseId) ?? {};
+        if (part.type === "reasoning") response.reasoning = details;
+        else response.call = details;
+        responses.set(origin.responseId, response);
+      } else if (!messageDetails || !details) {
+        const providerOptions = optionsForEstimate(options);
+        return providerOptions === part.providerOptions ? value : { ...part, providerOptions };
+      }
+      // The router replay is selected once for the assistant message. Tool and
+      // reasoning parts may each carry cumulative copies of the same snapshot.
+      const { riaReasoning: _origin, ...rest } = options!;
+      const { reasoning_details: _details, ...openrouter } = objectRecord(rest.openrouter)!;
+      if (Object.keys(openrouter).length) rest.openrouter = openrouter;
+      else delete rest.openrouter;
+      return { ...part, providerOptions: Object.keys(rest).length ? rest : undefined };
+    }) : message.content;
+    const selectedDetails = messageDetails ?? [...responses.values()].flatMap(response => response.reasoning ?? response.call ?? []);
+    const providerOptions = optionsForEstimate(selectedDetails.length
+      ? { ...selected, openrouter: { ...objectRecord(selected?.openrouter), reasoning_details: selectedDetails } } : selected);
+    return { ...message, providerOptions, content };
+  });
+}
+
+function shapeForEstimate(value: unknown): unknown {
+  if (Array.isArray(value)) return messagesForEstimate(value);
+  const input = objectRecord(value);
+  if (!input) return value;
+  if (Array.isArray(input.prompt)) return { ...input, prompt: messagesForEstimate(input.prompt) };
+  if (Array.isArray(input.messages)) return { ...input, messages: messagesForEstimate(input.messages) };
+  return value;
+}
+
 /**
  * Serialized request text plus framing, times a calibration scale learned from
  * provider usage and bounded below by MIN_CALIBRATION. Images are priced from
@@ -165,7 +250,7 @@ function estimateBase64ImageTokens(base64: string): number {
  */
 export function estimateContextTokens(value: unknown, scale = 1): number {
   let binaryTokens = 0;
-  const encoded = JSON.stringify(value, (_key, item) => {
+  const encoded = JSON.stringify(shapeForEstimate(value), (_key, item) => {
     if (item instanceof Uint8Array) { binaryTokens += estimateImageTokens(item); return `[binary attachment: ${item.byteLength} bytes]`; }
     // The same picture as base64 text: a data URL, or a tool result's image part.
     if (typeof item === "string" && item.startsWith("data:image/")) {

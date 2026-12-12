@@ -6,11 +6,13 @@ import { after, beforeEach, test, type TestContext } from "node:test";
 import type { LanguageModelV3StreamPart } from "@ai-sdk/provider";
 import type { UIMessage } from "ai";
 import { NextRequest } from "next/server";
+import sharp from "sharp";
 import { createTestDatabase } from "../helpers/database";
 import { localAccessCookie } from "../helpers/local-access";
 import { seedTestModelPreferences } from "../helpers/model-library";
-import { languageModel, resetProviderState } from "../helpers/model-provider";
+import { languageModel, providerState, resetProviderState } from "../helpers/model-provider";
 import { wireText } from "../helpers/wire-text";
+import { scannedPdf } from "../helpers/document-fixtures";
 
 const cleanup = createTestDatabase();
 process.env.RIA_TEST_PROVIDER = "1";
@@ -44,6 +46,147 @@ const ui = (id: string, text: string): UIMessage => ({ id, role: "user", parts: 
 const request = (body: unknown) => new NextRequest("http://localhost/api/chat", { method: "POST", headers: { cookie: localAccessCookie(), "content-type": "application/json" }, body: JSON.stringify(body) });
 const usage = { inputTokens: { total: 10, noCache: 10, cacheRead: 0, cacheWrite: 0 }, outputTokens: { total: 10, text: 10, reasoning: 0 } };
 
+for (const format of ["png", "svg"] as const) test(`a saved local ${format} is sent again for a follow-up and an explicit image edit only while its source is current`, async t => {
+  const { loadRecordedImage } = await import("@/lib/project-files/image-reference");
+  const { runGenerateImage } = await import("@/tools/definitions/generate-image");
+  const root = realpathSync.native(mkdtempSync(join(tmpdir(), "ria-edit-chat-"))); roots.push(root);
+  const name = `diagram.${format}`;
+  const path = join(root, name);
+  const diagram = (background: string) => format === "svg"
+    ? Buffer.from(`<svg xmlns="http://www.w3.org/2000/svg" width="4" height="4">
+        <style>.status { fill: ${background} }</style>
+        <rect class="status" width="4" height="4"/>
+        <rect class="status" x="2" width="2" height="4" style="fill: #dd5522"/>
+      </svg>`)
+    : sharp({ create: { width: 4, height: 4, channels: 3, background } }).png().toBuffer();
+  const source = await diagram("#113355");
+  writeFileSync(path, source);
+  const grant = await createGrant({ path: root });
+  const chat = await db.chat.create({ data: { title: "Local image", workspaceGrantId: grant.id, approvalRule: "full" } });
+  const calls: string[] = [];
+  t.mock.method(languageModel, "doStream", async options => {
+    calls.push(JSON.stringify(options.prompt, function(key, value: unknown) {
+      const original = this[key] as unknown;
+      return original instanceof Uint8Array ? Buffer.from(original).toString("base64") : value;
+    }));
+    const first = calls.length === 1;
+    return { stream: new ReadableStream<LanguageModelV3StreamPart>({ start(controller) {
+      controller.enqueue({ type: "stream-start", warnings: [] });
+      if (first) controller.enqueue({ type: "tool-call", toolCallId: "inspect-diagram", toolName: "readProjectFile",
+        input: JSON.stringify({ path: name, grantId: grant.id, ...(format === "svg" ? { svgView: "image" } : {}) }) });
+      else {
+        controller.enqueue({ type: "text-start", id: "local-image" });
+        controller.enqueue({ type: "text-delta", id: "local-image", delta: "Finished." });
+        controller.enqueue({ type: "text-end", id: "local-image" });
+      }
+      controller.enqueue({ type: "finish", finishReason: { unified: first ? "tool-calls" : "stop", raw: undefined }, usage });
+      controller.close();
+    } }) };
+  });
+  const ask = async (id: string, text: string) => {
+    const response = await route.POST(request({ chatId: chat.id, messages: [ui(id, text)] }));
+    assert.equal(response.status, 200, await response.clone().text());
+    await wireText(response);
+  };
+  await ask("inspect-local", `Inspect ${name} as an image`);
+  const step = await db.agentStep.findFirstOrThrow({ where: { run: { chatId: chat.id }, toolName: "readProjectFile", state: "done" } });
+  const { imageId } = step.output as { imageId: string };
+  assert.equal(imageId, `local-${step.id}`);
+  const original = format === "png" ? source : (await loadRecordedImage(chat.id, imageId)).bytes;
+  assert.ok(calls.at(-1)?.includes(original.toString("base64")), calls.at(-1)?.slice(-2200));
+  if (format === "svg") {
+    assert.equal((await sharp(original).metadata()).format, "png");
+    const pixels = await sharp(original).ensureAlpha().raw().toBuffer();
+    const row = Buffer.from("113355ff113355ffdd5522ffdd5522ff", "hex");
+    assert.deepEqual(pixels, Buffer.concat([row, row, row, row]));
+    assert.ok(!calls.at(-1)?.includes(source.toString("base64")));
+  }
+  await ask("follow-local", `How many shapes does ${name} show?`);
+  assert.ok(calls.at(-1)?.includes("Previously read local image"));
+  assert.ok(calls.at(-1)?.includes(original.toString("base64")), calls.at(-1)?.slice(-2200));
+  const boundary = await db.message.findFirstOrThrow({ where: { chatId: chat.id, role: "assistant" }, orderBy: [{ createdAt: "desc" }, { id: "desc" }] });
+  const { historyRevision } = await db.chat.findUniqueOrThrow({ where: { id: chat.id }, select: { historyRevision: true } });
+  await db.chat.update({ where: { id: chat.id }, data: {
+    summary: `[Task state v1]\nThe user inspected ${name}.`, summaryRevision: historyRevision, summaryUpToMessageId: boundary.id,
+  } });
+  await ask("follow-after-summary", `What colors are in ${name}?`);
+  assert.doesNotMatch(calls.at(-1)!, /inspect-diagram/);
+  assert.ok(calls.at(-1)?.includes(original.toString("base64")));
+  await assert.rejects(loadRecordedImage("different-conversation", imageId), { code: "NOT_FOUND" });
+  const edit = { operation: "edit" as const, prompt: "Change the background", localImageReferences: [imageId] };
+  await assert.rejects(runGenerateImage(edit, { chatId: chat.id, request: "Make a new image" }), { code: "VALIDATION_ERROR" });
+  assert.equal(providerState.imageCalls.length, 0);
+  await runGenerateImage(edit, { chatId: chat.id, request: `Change the background in ${name}` });
+  assert.deepEqual(providerState.imageCalls[0].files.map(file => Buffer.from(file.data)), [original]);
+  writeFileSync(path, await diagram("#aabbcc"));
+  await ask("stale-local", `Check ${name} again`);
+  assert.match(calls.at(-1)!, /the original changed or permission expired/);
+  assert.ok(!calls.at(-1)?.includes(original.toString("base64")));
+  await assert.rejects(runGenerateImage(edit, { chatId: chat.id, request: `Change ${name} again` }), { code: "VALIDATION_ERROR" });
+  assert.equal(providerState.imageCalls.length, 1);
+});
+
+test("a selected PDF page reaches the model as pixels and is reread only from its current file and page", async t => {
+  const { loadRecordedImage } = await import("@/lib/project-files/image-reference");
+  const { localImageReceiptSchema } = await import("@/lib/project-files/image-receipt");
+  const { createLocalFileImages } = await import("@/lib/project-files/content");
+  const { readProjectFileForChat } = await import("@/lib/project-files/service");
+  const { renderPdfPageImage } = await import("@/lib/documents/pdf-page-image");
+  const root = realpathSync.native(mkdtempSync(join(tmpdir(), "ria-edit-chat-"))); roots.push(root);
+  const file = join(root, "manual.pdf");
+  const pdf = await scannedPdf([{ text: "Original text layer" }, ["Scan of the checklist", "Page two"]]);
+  writeFileSync(file, pdf);
+  const grant = await createGrant({ path: root });
+  const chat = await db.chat.create({ data: { title: "PDF page", workspaceGrantId: grant.id, approvalRule: "full" } });
+  const imageArgs = { grantId: grant.id, path: "manual.pdf", pdfView: "image" as const, startPage: 2 };
+  const text = await readProjectFileForChat({ grantId: grant.id, path: "manual.pdf", startLine: 1, lineCount: 200 });
+  assert.ok("excerpts" in text && text.excerpts[0].text.includes("Original text layer"));
+  const images = createLocalFileImages(() => true);
+  await assert.rejects(readProjectFileForChat({ ...imageArgs, startPage: 3, startLine: 1, lineCount: 200 }, images), { code: "VALIDATION_ERROR" });
+  await assert.rejects(readProjectFileForChat({ ...imageArgs, startLine: 1, lineCount: 200 }, createLocalFileImages(() => false)), { code: "VALIDATION_ERROR" });
+  const cancelled = AbortSignal.abort();
+  await assert.rejects(readProjectFileForChat({ ...imageArgs, startLine: 1, lineCount: 200 }, images, undefined, cancelled), { name: "AbortError" });
+  const controller = new AbortController();
+  const rendering = renderPdfPageImage(pdf, 2, controller.signal);
+  controller.abort();
+  await assert.rejects(rendering, { name: "AbortError" });
+
+  const sent: string[] = [];
+  t.mock.method(languageModel, "doStream", async options => {
+    sent.push(JSON.stringify(options.prompt, function(key, value: unknown) {
+      const original = this[key] as unknown;
+      return original instanceof Uint8Array ? Buffer.from(original).toString("base64") : value;
+    }));
+    const first = sent.length === 1;
+    return { stream: new ReadableStream<LanguageModelV3StreamPart>({ start(controller) {
+      controller.enqueue({ type: "stream-start", warnings: [] });
+      if (first) controller.enqueue({ type: "tool-call", toolCallId: "inspect-pdf-page", toolName: "readProjectFile", input: JSON.stringify(imageArgs) });
+      else {
+        controller.enqueue({ type: "text-start", id: "pdf-page" });
+        controller.enqueue({ type: "text-delta", id: "pdf-page", delta: "Page inspected." });
+        controller.enqueue({ type: "text-end", id: "pdf-page" });
+      }
+      controller.enqueue({ type: "finish", finishReason: { unified: first ? "tool-calls" : "stop", raw: undefined }, usage });
+      controller.close();
+    } }) };
+  });
+  const response = await route.POST(request({ chatId: chat.id, messages: [ui("pdf-page-user", "Inspect page 2 of manual.pdf as an image")] }));
+  assert.equal(response.status, 200);
+  assert.match(await wireText(response), /Page inspected/);
+  const step = await db.agentStep.findFirstOrThrow({ where: { run: { chatId: chat.id }, toolName: "readProjectFile", state: "done" } });
+  const receipt = localImageReceiptSchema.parse(step.output);
+  assert.equal(receipt.format, "pdf");
+  assert.equal(receipt.pageNumber, 2);
+  assert.equal(receipt.totalPages, 2);
+  const image = await loadRecordedImage(chat.id, receipt.imageId);
+  assert.ok(sent.at(-1)?.includes(image.bytes.toString("base64")), "the source page's bytes reached the model");
+  assert.match(sent.at(-1)!, /"pageNumber\\?":2/);
+  assert.equal((await sharp(image.bytes).metadata()).height, 300, "page 2 has the scanned page's dimensions");
+  await assert.rejects(loadRecordedImage("different-conversation", receipt.imageId), { code: "NOT_FOUND" });
+  writeFileSync(file, await scannedPdf([{ text: "A replacement document" }]));
+  await assert.rejects(loadRecordedImage(chat.id, receipt.imageId), { code: "NOT_FOUND" });
+});
+
 test("a model reads, fails an inexact edit, sees why, corrects it and the file changes once", { timeout: 30_000 }, async t => {
   const root = realpathSync.native(mkdtempSync(join(tmpdir(), "ria-edit-chat-"))); roots.push(root);
   writeFileSync(join(root, "math.ts"), "export function add(a: number, b: number) {\n  return a - b;\n}\n");
@@ -52,7 +195,7 @@ test("a model reads, fails an inexact edit, sees why, corrects it and the file c
   const prompts: string[] = [];
   const steps = [
     { name: "readProjectFile", input: { grantId: grant.id, path: "math.ts" } },
-    { name: "editProjectFile", input: { grantId: grant.id, path: "math.ts", expectedHash: hash, edits: [{ oldText: "return a - b;\n", newText: "return a + b;\n" }, { oldText: "  return a-b;", newText: "x" }] } },
+    { name: "editProjectFile", input: { grantId: grant.id, path: "math.ts", expectedHash: hash, edits: [{ oldText: "return a - b;\n", newText: "return a + b;\n" }, { oldText: "    return a - b;", newText: "x" }] } },
     { name: "editProjectFile", input: { grantId: grant.id, path: "math.ts", expectedHash: hash, edits: [{ oldText: "  return a - b;", newText: "  return a + b;" }] } },
   ];
   let call = 0;
@@ -72,12 +215,15 @@ test("a model reads, fails an inexact edit, sees why, corrects it and the file c
   assert.match(await wireText(response), /Fixed add\(\)/);
   assert.equal(readFileSync(join(root, "math.ts"), "utf8"), "export function add(a: number, b: number) {\n  return a + b;\n}\n");
   assert.match(prompts[1], /"line":2,"text":"  return a - b;"/, "the read result reaches the model");
-  assert.match(prompts[2], /edits\[1\]\.oldText was not found/, "the failed edit explains itself to the model");
-  assert.match(prompts[2], /Lines containing its first line|No line contains/);
+  assert.match(prompts[2], /找不到 edits\[1\]\.oldText/, "the failed edit explains itself to the model");
+  assert.match(prompts[2], /math\.ts：.*重读.*1–3.*readProjectFile/);
   const rows = await db.message.findMany({ where: { role: "assistant" } });
   const saved = decodePersistedAssistantToolMessage(rows[0].content)!;
   const edits = saved.tools.filter(tool => tool.toolName === "editProjectFile");
   assert.deepEqual(edits.map(tool => tool.state), ["output-error", "output-available"]);
+  assert.deepEqual(JSON.parse(edits[0].errorText!).error.details, {
+    reason: "text-not-found", path: "math.ts", readTool: "readProjectFile", ranges: [{ startLine: 1, lineCount: 3 }],
+  });
   const summary = collectEditedFiles(saved.tools.map(tool => ({ type: `tool-${tool.toolName}`, state: tool.state, output: tool.output })));
   assert.deepEqual(summary.files.map(file => [file.path, file.kind]), [["math.ts", "modified"]]);
 });
@@ -99,6 +245,133 @@ test("under the ask rule the edit waits with its diff and nothing is written unt
   assert.match(wire, /approval-requested|tool-approval-request/);
   assert.match(wire, /-# Old title\\n\+# New title/, "the approval carries the server-computed diff");
   assert.equal(readFileSync(join(root, "README.md"), "utf8"), "# Old title\n");
+});
+
+test("pending reads saved under the previous approval policy can resume across workspace switches", async t => {
+  const folder = () => {
+    const root = realpathSync.native(mkdtempSync(join(tmpdir(), "ria-edit-chat-")));
+    roots.push(root);
+    return root;
+  };
+  const a = await createGrant({ path: folder() }), b = await createGrant({ path: folder() });
+  const path = join(folder(), "meeting.txt");
+  writeFileSync(path, "original");
+  const chat = await db.chat.create({ data: { title: "Meeting", workspaceGrantId: a.id } });
+  const userText = "Update meeting.txt. Preserve this quote:\n\nConversation workspace: original quote";
+  const message = ui("external-switch", userText);
+  const userPrompts: string[] = [];
+  t.mock.method(languageModel, "doStream", async options => {
+    userPrompts.push(JSON.stringify(options.prompt.filter((part: { role: string }) => part.role === "user")));
+    const index = userPrompts.length;
+    const read = index === 2 ? await db.agentStep.findFirstOrThrow({ where: { run: { chatId: chat.id }, toolCallId: "read-meeting", state: "done" } }) : null;
+    return { stream: new ReadableStream<LanguageModelV3StreamPart>({ start(controller) {
+      controller.enqueue({ type: "stream-start", warnings: [] });
+      const fields = { path, reason: "Update meeting" };
+      if (index === 1) controller.enqueue({ type: "tool-call", toolName: "readExternalProjectFile",
+        toolCallId: "read-meeting", input: JSON.stringify(fields) });
+      else if (read) controller.enqueue({ type: "tool-call", toolName: "editExternalProjectFile", toolCallId: "edit-meeting",
+        input: JSON.stringify({ ...fields, content: "updated", expectedHash: contentHash(Buffer.from("original")),
+          readRunId: read.runId, readCallId: read.toolCallId }) });
+      else {
+        controller.enqueue({ type: "text-start", id: "done" });
+        controller.enqueue({ type: "text-delta", id: "done", delta: "Updated" });
+        controller.enqueue({ type: "text-end", id: "done" });
+      }
+      controller.enqueue({ type: "finish", finishReason: { unified: index <= 2 ? "tool-calls" : "stop", raw: undefined }, usage });
+      controller.close();
+    } }) };
+  });
+  // Generate a pending read with the former descriptor, then resume it with today's tools.
+  const { readExternalProjectFileTool } = await import("@/tools/external-project-files");
+  assert.equal(readExternalProjectFileTool.requiresApproval, undefined);
+  readExternalProjectFileTool.requiresApproval = true;
+  try {
+    await wireText(await route.POST(request({ chatId: chat.id, messages: [message] })));
+  } finally {
+    delete readExternalProjectFileTool.requiresApproval;
+  }
+  assert.ok(userPrompts[0].includes(a.id));
+  const originalContext = async () => (await db.message.findFirstOrThrow({ where: { chatId: chat.id, role: "user" } })).requestContext;
+  const saved = await originalContext();
+  assert.ok(saved?.includes(a.id));
+  for (const [toolCallId, workspaceGrantId] of [["read-meeting", b.id], ["edit-meeting", null]] as const) {
+    const row = await db.message.findFirstOrThrow({ where: { chatId: chat.id, role: "assistant" } });
+    const tool = decodePersistedAssistantToolMessage(row.content)!.tools.find(tool => tool.toolCallId === toolCallId)!;
+    assert.ok(tool, toolCallId);
+    assert.equal(tool.state, "approval-requested");
+    await db.chat.update({ where: { id: chat.id }, data: { workspaceGrantId } });
+    const response = await route.POST(request({ chatId: chat.id, messages: [message, {
+      role: "assistant", id: row.clientMessageId ?? row.id, parts: [{ type: "tool-" + tool.toolName, toolCallId,
+        state: "approval-responded", input: tool.input, approval: { id: tool.approval!.id, approved: true } }],
+    }] }));
+    assert.equal(response.status, 200, await response.clone().text());
+    await wireText(response);
+    const prompt = userPrompts.at(-1)!;
+    assert.ok(prompt.includes(JSON.stringify(userText)));
+    assert.ok(!prompt.includes(a.id), "the original workspace should no longer be current");
+    assert.equal(await originalContext(), saved);
+    assert.equal(prompt.includes(b.id), !!workspaceGrantId);
+    assert.equal(prompt.includes("Conversation workspace: none selected"), !workspaceGrantId);
+  }
+  assert.equal(readFileSync(path, "utf8"), "updated");
+});
+
+test("successive approvals submitted alone preserve earlier reads and writes in the same reply", async t => {
+  const root = realpathSync.native(mkdtempSync(join(tmpdir(), "ria-edit-chat-"))); roots.push(root);
+  for (const name of ["one.txt", "two.txt"]) writeFileSync(join(root, name), "before\n");
+  const grant = await createGrant({ path: root });
+  const chat = await db.chat.create({ data: { title: "Continue approved edits", workspaceGrantId: grant.id, approvalRule: "ask" } });
+  const edits = [{ id: "edit-one", path: "one.txt" }, { id: "edit-two", path: "two.txt" }];
+  const plan = [
+    { name: "readProjectFile", id: "initial-read", input: { grantId: grant.id, path: "one.txt" } },
+    ...edits.map(({ id, path }) => ({ name: "editProjectFile", id,
+      input: { grantId: grant.id, path, expectedHash: contentHash(Buffer.from("before\n")), content: "after\n" } })),
+  ];
+  const prompts: string[] = [];
+  t.mock.method(languageModel, "doStream", async options => {
+    const next = plan[prompts.length];
+    prompts.push(JSON.stringify(options.prompt));
+    return { stream: new ReadableStream<LanguageModelV3StreamPart>({ start(controller) {
+      controller.enqueue({ type: "stream-start", warnings: [] });
+      if (next) controller.enqueue({ type: "tool-call", toolName: next.name, toolCallId: next.id, input: JSON.stringify(next.input) });
+      else {
+        controller.enqueue({ type: "text-start", id: "finished" });
+        controller.enqueue({ type: "text-delta", id: "finished", delta: "Both files changed." });
+        controller.enqueue({ type: "text-end", id: "finished" });
+      }
+      controller.enqueue({ type: "finish", finishReason: { unified: next ? "tool-calls" : "stop", raw: undefined }, usage });
+      controller.close();
+    } }) };
+  });
+  const message = ui("approval-history", "Update both files after reading the first one");
+  await wireText(await route.POST(request({ chatId: chat.id, messages: [message] })));
+  const saved = () => db.message.findFirstOrThrow({ where: { chatId: chat.id, role: "assistant" } });
+  for (const { id, path } of edits) {
+    const row = await saved();
+    const tool = decodePersistedAssistantToolMessage(row.content)!.tools.find(tool => tool.toolCallId === id)!;
+    assert.equal(tool.state, "approval-requested");
+    const part = { type: "tool-editProjectFile", toolCallId: id, state: "approval-responded", input: tool.input, approval: { id: tool.approval!.id, approved: true } };
+    const submit = (parts: (typeof part)[]) => route.POST(request({ chatId: chat.id, messages: [
+      message, { role: "assistant", id: row.clientMessageId ?? row.id, parts },
+    ] }));
+    if (id === "edit-one") {
+      const duplicate = await submit([part, part]);
+      assert.ok([400, 409].includes(duplicate.status));
+      assert.equal(readFileSync(join(root, path), "utf8"), "before\n");
+    }
+    const response = await submit([part]);
+    assert.equal(response.status, 200, await response.clone().text());
+    await wireText(response);
+    assert.equal(readFileSync(join(root, path), "utf8"), "after\n");
+  }
+  const answer = decodePersistedAssistantToolMessage((await saved()).content)!;
+  assert.equal(answer.text, "Both files changed.");
+  assert.deepEqual(answer.tools.map(tool => [tool.toolCallId, tool.state]), [
+    ["initial-read", "output-available"], ["edit-one", "output-available"], ["edit-two", "output-available"],
+  ]);
+  const seen = JSON.parse(prompts.at(-1)!) as { role: string; content: { type: string; toolCallId?: string }[] }[];
+  assert.deepEqual(seen.filter(message => message.role === "tool").flatMap(message => message.content.map(part => part.toolCallId)),
+    ["initial-read", "edit-one", "edit-two"]);
 });
 
 test("a template allowing the terminal describes its file tools truthfully and an edit it proposed can be approved", { timeout: 30_000 }, async t => {

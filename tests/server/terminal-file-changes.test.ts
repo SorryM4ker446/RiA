@@ -1,6 +1,6 @@
 import assert from "node:assert/strict";
 import { after, test } from "node:test";
-import { mkdtemp, mkdir, readFile, realpath, rm, symlink, writeFile } from "node:fs/promises";
+import { link, mkdtemp, mkdir, readFile, realpath, rm, symlink, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import path from "node:path";
 import { NextRequest } from "next/server";
@@ -13,6 +13,18 @@ const { createGrant, listGrants, revokeGrant } = await import("@/lib/local-files
 const { bindTerminalApproval, runTerminalCommand, getTerminalSession } = await import("@/lib/terminal/runtime");
 const { captureFileSnapshot, compareFileSnapshots } = await import("@/lib/terminal/file-changes");
 const { collectEditedFiles } = await import("@/lib/terminal/file-change-summary");
+
+test("moving a local file keeps each directory and recovery reference even with identical names", () => {
+  const source = { grantId: "source", cwd: "/a", workspaceId: null, path: "notes.md", before: { bytes: 3 }, after: null, kind: "deleted" };
+  const target = { grantId: "target", cwd: "/b", workspaceId: null, path: "notes.md", before: null, after: { bytes: 3 }, kind: "created" };
+  const collect = (files: unknown[], complete: boolean) => collectEditedFiles([{ type: "tool-organizeExternalProjectFile", state: "output-available",
+    output: { workspaceId: null, fileChanges: { files, complete } } }]);
+  assert.deepEqual(collect([target, source], true).files.map(file => [file.grantId, file.cwd, file.kind, file.standalone]),
+    [["source", "/a", "deleted", true], ["target", "/b", "created", true]]);
+  const partial = collect([target], false);
+  assert.equal(partial.complete, false);
+  assert.equal(partial.files[0]?.grantId, "target");
+});
 const resolveRoute = await import("@/app/api/terminal/files/resolve/route");
 const roots: string[] = [];
 const win = process.platform === "win32";
@@ -30,6 +42,26 @@ after(async () => {
     await rm(root, { recursive: true, force: true });
   }
   cleanup();
+});
+
+test("a local creation opens only its recorded file and refuses hard links", async () => {
+  const { prepareExternalOrganizeApproval, applyExternalOrganize } = await import("@/lib/project-files/external-organize");
+  const root = await realpath(await mkdtemp(path.join(tmpdir(), "ria-file-changes-")));
+  roots.push(root);
+  const { id: chatId } = await db.chat.create({ data: { title: "Create notes" } });
+  const { id: runId } = await db.agentRun.create({ data: { chatId, goal: "Create notes" } });
+  const absolutePath = path.join(root, "notes.txt");
+  const input = await prepareExternalOrganizeApproval({ operation: "create", path: absolutePath, content: "", reason: "Create notes" }, chatId);
+  const result = await applyExternalOrganize(input, { chatId, runId, recordProgress: async () => {} });
+  assert.equal(result.status, "done");
+  const { grantId } = result.fileChanges.files[0];
+  const resolve = (name: string) => resolveRoute.POST(new NextRequest("http://localhost/api/terminal/files/resolve", {
+    method: "POST", headers: { cookie: localAccessCookie(), "content-type": "application/json" }, body: JSON.stringify({ grantId, path: name }),
+  }));
+  assert.equal((await (await resolve("notes.txt")).json()).data.absolutePath, absolutePath);
+  await link(absolutePath, path.join(root, "alias.txt"));
+  assert.equal((await resolve("alias.txt")).status, 404);
+  assert.equal((await resolve("notes.txt")).status, 403);
 });
 
 test("terminal results report actual created, modified and deleted files, including same-size edits, without reporting reads", async () => {
@@ -114,5 +146,10 @@ test("a reply merges repeated edits and drops files created then deleted within 
   assert.equal(result.files[0].after?.lines, 2);
   assert.deepEqual(collectEditedFiles([part([first]), part([{ ...second, kind: "deleted", after: null }])]).files, []);
   assert.equal(collectEditedFiles([part([], false)]).complete, false);
+  for (const type of ["tool-checkTerminalCommand", "tool-stopTerminalCommand"]) {
+    const { output, state } = part([second]);
+    const result = collectEditedFiles([{ type, state, output: { ...output, workspaceRoot: "parent" } }]);
+    assert.deepEqual(result.files, [{ ...second, grantId: "folder", cwd: "parent", observed: true }]);
+  }
   assert.deepEqual(collectEditedFiles([{ type: "tool-runTerminalCommand", state: "output-available", output: {} }]), { files: [], complete: true });
 });

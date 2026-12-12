@@ -1,5 +1,7 @@
 import assert from "node:assert/strict";
 import { mkdtempSync, realpathSync, rmSync, writeFileSync } from "node:fs";
+import fs from "node:fs/promises";
+import { syncBuiltinESMExports } from "node:module";
 import { tmpdir } from "node:os";
 import path from "node:path";
 import { after, beforeEach, test, type TestContext } from "node:test";
@@ -16,6 +18,7 @@ process.env.RIA_TEST_PROVIDER = "1";
 const { db } = await import("@/db");
 const { createGrant, listGrants, revokeGrant } = await import("@/lib/local-files/grants");
 const { bindTerminalApproval, runTerminalCommand, checkTerminalCommand, stopTerminalCommand, getTerminalSession, takeBackgroundCommandContext, stopTerminalCommandsForChat } = await import("@/lib/terminal/runtime");
+const { readTerminalLog, terminalLogRoot, TERMINAL_LOG_LIMITS } = await import("@/lib/terminal/logs");
 const { createChatToolSet } = await import("@/tools/catalog");
 const chatRoute = await import("@/app/api/chat/route");
 const { createChat, deleteChat } = await import("@/lib/chat/store");
@@ -92,6 +95,156 @@ test("stopping the answer leaves a background command running; its own stop ends
   await revokeGrant(grant.id);
 });
 
+test("cancelling while a background log opens finalizes it without starting the command", async () => {
+  const grant = await folder();
+  const input = await background(grant.id, print("unexpected launch"));
+  const metaPath = path.join(terminalLogRoot(), input.binding.sessionId, "meta.json");
+  const controller = new AbortController();
+  const writeFile = fs.writeFile;
+  try {
+    fs.writeFile = async (...args) => {
+      await writeFile(...args);
+      if (args[0] === metaPath) controller.abort();
+    };
+    syncBuiltinESMExports();
+    const result = await runTerminalCommand(input, controller.signal);
+    assert.equal(result.status, "stopped");
+    assert.equal(result.stdout, "");
+    assert.equal(result.exitCode, null);
+    assert.equal(result.log?.complete, false);
+    const meta = JSON.parse(await fs.readFile(metaPath, "utf8"));
+    assert.ok(meta.finishedAt, "the log must be finalized before the stopped result is returned");
+    assert.equal(meta.complete, false);
+    assert.equal(meta.stdoutBytes + meta.stderrBytes, 0);
+  } finally {
+    fs.writeFile = writeFile;
+    syncBuiltinESMExports();
+  }
+});
+
+test("output waiting follows the chosen saved stream, preserves source line numbers and leaves the process running", async () => {
+  const grant = await folder();
+  const stderr = win ? "[Console]::Error.WriteLine('starting'); [Console]::Error.Write('SERV'); [Console]::Error.WriteLine('ICE READY')" : "printf 'starting\\nSERV' >&2; printf 'ICE READY\\n' >&2";
+  const input = await background(grant.id, `${print("SERVICE READY")}; ${stderr}; ${pause(60)}`);
+  const run = await runTerminalCommand(input, undefined, null, { chatId: "readiness" });
+  try {
+    const found = await checkTerminalCommand(run.id, "readiness", 15, undefined, { stream: "stderr", text: "SERVICE READY" });
+    assert.deepEqual(found.outputEvidence, { outcome: "matched", logId: run.id, stream: "stderr", line: 2, column: 1, text: "SERVICE READY" });
+    assert.equal(found.status, "running");
+    assert.equal(found.exitCode, null);
+    const page = await readTerminalLog({ logId: run.id, stream: "stderr", startLine: 2, lineCount: 1 }, async id => assert.equal(id, grant.id));
+    assert.equal(page.cwd, grant.realPath);
+    assert.deepEqual(page.lines, [{ line: 2, text: "SERVICE READY" }]);
+    const replay = await checkTerminalCommand(run.id, "readiness", 0, undefined, { stream: "stderr", text: "SERVICE READY" });
+    assert.deepEqual(replay.outputEvidence, found.outputEvidence);
+    assert.equal(replay.newStderr, "");
+  } finally {
+    await stopTerminalCommand(run.id, "readiness");
+  }
+});
+
+test("an immediate check includes the final output when a command exits while its log opens", async t => {
+  const grant = await folder();
+  const wait = win ? "while (!(Test-Path release)) { Start-Sleep -Milliseconds 20 }" : "while [ ! -e release ]; do sleep 0.02; done";
+  const run = await runTerminalCommand(await background(grant.id, `${wait}; ${print("READY")}`));
+  const metaPath = path.join(terminalLogRoot(), run.id, "meta.json");
+  const read = fs.readFile;
+  try {
+    t.mock.method(fs, "readFile", async (...args: Parameters<typeof read>) => {
+      if (args[0] === metaPath) {
+        writeFileSync(path.join(grant.realPath, "release"), "");
+        await eventually(() => !!getTerminalSession(run.id).finishedAt);
+      }
+      return read(...args);
+    });
+    syncBuiltinESMExports();
+    const result = await checkTerminalCommand(run.id, null, 0, undefined, { stream: "stdout", text: "READY" });
+    assert.equal(result.status, "completed");
+    assert.match(result.newStdout, /READY/);
+    assert.equal(result.outputEvidence?.outcome, "matched");
+  } finally {
+    t.mock.restoreAll();
+    syncBuiltinESMExports();
+    await stopTerminalCommand(run.id, null);
+  }
+});
+
+test("the saved log can reread a late match by source column or case-insensitive search", async () => {
+  const grant = await folder();
+  const prefix = "İ🚀".repeat(1_200);
+  const marker = "READY-FOR-CHECK";
+  const script = path.join(grant.realPath, "long-line.cjs");
+  writeFileSync(script, `console.log(${JSON.stringify(`${prefix}${marker}`)}); console.log('next line')`);
+  const node = `'${process.execPath.replaceAll("'", win ? "''" : "'\\''")}'`;
+  const run = await runTerminalCommand(await background(grant.id, `${win ? "& " : ""}${node} ./long-line.cjs`));
+  assert.equal((await checkTerminalCommand(run.id, null, 15)).exitCode, 0);
+  const { outputEvidence } = await checkTerminalCommand(run.id, null, 0, undefined, { stream: "stdout", text: marker });
+  assert.ok(outputEvidence?.outcome === "matched");
+  assert.equal(outputEvidence.column, prefix.length + 1);
+  assert.ok(outputEvidence.text.includes(marker));
+  const input = { logId: outputEvidence.logId, stream: outputEvidence.stream, startLine: outputEvidence.line, lineCount: 2 };
+  const authorize = async (id: string) => assert.equal(id, grant.id);
+  const positioned = await readTerminalLog({ ...input, startColumn: outputEvidence.column }, authorize);
+  assert.deepEqual(positioned.lines, [{ line: 1, text: `… ${marker}`, truncated: true }, { line: 2, text: "next line" }]);
+  const searched = await readTerminalLog({ ...input, search: marker.toLowerCase() }, authorize);
+  assert.equal(searched.lines.length, 1);
+  assert.equal(searched.lines[0].line, 1);
+  assert.ok(searched.lines[0].text.includes(marker));
+  assert.ok(searched.lines[0].text.length <= TERMINAL_LOG_LIMITS.lineCharacters + 22);
+});
+
+test("a readiness deadline or cancellation leaves the command running and missing output after failure preserves its exit code", async () => {
+  const grant = await folder();
+  const absent = { stream: "stdout", text: "READY" } as const;
+  const run = await runTerminalCommand(await background(grant.id, `${print("first")}; ${pause(60)}`), undefined, null, { chatId: "wait-cancel" });
+  try {
+    const timeout = await checkTerminalCommand(run.id, "wait-cancel", 1, undefined, absent);
+    assert.deepEqual(timeout.outputEvidence, { outcome: "wait-expired" });
+    const controller = new AbortController();
+    const waiting = checkTerminalCommand(run.id, "wait-cancel", 60, controller.signal, absent);
+    setImmediate(() => controller.abort());
+    await assert.rejects(waiting, { name: "AbortError" });
+    assert.equal(getTerminalSession(run.id).status, "running");
+  } finally {
+    await stopTerminalCommand(run.id, "wait-cancel");
+  }
+  const failed = await runTerminalCommand(await background(grant.id, `${print("error")}; exit 7`), undefined, null, { chatId: "wait-fail" });
+  const result = await checkTerminalCommand(failed.id, "wait-fail", 15, undefined, absent);
+  assert.deepEqual(result.outputEvidence, { outcome: "exited" });
+  assert.equal(result.status, "failed");
+  assert.equal(result.exitCode, 7);
+});
+
+test("an incomplete saved log cannot establish that readiness text was absent", async t => {
+  t.mock.method(console, "error", () => {});
+  const limit = TERMINAL_LOG_LIMITS.bytesPerCommand;
+  TERMINAL_LOG_LIMITS.bytesPerCommand = 16;
+  try {
+    const grant = await folder();
+    const run = await runTerminalCommand(await background(grant.id, `${print("12345678901234567890")}; ${print("READY")}`));
+    const result = await checkTerminalCommand(run.id, null, 15, undefined, { stream: "stdout", text: "READY" });
+    assert.deepEqual(result.outputEvidence, { outcome: "unavailable" });
+    assert.equal(result.status, "completed");
+    assert.equal(result.log?.complete, false);
+  } finally { TERMINAL_LOG_LIMITS.bytesPerCommand = limit; }
+});
+
+test("an expired log cannot supply a readiness line that can no longer be read", async () => {
+  const retention = TERMINAL_LOG_LIMITS.retentionMs;
+  TERMINAL_LOG_LIMITS.retentionMs = 0;
+  try {
+    const grant = await folder();
+    const run = await runTerminalCommand(await background(grant.id, `${print("READY")}; ${pause(60)}`));
+    try {
+      await eventually(() => getTerminalSession(run.id).stdout.includes("READY"));
+      const checked = await checkTerminalCommand(run.id, null, 0, undefined, { stream: "stdout", text: "READY" });
+      assert.deepEqual(checked.outputEvidence, { outcome: "unavailable" });
+      assert.equal(checked.status, "running");
+      await assert.rejects(readTerminalLog({ logId: run.id, stream: "stdout", startLine: 1, lineCount: 1 }, async () => undefined), { code: "NOT_FOUND" });
+    } finally { await stopTerminalCommand(run.id, null); }
+  } finally { TERMINAL_LOG_LIMITS.retentionMs = retention; }
+});
+
 test("a background command is reachable only from its own conversation", async () => {
   const grant = await folder();
   const input = await background(grant.id, `${print("ready")}; ${pause(60)}`);
@@ -164,7 +317,8 @@ test("deleting a conversation stops its background commands", async () => {
   await runTerminalCommand(input, undefined, null, { chatId: chat.id });
   await eventually(() => getTerminalSession(input.binding.sessionId).stdout.includes("ready"));
   await deleteChat(chat.id);
-  await eventually(() => getTerminalSession(input.binding.sessionId).status !== "running");
+  await eventually(() => !!getTerminalSession(input.binding.sessionId).finishedAt);
+  assert.equal(takeBackgroundCommandContext(chat.id), "");
   await revokeGrant(grant.id);
 });
 
@@ -231,7 +385,7 @@ for (const readDiagnostic of [false, true]) {
         const page = results.find(part => part.type === "tool-result" && part.toolName === "readTerminalLog");
         assert.ok(page?.type === "tool-result" && page.output.type === "json");
         assert.deepEqual(page.output.value, {
-          logId: id, stream: "stdout", totalLines: 25, totalBytes: Buffer.byteLength(lines.join("\n")),
+          logId: id, cwd: grant.realPath, stream: "stdout", totalLines: 25, totalBytes: Buffer.byteLength(lines.join("\n")),
           complete: true, diagnostics: true, lines: [{ line: 14, text: diagnostic }], nextLine: null,
         });
       }

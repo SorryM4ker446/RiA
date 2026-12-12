@@ -1,4 +1,5 @@
 import { lstat, realpath, stat } from "node:fs/promises";
+import type { BigIntStats } from "node:fs";
 import os from "node:os";
 import path from "node:path";
 import {
@@ -345,31 +346,72 @@ export function isSensitiveProjectPath(relative: string): boolean {
   return SENSITIVE_EXTENSIONS.has(extensionOf(name));
 }
 
+export const fileVersionIdentity = (stats: BigIntStats) => `${stats.dev}:${stats.ino}:${stats.size}:${stats.mtimeNs}:${stats.ctimeNs}`;
+
+function projectName(root: string, supplied: string): string {
+  const name = supplied.trim().replaceAll("\\", "/");
+  if (isNetworkLocation(name)) throw new LocalFileRefused("network-location", "Network locations are not available.");
+  if (!path.isAbsolute(name)) return assertRelativeName(name, { dotNames: true });
+  if ((process.platform === "win32" && !/^[A-Za-z]:\//.test(name)) || /(?:^|\/)\.{1,2}(?:\/|$)/.test(name)) {
+    throw new LocalFileRefused("traversal", "Use a plain path inside the granted directory.");
+  }
+  if (!isSameOrInside(name, root)) throw new LocalFileRefused("outside-grant", "That path is outside the granted workspace.");
+  const relative = path.relative(root, name);
+  return relative ? assertRelativeName(relative, { dotNames: true }) : "";
+}
+
+function checkedProjectPath(root: string, absolute: string) {
+  if (!isSameOrInside(absolute, root)) throw new LocalFileRefused("symlink-escape", "That name does not resolve inside the granted directory.");
+  if (isBlockedLocation(absolute)) throw new LocalFileRefused("blocked-location", "This location is not available.");
+  const relative = path.relative(root, absolute).split(path.sep).join("/");
+  if (isSensitiveProjectPath(relative)) throw new LocalFileRefused("sensitive", "Repository internals and credential files are not available to file tools.");
+  return relative;
+}
+
+/** A scoped lexical name, also for a removed entry that no longer resolves on disk. */
+export function projectRelativeName(root: string, supplied: string) {
+  return checkedProjectPath(root, path.resolve(root, projectName(root, supplied)));
+}
+
+export async function resolveProjectDirectory(grant: { realPath: string }, supplied: string) {
+  const root = grant.realPath;
+  const candidate = path.resolve(root, supplied === "." ? "" : projectName(root, supplied));
+  checkedProjectPath(root, candidate);
+  const absolutePath = await realPathOf(candidate);
+  const relativePath = checkedProjectPath(root, absolutePath) || ".";
+  const info = await lstat(absolutePath, { bigint: true });
+  if (!info.isDirectory()) throw new LocalFileRefused("not-a-directory", "Only a directory can be used here.");
+  return { absolutePath, relativePath, version: fileVersionIdentity(info), identity: `${info.dev}:${info.ino}` };
+}
+
 /**
  * Resolve a project file for the text read/edit tools of a terminal-enabled
  * folder: any extension and dot-named configuration is allowed, apart from
  * repository internals and credentials. Containment, traversal, alternate
  * data stream and link checks are the same as for every other grant path.
  */
-export async function resolveProjectFile(grant: { realPath: string }, relative: string, mode: "read" | "write"): Promise<GrantedTarget> {
+export async function resolveProjectFile(grant: { realPath: string }, relative: string, mode: "read" | "write"): Promise<GrantedTarget & { expectedIdentity?: string }> {
   const root = grant.realPath;
-  if (isBlockedLocation(root)) throw new LocalFileRefused("blocked-location", "This location is not available.");
-  const name = assertRelativeName(relative, { dotNames: true });
-  if (isSensitiveProjectPath(name)) throw new LocalFileRefused("sensitive", "Repository internals and credential files are not available to file tools.");
-  const candidate = path.resolve(root, ...name.split("/"));
+  const name = projectName(root, relative);
+  if (!name) throw new LocalFileRefused("not-a-file", "Only a file can be used here.");
+  const candidate = path.resolve(root, name);
+  checkedProjectPath(root, candidate);
   const realParent = await realPathOf(path.dirname(candidate)).catch(() => {
     throw new LocalFileRefused("not-found", "The parent folder does not exist.");
   });
-  if (!isSameOrInside(realParent, root)) throw new LocalFileRefused("symlink-escape", "That name does not resolve inside the granted directory.");
-  if (isBlockedLocation(realParent)) throw new LocalFileRefused("blocked-location", "This location is not available.");
+  checkedProjectPath(root, realParent);
   const target = path.join(/*turbopackIgnore: true*/ realParent, path.basename(candidate));
-  const stats = await stat(target).catch(() => null);
-  const absolutePath = stats ? await realPathOf(target) : target;
-  if (!isSameOrInside(absolutePath, root)) throw new LocalFileRefused("symlink-escape", "That name does not resolve inside the granted directory.");
-  const relativePath = path.relative(root, absolutePath).split(path.sep).join("/") || path.basename(absolutePath);
-  if (isSensitiveProjectPath(relativePath)) throw new LocalFileRefused("sensitive", "Repository internals and credential files are not available to file tools.");
+  checkedProjectPath(root, target);
+  const entry = await lstat(target, { bigint: true }).catch((error: NodeJS.ErrnoException) => {
+    if (error.code === "ENOENT") return null;
+    throw error;
+  });
+  const absolutePath = entry ? await realPathOf(target) : target;
+  const relativePath = checkedProjectPath(root, absolutePath);
+  const stats = entry && await lstat(absolutePath, { bigint: true });
   if (mode === "read" && !stats) throw new LocalFileRefused("not-found", "That file does not exist.");
-  if (stats && !stats.isFile()) throw new LocalFileRefused("not-a-file", "Only a file can be used here.");
-  if (stats && stats.size > LOCAL_FILE_LIMITS.fileBytes) throw new LocalFileRefused("too-large", "This file is larger than the limit for a single read.");
-  return { absolutePath, relativePath, byteSize: stats?.size ?? 0, isFile: true, isDirectory: false };
+  if (stats && (!stats.isFile() || stats.nlink > 1n)) throw new LocalFileRefused("not-a-file", "Only an individually linked regular file can be used here.");
+  if (stats && stats.size > BigInt(LOCAL_FILE_LIMITS.fileBytes)) throw new LocalFileRefused("too-large", "This file is larger than the limit for a single read.");
+  return { absolutePath, relativePath, byteSize: Number(stats?.size ?? 0), isFile: true, isDirectory: false,
+    ...(stats ? { expectedIdentity: fileVersionIdentity(stats) } : {}) };
 }

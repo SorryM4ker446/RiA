@@ -12,6 +12,7 @@ export type ConversationImageScope = {
   through: { id: string; createdAt: Date };
   /** Images made by the replay itself, before its replacement answer is saved. */
   generated: Set<string>;
+  localRunId?: string;
 };
 
 export function throughMessage(position?: ConversationImageScope["through"]): Prisma.MessageWhereInput {

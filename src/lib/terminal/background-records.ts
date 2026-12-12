@@ -10,10 +10,11 @@ export const backgroundTerminalResultSchema = z.object({
   stdout: z.string(),
   stderr: z.string(),
   outputOmitted: z.boolean(),
+  cwd: z.string().optional(),
   log: terminalLogReferenceSchema.optional(),
 });
 
-export type BackgroundTerminalOutcome = Pick<z.infer<typeof backgroundTerminalResultSchema>, "status" | "exitCode" | "log"> & { command: string };
+export type BackgroundTerminalOutcome = Pick<z.infer<typeof backgroundTerminalResultSchema>, "status" | "exitCode" | "log" | "cwd"> & { command: string };
 
 /** A completed background process can have a result even if nobody called check or stop. */
 export async function readBackgroundTerminalOutcomes(chatId: string, ids: string[]) {
@@ -25,7 +26,7 @@ export async function readBackgroundTerminalOutcomes(chatId: string, ids: string
   });
   for (const row of rows) {
     const result = backgroundTerminalResultSchema.safeParse(row.result).data;
-    if (result) outcomes.set(row.id, { command: row.command, status: result.status, exitCode: result.exitCode, log: result.log });
+    if (result) outcomes.set(row.id, { command: row.command, status: result.status, exitCode: result.exitCode, log: result.log, cwd: result.cwd });
   }
   return outcomes;
 }
@@ -48,7 +49,7 @@ export async function recordBackgroundCommandResult(command: TerminalSessionView
   const stdout = command.stdout.slice(-440);
   const stderr = command.stderr.slice(-440);
   const result: z.infer<typeof backgroundTerminalResultSchema> = {
-    status: command.status, exitCode: command.exitCode, finishedAt: command.finishedAt,
+    status: command.status, exitCode: command.exitCode, finishedAt: command.finishedAt, cwd: command.cwd,
     stdout, stderr, outputOmitted: command.truncated || stdout !== command.stdout || stderr !== command.stderr,
     ...(command.log ? { log: command.log } : {}),
   };

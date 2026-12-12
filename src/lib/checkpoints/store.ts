@@ -16,6 +16,8 @@ import { localCacheDirectory } from "@/lib/local/data-directory";
  */
 
 export const CHECKPOINT_LIMITS = {
+  /** Per side of a selectable text edit. */
+  hunkBytes: 2 * 1024 * 1024,
   /** The largest file whose content is kept for undo or redo. */
   fileBytes: 64 * 1024 * 1024,
   /** All kept content together, unless the user set another limit. */

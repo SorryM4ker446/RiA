@@ -2,7 +2,7 @@ import type { TurnNotice } from "@/features/chat/page-utils";
 import { localizeMessage, t, tf } from "@/lib/locale";
 import type { ModelMode, UploadableFilePart } from "@/features/chat/page-utils";
 import { isDocumentAttachment } from "@/lib/media/limits";
-import { getApiErrorFix, getApiErrorMessage as readApiErrorMessage } from "@/lib/api-error-message";
+import { getApiErrorFix, projectInstructionPath, refusedSubmission, getApiErrorMessage as readApiErrorMessage } from "@/lib/api-error-message";
 import { usePanelVisibility } from "./use-panel-visibility";
 import { FormEvent, useCallback, useEffect, useEffectEvent, useRef, useState, useSyncExternalStore } from "react";
 import { chatApi, createChatTransport, isNotFoundError } from "@/features/chat/api-client";
@@ -14,6 +14,7 @@ import { useMediaGeneration } from "@/features/chat/use-media-generation";
 import { DOCUMENT_TOOLS, EMPTY_CHOICE, invocationOf, useTools } from "@/features/chat/use-tools";
 import { useToast } from "@/components/ui/toast";
 import { COMPACT_CONTEXT_TOOL } from "@/lib/chat/compact-context";
+import { workspaceReferenceLimit, workspaceReferenceText, type WorkspaceReference } from "@/lib/project-files/reference-schema";
 import { OPEN_CONVERSATION_EVENT } from "@/features/chat/open-conversation";
 import { waitingChatCommand } from "@/features/commands/chat-commands";
 import { useRefreshOnReturn } from "@/lib/use-refresh-on-return";
@@ -240,6 +241,22 @@ export function useChatState() {
   // Where the failure can be fixed, when the service named it: a key to add or
   // replace, or a model to choose. Read from the error's details, never its wording.
   const errorFix = !pageError && !preferencesError && error ? getApiErrorFix(error.message) : null;
+  const rulesPath = !pageError && !preferencesError && error ? projectInstructionPath(error.message, activeChat?.workspaceGrantId) : null;
+  const openProjectRules = rulesPath && activeChatId && !isWorkspaceSaving && typeof window !== "undefined" && window.riaDesktop?.openFile
+    ? async () => {
+      try {
+        const response = await fetch("/api/terminal/files/resolve", { method: "POST", headers: { "Content-Type": "application/json" },
+          body: JSON.stringify({ grantId: activeChat?.workspaceGrantId, instructionChatId: activeChatId, path: rulesPath }) });
+        if (!response.ok) throw new Error();
+        const { data } = await response.json();
+        if (activeChatIdRef.current !== activeChatId) return;
+        if (!(await window.riaDesktop?.openFile?.(data.absolutePath))?.opened) throw new Error();
+      } catch { toast(t("ui.chat.edited-files.couldNotOpenFile")); }
+    } : undefined;
+  const retryChatOnly = !pageError && !preferencesError && error && refusedSubmission(error.message)?.canChatOnly &&
+    modelMode === "chat" && !isPending && !isWorkspaceSaving && !activeChat?.awaitingApproval &&
+    !choice.tool && !invocationOf(choice, localizeMessage) && !pendingQuestion(messages) && session.hasDraft
+    ? () => { void onSubmit(undefined, undefined, true); } : undefined;
 
   // --- stopping ---------------------------------------------------------------------------------
 
@@ -277,7 +294,7 @@ export function useChatState() {
    * (`queued`), which brings its own text and attachments and no tool choice and
    * leaves the message box as it is.
    */
-  async function onSubmit(event?: FormEvent<HTMLFormElement>, queued?: QueuedMessage) {
+  async function onSubmit(event?: FormEvent<HTMLFormElement>, queued?: QueuedMessage, chatOnly = false) {
     event?.preventDefault();
     // A picture still being added from the conversation belongs to this message: it waits for it.
     if (isPending || isDocumentScopeSaving || !isConversationReady || (!queued && attachingImageKey)) return;
@@ -355,12 +372,14 @@ export function useChatState() {
       return;
     }
     // What is sent leaves the message box (or the queue) now, and comes back if the request fails.
-    const taken: ComposerDraft = queued ? { text: queued.text, attachments: queued.attachments } : source.takeDraft();
+    const taken: ComposerDraft = queued ?? source.takeDraft();
     if (queued) source.setQueue(current => current.filter(item => item.id !== queued.id));
     const sentChoice = queued ? EMPTY_CHOICE : choice;
     const invocation = modelMode === "chat" && !queued ? invocationOf(choice, localizeMessage) : null;
     if (!queued) clearChoice();
-    const message = { id: crypto.randomUUID(), role: "user" as const, metadata: { ...(invocation ? { invocation } : {}), createdAt: new Date().toISOString() }, parts: [...uploadParts, ...(hasContent ? [{ type: "text" as const, text: content }] : [])] };
+    const workspaceReferences = chatOnly ? undefined : taken.workspaceReferences?.filter(ref => content.includes(workspaceReferenceText(ref.path)));
+    const message = { id: crypto.randomUUID(), role: "user" as const, metadata: { ...(invocation ? { invocation } : {}),
+      ...(workspaceReferences?.length ? { workspaceReferences } : {}), createdAt: new Date().toISOString() }, parts: [...uploadParts, ...(hasContent ? [{ type: "text" as const, text: content }] : [])] };
     let target: ConversationSession = source;
     /** The message goes back where it can be seen: the conversation it was meant for. */
     const putBack = () => {
@@ -373,7 +392,7 @@ export function useChatState() {
       // is made empty and ready here, before it opens: it has no history to wait for.
       const chatId = await ensureActiveChatId(content || t("chatState.defaultChatTitle"), undefined, created => { sessionFor(created, () => makeSession(created, true)); });
       target = chatId === source.id ? source : keptSession(chatId) ?? sessionFor(chatId, () => makeSession(chatId)).session;
-      const failed = await target.send(message, { body: { chatId, ...(sentChatModel ? { model: sentChatModel } : {}), mode: "chat" } }, { onStarted: () => {
+      const failed = await target.send(message, { body: { chatId, ...(chatOnly ? { chatOnly: true } : {}), ...(sentChatModel ? { model: sentChatModel } : {}), mode: "chat" } }, { onStarted: () => {
         if (!queued && (sessionRef.current === source || sessionRef.current === target)) setSentMessage({ chatId, id: message.id });
         setStartingSend(false);
       } });
@@ -537,6 +556,17 @@ export function useChatState() {
 
   const setInput = useCallback((text: string | ((current: string) => string)) =>
     sessionRef.current.setDraft(current => ({ ...current, text: typeof text === "function" ? text(current.text) : text })), []);
+  const insertWorkspaceReference = useCallback((reference: WorkspaceReference, start: number, end: number) => {
+    const draft = sessionRef.current.getSnapshot().draft;
+    const selected = draft.workspaceReferences?.filter(ref => ref.path !== reference.path && draft.text.includes(workspaceReferenceText(ref.path))) ?? [];
+    if (selected.length >= workspaceReferenceLimit) {
+      setInputNotice({ key: "chat.workspaceReference.limit" });
+      return false;
+    }
+    const token = workspaceReferenceText(reference.path) + " ";
+    sessionRef.current.setDraft({ ...draft, text: draft.text.slice(0, start) + token + draft.text.slice(end), workspaceReferences: [...selected, reference] });
+    return true;
+  }, []);
 
   // A question asked on another page (the home page's quick ask) starts a new conversation. Once that
   // conversation is open and ready, the question joins its queue, which sends it as soon as it is free
@@ -582,11 +612,11 @@ export function useChatState() {
     attachingImageKey, onReuseImageForEditing, reuseImageActionLabel, addToolApprovalResponse, onStop, onSubmit, canResumeExecution, resumeExecution,
     removeAttachmentAt: (index: number) => { setInputNotice(null); removeAttachmentAt(index); }, isUploadingAttachments, isDraggingFiles: composer.isDraggingFiles, onComposerDragOver: composer.onComposerDragOver, onComposerDragLeave: composer.onComposerDragLeave, onComposerDrop: composer.onComposerDrop,
     tools, skills, choice, chooseTool, toggleSkill, removeLastChoice, removeTool, setToolDocument, setToolFormat, toolCatalogError: withoutGlobalEcho(toolCatalogError), loadToolCatalog,
-    setInput, handleTextareaKeyDown: composer.handleTextareaKeyDown, onTextareaPaste: composer.onTextareaPaste,
+    setInput, insertWorkspaceReference, handleTextareaKeyDown: composer.handleTextareaKeyDown, onTextareaPaste: composer.onTextareaPaste,
     textareaRef, input: draft.text, onAttachmentInputChange, fileInputRef, attachments,
     clearAttachments, attachmentNames, selectedImageModel, selectedVideoModel,
     selectedChatModel, pendingDelete: actions.pendingDelete, isDeleting: actions.isDeleting, closeDeleteDialog: actions.closeDeleteDialog, confirmDelete: actions.confirmDelete,
-    effectiveError, errorFix, memoryNoteByMessageId, setPageError, clearError, clearPreferencesError, modelLibrary,
+    effectiveError, errorFix, openProjectRules, retryChatOnly, memoryNoteByMessageId, setPageError, clearError, clearPreferencesError, modelLibrary,
     panelVisibility, togglePanel,
   };
 }

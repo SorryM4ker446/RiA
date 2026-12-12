@@ -1,5 +1,5 @@
 import assert from "node:assert/strict";
-import { copyFileSync, mkdtempSync, realpathSync, rmSync, existsSync, readFileSync, mkdirSync, writeFileSync } from "node:fs";
+import { copyFileSync, mkdtempSync, realpathSync, renameSync, rmSync, existsSync, readFileSync, mkdirSync, symlinkSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import path from "node:path";
 import { spawn, spawnSync } from "node:child_process";
@@ -63,11 +63,131 @@ after(async () => {
   cleanup();
 });
 
+test("interactive terminals separate the script from user lines and reject stale input", async () => {
+  const grant = await folder(), chatId = await workspaceChat(grant.id);
+  const command = win ? "[Console]::WriteLine('开始'); while ($null -ne ($answer = [Console]::ReadLine())) { [Console]::WriteLine($answer.Length) }"
+    : "printf '开始\\n'; while IFS= read -r line; do printf '%s\\n' \"$line\" | wc -c; done";
+  const input = await bindTerminalApproval({ command, interactive: true, grantId: grant.id, timeoutSeconds: 30 });
+  await assert.rejects(runTerminalCommand(input, undefined, null, { unattended: true, chatId }), { code: "FORBIDDEN" });
+  const session = await runTerminalCommand(input, undefined, null, { chatId });
+  assert.equal(session.background, true);
+  assert.equal(session.stdin?.state, "open");
+  const id = session.id;
+  const send = (revision: number, line: string | null) => sessionsRoute.PATCH(request(`/api/terminal/sessions/${id}`, "PATCH", { revision, line }), ctx(id));
+  try {
+    for (const line of ["one\ntwo", "x".repeat(4097), "\0"]) assert.equal((await send(0, line)).status, 400);
+    // Write while the shell may still be decoding the launch command.
+    const replies = await Promise.all([send(0, "answer"), send(0, "answer")]);
+    assert.deepEqual(replies.map(r => r.status).sort(), [200, 409]);
+    await eventually(() => getTerminalSession(id).stdout.includes(win ? "6" : "7"));
+    assert.equal(getTerminalSession(id).stdout.includes("开始"), true);
+    assert.equal(JSON.stringify(getTerminalSession(id)).includes('"answer"'), false);
+    await db.chat.update({ where: { id: chatId }, data: { workspaceGrantId: null } });
+    assert.equal((await send(1, "")).status, 403);
+    await db.chat.update({ where: { id: chatId }, data: { workspaceGrantId: grant.id } });
+    assert.equal((await send(1, "")).status, 200);
+    await eventually(() => getTerminalSession(id).stdin?.state === "open");
+    assert.equal((await send(2, null)).status, 200);
+    assert.equal((await send(3, "extra")).status, 409);
+    await eventually(() => !!getTerminalSession(id).finishedAt);
+    const final = getTerminalSession(id);
+    assert.equal(final.status, "completed", final.stderr);
+    assert.deepEqual(final.stdout.trim().split(/\r?\n/).map(s => s.trim()), ["开始", win ? "6" : "7", win ? "0" : "1"]);
+    assert.equal(final.stdin?.state, "closed");
+  } finally { stopTerminalSession(id); }
+});
+
+test("a waiting interactive child can be stopped and its pipe cannot be reused", async () => {
+  const grant = await folder(), chatId = await workspaceChat(grant.id);
+  writeFileSync(path.join(grant.realPath, "interactive.cjs"), "console.log('ready');process.stdin.on('data', data => console.log(data.length))");
+  const command = "node interactive.cjs";
+  const input = await bindTerminalApproval({ command, interactive: true, grantId: grant.id, timeoutSeconds: 30 });
+  const { id } = await runTerminalCommand(input, undefined, null, { chatId });
+  try {
+    await eventually(() => getTerminalSession(id).stdout.includes("ready") || !!getTerminalSession(id).finishedAt);
+    assert.match(getTerminalSession(id).stdout, /ready/, getTerminalSession(id).stderr);
+    assert.equal((await sessionsRoute.PATCH(request(`/api/terminal/sessions/${id}`, "PATCH", { revision: 0, line: "hello" }), ctx(id))).status, 200);
+    await eventually(() => getTerminalSession(id).stdout.includes("6"));
+  } finally { stopTerminalSession(id); }
+  await eventually(() => !!getTerminalSession(id).finishedAt);
+  assert.equal(getTerminalSession(id).status, "stopped");
+  assert.equal(getTerminalSession(id).stdin?.state, "closed");
+  assert.equal((await sessionsRoute.PATCH(request(`/api/terminal/sessions/${id}`, "PATCH", { revision: 0, line: "x" }), ctx(id))).status, 409);
+});
+
+test("a restarted terminal card retrieves only recorded exits and never reopens stdin", async () => {
+  const grant = await folder(), chatId = await workspaceChat(grant.id);
+  const { randomUUID } = await import("node:crypto");
+  const id = randomUUID();
+  const run = await db.agentRun.create({ data: { chatId, goal: "Interactive command" } });
+  const bound = await bindTerminalApproval({ command: echo, grantId: grant.id, interactive: true });
+  await db.backgroundTerminalCommand.create({ data: {
+    id, runId: run.id, grantId: grant.id, command: echo, grantRevision: bound.binding.revision, startedAt: new Date(),
+  } });
+  const url = `/api/terminal/sessions/${id}`;
+  assert.equal((await sessionsRoute.GET(request(url), ctx(id))).status, 404);
+  await db.backgroundTerminalCommand.update({ where: { id }, data: { result: {
+    status: "completed", exitCode: 0, stdout: "done", stderr: "", finishedAt: new Date().toISOString(), outputOmitted: false,
+  } } });
+  const { data } = await (await sessionsRoute.GET(request(url), ctx(id))).json();
+  assert.equal(data.status, "completed");
+  assert.equal(data.stdin, undefined);
+  assert.equal((await sessionsRoute.PATCH(request(url, "PATCH", { revision: 0, line: "more" }), ctx(id))).status, 404);
+  await db.chat.update({ where: { id: chatId }, data: { workspaceGrantId: null } });
+  assert.equal((await sessionsRoute.GET(request(url), ctx(id))).status, 403);
+});
+
 test("a terminal input has no time limit unless it names one, within a day", () => {
   assert.equal(terminalInputSchema.parse({ grantId: "folder", command: echo }).timeoutSeconds, undefined);
   assert.equal(terminalInputSchema.parse({ grantId: "folder", command: echo, timeoutSeconds: 1 }).timeoutSeconds, 1);
   assert.equal(terminalInputSchema.safeParse({ grantId: "folder", command: echo, timeoutSeconds: TERMINAL_MAX_TIMEOUT_SECONDS + 1 }).success, false);
   assert.equal(terminalInputSchema.safeParse({ grantId: "folder", command: echo, timeoutSeconds: 0 }).success, false);
+});
+
+test("subproject commands use the authorized directory and its current instruction version", async () => {
+  const grant = await folder();
+  const { readScopedProjectInstructions } = await import("@/lib/local-files/project-instructions");
+  const command = win ? "(Get-Location).Path; Get-Content .\\test-config.txt; 'report' | Set-Content .\\report.txt" : "pwd; cat test-config.txt; printf report > report.txt";
+  for (const name of ["App Alpha", "App Beta"]) {
+    const cwd = path.join(grant.realPath, name);
+    mkdirSync(cwd);
+    writeFileSync(path.join(cwd, "AGENTS.md"), `Run the tests for ${name}.`);
+    writeFileSync(path.join(cwd, "test-config.txt"), name);
+    const instructions = (await readScopedProjectInstructions(grant, name))!;
+    await assert.rejects(bindTerminalApproval({ grantId: grant.id, cwd: name, command }), { code: "CONFLICT" });
+    const input = await bindTerminalApproval({ grantId: grant.id, cwd: name, command, instructionsVersion: instructions.instructionsVersion });
+    assert.equal(input.binding.cwd, cwd);
+    const result = await runTerminalCommand(input);
+    assert.equal(result.status, "completed", result.stderr);
+    assert.equal(result.cwd, cwd);
+    assert.equal(result.workspaceRoot, grant.realPath);
+    assert.deepEqual(result.stdout.trim().split(/\r?\n/), [cwd, name]);
+    assert.deepEqual(result.fileChanges?.files.map(file => file.path), [`${name}/report.txt`]);
+  }
+  assert.equal(existsSync(path.join(grant.realPath, "report.txt")), false);
+  const current = (await readScopedProjectInstructions(grant, "App Alpha"))!;
+  const pending = await bindTerminalApproval({ grantId: grant.id, cwd: "App Alpha", command, instructionsVersion: current.instructionsVersion });
+  writeFileSync(path.join(grant.realPath, "App Alpha", "AGENTS.md"), "The test procedure changed.");
+  await assert.rejects(runTerminalCommand(pending), { code: "CONFLICT" });
+});
+
+test("a terminal working directory cannot escape the grant or reuse approval after replacement", async () => {
+  const grant = await folder();
+  const other = await folder();
+  const cwd = path.join(grant.realPath, "pkg");
+  mkdirSync(cwd);
+  const redirect = path.join(grant.realPath, "redirect");
+  symlinkSync(other.realPath, redirect, win ? "junction" : "dir");
+  for (const outside of [other.realPath, "../outside", "redirect"]) {
+    await assert.rejects(bindTerminalApproval({ grantId: grant.id, cwd: outside, command: echo }), { code: "FORBIDDEN" });
+  }
+  const input = await bindTerminalApproval({ grantId: grant.id, cwd, command: echo });
+  renameSync(cwd, path.join(grant.realPath, "old-pkg"));
+  mkdirSync(cwd);
+  await assert.rejects(runTerminalCommand(input), { code: "FORBIDDEN" });
+  const legacy = await prepared(grant.id);
+  const { sessionId, grantId, revision, cwd: root } = legacy.binding;
+  assert.equal((await runTerminalCommand({ ...legacy, binding: { sessionId, grantId, revision, cwd: root } })).status, "completed");
 });
 
 test("Windows commands get ordinary configuration without adding environment metadata to their results", { skip: !win }, async () => {

@@ -3,6 +3,7 @@ import { db } from "@/db";
 import { currentProcessStart, reconcileInterruptedRuns, RESTART_INTERRUPTION, UNKNOWN_STEP_OUTCOME } from "@/lib/agent/runs";
 import { resolveRunMessage } from "@/lib/agent/run-messages";
 import { conversationWorkspace } from "@/lib/local-files/workspace";
+import { projectChangeItemsSchema } from "@/lib/project-files/changes";
 import { backgroundLaunchId, backgroundTerminalResultSchema } from "@/lib/terminal/background-records";
 import { terminalGrant } from "@/lib/terminal/runtime";
 import { isTerminalOutputTool, stripLegacyTerminalFields } from "@/lib/terminal/model-output";
@@ -58,8 +59,11 @@ async function visibleRunResults(chatId: string, run: { id: string; startedAt: D
   return new Set(visible ? visible.parts.flatMap(part => "toolCallId" in part && "state" in part && part.state === "output-available" ? [part.toolCallId] : []) : []);
 }
 
+const singleFile = (step: { toolName: string | null; input: unknown }) =>
+  EXTERNAL_FILE_TOOLS.has(step.toolName ?? "") && record(step.input)?.scope === "single-file";
+
 const stepGrantIds = (step: { toolName: string | null; input: unknown; output: unknown }) =>
-  (EXTERNAL_FILE_TOOLS.has(step.toolName ?? "") ? [record(step.input)?.workspaceId]
+  singleFile(step) && !record(step.input)?.requiresWorkspace ? [] : (EXTERNAL_FILE_TOOLS.has(step.toolName ?? "") ? [record(step.input)?.workspaceId]
     : [record(step.input)?.grantId, record(step.output)?.grantId]).filter((id): id is string => typeof id === "string");
 
 export async function restartEvidenceWorkspace(chatId: string, evidence: RestartEvidence) {
@@ -157,6 +161,32 @@ export async function readRestartEvidence(chatId: string, messageId: string | un
     if (!step.toolName || (step.state === "done" && step.toolCallId && visibleResults.has(step.toolCallId))) continue;
     if (backgroundCommands.some(command => command.id === record(step.output)?.id)) continue;
     const grants = stepGrantIds(step);
+    if (singleFile(step)) {
+      // A single-file decision grants no folder access. Carry only the path
+      // and known outcome across a restart, never content or a reusable receipt.
+      const input = record(step.input);
+      const path = input?.path;
+      if (step.toolName === "organizeExternalProjectFile") {
+        if (grants.length) {
+          if (!workspaceId || !grantRevision || grants.some(id => id !== workspaceId) || input?.workspaceRevision !== grantRevision) continue;
+          scopedWorkspace = workspaceId;
+        }
+        const output = record(step.output);
+        const items = Array.isArray(output?.items) ? output.items.slice(0, 2).map(value =>
+          excerpt({ outcome: record(value)?.outcome, path: record(value)?.path }, 250)) : [];
+        const summary = excerpt({ status: output?.status, operation: input?.operation, path, destination: input?.destination }, 500);
+        stepEvidence.push({
+          unconfirmed: step.state === "cancelled" && step.errorCode !== "INTERRUPTED",
+          text: `Step ${step.position} (${step.toolName}): ${outcome(step)}. ${summary} ${items.join(" ")} Verify affected paths before repeating any operation.`,
+        });
+        continue;
+      }
+      stepEvidence.push({
+        unconfirmed: step.state === "cancelled" && step.errorCode !== "INTERRUPTED",
+        text: `Step ${step.position} (${step.toolName}): ${outcome(step)}. ${excerpt({ path }, 220)} Perform a fresh read to verify the file before editing it.`,
+      });
+      continue;
+    }
     if (workspaceTool(step.toolName) || grants.length) {
       if (!workspaceId || !grants.length || grants.some(id => id !== workspaceId)) continue;
       if (EXTERNAL_FILE_TOOLS.has(step.toolName) && (!grantRevision || record(step.input)?.workspaceRevision !== grantRevision)) continue;
@@ -164,7 +194,12 @@ export async function readRestartEvidence(chatId: string, messageId: string | un
     }
     const input = excerpt(step.input, 220);
     const terminal = isTerminalOutputTool(step.toolName);
-    const output = excerpt(terminal ? stripLegacyTerminalFields(step.output) : step.output, 400);
+    const changes = step.toolName === "editProjectFiles" || step.toolName === "organizeProjectFile"
+      ? projectChangeItemsSchema.safeParse(record(step.output)?.items).data : undefined;
+    const output = changes
+      ? historyTextExcerpt(JSON.stringify({ status: record(step.output)?.status, runId: run.id,
+        items: changes.map(({ outcome, path }) => ({ outcome, path })) }), 800)
+      : excerpt(terminal ? stripLegacyTerminalFields(step.output) : step.output, 400);
     const log = terminal ? terminalLogReferenceSchema.safeParse(record(step.output)?.log).data : undefined;
     const external = EXTERNAL_FILE_TOOLS.has(step.toolName) && step.state !== "done";
     stepEvidence.push({

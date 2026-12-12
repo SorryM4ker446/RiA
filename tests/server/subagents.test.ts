@@ -2,6 +2,10 @@ import assert from "node:assert/strict";
 import { after, beforeEach, test, type TestContext } from "node:test";
 import type { LanguageModelV3GenerateResult, LanguageModelV3StreamPart } from "@ai-sdk/provider";
 import type { UIMessage } from "ai";
+import { mkdtemp, realpath, rm, writeFile } from "node:fs/promises";
+import { tmpdir } from "node:os";
+import { basename, dirname, join } from "node:path";
+import sharp from "sharp";
 import { NextRequest } from "next/server";
 import { createTestDatabase } from "../helpers/database";
 import { localAccessCookie } from "../helpers/local-access";
@@ -18,6 +22,12 @@ const { runTaskAgent } = await import("@/lib/agents/task");
 const { runInternalAgent } = await import("@/lib/agents/internal");
 const { getModelPreferences, saveModelPreferences } = await import("@/lib/models/preferences");
 const { decodePersistedAssistantToolMessage } = await import("@/lib/ai/ui-message");
+
+const subagents = await import("@/lib/agents/subagents");
+const continuation = await import("@/lib/agents/subagent-continuation");
+const liveTurns = await import("@/lib/chat/live-turns");
+const { decodePersistedUserMessage } = await import("@/lib/ai/ui-message");
+const declineRoute = await import("@/app/api/conversations/[id]/messages/[messageId]/decline/route");
 
 beforeEach(async (t: TestContext) => {
   for (const method of ["error", "info", "warn"] as const) t.mock.method(console, method, () => {});
@@ -52,7 +62,8 @@ function script(t: TestContext, parent: Step[], subagent: (call: number, options
   t.mock.method(languageModel, "doGenerate", async (options: { prompt: unknown; tools?: Array<{ name: string }> }): Promise<LanguageModelV3GenerateResult> => {
     if (!isSubagent(options)) return original(options as never);
     const call = seen.subagent.length;
-    seen.subagent.push({ tools: (options.tools ?? []).map(tool => tool.name), prompt: JSON.stringify(options.prompt) });
+    seen.subagent.push({ tools: (options.tools ?? []).map(tool => tool.name), prompt: JSON.stringify(options.prompt,
+      (_key, value: unknown) => value instanceof Uint8Array ? Buffer.from(value).toString("base64") : value) });
     const step = await subagent(call, options);
     const calls = step.tools ?? (step.tool ? [step.tool] : []);
     return {
@@ -75,6 +86,58 @@ async function subagentOutputs(chatId: string) {
   const rows = await db.message.findMany({ where: { chatId, role: "assistant" } });
   return rows.flatMap(row => decodePersistedAssistantToolMessage(row.content)?.tools ?? []).filter(tool => tool.toolName === "runSubagent").map(tool => tool.output as { title: string; status: string; report: string; notRun: Array<{ tool: string }>; toolCalls: number });
 }
+
+test("a read-only sub-agent can resolve workspace TypeScript symbols without terminal or edit tools", async t => {
+  const { createGrant, revokeGrant } = await import("@/lib/local-files/grants");
+  const root = await realpath(await mkdtemp(join(tmpdir(), "ria-subagent-code-")));
+  const grant = await createGrant({ path: root });
+  try {
+    await writeFile(join(root, "app.ts"), "import { render } from './view';\nrender();\n");
+    await writeFile(join(root, "view.ts"), "export function render() {}\n");
+    const { id: chatId } = await db.chat.create({ data: { title: "Find render", workspaceGrantId: grant.id } });
+    const seen = script(t, [], call => call === 0
+      ? { tool: { name: "navigateProjectCode", input: { grantId: grant.id, path: "app.ts", operation: "definition", line: 2, column: 1 } } }
+      : { text: "Located the definition." });
+    const task = "Find the definition of render used in app.ts.";
+    const result = await runTaskAgent({ task, chatId, modelRef: CHAT_MODEL_REF, parentToolCallId: "navigation",
+      userText: [task], toolIds: ["readProjectFile"] });
+    assert.equal(result.status, "done");
+    assert.ok(seen.subagent[0].tools.includes("navigateProjectCode"));
+    assert.ok(!seen.subagent[0].tools.includes("runTerminalCommand") && !seen.subagent[0].tools.includes("editProjectFile"));
+    assert.match(seen.subagent[1].prompt, /view\.ts/);
+  } finally {
+    await revokeGrant(grant.id);
+    if (dirname(root) !== await realpath(tmpdir()) || !basename(root).startsWith("ria-subagent-code-")) throw new Error("Unexpected test directory");
+    await rm(root, { recursive: true, force: true });
+  }
+});
+
+test("sub-agents see the authorized first frame with a vision model, but never receive pixels without vision or workspace access", async t => {
+  const { createGrant, revokeGrant } = await import("@/lib/local-files/grants");
+  const root = await realpath(await mkdtemp(join(tmpdir(), "ria-subagent-image-")));
+  const grant = await createGrant({ path: root });
+  try {
+    const webp = await sharp({ create: { width: 3, height: 3, channels: 3, background: "#256faa" } }).webp().toBuffer();
+    await writeFile(join(root, "proof.webp"), webp);
+    const frame = (await sharp(webp).png().toBuffer()).toString("base64");
+    const allowed = await db.chat.create({ data: { title: "Inspect attached workspace", workspaceGrantId: grant.id } });
+    const denied = await db.chat.create({ data: { title: "No workspace" } });
+    const seen = script(t, [], call => call % 2 === 0
+      ? { tool: { name: "readProjectFile", input: { grantId: grant.id, path: "proof.webp" } } } : { text: "Inspection ended." });
+    const ask = (chatId: string, modelRef = CHAT_MODEL_REF) => runTaskAgent({ task: "Read proof.webp", chatId, modelRef,
+      parentToolCallId: `parent-${seen.subagent.length}`, userText: ["Read proof.webp"], toolIds: ["readProjectFile"] });
+    assert.equal((await ask(allowed.id)).status, "done");
+    assert.ok(seen.subagent[1].prompt.includes(frame));
+    assert.equal((await ask(allowed.id, { providerId: "openrouter", modelId: "deepseek/deepseek-v4-flash" })).status, "done");
+    assert.ok(!seen.subagent[3].prompt.includes(frame));
+    assert.equal((await ask(denied.id)).status, "done");
+    assert.ok(!seen.subagent[5].prompt.includes(frame));
+  } finally {
+    await revokeGrant(grant.id);
+    if (dirname(root) !== await realpath(tmpdir()) || !basename(root).startsWith("ria-subagent-image-")) throw new Error("Unexpected test directory");
+    await rm(root, { recursive: true, force: true });
+  }
+});
 const brief = { title: "Check the policy", task: "Find the travel policy and save it as a knowledge entry named Travel policy." };
 
 test("a sub-agent gets the conversation's tools without questions, scheduling, the checklist, memory, history or more sub-agents, and reports back", async t => {
@@ -216,7 +279,9 @@ test("a sub-agent's summaries draw on the turn's compaction allowance", async t 
   script(t, [], call => call < 20 ? { tool: { name: "runTerminalCommand", input: { grantId: grant.id, command } } } : { text: "Looked at everything." });
   const chat = await db.chat.create({ data: { title: "Sub-agent folding", workspaceGrantId: grant.id, approvalRule: "full" } });
   const allowance = createCompactionAllowance(2);
-  const folded = await runTaskAgent({ task: "Check the output six times.", chatId: chat.id, modelRef: CHAT_MODEL_REF, parentToolCallId: "parent-fold", userText: ["Check it."], compactionAllowance: allowance });
+  // The delegated workload uses the terminal. Leave room for its actual steps
+  // in the small window by offering the relevant template tools.
+  const folded = await runTaskAgent({ task: "Check the output six times.", chatId: chat.id, modelRef: CHAT_MODEL_REF, parentToolCallId: "parent-fold", userText: ["Check it."], toolIds: ["runTerminalCommand"], compactionAllowance: allowance });
   assert.ok(folded.status === "done" || /压缩|compact/i.test(folded.error ?? ""), folded.error);
   assert.ok(allowance.remaining < 2, `the sub-agent's folds were counted against the turn (${allowance.remaining} left)`);
 });
@@ -236,10 +301,10 @@ test("the checklist stays the main assistant's: handing off says to keep it curr
 
 // --- background sub-agents ----------------------------------------------------
 
-const subagents = await import("@/lib/agents/subagents");
-const continuation = await import("@/lib/agents/subagent-continuation");
-const liveTurns = await import("@/lib/chat/live-turns");
-const { decodePersistedUserMessage } = await import("@/lib/ai/ui-message");
+
+
+
+
 const background = { ...brief, title: "Look in the background", background: true };
 
 async function until<T>(read: () => Promise<T | null | undefined | false>, what: string, ms = 8_000): Promise<T> {
@@ -265,6 +330,92 @@ function quiet(t: TestContext) {
   t.mock.restoreAll();
   for (const method of ["error", "info", "warn"] as const) t.mock.method(console, method, () => {});
 }
+
+test("a follow-up sees this agent's earlier briefs, reports and activity, but new approvals govern its actions", async t => {
+  const chat = await createChat({ title: "Follow-up" });
+  await db.chat.update({ where: { id: chat.id }, data: { approvalRule: "full" } });
+  const write = (value: string) => ({ tool: { name: "saveKnowledgeEntry", input: { key: "Travel policy", value } } });
+  script(t, [{ tool: { name: "runSubagent", input: brief } }], n => n ? { text: "The travel desk books the hotel." } : write("Original details only in the tool call"));
+  await ask(chat.id, "Look into the policy. Parent-only wording.");
+  const [original] = await subagents.listSubagents(chat.id);
+  assert.equal(original.status, "done");
+  await db.chat.update({ where: { id: chat.id }, data: { approvalRule: "ask" } });
+  quiet(t);
+  const next = { previousId: original.id, title: "Verify", task: "Check the exceptions and update." };
+  const seen = script(t, [{ tool: { name: "runSubagent", input: next } }], n => n ? { text: "No exceptions found." } : write("Unapproved revision"));
+  await ask(chat.id, "Follow up on the earlier task.");
+  const [first, second] = await subagents.listSubagents(chat.id);
+  assert.equal(second.previousId, original.id);
+  assert.equal(second.status, "done");
+  assert.equal(second.notRun.length, 1);
+  assert.equal(first.report, original.report);
+  assert.equal((await db.memory.findFirstOrThrow({ where: { key: "Travel policy" } })).value, "Original details only in the tool call");
+  assert.match(seen.subagent[0].prompt, /Find the travel policy.*travel desk books the hotel.*saveKnowledgeEntry.*Check the exceptions/);
+  assert.doesNotMatch(seen.subagent[0].prompt, /Parent-only wording|Original details only/);
+  quiet(t);
+  const third = script(t, [{ tool: { name: "runSubagent", input: { ...next, task: "Summarize both earlier findings.", previousId: second.id } } }], () => ({ text: "Summary." }));
+  await ask(chat.id, "Ask for a summary.");
+  assert.match(third.subagent[0].prompt, /travel desk books the hotel.*No exceptions found.*Summarize both earlier findings/);
+  assert.doesNotMatch(third.subagent[0].prompt, /Unapproved revision/);
+});
+
+test("continuations recheck ownership and scope, refuse stale forks and recover after interruption", async t => {
+  const { createGrant, revokeGrant } = await import("@/lib/local-files/grants");
+  const root = await realpath(await mkdtemp(join(tmpdir(), "ria-follow-up-")));
+  const grant = await createGrant({ path: root });
+  try {
+    const { id: chatId } = await db.chat.create({ data: { title: "Scoped", workspaceGrantId: grant.id } });
+    const other = await createChat({ title: "Other conversation" });
+    const params = { chatId, ...brief, background: false, parentToolCallId: "starter", modelRef: CHAT_MODEL_REF, userText: [], documentCollections: ["alpha", "beta"] };
+    const seen = script(t, [], () => ({ text: "Report for this conversation." }));
+    const first = await subagents.startSubagent(params);
+    assert.equal((await first.outcome).status, "done");
+    const resume = { ...params, task: "Follow up.", previousId: first.id, parentToolCallId: "follow" };
+    await assert.rejects(subagents.startSubagent({ ...resume, chatId: other.id }), { code: "NOT_FOUND" });
+    await assert.rejects(subagents.startSubagent({ ...resume, documentCollections: ["alpha"] }), { code: "CONFLICT" });
+    await assert.rejects(subagents.startSubagent({ ...resume, unattended: true }), { code: "CONFLICT" });
+    await db.subagentRun.create({ data: { id: "sa_incomplete", chatId, previousId: first.id, title: "Interrupted", task: "Interrupted", toolCallId: "old" } });
+    await assert.rejects(subagents.startSubagent({ ...resume, previousId: "sa_incomplete" }), { code: "CONFLICT" });
+    const both = await Promise.allSettled([0, 1].map(i => subagents.startSubagent({ ...resume, parentToolCallId: "continue-" + i,
+      toolIds: ["readProjectFile"], documentCollections: ["beta", "alpha"] })));
+    const ok = both.find(r => r.status === "fulfilled");
+    assert.ok(ok);
+    assert.equal((await ok.value.outcome).status, "done");
+    assert.equal(both.find(r => r.status === "rejected")?.reason.code, "CONFLICT");
+    assert.ok(!seen.subagent[1].tools.includes("editProjectFile"));
+    await assert.rejects(subagents.startSubagent(resume), { code: "CONFLICT" });
+    await revokeGrant(grant.id);
+    await assert.rejects(subagents.startSubagent({ ...resume, previousId: ok.value.id }), { code: "CONFLICT" });
+    assert.equal(seen.subagent.length, 2);
+    await db.chat.delete({ where: { id: chatId } });
+    assert.equal(await db.subagentRun.count({ where: { chatId } }), 0);
+  } finally {
+    if (dirname(root) !== await realpath(tmpdir()) || !basename(root).startsWith("ria-follow-up-")) throw new Error("Unexpected test directory");
+    await rm(root, { recursive: true, force: true });
+  }
+});
+
+test("follow-up history is bounded, marks omissions and rejects legacy reports and stopped runs", async () => {
+  const { subagentScope, subagentHistory } = await import("@/lib/agents/subagent-history");
+  const { id: chatId } = await createChat({ title: "Long thread" });
+  const { scopeHash } = await subagentScope({ chatId });
+  const data = { chatId, title: "Repeated review", task: "Read", toolCallId: "recorded", status: "done", report: "Done." };
+  await db.subagentRun.create({ data: { ...data, id: "legacy" } });
+  await db.subagentRun.create({ data: { ...data, id: "stopped", scopeHash, status: "stopped" } });
+  for (const id of ["legacy", "stopped"]) await assert.rejects(subagentHistory(chatId, id, scopeHash), { code: "CONFLICT" });
+  for (let i = 0; i < 10; i++) await db.subagentRun.create({ data: {
+    ...data, scopeHash, id: "run" + i, previousId: i ? "run" + (i - 1) : null, task: "Brief " + i,
+    report: i === 9 ? "😀".repeat(30_000) + "End of latest report." : data.report,
+  } });
+  const history = await subagentHistory(chatId, "run9", scopeHash);
+  const text = history.map(m => m.content).join("");
+  assert.equal(history.length, 16);
+  assert.ok(text.length <= 24_000);
+  assert.match(text, /Older sub-agent turns omitted/);
+  assert.doesNotMatch(text, /Brief 0|Brief 1|[\uD800-\uDFFF]/u);
+  assert.match(text, /excerpt omitted/);
+  assert.match(text, /End of latest report/);
+});
 
 test("a background sub-agent hands back its id at once, the turn goes on, and its report joins the turn's next step", async t => {
   const done = new Promise<void>(resolve => { const off = subagents.onSubagentFinished(() => { off(); resolve(); }); });
@@ -343,7 +494,7 @@ test("one still marked running after a restart reads as interrupted, and is told
 });
 
 const approvalPending = async (chatId: string) => (await import("@/lib/chat/unattended")).awaitsApproval(chatId);
-const declineRoute = await import("@/app/api/conversations/[id]/messages/[messageId]/decline/route");
+
 const userRows = (chatId: string) => db.message.findMany({ where: { chatId, role: "user" }, orderBy: [{ createdAt: "asc" }, { id: "asc" }] });
 const idle = (chatId: string) => until(async () => !liveTurns.isTurnLive(chatId), "the conversation to be idle");
 
@@ -474,4 +625,26 @@ test("a task's run waits for its background sub-agents and the turns their repor
   hold.open();
   assert.deepEqual(await waiting, { status: "succeeded" });
   assert.equal(await db.message.count({ where: { chatId: chat.id, role: "assistant" } }), 2, "the woken turn answered before the run counted as done");
+});
+
+test("a provider ignoring the final answer request cannot keep invoking the same tool", async t => {
+  const { createGrant, revokeGrant } = await import("@/lib/local-files/grants");
+  const root = await realpath(await mkdtemp(join(tmpdir(), "ria-subagent-repeat-")));
+  const grant = await createGrant({ path: root });
+  try {
+    await writeFile(join(root, "notes.txt"), "same bytes");
+    const { id: chatId } = await db.chat.create({ data: { title: "Check notes", workspaceGrantId: grant.id } });
+    const seen = script(t, [], call => call < 8
+      ? { tool: { name: "readProjectFile", input: { grantId: grant.id, path: "notes.txt" } } }
+      : { text: "Should have stopped." });
+    await runTaskAgent({ task:"Check notes",chatId,modelRef:CHAT_MODEL_REF,parentToolCallId:"repeat",
+      userText:["Check notes"],toolIds:["readProjectFile"] });
+    assert.equal(seen.subagent.length,5);
+    assert.match(seen.subagent[3].prompt,/Change approach/);
+    assert.deepEqual(seen.subagent[4].tools,[]);
+  } finally {
+    await revokeGrant(grant.id);
+    if (dirname(root) !== await realpath(tmpdir()) || !basename(root).startsWith("ria-subagent-repeat-")) throw new Error("Unexpected test directory");
+    await rm(root, { recursive: true, force: true });
+  }
 });

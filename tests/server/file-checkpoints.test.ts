@@ -1,6 +1,8 @@
 import assert from "node:assert/strict";
 import { execFileSync } from "node:child_process";
-import { chmodSync, existsSync, mkdirSync, mkdtempSync, readFileSync, readdirSync, realpathSync, rmSync, statSync, utimesSync, writeFileSync } from "node:fs";
+import fs from "node:fs/promises";
+import { syncBuiltinESMExports } from "node:module";
+import { chmodSync, existsSync, mkdirSync, mkdtempSync, readFileSync, readdirSync, realpathSync, renameSync, rmSync, statSync, utimesSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import path from "node:path";
 import { after, beforeEach, test, type TestContext } from "node:test";
@@ -16,11 +18,13 @@ const { captureFileSnapshot, compareFileSnapshots, FILE_SNAPSHOT_LIMITS } = awai
 const { applyProjectEdit, bindProjectEdit } = await import("@/lib/project-files/service");
 const { contentHash } = await import("@/lib/project-files/text");
 const { editApprovedExternalFile, externalEditInput, externalReadInput, prepareExternalFileApproval, readApprovedExternalFile } = await import("@/lib/project-files/external");
-const { applyRedo, applyUndo, previewRedo, previewUndo, takeUndoContext, undoStates } = await import("@/lib/checkpoints/undo");
+const { applyRedo, applyUndo, editHunks, previewRedo, previewUndo, takeUndoContext, undoStates } = await import("@/lib/checkpoints/undo");
 const { pruneCheckpoints } = await import("@/lib/checkpoints/prune");
 const { commitFile } = await import("@/lib/checkpoints/commit");
+const { readFileRecoveryMetadata } = await import("@/lib/checkpoints/file-metadata");
 const { readWindowsFileMetadata } = await import("@/lib/local-files/windows-file-security");
 const { withFileWriteLock } = await import("@/lib/local-files/file-writes");
+const { fileVersionIdentity } = await import("@/lib/local-files/safe-path");
 const { hasBlob, putBlob, readBlob, sha256, checkpointRoot } = await import("@/lib/checkpoints/store");
 const preferencesRoute = await import("@/app/api/checkpoint-preferences/route");
 const undoRoute = await import("@/app/api/conversations/[id]/undo/route");
@@ -61,6 +65,137 @@ after(async () => {
     rmSync(root, { recursive: true, force: true });
   }
   cleanup();
+});
+
+async function hunkFixture() {
+  const where = await workspace();
+  const file = path.join(where.root, "file.txt");
+  const before = "one\r\nseparator\r\ntwo\r\n", after = "ONE\r\nseparator\r\nTWO\r\n";
+  writeFileSync(file, before);
+  await editWithTool(where, "file.txt", "ONE\r\nseparator\r\ntwo\r\n");
+  await editWithTool(where, "file.txt", after);
+  const { chatId, grantId, runId } = where;
+  const target = { grantId, runIds: [runId], path: "file.txt" };
+  const preview = () => editHunks(chatId, { ...target, action: "hunk-preview" });
+  const apply = (version: string, ids: number[], redo = false) => editHunks(chatId, {
+    ...target, action: redo ? "hunk-redo" : "hunk-undo", ids, version,
+  });
+  return { ...where, before, after, target, file, preview, apply, read: () => readFileSync(file, "utf8") };
+}
+
+test("hunk undo spans several edits, rejects stale selections and composes with whole undo and redo", async () => {
+  const f = await hunkFixture();
+  const { chatId, target } = f;
+  const preview = await f.preview();
+  assert.equal(preview.status, "ready");
+  assert.equal(preview.hunks?.length, 2);
+  assert.equal((await undoRequest(chatId, { ...target, action: "hunk-undo", version: preview.version, ids: [0, 0] })).status, 400);
+  assert.equal((await f.apply(preview.version!, [8])).status, "changed");
+  const request = await undoRequest(chatId, { ...target, action: "hunk-undo", version: preview.version, ids: [0] });
+  assert.equal((await request.json()).data.status, "applied");
+  assert.equal(f.read(), "one\r\nseparator\r\nTWO\r\n");
+  assert.equal((await f.apply(preview.version!, [0])).status, "changed");
+  assert.equal((await undoStates(chatId, target.runIds))[0].partial, true);
+  assert.match(takeUndoContext(chatId), /selected changes undone/);
+  const partial = await f.preview();
+  assert.deepEqual(partial.hunks?.map(h => h.undone), [true, false]);
+  assert.equal((await f.apply(partial.version!, [0], true)).status, "applied");
+  assert.equal(f.read(), f.after);
+  assert.equal((await f.apply((await f.preview()).version!, [1])).status, "applied");
+  assert.equal((await applyUndo(chatId, target.runIds))[0].status, "undone");
+  assert.equal(f.read(), f.before);
+  assert.equal((await applyRedo(chatId, target.runIds))[0].status, "redone");
+  assert.equal(f.read(), f.after);
+  assert.equal((await f.apply((await f.preview()).version!, [0, 1])).status, "applied");
+  assert.equal(f.read(), f.before);
+  assert.equal((await applyRedo(chatId, target.runIds))[0].status, "redone");
+  assert.equal(f.read(), f.after);
+});
+
+test("hunk undo remains available after redo even if pruning discarded the original while undone", async () => {
+  const f = await hunkFixture();
+  const original = sha256(Buffer.from(f.before));
+  assert.equal((await f.apply((await f.preview()).version!, [0, 1])).status, "applied");
+  const { removeBlob } = await import("@/lib/checkpoints/store");
+  await removeBlob(original);
+  assert.equal(await hasBlob(original), false);
+  assert.equal((await applyRedo(f.chatId, f.target.runIds))[0].status, "redone");
+  assert.equal((await f.preview()).hunks?.length, 2);
+  assert.equal(await hasBlob(original), true);
+});
+
+test("hunk undo protects adjacent manual changes, omits overlapping edits and rejects changed previews", async () => {
+  const f = await hunkFixture();
+  const pending = await f.preview();
+  writeFileSync(f.file, "mine\r\nseparator\r\nTWO\r\nextra\r\n");
+  assert.equal((await f.apply(pending.version!, [1])).status, "changed");
+  const partial = await f.preview();
+  assert.equal(partial.skipped, 1);
+  assert.deepEqual(partial.hunks?.map(h => h.id), [1]);
+  assert.equal((await f.apply(partial.version!, [0])).status, "changed");
+  assert.equal((await f.apply(partial.version!, [1])).status, "applied");
+  assert.equal(f.read(), "mine\r\nseparator\r\ntwo\r\nextra\r\n");
+  assert.equal((await applyUndo(f.chatId, f.target.runIds))[0].status, "changed");
+  assert.equal((await f.apply((await f.preview()).version!, [1], true)).status, "applied");
+  assert.equal(f.read(), "mine\r\nseparator\r\nTWO\r\nextra\r\n");
+});
+
+test("hunk undo checks the selected workspace, checkpoint ownership, file identity and recording failures", async () => {
+  const f = await hunkFixture();
+  const p = await f.preview();
+  const other = await workspace();
+  assert.equal((await editHunks(other.chatId, { ...f.target, action: "hunk-preview" })).status, "unavailable");
+  await db.chat.update({ where: { id: f.chatId }, data: { workspaceGrantId: other.grantId } });
+  await assert.rejects(f.apply(p.version!, [1]), { code: "FORBIDDEN" });
+  await db.chat.update({ where: { id: f.chatId }, data: { workspaceGrantId: f.grantId } });
+  await db.$executeRawUnsafe(`CREATE TRIGGER "refuse_hunks" BEFORE UPDATE OF "fileMetadata" ON "file_checkpoints" BEGIN SELECT RAISE(ABORT, 'cannot save undo'); END`);
+  try {
+    assert.equal((await f.apply(p.version!, [0])).status, "not-kept");
+    assert.equal(f.read(), f.after);
+  } finally { await db.$executeRawUnsafe(`DROP TRIGGER "refuse_hunks"`); }
+  const prior = await f.preview();
+  assert.equal(prior.status, "ready");
+  renameSync(f.file, f.file + ".old");
+  writeFileSync(f.file, f.after);
+  assert.equal((await f.apply(prior.version!, [0])).status, "changed");
+  assert.equal((await f.preview()).status, "unavailable");
+  assert.equal(f.read(), f.after);
+  await revokeGrant(f.grantId);
+  assert.equal((await f.preview()).status, "unavailable");
+});
+
+test("hunk undo declines ambiguous repeats, altered insertion gaps and unterminated lines before later additions", async () => {
+  const { planEditHunks } = await import("@/lib/project-files/restore-hunks");
+  const plan = (before: string, after: string, current: string) =>
+    planEditHunks(Buffer.from(before), Buffer.from(after), Buffer.from(current), []);
+  assert.equal(plan("old", "new\n", "new\nmanual\n").hunks.length, 0);
+  assert.equal(plan("a\nb\nc\n", "a\nc\n", "a\nmanual\nc\n").hunks.length, 0);
+  const repeated = "a\nb\nc\nnew\nd\ne\nf\n";
+  assert.equal(plan(repeated.replace("new", "old"), repeated, repeated.repeat(2)).hunks.length, 0);
+  const mixed = (s: string) => Buffer.from("\uFEFF" + s, "utf16le");
+  const original = mixed("old\r\nmiddle\nend\r\n"), edited = mixed("new\r\nmiddle\nEND\r\n");
+  const subset = planEditHunks(original, edited, edited, []).apply([0]);
+  assert.deepEqual(subset, mixed("old\r\nmiddle\nEND\r\n"));
+  assert.deepEqual(planEditHunks(original, edited, subset, [0]).apply([0]), edited);
+});
+
+test("hunk undo without a workspace preserves the one-file binding and supports linked whole redo", async () => {
+  const root = realpathSync.native(mkdtempSync(path.join(tmpdir(), "ria-checkpoints-"))); roots.push(root);
+  const { id: chatId } = await db.chat.create({ data: { title: "One file" } });
+  const { id: runId } = await db.agentRun.create({ data: { chatId, goal: "Two edits" } });
+  const file = path.join(root, "notes.txt");
+  writeFileSync(file, "one\nseparator\ntwo\n");
+  const { grantId, path: name } = await editOneFile(chatId, runId, file, "ONE\nseparator\nTWO\n");
+  const target = { grantId, runIds: [runId], path: name };
+  const preview = await editHunks(chatId, { ...target, action: "hunk-preview" });
+  assert.equal(preview.hunks?.length, 2);
+  const result = await editHunks(chatId, { ...target, action: "hunk-undo", version: preview.version!, ids: [0] });
+  assert.equal(result.status, "applied");
+  assert.equal(readFileSync(file, "utf8"), "one\nseparator\nTWO\n");
+  assert.equal((await applyUndo(chatId, [runId]))[0].status, "undone");
+  assert.equal(readFileSync(file, "utf8"), "one\nseparator\ntwo\n");
+  assert.equal((await applyRedo(chatId, [runId]))[0].status, "redone");
+  assert.equal(readFileSync(file, "utf8"), "ONE\nseparator\nTWO\n");
 });
 
 test("concurrent terminal observations cannot undo a manual edit or another tool's write", async () => {
@@ -127,6 +262,52 @@ test("a file changed after the turn is left alone and reported, while the others
   assert.deepEqual((await previewUndo(where.chatId, [where.runId])).map(item => [item.path, item.status]), [["b.txt", "changed"]]);
 });
 
+test("UTF-16 workspace edits preserve the original encoding and can be undone and redone byte for byte", async () => {
+  const { readProjectFile } = await import("@/lib/project-files/service");
+  const { readProjectDiff, projectDiffInput } = await import("@/lib/project-files/project-diff");
+  const { searchProjectFiles, searchProjectFilesInput } = await import("@/lib/project-files/discovery");
+  for (const encoding of ["utf-16le", "utf-16be"] as const) {
+    const where = await workspace();
+    const filename = "windows.txt";
+    const target = path.join(where.root, filename);
+    const encode = (text: string) => {
+      const bytes = Buffer.from(`\uFEFF${text}`, "utf16le");
+      return encoding === "utf-16be" ? bytes.swap16() : bytes;
+    };
+    const text = encoding === "utf-16le" ? "🌻 before\r\nsecond\r\n" : "🌻 before\r\nsecond\n";
+    const original = encode(text);
+    const edited = encode(text.replace("before", "已更新"));
+    writeFileSync(target, original);
+    const args = { grantId: where.grantId, path: filename };
+    const source = await readProjectFile({ ...args, startLine: 1, lineCount: 2 });
+    assert.equal(source.encoding, encoding);
+    assert.equal(source.bom, true);
+    const found = await searchProjectFiles(searchProjectFilesInput.parse({ grantId: where.grantId, literal: "before" }));
+    assert.deepEqual(found.matches.map(hit => [hit.path, hit.line, hit.column, hit.hash]), [[filename, 1, 4, source.hash]]);
+    for (const newText of ["invalid\0text", "\uD800"]) {
+      await assert.rejects(bindProjectEdit({ ...args, expectedHash: source.hash, edits: [{ oldText: "before", newText }] }), { code: "VALIDATION_ERROR" });
+      assert.deepEqual(readFileSync(target), original);
+    }
+    const bound = await bindProjectEdit({ ...args, expectedHash: source.hash, edits: [{ oldText: "before", newText: "已更新" }] });
+    assert.match(bound.binding!.diff, /已更新/);
+    await applyProjectEdit(bound, undefined, where);
+    assert.deepEqual(readFileSync(target), edited);
+    const diff = await readProjectDiff(projectDiffInput.parse({ ...args, scope: "run", runId: where.runId }), where);
+    assert.ok("files" in diff && JSON.stringify(diff.files).includes("已更新"));
+    assert.equal((await applyUndo(where.chatId, [where.runId]))[0]?.status, "undone");
+    assert.deepEqual(readFileSync(target), original);
+    assert.equal((await applyRedo(where.chatId, [where.runId]))[0]?.status, "redone");
+    assert.deepEqual(readFileSync(target), edited);
+    writeFileSync(target, encode("before\r\n").subarray(2));
+    const unmarked = await readProjectFile({ ...args, startLine: 1, lineCount: 2 });
+    assert.equal(unmarked.bom, false);
+    assert.equal(unmarked.encoding, encoding);
+    assert.equal(unmarked.lines[0].text, "before");
+    writeFileSync(target, Buffer.from([0, 1, 2, 3, 4]));
+    await assert.rejects(readProjectFile({ ...args, startLine: 1, lineCount: 2 }), { reason: "not-text" });
+  }
+});
+
 test("undo combines attributed writes across runs and refuses a later untracked version", async () => {
   const where = await workspace();
   const file = path.join(where.root, "math.ts");
@@ -143,6 +324,160 @@ test("undo combines attributed writes across runs and refuses a later untracked 
   assert.deepEqual(Object.fromEntries(results.map(item => [item.path, [item.action, item.status]])), { "math.ts": ["restore", "undone"], "fresh.md": ["delete", "undone"] });
   assert.equal(readFileSync(file, "utf8"), "v1");
   assert.equal(existsSync(path.join(where.root, "fresh.md")), false);
+});
+
+async function editOneFile(chatId: string, runId: string, target: string, content: string, position = 1) {
+  const owner = { chatId, runId, toolCallId: "read-" + position };
+  const fields = { path: target, reason: "Update the approved text" };
+  const read = await readApprovedExternalFile(externalReadInput.parse(await prepareExternalFileApproval("readExternalProjectFile", fields, chatId)), owner);
+  await db.agentStep.create({ data: { runId, position, kind: "tool", toolName: "readExternalProjectFile",
+    toolCallId: owner.toolCallId, state: "done", output: read } });
+  const edit = { ...fields, content, expectedHash: read.hash, readRunId: runId, readCallId: owner.toolCallId };
+  return editApprovedExternalFile(externalEditInput.parse(await prepareExternalFileApproval("editExternalProjectFile", edit, chatId)), owner);
+}
+
+test("a chat without a workspace can undo and redo one approved file independently of a namesake", async () => {
+  const root = realpathSync.native(mkdtempSync(path.join(tmpdir(), "ria-checkpoints-"))); roots.push(root);
+  const chat = await db.chat.create({ data: { title: "One file" } });
+  const other = await db.chat.create({ data: { title: "Unrelated" } });
+  const run = await db.agentRun.create({ data: { chatId: chat.id, goal: "Update the two texts" } });
+  const paths = ["A", "B"].map(folder => {
+    mkdirSync(path.join(root, folder));
+    const target = path.join(root, folder, "项目 notes.txt");
+    writeFileSync(target, "原文\n");
+    return target;
+  });
+  const first = await editOneFile(chat.id, run.id, paths[0], "草稿\n");
+  await editOneFile(chat.id, run.id, paths[0], "新内容\n", 2);
+  const second = await editOneFile(chat.id, run.id, paths[1], "新内容\n", 3);
+  assert.notEqual(first.grantId, second.grantId);
+  const request = async (action: string, id = chat.id) => {
+    const response = await undoRequest(id, { action, runIds: [run.id], files: [{ grantId: first.grantId, path: first.path }] });
+    assert.equal(response.status, 200);
+    return (await response.json()).data.files.map((item: { status: string }) => item.status);
+  };
+  assert.deepEqual(await request("undo", other.id), []);
+  assert.deepEqual(await request("preview"), ["ready"]);
+  assert.deepEqual(await request("undo"), ["undone"]);
+  assert.deepEqual(await request("undo"), []);
+  assert.deepEqual(paths.map(file => readFileSync(file, "utf8")), ["原文\n", "新内容\n"]);
+  assert.deepEqual(await request("redo-preview"), ["ready"]);
+  assert.deepEqual(await request("redo"), ["redone"]);
+  assert.deepEqual(await request("redo"), []);
+  assert.deepEqual(paths.map(file => readFileSync(file, "utf8")), ["新内容\n", "新内容\n"]);
+  assert.equal((await db.chat.findUniqueOrThrow({ where: { id: chat.id } })).workspaceGrantId, null);
+});
+
+test("external undo and redo reject another file at the same path even with identical text", async () => {
+  const root = realpathSync.native(mkdtempSync(path.join(tmpdir(), "ria-checkpoints-"))); roots.push(root);
+  const chat = await db.chat.create({ data: { title: "Removed target" } });
+  const run = await db.agentRun.create({ data: { chatId: chat.id, goal: "Edit" } });
+  for (const redo of [false, true]) {
+    const target = path.join(root, redo ? "redo.txt" : "undo.txt");
+    writeFileSync(target, "original");
+    const { grantId, path: name } = await editOneFile(chat.id, run.id, target, "updated", redo ? 2 : 1);
+    const selection = [{ grantId, path: name }];
+    if (redo) assert.equal((await applyUndo(chat.id, [run.id], selection))[0].status, "undone");
+    const preview = redo ? previewRedo : previewUndo;
+    assert.equal((await preview(chat.id, [run.id], selection))[0].status, "ready");
+    const text = readFileSync(target, "utf8");
+    renameSync(target, target + ".saved");
+    writeFileSync(target, text);
+    assert.equal((await preview(chat.id, [run.id], selection))[0].status, "changed");
+    assert.equal((await (redo ? applyRedo : applyUndo)(chat.id, [run.id], selection))[0].status, "changed");
+    assert.equal(readFileSync(target, "utf8"), text);
+  }
+});
+
+for (const scope of ["external", "workspace"]) for (const redo of [false, true]) test(`an open editor saving after the original is checked prevents ${scope} ${redo ? "redo" : "undo"}`, async () => {
+  const where = await workspace();
+  const { root, chatId, runId } = where;
+  const file = path.join(root, "note.txt");
+  writeFileSync(file, "initial");
+  if (scope === "external") {
+    await db.chat.update({ where: { id: chatId }, data: { workspaceGrantId: null } });
+    await editOneFile(chatId, runId, file, "updated");
+  } else await editWithTool(where, "note.txt", "updated");
+  if (redo) assert.equal((await applyUndo(chatId, [runId]))[0].status, "undone");
+  const editor = await fs.open(file, "r+");
+  const { stat, readFile } = fs;
+  let saved = false;
+  async function save() {
+    if (saved) return;
+    saved = true;
+    await editor.write("newsave", 0);
+    await editor.sync();
+  }
+  try {
+    // Exercise both the initial read and the subsequent snapshot storage.
+    if (redo) {
+      fs.readFile = (async (...args: Parameters<typeof readFile>) => {
+        const data = await readFile(...args);
+        if (String(args[0]).endsWith(".aside")) await save();
+        return data;
+      }) as typeof readFile;
+    } else {
+      const hash = sha256(Buffer.from("updated"));
+      fs.stat = (async (...args: Parameters<typeof stat>) => {
+        if (String(args[0]).includes(hash)) await save();
+        return stat(...args);
+      }) as typeof stat;
+    }
+    syncBuiltinESMExports();
+    const [result] = await (redo ? applyRedo : applyUndo)(chatId, [runId]);
+    assert.ok(saved);
+    assert.equal(result.status, "changed");
+    assert.equal(readFileSync(file, "utf8"), "newsave");
+    assert.deepEqual(readdirSync(root), ["note.txt"]);
+    assert.equal(!!(await db.fileCheckpoint.findFirstOrThrow({ where: { runId } })).undoneAt, redo);
+  } finally {
+    fs.stat = stat;
+    fs.readFile = readFile;
+    syncBuiltinESMExports();
+    await editor.close();
+  }
+});
+
+test("a rolled-back single-file undo leaves the original edit recoverable", async () => {
+  const root = realpathSync.native(mkdtempSync(path.join(tmpdir(), "ria-checkpoints-"))); roots.push(root);
+  const chat = await db.chat.create({ data: { title: "Retry undo" } });
+  const run = await db.agentRun.create({ data: { chatId: chat.id, goal: "Update notes" } });
+  const file = path.join(root, "private.txt");
+  writeFileSync(file, "original", { mode: 0o600 });
+  await editOneFile(chat.id, run.id, file, "edited");
+  await db.$executeRawUnsafe(`CREATE TRIGGER "refuse_version" BEFORE UPDATE OF "fileMetadata" ON "file_checkpoints" BEGIN SELECT RAISE(ABORT, 'cannot save version'); END`);
+  try {
+    assert.equal((await applyUndo(chat.id, [run.id]))[0].status, "failed");
+  } finally { await db.$executeRawUnsafe(`DROP TRIGGER "refuse_version"`); }
+  assert.equal(readFileSync(file, "utf8"), "edited");
+  assert.equal((await applyUndo(chat.id, [run.id]))[0].status, "undone");
+  assert.equal(readFileSync(file, "utf8"), "original");
+  if (!win) assert.equal(statSync(file).mode & 0o777, 0o600);
+});
+
+test("adjacent external and workspace edits can be undone and redone separately or together", async () => {
+  const where = await workspace();
+  const { root, chatId, grantId } = where;
+  const target = path.join(root, "notes.txt");
+  writeFileSync(target, "one");
+  const choose = (workspaceGrantId: string | null) => db.chat.update({ where: { id: chatId }, data: { workspaceGrantId } });
+  const second = await db.agentRun.create({ data: { chatId, goal: "Workspace edit" } });
+  const third = await db.agentRun.create({ data: { chatId, goal: "External edit" } });
+  await choose(null);
+  await editOneFile(chatId, where.runId, target, "two");
+  await choose(grantId);
+  await editWithTool({ ...where, runId: second.id }, "notes.txt", "three");
+  await choose(null);
+  await editOneFile(chatId, third.id, target, "four");
+  const ids = [where.runId, second.id, third.id];
+  for (const id of [...ids].reverse()) assert.equal((await applyUndo(chatId, [id]))[0].status, "undone");
+  assert.equal(readFileSync(target, "utf8"), "one");
+  for (const id of ids) assert.equal((await applyRedo(chatId, [id]))[0].status, "redone");
+  assert.equal(readFileSync(target, "utf8"), "four");
+  assert.equal((await applyUndo(chatId, ids))[0].status, "undone");
+  assert.equal(readFileSync(target, "utf8"), "one");
+  assert.equal((await applyRedo(chatId, ids))[0].status, "redone");
+  assert.equal(readFileSync(target, "utf8"), "four");
 });
 
 test("workspace and external edits of the same file share one undo and redo chain", async () => {
@@ -518,6 +853,193 @@ test("a file created by something else after the file tool planned a new file is
   assert.deepEqual(leftovers(where.root), []);
 });
 
+test("an outside save during a workspace edit's final checks is preserved", async () => {
+  const where = await workspace();
+  const target = path.join(where.root, "notes.txt");
+  writeFileSync(target, "approved base\n");
+  const planned = await bindProjectEdit({ grantId: where.grantId, path: "notes.txt", expectedHash: contentHash(readFileSync(target)), content: "approved change\n" });
+  const verifyWorkspaceTarget = async () => { writeFileSync(target, "saved by the user\n"); };
+  await assert.rejects(applyProjectEdit(planned, undefined, { ...where, verifyWorkspaceTarget }), { code: "CONFLICT" });
+  assert.equal(readFileSync(target, "utf8"), "saved by the user\n");
+  assert.equal(await db.fileCheckpoint.count({ where: { runId: where.runId } }), 0);
+  assert.deepEqual(leftovers(where.root), []);
+});
+
+test("a save through the original handle after publication survives checkpoint cleanup", async () => {
+  const { root } = await workspace();
+  const target = path.join(root, "note.txt");
+  writeFileSync(target, "updated");
+  const editor = await fs.open(target, "r+");
+  try {
+    const result = await commitFile(target, sha256(Buffer.from("updated")), {
+      hash: sha256(Buffer.from("initial")),
+      write: async temporary => { await fs.writeFile(temporary, "initial", { flag: "wx" }); return true; },
+    }, { fileVersion: fileVersionIdentity(await editor.stat({ bigint: true })), keep: true });
+    assert.equal(result.status, "done");
+    // The replacement is already visible, but the caller still has to record it.
+    assert.equal(readFileSync(target, "utf8"), "initial");
+    await editor.write("newsave", 0);
+    await editor.sync();
+    await result.finish();
+    const kept = leftovers(root);
+    assert.equal(kept.length, 1);
+    assert.match(kept[0], /\.aside$/);
+    assert.equal(readFileSync(path.join(root, kept[0]), "utf8"), "newsave");
+    assert.equal(readFileSync(target, "utf8"), "initial");
+  } finally { await editor.close(); }
+});
+
+test("when a newer file takes the target name, publication preserves it and identifies the retained original", async () => {
+  const where = await workspace();
+  const target = path.join(where.root, "notes.txt");
+  writeFileSync(target, "base version");
+  const planned = await bindProjectEdit({ grantId: where.grantId, path: "notes.txt", expectedHash: contentHash(readFileSync(target)), content: "approved edit" });
+  let checks = 0;
+  const verifyWorkspaceTarget = async () => {
+    if (++checks === 2) writeFileSync(target, "newer version", { flag: "wx" });
+  };
+  const owner = { ...where, verifyWorkspaceTarget };
+  await assert.rejects(applyProjectEdit(planned, undefined, owner), error => {
+    const [retained] = leftovers(where.root);
+    assert.ok(retained);
+    assert.ok(error instanceof Error && error.message.includes(retained));
+    assert.equal(readFileSync(path.join(where.root, retained), "utf8"), "base version");
+    return true;
+  });
+  assert.equal(readFileSync(target, "utf8"), "newer version");
+  assert.equal(await db.fileCheckpoint.count({ where: { runId: where.runId } }), 0);
+});
+
+for (const preserve of [false, true]) test(`a concurrent same-content replacement never becomes the published version (metadata ${preserve})`, async () => {
+  const { root } = await workspace();
+  const target = path.join(root, "notes.txt");
+  const newer = path.join(root, "editor-save.txt");
+  writeFileSync(target, "original");
+  writeFileSync(newer, "updated");
+  const replacement = statSync(newer, { bigint: true });
+  const metadata = preserve ? await readFileRecoveryMetadata(target) : undefined;
+  const { link } = fs;
+  try {
+    fs.link = async (source, destination) => {
+      await link(source, destination);
+      if (destination === target && existsSync(newer)) renameSync(newer, target);
+    };
+    syncBuiltinESMExports();
+    const result = await commitFile(target, sha256(Buffer.from("original")), {
+      hash: sha256(Buffer.from("updated")), metadata,
+      write: async temporary => { await fs.writeFile(temporary, "updated", { flag: "wx" }); return true; },
+    });
+    assert.equal(result.status, "changed");
+    assert.ok(result.retainedOriginal);
+    assert.equal(readFileSync(result.retainedOriginal, "utf8"), "original");
+    assert.equal(statSync(target, { bigint: true }).ino, replacement.ino);
+    assert.equal(readFileSync(target, "utf8"), "updated");
+  } finally {
+    fs.link = link;
+    syncBuiltinESMExports();
+  }
+});
+
+test("an exclusive copy replaced before publication keeps the other writer's version", async () => {
+  const { root } = await workspace();
+  const target = path.join(root, "notes.txt"), newer = path.join(root, "editor-save.txt");
+  writeFileSync(newer, "same");
+  const replacement = statSync(newer, { bigint: true });
+  const { link, rm } = fs;
+  let draft = "";
+  try {
+    fs.link = async () => { throw Object.assign(new Error("No hard links"), { code: "ENOTSUP" }); };
+    fs.rm = async (name, options) => {
+      if (name === draft && existsSync(target) && existsSync(newer)) renameSync(newer, target);
+      await rm(name, options);
+    };
+    syncBuiltinESMExports();
+    const result = await commitFile(target, null, {
+      hash: sha256(Buffer.from("same")),
+      write: async temporary => { draft = temporary; await fs.writeFile(temporary, "same", { flag: "wx" }); return true; },
+    });
+    assert.equal(result.status, "changed");
+    assert.equal(statSync(target, { bigint: true }).ino, replacement.ino);
+    assert.deepEqual(leftovers(root), []);
+  } finally {
+    fs.link = link;
+    fs.rm = rm;
+    syncBuiltinESMExports();
+  }
+});
+
+test("exclusive copy fallback accepts a new identity when hard links are unavailable", async () => {
+  const { root } = await workspace();
+  const target = path.join(root, "notes.txt");
+  const { link } = fs;
+  try {
+    fs.link = async () => { throw Object.assign(new Error("No hard links"), { code: "ENOTSUP" }); };
+    syncBuiltinESMExports();
+    const bytes = Buffer.from("multi-chunk 文件".repeat(16000));
+    const result = await commitFile(target, null, {
+      hash: sha256(bytes),
+      write: async temporary => { await fs.writeFile(temporary, bytes, { flag: "wx" }); return true; },
+    });
+    assert.equal(result.status, "done");
+    assert.equal(result.publishedVersion, fileVersionIdentity(statSync(target, { bigint: true })));
+    assert.deepEqual(readFileSync(target), bytes);
+    await result.finish();
+    assert.deepEqual(leftovers(root), []);
+  } finally {
+    fs.link = link;
+    syncBuiltinESMExports();
+  }
+});
+
+test("a saved workspace edit reports whether its snapshot or undo record failed", async () => {
+  const where = await workspace();
+  const target = path.join(where.root, "notes.txt");
+  const blobRoot = path.join(checkpointRoot(), "blobs");
+  let before = "Original with a backup failure.";
+  const shard = () => path.join(blobRoot, sha256(Buffer.from(before)).slice(0, 2));
+  while (existsSync(shard())) before += " ";
+  mkdirSync(blobRoot, { recursive: true });
+  const blocker = shard();
+  writeFileSync(blocker, "not a directory", { flag: "wx" });
+  writeFileSync(target, before);
+  const first = await bindProjectEdit({ grantId: where.grantId, path: "notes.txt", expectedHash: contentHash(Buffer.from(before)), content: "first saved edit" });
+  try {
+    const saved = await applyProjectEdit(first, undefined, where);
+    assert.equal(saved.recovery, "snapshot-failed");
+    assert.equal(readFileSync(target, "utf8"), "first saved edit");
+    assert.deepEqual((await undoStates(where.chatId, [where.runId])).map(item => [item.status, item.reason]), [["not-kept", "snapshot-failed"]]);
+  } finally { rmSync(blocker, { force: true }); }
+  const second = await bindProjectEdit({ grantId: where.grantId, path: "notes.txt", expectedHash: contentHash(readFileSync(target)), content: "second saved edit" });
+  await db.$executeRawUnsafe(`CREATE TRIGGER "test_refuse_edit_checkpoint" BEFORE INSERT ON "file_checkpoints" BEGIN SELECT RAISE(ABORT, 'test checkpoint failure'); END`);
+  try {
+    const saved = await applyProjectEdit(second, undefined, where);
+    assert.equal(saved.recovery, "record-failed");
+    assert.equal(readFileSync(target, "utf8"), "second saved edit");
+    assert.equal(await db.fileCheckpoint.count({ where: { runId: where.runId } }), 1);
+    assert.deepEqual(leftovers(where.root), []);
+  } finally { await db.$executeRawUnsafe(`DROP TRIGGER "test_refuse_edit_checkpoint"`); }
+});
+
+test("a failed external edit checkpoint reports a successful rollback", async () => {
+  const where = await workspace();
+  const outside = await workspace();
+  const target = path.join(outside.root, "notes.txt");
+  writeFileSync(target, "original outside version");
+  const owner = { chatId: where.chatId, runId: where.runId, toolCallId: "read-before-failed-edit" };
+  const read = externalReadInput.parse(await prepareExternalFileApproval("readExternalProjectFile", { path: target, reason: "Read" }, where.chatId));
+  const result = await readApprovedExternalFile(read, owner);
+  await db.agentStep.create({ data: { runId: owner.runId, position: 0, kind: "tool", toolName: "readExternalProjectFile", toolCallId: owner.toolCallId, state: "done", output: result } });
+  const edit = externalEditInput.parse(await prepareExternalFileApproval("editExternalProjectFile", {
+    path: target, reason: "Edit", expectedHash: result.hash, readRunId: owner.runId, readCallId: owner.toolCallId, content: "proposed edit",
+  }, where.chatId));
+  await db.$executeRawUnsafe(`CREATE TRIGGER "test_refuse_external_checkpoint" BEFORE INSERT ON "file_checkpoints" BEGIN SELECT RAISE(ABORT, 'test checkpoint failure'); END`);
+  try {
+    await assert.rejects(editApprovedExternalFile(edit, owner), { code: "SERVICE_UNAVAILABLE", details: { path: target, recovery: "record-failed", restored: true } });
+    assert.equal(readFileSync(target, "utf8"), "original outside version");
+    assert.deepEqual(leftovers(outside.root), []);
+  } finally { await db.$executeRawUnsafe(`DROP TRIGGER "test_refuse_external_checkpoint"`); }
+});
+
 test("an undo that cannot be recorded is taken back, so the file and its records still agree", async () => {
   const where = await workspace();
   const file = path.join(where.root, "notes.txt");
@@ -554,4 +1076,159 @@ test("the commit step changes a file only while it is as expected, and can take 
   if (removed.status === "done") await removed.finish();
   assert.equal(existsSync(file), false);
   assert.deepEqual(leftovers(where.root), []);
+});
+
+async function organizeFile(owner: { chatId: string; runId: string }, source: string, destination?: string) {
+  const { applyExternalOrganize, prepareExternalOrganizeApproval } = await import("@/lib/project-files/external-organize");
+  const approved = await prepareExternalOrganizeApproval({
+    operation: destination ? "move" : "delete", path: source, destination, reason: "Organize a single file",
+  }, owner.chatId);
+  return applyExternalOrganize(approved, { ...owner, recordProgress: async () => {} });
+}
+
+test("a move between namesakes recovers both paths as one, including on conflicts and failed recording", async () => {
+  const owner = await workspace();
+  const { root } = await workspace();
+  const source = path.join(root, "notes.txt"), destination = path.join(owner.root, "notes.txt");
+  const { chatId, runId } = owner;
+  writeFileSync(source, "original");
+  await organizeFile(owner, source, destination);
+  const states = await undoStates(chatId, [runId]);
+  assert.equal(states.length, 2);
+  assert.equal(states[0].pairedGrantId, states[1].grantId);
+  assert.deepEqual(new Set(states.map(item => item.file?.cwd)), new Set([owner.root, root]));
+  const selected = [states[0]];
+  const preview = await previewUndo(chatId, [runId], selected);
+  assert.equal(preview.length, 2);
+  assert.ok(preview.every(item => item.status === "ready" && item.file?.external && item.file.cwd));
+  writeFileSync(source, "unrelated");
+  assert.deepEqual((await applyUndo(chatId, [runId], selected)).map(item => item.status), ["changed", "changed"]);
+  assert.equal(readFileSync(destination, "utf8"), "original");
+  assert.equal(readFileSync(source, "utf8"), "unrelated");
+  await fs.unlink(source);
+  await db.$executeRawUnsafe(`CREATE TRIGGER "test_refuse_move" BEFORE UPDATE ON "file_checkpoints" BEGIN SELECT RAISE(ABORT, 'test checkpoint failure'); END`);
+  try {
+    assert.deepEqual((await applyUndo(chatId, [runId])).map(item => item.status), ["failed", "failed"]);
+    assert.equal(existsSync(source), false);
+    assert.equal(readFileSync(destination, "utf8"), "original");
+  } finally { await db.$executeRawUnsafe(`DROP TRIGGER "test_refuse_move"`); }
+  assert.deepEqual((await applyUndo(chatId, [runId], selected)).map(item => item.status), ["undone", "undone"]);
+  writeFileSync(destination, "unrelated");
+  assert.deepEqual((await applyRedo(chatId, [runId], selected)).map(item => item.status), ["changed", "changed"]);
+  assert.equal(readFileSync(source, "utf8"), "original");
+  assert.equal(readFileSync(destination, "utf8"), "unrelated");
+  await fs.unlink(destination);
+  assert.deepEqual((await applyRedo(chatId, [runId], selected)).map(item => item.status), ["redone", "redone"]);
+  await revokeGrant(owner.grantId);
+  assert.deepEqual((await applyUndo(chatId, [runId])).map(item => item.status), ["folder-unavailable", "folder-unavailable"]);
+  assert.equal(existsSync(source), false);
+  assert.equal(readFileSync(destination, "utf8"), "original");
+});
+
+test("an approved deletion retains version links to an earlier edit and rejects a replaced parent", async () => {
+  const owner = await workspace();
+  const { root } = await workspace();
+  const parent = path.join(root, "folder");
+  mkdirSync(parent);
+  const source = path.join(parent, "entry.txt");
+  const { chatId, runId } = owner;
+  writeFileSync(source, "initial");
+  await editOneFile(chatId, runId, source, "edited");
+  const deletion = await db.agentRun.create({ data: { chatId, goal: "Delete" } });
+  await organizeFile({ chatId, runId: deletion.id }, source);
+  assert.equal((await applyUndo(chatId, [deletion.id]))[0].status, "undone");
+  assert.equal((await applyUndo(chatId, [runId]))[0].status, "undone");
+  assert.equal(readFileSync(source, "utf8"), "initial");
+  assert.equal((await applyRedo(chatId, [runId]))[0].status, "redone");
+  assert.equal((await applyRedo(chatId, [deletion.id]))[0].status, "redone");
+  renameSync(parent, parent + "-original");
+  mkdirSync(parent);
+  assert.equal((await applyUndo(chatId, [deletion.id]))[0].status, "folder-unavailable");
+  assert.equal(existsSync(source), false);
+});
+
+test("an interrupted move never removes the last copy if the deletion checkpoint is absent", async () => {
+  const owner = await workspace();
+  const { root } = await workspace();
+  const source = path.join(root, "source.txt"), destination = path.join(root, "destination.txt");
+  writeFileSync(source, "remains");
+  await organizeFile(owner, source, destination);
+  await db.fileCheckpoint.deleteMany({ where: { runId: owner.runId, kind: "deleted" } });
+  assert.equal((await applyUndo(owner.chatId, [owner.runId]))[0].status, "changed");
+  assert.equal(readFileSync(destination, "utf8"), "remains");
+  writeFileSync(source, "later edit");
+  assert.equal((await applyUndo(owner.chatId, [owner.runId]))[0].status, "changed");
+  assert.equal(readFileSync(destination, "utf8"), "remains");
+  writeFileSync(source, "remains");
+  assert.equal((await applyUndo(owner.chatId, [owner.runId]))[0].status, "undone");
+  assert.equal(existsSync(destination), false);
+  assert.equal(readFileSync(source, "utf8"), "remains");
+  await fs.unlink(source);
+  assert.equal((await applyRedo(owner.chatId, [owner.runId]))[0].status, "redone");
+  assert.equal(readFileSync(destination, "utf8"), "remains");
+});
+
+test("consecutive moves keep their association through an invisible intermediate file on redo", async () => {
+  const owner = await workspace();
+  const { root } = await workspace();
+  const [start, middle, end] = ["start", "middle", "end"].map(name => path.join(root, name + ".bin"));
+  writeFileSync(start, "payload");
+  await organizeFile(owner, start, middle);
+  await organizeFile(owner, middle, end);
+  const selection = (await undoStates(owner.chatId, [owner.runId])).slice(0, 1);
+  assert.deepEqual((await applyUndo(owner.chatId, [owner.runId], selection)).map(item => item.status), ["undone", "undone"]);
+  assert.deepEqual([start, middle, end].map(existsSync), [true, false, false]);
+  assert.deepEqual((await applyRedo(owner.chatId, [owner.runId], selection)).map(item => item.status), ["redone", "redone"]);
+  assert.deepEqual([start, middle, end].map(existsSync), [false, false, true]);
+});
+
+test("moves reusing a name require all visible files for undo and redo", async () => {
+  const owner = await workspace();
+  const { root } = await workspace();
+  const { chatId, runId } = owner;
+  const [a, b, c] = ["a", "b", "c"].map(name => path.join(root, name + ".txt"));
+  writeFileSync(a, "first");
+  writeFileSync(c, "second");
+  await organizeFile(owner, a, b);
+  await organizeFile(owner, c, a);
+  const files = () => [a, b, c].map(file => existsSync(file) ? readFileSync(file, "utf8") : null);
+  const states = await undoStates(chatId, [runId]);
+  assert.equal(states.length, 3);
+  assert.ok(states[0].moveGroup && states.every(item => item.moveGroup === states[0].moveGroup));
+  const preview = await previewUndo(chatId, [runId], states.slice(0, 1));
+  assert.equal(preview.length, 3);
+  assert.ok(preview.every(item => item.moveGroup === states[0].moveGroup && item.status === "ready"));
+  await assert.rejects(applyUndo(chatId, [runId], states.slice(0, 2)), { code: "CONFLICT" });
+  assert.deepEqual(files(), ["second", "first", null]);
+  assert.deepEqual((await applyUndo(chatId, [runId], preview)).map(item => item.status), Array(3).fill("undone"));
+  assert.deepEqual(files(), ["first", null, "second"]);
+  const undone = await undoStates(chatId, [runId]);
+  assert.ok(undone.every(item => item.moveGroup === states[0].moveGroup && item.redoable));
+  await assert.rejects(applyRedo(chatId, [runId], undone.slice(0, 1)), { code: "CONFLICT" });
+  assert.deepEqual(files(), ["first", null, "second"]);
+  assert.deepEqual((await applyRedo(chatId, [runId], undone)).map(item => item.status), Array(3).fill("redone"));
+  assert.deepEqual(files(), ["second", "first", null]);
+});
+
+test("undo of a partial move respects the source parent and grant", async () => {
+  const owner = await workspace();
+  const { root } = await workspace();
+  const parent = path.join(owner.root, "folder");
+  mkdirSync(parent);
+  const source = path.join(parent, "source.txt"), destination = path.join(root, "destination.txt");
+  writeFileSync(source, "payload");
+  await organizeFile(owner, source, destination);
+  // Recreate the point when only the target's checkpoint exists.
+  await db.fileCheckpoint.deleteMany({ where: { runId: owner.runId, kind: "deleted" } });
+  writeFileSync(source, "payload");
+  assert.equal((await previewUndo(owner.chatId, [owner.runId]))[0].status, "ready");
+  renameSync(parent, parent + "-original");
+  mkdirSync(parent);
+  writeFileSync(source, "payload");
+  assert.equal((await applyUndo(owner.chatId, [owner.runId]))[0].status, "changed");
+  renameSync(parent, parent + "-replacement");
+  renameSync(parent + "-original", parent);
+  await revokeGrant(owner.grantId);
+  assert.equal((await applyUndo(owner.chatId, [owner.runId]))[0].status, "changed");
+  assert.equal(readFileSync(destination, "utf8"), "payload");
 });

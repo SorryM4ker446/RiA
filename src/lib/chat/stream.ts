@@ -8,7 +8,8 @@ import { ApiError, apiErrorPayload, normalizeApiError } from "@/lib/server/api-e
 import { createChatToolSet } from "@/tools/catalog";
 import type { ModelMessage } from "ai";
 import type { LanguageModelV3Prompt } from "@ai-sdk/provider";
-import { asSchema, createUIMessageStream, createUIMessageStreamResponse, generateId, smoothStream, stepCountIs, streamText, wrapLanguageModel, type TextStreamPart, type ToolSet, type UIMessage, type UIMessageChunk, type UIMessageStreamWriter } from "ai";
+import { createUIMessageStream, createUIMessageStreamResponse, generateId, smoothStream, stepCountIs, streamText, wrapLanguageModel, type TextStreamPart, type ToolSet, type UIMessage, type UIMessageChunk, type UIMessageStreamWriter } from "ai";
+import { prepareToolDefinitions } from "./tool-definitions";
 import { convertToLanguageModelPrompt, standardizePrompt } from "ai/internal";
 import { isContextOverflow } from "@/lib/models/context-overflow";
 import { claimChatApproval, persistChatResponse, type ChatPersistence } from "@/lib/chat/persistence";
@@ -23,18 +24,27 @@ import { contextBudget } from "@/lib/models/context-budget";
 import { modelRefKey } from "@/lib/models/preferences-schema";
 import { createStepContext, withoutToolRecords, type PartialHistory } from "./step-context";
 import { restartEvidenceWorkspace, type RestartEvidence } from "./restart-evidence";
+import { prepareExternalOrganizeApproval } from "@/lib/project-files/external-organize";
 import { verifyExternalFileApproval } from "@/lib/project-files/external";
+import { verifyProjectEditApproval } from "@/lib/project-files/service";
+import { verifyTerminalApproval } from "@/lib/terminal/runtime";
+import { terminalInputSchema } from "@/lib/terminal/schema";
+import { batchEditInput, verifyBatchEdit } from "@/lib/project-files/batch-edit";
+import { organizeInput, verifyOrganize } from "@/lib/project-files/organize";
+import { createLocalFileImages } from "@/lib/project-files/content";
+import { latestRecordedImages, selectPriorLocalImages } from "@/lib/project-files/image-reference";
 import { EXTERNAL_FILE_TOOLS } from "@/tools/terminal-companions";
 import { createThinkingClock, thinkingRecordSchema } from "./thinking";
 import { summarizeWithInternalAgent, type CompactionAllowance } from "./task-summary";
 import { commitTurnFold, keepRestoredContext } from "./summary";
 import { storedSummary } from "./model-context";
+import { repetitionAdvice } from "./repeated-tools";
 import { prepareStepImages, stepImageStats } from "./step-images";
 import type { ConversationImageScope } from "@/lib/media/conversation-images";
 import { EMPTY_SUMMARY_STATE, foldIntoState, recordedFacts, toolCallsIn, type SummaryState } from "./compaction-state";
 import { restoredContext } from "./compaction-restore";
 import { conversationWorkspace, requireConversationWorkspace } from "@/lib/local-files/workspace";
-import type { ProjectInstructions } from "@/lib/local-files/project-instructions";
+import { instructionReadLimit, type ProjectInstructions } from "@/lib/local-files/project-instructions";
 import { externalToolIdPattern } from "@/lib/extensions/schema";
 import { contextCalibration, conversationCalibration, recordContextCalibration } from "@/lib/models/context-calibration";
 import { compactAfterTurn } from "./compaction";
@@ -55,12 +65,12 @@ function hasEncryptedReasoning(metadata: unknown) {
 const awaitsDecision = (message: UIMessage) => message.parts.some(part => "state" in part && part.state === "approval-requested");
 
 /** The SDK streams the parsed call before needsApproval binds its references and adds the verdict. */
-function showBoundImageCalls() {
+function showReviewedCalls() {
   type Part = TextStreamPart<ToolSet>;
   const pending = new Map<string, Extract<Part, { type: "tool-call" }>>();
   return new TransformStream<Part, Part>({
     transform(part, controller) {
-      if (part.type === "tool-call" && part.toolName === "generateImage") {
+      if (part.type === "tool-call" && (part.toolName === "generateImage" || part.toolName === "organizeExternalProjectFile")) {
         pending.set(part.toolCallId, part);
         return;
       }
@@ -119,7 +129,7 @@ async function costOfTurn(params: { usage: unknown; providerMetadata: unknown; m
   }
 }
 
-type ChatAnswer = { input: ChatRequest; conversation: ChatPersistence; systemPrompt: string; modelMessages: ModelMessage[]; toolsEnabled: boolean; signal: AbortSignal; unavailableTools?: string[]; runId?: string | null; usesMemory?: boolean; compactionAllowance?: CompactionAllowance; chosenTool?: string | null;
+type ChatAnswer = { projectGrantId?: string; input: ChatRequest; conversation: ChatPersistence; systemPrompt: string; modelMessages: ModelMessage[]; toolsEnabled: boolean; signal: AbortSignal; unavailableTools?: string[]; runId?: string | null; usesMemory?: boolean; compactionAllowance?: CompactionAllowance; chosenTool?: string | null;
   /** The part of the system prompt listing skills, which the usage view counts separately. */
   skillsPrompt?: string;
   projectInstructions: ProjectInstructions;
@@ -263,22 +273,24 @@ async function openChatAnswer(params: ChatAnswer) {
   const reviewUserText = input.latestUserMessage?.notice ? [] : messages.flatMap(message =>
     message.role === "user" && !readMessageNotice(message.metadata) ? [getTextFromUIMessage(message)] : []);
   const imageScope: ConversationImageScope | undefined = conversation.regenerationSnapshot
-    ? { through: conversation.regenerationSnapshot.from, generated: new Set() } : undefined;
+    ? { through: conversation.regenerationSnapshot.from, generated: new Set(), ...(runId ? { localRunId: runId } : {}) } : undefined;
   const approvedImageCalls = new Set(input.isApprovalResume ? messages.at(-1)?.parts.flatMap(part =>
     part.type === "tool-generateImage" && "toolCallId" in part && "state" in part && part.state === "approval-responded" && part.approval?.approved
       ? [part.toolCallId] : []) : []);
   const approvedExternalFileCalls = new Set<string>();
+  let imageInput = input.model?.supportsImageInput === true;
+  const localFileImages = createLocalFileImages(() => imageInput);
   const tools = toolsEnabled ? await createChatToolSet({ modelRef, chatId: chat.id, runId, toolIds: input.assistant?.tools, usesMemory: params.usesMemory !== false, documentCollections: conversationCollections(input.conversationPolicy ?? chat), unattended, scheduled, compactionAllowance: params.compactionAllowance,
-    activeModel: () => activeRef, reviewMessages: () => reviewMessages, reviewUserText, deferImageOutput: true, imageScope, approvedImageCalls, approvedExternalFileCalls }) : undefined;
+    activeModel: () => activeRef, reviewMessages: () => reviewMessages, reviewUserText, deferImageOutput: true, imageScope, approvedImageCalls, approvedExternalFileCalls, localFileImages }) : undefined;
   // An assistant's tools can all be unavailable this turn, leaving none to send.
   const modelMessages = tools && !Object.keys(tools).length && !input.isApprovalResume ? withoutToolRecords(params.modelMessages) : params.modelMessages;
   const budget = contextBudget(input.model, preferences.contextLimits[modelRefKey(modelRef)]);
-  let imageInput = input.model?.supportsImageInput === true;
   let imageBudget = budget.inputTokens;
-  const projectStep = (stepMessages: ModelMessage[]) => prepareStepImages(projectReasoning(stepMessages, activeRef), { chatId: chat.id, supportsImages: imageInput, inputTokens: imageBudget, historyAttachments: params.historyAttachments, signal, imageScope });
-  const toolDefinitions = tools ? await Promise.all(Object.entries(tools).map(async ([name, tool]) => tool.type === "provider"
-    ? { type: "provider", name, id: tool.id, args: tool.args }
-    : { type: "function", name, description: tool.description, inputSchema: await asSchema(tool.inputSchema).jsonSchema })) : undefined;
+  const request = input.latestUserMessage?.text ?? "";
+  const priorLocalImages = request && !input.latestUserMessage?.notice && (tools?.readProjectFile || tools?.readExternalProjectFile)
+    ? selectPriorLocalImages(await latestRecordedImages(chat.id, new Date(), imageScope), request, !!tools.readProjectFile, !!tools.readExternalProjectFile) : [];
+  const projectStep = (stepMessages: ModelMessage[]) => prepareStepImages(projectReasoning(stepMessages, activeRef), { chatId: chat.id, supportsImages: imageInput, inputTokens: imageBudget, historyAttachments: params.historyAttachments, signal, imageScope, localFileImages, priorLocalImages, workspaceReferences: input.latestUserMessage?.workspaceReferences });
+  const toolDefinitions = tools ? await prepareToolDefinitions(tools, budget) : undefined;
   // With extension tools loaded on demand, a step sends only the tools it offers; the context is measured on those.
   let activeTools = tools ? activeToolIds(tools, modelMessages) : null;
   const sentDefinitions = () => activeTools ? toolDefinitions?.filter(tool => activeTools!.includes(tool.name)) : toolDefinitions;
@@ -382,33 +394,64 @@ async function openChatAnswer(params: ChatAnswer) {
     },
   } });
   try {
-    if (projectInstructions?.status === "too-large") {
-      throw new ApiError({ code: "PAYLOAD_TOO_LARGE", message: t("chat.context.projectInstructionsExceedReadLimit") });
-    }
-    const initialMessages = projectPrompt && input.isApprovalResume ? await projectStep(modelMessages) : projectReasoning(modelMessages, activeRef);
+    if (projectInstructions?.status === "too-large") throw instructionReadLimit("AGENTS.md", projectInstructions.bytes);
+    const initialMessages = projectPrompt || input.latestUserMessage?.workspaceReferences?.length || input.isApprovalResume
+      ? await projectStep(modelMessages) : projectReasoning(modelMessages, activeRef);
     await stepContext.prepare(initialMessages);
     signal.throwIfAborted();
+    if (conversation.commitSubmission) {
+      await conversation.commitSubmission();
+      delete conversation.commitSubmission;
+    }
     if (input.isApprovalResume && conversation.approvalDeferred) {
       const approvedFiles: string[] = [];
       for (const part of messages.at(-1)!.parts) {
         const id = part.type.slice(5);
-        if (!EXTERNAL_FILE_TOOLS.has(id) || !("state" in part) || part.state !== "approval-responded" || !part.approval?.approved) continue;
+        const external = EXTERNAL_FILE_TOOLS.has(id);
+        if ((!external && !["editProjectFile", "editProjectFiles", "organizeProjectFile", "runTerminalCommand"].includes(id)) || !("state" in part) || part.state !== "approval-responded" || !part.approval?.approved) continue;
         try {
-          if (scheduled || !tools?.[id]) throw new ApiError({ code: "FORBIDDEN", message: t("server.externalFile.unavailable") });
-          await verifyExternalFileApproval(id, part.input, chat.id);
+          if (external) {
+            if (scheduled || !tools?.[id]) throw new ApiError({ code: "FORBIDDEN", message: t("server.externalFile.unavailable") });
+            if (id === "organizeExternalProjectFile") {
+              if (!(part.input as { binding?: unknown } | null)?.binding) throw new ApiError({ code: "FORBIDDEN", message: t("server.approval.decisionRequired") });
+              await prepareExternalOrganizeApproval(part.input, chat.id);
+            } else await verifyExternalFileApproval(id, part.input, chat.id);
+            approvedFiles.push(part.toolCallId);
+          } else if (id === "runTerminalCommand") {
+            const command = terminalInputSchema.parse(part.input);
+            await requireConversationWorkspace(chat.id, command.grantId);
+            await verifyTerminalApproval(command, signal);
+          } else if (id === "editProjectFiles") {
+            await verifyBatchEdit(batchEditInput.parse(part.input), grantId => requireConversationWorkspace(chat.id, grantId), signal);
+          } else if (id === "organizeProjectFile") {
+            await verifyOrganize(organizeInput.parse(part.input), grantId => requireConversationWorkspace(chat.id, grantId), signal);
+          } else {
+            await verifyProjectEditApproval(part.input, grantId => requireConversationWorkspace(chat.id, grantId));
+          }
         } catch (error) {
-          if (error instanceof ApiError) error.details = { approvalRetained: true };
-          throw error;
+          if (signal.aborted) throw error;
+          const refusal = normalizeApiError(error, t("lib.chat.generateFailed"));
+          refusal.details = { ...(typeof refusal.details === "object" ? refusal.details : {}), approvalRetained: true };
+          throw refusal;
         }
-        approvedFiles.push(part.toolCallId);
       }
       signal.throwIfAborted();
-      const previous = await claimChatApproval(chat.id, messages.at(-1)!);
+      const previous = await claimChatApproval(chat.id, input.messages.at(-1)!);
       for (const id of approvedFiles) approvedExternalFileCalls.add(id);
       conversation.previousRunIds = previous;
       runIds = [...new Set([...previous, ...(runId ? [runId] : [])])];
     }
   } catch (error) {
+    if (error instanceof ApiError) {
+      const details = { ...(typeof error.details === "object" ? error.details : {}), projectGrantId: params.projectGrantId };
+      if ((details as { projectLimit?: string }).projectLimit) error.details = details;
+      if (input.isApprovalResume && (details as { projectLimit?: string })?.projectLimit) error.details = { ...details, approvalRetained: true };
+      else if (conversation.commitSubmission && input.latestUserMessage) {
+        error.details = { ...details, unsavedMessageId: input.latestUserMessage.id,
+          ...(!body.chatOnly && !input.latestUserMessage.invocation &&
+            (details as { projectLimit?: string })?.projectLimit ? { canChatOnly: true } : {}) };
+      }
+    }
     await closeRun({ finishReason: "error", generationFailed: true, aborted: signal.aborted }, null,
       error instanceof ApiError && error.code === "CONTEXT_LIMIT" ? "context-limit" : "preflight-error");
     throw error;
@@ -420,6 +463,7 @@ async function openChatAnswer(params: ChatAnswer) {
    */
   const subagentReports: string[] = [];
   const heldReports: string[] = [];
+  let finalAnswerOnly = false;
   const result = withModelCallSource(params.callSource ?? "chat", () => streamText({
     model,
     maxRetries: 0,
@@ -430,7 +474,7 @@ async function openChatAnswer(params: ChatAnswer) {
     // The tool the user chose is the only one on offer at first, which needs no
     // provider's support for forcing a call and cannot be refused for reasoning.
     // The model may still answer without it; the turn records that when it does.
-    prepareStep: async ({ messages: stepMessages, stepNumber }) => {
+    prepareStep: async ({ messages: stepMessages, stepNumber, steps }) => {
       // The approval reviewer reads the actual conversation before app reminders are appended.
       reviewMessages = stepMessages;
       const projected = await projectStep(stepMessages);
@@ -458,7 +502,16 @@ async function openChatAnswer(params: ChatAnswer) {
       // A reminder about the checklist rides on this step only, after everything else, so the prompt before it stays as it was.
       const reminder = tools && "updatePlan" in tools ? planReminder(stepMessages) : null;
       const messages = [...prepared.messages, ...[...subagentReports, ...(reminder ? [reminder] : [])].map(text => ({ role: "user" as const, content: [{ type: "text" as const, text }] }))];
-      return { ...prepared, messages, system: activeSystem + projectPrompt, ...(stepNumber === 0 && params.chosenTool ? { activeTools: [params.chosenTool] } : activeTools ? { activeTools } : {}) };
+      const advice = repetitionAdvice(steps);
+      messages.push(...advice.messages);
+      if (advice.stop && tools) {
+        // The provider can ignore toolChoice. Remove executable entries from
+        // this turn's private registry before requesting the final answer.
+        finalAnswerOnly = true;
+        for (const id of Object.keys(tools)) delete tools[id];
+        activeTools = [];
+      }
+      return { ...prepared, messages, system: activeSystem + projectPrompt, ...(advice.stop ? { toolChoice: "none" as const } : {}), ...(stepNumber === 0 && params.chosenTool ? { activeTools: [params.chosenTool] } : activeTools ? { activeTools } : {}) };
     },
     onStepFinish: ({ usage, toolCalls, stepNumber, reasoning, providerMetadata }) => {
       stepContext.observeUsage(usage.inputTokens);
@@ -475,7 +528,7 @@ async function openChatAnswer(params: ChatAnswer) {
     // as steady typing rather than jumps; faster than a model writes, so it
     // does not hold the answer back.
     experimental_transform: [
-      showBoundImageCalls,
+      showReviewedCalls,
       smoothStream({ delayInMs: 6, chunking: new Intl.Segmenter(undefined, { granularity: "word" }) }),
       endsWhenStopped(signal),
     ],
@@ -486,7 +539,7 @@ async function openChatAnswer(params: ChatAnswer) {
       : {}),
     // An explicit stop condition also replaces the SDK's default one-step cap.
     // Historical bounded runs keep their recorded ceiling; new runs have none.
-    stopWhen: [...(stepCeiling !== null ? [stepCountIs(stepCeiling)] : []), async () => !(await runStillAllowsStep(runId))],
+    stopWhen: [...(stepCeiling !== null ? [stepCountIs(stepCeiling)] : []), async () => finalAnswerOnly || !(await runStillAllowsStep(runId))],
     onError: ({ error }) => { generationFailed = true; contextLimitFailed = error instanceof ApiError && error.code === "CONTEXT_LIMIT"; },
     onFinish: async ({ model, finishReason, totalUsage, response }) => {
       if (finishReason === "error" || finishReason === "length") generationFailed = true;

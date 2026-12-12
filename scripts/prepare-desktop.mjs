@@ -24,12 +24,19 @@ if (resolve(runtimeDirectory) !== expectedRuntimeDirectory || dirname(runtimeDir
   throw new Error(`Refusing to replace unexpected runtime directory: ${runtimeDirectory}`);
 }
 
-// Fail before copying or replacing anything if tracing captured development/user data.
-for (const forbidden of [".desktop-data", ".desktop-runtime", ".git", "out", "test-results", "playwright-report"]) {
+// Fail before replacing anything if tracing captured application data or another package.
+for (const forbidden of [".desktop-data", ".desktop-runtime", "out"]) {
   if (existsSync(join(standaloneDirectory, forbidden))) {
     throw new Error(`Standalone output contains ${forbidden}; fix runtime file tracing before preparing a desktop bundle.`);
   }
 }
+
+// Next traces the instrumentation entry without route-specific excludes.
+const developmentEntries = new Set([
+  ".agents", ".claude", ".commit-batches", ".git", ".github", ".idea", ".tmp-verify",
+  ".visual-baseline", ".vscode", "blob-report", "coverage", "installer", "output",
+  "playwright-report", "test-results",
+]);
 
 const legacyVideos = join(runtimeDirectory, "public", "generated-videos");
 if (existsSync(legacyVideos) && readdirSync(legacyVideos).length > 0) {
@@ -38,7 +45,11 @@ if (existsSync(legacyVideos) && readdirSync(legacyVideos).length > 0) {
 rmSync(runtimeDirectory, { recursive: true, force: true });
 mkdirSync(runtimeDirectory, { recursive: true });
 copyStandaloneDirectory(standaloneDirectory, runtimeDirectory, {
-  filter: (source) => !/^\.env(?:\.|$)/i.test(basename(source)) && basename(source) !== "generated-videos",
+  filter: (source) => {
+    const name = basename(source);
+    return !/^\.env(?:\.|$)/i.test(name) && name !== "generated-videos" &&
+      !(dirname(source) === standaloneDirectory && developmentEntries.has(name));
+  },
 });
 
 const publicDirectory = join(repositoryRoot, "public");

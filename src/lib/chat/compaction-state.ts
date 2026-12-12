@@ -1,5 +1,6 @@
 import type { ModelMessage } from "ai";
 import { z } from "zod";
+import { projectChangeItemsSchema } from "@/lib/project-files/changes";
 import type { BackgroundTerminalOutcome } from "@/lib/terminal/background-records";
 import { isTerminalOutputTool } from "@/lib/terminal/model-output";
 import { terminalLogReferenceSchema } from "@/lib/terminal/schema";
@@ -8,6 +9,7 @@ const terminalObservationSchema = z.object({
   id: z.uuid(),
   status: z.enum(["running", "completed", "failed", "stopped", "timed-out"]),
   exitCode: z.number().int().nullable().optional(),
+  cwd: z.string().max(4000).optional().catch(undefined),
   startedAt: z.iso.datetime().optional(),
   background: z.literal(true).optional(),
   log: terminalLogReferenceSchema.pick({ id: true, expiresAt: true }).optional().catch(undefined),
@@ -61,6 +63,11 @@ export function toolCallsIn(messages: ModelMessage[]): ToolCall[] {
   const results = new Map<string, unknown>();
   for (const message of messages) if (typeof message.content !== "string") for (const part of message.content) {
     if (part.type === "tool-result" && (part.output.type === "json" || part.output.type === "text" || part.output.type === "error-text")) results.set(part.toolCallId, part.output.value);
+    // Projected image receipts become content parts even when the pixels
+    // cannot be sent. Retain their kind without carrying any image bytes.
+    if (part.type === "tool-result" && part.toolName === "readProjectFile" && part.output.type === "content") {
+      results.set(part.toolCallId, { kind: "local-file-image" });
+    }
   }
   return messages.flatMap(message => typeof message.content === "string" ? [] : message.content.flatMap(part =>
     part.type === "tool-call" ? [{ toolCallId: part.toolCallId, toolName: part.toolName, input: part.input, output: results.get(part.toolCallId) }] : []));
@@ -74,7 +81,7 @@ const latestFirstSeen = <T>(items: T[], key: (item: T) => string, limit: number)
 };
 
 /** What a call did, for those whose effects outlast the conversation. */
-function logLine({ toolCallId, toolName, input, output }: ToolCall): string | null {
+function logLine({ toolCallId, toolName, input, output }: ToolCall, files: SummaryState["files"]): string | null {
   const fields = (input ?? {}) as { path?: unknown; command?: unknown };
   const result = (output ?? {}) as { exitCode?: unknown; status?: unknown; created?: unknown; added?: unknown; removed?: unknown; path?: unknown };
   if (toolName === "runTerminalCommand" && typeof fields.command === "string") {
@@ -82,6 +89,21 @@ function logLine({ toolCallId, toolName, input, output }: ToolCall): string | nu
     const prefix = typeof result.exitCode === "number" || typeof result.status === "string" ? "ran: " : "requested: ";
     const suffix = ` -> ${outcome}${toolCallId && toolCallId.length <= 128 ? `; toolCallId=${toolCallId}` : ""}`;
     return prefix + fields.command.slice(0, LOG_LINE_CHARACTERS - prefix.length - suffix.length) + suffix;
+  }
+  if (toolName === "organizeExternalProjectFile" || toolName === "organizeProjectFile" || toolName === "editProjectFiles") {
+    const batch = toolName === "editProjectFiles";
+    const request = input as { operation?: unknown; grantId?: unknown } | undefined;
+    const operation = batch ? "batch edit" : request?.operation;
+    if (typeof operation !== "string" || (!batch && typeof fields.path !== "string")) return null;
+    const change = output as { items?: unknown; runId?: unknown } | undefined;
+    const items = projectChangeItemsSchema.safeParse(change?.items).data;
+    if (batch && typeof request?.grantId === "string") {
+      for (const item of items ?? []) if (item.outcome === "written") files.push({ grantId: request.grantId, path: item.path });
+    }
+    const results = items?.map(item => `${item.outcome} ${item.path}`).join(", ") ?? fields.path ?? "no result recorded";
+    const status = typeof result.status === "string" ? result.status : "outcome unknown";
+    const run = typeof change?.runId === "string" ? `; runId=${change.runId}` : "";
+    return `${operation} (${status}${run}): ${results}`.slice(0, LOG_LINE_CHARACTERS);
   }
   if ((toolName === "editProjectFile" || toolName === "editExternalProjectFile") && typeof fields.path === "string") {
     if (output === undefined || typeof result.path !== "string") return `edit of ${fields.path} did not complete`.slice(0, LOG_LINE_CHARACTERS);
@@ -115,8 +137,11 @@ export function foldIntoState(state: SummaryState, change: { calls?: string[]; t
   const log = new Map<string | symbol, SummaryState["log"][number]>(state.log.map(entry => [typeof entry === "string" ? Symbol() : entry.id, entry]));
   for (const call of change.toolCalls ?? []) {
     const fields = (call.input ?? {}) as { grantId?: unknown; path?: unknown; packageId?: unknown };
-    const hash = (call.output as { hash?: unknown } | undefined)?.hash;
-    if ((call.toolName === "readProjectFile" || call.toolName === "editProjectFile") && typeof fields.grantId === "string" && typeof fields.path === "string") files.push({ grantId: fields.grantId, path: fields.path, ...(typeof hash === "string" ? { hash } : {}) });
+    const result = call.output as { hash?: unknown; kind?: unknown } | undefined;
+    const textRead = call.toolName === "readProjectFile" && result?.kind !== "local-file-image" && result?.kind !== "local-file-document" && result?.kind !== "local-file-table";
+    if ((textRead || call.toolName === "editProjectFile") && typeof fields.grantId === "string" && typeof fields.path === "string") {
+      files.push({ grantId: fields.grantId, path: fields.path, ...(typeof result?.hash === "string" ? { hash: result.hash } : {}) });
+    }
     if (call.toolName === "readPluginSkill" && typeof fields.packageId === "string") skills.push(fields.packageId);
     const terminal = terminalRecord(call);
     if (terminal) {
@@ -132,6 +157,7 @@ export function foldIntoState(state: SummaryState, change: { calls?: string[]; t
         terminal.startedAt ??= previous.startedAt;
         terminal.background ??= previous.background;
         terminal.log ??= previous.log;
+        terminal.cwd ??= previous.cwd;
         if (call.toolName !== "runTerminalCommand") terminal.toolCallId = previous.toolCallId ?? terminal.toolCallId;
         if (earlierObservation || call.toolName === "runTerminalCommand") terminal.outputToolCallId = previous.outputToolCallId ?? terminal.outputToolCallId;
         terminal.outputToolCallId ??= previous.outputToolCallId;
@@ -140,7 +166,7 @@ export function foldIntoState(state: SummaryState, change: { calls?: string[]; t
       log.delete(terminal.id);
       log.set(terminal.id, terminal);
     } else {
-      const line = logLine(call);
+      const line = logLine(call, files);
       if (line) log.set(Symbol(), line);
     }
   }
@@ -162,6 +188,7 @@ function terminalLine(entry: TerminalRecord, outcome: BackgroundTerminalOutcome 
   const status = outcome?.status ?? entry.status;
   const exitCode = outcome ? outcome.exitCode : entry.exitCode;
   const command = entry.command ?? outcome?.command;
+  const cwd = outcome?.cwd ?? entry.cwd;
   const log = outcome?.log ?? entry.log;
   const interrupted = status === "running" && entry.startedAt && Date.parse(entry.startedAt) < processStartedAt;
   const state = interrupted ? "outcome unknown after service restart (last observed running)"
@@ -171,7 +198,7 @@ function terminalLine(entry: TerminalRecord, outcome: BackgroundTerminalOutcome 
   const toolCallId = entry.outputToolCallId ?? entry.toolCallId;
   const initialRef = entry.toolCallId && entry.toolCallId !== toolCallId ? `initialToolCallId=${entry.toolCallId}` : "";
   return [`Terminal command ${entry.id}: ${state}`, typeof exitCode === "number" ? `exit code ${exitCode}` : "",
-    command ? `command ${JSON.stringify(command)}` : "", toolCallId ? `toolCallId=${toolCallId}` : "", initialRef, logText].filter(Boolean).join("; ");
+    command ? `command ${JSON.stringify(command)}` : "", cwd ? `cwd ${JSON.stringify(cwd)}` : "", toolCallId ? `toolCallId=${toolCallId}` : "", initialRef, logText].filter(Boolean).join("; ");
 }
 
 /** The exact record that travels under a summary. */

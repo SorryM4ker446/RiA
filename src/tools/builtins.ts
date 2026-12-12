@@ -31,9 +31,10 @@ import { readPluginSkill } from "@/tools/definitions/plugin-skill";
 import { activeSkillPackages } from "@/lib/plugins/store";
 import { db } from "@/db";
 import { checkTerminalCommandTool, readTerminalLogTool, stopTerminalCommandTool, terminalTool } from "./terminal";
-import { editProjectFileTool, readProjectFileTool } from "./project-files";
-import { editExternalProjectFileTool, findExternalProjectFilesTool, readExternalProjectFileTool } from "./external-project-files";
-import { TERMINAL_COMPANION_TOOLS } from "./terminal-companions";
+import { editProjectFileTool, listProjectDirectoryTool, navigateProjectCodeTool, readProjectFileTool, searchProjectFilesTool } from "./project-files";
+import { editProjectFilesTool, organizeProjectFileTool, readProjectDiffTool } from "./workspace-changes";
+import { organizeExternalProjectFileTool, editExternalProjectFileTool, findExternalProjectFilesTool, readExternalProjectFileTool } from "./external-project-files";
+import { EXTERNAL_FILE_DISCOVERY, EXTERNAL_FILE_TOOLS, TERMINAL_COMPANION_TOOLS } from "./terminal-companions";
 import { terminalRuntimeAllowed } from "@/lib/terminal/schema";
 
 import type { AnyToolDescriptor, ToolMode, ToolAvailability } from "./types";
@@ -82,7 +83,14 @@ const TOOL_CATALOG: Record<string, AnyToolDescriptor> = {
   checkTerminalCommand: checkTerminalCommandTool,
   stopTerminalCommand: stopTerminalCommandTool,
   readProjectFile: readProjectFileTool,
+  listProjectDirectory: listProjectDirectoryTool,
+  searchProjectFiles: searchProjectFilesTool,
+  navigateProjectCode: navigateProjectCodeTool,
   editProjectFile: editProjectFileTool,
+  readProjectDiff: readProjectDiffTool,
+  editProjectFiles: editProjectFilesTool,
+  organizeProjectFile: organizeProjectFileTool,
+  organizeExternalProjectFile: organizeExternalProjectFileTool,
   readExternalProjectFile: readExternalProjectFileTool,
   findExternalProjectFiles: findExternalProjectFilesTool,
   editExternalProjectFile: editExternalProjectFileTool,
@@ -201,7 +209,7 @@ const TOOL_CATALOG: Record<string, AnyToolDescriptor> = {
       const { watchSubagentReports } = await import("@/lib/agents/subagent-continuation");
       watchSubagentReports();
       const background = input.background === true;
-      const started = await startSubagent({ task: input.task, title: input.title, background, chatId, runId, modelRef, toolIds, documentCollections, unattended, compactionAllowance,
+      const started = await startSubagent({ task: input.task, title: input.title, previousId: input.previousId, background, chatId, runId, modelRef, toolIds, documentCollections, unattended, compactionAllowance,
         turnSignal: signal, parentToolCallId: toolCallId ?? `subagent-${Date.now()}`, userText: userText ?? [] });
       if (background) return { id: started.id, title: input.title, background: true, status: "running" as const,
         note: "Running in the background. Its report reaches you by itself when it ends; do not wait or poll for it." };
@@ -226,10 +234,10 @@ const TOOL_CATALOG: Record<string, AnyToolDescriptor> = {
       if (input.id) {
         const view = await readSubagent(chatId, input.id);
         if (!view) throw new ApiError({ code: "NOT_FOUND", message: t("server.subagent.notFound") });
-        return { id: view.id, title: view.title, status: view.status, background: view.background, seconds: seconds(view), currentStep: view.currentStep, toolCalls: view.toolCalls,
+        return { id: view.id, previousId: view.previousId, title: view.title, status: view.status, background: view.background, seconds: seconds(view), currentStep: view.currentStep, toolCalls: view.toolCalls,
           ...(view.status === "running" ? {} : { report: view.report, notRun: view.notRun, error: view.error }) };
       }
-      return { subagents: (await listSubagents(chatId)).map(view => ({ id: view.id, title: view.title, status: view.status, background: view.background, seconds: seconds(view), currentStep: view.currentStep })) };
+      return { subagents: (await listSubagents(chatId)).map(view => ({ id: view.id, previousId: view.previousId, title: view.title, status: view.status, background: view.background, seconds: seconds(view), currentStep: view.currentStep })) };
     },
   },
   // Offered only when extension tools are deferred; each request then gives it the deferred tools of that request.
@@ -340,16 +348,16 @@ const TOOL_CATALOG: Record<string, AnyToolDescriptor> = {
     ...approvalGate("generate"),
     bindForApproval: async (input, context) => {
       const { bindImageEdit } = await import("@/tools/definitions/image-edit-binding");
-      return bindImageEdit(input as GenerateImageInput, context?.chatId, context?.imageScope);
+      return bindImageEdit(input as GenerateImageInput, context?.chatId, context?.imageScope, context?.request);
     },
-    reviewAction: input => ({ kind: "image", operation: input.operation, prompt: input.prompt, referenceImages: input.referenceImages ?? [], ...(input.aspectRatio ? { aspectRatio: input.aspectRatio } : {}) }),
+    reviewAction: input => ({ kind: "image", operation: input.operation, prompt: input.prompt, referenceImages: [...(input.referenceImages ?? []), ...(input.localImageReferences ?? [])], ...(input.aspectRatio ? { aspectRatio: input.aspectRatio } : {}) }),
     buildUnavailableOutput: ({ reason, error }) => ({
       skipped: reason,
       note: reason === "notConfigured" ? "No picture was made. Tell the user to choose a default image model in Settings → Models."
         : reason === "temporarilyUnavailable" && error instanceof ApiError ? `No picture was made. ${error.message}`
           : "No picture was made.",
     }),
-    execute: async ({ input, chatId, signal, scheduled, imageScope }) => runGenerateImage(input, { chatId, signal, background: scheduled, imageScope }),
+    execute: async ({ input, chatId, signal, scheduled, imageScope, userText }) => runGenerateImage(input, { chatId, signal, background: scheduled, imageScope, request: userText?.at(-1) }),
     modelOutput: generatedImageForModel,
   },
   readWebPage: {
@@ -376,6 +384,9 @@ export function listToolDescriptors(mode?: ToolMode): AnyToolDescriptor[] {
 }
 
 export async function builtinToolAvailability(toolId: string, modelRef?: ModelRef): Promise<ToolAvailability> {
+  if (EXTERNAL_FILE_TOOLS.has(toolId) || toolId === EXTERNAL_FILE_DISCOVERY) {
+    return terminalRuntimeAllowed() ? { available: true, reason: null, configEntry: null } : { available: false, reason: "notConfigured", configEntry: settingsHref("files") };
+  }
   if (toolId === "runTerminalCommand" || TERMINAL_COMPANION_TOOLS.has(toolId)) {
     // A granted folder is one the model may work in, terminal included.
     const enabled = terminalRuntimeAllowed() && await db.directoryGrant.count({ where: { revokedAt: null } });

@@ -52,6 +52,22 @@ test("the migration writes the defaults exactly as they are defined", () => {
   assert.deepEqual(read.sort((a, b) => a.id.localeCompare(b.id)), [...expected].sort((a, b) => a.id.localeCompare(b.id)));
 });
 
+test("a maximum-size legacy template and snapshot can be saved after enabling explicit workspace file tools", () => {
+  const tools = ["runTerminalCommand", ...Array.from({ length: 63 }, (_, index) => `fixtureTool${index}`)];
+  const legacy = { name: "Legacy tools", instructions: "Keep the configured tools.", tools };
+  const migrated = assistantConfigSchema.parse(legacy);
+  assert.equal(migrated.workspaceFileToolsExplicit, true);
+  assert.deepEqual(migrated.tools, [...tools, "readProjectFile", "editProjectFile"]);
+  assert.deepEqual(assistantConfigSchema.parse(migrated), migrated);
+  const snapshot = { ...legacy, templateId: "legacy", templateRevision: 1 };
+  assert.deepEqual(readAssistantSnapshot(snapshot)?.tools, migrated.tools);
+  const oversized = [...tools, "extraTool"];
+  assert.equal(assistantConfigSchema.safeParse({ ...legacy, tools: oversized }).success, false);
+  assert.throws(() => readAssistantSnapshot({ ...snapshot, tools: oversized }));
+  const explicit = { ...legacy, workspaceFileToolsExplicit: true, tools: oversized };
+  assert.deepEqual(assistantConfigSchema.parse(explicit).tools, oversized);
+});
+
 test("upgrading built-in instructions preserves user-edited templates, deletions and conversation snapshots", () => {
   const migration = "20261129100000_builtin_assistant_instructions";
   const sql = (name: string) => readFileSync(new URL(`../../src/db/migrations/${name}/migration.sql`, import.meta.url), "utf8");

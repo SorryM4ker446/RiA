@@ -1981,11 +1981,8 @@ article:focus-within .chat-assistant-actions .message-actions,
 :is(.sidebar-chats-scroll, .sidebar-chat-group-scroll)[data-edges="top"] { mask-image: linear-gradient(to bottom, transparent, #000 var(--sidebar-fade)); }
 :is(.sidebar-chats-scroll, .sidebar-chat-group-scroll)[data-edges="bottom"] { mask-image: linear-gradient(to top, transparent, #000 var(--sidebar-fade)); }
 :is(.sidebar-chats-scroll, .sidebar-chat-group-scroll)[data-edges="top bottom"] { mask-image: linear-gradient(to bottom, transparent, #000 var(--sidebar-fade), #000 calc(100% - var(--sidebar-fade)), transparent); }
-.sidebar-chat-label { display: flex; width: 100%; height: 24px; align-items: center; gap: 4px; padding: 0 12px; border-radius: var(--radius-inner); font-size: 11px; text-align: left; color: hsl(var(--muted-foreground) / .72); transition: color var(--dur-fast) var(--ease-out); }
+.sidebar-chat-label { display: flex; width: 100%; height: 24px; align-items: center; padding: 0 12px; border-radius: var(--radius-inner); font-size: 11px; text-align: left; color: hsl(var(--muted-foreground) / .72); transition: color var(--dur-fast) var(--ease-out); }
 .sidebar-chat-label[data-foldable]:hover, .sidebar-chat-label[data-foldable]:focus-visible { color: hsl(var(--foreground)); }
-.sidebar-chat-label > svg { opacity: 0; transition: opacity var(--dur-fast) var(--ease-out), transform var(--dur-base) var(--ease-out); }
-.sidebar-chat-label:hover > svg, .sidebar-chat-label:focus-visible > svg, .sidebar-chat-label[aria-expanded="false"] > svg { opacity: 1; }
-.sidebar-chat-label[aria-expanded="false"] > svg { transform: rotate(-90deg); }
 /* Folding eases the group shut by its own height, and open again. */
 .sidebar-chat-fold { display: grid; grid-template-rows: 1fr; opacity: 1; transition: grid-template-rows var(--dur-base) var(--ease-out), opacity var(--dur-fast) var(--ease-out); }
 .sidebar-chat-fold[data-folded] { grid-template-rows: 0fr; opacity: 0; }
@@ -2019,9 +2016,20 @@ html:not(.dark) :is(.workspace-nav-link[aria-current="page"], .sidebar-chat-row[
   .sidebar-project-header:hover .sidebar-project-new { opacity: 1; pointer-events: auto; }
 }
 .sidebar-project-children { margin-left: 15px; padding-left: 3px; border-left: 1px solid hsl(var(--border) / .8); }
-.sidebar-chat-group-scroll { --sidebar-visible-rows: 4; --sidebar-group-max-height: 28vh; max-height: min(calc(var(--sidebar-visible-rows) * (var(--sidebar-chat-row-height) + var(--sidebar-chat-row-gap)) - var(--sidebar-chat-row-gap)), var(--sidebar-group-max-height)); }
-.sidebar-chat-group-scroll[data-ordinary] { --sidebar-visible-rows: 8; --sidebar-group-max-height: 45vh; }
-.sidebar-chat-group-scroll[data-edges] { overscroll-behavior-y: contain; }
+.sidebar-chat-group-frame {
+  --sidebar-visible-rows: 4;
+  --sidebar-group-max-height: 28vh;
+  position: relative;
+  height: var(--sidebar-content-height, auto);
+  max-height: min(calc(var(--sidebar-visible-rows) * (var(--sidebar-chat-row-height) + var(--sidebar-chat-row-gap)) - var(--sidebar-chat-row-gap)), var(--sidebar-group-max-height));
+}
+.sidebar-chat-group-frame[data-ordinary] { --sidebar-visible-rows: 8; --sidebar-group-max-height: 45vh; }
+.sidebar-chat-group-scroll { max-height: inherit; overscroll-behavior-y: contain; }
+.sidebar-chat-group-frame[data-measured] > .sidebar-chat-group-scroll {
+  position: absolute;
+  inset-inline: 0;
+  inset-block: var(--sidebar-scroll-start, 0px) var(--sidebar-scroll-end, 0px);
+}
 :is(.sidebar-chats-scroll, .sidebar-chat-group-scroll):focus-visible { outline: 1px solid hsl(var(--ring)); outline-offset: -1px; border-radius: var(--radius-inner); }
 .conversation-workspace-options [role="option"] { padding-left: 10px; padding-right: 30px; }
 .conversation-workspace-options [role="option"] > span:first-child { left: auto; right: 10px; }
@@ -2064,6 +2072,7 @@ html:not(.dark) :is(.workspace-nav-link[aria-current="page"], .sidebar-chat-row[
   transition: opacity var(--dur-fast) var(--ease-out);
 }
 .sidebar-chat-paging-progress[data-loading] { opacity: 1; transition-delay: var(--dur-fast); }
+.sidebar-chat-group-frame > .sidebar-chat-paging-progress { inset-block-end: calc(var(--sidebar-scroll-end, 0px) + 2px); }
 .sidebar-chat-paging-progress:not([data-loading]) > svg { animation: none; }
 .sidebar-page-indicator { display: grid; width: 12px; height: 12px; flex: none; place-items: center; }
 .sidebar-page-indicator > * { grid-area: 1 / 1; }

@@ -2,13 +2,12 @@ import { opendir, realpath } from "node:fs/promises";
 import { homedir } from "node:os";
 import path from "node:path";
 import { z } from "zod";
-import { terminalGrant } from "@/lib/terminal/runtime";
-import { conversationWorkspace } from "@/lib/local-files/workspace";
 import { isBlockedLocation, isNetworkLocation, isSameOrInside, isSensitiveProjectPath, resolveGrant } from "@/lib/local-files/safe-path";
 import { ApiError } from "@/lib/server/api-error";
 import { t } from "@/lib/locale";
 import { externalFileTarget, filePathKey } from "./external-target";
 import { ASK_LIMITS } from "@/tools/definitions/ask-user";
+import { externalFileWorkspace } from "./external";
 
 const places = ["desktop", "documents", "downloads"] as const;
 const placeWords = {
@@ -27,18 +26,21 @@ export const externalDiscoveryInput = z.strictObject({
 });
 
 function directlyNamedDirectory(message: string, directory: string) {
-  const value = plain(directory).replaceAll("\\", "/").replace(/\/+$/, "");
-  const text = plain(message).replaceAll("\\", "/");
+  // Directory names must match the user's path, even when two different
+  // names would normalize to the same filename search term.
+  const spelling = (value: string) => process.platform === "win32" ? value.toLowerCase().replaceAll("\\", "/") : value;
+  const value = spelling(directory).replace(/\/+$/, "");
+  const text = spelling(message);
   const escaped = value.replace(/[.*+?^${}()|[\]\\]/g, "\\$&");
-  return !!value && new RegExp(`(?:^|[^a-z0-9_:/.-])${escaped}/?(?=$|[^a-z0-9_:/.-])`, "u").test(text);
+  const boundary = "[^\\p{L}\\p{N}\\p{M}_:/.-]";
+  return !!value && new RegExp(`(?:^|${boundary})${escaped}/?(?=$|${boundary})`, "u").test(text);
 }
 
 /** Resolve names from the current user's request. This walks directory entries, never file contents. */
 export async function findExternalProjectFiles(input: z.infer<typeof externalDiscoveryInput>, chatId: string | null | undefined,
   userText: string, signal?: AbortSignal) {
-  const workspace = await conversationWorkspace(chatId);
-  if (!workspace) throw new ApiError({ code: "FORBIDDEN", message: t("server.workspace.notChosen") });
-  await terminalGrant(workspace.id);
+  if (!chatId) throw new ApiError({ code: "FORBIDDEN", message: t("server.workspace.notChosen") });
+  const workspace = await externalFileWorkspace(chatId);
   const name = compact(input.name);
   if (name.length < 2 || /[\\/:*?\[\]<>|\x00-\x1f]/.test(input.name) || !compact(userText).includes(name)) {
     throw new ApiError({ code: "VALIDATION_ERROR", message: t("server.externalFile.discoveryName") });
@@ -58,7 +60,7 @@ export async function findExternalProjectFiles(input: z.infer<typeof externalDis
     if (!granted || granted.isFile || (input.directory && filePathKey(granted.realPath) !== filePathKey(supplied)) ||
       isNetworkLocation(granted.realPath.replaceAll("\\", "/")) || isSensitiveProjectPath(granted.realPath.replaceAll("\\", "/"))) continue;
     const key = filePathKey(granted.realPath);
-    if (seen.has(key) || isSameOrInside(granted.realPath, workspace.path)) continue;
+    if (seen.has(key) || (workspace && isSameOrInside(granted.realPath, workspace.path))) continue;
     seen.add(key);
     queue.push({ root: granted.realPath, folder: granted.realPath, depth: 0 });
   }
@@ -77,9 +79,10 @@ export async function findExternalProjectFiles(input: z.infer<typeof externalDis
         if (++visited > entriesLimit) { limited = true; break; }
         if (item.name.startsWith(".") || item.isSymbolicLink()) continue;
         const candidate = path.join(folder, item.name);
-        if (isSameOrInside(candidate, workspace.path) || isSensitiveProjectPath(candidate.replaceAll("\\", "/"))) continue;
+        if ((workspace && isSameOrInside(candidate, workspace.path)) || isSensitiveProjectPath(candidate.replaceAll("\\", "/"))) continue;
         if (item.isDirectory() && !skipFolders.has(item.name.toLowerCase()) && !isBlockedLocation(candidate)) {
           if (depth < depthLimit) queue.push({ root, folder: candidate, depth: depth + 1 });
+          else limited = true;
           continue;
         }
         if (!item.isFile() || !compact(item.name).includes(name)) continue;

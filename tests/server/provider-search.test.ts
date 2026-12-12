@@ -233,21 +233,32 @@ test("prompts only disclose requested capability failures and distinguish templa
 
 test("the general assistant prompt carries only the rules for the tools it has, one status line per reason", () => {
   const withTerminal = buildSystemPrompt(true);
-  assert.match(withTerminal, /approval rule, stated with the workspace, decides whether edits and commands wait for approval/);
+  assert.match(withTerminal, /conversation's workspace, the current granted folder named in the request context/);
+  assert.match(withTerminal, /conversation's approval rule decides whether edits and commands wait for approval/);
   // Nothing about templates when none is applied.
   assert.doesNotMatch(withTerminal, /template/i);
-  const terminalAway = ["runTerminalCommand", "readProjectFile", "editProjectFile", "readTerminalLog"].map(id => ({ id, reason: "notConfigured" }));
+  assert.match(withTerminal, /navigateProjectCode.*TypeScript/);
+  const terminalAway = ["runTerminalCommand", "listProjectDirectory", "searchProjectFiles", "navigateProjectCode", "readProjectFile", "editProjectFile", "readTerminalLog"].map(id => ({ id, reason: "notConfigured" }));
   const withoutTerminal = buildSystemPrompt(true, [...terminalAway, { id: "webSearch", reason: "notConfigured" }]);
   // No instructions for a terminal it was not given, and its companions are not named again.
-  assert.doesNotMatch(withoutTerminal, /approval rule|readProjectFile|editProjectFile|readTerminalLog/);
+  assert.doesNotMatch(withoutTerminal, /approval rule|listProjectDirectory|searchProjectFiles|navigateProjectCode|readProjectFile|editProjectFile|readTerminalLog/);
   assert.match(withoutTerminal, /runTerminalCommand is unavailable without a terminal-enabled folder/);
   assert.equal(withoutTerminal.split("Capability status").length - 1, 2);
   const restricted = buildSystemPrompt(false, [{ id: "webSearch", reason: "templateDisabled" }, { id: "createTask", reason: "templateDisabled" }]);
   assert.match(restricted, /webSearch, createTask are disabled by the current assistant template/);
   assert.equal(restricted.split("Capability status").length - 1, 1);
+  const restrictedWorkspace = buildSystemPrompt(true, [
+    { id: "runTerminalCommand", reason: "templateDisabled" },
+    { id: "readTerminalLog", reason: "templateDisabled" },
+    { id: "editProjectFile", reason: "templateDisabled" },
+    { id: "searchProjectFiles", reason: "notConfigured" },
+  ]);
+  assert.match(restrictedWorkspace, /runTerminalCommand, editProjectFile are disabled by the current assistant template/);
+  assert.match(restrictedWorkspace, /searchProjectFiles is not configured/);
+  assert.doesNotMatch(restrictedWorkspace, /readTerminalLog/);
 });
 
-test("legacy template file capabilities map to the approved terminal without granting folder access", () => {
+test("legacy template file capabilities preserve the terminal and workspace tools without granting folder access", () => {
   const config = assistantConfigSchema.parse({ name: "Existing", instructions: "Do work", tools: ["listLocalFiles", "readLocalFile", "writeLocalFile", "searchKnowledge"] });
-  assert.deepEqual(config.tools, ["runTerminalCommand", "searchKnowledge"]);
+  assert.deepEqual(config.tools, ["runTerminalCommand", "searchKnowledge", "readProjectFile", "editProjectFile"]);
 });

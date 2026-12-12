@@ -40,8 +40,8 @@ function fixture(script, check) {
   }
 }
 
-test("runtime preparation rejects traced user data and test diagnostics before replacing existing output", () => {
-  for (const forbidden of [".desktop-data", "test-results", "playwright-report"]) {
+test("runtime preparation rejects traced application data and package output before replacing the runtime", () => {
+  for (const forbidden of [".desktop-data", ".desktop-runtime", "out"]) {
     fixture("prepare-desktop.mjs", (root, run) => {
       mkdirSync(join(root, ".next", "standalone", forbidden));
       const result = run();
@@ -50,6 +50,34 @@ test("runtime preparation rejects traced user data and test diagnostics before r
       assert.equal(readFileSync(join(root, ".desktop-runtime", "retain.txt"), "utf8"), "Existing runtime");
     });
   }
+});
+
+test("runtime preparation strips repository metadata and test diagnostics from the traced output", () => {
+  fixture("prepare-desktop.mjs", (root, run) => {
+    const standalone = join(root, ".next", "standalone");
+    const runtime = join(root, ".desktop-runtime");
+    mkdirSync(join(root, ".next", "static"));
+    mkdirSync(join(root, "src", "db"), { recursive: true });
+    writeFileSync(join(root, "src", "db", "schema.prisma"), "");
+    mkdirSync(join(root, "src", "db", "migrations"));
+    for (const dependency of [".prisma", "@prisma"]) {
+      const client = join(standalone, "node_modules", dependency, "client");
+      mkdirSync(client, { recursive: true });
+      writeFileSync(join(client, "package.json"), "{}");
+    }
+    writeFileSync(join(root, "package.json"), "{}");
+    writeFileSync(join(standalone, ".git"), "gitdir: elsewhere");
+    for (const directory of ["test-results", "playwright-report", ".tmp-verify"]) {
+      mkdirSync(join(standalone, directory));
+      writeFileSync(join(standalone, directory, "private-report.txt"), "Fixture report");
+    }
+    const result = run();
+    assert.equal(result.status, 0, result.stderr);
+    for (const excluded of [".git", "test-results", "playwright-report", ".tmp-verify"]) {
+      assert.equal(existsSync(join(runtime, excluded)), false);
+    }
+    assert.equal(existsSync(join(runtime, "server.js")), true);
+  });
 });
 
 test("runtime preparation refuses to discard legacy generated videos", () => {
@@ -89,6 +117,11 @@ function seedValidRuntime(root, runtime) {
   write("desktop-runtime.json", "{}");
   write("prisma/schema.prisma");
   write("prisma/migrations/0001_init/migration.sql");
+  write("src/lib/project-files/typescript-worker.cjs");
+  for (const entry of ["package.json", "LICENSE.txt", "ThirdPartyNoticeText.txt", "lib/typescript.js",
+    "lib/lib.d.ts", "lib/lib.es5.d.ts", "lib/lib.dom.d.ts", "lib/lib.esnext.full.d.ts"]) {
+    write(`node_modules/typescript/${entry}`);
+  }
   for (const entry of ["pdfjs-dist/legacy/build/pdf.mjs", "pdfjs-dist/legacy/build/pdf.worker.mjs", "mammoth/lib/index.js", "jszip/lib/index.js",
     "@napi-rs/canvas/package.json", "tesseract.js/src/index.js", "tesseract.js/src/worker-script/node/index.js",
     ...["tesseract-core-relaxedsimd", "tesseract-core-simd", "tesseract-core"].flatMap(core => [`tesseract.js-core/${core}.js`, `tesseract.js-core/${core}.wasm`]),
@@ -97,6 +130,15 @@ function seedValidRuntime(root, runtime) {
   }
   write("node_modules/.prisma/client/query_engine.dll.node");
   write("node_modules/@napi-rs/canvas-win32-x64-msvc/skia.win32-x64-msvc.node");
+  if (process.platform === "win32") {
+    const sharp = `node_modules/@img/sharp-win32-${process.arch}/lib`;
+    for (const file of ["sharp-fixture.node", "libvips-0.dll", "libvips-cpp-0.dll"]) write(`${sharp}/${file}`);
+  }
+  const ripgrep = `node_modules/@vscode/ripgrep-${process.platform}-${process.arch}`;
+  for (const file of ["LICENSE", "package.json", `bin/${process.platform === "win32" ? "rg.exe" : "rg"}`]) {
+    write(`${ripgrep}/${file}`);
+    copyFileSync(join(repositoryRoot, ripgrep, file), join(runtime, ripgrep, file));
+  }
   return runtime;
 }
 
@@ -127,6 +169,18 @@ function packageFixture(root, build) {
   build(runtime);
   return packageDirectory;
 }
+
+test("packaged navigation requires its own worker, compiler and standard library", () => {
+  for (const entry of ["src/lib/project-files/typescript-worker.cjs", "node_modules/typescript/lib/typescript.js",
+    "node_modules/typescript/lib/lib.es5.d.ts"]) {
+    fixture("verify-desktop-package.mjs", (root, run) => {
+      const packageDirectory = packageFixture(root, runtime => rmSync(join(runtime, entry)));
+      const result = run(packageDirectory);
+      assert.notEqual(result.status, 0);
+      assert.match(result.stderr, /TypeScript navigation (worker|dependency) is missing/);
+    });
+  }
+});
 
 test("packaged verification rejects paths that overflow the reserved installation prefix", () => {
   fixture("verify-desktop-package.mjs", (root, run) => {
@@ -165,9 +219,6 @@ test("packaged verification ignores regenerated caches stripped by the packaging
 });
 
 test("packaging drops runtime caches and preserves immutable prerender seeds and metadata", async () => {
-  // Reproduce what the packager does: copy the extra resource into the staging
-  // resources directory, then run the afterCopyExtraResources hook the way
-  // promisifyHooks does, with the completion callback appended last.
   const staging = mkdtempSync(join(tmpdir(), "ria-staging-"));
   try {
     const runtime = seedValidRuntime(staging, join(staging, "source"));
@@ -185,15 +236,7 @@ test("packaging drops runtime caches and preserves immutable prerender seeds and
     cpSync(runtime, join(staging, "resources", ".desktop-runtime"), { recursive: true });
     assert.equal(existsSync(join(staging, "resources", ".desktop-runtime", ".next", "cache", "images")), true);
 
-    await new Promise<void>((resolvePromise, reject) => {
-      const returned: unknown = dropRuntimeCaches(staging, "1.0.0", "win32", "x64", (error) =>
-        error ? reject(error) : resolvePromise(),
-      );
-      // A hook that never calls back hangs the packaging step, so surface it.
-      // The declaration types the hook as returning void; a packaged build may promisify it.
-      const pending = returned as Promise<void> | undefined;
-      if (pending && typeof pending.then === "function") pending.then(resolvePromise, reject);
-    });
+    await dropRuntimeCaches({ buildPath: staging });
 
     assert.equal(existsSync(join(staging, "resources", ".desktop-runtime", ".next", "cache")), false);
     assert.equal(existsSync(join(staging, "resources", ".desktop-runtime", ".next", "server", "route-cache")), false);

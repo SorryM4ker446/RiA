@@ -175,7 +175,9 @@ test("every tool states who can reach it, and the lists follow from that", async
   assert.equal((await listPublicToolCatalog("chat")).find(tool => tool.id === "toolCalling")!.available, true, "it does not depend on a default being set");
   await db.workspacePreference.update({ where: { id: "local" }, data: { settings: { ...(settings.settings as object), chat: { model: null, fallback: null }, library: library.map(model => ({ ...model, supportsTools: false })) } } });
   assert.equal((await listPublicToolCatalog("chat")).find(tool => tool.id === "toolCalling")!.available, false, "no chat model can call tools");
-  assert.equal(templateAllowsTool(["runTerminalCommand"], "editProjectFile"), true);
+  assert.equal(templateAllowsTool(["runTerminalCommand"], "editProjectFile"), false);
+  const legacy = assistantConfigSchema.parse({ name: "Old", instructions: "Use the workspace.", tools: ["runTerminalCommand"] });
+  assert.equal(templateAllowsTool(legacy.tools, "editProjectFile"), true);
   assert.equal(templateAllowsTool(["createTask"], "editProjectFile"), false);
   assert.equal(templateAllowsTool([], "compactContext"), true);
   assert.equal(templateAllowsTool([], "webSearch"), false);

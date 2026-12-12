@@ -13,6 +13,7 @@ import { isToolPart } from "./page-utils";
 import type { RunView } from "@/lib/agent/runs";
 import { executionCalls } from "./execution-calls";
 import { ExecutionToolCall } from "./execution-tool-call";
+import { EditedFiles } from "./edited-files";
 import { getDocumentSources, getLocalFileUses, getRetrievalDiagnostics, getWebSearchSources } from "./message-presentation";
 import { contextReportSchema } from "@/lib/chat/context-report";
 
@@ -29,6 +30,9 @@ export function ExecutionTurnDetails({ message, run, isLatest, loading = false, 
   const sourceCount = webSources.length + documentSources.length + localFiles.length;
   const metadata = message?.metadata as { modelLabel?: string; contextBudget?: unknown } | undefined;
   const contextReport = contextReportSchema.safeParse(metadata?.contextBudget);
+  const hasUnreportedWrites = !waiting && run?.steps.some(step =>
+    (step.toolName === "editProjectFiles" || step.toolName === "organizeProjectFile" || step.toolName === "organizeExternalProjectFile") && !!step.output &&
+    !toolParts.some(part => part.toolCallId === step.toolCallId && part.state === "output-available"));
 
   return <section className="execution-turn-details flex min-w-0 flex-col gap-4" aria-label={t("ui.chat.execution-entries.toolAndSourceDetails")}>
     {calls.length > 0 ? <section className="flex min-w-0 flex-col gap-1" aria-label={t("models.catalog.toolCall")}>
@@ -36,6 +40,7 @@ export function ExecutionTurnDetails({ message, run, isLatest, loading = false, 
       {toolParts.some(part => part.state === "approval-requested") ? <p role="status" className="py-1 text-xs text-muted-foreground">{t("chat.messages.approvalPending")}</p> : null}
       {calls.map(call => <ExecutionToolCall key={call.key} call={call} isLatest={isLatest} waiting={waiting} onReviewApproval={onReviewApproval} />)}
     </section> : null}
+    {hasUnreportedWrites && run?.chatId ? <EditedFiles parts={[]} chatId={run.chatId} runIds={[run.id]} fromRecords /> : null}
     {sourceCount > 0 ? <section className="flex min-w-0 flex-col gap-1" aria-label={t("ui.chat.execution-turn-details.sourcesUsed")}>
       <div className="flex items-center gap-2 text-[11px] font-medium text-muted-foreground">{t("ui.chat.execution-turn-details.sourcesUsed")}<Badge variant="secondary">{sourceCount}</Badge></div>
       {webSources.length > 0 ? <details className="execution-disclosure text-xs">

@@ -60,7 +60,10 @@ export const summaryRecordCharacters = (inputTokens: number) => Math.min(24_000,
  * get them, so the model reads only what it needs and not the whole file again.
  */
 function fileReadExcerpt(result: Record<string, unknown>, room: number): string {
-  const lines = (result.lines as { line?: unknown; text?: unknown }[]).map(item => `${String(item.line)}: ${String(item.text)}`);
+  const lines = (result.lines as { line?: unknown; text?: unknown; startColumn?: number; nextColumn?: number }[]).map(item => {
+    const location = item.startColumn ? `${item.line}:${item.startColumn}` : String(item.line);
+    return `${location}: ${String(item.text)}${item.nextColumn ? ` [continues at column ${item.nextColumn}]` : ""}`;
+  });
   const reference = result.workspaceFolder as { path?: unknown } | undefined;
   const source = typeof reference?.path === "string"
     ? `workspaceFolder=${JSON.stringify(historyTextExcerpt(reference.path, 300))} grantId=${String(result.grantId)} ` : "";
@@ -171,6 +174,9 @@ export function historicalToolText(part: UIMessage["parts"][number], limit = TOO
   } else if (tool === "readProjectFile" && result && Array.isArray(result.lines)) {
     text += `\noutput (excerpt):\n${fileReadExcerpt(result, limit - text.length)}`;
     return historyTextExcerpt(text, limit);
+  } else if (result && ["listProjectDirectory", "searchProjectFiles", "navigateProjectCode", "readProjectFile"].includes(tool) && result.instructions) {
+    const { instructions: _instructions, ...data } = result;
+    add("output", data, 2200);
   } else add("output", output, 2200);
   add("input", "input" in part ? part.input : undefined, 600);
   return historyTextExcerpt(text, limit);

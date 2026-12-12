@@ -6,6 +6,7 @@ import { AnswerSources } from "@/features/chat/answer-sources";
 import { DocumentAttachment } from "@/components/chat/document-attachment";
 import { DocumentDownload } from "@/features/document-processor/document-download";
 import { EditedFiles } from "./edited-files";
+import { ProjectChangeResult } from "./project-change-result";
 import { TaskPlan, shownPlan } from "./task-plan";
 import { Reveal } from "@/components/ui/reveal";
 import { QuestionRecords } from "./question-card";
@@ -22,6 +23,8 @@ import { isDocumentAttachment } from "@/lib/media/limits";
 import { assetIdFromUrl } from "@/lib/media/message-codec";
 import { answerPieces, generatedPictures } from "./generated-pictures";
 import { ChatPicture } from "./answer-picture";
+import { LocalImageSource } from "./local-image-source";
+import { localImageReceiptSchema } from "@/lib/project-files/image-receipt";
 import { ImageViewer, type ViewedImage } from "@/components/media/image-viewer";
 import { Button } from "@/components/ui/button";
 import { Skeleton } from "@/components/ui/skeleton";
@@ -463,6 +466,11 @@ export const MessageRow = memo(function MessageRow({
         </p> : null}
         {!isUser && !isLastAssistantStreaming && canShowSources ? <AnswerSources message={message} onShowAll={() => actions.current?.onShowSources?.(message.id)} /> : null}
         {toolParts.map(part => part.type === "tool-convertDocument" && part.state === "output-available" ? <DocumentDownload key={`download-${part.toolCallId}`} output={part.output} /> : null)}
+        {chatId ? toolParts.flatMap(part => {
+          if ((part.type !== "tool-readProjectFile" && part.type !== "tool-readExternalProjectFile") || part.state !== "output-available") return [];
+          const image = localImageReceiptSchema.safeParse(part.output).data;
+          return image ? [<LocalImageSource key={image.imageId} chatId={chatId} image={image} />] : [];
+        }) : null}
         </div>
         {savedPictures.map(picture => (
           <ChatPicture key={`picture-${picture.callId}`} url={picture.url} alt={t("chat.messages.generatedImage")} testId="generated-picture" open={openPicture}>
@@ -522,6 +530,8 @@ export const MessageRow = memo(function MessageRow({
           );
         })}
         </div>
+        {toolParts.map(part => (part.type === "tool-editProjectFiles" || part.type === "tool-organizeProjectFile" || part.type === "tool-organizeExternalProjectFile") && part.state === "output-available"
+          ? <ProjectChangeResult key={part.toolCallId} output={part.output} /> : null)}
         {!isUser && !pendingHere && !toolParts.some(part => part.state === "approval-requested") ? <EditedFiles parts={toolParts} chatId={chatId} runIds={readRunIds(message.metadata)} /> : null}
         {!isUser ? (
           <footer className="chat-assistant-actions mt-2 flex flex-wrap items-center gap-1" data-has-fold={fold.overflows || undefined} data-chat-copy-ignore>

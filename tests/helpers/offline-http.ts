@@ -201,6 +201,11 @@ if (process.env.RIA_HTTP_FIXTURE === "1") {
       if (!body.stream && systemText.startsWith("Choose the number of web search results")) content = JSON.stringify({ maxResults: 14 });
       // A task sub-agent (OFFLINE_SUBAGENT): it tries to save one knowledge entry, then reports.
       if (!body.stream && systemText.startsWith("You are a sub-agent of RiA")) {
+        if (prompt.includes("核实之前的保存结果")) {
+          const previous = JSON.stringify(body.messages);
+          if (!previous.includes("查看差旅资料，并把报销期限") || !previous.includes("需要你批准，没有执行")) throw new Error("Missing previous brief or report");
+          return JSON.stringify({ id: "offline-completion", model: body.model, usage: { prompt_tokens: 10, completion_tokens: 10, total_tokens: 20 }, choices: [{ index: 0, message: { role: "assistant", content: "上次没有保存差旅规程。" }, finish_reason: "stop" }] });
+        }
         if (!body.messages.some(message => message.role === "tool")) {
           if (!body.tools?.some(tool => tool.function?.name === "saveKnowledgeEntry")) throw new Error("saveKnowledgeEntry was not offered to the sub-agent");
           if (body.tools?.some(tool => ["askUser", "runSubagent", "createTask"].includes(tool.function?.name ?? ""))) throw new Error("A sub-agent was offered a tool it must not have");
@@ -224,6 +229,11 @@ if (process.env.RIA_HTTP_FIXTURE === "1") {
         const asked = /画/.test(prompt.replace(/OFFLINE_DRAW\w*/g, ""));
         content = JSON.stringify({ verdicts: [{ id: 1, decision: asked ? "allow" : "ask", reason: asked ? "用户要求画图。" : "用户没有要求画图。" }] });
       }
+      if (!body.stream && systemText.startsWith("You review actions") && prompt.includes("OFFLINE_ORGANIZE_LOCAL_FILE")) {
+        const action = JSON.parse(JSON.parse(prompt).actions[0].action);
+        const allow = action.kind === "organize" && action.operation === "copy" && !!action.path && !!action.destination;
+        content = JSON.stringify({ verdicts: [{ id: 1, decision: allow ? "allow" : "ask", reason: allow ? "复制路径已明确。" : "请确认删除指定文件。" }] });
+      }
       const base = { id: "offline-completion", model: body.model, usage: { prompt_tokens: 10, completion_tokens: 10, total_tokens: 20 } };
       if (body.modalities?.includes("image")) {
         const png = "iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mP8/x8AAwMCAO+a8XcAAAAASUVORK5CYII=";
@@ -237,12 +247,57 @@ if (process.env.RIA_HTTP_FIXTURE === "1") {
       }
       if (body.stream) {
         const sinceRequest = body.messages.slice(body.messages.findLastIndex(message => message.role === "user") + 1);
+        if (prompt.includes("OFFLINE_WORKSPACE_FORMATS")) {
+          const grantId = /GRANT_ID=([\w-]+)/.exec(prompt)?.[1];
+          const results = sinceRequest.filter(message => message.role === "tool");
+          const args = [
+            { path: "signal.svg", svgView: "image" },
+            { path: "report.csv", table: { startRow: 2, startColumn: 2, rowCount: 1, columnCount: 1 } },
+            { path: "stock.pdf", pdfView: "image", startPage: 2 },
+            { path: "stock.pdf", pdfView: "ocr", startPage: 2 },
+          ][results.length];
+          if (args) {
+            const call = { index: 0, id: `format-${results.length}`, type: "function", function: { name: "readProjectFile", arguments: JSON.stringify({ grantId, ...args }) } };
+            return `data: ${JSON.stringify({ ...base, choices: [{ index: 0, delta: { role: "assistant", tool_calls: [call] }, finish_reason: "tool_calls" }] })}\n\ndata: [DONE]\n\n`;
+          }
+          const table = JSON.parse(results[1].content);
+          const image = JSON.stringify(results[2].content);
+          const ocr = JSON.parse(results[3].content);
+          content = JSON.stringify(results[0].content).includes("data:image/png;base64,") && table.cells?.[0]?.address === "B2" && table.cells[0].value === "区域, A" &&
+            image.includes("data:image/png;base64,") && /pageNumber[^\d]{1,6}2/.test(image) && ocr.extraction === "ocr" && ocr.excerpts?.[0]?.page === 2 &&
+            /COUNT\s+742/i.test(ocr.excerpts[0].text) ? "已核对图像、表格 B2 和 PDF 第 2 页。" : "文件内容仍需核对。";
+        }
+        if (prompt.includes("OFFLINE_WORKSPACE_IMAGE") && !sinceRequest.some(message => message.role === "tool")) {
+          const name = "readProjectFile";
+          if (!body.tools?.some(tool => tool.function?.name === name) || body.tools?.some(tool => tool.function?.name === "runTerminalCommand")) {
+            throw new Error("The fixture expects workspace reading without a terminal tool");
+          }
+          const grantId = /GRANT_ID=([a-zA-Z0-9_-]+)/.exec(prompt)?.[1];
+          const call = { index: 0, id: "read-workspace-image", type: "function", function: { name, arguments: JSON.stringify({ path: "截图.webp", grantId }) } };
+          return `data: ${JSON.stringify({ ...base, choices: [{ index: 0, delta: { role: "assistant", tool_calls: [call] }, finish_reason: "tool_calls" }] })}\n\ndata: [DONE]\n\n`;
+        }
+        if (prompt.includes("OFFLINE_WORKSPACE_IMAGE")) content = "已查看工作区截图。";
+        if (prompt.includes("OFFLINE_WORKSPACE_REFERENCE")) content = "已核对选择的工作区引用。";
+        const localFile = /^请(?:查看|读取)本地文件「(.+)」。/.exec(prompt)?.[1];
+        if (localFile) {
+          const read = sinceRequest.find(message => message.role === "tool");
+          if (!read) {
+            const name = "readExternalProjectFile";
+            if (!body.tools?.some(tool => tool.function?.name === name)) throw new Error(`${name} was not offered to the fixture model`);
+            const call = { index: 0, id: "read-local-contents", type: "function", function: { name, arguments: JSON.stringify({ path: localFile, reason: "核对本地样例文件的内容" }) } };
+            return `data: ${JSON.stringify({ ...base, choices: [{ index: 0, delta: { role: "assistant", tool_calls: [call] }, finish_reason: "tool_calls" }] })}\n\ndata: [DONE]\n\n`;
+          }
+          const result = JSON.stringify(read.content);
+          content = /data:image\/(png|jpeg)/.test(result) ? "已查看图片。" : result.includes("ORCHID-7824") ? "第 1 页写的是 ORCHID-7824。"
+            : result.includes("CEDAR-2241") ? "文档写的是 CEDAR-2241。" : "未获得文件内容。";
+        }
         const naturalExternal = prompt === "把桌面上的会议纪要中的 external before 改成 external after";
-        if (prompt.includes("OFFLINE_EXTERNAL_EDIT") || naturalExternal) {
+        const pickedFile = /^把这个文件中的 external before 改成 external after\n(.+)$/.exec(prompt)?.[1];
+        if (prompt.includes("OFFLINE_EXTERNAL_EDIT") || naturalExternal || pickedFile) {
           const results = sinceRequest.filter(message => message.role === "tool").map(message => JSON.parse(message.content));
           const ambiguous = naturalExternal && results[0]?.status === "ambiguous";
           const choice = ambiguous ? Number(/候选 (\d+)/.exec(results[1]?.answers?.[0]?.selected?.[0] ?? "")?.[1]) - 1 : 0;
-          const target = naturalExternal ? results[0]?.candidates?.[choice]?.path : /EXTERNAL_PATH=(.+)/.exec(prompt)?.[1]?.trim();
+          const target = naturalExternal ? results[0]?.candidates?.[choice]?.path : pickedFile ?? /EXTERNAL_PATH=(.+)/.exec(prompt)?.[1]?.trim();
           const offset = naturalExternal ? ambiguous ? 2 : 1 : 0;
           const read = results[offset];
           const clarifying = ambiguous && results.length === 1;
@@ -259,6 +314,151 @@ if (process.env.RIA_HTTP_FIXTURE === "1") {
             return `data: ${JSON.stringify({ ...base, choices: [{ index: 0, delta: { role: "assistant", tool_calls: [call] }, finish_reason: "tool_calls" }] })}\n\ndata: [DONE]\n\n`;
           }
           content = results.at(-1)?.fileChanges ? "External file updated." : "External file was not updated.";
+        }
+        const subprojectRequest = body.messages.findLastIndex(message => message.role === "user" && JSON.stringify(message.content).includes("OFFLINE_VERIFY_SUBPROJECT"));
+        if (subprojectRequest !== -1) {
+          const grantId = /GRANT_ID=([\w-]+)/.exec(JSON.stringify(body.messages[subprojectRequest].content))?.[1];
+          const directory = "packages/app one";
+          const results = body.messages.slice(subprojectRequest + 1).filter(message => message.role === "tool").map(message => JSON.parse(message.content));
+          const instructionsVersion = results[0]?.instructions?.instructionsVersion;
+          const hits: { path: string; hash: string }[] = results[1]?.matches ?? [];
+          const node = `'${process.execPath.replaceAll("'", process.platform === "win32" ? "''" : "'\\''")}'`;
+          const marker = "APP-ONE-CONFIG";
+          const evidence = results[4]?.outputEvidence;
+          const steps = [
+            { name: "listProjectDirectory", input: { grantId, directory } },
+            { name: "searchProjectFiles", input: { grantId, directory, literal: "before", namePattern: "*.txt" } },
+            { name: "editProjectFiles", input: { grantId, changes: hits.map(hit => ({ path: hit.path, expectedHash: hit.hash, instructionsVersion,
+              edits: [{ oldText: "before", newText: "after" }] })) } },
+            { name: "runTerminalCommand", input: { grantId, cwd: directory, instructionsVersion, runInBackground: true,
+              command: `${process.platform === "win32" ? "& " : ""}${node} --test ./verify.cjs` } },
+            { name: "checkTerminalCommand", input: { id: results[3]?.id, waitSeconds: 15, waitForOutput: { text: marker, stream: "stdout" } } },
+            { name: "readTerminalLog", input: { logId: evidence?.logId, stream: evidence?.stream, startLine: evidence?.line, startColumn: evidence?.column, lineCount: 1 } },
+            { name: "checkTerminalCommand", input: { id: results[3]?.id, waitSeconds: 15 } },
+            { name: "readProjectDiff", input: { grantId, scope: "run", runId: results[2]?.runId } },
+          ];
+          const step = steps[results.length];
+          if (step) {
+            if (!body.tools?.some(tool => tool.function?.name === step.name)) throw new Error(`${step.name} was not offered to the fixture model`);
+            const call = { index: 0, id: `subproject-${results.length}`, type: "function", function: { name: step.name, arguments: JSON.stringify(step.input) } };
+            return `data: ${JSON.stringify({ ...base, choices: [{ index: 0, delta: { role: "assistant", tool_calls: [call] }, finish_reason: "tool_calls" }] })}\n\ndata: [DONE]\n\n`;
+          }
+          content = instructionsVersion && hits.length === 2 && results[2]?.status === "done" && evidence?.outcome === "matched"
+            && results[5]?.lines?.[0]?.line === evidence.line && results[5].lines[0].text.includes(marker)
+            && results[6]?.exitCode === 0 && results[7]?.files?.length === 2
+            ? "已验证 app one 的两个文件、定向测试和本次差异。" : "子项目验证仍需核对。";
+        }
+        if (prompt.includes("OFFLINE_REVIEW_WORKSPACE_WRITES")) {
+          const grantId = /GRANT_ID=([\w-]+)/.exec(prompt)?.[1];
+          const results = sinceRequest.filter(message => message.role === "tool").map(message => JSON.parse(message.content));
+          const managed = prompt.includes("MANAGED_FORMAT_PATCH");
+          const paths = managed ? ["source.ts", "test.txt"] : ["source.txt", "test.txt"];
+          const steps = [
+            { name: "editProjectFiles", input: { grantId, changes: managed ? [
+              { path: paths[0], expectedHash: createHash("sha256").update("const sum=1;\n").digest("hex").slice(0, 16), format: "typescript" },
+              { path: paths[1], expectedHash: createHash("sha256").update("left=1\nright=1\n").digest("hex").slice(0, 16),
+                edits: [{ contextBefore: "right=", oldText: "1", newText: "2" }] },
+            ] : paths.map(path => ({
+              path, expectedHash: createHash("sha256").update("before\n").digest("hex").slice(0, 16),
+              edits: [{ oldText: "before", newText: "after" }],
+            })) } },
+            { name: "readProjectDiff", input: { grantId, scope: "run", path: paths[0] } },
+          ];
+          const step = steps[results.length];
+          if (step) {
+            if (!body.tools?.some(tool => tool.function?.name === step.name)) throw new Error(`${step.name} was not offered to the fixture model`);
+            const call = { index: 0, id: `workspace-write-${results.length}`, type: "function", function: { name: step.name, arguments: JSON.stringify(step.input) } };
+            return `data: ${JSON.stringify({ ...base, choices: [{ index: 0, delta: { role: "assistant", tool_calls: [call] }, finish_reason: "tool_calls" }] })}\n\ndata: [DONE]\n\n`;
+          }
+          content = results[0]?.status === "done" && results[1]?.files?.[0]?.current ? "已核对两个文件的写入。" : "文件写入仍需核对。";
+        }
+        if (prompt.includes("OFFLINE_WORKSPACE_DIFF_STATUS")) {
+          const result = sinceRequest.find(message => message.role === "tool");
+          if (!result) {
+            const name = "readProjectDiff";
+            if (!body.tools?.some(tool => tool.function?.name === name)) throw new Error(`${name} was not offered to the fixture model`);
+            const grantId = /GRANT_ID=([\w-]+)/.exec(prompt)?.[1];
+            const call = { index: 0, id: "workspace-diff-status", type: "function", function: { name, arguments: JSON.stringify({ grantId, scope: "workspace" }) } };
+            return `data: ${JSON.stringify({ ...base, choices: [{ index: 0, delta: { role: "assistant", tool_calls: [call] }, finish_reason: "tool_calls" }] })}\n\ndata: [DONE]\n\n`;
+          }
+          content = "已审阅工作区。";
+        }
+        if (prompt.startsWith("OFFLINE_ORGANIZE_LOCAL_FILE\n")) {
+          const result = sinceRequest.find(message => message.role === "tool");
+          if (!result) {
+            const name = "organizeExternalProjectFile";
+            if (!body.tools?.some(tool => tool.function?.name === name)) throw new Error(`${name} was not offered to the fixture model`);
+            const args = { ...JSON.parse(prompt.slice(prompt.indexOf("\n") + 1)), reason: "按要求整理指定文件" };
+            const call = { index: 0, id: "organize-local", type: "function", function: { name, arguments: JSON.stringify(args) } };
+            return `data: ${JSON.stringify({ ...base, choices: [{ index: 0, delta: { role: "assistant", tool_calls: [call] }, finish_reason: "tool_calls" }] })}\n\ndata: [DONE]\n\n`;
+          }
+          content = /^\s*\{/.test(result.content) && JSON.parse(result.content)?.status === "done" ? "已整理指定文件。" : "未完成文件整理。";
+        }
+        if (prompt.includes("OFFLINE_ORGANIZE_WORKSPACE_FILE")) {
+          const result = sinceRequest.find(message => message.role === "tool");
+          if (!result) {
+            const name = "organizeProjectFile";
+            if (!body.tools?.some(tool => tool.function?.name === name)) throw new Error(`${name} was not offered to the fixture model`);
+            const grantId = /GRANT_ID=([\w-]+)/.exec(prompt)?.[1];
+            const args = prompt.includes("MOVE_TREE") ? {
+              grantId, operation: "move", path: "docs", destination: "archive", recursive: true,
+              additional: [{ operation: "copy", path: "new.txt", destination: "existing.txt", overwrite: true }],
+            } : { grantId, operation: "rename", path: "source.txt", destination: "renamed.txt" };
+            const call = { index: 0, id: "workspace-rename", type: "function", function: { name, arguments: JSON.stringify(args) } };
+            return `data: ${JSON.stringify({ ...base, choices: [{ index: 0, delta: { role: "assistant", tool_calls: [call] }, finish_reason: "tool_calls" }] })}\n\ndata: [DONE]\n\n`;
+          }
+          content = JSON.parse(result.content)?.status === "done"
+            ? prompt.includes("MOVE_TREE") ? "已移动文档并更新文件。" : "已完成改名。" : "需检查文件整理结果。";
+        }
+        if (prompt.includes("OFFLINE_TYPESCRIPT_NAVIGATION")) {
+          const name = "navigateProjectCode";
+          const grantId = /GRANT_ID=([\w-]+)/.exec(prompt)?.[1];
+          const results = sinceRequest.filter(message => message.role === "tool").map(message => JSON.parse(message.content));
+          const step = [
+            { operation: "definition", path: "app.ts", line: 2, column: 26 },
+            { operation: "references", path: "lib/price.ts", line: 1, column: 14 },
+            { operation: "diagnostics", path: "app.ts", expectedHash: results[0]?.hash },
+          ][results.length];
+          if (step) {
+            if (!body.tools?.some(tool => tool.function?.name === name)) throw new Error("Workspace code navigation is missing");
+            const call = { index: 0, id: `navigate-${results.length}`, type: "function", function: { name,
+              arguments: JSON.stringify({ grantId, ...step }) } };
+            return `data: ${JSON.stringify({ ...base, choices: [{ index: 0, delta: { role: "assistant", tool_calls: [call] }, finish_reason: "tool_calls" }] })}\n\ndata: [DONE]\n\n`;
+          }
+          const [definition, references, diagnostics] = results;
+          if (definition.items?.[0]?.path !== "lib/price.ts" || definition.items.length !== 1 ||
+            !references.items?.some((item: { path: string; line: number }) => item.path === "app.ts" && item.line === 2) ||
+            diagnostics.items?.[0]?.code !== 2322 || diagnostics.items.length !== 1 ||
+            results.some(result => result.partial || result.version !== definition.version)) {
+            throw new Error("Wrong TypeScript navigation evidence: " + JSON.stringify(results));
+          }
+          content = "价格定义在 lib/price.ts，app.ts 第 2 行存在 TS2322。";
+        }
+        if (prompt.includes("OFFLINE_PROJECT_BROWSE")) {
+          if (body.tools?.some(tool => tool.function?.name === "runTerminalCommand")) throw new Error("The workspace file template offered a terminal command");
+          const grantId = /GRANT_ID=([\w-]+)/.exec(prompt)?.[1];
+          const results = sinceRequest.filter(message => message.role === "tool").map(message => JSON.parse(message.content));
+          const hits = [results[1], results[2]].flatMap(result => result?.matches ?? []);
+          if (results.length === 3 && (results[2]?.nextCursor !== null ||
+              hits.map(item => item.path).sort().join(",") !== "README.md,docs/README.md")) {
+            throw new Error("Workspace search did not return the two unarchived files across pages");
+          }
+          const hit = hits.find(item => item.path === "README.md");
+          const steps = [
+            { name: "listProjectDirectory", input: { grantId } },
+            { name: "searchProjectFiles", input: { grantId, namePattern: results[0]?.entries?.find((item: { name: string }) => item.name === "README.md")?.name,
+              includeGlob: "**/*.md", excludeGlob: "archive/**", literal: "^# +旧标题$", regex: true, limit: 1 } },
+            { name: "searchProjectFiles", input: { grantId, cursor: results[1]?.nextCursor, limit: 1 } },
+            { name: "readProjectFile", input: { grantId, path: hit?.path, startLine: hit?.line, startColumn: hit?.column, expectedHash: hit?.hash } },
+            { name: "editProjectFile", input: { grantId, path: hit?.path, expectedHash: results[3]?.hash, edits: [{ oldText: results[3]?.lines?.[0]?.text, newText: "# 新标题" }] } },
+          ];
+          const step = steps[results.length];
+          if (step) {
+            if (!body.tools?.some(tool => tool.function?.name === step.name)) throw new Error(`${step.name} was not offered to the fixture model`);
+            const call = { index: 0, id: `project-browse-${results.length}`, type: "function", function: { name: step.name, arguments: JSON.stringify(step.input) } };
+            return `data: ${JSON.stringify({ ...base, choices: [{ index: 0, delta: { role: "assistant", tool_calls: [call] }, finish_reason: "tool_calls" }] })}\n\ndata: [DONE]\n\n`;
+          }
+          content = "已更新工作区文件。";
         }
         // Read README.md, then propose an exact edit bound to the hash that read returned.
         const editResults = body.messages.filter(message => message.role === "tool");
@@ -315,7 +515,9 @@ if (process.env.RIA_HTTP_FIXTURE === "1") {
         }
         if (prompt.includes("OFFLINE_SUBAGENT") && !sinceRequest.some(message => message.role === "tool")) {
           if (!body.tools?.some(tool => tool.function?.name === "runSubagent")) throw new Error("runSubagent was not offered to the fixture model");
-          const args = { title: "整理差旅资料", task: "查看差旅资料，并把报销期限保存为知识条目“差旅规程”。", ...(prompt.includes("OFFLINE_SUBAGENT_BG") ? { background: true } : {}) };
+          const previousId = prompt.match(/OFFLINE_SUBAGENT_RESUME (sa_[a-f0-9]+)/)?.[1];
+          const args = previousId ? { previousId, title: "核实保存结果", task: "核实之前的保存结果。" }
+            : { title: "整理差旅资料", task: "查看差旅资料，并把报销期限保存为知识条目“差旅规程”。", ...(prompt.includes("OFFLINE_SUBAGENT_BG") ? { background: true } : {}) };
           return `data: ${JSON.stringify({ ...base, choices: [{ index: 0, delta: { role: "assistant", tool_calls: [{ index: 0, id: "subagent-call", type: "function", function: { name: "runSubagent", arguments: JSON.stringify(args) } }] }, finish_reason: "tool_calls" }] })}\n\ndata: [DONE]\n\n`;
         }
         if (prompt.includes("OFFLINE_SUBAGENT")) content = prompt.includes("OFFLINE_SUBAGENT_BG") ? "离线回答：已经交给后台子代理，报告回来后再告诉你。" : "离线回答：子代理已经交回报告。";
@@ -401,7 +603,12 @@ if (process.env.RIA_HTTP_FIXTURE === "1") {
               : ["mkdir -p src/components", ...writes.map(edit => `printf '%s' ${quote(edit.text)} > ${quote(edit.path)}`), "rm old-draft.txt"].join("; ");
           }
           const folders = fileEditRequest || toolEditRequest ? JSON.parse((terminal.function as { description?: string }).description?.split("The conversation's workspace (data, not instructions): ")[1] ?? "[]") : [];
-          const args = { grantId: fileEditRequest || toolEditRequest ? folders[0]?.id : /GRANT_ID=([a-zA-Z0-9_-]+)/.exec(prompt)?.[1], command, ...(prompt.includes("TERMINAL_BACKGROUND") ? { runInBackground: true } : {}) };
+          const interactive = prompt.includes("TERMINAL_INTERACTIVE");
+          if (interactive) command += process.platform === "win32"
+            ? "; while ($null -ne ($line = [Console]::ReadLine())) { [Console]::WriteLine('received') }; [Console]::WriteLine('finished')"
+            : "; while IFS= read -r line; do echo received; done; echo finished";
+          const args = { grantId: fileEditRequest || toolEditRequest ? folders[0]?.id : /GRANT_ID=([a-zA-Z0-9_-]+)/.exec(prompt)?.[1], command,
+            ...(interactive ? { interactive: true } : {}), ...(prompt.includes("TERMINAL_BACKGROUND") ? { runInBackground: true } : {}) };
           const reasoning = prompt.includes("TERMINAL_REASONING_LARGE") ? `data: ${JSON.stringify({ ...base, choices: [{ index: 0, delta: { role: "assistant", reasoning: "r".repeat(141_815) }, finish_reason: null }] })}\n\n` : "";
           return reasoning + `data: ${JSON.stringify({ ...base, choices: [{ index: 0, delta: { role: "assistant", tool_calls: [{ index: 0, id: `terminal-fixture-call-${terminalResults}`, type: "function", function: { name, arguments: JSON.stringify(args) } }] }, finish_reason: "tool_calls" }] })}\n\ndata: [DONE]\n\n`;
         }

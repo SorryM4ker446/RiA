@@ -1,4 +1,5 @@
 import { InvalidToolInputError, NoSuchToolError } from "ai";
+import { TypeValidationError } from "@ai-sdk/provider";
 import { t, tf } from "@/lib/locale";
 import { ApiError } from "@/lib/server/api-error";
 import { describeProviderStatus, providerStatusOf } from "@/lib/models/provider-errors";
@@ -40,7 +41,8 @@ function inputProblems(error: unknown) {
 export function describeTurnFailure(error: unknown, providerName?: string): ApiError {
   if (error instanceof ApiError) return error;
   if (InvalidToolInputError.isInstance(error)) {
-    if (error.cause instanceof ApiError) return error.cause;
+    const cause = TypeValidationError.isInstance(error.cause) ? error.cause.cause : error.cause;
+    if (cause instanceof ApiError) return cause;
     const problems = inputProblems(error);
     return new ApiError({ code: "VALIDATION_ERROR", message: problems ? tf("chat.toolFailure.invalidInputDetail", { detail: problems }) : t("chat.toolFailure.invalidInput") });
   }

@@ -6,7 +6,7 @@ import { ApiError, createApiErrorResponse, normalizeApiError } from "@/lib/serve
 import { readJsonBody } from "@/lib/server/request-body";
 import { enforceRateLimit } from "@/lib/server/rate-limit";
 import { getChat } from "@/lib/chat/store";
-import { applyRedo, applyUndo, previewRedo, previewUndo, undoStates } from "@/lib/checkpoints/undo";
+import { applyRedo, applyUndo, editHunkInput, editHunks, previewRedo, previewUndo, undoStates } from "@/lib/checkpoints/undo";
 import { t } from "@/lib/locale";
 
 const undoSchema = z.strictObject({
@@ -15,7 +15,7 @@ const undoSchema = z.strictObject({
   action: z.enum(["status", "preview", "undo", "redo-preview", "redo"]),
   // Only these files; every file the runs changed when absent.
   files: z.array(z.strictObject({ grantId: z.string().min(1).max(200), path: z.string().min(1).max(4000) })).min(1).max(10_000).optional(),
-});
+}).or(editHunkInput);
 
 type Params = { params: Promise<{ id: string }> };
 
@@ -33,6 +33,11 @@ async function POSTHandler(req: NextRequest, context: Params) {
     if (!await getChat(id)) throw new ApiError({ code: "NOT_FOUND", message: t("server.conversation.notFound") });
     const parsed = undoSchema.safeParse(await readJsonBody(req, 4 * 1024 * 1024));
     if (!parsed.success) throw new ApiError({ code: "VALIDATION_ERROR", message: t("server.undo.invalid"), details: parsed.error.flatten() });
+    if ("grantId" in parsed.data) {
+      enforceRateLimit("fileUndo");
+      const data = await editHunks(id, parsed.data, req.signal);
+      return Response.json({ data }, { headers: { "Cache-Control": "no-store" } });
+    }
     const runIds = [...new Set(parsed.data.runIds)];
     const selection = parsed.data.files;
     const action = parsed.data.action;

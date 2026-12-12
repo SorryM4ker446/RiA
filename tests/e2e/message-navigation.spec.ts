@@ -193,7 +193,9 @@ test("switching conversations removes old locations during loading and ignores a
   });
   try {
     await page.goto("/chat"); await expect(mark(page, "a-2")).toBeVisible();
-    await page.getByRole("navigation", { name: "当前对话定位" }).getByRole("button", { name: "加载更早的定位", exact: true }).click(); await started;
+    const nav = page.getByRole("navigation", { name: "当前对话定位" });
+    await expect(nav.getByRole("button", { name: "加载更早的定位", exact: true })).toHaveCount(0);
+    await page.getByRole("button", { name: "加载更早消息", exact: true }).click(); await started;
     await openRecentConversations(page); await page.getByRole("button", { name: /^另一段对话/ }).click();
     await expect(mark(page, "b-2")).toBeVisible(); await expect(mark(page, "a-0")).toHaveCount(0);
     const response = page.waitForResponse(/messages\?cursor=/); release(); await (await response).finished();

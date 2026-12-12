@@ -83,9 +83,16 @@ test("conversations sort into pinned, scheduled tasks and the rest, and say whic
   await expect(row("普通会话").locator(".sidebar-chat-dot")).not.toHaveAttribute("data-state", /.+/);
 
   // A section folds away, and stays folded the next time the app opens.
+  const pinnedHeader = sidebar.getByRole("button", { name: "置顶", exact: true });
+  await pinnedHeader.click();
+  await expect(pinnedHeader).toHaveAttribute("aria-expanded", "false");
+  await expect(pinnedHeader.locator("svg")).toHaveCount(0);
+  await pinnedHeader.click();
+  await expect(pinnedHeader).toHaveAttribute("aria-expanded", "true");
   const header = sidebar.getByRole("button", { name: "定时任务", exact: true });
   await header.click();
   await expect(header).toHaveAttribute("aria-expanded", "false");
+  await expect(header.locator("svg")).toHaveCount(0);
   await expect(row("每日简报")).toHaveCount(0);
   // It eases shut rather than vanishing, and nothing in it can be reached while shut.
   const fold = section("定时任务").locator(".sidebar-chat-fold");
@@ -158,6 +165,7 @@ test("project headers only fold while opening a loaded conversation keeps the si
     const header = sidebar.locator(".sidebar-project-header");
     const create = sidebar.getByRole("button", { name: "在 样例项目 中新建会话", exact: true });
     await expect(project).toHaveAttribute("aria-expanded", "false");
+    await expect(project.locator(".sidebar-project-chevron")).toBeVisible();
     await expect(header).toHaveCSS("background-color", "rgba(0, 0, 0, 0)");
     const ordinary = sidebar.getByRole("region", { name: "会话", exact: true });
     const start = await ordinary.boundingBox();
@@ -291,6 +299,62 @@ test("group lists stop at their edges while the sidebar gutter scrolls the full 
   await expect(pinnedHeading).not.toBeInViewport();
   await expect(newChat).toBeInViewport();
   expect(await home.boundingBox()).toEqual(navPosition);
+});
+
+for (const count of [8, 9]) test(`a clipped group of ${count} conversations reaches its last row without scrolling the sidebar`, async ({ page }) => {
+  await page.setViewportSize({ width: 1100, height: 650 });
+  await page.emulateMedia({ reducedMotion: "reduce" });
+  await panels(page);
+  const chats = Array.from({ length: count }, (_, index) => summary(`chat-${index}`, `会话记录 ${index}`));
+  const projectChats = Array.from({ length: 2 }, (_, index) => summary(`project-${index}`, `项目记录 ${index}`, { workspaceGrantId: "project" }));
+  await service(page, [...chats, ...projectChats]);
+  await page.route(/\/api\/conversations(?:\?.*)?$/, route => {
+    const project = new URL(route.request().url()).searchParams.get("group") === "project";
+    return route.fulfill({ json: { data: project ? projectChats : chats, pageInfo: { nextCursor: null }, workspaces: [
+      { id: "project", label: "样例项目", realPath: "D:/Project", hasActiveConversations: true },
+    ] } });
+  });
+
+  await page.goto("/chat");
+  const sidebar = await openRecentConversations(page);
+  await sidebar.getByRole("button", { name: "样例项目", exact: true }).click();
+  await expect(sidebar.getByRole("button", { name: "项目记录 0", exact: true })).toBeInViewport();
+  const outer = sidebar.locator(".sidebar-chats-scroll");
+  const list = sidebar.getByRole("region", { name: "会话", exact: true }).locator(".sidebar-chat-group-scroll");
+  const last = list.getByRole("button", { name: "会话记录 0", exact: true });
+  const position = () => list.evaluate(node => {
+    const outer = node.closest(".sidebar-chats-scroll")!;
+    return { inner: node.scrollTop, remaining: node.scrollHeight - node.clientHeight - node.scrollTop, outer: outer.scrollTop };
+  });
+  await expect(list).toHaveAttribute("data-edges", "bottom");
+  const bounds = (await outer.boundingBox())!;
+  const groupBounds = (await list.boundingBox())!;
+  // Move the pointer without Playwright scrolling the clipped group into view.
+  await page.mouse.move(groupBounds.x + groupBounds.width / 2, Math.max(bounds.y, groupBounds.y) + 20);
+  const before = await position();
+  // The expanded project makes the viewport shorter than its eight-row slot,
+  // even for a group that would otherwise have no overflow.
+  expect(before.remaining).toBeGreaterThan((count - 8) * 29);
+  await page.mouse.wheel(0, before.remaining - 12);
+  await expect(last).toBeInViewport();
+  await expect(last).not.toBeInViewport({ ratio: 1 });
+
+  // The last part of the last row is still reachable in this group.
+  await page.mouse.wheel(0, 240);
+  await expect(last).toBeInViewport({ ratio: 1 });
+  await expect.poll(position).toMatchObject({ remaining: 0, outer: before.outer });
+  await page.mouse.wheel(0, 240);
+  await page.evaluate(() => new Promise(resolve => requestAnimationFrame(() => requestAnimationFrame(resolve))));
+  expect((await position()).outer).toBe(before.outer);
+
+  // Scrolling the gutter moves the project and conversation groups as units.
+  await page.mouse.wheel(0, -2_000);
+  await expect.poll(async () => (await position()).inner).toBe(0);
+  await page.mouse.move(bounds.x + bounds.width - 5, bounds.y + bounds.height / 2);
+  await page.mouse.wheel(0, 2_000);
+  await expect.poll(async () => (await position()).outer).toBeGreaterThan(before.outer);
+  expect((await position()).inner).toBe(0);
+  await expect(sidebar.getByRole("link", { name: "管理全部会话" })).toBeInViewport();
 });
 
 test("the conversation answering in this window shows it, and stops when the answer ends", async ({ page }) => {

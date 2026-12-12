@@ -85,6 +85,27 @@ file changes from terminal results and exact edits.
 `POST /api/conversations/:id/undo` reads checkpoint status and previews or applies
 undo or redo for eligible records, for all or chosen files.
 New undos apply to writes recorded by the file tools.
+`POST /api/conversations/:id/terminal-recovery` accepts `{ runIds, grantId, path, action: "preview" }`
+for an observed file in the conversation's current workspace. A ready preview
+returns a version, the restore source and selectable text hunks. Confirm with
+the same file and run identifiers, `action: "apply"`, the returned `version`
+and a nonempty array of unique `hunkIds`. The server computes the replacement
+from the checked versions. It accepts no client-supplied patch text.
+Text files up to 2 MiB per side can contain both LF and CRLF. Only a recorded
+`deleted` observation can offer recreation as a single hunk while the path is
+still absent and its parent is valid. Applying it writes the exact source
+bytes with new-file permissions.
+
+Preview, apply, undo and redo can return
+`history: { action: "undo" | "redo", token: string, recreate: boolean }`.
+Send the same `runIds`, `grantId` and `path` with the returned `action` and
+`token`. Success returns `undone` or `redone`. Use the latest history for
+the next action. A `changed` result invalidates the previous selection or
+token. Request a fresh preview. If history cannot be saved, the change is
+rolled back and the result is `not-kept`. Checkpoints with source
+`terminal-recovery` are separate from reply undo and redo. Only the latest
+recovery for each conversation, run, grant and path is eligible.
+See [restoring selected changes](terminal-tools.md#restoring-selected-changes-after-a-terminal-command).
 `GET`/`PUT /api/checkpoint-preferences` reads and sets the undo storage limit
 ([Undoing a reply's file changes](terminal-tools.md#undoing-a-replys-file-changes)).
 `POST /api/terminal/files/resolve` accepts `{ grantId, path }` and resolves an

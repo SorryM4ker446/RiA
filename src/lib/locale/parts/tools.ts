@@ -13,9 +13,23 @@
  * reorder the surrounding words.
  */
 export const toolsMessages = {
+  "tools.listProjectDirectory.name": "浏览项目目录",
+  "tools.listProjectDirectory.description": "分页列出已授权工作区中的一层目录。",
+  "tools.navigateProjectCode.name": "TypeScript 代码导航",
+  "tools.navigateProjectCode.description": "在工作区查找 TypeScript 符号的定义、引用或查看文件诊断。",
+  "tools.searchProjectFiles.name": "搜索项目文件",
+  "tools.searchProjectFiles.description": "按路径、文件名、类型、文本或正则表达式搜索工作区。",
+  "tools.readProjectDiff.name": "审阅工作区差异",
+  "tools.readProjectDiff.description": "查看工作区 Git 状态或本次执行已记录的文件写入。",
+  "tools.editProjectFiles.name": "编辑多个项目文件",
+  "tools.editProjectFiles.description": "一起审阅相关文件的差异，并按文件记录执行结果。",
+  "tools.organizeExternalProjectFile.name": "整理本地文件",
+  "tools.organizeExternalProjectFile.description": "按会话命令审批规则新建、复制、改名、移动或可恢复删除一个本地文件。",
+  "tools.organizeProjectFile.name": "整理项目文件",
+  "tools.organizeProjectFile.description": "按会话审批规则批量整理工作区文件和目录，支持复制、移动、改名、删除和显式覆盖文件。",
   "tools.findExternalProjectFiles.description": "按用户描述的名称在常用本机目录中定位文件。",
-  "tools.readExternalProjectFile.description": "请求读取一个指定的工作区外文本文件。",
-  "tools.editExternalProjectFile.description": "对一个工作区外的文本文件展示差异，并在批准后写入。",
+  "tools.readExternalProjectFile.description": "读取指定的本地文本、图片或文档，内容将发送给当前模型。",
+  "tools.editExternalProjectFile.description": "按会话编辑规则修改指定的本地文本文件。",
   // --- shared ------------------------------------------------------------
   "tools.toolCalling.displayName": "工具调用",
   "tools.toolCalling.description": "模型自己判断该用哪个工具，用完带着结果继续回答。",

@@ -35,6 +35,10 @@ async function prune(now: number) {
   // Content git gives back needs no copy.
   const rows = await db.fileCheckpoint.findMany({ where: { undoneAt: null, restorable: true, beforeHash: { not: null }, beforeGitOid: null }, select: { beforeHash: true, createdAt: true } });
   for (const row of rows) neededAt.set(row.beforeHash!, Math.max(neededAt.get(row.beforeHash!) ?? 0, row.createdAt.getTime()));
+  const endpoints = await db.fileCheckpoint.findMany({ where: { source: { in: ["edit", "external-edit"] }, kind: "modified",
+    undoneAt: null, restorable: true, afterHash: { not: null }, beforeBytes: { lte: CHECKPOINT_LIMITS.hunkBytes },
+    afterBytes: { lte: CHECKPOINT_LIMITS.hunkBytes } }, select: { afterHash: true, createdAt: true } });
+  for (const row of endpoints) neededAt.set(row.afterHash!, Math.max(neededAt.get(row.afterHash!) ?? 0, row.createdAt.getTime()));
   // An undone change keeps what the undo replaced, so it can be redone.
   const undone = await db.fileCheckpoint.findMany({ where: { undoneAt: { not: null }, afterHash: { not: null } }, select: { afterHash: true, undoneAt: true } });
   for (const row of undone) neededAt.set(row.afterHash!, Math.max(neededAt.get(row.afterHash!) ?? 0, row.undoneAt!.getTime()));

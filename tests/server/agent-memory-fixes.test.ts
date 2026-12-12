@@ -172,6 +172,33 @@ test("a run left behind by an earlier process is still reconciled as interrupted
   assert.equal((await db.agentStep.findUnique({ where: { id: step.id } })).state, "cancelled");
 });
 
+test("a submission saved after preflight still identifies its interrupted run on the next turn", async t => {
+  const chat = await db.chat.create({ data: { title: "Deferred request" } });
+  const now = Date.now() - 3_600_000;
+  t.mock.timers.enable({ apis: ["Date"], now });
+  const request = {
+    body: {}, messages: [], requestedChatId: chat.id, isApprovalResume: false,
+    latestUserMessage: { id: "first", files: [], text: "Update the project" },
+  } as unknown as ChatRequest;
+  const pending = await prepareChatPersistence(request, { deferSubmission: true });
+  assert.equal(await db.message.count({ where: { chatId: chat.id } }), 0);
+  const run = await db.agentRun.create({ data: { chatId: chat.id, goal: "Update the project", startedAt: new Date(now + 100) } });
+  t.mock.timers.tick(200);
+  await pending.commitSubmission!();
+  t.mock.timers.reset();
+  await recordStep({ runId: run.id, position: 1, kind: "tool", toolName: "editProjectFiles", state: "running",
+    input: { grantId: "folder", binding: "private-binding" },
+    output: { grantId: "folder", status: "partial", items: [
+      { path: "one.ts", outcome: "written" }, { path: "two.ts", outcome: "needs-check", detail: "private-detail" },
+      { path: "three.ts", outcome: "not-run" },
+    ] } });
+  const evidence = await readRestartEvidence(chat.id, "next", "folder", []);
+  assert.ok(evidence);
+  assert.match(evidence.text, /editProjectFiles.*partial.*written.*one\.ts.*needs-check.*two\.ts.*not-run.*three\.ts/);
+  assert.doesNotMatch(evidence.text, /private-binding|private-detail/);
+  assert.equal(await readRestartEvidence(chat.id, "next", "other-folder", []), undefined);
+});
+
 test("restart evidence distinguishes recorded results, unstarted approvals and unknown outcomes within the next turn and workspace", async () => {
   const chat = await db.chat.create({ data: { title: "Interrupted work" } });
   const started = Date.now() - 3_600_000;
@@ -213,6 +240,57 @@ test("restart evidence distinguishes recorded results, unstarted approvals and u
   await db.message.create({ data: { chatId: chat.id, role: "user", content: "A new conversation topic", clientMessageId: "follow-up" } });
   assert.equal(await readRestartEvidence(chat.id, "later", "report-folder", []), undefined);
   assert.match((await readRestartEvidence(chat.id, "follow-up", "report-folder", []))!.text, /saved-hash/);
+});
+
+test("compacted file operations keep partial outcomes without exposing proposed content", async () => {
+  const { EMPTY_SUMMARY_STATE, foldIntoState } = await import("@/lib/chat/compaction-state");
+  const state = foldIntoState(EMPTY_SUMMARY_STATE, { toolCalls: [
+    { toolName: "organizeExternalProjectFile", input: { operation: "move", path: "a.txt", destination: "b.txt" },
+      output: { status: "partial", items: [{ path: "b.txt", outcome: "written" }, { path: "a.txt", outcome: "not-run" }] } },
+    { toolName: "organizeExternalProjectFile", input: { operation: "create", path: "c.txt", content: "private" } },
+  ] });
+  assert.deepEqual(state.log, ["move (partial): written b.txt, not-run a.txt", "create (outcome unknown): c.txt"]);
+});
+
+test("live compaction restores written batch targets without treating image projections as text reads", async () => {
+  const { EMPTY_SUMMARY_STATE, foldIntoState, toolCallsIn } = await import("@/lib/chat/compaction-state");
+  const { prepareStepImages } = await import("@/lib/chat/step-images");
+  const messages = await prepareStepImages([
+    { role: "user", content: "Check the logo" },
+    { role: "assistant", content: [{ type: "tool-call", toolCallId: "logo", toolName: "readProjectFile",
+      input: { grantId: "g", path: "logo.svg", svgView: "image" } }] },
+    { role: "tool", content: [{ type: "tool-result", toolCallId: "logo", toolName: "readProjectFile",
+      output: { type: "json", value: { kind: "local-file-image", imageId: "image", path: "logo.svg" } } }] },
+  ], { chatId: "chat", supportsImages: true, inputTokens: 8000 });
+  const state = foldIntoState(EMPTY_SUMMARY_STATE, { toolCalls: [
+    ...toolCallsIn(messages),
+    { toolName: "editProjectFiles", input: { grantId: "g", changes: [{ path: "a", content: "private" }, { path: "b" }] },
+      output: { status: "partial", runId: "batch-run", items: [
+        { path: "a", outcome: "written" }, { path: "b", outcome: "needs-check", detail: "private" },
+      ] } },
+  ] });
+  assert.deepEqual(state.files, [{ grantId: "g", path: "a" }]);
+  assert.match(String(state.log[0]), /partial.*batch-run.*written a.*needs-check b/);
+  assert.doesNotMatch(JSON.stringify(state), /private/);
+});
+
+test("an interrupted single-file edit keeps the outcome without carrying text or folder permission", async () => {
+  const chat = await db.chat.create({ data: { title: "Single file" } });
+  const run = await db.agentRun.create({ data: { chatId: chat.id, goal: "Edit notes", startedAt: new Date(Date.now() - 3_600_000) } });
+  await recordStep({ runId: run.id, position: 1, kind: "tool", toolName: "readExternalProjectFile", state: "done", finished: true,
+    input: { scope: "single-file", workspaceId: "old-folder", path: "notes.md" }, output: { fileProof: "private-proof", text: "approved-body" } });
+  await recordStep({ runId: run.id, position: 2, kind: "tool", toolName: "editExternalProjectFile",
+    input: { scope: "single-file", workspaceId: null, path: "notes.md", content: "proposed-body" } });
+  await recordStep({ runId: run.id, position: 3, kind: "tool", toolName: "organizeExternalProjectFile", state: "done", finished: true,
+    input: { scope: "single-file", operation: "move", path: "source.md", destination: "target.md", content: "proposed-body" },
+    output: { status: "partial", items: [{ path: "target.md", outcome: "written", detail: "private-proof" }, { path: "source.md", outcome: "needs-check" }] } });
+  const evidence = await readRestartEvidence(chat.id, "new-turn", undefined, [], { runId: run.id, visibleHistory: [] });
+  assert.ok(evidence);
+  assert.equal(evidence.workspaceId, undefined);
+  assert.match(evidence.text, /organizeExternalProjectFile.*partial.*move.*source.md.*target.md.*written.*needs-check/);
+  assert.match(evidence.text, /readExternalProjectFile.*done.*notes.md/);
+  assert.match(evidence.text, /editExternalProjectFile.*outcome unknown.*notes.md.*fresh read/);
+  assert.doesNotMatch(evidence.text, /approved-body|proposed-body|private-proof|old-folder/);
 });
 
 test("explicit restart evidence deduplicates results only against the selected run's saved reply", async () => {

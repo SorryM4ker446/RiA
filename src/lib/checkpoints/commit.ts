@@ -3,8 +3,10 @@ import { constants, createReadStream, type BigIntStats } from "node:fs";
 import { copyFile, lstat, open, readFile, rename, rm, rmdir, stat } from "node:fs/promises";
 import path from "node:path";
 import { placeNewFile, TargetExists } from "@/lib/local-files/file-writes";
+import { fileVersionIdentity } from "@/lib/local-files/safe-path";
 import { createPrivateWindowsDirectory, preserveWindowsFileSecurity, readWindowsFileMetadata, type WindowsFileMetadata } from "@/lib/local-files/windows-file-security";
 import { CHECKPOINT_LIMITS, putBlob, sha256 } from "./store";
+import { applyFileRecoveryMetadata, matchesFileRecoveryMetadata, type FileRecoveryMetadata } from "./file-metadata";
 
 /*
  * The last step of an undo or redo: a file is changed only if, at that
@@ -19,16 +21,17 @@ import { CHECKPOINT_LIMITS, putBlob, sha256 } from "./store";
 /** A SHA-256 the file must have now, or null when there must be no file. */
 export type Expected = string | null;
 /** The content to leave: its SHA-256, and how to write it to a new file at a given path (false when it is no longer available). */
-export type Next = { hash: string; write: (temporary: string) => Promise<boolean> };
+export type Next = { hash: string; write: (temporary: string) => Promise<boolean>; metadata?: FileRecoveryMetadata };
 
 export type Committed = {
+  publishedVersion?: string;
   status: "done";
   /** Removes what was moved aside; the change stands. */
   finish(): Promise<void>;
   /** Puts the file back as it was, if it is still as this change left it; false when it is not. */
   revert(): Promise<boolean>;
 };
-export type CommitResult = Committed | { status: "changed" } | { status: "missing-content" };
+export type CommitResult = Committed | { status: "changed"; retainedOriginal?: string } | { status: "missing-content" };
 
 const temporaryBeside = (absolute: string, suffix: string) => path.join(path.dirname(absolute), `.ria-undo-${randomUUID()}.${suffix}`);
 const codeOf = (error: unknown) => (error as NodeJS.ErrnoException).code;
@@ -99,21 +102,34 @@ async function putBack(aside: string, absolute: string, allowCopy: boolean) {
  * keep: the content replaced is kept in the store first, for redo.
  */
 export async function commitFile(absolute: string, expected: Expected, next: Next | null, options: {
-  keep?: boolean; fileId?: string; respectReadOnly?: boolean; preserveWindowsMetadata?: boolean; signal?: AbortSignal;
+  keep?: boolean; fileId?: string; fileVersion?: string; respectReadOnly?: boolean; preserveWindowsMetadata?: boolean; signal?: AbortSignal;
+  expectedMetadata?: FileRecoveryMetadata;
+  verifyBeforeClaim?: () => Promise<void>;
+  verifyBeforePublish?: () => Promise<void>;
 } = {}): Promise<CommitResult> {
   // Stage the requested contents before moving the original file aside.
-  const preserve = next !== null && expected !== null && options.preserveWindowsMetadata && process.platform === "win32";
-  const staging = preserve ? temporaryBeside(absolute, "stage") : null;
+  const preserve = next !== null && !next.metadata && expected !== null && options.preserveWindowsMetadata && process.platform === "win32";
+  const staging = preserve || (next?.metadata?.kind === "windows" && process.platform === "win32") ? temporaryBeside(absolute, "stage") : null;
   const temporary = next ? (staging ? path.join(staging, "contents") : temporaryBeside(absolute, "tmp")) : null;
-  const draft = staging ? path.join(staging, "draft") : null;
+  const draft = preserve && staging ? path.join(staging, "draft") : null;
   const replacement = staging ? temporaryBeside(absolute, "copy") : null;
-  const restore = (aside: string) => putBack(aside, absolute, !preserve);
+  const metadataSensitive = !!(staging || next?.metadata || options.expectedMetadata);
+  const restore = (aside: string) => putBack(aside, absolute, !metadataSensitive);
+  const changed = async (aside?: string | null): Promise<CommitResult> => {
+    if (aside && !await restore(aside)) return { status: "changed", retainedOriginal: aside };
+    return { status: "changed" };
+  };
   if (staging) await createPrivateWindowsDirectory(staging);
   try {
     if (next && !await next.write(temporary!)) return { status: "missing-content" };
     let original: BigIntStats | undefined;
     let publishedMetadata: string | undefined;
     let replacementIdentity: BigIntStats | undefined;
+    if (next?.metadata) {
+      if (replacement) await placeNewFile(temporary!, replacement, { allowCopy: false });
+      await applyFileRecoveryMetadata(replacement ?? temporary!, next.metadata);
+      replacementIdentity = await lstat(replacement ?? temporary!, { bigint: true });
+    }
     if (temporary && draft && replacement) {
       // Prepare the Windows replacement while the original is still at its name.
       original = await lstat(absolute, { bigint: true }).catch(error => {
@@ -143,8 +159,19 @@ export async function commitFile(absolute: string, expected: Expected, next: Nex
       replacementIdentity = await lstat(replacement, { bigint: true });
       options.signal?.throwIfAborted();
     }
+    if (temporary && !replacementIdentity) replacementIdentity = await lstat(temporary, { bigint: true });
     let aside: string | null = null;
+    await options.verifyBeforeClaim?.();
+    options.signal?.throwIfAborted();
     if (expected !== null) {
+      if (options.fileVersion) {
+        const current = await lstat(absolute, { bigint: true }).catch(error => {
+          if (codeOf(error) === "ENOENT") return undefined;
+          throw error;
+        });
+        if (!current || fileVersionIdentity(current) !== options.fileVersion || (original && !sameFileVersion(original, current))) return { status: "changed" };
+        original = current;
+      }
       // NTFS changes ctime on rename. Verify the prepared version before
       // that rename, then verify which inode and content were moved aside.
       aside = await claim(absolute, options.respectReadOnly, original);
@@ -153,12 +180,12 @@ export async function commitFile(absolute: string, expected: Expected, next: Nex
         const identity = await lstat(aside, { bigint: true }).catch(async error => { await restore(aside!); throw error; });
         if (!identity.isFile() || identity.nlink > 1 ||
             (original ? !sameFile(original, identity) : `${identity.dev}:${identity.ino}` !== options.fileId)) {
-          await restore(aside);
-          return { status: "changed" };
+          return await changed(aside);
         }
       }
       const current = await read(aside).catch(async error => { await restore(aside!); throw error; });
-      if (current.hash !== expected) { await restore(aside); return { status: "changed" }; }
+      if (current.hash !== expected) return await changed(aside);
+      if (options.expectedMetadata && !await matchesFileRecoveryMetadata(aside, options.expectedMetadata)) return await changed(aside);
       if (options.keep && current.bytes) {
         try { await putBlob(current.bytes, current.hash); } catch (error) {
           await restore(aside);
@@ -166,25 +193,46 @@ export async function commitFile(absolute: string, expected: Expected, next: Nex
         }
       }
     }
-    if (temporary) {
-      try {
-        options.signal?.throwIfAborted();
-        await placeNewFile(replacement ?? temporary, absolute, { allowCopy: !preserve });
-      } catch (error) {
-        if (aside) await restore(aside);
-        if (error instanceof TargetExists) return { status: "changed" };
-        throw error;
+    // An open handle can still write to the original during snapshot storage,
+    // permission checks and even while the caller records the published change.
+    const unchangedOriginal = async (file: string) => {
+      if (!original || !options.fileVersion) return true;
+      const moved = await lstat(file, { bigint: true });
+      return sameFile(original, moved) && moved.nlink === 1n && moved.size === original.size &&
+        await sha256OfFile(file) === expected;
+    };
+    try {
+      if (temporary) await options.verifyBeforePublish?.();
+      if (aside && !await unchangedOriginal(aside)) return await changed(aside);
+      options.signal?.throwIfAborted();
+      if (temporary) {
+        const copy = await placeNewFile(replacement ?? temporary, absolute, { allowCopy: !metadataSensitive });
+        if (copy) replacementIdentity = copy;
       }
+    } catch (error) {
+      if (error instanceof TargetExists) return await changed(aside);
+      if (aside && !await restore(aside)) return { status: "changed", retainedOriginal: aside };
+      throw error;
     }
     const movedAside = aside;
     const published = next ? await lstat(absolute, { bigint: true }).catch(() => undefined) : undefined;
+    // A concurrent save can replace the name before lstat. Never record that
+    // file as our version, even if its bytes match.
+    if (next && (!published?.isFile() || !replacementIdentity || !sameFile(replacementIdentity, published))) {
+      return await changed(aside);
+    }
     const keepOriginal = () => {
       if (movedAside) console.error("checkpoints.commit.kept-aside", movedAside);
       return false;
     };
     return {
       status: "done",
-      finish: async () => { if (movedAside) await rm(movedAside, { force: true }).catch(() => {}); },
+      publishedVersion: published ? fileVersionIdentity(published) : undefined,
+      finish: async () => {
+        if (!movedAside) return;
+        if (!await unchangedOriginal(movedAside).catch(() => false)) { keepOriginal(); return; }
+        await rm(movedAside, { force: true }).catch(keepOriginal);
+      },
       revert: async () => {
         // Take back exactly what this change left, then return what was there.
         if (next) {
@@ -194,6 +242,7 @@ export async function commitFile(absolute: string, expected: Expected, next: Nex
           const unchanged = await (async () => {
             const current = await lstat(ours, { bigint: true });
             if (!current.isFile() || !sameFile(published, current) || await sha256OfFile(ours) !== next.hash) return false;
+            if (next.metadata && !await matchesFileRecoveryMetadata(ours, next.metadata)) return false;
             if (publishedMetadata === undefined) return true;
             const metadata = await readWindowsFileMetadata(ours);
             return publishedMetadata === metadataFingerprint(metadata, await streamFingerprint(ours, metadata.streams));

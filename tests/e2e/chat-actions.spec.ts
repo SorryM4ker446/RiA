@@ -203,12 +203,18 @@ test("pasting a clipboard picture keeps the accompanying draft text", async ({ p
   }, testPng.toString("base64"));
   await mockHistory(page, [userMessage, assistantMessage]);
   await page.goto("/chat");
+  // The draft is replaced when the initial conversation becomes active.
+  await expect(page.getByText(assistantMessage.content, { exact: true })).toBeVisible();
   const draft = page.locator("textarea[data-chat-draft]");
   await draft.fill("已有草稿：");
-  const upload = page.waitForResponse(response => response.url().endsWith("/api/media/upload") && response.request().method() === "POST");
   await draft.press("Shift+F10");
-  await page.getByRole("menuitem", { name: "粘贴", exact: true }).click();
-  expect((await upload).ok()).toBe(true);
+  const paste = page.getByRole("menuitem", { name: "粘贴", exact: true });
+  await expect(paste).toBeVisible();
+  const [upload] = await Promise.all([
+    page.waitForResponse(response => response.url().endsWith("/api/media/upload") && response.request().method() === "POST"),
+    paste.click(),
+  ]);
+  expect(upload.ok()).toBe(true);
   await expect(draft).toHaveValue("已有草稿：参考这个构图");
   await expect(page.locator('.composer-attachments-reveal[data-state="open"] .composer-attachment-remove')).toHaveCount(1);
 });

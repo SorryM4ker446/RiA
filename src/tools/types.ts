@@ -4,6 +4,7 @@ import type { ModelRef } from "@/lib/models/preferences-schema";
 import type { ReviewedAction } from "@/lib/approvals/auto-review";
 import type { ConversationImageScope } from "@/lib/media/conversation-images";
 import type { ApiError } from "@/lib/server/api-error";
+import type { LocalFileImages } from "@/lib/project-files/content";
 
 export type ToolMode = "chat" | "image" | "video";
 export type ToolTriggerType = "manual" | "auto";
@@ -19,7 +20,10 @@ type ToolExecutionContext<Input> = {
   chatId?: string | null;
   /** Recheck the current conversation's folder access just before a local write or process launch. */
   verifyWorkspaceTarget?: () => Promise<void>;
+  recordProgress?: (output: unknown) => Promise<void>;
   imageScope?: ConversationImageScope;
+  localFileImages?: LocalFileImages;
+  localImageId?: string;
   runId?: string | null;
   documentCollections?: string[];
   usesMemory?: boolean;
@@ -149,7 +153,7 @@ export type ToolDescriptor<Input = unknown, Output = unknown> = {
    * preferred; the SDK stores the caller object, so a tool may also write
    * through the reference it is handed.
    */
-  bindForApproval?: (input: unknown, context?: { chatId?: string | null; imageScope?: ConversationImageScope }) => Promise<void | ToolApprovalRefusal>;
+  bindForApproval?: (input: unknown, context?: { chatId?: string | null; imageScope?: ConversationImageScope; request?: string }) => Promise<void | ToolApprovalRefusal>;
   /**
    * What a call does, as the Auto rule's review is shown it. A tool that has
    * this is reviewed under auto instead of waiting for the user; one without it

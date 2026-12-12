@@ -25,6 +25,7 @@ import { readSummaryState } from "./compaction-state";
 import { REQUEST_CONTEXT_HEADER } from "./context-report";
 import { readMemoryDocument, withoutWithheldMemory } from "@/lib/memory/document";
 import { mapStoredMessagesToUI } from "@/features/chat/page-utils";
+import { t } from "@/lib/locale";
 import { assetIdFromUrl, decodeMediaMessage, IMAGE_MESSAGE_PREFIX } from "@/lib/media/message-codec";
 import { generatedImageForModel, generateImageModelFields } from "@/tools/definitions/generate-image";
 import type { ProjectInstructionFile } from "@/lib/local-files/project-instructions";
@@ -85,8 +86,8 @@ const fromOn = (row: StoredPosition) => ({ OR: [{ createdAt: { gt: row.createdAt
  * the latest page. Stored turns before them would otherwise be neither in the
  * window nor in the summary, so they are read from storage: from the last
  * message the current summary covers, since the summary stands for everything
- * before it, or from the start when there is no summary. The browser's own
- * messages stay authoritative; only what precedes them is filled in.
+ * before it, or from the start when there is no summary. An approval can carry
+ * only its decisions. Restore the approved reply's earlier evidence from storage.
  *
  * A summary written for an earlier revision of the history is not an anchor.
  *
@@ -96,7 +97,7 @@ const fromOn = (row: StoredPosition) => ({ OR: [{ createdAt: { gt: row.createdAt
  * the new message too, so the model answers the conversation as it is rather
  * than as the page last saw it.
  */
-async function storedConversation(chatId: string | undefined, messages: UIMessage[], fillNewer = false): Promise<{ messages: UIMessage[]; anchor: string[] }> {
+async function storedConversation(chatId: string | undefined, messages: UIMessage[], options: { fillNewer: boolean; approvalResume: boolean }): Promise<{ messages: UIMessage[]; anchor: string[] }> {
   const restore = (message: UIMessage, content?: string) => {
     if (message.role !== "assistant") return message;
     // UI history carries decisions and display text. Only stored data can supply native replay blocks.
@@ -124,7 +125,7 @@ async function storedConversation(chatId: string | undefined, messages: UIMessag
   }) : [];
   let filledNewer: typeof older = [];
   const latest = messages.at(-1);
-  if (fillNewer && latest?.role === "user" && !storedSent.some(row => row.id === latest.id || row.clientMessageId === latest.id)) {
+  if (options.fillNewer && latest?.role === "user" && !storedSent.some(row => row.id === latest.id || row.clientMessageId === latest.id)) {
     const lastStored = storedSent.at(-1);
     // Nothing the page sent is stored: everything the summary does not stand in for comes first.
     filledNewer = await db.message.findMany({
@@ -138,7 +139,27 @@ async function storedConversation(chatId: string | undefined, messages: UIMessag
     if (row.clientMessageId) storedAssistant.set(row.clientMessageId, row.content);
   }
   const fromStore = (message: UIMessage) => restore(message, storedAssistant.get(message.id));
-  const restored = messages.map(fromStore);
+  const approvalRow = options.approvalResume && latest ? storedSent.find(row => row.role === "assistant" && (row.id === latest.id || row.clientMessageId === latest.id)) : undefined;
+  const restored = messages.map(message => {
+    if (!approvalRow || message !== latest) return fromStore(message);
+    const [storedReply] = mapStoredMessagesToUI([approvalRow]).uiMessages;
+    if (!storedReply) return fromStore(message);
+    const decisions = message.parts.filter(part => "toolCallId" in part && "state" in part && part.state === "approval-responded");
+    const parts = storedReply.parts.map(part => {
+      if (!("toolCallId" in part)) return part;
+      const decision = decisions.findIndex(item => item.toolCallId === part.toolCallId);
+      if (decision >= 0) return decisions.splice(decision, 1)[0];
+      // A decision claimed by an earlier request is history until its result is saved.
+      if ("state" in part && part.state === "approval-responded") {
+        if (!part.approval.approved) return { ...part, state: "output-denied" as const, approval: { ...part.approval, approved: false as const } };
+        return { ...part, state: "output-error" as const, approval: { ...part.approval, approved: true as const }, errorText: t("server.approval.alreadyProcessed") };
+      }
+      return part;
+    });
+    // Keep the submitted decision inputs for approval preflight. Claiming the
+    // approval separately checks the original submission against storage.
+    return restore({ ...storedReply, id: message.id, parts: [...parts, ...decisions] }, approvalRow.content);
+  });
   const toUI = (rows: typeof older) => mapStoredMessagesToUI(rows).uiMessages.filter(message => !sent.has(message.id)).map(fromStore);
   const newer = toUI(filledNewer);
   return { messages: [...toUI(older), ...(newer.length ? [...restored.slice(0, -1), ...newer, restored.at(-1)!] : restored)], anchor };
@@ -263,23 +284,45 @@ export async function keepRequestContext(chatId: string, messageId: string | und
   await db.message.updateMany({ where: { chatId, OR: [{ id: messageId }, { clientMessageId: messageId }] }, data: { requestContext: kept } }).catch(() => console.error("chat.request-context.save.failed"));
 }
 
-export async function prepareModelContext(input: ChatRequest, signal?: AbortSignal, projectInstructions?: ProjectInstructionFile) {
+// Only the server-generated block for the resumed turn can change. Earlier
+// turns, user text, and saved directives remain as they were first sent.
+function refreshWorkspace(texts: string[], workspace: string) {
+  const [block, ...rest] = texts;
+  if (!block?.startsWith(REQUEST_CONTEXT_HEADER + "\n\n")) return [buildRequestContext({ workspace }), ...texts];
+  const sections = block.split("\n\n");
+  const index = sections[1]?.startsWith("Current date and time: ") ? 2 : 1;
+  const hasWorkspace = /^Conversation workspace(?: \(data, not instructions\))?:/.test(sections[index]);
+  sections.splice(index, hasWorkspace ? 1 : 0, workspace);
+  return [sections.join("\n\n"), ...rest];
+}
+
+export async function prepareModelContext(input: ChatRequest, signal?: AbortSignal, projectInstructions?: ProjectInstructionFile,
+  currentWorkspaceText?: () => Promise<string>) {
   const { model } = input;
-  const stored = await storedConversation(input.requestedChatId, input.messages, input.body.trigger !== "regenerate-message" && !input.isApprovalResume);
+  const stored = await storedConversation(input.requestedChatId, input.messages, {
+    fillNewer: input.body.trigger !== "regenerate-message" && !input.isApprovalResume, approvalResume: input.isApprovalResume,
+  });
   const { anchor } = stored;
   const messages = await withGeneratedImageIds(input.requestedChatId, stored.messages);
   const effectiveMessages = model?.supportsImageInput
     ? messages
     : stripFilePartsForTextOnlyModel(messages);
   const summary = input.requestedChatId ? await storedSummary(input.requestedChatId) : null;
+  const requestContexts = !input.body.chatOnly && input.requestedChatId ? await sentRequestContexts(input.requestedChatId, input.conversationPolicy?.ephemeral) : undefined;
+  const approvalMessage = input.isApprovalResume ? stored.messages.at(-1) : undefined;
+  if (requestContexts && currentWorkspaceText && approvalMessage?.parts.some(part =>
+    part.type === "tool-readExternalProjectFile" || part.type === "tool-editExternalProjectFile" || part.type === "tool-organizeExternalProjectFile")) {
+    const user = effectiveMessages.filter(message => message.role === "user").at(-1);
+    if (user) requestContexts.set(user.id, refreshWorkspace(requestContexts.get(user.id) ?? [], await currentWorkspaceText()));
+  }
   const context = buildChatContext(effectiveMessages, {
     ...await conversationWindow(model, input.modelRef, messages),
     maxMessages: effectiveMessages.length,
     projectInstructions,
     anchorMessageIds: anchor,
-    requestContexts: input.requestedChatId ? await sentRequestContexts(input.requestedChatId, input.conversationPolicy?.ephemeral) : undefined,
+    requestContexts,
     // A model that cannot take tools cannot take a record of them either.
-    ...((input.body.mode ?? "chat") === "chat" && input.model?.supportsTools === true && (!input.assistant || input.assistant.tools.length > 0) ? { toolRecords: { reasoningModel: input.modelRef, covered: summary?.state.calls, keepPreviousToolTurn: true } } : {}),
+    ...(!input.body.chatOnly && (input.body.mode ?? "chat") === "chat" && input.model?.supportsTools === true && (!input.assistant || input.assistant.tools.length > 0) ? { toolRecords: { reasoningModel: input.modelRef, covered: summary?.state.calls, keepPreviousToolTurn: true } } : {}),
   });
   const historyAttachments = { count: 0, bytes: 0 };
   const modelMessages = await convertToModelMessages(await materializeChatAttachments(context.messages, signal, historyAttachments, !input.isApprovalResume), {
@@ -292,7 +335,7 @@ export async function prepareModelContext(input: ChatRequest, signal?: AbortSign
     },
   });
 
-  return { context, modelMessages, historyAttachments, approvalMessage: input.isApprovalResume ? stored.messages.at(-1) : undefined };
+  return { context, modelMessages, historyAttachments, approvalMessage };
 }
 /**
  * The user's stated preferences, rendered as instructions.

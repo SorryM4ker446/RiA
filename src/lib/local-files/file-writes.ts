@@ -1,5 +1,5 @@
-import { constants } from "node:fs";
-import { copyFile, link, lstat, rm } from "node:fs/promises";
+import { createReadStream, type BigIntStats } from "node:fs";
+import { link, lstat, open, rm } from "node:fs/promises";
 import path from "node:path";
 import { moveWindowsFileWithoutReplacement } from "./windows-file-security";
 
@@ -30,14 +30,34 @@ export class TargetExists extends Error {
 
 const isExists = (error: unknown) => (error as NodeJS.ErrnoException).code === "EEXIST";
 
+// COPYFILE_EXCL does not expose the identity it created. Keep the handle so a
+// concurrent save cannot be mistaken for our copy, even with identical bytes.
+async function copyExclusive(temporary: string, target: string) {
+  const mode = (await lstat(temporary)).mode & 0o777;
+  const handle = await open(target, "wx", mode);
+  try {
+    for await (const chunk of createReadStream(temporary)) await handle.writeFile(chunk);
+    if (process.platform !== "win32") await handle.chmod(mode);
+    return await handle.stat({ bigint: true });
+  } catch (error) {
+    const created = await handle.stat({ bigint: true }).catch(() => null);
+    const current = await lstat(target, { bigint: true }).catch(() => null);
+    if (created && current && created.dev === current.dev && created.ino === current.ino) {
+      await rm(target, { force: true });
+    }
+    throw error;
+  } finally { await handle.close(); }
+}
+
 /**
  * Gives a finished temporary file its final name only if nothing has that
- * name yet, in one step: a file created there in the meantime is never
+ * name yet. A file created there in the meantime is never
  * replaced. A hard link is tried first, with an exclusive copy as the ordinary
  * fallback. Metadata-sensitive Windows siblings can use an exclusive move
  * instead. The temporary name is removed once the file is in place.
  */
-export async function placeNewFile(temporary: string, target: string, { allowCopy = true } = {}) {
+export async function placeNewFile(temporary: string, target: string, { allowCopy = true } = {}): Promise<BigIntStats | undefined> {
+  let copied: BigIntStats | undefined;
   try {
     await link(temporary, target);
   } catch (error) {
@@ -49,12 +69,13 @@ export async function placeNewFile(temporary: string, target: string, { allowCop
         if (await lstat(target).then(() => true, () => false)) throw new TargetExists(target);
         throw moveError;
       }
-      return;
+      return undefined;
     }
-    try { await copyFile(temporary, target, constants.COPYFILE_EXCL); } catch (copyError) {
+    try { copied = await copyExclusive(temporary, target); } catch (copyError) {
       if (isExists(copyError)) throw new TargetExists(target);
       throw copyError;
     }
   }
   await rm(temporary, { force: true }).catch(() => {});
+  return copied;
 }

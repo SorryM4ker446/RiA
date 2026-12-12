@@ -3,6 +3,7 @@ import { type Dispatch, type SetStateAction, useEffect, useState } from "react";
 import { t } from "@/lib/locale";
 import { encodePersistedUserMessage } from "@/lib/ai/ui-message";
 import { readMessageInvocation } from "@/lib/chat/invocation-schema";
+import { readWorkspaceReferences } from "@/lib/project-files/reference-schema";
 import { animateRemoval } from "@/lib/ui/removal";
 import type { ModelRef } from "@/lib/models/preferences-schema";
 import { chatApi } from "@/features/chat/api-client";
@@ -55,13 +56,17 @@ export function useMessageActions(options: Options) {
     // leave them answering something no longer there. It goes out again at the end.
     if (hasLaterUserMessage(messages, message.id)) { await resendEditedMessage(message, nextText, activeChatId); return; }
 
+    const workspaceReferences = readWorkspaceReferences(message.metadata, nextText);
     const previous = messages;
     setEditingMessageId(null);
     setEditingMessageText("");
-    setMessages((current) => current.map((item) => item.id === message.id ? { ...item, parts: [{ type: "text", text: nextText }] } : item));
+    setMessages((current) => current.map((item) => item.id === message.id ? {
+      ...item, parts: [{ type: "text", text: nextText }], metadata: { ...(item.metadata as object), workspaceReferences },
+    } : item));
     try {
       const invocation = readMessageInvocation(message.metadata);
-      await chatApi.editMessage(activeChatId, message.id, invocation ? encodePersistedUserMessage({ type: "user-message", text: nextText, files: [], invocation }) : nextText);
+      await chatApi.editMessage(activeChatId, message.id, invocation || workspaceReferences?.length
+        ? encodePersistedUserMessage({ type: "user-message", text: nextText, files: [], invocation: invocation ?? undefined, workspaceReferences }) : nextText);
     } catch (editError) {
       setMessages(previous);
       setPageError(editError instanceof Error ? editError.message : t("chatApi.saveEditFailed"));
@@ -79,10 +84,12 @@ export function useMessageActions(options: Options) {
     if (options.modelMode === "image") { await options.generateImage(text, []); return; }
     if (options.modelMode === "video") { await options.generateVideo(text, []); return; }
     const invocation = readMessageInvocation(message.metadata);
+    const workspaceReferences = readWorkspaceReferences(message.metadata, text);
     const restore = () => { setEditingMessageId(message.id); setEditingMessageText(text); };
     try {
       const failed = await session.send(
-        { id: crypto.randomUUID(), role: "user", metadata: { ...(invocation ? { invocation } : {}), createdAt: new Date().toISOString() }, parts: [{ type: "text", text }] },
+        { id: crypto.randomUUID(), role: "user", metadata: { ...(invocation ? { invocation } : {}),
+          ...(workspaceReferences?.length ? { workspaceReferences } : {}), createdAt: new Date().toISOString() }, parts: [{ type: "text", text }] },
         { body: { chatId, ...(options.sentChatModel ? { model: options.sentChatModel } : {}), mode: "chat" } },
       );
       if (failed) restore(); else await options.loadChats();

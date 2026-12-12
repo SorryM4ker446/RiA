@@ -68,6 +68,33 @@ test("work handed off in the background answers at once, then its report comes b
   expect(errors).toEqual([]);
 });
 
+test("a completed sub-agent can answer a follow-up after restart without replaying its skipped action", async ({ page, app }) => {
+  await openWorkspace(page, app.origin);
+  await configureOfflineModels(page, { chat: "anthropic/claude-opus-4.6" });
+  const chat = (await browserApi(page, "/api/conversations", "POST", { title: "差旅续问" })).body.data;
+  await page.goto(`${app.origin}/chat?conversationId=${chat.id}`);
+  const send = async (text: string) => {
+    await page.getByPlaceholder(/输入你的问题/).fill(text);
+    await page.getByRole("button", { name: "发送", exact: true }).click();
+  };
+  await send("OFFLINE_SUBAGENT 整理差旅资料");
+  await expect(page.getByText("离线回答：子代理已经交回报告。", { exact: true })).toBeVisible();
+  const original = page.getByRole("group", { name: "子代理：整理差旅资料", exact: true });
+  await original.locator("summary").click();
+  const [first] = app.readRows("SELECT id FROM subagent_runs WHERE chatId = ?", chat.id) as { id: string }[];
+  await expect(original.getByText(`运行编号 ${first.id}`)).toBeVisible();
+  await app.restart();
+  await page.reload();
+  await expect(original).toHaveAttribute("data-status", "done");
+  await send(`OFFLINE_SUBAGENT_RESUME ${first.id} 核实上次保存结果`);
+  const follow = page.getByRole("group", { name: "子代理：核实保存结果", exact: true });
+  await expect(follow).toHaveAttribute("data-status", "done");
+  await follow.locator("summary").click();
+  await expect(follow.getByText("上次没有保存差旅规程。")).toBeVisible();
+  await expect(follow.getByText(`续问自 ${first.id}`, { exact: false })).toBeVisible();
+  expect(app.readRows("SELECT key FROM memories WHERE key = ?", "差旅规程")).toEqual([]);
+});
+
 test("a notice RiA wrote itself shows as a line between the turns, not as the user's message", async ({ page, app }) => {
   await openWorkspace(page, app.origin);
   const chat = (await browserApi(page, `${app.origin}/api/conversations`, "POST", { title: "通知行" })).body.data;

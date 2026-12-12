@@ -1,3 +1,4 @@
+import { spawnSync } from "node:child_process";
 import { existsSync, readdirSync, readFileSync, statSync } from "node:fs";
 import { dirname, extname, join, relative, resolve, sep } from "node:path";
 import { fileURLToPath } from "node:url";
@@ -22,6 +23,30 @@ function walk(directory) {
 
 function requireFile(path, label) {
   if (!existsSync(path) || !statSync(path).isFile()) throw new Error(`${label} is missing: ${path}`);
+}
+
+function verifyRipgrep(directory) {
+  const dependency = join(directory, "node_modules", "@vscode", `ripgrep-${process.platform}-${process.arch}`);
+  const executable = join(dependency, "bin", process.platform === "win32" ? "rg.exe" : "rg");
+  requireFile(join(dependency, "LICENSE"), "Workspace search license");
+  requireFile(executable, "Workspace search executable");
+  const decoy = "RiA fixture + x\n";
+  const fixture = "搜索 fixture + [.]\n";
+  const result = spawnSync(executable, ["--no-config", "--encoding", "none", "--crlf", "--color", "never",
+    "--only-matching", "--byte-offset", "--regex-size-limit", "4M", "--dfa-size-limit", "4M",
+    "--regexp", "^搜索|fixture \\+ \\[\\.\\]$", "--", "-"], {
+    cwd: directory,
+    env: process.env.SystemRoot ? { SystemRoot: process.env.SystemRoot } : {},
+    encoding: "utf8",
+    input: decoy + fixture,
+    timeout: 5_000,
+    windowsHide: true,
+  });
+  if (result.error) throw result.error;
+  const expected = Buffer.byteLength(decoy) + ":搜索\r\n" + Buffer.byteLength(decoy + "搜索 ") + ":fixture + [.]\r\n";
+  if (result.status !== 0 || result.stdout !== expected) {
+    throw new Error(`Workspace search executable failed its stdin check: ${executable}`);
+  }
 }
 
 // Reserve space for the selected installation root, version directory and
@@ -55,6 +80,12 @@ function verifyRuntime(directory, { enforceWindowsPathBudget = false } = {}) {
   requireFile(join(directory, "package.json"), "Standalone package metadata");
   requireFile(join(directory, "desktop-runtime.json"), "Desktop runtime manifest");
   requireFile(join(directory, "prisma", "schema.prisma"), "Prisma schema");
+  verifyRipgrep(directory);
+  requireFile(join(directory, "src/lib/project-files/typescript-worker.cjs"), "TypeScript navigation worker");
+  for (const entry of ["package.json", "LICENSE.txt", "ThirdPartyNoticeText.txt", "lib/typescript.js",
+    "lib/lib.d.ts", "lib/lib.es5.d.ts", "lib/lib.dom.d.ts", "lib/lib.esnext.full.d.ts"]) {
+    requireFile(join(directory, "node_modules/typescript", entry), "TypeScript navigation dependency");
+  }
   for (const entry of ["pdfjs-dist/legacy/build/pdf.mjs", "pdfjs-dist/legacy/build/pdf.worker.mjs", "mammoth/lib/index.js", "jszip/lib/index.js"]) {
     requireFile(join(directory, "node_modules", entry), "Document parser dependency");
   }
@@ -74,6 +105,13 @@ function verifyRuntime(directory, { enforceWindowsPathBudget = false } = {}) {
   }
   if (!files.some((path) => path.endsWith(".node") && /[\\/]@napi-rs[\\/]canvas-/.test(path))) {
     throw new Error("The native canvas binding that renders scanned PDF pages is missing from the desktop runtime.");
+  }
+  if (process.platform === "win32") {
+    const sharp = join(directory, "node_modules", "@img", `sharp-win32-${process.arch}`, "lib");
+    const binaries = existsSync(sharp) ? readdirSync(sharp) : [];
+    for (const binary of [/^sharp-.*\.node$/, /^libvips-\d+\.dll$/, /^libvips-cpp-.*\.dll$/]) {
+      if (!binaries.some(file => binary.test(file))) throw new Error(`A native image decoder dependency (${binary}) is missing: ${sharp}`);
+    }
   }
   const forbiddenEnvironmentFile = files.find((path) => /^\.env(?:\.|$)/i.test(relative(directory, path).split(/[\\/]/).pop() || ""));
   if (forbiddenEnvironmentFile) {
