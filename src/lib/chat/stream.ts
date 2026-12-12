@@ -45,14 +45,13 @@ import { EMPTY_SUMMARY_STATE, foldIntoState, recordedFacts, toolCallsIn, type Su
 import { restoredContext } from "./compaction-restore";
 import { conversationWorkspace, requireConversationWorkspace } from "@/lib/local-files/workspace";
 import { instructionReadLimit, type ProjectInstructions } from "@/lib/local-files/project-instructions";
-import { externalToolIdPattern } from "@/lib/extensions/schema";
 import { contextCalibration, conversationCalibration, recordContextCalibration } from "@/lib/models/context-calibration";
 import { compactAfterTurn } from "./compaction";
 import { planReminder } from "@/tools/definitions/update-plan";
 import { hasUnseenGeneratedImage } from "@/tools/definitions/generate-image";
 import { UNSEEN_IMAGE_REPLY_INSTRUCTION } from "@/lib/prompts";
 import { pendingSubagentReports } from "@/lib/agents/subagents";
-import { activeToolIds } from "@/tools/deferred";
+import { stepToolOffer } from "@/tools/deferred";
 import { createTurnFailureReader } from "./tool-failure";
 import { projectReasoning } from "@/lib/models/reasoning-replay";
 /** OpenRouter passes along reasoning it cannot show as encrypted details. */
@@ -280,21 +279,28 @@ async function openChatAnswer(params: ChatAnswer) {
   const approvedExternalFileCalls = new Set<string>();
   let imageInput = input.model?.supportsImageInput === true;
   const localFileImages = createLocalFileImages(() => imageInput);
-  const tools = toolsEnabled ? await createChatToolSet({ modelRef, chatId: chat.id, runId, toolIds: input.assistant?.tools, usesMemory: params.usesMemory !== false, documentCollections: conversationCollections(input.conversationPolicy ?? chat), unattended, scheduled, compactionAllowance: params.compactionAllowance,
+  const budget = contextBudget(input.model, preferences.contextLimits[modelRefKey(modelRef)]);
+  const tools = toolsEnabled ? await createChatToolSet({ budget, modelRef, chatId: chat.id, runId, toolIds: input.assistant?.tools, usesMemory: params.usesMemory !== false, documentCollections: conversationCollections(input.conversationPolicy ?? chat), unattended, scheduled, compactionAllowance: params.compactionAllowance,
     activeModel: () => activeRef, reviewMessages: () => reviewMessages, reviewUserText, deferImageOutput: true, imageScope, approvedImageCalls, approvedExternalFileCalls, localFileImages }) : undefined;
   // An assistant's tools can all be unavailable this turn, leaving none to send.
   const modelMessages = tools && !Object.keys(tools).length && !input.isApprovalResume ? withoutToolRecords(params.modelMessages) : params.modelMessages;
-  const budget = contextBudget(input.model, preferences.contextLimits[modelRefKey(modelRef)]);
   let imageBudget = budget.inputTokens;
   const request = input.latestUserMessage?.text ?? "";
   const priorLocalImages = request && !input.latestUserMessage?.notice && (tools?.readProjectFile || tools?.readExternalProjectFile)
     ? selectPriorLocalImages(await latestRecordedImages(chat.id, new Date(), imageScope), request, !!tools.readProjectFile, !!tools.readExternalProjectFile) : [];
   const projectStep = (stepMessages: ModelMessage[]) => prepareStepImages(projectReasoning(stepMessages, activeRef), { chatId: chat.id, supportsImages: imageInput, inputTokens: imageBudget, historyAttachments: params.historyAttachments, signal, imageScope, localFileImages, priorLocalImages, workspaceReferences: input.latestUserMessage?.workspaceReferences });
-  const toolDefinitions = tools ? await prepareToolDefinitions(tools, budget) : undefined;
-  // With extension tools loaded on demand, a step sends only the tools it offers; the context is measured on those.
-  let activeTools = tools ? activeToolIds(tools, modelMessages) : null;
-  const sentDefinitions = () => activeTools ? toolDefinitions?.filter(tool => activeTools!.includes(tool.name)) : toolDefinitions;
-  const sentTools = () => tools && activeTools ? Object.fromEntries(Object.entries(tools).filter(([name]) => activeTools!.includes(name))) : tools;
+  const toolDefinitions = tools ? await prepareToolDefinitions(tools) : undefined;
+  let activeTools: string[] | null = null;
+  const selectTools = (history: ModelMessage[], step: number, stop = false) => (covered: ReadonlySet<string>) => {
+    if (!tools || !toolDefinitions) return {};
+    const override = stop ? [] : step === 0 && params.chosenTool ? [params.chosenTool] : undefined;
+    const offer = stepToolOffer(tools, toolDefinitions, history, covered, override);
+    activeTools = offer.activeTools;
+    return offer;
+  };
+  const sentTools = () => tools && activeTools
+    ? activeTools.length ? Object.fromEntries(Object.entries(tools).filter(([name]) => activeTools!.includes(name))) : undefined
+    : tools;
   const calibration = await conversationCalibration(modelRef, messages);
   const contextReport = () => ({ ...stepContext.report,
     ...(projectInstructions?.status === "unreadable" ? { projectInstructionsStatus: projectInstructions.status } : {}),
@@ -305,8 +311,8 @@ async function openChatAnswer(params: ChatAnswer) {
   let keptSummary = stored?.summary ?? null, summaryModel = "", foldState = stored?.state ?? EMPTY_SUMMARY_STATE;
   let foldWrites: Promise<unknown> = Promise.resolve();
   let restoredSeen: SummaryState["files"] = [];
-  const stepContext = createStepContext({ budget, system: systemPrompt + projectPrompt, tools: sentDefinitions(), signal, calibration, onModelFold: params.onModelFold, projectInstructionsFile: projectFile,
-    sizes: { skills: params.skillsPrompt, projectInstructions: projectPrompt, extensionTools: sentDefinitions()?.filter(tool => externalToolIdPattern.test(tool.name)) },
+  const stepContext = createStepContext({ budget, system: systemPrompt + projectPrompt, signal, calibration, onModelFold: params.onModelFold, projectInstructionsFile: projectFile,
+    sizes: { skills: params.skillsPrompt, projectInstructions: projectPrompt },
     handoff: stored ? { state: stored.summary, calls: stored.state.calls, restored: toolsEnabled ? stored.state.restored : undefined } : null,
     partialHistory: params.partialHistory,
     restartEvidence: params.restartEvidence && { ...params.restartEvidence, currentWorkspace: () => restartEvidenceWorkspace(chat.id, params.restartEvidence!) },
@@ -397,7 +403,7 @@ async function openChatAnswer(params: ChatAnswer) {
     if (projectInstructions?.status === "too-large") throw instructionReadLimit("AGENTS.md", projectInstructions.bytes);
     const initialMessages = projectPrompt || input.latestUserMessage?.workspaceReferences?.length || input.isApprovalResume
       ? await projectStep(modelMessages) : projectReasoning(modelMessages, activeRef);
-    await stepContext.prepare(initialMessages);
+    await stepContext.prepare(initialMessages, { selectTools: selectTools(modelMessages, 0) });
     signal.throwIfAborted();
     if (conversation.commitSubmission) {
       await conversation.commitSubmission();
@@ -479,13 +485,8 @@ async function openChatAnswer(params: ChatAnswer) {
       reviewMessages = stepMessages;
       const projected = await projectStep(stepMessages);
       setStepInstructions(projected);
-      // Tools loaded on demand in an earlier step are offered, in full, from this one.
-      if (tools) {
-        activeTools = activeToolIds(tools, stepMessages);
-        const sent = sentDefinitions();
-        stepContext.setTools(sent, sent?.filter(tool => externalToolIdPattern.test(tool.name)));
-      }
-      const prepared = await stepContext.prepare(projected);
+      const advice = repetitionAdvice(steps);
+      const prepared = await stepContext.prepare(projected, { selectTools: selectTools(stepMessages, stepNumber, advice.stop) });
       thinkingClock.stepStarted();
       // Background sub-agents that ended since the last step: their reports join the turn here and stay
       // with every later step of it. A later turn reads them with checkSubagents.
@@ -502,16 +503,14 @@ async function openChatAnswer(params: ChatAnswer) {
       // A reminder about the checklist rides on this step only, after everything else, so the prompt before it stays as it was.
       const reminder = tools && "updatePlan" in tools ? planReminder(stepMessages) : null;
       const messages = [...prepared.messages, ...[...subagentReports, ...(reminder ? [reminder] : [])].map(text => ({ role: "user" as const, content: [{ type: "text" as const, text }] }))];
-      const advice = repetitionAdvice(steps);
       messages.push(...advice.messages);
       if (advice.stop && tools) {
         // The provider can ignore toolChoice. Remove executable entries from
         // this turn's private registry before requesting the final answer.
         finalAnswerOnly = true;
         for (const id of Object.keys(tools)) delete tools[id];
-        activeTools = [];
       }
-      return { ...prepared, messages, system: activeSystem + projectPrompt, ...(advice.stop ? { toolChoice: "none" as const } : {}), ...(stepNumber === 0 && params.chosenTool ? { activeTools: [params.chosenTool] } : activeTools ? { activeTools } : {}) };
+      return { ...prepared, messages, system: activeSystem + projectPrompt, ...(advice.stop ? { toolChoice: "none" as const } : {}), ...(activeTools ? { activeTools } : {}) };
     },
     onStepFinish: ({ usage, toolCalls, stepNumber, reasoning, providerMetadata }) => {
       stepContext.observeUsage(usage.inputTokens);

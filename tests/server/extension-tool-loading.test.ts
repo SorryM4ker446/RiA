@@ -1,5 +1,8 @@
 import assert from "node:assert/strict";
 import { randomBytes, randomUUID } from "node:crypto";
+import { mkdtemp, rm } from "node:fs/promises";
+import { tmpdir } from "node:os";
+import { join } from "node:path";
 import { after, beforeEach, test, type TestContext } from "node:test";
 import type { LanguageModelV3StreamPart } from "@ai-sdk/provider";
 import type { ModelMessage, UIMessage } from "ai";
@@ -68,6 +71,68 @@ test("past the size, extension tools are listed by name and a line each, and the
   assert.ok(tools[big.toolId("tool_0")]?.needsApproval);
 });
 
+test("only visible definitions affect built-in discovery and a loaded tool cannot bypass a later restriction", async t => {
+  const { contextBudget } = await import("@/lib/models/context-budget");
+  const big = await connection("Calendar", [...many(36), { name: "timezone", description: "Local zone.", alwaysLoad: true }]);
+  const { createGrant, revokeGrant } = await import("@/lib/local-files/grants");
+  const path = await mkdtemp(join(tmpdir(), "ria-mixed-"));
+  const grant = await createGrant({ path });
+  t.after(async () => { await revokeGrant(grant.id); await rm(path, { recursive: true, force: true }); });
+  const chat = await db.chat.create({ data: { title: "Mixed discovery", workspaceGrantId: grant.id } });
+  const large = await createChatToolSet({ chatId: chat.id, budget: contextBudget({ contextLength: 128_000 }) });
+  assert.ok(activeToolIds(large, [])!.includes("editProjectFiles"), JSON.stringify(activeToolIds(large, [])));
+  const options = { chatId: chat.id, budget: contextBudget({ contextLength: 32_000 }) };
+  const small = await createChatToolSet(options);
+  const initial = activeToolIds(small, [])!;
+  const find = (query: string) => small[FIND_TOOLS_ID].execute!({ query }, { toolCallId: "query", messages: [] }) as Promise<{ loaded: string[] }>;
+  assert.ok((await find("diagnostics")).loaded.includes("navigateProjectCode"), "search includes details beyond the catalog summary");
+  assert.deepEqual((await find(grant.id)).loaded, [], "workspace metadata is not indexed");
+  assert.ok(initial.includes(big.toolId("timezone")));
+  assert.ok(!initial.includes("editProjectFiles") && !initial.includes(big.toolId("tool_7")));
+  const names = ["editProjectFiles", big.toolId("tool_7")];
+  const value = await small[FIND_TOOLS_ID].execute!({ names }, { toolCallId: "load", messages: [] }) as { loaded: string[] };
+  assert.deepEqual(new Set(value.loaded), new Set(names));
+  const history: ModelMessage[] = [{ role: "tool", content: [{ type: "tool-result", toolCallId: "load", toolName: FIND_TOOLS_ID, output: { type: "json", value } }] }];
+  const next = await createChatToolSet(options);
+  const available = activeToolIds(next, history)!;
+  assert.ok(names.every(name => available.includes(name)));
+  assert.ok(!available.includes("organizeProjectFile"));
+  assert.deepEqual(activeToolIds(next, []), initial, "after a fold, old results no longer load tools");
+  const restricted = await createChatToolSet({ ...options, toolIds: ["readProjectFile"] });
+  assert.ok(names.every(name => !((activeToolIds(restricted, history) ?? Object.keys(restricted)).includes(name))));
+  assert.ok(!restricted[FIND_TOOLS_ID]?.description?.includes("editProjectFiles"));
+  const { createStepContext } = await import("@/lib/chat/step-context");
+  const { stepToolOffer } = await import("@/tools/deferred");
+  const { prepareToolDefinitions } = await import("@/lib/chat/tool-definitions");
+  const definitions = await prepareToolDefinitions(next);
+  const context = createStepContext({ budget: options.budget, system: "", summarize: async () => "covered",
+    handoff: { state: "covered", calls: ["load"] } });
+  const selected: string[][] = [];
+  const selectTools = (covered: ReadonlySet<string>) => {
+    const offer = stepToolOffer(next, definitions, history, covered);
+    selected.push(offer.activeTools!);
+    return offer;
+  };
+  history.unshift({ role: "assistant", content: [{ type: "tool-call", toolName: FIND_TOOLS_ID, toolCallId: "load", input: { names } }] });
+  history.push({ role: "user", content: "Continue" });
+  const prepared = await context.prepare(history, { selectTools });
+  assert.ok(!prepared.messages.some(message => message.role === "tool"));
+  assert.deepEqual(selected.at(-1), initial);
+  const previous = context.report.breakdown!.extensionTools;
+  history.push({ role: "assistant", content: [{ type: "tool-call", toolName: FIND_TOOLS_ID, toolCallId: "again", input: { names } }] },
+    { role: "tool", content: [{ type: "tool-result", toolCallId: "again", toolName: FIND_TOOLS_ID, output: { type: "json", value } }] });
+  await context.prepare(history, { selectTools });
+  assert.deepEqual(selected.at(-1), available);
+  assert.ok(context.report.breakdown!.extensionTools > previous);
+  history.push({ role: "assistant", content: "Ready" });
+  await context.prepare(history, { selectTools, force: true });
+  assert.equal(context.report.compactions, 1);
+  assert.deepEqual(selected.at(-1), initial, "the same step drops definitions when the discovery is folded");
+  await context.prepare(history, { selectTools: covered => stepToolOffer(next, definitions, history, covered, []) });
+  assert.equal(context.report.breakdown?.tools, 0);
+  assert.equal(context.report.breakdown?.extensionTools, 0);
+});
+
 test("searching loads the matching tools, by words or by exact name, and only those are offered from the next step", async () => {
   const big = await connection("Workspace", many(20));
   const tools = await createChatToolSet();
@@ -125,6 +190,19 @@ test("always load is saved without a new revision, survives a fresh detection, a
   const response = await loadingRoute.PUT(new NextRequest(`http://localhost/api/extensions/${row.id}/loading`, { method: "PUT", headers: { cookie: localAccessCookie(), "content-type": "application/json" }, body: JSON.stringify({ revision: saved.revision, alwaysLoad: [] }) }), { params: Promise.resolve({ id: row.id }) });
   assert.equal(response.status, 200, await response.clone().text());
   assert.equal((await response.json()).data.tools[0].alwaysLoad, false);
+});
+
+test("a long catalog provides callable names even for oversized connection and tool labels", async () => {
+  const { findExtensionToolsInput } = await import("@/tools/definitions/find-extension-tools");
+  const prefix = "z".repeat(198);
+  const big = await connection("Calendar", Array.from({ length: 40 }, (_, i) => ({ name: prefix + i, description: "Book a meeting." })));
+  const tools = await createChatToolSet();
+  const id = big.toolId(prefix + 39);
+  const entry = tools[FIND_TOOLS_ID].description!.split("\n").find(line => line.startsWith("- " + id + ":"));
+  assert.ok(entry);
+  const input = findExtensionToolsInput.parse({ names: [entry.slice(2).split(":")[0]] });
+  const output = await tools[FIND_TOOLS_ID].execute!(input, { toolCallId: "long", messages: [] }) as { loaded: string[] };
+  assert.deepEqual(output.loaded, [id]);
 });
 
 test("many small tools are deferred by their number, not only their size", async () => {

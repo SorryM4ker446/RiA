@@ -71,7 +71,8 @@ test("a multi-file code task compacts real terminal failures and passes tests be
   ].join("\n"));
   writeFileSync(join(root, "driver.cjs"), [
     "const fs=require('node:fs'); const action=process.argv[2];",
-    "fs.appendFileSync('executions.txt',action+'\\n'); console.log(('progress '+'0'.repeat(116)+'\\n').repeat(action==='inspect'||action==='fix' ? 150 : 300));",
+    // Two complete log pages must still exceed the available history space with tools deferred.
+    "fs.appendFileSync('executions.txt',action+'\\n'); console.log(('progress '+'0'.repeat(116)+'\\n').repeat(action==='inspect'||action==='fix' ? 210 : 300));",
     "if(action==='inspect') console.log('API: add(a,b); source: '+fs.readFileSync('math.cjs','utf8'));",
     "if(action==='check') require('./test.cjs');",
     "if(action==='fix') { fs.writeFileSync('math.cjs','exports.add = (a, b) => a + b;\\n'); console.log('Modified math.cjs; public API unchanged'); }",
@@ -363,7 +364,8 @@ test("a request that uses up its compaction calls keeps labelled excerpts, compl
   const grant = await createGrant({ path: root });
   // The window is the fixed prompt (system text and tool definitions, which grow with what RiA offers) plus
   // room the six steps outgrow, so they need more folds than the allowance gives whatever the fixed part is.
-  await capacity(200_000);
+  // Measure with the same on-demand tool groups as the constrained request.
+  await capacity(32_000);
   let fixed = 0;
   t.mock.method(languageModel, "doStream", async options => {
     fixed = estimateContextTokens({ prompt: options.prompt, tools: options.tools });

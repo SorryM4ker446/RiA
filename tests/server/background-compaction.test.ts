@@ -241,30 +241,28 @@ test("an exhausted summary passes completed work to the current request without 
   assert.doesNotMatch(user.requestContext ?? "", /Incomplete summary from completed batches/);
 });
 
-test("tight context budgets compact built-in tool hints without changing validation, authorization or extension schemas", async () => {
+test("tight context budgets defer specialized tools with intact schemas, validation and authorization", async () => {
   const { prepareToolDefinitions } = await import("@/lib/chat/tool-definitions");
   const { createChatToolSet } = await import("@/tools/execution");
   const root = realpathSync.native(mkdtempSync(join(tmpdir(), "ria-tools-")));
   const grant = await createGrant({ path: root });
   try {
     const chat = await db.chat.create({ data: { title: "Tool budget", workspaceGrantId: grant.id } });
-    const tools = await createChatToolSet({ chatId: chat.id });
-    const extension = "ext" + "a".repeat(56);
-    tools[extension] = { ...tools.readProjectFile };
-    const originalSchema = asSchema(tools.readProjectFile.inputSchema);
-    const full = await prepareToolDefinitions(tools, contextBudget({ contextLength: 200_000 }));
-    const compact = await prepareToolDefinitions(tools, contextBudget({ contextLength: 32_000 }));
-    assert.ok(estimateTextTokens(JSON.stringify(compact)) < estimateTextTokens(JSON.stringify(full)));
-    const constraints = (value: unknown) => JSON.stringify(value, (key, item) =>
-      key === "$schema" || (key === "description" && typeof item === "string") ? undefined : item);
-    assert.equal(constraints(compact), constraints(full));
-    assert.deepEqual(compact.find(item => item.name === extension), full.find(item => item.name === extension));
-    for (const item of compact) if (item.type === "function") {
-      assert.equal(item.description, tools[item.name].description);
-      assert.deepEqual(item.inputSchema, await asSchema(tools[item.name].inputSchema).jsonSchema);
+    const { activeToolIds, FIND_TOOLS_ID } = await import("@/tools/deferred");
+    const full = await createChatToolSet({ chatId: chat.id, budget: contextBudget({ contextLength: 200_000 }) });
+    const tools = await createChatToolSet({ chatId: chat.id, budget: contextBudget({ contextLength: 32_000 }) });
+    const active = activeToolIds(tools, [])!;
+    assert.equal(activeToolIds(full, []), null);
+    for (const id of ["readProjectFile", "editProjectFile", "searchProjectFiles", "runTerminalCommand", FIND_TOOLS_ID]) assert.ok(active.includes(id));
+    assert.ok(!active.includes("editProjectFiles"));
+    const initial = (await prepareToolDefinitions(tools)).filter(tool => active.includes(tool.name));
+    assert.ok(estimateTextTokens(JSON.stringify(initial)) < estimateTextTokens(JSON.stringify(await prepareToolDefinitions(full))));
+    for (const [id, tool] of Object.entries(full)) {
+      assert.equal(tools[id].description, tool.description);
+      assert.deepEqual(await asSchema(tools[id].inputSchema).jsonSchema, await asSchema(tool.inputSchema).jsonSchema);
     }
+    const originalSchema = asSchema(full.readProjectFile.inputSchema);
     const read = asSchema(tools.readProjectFile.inputSchema);
-    assert.notDeepEqual(await read.jsonSchema, await originalSchema.jsonSchema);
     const data = { grantId: grant.id, path: "example.ts" };
     assert.deepEqual(await read.validate!(data), await originalSchema.validate!(data));
     assert.equal((await read.validate!({ ...data, startLine: 0 })).success, false);

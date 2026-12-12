@@ -1,6 +1,6 @@
 import type { CompactionAllowance } from "@/lib/chat/task-summary";
 import { approvalFor } from "@/lib/approvals/rules";
-import { FIND_TOOLS_ID, findToolsDescription, planToolLoading, rememberToolLoading } from "./deferred";
+import { FIND_TOOLS_ID, findToolsDescription, planBuiltins, planToolLoading, rememberToolLoading } from "./deferred";
 import { findExtensionTools, type FindExtensionToolsInput } from "./definitions/find-extension-tools";
 import { ToolRunError } from "@/lib/chat/tool-failure";
 import { ApiError } from "@/lib/server/api-error";
@@ -11,7 +11,7 @@ import { isTerminalOutputTool } from "@/lib/terminal/model-output";
 import { terminalLogReferenceSchema } from "@/lib/terminal/schema";
 import { asSchema, jsonSchema, type ModelMessage, type ToolSet } from "ai";
 import { modelRefKey, type ModelRef } from "@/lib/models/preferences-schema";
-import { contextBudget } from "@/lib/models/context-budget";
+import { contextBudget, type ContextBudget } from "@/lib/models/context-budget";
 import { getModelPreferences, modelInLibrary } from "@/lib/models/preferences";
 import type { AnyToolDescriptor, ToolApprovalRefusal, ToolSkipReason, ToolTriggerType } from "./types";
 import type { ConversationImageScope } from "@/lib/media/conversation-images";
@@ -429,7 +429,7 @@ async function knownContextWindow(modelRef?: ModelRef) {
   return budget.capacitySource === "unknown" ? null : budget.contextWindow;
 }
 
-export async function createChatToolSet(options?: { modelRef?: ModelRef; chatId?: string | null; toolIds?: string[]; runId?: string | null; usesMemory?: boolean; documentCollections?: string[]; unattended?: boolean; scheduled?: boolean; compactionAllowance?: CompactionAllowance;
+export async function createChatToolSet(options?: { budget?: ContextBudget; modelRef?: ModelRef; chatId?: string | null; toolIds?: string[]; runId?: string | null; usesMemory?: boolean; documentCollections?: string[]; unattended?: boolean; scheduled?: boolean; compactionAllowance?: CompactionAllowance;
   activeModel?: () => ModelRef; reviewMessages?: () => ModelMessage[] | undefined; reviewUserText?: readonly string[]; deferImageOutput?: boolean;
   approvedImageCalls?: ReadonlySet<string>;
   approvedExternalFileCalls?: Set<string>;
@@ -453,12 +453,12 @@ export async function createChatToolSet(options?: { modelRef?: ModelRef; chatId?
     && !((EXTERNAL_FILE_TOOLS.has(tool.id) || tool.id === EXTERNAL_FILE_DISCOVERY) && (!options?.chatId || options.scheduled || options.unattended || options.subagent)));
   const ownWords = (messages: ModelMessage[]) => options?.subagent ? options.subagent.userText : userWords(messages);
 
-  // Past a size, extension tools are loaded on demand: the search tool is offered for them,
-  // knowing exactly this request's deferred tools; with nothing deferred it is left out.
-  const loading = planToolLoading(descriptors, descriptors.some(tool => tool.extensionId) ? await knownContextWindow(options?.modelRef) : null);
-  const offered = descriptors.flatMap(tool => tool.id !== FIND_TOOLS_ID ? [tool] : loading
-    ? [{ ...tool, modelDescription: findToolsDescription(tool.modelDescription, loading), execute: async ({ input }: { input: FindExtensionToolsInput }) => findExtensionTools(loading.catalog, input) }]
-    : []);
+  const window = options?.budget?.contextWindow ?? (descriptors.some(tool => tool.extensionId) ? await knownContextWindow(options?.modelRef) : null);
+  const extensions = planToolLoading(descriptors, window);
+  // The executor and the model-visible catalog share the same request-local plan.
+  const offered = descriptors.map(tool => tool.id !== FIND_TOOLS_ID ? tool : {
+    ...tool, execute: async ({ input }: { input: FindExtensionToolsInput }) => findExtensionTools(loading?.catalog ?? [], input),
+  });
 
   // Folder tools are told about the conversation's one workspace, never every
   // granted folder, so the model cannot pick a folder the user did not choose.
@@ -491,7 +491,7 @@ export async function createChatToolSet(options?: { modelRef?: ModelRef; chatId?
       return await schema.validate?.(value) ?? { success: true, value };
     } });
   };
-  return rememberToolLoading(Object.fromEntries(offered.map(tool => [tool.id, {
+  const tools: ToolSet = Object.fromEntries(offered.map(tool => [tool.id, {
     ...(tool.extensionId || tool.id === "readPluginSkill" || tool.id === "saveKnowledgeEntry" || tool.id === "generateImage" || TERMINAL_FOLDER_TOOLS.has(tool.id) || EXTERNAL_FILE_TOOLS.has(tool.id) || tool.id === EXTERNAL_FILE_DISCOVERY ? { title: tool.displayName } : {}),
     ...(tool.modelOutput ? { toModelOutput: async ({ output }: { output: unknown }) => {
       const model = await modelInLibrary("chat", options?.activeModel?.() ?? options?.modelRef);
@@ -563,5 +563,10 @@ export async function createChatToolSet(options?: { modelRef?: ModelRef; chatId?
         throw new ToolRunError(error);
       }
     },
-  }])), loading);
+  }]));
+  const loading = options?.budget ? await planBuiltins(tools, options.budget, extensions, descriptors) : extensions;
+  const finder = tools[FIND_TOOLS_ID];
+  if (loading && finder) finder.description = findToolsDescription(finder.description ?? "", loading);
+  else delete tools[FIND_TOOLS_ID];
+  return rememberToolLoading(tools, loading);
 }
