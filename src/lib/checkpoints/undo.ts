@@ -367,6 +367,9 @@ async function recordChanges(writes: Published[], redo: boolean, fromHunks = fal
         data: { undoneAt: redo ? null : new Date() },
       });
       if (changed.count !== group.ids.length) throw new Error("File checkpoints changed");
+      if (redo && !fromHunks && group.first.reason === "expired" && group.first.beforeHash && await hasBlob(group.first.beforeHash)) {
+        await tx.fileCheckpoint.update({ where: { id: group.first.id }, data: { restorable: true, reason: null } });
+      }
       if (group.partial) {
         const saved = editVersions.parse(group.last.fileMetadata);
         if ("partial" in saved) delete saved.partial;
@@ -398,9 +401,9 @@ function stepFor(group: Group, redo: boolean): Step {
     expected: group.first.kind === "created" ? null : group.first.beforeHash,
     expectedMetadata: group.beforeMetadata,
     next: group.last.kind === "deleted" ? null : fromStore(group.last.afterHash!, group.afterMetadata),
-    // While undone, pruning is free to discard the original blob. Capture
-    // those bytes again before redo makes the edit selectable once more.
-    keep: !!group.bindings.length || selectable(group),
+    // Pruning can discard any undone file's original bytes. Retain them
+    // again before redo replaces or deletes the restored file.
+    keep: group.first.kind !== "created",
   };
   return {
     expected: group.last.kind === "deleted" ? null : group.partial?.hash ?? group.last.afterHash,
@@ -444,7 +447,7 @@ async function change(items: Checked[], redo: boolean) {
         if (group.partial && !await readBlob(group.last.afterHash!)) return "missing-content";
         const result = await commitFile(absolute, step.expected, step.next, {
           keep: step.keep, respectReadOnly: (external || !!step.expectedMetadata) && (redo || !readOnlyCopy(group)), preserveWindowsMetadata: true,
-          fileVersion: (external || group.partial) && current.version ? current.version : undefined,
+          fileVersion: current.version ?? undefined,
           expectedMetadata: step.expectedMetadata ?? undefined,
           ...(group.bindings.length ? { verifyBeforeClaim: verify, verifyBeforePublish: verify } : {}),
         });

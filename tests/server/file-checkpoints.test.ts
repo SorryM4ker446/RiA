@@ -389,14 +389,16 @@ test("external undo and redo reject another file at the same path even with iden
   }
 });
 
-for (const redo of [false, true]) test(`an open editor saving after the original is checked prevents external ${redo ? "redo" : "undo"}`, async () => {
-  const root = realpathSync.native(mkdtempSync(path.join(tmpdir(), "ria-checkpoints-"))); roots.push(root);
-  const chat = await db.chat.create({ data: { title: "Concurrent save" } });
-  const run = await db.agentRun.create({ data: { chatId: chat.id, goal: "Edit" } });
+for (const scope of ["external", "workspace"]) for (const redo of [false, true]) test(`an open editor saving after the original is checked prevents ${scope} ${redo ? "redo" : "undo"}`, async () => {
+  const where = await workspace();
+  const { root, chatId, runId } = where;
   const file = path.join(root, "note.txt");
   writeFileSync(file, "initial");
-  await editOneFile(chat.id, run.id, file, "updated");
-  if (redo) assert.equal((await applyUndo(chat.id, [run.id]))[0].status, "undone");
+  if (scope === "external") {
+    await db.chat.update({ where: { id: chatId }, data: { workspaceGrantId: null } });
+    await editOneFile(chatId, runId, file, "updated");
+  } else await editWithTool(where, "note.txt", "updated");
+  if (redo) assert.equal((await applyUndo(chatId, [runId]))[0].status, "undone");
   const editor = await fs.open(file, "r+");
   const { stat, readFile } = fs;
   let saved = false;
@@ -407,8 +409,7 @@ for (const redo of [false, true]) test(`an open editor saving after the original
     await editor.sync();
   }
   try {
-    // Undo stores the old bytes for redo. Redo has no store write, so use
-    // the end of its first read as the equivalent synchronization point.
+    // Exercise both the initial read and the subsequent snapshot storage.
     if (redo) {
       fs.readFile = (async (...args: Parameters<typeof readFile>) => {
         const data = await readFile(...args);
@@ -423,12 +424,12 @@ for (const redo of [false, true]) test(`an open editor saving after the original
       }) as typeof stat;
     }
     syncBuiltinESMExports();
-    const [result] = await (redo ? applyRedo : applyUndo)(chat.id, [run.id]);
+    const [result] = await (redo ? applyRedo : applyUndo)(chatId, [runId]);
     assert.ok(saved);
     assert.equal(result.status, "changed");
     assert.equal(readFileSync(file, "utf8"), "newsave");
     assert.deepEqual(readdirSync(root), ["note.txt"]);
-    assert.equal(!!(await db.fileCheckpoint.findFirstOrThrow({ where: { runId: run.id } })).undoneAt, redo);
+    assert.equal(!!(await db.fileCheckpoint.findFirstOrThrow({ where: { runId } })).undoneAt, redo);
   } finally {
     fs.stat = stat;
     fs.readFile = readFile;

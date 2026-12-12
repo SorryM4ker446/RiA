@@ -439,6 +439,26 @@ test("pending single-file organization approvals remain scoped to the same file 
   assert.equal(await readFile(ws.file("destination"), "utf8"), "contents");
 });
 
+test("redo of a workspace deletion restores the checkpoint discarded while undone", async () => {
+  const ws = await fixture();
+  const { removeBlob, sha256 } = await import("@/lib/checkpoints/store");
+  const bytes = Buffer.from("recover after pruning");
+  const name = "document.txt";
+  await writeFile(ws.file(name), bytes);
+  const deletion = await bindOrganize({ grantId: ws.grant.id, operation: "delete", path: name });
+  assert.equal((await applyOrganize(deletion, ws)).status, "done");
+  for (const expired of [false, true]) {
+    assert.equal((await applyUndo(ws.chatId, [ws.runId]))[0]?.status, "undone");
+    assert.deepEqual(await readFile(ws.file(name)), bytes);
+    await removeBlob(sha256(bytes));
+    if (expired) await db.fileCheckpoint.updateMany({ where: { runId: ws.runId }, data: { restorable: false, reason: "expired" } });
+    assert.equal((await applyRedo(ws.chatId, [ws.runId]))[0]?.status, "redone");
+    await assert.rejects(readFile(ws.file(name)), { code: "ENOENT" });
+  }
+  assert.equal((await applyUndo(ws.chatId, [ws.runId]))[0]?.status, "undone");
+  assert.deepEqual(await readFile(ws.file(name)), bytes);
+});
+
 test("a directory move and explicit replacement are approved together, tracked and reversible by file", async () => {
   const ws = await fixture();
   await mkdir(ws.file("src/sub"), { recursive: true });
