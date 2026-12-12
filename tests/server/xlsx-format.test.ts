@@ -114,6 +114,17 @@ test("display text counts against the result budget", async () => {
   assert.ok(Buffer.byteLength(JSON.stringify(table.cells)) <= 32768);
 });
 
+test("aggregate arguments distinguish bare references from arithmetic starting with a reference", async () => {
+  const bytes = await workbook('<row><c><v>3</v></c><c><f>SUM(A1*2+1,A1:A1)</f></c>' +
+    '<c><f>AVERAGE(A2,A1,A2+1)</f></c><c><f>SUM(A1/0)</f></c></row>', "");
+  const { cells } = await readTable(bytes, "xlsx", { ...range, recalculate: true });
+  assert.deepEqual(cells.slice(1).map(cell => cell.calculation), [
+    { status: "calculated", value: 10, cache: "missing" },
+    { status: "calculated", value: 2, cache: "missing" },
+    { status: "division-by-zero" },
+  ]);
+});
+
 test("numeric formula recalculation follows sheet references without reusing stale caches", async () => {
   const zip = await JSZip.loadAsync(await workbook(
     '<row><c><f>SUM(\'Prior year\'!$A$1:B1)*2</f><v>1</v></c><c><f>A1/4</f></c><c><f>C1</f></c>' +

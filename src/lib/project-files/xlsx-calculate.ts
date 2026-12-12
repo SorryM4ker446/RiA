@@ -67,7 +67,11 @@ export function calculator(lookup: (point: Point) => Input | undefined | "invali
         do {
           if (item?.[1] || item?.[2]) {
             const a = ref(point.sheet);
-            if (!take(":")) add(read(a, depth + 1));
+            if (!take(":")) {
+              // A bare blank reference is ignored, but arithmetic coerces it to zero.
+              const value = read(a, depth + 1);
+              add(item?.[5] === "," || item?.[5] === ")" ? value : expression(0, value ?? 0));
+            }
             else {
               const b = ref(a.sheet);
               if (b.sheet !== a.sheet || b.row < a.row || b.column < a.column) fail("unsupported");
@@ -80,10 +84,11 @@ export function calculator(lookup: (point: Point) => Input | undefined | "invali
         if (name === "AVERAGE") return count ? sum / count : fail("division-by-zero");
         return name === "COUNT" ? count : !count ? 0 : name === "MIN" ? min : name === "MAX" ? max : sum;
       }
-      function expression(priority: number): number {
+      function expression(priority: number, initial?: number): number {
         if (++nesting > 48) fail("limit");
         let n: number;
-        if (take("-")) n = -expression(5);
+        if (initial !== undefined) n = initial;
+        else if (take("-")) n = -expression(5);
         else if (take("+")) n = expression(5);
         else if (take("(")) { n = expression(0); if (!take(")")) fail("unsupported"); }
         else if (item?.[3]) { n = finite(Number(item[3])); item = advance(); }

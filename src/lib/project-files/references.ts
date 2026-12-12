@@ -29,8 +29,10 @@ export async function findWorkspaceReferenceEntries(chatId: string, grantId: str
   const endInSlash = query.endsWith("/");
   const folder = endInSlash ? query.replace(/\/+$/, "") || "." : directory;
   const filter = endInSlash ? "" : prefix.toLowerCase();
-  const page = await listProjectDirectory({ grantId, directory: folder, limit: 200, offset: 0 }, { signal, verifyWorkspace });
-  const entries = page.entries.filter(entry => entry.kind !== "link" && entry.name.toLowerCase().includes(filter))
+  const page = await listProjectDirectory({ grantId, directory: folder, limit: 24, offset: 0 }, {
+    signal, verifyWorkspace, acceptEntry: (name, kind) => kind !== "link" && name.toLowerCase().includes(filter),
+  });
+  const entries = page.entries
     .map(entry => ({ path: entry.path, kind: entry.kind === "directory" ? "directory" as const : "file" as const }));
   if (query === "" || query === ".") entries.unshift({ path: ".", kind: "directory" });
   if (folder === "." && filter && !/[*?]/.test(filter) && entries.length < 12) {

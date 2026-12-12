@@ -50,7 +50,9 @@ async function verifyDirectory(grant: { realPath: string }, directory: ProjectDi
   if (current.absolutePath !== directory.absolutePath || current.version !== directory.version) throw changed();
 }
 
-export async function listProjectDirectory(input: z.infer<typeof listProjectDirectoryInput>, { signal, verifyWorkspace }: WorkspaceCheck = {}) {
+export async function listProjectDirectory(input: z.infer<typeof listProjectDirectoryInput>, {
+  signal, verifyWorkspace, acceptEntry,
+}: WorkspaceCheck & { acceptEntry?: (name: string, kind: "file" | "directory" | "link") => boolean } = {}) {
   signal?.throwIfAborted();
   const grant = await terminalGrant(input.grantId);
   const directory = await resolveProjectDirectory(grant, input.directory);
@@ -68,7 +70,7 @@ export async function listProjectDirectory(input: z.infer<typeof listProjectDire
       const relative = inFolder(directory.relativePath, entry.name);
       if (isSensitiveProjectPath(relative)) continue;
       const kind = entry.isSymbolicLink() ? "link" : entry.isDirectory() ? "directory" : entry.isFile() ? "file" : null;
-      if (kind) entries.push({ name: entry.name, path: relative, kind });
+      if (kind && (!acceptEntry || acceptEntry(entry.name, kind))) entries.push({ name: entry.name, path: relative, kind });
     }
   } finally { await dir.close().catch(error => { if (error.code !== "ERR_DIR_CLOSED") throw error; }); }
   await verifyDirectory(grant, directory);

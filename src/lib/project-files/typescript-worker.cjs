@@ -94,7 +94,7 @@ function navigate(ts, input) {
       options = parsed.options;
     } else {
       roots = names.filter(file => projectSource(file) && !nearest(file));
-      options = { strict: true, module: ts.ModuleKind.ESNext, moduleResolution: ts.ModuleResolutionKind.Bundler,
+      options = { strict: true, allowJs: true, noEmit: true, module: ts.ModuleKind.ESNext, moduleResolution: ts.ModuleResolutionKind.Bundler,
         jsx: ts.JsxEmit.Preserve, target: ts.ScriptTarget.ES2022 };
     }
     if (/\.(?:[cm]?js|jsx)$/.test(target)) {

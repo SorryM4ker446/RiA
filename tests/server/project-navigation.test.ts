@@ -53,6 +53,14 @@ test("navigation binds positions and hashes, refreshes after a dependency edit a
   assert.notEqual(next.version, first.version);
 });
 
+test("references in inferred projects include JavaScript consumers of TypeScript exports", async t => {
+  const { root, input } = await fixture(t);
+  writeFileSync(path.join(root, "main.js"), "import { value } from './lib';\nconsole.log(value);");
+  const result = await run({ ...input, operation: "references", path: "lib.ts", line: 1, column: 14 });
+  assert.ok(result.items.some(item => item.path === "main.js" && item.line === 2));
+  assert.ok(result.items.some(item => item.path === "app.ts" && item.line === 2));
+});
+
 test("a changed dependency invalidates an in-flight query and revocation blocks delivery", async t => {
   const { input, change } = await fixture(t);
   let checks = 0;

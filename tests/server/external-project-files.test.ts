@@ -76,6 +76,12 @@ test("named text discovery without a workspace returns only bounded candidate me
   const result = await findExternalProjectFiles(query, f.chatId, words);
   assert.equal(result.status, "ambiguous");
   assert.deepEqual(result.candidates, [f.file, other].sort((a, b) => a.localeCompare(b)).map(file => ({ name: path.basename(file), path: file })));
+  for (const suffix of ["资料", "é", "\u0301", "１"]) {
+    await assert.rejects(findExternalProjectFiles(query, f.chatId, words.replace(f.root, f.root + suffix)), { code: "VALIDATION_ERROR" });
+  }
+  const deeper = path.join(nested, "a", "b", "c");
+  await mkdir(deeper, { recursive: true });
+  assert.equal((await findExternalProjectFiles(query, f.chatId, words)).status, "incomplete");
   await assert.rejects(findExternalProjectFiles({ ...query, directory: nested }, f.chatId, words), { code: "VALIDATION_ERROR" });
   await assert.rejects(findExternalProjectFiles({ ...query, name: "secret" }, f.chatId, words), { code: "VALIDATION_ERROR" });
   await assert.rejects(findExternalProjectFiles(query, "no-such-conversation", words), { code: "FORBIDDEN" });

@@ -36,6 +36,17 @@ async function workspace(t: TestContext) {
   return { base, root, grantId, write, search };
 }
 
+test("workspace mentions filter nested directories before limiting the suggestion list", async t => {
+  const { grantId, write } = await workspace(t);
+  const { findWorkspaceReferenceEntries } = await import("@/lib/project-files/references");
+  const chat = await db.chat.create({ data: { title: "References", workspaceGrantId: grantId } });
+  for (let i = 0; i < 205; i++) write(`pkg/a${i}.ts`, "");
+  write("pkg/zTarget/index.ts", "");
+  write("pkg/zTarget.ts", "");
+  const entries = await findWorkspaceReferenceEntries(chat.id, grantId, "pkg/target");
+  assert.deepEqual(entries.map(entry => entry.path), ["pkg/zTarget", "pkg/zTarget.ts"]);
+});
+
 test("path globs are relative to the search directory and filter before file authorization and reads", async t => {
   const { root, write, search } = await workspace(t);
   const files = ["src/app.ts", "src/中文 目录/lib/app.ts", "src/app.test.ts", "spec/app.ts", "src/app.js", "src/other.ts"];
