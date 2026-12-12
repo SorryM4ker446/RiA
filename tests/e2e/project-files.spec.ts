@@ -85,6 +85,15 @@ async function proposeBatch(page: Page, app: App) {
   return { card, chat, diff, grant };
 }
 
+async function undoOneFile(page: Page, chatId: string, path: string) {
+  const done = page.waitForResponse(response => new URL(response.url()).pathname === `/api/conversations/${chatId}/undo`
+    && response.request().method() === "POST" && response.request().postDataJSON()?.action === "undo");
+  await page.getByRole("menuitem", { name: "撤销此文件", exact: true }).click();
+  const response = await done;
+  expect(response.status()).toBe(200);
+  expect((await response.json()).data.files).toEqual([expect.objectContaining({ path, status: "undone" })]);
+}
+
 test("a multi-file preview survives restart and its two writes can be reviewed and undone", async ({ page, app }, testInfo) => {
   const errors: string[] = [];
   page.on("pageerror", error => errors.push(error.message));
@@ -117,8 +126,8 @@ test("a multi-file preview survives restart and its two writes can be reviewed a
   const edited = page.getByRole("region", { name: "最近编辑的文件", exact: true });
   for (const file of ["source.txt", "test.txt"]) {
     await edited.getByRole("button", { name: `${file} 的更多操作`, exact: true }).click();
-    await page.getByRole("menuitem", { name: "撤销此文件", exact: true }).click();
-    await expect.poll(() => read(file)).toBe("before\n");
+    await undoOneFile(page, chat.id, file);
+    expect(read(file)).toBe("before\n");
   }
   expect(read("unrelated.txt")).toBe("before\n");
   expect(errors).toEqual([]);
@@ -184,8 +193,8 @@ test("a checkpoint saved just before interruption can be undone from the executi
   await expect(edited.getByText("source.txt", { exact: true })).toBeVisible();
   await expect(edited.getByText("test.txt", { exact: true })).toHaveCount(0);
   await edited.getByRole("button", { name: "source.txt 的更多操作", exact: true }).click();
-  await page.getByRole("menuitem", { name: "撤销此文件", exact: true }).click();
-  await expect.poll(() => readFileSync(join(app.folder, "source.txt"), "utf8")).toBe("before\n");
+  await undoOneFile(page, chat.id, "source.txt");
+  expect(readFileSync(join(app.folder, "source.txt"), "utf8")).toBe("before\n");
   expect(readFileSync(join(app.folder, "test.txt"), "utf8")).toBe("before\n");
 });
 
@@ -280,8 +289,8 @@ test("workspace tools browse, search, read, approve and undo an edit without off
   await record.getByRole("button", { name: "关闭", exact: true }).click();
   const files = page.getByRole("region", { name: "最近编辑的文件", exact: true });
   await files.getByRole("button", { name: "README.md 的更多操作", exact: true }).click();
-  await page.getByRole("menuitem", { name: "撤销此文件", exact: true }).click();
-  await expect.poll(() => readFileSync(join(app.folder, "README.md"), "utf8")).toBe("# 旧标题\n\n正文保持不变。\n");
+  await undoOneFile(page, chat.id, "README.md");
+  expect(readFileSync(join(app.folder, "README.md"), "utf8")).toBe("# 旧标题\n\n正文保持不变。\n");
   expect(errors).toEqual([]);
 });
 

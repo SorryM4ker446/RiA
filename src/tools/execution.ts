@@ -69,6 +69,10 @@ function summarizeToolResult(toolId: string, output: unknown) {
     if (image) return image;
   }
   const summary = summarizeForRecord(output);
+  // A later edit verifies the approved read using this receipt, even if the
+  // result grows beyond the fields retained by the generic summary.
+  if (toolId === "readExternalProjectFile" && output && typeof output === "object" && "fileProof" in output
+    && typeof output.fileProof === "string" && /^[0-9a-f]{64}$/.test(output.fileProof)) summary.fileProof = output.fileProof;
   if (!isTerminalOutputTool(toolId) || !output || typeof output !== "object" || Array.isArray(output)) return summary;
   const { status, exitCode, log } = output as Record<string, unknown>;
   const reference = terminalLogReferenceSchema.safeParse(log).data;
@@ -119,8 +123,9 @@ export async function executeRegisteredTool(tool: AnyToolDescriptor, input: unkn
   const trigger = options.trigger;
   const inputRecord = summarizeForRecord(input);
   if (EXTERNAL_FILE_TOOLS.has(tool.id)) {
-    const binding = (input as { binding?: { absolutePath: string; workspaceId: string; workspaceRevision: string } }).binding;
-    if (binding) Object.assign(inputRecord, { path: binding.absolutePath, workspaceId: binding.workspaceId, workspaceRevision: binding.workspaceRevision });
+    const binding = (input as { binding?: { absolutePath: string; workspaceId: string | null; workspaceRevision: string | null; scope?: "single-file" } }).binding;
+    if (binding) Object.assign(inputRecord, { path: binding.absolutePath, workspaceId: binding.workspaceId,
+      workspaceRevision: binding.workspaceRevision, ...(binding.scope ? { scope: binding.scope } : {}) });
   }
   // A run that has been stopped, or has spent its budget, does not get to
   // start another step. The refusal is returned as a result so the model

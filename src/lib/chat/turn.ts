@@ -58,7 +58,10 @@ export async function answerChatRequest(input: ChatRequest, signal: AbortSignal,
   const selectedWorkspace = await conversationWorkspace(input.requestedChatId);
   const projectInstructions = await readProjectInstructions(selectedWorkspace);
   const projectFile = projectInstructions?.status === "loaded" ? projectInstructions.file : undefined;
-  const { context, modelMessages, historyAttachments, approvalMessage } = await prepareModelContext(input, signal, projectFile);
+  const currentWorkspaceText = async () => formatWorkspaceContext(selectedWorkspace,
+    selectedWorkspace !== null || await db.directoryGrant.count({ where: { revokedAt: null } }) > 0);
+  const { context, modelMessages, historyAttachments, approvalMessage } = await prepareModelContext(input, signal, projectFile,
+    input.isApprovalResume ? currentWorkspaceText : undefined);
   const mode = body.mode ?? "chat";
   const isChatMode = mode === "chat";
   const canUseTools = isChatMode && input.model?.supportsTools === true;
@@ -109,8 +112,10 @@ export async function answerChatRequest(input: ChatRequest, signal: AbortSignal,
   // Which folder this conversation works in is restated on every request, so
   // a switch made between turns is what the model acts on next.
   const allowedTools = input.assistant?.tools;
-  const workspace = toolsEnabled && (!allowedTools || [...TERMINAL_FOLDER_TOOLS].some(id => templateAllowsTool(allowedTools, id)))
-    ? formatWorkspaceContext(selectedWorkspace, selectedWorkspace !== null || await db.directoryGrant.count({ where: { revokedAt: null } }) > 0)
+  const workspace = toolsEnabled && !input.isApprovalResume && (!selectedWorkspace
+    ? options.callSource !== "scheduled" && !conversation.scheduledApproval && !unavailableTools.includes("readExternalProjectFile")
+    : !allowedTools || [...TERMINAL_FOLDER_TOOLS].some(id => templateAllowsTool(allowedTools, id)))
+    ? await currentWorkspaceText()
     : "";
   // Whether the summary and the messages sent leave nothing out between them. A
   // fold during the turn may only move the summary's end if they do.

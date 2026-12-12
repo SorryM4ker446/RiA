@@ -282,11 +282,12 @@ if (process.env.RIA_HTTP_FIXTURE === "1") {
             : result.includes("CEDAR-2241") ? "文档写的是 CEDAR-2241。" : "未获得文件内容。";
         }
         const naturalExternal = prompt === "把桌面上的会议纪要中的 external before 改成 external after";
-        if (prompt.includes("OFFLINE_EXTERNAL_EDIT") || naturalExternal) {
+        const pickedFile = /^把这个文件中的 external before 改成 external after\n(.+)$/.exec(prompt)?.[1];
+        if (prompt.includes("OFFLINE_EXTERNAL_EDIT") || naturalExternal || pickedFile) {
           const results = sinceRequest.filter(message => message.role === "tool").map(message => JSON.parse(message.content));
           const ambiguous = naturalExternal && results[0]?.status === "ambiguous";
           const choice = ambiguous ? Number(/候选 (\d+)/.exec(results[1]?.answers?.[0]?.selected?.[0] ?? "")?.[1]) - 1 : 0;
-          const target = naturalExternal ? results[0]?.candidates?.[choice]?.path : /EXTERNAL_PATH=(.+)/.exec(prompt)?.[1]?.trim();
+          const target = naturalExternal ? results[0]?.candidates?.[choice]?.path : pickedFile ?? /EXTERNAL_PATH=(.+)/.exec(prompt)?.[1]?.trim();
           const offset = naturalExternal ? ambiguous ? 2 : 1 : 0;
           const read = results[offset];
           const clarifying = ambiguous && results.length === 1;

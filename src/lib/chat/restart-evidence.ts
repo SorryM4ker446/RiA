@@ -58,8 +58,11 @@ async function visibleRunResults(chatId: string, run: { id: string; startedAt: D
   return new Set(visible ? visible.parts.flatMap(part => "toolCallId" in part && "state" in part && part.state === "output-available" ? [part.toolCallId] : []) : []);
 }
 
+const singleFile = (step: { toolName: string | null; input: unknown }) =>
+  EXTERNAL_FILE_TOOLS.has(step.toolName ?? "") && record(step.input)?.scope === "single-file";
+
 const stepGrantIds = (step: { toolName: string | null; input: unknown; output: unknown }) =>
-  (EXTERNAL_FILE_TOOLS.has(step.toolName ?? "") ? [record(step.input)?.workspaceId]
+  singleFile(step) ? [] : (EXTERNAL_FILE_TOOLS.has(step.toolName ?? "") ? [record(step.input)?.workspaceId]
     : [record(step.input)?.grantId, record(step.output)?.grantId]).filter((id): id is string => typeof id === "string");
 
 export async function restartEvidenceWorkspace(chatId: string, evidence: RestartEvidence) {
@@ -157,6 +160,16 @@ export async function readRestartEvidence(chatId: string, messageId: string | un
     if (!step.toolName || (step.state === "done" && step.toolCallId && visibleResults.has(step.toolCallId))) continue;
     if (backgroundCommands.some(command => command.id === record(step.output)?.id)) continue;
     const grants = stepGrantIds(step);
+    if (singleFile(step)) {
+      // A single-file decision grants no folder access. Carry only the path
+      // and known outcome across a restart, never content or a reusable receipt.
+      const path = record(step.input)?.path;
+      stepEvidence.push({
+        unconfirmed: step.state === "cancelled" && step.errorCode !== "INTERRUPTED",
+        text: `Step ${step.position} (${step.toolName}): ${outcome(step)}. ${excerpt({ path }, 220)} Request a fresh approved read to verify the file before editing it.`,
+      });
+      continue;
+    }
     if (workspaceTool(step.toolName) || grants.length) {
       if (!workspaceId || !grants.length || grants.some(id => id !== workspaceId)) continue;
       if (EXTERNAL_FILE_TOOLS.has(step.toolName) && (!grantRevision || record(step.input)?.workspaceRevision !== grantRevision)) continue;

@@ -279,7 +279,7 @@ export function EditedFiles({ parts, chatId = null, runIds = [], fromRecords = f
               <span className="flex min-w-0 flex-1 flex-col items-start gap-0.5 text-left">
                 <span className="flex w-full min-w-0 items-center gap-2">
                   <span className={cn("truncate font-medium", undone && "text-muted-foreground")}>{filename}</span>
-                  {file.external ? <Badge variant="secondary" className="shrink-0">{t("ui.chat.edited-files.outsideWorkspace")}</Badge> : null}
+                  {file.external ? <Badge variant="secondary" className="shrink-0">{t(file.standalone ? "ui.chat.edited-files.localFile" : "ui.chat.edited-files.outsideWorkspace")}</Badge> : null}
                   {undone ? <Badge variant="secondary">{t("ui.chat.edited-files.undoneBadge")}</Badge>
                     : <Badge variant={file.kind === "created" ? "success" : file.kind === "deleted" ? "danger" : "outline"}>{labels()[file.kind]}</Badge>}
                 </span>

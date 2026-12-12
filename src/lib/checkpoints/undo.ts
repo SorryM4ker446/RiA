@@ -3,7 +3,7 @@ import path from "node:path";
 import { isDeepStrictEqual } from "node:util";
 import { db } from "@/db";
 import { withFileWriteLock } from "@/lib/local-files/file-writes";
-import { isSameOrInside } from "@/lib/local-files/safe-path";
+import { fileVersionIdentity, isSameOrInside } from "@/lib/local-files/safe-path";
 import { ApiError } from "@/lib/server/api-error";
 import { t } from "@/lib/locale";
 import { isTurnLive } from "@/lib/chat/live-turns";
@@ -11,7 +11,7 @@ import { terminalGrant } from "@/lib/terminal/runtime";
 import { filePathKey, verifyExternalCheckpointPath } from "@/lib/project-files/external-target";
 import { hasBlob, readBlob } from "./store";
 import { commitFile, sha256OfFile, type Expected, type Next } from "./commit";
-import { checkpointMetadata, matchesFileRecoveryMetadata, type FileRecoveryMetadata } from "./file-metadata";
+import { checkpointMetadata, editVersions, matchesFileRecoveryMetadata, recoveryVersion, type FileRecoveryMetadata } from "./file-metadata";
 
 /*
  * Undoing a turn's tool edits, and redoing them. A file the tools
@@ -56,9 +56,14 @@ function groups(rows: Row[], selection?: UndoSelection): Group[] {
     const identity = filePathKey(path.join(row.root, row.path));
     const group = found.get(identity);
     const saved = checkpointMetadata.safeParse(row.fileMetadata).data;
-    const metadataReadable = row.fileMetadata === null || saved !== undefined;
+    const versions = editVersions.safeParse(row.fileMetadata).data;
+    const metadataReadable = row.fileMetadata === null || !!saved || !!versions;
     if (group) {
       group.continuous &&= metadataReadable;
+      const previous = editVersions.safeParse(group.last.fileMetadata).data;
+      if (previous && versions && (row.source === "external-edit" || group.last.source === "external-edit")) {
+        group.continuous &&= previous.afterVersion === versions.beforeVersion;
+      }
       group.continuous &&= group.last.kind === "deleted" ? row.kind === "created" : group.last.afterHash !== null && row.beforeHash === group.last.afterHash;
       if (saved && group.afterMetadata !== undefined) group.continuous &&= isDeepStrictEqual(group.afterMetadata, saved.before);
       if (saved?.before && group.beforeMetadata === undefined && group.first.kind === "modified" && group.last.kind === "modified") {
@@ -113,11 +118,19 @@ async function placeOf(root: string, relative: string) {
     existing = parent;
   }
   if (!isSameOrInside(await realpath(existing), root)) return null;
-  const info = await lstat(absolute).catch(() => null);
+  const info = await lstat(absolute, { bigint: true }).catch(() => null);
   if (info && !info.isFile()) return null;
-  return { absolute, exists: !!info };
+  return { absolute, exists: !!info, version: info && fileVersionIdentity(info), readOnly: info && !(info.mode & 0o222n) };
 }
 
+const includesExternal = (group: Group) => [...group.origins.values()].some(row => row.source === "external-edit");
+
+function matchesExternalVersion(group: Group, redo: boolean, current: string | null) {
+  if (!includesExternal(group)) return true;
+  const versions = editVersions.safeParse((redo ? group.first : group.last).fileMetadata).data;
+  const expected = redo ? versions?.beforeVersion : versions?.afterVersion;
+  return !expected || (current !== null && recoveryVersion(current) === expected);
+}
 
 type Checked = UndoItem & { group: Group; absolute?: string };
 
@@ -143,6 +156,8 @@ async function check(group: Group, roots: Map<string, string | null>): Promise<C
   if (first.kind !== "created" && (!first.restorable || !first.beforeHash)) return { ...base, status: "not-kept", reason: first.reason };
   const place = await groupPlace(group, roots);
   if (!place) return { ...base, status: "folder-unavailable" };
+  if (place.readOnly && includesExternal(group)) return { ...base, status: "failed", reason: "locked" };
+  if (!matchesExternalVersion(group, false, place.version)) return { ...base, status: "changed" };
   // Still exactly as the last change left it?
   const asLeft = last.kind === "deleted" ? !place.exists : place.exists && await matchesFile(place.absolute, last.afterHash, group.afterMetadata);
   return { ...base, absolute: place.absolute, status: asLeft ? "ready" : "changed" };
@@ -165,6 +180,8 @@ async function checkRedo(group: Group, roots: Map<string, string | null>): Promi
   if (!await redoable(group)) return { ...base, status: "not-kept", reason: "expired", redoable: false };
   const place = await groupPlace(group, roots);
   if (!place) return { ...base, status: "folder-unavailable", redoable: false };
+  if (place.readOnly && includesExternal(group)) return { ...base, status: "failed", reason: "locked", redoable: false };
+  if (!matchesExternalVersion(group, true, place.version)) return { ...base, status: "changed", redoable: false };
   const asUndone = first.kind === "created" ? !place.exists : place.exists && await matchesFile(place.absolute, first.beforeHash, group.beforeMetadata);
   return { ...base, absolute: place.absolute, status: asUndone ? "ready" : "changed", redoable: asUndone };
 }
@@ -221,12 +238,44 @@ const fromStore = (hash: string, metadata?: FileRecoveryMetadata | null): Next =
   write: async temporary => {
     const bytes = await readBlob(hash);
     if (!bytes) return false;
-    await writeFile(temporary, bytes, { flag: "wx" });
+    await writeFile(temporary, bytes, { flag: "wx", mode: metadata?.kind === "posix" ? 0o600 : undefined });
     return true;
   },
 });
 
 type Step = { expected: Expected; expectedMetadata?: FileRecoveryMetadata | null; next: Next | null; keep: boolean };
+
+// An undo or redo publishes a new file, even when restoring an earlier version.
+// Carry both ends of an exact version link forward so that adjacent turns can
+// still be undone separately. Matching bytes alone cannot establish that link.
+async function recordChange(group: Group, redo: boolean, publishedVersion?: string) {
+  const endpoint = redo ? group.last : group.first;
+  const versions = editVersions.safeParse(endpoint.fileMetadata).data;
+  const restored = redo ? versions?.afterVersion : versions?.beforeVersion;
+  if (restored && !publishedVersion) throw new Error("Missing restored file version");
+  await db.$transaction(async tx => {
+    const changed = await tx.fileCheckpoint.updateMany({
+      where: { id: { in: group.ids }, undoneAt: redo ? { not: null } : null },
+      data: { undoneAt: redo ? null : new Date() },
+    });
+    if (changed.count !== group.ids.length) throw new Error("File checkpoints changed");
+    if (!restored || !publishedVersion) return;
+    const linked = await tx.fileCheckpoint.findMany({
+      where: { chatId: endpoint.chatId, source: { in: ["edit", "external-edit"] }, OR: [
+        { fileMetadata: { path: "$.beforeVersion", equals: restored } },
+        { fileMetadata: { path: "$.afterVersion", equals: restored } },
+      ] },
+      select: { id: true, root: true, path: true, fileMetadata: true },
+    });
+    for (const row of linked) {
+      if (filePathKey(path.join(row.root, row.path)) !== filePathKey(path.join(endpoint.root, endpoint.path))) continue;
+      const saved = editVersions.parse(row.fileMetadata);
+      if (saved.beforeVersion === restored) saved.beforeVersion = recoveryVersion(publishedVersion);
+      if (saved.afterVersion === restored) saved.afterVersion = recoveryVersion(publishedVersion);
+      await tx.fileCheckpoint.update({ where: { id: row.id }, data: { fileMetadata: saved } });
+    }
+  });
+}
 
 /**
  * Changes one file and records it, or leaves it as it is. The file is checked
@@ -234,18 +283,25 @@ type Step = { expected: Expected; expectedMetadata?: FileRecoveryMetadata | null
  * written it since the first check). If recording fails, roll back while the
  * published file still matches. Later edits and the original copy survive a conflict.
  */
-async function change(root: string, item: Checked, step: Step, record: () => Promise<unknown>): Promise<"done" | "changed" | "missing-content"> {
+async function change(root: string, item: Checked, step: Step): Promise<"done" | "changed" | "missing-content"> {
   const absolute = item.absolute!;
   return withFileWriteLock(absolute, async () => {
-    if (!await groupPlace(item.group, new Map())) return "changed";
-    if (step.next) await prepareFolder(root, absolute);
-    const external = [...item.group.origins.values()].some(row => row.source === "external-edit");
+    const current = await groupPlace(item.group, new Map());
+    if (!current) return "changed";
+    const external = includesExternal(item.group);
+    const redo = !!item.undone;
+    if (!matchesExternalVersion(item.group, redo, current.version)) return "changed";
+    if (step.next && !external) await prepareFolder(root, absolute);
+    if (external && step.next && step.expected && !step.next.metadata && process.platform !== "win32") {
+      step.next = fromStore(step.next.hash, { kind: "posix", mode: (await lstat(absolute)).mode & 0o777 });
+    }
     const result = await commitFile(absolute, step.expected, step.next, {
       keep: step.keep, respectReadOnly: external || !!step.expectedMetadata, preserveWindowsMetadata: true,
+      fileVersion: external && current.version ? current.version : undefined,
       expectedMetadata: step.expectedMetadata ?? undefined,
     });
     if (result.status !== "done") return result.status;
-    try { await record(); } catch (error) {
+    try { await recordChange(item.group, redo, result.publishedVersion); } catch (error) {
       await result.revert().catch(() => false);
       throw error;
     }
@@ -274,7 +330,7 @@ export async function applyUndo(chatId: string, runIds: string[], selection?: Un
           expectedMetadata: group.afterMetadata,
           next: item.action === "delete" ? null : fromStore(group.first.beforeHash!, group.beforeMetadata),
           keep: item.action !== "recreate",
-        }, () => db.fileCheckpoint.updateMany({ where: { id: { in: group.ids }, undoneAt: null }, data: { undoneAt: new Date() } }));
+        });
         if (outcome === "changed") { results.push(view({ ...item, status: "changed" })); continue; }
         if (outcome === "missing-content") { results.push(view({ ...item, status: "not-kept", reason: "expired" })); continue; }
         results.push(view({ ...item, status: "undone", undone: true, redoable: await redoable(group) }));
@@ -317,7 +373,7 @@ export async function applyRedo(chatId: string, runIds: string[], selection?: Un
           expectedMetadata: group.beforeMetadata,
           next: group.last.kind === "deleted" ? null : fromStore(group.last.afterHash!, group.afterMetadata),
           keep: false,
-        }, () => db.fileCheckpoint.updateMany({ where: { id: { in: group.ids }, undoneAt: { not: null } }, data: { undoneAt: null } }));
+        });
         if (outcome === "changed") { results.push(view({ ...item, status: "changed", redoable: false })); continue; }
         if (outcome === "missing-content") { results.push(view({ ...item, status: "not-kept", reason: "expired", redoable: false })); continue; }
         results.push(view({ ...item, status: "redone", undone: false, redoable: false }));

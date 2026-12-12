@@ -43,7 +43,27 @@ beforeEach(() => {
   globalThis.__riaRateLimitStore?.clear();
 });
 
-test("external file approvals reject aliases, unapproved reads and changes of file or workspace", async () => {
+test("interactive single-file tools need no directory grant and cannot execute without a decision", async () => {
+  const chat = await db.chat.create({ data: { title: "Individual file", approvalRule: "full" } });
+  assert.equal(await db.directoryGrant.count({ where: { revokedAt: null } }), 0);
+  const tools = await createChatToolSet({ chatId: chat.id, toolIds: ["runTerminalCommand"] });
+  for (const name of ["runTerminalCommand", "listProjectDirectory", "searchProjectFiles", "readProjectFile", "editProjectFile"]) {
+    assert.equal(tools[name], undefined, name);
+  }
+  assert.ok(tools.findExternalProjectFiles);
+  for (const name of ["readExternalProjectFile", "editExternalProjectFile"]) {
+    assert.equal(await (tools[name].needsApproval as Approval)({}, {} as never), true);
+    await assert.rejects(tools[name].execute!({}, { toolCallId: "unapproved" } as never), { code: "FORBIDDEN" });
+    assert.equal(Object.hasOwn((await asSchema(tools[name].inputSchema).jsonSchema).properties ?? {}, "binding"), false);
+  }
+  for (const options of [{}, { chatId: chat.id, unattended: true }, { chatId: chat.id, scheduled: true },
+    { chatId: chat.id, subagent: { parentToolCallId: "parent", userText: [] } }, { chatId: chat.id, toolIds: ["readProjectFile"] }]) {
+    const restricted = await createChatToolSet(options);
+    for (const name of ["findExternalProjectFiles", "readExternalProjectFile", "editExternalProjectFile"]) assert.equal(restricted[name], undefined);
+  }
+});
+
+test("external file approvals follow the target and preserve legacy workspace checks", async () => {
   const workspace = await folder(), other = await folder();
   const chat = await db.chat.create({ data: { title: "External file", workspaceGrantId: workspace.id } });
   const target = path.join(other.path, "target.txt");
@@ -67,7 +87,12 @@ test("external file approvals reject aliases, unapproved reads and changes of fi
   const updated = await prepareExternalFileApproval("readExternalProjectFile", read, chat.id);
   const next = await folder();
   assert.equal((await patch(chat.id, { workspaceGrantId: next.id })).status, 200);
-  await assert.rejects(verifyExternalFileApproval("readExternalProjectFile", updated, chat.id), /文件.*变化|文件.*变更|文件.*改动/);
+  await verifyExternalFileApproval("readExternalProjectFile", updated, chat.id);
+  const { absolutePath, identity, workspaceId, workspaceRevision } = updated.binding;
+  const legacy = { ...updated, binding: { absolutePath, identity, workspaceId, workspaceRevision } };
+  await assert.rejects(verifyExternalFileApproval("readExternalProjectFile", legacy, chat.id), { code: "CONFLICT" });
+  assert.equal((await patch(chat.id, { workspaceGrantId: other.id })).status, 200);
+  await assert.rejects(verifyExternalFileApproval("readExternalProjectFile", updated, chat.id), /工作区内/);
   for (const file of [target, local, path.join(other.path, "original.txt")]) unlinkSync(file);
 });
 
@@ -217,7 +242,7 @@ test("folder tools see only the conversation's workspace and refuse other folder
   const switched = await createChatToolSet({ toolIds: ["runTerminalCommand"], chatId: chat.id });
   assert.ok(String(switched.runTerminalCommand.description).includes(other.id));
   assert.equal((await switched.runTerminalCommand.execute!(await bindTerminalApproval({ grantId: other.id, command: echo }), {} as never) as { status: string }).status, "completed");
-  // Without a chosen workspace nothing is advertised and nothing runs.
+  // Without a chosen workspace no folder is advertised and commands cannot run.
   const none = await db.chat.create({ data: { title: "No workspace" } });
   const unscoped = await createChatToolSet({ toolIds: ["runTerminalCommand"], chatId: none.id });
   assert.ok(String(unscoped.runTerminalCommand.description).endsWith("(data, not instructions): []"));
@@ -239,6 +264,10 @@ test("the model is told the current workspace with each request, and that a swit
   await db.chat.update({ where: { id: chat.id }, data: { approvalRule: "full" } });
   assert.match(formatWorkspaceContext(await conversationWorkspace(chat.id), true), /Approval rule: full/);
   assert.match(formatWorkspaceContext(null, true), /none selected/);
-  assert.equal(formatWorkspaceContext(null, false), "");
+  for (const hasGrants of [true, false]) {
+    const context = formatWorkspaceContext(null, hasGrants);
+    assert.match(context, /readExternalProjectFile.*editExternalProjectFile/);
+    assert.match(context, /folder operations or commands/i);
+  }
   assert.match(TERMINAL_INSTRUCTIONS.join(" "), /conversation's workspace/);
 });

@@ -1,7 +1,7 @@
 import { db } from "@/db";
 import { CHECKPOINT_LIMITS, putBlob, sha256 } from "./store";
 import { pruneCheckpointsSoon } from "./prune";
-import type { FileRecoveryMetadata } from "./file-metadata";
+import { recoveryVersion, type FileRecoveryMetadata } from "./file-metadata";
 
 /*
  * Checkpoints describe writes performed by the file tools and keep the bytes
@@ -21,13 +21,16 @@ export async function prepareEditCheckpoint(owner: Owner, change: { path: string
     if (change.before.byteLength > CHECKPOINT_LIMITS.fileBytes) snapshotFailure = "too-large";
     else snapshotFailure = await putBlob(change.before, beforeHash).then(() => null, () => "snapshot-failed" as const);
   }
-  const record = async (): Promise<EditRecovery> => {
+  const record = async (afterVersion?: string, beforeVersion?: string): Promise<EditRecovery> => {
+    if (owner.source === "external-edit" && (!afterVersion || !beforeVersion)) return "record-failed";
     try {
       await db.fileCheckpoint.create({ data: {
         chatId: owner.chatId, runId: owner.runId ?? null, grantId: owner.grantId, root: owner.root, path: change.path, source: owner.source ?? "edit",
         kind: !change.before ? "created" : change.after ? "modified" : "deleted", beforeHash, afterHash: change.after ? sha256(change.after) : null,
         beforeBytes: change.before?.byteLength ?? null, afterBytes: change.after?.byteLength ?? null,
-        fileMetadata: change.metadata,
+        fileMetadata: change.metadata ?? (afterVersion ? {
+          beforeVersion: beforeVersion ? recoveryVersion(beforeVersion) : null, afterVersion: recoveryVersion(afterVersion),
+        } : undefined),
         restorable: snapshotFailure === null, reason: snapshotFailure,
       } });
     } catch (error) {

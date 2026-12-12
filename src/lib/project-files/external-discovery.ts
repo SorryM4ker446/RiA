@@ -2,14 +2,12 @@ import { opendir, realpath } from "node:fs/promises";
 import { homedir } from "node:os";
 import path from "node:path";
 import { z } from "zod";
-import { terminalGrant } from "@/lib/terminal/runtime";
-import { conversationWorkspace } from "@/lib/local-files/workspace";
 import { isBlockedLocation, isNetworkLocation, isSameOrInside, isSensitiveProjectPath, resolveGrant } from "@/lib/local-files/safe-path";
 import { ApiError } from "@/lib/server/api-error";
 import { t } from "@/lib/locale";
 import { externalFileTarget, filePathKey } from "./external-target";
 import { ASK_LIMITS } from "@/tools/definitions/ask-user";
-import { localFileContentKind } from "./content";
+import { externalFileWorkspace } from "./external";
 
 const places = ["desktop", "documents", "downloads"] as const;
 const placeWords = {
@@ -37,9 +35,8 @@ function directlyNamedDirectory(message: string, directory: string) {
 /** Resolve names from the current user's request. This walks directory entries, never file contents. */
 export async function findExternalProjectFiles(input: z.infer<typeof externalDiscoveryInput>, chatId: string | null | undefined,
   userText: string, signal?: AbortSignal) {
-  const workspace = await conversationWorkspace(chatId);
   if (!chatId) throw new ApiError({ code: "FORBIDDEN", message: t("server.workspace.notChosen") });
-  if (workspace) await terminalGrant(workspace.id);
+  const workspace = await externalFileWorkspace(chatId);
   const name = compact(input.name);
   if (name.length < 2 || /[\\/:*?\[\]<>|\x00-\x1f]/.test(input.name) || !compact(userText).includes(name)) {
     throw new ApiError({ code: "VALIDATION_ERROR", message: t("server.externalFile.discoveryName") });
@@ -83,7 +80,7 @@ export async function findExternalProjectFiles(input: z.infer<typeof externalDis
           if (depth < depthLimit) queue.push({ root, folder: candidate, depth: depth + 1 });
           continue;
         }
-        if (!item.isFile() || (!workspace && !localFileContentKind(item.name)) || !compact(item.name).includes(name)) continue;
+        if (!item.isFile() || !compact(item.name).includes(name)) continue;
         const target = await externalFileTarget(candidate).catch(() => null);
         if (!target || !isSameOrInside(target.absolute, root)) continue;
         const rank = plain(item.name) === plain(input.name) ? 2 : compact(path.parse(item.name).name) === name ? 1 : 0;

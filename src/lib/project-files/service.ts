@@ -133,7 +133,7 @@ export async function recheckProjectGrant(grant: Awaited<ReturnType<typeof termi
   if (current.realPath !== grant.realPath || current.updatedAt.getTime() !== grant.updatedAt.getTime()) throw refuse(t("server.terminal.folderChanged"));
 }
 
-const textColumnFields = {
+export const textColumnFields = {
   startColumn: z.number().int().min(1).max(LOCAL_FILE_LIMITS.fileBytes + 1).optional().describe("Read only startLine from this 1-based UTF-16 column. Use a search result column or a line's nextColumn."),
   expectedHash: hashSchema.optional().describe("Hash from the search or previous read. Refuses if the file changed."),
 };
@@ -278,7 +278,11 @@ export async function planProjectTextEdit(input: Pick<EditProjectFileInput, "exp
   if (current && next.text === current.file.text) throw invalid("This edit makes no change to the file.");
   const after = encodeProjectText(next);
   if (after.byteLength > LOCAL_FILE_LIMITS.fileBytes) throw invalid("The edited file would be larger than file tools accept; use the terminal.");
-  const { diff, added, removed } = unifiedDiff(target.relativePath, current ? current.file.text : null, next.text, regions, PROJECT_FILE_LIMITS.diffCharacters);
+  const { diff, added, removed, truncated } = unifiedDiff(target.relativePath, current ? current.file.text : null, next.text, regions, PROJECT_FILE_LIMITS.diffCharacters);
+  // A single-file grant is specific to the changes the user can review.
+  if (truncated && source.readTool === "readExternalProjectFile") {
+    throw new ApiError({ code: "PAYLOAD_TOO_LARGE", message: t("server.projectChange.previewTooLarge") });
+  }
   return { target, beforeHash: current?.hash ?? null, before: current?.bytes ?? null, after, afterHash: contentHash(after), diff, added, removed, created: !current,
     beforeStats: current ? { bytes: current.bytes.byteLength, lines: lineCount(current.file.text) } : null, afterLines: lineCount(next.text) };
 }
@@ -401,7 +405,7 @@ export async function applyProjectEdit(input: EditProjectFileInput, signal?: Abo
       throw error;
     });
     if (commit.status !== "done") throw publishEditConflict(source, commit);
-    const recovery = await recorded?.record();
+    const recovery = await recorded?.record(commit.publishedVersion, plan.target.expectedIdentity);
     if (owner?.requireRecovery && recovery !== "tracked") {
       const restored = await commit.revert().catch(() => false);
       throw new ApiError({ code: "SERVICE_UNAVAILABLE", message: t(restored ? "server.projectChange.restored" : "server.projectChange.unverified"),

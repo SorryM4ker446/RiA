@@ -192,23 +192,23 @@ export async function commitFile(absolute: string, expected: Expected, next: Nex
         }
       }
     }
-    if (temporary) {
-      try {
-        await options.verifyBeforePublish?.();
-        // A writer holding an open handle can still modify the original
-        // after the rename, while the caller rechecks the preview baseline.
-        if (aside && original && options.fileVersion && options.verifyBeforePublish) {
-          const moved = await lstat(aside, { bigint: true });
-          if (!sameFile(original, moved) || moved.nlink !== 1n || moved.size !== original.size ||
-              await sha256OfFile(aside) !== expected) return await changed(aside);
-        }
-        options.signal?.throwIfAborted();
-        await placeNewFile(replacement ?? temporary, absolute, { allowCopy: !metadataSensitive });
-      } catch (error) {
-        if (error instanceof TargetExists) return await changed(aside);
-        if (aside && !await restore(aside)) return { status: "changed", retainedOriginal: aside };
-        throw error;
-      }
+    // An open handle can still write to the original during snapshot storage,
+    // permission checks and even while the caller records the published change.
+    const unchangedOriginal = async (file: string) => {
+      if (!original || !options.fileVersion) return true;
+      const moved = await lstat(file, { bigint: true });
+      return sameFile(original, moved) && moved.nlink === 1n && moved.size === original.size &&
+        await sha256OfFile(file) === expected;
+    };
+    try {
+      if (temporary) await options.verifyBeforePublish?.();
+      if (aside && !await unchangedOriginal(aside)) return await changed(aside);
+      options.signal?.throwIfAborted();
+      if (temporary) await placeNewFile(replacement ?? temporary, absolute, { allowCopy: !metadataSensitive });
+    } catch (error) {
+      if (error instanceof TargetExists) return await changed(aside);
+      if (aside && !await restore(aside)) return { status: "changed", retainedOriginal: aside };
+      throw error;
     }
     const movedAside = aside;
     const published = next ? await lstat(absolute, { bigint: true }).catch(() => undefined) : undefined;
@@ -219,7 +219,11 @@ export async function commitFile(absolute: string, expected: Expected, next: Nex
     return {
       status: "done",
       publishedVersion: published ? fileVersionIdentity(published) : undefined,
-      finish: async () => { if (movedAside) await rm(movedAside, { force: true }).catch(() => {}); },
+      finish: async () => {
+        if (!movedAside) return;
+        if (!await unchangedOriginal(movedAside).catch(() => false)) { keepOriginal(); return; }
+        await rm(movedAside, { force: true }).catch(keepOriginal);
+      },
       revert: async () => {
         // Take back exactly what this change left, then return what was there.
         if (next) {

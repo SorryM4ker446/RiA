@@ -34,7 +34,7 @@ import { checkTerminalCommandTool, readTerminalLogTool, stopTerminalCommandTool,
 import { editProjectFileTool, listProjectDirectoryTool, readProjectFileTool, searchProjectFilesTool } from "./project-files";
 import { editProjectFilesTool, organizeProjectFileTool, readProjectDiffTool } from "./workspace-changes";
 import { editExternalProjectFileTool, findExternalProjectFilesTool, readExternalProjectFileTool } from "./external-project-files";
-import { EXTERNAL_FILE_DISCOVERY, TERMINAL_COMPANION_TOOLS } from "./terminal-companions";
+import { EXTERNAL_FILE_DISCOVERY, EXTERNAL_FILE_TOOLS, TERMINAL_COMPANION_TOOLS } from "./terminal-companions";
 import { terminalRuntimeAllowed } from "@/lib/terminal/schema";
 
 import type { AnyToolDescriptor, ToolMode, ToolAvailability } from "./types";
@@ -382,7 +382,7 @@ export function listToolDescriptors(mode?: ToolMode): AnyToolDescriptor[] {
 }
 
 export async function builtinToolAvailability(toolId: string, modelRef?: ModelRef): Promise<ToolAvailability> {
-  if (toolId === "readExternalProjectFile" || toolId === EXTERNAL_FILE_DISCOVERY) {
+  if (EXTERNAL_FILE_TOOLS.has(toolId) || toolId === EXTERNAL_FILE_DISCOVERY) {
     return terminalRuntimeAllowed() ? { available: true, reason: null, configEntry: null } : { available: false, reason: "notConfigured", configEntry: settingsHref("files") };
   }
   if (toolId === "runTerminalCommand" || TERMINAL_COMPANION_TOOLS.has(toolId)) {

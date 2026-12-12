@@ -185,10 +185,11 @@ export function unifiedDiff(path: string, before: string | null, after: string, 
     }
   }
   let diff = out.join("\n");
-  if (diff.length > maxCharacters) {
+  const truncated = diff.length > maxCharacters;
+  if (truncated) {
     const cut = diff.lastIndexOf("\n", maxCharacters);
     const omitted = diff.slice(cut + 1).split("\n").length;
     diff = `${diff.slice(0, Math.max(0, cut))}\n… [diff truncated: ${omitted} more lines]`;
   }
-  return { diff, added, removed };
+  return { diff, added, removed, truncated };
 }

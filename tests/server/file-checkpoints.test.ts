@@ -1,6 +1,8 @@
 import assert from "node:assert/strict";
 import { execFileSync } from "node:child_process";
-import { chmodSync, existsSync, mkdirSync, mkdtempSync, readFileSync, readdirSync, realpathSync, rmSync, statSync, utimesSync, writeFileSync } from "node:fs";
+import fs from "node:fs/promises";
+import { syncBuiltinESMExports } from "node:module";
+import { chmodSync, existsSync, mkdirSync, mkdtempSync, readFileSync, readdirSync, realpathSync, renameSync, rmSync, statSync, utimesSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import path from "node:path";
 import { after, beforeEach, test, type TestContext } from "node:test";
@@ -21,6 +23,7 @@ const { pruneCheckpoints } = await import("@/lib/checkpoints/prune");
 const { commitFile } = await import("@/lib/checkpoints/commit");
 const { readWindowsFileMetadata } = await import("@/lib/local-files/windows-file-security");
 const { withFileWriteLock } = await import("@/lib/local-files/file-writes");
+const { fileVersionIdentity } = await import("@/lib/local-files/safe-path");
 const { hasBlob, putBlob, readBlob, sha256, checkpointRoot } = await import("@/lib/checkpoints/store");
 const preferencesRoute = await import("@/app/api/checkpoint-preferences/route");
 const undoRoute = await import("@/app/api/conversations/[id]/undo/route");
@@ -184,6 +187,159 @@ test("undo combines attributed writes across runs and refuses a later untracked 
   assert.deepEqual(Object.fromEntries(results.map(item => [item.path, [item.action, item.status]])), { "math.ts": ["restore", "undone"], "fresh.md": ["delete", "undone"] });
   assert.equal(readFileSync(file, "utf8"), "v1");
   assert.equal(existsSync(path.join(where.root, "fresh.md")), false);
+});
+
+async function editOneFile(chatId: string, runId: string, target: string, content: string, position = 1) {
+  const owner = { chatId, runId, toolCallId: "read-" + position };
+  const fields = { path: target, reason: "Update the approved text" };
+  const read = await readApprovedExternalFile(externalReadInput.parse(await prepareExternalFileApproval("readExternalProjectFile", fields, chatId)), owner);
+  await db.agentStep.create({ data: { runId, position, kind: "tool", toolName: "readExternalProjectFile",
+    toolCallId: owner.toolCallId, state: "done", output: read } });
+  const edit = { ...fields, content, expectedHash: read.hash, readRunId: runId, readCallId: owner.toolCallId };
+  return editApprovedExternalFile(externalEditInput.parse(await prepareExternalFileApproval("editExternalProjectFile", edit, chatId)), owner);
+}
+
+test("a chat without a workspace can undo and redo one approved file independently of a namesake", async () => {
+  const root = realpathSync.native(mkdtempSync(path.join(tmpdir(), "ria-checkpoints-"))); roots.push(root);
+  const chat = await db.chat.create({ data: { title: "One file" } });
+  const other = await db.chat.create({ data: { title: "Unrelated" } });
+  const run = await db.agentRun.create({ data: { chatId: chat.id, goal: "Update the two texts" } });
+  const paths = ["A", "B"].map(folder => {
+    mkdirSync(path.join(root, folder));
+    const target = path.join(root, folder, "项目 notes.txt");
+    writeFileSync(target, "原文\n");
+    return target;
+  });
+  const first = await editOneFile(chat.id, run.id, paths[0], "草稿\n");
+  await editOneFile(chat.id, run.id, paths[0], "新内容\n", 2);
+  const second = await editOneFile(chat.id, run.id, paths[1], "新内容\n", 3);
+  assert.notEqual(first.grantId, second.grantId);
+  const request = async (action: string, id = chat.id) => {
+    const response = await undoRequest(id, { action, runIds: [run.id], files: [{ grantId: first.grantId, path: first.path }] });
+    assert.equal(response.status, 200);
+    return (await response.json()).data.files.map((item: { status: string }) => item.status);
+  };
+  assert.deepEqual(await request("undo", other.id), []);
+  assert.deepEqual(await request("preview"), ["ready"]);
+  assert.deepEqual(await request("undo"), ["undone"]);
+  assert.deepEqual(await request("undo"), []);
+  assert.deepEqual(paths.map(file => readFileSync(file, "utf8")), ["原文\n", "新内容\n"]);
+  assert.deepEqual(await request("redo-preview"), ["ready"]);
+  assert.deepEqual(await request("redo"), ["redone"]);
+  assert.deepEqual(await request("redo"), []);
+  assert.deepEqual(paths.map(file => readFileSync(file, "utf8")), ["新内容\n", "新内容\n"]);
+  assert.equal((await db.chat.findUniqueOrThrow({ where: { id: chat.id } })).workspaceGrantId, null);
+});
+
+test("external undo and redo reject another file at the same path even with identical text", async () => {
+  const root = realpathSync.native(mkdtempSync(path.join(tmpdir(), "ria-checkpoints-"))); roots.push(root);
+  const chat = await db.chat.create({ data: { title: "Removed target" } });
+  const run = await db.agentRun.create({ data: { chatId: chat.id, goal: "Edit" } });
+  for (const redo of [false, true]) {
+    const target = path.join(root, redo ? "redo.txt" : "undo.txt");
+    writeFileSync(target, "original");
+    const { grantId, path: name } = await editOneFile(chat.id, run.id, target, "updated", redo ? 2 : 1);
+    const selection = [{ grantId, path: name }];
+    if (redo) assert.equal((await applyUndo(chat.id, [run.id], selection))[0].status, "undone");
+    const preview = redo ? previewRedo : previewUndo;
+    assert.equal((await preview(chat.id, [run.id], selection))[0].status, "ready");
+    const text = readFileSync(target, "utf8");
+    renameSync(target, target + ".saved");
+    writeFileSync(target, text);
+    assert.equal((await preview(chat.id, [run.id], selection))[0].status, "changed");
+    assert.equal((await (redo ? applyRedo : applyUndo)(chat.id, [run.id], selection))[0].status, "changed");
+    assert.equal(readFileSync(target, "utf8"), text);
+  }
+});
+
+for (const redo of [false, true]) test(`an open editor saving after the original is checked prevents external ${redo ? "redo" : "undo"}`, async () => {
+  const root = realpathSync.native(mkdtempSync(path.join(tmpdir(), "ria-checkpoints-"))); roots.push(root);
+  const chat = await db.chat.create({ data: { title: "Concurrent save" } });
+  const run = await db.agentRun.create({ data: { chatId: chat.id, goal: "Edit" } });
+  const file = path.join(root, "note.txt");
+  writeFileSync(file, "initial");
+  await editOneFile(chat.id, run.id, file, "updated");
+  if (redo) assert.equal((await applyUndo(chat.id, [run.id]))[0].status, "undone");
+  const editor = await fs.open(file, "r+");
+  const { stat, readFile } = fs;
+  let saved = false;
+  async function save() {
+    if (saved) return;
+    saved = true;
+    await editor.write("newsave", 0);
+    await editor.sync();
+  }
+  try {
+    // Undo stores the old bytes for redo. Redo has no store write, so use
+    // the end of its first read as the equivalent synchronization point.
+    if (redo) {
+      fs.readFile = (async (...args: Parameters<typeof readFile>) => {
+        const data = await readFile(...args);
+        if (String(args[0]).endsWith(".aside")) await save();
+        return data;
+      }) as typeof readFile;
+    } else {
+      const hash = sha256(Buffer.from("updated"));
+      fs.stat = (async (...args: Parameters<typeof stat>) => {
+        if (String(args[0]).includes(hash)) await save();
+        return stat(...args);
+      }) as typeof stat;
+    }
+    syncBuiltinESMExports();
+    const [result] = await (redo ? applyRedo : applyUndo)(chat.id, [run.id]);
+    assert.ok(saved);
+    assert.equal(result.status, "changed");
+    assert.equal(readFileSync(file, "utf8"), "newsave");
+    assert.deepEqual(readdirSync(root), ["note.txt"]);
+    assert.equal(!!(await db.fileCheckpoint.findFirstOrThrow({ where: { runId: run.id } })).undoneAt, redo);
+  } finally {
+    fs.stat = stat;
+    fs.readFile = readFile;
+    syncBuiltinESMExports();
+    await editor.close();
+  }
+});
+
+test("a rolled-back single-file undo leaves the original edit recoverable", async () => {
+  const root = realpathSync.native(mkdtempSync(path.join(tmpdir(), "ria-checkpoints-"))); roots.push(root);
+  const chat = await db.chat.create({ data: { title: "Retry undo" } });
+  const run = await db.agentRun.create({ data: { chatId: chat.id, goal: "Update notes" } });
+  const file = path.join(root, "private.txt");
+  writeFileSync(file, "original", { mode: 0o600 });
+  await editOneFile(chat.id, run.id, file, "edited");
+  await db.$executeRawUnsafe(`CREATE TRIGGER "refuse_version" BEFORE UPDATE OF "fileMetadata" ON "file_checkpoints" BEGIN SELECT RAISE(ABORT, 'cannot save version'); END`);
+  try {
+    assert.equal((await applyUndo(chat.id, [run.id]))[0].status, "failed");
+  } finally { await db.$executeRawUnsafe(`DROP TRIGGER "refuse_version"`); }
+  assert.equal(readFileSync(file, "utf8"), "edited");
+  assert.equal((await applyUndo(chat.id, [run.id]))[0].status, "undone");
+  assert.equal(readFileSync(file, "utf8"), "original");
+  if (!win) assert.equal(statSync(file).mode & 0o777, 0o600);
+});
+
+test("adjacent external and workspace edits can be undone and redone separately or together", async () => {
+  const where = await workspace();
+  const { root, chatId, grantId } = where;
+  const target = path.join(root, "notes.txt");
+  writeFileSync(target, "one");
+  const choose = (workspaceGrantId: string | null) => db.chat.update({ where: { id: chatId }, data: { workspaceGrantId } });
+  const second = await db.agentRun.create({ data: { chatId, goal: "Workspace edit" } });
+  const third = await db.agentRun.create({ data: { chatId, goal: "External edit" } });
+  await choose(null);
+  await editOneFile(chatId, where.runId, target, "two");
+  await choose(grantId);
+  await editWithTool({ ...where, runId: second.id }, "notes.txt", "three");
+  await choose(null);
+  await editOneFile(chatId, third.id, target, "four");
+  const ids = [where.runId, second.id, third.id];
+  for (const id of [...ids].reverse()) assert.equal((await applyUndo(chatId, [id]))[0].status, "undone");
+  assert.equal(readFileSync(target, "utf8"), "one");
+  for (const id of ids) assert.equal((await applyRedo(chatId, [id]))[0].status, "redone");
+  assert.equal(readFileSync(target, "utf8"), "four");
+  assert.equal((await applyUndo(chatId, ids))[0].status, "undone");
+  assert.equal(readFileSync(target, "utf8"), "one");
+  assert.equal((await applyRedo(chatId, ids))[0].status, "redone");
+  assert.equal(readFileSync(target, "utf8"), "four");
 });
 
 test("workspace and external edits of the same file share one undo and redo chain", async () => {
@@ -569,6 +725,30 @@ test("an outside save during a workspace edit's final checks is preserved", asyn
   assert.equal(readFileSync(target, "utf8"), "saved by the user\n");
   assert.equal(await db.fileCheckpoint.count({ where: { runId: where.runId } }), 0);
   assert.deepEqual(leftovers(where.root), []);
+});
+
+test("a save through the original handle after publication survives checkpoint cleanup", async () => {
+  const { root } = await workspace();
+  const target = path.join(root, "note.txt");
+  writeFileSync(target, "updated");
+  const editor = await fs.open(target, "r+");
+  try {
+    const result = await commitFile(target, sha256(Buffer.from("updated")), {
+      hash: sha256(Buffer.from("initial")),
+      write: async temporary => { await fs.writeFile(temporary, "initial", { flag: "wx" }); return true; },
+    }, { fileVersion: fileVersionIdentity(await editor.stat({ bigint: true })), keep: true });
+    assert.equal(result.status, "done");
+    // The replacement is already visible, but the caller still has to record it.
+    assert.equal(readFileSync(target, "utf8"), "initial");
+    await editor.write("newsave", 0);
+    await editor.sync();
+    await result.finish();
+    const kept = leftovers(root);
+    assert.equal(kept.length, 1);
+    assert.match(kept[0], /\.aside$/);
+    assert.equal(readFileSync(path.join(root, kept[0]), "utf8"), "newsave");
+    assert.equal(readFileSync(target, "utf8"), "initial");
+  } finally { await editor.close(); }
 });
 
 test("when a newer file takes the target name, publication preserves it and identifies the retained original", async () => {

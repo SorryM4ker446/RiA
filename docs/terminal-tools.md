@@ -455,15 +455,20 @@ edits appear in the files-changed summary and execution records with their diff.
 
 ### Files outside the workspace
 
-To inspect a local PNG, JPEG, WebP, GIF, searchable PDF or DOCX in chat, paste its path, use the desktop file picker, or describe the filename and its location. Type `@` in a conversation with a selected workspace to choose a file or folder and include a bounded preview with the message. For an outside file, including a conversation with no workspace, RiA asks to read that specific file and shows its path and purpose.
+To inspect an existing local text file, PNG, JPEG, WebP, GIF, searchable PDF or DOCX in chat, paste its path, use the desktop file picker, or describe the filename and its location. Type `@` in a conversation with a selected workspace to choose a file or folder and include a bounded preview with the message. For an outside file, including a conversation with no workspace, RiA asks to read that specific file and shows its path and purpose.
 
 Image reads send pixels to a model that accepts images, subject to the conversation's image budget. For animated WebP and GIF, RiA sends the first frame and labels it. The saved source reference lets you preview the checked frame or open the original from the desktop. Follow-up reads and explicitly named references for chat image edits check the same original and its current authorization. PDF reads return excerpts with page numbers and DOCX reads return excerpts from the document text. Both can continue at the returned position. Scanned PDFs without searchable text need OCR first. The read limit is 8 MiB per file and 25 megapixels per image.
 
-Directory listings and file reads show the applicable nested `AGENTS.md` files in parent-to-child order. An edit in that directory uses the shown instructions version. If those instructions change before approval or publication, RiA asks the model to read them again before it proposes another edit.
+Within a selected workspace, directory listings and file reads show the applicable nested `AGENTS.md` files in parent-to-child order. An edit in that directory uses the shown instructions version. If those instructions change before approval or publication, RiA asks the model to read them again before it proposes another edit.
 
-If the requested file or workspace access changes while approval is pending, RiA asks for a fresh read. Reading an external file does not authorize edits to it or access to other files. The text editing workflow below still uses a chosen workspace.
+In a chat without a workspace, you can read and edit an existing text file.
+The read approval shows the path, purpose and requested text range. Approval
+sends that excerpt to the model. A later range needs its own approval. Reading
+one file grants no permission to edit it, list its directory, start a process
+or read another file. The chat keeps its current workspace selection, including
+no selection. Folder operations and commands require a selected workspace.
 
-When a task needs an existing local UTF-8 file outside its workspace, describe it
+For a local UTF-8 or BOM-marked UTF-16 file, describe it
 in the chat, for example “Add the date to the title of the meeting notes on my
 Desktop.” RiA can search by filename in Desktop, Documents, Downloads or a local
 directory named by its exact path. The search looks only at directory entries and
@@ -475,12 +480,17 @@ desktop composer to put that path in your draft. The task uses `readExternalProj
 to ask to read the file and `editExternalProjectFile` to ask to apply a specific
 diff. Both use the chat approval card, including in Full Access mode. Read
 approval applies to the displayed file version and the edit approval shows the
-full path and diff. After the decision, RiA continues the same task.
+full path and diff. If the entire diff cannot fit in the 60,000-character
+preview, the file stays unchanged. Split the edit into smaller changes or
+edit the file manually. After the decision, RiA continues the same task.
 
-RiA matches the decision to the conversation, tool call, workspace permission
-and file version. A pending request can be resumed after refreshing or restarting
-the app. If the file or workspace changes, reject the stale request and review a
-fresh one. External edits and their undo and redo respect the file's read-only
+RiA matches each decision to the conversation, tool call, requested operation
+and file version. You can resume a pending request after refreshing or restarting
+the app. Selecting an unrelated workspace leaves a new single-file request valid.
+When the chat resumes, the model receives the current workspace selection.
+If the target becomes part of the selected workspace, use the workspace tools.
+Older approvals keep their original workspace restrictions. If the file changes,
+reject the stale request and review a fresh one. External edits and their undo and redo respect the file's read-only
 attribute. When replacing an existing Windows file, RiA preserves its owner,
 group, access rules, mandatory integrity label and named data streams. If it
 cannot verify that the replacement preserves them, it leaves the edit unapplied.
@@ -488,10 +498,17 @@ If recording an external change fails after publication, RiA tries to restore th
 previous version. The result reports whether it restored the file or needs you to
 check the latest version. A concurrent save is preserved, with the prior copy kept
 beside it if the prior copy cannot be restored.
-The files-changed list shows the external label and parent directory.
-Undo and redo also check the recorded content version. This workflow covers existing
-files individually. It keeps the selected workspace and its project instructions
-for the task. PowerShell continues to use the authority of the Windows user.
+The files-changed list shows the parent directory and labels the file as local
+or outside the workspace. Undo and redo check the recorded content and, for new
+individual file edits, the file identity. This protects a replacement file even
+when the bytes match. If an editor saves through an older file handle while
+RiA prepares an undo or redo, RiA checks the original again before replacing it.
+If the original changes after replacement while the operation is being recorded,
+RiA keeps it beside the published file as `.ria-undo-*.aside` and logs its path.
+Compare the two files before removing the retained copy.
+In a project chat, the selected workspace and its project
+instructions still apply to project operations. PowerShell continues to use the
+authority of the Windows user.
 
 ## Files changed by a reply
 

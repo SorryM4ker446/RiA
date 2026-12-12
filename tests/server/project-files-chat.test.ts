@@ -231,6 +231,66 @@ test("under the ask rule the edit waits with its diff and nothing is written unt
   assert.equal(readFileSync(join(root, "README.md"), "utf8"), "# Old title\n");
 });
 
+test("single-file continuations use the current workspace without rewriting the user's message", async t => {
+  const folder = () => {
+    const root = realpathSync.native(mkdtempSync(join(tmpdir(), "ria-edit-chat-")));
+    roots.push(root);
+    return root;
+  };
+  const a = await createGrant({ path: folder() }), b = await createGrant({ path: folder() });
+  const path = join(folder(), "meeting.txt");
+  writeFileSync(path, "original");
+  const chat = await db.chat.create({ data: { title: "Meeting", workspaceGrantId: a.id } });
+  const userText = "Update meeting.txt. Preserve this quote:\n\nConversation workspace: original quote";
+  const message = ui("external-switch", userText);
+  const userPrompts: string[] = [];
+  t.mock.method(languageModel, "doStream", async options => {
+    userPrompts.push(JSON.stringify(options.prompt.filter((part: { role: string }) => part.role === "user")));
+    const index = userPrompts.length;
+    const read = index === 2 ? await db.agentStep.findFirstOrThrow({ where: { run: { chatId: chat.id }, toolCallId: "read-meeting", state: "done" } }) : null;
+    return { stream: new ReadableStream<LanguageModelV3StreamPart>({ start(controller) {
+      controller.enqueue({ type: "stream-start", warnings: [] });
+      const fields = { path, reason: "Update meeting" };
+      if (index === 1) controller.enqueue({ type: "tool-call", toolName: "readExternalProjectFile",
+        toolCallId: "read-meeting", input: JSON.stringify(fields) });
+      else if (read) controller.enqueue({ type: "tool-call", toolName: "editExternalProjectFile", toolCallId: "edit-meeting",
+        input: JSON.stringify({ ...fields, content: "updated", expectedHash: contentHash(Buffer.from("original")),
+          readRunId: read.runId, readCallId: read.toolCallId }) });
+      else {
+        controller.enqueue({ type: "text-start", id: "done" });
+        controller.enqueue({ type: "text-delta", id: "done", delta: "Updated" });
+        controller.enqueue({ type: "text-end", id: "done" });
+      }
+      controller.enqueue({ type: "finish", finishReason: { unified: index <= 2 ? "tool-calls" : "stop", raw: undefined }, usage });
+      controller.close();
+    } }) };
+  });
+  await wireText(await route.POST(request({ chatId: chat.id, messages: [message] })));
+  assert.ok(userPrompts[0].includes(a.id));
+  const originalContext = async () => (await db.message.findFirstOrThrow({ where: { chatId: chat.id, role: "user" } })).requestContext;
+  const saved = await originalContext();
+  assert.ok(saved?.includes(a.id));
+  for (const [toolCallId, workspaceGrantId] of [["read-meeting", b.id], ["edit-meeting", null]] as const) {
+    const row = await db.message.findFirstOrThrow({ where: { chatId: chat.id, role: "assistant" } });
+    const tool = decodePersistedAssistantToolMessage(row.content)!.tools.find(tool => tool.toolCallId === toolCallId)!;
+    assert.equal(tool.state, "approval-requested");
+    await db.chat.update({ where: { id: chat.id }, data: { workspaceGrantId } });
+    const response = await route.POST(request({ chatId: chat.id, messages: [message, {
+      role: "assistant", id: row.clientMessageId ?? row.id, parts: [{ type: "tool-" + tool.toolName, toolCallId,
+        state: "approval-responded", input: tool.input, approval: { id: tool.approval!.id, approved: true } }],
+    }] }));
+    assert.equal(response.status, 200, await response.clone().text());
+    await wireText(response);
+    const prompt = userPrompts.at(-1)!;
+    assert.ok(prompt.includes(JSON.stringify(userText)));
+    assert.ok(!prompt.includes(a.id), "the original workspace should no longer be current");
+    assert.equal(await originalContext(), saved);
+    assert.equal(prompt.includes(b.id), !!workspaceGrantId);
+    assert.equal(prompt.includes("Conversation workspace: none selected"), !workspaceGrantId);
+  }
+  assert.equal(readFileSync(path, "utf8"), "updated");
+});
+
 test("successive approvals submitted alone preserve earlier reads and writes in the same reply", async t => {
   const root = realpathSync.native(mkdtempSync(join(tmpdir(), "ria-edit-chat-"))); roots.push(root);
   for (const name of ["one.txt", "two.txt"]) writeFileSync(join(root, name), "before\n");

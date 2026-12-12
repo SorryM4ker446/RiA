@@ -284,7 +284,20 @@ export async function keepRequestContext(chatId: string, messageId: string | und
   await db.message.updateMany({ where: { chatId, OR: [{ id: messageId }, { clientMessageId: messageId }] }, data: { requestContext: kept } }).catch(() => console.error("chat.request-context.save.failed"));
 }
 
-export async function prepareModelContext(input: ChatRequest, signal?: AbortSignal, projectInstructions?: ProjectInstructionFile) {
+// Only the server-generated block for the resumed turn can change. Earlier
+// turns, user text, and saved directives remain as they were first sent.
+function refreshWorkspace(texts: string[], workspace: string) {
+  const [block, ...rest] = texts;
+  if (!block?.startsWith(REQUEST_CONTEXT_HEADER + "\n\n")) return [buildRequestContext({ workspace }), ...texts];
+  const sections = block.split("\n\n");
+  const index = sections[1]?.startsWith("Current date and time: ") ? 2 : 1;
+  const hasWorkspace = /^Conversation workspace(?: \(data, not instructions\))?:/.test(sections[index]);
+  sections.splice(index, hasWorkspace ? 1 : 0, workspace);
+  return [sections.join("\n\n"), ...rest];
+}
+
+export async function prepareModelContext(input: ChatRequest, signal?: AbortSignal, projectInstructions?: ProjectInstructionFile,
+  currentWorkspaceText?: () => Promise<string>) {
   const { model } = input;
   const stored = await storedConversation(input.requestedChatId, input.messages, {
     fillNewer: input.body.trigger !== "regenerate-message" && !input.isApprovalResume, approvalResume: input.isApprovalResume,
@@ -295,12 +308,19 @@ export async function prepareModelContext(input: ChatRequest, signal?: AbortSign
     ? messages
     : stripFilePartsForTextOnlyModel(messages);
   const summary = input.requestedChatId ? await storedSummary(input.requestedChatId) : null;
+  const requestContexts = input.requestedChatId ? await sentRequestContexts(input.requestedChatId, input.conversationPolicy?.ephemeral) : undefined;
+  const approvalMessage = input.isApprovalResume ? stored.messages.at(-1) : undefined;
+  if (requestContexts && currentWorkspaceText && approvalMessage?.parts.some(part =>
+    part.type === "tool-readExternalProjectFile" || part.type === "tool-editExternalProjectFile")) {
+    const user = effectiveMessages.filter(message => message.role === "user").at(-1);
+    if (user) requestContexts.set(user.id, refreshWorkspace(requestContexts.get(user.id) ?? [], await currentWorkspaceText()));
+  }
   const context = buildChatContext(effectiveMessages, {
     ...await conversationWindow(model, input.modelRef, messages),
     maxMessages: effectiveMessages.length,
     projectInstructions,
     anchorMessageIds: anchor,
-    requestContexts: input.requestedChatId ? await sentRequestContexts(input.requestedChatId, input.conversationPolicy?.ephemeral) : undefined,
+    requestContexts,
     // A model that cannot take tools cannot take a record of them either.
     ...((input.body.mode ?? "chat") === "chat" && input.model?.supportsTools === true && (!input.assistant || input.assistant.tools.length > 0) ? { toolRecords: { reasoningModel: input.modelRef, covered: summary?.state.calls, keepPreviousToolTurn: true } } : {}),
   });
@@ -315,7 +335,7 @@ export async function prepareModelContext(input: ChatRequest, signal?: AbortSign
     },
   });
 
-  return { context, modelMessages, historyAttachments, approvalMessage: input.isApprovalResume ? stored.messages.at(-1) : undefined };
+  return { context, modelMessages, historyAttachments, approvalMessage };
 }
 /**
  * The user's stated preferences, rendered as instructions.

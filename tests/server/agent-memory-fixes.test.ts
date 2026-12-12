@@ -215,6 +215,21 @@ test("restart evidence distinguishes recorded results, unstarted approvals and u
   assert.match((await readRestartEvidence(chat.id, "follow-up", "report-folder", []))!.text, /saved-hash/);
 });
 
+test("an interrupted single-file edit keeps the outcome without carrying text or folder permission", async () => {
+  const chat = await db.chat.create({ data: { title: "Single file" } });
+  const run = await db.agentRun.create({ data: { chatId: chat.id, goal: "Edit notes", startedAt: new Date(Date.now() - 3_600_000) } });
+  await recordStep({ runId: run.id, position: 1, kind: "tool", toolName: "readExternalProjectFile", state: "done", finished: true,
+    input: { scope: "single-file", workspaceId: "old-folder", path: "notes.md" }, output: { fileProof: "private-proof", text: "approved-body" } });
+  await recordStep({ runId: run.id, position: 2, kind: "tool", toolName: "editExternalProjectFile",
+    input: { scope: "single-file", workspaceId: null, path: "notes.md", content: "proposed-body" } });
+  const evidence = await readRestartEvidence(chat.id, "new-turn", undefined, [], { runId: run.id, visibleHistory: [] });
+  assert.ok(evidence);
+  assert.equal(evidence.workspaceId, undefined);
+  assert.match(evidence.text, /readExternalProjectFile.*done.*notes.md/);
+  assert.match(evidence.text, /editExternalProjectFile.*outcome unknown.*notes.md.*fresh approved read/);
+  assert.doesNotMatch(evidence.text, /approved-body|proposed-body|private-proof|old-folder/);
+});
+
 test("explicit restart evidence deduplicates results only against the selected run's saved reply", async () => {
   const chat = await db.chat.create({ data: { title: "Resume one execution" } });
   const startedAt = new Date(Date.now() - 60_000);

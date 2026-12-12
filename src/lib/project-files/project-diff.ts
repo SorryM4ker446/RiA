@@ -144,8 +144,8 @@ function rendered(name: string, before: Side, after: Side) {
     const oldText = before === null ? null : decodeProjectText(before).text;
     const newText = after === null ? "" : decodeProjectText(after).text;
     if (before !== null && after !== null && oldText === newText) return { status: "metadata-or-line-endings" as const };
-    const result = unifiedDiff(name, oldText, newText, oldText === null ? [] : [replacementRegion(oldText, newText)], 20_000);
-    return { status: "text" as const, ...result, diff: after === null ? result.diff.replace(/^(.+\n)\+\+\+ [^\n]+/, "$1+++ /dev/null") : result.diff };
+    const { diff, added, removed } = unifiedDiff(name, oldText, newText, oldText === null ? [] : [replacementRegion(oldText, newText)], 20_000);
+    return { status: "text" as const, added, removed, diff: after === null ? diff.replace(/^(.+\n)\+\+\+ [^\n]+/, "$1+++ /dev/null") : diff };
   } catch {
     return { status: "binary-or-unsupported" as const, beforeBytes: before?.byteLength ?? null, afterBytes: after?.byteLength ?? null };
   }

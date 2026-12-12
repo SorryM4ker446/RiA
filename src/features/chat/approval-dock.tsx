@@ -67,12 +67,17 @@ function ApprovalRequest({ chatId, part, count, disabled: busyElsewhere, modelCa
   const detailsId = useId();
   const busy = useRef(false);
   const approval = "approval" in part ? part.approval : undefined;
-  const input = part.input as { command?: unknown; path?: unknown; operation?: string; reason?: unknown; timeoutSeconds?: unknown; runInBackground?: unknown; autoReview?: { reason?: unknown }; binding?: { absolutePath?: unknown; cwd?: unknown; path?: unknown; destination?: unknown; diff?: unknown; added?: unknown; removed?: unknown; stale?: unknown; contentKind?: unknown }; arguments?: unknown } | undefined;
+  const input = part.input as { command?: unknown; path?: unknown; startLine?: number; lineCount?: number; startColumn?: number; operation?: string; reason?: unknown; timeoutSeconds?: unknown; runInBackground?: unknown; autoReview?: { reason?: unknown }; binding?: { workspaceId?: string | null; absolutePath?: unknown; cwd?: unknown; path?: unknown; destination?: unknown; diff?: unknown; added?: unknown; removed?: unknown; stale?: unknown; contentKind?: unknown }; arguments?: unknown } | undefined;
   const externalPath = input?.binding?.absolutePath ?? input?.path;
   const contentKind = externalRead ? input?.binding?.contentKind : undefined;
-  const externalTitle = externalRead ? t(contentKind ? "ui.chat.externalFile.readLocal" : "ui.chat.externalFile.read") : externalEdit ? t("ui.chat.externalFile.edit") : undefined;
+  const standalone = input?.binding?.workspaceId === null;
+  const externalTitle = externalRead ? t(contentKind || standalone ? "ui.chat.externalFile.readLocal" : "ui.chat.externalFile.read")
+    : externalEdit ? t(standalone ? "ui.chat.externalFile.editLocal" : "ui.chat.externalFile.edit") : undefined;
   const readNotice = contentKind === "png" || contentKind === "jpeg" || contentKind === "webp" || contentKind === "gif" ? t("ui.chat.externalFile.sendImage")
-    : contentKind === "pdf" || contentKind === "docx" ? t("ui.chat.externalFile.sendDocument") : null;
+    : contentKind === "pdf" || contentKind === "docx" ? t("ui.chat.externalFile.sendDocument")
+    : !externalRead || !input?.startLine || !input.lineCount ? null
+    : input.startColumn ? tf("ui.chat.externalFile.sendColumn", { line: input.startLine, column: input.startColumn })
+    : tf("ui.chat.externalFile.sendText", { line: input.startLine, count: input.lineCount });
   // An edit is approved by the diff the server computed from the file, never by its raw arguments.
   const edit = (externalEdit || batchEdit || part.type === "tool-editProjectFile") && typeof input?.binding?.diff === "string" ? input.binding as { cwd?: unknown; path?: unknown; diff: string; added?: unknown; removed?: unknown; stale?: unknown } : null;
   const fileAction = input?.operation as "mkdir" | "copy" | "rename" | "move" | "delete" | undefined;

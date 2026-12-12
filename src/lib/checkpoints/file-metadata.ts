@@ -9,6 +9,13 @@ const metadata = z.discriminatedUnion("kind", [
 ]);
 export type FileRecoveryMetadata = z.infer<typeof metadata>;
 export const checkpointMetadata = z.object({ before: metadata.nullable(), after: metadata.nullable() });
+// Text edits have separate version endpoints. Older checkpoints only have content hashes.
+export const editVersions = z.object({ beforeVersion: z.string().min(1).nullable(), afterVersion: z.string().min(1) });
+
+// Moving an original aside and back during rollback changes ctime. Persist the
+// device, inode, size and mtime part of fileVersionIdentity alongside the hash.
+// The final commit still checks the entire version, including current ctime.
+export const recoveryVersion = (version: string) => version.slice(0, version.lastIndexOf(":"));
 
 /** The file attributes that can be restored alongside a content checkpoint. */
 export async function readFileRecoveryMetadata(absolute: string): Promise<FileRecoveryMetadata> {
