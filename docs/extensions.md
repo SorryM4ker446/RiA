@@ -154,12 +154,17 @@ charged separately by that external service.
 
 Every enabled external tool is sent to the model with each request: its description and its parameter schema. Once the enabled external tools of a request together pass a tenth of the model's context window, but at most about 6,000 tokens (they go with every request, so on a large window their cost sets the bound; a model whose window is not known gets it), or there are more than 32 of them however small (some providers refuse a request offering more than about 128 tools), they are loaded on demand instead:
 
-- The model gets one line per tool (its name, the connection and tool, and the first sentence of its description) in the description of `findExtensionTools`, a tool only the model uses. Once those lines pass 8 KiB, the list gives only each tool's connection and tool name, so a long list stays small; those names and words for what a tool does both still find it.
+- The model gets one line per tool in `findExtensionTools`, with its name and a short summary. When the list exceeds 8 KiB or the initial tools still exceed their budget, the catalog can switch to names only. Entries with ambiguous or oversized names show a callable ID. Search still matches the full description.
 - It calls `findExtensionTools` with exact names, or with words to look for, to load at most five tools at a time. From its next step those tools are sent in full and can be called; the others stay a line each.
 - What was loaded is read back from the conversation's own `findExtensionTools` results, so it carries over to later turns. Once a summary replaces those results, the model looks the tool up again.
 - **Always load**, in a connection's **Manage tools** sheet, sends a tool in full every time, for a tool used in most conversations. It is off by default, only shown for selected tools, and not on the extension list. Saving it alone does not change the connection's revision, so approvals waiting for that connection and calls under way are unaffected.
 
-Below the size and the count, nothing changes: every enabled tool is sent in full and `findExtensionTools` is not offered. Approval, automatic review, revision binding and execution are the same for a loaded tool as for any other; only what each step offers the model changes. Context compaction and the usage view count the tools a step actually sends. A template that allows only some external tools defers only those.
+Below both thresholds every enabled external tool is sent in full. The same
+`findExtensionTools` catalog can still appear for specialized built-in tools
+when the [context budget](context-management.md) is tight. Only tools allowed
+for this conversation and agent appear. Approval, automatic review, revision
+binding and execution apply equally to loaded tools. Context compaction and
+the usage view count the tools a step actually sends.
 
 The cost is an extra step when a deferred tool is first needed. The descriptions in the list come from the connected services and are marked as data, not instructions.
 

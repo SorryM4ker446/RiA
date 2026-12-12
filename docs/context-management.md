@@ -122,11 +122,18 @@ summary for planning. The original reasoning replay blocks still go to the provi
 This is a planning estimate, not a provider tokenizer or billing
 count, and provider-added hidden context cannot be counted locally.
 
-When tool definitions would crowd out recent history at the compaction target,
-chat and task sub-agents omit the draft identifier and repeated local tool
-parameter hints from built-in schemas for that request. The model receives
-the same schemas used for estimation. Tool descriptions, constraints, runtime
-validation, approval checks and extension definitions remain unchanged.
+Chat and task agents reserve space for recent history at the compaction target.
+If the initial tool definitions exceed the remaining space, they offer groups
+of specialized tools through `findExtensionTools`, provided the catalog costs
+less than the definitions it replaces. The initial estimate includes the catalog
+and excludes extension schemas already deferred. Routine file editing, search,
+terminal control and history stay available even if they exceed this target.
+
+Discovery adds a step. Each step counts the full definitions it actually offers,
+including previously loaded tools. A tool selected explicitly for the first step
+is counted alone. A forced final answer carries no tools. Parameter descriptions,
+validation and approval checks stay intact. The plan stays stable within a turn,
+including during provider fallback, and is rebuilt on the next request.
 
 Picture IDs and source messages stay available after compaction. Earlier pictures
 generally travel as references. A visual question can read their saved pixels with
