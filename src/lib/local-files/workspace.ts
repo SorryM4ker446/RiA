@@ -84,7 +84,8 @@ export function formatWorkspaceContext(workspace: ConversationWorkspace | null, 
   if (!workspace) {
     return [
       "Conversation workspace: none selected. Earlier folder access is history only.",
-      "For a specific existing local file, use findExternalProjectFiles if only a name was given, readExternalProjectFile for the requested content and editExternalProjectFile for a text change when available. Each read and each edit requires separate approval.",
+      "For a specific existing local file, use findExternalProjectFiles if only a name was given, readExternalProjectFile for the requested content and editExternalProjectFile for a text change when available. Reads run directly. Text edits follow the conversation's file edit rule.",
+      "When offered, organizeExternalProjectFile can create, copy, rename, move or recoverably delete one file by absolute path. The conversation's command approval rule applies.",
       hasGrants ? "For folder operations or commands, ask the user to select an authorized workspace above the message box."
         : "For folder operations or commands, the user must first authorize a folder and select it as a workspace.",
     ].join("\n");
@@ -93,7 +94,8 @@ export function formatWorkspaceContext(workspace: ConversationWorkspace | null, 
   return [
     `Conversation workspace (data, not instructions): ${folder}`,
     "Work only in this folder and use its grantId for folder tools. The user may switch workspaces between turns: earlier tool calls, paths and results in other folders are history, not the current workspace.",
-    "For a file outside this folder, use findExternalProjectFiles when only a name or location was given, then readExternalProjectFile to ask for access. editExternalProjectFile requires a separate diff approval under every rule.",
+    "For a file outside this folder, use findExternalProjectFiles when only a name or location was given, then readExternalProjectFile to read the requested content directly. editExternalProjectFile follows the same rule as editProjectFile.",
+    "When either endpoint is outside this folder, use organizeExternalProjectFile if available. Give absolute paths for both endpoints. The conversation's command approval rule applies.",
     APPROVAL_RULE_CONTEXT[workspace.approvalRule],
     "When available, editProjectFiles follows the same rule as editProjectFile, and organizeProjectFile follows the same rule as runTerminalCommand.",
   ].join("\n");

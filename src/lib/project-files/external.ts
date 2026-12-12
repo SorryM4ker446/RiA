@@ -95,7 +95,7 @@ async function targetFor(chatId: string, name: string, reportReadErrors = false)
 }
 
 async function editPlan(input: EditInput, chatId: string, target: Target) {
-  // Only a successful approved read recorded by this conversation permits
+  // Only a successful read recorded by this conversation permits
   // reading the original text again to prepare an edit preview.
   const read = await db.agentStep.findFirst({ where: {
     runId: input.readRunId, toolCallId: input.readCallId, toolName: "readExternalProjectFile",

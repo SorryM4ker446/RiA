@@ -530,7 +530,7 @@ export const MessageRow = memo(function MessageRow({
           );
         })}
         </div>
-        {toolParts.map(part => (part.type === "tool-editProjectFiles" || part.type === "tool-organizeProjectFile") && part.state === "output-available"
+        {toolParts.map(part => (part.type === "tool-editProjectFiles" || part.type === "tool-organizeProjectFile" || part.type === "tool-organizeExternalProjectFile") && part.state === "output-available"
           ? <ProjectChangeResult key={part.toolCallId} output={part.output} /> : null)}
         {!isUser && !pendingHere && !toolParts.some(part => part.state === "approval-requested") ? <EditedFiles parts={toolParts} chatId={chatId} runIds={readRunIds(message.metadata)} /> : null}
         {!isUser ? (

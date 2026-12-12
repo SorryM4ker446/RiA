@@ -23,7 +23,7 @@ async function POSTHandler(req: NextRequest) {
       throw new ApiError({ code: "VALIDATION_ERROR", message: t("errors.chooseAFileWithinTheWorkingDirectory") });
     }
     if (/^file-[0-9a-f]{64}$/.test(input.grantId)) {
-      const checkpoint = await db.fileCheckpoint.findFirst({ where: { source: "external-edit", grantId: input.grantId, path: relative }, select: { root: true, path: true } });
+      const checkpoint = await db.fileCheckpoint.findFirst({ where: { source: { in: ["external-edit", "external-organize"] }, grantId: input.grantId, path: relative }, select: { root: true, path: true } });
       if (!checkpoint) throw new ApiError({ code: "NOT_FOUND", message: t("errors.fileMovedOrWasDeletedAndCannotBe") });
       const target = await externalFileTarget(path.join(checkpoint.root, checkpoint.path));
       if (externalFileId(target.absolute) !== input.grantId) throw new ApiError({ code: "FORBIDDEN", message: t("server.externalFile.unavailable") });

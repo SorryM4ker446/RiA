@@ -23,6 +23,7 @@ import { contextBudget } from "@/lib/models/context-budget";
 import { modelRefKey } from "@/lib/models/preferences-schema";
 import { createStepContext, withoutToolRecords, type PartialHistory } from "./step-context";
 import { restartEvidenceWorkspace, type RestartEvidence } from "./restart-evidence";
+import { prepareExternalOrganizeApproval } from "@/lib/project-files/external-organize";
 import { verifyExternalFileApproval } from "@/lib/project-files/external";
 import { verifyProjectEditApproval } from "@/lib/project-files/service";
 import { verifyTerminalApproval } from "@/lib/terminal/runtime";
@@ -62,12 +63,12 @@ function hasEncryptedReasoning(metadata: unknown) {
 const awaitsDecision = (message: UIMessage) => message.parts.some(part => "state" in part && part.state === "approval-requested");
 
 /** The SDK streams the parsed call before needsApproval binds its references and adds the verdict. */
-function showBoundImageCalls() {
+function showReviewedCalls() {
   type Part = TextStreamPart<ToolSet>;
   const pending = new Map<string, Extract<Part, { type: "tool-call" }>>();
   return new TransformStream<Part, Part>({
     transform(part, controller) {
-      if (part.type === "tool-call" && part.toolName === "generateImage") {
+      if (part.type === "tool-call" && (part.toolName === "generateImage" || part.toolName === "organizeExternalProjectFile")) {
         pending.set(part.toolCallId, part);
         return;
       }
@@ -408,7 +409,10 @@ async function openChatAnswer(params: ChatAnswer) {
         try {
           if (external) {
             if (scheduled || !tools?.[id]) throw new ApiError({ code: "FORBIDDEN", message: t("server.externalFile.unavailable") });
-            await verifyExternalFileApproval(id, part.input, chat.id);
+            if (id === "organizeExternalProjectFile") {
+              if (!(part.input as { binding?: unknown } | null)?.binding) throw new ApiError({ code: "FORBIDDEN", message: t("server.approval.decisionRequired") });
+              await prepareExternalOrganizeApproval(part.input, chat.id);
+            } else await verifyExternalFileApproval(id, part.input, chat.id);
             approvedFiles.push(part.toolCallId);
           } else if (id === "runTerminalCommand") {
             const command = terminalInputSchema.parse(part.input);
@@ -501,7 +505,7 @@ async function openChatAnswer(params: ChatAnswer) {
     // as steady typing rather than jumps; faster than a model writes, so it
     // does not hold the answer back.
     experimental_transform: [
-      showBoundImageCalls,
+      showReviewedCalls,
       smoothStream({ delayInMs: 6, chunking: new Intl.Segmenter(undefined, { granularity: "word" }) }),
       endsWhenStopped(signal),
     ],

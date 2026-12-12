@@ -33,7 +33,7 @@ import { db } from "@/db";
 import { checkTerminalCommandTool, readTerminalLogTool, stopTerminalCommandTool, terminalTool } from "./terminal";
 import { editProjectFileTool, listProjectDirectoryTool, readProjectFileTool, searchProjectFilesTool } from "./project-files";
 import { editProjectFilesTool, organizeProjectFileTool, readProjectDiffTool } from "./workspace-changes";
-import { editExternalProjectFileTool, findExternalProjectFilesTool, readExternalProjectFileTool } from "./external-project-files";
+import { organizeExternalProjectFileTool, editExternalProjectFileTool, findExternalProjectFilesTool, readExternalProjectFileTool } from "./external-project-files";
 import { EXTERNAL_FILE_DISCOVERY, EXTERNAL_FILE_TOOLS, TERMINAL_COMPANION_TOOLS } from "./terminal-companions";
 import { terminalRuntimeAllowed } from "@/lib/terminal/schema";
 
@@ -89,6 +89,7 @@ const TOOL_CATALOG: Record<string, AnyToolDescriptor> = {
   readProjectDiff: readProjectDiffTool,
   editProjectFiles: editProjectFilesTool,
   organizeProjectFile: organizeProjectFileTool,
+  organizeExternalProjectFile: organizeExternalProjectFileTool,
   readExternalProjectFile: readExternalProjectFileTool,
   findExternalProjectFiles: findExternalProjectFilesTool,
   editExternalProjectFile: editExternalProjectFileTool,

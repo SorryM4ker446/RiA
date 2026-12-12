@@ -32,9 +32,9 @@ Whether an action waits for you is decided by the conversation's approval rule
 that changes something declares one kind of action, and one table decides it
 (`src/lib/approvals/rules.ts`):
 
-| Rule | File edits (`editProjectFile`) | Terminal commands (`runTerminalCommand`) | Extension tools (MCP, HTTP) | Creating a task, saving a knowledge entry | Pictures (`generateImage`) |
+| Rule | File edits (`editProjectFile`, `editExternalProjectFile`) | Terminal commands and file organization | Extension tools (MCP, HTTP) | Creating a task, saving a knowledge entry | Pictures (`generateImage`) |
 | --- | --- | --- | --- | --- | --- |
-| **Ask** (default) | Wait for approval of the shown diff | Wait for approval of the exact command | Wait for approval | Wait for approval | Made when your latest message asks for it, otherwise wait for approval |
+| **Ask** (default) | Wait for approval of the shown diff | Wait for approval of the exact action | Wait for approval | Wait for approval | Made when your latest message asks for it, otherwise wait for approval |
 | **Accept edits** | Written directly | Wait for approval | Wait for approval | Wait for approval | As under Ask |
 | **Auto** | Written directly | Reviewed first; run without asking when the review allows it, otherwise wait for approval | Reviewed like commands | Wait for approval | As under Ask |
 | **Full access** | Written directly | Run without asking | Run without asking | Done without asking | Made without asking |
@@ -42,7 +42,10 @@ that changes something declares one kind of action, and one table decides it
 Whether your latest message asks for a picture is judged by the same reviewer
 model, from your own words only; see [pictures made in chat](media-library.md#pictures-made-in-chat).
 
-Reading files, logs, the knowledge base or the web never asks. A question the
+Reading files, logs, the knowledge base or the web does not require approval.
+This includes individual local files outside the workspace and in chats without
+a workspace. Requested text, document excerpts or image pixels can go directly
+to the current model even under **Ask**. Only **Ask** pauses for a text edit. A question the
 model asks you (`askUser`) is not an approval and waits for your answer under
 every rule. Under **Full access**, extension tools can send email or data to the
 services they connect to without asking; choose it only for work you trust the
@@ -70,15 +73,18 @@ the chosen one fails). That call starts from a fresh context and sees only:
   review judges each action together with the others of its step and with these, so
   steps that are harmless one by one but add up (copying credentials into the
   workspace, then pushing) are caught;
-- the command, its working directory and whether it runs in the background, or the
-  extension, tool and arguments.
+- the command and working directory, the file operation with its paths and any
+  proposed new text, or the extension, tool and arguments.
 
 Text from a web page, file, command output or tool result therefore cannot argue
 for its own action. The review answers **allow** only for work that plainly serves
-the user's request and stays within reading or the workspace: building, testing,
+the user's request. An individual file organization action outside the workspace
+requires a clear request covering the operation and its paths. Within the
+workspace, typical actions include building, testing,
 the project's own scripts and dependencies, file changes the task calls for, local
 git without pushing or rewriting history. It asks the user for anything that sends
-data off the computer, deletes outside the workspace or most of it, changes the
+data off the computer, deletes outside the workspace without an explicit request,
+deletes most of the workspace, changes the
 system, reads credentials, downloads and runs code, is obfuscated, does not follow
 from the user's messages, or cannot be told. A reply that is not one of those two
 answers, or a failed call, waits for the user; Auto can only save an approval,
@@ -86,17 +92,17 @@ never remove one.
 
 Auto reviews terminal commands that read files too. For exact text, the assistant
 can use the scoped `readProjectFile` tool without sending a shell command for
-approval. File reads outside the workspace use their own approval flow.
+approval. The same applies to `readExternalProjectFile` for an individual local file.
 
 Reviews are kept few and short. The calls the model makes in one step are reviewed
 together in one model call, with a verdict for each. A turn has at most one review
 in flight; calls made meanwhile wait and go together in the next one. An **allow**
-is reused for the same action in the same conversation while the user's request is
+can be reused for the same action in the same conversation while the user's request is
 the same (the first and the latest of their messages) and nothing else was done in
 the turn since, for up to 30 minutes: a repeated `npm test` is reviewed once, but the
 same command after other steps is reviewed again with them. An **ask** is never
-reused. The fixed review
-rules lead the prompt, so providers with prompt caching bill them at cache rates.
+reused. File organization outside the workspace and picture generation
+receive fresh reviews. The fixed review rules lead the prompt, so providers with prompt caching bill them at cache rates.
 Each review is billed and recorded like the conversation's other calls. A review
 has 60 seconds, both models included; while it runs the reply shows "Checking this
 step against your request…", and once the time is up the call waits for you.
@@ -455,18 +461,17 @@ edits appear in the files-changed summary and execution records with their diff.
 
 ### Files outside the workspace
 
-To inspect an existing local text file, PNG, JPEG, WebP, GIF, searchable PDF or DOCX in chat, paste its path, use the desktop file picker, or describe the filename and its location. Type `@` in a conversation with a selected workspace to choose a file or folder and include a bounded preview with the message. For an outside file, including a conversation with no workspace, RiA asks to read that specific file and shows its path and purpose.
+To inspect an existing local text file, PNG, JPEG, WebP, GIF, searchable PDF or DOCX in chat, paste its path, use the desktop file picker, or describe the filename and its location. Type `@` in a conversation with a selected workspace to choose a file or folder and include a bounded preview with the message. RiA reads the requested content directly, including in a conversation with no workspace. The path and purpose are visible in the execution record.
 
 Image reads send pixels to a model that accepts images, subject to the conversation's image budget. For animated WebP and GIF, RiA sends the first frame and labels it. The saved source reference lets you preview the checked frame or open the original from the desktop. Follow-up reads and explicitly named references for chat image edits check the same original and its current authorization. PDF reads return excerpts with page numbers and DOCX reads return excerpts from the document text. Both can continue at the returned position. Scanned PDFs without searchable text need OCR first. The read limit is 8 MiB per file and 25 megapixels per image.
 
 Within a selected workspace, directory listings and file reads show the applicable nested `AGENTS.md` files in parent-to-child order. An edit in that directory uses the shown instructions version. If those instructions change before approval or publication, RiA asks the model to read them again before it proposes another edit.
 
 In a chat without a workspace, you can read and edit an existing text file.
-The read approval shows the path, purpose and requested text range. Approval
-sends that excerpt to the model. A later range needs its own approval. Reading
-one file grants no permission to edit it, list its directory, start a process
-or read another file. The chat keeps its current workspace selection, including
-no selection. Folder operations and commands require a selected workspace.
+A read sends the requested range directly to the model. A text edit requires
+a successful read of the same file version in this conversation. Reading a file
+does not select its parent directory or grant folder access. Folder operations
+and terminal commands still require a selected workspace.
 
 For a local UTF-8 or BOM-marked UTF-16 file, describe it
 in the chat, for example “Add the date to the title of the meeting notes on my
@@ -477,10 +482,10 @@ use. If the scope is too large, give a more specific filename or location.
 
 You can also paste the absolute path or use **Choose a local file path** in the
 desktop composer to put that path in your draft. The task uses `readExternalProjectFile`
-to ask to read the file and `editExternalProjectFile` to ask to apply a specific
-diff. Both use the chat approval card, including in Full Access mode. Read
-approval applies to the displayed file version and the edit approval shows the
-full path and diff. If the entire diff cannot fit in the 60,000-character
+to read the file and `editExternalProjectFile` to apply a specific diff.
+Under **Ask**, the approval card shows the full path and diff before writing.
+**Accept edits**, **Auto** and **Full access** apply the verified edit directly.
+If the entire diff cannot fit in the 60,000-character
 preview, the file stays unchanged. Split the edit into smaller changes or
 edit the file manually. After the decision, RiA continues the same task.
 
@@ -489,8 +494,8 @@ and file version. You can resume a pending request after refreshing or restartin
 the app. Selecting an unrelated workspace leaves a new single-file request valid.
 When the chat resumes, the model receives the current workspace selection.
 If the target becomes part of the selected workspace, use the workspace tools.
-Older approvals keep their original workspace restrictions. If the file changes,
-reject the stale request and review a fresh one. External edits and their undo and redo respect the file's read-only
+Pending reads saved by earlier versions still wait for the original decision.
+If the file changes, read it again before editing. External edits and their undo and redo respect the file's read-only
 attribute. When replacing an existing Windows file, RiA preserves its owner,
 group, access rules, mandatory integrity label and named data streams. If it
 cannot verify that the replacement preserves them, it leaves the edit unapplied.
@@ -509,6 +514,28 @@ Compare the two files before removing the retained copy.
 In a project chat, the selected workspace and its project
 instructions still apply to project operations. PowerShell continues to use the
 authority of the Windows user.
+
+### Organizing individual local files
+
+With no workspace selected, or when either path is outside the workspace,
+`organizeExternalProjectFile` can create a UTF-8 text file, copy a file, rename
+it in the same directory, move it or delete it with a recovery checkpoint.
+The parent directories must already exist and destinations must be unused.
+File organization follows the command rule. Ask and Accept edits show the
+operation, full paths, size and any proposed text for approval. Auto reviews
+the operation and asks you if the review fails, is inconclusive or cannot
+include the whole proposal. Full Access runs it directly, including deletion.
+Organizing a file does not authorize the directory or send the source contents to the
+model. Workspace instructions still apply to an endpoint inside the project.
+
+Existing files are limited to 8 MiB. Files with named data streams are excluded.
+On Windows, a copy or move stops if the destination cannot preserve the source
+permissions, including when the two folders inherit different access rules.
+For a move or rename, RiA checks the new copy before removing the source.
+If only the copy succeeds, check both paths and the individual results before
+continuing. A completed move links the two paths for undo and redo. A changed
+file, a replaced parent or a conflict at the restoration path can block recovery.
+Recovery depends on retained checkpoints. Keep independent backups of important files.
 
 ## Files changed by a reply
 

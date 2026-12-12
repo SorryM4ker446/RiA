@@ -4,27 +4,45 @@ import { tmpdir } from "node:os";
 import { basename, dirname, join } from "node:path";
 import sharp from "sharp";
 import { browserApi } from "../helpers/browser-api";
+import { trackChatStreams, waitForChatStream } from "../helpers/chat-stream";
 import { textPdf, wordDocument } from "../helpers/document-fixtures";
 import { configureOfflineModels } from "../helpers/model-fixture";
 import { startStandaloneServer } from "../helpers/standalone-server";
 import { openWorkspace } from "../helpers/workspace-entry";
 
-test("a chat without a workspace can approve a PNG and document excerpts and deny another read", async ({ page }) => {
+test("full access without a workspace reads a local PNG in one request without approval", async ({ page }, testInfo) => {
+  const app = await startStandaloneServer({ modelFixture: true });
+  try {
+    const picture = testInfo.outputPath("本地图片.png");
+    const png = await sharp({ create: { width: 24, height: 20, channels: 3, background: "#3858b8" } }).png().toBuffer();
+    await writeFile(picture, png);
+    await openWorkspace(page, app.origin);
+    await configureOfflineModels(page, { chat: "google/gemini-3-flash-preview" }, ["chat"]);
+    expect((await browserApi(page, "/api/approval-preferences", "PUT", { defaultRule: "full" })).status).toBe(200);
+    const chat = (await browserApi(page, "/api/conversations", "POST", { title: "查看本地图片" })).body.data;
+    expect(chat.approvalRule).toBe("full");
+    expect(chat.workspaceGrantId).toBeNull();
+    await page.goto(`${app.origin}/chat?conversationId=${chat.id}`);
+    await trackChatStreams(page);
+    await page.getByPlaceholder(/输入你的问题/).fill(`请读取本地文件「${picture}」。`);
+    await page.getByRole("button", { name: "发送", exact: true }).click();
+    await waitForChatStream(page);
+    await expect(page.locator("#chat-approval-card")).toBeHidden();
+    await expect(page.getByText("已查看图片。", { exact: true })).toBeVisible();
+    expect(JSON.stringify(app.providerCalls)).toContain(png.toString("base64"));
+    expect((await browserApi(page, "/api/directory-grants?includeRevoked=true")).body.data).toEqual([]);
+  } finally { await app.close(); }
+});
+
+test("a chat without a workspace reads a PNG and document excerpts directly under ask", async ({ page }) => {
   const root = await realpath(await mkdtemp(join(tmpdir(), "ria-read-content-")));
   const app = await startStandaloneServer({ modelFixture: true });
   try {
-    await page.emulateMedia({ reducedMotion: "no-preference" });
     await page.addInitScript(() => {
       Object.defineProperty(window, "riaDesktop", { value: {
         getSettings: async () => ({ locale: "zh-CN" }),
         chooseLocalFile: async () => ({ canceled: false, path: "D:\\资料\\本地样例.png" }),
       } });
-      document.addEventListener("transitionrun", event => {
-        const element = event.target;
-        if (event.propertyName === "grid-template-rows" && element instanceof HTMLElement && element.matches(".reveal") && element.querySelector("#chat-approval-card")) {
-          document.documentElement.dataset.approvalTransition = element.dataset.state;
-        }
-      });
     });
     const png = await sharp({ create: { width: 24, height: 20, channels: 3, background: "#3863b8" } }).png().toBuffer();
     const picture = join(root, "样例 图.png"), pdf = join(root, "交付记录.pdf"), word = join(root, "排班.docx");
@@ -34,10 +52,11 @@ test("a chat without a workspace can approve a PNG and document excerpts and den
     await openWorkspace(page, app.origin);
     await configureOfflineModels(page, { chat: "google/gemini-3-flash-preview" }, ["chat"]);
     const chat = (await browserApi(page, "/api/conversations", "POST", { title: "读取本地资料" })).body.data;
+    expect(chat.approvalRule).toBe("ask");
     await page.goto(`${app.origin}/chat?conversationId=${chat.id}`);
+    await trackChatStreams(page);
     const composer = page.getByPlaceholder(/输入你的问题/);
     const card = page.getByRole("region", { name: "操作审批", exact: true });
-    const approve = card.getByRole("button", { name: "批准", exact: true });
     const tooltip = page.getByRole("tooltip");
     const attach = page.getByRole("button", { name: "选择文件", exact: true });
     await expect(attach).toBeEnabled();
@@ -59,24 +78,15 @@ test("a chat without a workspace can approve a PNG and document excerpts and den
     await page.getByRole("combobox", { name: "选择模型" }).hover();
     await expect(tooltip).toHaveText(/切换模型 · 当前为 .*Gemini Flash Offline/);
     await page.locator(".approval-rule-picker").hover();
-    await expect(tooltip).toHaveText("会改变东西的操作都先问你。");
+    await expect(tooltip).toHaveText("直接读取文件，编辑或整理文件前先问你。");
+    let request = 0;
     const send = async (filename: string) => {
       await composer.fill(`请读取本地文件「${filename}」。`);
       await page.getByRole("button", { name: "发送", exact: true }).click();
-      await expect(card.getByText(filename, { exact: true })).toBeVisible();
-      await expect(approve).toBeEnabled();
+      await waitForChatStream(page, ++request);
+      await expect(card).toBeHidden();
     };
     await send(picture);
-    await expect(card.getByText("批准后，当前模型将收到图片内容。")).toBeVisible();
-    await expect(page.locator("html")).toHaveAttribute("data-approval-transition", "open");
-    expect(JSON.stringify(app.providerCalls)).not.toContain(png.toString("base64"));
-    await expect.poll(() => app.readRows("select content from messages where chatId = ? and role = 'assistant'", chat.id)
-      .some(row => String(row.content).includes('"state":"approval-requested"'))).toBe(true);
-    await app.restart();
-    await page.reload();
-    await expect(card.getByText(picture, { exact: true })).toBeVisible();
-    await approve.click();
-    await expect(page.locator("html")).toHaveAttribute("data-approval-transition", "closed");
     await expect(page.getByText("已查看图片。", { exact: true })).toBeVisible();
     expect(JSON.stringify(app.providerCalls)).toContain(png.toString("base64"));
     const reads = () => app.readRows("select output from agent_steps where toolName = 'readExternalProjectFile' and state = 'done'");
@@ -86,30 +96,19 @@ test("a chat without a workspace can approve a PNG and document excerpts and den
     await page.getByLabel(/上下文已用约 .*%/).hover();
     await expect(tooltip).toContainText("上下文");
 
-    await send(pdf);
-    await expect(card.getByText("批准后，当前模型将收到文档的文本摘录。")).toBeVisible();
     expect(JSON.stringify(app.providerCalls)).not.toContain("ORCHID-7824");
-    await approve.click();
+    await send(pdf);
     await expect(page.getByText("第 1 页写的是 ORCHID-7824。", { exact: true })).toBeVisible();
 
-    await page.emulateMedia({ reducedMotion: "reduce" });
-    await send(word);
-    await expect(card).toHaveCSS("animation-name", "none");
-    await expect(page.locator(".reveal").filter({ has: page.locator("#chat-approval-card") })).toHaveCSS("transition-duration", "0s");
-    await card.getByRole("button", { name: "拒绝", exact: true }).click();
-    await expect(page.getByText("未获得文件内容。", { exact: true })).toBeVisible();
     expect(JSON.stringify(app.providerCalls)).not.toContain("CEDAR-2241");
 
     await send(word);
-    await approve.click();
     await expect(page.getByText("文档写的是 CEDAR-2241。", { exact: true })).toBeVisible();
     const animated = join(root, "动画.gif");
     const rgba = Buffer.from([255, 0, 0, 255, 0, 0, 255, 255]);
     const gif = await sharp(rgba, { raw: { width: 1, height: 2, channels: 4, pageHeight: 1 } }).gif().toBuffer();
     await writeFile(animated, gif);
     await send(animated);
-    await expect(card.getByText("批准后，当前模型将收到图片内容。")).toBeVisible();
-    await approve.click();
     await expect(page.getByText("已查看图片。", { exact: true })).toHaveCount(2);
     await expect(page.getByText(/动画.gif.*模型查看了动画首帧/)).toBeVisible();
     const firstFrame = await sharp(gif, { pages: 1 }).png().toBuffer();

@@ -10,7 +10,14 @@ const metadata = z.discriminatedUnion("kind", [
 export type FileRecoveryMetadata = z.infer<typeof metadata>;
 export const checkpointMetadata = z.object({ before: metadata.nullable(), after: metadata.nullable() });
 // Text edits have separate version endpoints. Older checkpoints only have content hashes.
-export const editVersions = z.object({ beforeVersion: z.string().min(1).nullable(), afterVersion: z.string().min(1) });
+const textVersions = z.object({ beforeVersion: z.string().min(1).nullable(), afterVersion: z.string().min(1) });
+export const organization = z.object({ parent: z.string().min(1), moveId: z.uuid().optional(), moveSource: z.string().min(1).optional(),
+  moveSourceParent: z.string().min(1).optional(), moveSourceWorkspaceId: z.string().min(1).nullable().optional(), workspaceId: z.string().min(1).nullable() });
+export const organizedVersions = checkpointMetadata.extend({
+  organization, beforeVersion: z.string().min(1).nullable(), afterVersion: z.string().min(1).nullable(),
+}).refine(v => v.before && v.beforeVersion && !v.after && !v.afterVersion || !v.before && !v.beforeVersion && v.after && v.afterVersion);
+// Preserve the permission snapshots and parent binding when updating version links.
+export const editVersions = z.union([organizedVersions, textVersions.strict()]);
 
 // Moving an original aside and back during rollback changes ctime. Persist the
 // device, inode, size and mtime part of fileVersionIdentity alongside the hash.

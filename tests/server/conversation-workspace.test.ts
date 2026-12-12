@@ -43,7 +43,7 @@ beforeEach(() => {
   globalThis.__riaRateLimitStore?.clear();
 });
 
-test("interactive single-file tools need no directory grant and cannot execute without a decision", async () => {
+test("interactive local reads need no directory grant and local writes follow the conversation rule", async () => {
   const chat = await db.chat.create({ data: { title: "Individual file", approvalRule: "full" } });
   assert.equal(await db.directoryGrant.count({ where: { revokedAt: null } }), 0);
   const tools = await createChatToolSet({ chatId: chat.id, toolIds: ["runTerminalCommand"] });
@@ -51,15 +51,23 @@ test("interactive single-file tools need no directory grant and cannot execute w
     assert.equal(tools[name], undefined, name);
   }
   assert.ok(tools.findExternalProjectFiles);
-  for (const name of ["readExternalProjectFile", "editExternalProjectFile"]) {
-    assert.equal(await (tools[name].needsApproval as Approval)({}, {} as never), true);
-    await assert.rejects(tools[name].execute!({}, { toolCallId: "unapproved" } as never), { code: "FORBIDDEN" });
-    assert.equal(Object.hasOwn((await asSchema(tools[name].inputSchema).jsonSchema).properties ?? {}, "binding"), false);
+  for (const approvalRule of ["full", "auto", "acceptEdits", "ask"] as const) {
+    await db.chat.update({ where: { id: chat.id }, data: { approvalRule } });
+    assert.equal(tools.readExternalProjectFile.needsApproval, undefined);
+    assert.equal(await (tools.editExternalProjectFile.needsApproval as Approval)({}, {} as never), approvalRule === "ask");
+  }
+  for (const name of ["readExternalProjectFile", "editExternalProjectFile", "organizeExternalProjectFile"]) {
+    if (name !== "readExternalProjectFile") {
+      await assert.rejects(tools[name].execute!({}, { toolCallId: "unapproved" } as never), { code: "FORBIDDEN" });
+    }
+    const properties = (await asSchema(tools[name].inputSchema).jsonSchema).properties ?? {};
+    assert.equal(Object.hasOwn(properties, "binding"), false);
+    assert.equal(Object.hasOwn(properties, "autoReview"), false);
   }
   for (const options of [{}, { chatId: chat.id, unattended: true }, { chatId: chat.id, scheduled: true },
     { chatId: chat.id, subagent: { parentToolCallId: "parent", userText: [] } }, { chatId: chat.id, toolIds: ["readProjectFile"] }]) {
     const restricted = await createChatToolSet(options);
-    for (const name of ["findExternalProjectFiles", "readExternalProjectFile", "editExternalProjectFile"]) assert.equal(restricted[name], undefined);
+    for (const name of ["findExternalProjectFiles", "readExternalProjectFile", "editExternalProjectFile", "organizeExternalProjectFile"]) assert.equal(restricted[name], undefined);
   }
 });
 
@@ -76,7 +84,7 @@ test("external file approvals follow the target and preserve legacy workspace ch
   await assert.rejects(prepareExternalFileApproval("readExternalProjectFile", { ...read, path: local }, chat.id), /工作区内/);
   await assert.rejects(prepareExternalFileApproval("editExternalProjectFile", {
     ...read, readRunId: "missing-run", readCallId: "missing-call", expectedHash: "0123456789abcdef", content: "proposed",
-  }, chat.id), /批准读取/);
+  }, chat.id), /读取这个文件的当前版本/);
   const alias = path.join(other.path, "alias");
   symlinkSync(workspace.path, alias, win ? "junction" : "dir");
   await assert.rejects(prepareExternalFileApproval("readExternalProjectFile", { ...read, path: path.join(alias, "target.txt") }, chat.id), /无法访问|不可用/);

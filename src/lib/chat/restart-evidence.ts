@@ -62,7 +62,7 @@ const singleFile = (step: { toolName: string | null; input: unknown }) =>
   EXTERNAL_FILE_TOOLS.has(step.toolName ?? "") && record(step.input)?.scope === "single-file";
 
 const stepGrantIds = (step: { toolName: string | null; input: unknown; output: unknown }) =>
-  singleFile(step) ? [] : (EXTERNAL_FILE_TOOLS.has(step.toolName ?? "") ? [record(step.input)?.workspaceId]
+  singleFile(step) && !record(step.input)?.requiresWorkspace ? [] : (EXTERNAL_FILE_TOOLS.has(step.toolName ?? "") ? [record(step.input)?.workspaceId]
     : [record(step.input)?.grantId, record(step.output)?.grantId]).filter((id): id is string => typeof id === "string");
 
 export async function restartEvidenceWorkspace(chatId: string, evidence: RestartEvidence) {
@@ -163,10 +163,26 @@ export async function readRestartEvidence(chatId: string, messageId: string | un
     if (singleFile(step)) {
       // A single-file decision grants no folder access. Carry only the path
       // and known outcome across a restart, never content or a reusable receipt.
-      const path = record(step.input)?.path;
+      const input = record(step.input);
+      const path = input?.path;
+      if (step.toolName === "organizeExternalProjectFile") {
+        if (grants.length) {
+          if (!workspaceId || !grantRevision || grants.some(id => id !== workspaceId) || input?.workspaceRevision !== grantRevision) continue;
+          scopedWorkspace = workspaceId;
+        }
+        const output = record(step.output);
+        const items = Array.isArray(output?.items) ? output.items.slice(0, 2).map(value =>
+          excerpt({ outcome: record(value)?.outcome, path: record(value)?.path }, 250)) : [];
+        const summary = excerpt({ status: output?.status, operation: input?.operation, path, destination: input?.destination }, 500);
+        stepEvidence.push({
+          unconfirmed: step.state === "cancelled" && step.errorCode !== "INTERRUPTED",
+          text: `Step ${step.position} (${step.toolName}): ${outcome(step)}. ${summary} ${items.join(" ")} Verify affected paths before repeating any operation.`,
+        });
+        continue;
+      }
       stepEvidence.push({
         unconfirmed: step.state === "cancelled" && step.errorCode !== "INTERRUPTED",
-        text: `Step ${step.position} (${step.toolName}): ${outcome(step)}. ${excerpt({ path }, 220)} Request a fresh approved read to verify the file before editing it.`,
+        text: `Step ${step.position} (${step.toolName}): ${outcome(step)}. ${excerpt({ path }, 220)} Perform a fresh read to verify the file before editing it.`,
       });
       continue;
     }

@@ -1,6 +1,13 @@
-import { terminalFileChangesSchema, type TerminalFileChange } from "./schema";
+import { z } from "zod";
+import { terminalFileChangeSchema, terminalFileChangesSchema, type TerminalFileChange } from "./schema";
 import { isTerminalOutputTool } from "./model-output";
 import type { EditRecovery } from "@/lib/checkpoints/record";
+
+const localChanges = terminalFileChangesSchema.extend({
+  files: z.array(terminalFileChangeSchema.extend({
+    grantId: z.string().min(1), cwd: z.string().min(1), workspaceId: z.string().nullable(),
+  })).max(2),
+});
 
 type EditRecoveryWarning = Exclude<EditRecovery, "tracked">;
 export type EditedFile = TerminalFileChange & { grantId: string; cwd: string; external?: true; standalone?: true; observed?: true; recoveryWarning?: EditRecoveryWarning };
@@ -15,26 +22,32 @@ export function collectEditedFiles(parts: readonly unknown[]): { files: EditedFi
     // Exact edits report their changes in the same shape as terminal commands.
     if (typeof part.type !== "string" || part.state !== "output-available" || !part.output) continue;
     const terminal = part.type.startsWith("tool-") && isTerminalOutputTool(part.type.slice(5));
-    if (!terminal && !["tool-editProjectFile", "tool-editExternalProjectFile", "tool-editProjectFiles", "tool-organizeProjectFile"].includes(part.type)) continue;
-    const { grantId, workspaceRoot, recovery } = part.output;
-    const cwd = terminal && typeof workspaceRoot === "string" ? workspaceRoot : part.output.cwd;
-    if (typeof grantId !== "string" || typeof cwd !== "string" || !part.output.fileChanges) continue;
-    const parsed = terminalFileChangesSchema.safeParse(part.output.fileChanges);
+    const organize = part.type === "tool-organizeExternalProjectFile";
+    if (!terminal && !organize && !["tool-editProjectFile", "tool-editExternalProjectFile", "tool-editProjectFiles", "tool-organizeProjectFile"].includes(part.type)) continue;
+    const { grantId: sharedGrant, workspaceRoot, recovery } = part.output;
+    const root = terminal && typeof workspaceRoot === "string" ? workspaceRoot : part.output.cwd;
+    if (!part.output.fileChanges) continue;
+    const parsed = organize ? localChanges.safeParse(part.output.fileChanges)
+      : terminalFileChangesSchema.safeParse(part.output.fileChanges);
     if (!parsed.success) { complete = false; continue; }
     complete &&= parsed.data.complete;
     for (const change of parsed.data.files) {
+      const grantId = "grantId" in change ? change.grantId : sharedGrant;
+      const cwd = "cwd" in change ? change.cwd : root;
+      if (typeof grantId !== "string" || typeof cwd !== "string") continue;
       const absolute = `${cwd.replace(/[\\/]+$/, "")}/${change.path}`;
       const key = /^[a-z]:[\\/]/i.test(absolute) ? absolute.replaceAll("\\", "/").toLowerCase() : absolute;
       const previous = files.get(key);
       const before = previous ? previous.before : change.before;
       files.delete(key);
       if (!before && !change.after) continue;
-      const external = part.type === "tool-editExternalProjectFile" || previous?.external;
-      const standalone = part.type === "tool-editExternalProjectFile" ? part.output.workspaceId === null : previous?.standalone;
+      const external = organize || part.type === "tool-editExternalProjectFile" || previous?.external;
+      const standalone = organize ? part.output.workspaceId === null || ("workspaceId" in change && change.workspaceId !== null)
+        : part.type === "tool-editExternalProjectFile" ? part.output.workspaceId === null : previous?.standalone;
       const observed = terminal || previous?.observed;
       const recoveryWarning = !terminal && (recovery === "record-failed" || recovery === "snapshot-failed" || recovery === "too-large")
         ? recovery : previous?.recoveryWarning;
-      files.set(key, { ...change, before, kind: !before ? "created" : !change.after ? "deleted" : "modified", grantId, cwd,
+      files.set(key, { path: change.path, after: change.after, before, kind: !before ? "created" : !change.after ? "deleted" : "modified", grantId, cwd,
         ...(external ? { external: true } : {}), ...(standalone ? { standalone: true } : {}), ...(observed ? { observed: true } : {}), ...(recoveryWarning ? { recoveryWarning } : {}) });
     }
   }

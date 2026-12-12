@@ -231,7 +231,7 @@ test("under the ask rule the edit waits with its diff and nothing is written unt
   assert.equal(readFileSync(join(root, "README.md"), "utf8"), "# Old title\n");
 });
 
-test("single-file continuations use the current workspace without rewriting the user's message", async t => {
+test("pending reads saved under the previous approval policy can resume across workspace switches", async t => {
   const folder = () => {
     const root = realpathSync.native(mkdtempSync(join(tmpdir(), "ria-edit-chat-")));
     roots.push(root);
@@ -265,7 +265,15 @@ test("single-file continuations use the current workspace without rewriting the 
       controller.close();
     } }) };
   });
-  await wireText(await route.POST(request({ chatId: chat.id, messages: [message] })));
+  // Generate a pending read with the former descriptor, then resume it with today's tools.
+  const { readExternalProjectFileTool } = await import("@/tools/external-project-files");
+  assert.equal(readExternalProjectFileTool.requiresApproval, undefined);
+  readExternalProjectFileTool.requiresApproval = true;
+  try {
+    await wireText(await route.POST(request({ chatId: chat.id, messages: [message] })));
+  } finally {
+    delete readExternalProjectFileTool.requiresApproval;
+  }
   assert.ok(userPrompts[0].includes(a.id));
   const originalContext = async () => (await db.message.findFirstOrThrow({ where: { chatId: chat.id, role: "user" } })).requestContext;
   const saved = await originalContext();
@@ -273,6 +281,7 @@ test("single-file continuations use the current workspace without rewriting the 
   for (const [toolCallId, workspaceGrantId] of [["read-meeting", b.id], ["edit-meeting", null]] as const) {
     const row = await db.message.findFirstOrThrow({ where: { chatId: chat.id, role: "assistant" } });
     const tool = decodePersistedAssistantToolMessage(row.content)!.tools.find(tool => tool.toolCallId === toolCallId)!;
+    assert.ok(tool, toolCallId);
     assert.equal(tool.state, "approval-requested");
     await db.chat.update({ where: { id: chat.id }, data: { workspaceGrantId } });
     const response = await route.POST(request({ chatId: chat.id, messages: [message, {

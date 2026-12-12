@@ -215,6 +215,16 @@ test("restart evidence distinguishes recorded results, unstarted approvals and u
   assert.match((await readRestartEvidence(chat.id, "follow-up", "report-folder", []))!.text, /saved-hash/);
 });
 
+test("compacted file operations keep partial outcomes without exposing proposed content", async () => {
+  const { EMPTY_SUMMARY_STATE, foldIntoState } = await import("@/lib/chat/compaction-state");
+  const state = foldIntoState(EMPTY_SUMMARY_STATE, { toolCalls: [
+    { toolName: "organizeExternalProjectFile", input: { operation: "move", path: "a.txt", destination: "b.txt" },
+      output: { status: "partial", items: [{ path: "b.txt", outcome: "written" }, { path: "a.txt", outcome: "not-run" }] } },
+    { toolName: "organizeExternalProjectFile", input: { operation: "create", path: "c.txt", content: "private" } },
+  ] });
+  assert.deepEqual(state.log, ["move (partial): written b.txt, not-run a.txt", "create (outcome unknown): c.txt"]);
+});
+
 test("an interrupted single-file edit keeps the outcome without carrying text or folder permission", async () => {
   const chat = await db.chat.create({ data: { title: "Single file" } });
   const run = await db.agentRun.create({ data: { chatId: chat.id, goal: "Edit notes", startedAt: new Date(Date.now() - 3_600_000) } });
@@ -222,11 +232,15 @@ test("an interrupted single-file edit keeps the outcome without carrying text or
     input: { scope: "single-file", workspaceId: "old-folder", path: "notes.md" }, output: { fileProof: "private-proof", text: "approved-body" } });
   await recordStep({ runId: run.id, position: 2, kind: "tool", toolName: "editExternalProjectFile",
     input: { scope: "single-file", workspaceId: null, path: "notes.md", content: "proposed-body" } });
+  await recordStep({ runId: run.id, position: 3, kind: "tool", toolName: "organizeExternalProjectFile", state: "done", finished: true,
+    input: { scope: "single-file", operation: "move", path: "source.md", destination: "target.md", content: "proposed-body" },
+    output: { status: "partial", items: [{ path: "target.md", outcome: "written", detail: "private-proof" }, { path: "source.md", outcome: "needs-check" }] } });
   const evidence = await readRestartEvidence(chat.id, "new-turn", undefined, [], { runId: run.id, visibleHistory: [] });
   assert.ok(evidence);
   assert.equal(evidence.workspaceId, undefined);
+  assert.match(evidence.text, /organizeExternalProjectFile.*partial.*move.*source.md.*target.md.*written.*needs-check/);
   assert.match(evidence.text, /readExternalProjectFile.*done.*notes.md/);
-  assert.match(evidence.text, /editExternalProjectFile.*outcome unknown.*notes.md.*fresh approved read/);
+  assert.match(evidence.text, /editExternalProjectFile.*outcome unknown.*notes.md.*fresh read/);
   assert.doesNotMatch(evidence.text, /approved-body|proposed-body|private-proof|old-folder/);
 });
 

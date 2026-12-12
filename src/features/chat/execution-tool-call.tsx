@@ -55,7 +55,7 @@ export function ExecutionToolCall({ call, isLatest, waiting, onReviewApproval, n
   const terminal = part?.type === "tool-runTerminalCommand";
   const toolId = part?.type.replace(/^tool-/, "") ?? step?.toolName;
   const batch = toolId === "editProjectFiles";
-  const organize = toolId === "organizeProjectFile";
+  const organize = toolId === "organizeProjectFile" || toolId === "organizeExternalProjectFile";
   const projectDiff = toolId === "readProjectDiff";
   const changeOutput = batch || organize ? (part?.state === "output-available" ? part.output : step?.output) : null;
   // Edits show the diff that was approved or written rather than their raw arguments.

@@ -41,6 +41,7 @@ const VALID_INPUTS: Record<string, unknown> = {
     binding: { grantId: "grant-1", revision: "2026-10-21T00:00:00.000Z", cwd: "C:/project", path: "src/app.ts", beforeHash: "0123456789abcdef", afterHash: "fedcba9876543210", diff: "-a - b\n+a + b", added: 1, removed: 1, created: false } },
   findExternalProjectFiles: { name: "meeting.md" },
   readExternalProjectFile: { path: "C:/outside/meeting.md", reason: "Read the meeting notes." },
+  organizeExternalProjectFile: { operation: "move", path: "C:/outside/meeting.md", destination: "D:/archive/meeting.md", reason: "Archive the minutes." },
   editExternalProjectFile: { path: "C:/outside/meeting.md", reason: "Update the decision.", readRunId: "run-1", readCallId: "read-1",
     expectedHash: "0123456789abcdef", content: "Decision recorded." },
   saveKnowledgeEntry: { key: "units", value: "metric" },

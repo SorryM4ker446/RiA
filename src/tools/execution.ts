@@ -17,6 +17,7 @@ import type { AnyToolDescriptor, ToolApprovalRefusal, ToolSkipReason, ToolTrigge
 import type { ConversationImageScope } from "@/lib/media/conversation-images";
 import { listAvailableRegisteredTools, toolAvailability, unavailabilityError, skipReasonFor } from "./registry";
 import { EXTERNAL_FILE_DISCOVERY, EXTERNAL_FILE_TOOLS, TERMINAL_FOLDER_TOOLS } from "./terminal-companions";
+import { prepareExternalOrganizeApproval } from "@/lib/project-files/external-organize";
 import { prepareExternalFileApproval } from "@/lib/project-files/external";
 import type { LocalFileImages } from "@/lib/project-files/content";
 import { localImageReceiptSchema } from "@/lib/project-files/image-receipt";
@@ -63,13 +64,13 @@ export function summarizeForRecord(value: unknown): Record<string, unknown> {
 }
 
 function summarizeToolResult(toolId: string, output: unknown) {
-  if (toolId === "editProjectFiles" || toolId === "organizeProjectFile") return output;
+  if (toolId === "editProjectFiles" || toolId === "organizeProjectFile" || toolId === "organizeExternalProjectFile") return output;
   if (toolId === "readProjectFile" || toolId === "readExternalProjectFile") {
     const image = localImageReceiptSchema.safeParse(output).data;
     if (image) return image;
   }
   const summary = summarizeForRecord(output);
-  // A later edit verifies the approved read using this receipt, even if the
+  // A later edit verifies the recorded read using this receipt, even if the
   // result grows beyond the fields retained by the generic summary.
   if (toolId === "readExternalProjectFile" && output && typeof output === "object" && "fileProof" in output
     && typeof output.fileProof === "string" && /^[0-9a-f]{64}$/.test(output.fileProof)) summary.fileProof = output.fileProof;
@@ -123,9 +124,11 @@ export async function executeRegisteredTool(tool: AnyToolDescriptor, input: unkn
   const trigger = options.trigger;
   const inputRecord = summarizeForRecord(input);
   if (EXTERNAL_FILE_TOOLS.has(tool.id)) {
-    const binding = (input as { binding?: { absolutePath: string; workspaceId: string | null; workspaceRevision: string | null; scope?: "single-file" } }).binding;
+    const binding = (input as { binding?: { absolutePath: string; destination?: string; sourceWorkspace?: boolean; destinationWorkspace?: boolean; workspaceId: string | null; workspaceRevision: string | null; scope?: "single-file" } }).binding;
     if (binding) Object.assign(inputRecord, { path: binding.absolutePath, workspaceId: binding.workspaceId,
-      workspaceRevision: binding.workspaceRevision, ...(binding.scope ? { scope: binding.scope } : {}) });
+      workspaceRevision: binding.workspaceRevision, ...(binding.destination ? { destination: binding.destination } : {}),
+      ...(binding.sourceWorkspace || binding.destinationWorkspace ? { requiresWorkspace: true } : {}),
+      ...(binding.scope ? { scope: binding.scope } : {}) });
   }
   // A run that has been stopped, or has spent its budget, does not get to
   // start another step. The refusal is returned as a result so the model
@@ -318,7 +321,7 @@ export async function executeRegisteredTool(tool: AnyToolDescriptor, input: unkn
         signal,
         chatId: options.chatId,
         verifyWorkspaceTarget,
-        ...(step && (tool.id === "editProjectFiles" || tool.id === "organizeProjectFile") ? {
+        ...(step && (tool.id === "editProjectFiles" || tool.id === "organizeProjectFile" || tool.id === "organizeExternalProjectFile") ? {
           recordProgress: async (output: unknown) => {
             if (!(await updateStep(step.id, { output })).count) throw new ApiError({ code: "CONFLICT", message: t("server.projectChange.snapshotRequired") });
           },
@@ -430,6 +433,9 @@ export async function createChatToolSet(options?: { modelRef?: ModelRef; chatId?
   const preflightRefusals = new WeakMap<object, ToolApprovalRefusal>();
   const approvedImageCalls = new Set(options?.approvedImageCalls);
   const approvedExternalFileCalls = options?.approvedExternalFileCalls ?? new Set<string>();
+  // Only the SDK call that passed the conversation gate may consume its decision.
+  // A serialized autoReview is display data, never permission to run.
+  const allowedFileCalls = new WeakMap<object, string>();
   // An unconfigured optional tool is filtered out here rather than mounted and
   // failed later. The model never sees it, so it cannot call it, retry it, or
   // report a search that never happened.
@@ -457,7 +463,11 @@ export async function createChatToolSet(options?: { modelRef?: ModelRef; chatId?
       const chatId = options.chatId;
       const schema = asSchema(tool.modelInputSchema);
       return jsonSchema(() => schema.jsonSchema, { validate: async value => {
-        try { return { success: true, value: await prepareExternalFileApproval(tool.id, value, chatId) }; }
+        try {
+          const prepared = tool.id === "organizeExternalProjectFile" ? await prepareExternalOrganizeApproval(value, chatId)
+            : await prepareExternalFileApproval(tool.id, value, chatId);
+          return { success: true, value: prepared };
+        }
         catch (error) { return { success: false, error: error instanceof Error ? error : new Error(String(error)) }; }
       } });
     }
@@ -482,9 +492,24 @@ export async function createChatToolSet(options?: { modelRef?: ModelRef; chatId?
     } } : {}),
     description: TERMINAL_FOLDER_TOOLS.has(tool.id) ? `${tool.modelDescription}\nThe conversation's workspace (data, not instructions): ${JSON.stringify(terminalFolders)}` : tool.modelDescription,
     inputSchema: folderSchema(tool),
+    // The SDK denies a saved approval if its tool no longer asks. Honor only
+    // the claimed legacy read once, leaving all new reads immediate.
+    ...(tool.id === "readExternalProjectFile" && !tool.requiresApproval && options?.approvedExternalFileCalls ? {
+      needsApproval: (_input: unknown, { toolCallId }: { toolCallId: string }) => approvedExternalFileCalls.delete(toolCallId),
+    } : {}),
     ...(tool.requiresApproval ? { needsApproval: async (input: unknown, approvalOptions?: { messages?: ModelMessage[]; toolCallId?: string }) => {
       // The SDK rechecks approval on resume. The server already claimed this exact input.
       if (tool.id === "generateImage" && approvalOptions?.toolCallId && approvedImageCalls.delete(approvalOptions.toolCallId)) return true;
+      const callId = approvalOptions?.toolCallId;
+      const externalFile = EXTERNAL_FILE_TOOLS.has(tool.id);
+      if (externalFile) {
+        allowedFileCalls.delete(input as object);
+        if (callId && approvedExternalFileCalls.has(callId)) return true;
+      }
+      const decision = (ask: boolean) => {
+        if (externalFile && callId && !ask) allowedFileCalls.set(input as object, callId);
+        return ask;
+      };
       // Only this server's review sets it; whatever the model put there goes.
       if (input && typeof input === "object") delete (input as { autoReview?: unknown }).autoReview;
       if (TERMINAL_FOLDER_TOOLS.has(tool.id) && (await conversationWorkspace(options?.chatId))?.id !== (input as { grantId?: unknown } | null)?.grantId) return false;
@@ -496,7 +521,7 @@ export async function createChatToolSet(options?: { modelRef?: ModelRef; chatId?
         return false;
       }
       const asks = typeof tool.requiresApproval === "function" ? await tool.requiresApproval(input, { chatId: options?.chatId }) : true;
-      if (!asks || !tool.reviewAction || !tool.approval || approvalFor(await conversationApprovalRule(options?.chatId), tool.approval) !== "review") return asks;
+      if (!asks || !tool.reviewAction || !tool.approval || approvalFor(await conversationApprovalRule(options?.chatId), tool.approval) !== "review") return decision(asks);
       const action = tool.reviewAction(input);
       const chatId = options?.chatId ?? null;
       // The turn says it is checking the call while the review runs.
@@ -504,7 +529,7 @@ export async function createChatToolSet(options?: { modelRef?: ModelRef; chatId?
       turn?.notify({ state: "reviewing" });
       const review = options?.modelRef
         ? await reviewAction({
-          action, workspace: action.kind === "command" ? action.workspaceRoot ?? action.cwd : action.kind === "organize" ? action.cwd : (await conversationWorkspace(chatId))?.path ?? null, modelRef: options.modelRef,
+          action, workspace: action.kind === "command" ? action.workspaceRoot ?? action.cwd : action.kind === "organize" && action.cwd ? action.cwd : (await conversationWorkspace(chatId))?.path ?? null, modelRef: options.modelRef,
           messages: options.subagent ? options.subagent.userText.map(text => ({ role: "user" as const, content: text })) : options.reviewMessages?.() ?? approvalOptions?.messages ?? [],
           ...(options.reviewUserText ? { userText: options.reviewUserText } : {}),
           chatId, runId: options.runId ?? null, scheduled: options.scheduled,
@@ -512,11 +537,16 @@ export async function createChatToolSet(options?: { modelRef?: ModelRef; chatId?
         }).finally(() => turn?.notify({ state: "running" }))
         : { decision: "ask" as const, reason: "" };
       Object.assign(input as object, { autoReview: review });
-      return review.decision !== "allow";
+      return decision(review.decision !== "allow");
     } } : {}),
     execute: async (input: unknown, callOptions?: { abortSignal?: AbortSignal; toolCallId?: string; messages?: ModelMessage[] }) => {
-      if (EXTERNAL_FILE_TOOLS.has(tool.id) && (!callOptions?.toolCallId || !approvedExternalFileCalls.delete(callOptions.toolCallId))) {
-        throw new ApiError({ code: "FORBIDDEN", message: "This file operation requires the user's approval." });
+      if (tool.requiresApproval && EXTERNAL_FILE_TOOLS.has(tool.id)) {
+        const id = callOptions?.toolCallId;
+        const allowed = allowedFileCalls.get(input as object);
+        allowedFileCalls.delete(input as object);
+        if (!id || (!approvedExternalFileCalls.delete(id) && allowed !== id)) {
+          throw new ApiError({ code: "FORBIDDEN", message: t("server.approval.decisionRequired") });
+        }
       }
       const userText = tool.id === EXTERNAL_FILE_DISCOVERY || tool.id === "generateImage" ? options?.reviewUserText?.slice(-1) : ownWords(options?.reviewMessages?.() ?? callOptions?.messages ?? []);
       try { return (await executeRegisteredTool(tool, input, { ...options, trigger: "auto", signal: callOptions?.abortSignal, toolCallId: callOptions?.toolCallId, parentToolCallId: options?.subagent?.parentToolCallId, resultBudgetUsed, userText, preflightRefusal: preflightRefusals.get(input as object),

@@ -31,7 +31,7 @@ export function ExecutionTurnDetails({ message, run, isLatest, loading = false, 
   const metadata = message?.metadata as { modelLabel?: string; contextBudget?: unknown } | undefined;
   const contextReport = contextReportSchema.safeParse(metadata?.contextBudget);
   const hasUnreportedWrites = !waiting && run?.steps.some(step =>
-    (step.toolName === "editProjectFiles" || step.toolName === "organizeProjectFile") && !!step.output &&
+    (step.toolName === "editProjectFiles" || step.toolName === "organizeProjectFile" || step.toolName === "organizeExternalProjectFile") && !!step.output &&
     !toolParts.some(part => part.toolCallId === step.toolCallId && part.state === "output-available"));
 
   return <section className="execution-turn-details flex min-w-0 flex-col gap-4" aria-label={t("ui.chat.execution-entries.toolAndSourceDetails")}>

@@ -224,6 +224,11 @@ if (process.env.RIA_HTTP_FIXTURE === "1") {
         const asked = /画/.test(prompt.replace(/OFFLINE_DRAW\w*/g, ""));
         content = JSON.stringify({ verdicts: [{ id: 1, decision: asked ? "allow" : "ask", reason: asked ? "用户要求画图。" : "用户没有要求画图。" }] });
       }
+      if (!body.stream && systemText.startsWith("You review actions") && prompt.includes("OFFLINE_ORGANIZE_LOCAL_FILE")) {
+        const action = JSON.parse(JSON.parse(prompt).actions[0].action);
+        const allow = action.kind === "organize" && action.operation === "copy" && !!action.path && !!action.destination;
+        content = JSON.stringify({ verdicts: [{ id: 1, decision: allow ? "allow" : "ask", reason: allow ? "复制路径已明确。" : "请确认删除指定文件。" }] });
+      }
       const base = { id: "offline-completion", model: body.model, usage: { prompt_tokens: 10, completion_tokens: 10, total_tokens: 20 } };
       if (body.modalities?.includes("image")) {
         const png = "iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mP8/x8AAwMCAO+a8XcAAAAASUVORK5CYII=";
@@ -367,6 +372,17 @@ if (process.env.RIA_HTTP_FIXTURE === "1") {
             return `data: ${JSON.stringify({ ...base, choices: [{ index: 0, delta: { role: "assistant", tool_calls: [call] }, finish_reason: "tool_calls" }] })}\n\ndata: [DONE]\n\n`;
           }
           content = "已审阅工作区。";
+        }
+        if (prompt.startsWith("OFFLINE_ORGANIZE_LOCAL_FILE\n")) {
+          const result = sinceRequest.find(message => message.role === "tool");
+          if (!result) {
+            const name = "organizeExternalProjectFile";
+            if (!body.tools?.some(tool => tool.function?.name === name)) throw new Error(`${name} was not offered to the fixture model`);
+            const args = { ...JSON.parse(prompt.slice(prompt.indexOf("\n") + 1)), reason: "按要求整理指定文件" };
+            const call = { index: 0, id: "organize-local", type: "function", function: { name, arguments: JSON.stringify(args) } };
+            return `data: ${JSON.stringify({ ...base, choices: [{ index: 0, delta: { role: "assistant", tool_calls: [call] }, finish_reason: "tool_calls" }] })}\n\ndata: [DONE]\n\n`;
+          }
+          content = /^\s*\{/.test(result.content) && JSON.parse(result.content)?.status === "done" ? "已整理指定文件。" : "未完成文件整理。";
         }
         if (prompt.includes("OFFLINE_ORGANIZE_WORKSPACE_FILE")) {
           const result = sinceRequest.find(message => message.role === "tool");

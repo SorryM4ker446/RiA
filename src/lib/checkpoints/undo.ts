@@ -8,9 +8,10 @@ import { ApiError } from "@/lib/server/api-error";
 import { t } from "@/lib/locale";
 import { isTurnLive } from "@/lib/chat/live-turns";
 import { terminalGrant } from "@/lib/terminal/runtime";
-import { filePathKey, verifyExternalCheckpointPath } from "@/lib/project-files/external-target";
-import { hasBlob, readBlob } from "./store";
-import { commitFile, sha256OfFile, type Expected, type Next } from "./commit";
+import { readBoundVersion } from "@/lib/project-files/service";
+import { externalFileTarget, filePathKey, verifyExternalCheckpointPath } from "@/lib/project-files/external-target";
+import { hasBlob, readBlob, sha256 } from "./store";
+import { commitFile, sha256OfFile, type Committed, type Expected, type Next } from "./commit";
 import { checkpointMetadata, editVersions, matchesFileRecoveryMetadata, recoveryVersion, type FileRecoveryMetadata } from "./file-metadata";
 
 /*
@@ -32,36 +33,43 @@ export type UndoStatus = "ready" | "changed" | "not-kept" | "folder-unavailable"
  * created elsewhere). undone: the file's change is currently undone; redoable:
  * that undo can be taken back.
  */
-export type UndoItem = { grantId: string; path: string; action: UndoAction; status: UndoStatus; reason?: string | null; pairedWith?: string; undone?: boolean; redoable?: boolean;
+export type UndoItem = { grantId: string; path: string; action: UndoAction; status: UndoStatus; reason?: string | null; pairedWith?: string; pairedGrantId?: string; undone?: boolean; redoable?: boolean;
+  moveGroup?: string;
   file?: { cwd: string; beforeBytes: number | null; afterBytes: number | null; external: boolean } };
 /** The files to undo; all of them when absent. */
 export type UndoSelection = { grantId: string; path: string }[] | undefined;
 
 type Row = Awaited<ReturnType<typeof rowsFor>>[number];
 type Group = { first: Row; last: Row; ids: string[]; origins: Map<string, Row>; continuous: boolean;
+  bindings: { root: string; parent: string; workspaceId: string | null }[]; move?: Set<Group>;
+  incompleteSource?: { path: string; hash: string; parent: string; workspaceId: string | null };
   beforeMetadata?: FileRecoveryMetadata | null; afterMetadata?: FileRecoveryMetadata | null };
 
 /** New undos require an attributed tool write. Keep redo available for earlier undos. */
 const rowsFor = (chatId: string, runIds: string[], undone = false) => db.fileCheckpoint.findMany({
-  where: { chatId, runId: { in: runIds }, ...(undone ? { source: { not: "terminal-recovery" }, undoneAt: { not: null } } : { undoneAt: null, source: { in: ["edit", "external-edit", "organize"] } }) },
+  where: { chatId, runId: { in: runIds }, ...(undone ? { source: { not: "terminal-recovery" }, undoneAt: { not: null } } : { undoneAt: null, source: { in: ["edit", "external-edit", "organize", "external-organize"] } }) },
   orderBy: [{ createdAt: "asc" }, { id: "asc" }],
 });
 
 const keyOf = (row: { grantId: string; path: string }) => `${row.grantId}\0${process.platform === "win32" ? row.path.toLowerCase() : row.path}`;
 
+const isExternal = (row: Row) => row.source === "external-edit" || row.source === "external-organize";
+
 function groups(rows: Row[], selection?: UndoSelection): Group[] {
   const chosen = selection ? new Set(selection.map(keyOf)) : null;
+  const moves = new Map<string, { group: Group; source?: Group["incompleteSource"] }>();
   const found = new Map<string, Group>();
   for (const row of rows) {
     const identity = filePathKey(path.join(row.root, row.path));
     const group = found.get(identity);
     const saved = checkpointMetadata.safeParse(row.fileMetadata).data;
     const versions = editVersions.safeParse(row.fileMetadata).data;
-    const metadataReadable = row.fileMetadata === null || !!saved || !!versions;
+    const organization = versions && "organization" in versions ? versions.organization : undefined;
+    const metadataReadable = row.source === "external-organize" ? !!organization : row.fileMetadata === null || !!saved || !!versions;
     if (group) {
       group.continuous &&= metadataReadable;
       const previous = editVersions.safeParse(group.last.fileMetadata).data;
-      if (previous && versions && (row.source === "external-edit" || group.last.source === "external-edit")) {
+      if (previous && versions && (isExternal(row) || isExternal(group.last))) {
         group.continuous &&= previous.afterVersion === versions.beforeVersion;
       }
       group.continuous &&= group.last.kind === "deleted" ? row.kind === "created" : group.last.afterHash !== null && row.beforeHash === group.last.afterHash;
@@ -73,21 +81,66 @@ function groups(rows: Row[], selection?: UndoSelection): Group[] {
       group.last = row;
       group.ids.push(row.id);
       group.origins.set(keyOf(row), row);
-    } else found.set(identity, { first: row, last: row, ids: [row.id], origins: new Map([[keyOf(row), row]]), continuous: metadataReadable,
+    } else found.set(identity, { first: row, last: row, bindings: [], ids: [row.id], origins: new Map([[keyOf(row), row]]), continuous: metadataReadable,
       beforeMetadata: saved?.before, afterMetadata: saved?.after });
+    if (organization) {
+      const current = found.get(identity)!;
+      current.bindings.push({ root: row.root, parent: organization.parent, workspaceId: organization.workspaceId ?? null });
+      const id = organization.moveId;
+      if (!id) continue;
+      const prior = moves.get(id);
+      if (!prior) moves.set(id, { group: current, source: organization.moveSource && organization.moveSourceParent && row.afterHash
+        ? { path: organization.moveSource, parent: organization.moveSourceParent, workspaceId: organization.moveSourceWorkspaceId ?? null, hash: row.afterHash }
+        : undefined });
+      else if (prior.group !== current) {
+        moves.delete(id);
+        const connected = new Set([...(prior.group.move ?? [prior.group]), ...(current.move ?? [current])]);
+        for (const member of connected) member.move = connected;
+      }
+    }
+  }
+  // An interrupted move can leave just the creation checkpoint. Never
+  // remove that copy if the source was already removed before interruption.
+  for (const { group, source } of moves.values()) {
+    if (source && !group.incompleteSource) group.incompleteSource = source;
+    else group.continuous = false;
   }
   // A file the turns created and then removed again, or put back as it was, has nothing to undo.
-  return [...found.values()].filter(({ first, last, continuous, beforeMetadata, afterMetadata }) => !continuous || (!(first.kind === "created" && last.kind === "deleted")
+  const active = [...found.values()].filter(({ first, last, continuous, beforeMetadata, afterMetadata }) => !continuous || (!(first.kind === "created" && last.kind === "deleted")
     && !(first.kind !== "created" && last.kind !== "deleted" && first.beforeHash && first.beforeHash === last.afterHash
       && (!beforeMetadata || !afterMetadata || isDeepStrictEqual(beforeMetadata, afterMetadata)))
-    )).filter(group => !chosen || [...group.origins.keys()].some(key => chosen.has(key)));
+    ));
+  // A → B → C has no visible change at B. Move those history rows with
+  // the endpoints so a subsequent redo still recognizes the whole move.
+  const visible = new Set(active);
+  for (const group of found.values()) {
+    if (visible.has(group) || !group.move) continue;
+    group.move.delete(group);
+    const owner = [...group.move].find(member => visible.has(member));
+    if (owner) owner.ids.push(...group.ids);
+  }
+  return active.filter(group => !chosen || [...(group.move ?? [group])].some(member => [...member.origins.keys()].some(key => chosen.has(key))));
 }
 
 /** Renames: a file the turns deleted whose content they created under another name in the same folder. */
 function pairRenames(items: UndoItem[], all: Group[]) {
   // Managed copies and deletes are individually attributed. Equal contents do
   // not prove that two operations in the same turn were a rename.
-  const inferred = all.filter(group => group.first.source !== "organize" && group.last.source !== "organize");
+  for (const group of all) {
+    if (group.move && group.move.size > 2) {
+      const id = group.move.values().next().value!.first.id;
+      for (const item of items) if (group.origins.has(keyOf(item))) item.moveGroup = id;
+      continue;
+    }
+    if (group.move?.size !== 2) continue;
+    const peer = [...group.move].find(member => member !== group)!;
+    for (const item of items) {
+      if (!group.origins.has(keyOf(item))) continue;
+      item.pairedWith = peer.last.path;
+      item.pairedGrantId = peer.last.grantId;
+    }
+  }
+  const inferred = all.filter(group => !group.bindings.length && group.first.source !== "organize" && group.last.source !== "organize");
   const byKey = new Map(inferred.map(group => [keyOf(group.last), group]));
   const created = inferred.filter(group => actionOf(group) === "delete");
   for (const item of items) {
@@ -123,7 +176,7 @@ async function placeOf(root: string, relative: string) {
   return { absolute, exists: !!info, version: info && fileVersionIdentity(info), readOnly: info && !(info.mode & 0o222n) };
 }
 
-const includesExternal = (group: Group) => [...group.origins.values()].some(row => row.source === "external-edit");
+const includesExternal = (group: Group) => [...group.origins.values()].some(isExternal);
 
 function matchesExternalVersion(group: Group, redo: boolean, current: string | null) {
   if (!includesExternal(group)) return true;
@@ -134,15 +187,37 @@ function matchesExternalVersion(group: Group, redo: boolean, current: string | n
 
 type Checked = UndoItem & { group: Group; absolute?: string };
 
+async function originalStillPresent(group: Group) {
+  const source = group.incompleteSource;
+  if (!source) return true;
+  try {
+    if (source.workspaceId && !isSameOrInside(source.path, (await terminalGrant(source.workspaceId)).realPath)) return false;
+    const info = await lstat(path.dirname(source.path), { bigint: true });
+    if (!info.isDirectory() || `${info.dev}:${info.ino}` !== source.parent) return false;
+    const file = await externalFileTarget(source.path);
+    const bytes = await readBoundVersion(file.absolute, file.identity);
+    return sha256(bytes) === source.hash && (await externalFileTarget(source.path)).identity === file.identity;
+  } catch { return false; }
+}
+
 async function groupPlace(group: Group, roots: Map<string, string | null>) {
   for (const row of group.origins.values()) {
-    if (row.source === "external-edit") {
+    if (isExternal(row)) {
       if (!await verifyExternalCheckpointPath(row.root, row.path, row.grantId).then(() => true, () => false)) return null;
       roots.set(row.grantId, row.root);
     } else {
       if (!roots.has(row.grantId)) roots.set(row.grantId, await terminalGrant(row.grantId).then(grant => grant.realPath, () => null));
       if (roots.get(row.grantId) !== row.root) return null;
     }
+  }
+  for (const binding of group.bindings) {
+    const info = await lstat(binding.root, { bigint: true }).catch(() => null);
+    if (!info?.isDirectory() || `${info.dev}:${info.ino}` !== binding.parent) return null;
+    const id = binding.workspaceId;
+    if (!id) continue;
+    if (!roots.has(id)) roots.set(id, await terminalGrant(id).then(grant => grant.realPath, () => null));
+    const workspace = roots.get(id);
+    if (!workspace || !isSameOrInside(binding.root, workspace)) return null;
   }
   const place = await placeOf(group.last.root, group.last.path).catch(() => null);
   if (!place || filePathKey(place.absolute) !== filePathKey(path.join(group.first.root, group.first.path))) return null;
@@ -157,13 +232,14 @@ async function check(group: Group, roots: Map<string, string | null>): Promise<C
   const place = await groupPlace(group, roots);
   if (!place) return { ...base, status: "folder-unavailable" };
   if (place.readOnly && includesExternal(group)) return { ...base, status: "failed", reason: "locked" };
-  if (!matchesExternalVersion(group, false, place.version)) return { ...base, status: "changed" };
+  if (!matchesExternalVersion(group, false, place.version) || !await originalStillPresent(group)) return { ...base, status: "changed" };
   // Still exactly as the last change left it?
   const asLeft = last.kind === "deleted" ? !place.exists : place.exists && await matchesFile(place.absolute, last.afterHash, group.afterMetadata);
   return { ...base, absolute: place.absolute, status: asLeft ? "ready" : "changed" };
 }
 
-const view = ({ group: _group, absolute: _absolute, ...item }: Checked): UndoItem => item;
+const view = ({ group: _group, absolute: _absolute, ...item }: Checked): UndoItem => isExternal(_group.last)
+  ? { ...item, file: fileDetails(_group, _group.last) } : item;
 
 async function matchesFile(absolute: string, hash: string | null, metadata?: FileRecoveryMetadata | null) {
   return !!hash && await sha256OfFile(absolute).catch(() => null) === hash && (!metadata || await matchesFileRecoveryMetadata(absolute, metadata));
@@ -200,25 +276,27 @@ export async function undoStates(chatId: string, runIds: string[]): Promise<Undo
     return [...group.origins.values()].map(row => ({ grantId: row.grantId, path: row.path, action: actionOf(group), file: fileDetails(group, row),
       status: !group.continuous ? "changed" : kept ? "ready" : "not-kept", ...(kept ? {} : { reason: group.first.reason }) }));
   });
+  pairRenames(items, active);
+  const previous: UndoItem[] = [];
   for (const group of undone) {
     const canRedo = await redoable(group);
-    for (const row of group.origins.values()) items.push({ grantId: row.grantId, path: row.path, action: actionOf(group), file: fileDetails(group, row), status: "undone", undone: true, redoable: canRedo });
+    for (const row of group.origins.values()) previous.push({ grantId: row.grantId, path: row.path, action: actionOf(group), file: fileDetails(group, row), status: "undone", undone: true, redoable: canRedo });
   }
-  return pairRenames(items, [...active, ...undone]);
+  return items.concat(pairRenames(previous, undone));
 }
 
 function fileDetails({ first, last }: Group, row: Row) {
   return { cwd: row.root, beforeBytes: first.kind === "created" ? null : first.beforeBytes ?? 0,
-    afterBytes: last.kind === "deleted" ? null : last.afterBytes ?? 0, external: row.source === "external-edit" };
+    afterBytes: last.kind === "deleted" ? null : last.afterBytes ?? 0, external: isExternal(row) };
 }
 
 /** What undoing the turns would do, file by file, without changing anything. */
 export async function previewUndo(chatId: string, runIds: string[], selection?: UndoSelection): Promise<UndoItem[]> {
-  const roots = new Map<string, string | null>();
-  const rows = await rowsFor(chatId, runIds);
-  const checked: UndoItem[] = [];
-  for (const group of groups(rows, selection)) checked.push(view(await check(group, roots)));
-  return pairRenames(checked, groups(rows));
+  return reviewChanges(chatId, runIds, selection, false, false);
+}
+
+export async function previewRedo(chatId: string, runIds: string[], selection?: UndoSelection): Promise<UndoItem[]> {
+  return reviewChanges(chatId, runIds, selection, true, false);
 }
 
 const busy = new Set<string>();
@@ -248,143 +326,181 @@ type Step = { expected: Expected; expectedMetadata?: FileRecoveryMetadata | null
 // An undo or redo publishes a new file, even when restoring an earlier version.
 // Carry both ends of an exact version link forward so that adjacent turns can
 // still be undone separately. Matching bytes alone cannot establish that link.
-async function recordChange(group: Group, redo: boolean, publishedVersion?: string) {
-  const endpoint = redo ? group.last : group.first;
-  const versions = editVersions.safeParse(endpoint.fileMetadata).data;
-  const restored = redo ? versions?.afterVersion : versions?.beforeVersion;
-  if (restored && !publishedVersion) throw new Error("Missing restored file version");
+type Published = { group: Group; result: Committed };
+async function recordChanges(writes: Published[], redo: boolean) {
   await db.$transaction(async tx => {
-    const changed = await tx.fileCheckpoint.updateMany({
-      where: { id: { in: group.ids }, undoneAt: redo ? { not: null } : null },
-      data: { undoneAt: redo ? null : new Date() },
-    });
-    if (changed.count !== group.ids.length) throw new Error("File checkpoints changed");
-    if (!restored || !publishedVersion) return;
-    const linked = await tx.fileCheckpoint.findMany({
-      where: { chatId: endpoint.chatId, source: { in: ["edit", "external-edit"] }, OR: [
-        { fileMetadata: { path: "$.beforeVersion", equals: restored } },
-        { fileMetadata: { path: "$.afterVersion", equals: restored } },
-      ] },
-      select: { id: true, root: true, path: true, fileMetadata: true },
-    });
-    for (const row of linked) {
-      if (filePathKey(path.join(row.root, row.path)) !== filePathKey(path.join(endpoint.root, endpoint.path))) continue;
-      const saved = editVersions.parse(row.fileMetadata);
-      if (saved.beforeVersion === restored) saved.beforeVersion = recoveryVersion(publishedVersion);
-      if (saved.afterVersion === restored) saved.afterVersion = recoveryVersion(publishedVersion);
-      await tx.fileCheckpoint.update({ where: { id: row.id }, data: { fileMetadata: saved } });
-    }
-  });
-}
-
-/**
- * Changes one file and records it, or leaves it as it is. The file is checked
- * again at the moment it is changed (another program, or RiA itself, may have
- * written it since the first check). If recording fails, roll back while the
- * published file still matches. Later edits and the original copy survive a conflict.
- */
-async function change(root: string, item: Checked, step: Step): Promise<"done" | "changed" | "missing-content"> {
-  const absolute = item.absolute!;
-  return withFileWriteLock(absolute, async () => {
-    const current = await groupPlace(item.group, new Map());
-    if (!current) return "changed";
-    const external = includesExternal(item.group);
-    const redo = !!item.undone;
-    if (!matchesExternalVersion(item.group, redo, current.version)) return "changed";
-    if (step.next && !external) await prepareFolder(root, absolute);
-    if (external && step.next && step.expected && !step.next.metadata && process.platform !== "win32") {
-      step.next = fromStore(step.next.hash, { kind: "posix", mode: (await lstat(absolute)).mode & 0o777 });
-    }
-    const result = await commitFile(absolute, step.expected, step.next, {
-      keep: step.keep, respectReadOnly: external || !!step.expectedMetadata, preserveWindowsMetadata: true,
-      fileVersion: external && current.version ? current.version : undefined,
-      expectedMetadata: step.expectedMetadata ?? undefined,
-    });
-    if (result.status !== "done") return result.status;
-    try { await recordChange(item.group, redo, result.publishedVersion); } catch (error) {
-      await result.revert().catch(() => false);
-      throw error;
-    }
-    await result.finish();
-    return "done";
-  });
-}
-
-/** Undoes what can be undone, leaves the rest as it is, and says which was which. */
-export async function applyUndo(chatId: string, runIds: string[], selection?: UndoSelection): Promise<UndoItem[]> {
-  if (isTurnLive(chatId)) throw new ApiError({ code: "CONFLICT", message: t("server.conversation.stillAnswering") });
-  if (busy.has(chatId)) throw new ApiError({ code: "CONFLICT", message: t("server.undo.busy") });
-  busy.add(chatId);
-  try {
-    const roots = new Map<string, string | null>();
-    const results: UndoItem[] = [];
-    const undone: { grantId: string; path: string; action: UndoAction }[] = [];
-    const rows = await rowsFor(chatId, runIds);
-    for (const group of groups(rows, selection)) {
-      const item = await check(group, roots);
-      if (item.status !== "ready") { results.push(view(item)); continue; }
-      const root = roots.get(item.grantId)!;
-      try {
-        const outcome = await change(root, item, {
-          expected: group.last.kind === "deleted" ? null : group.last.afterHash,
-          expectedMetadata: group.afterMetadata,
-          next: item.action === "delete" ? null : fromStore(group.first.beforeHash!, group.beforeMetadata),
-          keep: item.action !== "recreate",
-        });
-        if (outcome === "changed") { results.push(view({ ...item, status: "changed" })); continue; }
-        if (outcome === "missing-content") { results.push(view({ ...item, status: "not-kept", reason: "expired" })); continue; }
-        results.push(view({ ...item, status: "undone", undone: true, redoable: await redoable(group) }));
-        undone.push({ grantId: item.grantId, path: item.path, action: item.action });
-      } catch (error) {
-        results.push(view({ ...item, status: "failed", reason: lockedCode(error) ? "locked" : null }));
+    for (const { group, result: { publishedVersion } } of writes) {
+      const endpoint = redo ? group.last : group.first;
+      const versions = editVersions.safeParse(endpoint.fileMetadata).data;
+      const restored = redo ? versions?.afterVersion : versions?.beforeVersion;
+      if (restored && !publishedVersion) throw new Error("Missing restored file version");
+      const changed = await tx.fileCheckpoint.updateMany({
+        where: { id: { in: group.ids }, undoneAt: redo ? { not: null } : null },
+        data: { undoneAt: redo ? null : new Date() },
+      });
+      if (changed.count !== group.ids.length) throw new Error("File checkpoints changed");
+      if (!restored || !publishedVersion) continue;
+      const linked = await tx.fileCheckpoint.findMany({
+        where: { chatId: endpoint.chatId, source: { in: ["edit", "external-edit", "external-organize"] }, OR: [
+          { fileMetadata: { path: "$.beforeVersion", equals: restored } },
+          { fileMetadata: { path: "$.afterVersion", equals: restored } },
+        ] },
+        select: { id: true, root: true, path: true, fileMetadata: true },
+      });
+      for (const row of linked) {
+        if (filePathKey(path.join(row.root, row.path)) !== filePathKey(path.join(endpoint.root, endpoint.path))) continue;
+        const saved = editVersions.parse(row.fileMetadata);
+        if (saved.beforeVersion === restored) saved.beforeVersion = recoveryVersion(publishedVersion);
+        if (saved.afterVersion === restored) saved.afterVersion = recoveryVersion(publishedVersion);
+        await tx.fileCheckpoint.update({ where: { id: row.id }, data: { fileMetadata: saved } });
       }
     }
-    if (undone.length) noteUndo(chatId, undone);
-    return pairRenames(results, groups(rows));
-  } finally { busy.delete(chatId); }
+  });
 }
 
-/** What redoing undone changes would do, file by file, without changing anything. */
-export async function previewRedo(chatId: string, runIds: string[], selection?: UndoSelection): Promise<UndoItem[]> {
+function stepFor(group: Group, redo: boolean): Step {
+  if (redo) return {
+    expected: group.first.kind === "created" ? null : group.first.beforeHash,
+    expectedMetadata: group.beforeMetadata,
+    next: group.last.kind === "deleted" ? null : fromStore(group.last.afterHash!, group.afterMetadata),
+    keep: !!group.bindings.length,
+  };
+  return {
+    expected: group.last.kind === "deleted" ? null : group.last.afterHash,
+    expectedMetadata: group.afterMetadata,
+    next: group.first.kind === "created" ? null : fromStore(group.first.beforeHash!, group.beforeMetadata),
+    keep: group.last.kind !== "deleted",
+  };
+}
+
+// Keep both paths locked through publication and recording. Restore the file
+// under its new name before removing the other copy, including across volumes.
+async function change(items: Checked[], redo: boolean) {
+  const paths = items.map(item => item.absolute!).sort((a, b) => filePathKey(a) < filePathKey(b) ? -1 : 1);
+  const steps = items.map(item => ({ ...item, step: stepFor(item.group, redo) }));
+  steps.sort((a, b) => Number(!a.step.next) - Number(!b.step.next));
+  const writes: Published[] = [];
+  async function publish() {
+    let recorded = false;
+    try {
+      for (const { group, absolute: target, step } of steps) {
+        const absolute = target!;
+        const current = await groupPlace(group, new Map());
+        if (!current || !matchesExternalVersion(group, redo, current.version)) return "changed";
+        const external = includesExternal(group);
+        if (step.next && !external) await prepareFolder(group.last.root, absolute);
+        if (external && step.next && step.expected && !step.next.metadata && process.platform !== "win32") {
+          step.next = fromStore(step.next.hash, { kind: "posix", mode: (await lstat(absolute)).mode & 0o777 });
+        }
+        const verify = async () => {
+          if (!await groupPlace(group, new Map()) || (!redo && !await originalStillPresent(group))) throw new Error("File location changed");
+          if (step.next) return;
+          for (const write of writes) {
+            const next = stepFor(write.group, redo).next;
+            if (!next) continue;
+            const copy = await groupPlace(write.group, new Map());
+            if (!copy || copy.version !== write.result.publishedVersion || !await matchesFile(copy.absolute, next.hash, next.metadata)) {
+              throw new Error("Restored file changed");
+            }
+          }
+        };
+        const result = await commitFile(absolute, step.expected, step.next, {
+          keep: step.keep, respectReadOnly: external || !!step.expectedMetadata, preserveWindowsMetadata: true,
+          fileVersion: external && current.version ? current.version : undefined,
+          expectedMetadata: step.expectedMetadata ?? undefined,
+          ...(group.bindings.length ? { verifyBeforeClaim: verify, verifyBeforePublish: verify } : {}),
+        });
+        if (result.status !== "done") return result.status;
+        writes.push({ group, result });
+        if (!step.next && group.bindings.length) await verify();
+      }
+      await recordChanges(writes, redo);
+      recorded = true;
+      for (const { result } of writes) await result.finish();
+      return "done";
+    } finally {
+      if (!recorded) {
+        for (const { result } of writes.reverse()) {
+          // If the old name cannot be restored, keep the other copy.
+          if (!await result.revert().catch(() => false)) break;
+        }
+      }
+    }
+  }
+  const lock = (index: number): ReturnType<typeof publish> => index === paths.length
+    ? publish() : withFileWriteLock(paths[index], () => lock(index + 1));
+  return lock(0);
+}
+
+async function reviewChanges(chatId: string, runIds: string[], selection: UndoSelection, redo: boolean, apply: boolean) {
   const roots = new Map<string, string | null>();
-  const rows = await rowsFor(chatId, runIds, true);
-  const checked: UndoItem[] = [];
-  for (const group of groups(rows, selection)) checked.push(view(await checkRedo(group, roots)));
-  return pairRenames(checked, groups(rows));
+  const results: UndoItem[] = [];
+  const all = groups(await rowsFor(chatId, runIds, redo), selection);
+  // A simple rename has one known counterpart. More complex moves must
+  // include every visible endpoint explicitly, even for stale UI requests.
+  if (apply && selection) {
+    const requested = new Set(selection.map(keyOf));
+    if (all.some(group => group.move && group.move.size > 2 && ![...group.origins.keys()].some(key => requested.has(key)))) {
+      throw new ApiError({ code: "CONFLICT", message: t("server.undo.invalid") });
+    }
+  }
+  const seen = new Set<Group>();
+  for (const group of all) {
+    if (seen.has(group)) continue;
+    const items: Checked[] = [];
+    for (const member of group.move ?? [group]) {
+      seen.add(member);
+      items.push(await (redo ? checkRedo : check)(member, roots));
+    }
+    const blocked = items.find(item => item.status !== "ready");
+    if (blocked) {
+      for (const item of items) {
+        if (item.status === "ready") Object.assign(item, { status: blocked.status, reason: blocked.reason }, redo && { redoable: false });
+      }
+    } else if (apply) {
+      try {
+        const outcome = await change(items, redo);
+        for (const item of items) {
+          if (outcome === "done") {
+            item.status = redo ? "redone" : "undone";
+            item.undone = !redo;
+            item.redoable = !redo && await redoable(item.group);
+          } else {
+            if (redo) item.redoable = false;
+            item.status = outcome === "changed" ? "changed" : "not-kept";
+            if (outcome === "missing-content") item.reason = "expired";
+          }
+        }
+      } catch (error) {
+        for (const item of items) {
+          item.status = "failed";
+          item.reason = lockedCode(error) ? "locked" : null;
+        }
+      }
+    }
+    results.push(...items.map(view));
+  }
+  if (apply) {
+    const completed = results.filter(item => item.status === (redo ? "redone" : "undone"));
+    if (completed.length) noteUndo(chatId, completed.map(({ grantId, path, action }) => ({ grantId, path, action: redo ? "redo" : action })));
+  }
+  return pairRenames(results, all);
 }
 
-/** Takes undos back: each file as the turns had left it, if it is still as the undo left it. */
-export async function applyRedo(chatId: string, runIds: string[], selection?: UndoSelection): Promise<UndoItem[]> {
+async function applyChanges(chatId: string, runIds: string[], selection: UndoSelection, redo: boolean) {
   if (isTurnLive(chatId)) throw new ApiError({ code: "CONFLICT", message: t("server.conversation.stillAnswering") });
   if (busy.has(chatId)) throw new ApiError({ code: "CONFLICT", message: t("server.undo.busy") });
   busy.add(chatId);
-  try {
-    const roots = new Map<string, string | null>();
-    const results: UndoItem[] = [];
-    const redone: { grantId: string; path: string; action: UndoAction | "redo" }[] = [];
-    const rows = await rowsFor(chatId, runIds, true);
-    for (const group of groups(rows, selection)) {
-      const item = await checkRedo(group, roots);
-      if (item.status !== "ready") { results.push(view(item)); continue; }
-      const root = roots.get(item.grantId)!;
-      try {
-        const outcome = await change(root, item, {
-          expected: group.first.kind === "created" ? null : group.first.beforeHash,
-          expectedMetadata: group.beforeMetadata,
-          next: group.last.kind === "deleted" ? null : fromStore(group.last.afterHash!, group.afterMetadata),
-          keep: false,
-        });
-        if (outcome === "changed") { results.push(view({ ...item, status: "changed", redoable: false })); continue; }
-        if (outcome === "missing-content") { results.push(view({ ...item, status: "not-kept", reason: "expired", redoable: false })); continue; }
-        results.push(view({ ...item, status: "redone", undone: false, redoable: false }));
-        redone.push({ grantId: item.grantId, path: item.path, action: "redo" });
-      } catch (error) {
-        results.push(view({ ...item, status: "failed", reason: lockedCode(error) ? "locked" : null }));
-      }
-    }
-    if (redone.length) noteUndo(chatId, redone);
-    return pairRenames(results, groups(rows));
-  } finally { busy.delete(chatId); }
+  try { return await reviewChanges(chatId, runIds, selection, redo, true); }
+  finally { busy.delete(chatId); }
+}
+
+export async function applyUndo(chatId: string, runIds: string[], selection?: UndoSelection): Promise<UndoItem[]> {
+  return applyChanges(chatId, runIds, selection, false);
+}
+
+export async function applyRedo(chatId: string, runIds: string[], selection?: UndoSelection): Promise<UndoItem[]> {
+  return applyChanges(chatId, runIds, selection, true);
 }
 
 /*

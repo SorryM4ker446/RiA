@@ -1,5 +1,6 @@
 import type { ModelMessage } from "ai";
 import { z } from "zod";
+import { projectChangeItemsSchema } from "@/lib/project-files/changes";
 import type { BackgroundTerminalOutcome } from "@/lib/terminal/background-records";
 import { isTerminalOutputTool } from "@/lib/terminal/model-output";
 import { terminalLogReferenceSchema } from "@/lib/terminal/schema";
@@ -83,6 +84,14 @@ function logLine({ toolCallId, toolName, input, output }: ToolCall): string | nu
     const prefix = typeof result.exitCode === "number" || typeof result.status === "string" ? "ran: " : "requested: ";
     const suffix = ` -> ${outcome}${toolCallId && toolCallId.length <= 128 ? `; toolCallId=${toolCallId}` : ""}`;
     return prefix + fields.command.slice(0, LOG_LINE_CHARACTERS - prefix.length - suffix.length) + suffix;
+  }
+  if (toolName === "organizeExternalProjectFile" || toolName === "organizeProjectFile") {
+    const operation = (input as { operation?: unknown } | undefined)?.operation;
+    if (typeof operation !== "string" || typeof fields.path !== "string") return null;
+    const items = projectChangeItemsSchema.safeParse((output as { items?: unknown } | undefined)?.items);
+    const results = items.success ? items.data.map(item => `${item.outcome} ${item.path}`).join(", ") : fields.path;
+    const status = typeof result.status === "string" ? result.status : "outcome unknown";
+    return `${operation} (${status}): ${results}`.slice(0, LOG_LINE_CHARACTERS);
   }
   if ((toolName === "editProjectFile" || toolName === "editExternalProjectFile") && typeof fields.path === "string") {
     if (output === undefined || typeof result.path !== "string") return `edit of ${fields.path} did not complete`.slice(0, LOG_LINE_CHARACTERS);

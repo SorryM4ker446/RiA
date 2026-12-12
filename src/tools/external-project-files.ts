@@ -1,16 +1,17 @@
+import { approvalGate } from "./approval";
 import { ApiError } from "@/lib/server/api-error";
 import { t } from "@/lib/locale";
 import {
   editApprovedExternalFile, externalEditInput, externalEditModelInput,
   externalReadInput, externalReadModelInput, readApprovedExternalFileForChat,
 } from "@/lib/project-files/external";
+import { applyExternalOrganize, externalOrganizeInput, externalOrganizeModelInput } from "@/lib/project-files/external-organize";
 import { z } from "zod";
 import type { ToolDescriptor } from "./types";
 import { externalDiscoveryInput, findExternalProjectFiles } from "@/lib/project-files/external-discovery";
 import { EXTERNAL_FILE_DISCOVERY } from "./terminal-companions";
 
 const surface = { category: "workspace", user: null, template: { follows: "runTerminalCommand" } } as const;
-const approval = { modeSupport: ["chat"] as ["chat"], surface, requiresApproval: true as const };
 
 export const findExternalProjectFilesTool: ToolDescriptor<z.infer<typeof externalDiscoveryInput>, Awaited<ReturnType<typeof findExternalProjectFiles>>> = {
   id: EXTERNAL_FILE_DISCOVERY, displayName: t("ui.chat.externalFile.find"), description: t("tools.findExternalProjectFiles.description"),
@@ -20,10 +21,10 @@ export const findExternalProjectFilesTool: ToolDescriptor<z.infer<typeof externa
 };
 
 export const readExternalProjectFileTool: ToolDescriptor<z.infer<typeof externalReadInput>, Awaited<ReturnType<typeof readApprovedExternalFileForChat>>> = {
-  ...approval,
+  surface, modeSupport: ["chat"],
   id: "readExternalProjectFile", displayName: t("ui.chat.externalFile.readLocal"),
   description: t("tools.readExternalProjectFile.description"),
-  modelDescription: "Request approval to read one existing local file by absolute path when no workspace is selected or the file is outside it. For text, request the relevant lines. Continue at nextLine, or for a long line use startLine, the returned nextColumn as startColumn, and the same expectedHash. Use findExternalProjectFiles when the user gave only a name or location. Explain why in the user's language. PNG, JPEG, WebP and GIF send actual pixels (first frame for animation) to a vision-capable model; describe only pixels included in the result. PDF and DOCX return bounded excerpts; use the returned next range for a subsequent read and cite the source path and PDF page where relevant. For a text edit, pass the returned hash, readRunId and readCallId to editExternalProjectFile for separate approval. Never use PowerShell to bypass a file approval. Respect denial; a denied result does not contain the file.",
+  modelDescription: "Read one existing local file needed for the user’s request by absolute path when no workspace is selected or the file is outside it. For text, request the relevant lines. Continue at nextLine, or for a long line use startLine, the returned nextColumn as startColumn, and the same expectedHash. Use findExternalProjectFiles when the user gave only a name or location. Explain why in the user's language. PNG, JPEG, WebP and GIF send actual pixels (first frame for animation) to a vision-capable model; describe only pixels included in the result. PDF and DOCX return bounded excerpts; use the returned next range for a subsequent read and cite the source path and PDF page where relevant. For a text edit, pass the returned hash, readRunId and readCallId to editExternalProjectFile. Do not use PowerShell to bypass file access restrictions.",
   inputSchema: externalReadInput,
   modelInputSchema: externalReadModelInput,
   execute: ({ input, chatId, runId, toolCallId, signal, localFileImages, localImageId }) => {
@@ -32,11 +33,30 @@ export const readExternalProjectFileTool: ToolDescriptor<z.infer<typeof external
   },
 };
 
+export const organizeExternalProjectFileTool: ToolDescriptor<z.infer<typeof externalOrganizeInput>, Awaited<ReturnType<typeof applyExternalOrganize>>> = {
+  surface, modeSupport: ["chat"],
+  ...approvalGate("command"),
+  reviewAction: input => ({
+    kind: "organize", operation: input.operation, path: input.binding?.absolutePath ?? input.path,
+    destination: input.binding?.destination ?? input.destination, content: input.content,
+  }),
+  id: "organizeExternalProjectFile", displayName: t("tools.organizeExternalProjectFile.name"),
+  description: t("tools.organizeExternalProjectFile.description"),
+  modelDescription: "The conversation’s command approval rule applies. Create a UTF-8 file (path and content), copy, rename, move or recoverably delete a regular file when there is no workspace or at least one endpoint is outside it. Explain why in the user's language. Use exact absolute paths. For copy, move or rename supply the full destination filename in an existing directory. Rename stays in the same directory. Never overwrite or create directories. Resolve ambiguous names with the user first. For an endpoint inside the workspace, check its parent with listProjectDirectory and pass instructionsVersion or destinationInstructionsVersion when returned. For operations entirely in the workspace use its dedicated tools. A move can leave both files if verification fails. Inspect each result before continuing and never repeat a completed step or bypass a denial.",
+  inputSchema: externalOrganizeInput,
+  modelInputSchema: externalOrganizeModelInput,
+  execute: ({ input, chatId, runId, toolCallId, recordProgress, signal }) => {
+    if (!chatId || !runId || !toolCallId || !recordProgress) throw new ApiError({ code: "FORBIDDEN", message: t("server.approval.decisionRequired") });
+    return applyExternalOrganize(input, { chatId, runId, toolCallId, recordProgress }, signal);
+  },
+};
+
 export const editExternalProjectFileTool: ToolDescriptor<z.infer<typeof externalEditInput>, Awaited<ReturnType<typeof editApprovedExternalFile>>> = {
-  ...approval,
+  surface, modeSupport: ["chat"],
+  ...approvalGate("edit"),
   id: "editExternalProjectFile", displayName: t("ui.chat.externalFile.editLocal"),
   description: t("tools.editExternalProjectFile.description"),
-  modelDescription: "Propose an exact change to one existing local text file when no workspace is selected or the file is outside it. Read it with readExternalProjectFile first. Pass the exact absolute path, readRunId, readCallId, and the approved read’s hash as expectedHash, plus edits or replacement content. Explain the change in the user's language. The user always reviews the diff before writing. Continue the original task after the result.",
+  modelDescription: "Propose an exact change to one existing local text file when no workspace is selected or the file is outside it. Read it with readExternalProjectFile first. Pass the exact absolute path, readRunId, readCallId, and the returned hash as expectedHash, plus edits or replacement content. Explain the change in the user's language. The conversation’s file edit rule applies. Only Ask waits for diff approval. Continue the original task after the result.",
   inputSchema: externalEditInput,
   modelInputSchema: externalEditModelInput,
   execute: ({ input, chatId, runId, signal }) => {

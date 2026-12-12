@@ -14,26 +14,24 @@ export type ChangeOwner = {
   recordProgress?: (output: unknown) => Promise<void>;
 };
 
-export type ProjectChangeResult = {
-  grantId: string;
-  cwd: string;
+export type ProjectChangeResult<Scope extends object = { grantId: string; cwd: string }, File extends TerminalFileChange = TerminalFileChange> = Scope & {
   runId: string;
   status: "done" | "partial" | "cancelled";
   items: ProjectChangeItems;
-  fileChanges: { complete: boolean; files: TerminalFileChange[] };
+  fileChanges: { complete: boolean; files: File[] };
 };
 
 /** Record the uncertain item before acting. Completed file checkpoints remain available if the process stops. */
-export async function runProjectChanges(scope: { grantId: string; cwd: string }, changes: {
-  path: string; apply: () => Promise<TerminalFileChange[]>;
-}[], owner: ChangeOwner, signal?: AbortSignal): Promise<ProjectChangeResult> {
+export async function runProjectChanges<Scope extends object, File extends TerminalFileChange = TerminalFileChange>(scope: Scope, changes: {
+  path: string; apply: () => Promise<NoInfer<File>[]>;
+}[], owner: ChangeOwner, signal?: AbortSignal): Promise<ProjectChangeResult<Scope, File>> {
   if (!owner.chatId || !owner.runId || !owner.recordProgress) {
     throw new ApiError({ code: "SERVICE_UNAVAILABLE", message: t("server.projectChange.snapshotRequired") });
   }
   const { runId } = owner;
   const items: ProjectChangeItems = changes.map(change => ({ path: change.path, outcome: "not-run" }));
-  const files: TerminalFileChange[] = [];
-  const report = (status: ProjectChangeResult["status"]): ProjectChangeResult => ({ ...scope, runId, status, items, fileChanges: {
+  const files: File[] = [];
+  const report = (status: ProjectChangeResult["status"]): ProjectChangeResult<Scope, File> => ({ ...scope, runId, status, items, fileChanges: {
     complete: items.every(item => item.outcome !== "needs-check"), files,
   } });
   for (const [index, change] of changes.entries()) {

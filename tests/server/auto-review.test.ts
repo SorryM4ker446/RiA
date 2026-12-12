@@ -239,6 +239,41 @@ test("under auto even a terminal read is reviewed; bounded file reads and other 
   assert.equal((unavailableReview as { autoReview?: { decision: string } }).autoReview?.decision, "ask");
 });
 
+test("local organization reviews the exact proposal without granting its parent or trusting a stored verdict", async t => {
+  const { prepareExternalOrganizeApproval } = await import("@/lib/project-files/external-organize");
+  const root = realpathSync.native(mkdtempSync(path.join(tmpdir(), "ria-auto-review-"))); roots.push(root);
+  const file = path.join(root, "notes.txt");
+  const chat = await db.chat.create({ data: { title: "Local notes", approvalRule: "auto" } });
+  const run = await db.agentRun.create({ data: { chatId: chat.id, goal: "Create notes" } });
+  const tools = await createChatToolSet({ chatId: chat.id, modelRef: CHAT_MODEL_REF, runId: run.id });
+  const tool = tools.organizeExternalProjectFile;
+  const approve = tool.needsApproval as (input: unknown, options: { messages: ModelMessage[]; toolCallId: string }) => Promise<boolean>;
+  const call = { toolCallId: "write-notes", messages: [{ role: "user" as const, content: "Create notes.txt with the meeting date" }] };
+  const proposal = (content: string) => prepareExternalOrganizeApproval({ operation: "create", path: file, content, reason: "Save meeting date" }, chat.id);
+  const prompts: string[] = [];
+  t.mock.method(languageModel, "doGenerate", async (options: { prompt: unknown }) => {
+    prompts.push(JSON.stringify(options.prompt));
+    if (prompts.length === 2) throw new Error("offline reviewer");
+    return reply(verdicts({ decision: "allow", reason: "Requested by the user" }));
+  });
+  const first = await proposal("2026-12-11");
+  assert.equal(await approve(first, call), false);
+  assert.match(prompts[0], /workspaceFolder.{1,6}null/);
+  assert.match(prompts[0], /organize.*create.*notes.txt.*2026-12-11/);
+  await assert.rejects(tool.execute!(structuredClone(first), call), { code: "FORBIDDEN" });
+  const second = await proposal("2026-12-11");
+  assert.equal(await approve(second, call), true);
+  assert.equal(second.autoReview?.decision, "ask");
+  await prepareExternalOrganizeApproval(second, chat.id);
+  await assert.rejects(tool.execute!(second, call), { code: "FORBIDDEN" });
+  assert.equal(await approve(await proposal("x".repeat(7000)), call), true);
+  assert.equal(prompts.length, 2);
+  assert.equal(existsSync(file), false);
+  await tool.execute!(first, call);
+  assert.equal(existsSync(file), true);
+  await assert.rejects(tool.execute!(first, call), { code: "FORBIDDEN" });
+});
+
 test("auto reviews the bound folder operation before it can execute", async t => {
   const root = realpathSync.native(mkdtempSync(path.join(tmpdir(), "ria-auto-review-"))); roots.push(root);
   const grant = await createGrant({ path: root });

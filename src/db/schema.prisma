@@ -759,7 +759,7 @@ model FileCheckpoint {
   // The folder's real path when the change was made; undo refuses once the grant points elsewhere.
   root        String
   path        String
-  // "edit", "external-edit", "organize", or "terminal" (observed changes).
+  // "edit", "external-edit", "organize", "external-organize", or "terminal" (observed changes).
   source      String
   // "created", "modified" or "deleted".
   kind        String

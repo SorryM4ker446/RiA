@@ -858,3 +858,158 @@ test("the commit step changes a file only while it is as expected, and can take 
   assert.equal(existsSync(file), false);
   assert.deepEqual(leftovers(where.root), []);
 });
+
+async function organizeFile(owner: { chatId: string; runId: string }, source: string, destination?: string) {
+  const { applyExternalOrganize, prepareExternalOrganizeApproval } = await import("@/lib/project-files/external-organize");
+  const approved = await prepareExternalOrganizeApproval({
+    operation: destination ? "move" : "delete", path: source, destination, reason: "Organize a single file",
+  }, owner.chatId);
+  return applyExternalOrganize(approved, { ...owner, recordProgress: async () => {} });
+}
+
+test("a move between namesakes recovers both paths as one, including on conflicts and failed recording", async () => {
+  const owner = await workspace();
+  const { root } = await workspace();
+  const source = path.join(root, "notes.txt"), destination = path.join(owner.root, "notes.txt");
+  const { chatId, runId } = owner;
+  writeFileSync(source, "original");
+  await organizeFile(owner, source, destination);
+  const states = await undoStates(chatId, [runId]);
+  assert.equal(states.length, 2);
+  assert.equal(states[0].pairedGrantId, states[1].grantId);
+  assert.deepEqual(new Set(states.map(item => item.file?.cwd)), new Set([owner.root, root]));
+  const selected = [states[0]];
+  const preview = await previewUndo(chatId, [runId], selected);
+  assert.equal(preview.length, 2);
+  assert.ok(preview.every(item => item.status === "ready" && item.file?.external && item.file.cwd));
+  writeFileSync(source, "unrelated");
+  assert.deepEqual((await applyUndo(chatId, [runId], selected)).map(item => item.status), ["changed", "changed"]);
+  assert.equal(readFileSync(destination, "utf8"), "original");
+  assert.equal(readFileSync(source, "utf8"), "unrelated");
+  await fs.unlink(source);
+  await db.$executeRawUnsafe(`CREATE TRIGGER "test_refuse_move" BEFORE UPDATE ON "file_checkpoints" BEGIN SELECT RAISE(ABORT, 'test checkpoint failure'); END`);
+  try {
+    assert.deepEqual((await applyUndo(chatId, [runId])).map(item => item.status), ["failed", "failed"]);
+    assert.equal(existsSync(source), false);
+    assert.equal(readFileSync(destination, "utf8"), "original");
+  } finally { await db.$executeRawUnsafe(`DROP TRIGGER "test_refuse_move"`); }
+  assert.deepEqual((await applyUndo(chatId, [runId], selected)).map(item => item.status), ["undone", "undone"]);
+  writeFileSync(destination, "unrelated");
+  assert.deepEqual((await applyRedo(chatId, [runId], selected)).map(item => item.status), ["changed", "changed"]);
+  assert.equal(readFileSync(source, "utf8"), "original");
+  assert.equal(readFileSync(destination, "utf8"), "unrelated");
+  await fs.unlink(destination);
+  assert.deepEqual((await applyRedo(chatId, [runId], selected)).map(item => item.status), ["redone", "redone"]);
+  await revokeGrant(owner.grantId);
+  assert.deepEqual((await applyUndo(chatId, [runId])).map(item => item.status), ["folder-unavailable", "folder-unavailable"]);
+  assert.equal(existsSync(source), false);
+  assert.equal(readFileSync(destination, "utf8"), "original");
+});
+
+test("an approved deletion retains version links to an earlier edit and rejects a replaced parent", async () => {
+  const owner = await workspace();
+  const { root } = await workspace();
+  const parent = path.join(root, "folder");
+  mkdirSync(parent);
+  const source = path.join(parent, "entry.txt");
+  const { chatId, runId } = owner;
+  writeFileSync(source, "initial");
+  await editOneFile(chatId, runId, source, "edited");
+  const deletion = await db.agentRun.create({ data: { chatId, goal: "Delete" } });
+  await organizeFile({ chatId, runId: deletion.id }, source);
+  assert.equal((await applyUndo(chatId, [deletion.id]))[0].status, "undone");
+  assert.equal((await applyUndo(chatId, [runId]))[0].status, "undone");
+  assert.equal(readFileSync(source, "utf8"), "initial");
+  assert.equal((await applyRedo(chatId, [runId]))[0].status, "redone");
+  assert.equal((await applyRedo(chatId, [deletion.id]))[0].status, "redone");
+  renameSync(parent, parent + "-original");
+  mkdirSync(parent);
+  assert.equal((await applyUndo(chatId, [deletion.id]))[0].status, "folder-unavailable");
+  assert.equal(existsSync(source), false);
+});
+
+test("an interrupted move never removes the last copy if the deletion checkpoint is absent", async () => {
+  const owner = await workspace();
+  const { root } = await workspace();
+  const source = path.join(root, "source.txt"), destination = path.join(root, "destination.txt");
+  writeFileSync(source, "remains");
+  await organizeFile(owner, source, destination);
+  await db.fileCheckpoint.deleteMany({ where: { runId: owner.runId, kind: "deleted" } });
+  assert.equal((await applyUndo(owner.chatId, [owner.runId]))[0].status, "changed");
+  assert.equal(readFileSync(destination, "utf8"), "remains");
+  writeFileSync(source, "later edit");
+  assert.equal((await applyUndo(owner.chatId, [owner.runId]))[0].status, "changed");
+  assert.equal(readFileSync(destination, "utf8"), "remains");
+  writeFileSync(source, "remains");
+  assert.equal((await applyUndo(owner.chatId, [owner.runId]))[0].status, "undone");
+  assert.equal(existsSync(destination), false);
+  assert.equal(readFileSync(source, "utf8"), "remains");
+  await fs.unlink(source);
+  assert.equal((await applyRedo(owner.chatId, [owner.runId]))[0].status, "redone");
+  assert.equal(readFileSync(destination, "utf8"), "remains");
+});
+
+test("consecutive moves keep their association through an invisible intermediate file on redo", async () => {
+  const owner = await workspace();
+  const { root } = await workspace();
+  const [start, middle, end] = ["start", "middle", "end"].map(name => path.join(root, name + ".bin"));
+  writeFileSync(start, "payload");
+  await organizeFile(owner, start, middle);
+  await organizeFile(owner, middle, end);
+  const selection = (await undoStates(owner.chatId, [owner.runId])).slice(0, 1);
+  assert.deepEqual((await applyUndo(owner.chatId, [owner.runId], selection)).map(item => item.status), ["undone", "undone"]);
+  assert.deepEqual([start, middle, end].map(existsSync), [true, false, false]);
+  assert.deepEqual((await applyRedo(owner.chatId, [owner.runId], selection)).map(item => item.status), ["redone", "redone"]);
+  assert.deepEqual([start, middle, end].map(existsSync), [false, false, true]);
+});
+
+test("moves reusing a name require all visible files for undo and redo", async () => {
+  const owner = await workspace();
+  const { root } = await workspace();
+  const { chatId, runId } = owner;
+  const [a, b, c] = ["a", "b", "c"].map(name => path.join(root, name + ".txt"));
+  writeFileSync(a, "first");
+  writeFileSync(c, "second");
+  await organizeFile(owner, a, b);
+  await organizeFile(owner, c, a);
+  const files = () => [a, b, c].map(file => existsSync(file) ? readFileSync(file, "utf8") : null);
+  const states = await undoStates(chatId, [runId]);
+  assert.equal(states.length, 3);
+  assert.ok(states[0].moveGroup && states.every(item => item.moveGroup === states[0].moveGroup));
+  const preview = await previewUndo(chatId, [runId], states.slice(0, 1));
+  assert.equal(preview.length, 3);
+  assert.ok(preview.every(item => item.moveGroup === states[0].moveGroup && item.status === "ready"));
+  await assert.rejects(applyUndo(chatId, [runId], states.slice(0, 2)), { code: "CONFLICT" });
+  assert.deepEqual(files(), ["second", "first", null]);
+  assert.deepEqual((await applyUndo(chatId, [runId], preview)).map(item => item.status), Array(3).fill("undone"));
+  assert.deepEqual(files(), ["first", null, "second"]);
+  const undone = await undoStates(chatId, [runId]);
+  assert.ok(undone.every(item => item.moveGroup === states[0].moveGroup && item.redoable));
+  await assert.rejects(applyRedo(chatId, [runId], undone.slice(0, 1)), { code: "CONFLICT" });
+  assert.deepEqual(files(), ["first", null, "second"]);
+  assert.deepEqual((await applyRedo(chatId, [runId], undone)).map(item => item.status), Array(3).fill("redone"));
+  assert.deepEqual(files(), ["second", "first", null]);
+});
+
+test("undo of a partial move respects the source parent and grant", async () => {
+  const owner = await workspace();
+  const { root } = await workspace();
+  const parent = path.join(owner.root, "folder");
+  mkdirSync(parent);
+  const source = path.join(parent, "source.txt"), destination = path.join(root, "destination.txt");
+  writeFileSync(source, "payload");
+  await organizeFile(owner, source, destination);
+  // Recreate the point when only the target's checkpoint exists.
+  await db.fileCheckpoint.deleteMany({ where: { runId: owner.runId, kind: "deleted" } });
+  writeFileSync(source, "payload");
+  assert.equal((await previewUndo(owner.chatId, [owner.runId]))[0].status, "ready");
+  renameSync(parent, parent + "-original");
+  mkdirSync(parent);
+  writeFileSync(source, "payload");
+  assert.equal((await applyUndo(owner.chatId, [owner.runId]))[0].status, "changed");
+  renameSync(parent, parent + "-replacement");
+  renameSync(parent + "-original", parent);
+  await revokeGrant(owner.grantId);
+  assert.equal((await applyUndo(owner.chatId, [owner.runId]))[0].status, "changed");
+  assert.equal(readFileSync(destination, "utf8"), "payload");
+});

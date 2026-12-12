@@ -33,8 +33,11 @@ type FileRef = { grantId: string; path: string };
 type UndoRequest = "status" | "preview" | "undo" | "redo-preview" | "redo";
 const refKey = (file: FileRef) => `${file.grantId}\0${file.path}`;
 const nameOf = (path: string) => path.split("/").at(-1)!;
-/** The file, and the other half of its rename if it has one, as the request names them. */
-const withPair = (item: UndoItem | undefined, file: FileRef): FileRef[] => [{ grantId: file.grantId, path: file.path }, ...(item?.pairedWith ? [{ grantId: file.grantId, path: item.pairedWith }] : [])];
+/** A single change can span both names of a file or several connected moves. */
+function linkedFiles(item: UndoItem, items: UndoItem[]): FileRef[] {
+  if (item.moveGroup) return items.filter(other => other.moveGroup === item.moveGroup).map(({ grantId, path }) => ({ grantId, path }));
+  return [{ grantId: item.grantId, path: item.path }, ...(item.pairedWith ? [{ grantId: item.pairedGrantId ?? item.grantId, path: item.pairedWith }] : [])];
+}
 
 /** What will happen to a file, or why it will not. */
 function actionLine(item: UndoItem) {
@@ -74,7 +77,7 @@ function UndoDialog({ open, items, loading, onCancel, onConfirm }: {
   const chosen = picked ?? new Set(ready.map(refKey));
   const toggle = (item: UndoItem, on: boolean) => {
     const next = new Set(chosen);
-    for (const file of withPair(item, item)) { if (on) next.add(refKey(file)); else next.delete(refKey(file)); }
+    for (const file of linkedFiles(item, items)) { if (on) next.add(refKey(file)); else next.delete(refKey(file)); }
     setPicked(next);
   };
   const count = ready.filter(item => chosen.has(refKey(item))).length;
@@ -86,16 +89,18 @@ function UndoDialog({ open, items, loading, onCancel, onConfirm }: {
       </AlertDialogHeader>
       <ul className="edited-files-choices chat-list-scroll" aria-busy={loading || undefined}>
         {items.map(item => {
-          const id = `undo-${refKey(item)}`;
+          const id = `undo-${encodeURIComponent(refKey(item))}`;
           const canPick = !loading && item.status === "ready";
           const blocked = loading ? null : blockedLine(item);
           return <li key={refKey(item)} className="edited-files-choice" data-blocked={blocked ? "" : undefined}>
             <Checkbox id={id} disabled={!canPick} checked={canPick && chosen.has(refKey(item))} onCheckedChange={value => toggle(item, value === true)} aria-label={item.path} />
             <label htmlFor={canPick ? id : undefined} className="flex min-w-0 flex-1 flex-col">
               <span className="truncate text-[13px] font-medium text-foreground">{item.path}</span>
+              {item.file?.external ? <span className="break-all text-xs text-muted-foreground">{item.file.cwd}</span> : null}
               <span className="truncate text-xs text-muted-foreground">
                 {loading ? t("ui.chat.edited-files.undoChecking") : blocked ?? actionLine(item)}
                 {!loading && item.pairedWith ? ` · ${tf("ui.chat.edited-files.undoRenamePair", { path: nameOf(item.pairedWith) })}` : ""}
+                {!loading && item.moveGroup ? ` · ${tf("ui.chat.edited-files.linkedMoves", { count: linkedFiles(item, items).length })}` : ""}
               </span>
             </label>
           </li>;
@@ -138,7 +143,8 @@ export function EditedFiles({ parts, chatId = null, runIds = [], fromRecords = f
     return [{ grantId: item.grantId, path: item.path, cwd: file.cwd,
       kind: item.action === "delete" ? "created" : item.action === "recreate" ? "deleted" : "modified",
       before: file.beforeBytes === null ? null : { bytes: file.beforeBytes }, after: file.afterBytes === null ? null : { bytes: file.afterBytes },
-      ...(file.external ? { external: true } : {}) }];
+      // Checkpoints alone do not establish which workspace was selected.
+      ...(file.external ? { external: true, standalone: true } : {}) }];
   }) : messageFiles;
 
   const refresh = useCallback(async () => {
@@ -250,7 +256,7 @@ export function EditedFiles({ parts, chatId = null, runIds = [], fromRecords = f
   const busy = working.size > 0;
   const headerAction = !canUndo || !states ? null
     : undoable.length > 1 ? { label: t("ui.chat.edited-files.undo"), icon: Undo2, act: () => void chooseAndUndo() }
-    : undoable.length === 1 ? { label: t("ui.chat.edited-files.undo"), icon: Undo2, act: () => void run("undo", withPair(undoable[0], undoable[0])) }
+    : undoable.length === 1 ? { label: t("ui.chat.edited-files.undo"), icon: Undo2, act: () => void run("undo", linkedFiles(undoable[0], undoable)) }
     : redoable.length ? { label: t("ui.chat.edited-files.redoAll"), icon: Redo2, act: () => void run("redo", redoable.map(({ grantId, path }) => ({ grantId, path }))) }
     : null;
   const undoneCount = states ? [...states.values()].filter(item => item.undone).length : 0;
@@ -267,10 +273,11 @@ export function EditedFiles({ parts, chatId = null, runIds = [], fromRecords = f
           const recoveryNote = file.recoveryWarning ? t(`ui.chat.edited-files.recovery.${file.recoveryWarning}`) : null;
           const note = notes.get(refKey(file)) ?? recoveryNote;
           const rowBusy = working.has(refKey(file));
+          const targets = state ? linkedFiles(state, undone ? redoable : undoable) : [];
           // The row's one menu action: undo while the change stands, redo once it is undone.
           const menu = !canUndo || !state ? null
-            : !undone && state.status === "ready" ? { label: t("ui.chat.edited-files.undoFile"), icon: Undo2, act: () => void run("undo", withPair(state, file)) }
-            : undone && state.redoable ? { label: t("ui.chat.edited-files.redoFile"), icon: Redo2, act: () => void run("redo", withPair(state, file)) }
+            : !undone && state.status === "ready" ? { label: state.moveGroup ? tf("ui.chat.edited-files.undoCount", { count: targets.length }) : t("ui.chat.edited-files.undoFile"), icon: Undo2, act: () => void run("undo", targets) }
+            : undone && state.redoable ? { label: state.moveGroup ? tf("ui.chat.edited-files.redoCount", { count: targets.length }) : t("ui.chat.edited-files.redoFile"), icon: Redo2, act: () => void run("redo", targets) }
             : null;
           const blocked = !menu && state && !undone ? blockedLine(state) : null;
           return <li key={key} className="edited-files-row" data-undone={undone ? "" : undefined}>

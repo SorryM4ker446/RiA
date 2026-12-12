@@ -311,7 +311,7 @@ export async function prepareModelContext(input: ChatRequest, signal?: AbortSign
   const requestContexts = input.requestedChatId ? await sentRequestContexts(input.requestedChatId, input.conversationPolicy?.ephemeral) : undefined;
   const approvalMessage = input.isApprovalResume ? stored.messages.at(-1) : undefined;
   if (requestContexts && currentWorkspaceText && approvalMessage?.parts.some(part =>
-    part.type === "tool-readExternalProjectFile" || part.type === "tool-editExternalProjectFile")) {
+    part.type === "tool-readExternalProjectFile" || part.type === "tool-editExternalProjectFile" || part.type === "tool-organizeExternalProjectFile")) {
     const user = effectiveMessages.filter(message => message.role === "user").at(-1);
     if (user) requestContexts.set(user.id, refreshWorkspace(requestContexts.get(user.id) ?? [], await currentWorkspaceText()));
   }
