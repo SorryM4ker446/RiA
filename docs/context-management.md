@@ -117,6 +117,8 @@ from their dimensions: scaled to a long edge of at most 2048 pixels, as common
 providers resize them, at one token per 750 pixels and never more than their
 byte size. A 4000x3000 photo therefore counts about 4,200 tokens instead of its
 millions of bytes. Other binary attachments still count one token per byte.
+Adjacent OpenRouter summary fragments with the same response index count as a single
+summary for planning. The original reasoning replay blocks still go to the provider.
 This is a planning estimate, not a provider tokenizer or billing
 count, and provider-added hidden context cannot be counted locally.
 

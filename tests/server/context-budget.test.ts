@@ -66,6 +66,42 @@ test("input accounting includes system prompts, tools, unicode, and attachments"
   assert.throws(() => assertContextFits(budget, { attachment: new Uint8Array(16_000) }), { code: "CONTEXT_LIMIT" });
 });
 
+test("reasoning summaries cost the same when streamed as fragments or delivered in one block", () => {
+  const summary = (text: string, index = 0) => ({ type: "reasoning.summary", format: "openai-responses-v1", index, summary: text });
+  const fragments = Array.from({ length: 400 }, () => summary(" text"));
+  const opaque = { type: "reasoning.encrypted", format: "openai-responses-v1", data: "0".repeat(512) };
+  const signed = { type: "reasoning.text", format: "anthropic-claude-v1", text: " signed", signature: "0".repeat(512) };
+  const message = (details: object[]) => ({ role: "assistant", content: [{ type: "reasoning", text: "summary",
+    providerOptions: { openrouter: { reasoning_details: details } } }] });
+  const raw = message([...fragments, opaque, summary(" another ", 1), signed, summary(" block", 1)]);
+  const expected = message([summary(" text".repeat(400)), opaque, summary(" another ", 1), signed, summary(" block", 1)]);
+  const before = JSON.stringify(raw);
+  assert.equal(estimateContextTokens({ messages: [raw] }), estimateContextTokens({ messages: [expected] }));
+  assert.equal(estimateContextTokens({ prompt: [raw] }), estimateContextTokens({ prompt: [expected] }));
+  assert.equal(JSON.stringify(raw), before);
+  assert.ok(estimateContextTokens([raw]) > estimateContextTokens([message([summary(" text".repeat(400))])]) + 1000,
+    "opaque and signed state still consume budget");
+});
+
+test("context estimates count a provider replay snapshot once per response", () => {
+  const opaque = { type: "reasoning.encrypted", format: "openai-responses-v1", data: "RANDOM9-".repeat(200) };
+  const summary = { type: "reasoning.summary", format: "openai-responses-v1", index: 0, summary: "Observed a test failure." };
+  const origin = { providerId: "openrouter", protocol: "openrouter-chat-completions-v1", responseId: "96aee9df-dca0-449e-9d42-17a4191d671d" };
+  const reasoning = { type: "reasoning", text: "Observed a test failure." };
+  const call = { type: "tool-call", toolCallId: "test-one", toolName: "readTerminalLog", input: {} };
+  const complete = { openrouter: { reasoning_details: [opaque, summary] } };
+  const partial = { openrouter: { reasoning_details: [summary] } };
+  const local = { role: "assistant", content: [
+    { ...reasoning, providerOptions: { ...complete, riaReasoning: origin } },
+    { ...call, providerOptions: { ...partial, riaReasoning: origin } },
+  ] };
+  const forwarded = { ...local, providerOptions: complete };
+  const expected = { role: "assistant", content: [reasoning, call], providerOptions: complete };
+  assert.equal(estimateContextTokens([local]), estimateContextTokens([expected]));
+  assert.equal(estimateContextTokens({ prompt: [forwarded] }), estimateContextTokens({ prompt: [expected] }));
+  assert.deepEqual(local.content[0].providerOptions.openrouter.reasoning_details, [opaque, summary]);
+});
+
 test("the character-class estimate stays below byte counting for text yet never undercounts dense or random input", () => {
   const prose = "The build failed because the helper module was renamed during the refactor.";
   const code = "export function add(a: number, b: number) { return a + b; }";

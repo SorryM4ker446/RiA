@@ -248,7 +248,9 @@ test("a sub-agent's summaries draw on the turn's compaction allowance", async t 
   script(t, [], call => call < 20 ? { tool: { name: "runTerminalCommand", input: { grantId: grant.id, command } } } : { text: "Looked at everything." });
   const chat = await db.chat.create({ data: { title: "Sub-agent folding", workspaceGrantId: grant.id, approvalRule: "full" } });
   const allowance = createCompactionAllowance(2);
-  const folded = await runTaskAgent({ task: "Check the output six times.", chatId: chat.id, modelRef: CHAT_MODEL_REF, parentToolCallId: "parent-fold", userText: ["Check it."], compactionAllowance: allowance });
+  // The delegated workload uses the terminal. Leave room for its actual steps
+  // in the small window by offering the relevant template tools.
+  const folded = await runTaskAgent({ task: "Check the output six times.", chatId: chat.id, modelRef: CHAT_MODEL_REF, parentToolCallId: "parent-fold", userText: ["Check it."], toolIds: ["runTerminalCommand"], compactionAllowance: allowance });
   assert.ok(folded.status === "done" || /压缩|compact/i.test(folded.error ?? ""), folded.error);
   assert.ok(allowance.remaining < 2, `the sub-agent's folds were counted against the turn (${allowance.remaining} left)`);
 });

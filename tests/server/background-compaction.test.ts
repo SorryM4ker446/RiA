@@ -162,8 +162,8 @@ test("stopping while context is being organized closes the run and the summary s
 
 const unseenConstraint = "Keep the settlement batch at exactly 37 lines.";
 
-async function summaryWithGap() {
-  await capacity(32_000);
+async function summaryWithGap(contextLength = 32_000) {
+  await capacity(contextLength);
   const { chat, history } = await longChat(12);
   const covered = await db.message.findFirstOrThrow({ where: { chatId: chat.id, clientMessageId: "assistant-1" } });
   await db.chat.update({ where: { id: chat.id }, data: { summary: "[Task state v1]\nOld summary of the first turns.", summaryUpToMessageId: covered.id, summaryRevision: 0, historyRevision: 0 } });
@@ -242,7 +242,9 @@ test("an exhausted summary passes completed work to the current request without 
 });
 
 test("an exhausted summary restores the current contents of a named file even when its draft dropped the value", async t => {
-  const { chat, covered } = await summaryWithGap();
+  // Allow the short draft to fit alongside the restored file. The tighter
+  // budget case below exercises keeping the file alone when the draft cannot fit.
+  const { chat, covered } = await summaryWithGap(36_000);
   const settings = await getModelPreferences();
   await saveModelPreferences({ ...settings, callLimits: { ...settings.callLimits, compactionCallsPerTurn: 1 } });
   const root = realpathSync.native(mkdtempSync(join(tmpdir(), "ria-restore-")));
