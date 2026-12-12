@@ -12,7 +12,7 @@ const { createGrant, listGrants, revokeGrant } = await import("@/lib/local-files
 const { bindTerminalApproval, runTerminalCommand } = await import("@/lib/terminal/runtime");
 const { TERMINAL_LIMITS } = await import("@/lib/terminal/schema");
 const { terminalResultForModel } = await import("@/lib/terminal/model-output");
-const { TERMINAL_LOG_LIMITS, pruneTerminalLogs, readTerminalLog, readTerminalLogInputSchema, terminalLogRoot } = await import("@/lib/terminal/logs");
+const { TERMINAL_LOG_LIMITS, findTerminalOutput, openTerminalLog, pruneTerminalLogs, readTerminalLog, readTerminalLogInputSchema, terminalLogRoot } = await import("@/lib/terminal/logs");
 const { terminalGrant } = await import("@/lib/terminal/runtime");
 const { createChatToolSet } = await import("@/tools/catalog");
 const { RESTART_INTERRUPTION, startRun } = await import("@/lib/agent/runs");
@@ -104,6 +104,42 @@ test("output beyond the capture keeps its beginning and end in memory and all of
   // The history record a later step or summary receives names the log.
   const record = historicalToolText({ type: "tool-runTerminalCommand", toolCallId: "big", state: "output-available", input: { command: "build" }, output: result } as UIMessage["parts"][number]);
   assert.ok(record.includes(result.log.id));
+});
+
+test("a live log finds a readiness marker on an unfinished line across flushed chunks", async () => {
+  const grant = await folder();
+  const id = crypto.randomUUID();
+  let revision = 0;
+  let flushed: (() => void) | undefined;
+  const writer = await openTerminalLog({ id, grantId: grant.id, active: [], stdout: "", stderr: "", onProgress: () => {
+    revision++;
+    flushed?.();
+    flushed = undefined;
+  } });
+  assert.ok(writer);
+  const write = (text: string) => new Promise<void>(resolve => {
+    flushed = resolve;
+    writer.write("stdout", text);
+  });
+  const prefix = "x".repeat(65_533);
+  const marker = "🚀READY";
+  const nextChunks = [`\n${prefix}🚀RE`, "ADY trailing text"];
+  try {
+    await write("starting\r");
+    const evidence = await findTerminalOutput(id, { stream: "stdout", text: marker },
+      () => ({ bytes: writer.progress("stdout").bytes, ended: false, revision }), async () => {
+        const next = nextChunks.shift();
+        assert.ok(next, "the match is available before any newline or process exit");
+        await write(next);
+      }, AbortSignal.timeout(5_000));
+    assert.equal(evidence?.outcome, "matched");
+    assert.equal(evidence.line, 2);
+    assert.equal(evidence.column, prefix.length + 1);
+    assert.equal(evidence.text, `… ${"x".repeat(200)}${marker} trailing text`);
+    const reread = await readTerminalLog({ logId: id, stream: "stdout", startLine: evidence.line, startColumn: evidence.column, lineCount: 1 }, allow);
+    assert.deepEqual(reread.lines, [{ line: 2, text: `… ${marker} trailing text`, truncated: true }]);
+    assert.equal(reread.complete, false);
+  } finally { await writer.close(false); }
 });
 
 test("a completed terminal step keeps its exit code and readable log when its answer was interrupted", async () => {

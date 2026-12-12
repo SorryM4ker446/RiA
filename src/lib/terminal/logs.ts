@@ -2,8 +2,8 @@ import { createReadStream, createWriteStream, type WriteStream } from "node:fs";
 import { mkdir, readdir, readFile, rename, rm, stat, writeFile } from "node:fs/promises";
 import { join } from "node:path";
 import { createInterface } from "node:readline";
-import { Readable } from "node:stream";
 import { finished } from "node:stream/promises";
+import { StringDecoder } from "node:string_decoder";
 import { z } from "zod";
 import { db } from "@/db";
 import { localCacheDirectory } from "@/lib/local/data-directory";
@@ -110,13 +110,14 @@ export async function openTerminalLog(input: { id: string; grantId: string; runI
 }
 export type TerminalLogWriter = NonNullable<Awaited<ReturnType<typeof openTerminalLog>>>;
 
-function logLineExcerpt(text: string, offset: number) {
+function logLineExcerpt(text: string, offset: number, omittedPrefix = false) {
   let start = Math.min(offset, text.length);
   if (/[\uDC00-\uDFFF]/.test(text.charAt(start))) start--;
   let end = Math.min(text.length, start + TERMINAL_LOG_LIMITS.lineCharacters);
   if (/[\uDC00-\uDFFF]/.test(text.charAt(end))) end--;
   const excerpt = text.slice(start, end);
-  return start || end < text.length ? { text: `${start ? "… " : ""}${excerpt}${end < text.length ? " … [line truncated]" : ""}`, truncated: true as const } : { text: excerpt };
+  const startsLate = start > 0 || omittedPrefix;
+  return startsLate || end < text.length ? { text: `${startsLate ? "… " : ""}${excerpt}${end < text.length ? " … [line truncated]" : ""}`, truncated: true as const } : { text: excerpt };
 }
 
 /** A case-insensitive match located in the original UTF-16 line. */
@@ -140,43 +141,51 @@ export async function findTerminalOutput(id: string, condition: TerminalOutputCo
   const meta = await readMeta(id);
   const expiresAt = meta ? Date.parse(meta.expiresAt) : 0;
   if (Date.now() >= expiresAt) throw notFound();
-  const controller = new AbortController();
-  const active = AbortSignal.any([signal, controller.signal]);
   const file = join(logDirectory(id), `${condition.stream}.log`);
-  const output = Readable.from((async function* () {
-    let offset = 0;
-    while (!active.aborted) {
-      const { bytes, ended, revision } = progress();
-      if (bytes === offset) {
-        if (ended) return;
-        await nextProgress(revision, active);
-        continue;
+  const decoder = new StringDecoder("utf8");
+  const contextBefore = 200;
+  const carryLength = contextBefore + condition.text.length - 1;
+  let line = 1, discarded = 0, tail = "", previousCR = false;
+  const matchChunk = (text: string): TerminalOutputEvidence | null => {
+    if (!text) return null;
+    // A CR already ended its line, even if its LF was written in the next chunk.
+    if (previousCR && text.startsWith("\n")) text = text.slice(1);
+    previousCR = text.endsWith("\r");
+    const lines = text.split(/\r\n|[\r\n]/);
+    for (const [index, fragment] of lines.entries()) {
+      if (index) { line++; discarded = 0; tail = ""; }
+      const partial = tail + fragment;
+      const match = partial.indexOf(condition.text);
+      if (match !== -1) {
+        if (Date.now() >= expiresAt) throw notFound();
+        return { outcome: "matched", logId: id, stream: condition.stream, line, column: discarded + match + 1,
+          text: logLineExcerpt(partial, Math.max(0, match - contextBefore), discarded > 0).text };
       }
-      for await (const chunk of createReadStream(file, { start: offset, end: bytes - 1, signal: active })) {
-        offset += chunk.length;
-        yield chunk;
-      }
-      if (offset < bytes) throw new Error("Terminal log ended before its recorded length");
+      if (index < lines.length - 1) continue;
+      // Search even unfinished lines, keeping only a possible split match and its context.
+      let trim = Math.max(0, partial.length - carryLength);
+      if (/[\uDC00-\uDFFF]/.test(partial.charAt(trim))) trim--;
+      discarded += trim;
+      tail = partial.slice(trim);
     }
-  })(), { objectMode: false });
-  const reader = createInterface({ input: output, crlfDelay: Infinity });
-  try {
-    let line = 0;
-    for await (const text of reader) {
-      signal.throwIfAborted();
-      line++;
-      const match = text.indexOf(condition.text);
-      if (match < 0) continue;
-      if (Date.now() >= expiresAt) throw notFound();
-      return { outcome: "matched", logId: id, stream: condition.stream, line, column: match + 1,
-        text: logLineExcerpt(text, Math.max(0, match - 200)).text };
-    }
-    signal.throwIfAborted();
     return null;
-  } finally {
-    reader.close();
-    controller.abort();
-    output.destroy();
+  };
+  let offset = 0;
+  while (true) {
+    signal.throwIfAborted();
+    const { bytes, ended, revision } = progress();
+    if (bytes === offset) {
+      if (ended) return matchChunk(decoder.end());
+      await nextProgress(revision, signal);
+      continue;
+    }
+    for await (const chunk of createReadStream(file, { start: offset, end: bytes - 1, signal })) {
+      signal.throwIfAborted();
+      offset += chunk.length;
+      const match = matchChunk(decoder.write(chunk));
+      if (match) return match;
+    }
+    if (offset < bytes) throw new Error("Terminal log ended before its recorded length");
   }
 }
 
