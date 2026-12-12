@@ -1,4 +1,4 @@
-import { encodeProjectText, type ProjectText } from "./text";
+import { decodeProjectText, encodeProjectText, type ProjectText } from "./text";
 
 type Change = { start: number; end: number; from: number; to: number };
 const tooLarge = () => new RangeError("Restore diff exceeds preview limits");
@@ -94,8 +94,7 @@ export function planRestoreHunks(current: string, baseline: string) {
 }
 
 function planLines(before: string[], after: string[], source = before,
-  replacement = (span: Change) => after.slice(span.from, span.to).join("")) {
-  const spans = changes(before, after);
+  replacement = (span: Change) => after.slice(span.from, span.to).join(""), spans = changes(before, after)) {
   let remaining = 60_000;
   const hunks = spans.map(({ start, end, from, to }, id) => {
     const leading = Math.min(3, start - (spans[id - 1]?.end ?? 0));
@@ -130,6 +129,90 @@ function planLines(before: string[], after: string[], source = before,
     return result + source.slice(cursor).join("");
   }
   return { hunks, apply };
+}
+
+// Keep exact terminators when splicing attributed edits. The checkpoint
+// stores raw bytes, including mixed line endings and the original BOM.
+function exactLines(file: ProjectText) {
+  return lines(file.eol === "crlf" ? file.text.replaceAll("\n", "\r\n") : file.text);
+}
+
+/** Map an attributed change to today's file only if later edits leave its
+ * lines intact and it can still be distinguished from repeated text. */
+function locate(expected: string[], actual: string[], drift: Change[], start: number, end: number, haystacks: string[]) {
+  if (!drift.length) return start;
+  let offset = 0, left = 0, right = expected.length;
+  for (const edit of drift) {
+    if (edit.end <= start && !(start === end && edit.start === start)) {
+      offset = edit.to - edit.end;
+      left = edit.end;
+    } else if (edit.start >= end && !(start === end && edit.end === end)) {
+      right = edit.start;
+      break;
+    } else return null;
+  }
+  // A deleted range has no remaining lines to identify its insertion point.
+  // Both surviving neighbours (or the corresponding file edges) must agree.
+  const from = Math.max(left, start - 3), to = Math.min(right, end + 3);
+  if (start === end && ((start && start === from) || (end < expected.length && end === to)
+    || (!start && offset) || (end === expected.length && end + offset !== actual.length))) return null;
+  if (from === to) return null;
+  const needle = "\n" + expected.slice(from, to).join("") + (expected[to - 1].endsWith("\n") ? "" : "\0");
+  return haystacks.every(text => {
+    const at = text.indexOf(needle);
+    return at >= 0 && at === text.lastIndexOf(needle);
+  }) ? start + offset : null;
+}
+
+/** Hunk IDs always refer to the original post-edit → pre-edit diff.
+ * Rebuild that exact subset first and compare it separately with user edits.
+ * No user-supplied context or replacement text is ever applied. */
+export function planEditHunks(beforeBytes: Buffer, afterBytes: Buffer, currentBytes: Buffer, removed: number[]) {
+  const before = decodeProjectText(beforeBytes), after = decodeProjectText(afterBytes), current = decodeProjectText(currentBytes);
+  if ([before, after].some(file => file.encoding !== current.encoding || file.bom !== current.bom)) throw tooLarge();
+  const original = exactLines(before), edited = exactLines(after), actual = exactLines(current);
+  const spans = changes(edited, original);
+  if (spans.length > 100) throw tooLarge();
+  const undone = new Set(removed);
+  if (undone.size !== removed.length || removed.some(id => !spans[id])) throw tooLarge();
+  const expected: string[] = [];
+  let cursor = 0;
+  const targets = spans.map(({ start, end, from, to }, id) => {
+    for (; cursor < start; cursor++) expected.push(edited[cursor]);
+    const at = expected.length;
+    const reversed = undone.has(id);
+    const source = reversed ? original : edited;
+    for (let i = reversed ? from : start; i < (reversed ? to : end); i++) expected.push(source[i]);
+    cursor = end;
+    return { start: at, end: expected.length, replacement: reversed ? edited.slice(start, end) : original.slice(from, to) };
+  });
+  for (; cursor < edited.length; cursor++) expected.push(edited[cursor]);
+  const drift = changes(expected, actual);
+  const haystacks = drift.length ? [expected, actual].map(text => "\n" + text.join("") + "\0") : [];
+  const projected: Change[] = [], ids: number[] = [];
+  const output: string[] = [];
+  cursor = 0;
+  for (const [id, target] of targets.entries()) {
+    const start = locate(expected, actual, drift, target.start, target.end, haystacks);
+    if (start === null) continue;
+    const end = start + target.end - target.start;
+    // Restoring a former last line without its own terminator must not join
+    // it to a line someone appended after the edit.
+    if (end < actual.length && target.replacement.length && !target.replacement.at(-1)!.endsWith("\n")) continue;
+    if (start < cursor || end > actual.length || actual.slice(start, end).join("") !== expected.slice(target.start, target.end).join("")) throw tooLarge();
+    for (; cursor < start; cursor++) output.push(actual[cursor]);
+    const from = output.length;
+    for (const line of target.replacement) output.push(line);
+    projected.push({ start, end, from, to: output.length });
+    ids.push(id);
+    cursor = end;
+  }
+  const plan = planLines(actual, output, actual, undefined, projected);
+  return {
+    clean: !drift.length, count: spans.length,
+    hunks: plan.hunks.map(({ diff }, index) => ({ id: ids[index], diff, undone: undone.has(ids[index]) })),
+    apply: (picked: number[]) => encodeProjectText({ ...current, eol: "mixed", text: plan.apply(picked.map(id => ids.indexOf(id))) }),
+  };
 }
 
 function normalized(line: string) {

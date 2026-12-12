@@ -6,6 +6,7 @@ import { t } from "@/lib/locale";
 import { ApiError } from "@/lib/server/api-error";
 import { decodeProjectText } from "./text";
 import { parseFileXml } from "./xml";
+import { xlsxDisplay } from "./xlsx-format";
 
 const maxInputBytes = 8 * 1024 * 1024;
 const maxPartBytes = 2 * 1024 * 1024;
@@ -29,7 +30,7 @@ export const tableRange = z.strictObject({
 type TableRange = z.infer<typeof tableRange>;
 type Format = "csv" | "xlsx";
 type Cell = { address: string; type: "string" | "number" | "boolean" | "date" | "error" | "blank"; value: string | number | boolean | null;
-  formula?: string | null; cached?: boolean; truncated?: true };
+  display?: string | null; formula?: string | null; cached?: boolean; truncated?: true };
 type SheetRead = { sheets: string[]; sheet: string | null; cells: Cell[]; merged: string[] };
 
 export function tableFormat(filename: string, requested: boolean): Format | undefined {
@@ -180,6 +181,33 @@ function richText(node: Element) {
   return text ? text.textContent ?? "" : children(node, "r").map(run => child(run, "t")?.textContent ?? "").join("");
 }
 
+function styleIndex(value: string | null) {
+  return value === null ? 0 : /^\d{1,9}$/.test(value) ? Number(value) : -1;
+}
+
+function numberFormats(styles: Element) {
+  const custom = new Map<number, string>();
+  const formats = child(styles, "numFmts");
+  for (const element of formats ? children(formats, "numFmt") : []) {
+    const id = styleIndex(element.getAttribute("numFmtId"));
+    if (id > 0) custom.set(id, custom.has(id) ? "" : element.getAttribute("formatCode") ?? "");
+  }
+  const cell = child(styles, "cellXfs");
+  const base = child(styles, "cellStyleXfs");
+  const defaults = base ? children(base, "xf") : [];
+  const ids = (cell ? children(cell, "xf") : []).map(xf => {
+    const inherited = xf.getAttribute("xfId");
+    const format = xf.getAttribute("numFmtId");
+    const apply = xf.getAttribute("applyNumberFormat");
+    if (apply === "0" || apply === "false" || (format === null && inherited !== null)) {
+      const parent = defaults[styleIndex(inherited)];
+      return parent ? styleIndex(parent.getAttribute("numFmtId")) : inherited === null ? 0 : -1;
+    }
+    return styleIndex(format);
+  });
+  return (index: number, value: number | string, date1904: boolean) => xlsxDisplay(value, ids[index] ?? -1, custom, date1904);
+}
+
 function xlsxCell(entry: Element, name: string, strings: string[]): Cell {
   const type = entry.getAttribute("t");
   const stored = child(entry, "v")?.textContent;
@@ -222,7 +250,17 @@ async function xlsxSelection(bytes: Buffer, range: TableRange, signal?: AbortSig
   if (!selected) throw new ApiError({ code: "VALIDATION_ERROR", message: t("server.localContent.invalidTableRange"), details: { sheets: sheets.map(sheet => sheet.name) } });
   const worksheet = await workbookXml(zip, selected.filename, "worksheet", signal);
   const table = child(worksheet, "sheetData");
-  const selectedCells: { entry: Element; ref: string }[] = [];
+  const columnStyles = new Map<number, string>();
+  for (const group of children(worksheet, "cols")) {
+    for (const col of children(group, "col")) {
+      const style = col.getAttribute("style");
+      if (style === null) continue;
+      const from = Math.max(range.startColumn, styleIndex(col.getAttribute("min")));
+      const to = Math.min(range.startColumn + range.columnCount - 1, styleIndex(col.getAttribute("max")));
+      for (let i = from; i <= to; i++) columnStyles.set(i, style);
+    }
+  }
+  const selectedCells: { entry: Element; ref: string; style: number }[] = [];
   let previousRow = 0;
   for (const row of table ? children(table, "row") : []) {
     signal?.throwIfAborted();
@@ -232,18 +270,34 @@ async function xlsxSelection(bytes: Buffer, range: TableRange, signal?: AbortSig
     const rowNumber = number === null ? firstRef ? coordinates(firstRef).row : previousRow + 1 : coordinates(`A${number}`).row;
     previousRow = rowNumber;
     if (rowNumber < range.startRow || rowNumber >= range.startRow + range.rowCount) continue;
+    const rowStyle = ["1", "true"].includes(row.getAttribute("customFormat") ?? "") ? row.getAttribute("s") : null;
     let previousColumn = 0;
     for (const entry of rowCells) {
       const ref = entry.getAttribute("r") ?? address(rowNumber, previousColumn + 1);
       const { row, column } = coordinates(ref);
       if (row !== rowNumber) throw invalidTable();
       previousColumn = column;
-      if (column >= range.startColumn && column < range.startColumn + range.columnCount) selectedCells.push({ entry, ref });
+      if (column >= range.startColumn && column < range.startColumn + range.columnCount) {
+        const style = styleIndex(entry.getAttribute("s") ?? rowStyle ?? columnStyles.get(column) ?? null);
+        selectedCells.push({ entry, ref, style });
+      }
     }
   }
   if (selectedCells.length > range.rowCount * range.columnCount || new Set(selectedCells.map(cell => cell.ref)).size !== selectedCells.length) throw invalidTable();
   const sharedFile = selectedCells.some(({ entry }) => entry.getAttribute("t") === "s") ? links.find("sharedStrings") : undefined;
   const strings = sharedFile ? children(await workbookXml(zip, sharedFile, "sst", signal), "si").map(richText) : [];
+  const cells = selectedCells.map(({ entry, ref }) => xlsxCell(entry, ref, strings));
+  if (cells.some(cell => cell.type === "number" || cell.type === "date")) {
+    const styleFile = links.find("styles");
+    const display = styleFile ? numberFormats(await workbookXml(zip, styleFile, "styleSheet", signal)) : undefined;
+    const date1904 = ["1", "true"].includes(child(workbook, "workbookPr")?.getAttribute("date1904") ?? "");
+    for (const [index, cell] of cells.entries()) {
+      if (typeof cell.value !== "number" && !(typeof cell.value === "string" && cell.type === "date")) continue;
+      const style = selectedCells[index].style;
+      const text = display ? display(style, cell.value, date1904) : style === 0 ? undefined : null;
+      if (text !== undefined) cell.display = text;
+    }
+  }
   const mergedXml = child(worksheet, "mergeCells");
   const merged = (mergedXml ? children(mergedXml, "mergeCell") : []).flatMap(entry => {
     const ref = entry.getAttribute("ref");
@@ -253,14 +307,17 @@ async function xlsxSelection(bytes: Buffer, range: TableRange, signal?: AbortSig
     const first = coordinates(left), last = coordinates(right);
     return first.row < range.startRow + range.rowCount && last.row >= range.startRow && first.column < range.startColumn + range.columnCount && last.column >= range.startColumn ? [ref] : [];
   });
-  return { sheets: sheets.map(sheet => sheet.name), sheet: selected.name, cells: selectedCells.map(({ entry, ref }) => xlsxCell(entry, ref, strings)), merged };
+  return { sheets: sheets.map(sheet => sheet.name), sheet: selected.name, cells, merged };
 }
 
 function previewCell(cell: Cell): Cell {
   const truncate = (text: string) => text.slice(0, /[\uDC00-\uDFFF]/.test(text.charAt(maxCellLength)) ? maxCellLength - 1 : maxCellLength);
   const value = typeof cell.value === "string" ? truncate(cell.value) : cell.value;
+  const display = typeof cell.display === "string" ? truncate(cell.display) : cell.display;
   const formula = typeof cell.formula === "string" ? truncate(cell.formula) : cell.formula;
-  return value !== cell.value || formula !== cell.formula ? { ...cell, value, ...(formula !== undefined ? { formula } : {}), truncated: true } : cell;
+  return value !== cell.value || formula !== cell.formula || display !== cell.display
+    ? { ...cell, value, ...(display !== undefined ? { display } : {}), ...(formula !== undefined ? { formula } : {}), truncated: true }
+    : cell;
 }
 
 export async function readTable(bytes: Buffer, format: Format, range: TableRange, signal?: AbortSignal) {
@@ -270,7 +327,7 @@ export async function readTable(bytes: Buffer, format: Format, range: TableRange
     const { cells, merged, ...sheet } = format === "csv" ? csvSelection(bytes, range, signal) : await xlsxSelection(bytes, range, signal);
     signal?.throwIfAborted();
     const preview: Cell[] = [];
-    let used = 0;
+    let used = 1; // Opening bracket. Each cell below includes a comma or closing bracket.
     for (const cell of cells) {
       const item = previewCell(cell);
       used += Buffer.byteLength(JSON.stringify(item)) + 1;

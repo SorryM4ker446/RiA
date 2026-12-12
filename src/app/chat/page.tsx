@@ -84,8 +84,15 @@ export default function ChatPage() {
                     <AlertDescription>
                       {/* Translated where it is shown, so an application message follows a language switch. */}
                       <p>{localizeMessage(effectiveError)}</p>
+                      {chat.retryChatOnly ? <p className="mt-1">{t("chat.context.chatOnlyHint")}</p> : null}
                     </AlertDescription>
                     <div className="mt-2 flex flex-wrap gap-2">
+                      {chat.openProjectRules ? (
+                        <Button size="sm" variant="outline" type="button" onClick={chat.openProjectRules}>{t("chat.context.openRules")}</Button>
+                      ) : null}
+                      {chat.retryChatOnly ? (
+                        <Button size="sm" type="button" onClick={chat.retryChatOnly}>{t("chat.context.chatOnly")}</Button>
+                      ) : null}
                       {errorFix ? (
                         <Button size="sm" type="button" onClick={() => openSettings(errorFix === "apiKeys" ? "services" : "models")}>
                           {t(errorFix === "apiKeys" ? "chatPage.openApiKeys" : "chatPage.openModels")}

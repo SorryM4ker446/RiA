@@ -47,6 +47,12 @@ export async function parseChatRequest(raw: unknown) {
   const reasoning = thinking ?? settings.thinking;
   const latestUserMessage = getLatestUserMessage(messages);
   const isApprovalResume = isToolApprovalContinuation(messages);
+  if (body.chatOnly) {
+    if (!latestUserMessage || latestUserMessage.notice || latestUserMessage.resumeRunId || latestUserMessage.invocation || isApprovalResume) {
+      throw new ApiError({ code: "VALIDATION_ERROR", message: t("server.chat.invalidParts") });
+    }
+    delete latestUserMessage.workspaceReferences;
+  }
   if (latestUserMessage?.id && existing && (isApprovalResume || body.trigger === "regenerate-message")) {
     const chatId = existing.id;
     const messageId = isApprovalResume ? messages.at(-1)!.id : latestUserMessage.id;

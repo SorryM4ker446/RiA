@@ -69,15 +69,18 @@ async function storedEdits(page: Page, chatId: string) {
     .filter(tool => tool.toolName === "editProjectFile");
 }
 
-async function proposeBatch(page: Page, app: App) {
-  for (const file of ["source.txt", "test.txt", "unrelated.txt"]) writeFileSync(join(app.folder, file), "before\n");
+async function proposeBatch(page: Page, app: App, managed = false) {
+  if (managed) {
+    writeFileSync(join(app.folder, "source.ts"), "const sum=1;\n");
+    writeFileSync(join(app.folder, "test.txt"), "left=1\nright=1\n");
+  } else for (const file of ["source.txt", "test.txt", "unrelated.txt"]) writeFileSync(join(app.folder, file), "before\n");
   await openWorkspace(page, app.origin);
   await configureOfflineModels(page, { chat: "anthropic/claude-opus-4.6" });
   const grant = (await browserApi(page, "/api/directory-grants", "POST", { path: app.folder })).body.data;
   const chat = (await browserApi(page, "/api/conversations", "POST", { title: "审阅相关文件" })).body.data;
   expect((await browserApi(page, `/api/conversations/${chat.id}`, "PATCH", { workspaceGrantId: grant.id })).status).toBe(200);
   await page.goto(`${app.origin}/chat?conversationId=${chat.id}`);
-  await page.getByPlaceholder(/输入你的问题/).fill(`OFFLINE_REVIEW_WORKSPACE_WRITES GRANT_ID=${grant.id}`);
+  await page.getByPlaceholder(/输入你的问题/).fill(`OFFLINE_REVIEW_WORKSPACE_WRITES ${managed ? "MANAGED_FORMAT_PATCH" : ""} GRANT_ID=${grant.id}`);
   await page.getByRole("button", { name: "发送", exact: true }).click();
   const card = page.getByRole("region", { name: "操作审批", exact: true });
   const diff = card.getByLabel("待批准的文件修改", { exact: true });
@@ -93,6 +96,23 @@ async function undoOneFile(page: Page, chatId: string, path: string) {
   expect(response.status()).toBe(200);
   expect((await response.json()).data.files).toEqual([expect.objectContaining({ path, status: "undone" })]);
 }
+
+test("managed formatting and contextual patching use the same approval and survive a restart", async ({ page, app }) => {
+  const { card, diff } = await proposeBatch(page, app, true);
+  await expect(diff).toContainText("const sum = 1;");
+  await expect(diff).toContainText("right=2");
+  expect(readFileSync(join(app.folder, "source.ts"), "utf8")).toBe("const sum=1;\n");
+  expect(readFileSync(join(app.folder, "test.txt"), "utf8")).toBe("left=1\nright=1\n");
+  await app.restart();
+  await page.reload();
+  await expect(diff).toContainText("right=2");
+  await trackChatStreams(page);
+  await card.getByRole("button", { name: "批准", exact: true }).click();
+  await waitForChatStream(page);
+  await expect(page.getByText("已核对两个文件的写入。", { exact: true })).toBeVisible();
+  expect(readFileSync(join(app.folder, "source.ts"), "utf8")).toBe("const sum = 1;\n");
+  expect(readFileSync(join(app.folder, "test.txt"), "utf8")).toBe("left=1\nright=2\n");
+});
 
 test("a multi-file preview survives restart and its two writes can be reviewed and undone", async ({ page, app }, testInfo) => {
   const errors: string[] = [];
@@ -201,6 +221,32 @@ test("workspace PDF, SVG and CSV evidence reaches the model and remains previewa
   await expect.poll(async () => pdf.evaluate(node => (node as HTMLImageElement).naturalWidth)).toBe(1250);
   await page.screenshot({ path: testInfo.outputPath("workspace-pdf-preview.png") });
   expect(errors).toEqual([]);
+});
+
+test("selected edit hunks preserve manual saves and can be reapplied after reload", async ({ page, app }) => {
+  const { card } = await propose(page, app);
+  await card.getByRole("button", { name: "批准", exact: true }).click();
+  await waitForChatStream(page);
+  const open = page.getByRole("button", { name: "按块撤销或重做 README.md", exact: true });
+  const dialog = page.getByRole("alertdialog", { name: "按块撤销或重做" });
+  const apply = dialog.getByRole("button", { name: "应用选中的 1 个变更块" });
+  const file = join(app.folder, "README.md");
+  const manual = readFileSync(file, "utf8") + "手动保留。\n";
+  await open.click();
+  await dialog.getByText("撤销第 1 块").click();
+  writeFileSync(file, manual);
+  await apply.click();
+  await dialog.getByRole("button", { name: "重新预览" }).click();
+  await dialog.getByText("撤销第 1 块").click();
+  await apply.click();
+  await expect(dialog.getByRole("status")).toHaveText("已恢复选中的差异块。");
+  expect(readFileSync(file, "utf8")).toBe(manual.replace("# 新标题", "# 旧标题"));
+  await page.reload();
+  await open.click();
+  await dialog.getByText("重做第 1 块").click();
+  await apply.click();
+  await expect(dialog.getByRole("status")).toHaveText("已恢复选中的差异块。");
+  expect(readFileSync(file, "utf8")).toBe(manual);
 });
 
 test("a checkpoint saved just before interruption can be undone from the execution record", async ({ page, app }) => {

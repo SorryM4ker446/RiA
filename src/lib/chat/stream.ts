@@ -42,7 +42,7 @@ import type { ConversationImageScope } from "@/lib/media/conversation-images";
 import { EMPTY_SUMMARY_STATE, foldIntoState, recordedFacts, toolCallsIn, type SummaryState } from "./compaction-state";
 import { restoredContext } from "./compaction-restore";
 import { conversationWorkspace, requireConversationWorkspace } from "@/lib/local-files/workspace";
-import type { ProjectInstructions } from "@/lib/local-files/project-instructions";
+import { instructionReadLimit, type ProjectInstructions } from "@/lib/local-files/project-instructions";
 import { externalToolIdPattern } from "@/lib/extensions/schema";
 import { contextCalibration, conversationCalibration, recordContextCalibration } from "@/lib/models/context-calibration";
 import { compactAfterTurn } from "./compaction";
@@ -127,7 +127,7 @@ async function costOfTurn(params: { usage: unknown; providerMetadata: unknown; m
   }
 }
 
-type ChatAnswer = { input: ChatRequest; conversation: ChatPersistence; systemPrompt: string; modelMessages: ModelMessage[]; toolsEnabled: boolean; signal: AbortSignal; unavailableTools?: string[]; runId?: string | null; usesMemory?: boolean; compactionAllowance?: CompactionAllowance; chosenTool?: string | null;
+type ChatAnswer = { projectGrantId?: string; input: ChatRequest; conversation: ChatPersistence; systemPrompt: string; modelMessages: ModelMessage[]; toolsEnabled: boolean; signal: AbortSignal; unavailableTools?: string[]; runId?: string | null; usesMemory?: boolean; compactionAllowance?: CompactionAllowance; chosenTool?: string | null;
   /** The part of the system prompt listing skills, which the usage view counts separately. */
   skillsPrompt?: string;
   projectInstructions: ProjectInstructions;
@@ -394,12 +394,15 @@ async function openChatAnswer(params: ChatAnswer) {
     },
   } });
   try {
-    if (projectInstructions?.status === "too-large") {
-      throw new ApiError({ code: "PAYLOAD_TOO_LARGE", message: t("chat.context.projectInstructionsExceedReadLimit") });
-    }
-    const initialMessages = projectPrompt && input.isApprovalResume ? await projectStep(modelMessages) : projectReasoning(modelMessages, activeRef);
+    if (projectInstructions?.status === "too-large") throw instructionReadLimit("AGENTS.md", projectInstructions.bytes);
+    const initialMessages = projectPrompt || input.latestUserMessage?.workspaceReferences?.length || input.isApprovalResume
+      ? await projectStep(modelMessages) : projectReasoning(modelMessages, activeRef);
     await stepContext.prepare(initialMessages);
     signal.throwIfAborted();
+    if (conversation.commitSubmission) {
+      await conversation.commitSubmission();
+      delete conversation.commitSubmission;
+    }
     if (input.isApprovalResume && conversation.approvalDeferred) {
       const approvedFiles: string[] = [];
       for (const part of messages.at(-1)!.parts) {
@@ -439,6 +442,16 @@ async function openChatAnswer(params: ChatAnswer) {
       runIds = [...new Set([...previous, ...(runId ? [runId] : [])])];
     }
   } catch (error) {
+    if (error instanceof ApiError) {
+      const details = { ...(typeof error.details === "object" ? error.details : {}), projectGrantId: params.projectGrantId };
+      if ((details as { projectLimit?: string }).projectLimit) error.details = details;
+      if (input.isApprovalResume && (details as { projectLimit?: string })?.projectLimit) error.details = { ...details, approvalRetained: true };
+      else if (conversation.commitSubmission && input.latestUserMessage) {
+        error.details = { ...details, unsavedMessageId: input.latestUserMessage.id,
+          ...(!body.chatOnly && !input.latestUserMessage.invocation &&
+            (details as { projectLimit?: string })?.projectLimit ? { canChatOnly: true } : {}) };
+      }
+    }
     await closeRun({ finishReason: "error", generationFailed: true, aborted: signal.aborted }, null,
       error instanceof ApiError && error.code === "CONTEXT_LIMIT" ? "context-limit" : "preflight-error");
     throw error;

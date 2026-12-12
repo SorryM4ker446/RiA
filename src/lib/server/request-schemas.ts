@@ -109,6 +109,7 @@ export const chatRequestSchema = z.strictObject({
   mode: z.literal("chat").optional(),
   // Accepted for older clients; tool availability no longer depends on this flag.
   manualToolsOnly: z.boolean().optional(),
+  chatOnly: z.boolean().optional(),
   trigger: z.enum(["submit-message", "regenerate-message"]).optional(),
   messages: z.array(messageSchema).min(1).max(1000),
 }).superRefine((body, ctx) => {
@@ -117,6 +118,7 @@ export const chatRequestSchema = z.strictObject({
   if (new Set(body.messages.map((message) => message.id)).size !== body.messages.length) fail("Message identifiers must be unique");
   if (!body.messages.some((message) => message.role === "user")) fail("A user message is required");
   const last = body.messages.at(-1);
+  if (body.chatOnly && (last?.role !== "user" || body.trigger === "regenerate-message")) fail("Chat only requires a new user message");
   if (last?.role !== "user" && !(last?.role === "assistant" && last.parts.some((part) => "state" in part && part.state === "approval-responded"))) fail("The last message must be a user message or an approval response");
   if (last?.role === "assistant" && !(body.chatId || body.conversationId || body.id)) fail("Approval continuation requires an existing conversation");
   if (last?.role === "assistant" && body.trigger === "regenerate-message") fail("Regeneration cannot resume a tool approval");

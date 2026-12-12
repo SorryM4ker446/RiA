@@ -83,7 +83,7 @@ function getToolItemsFromResponseMessage(message: UIMessage): PersistedAssistant
  * the same transaction, and the save is refused when another reader gave any
  * of them first.
  */
-export async function prepareChatPersistence(input: ChatRequest, options: { deferApproval?: boolean; deliverSubagents?: string[] } = {}) {
+export async function prepareChatPersistence(input: ChatRequest, options: { deferApproval?: boolean; deferSubmission?: boolean; deliverSubagents?: string[] } = {}) {
   const { body, messages, latestUserMessage, isApprovalResume, requestedChatId } = input;
   const titleSeed = latestUserMessage?.text || "New Chat";
   const chat = await getOrCreateChat({
@@ -95,6 +95,7 @@ export async function prepareChatPersistence(input: ChatRequest, options: { defe
   const scheduledApproval = isApprovalResume && await approvalIsScheduled(chat.id, messages.at(-1)!.id);
   if (isApprovalResume && !options.deferApproval) previousRunIds = await claimChatApproval(chat.id, messages.at(-1)!);
 
+  let commitSubmission: (() => Promise<unknown>) | undefined;
   if (latestUserMessage && !isApprovalResume) {
     const userContent =
       latestUserMessage.files.length > 0 || latestUserMessage.invocation || latestUserMessage.notice || latestUserMessage.resumeRunId || latestUserMessage.workspaceReferences?.length
@@ -109,7 +110,7 @@ export async function prepareChatPersistence(input: ChatRequest, options: { defe
         })
         : latestUserMessage.text;
 
-    await saveChatMessage({
+    const save = () => saveChatMessage({
       chatId: chat.id,
       role: "user",
       content: userContent,
@@ -117,6 +118,8 @@ export async function prepareChatPersistence(input: ChatRequest, options: { defe
       clientMessageId: latestUserMessage.id,
       ...(options.deliverSubagents?.length ? { alongside: (client: Prisma.TransactionClient) => deliverSubagentReports(client, options.deliverSubagents!) } : {}),
     });
+    if (options.deferSubmission) commitSubmission = save;
+    else await save();
   }
 
   // Keep existing replies until a complete replacement has been generated.
@@ -125,7 +128,7 @@ export async function prepareChatPersistence(input: ChatRequest, options: { defe
     ? await getRegenerationSnapshot(chat.id, latestUserMessage.id)
     : null;
 
-  return { chat, regenerationSnapshot, previousRunIds, ...(scheduledApproval ? { scheduledApproval: true } : {}), ...(isApprovalResume && options.deferApproval ? { approvalDeferred: true } : {}) };
+  return { chat, regenerationSnapshot, previousRunIds, ...(commitSubmission ? { commitSubmission } : {}), ...(scheduledApproval ? { scheduledApproval: true } : {}), ...(isApprovalResume && options.deferApproval ? { approvalDeferred: true } : {}) };
 }
 export type ChatPersistence = Omit<Awaited<ReturnType<typeof prepareChatPersistence>>, "previousRunIds"> & { previousRunIds?: string[] };
 export async function claimChatApproval(chatId: string, message: UIMessage) {

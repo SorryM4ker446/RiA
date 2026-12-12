@@ -44,6 +44,86 @@ const edit = (path: string, before = "before\n", after = "after\n") => ({
   path, expectedHash: contentHash(Buffer.from(before)), edits: [{ oldText: before, newText: after }],
 });
 
+test("a contextual edit and managed formatting form a single reversible change without losing BOM or CRLF", async () => {
+  const ws = await fixture();
+  const { bindProjectEdit, applyProjectEdit } = await import("@/lib/project-files/service");
+  const name = "app.ts", target = ws.file(name);
+  const before = Buffer.from("\uFEFFconst a=1;\r\nconst b=1;\r\n", "utf16le");
+  await writeFile(target, before);
+  const request = { grantId: ws.grant.id, path: name, expectedHash: contentHash(before) };
+  const patch = await bindProjectEdit({ ...request, edits: [
+    { contextBefore: "const b=", oldText: "1", newText: "2", contextAfter: ";\n" },
+    { contextAfter: "const a=", oldText: "", newText: "// totals\n" },
+  ] });
+  const saved = await applyProjectEdit(patch, undefined, ws);
+  const next = { ...request, expectedHash: saved.hash, format: "typescript" };
+  const preview = await bindProjectEdit({ ...next });
+  assert.match(preview.binding.diff, /\+const b = 2;/);
+  const formatted = await applyProjectEdit(JSON.parse(JSON.stringify(preview)), undefined, ws);
+  const expected = Buffer.from("\uFEFF// totals\r\nconst a = 1;\r\nconst b = 2;\r\n", "utf16le");
+  assert.deepEqual(await readFile(target), expected);
+  assert.equal(formatted.recovery, "tracked");
+  await assert.rejects(bindProjectEdit({ ...next, expectedHash: formatted.hash }), { code: "VALIDATION_ERROR" });
+  assert.equal((await applyUndo(ws.chatId, [ws.runId]))[0]?.status, "undone");
+  assert.deepEqual(await readFile(target), before);
+  assert.equal((await applyRedo(ws.chatId, [ws.runId]))[0]?.status, "redone");
+  assert.deepEqual(await readFile(target), expected);
+});
+
+test("context patches bind unchanged neighbors and reject ambiguous, overlapping or unanchored edits", async () => {
+  const { applyEdits } = await import("@/lib/project-files/edits");
+  const { editProjectFileInputSchema } = await import("@/lib/project-files/service");
+  const source = { path: "doc", readTool: "readProjectFile" as const };
+  const insert = { oldText: "", newText: "B", contextBefore: "A", contextAfter: "C" };
+  assert.equal(applyEdits("AC", [insert], source).text, "ABC");
+  assert.equal(applyEdits("AC", [{ ...insert, contextBefore: "AC", contextAfter: undefined }], source).text, "ACB");
+  assert.throws(() => applyEdits("ACAC", [insert], source), { code: "VALIDATION_ERROR",
+    details: { ...source, reason: "multiple-matches", ranges: [{ startLine: 1, lineCount: 1 }] } });
+  assert.throws(() => applyEdits("AD", [insert], source), { code: "VALIDATION_ERROR",
+    details: { ...source, reason: "text-not-found", ranges: [] } });
+  assert.throws(() => applyEdits("AC", [insert, insert], source), { code: "VALIDATION_ERROR",
+    details: { ...source, reason: "overlapping-edits", ranges: [{ startLine: 1, lineCount: 1 }] } });
+  assert.throws(() => applyEdits("AC", [insert, { oldText: "AC", newText: "D" }], source), { code: "VALIDATION_ERROR",
+    details: { ...source, reason: "overlapping-edits", ranges: [{ startLine: 1, lineCount: 1 }] } });
+  for (const edits of [[{ oldText: "", newText: "B" }], [{ ...insert, replaceAll: true }]]) {
+    assert.equal(editProjectFileInputSchema.safeParse({ grantId: "g", path: "doc", edits }).success, false);
+  }
+});
+
+test("format previews fail closed on stale, mixed, invalid or unsupported input and require recovery", async () => {
+  const ws = await fixture();
+  const { bindProjectEdit, applyProjectEdit } = await import("@/lib/project-files/service");
+  const name = "main.js", file = ws.file(name), text = "const a=42;\n";
+  const input = { grantId: ws.grant.id, path: name, format: "typescript", expectedHash: contentHash(Buffer.from(text)) };
+  await writeFile(file, text);
+  await assert.rejects(bindProjectEdit({ ...input, content: "other" }));
+  const bound = await bindProjectEdit({ ...input });
+  await assert.rejects(applyProjectEdit(bound), { code: "SERVICE_UNAVAILABLE" });
+  assert.equal(await readFile(file, "utf8"), text);
+  await writeFile(file, "user save");
+  await assert.rejects(applyProjectEdit(bound, undefined, ws), { code: "CONFLICT" });
+  assert.equal(await readFile(file, "utf8"), "user save");
+  for (const [path, content] of [["file.md", text], [name, "const a = ;"], [name, "const a=1;\nconst b=2;\r\n"]]) {
+    await writeFile(ws.file(path), content);
+    await assert.rejects(bindProjectEdit({ ...input, path, expectedHash: contentHash(Buffer.from(content)) }), { code: "VALIDATION_ERROR" });
+    assert.equal(await readFile(ws.file(path), "utf8"), content);
+  }
+});
+
+test("batch edits support separate contextual and formatting requests under one preview", async () => {
+  const ws = await fixture();
+  const before = "const n=1;\n";
+  for (const name of ["a.ts", "b.ts"]) await writeFile(ws.file(name), before);
+  const expectedHash = contentHash(Buffer.from(before));
+  const request = await bindBatchEdit({ grantId: ws.grant.id, changes: [
+    { path: "a.ts", expectedHash, format: "typescript" },
+    { path: "b.ts", expectedHash, edits: [{ oldText: "1", contextBefore: "n=", newText: "3" }] },
+  ] });
+  assert.equal((await applyBatchEdit(request, ws)).status, "done");
+  assert.equal(await readFile(ws.file("a.ts"), "utf8"), "const n = 1;\n");
+  assert.equal(await readFile(ws.file("b.ts"), "utf8"), "const n=3;\n");
+});
+
 test("Git review uses separate HEAD, index and worktree evidence without changing the index", async () => {
   const ws = await fixture();
   const git = (args: string[], input?: string) => execFileSync("git", ["-C", ws.root, ...args], {

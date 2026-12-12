@@ -1,11 +1,11 @@
 import type { ModelMessage, UIMessage } from "ai";
 import { assertInputFits, estimateContextTokens, estimateTextTokens, MIN_CALIBRATION, type ContextBudget } from "@/lib/models/context-budget";
-import { t } from "@/lib/locale";
+import { t, tf } from "@/lib/locale";
 import { ApiError } from "@/lib/server/api-error";
 import { REQUEST_CONTEXT_HEADER, type ContextReport } from "./context-report";
 import { historicalToolText, historyTextExcerpt, shownExcerptCharacters, summaryRecordCharacters, TOOL_HISTORY_CHARACTERS } from "./tool-history";
 import { projectInstructionReadReference, readEvidence, readEvidenceReference } from "./tool-read-evidence";
-import { stepImageStats } from "./step-images";
+import { scopedRulePath, stepImageStats } from "./step-images";
 import type { RestoredContextSnapshot } from "./compaction-state";
 import type { ProjectInstructionFile } from "@/lib/local-files/project-instructions";
 import type { RestartEvidence } from "./restart-evidence";
@@ -184,7 +184,15 @@ export function createStepContext(params: {
   let unscaledEstimate = 0, observedRatio: number | null = null;
   const estimate = (messages: ModelMessage[]) => estimateContextTokens(input(messages), report.usageCalibration);
   const projectInstructions = params.sizes?.projectInstructions ?? "";
-  const projectContextLimit = () => new ApiError({ code: "CONTEXT_LIMIT", message: t("chat.context.projectInstructionsDoNotFit") });
+  let scopedRules: string[] = [];
+  let scopedPath: string | undefined;
+  function projectContextLimit(used: number) {
+    const path = scopedPath ?? "AGENTS.md", limit = budget.inputTokens;
+    const message = (locale: "zh-CN" | "en-US") => t("chat.context.projectInstructionsDoNotFit", locale) + " " +
+      tf("chat.context.instructionBudget", { path, used, limit }, locale);
+    return new ApiError({ code: "CONTEXT_LIMIT", message: message("zh-CN"), messageEn: message("en-US"),
+      details: { projectLimit: "budget", path, used, limit, fix: "models" } });
+  }
   // Provider-reported input of the last prepared step. While nothing has been
   // folded since, the next step is that prompt plus appended messages, so it is
   // measured as the reported count plus an estimate of the appended part only.
@@ -314,6 +322,7 @@ export function createStepContext(params: {
     prepared.forEach((message, index) => {
       if (typeof message.content === "string") { parts[index === 0 && state ? "summary" : "messages"] += size(message.content); return; }
       for (const part of message.content) {
+        if (part.type === "text" && scopedRules.includes(part.text)) continue;
         if (part.type === "text") parts[part.text.startsWith(REQUEST_CONTEXT_HEADER) ? "reference" : "messages"] += size(part.text);
         else if (part.type === "file" || part.type === "image") parts.messages += estimateContextTokens(part);
         else if (part.type === "tool-result" && part.output.type === "content") parts.toolResults += estimateContextTokens(part);
@@ -321,9 +330,9 @@ export function createStepContext(params: {
       }
     });
     const skills = size(params.sizes?.skills ?? ""), extensionToolSize = extensionTools ? size(extensionTools) : 0;
-    const projectTokens = size(projectInstructions);
+    const projectTokens = size(projectInstructions) + scopedRules.reduce((n, value) => n + size(value), 0);
     return { ...parts, skills, extensionTools: extensionToolSize, ...(projectTokens ? { projectInstructions: projectTokens } : {}),
-      system: Math.max(0, size(system) - skills - projectTokens), tools: Math.max(0, size(tools ?? "") - extensionToolSize) };
+      system: Math.max(0, size(system) - skills - size(projectInstructions)), tools: Math.max(0, size(tools ?? "") - extensionToolSize) };
   }
   /**
    * Fold completed work into the summary when the step reaches the trigger, or
@@ -334,7 +343,17 @@ export function createStepContext(params: {
   async function prepare(messages: ModelMessage[], options: { force?: boolean } = {}) {
     params.signal?.throwIfAborted();
     // History cannot free room already needed by the system instructions and offered tools.
-    if (projectInstructions && estimate([]) > budget.inputTokens) throw projectContextLimit();
+    const lastUser = [...messages].reverse().find(message => message.role === "user");
+    scopedPath = undefined;
+    const rules = Array.isArray(lastUser?.content) ? lastUser.content.flatMap(part => {
+      const path = scopedRulePath(part);
+      if (!path || part.type !== "text") return [];
+      scopedPath = path;
+      return [part.text];
+    }) : [];
+    if (rules.length !== scopedRules.length || rules.some((rule, i) => scopedRules[i] !== rule)) version++;
+    scopedRules = rules;
+    if (projectInstructions && estimate([]) > budget.inputTokens) throw projectContextLimit(estimate([]));
     report.checks++;
     steps++;
     lastMessages = messages;
@@ -421,7 +440,7 @@ export function createStepContext(params: {
         };
         addOlder(0, previousUser >= 0 ? previousUser : latestUser);
         // Even the previous exchange can be folded when it prevents sending the complete project instructions.
-        if (projectInstructions && previousUser >= 0 && (force || measure(prepared) > budget.inputTokens)) addOlder(previousUser, latestUser);
+        if ((projectInstructions || scopedRules.length) && previousUser >= 0 && (force || measure(prepared) > budget.inputTokens)) addOlder(previousUser, latestUser);
       }
       const blocks: number[][] = [];
       for (let index = latestUser + 1; index < messages.length; index++) {
@@ -536,7 +555,7 @@ export function createStepContext(params: {
       }
     }
     const estimatedInputTokens = measure(prepared);
-    if (projectInstructions && estimatedInputTokens > budget.inputTokens) throw projectContextLimit();
+    if ((projectInstructions || scopedRules.length) && estimatedInputTokens > budget.inputTokens) throw projectContextLimit(estimatedInputTokens);
     report.estimatedInputTokens = assertInputFits(budget, estimatedInputTokens);
     unscaledEstimate = estimateContextTokens(input(prepared));
     report.breakdown = composition(prepared);

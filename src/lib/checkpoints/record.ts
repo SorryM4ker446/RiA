@@ -17,10 +17,17 @@ export type EditRecovery = "tracked" | SnapshotFailure | "record-failed";
 export async function prepareEditCheckpoint(owner: Owner, change: { path: string; before: Buffer | null; after: Buffer | null;
   organization?: z.infer<typeof organization>; metadata?: { before: FileRecoveryMetadata | null; after: FileRecoveryMetadata | null } }) {
   const beforeHash = change.before ? sha256(change.before) : null;
+  const afterHash = change.after ? sha256(change.after) : null;
   let snapshotFailure: SnapshotFailure | null = null;
   if (change.before && beforeHash) {
     if (change.before.byteLength > CHECKPOINT_LIMITS.fileBytes) snapshotFailure = "too-large";
     else snapshotFailure = await putBlob(change.before, beforeHash).then(() => null, () => "snapshot-failed" as const);
+  }
+  // Keep the edit endpoint for three-way comparison after a manual save.
+  // Whole-file undo still works if this optional second snapshot cannot be kept.
+  if (!snapshotFailure && (!owner.source || owner.source === "external-edit") && change.before && change.after && afterHash
+      && change.before.length <= CHECKPOINT_LIMITS.hunkBytes && change.after.length <= CHECKPOINT_LIMITS.hunkBytes) {
+    await putBlob(change.after, afterHash).catch(() => console.warn("checkpoints.edit-endpoint.unavailable"));
   }
   const record = async (afterVersion?: string, beforeVersion?: string): Promise<EditRecovery> => {
     if (owner.source === "external-edit" && (!afterVersion || !beforeVersion)) return "record-failed";
@@ -33,7 +40,7 @@ export async function prepareEditCheckpoint(owner: Owner, change: { path: string
       if (owner.source === "external-organize" && (!!change.before !== !!beforeVersion || !!change.after !== !!afterVersion)) return "record-failed";
       await db.fileCheckpoint.create({ data: {
         chatId: owner.chatId, runId: owner.runId ?? null, grantId: owner.grantId, root: owner.root, path: change.path, source: owner.source ?? "edit",
-        kind: !change.before ? "created" : change.after ? "modified" : "deleted", beforeHash, afterHash: change.after ? sha256(change.after) : null,
+        kind: !change.before ? "created" : change.after ? "modified" : "deleted", beforeHash, afterHash,
         beforeBytes: change.before?.byteLength ?? null, afterBytes: change.after?.byteLength ?? null,
         fileMetadata,
         restorable: snapshotFailure === null, reason: snapshotFailure,

@@ -18,7 +18,7 @@ export const readProjectDiffTool: ToolDescriptor<z.infer<typeof projectDiffInput
 
 export const editProjectFilesTool: ToolDescriptor<z.infer<typeof batchEditInput>, ProjectChangeResult> = {
   id: "editProjectFiles", displayName: t("tools.editProjectFiles.name"), description: t("tools.editProjectFiles.description"),
-  modelDescription: "Preview and apply one related change across 2 to 8 UTF-8 or BOM-marked UTF-16 files in the current workspace, such as code and its test. Supply the same exact replacements, read hashes, and directory instructions versions as editProjectFile. All targets are checked before any write. Writes proceed in the given order and are tracked individually. After a conflict, cancel or uncertain item, inspect the results and the current file versions before proposing another edit. Never repeat a written item. The conversation approval rule applies.",
+  modelDescription: "Preview and apply one related change across 2 to 8 UTF-8 or BOM-marked UTF-16 files in the current workspace, such as code and its test. Supply the same exact replacements, context patches or format option, read hashes, and directory instructions versions as editProjectFile. All targets are checked before any write. Writes proceed in the given order and are tracked individually. After a conflict, cancel or uncertain item, inspect the results and the current file versions before proposing another edit. Never repeat a written item. The conversation approval rule applies.",
   ...approvalGate("edit"),
   modeSupport: ["chat"], surface: { category: "workspace", user: null, template: { follows: "editProjectFile" } },
   inputSchema: batchEditInput,

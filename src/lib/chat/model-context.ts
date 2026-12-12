@@ -308,7 +308,7 @@ export async function prepareModelContext(input: ChatRequest, signal?: AbortSign
     ? messages
     : stripFilePartsForTextOnlyModel(messages);
   const summary = input.requestedChatId ? await storedSummary(input.requestedChatId) : null;
-  const requestContexts = input.requestedChatId ? await sentRequestContexts(input.requestedChatId, input.conversationPolicy?.ephemeral) : undefined;
+  const requestContexts = !input.body.chatOnly && input.requestedChatId ? await sentRequestContexts(input.requestedChatId, input.conversationPolicy?.ephemeral) : undefined;
   const approvalMessage = input.isApprovalResume ? stored.messages.at(-1) : undefined;
   if (requestContexts && currentWorkspaceText && approvalMessage?.parts.some(part =>
     part.type === "tool-readExternalProjectFile" || part.type === "tool-editExternalProjectFile" || part.type === "tool-organizeExternalProjectFile")) {
@@ -322,7 +322,7 @@ export async function prepareModelContext(input: ChatRequest, signal?: AbortSign
     anchorMessageIds: anchor,
     requestContexts,
     // A model that cannot take tools cannot take a record of them either.
-    ...((input.body.mode ?? "chat") === "chat" && input.model?.supportsTools === true && (!input.assistant || input.assistant.tools.length > 0) ? { toolRecords: { reasoningModel: input.modelRef, covered: summary?.state.calls, keepPreviousToolTurn: true } } : {}),
+    ...(!input.body.chatOnly && (input.body.mode ?? "chat") === "chat" && input.model?.supportsTools === true && (!input.assistant || input.assistant.tools.length > 0) ? { toolRecords: { reasoningModel: input.modelRef, covered: summary?.state.calls, keepPreviousToolTurn: true } } : {}),
   });
   const historyAttachments = { count: 0, bytes: 0 };
   const modelMessages = await convertToModelMessages(await materializeChatAttachments(context.messages, signal, historyAttachments, !input.isApprovalResume), {

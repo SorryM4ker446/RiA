@@ -10,7 +10,13 @@ const metadata = z.discriminatedUnion("kind", [
 export type FileRecoveryMetadata = z.infer<typeof metadata>;
 export const checkpointMetadata = z.object({ before: metadata.nullable(), after: metadata.nullable() });
 // Text edits have separate version endpoints. Older checkpoints only have content hashes.
-const textVersions = z.object({ beforeVersion: z.string().min(1).nullable(), afterVersion: z.string().min(1) });
+const hash = z.string().regex(/^[a-f0-9]{64}$/);
+export const partialEdit = z.object({
+  group: hash, removed: z.array(z.number().int().min(0).max(99)).max(100),
+  version: z.string().min(1), hash, clean: z.boolean(),
+});
+const textVersions = z.object({ beforeVersion: z.string().min(1).nullable(), afterVersion: z.string().min(1),
+  partial: partialEdit.optional() });
 export const organization = z.object({ parent: z.string().min(1), moveId: z.uuid().optional(), moveSource: z.string().min(1).optional(),
   moveSourceParent: z.string().min(1).optional(), moveSourceWorkspaceId: z.string().min(1).nullable().optional(), workspaceId: z.string().min(1).nullable() });
 export const organizedVersions = checkpointMetadata.extend({

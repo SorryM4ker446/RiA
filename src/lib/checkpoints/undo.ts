@@ -1,18 +1,22 @@
-import { lstat, mkdir, realpath, stat, writeFile } from "node:fs/promises";
+import { chmod, lstat, mkdir, realpath, stat, writeFile } from "node:fs/promises";
+import { z } from "zod";
 import path from "node:path";
 import { isDeepStrictEqual } from "node:util";
 import { db } from "@/db";
 import { withFileWriteLock } from "@/lib/local-files/file-writes";
+import { requireConversationWorkspace } from "@/lib/local-files/workspace";
 import { fileVersionIdentity, isSameOrInside } from "@/lib/local-files/safe-path";
 import { ApiError } from "@/lib/server/api-error";
 import { t } from "@/lib/locale";
 import { isTurnLive } from "@/lib/chat/live-turns";
 import { terminalGrant } from "@/lib/terminal/runtime";
 import { readBoundVersion } from "@/lib/project-files/service";
+import { planEditHunks } from "@/lib/project-files/restore-hunks";
+import { LocalFileRefused } from "@/lib/local-files/limits";
 import { externalFileTarget, filePathKey, verifyExternalCheckpointPath } from "@/lib/project-files/external-target";
-import { hasBlob, readBlob, sha256 } from "./store";
+import { CHECKPOINT_LIMITS, hasBlob, putBlob, readBlob, sha256 } from "./store";
 import { commitFile, sha256OfFile, type Committed, type Expected, type Next } from "./commit";
-import { checkpointMetadata, editVersions, matchesFileRecoveryMetadata, recoveryVersion, type FileRecoveryMetadata } from "./file-metadata";
+import { checkpointMetadata, editVersions, matchesFileRecoveryMetadata, recoveryVersion, type partialEdit, type FileRecoveryMetadata } from "./file-metadata";
 
 /*
  * Undoing a turn's tool edits, and redoing them. A file the tools
@@ -35,12 +39,14 @@ export type UndoStatus = "ready" | "changed" | "not-kept" | "folder-unavailable"
  */
 export type UndoItem = { grantId: string; path: string; action: UndoAction; status: UndoStatus; reason?: string | null; pairedWith?: string; pairedGrantId?: string; undone?: boolean; redoable?: boolean;
   moveGroup?: string;
+  selectableHunks?: boolean; partial?: boolean;
   file?: { cwd: string; beforeBytes: number | null; afterBytes: number | null; external: boolean } };
 /** The files to undo; all of them when absent. */
 export type UndoSelection = { grantId: string; path: string }[] | undefined;
 
 type Row = Awaited<ReturnType<typeof rowsFor>>[number];
 type Group = { first: Row; last: Row; ids: string[]; origins: Map<string, Row>; continuous: boolean;
+  textOnly: boolean; partial?: z.infer<typeof partialEdit>;
   bindings: { root: string; parent: string; workspaceId: string | null }[]; move?: Set<Group>;
   incompleteSource?: { path: string; hash: string; parent: string; workspaceId: string | null };
   beforeMetadata?: FileRecoveryMetadata | null; afterMetadata?: FileRecoveryMetadata | null };
@@ -54,6 +60,10 @@ const rowsFor = (chatId: string, runIds: string[], undone = false) => db.fileChe
 const keyOf = (row: { grantId: string; path: string }) => `${row.grantId}\0${process.platform === "win32" ? row.path.toLowerCase() : row.path}`;
 
 const isExternal = (row: Row) => row.source === "external-edit" || row.source === "external-organize";
+const groupHash = (group: Group) => sha256(Buffer.from(JSON.stringify(group.ids)));
+const selectable = (group: Group) => group.continuous && group.textOnly && !group.move &&
+  group.first.restorable && !!group.first.beforeHash && !!group.last.afterHash &&
+  (group.first.beforeBytes ?? Infinity) <= CHECKPOINT_LIMITS.hunkBytes && (group.last.afterBytes ?? Infinity) <= CHECKPOINT_LIMITS.hunkBytes;
 
 function groups(rows: Row[], selection?: UndoSelection): Group[] {
   const chosen = selection ? new Set(selection.map(keyOf)) : null;
@@ -64,10 +74,14 @@ function groups(rows: Row[], selection?: UndoSelection): Group[] {
     const group = found.get(identity);
     const saved = checkpointMetadata.safeParse(row.fileMetadata).data;
     const versions = editVersions.safeParse(row.fileMetadata).data;
+    const textOnly = row.kind === "modified" && (row.source === "edit" || row.source === "external-edit") && !!versions;
+    const partial = versions && "partial" in versions ? versions.partial : undefined;
     const organization = versions && "organization" in versions ? versions.organization : undefined;
     const metadataReadable = row.source === "external-organize" ? !!organization : row.fileMetadata === null || !!saved || !!versions;
     if (group) {
-      group.continuous &&= metadataReadable;
+      group.continuous &&= metadataReadable && !group.partial;
+      group.textOnly &&= textOnly;
+      group.partial = partial;
       const previous = editVersions.safeParse(group.last.fileMetadata).data;
       if (previous && versions && (isExternal(row) || isExternal(group.last))) {
         group.continuous &&= previous.afterVersion === versions.beforeVersion;
@@ -81,7 +95,7 @@ function groups(rows: Row[], selection?: UndoSelection): Group[] {
       group.last = row;
       group.ids.push(row.id);
       group.origins.set(keyOf(row), row);
-    } else found.set(identity, { first: row, last: row, bindings: [], ids: [row.id], origins: new Map([[keyOf(row), row]]), continuous: metadataReadable,
+    } else found.set(identity, { first: row, last: row, bindings: [], ids: [row.id], origins: new Map([[keyOf(row), row]]), continuous: metadataReadable, textOnly, partial,
       beforeMetadata: saved?.before, afterMetadata: saved?.after });
     if (organization) {
       const current = found.get(identity)!;
@@ -98,6 +112,9 @@ function groups(rows: Row[], selection?: UndoSelection): Group[] {
         for (const member of connected) member.move = connected;
       }
     }
+  }
+  for (const group of found.values()) {
+    if (group.partial && (!group.textOnly || group.partial.group !== groupHash(group))) group.continuous = false;
   }
   // An interrupted move can leave just the creation checkpoint. Never
   // remove that copy if the source was already removed before interruption.
@@ -188,6 +205,7 @@ function readOnlyCopy(group: Group) {
 }
 
 function matchesExternalVersion(group: Group, redo: boolean, current: string | null) {
+  if (group.partial) return !redo && group.partial.clean && !!current && recoveryVersion(current) === group.partial.version;
   if (!includesExternal(group)) return true;
   const versions = editVersions.safeParse((redo ? group.first : group.last).fileMetadata).data;
   const expected = redo ? versions?.beforeVersion : versions?.afterVersion;
@@ -243,7 +261,7 @@ async function check(group: Group, roots: Map<string, string | null>): Promise<C
   if (place.readOnly && includesExternal(group) && !readOnlyCopy(group)) return { ...base, status: "failed", reason: "locked" };
   if (!matchesExternalVersion(group, false, place.version) || !await originalStillPresent(group)) return { ...base, status: "changed" };
   // Still exactly as the last change left it?
-  const asLeft = last.kind === "deleted" ? !place.exists : place.exists && await matchesFile(place.absolute, last.afterHash, group.afterMetadata);
+  const asLeft = last.kind === "deleted" ? !place.exists : place.exists && await matchesFile(place.absolute, group.partial?.hash ?? last.afterHash, group.afterMetadata);
   return { ...base, absolute: place.absolute, status: asLeft ? "ready" : "changed" };
 }
 
@@ -283,7 +301,8 @@ export async function undoStates(chatId: string, runIds: string[]): Promise<Undo
   const items: UndoItem[] = active.flatMap(group => {
     const kept = group.first.kind === "created" || (group.first.restorable && !!group.first.beforeHash);
     return [...group.origins.values()].map(row => ({ grantId: row.grantId, path: row.path, action: actionOf(group), file: fileDetails(group, row),
-      status: !group.continuous ? "changed" : kept ? "ready" : "not-kept", ...(kept ? {} : { reason: group.first.reason }) }));
+      ...(selectable(group) ? { selectableHunks: true } : {}), ...(group.partial?.removed.length ? { partial: true } : {}),
+      status: !group.continuous || group.partial?.clean === false ? "changed" : kept ? "ready" : "not-kept", ...(kept ? {} : { reason: group.first.reason }) }));
   });
   pairRenames(items, active);
   const previous: UndoItem[] = [];
@@ -336,7 +355,7 @@ type Step = { expected: Expected; expectedMetadata?: FileRecoveryMetadata | null
 // Carry both ends of an exact version link forward so that adjacent turns can
 // still be undone separately. Matching bytes alone cannot establish that link.
 type Published = { group: Group; result: Committed };
-async function recordChanges(writes: Published[], redo: boolean) {
+async function recordChanges(writes: Published[], redo: boolean, fromHunks = false) {
   await db.$transaction(async tx => {
     for (const { group, result: { publishedVersion } } of writes) {
       const endpoint = redo ? group.last : group.first;
@@ -344,15 +363,21 @@ async function recordChanges(writes: Published[], redo: boolean) {
       const restored = redo ? versions?.afterVersion : versions?.beforeVersion;
       if (restored && !publishedVersion) throw new Error("Missing restored file version");
       const changed = await tx.fileCheckpoint.updateMany({
-        where: { id: { in: group.ids }, undoneAt: redo ? { not: null } : null },
+        where: { id: { in: group.ids }, undoneAt: redo && !fromHunks ? { not: null } : null },
         data: { undoneAt: redo ? null : new Date() },
       });
       if (changed.count !== group.ids.length) throw new Error("File checkpoints changed");
+      if (group.partial) {
+        const saved = editVersions.parse(group.last.fileMetadata);
+        if ("partial" in saved) delete saved.partial;
+        await tx.fileCheckpoint.update({ where: { id: group.last.id }, data: { fileMetadata: saved } });
+      }
       if (!restored || !publishedVersion) continue;
       const linked = await tx.fileCheckpoint.findMany({
         where: { chatId: endpoint.chatId, source: { in: ["edit", "external-edit", "external-organize"] }, OR: [
           { fileMetadata: { path: "$.beforeVersion", equals: restored } },
           { fileMetadata: { path: "$.afterVersion", equals: restored } },
+          { fileMetadata: { path: "$.partial.version", equals: restored } },
         ] },
         select: { id: true, root: true, path: true, fileMetadata: true },
       });
@@ -361,6 +386,7 @@ async function recordChanges(writes: Published[], redo: boolean) {
         const saved = editVersions.parse(row.fileMetadata);
         if (saved.beforeVersion === restored) saved.beforeVersion = recoveryVersion(publishedVersion);
         if (saved.afterVersion === restored) saved.afterVersion = recoveryVersion(publishedVersion);
+        if ("partial" in saved && saved.partial?.version === restored) saved.partial.version = recoveryVersion(publishedVersion);
         await tx.fileCheckpoint.update({ where: { id: row.id }, data: { fileMetadata: saved } });
       }
     }
@@ -372,10 +398,12 @@ function stepFor(group: Group, redo: boolean): Step {
     expected: group.first.kind === "created" ? null : group.first.beforeHash,
     expectedMetadata: group.beforeMetadata,
     next: group.last.kind === "deleted" ? null : fromStore(group.last.afterHash!, group.afterMetadata),
-    keep: !!group.bindings.length,
+    // While undone, pruning is free to discard the original blob. Capture
+    // those bytes again before redo makes the edit selectable once more.
+    keep: !!group.bindings.length || selectable(group),
   };
   return {
-    expected: group.last.kind === "deleted" ? null : group.last.afterHash,
+    expected: group.last.kind === "deleted" ? null : group.partial?.hash ?? group.last.afterHash,
     expectedMetadata: group.afterMetadata,
     next: group.first.kind === "created" ? null : fromStore(group.first.beforeHash!, group.beforeMetadata),
     keep: group.last.kind !== "deleted",
@@ -413,9 +441,10 @@ async function change(items: Checked[], redo: boolean) {
             }
           }
         };
+        if (group.partial && !await readBlob(group.last.afterHash!)) return "missing-content";
         const result = await commitFile(absolute, step.expected, step.next, {
           keep: step.keep, respectReadOnly: (external || !!step.expectedMetadata) && (redo || !readOnlyCopy(group)), preserveWindowsMetadata: true,
-          fileVersion: external && current.version ? current.version : undefined,
+          fileVersion: (external || group.partial) && current.version ? current.version : undefined,
           expectedMetadata: step.expectedMetadata ?? undefined,
           ...(group.bindings.length ? { verifyBeforeClaim: verify, verifyBeforePublish: verify } : {}),
         });
@@ -512,15 +541,144 @@ export async function applyRedo(chatId: string, runIds: string[], selection?: Un
   return applyChanges(chatId, runIds, selection, true);
 }
 
+const hunkTarget = {
+  runIds: z.array(z.string().regex(/^[a-zA-Z0-9_-]{1,128}$/)).min(1).max(100),
+  grantId: z.string().min(1).max(200), path: z.string().min(1).max(4000),
+};
+export const editHunkInput = z.discriminatedUnion("action", [
+  z.strictObject({ ...hunkTarget, action: z.literal("hunk-preview") }),
+  z.strictObject({ ...hunkTarget, action: z.enum(["hunk-undo", "hunk-redo"]),
+    version: z.string().regex(/^[0-9a-f]{64}$/),
+    ids: z.array(z.number().int().min(0).max(99)).min(1).max(100).refine(ids => new Set(ids).size === ids.length) }),
+]);
+type HunkInput = z.infer<typeof editHunkInput>;
+export type EditHunkResult = {
+  status: "ready" | "applied" | "unavailable" | "unsupported" | "changed" | "not-kept" | "unverified";
+  version?: string; skipped?: number; hunks?: { id: number; diff: string; undone: boolean }[];
+};
+class ChangedEdit extends Error {}
+
+// A selection always belongs to a complete, continuous group of tool writes.
+// The original checkpoint endpoints remain intact for whole-file undo/redo.
+export async function editHunks(chatId: string, input: HunkInput, signal?: AbortSignal): Promise<EditHunkResult> {
+  const applying = input.action !== "hunk-preview";
+  if (applying) {
+    if (isTurnLive(chatId)) throw new ApiError({ code: "CONFLICT", message: t("server.conversation.stillAnswering") });
+    if (busy.has(chatId)) throw new ApiError({ code: "CONFLICT", message: t("server.undo.busy") });
+    busy.add(chatId);
+  }
+  try {
+    const find = async () => {
+      const selected = groups(await rowsFor(chatId, input.runIds), [input]);
+      if (selected.length !== 1 || !selectable(selected[0])) throw new ChangedEdit();
+      return selected[0];
+    };
+    const group = await find();
+    const { first, last, partial } = group;
+    const versions = editVersions.parse(last.fileMetadata);
+    if ("organization" in versions) return { status: "unsupported" };
+    const absolute = path.join(last.root, last.path);
+    const parent = async () => {
+      const folder = path.dirname(absolute);
+      const info = await lstat(folder, { bigint: true });
+      if (!info.isDirectory() || filePathKey(await realpath(folder)) !== filePathKey(folder)) throw new ChangedEdit();
+      return `${info.dev}:${info.ino}`;
+    };
+    const validate = async () => {
+      signal?.throwIfAborted();
+      if (applying && isTurnLive(chatId)) throw new ChangedEdit();
+      for (const row of group.origins.values()) {
+        if (!isExternal(row)) await requireConversationWorkspace(chatId, row.grantId);
+      }
+      const place = await groupPlace(group, new Map());
+      if (!place || place.readOnly || place.absolute !== absolute) throw new ChangedEdit();
+      return place;
+    };
+    const work = async (): Promise<EditHunkResult> => {
+      const { version } = await validate();
+      if (!version) throw new ChangedEdit();
+      const directory = await parent();
+      const verify = async () => {
+        const latest = await find();
+        if (!isDeepStrictEqual(latest, group) || await parent() !== directory) throw new ChangedEdit();
+        return validate();
+      };
+      const current = await readBoundVersion(absolute, version, signal, () => new ChangedEdit());
+      if (current.length > CHECKPOINT_LIMITS.hunkBytes) return { status: "unsupported" };
+      const hash = sha256(current);
+      const expected = partial?.version ?? versions.afterVersion;
+      // Allow later edits to the same file only. Replacements, including
+      // same-content replacements, must not acquire an old file's history.
+      if (expected.split(":").slice(0, 2).join(":") !== version.split(":").slice(0, 2).join(":")
+        || (hash === (partial?.hash ?? last.afterHash) && recoveryVersion(version) !== expected)) throw new ChangedEdit();
+      const before = await readBlob(first.beforeHash!);
+      const after = hash === last.afterHash ? current : await readBlob(last.afterHash!);
+      if (!before || !after) return { status: "not-kept" };
+      const removed = new Set(partial?.removed ?? []);
+      const plan = planEditHunks(before, after, current, [...removed]);
+      const chain = groupHash(group);
+      const token = sha256(Buffer.from(JSON.stringify([chain, input.grantId, input.path, directory, version, hash,
+        first.beforeHash, last.afterHash, partial, plan.hunks])));
+      if (input.action === "hunk-preview") {
+        if ((await verify()).version !== version) throw new ChangedEdit();
+        return plan.hunks.length ? { status: "ready", version: token, hunks: plan.hunks, skipped: plan.count - plan.hunks.length }
+          : { status: "unavailable" };
+      }
+      const redo = input.action === "hunk-redo";
+      if (input.version !== token || input.ids.some(id => !plan.hunks.some(h => h.id === id && h.undone === redo))) throw new ChangedEdit();
+      for (const id of input.ids) { if (redo) removed.delete(id); else removed.add(id); }
+      const next = plan.apply(input.ids);
+      if (next.length > CHECKPOINT_LIMITS.hunkBytes || next.equals(current)) return { status: "unsupported" };
+      const nextHash = sha256(next);
+      if (await putBlob(after, last.afterHash!).catch(() => null) === null || !(await readBlob(last.afterHash!))?.equals(after)) {
+        return { status: "not-kept" };
+      }
+      const result = await commitFile(absolute, hash, { hash: nextHash, write: async temporary => {
+        const mode = process.platform === "win32" ? undefined : (await stat(absolute)).mode;
+        await writeFile(temporary, next, { flag: "wx", mode: 0o600 });
+        if (mode !== undefined) await chmod(temporary, mode);
+        return true;
+      } }, { fileVersion: version, respectReadOnly: true, preserveWindowsMetadata: true, signal,
+        verifyBeforeClaim: async () => { if ((await verify()).version !== version) throw new ChangedEdit(); },
+        verifyBeforePublish: async () => { if ((await verify()).exists) throw new ChangedEdit(); } });
+      if (result.status !== "done") return { status: result.status === "changed" && result.retainedOriginal ? "unverified" : "changed" };
+      try {
+        if (!result.publishedVersion || (await verify()).version !== result.publishedVersion) throw new ChangedEdit();
+        if (plan.clean && (!removed.size || removed.size === plan.count)) {
+          if (nextHash !== (removed.size ? first.beforeHash : last.afterHash)) throw new ChangedEdit();
+          await recordChanges([{ group, result }], redo, true);
+        } else {
+          const state = { group: chain, removed: [...removed], clean: plan.clean, hash: nextHash, version: recoveryVersion(result.publishedVersion) };
+          const updated = await db.fileCheckpoint.updateMany({ where: { id: last.id, undoneAt: null, restorable: true },
+            data: { fileMetadata: { ...versions, partial: state } } });
+          if (updated.count !== 1) throw new ChangedEdit();
+        }
+      } catch {
+        return { status: await result.revert().catch(() => false) ? "not-kept" : "unverified" };
+      }
+      await result.finish();
+      noteUndo(chatId, [{ grantId: input.grantId, path: input.path, action: redo ? "redo-blocks" : "undo-blocks" }]);
+      return { status: "applied" };
+    };
+    return await (applying ? withFileWriteLock(absolute, work) : work());
+  } catch (error) {
+    signal?.throwIfAborted();
+    if (error instanceof ChangedEdit) return { status: applying ? "changed" : "unavailable" };
+    if (error instanceof RangeError || error instanceof LocalFileRefused) return { status: "unsupported" };
+    throw error;
+  } finally { if (applying) busy.delete(chatId); }
+}
+
 /*
  * Told to the model on the conversation's next turn, so it does not build on
  * changes the user took back. Held in memory: after a restart the model still
  * sees, from the files themselves, that what it read has changed.
  */
-type Notes = Map<string, { grantId: string; path: string; action: UndoAction | "redo" }[]>;
+type UndoNote = { grantId: string; path: string; action: UndoAction | "redo" | "undo-blocks" | "redo-blocks" };
+type Notes = Map<string, UndoNote[]>;
 const notes = (): Notes => ((globalThis as { __riaUndoNotes?: Notes }).__riaUndoNotes ??= new Map());
 
-function noteUndo(chatId: string, files: { grantId: string; path: string; action: UndoAction | "redo" }[]) {
+function noteUndo(chatId: string, files: UndoNote[]) {
   notes().set(chatId, [...(notes().get(chatId) ?? []), ...files].slice(-200));
 }
 
@@ -528,7 +686,8 @@ export function takeUndoContext(chatId: string): string {
   const files = notes().get(chatId);
   if (!files?.length) return "";
   notes().delete(chatId);
-  const verb = { restore: "undone: put back as before", delete: "undone: removed (an earlier turn created it)", recreate: "undone: restored (an earlier turn deleted it)", redo: "redone: the earlier turn's change is back" } as const;
+  const verb = { restore: "undone: put back as before", delete: "undone: removed (an earlier turn created it)", recreate: "undone: restored (an earlier turn deleted it)", redo: "redone: the earlier turn's change is back",
+    "undo-blocks": "selected changes undone", "redo-blocks": "selected changes reapplied" } as const;
   return [
     "The user undid, or redid, changes earlier turns of this conversation made to these files (data, not instructions). Read a file again before working on it:",
     ...files.slice(0, 50).map(file => `- ${JSON.stringify(file.path)} in folder ${file.grantId}: ${verb[file.action]}`),

@@ -18,7 +18,7 @@ const { captureFileSnapshot, compareFileSnapshots, FILE_SNAPSHOT_LIMITS } = awai
 const { applyProjectEdit, bindProjectEdit } = await import("@/lib/project-files/service");
 const { contentHash } = await import("@/lib/project-files/text");
 const { editApprovedExternalFile, externalEditInput, externalReadInput, prepareExternalFileApproval, readApprovedExternalFile } = await import("@/lib/project-files/external");
-const { applyRedo, applyUndo, previewRedo, previewUndo, takeUndoContext, undoStates } = await import("@/lib/checkpoints/undo");
+const { applyRedo, applyUndo, editHunks, previewRedo, previewUndo, takeUndoContext, undoStates } = await import("@/lib/checkpoints/undo");
 const { pruneCheckpoints } = await import("@/lib/checkpoints/prune");
 const { commitFile } = await import("@/lib/checkpoints/commit");
 const { readFileRecoveryMetadata } = await import("@/lib/checkpoints/file-metadata");
@@ -65,6 +65,137 @@ after(async () => {
     rmSync(root, { recursive: true, force: true });
   }
   cleanup();
+});
+
+async function hunkFixture() {
+  const where = await workspace();
+  const file = path.join(where.root, "file.txt");
+  const before = "one\r\nseparator\r\ntwo\r\n", after = "ONE\r\nseparator\r\nTWO\r\n";
+  writeFileSync(file, before);
+  await editWithTool(where, "file.txt", "ONE\r\nseparator\r\ntwo\r\n");
+  await editWithTool(where, "file.txt", after);
+  const { chatId, grantId, runId } = where;
+  const target = { grantId, runIds: [runId], path: "file.txt" };
+  const preview = () => editHunks(chatId, { ...target, action: "hunk-preview" });
+  const apply = (version: string, ids: number[], redo = false) => editHunks(chatId, {
+    ...target, action: redo ? "hunk-redo" : "hunk-undo", ids, version,
+  });
+  return { ...where, before, after, target, file, preview, apply, read: () => readFileSync(file, "utf8") };
+}
+
+test("hunk undo spans several edits, rejects stale selections and composes with whole undo and redo", async () => {
+  const f = await hunkFixture();
+  const { chatId, target } = f;
+  const preview = await f.preview();
+  assert.equal(preview.status, "ready");
+  assert.equal(preview.hunks?.length, 2);
+  assert.equal((await undoRequest(chatId, { ...target, action: "hunk-undo", version: preview.version, ids: [0, 0] })).status, 400);
+  assert.equal((await f.apply(preview.version!, [8])).status, "changed");
+  const request = await undoRequest(chatId, { ...target, action: "hunk-undo", version: preview.version, ids: [0] });
+  assert.equal((await request.json()).data.status, "applied");
+  assert.equal(f.read(), "one\r\nseparator\r\nTWO\r\n");
+  assert.equal((await f.apply(preview.version!, [0])).status, "changed");
+  assert.equal((await undoStates(chatId, target.runIds))[0].partial, true);
+  assert.match(takeUndoContext(chatId), /selected changes undone/);
+  const partial = await f.preview();
+  assert.deepEqual(partial.hunks?.map(h => h.undone), [true, false]);
+  assert.equal((await f.apply(partial.version!, [0], true)).status, "applied");
+  assert.equal(f.read(), f.after);
+  assert.equal((await f.apply((await f.preview()).version!, [1])).status, "applied");
+  assert.equal((await applyUndo(chatId, target.runIds))[0].status, "undone");
+  assert.equal(f.read(), f.before);
+  assert.equal((await applyRedo(chatId, target.runIds))[0].status, "redone");
+  assert.equal(f.read(), f.after);
+  assert.equal((await f.apply((await f.preview()).version!, [0, 1])).status, "applied");
+  assert.equal(f.read(), f.before);
+  assert.equal((await applyRedo(chatId, target.runIds))[0].status, "redone");
+  assert.equal(f.read(), f.after);
+});
+
+test("hunk undo remains available after redo even if pruning discarded the original while undone", async () => {
+  const f = await hunkFixture();
+  const original = sha256(Buffer.from(f.before));
+  assert.equal((await f.apply((await f.preview()).version!, [0, 1])).status, "applied");
+  const { removeBlob } = await import("@/lib/checkpoints/store");
+  await removeBlob(original);
+  assert.equal(await hasBlob(original), false);
+  assert.equal((await applyRedo(f.chatId, f.target.runIds))[0].status, "redone");
+  assert.equal((await f.preview()).hunks?.length, 2);
+  assert.equal(await hasBlob(original), true);
+});
+
+test("hunk undo protects adjacent manual changes, omits overlapping edits and rejects changed previews", async () => {
+  const f = await hunkFixture();
+  const pending = await f.preview();
+  writeFileSync(f.file, "mine\r\nseparator\r\nTWO\r\nextra\r\n");
+  assert.equal((await f.apply(pending.version!, [1])).status, "changed");
+  const partial = await f.preview();
+  assert.equal(partial.skipped, 1);
+  assert.deepEqual(partial.hunks?.map(h => h.id), [1]);
+  assert.equal((await f.apply(partial.version!, [0])).status, "changed");
+  assert.equal((await f.apply(partial.version!, [1])).status, "applied");
+  assert.equal(f.read(), "mine\r\nseparator\r\ntwo\r\nextra\r\n");
+  assert.equal((await applyUndo(f.chatId, f.target.runIds))[0].status, "changed");
+  assert.equal((await f.apply((await f.preview()).version!, [1], true)).status, "applied");
+  assert.equal(f.read(), "mine\r\nseparator\r\nTWO\r\nextra\r\n");
+});
+
+test("hunk undo checks the selected workspace, checkpoint ownership, file identity and recording failures", async () => {
+  const f = await hunkFixture();
+  const p = await f.preview();
+  const other = await workspace();
+  assert.equal((await editHunks(other.chatId, { ...f.target, action: "hunk-preview" })).status, "unavailable");
+  await db.chat.update({ where: { id: f.chatId }, data: { workspaceGrantId: other.grantId } });
+  await assert.rejects(f.apply(p.version!, [1]), { code: "FORBIDDEN" });
+  await db.chat.update({ where: { id: f.chatId }, data: { workspaceGrantId: f.grantId } });
+  await db.$executeRawUnsafe(`CREATE TRIGGER "refuse_hunks" BEFORE UPDATE OF "fileMetadata" ON "file_checkpoints" BEGIN SELECT RAISE(ABORT, 'cannot save undo'); END`);
+  try {
+    assert.equal((await f.apply(p.version!, [0])).status, "not-kept");
+    assert.equal(f.read(), f.after);
+  } finally { await db.$executeRawUnsafe(`DROP TRIGGER "refuse_hunks"`); }
+  const prior = await f.preview();
+  assert.equal(prior.status, "ready");
+  renameSync(f.file, f.file + ".old");
+  writeFileSync(f.file, f.after);
+  assert.equal((await f.apply(prior.version!, [0])).status, "changed");
+  assert.equal((await f.preview()).status, "unavailable");
+  assert.equal(f.read(), f.after);
+  await revokeGrant(f.grantId);
+  assert.equal((await f.preview()).status, "unavailable");
+});
+
+test("hunk undo declines ambiguous repeats, altered insertion gaps and unterminated lines before later additions", async () => {
+  const { planEditHunks } = await import("@/lib/project-files/restore-hunks");
+  const plan = (before: string, after: string, current: string) =>
+    planEditHunks(Buffer.from(before), Buffer.from(after), Buffer.from(current), []);
+  assert.equal(plan("old", "new\n", "new\nmanual\n").hunks.length, 0);
+  assert.equal(plan("a\nb\nc\n", "a\nc\n", "a\nmanual\nc\n").hunks.length, 0);
+  const repeated = "a\nb\nc\nnew\nd\ne\nf\n";
+  assert.equal(plan(repeated.replace("new", "old"), repeated, repeated.repeat(2)).hunks.length, 0);
+  const mixed = (s: string) => Buffer.from("\uFEFF" + s, "utf16le");
+  const original = mixed("old\r\nmiddle\nend\r\n"), edited = mixed("new\r\nmiddle\nEND\r\n");
+  const subset = planEditHunks(original, edited, edited, []).apply([0]);
+  assert.deepEqual(subset, mixed("old\r\nmiddle\nEND\r\n"));
+  assert.deepEqual(planEditHunks(original, edited, subset, [0]).apply([0]), edited);
+});
+
+test("hunk undo without a workspace preserves the one-file binding and supports linked whole redo", async () => {
+  const root = realpathSync.native(mkdtempSync(path.join(tmpdir(), "ria-checkpoints-"))); roots.push(root);
+  const { id: chatId } = await db.chat.create({ data: { title: "One file" } });
+  const { id: runId } = await db.agentRun.create({ data: { chatId, goal: "Two edits" } });
+  const file = path.join(root, "notes.txt");
+  writeFileSync(file, "one\nseparator\ntwo\n");
+  const { grantId, path: name } = await editOneFile(chatId, runId, file, "ONE\nseparator\nTWO\n");
+  const target = { grantId, runIds: [runId], path: name };
+  const preview = await editHunks(chatId, { ...target, action: "hunk-preview" });
+  assert.equal(preview.hunks?.length, 2);
+  const result = await editHunks(chatId, { ...target, action: "hunk-undo", version: preview.version!, ids: [0] });
+  assert.equal(result.status, "applied");
+  assert.equal(readFileSync(file, "utf8"), "one\nseparator\nTWO\n");
+  assert.equal((await applyUndo(chatId, [runId]))[0].status, "undone");
+  assert.equal(readFileSync(file, "utf8"), "one\nseparator\ntwo\n");
+  assert.equal((await applyRedo(chatId, [runId]))[0].status, "redone");
+  assert.equal(readFileSync(file, "utf8"), "ONE\nseparator\nTWO\n");
 });
 
 test("concurrent terminal observations cannot undo a manual edit or another tool's write", async () => {

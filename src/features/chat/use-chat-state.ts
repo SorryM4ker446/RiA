@@ -2,7 +2,7 @@ import type { TurnNotice } from "@/features/chat/page-utils";
 import { localizeMessage, t, tf } from "@/lib/locale";
 import type { ModelMode, UploadableFilePart } from "@/features/chat/page-utils";
 import { isDocumentAttachment } from "@/lib/media/limits";
-import { getApiErrorFix, getApiErrorMessage as readApiErrorMessage } from "@/lib/api-error-message";
+import { getApiErrorFix, projectInstructionPath, refusedSubmission, getApiErrorMessage as readApiErrorMessage } from "@/lib/api-error-message";
 import { usePanelVisibility } from "./use-panel-visibility";
 import { FormEvent, useCallback, useEffect, useEffectEvent, useRef, useState, useSyncExternalStore } from "react";
 import { chatApi, createChatTransport, isNotFoundError } from "@/features/chat/api-client";
@@ -241,6 +241,22 @@ export function useChatState() {
   // Where the failure can be fixed, when the service named it: a key to add or
   // replace, or a model to choose. Read from the error's details, never its wording.
   const errorFix = !pageError && !preferencesError && error ? getApiErrorFix(error.message) : null;
+  const rulesPath = !pageError && !preferencesError && error ? projectInstructionPath(error.message, activeChat?.workspaceGrantId) : null;
+  const openProjectRules = rulesPath && activeChatId && !isWorkspaceSaving && typeof window !== "undefined" && window.riaDesktop?.openFile
+    ? async () => {
+      try {
+        const response = await fetch("/api/terminal/files/resolve", { method: "POST", headers: { "Content-Type": "application/json" },
+          body: JSON.stringify({ grantId: activeChat?.workspaceGrantId, instructionChatId: activeChatId, path: rulesPath }) });
+        if (!response.ok) throw new Error();
+        const { data } = await response.json();
+        if (activeChatIdRef.current !== activeChatId) return;
+        if (!(await window.riaDesktop?.openFile?.(data.absolutePath))?.opened) throw new Error();
+      } catch { toast(t("ui.chat.edited-files.couldNotOpenFile")); }
+    } : undefined;
+  const retryChatOnly = !pageError && !preferencesError && error && refusedSubmission(error.message)?.canChatOnly &&
+    modelMode === "chat" && !isPending && !isWorkspaceSaving && !activeChat?.awaitingApproval &&
+    !choice.tool && !invocationOf(choice, localizeMessage) && !pendingQuestion(messages) && session.hasDraft
+    ? () => { void onSubmit(undefined, undefined, true); } : undefined;
 
   // --- stopping ---------------------------------------------------------------------------------
 
@@ -278,7 +294,7 @@ export function useChatState() {
    * (`queued`), which brings its own text and attachments and no tool choice and
    * leaves the message box as it is.
    */
-  async function onSubmit(event?: FormEvent<HTMLFormElement>, queued?: QueuedMessage) {
+  async function onSubmit(event?: FormEvent<HTMLFormElement>, queued?: QueuedMessage, chatOnly = false) {
     event?.preventDefault();
     // A picture still being added from the conversation belongs to this message: it waits for it.
     if (isPending || isDocumentScopeSaving || !isConversationReady || (!queued && attachingImageKey)) return;
@@ -361,7 +377,7 @@ export function useChatState() {
     const sentChoice = queued ? EMPTY_CHOICE : choice;
     const invocation = modelMode === "chat" && !queued ? invocationOf(choice, localizeMessage) : null;
     if (!queued) clearChoice();
-    const workspaceReferences = taken.workspaceReferences?.filter(ref => content.includes(workspaceReferenceText(ref.path)));
+    const workspaceReferences = chatOnly ? undefined : taken.workspaceReferences?.filter(ref => content.includes(workspaceReferenceText(ref.path)));
     const message = { id: crypto.randomUUID(), role: "user" as const, metadata: { ...(invocation ? { invocation } : {}),
       ...(workspaceReferences?.length ? { workspaceReferences } : {}), createdAt: new Date().toISOString() }, parts: [...uploadParts, ...(hasContent ? [{ type: "text" as const, text: content }] : [])] };
     let target: ConversationSession = source;
@@ -376,7 +392,7 @@ export function useChatState() {
       // is made empty and ready here, before it opens: it has no history to wait for.
       const chatId = await ensureActiveChatId(content || t("chatState.defaultChatTitle"), undefined, created => { sessionFor(created, () => makeSession(created, true)); });
       target = chatId === source.id ? source : keptSession(chatId) ?? sessionFor(chatId, () => makeSession(chatId)).session;
-      const failed = await target.send(message, { body: { chatId, ...(sentChatModel ? { model: sentChatModel } : {}), mode: "chat" } }, { onStarted: () => {
+      const failed = await target.send(message, { body: { chatId, ...(chatOnly ? { chatOnly: true } : {}), ...(sentChatModel ? { model: sentChatModel } : {}), mode: "chat" } }, { onStarted: () => {
         if (!queued && (sessionRef.current === source || sessionRef.current === target)) setSentMessage({ chatId, id: message.id });
         setStartingSend(false);
       } });
@@ -600,7 +616,7 @@ export function useChatState() {
     textareaRef, input: draft.text, onAttachmentInputChange, fileInputRef, attachments,
     clearAttachments, attachmentNames, selectedImageModel, selectedVideoModel,
     selectedChatModel, pendingDelete: actions.pendingDelete, isDeleting: actions.isDeleting, closeDeleteDialog: actions.closeDeleteDialog, confirmDelete: actions.confirmDelete,
-    effectiveError, errorFix, memoryNoteByMessageId, setPageError, clearError, clearPreferencesError, modelLibrary,
+    effectiveError, errorFix, openProjectRules, retryChatOnly, memoryNoteByMessageId, setPageError, clearError, clearPreferencesError, modelLibrary,
     panelVisibility, togglePanel,
   };
 }

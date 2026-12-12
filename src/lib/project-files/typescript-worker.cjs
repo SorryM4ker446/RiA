@@ -184,10 +184,32 @@ function navigate(ts, input) {
   return result;
 }
 
+function format(ts, { extension, text }) {
+  const name = root + "/input." + extension;
+  const document = ts.ScriptSnapshot.fromString(text);
+  const service = ts.createLanguageService({
+    getCurrentDirectory: () => root,
+    getCompilationSettings: () => ({ allowJs: true, noResolve: true, noLib: true, jsx: ts.JsxEmit.Preserve, target: ts.ScriptTarget.Latest }),
+    getScriptFileNames: () => [name],
+    getScriptVersion: () => "1",
+    getScriptSnapshot: file => file === name ? document : undefined,
+    getDefaultLibFileName: () => "",
+    fileExists: file => file === name,
+    readFile: file => file === name ? text : undefined,
+  });
+  try {
+    if (service.getSyntacticDiagnostics(name).length) return { error: "syntax" };
+    const options = { ...ts.getDefaultFormatCodeSettings("\n"), indentSize: 2, tabSize: 2 };
+    const changes = service.getFormattingEditsForDocument(name, options);
+    if (changes.length > 20000) return { error: "limit" };
+    return changes.map(({ span, newText }) => ({ start: span.start, end: span.start + span.length, text: newText }));
+  } finally { service.dispose(); }
+}
+
 let compiler;
 try { compiler = require("typescript"); }
 catch { parentPort.postMessage({ error: "unavailable" }); }
 if (compiler) {
-  try { parentPort.postMessage(navigate(compiler, workerData)); }
+  try { parentPort.postMessage(workerData.operation === "format" ? format(compiler, workerData) : navigate(compiler, workerData)); }
   catch (error) { parentPort.postMessage({ error: error.message === "Missing bundled library" ? "unavailable" : "failed" }); }
 }

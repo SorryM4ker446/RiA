@@ -428,15 +428,40 @@ tools they previously received through the terminal selection.
   readable as text. A source label alone does not establish that it is visible.
 - Ask for a worksheet and range to read XLSX cells, or a range to read CSV as
   cells. XLSX defaults to the first sheet and `A1:L20`. A range can contain up to
-  40 rows and 20 columns. Excel formulas and their last saved results are shown
-  separately. Some formulas have no saved result. CSV can also be read as raw text.
-- `editProjectFile` replaces exact text or writes a whole file. The model passes
+  40 rows and 20 columns. CSV can also be read as raw text.
+  XLSX cells retain their stored `value`. A separate `display` gives formatted
+  dates, times, elapsed hours, amounts, percentages or custom numbers. For example,
+  a percentage can have `value` 0.125 and `display` "12.50%". The reader follows
+  the workbook's 1900 or 1904 calendar and uses English month names, US separators
+  and US conventions for built-in currency styles. Explicit currency symbols,
+  quoted units, digit padding and positive, negative and zero sections are supported.
+  General cells omit `display`. A hidden value can have an empty display string.
+  A null display means the format could not be reproduced, for example a fraction
+  or a conditional number code. Color, column widths, conditional styling and
+  cell alignment are outside the text preview. Formulas and their saved results
+  are shown separately. No formula runs during reads and its cache may be missing
+  or stale.
+- `editProjectFile` accepts one of `edits`, `content` or `format`. The model passes
   the hash from its read as `expectedHash` (omitted only to create a file whose
-  parent folder exists). Every `oldText` is located in the file as read and must
-  match exactly once unless `replaceAll` is set; edits must not overlap and are
-  applied together or not at all. A file keeps its encoding, line endings and BOM.
+  parent folder exists). For a context patch, include `contextBefore` or
+  `contextAfter` in an edit. The exact concatenation of the supplied context
+  and `oldText` must occur once in the original file, whitespace included.
+  Only `oldText` changes. Use an empty `oldText` for an anchored insertion.
+  Context can be shared across edits. Overlapping changes and concurrent
+  insertions at the same offset are rejected. Use `replaceAll` only for
+  context-free replacements. All edits in the file are applied together.
+  A file keeps its encoding, line endings and BOM.
   New text files are written as UTF-8. The service stages the replacement in the
   same folder, checks the version it is replacing, and leaves a newer save in place.
+- Set `format` to `typescript` to request formatting of an existing JS or TS
+  file (including JSX, TSX, CJS, MJS, CTS and MTS). This uses the bundled
+  TypeScript formatter with two-space indentation in an isolated worker.
+  It never invokes repository plugins, hooks or scripts. Formatting requires
+  consistent LF or CRLF endings, valid syntax, at most one million UTF-16
+  code units, a complete preview and a recoverable checkpoint. If already
+  formatted, the tool reports that no change is needed and writes nothing.
+  Formatting and contextual edits also use the existing single-file approval
+  rules outside a workspace. Reread after edits to obtain the current version.
 - `readProjectDiff` lists staged, unstaged and untracked files for a Git repository
   whose root and metadata are in the authorized workspace. Specify `path` for a
   file's diff. The review uses the HEAD tree, index and on-disk bytes, without
@@ -492,6 +517,12 @@ edits appear in the files-changed summary and execution records with their diff.
 To inspect an existing local text file, PNG, JPEG, WebP, GIF, searchable PDF or DOCX in chat, paste its path, use the desktop file picker, or describe the filename and its location. Type `@` in a conversation with a selected workspace to choose a file or folder and include a bounded preview with the message. RiA reads the requested content directly, including in a conversation with no workspace. The path and purpose are visible in the execution record.
 
 Image reads send pixels to a model that accepts images, subject to the conversation's image budget. For animated WebP and GIF, RiA sends the first frame and labels it. The saved source reference lets you preview the checked frame or open the original from the desktop. Follow-up reads and explicitly named references for chat image edits check the same original and its current authorization. PDF reads return excerpts with page numbers and DOCX reads return excerpts from the document text. Both can continue at the returned position. Scanned PDFs without searchable text need OCR first. The read limit is 8 MiB per file and 25 megapixels per image.
+
+If project instructions exceed a file or directory limit, RiA identifies the
+affected path. If complete instructions do not fit the model input, reduce the
+instructions or choose a larger context. You can also send the draft for one
+chat-only turn without tools, project instructions or automatic file reads.
+The workspace selection and pending approvals stay in place.
 
 Within a selected workspace, directory listings and file reads show the applicable nested `AGENTS.md` files in parent-to-child order. An edit in that directory uses the shown instructions version. If those instructions change before approval or publication, RiA asks the model to read them again before it proposes another edit.
 
@@ -649,13 +680,23 @@ these actions for eligible checkpoint records:
   the ones to keep. The button says how many files it will undo. With only one file
   to undo, it is undone at once.
 - **Undo this file** in a row's ⋯ menu undoes that file alone, at once.
+- **Undo or redo selected changes** opens a preview of the reply's text
+  edits to an existing file. Select changes to undo or changes to reapply,
+  one direction at a time. Each preview compares the original edit with
+  the current version. Overlapping or ambiguous changes are skipped.
+  A later save invalidates an open preview. Reopen it to compare again.
+  The selection survives a reload while the checkpoints are retained.
+  Undoing every change in an otherwise unchanged file brings back the
+  ordinary **Redo this file** action. Changes to other lines stay in place.
+  Both snapshots must fit within 2 MiB each. Creation, deletion, moves,
+  replaced files and changes attributed only to terminal commands are excluded.
 - The result is a short notice with **Redo**, which takes that undo back for exactly
   those files. An undone row reads "Undone" and "Back as it was before this answer";
   its ⋯ menu then offers **Redo this file**, and the top of the card **Redo changes**
   once nothing is left to undo. The card shows how many files are undone, and keeps
   showing it after a reload.
 
-A file that changed again since the reply (by you, another program or a later reply) is
+For whole-file undo, a file that changed again since the reply (by you, another program or a later reply) is
 left alone, and its row says so; so is one whose earlier content was not kept, with
 the reason. Redo likewise leaves a file that changed after the undo. Before an undo
 replaces or deletes a file it keeps what the file held (up to 64 MiB), which is what

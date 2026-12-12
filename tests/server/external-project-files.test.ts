@@ -19,7 +19,7 @@ const readTool = "readExternalProjectFile", editTool = "editExternalProjectFile"
 
 after(async () => { await db.$disconnect(); cleanup(); });
 
-async function fixture(t: TestContext, initial = "\uFEFF记录\r\n状态：待办\r\n") {
+async function fixture(t: TestContext, initial = "\uFEFF记录\r\n状态：待办\r\n", name = "工作 纪要.md") {
   const root = await realpath(await mkdtemp(path.join(tmpdir(), "ria-local-text-")));
   const grants: string[] = [];
   t.after(async () => {
@@ -27,7 +27,7 @@ async function fixture(t: TestContext, initial = "\uFEFF记录\r\n状态：待�
     if (path.dirname(root) !== await realpath(tmpdir()) || !path.basename(root).startsWith("ria-local-text-")) throw Error("Unexpected test directory");
     await rm(root, { recursive: true, force: true });
   });
-  const file = path.join(root, "工作 纪要.md");
+  const file = path.join(root, name);
   await writeFile(file, initial);
   const { id: chatId } = await db.chat.create({ data: { title: "Check the notes" } });
   const run = await db.agentRun.create({ data: { chatId, goal: "Update one file" } });
@@ -51,6 +51,19 @@ async function fixture(t: TestContext, initial = "\uFEFF记录\r\n状态：待�
   };
   return { root, file, initial, chatId, owner, choose, read, readForEdit };
 }
+
+test("external formatting and contextual edits require their own approved read proof and reject substitutions", async t => {
+  for (const format of [true, false]) {
+    const f = await fixture(t, "const a=1;\nconst b=1;\n", "demo.ts");
+    const { edits: _edits, ...proof } = await f.readForEdit();
+    const action = format ? { format: "typescript" } : { edits: [{ contextBefore: "b=", oldText: "1", newText: "2" }] };
+    const bound = externalEditInput.parse(await prepareExternalFileApproval(editTool, { ...proof, ...action }, f.chatId));
+    await assert.rejects(verifyExternalFileApproval(editTool, { ...proof, content: "unrelated", binding: bound.binding }, f.chatId));
+    const result = await editApprovedExternalFile(bound, f.owner);
+    assert.equal(result.recovery, "tracked");
+    assert.equal(await readFile(f.file, "utf8"), format ? "const a = 1;\nconst b = 1;\n" : "const a=1;\nconst b=2;\n");
+  }
+});
 
 test("named text discovery without a workspace returns only bounded candidate metadata and rejects unrelated scopes", async t => {
   const f = await fixture(t);

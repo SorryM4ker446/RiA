@@ -346,9 +346,14 @@ if (process.env.RIA_HTTP_FIXTURE === "1") {
         if (prompt.includes("OFFLINE_REVIEW_WORKSPACE_WRITES")) {
           const grantId = /GRANT_ID=([\w-]+)/.exec(prompt)?.[1];
           const results = sinceRequest.filter(message => message.role === "tool").map(message => JSON.parse(message.content));
-          const paths = ["source.txt", "test.txt"];
+          const managed = prompt.includes("MANAGED_FORMAT_PATCH");
+          const paths = managed ? ["source.ts", "test.txt"] : ["source.txt", "test.txt"];
           const steps = [
-            { name: "editProjectFiles", input: { grantId, changes: paths.map(path => ({
+            { name: "editProjectFiles", input: { grantId, changes: managed ? [
+              { path: paths[0], expectedHash: createHash("sha256").update("const sum=1;\n").digest("hex").slice(0, 16), format: "typescript" },
+              { path: paths[1], expectedHash: createHash("sha256").update("left=1\nright=1\n").digest("hex").slice(0, 16),
+                edits: [{ contextBefore: "right=", oldText: "1", newText: "2" }] },
+            ] : paths.map(path => ({
               path, expectedHash: createHash("sha256").update("before\n").digest("hex").slice(0, 16),
               edits: [{ oldText: "before", newText: "after" }],
             })) } },

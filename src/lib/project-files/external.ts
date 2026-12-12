@@ -12,7 +12,7 @@ import { ApiError } from "@/lib/server/api-error";
 import { t, tf } from "@/lib/locale";
 import { terminalGrant } from "@/lib/terminal/runtime";
 import { externalFileId, externalFileTarget, filePathKey, verifyExternalCheckpointPath } from "./external-target";
-import { editProjectFileFields, planProjectTextEdit, publishEditConflict, readBoundVersion, readProjectFileInputSchema, readProjectText, textColumnFields } from "./service";
+import { editModeMessage, singleEditMode, editProjectFileFields, planProjectTextEdit, publishEditConflict, readBoundVersion, readProjectFileInputSchema, readProjectText, textColumnFields } from "./service";
 import { changedEdit, type EditSource } from "./edits";
 import { checkDocumentRead, documentReadFields, localContentFormats, localFileContentKind, readLocalFileContent, type LocalFileImages } from "./content";
 
@@ -32,7 +32,7 @@ const editFields = editProjectFileFields.omit({ grantId: true, binding: true }).
 });
 export const externalReadInput = readFields.extend({ binding: readBinding.optional() });
 export const externalEditInput = editFields.extend({ binding: editBinding.optional() })
-  .refine(input => (input.edits === undefined) !== (input.content === undefined), "Provide either edits or content.");
+  .refine(singleEditMode, editModeMessage);
 export const externalReadModelInput = readFields;
 export const externalEditModelInput = editFields;
 type ReadInput = z.infer<typeof externalReadInput>;
@@ -94,7 +94,7 @@ async function targetFor(chatId: string, name: string, reportReadErrors = false)
   return { ...target, ...externalScope(workspace, target.absolute) };
 }
 
-async function editPlan(input: EditInput, chatId: string, target: Target) {
+async function editPlan(input: EditInput, chatId: string, target: Target, signal?: AbortSignal) {
   // Only a successful read recorded by this conversation permits
   // reading the original text again to prepare an edit preview.
   const read = await db.agentStep.findFirst({ where: {
@@ -107,7 +107,7 @@ async function editPlan(input: EditInput, chatId: string, target: Target) {
     throw changedEdit(externalEditSource(target.absolute), "server.editRecovery.externalReadStale");
   }
   if (!(target.mode & 0o222)) throw locked();
-  const plan = await planProjectTextEdit(input, asTextTarget(target), externalEditSource(target.absolute));
+  const plan = await planProjectTextEdit(input, asTextTarget(target), externalEditSource(target.absolute), signal);
   if ((await externalFileTarget(input.path)).identity !== target.identity) throw externalEditChanged(target.absolute);
   return plan;
 }
@@ -170,7 +170,7 @@ export async function editApprovedExternalFile(input: EditInput, owner: { chatId
     const onChanged = () => externalEditChanged(target.absolute);
     signal?.throwIfAborted();
     requireBinding(target, input, owner.chatId, onChanged);
-    const plan = await editPlan(input, owner.chatId, target);
+    const plan = await editPlan(input, owner.chatId, target, signal);
     if (!plan.before || plan.afterHash !== input.binding?.afterHash || plan.diff !== input.binding.diff) throw onChanged();
     const grantId = externalFileId(target.absolute);
     const recorded = await prepareEditCheckpoint({ ...owner, grantId, root: target.root, source: "external-edit" },

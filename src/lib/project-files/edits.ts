@@ -2,7 +2,20 @@ import { ApiError } from "@/lib/server/api-error";
 import { formatList, tf, type Locale, type MessageKey } from "@/lib/locale";
 import { lineAt, lineStarts } from "./text";
 
-export type FileEdit = { oldText: string; newText: string; replaceAll?: boolean };
+export type FileEdit = { oldText: string; newText: string; replaceAll?: boolean; contextBefore?: string; contextAfter?: string };
+export function editSize(edit: FileEdit) {
+  return edit.oldText.length + edit.newText.length + (edit.contextBefore?.length ?? 0) + (edit.contextAfter?.length ?? 0);
+}
+
+export function validEdit(edit: FileEdit) {
+  if (!edit.contextBefore && !edit.contextAfter) return !!edit.oldText;
+  return !edit.replaceAll && !!(edit.oldText || edit.newText) &&
+    ![edit.contextBefore, edit.contextAfter, edit.oldText, edit.newText].some(value => value && /[\uD800-\uDFFF]/u.test(value));
+}
+
+export function matchText(edit: FileEdit) {
+  return (edit.contextBefore ?? "") + edit.oldText + (edit.contextAfter ?? "");
+}
 /** A replaced span of the original working text and what replaces it. */
 export type Region = { start: number; end: number; text: string };
 
@@ -74,29 +87,33 @@ export function applyEdits(text: string, edits: FileEdit[], source: EditSource):
   const totalLines = starts.length - (text.endsWith("\n") ? 1 : 0);
   const regions: (Region & { edit: number })[] = [];
   edits.forEach((edit, index) => {
-    if (!edit.oldText) throw invalid(`edits[${index}].oldText is empty. To create or rewrite a whole file, use content instead.`);
+    if (!validEdit(edit)) throw invalid(`edits[${index}] requires oldText or unique insertion context. Do not combine context with replaceAll.`);
+    const contextual = edit.contextBefore || edit.contextAfter;
+    const pattern = matchText(edit);
+    const prefix = edit.contextBefore?.length ?? 0;
     let count = 0;
     const locations: number[] = [];
     // Count overlapping matches when testing uniqueness. Explicit replaceAll uses non-overlapping replacements.
-    const advance = edit.replaceAll ? edit.oldText.length : 1;
-    for (let start = text.indexOf(edit.oldText); start !== -1; start = text.indexOf(edit.oldText, start + advance)) {
+    const advance = edit.replaceAll ? pattern.length : 1;
+    for (let offset = text.indexOf(pattern); offset !== -1; offset = text.indexOf(pattern, offset + advance)) {
+      const start = offset + prefix;
       count++;
       if (locations.length < 8) locations.push(start);
       if (edit.replaceAll || count === 1) regions.push({ start, end: start + edit.oldText.length, text: edit.newText, edit: index });
     }
     if (!count) {
-      const lines = nearbyLines(text, edit.oldText);
-      throw editConflict(source, "text-not-found", "server.editConflict.missingText", { values: { index }, ranges: rangesAround(lines, totalLines) });
+      const lines = nearbyLines(text, pattern);
+      throw editConflict(source, "text-not-found", contextual ? "server.editConflict.contextMissing" : "server.editConflict.missingText", { values: { index }, ranges: rangesAround(lines, totalLines) });
     }
     if (count > 1 && !edit.replaceAll) {
       const lines = [...new Set(locations.map(offset => lineAt(starts, offset) + 1))];
-      throw editConflict(source, "multiple-matches", "server.editConflict.multipleMatches", { values: { index, count, lines: lines.map(String) }, ranges: rangesAround(lines, totalLines) });
+      throw editConflict(source, "multiple-matches", contextual ? "server.editConflict.contextMultiple" : "server.editConflict.multipleMatches", { values: { index, count, lines: lines.map(String) }, ranges: rangesAround(lines, totalLines) });
     }
   });
   regions.sort((a, b) => a.start - b.start);
   for (let index = 1; index < regions.length; index++) {
     const previous = regions[index - 1], current = regions[index];
-    if (current.start < previous.end) {
+    if (current.start < previous.end || current.start === previous.start) {
       const line = lineAt(starts, current.start) + 1;
       throw editConflict(source, "overlapping-edits", "server.editConflict.overlappingEdits", { values: { first: previous.edit, second: current.edit, line }, ranges: rangesAround([line], totalLines) });
     }

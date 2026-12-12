@@ -176,10 +176,10 @@ async function answer(chatId: string, model: ModelRef, messages: UIMessage[], st
   return bodies.slice(before);
 }
 
-function postChat(chatId: string, model: ModelRef, messages: UIMessage[]) {
+function postChat(chatId: string, model: ModelRef, messages: UIMessage[], chatOnly = false) {
   globalThis.__riaRateLimitStore?.clear();
   return chatRoute.POST(new NextRequest("http://localhost/api/chat", { method: "POST", headers: { cookie: localAccessCookie(), "content-type": "application/json" },
-    body: JSON.stringify({ chatId, model, messages }) }));
+    body: JSON.stringify({ chatId, model, messages, ...(chatOnly ? { chatOnly } : {}) }) }));
 }
 
 function paired(request: typeof bodies[number], id: string) {
@@ -360,6 +360,69 @@ test("project instructions follow the authorized workspace and are measured sepa
   assert.match(JSON.stringify(await send()), /PROJECT-GUIDANCE-TWO/);
   await revokeGrant(other.id);
   assert.doesNotMatch(JSON.stringify(await send()), /PROJECT-GUIDANCE/);
+});
+
+test("a refused draft can be retried without tools, automatic project instructions or referenced files for one turn", async () => {
+  await configureHistoryModels();
+  const folder = realpathSync.native(mkdtempSync(join(root, "chat-only-")));
+  const grant = await createGrant({ path: folder });
+  const chat = await db.chat.create({ data: { title: "One turn", workspaceGrantId: grant.id } });
+  const rules = join(folder, "AGENTS.md");
+  writeFileSync(rules, "ROOT-RULE");
+  truncateSync(rules, LOCAL_FILE_LIMITS.fileBytes + 1);
+  const draft = user("oversized-draft", "Explain this procedure.");
+  const response = await postChat(chat.id, FLASH, [draft]);
+  assert.equal(response.status, 413);
+  const details = (await response.json()).error.details;
+  assert.equal(details.projectLimit, "root");
+  assert.equal(details.projectGrantId, grant.id);
+  const resolveRules = await import("@/app/api/terminal/files/resolve/route");
+  const locate = (path: string) => resolveRules.POST(new NextRequest("http://localhost/api/terminal/files/resolve", {
+    method: "POST", headers: { cookie: localAccessCookie(), "content-type": "application/json" },
+    body: JSON.stringify({ grantId: grant.id, instructionChatId: chat.id, path }),
+  }));
+  assert.equal((await (await locate(details.path)).json()).data.absolutePath, rules);
+  for (const path of ["//host/AGENTS.md", "../AGENTS.md", "not-rules.txt"]) assert.equal((await locate(path)).ok, false);
+  assert.equal(details.used, details.limit + 1);
+  assert.equal(details.canChatOnly, true);
+  assert.equal(await db.message.count({ where: { chatId: chat.id } }), 0);
+  const retried = user("plain-draft", 'Explain this procedure. @"missing.ts"');
+  retried.metadata = { workspaceReferences: [{ path: "missing.ts", kind: "file", grantId: grant.id, revision: new Date().toISOString() }] };
+  script = [{ text: "Chat only answer." }];
+  const plain = await postChat(chat.id, FLASH, [retried], true);
+  assert.equal(plain.status, 200);
+  assert.doesNotMatch(await plain.text(), /"type":"error"/);
+  assert.equal(script.length, 0);
+  const body = bodies.at(-1)!;
+  assert.ok(!body.tools || (Array.isArray(body.tools) && !body.tools.length));
+  assert.doesNotMatch(JSON.stringify(body), /ROOT-RULE|Workspace reference|Conversation workspace|previously read local image/i);
+  assert.equal((await db.chat.findUniqueOrThrow({ where: { id: chat.id } })).workspaceGrantId, grant.id);
+  assert.equal(await db.message.count({ where: { chatId: chat.id, role: "user" } }), 1);
+  writeFileSync(rules, "ROOT-RULE");
+  const [again] = await answer(chat.id, FLASH, [...await loadHistory(chat.id), user("normal", "Now inspect the project")], [{ text: "Ready." }]);
+  assert.match(JSON.stringify(again), /ROOT-RULE/);
+  assert.ok(Array.isArray(again.tools) && again.tools.length);
+  await db.chat.update({ where: { id: chat.id }, data: { workspaceGrantId: null } });
+  assert.equal((await locate(details.path)).status, 403);
+});
+
+test("oversized nested rules affect only their scope, with a cumulative size and the specific failing file", async () => {
+  const { readScopedProjectInstructions } = await import("@/lib/local-files/project-instructions");
+  const folder = realpathSync.native(mkdtempSync(join(root, "scope-")));
+  const parent = realpathSync.native(mkdtempSync(join(folder, "parent-")));
+  const nested = realpathSync.native(mkdtempSync(join(parent, "child-")));
+  const sibling = realpathSync.native(mkdtempSync(join(folder, "sibling-")));
+  const grant = await createGrant({ path: folder });
+  const at = (dir: string) => dir.slice(folder.length + 1).replaceAll("\\", "/");
+  writeFileSync(join(parent, "AGENTS.md"), "\uFEFF" + "A".repeat(32 * 1024 - 3));
+  writeFileSync(join(nested, "AGENTS.md"), "B".repeat(32 * 1024 + 1));
+  writeFileSync(join(sibling, "AGENTS.md"), "Read sibling.");
+  await assert.rejects(readScopedProjectInstructions(grant, at(nested)), {
+    code: "PAYLOAD_TOO_LARGE", details: { projectLimit: "scoped", path: at(nested) + "/AGENTS.md", used: 65537, limit: 65536 },
+  });
+  assert.equal((await readScopedProjectInstructions(grant, at(sibling)))?.files[0].instructions, "Read sibling.");
+  writeFileSync(join(nested, "AGENTS.md"), "B".repeat(32 * 1024));
+  assert.equal((await readScopedProjectInstructions(grant, at(nested)))?.files.length, 2);
 });
 
 test("reading the active AGENTS.md version sends its range without a second copy of the text", async () => {

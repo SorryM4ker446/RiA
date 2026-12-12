@@ -18,7 +18,7 @@ import { Card, CardContent, CardDescription, CardHeader, CardTitle } from "@/com
 import { cn } from "@/lib/utils/cn";
 import { collectEditedFiles, type EditedFile } from "@/lib/terminal/file-change-summary";
 import type { UndoItem } from "@/lib/checkpoints/undo";
-import { TerminalRecovery } from "./terminal-recovery";
+import { FileRecovery } from "./terminal-recovery";
 
 const labels = () => ({ created: t("ui.chat.edited-files.added"), modified: t("ui.chat.edited-files.modified"), deleted: t("documents.delete") } as const);
 const bytes = (size: number) => size < 1024 ? `${size} B` : size < 1024 * 1024 ? `${(size / 1024).toFixed(1)} KB` : `${(size / (1024 * 1024)).toFixed(1)} MB`;
@@ -287,14 +287,22 @@ export function EditedFiles({ parts, chatId = null, runIds = [], fromRecords = f
                 <span className="flex w-full min-w-0 items-center gap-2">
                   <span className={cn("truncate font-medium", undone && "text-muted-foreground")}>{filename}</span>
                   {file.external ? <Badge variant="secondary" className="shrink-0">{t(file.standalone ? "ui.chat.edited-files.localFile" : "ui.chat.edited-files.outsideWorkspace")}</Badge> : null}
-                  {undone ? <Badge variant="secondary">{t("ui.chat.edited-files.undoneBadge")}</Badge>
+                  {state?.partial ? <Badge variant="secondary">{t("ui.chat.editHunks.partial")}</Badge>
+                    : undone ? <Badge variant="secondary">{t("ui.chat.edited-files.undoneBadge")}</Badge>
                     : <Badge variant={file.kind === "created" ? "success" : file.kind === "deleted" ? "danger" : "outline"}>{labels()[file.kind]}</Badge>}
                 </span>
                 <span className={cn("max-w-full text-xs font-normal text-muted-foreground", file.external ? "break-all whitespace-normal" : "truncate")}>{parent ? `${parent} · ` : ""}{undone ? t("ui.chat.edited-files.undoneMeta") : describe(file)}</span>
               </span>
               {opening === refKey(file) || rowBusy ? <Spinner data-icon="inline-end" /> : (undone ? file.before : file.after) && canOpen ? <ExternalLink data-icon="inline-end" /> : null}
             </Button>
-            {file.observed && !file.external && chatId && runIds.length ? <TerminalRecovery
+            {state?.selectableHunks && chatId && runIds.length ? <FileRecovery edits
+              key={`edits:${chatId}:${runKey}`} chatId={chatId} runIds={runIds} grantId={file.grantId} path={file.path}
+              displayPath={file.external ? `${parent}${separator}${filename}` : file.path}
+              disabled={busy || !!dialog} onApplied={async () => {
+                setNotes(current => { const next = new Map(current); next.delete(refKey(file)); return next; });
+                await refresh();
+              }} /> : null}
+            {file.observed && !file.external && chatId && runIds.length ? <FileRecovery
               key={`${chatId}:${runKey}`} chatId={chatId} runIds={runIds} grantId={file.grantId} path={file.path}
               disabled={busy || !!dialog} onApplied={refresh} /> : null}
             {canUndo && (!file.observed || state) ? <DropdownMenu modal={false}>

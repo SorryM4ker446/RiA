@@ -10,7 +10,8 @@ import { terminalGrant } from "@/lib/terminal/runtime";
 import { prepareEditCheckpoint } from "@/lib/checkpoints/record";
 import { commitFile, type CommitResult } from "@/lib/checkpoints/commit";
 import { sha256 } from "@/lib/checkpoints/store";
-import { applyEdits, changedEdit, editConflict, replacementRegion, unifiedDiff, type EditSource, type Region } from "./edits";
+import { applyEdits, changedEdit, editConflict, editSize, matchText, replacementRegion, unifiedDiff, validEdit, type EditSource, type Region } from "./edits";
+import { formatProjectText } from "./format";
 import { contentHash, decodeProjectText, encodeProjectText, lineCount, toWorking, type ProjectText } from "./text";
 import { externalFileTarget } from "./external-target";
 import { t } from "@/lib/locale";
@@ -65,15 +66,21 @@ export const editProjectFileFields = z.strictObject({
   path: projectPath,
   expectedHash: hashSchema.optional().describe("Hash returned by readProjectFile for this file. Required when the file exists; omit to create a new file."),
   edits: z.array(z.strictObject({
-    oldText: z.string().min(1).describe("Exact text to replace, copied from the file including indentation and line breaks."),
+    oldText: z.string().describe("Exact text to replace. Empty only for insertion with unique surrounding context."),
     newText: z.string().describe("Replacement text; empty deletes oldText."),
+    contextBefore: z.string().min(1).optional().describe("Exact unchanged text immediately before oldText, including whitespace."),
+    contextAfter: z.string().min(1).optional().describe("Exact unchanged text immediately after oldText, including whitespace."),
     replaceAll: z.boolean().optional().describe("Replace every occurrence instead of requiring exactly one."),
-  })).min(1).max(PROJECT_FILE_LIMITS.edits).optional(),
+  }).refine(validEdit, "Use unique context for insertions. Do not combine context with replaceAll.")).min(1).max(PROJECT_FILE_LIMITS.edits).optional(),
+  format: z.literal("typescript").optional().describe("Format an existing JS or TS file with the bundled formatter (two spaces). Use alone with expectedHash."),
   content: z.string().optional().describe("Complete file content, to create a new file or rewrite an existing one."),
   instructionsVersion: hashSchema.optional().describe("When the target directory has scoped AGENTS.md instructions, use the version returned with them by listProjectDirectory or readProjectFile."),
   binding: projectEditBindingSchema.optional(),
 });
-export const editProjectFileInputSchema = editProjectFileFields.refine(input => (input.edits === undefined) !== (input.content === undefined), "Provide either edits or content, not both.");
+export const singleEditMode = (input: { edits?: unknown; content?: string; format?: string }) =>
+  [input.edits, input.content, input.format].filter(value => value !== undefined).length === 1;
+export const editModeMessage = "Provide either edits or content, or format alone.";
+export const editProjectFileInputSchema = editProjectFileFields.refine(singleEditMode, editModeMessage);
 export type EditProjectFileInput = z.infer<typeof editProjectFileInputSchema>;
 
 const refuse = (message: string) => new ApiError({ code: "CONFLICT", message });
@@ -242,29 +249,36 @@ async function resolveEditTarget(input: EditProjectFileInput, grant: { realPath:
 }
 
 /** The edit as it would apply to the file now. Throws, with what to do next, when it cannot. */
-async function planEdit(input: EditProjectFileInput, grant: { realPath: string }): Promise<Plan> {
+async function planEdit(input: EditProjectFileInput, grant: { realPath: string }, signal?: AbortSignal): Promise<Plan> {
   const target = await resolveEditTarget(input, grant);
-  return planProjectTextEdit(input, target).catch(error => { throw editTargetRefusal(input, error); });
+  return planProjectTextEdit(input, target, undefined, signal).catch(error => { throw editTargetRefusal(input, error); });
 }
 
-export async function planProjectTextEdit(input: Pick<EditProjectFileInput, "expectedHash" | "edits" | "content">,
+export async function planProjectTextEdit(input: Pick<EditProjectFileInput, "expectedHash" | "edits" | "content" | "format">,
   target: Awaited<ReturnType<typeof resolveProjectFile>>,
-  source: EditSource = { path: target.relativePath, readTool: "readProjectFile" }): Promise<Plan> {
-  const size = (input.content?.length ?? 0) + (input.edits ?? []).reduce((sum, edit) => sum + edit.oldText.length + edit.newText.length, 0);
+  source: EditSource = { path: target.relativePath, readTool: "readProjectFile" }, signal?: AbortSignal): Promise<Plan> {
+  const size = (input.content?.length ?? 0) + (input.edits ?? []).reduce((sum, edit) => sum + editSize(edit), 0);
   if (size > PROJECT_FILE_LIMITS.editCharacters) throw invalid("This edit is larger than file tools accept; split it or use the terminal.");
-  const current = await readCurrent(target.absolutePath, target.expectedIdentity, undefined,
+  const current = await readCurrent(target.absolutePath, target.expectedIdentity, signal,
     () => changedEdit(source, "server.editConflict.previewChanged"));
   if (current && !input.expectedHash) throw editConflict(source, "target-changed", "server.editConflict.alreadyExists");
   if (!current && input.expectedHash) throw editConflict(source, "target-changed", "server.localContent.notFound");
   if (current && input.expectedHash !== current.hash) {
-    const oldText = input.edits?.[0]?.oldText;
+    const oldText = input.edits?.[0] && matchText(input.edits[0]);
     throw changedEdit(source, "server.editConflict.versionChanged", { values: { hash: current.hash }, text: current.file.text,
       oldText: oldText === undefined ? undefined : toWorking(oldText, current.file.eol) });
   }
-  if (!current && input.edits) throw refuse(`${target.relativePath} does not exist. Use content to create it.`);
+  if (!current && (input.edits || input.format)) throw refuse(`${target.relativePath} does not exist. Use content to create it.`);
   let next: ProjectText, regions: Region[];
-  if (current && input.edits) {
-    const edits = input.edits.map(edit => ({ ...edit, oldText: toWorking(edit.oldText, current.file.eol), newText: toWorking(edit.newText, current.file.eol) }));
+  if (current && input.format) {
+    if (current.file.text.length > PROJECT_FILE_LIMITS.editCharacters) throw invalid(t("server.format.limit"));
+    const applied = await formatProjectText(target.relativePath, current.file, signal);
+    next = { ...current.file, text: applied.text };
+    regions = applied.regions;
+  } else if (current && input.edits) {
+    const normalize = (text: string) => toWorking(text, current.file.eol);
+    const edits = input.edits.map(edit => ({ ...edit, oldText: normalize(edit.oldText), newText: normalize(edit.newText),
+      contextBefore: edit.contextBefore && normalize(edit.contextBefore), contextAfter: edit.contextAfter && normalize(edit.contextAfter) }));
     const applied = applyEdits(current.file.text, edits, source);
     next = { ...current.file, text: applied.text };
     regions = applied.regions;
@@ -280,7 +294,7 @@ export async function planProjectTextEdit(input: Pick<EditProjectFileInput, "exp
   if (after.byteLength > LOCAL_FILE_LIMITS.fileBytes) throw invalid("The edited file would be larger than file tools accept; use the terminal.");
   const { diff, added, removed, truncated } = unifiedDiff(target.relativePath, current ? current.file.text : null, next.text, regions, PROJECT_FILE_LIMITS.diffCharacters);
   // A single-file grant is specific to the changes the user can review.
-  if (truncated && source.readTool === "readExternalProjectFile") {
+  if (truncated && (source.readTool === "readExternalProjectFile" || input.format || input.edits?.some(e => e.contextBefore || e.contextAfter))) {
     throw new ApiError({ code: "PAYLOAD_TOO_LARGE", message: t("server.projectChange.previewTooLarge") });
   }
   return { target, beforeHash: current?.hash ?? null, before: current?.bytes ?? null, after, afterHash: contentHash(after), diff, added, removed, created: !current,
@@ -369,7 +383,7 @@ export async function applyProjectEdit(input: EditProjectFileInput, signal?: Abo
   return withFileWriteLock(target.absolutePath, async () => {
     signal?.throwIfAborted();
     await verifyInstructions();
-    const plan = await planEdit(input, grant);
+    const plan = await planEdit(input, grant, signal);
     if (binding.stale) throw staleEdit(binding);
     if (plan.beforeHash !== binding.beforeHash || plan.afterHash !== binding.afterHash || plan.target.relativePath !== binding.path || plan.target.absolutePath !== target.absolutePath
       || (binding.fileVersion !== undefined && binding.fileVersion !== (plan.target.expectedIdentity ?? null))) {
@@ -379,7 +393,8 @@ export async function applyProjectEdit(input: EditProjectFileInput, signal?: Abo
     const recorded = owner?.chatId
       ? await prepareEditCheckpoint({ chatId: owner.chatId, runId: owner.runId, grantId: grant.id, root: grant.realPath }, { path: plan.target.relativePath, before: plan.before, after: plan.after })
       : null;
-    if (owner?.requireRecovery && (!recorded || recorded.snapshotFailure)) throw new ApiError({ code: "SERVICE_UNAVAILABLE", message: t("server.projectChange.snapshotRequired") });
+    const requireRecovery = owner?.requireRecovery || input.format;
+    if (requireRecovery && (!recorded || recorded.snapshotFailure)) throw new ApiError({ code: "SERVICE_UNAVAILABLE", message: t("server.projectChange.snapshotRequired") });
     const { absolutePath } = plan.target;
     const commit = await commitFile(absolutePath, plan.before ? sha256(plan.before) : null, {
       hash: sha256(plan.after),
@@ -406,7 +421,7 @@ export async function applyProjectEdit(input: EditProjectFileInput, signal?: Abo
     });
     if (commit.status !== "done") throw publishEditConflict(source, commit);
     const recovery = await recorded?.record(commit.publishedVersion, plan.target.expectedIdentity);
-    if (owner?.requireRecovery && recovery !== "tracked") {
+    if (requireRecovery && recovery !== "tracked") {
       const restored = await commit.revert().catch(() => false);
       throw new ApiError({ code: "SERVICE_UNAVAILABLE", message: t(restored ? "server.projectChange.restored" : "server.projectChange.unverified"),
         details: { unverified: !restored } });

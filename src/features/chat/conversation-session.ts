@@ -1,7 +1,7 @@
 import { Chat } from "@ai-sdk/react";
 import { lastAssistantMessageIsCompleteWithApprovalResponses, type ChatTransport, type UIMessage } from "ai";
 import { chatApi } from "@/features/chat/api-client";
-import { isApprovalRetained } from "@/lib/api-error-message";
+import { isApprovalRetained, refusedSubmission } from "@/lib/api-error-message";
 import { clearChatDraft, readChatDraft, writeChatDraft } from "@/features/chat/draft";
 import { mapStoredMessagesToUI, type TurnNotice, type UploadableFilePart } from "@/features/chat/page-utils";
 import type { WorkspaceReference } from "@/lib/project-files/reference-schema";
@@ -405,7 +405,11 @@ export class ConversationSession {
     this.following = true;
     hooks.onStarted?.();
     await this.chat.sendMessage(message, options);
-    const failed = this.failedSends.delete(message.id) && !this.acceptedSends.has(message.id);
+    // Context preparation may have already opened a status stream before
+    // refusing the draft. Only discard the optimistic copy named by the server.
+    const refused = refusedSubmission(this.chat.error?.message)?.id === message.id;
+    const failed = this.failedSends.delete(message.id) && (!this.acceptedSends.has(message.id) || refused);
+    if (refused) this.chat.messages = this.chat.messages.filter(item => item.id !== message.id);
     this.acceptedSends.delete(message.id);
     return failed;
   }

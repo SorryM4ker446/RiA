@@ -55,7 +55,7 @@ export async function answerChatRequest(input: ChatRequest, signal: AbortSignal,
   }
   setupServerProxy();
 
-  const selectedWorkspace = await conversationWorkspace(input.requestedChatId);
+  const selectedWorkspace = body.chatOnly ? null : await conversationWorkspace(input.requestedChatId);
   const projectInstructions = await readProjectInstructions(selectedWorkspace);
   const projectFile = projectInstructions?.status === "loaded" ? projectInstructions.file : undefined;
   const currentWorkspaceText = async () => formatWorkspaceContext(selectedWorkspace,
@@ -64,7 +64,7 @@ export async function answerChatRequest(input: ChatRequest, signal: AbortSignal,
     input.isApprovalResume ? currentWorkspaceText : undefined);
   const mode = body.mode ?? "chat";
   const isChatMode = mode === "chat";
-  const canUseTools = isChatMode && input.model?.supportsTools === true;
+  const canUseTools = !body.chatOnly && isChatMode && input.model?.supportsTools === true;
   // The chat model decides for itself whether a tool helps, so tools stay
   // attached for the whole turn. Selection follows the task instructions
   // and each tool's modelDescription, not from a second LLM call that would
@@ -76,14 +76,18 @@ export async function answerChatRequest(input: ChatRequest, signal: AbortSignal,
   const invocation = latestUserMessage?.invocation && !input.isApprovalResume
     ? await resolveInvocation(latestUserMessage.invocation, { allowedToolIds: input.assistant?.tools, modelSupportsTools: toolsEnabled, modelRef })
     : null;
-  const restartEvidence = input.requestedChatId && latestUserMessage && !latestUserMessage.notice && isChatMode
+  const restartEvidence = !body.chatOnly && input.requestedChatId && latestUserMessage && !latestUserMessage.notice && isChatMode
     && (!options.callSource || options.callSource === "chat")
     && (latestUserMessage.resumeRunId || (!input.isApprovalResume && body.trigger !== "regenerate-message"))
     ? await readRestartEvidence(input.requestedChatId, latestUserMessage.id, selectedWorkspace?.id, modelMessages,
       latestUserMessage.resumeRunId ? { runId: latestUserMessage.resumeRunId, visibleHistory: context.messages } : undefined)
     : undefined;
-  const conversation = await prepareChatPersistence(input, { deferApproval: true, deliverSubagents: options.deliverSubagents });
-  const unavailableStatuses = await unavailableChatTools(input.assistant?.tools, canUseTools, modelRef);
+  // A refused draft must not become a second copy in history when retried.
+  const deferSubmission = !input.isApprovalResume && !latestUserMessage?.notice && !latestUserMessage?.resumeRunId &&
+    body.trigger !== "regenerate-message" && (!options.callSource || options.callSource === "chat") &&
+    !!(body.chatOnly || projectInstructions || latestUserMessage?.workspaceReferences?.length);
+  const conversation = await prepareChatPersistence(input, { deferApproval: true, deferSubmission, deliverSubagents: options.deliverSubagents });
+  const unavailableStatuses = body.chatOnly ? [] : await unavailableChatTools(input.assistant?.tools, canUseTools, modelRef);
   const unavailableTools = unavailableStatuses.map(tool => tool.id);
 
   // The switch is about long-term memory: MEMORY.md and the tool that writes it. It is
@@ -102,11 +106,12 @@ export async function answerChatRequest(input: ChatRequest, signal: AbortSignal,
   // The system prompt carries only rules that stay the same across turns. The
   // optional tools configured away this turn are named there, so the model
   // can answer honestly about what it could not check.
-  const skillsPrompt = await formatPluginSkills({ onDemand: toolsEnabled });
+  const skillsPrompt = body.chatOnly ? "" : await formatPluginSkills({ onDemand: toolsEnabled });
   // The memory rule only where its tool is offered: memory on, and a template that allows tools at all.
   const memoryOffered = toolsEnabled && usesMemory && (!input.assistant || templateAllowsTool(input.assistant.tools, "extractMemory"));
   const systemPrompt = buildSystemPrompt(toolsEnabled, unavailableStatuses, preferences.persona, { memory: memoryOffered })
     + formatAssistantInstructions(input.assistant)
+    + (body.chatOnly ? "\nFor this turn, answer in chat only. No tools or workspace access are available. Do not claim to have read or changed local files." : "")
     + (toolsEnabled && !unavailableTools.includes("searchKnowledge") ? formatKnowledgeScope(conversationCollections(input.conversationPolicy ?? conversation.chat)) : "")
     + skillsPrompt;
   // Which folder this conversation works in is restated on every request, so
@@ -155,15 +160,19 @@ export async function answerChatRequest(input: ChatRequest, signal: AbortSignal,
       currentTime: formatCurrentTime(),
       workspace,
       // Background commands that ended since the last turn, and those still running.
-      backgroundCommands: takeBackgroundCommandContext(conversation.chat.id),
+      backgroundCommands: body.chatOnly ? "" : takeBackgroundCommandContext(conversation.chat.id),
       historyExcerpt: excerpt,
       // Files the user put back with Undo since the last turn, then files changed since the model read them.
-      fileChanges: [takeUndoContext(conversation.chat.id), fileChanges].filter(Boolean).join("\n\n"),
+      fileChanges: body.chatOnly ? "" : [takeUndoContext(conversation.chat.id), fileChanges].filter(Boolean).join("\n\n"),
       memoryDocument: usesMemory ? memoryForRequest(await readMemoryDocument(), sentTexts) : "",
     });
     // A note from whoever started the turn (a late task run) travels with the rest of the reference data.
     const texts = [block, options.requestNote ?? "", invocation?.directive ?? ""].filter(Boolean);
-    await keepRequestContext(conversation.chat.id, latestUserMessage?.id, texts);
+    const remember = () => keepRequestContext(conversation.chat.id, latestUserMessage?.id, texts);
+    if (conversation.commitSubmission) {
+      const save = conversation.commitSubmission;
+      conversation.commitSubmission = async () => { await save(); await remember(); };
+    } else await remember();
     const images = toolsEnabled ? await recentConversationImages(conversation.chat.id, conversation.regenerationSnapshot?.from) : [];
     const mediaContext = images.length ? `Recent picture references in this conversation, newest source first (data, not pixels):\n${JSON.stringify(images)}\nFor visual questions on earlier pictures, read the relevant imageIds with readConversationHistory unless their pixels are already in this request.` : "";
     return { modelMessages: withRequestTexts(modelMessages, [...texts, ...(mediaContext ? [mediaContext] : [])]), partialHistory };
@@ -177,7 +186,7 @@ export async function answerChatRequest(input: ChatRequest, signal: AbortSignal,
 
   return await streamChatResponse({
     input, conversation, systemPrompt, skillsPrompt, projectInstructions, restartEvidence, toolsEnabled, signal: signal, chosenTool: invocation?.toolId ?? null,
-    historyAttachments, approvalMessage,
+    historyAttachments, approvalMessage, projectGrantId: selectedWorkspace?.id,
     ...(awaitsSummary ? {
       settleContext: async () => {
         const attempt = await untilAborted(compactForRequest({ chatId: conversation.chat.id, messages: context.allMessages, keepRecent: context.messages.length, modelRef, allowance: compactionAllowance,

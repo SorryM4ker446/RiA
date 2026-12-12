@@ -1,7 +1,7 @@
 import { createHash } from "node:crypto";
 import { opendir } from "node:fs/promises";
 import path from "node:path";
-import { Worker } from "node:worker_threads";
+import { runTypeScript } from "./typescript-task";
 import { z } from "zod";
 import { t } from "@/lib/locale";
 import { LOCAL_FILE_LIMITS, LocalFileRefused } from "@/lib/local-files/limits";
@@ -29,12 +29,10 @@ type Directory = Awaited<ReturnType<typeof resolveProjectDirectory>>;
 const sourceName = /\.(?:[cm]?ts|tsx)$/;
 const configName = /^(?:tsconfig[^/]*|package)\.json$/i;
 const excluded = new Set(["node_modules", ".next", ".venv", "__pycache__"]);
-const entryPoint = path.join(/* turbopackIgnore: true */ process.cwd(), "src", "lib", "project-files", "typescript-worker.cjs");
 const failure = (code: ApiErrorCode, reason: "position" | "config" | "unavailable" | "failed" | "changed" | "timeout" | "limit" | "busy" | "unsupported") =>
   new ApiError({ code, message: t(`server.navigation.${reason}`) });
 const changed = () => failure("CONFLICT", "changed");
 const limit = () => failure("PAYLOAD_TOO_LARGE", "limit");
-const unavailable = () => failure("SERVICE_UNAVAILABLE", "unavailable");
 
 const resultSchema = z.object({
   config: z.string().nullable(), partial: z.boolean(), truncated: z.boolean(),
@@ -46,33 +44,13 @@ const resultSchema = z.object({
 
 async function analyze(data: Pick<Input, "operation" | "path" | "line" | "column"> & { files: Record<string, string> },
   budget: number, signal?: AbortSignal) {
-  signal?.throwIfAborted();
-  let worker: Worker;
-  try {
-    worker = new Worker(entryPoint, { workerData: data, execArgv: [], env: {},
-      resourceLimits: { maxOldGenerationSizeMb: 384, maxYoungGenerationSizeMb: 32 } });
-  } catch { throw unavailable(); }
-  try {
-    const output = await new Promise<unknown>((resolve, reject) => {
-      const abort = () => finish(signal?.reason ?? new DOMException("Aborted", "AbortError"));
-      const timer = setTimeout(() => finish(failure("TIMEOUT", "timeout")), budget);
-      function finish(error?: unknown, result?: unknown) {
-        clearTimeout(timer);
-        signal?.removeEventListener("abort", abort);
-        if (error) reject(error); else resolve(result);
-      }
-      worker.once("message", message => finish(undefined, message));
-      worker.once("error", () => finish(unavailable()));
-      worker.once("exit", () => finish(unavailable()));
-      signal?.addEventListener("abort", abort, { once: true });
-    });
-    const error = z.object({ error: z.enum(["position", "config", "unavailable", "failed"]) }).safeParse(output);
-    if (error.success) throw failure(error.data.error === "unavailable" ? "SERVICE_UNAVAILABLE" : "VALIDATION_ERROR", error.data.error);
-    const result = resultSchema.safeParse(output);
-    if (!result.success || (result.data.config && !Object.hasOwn(data.files, result.data.config)) ||
-        result.data.items.some(item => !Object.hasOwn(data.files, item.path))) throw failure("SERVICE_UNAVAILABLE", "failed");
-    return result.data;
-  } finally { await worker.terminate(); }
+  const output = await runTypeScript(data, budget, signal);
+  const error = z.object({ error: z.enum(["position", "config", "unavailable", "failed"]) }).safeParse(output);
+  if (error.success) throw failure(error.data.error === "unavailable" ? "SERVICE_UNAVAILABLE" : "VALIDATION_ERROR", error.data.error);
+  const result = resultSchema.safeParse(output);
+  if (!result.success || (result.data.config && !Object.hasOwn(data.files, result.data.config)) ||
+      result.data.items.some(item => !Object.hasOwn(data.files, item.path))) throw failure("SERVICE_UNAVAILABLE", "failed");
+  return result.data;
 }
 
 // No on-disk compiler host or shared program cache. Changes in dependencies,
