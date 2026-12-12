@@ -19,6 +19,10 @@
 export const serverMessages = {
   "server.projectBrowse.directoryChanged": "目录内容或位置已变化，请从第一页重新列出目录。",
   "server.projectBrowse.searchRestart": "无法继续本次搜索，请用原来的搜索条件重新开始。",
+  "server.projectBrowse.invalidRegex": "单行正则表达式无效或不受 ripgrep 支持。请使用 Unicode 文本并简化表达式。",
+  "server.projectBrowse.regexOutput": "正则匹配结果过多，请缩小文件范围或收紧表达式。",
+  "server.projectBrowse.regexTimeout": "正则搜索超时，请缩小范围或简化表达式。",
+  "server.projectBrowse.regexUnavailable": "随包的 ripgrep 匹配器不可用，请检查安装。",
   "server.projectBrowse.fileChanged": "文件在读取期间发生了变化。",
   "server.externalFile.unavailable": "无法访问此文件。请选择一个可用的本机文件。",
   "server.externalFile.changed": "文件或工作区授权已变化。请拒绝原请求，重新读取并检查差异。",

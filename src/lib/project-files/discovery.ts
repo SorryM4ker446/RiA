@@ -22,18 +22,26 @@ export const listProjectDirectoryInput = z.strictObject({
   expectedVersion: z.string().min(1).max(200).optional().describe("Directory version from the previous page."),
 }).refine(input => !input.offset || input.expectedVersion !== undefined, "Supply the previous page's version for a nonzero offset.");
 
+const pathGlob = z.string().min(1).max(500).regex(/^[^:\x00-\x1f]+$/)
+  .refine(value => value.split(/[/\\]/).every(part => part && part !== "." && part !== ".."),
+    "Use a relative glob without empty, . or .. segments.");
+
 export const searchProjectFilesInput = z.strictObject({
   ...scope,
   namePattern: z.string().min(1).max(200).regex(/^[^:/\\\x00-\x1f]+$/).optional().describe("File name filter. * matches any sequence and ? one character. Specify a directory separately."),
   extensions: z.array(z.string().regex(/^\.?[\w-]{1,24}$/)).min(1).max(10).optional().describe("File type filters such as ts or .md."),
-  literal: z.string().min(1).max(240).regex(/^[^\r\n]+$/).optional().describe("Exact single-line text to search. Combine with namePattern or extensions to narrow the search."),
+  includeGlob: pathGlob.optional().describe("Relative to directory, e.g. src/**/*.ts. * and ? match within a segment, ** matches zero or more segments."),
+  excludeGlob: pathGlob.optional().describe("Relative path glob to exclude, e.g. **/*.test.ts. Exclusion overrides all other filters."),
+  literal: z.string().min(1).max(240).regex(/^[^\r\n]+$/).optional().describe("Single-line search text. Exact unless regex is true."),
+  regex: z.boolean().optional().describe("Interpret literal as a ripgrep regular expression. Use ^ and $ for line anchors. No whole-input anchors, look-around or backreferences."),
   limit: z.number().int().min(1).max(100).default(40),
   cursor: z.uuid().optional().describe("To continue an earlier search, pass its nextCursor with the same grantId and no search filters.")
 }).refine(input => {
-  const hasFilters = input.namePattern !== undefined || input.literal !== undefined || input.extensions !== undefined;
-  return input.cursor ? !hasFilters && input.directory === "." : hasFilters;
-}, "Supply a name, file type, or literal text, or continue with a cursor and no filters.");
+  const hasFilters = !!(input.namePattern || input.literal || input.extensions || input.includeGlob || input.excludeGlob);
+  return input.cursor ? !hasFilters && input.regex === undefined && input.directory === "." : hasFilters && (!input.regex || !!input.literal);
+}, "Supply file filters or text (required for regex), or continue with a cursor and no filters.");
 
+export type SearchQuery = z.infer<typeof searchProjectFilesInput>;
 type WorkspaceCheck = { signal?: AbortSignal; verifyWorkspace?: () => Promise<void> };
 type ProjectDirectory = Awaited<ReturnType<typeof resolveProjectDirectory>>;
 
@@ -74,7 +82,7 @@ export async function listProjectDirectory(input: z.infer<typeof listProjectDire
     status: truncated ? "truncated" : page.length ? "ok" : "empty", nextOffset: !truncated && end < entries.length ? end : null };
 }
 
-export async function searchProjectFiles(input: z.infer<typeof searchProjectFilesInput>, options: WorkspaceCheck & {
+export async function searchProjectFiles(input: SearchQuery, options: WorkspaceCheck & {
   chatId?: string | null; paginate?: boolean;
 } = {}) {
   const { signal, verifyWorkspace, chatId = null, paginate = true } = options;

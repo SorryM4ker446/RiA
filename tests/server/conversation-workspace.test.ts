@@ -157,6 +157,39 @@ test("a conversation chooses one authorized folder, can switch or clear it, and 
   assert.ok(backup.id);
 });
 
+test("workspace search exposes path filters and regular expressions to the model and rechecks access on continuation", async () => {
+  const workspace = await folder(), other = await folder();
+  const chat = await db.chat.create({ data: { title: "Search workspace", workspaceGrantId: workspace.id } });
+  const { searchProjectFiles } = await createChatToolSet({ toolIds: ["searchProjectFiles"], chatId: chat.id });
+  const schema = asSchema(searchProjectFiles.inputSchema);
+  const properties = (await schema.jsonSchema).properties;
+  for (const field of ["includeGlob", "excludeGlob", "regex"]) assert.ok(properties && Object.hasOwn(properties, field), field);
+
+  const source = path.join(workspace.path, "src");
+  mkdirSync(source);
+  for (const file of ["module.ts", "module.test.ts", "module.js"]) {
+    writeFileSync(path.join(source, file), "export function first() {}\nexport function second() {}");
+  }
+  const grantId = workspace.id;
+  const query = await schema.validate!({
+    grantId, includeGlob: "src/**/*.ts", excludeGlob: "**/*.test.ts", literal: "^export +function", regex: true, limit: 1,
+  });
+  assert.ok(query.success);
+  const search = async (input: unknown) => await searchProjectFiles.execute!(input, {} as never) as {
+    matches: { path: string; line: number }[]; nextCursor: string | null;
+  };
+  const first = await search(query.value);
+  assert.deepEqual(first.matches.map(hit => [hit.path, hit.line]), [["src/module.ts", 1]]);
+  assert.ok(first.nextCursor);
+  const continuation = { grantId, cursor: first.nextCursor };
+  await db.chat.update({ where: { id: chat.id }, data: { workspaceGrantId: other.id } });
+  await assert.rejects(search(continuation), /不是当前会话的工作区/);
+  await db.chat.update({ where: { id: chat.id }, data: { workspaceGrantId: grantId } });
+  const rest = await search(continuation);
+  assert.deepEqual(rest.matches.map(hit => [hit.path, hit.line]), [["src/module.ts", 2]]);
+  assert.equal(rest.nextCursor, null);
+});
+
 test("folder tools see only the conversation's workspace and refuse other folders, including after a switch", async () => {
   const chosen = await folder(), other = await folder();
   const chat = await db.chat.create({ data: { title: "Scoped tools", workspaceGrantId: chosen.id } });

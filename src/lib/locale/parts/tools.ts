@@ -16,7 +16,7 @@ export const toolsMessages = {
   "tools.listProjectDirectory.name": "浏览项目目录",
   "tools.listProjectDirectory.description": "分页列出已授权工作区中的一层目录。",
   "tools.searchProjectFiles.name": "搜索项目文件",
-  "tools.searchProjectFiles.description": "按文件名、类型或文字内容搜索工作区。",
+  "tools.searchProjectFiles.description": "按路径、文件名、类型、文本或正则表达式搜索工作区。",
   "tools.readProjectDiff.name": "审阅工作区差异",
   "tools.readProjectDiff.description": "查看工作区 Git 状态或本次执行已记录的文件写入。",
   "tools.editProjectFiles.name": "编辑多个项目文件",

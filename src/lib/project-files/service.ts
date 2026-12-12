@@ -210,7 +210,8 @@ export async function readProjectText(target: Pick<Awaited<ReturnType<typeof res
     if (lines.length >= input.lineCount) { nextLine = index + 1; break; }
     signal?.throwIfAborted();
     const raw = all[index];
-    if (column > raw.length || (column && column === raw.length)) break;
+    // An end-of-line regex match addresses the empty suffix after the last character.
+    if (column > raw.length) break;
     // Do not split a surrogate pair between slices.
     const start = /[\uDC00-\uDFFF]/.test(raw.charAt(column)) ? Math.max(0, column - 1) : column;
     let end = Math.min(raw.length, start + PROJECT_FILE_LIMITS.lineCharacters);

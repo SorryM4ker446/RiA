@@ -272,9 +272,11 @@ test("a search resumes after the read budget without skipping or repeating a fil
 });
 
 test("bundled ripgrep selects authorized stdin files and preserves a second BOM", async () => {
-  const { ripgrepCandidates } = await import("@/lib/project-files/ripgrep");
+  const { regexMatches } = await import("@/lib/project-files/ripgrep");
   const files = [{ text: "\ufeffx[+]\n" }, { text: "wrong [+]" }, { text: "\ufeffx[+] finish" }];
-  assert.deepEqual(await ripgrepCandidates(files, "\ufeffx[+]", 5000), [files[0], files[2]]);
+  assert.deepEqual([...await regexMatches(files, "\ufeffx\\[\\+\\]", 5000)], [
+    { file: 0, index: 0, length: 5 }, { file: 2, index: 0, length: 5 },
+  ]);
 });
 
 test("an unfiltered workspace text search excludes protected files, outside links and multiply-linked files", async () => {
@@ -310,7 +312,7 @@ test("a search rechecks the grant when a read batch is ready for native matching
   assert.equal(checks, 3);
 });
 
-test("a native output limit still returns the exact location on an oversized match line", async () => {
+test("literal search returns the exact location on an oversized match line", async () => {
   const { root, grant } = await folder();
   const prefix = "x".repeat(4 * 1024 * 1024 + 1);
   const filename = path.join(root, "long.txt");

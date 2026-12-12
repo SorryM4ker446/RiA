@@ -32,7 +32,9 @@ function verifyRipgrep(directory) {
   requireFile(executable, "Workspace search executable");
   const decoy = "RiA fixture + x\n";
   const fixture = "搜索 fixture + [.]\n";
-  const result = spawnSync(executable, ["--no-config", "--encoding", "none", "--json", "--regexp", "fixture \\+ \\[\\.\\].*$", "--", "-"], {
+  const result = spawnSync(executable, ["--no-config", "--encoding", "none", "--crlf", "--color", "never",
+    "--only-matching", "--byte-offset", "--regex-size-limit", "4M", "--dfa-size-limit", "4M",
+    "--regexp", "^搜索|fixture \\+ \\[\\.\\]$", "--", "-"], {
     cwd: directory,
     env: process.env.SystemRoot ? { SystemRoot: process.env.SystemRoot } : {},
     encoding: "utf8",
@@ -41,8 +43,8 @@ function verifyRipgrep(directory) {
     windowsHide: true,
   });
   if (result.error) throw result.error;
-  const matches = result.status === 0 ? result.stdout.trim().split("\n").map(line => JSON.parse(line)).filter(record => record.type === "match") : [];
-  if (matches.length !== 1 || matches[0].data.lines.text !== fixture || matches[0].data.absolute_offset !== Buffer.byteLength(decoy)) {
+  const expected = Buffer.byteLength(decoy) + ":搜索\r\n" + Buffer.byteLength(decoy + "搜索 ") + ":fixture + [.]\r\n";
+  if (result.status !== 0 || result.stdout !== expected) {
     throw new Error(`Workspace search executable failed its stdin check: ${executable}`);
   }
 }

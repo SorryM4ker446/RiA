@@ -28,6 +28,8 @@ async function propose(page: Page, app: App, browse = false) {
   if (browse) {
     mkdirSync(join(app.folder, "docs"));
     writeFileSync(join(app.folder, "docs", "README.md"), "# 旧标题\n文档副本。\n");
+    mkdirSync(join(app.folder, "archive"));
+    writeFileSync(join(app.folder, "archive", "README.md"), "# 旧标题\n归档副本。\n");
   }
   await openWorkspace(page, app.origin);
   await configureOfflineModels(page, { chat: "anthropic/claude-opus-4.6" });

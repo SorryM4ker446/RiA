@@ -1,54 +1,81 @@
 import { execFile } from "node:child_process";
 import path from "node:path";
+import { t } from "@/lib/locale";
+import { ApiError } from "@/lib/server/api-error";
 
-/** Find matching input files using only in-memory text that RiA has already authorized. */
-export async function ripgrepCandidates<T extends { text: string }>(files: T[], literal: string, timeout: number, signal?: AbortSignal) {
-  if (!files.length || literal.includes("\0") || Buffer.from(literal).toString() !== literal) return files;
-  const platform = `ripgrep-${process.platform}-${process.arch}`;
-  const executable = path.join(/* turbopackIgnore: true */ process.cwd(), "node_modules", "@vscode", platform,
-    "bin", process.platform === "win32" ? "rg.exe" : "rg");
-  const chunks: Buffer[] = [];
+const platform = `ripgrep-${process.platform}-${process.arch}`;
+const executable = path.join(/* turbopackIgnore: true */ process.cwd(), "node_modules", "@vscode", platform,
+  "bin", process.platform === "win32" ? "rg.exe" : "rg");
+
+function invalidPattern() {
+  return new ApiError({ code: "VALIDATION_ERROR", message: t("server.projectBrowse.invalidRegex") });
+}
+
+function run(pattern: string, input: Buffer, timeout: number, signal?: AbortSignal) {
+  // Whole-input anchors and disabling multiline mode would make the results
+  // depend on the batch boundaries. Ignore escaped punctuation in flag groups.
+  if (pattern.includes("\0") || Buffer.from(pattern).toString() !== pattern ||
+      /\\[Az]/.test(pattern.replaceAll("\\\\", "")) ||
+      /\(\?[imsRUux]*-[imsRUux]*m/.test(pattern.replace(/\\./gu, "_").replace(/\s/g, ""))) throw invalidPattern();
+  // Only pass authorized text via stdin. No file arguments, config, shell or PCRE.
+  const args = ["--no-config", "--encoding", "none", "--crlf", "--color", "never", "--only-matching",
+    "--byte-offset", "--regex-size-limit", "4M", "--dfa-size-limit", "4M", "--regexp", pattern, "--", "-"];
+  return new Promise<Buffer>((resolve, reject) => {
+    let inputError: Error | undefined;
+    const child = execFile(executable, args, {
+      encoding: "buffer", signal, timeout, windowsHide: true, maxBuffer: 12 * 1024 * 1024,
+      env: { SystemRoot: process.env.SystemRoot, NODE_ENV: process.env.NODE_ENV },
+    }, (error, stdout) => {
+      if (signal?.aborted) reject(signal.reason);
+      else if (error?.code === "ERR_CHILD_PROCESS_STDIO_MAXBUFFER") {
+        reject(new ApiError({ code: "PAYLOAD_TOO_LARGE", message: t("server.projectBrowse.regexOutput") }));
+      } else if (error?.killed) reject(new ApiError({ code: "TIMEOUT", message: t("server.projectBrowse.regexTimeout") }));
+      else if (error?.code === 2) reject(invalidPattern());
+      else if (inputError || (error && error.code !== 1)) {
+        reject(new ApiError({ code: "SERVICE_UNAVAILABLE", message: t("server.projectBrowse.regexUnavailable") }));
+      } else resolve(stdout);
+    });
+    child.stdin?.on("error", error => { inputError = error; });
+    child.stdin?.end(input);
+  });
+}
+
+// Output records are byte-offset:match followed by CRLF. Consume them lazily
+// across pages, converting only the next span of UTF-8 to UTF-16 per match.
+function* positions(input: Buffer, output: Buffer, ends: number[]) {
+  let file = 0, previous = 0, index = 0;
+  for (let start = 0; start < output.length;) {
+    const colon = output.indexOf(58, start);
+    const newline = output.indexOf(10, colon + 1);
+    const offset = Number(output.toString("ascii", start, colon));
+    const recordEnd = output[newline - 1] === 13 ? newline - 1 : newline;
+    const end = offset + recordEnd - colon - 1;
+    if (colon < start || newline < 0 || !Number.isSafeInteger(offset) || offset < previous ||
+        offset >= input.length || end < offset || end > input.length ||
+        !output.subarray(colon + 1, recordEnd).equals(input.subarray(offset, end))) throw invalidPattern();
+    start = newline + 1;
+    while (offset >= ends[file]) { previous = ends[file++]; index = 0; }
+    // rg can emit empty matches at interior byte boundaries. Byte-mode
+    // expressions splitting a character cannot be addressed in project text.
+    if ((input[offset] & 0xc0) === 0x80 || (input[end] & 0xc0) === 0x80) {
+      if (offset === end) continue;
+      throw invalidPattern();
+    }
+    index += input.toString("utf8", previous, offset).length;
+    previous = offset;
+    yield { file, index, length: input.toString("utf8", offset, end).length };
+  }
+}
+
+export async function regexMatches(files: { text: string }[], pattern: string, timeout: number, signal?: AbortSignal) {
   const ends: number[] = [];
   let size = 0;
-  for (const file of files) {
-    const chunk = Buffer.from(file.text.endsWith("\n") ? file.text : `${file.text}\n`);
-    chunks.push(chunk);
+  const chunks = files.map(({ text }) => {
+    const chunk = Buffer.from(!text || text.endsWith("\n") ? text : text + "\n");
     ends.push(size += chunk.length);
-  }
-  // A single submatch per line keeps dense lines from producing a list of millions of offsets.
-  // RiA locates individual occurrences in candidate files, preserving UTF-16 columns and snippets.
-  const pattern = `${literal.replace(/[.*+?^${}()|[\]\\]/g, "\\$&")}.*$`;
-  const args = ["--no-config", "--encoding", "none", "--json", "--regexp", pattern, "--", "-"];
-  try {
-    const output = await new Promise<string>((resolve, reject) => {
-      let inputError: Error | undefined;
-      const child = execFile(executable, args, {
-        signal, timeout, windowsHide: true, maxBuffer: 4 * 1024 * 1024,
-        env: { SystemRoot: process.env.SystemRoot, NODE_ENV: process.env.NODE_ENV },
-      }, (error, stdout) => {
-        if (inputError) reject(inputError);
-        else if (!error || error.code === 1) resolve(stdout);
-        else reject(error);
-      });
-      // The child can exit before it has consumed stdin, for example if its output budget is reached.
-      child.stdin?.on("error", error => { inputError = error; });
-      child.stdin?.end(Buffer.concat(chunks, size));
-    });
-    const matching = new Set<T>();
-    let index = 0;
-    for (const line of output.split("\n")) {
-      if (!line) continue;
-      const record = JSON.parse(line);
-      if (record.type !== "match") continue;
-      const offset = record.data.absolute_offset;
-      if (!Number.isSafeInteger(offset) || offset < 0 || offset >= size) return files;
-      while (ends[index] <= offset) index++;
-      matching.add(files[index]);
-    }
-    return [...matching];
-  } catch {
-    signal?.throwIfAborted();
-    // Missing platform binaries and oversized native output retain exact matching.
-    return files;
-  }
+    return chunk;
+  });
+  const input = Buffer.concat(chunks, size);
+  const output = await run(pattern, input, timeout, signal);
+  return positions(input, output, ends);
 }

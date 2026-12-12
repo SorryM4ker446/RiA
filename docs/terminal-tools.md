@@ -352,9 +352,27 @@ tools they previously received through the terminal selection.
 - `listProjectDirectory` lists one directory level and labels files, directories,
   and links. Continue with `nextOffset` and the directory `version`. Restart at
   the first page if the directory changes.
-- `searchProjectFiles` finds files by basename (`*` and `?`), extension, or
-  case-sensitive literal text. Results give workspace-relative paths, and text
-  matches include a line, UTF-16 column, snippet, and file hash. Searches skip
+- `searchProjectFiles` can combine a basename pattern (`namePattern`), file
+  types (`extensions`) and path filters. Each of `includeGlob` and `excludeGlob`
+  takes one pattern relative to the search `directory`. Use `/` or `\` between
+  path segments. Within a segment,
+  `*` matches any sequence and `?` matches one character. A `**` segment spans
+  zero or more directories. A trailing `/**` selects descendants of a directory.
+  For example, set `directory` to `packages/app`,
+  `includeGlob` to `src/**/*.ts` and `excludeGlob` to `**/*.test.ts` to
+  search TypeScript sources under `packages/app/src` while skipping test files.
+  Files must meet every supplied filter. Exclusions take priority before content
+  is read.
+  For a case-sensitive text search, pass the exact text in `literal`. Set
+  `regex` to `true` to use a single-line ripgrep pattern in that same field,
+  such as `^export +function`. Omit the surrounding slash delimiters. The
+  default ripgrep engine supports zero-width matches such as word boundaries,
+  and rejects lookaround and backreferences. Use line anchors `^` and `$`.
+  Whole-input anchors `\A` and `\z` and disabling line mode with `(?-m)`
+  are unsupported. If a pattern produces too much
+  output, narrow the pattern or limit the files searched.
+  Results give workspace-relative paths, and text matches include a line,
+  UTF-16 column, snippet, and file hash. Searches skip
   links and common generated directories such as `node_modules` and `.next`.
   While `nextCursor` is present, continue with that `cursor` and the same
   `grantId`, even after an empty page. Each cursor advances once and remains valid
