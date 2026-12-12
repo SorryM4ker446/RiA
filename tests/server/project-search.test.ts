@@ -175,6 +175,21 @@ test("zero-width regex anchors respect line and file boundaries", async t => {
   assert.equal((await read(4)).status, "out-of-range");
 });
 
+test("search snippets preserve complete Unicode characters at both context boundaries", async t => {
+  const { grantId, write, search } = await workspace(t);
+  const expected = "a".repeat(39) + "🚀" + "b".repeat(39);
+  write("line.txt", "😀" + expected + "😀");
+  for (const regex of [false, true]) {
+    const { matches } = await search({ literal: "🚀", regex });
+    assert.equal(matches.length, 1);
+    assert.equal(matches[0].column, 42);
+    assert.equal(matches[0].snippet, expected);
+    for (const literal of ["\uD83D", "\uDE80", "\0"]) {
+      assert.equal(searchProjectFilesInput.safeParse({ grantId, literal, regex }).success, false);
+    }
+  }
+});
+
 test("dense regex results resume within a line without duplication or skipped matches", async t => {
   const { write, search } = await workspace(t);
   write("line.txt", "😀x".repeat(213));

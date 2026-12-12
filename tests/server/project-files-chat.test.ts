@@ -46,14 +46,21 @@ const ui = (id: string, text: string): UIMessage => ({ id, role: "user", parts: 
 const request = (body: unknown) => new NextRequest("http://localhost/api/chat", { method: "POST", headers: { cookie: localAccessCookie(), "content-type": "application/json" }, body: JSON.stringify(body) });
 const usage = { inputTokens: { total: 10, noCache: 10, cacheRead: 0, cacheWrite: 0 }, outputTokens: { total: 10, text: 10, reasoning: 0 } };
 
-test("a saved local image is sent again for a follow-up and an explicit image edit only while its source is current", async t => {
+for (const format of ["png", "svg"] as const) test(`a saved local ${format} is sent again for a follow-up and an explicit image edit only while its source is current`, async t => {
   const { loadRecordedImage } = await import("@/lib/project-files/image-reference");
   const { runGenerateImage } = await import("@/tools/definitions/generate-image");
   const root = realpathSync.native(mkdtempSync(join(tmpdir(), "ria-edit-chat-"))); roots.push(root);
-  const path = join(root, "diagram.png");
-  const png = (background: string) => sharp({ create: { width: 4, height: 4, channels: 3, background } }).png().toBuffer();
-  const original = await png("#113355");
-  writeFileSync(path, original);
+  const name = `diagram.${format}`;
+  const path = join(root, name);
+  const diagram = (background: string) => format === "svg"
+    ? Buffer.from(`<svg xmlns="http://www.w3.org/2000/svg" width="4" height="4">
+        <style>.status { fill: ${background} }</style>
+        <rect class="status" width="4" height="4"/>
+        <rect class="status" x="2" width="2" height="4" style="fill: #dd5522"/>
+      </svg>`)
+    : sharp({ create: { width: 4, height: 4, channels: 3, background } }).png().toBuffer();
+  const source = await diagram("#113355");
+  writeFileSync(path, source);
   const grant = await createGrant({ path: root });
   const chat = await db.chat.create({ data: { title: "Local image", workspaceGrantId: grant.id, approvalRule: "full" } });
   const calls: string[] = [];
@@ -65,7 +72,8 @@ test("a saved local image is sent again for a follow-up and an explicit image ed
     const first = calls.length === 1;
     return { stream: new ReadableStream<LanguageModelV3StreamPart>({ start(controller) {
       controller.enqueue({ type: "stream-start", warnings: [] });
-      if (first) controller.enqueue({ type: "tool-call", toolCallId: "inspect-diagram", toolName: "readProjectFile", input: JSON.stringify({ path: "diagram.png", grantId: grant.id }) });
+      if (first) controller.enqueue({ type: "tool-call", toolCallId: "inspect-diagram", toolName: "readProjectFile",
+        input: JSON.stringify({ path: name, grantId: grant.id, ...(format === "svg" ? { svgView: "image" } : {}) }) });
       else {
         controller.enqueue({ type: "text-start", id: "local-image" });
         controller.enqueue({ type: "text-delta", id: "local-image", delta: "Finished." });
@@ -80,33 +88,41 @@ test("a saved local image is sent again for a follow-up and an explicit image ed
     assert.equal(response.status, 200, await response.clone().text());
     await wireText(response);
   };
-  await ask("inspect-local", "Inspect diagram.png");
-  assert.ok(calls.at(-1)?.includes(original.toString("base64")), calls.at(-1)?.slice(-2200));
+  await ask("inspect-local", `Inspect ${name} as an image`);
   const step = await db.agentStep.findFirstOrThrow({ where: { run: { chatId: chat.id }, toolName: "readProjectFile", state: "done" } });
   const { imageId } = step.output as { imageId: string };
   assert.equal(imageId, `local-${step.id}`);
-  await ask("follow-local", "How many shapes does diagram.png show?");
+  const original = format === "png" ? source : (await loadRecordedImage(chat.id, imageId)).bytes;
+  assert.ok(calls.at(-1)?.includes(original.toString("base64")), calls.at(-1)?.slice(-2200));
+  if (format === "svg") {
+    assert.equal((await sharp(original).metadata()).format, "png");
+    const pixels = await sharp(original).ensureAlpha().raw().toBuffer();
+    const row = Buffer.from("113355ff113355ffdd5522ffdd5522ff", "hex");
+    assert.deepEqual(pixels, Buffer.concat([row, row, row, row]));
+    assert.ok(!calls.at(-1)?.includes(source.toString("base64")));
+  }
+  await ask("follow-local", `How many shapes does ${name} show?`);
   assert.ok(calls.at(-1)?.includes("Previously read local image"));
   assert.ok(calls.at(-1)?.includes(original.toString("base64")), calls.at(-1)?.slice(-2200));
   const boundary = await db.message.findFirstOrThrow({ where: { chatId: chat.id, role: "assistant" }, orderBy: [{ createdAt: "desc" }, { id: "desc" }] });
   const { historyRevision } = await db.chat.findUniqueOrThrow({ where: { id: chat.id }, select: { historyRevision: true } });
   await db.chat.update({ where: { id: chat.id }, data: {
-    summary: "[Task state v1]\nThe user inspected diagram.png.", summaryRevision: historyRevision, summaryUpToMessageId: boundary.id,
+    summary: `[Task state v1]\nThe user inspected ${name}.`, summaryRevision: historyRevision, summaryUpToMessageId: boundary.id,
   } });
-  await ask("follow-after-summary", "What colors are in diagram.png?");
+  await ask("follow-after-summary", `What colors are in ${name}?`);
   assert.doesNotMatch(calls.at(-1)!, /inspect-diagram/);
   assert.ok(calls.at(-1)?.includes(original.toString("base64")));
   await assert.rejects(loadRecordedImage("different-conversation", imageId), { code: "NOT_FOUND" });
   const edit = { operation: "edit" as const, prompt: "Change the background", localImageReferences: [imageId] };
   await assert.rejects(runGenerateImage(edit, { chatId: chat.id, request: "Make a new image" }), { code: "VALIDATION_ERROR" });
   assert.equal(providerState.imageCalls.length, 0);
-  await runGenerateImage(edit, { chatId: chat.id, request: "Change the background in diagram.png" });
+  await runGenerateImage(edit, { chatId: chat.id, request: `Change the background in ${name}` });
   assert.deepEqual(providerState.imageCalls[0].files.map(file => Buffer.from(file.data)), [original]);
-  writeFileSync(path, await png("#aabbcc"));
-  await ask("stale-local", "Check diagram.png again");
+  writeFileSync(path, await diagram("#aabbcc"));
+  await ask("stale-local", `Check ${name} again`);
   assert.match(calls.at(-1)!, /the original changed or permission expired/);
   assert.ok(!calls.at(-1)?.includes(original.toString("base64")));
-  await assert.rejects(runGenerateImage(edit, { chatId: chat.id, request: "Change diagram.png again" }), { code: "VALIDATION_ERROR" });
+  await assert.rejects(runGenerateImage(edit, { chatId: chat.id, request: `Change ${name} again` }), { code: "VALIDATION_ERROR" });
   assert.equal(providerState.imageCalls.length, 1);
 });
 

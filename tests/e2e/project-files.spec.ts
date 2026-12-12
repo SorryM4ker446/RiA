@@ -136,7 +136,12 @@ test("a multi-file preview survives restart and its two writes can be reviewed a
 test("workspace PDF, SVG and CSV evidence reaches the model and remains previewable after reload", async ({ page, app }, testInfo) => {
   const errors: string[] = [];
   page.on("pageerror", error => errors.push(error.message));
-  writeFileSync(join(app.folder, "signal.svg"), '<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 60 40"><rect width="60" height="40" fill="#224488"/><circle cx="30" cy="20" r="12" fill="#f6c542"/></svg>');
+  writeFileSync(join(app.folder, "signal.svg"), `<svg xmlns="http://www.w3.org/2000/svg" width="360" height="96">
+    <style>.panel { fill: #224488 } text { font: bold 28px sans-serif; fill: white; text-anchor: middle }</style>
+    <rect class="panel" width="360" height="96"/>
+    <circle cx="36" cy="48" r="12" style="fill: #f6c542"/>
+    <text x="194" y="58">DISPATCH HOLD</text>
+  </svg>`);
   writeFileSync(join(app.folder, "report.csv"), 'id,region\r\n1,"区域, A"\r\n');
   writeFileSync(join(app.folder, "stock.pdf"), await scannedPdf([{ text: "Printed cover page" }, ["WAREHOUSE CHECKLIST", "COUNT 742"]]));
   await openWorkspace(page, app.origin);
@@ -153,7 +158,17 @@ test("workspace PDF, SVG and CSV evidence reaches the model and remains previewa
   await page.reload();
   await page.getByRole("button", { name: "预览图像", exact: true }).click();
   const image = page.getByRole("img", { name: "signal.svg", exact: true });
-  await expect.poll(async () => image.evaluate(node => [(node as HTMLImageElement).naturalWidth, (node as HTMLImageElement).naturalHeight])).toEqual([60, 40]);
+  await expect.poll(async () => image.evaluate(node => [(node as HTMLImageElement).naturalWidth, (node as HTMLImageElement).naturalHeight])).toEqual([360, 96]);
+  const preview = await image.evaluate(node => {
+    const canvas = document.createElement("canvas");
+    canvas.width = 360;
+    canvas.height = 96;
+    const context = canvas.getContext("2d")!;
+    context.drawImage(node as HTMLImageElement, 0, 0);
+    const pixel = (x: number, y: number) => [...context.getImageData(x, y, 1, 1).data];
+    return { panel: pixel(3, 3), light: pixel(36, 48), text: context.getImageData(60, 20, 290, 52).data.some((n, i) => i % 4 === 0 && n === 255) };
+  });
+  expect(preview).toEqual({ panel: [34, 68, 136, 255], light: [246, 197, 66, 255], text: true });
   await page.screenshot({ path: testInfo.outputPath("workspace-svg-preview.png") });
   await page.keyboard.press("Escape");
   await page.getByRole("button", { name: "预览此页", exact: true }).click();

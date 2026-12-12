@@ -392,6 +392,22 @@ test("partial recovery preserves mixed line endings and unselected changes byte 
   assert.deepEqual(await readFile(f.file), working);
 });
 
+test("replacing a terminal result in the same reply invalidates its preview even for the same path", async t => {
+  const f = await fixture(t, Buffer.from("old\n"));
+  await writeFile(f.file, "user\n");
+  const preview = await f.request();
+  assert.equal(preview.status, "ready");
+  const replacement = decodePersistedAssistantToolMessage(f.message.content)!;
+  replacement.tools[0].toolCallId = "another-call";
+  await db.message.update({ where: { id: f.message.id }, data: { content: encodePersistedAssistantToolMessage(replacement) } });
+  assert.equal((await f.apply(preview.version)).status, "changed");
+  assert.equal(await readFile(f.file, "utf8"), "user\n");
+  const fresh = await f.request();
+  assert.equal(fresh.status, "ready");
+  assert.equal((await f.apply(fresh.version)).status, "applied");
+  assert.equal(await readFile(f.file, "utf8"), "old\n");
+});
+
 test("a discarded terminal result never authorizes a write", async t => {
   const f = await fixture(t, Buffer.from("old\n"));
   await writeFile(f.file, "user\n");

@@ -397,7 +397,14 @@ tools they previously received through the terminal selection.
   or locally recognized OCR text. Page images require a model that accepts images.
   OCR results include the page number and a confidence score. Ask for an SVG as
   an image to render supported static shapes and text, or read its source as text.
-  SVGs with scripts, stylesheets or linked resources are declined for rendering.
+  SVG previews accept inline `style` attributes and embedded `<style>` rules for
+  static paint, strokes, opacity, clipping, visibility and text. Use simple
+  element, class or ID selectors, combinations such as `rect.status`, or
+  comma-separated lists. The total style budget is 32,768 UTF-16 code units and
+  256 selectors per image. Only local fragment references such as `url(#shade)`
+  are supported. Scripts, linked resources, at-rules, dynamic styles, complex
+  selectors and unsupported declarations stop rendering. The source remains
+  readable as text. A source label alone does not establish that it is visible.
 - Ask for a worksheet and range to read XLSX cells, or a range to read CSV as
   cells. XLSX defaults to the first sheet and `A1:L20`. A range can contain up to
   40 rows and 20 columns. Excel formulas and their last saved results are shown

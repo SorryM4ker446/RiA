@@ -70,7 +70,8 @@ async function observation(chatId: string, grant: Grant, input: Input) {
       // An assistant row can predate the command when an approval resumed it.
       const time = (tool.output as { startedAt?: unknown }).startedAt;
       const date = typeof time === "string" ? new Date(time) : message.createdAt;
-      return { runId: run.id, deleted: observed.kind === "deleted", id: message.id, startedAt: Number.isFinite(date.getTime()) ? date : message.createdAt };
+      return { runId: run.id, deleted: observed.kind === "deleted", id: message.id, content: message.content,
+        startedAt: Number.isFinite(date.getTime()) ? date : message.createdAt };
     }
   }
   return null;
@@ -119,7 +120,9 @@ export async function recoverTerminalFile(chatId: string, input: Input, signal?:
     const verify = async () => {
       signal?.throwIfAborted();
       await recheckProjectGrant(grant);
-      const link = await db.message.findFirst({ where: { id: source.id, chatId, chat: { workspaceGrantId: grant.id } }, select: { id: true } });
+      // A resumed reply can replace the terminal result without changing the message ID.
+      const link = await db.message.findFirst({ where: { id: source.id, chatId, role: "assistant", content: source.content,
+        chat: { workspaceGrantId: grant.id } }, select: { id: true } });
       const current = await resolveProjectFile(grant, name, "write");
       if (!link || (await directory()).identity !== parent || current.absolutePath !== absolutePath || current.relativePath !== name) throw new StalePreview();
       return current;
@@ -218,7 +221,7 @@ export async function recoverTerminalFile(chatId: string, input: Input, signal?:
         if (error instanceof RangeError || error instanceof LocalFileRefused) return { status: "unsupported", history };
         throw error;
       }
-      const version = sha256(Buffer.from(JSON.stringify([source.id, source.runId, grant.id, revision, name, parent,
+      const version = sha256(Buffer.from(JSON.stringify([source.id, sha256(Buffer.from(source.content)), source.runId, grant.id, revision, name, parent,
         file.expectedIdentity, saved?.token, hash, baseline.baseline, baseline.version, sha256(baseline.bytes), plan.hunks])));
       if (input.action === "preview") {
         if ((await verify()).expectedIdentity !== file.expectedIdentity) return stale;

@@ -21,6 +21,7 @@ const { editApprovedExternalFile, externalEditInput, externalReadInput, prepareE
 const { applyRedo, applyUndo, previewRedo, previewUndo, takeUndoContext, undoStates } = await import("@/lib/checkpoints/undo");
 const { pruneCheckpoints } = await import("@/lib/checkpoints/prune");
 const { commitFile } = await import("@/lib/checkpoints/commit");
+const { readFileRecoveryMetadata } = await import("@/lib/checkpoints/file-metadata");
 const { readWindowsFileMetadata } = await import("@/lib/local-files/windows-file-security");
 const { withFileWriteLock } = await import("@/lib/local-files/file-writes");
 const { fileVersionIdentity } = await import("@/lib/local-files/safe-path");
@@ -770,6 +771,87 @@ test("when a newer file takes the target name, publication preserves it and iden
   });
   assert.equal(readFileSync(target, "utf8"), "newer version");
   assert.equal(await db.fileCheckpoint.count({ where: { runId: where.runId } }), 0);
+});
+
+for (const preserve of [false, true]) test(`a concurrent same-content replacement never becomes the published version (metadata ${preserve})`, async () => {
+  const { root } = await workspace();
+  const target = path.join(root, "notes.txt");
+  const newer = path.join(root, "editor-save.txt");
+  writeFileSync(target, "original");
+  writeFileSync(newer, "updated");
+  const replacement = statSync(newer, { bigint: true });
+  const metadata = preserve ? await readFileRecoveryMetadata(target) : undefined;
+  const { link } = fs;
+  try {
+    fs.link = async (source, destination) => {
+      await link(source, destination);
+      if (destination === target && existsSync(newer)) renameSync(newer, target);
+    };
+    syncBuiltinESMExports();
+    const result = await commitFile(target, sha256(Buffer.from("original")), {
+      hash: sha256(Buffer.from("updated")), metadata,
+      write: async temporary => { await fs.writeFile(temporary, "updated", { flag: "wx" }); return true; },
+    });
+    assert.equal(result.status, "changed");
+    assert.ok(result.retainedOriginal);
+    assert.equal(readFileSync(result.retainedOriginal, "utf8"), "original");
+    assert.equal(statSync(target, { bigint: true }).ino, replacement.ino);
+    assert.equal(readFileSync(target, "utf8"), "updated");
+  } finally {
+    fs.link = link;
+    syncBuiltinESMExports();
+  }
+});
+
+test("an exclusive copy replaced before publication keeps the other writer's version", async () => {
+  const { root } = await workspace();
+  const target = path.join(root, "notes.txt"), newer = path.join(root, "editor-save.txt");
+  writeFileSync(newer, "same");
+  const replacement = statSync(newer, { bigint: true });
+  const { link, rm } = fs;
+  let draft = "";
+  try {
+    fs.link = async () => { throw Object.assign(new Error("No hard links"), { code: "ENOTSUP" }); };
+    fs.rm = async (name, options) => {
+      if (name === draft && existsSync(target) && existsSync(newer)) renameSync(newer, target);
+      await rm(name, options);
+    };
+    syncBuiltinESMExports();
+    const result = await commitFile(target, null, {
+      hash: sha256(Buffer.from("same")),
+      write: async temporary => { draft = temporary; await fs.writeFile(temporary, "same", { flag: "wx" }); return true; },
+    });
+    assert.equal(result.status, "changed");
+    assert.equal(statSync(target, { bigint: true }).ino, replacement.ino);
+    assert.deepEqual(leftovers(root), []);
+  } finally {
+    fs.link = link;
+    fs.rm = rm;
+    syncBuiltinESMExports();
+  }
+});
+
+test("exclusive copy fallback accepts a new identity when hard links are unavailable", async () => {
+  const { root } = await workspace();
+  const target = path.join(root, "notes.txt");
+  const { link } = fs;
+  try {
+    fs.link = async () => { throw Object.assign(new Error("No hard links"), { code: "ENOTSUP" }); };
+    syncBuiltinESMExports();
+    const bytes = Buffer.from("multi-chunk 文件".repeat(16000));
+    const result = await commitFile(target, null, {
+      hash: sha256(bytes),
+      write: async temporary => { await fs.writeFile(temporary, bytes, { flag: "wx" }); return true; },
+    });
+    assert.equal(result.status, "done");
+    assert.equal(result.publishedVersion, fileVersionIdentity(statSync(target, { bigint: true })));
+    assert.deepEqual(readFileSync(target), bytes);
+    await result.finish();
+    assert.deepEqual(leftovers(root), []);
+  } finally {
+    fs.link = link;
+    syncBuiltinESMExports();
+  }
 });
 
 test("a saved workspace edit reports whether its snapshot or undo record failed", async () => {

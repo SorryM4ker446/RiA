@@ -178,6 +178,15 @@ async function placeOf(root: string, relative: string) {
 
 const includesExternal = (group: Group) => [...group.origins.values()].some(isExternal);
 
+// POSIX permits unlinking a read-only copy. Only undo an original creation
+// whose recorded permissions were already read-only. Hash and mode must still match.
+function readOnlyCopy(group: Group) {
+  const metadata = group.afterMetadata;
+  return process.platform !== "win32" && group.first.kind === "created" && group.first.id === group.last.id &&
+    (group.first.source === "organize" || group.first.source === "external-organize") &&
+    metadata?.kind === "posix" && !(metadata.mode & 0o222);
+}
+
 function matchesExternalVersion(group: Group, redo: boolean, current: string | null) {
   if (!includesExternal(group)) return true;
   const versions = editVersions.safeParse((redo ? group.first : group.last).fileMetadata).data;
@@ -231,7 +240,7 @@ async function check(group: Group, roots: Map<string, string | null>): Promise<C
   if (first.kind !== "created" && (!first.restorable || !first.beforeHash)) return { ...base, status: "not-kept", reason: first.reason };
   const place = await groupPlace(group, roots);
   if (!place) return { ...base, status: "folder-unavailable" };
-  if (place.readOnly && includesExternal(group)) return { ...base, status: "failed", reason: "locked" };
+  if (place.readOnly && includesExternal(group) && !readOnlyCopy(group)) return { ...base, status: "failed", reason: "locked" };
   if (!matchesExternalVersion(group, false, place.version) || !await originalStillPresent(group)) return { ...base, status: "changed" };
   // Still exactly as the last change left it?
   const asLeft = last.kind === "deleted" ? !place.exists : place.exists && await matchesFile(place.absolute, last.afterHash, group.afterMetadata);
@@ -405,7 +414,7 @@ async function change(items: Checked[], redo: boolean) {
           }
         };
         const result = await commitFile(absolute, step.expected, step.next, {
-          keep: step.keep, respectReadOnly: external || !!step.expectedMetadata, preserveWindowsMetadata: true,
+          keep: step.keep, respectReadOnly: (external || !!step.expectedMetadata) && (redo || !readOnlyCopy(group)), preserveWindowsMetadata: true,
           fileVersion: external && current.version ? current.version : undefined,
           expectedMetadata: step.expectedMetadata ?? undefined,
           ...(group.bindings.length ? { verifyBeforeClaim: verify, verifyBeforePublish: verify } : {}),

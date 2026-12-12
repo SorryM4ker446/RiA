@@ -138,6 +138,7 @@ export async function applyOrganize(input: Input, owner: ChangeOwner, signal?: A
       throw new ApiError({ code: "SERVICE_UNAVAILABLE", message: t(restored ? "server.projectChange.restored" : "server.projectChange.unverified") });
     }
     await result.finish();
+    return result.publishedVersion;
   };
   const copy = (entry: typeof source) => ({ path: entry.relativePath, apply: () => withFileWriteLock(entry.absolutePath, async () => {
     const saved = await checkpoint(entry, null, fileBytes, { before: null, after: fileMetadata });
@@ -151,8 +152,7 @@ export async function applyOrganize(input: Input, owner: ChangeOwner, signal?: A
       await writeFile(temporary, fileBytes, { flag: "wx" });
       return true;
     } }, { signal, verifyBeforePublish: verify });
-    await finish(entry.relativePath, result, saved);
-    if (input.operation !== "copy") copiedVersion = (await target(grant, entry.relativePath, false)).expectedIdentity;
+    copiedVersion = await finish(entry.relativePath, result, saved);
     return [{ path: entry.relativePath, kind: "created" as const, before: null, after: stats }];
   }) });
   const remove = { path: source.relativePath, apply: () => withFileWriteLock(source.absolutePath, async () => {

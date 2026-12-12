@@ -3,15 +3,16 @@ import { t } from "@/lib/locale";
 import { MEDIA_LIMITS } from "@/lib/media/limits-constants";
 import { ApiError } from "@/lib/server/api-error";
 import { decodeProjectText } from "./text";
+import { createSvgStyleFilter } from "./svg-styles";
 import { parseFileXml } from "./xml";
 
 const namespace = "http://www.w3.org/2000/svg";
 const elements = new Set([
-  "svg", "g", "title", "desc", "defs", "path", "rect", "circle", "ellipse", "line", "polyline", "polygon",
+  "svg", "style", "g", "title", "desc", "defs", "path", "rect", "circle", "ellipse", "line", "polyline", "polygon",
   "text", "tspan", "linearGradient", "radialGradient", "stop", "clipPath",
 ]);
 const attributes = new Set([
-  "id", "version", "viewBox", "preserveAspectRatio", "transform", "width", "height", "x", "y", "dx", "dy", "x1", "x2", "y1", "y2",
+  "id", "class", "version", "viewBox", "preserveAspectRatio", "transform", "width", "height", "x", "y", "dx", "dy", "x1", "x2", "y1", "y2",
   "cx", "cy", "r", "rx", "ry", "fx", "fy", "fr", "d", "points", "pathLength", "display", "visibility", "color",
   "fill", "fill-opacity", "fill-rule", "stroke", "stroke-width", "stroke-opacity", "stroke-linecap", "stroke-linejoin",
   "stroke-miterlimit", "stroke-dasharray", "stroke-dashoffset", "opacity", "vector-effect", "clip-path", "clip-rule", "clipPathUnits",
@@ -30,14 +31,33 @@ function staticSvg(original: Buffer) {
     if (!root || root.localName !== "svg" || root.namespaceURI !== namespace) throw unsupported();
     if (Array.from(document.childNodes).some(node => node.nodeType === 7 && node.nodeName !== "xml")) throw unsupported();
     const pending: { element: Element; depth: number }[] = [{ element: root, depth: 0 }];
+    const filterStyle = createSvgStyleFilter();
     let count = 0;
     while (pending.length) {
       const { element, depth } = pending.pop()!;
       if (++count > 2000 || depth > 64 || element.namespaceURI !== namespace || !elements.has(element.localName ?? "")) throw unsupported();
+      const sheet = element.localName === "style";
+      if (sheet) {
+        // Reject markup inside a sheet. Check the decoded XML, including CDATA.
+        if (Array.from(element.childNodes).some(node => node.nodeType !== 3 && node.nodeType !== 4)) throw unsupported();
+        const css = filterStyle(element.textContent ?? "", false);
+        if (css === null) throw unsupported();
+        element.textContent = css;
+      }
       for (let index = 0; index < element.attributes.length; index++) {
         const attr = element.attributes.item(index)!;
         const value = attr.value ?? "";
         if ((attr.name === "xmlns" && value === namespace) || (attr.name === "xmlns:xlink" && value === "http://www.w3.org/1999/xlink")) continue;
+        if (sheet) {
+          if (attr.name === "type" && value === "text/css") continue;
+          throw unsupported();
+        }
+        if (attr.name === "style") {
+          const css = filterStyle(value, true);
+          if (css === null) throw unsupported();
+          element.setAttribute("style", css);
+          continue;
+        }
         if (attr.name === "xml:space" && ["default", "preserve"].includes(value)) continue;
         if (attr.namespaceURI || !attributes.has(attr.name) || /\\|\/\*/.test(value)) throw unsupported();
         if (/url\s*\(/i.test(value) && !/^url\(\s*#[\w.-]+\s*\)$/i.test(value)) throw unsupported();

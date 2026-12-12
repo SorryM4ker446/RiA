@@ -1,6 +1,6 @@
 import assert from "node:assert/strict";
 import { execFileSync } from "node:child_process";
-import { link, mkdir, mkdtemp, readFile, realpath, rename, rm, symlink, writeFile } from "node:fs/promises";
+import { chmod, link, lstat, mkdir, mkdtemp, readFile, realpath, rename, rm, symlink, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import path from "node:path";
 import { after, test, type TestContext } from "node:test";
@@ -60,6 +60,22 @@ test("creation binds the full UTF-8 preview, reason and conversation and publish
   assert.equal(attempts.filter(r => r.status === "fulfilled" && r.value.status === "done").length, 1);
   assert.equal(await readFile(f.destination, "utf8"), content);
   assert.equal((await f.checkpoints()).length, 1);
+});
+
+test("undo and redo preserve a copy's original read-only permissions", { skip: process.platform === "win32" }, async t => {
+  const f = await fixture(t);
+  await chmod(f.file, 0o444);
+  const pending = await prepare({ ...f.move, operation: "copy" }, f.chatId);
+  assert.equal((await apply(pending, f.owner)).status, "done");
+  assert.equal((await lstat(f.destination)).mode & 0o777, 0o444);
+  assert.equal((await applyUndo(f.chatId, [f.runId]))[0].status, "undone");
+  await assert.rejects(readFile(f.destination), { code: "ENOENT" });
+  assert.deepEqual(await readFile(f.file), bytes);
+  assert.equal((await applyRedo(f.chatId, [f.runId]))[0].status, "redone");
+  assert.equal((await lstat(f.destination)).mode & 0o777, 0o444);
+  await chmod(f.destination, 0o400);
+  assert.equal((await applyUndo(f.chatId, [f.runId]))[0].status, "changed");
+  assert.deepEqual(await readFile(f.destination), bytes);
 });
 
 test("copy and rename reject stale source identity, replaced parent, occupied destination and unsafe aliases", async t => {

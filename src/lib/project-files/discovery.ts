@@ -32,7 +32,7 @@ export const searchProjectFilesInput = z.strictObject({
   extensions: z.array(z.string().regex(/^\.?[\w-]{1,24}$/)).min(1).max(10).optional().describe("File type filters such as ts or .md."),
   includeGlob: pathGlob.optional().describe("Relative to directory, e.g. src/**/*.ts. * and ? match within a segment, ** matches zero or more segments."),
   excludeGlob: pathGlob.optional().describe("Relative path glob to exclude, e.g. **/*.test.ts. Exclusion overrides all other filters."),
-  literal: z.string().min(1).max(240).regex(/^[^\r\n]+$/).optional().describe("Single-line search text. Exact unless regex is true."),
+  literal: z.string().min(1).max(240).regex(/^[^\r\n\u0000]+$/).refine(value => !/[\uD800-\uDFFF]/u.test(value)).optional().describe("Single-line search text. Exact unless regex is true."),
   regex: z.boolean().optional().describe("Interpret literal as a ripgrep regular expression. Use ^ and $ for line anchors. No whole-input anchors, look-around or backreferences."),
   limit: z.number().int().min(1).max(100).default(40),
   cursor: z.uuid().optional().describe("To continue an earlier search, pass its nextCursor with the same grantId and no search filters.")

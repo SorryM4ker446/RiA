@@ -159,6 +159,7 @@ export async function commitFile(absolute: string, expected: Expected, next: Nex
       replacementIdentity = await lstat(replacement, { bigint: true });
       options.signal?.throwIfAborted();
     }
+    if (temporary && !replacementIdentity) replacementIdentity = await lstat(temporary, { bigint: true });
     let aside: string | null = null;
     await options.verifyBeforeClaim?.();
     options.signal?.throwIfAborted();
@@ -204,7 +205,10 @@ export async function commitFile(absolute: string, expected: Expected, next: Nex
       if (temporary) await options.verifyBeforePublish?.();
       if (aside && !await unchangedOriginal(aside)) return await changed(aside);
       options.signal?.throwIfAborted();
-      if (temporary) await placeNewFile(replacement ?? temporary, absolute, { allowCopy: !metadataSensitive });
+      if (temporary) {
+        const copy = await placeNewFile(replacement ?? temporary, absolute, { allowCopy: !metadataSensitive });
+        if (copy) replacementIdentity = copy;
+      }
     } catch (error) {
       if (error instanceof TargetExists) return await changed(aside);
       if (aside && !await restore(aside)) return { status: "changed", retainedOriginal: aside };
@@ -212,6 +216,11 @@ export async function commitFile(absolute: string, expected: Expected, next: Nex
     }
     const movedAside = aside;
     const published = next ? await lstat(absolute, { bigint: true }).catch(() => undefined) : undefined;
+    // A concurrent save can replace the name before lstat. Never record that
+    // file as our version, even if its bytes match.
+    if (next && (!published?.isFile() || !replacementIdentity || !sameFile(replacementIdentity, published))) {
+      return await changed(aside);
+    }
     const keepOriginal = () => {
       if (movedAside) console.error("checkpoints.commit.kept-aside", movedAside);
       return false;

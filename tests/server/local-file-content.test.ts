@@ -7,6 +7,7 @@ import type { ModelMessage } from "ai";
 import sharp from "sharp";
 import { scannedPdf, textPdf, wordDocument } from "../helpers/document-fixtures";
 import { createLocalFileImages, readLocalFileContent } from "@/lib/project-files/content";
+import { renderWorkspaceSvg } from "@/lib/project-files/svg-image";
 import { prepareStepImages, stepImageStats } from "@/lib/chat/step-images";
 
 const bytesFor = (format: "png" | "jpeg") => sharp({ create: { width: 24, height: 20, channels: 3, background: "#3863b8" } }).toFormat(format).toBuffer();
@@ -136,8 +137,68 @@ test("static SVGs reach the model as bounded PNG pixels and reject active conten
     { type: "tool-result", toolName: "readProjectFile", toolCallId: "icon", output: { type: "json", value: JSON.parse(JSON.stringify(result)) } },
   ] }];
   assert.equal(stepImageStats(await prepareStepImages(messages, { chatId: "test", supportsImages: true, inputTokens: 100_000, localFileImages: files })).count, 1);
-  for (const body of ['<image href="other.svg"/>', '<script/>', '<style>rect { fill: red }</style>', '<rect fill="url(other.svg)"/>']) {
+  for (const body of ['<image href="other.svg"/>', '<script/>', '<style>rect { fill: url(other.svg) }</style>', '<rect fill="url(other.svg)"/>']) {
     await assert.rejects(readLocalFileContent("svg", sourceFor("unsafe.svg", svg(body)), { svgView: "image" }, files), { code: "UNSUPPORTED_MEDIA_TYPE" });
   }
   await assert.rejects(readLocalFileContent("svg", sourceFor("large.svg", svg('<path d="M0 0"/>', 100_000)), { svgView: "image" }, files), { code: "PAYLOAD_TOO_LARGE" });
+});
+
+const statusSvg = (body: string) => Buffer.from(`<svg xmlns="http://www.w3.org/2000/svg" width="360" height="96">${body}</svg>`);
+
+test("SVG styles match equivalent presentation attributes across the entire rendered status label", async () => {
+  const styled = statusSvg(`
+    <style type="text/css"><![CDATA[
+      /* Status palette */
+      #panel { fill: #224488 }
+      rect.bg, circle { fill: red }
+      .signal { fill: lime }
+      .label { font: bold 28px sans-serif; text-anchor: middle }
+      .hidden { display: none }
+    ]]></style>
+    <rect class="bg" id="panel" width="360" height="96" fill="black"/>
+    <circle class="signal" cx="36" cy="48" r="12" style="fill: rgb(246,197,66)"/>
+    <g class="label"><text x="194" y="58">DISPATCH HOLD</text></g>
+    <text class="hidden" x="20" y="80">READY</text>
+    <style>.label { fill: red } .label { fill: white }</style>
+  `);
+  const plain = statusSvg(`
+    <rect width="360" height="96" fill="#224488"/>
+    <circle cx="36" cy="48" r="12" fill="#f6c542"/>
+    <text x="194" y="58" fill="white" font-family="sans-serif" font-size="28px" font-weight="bold" text-anchor="middle">DISPATCH HOLD</text>
+  `);
+  const pixels = async (bytes: Buffer) => sharp((await renderWorkspaceSvg(bytes)).bytes).raw().toBuffer();
+  const actual = await pixels(styled);
+  assert.ok(actual.equals(await pixels(plain)));
+  assert.ok(actual.some((channel, index) => index % 4 === 0 && channel === 255));
+});
+
+test("SVG inline paint accepts local definitions and rejects unsupported content even on unused selectors", async () => {
+  const gradient = await renderWorkspaceSvg(statusSvg(`<defs><linearGradient id="shade">
+    <stop style="stop-color: #123456"/></linearGradient></defs>
+    <rect width="360" height="96" style="fill: url(#shade)"/>`));
+  assert.deepEqual([...(await sharp(gradient.bytes).raw().toBuffer()).subarray(0, 4)], [18, 52, 86, 255]);
+  for (const body of [
+    '<style>@import "theme.css";</style>', '<style>@font-face{font-family:a;src:url(file:///font)}</style>',
+    '<style type="text/javascript">rect{fill:red}</style>', '<style><script/></style>',
+    '<style>.unused{fill:url(https://example.invalid/image)}</style>',
+    '<style>rect { fill: red } trailing</style>', '<style>rect:hover{fill:red}</style>',
+    '<style>rect{fill:notacolor}</style>', '<rect style="stroke:rgb(1,2)"/>', '<rect style="color:none"/>',
+    '<style>rect { animation: turn 1s }</style>', '<style>rect { fill:var(--color) }</style>',
+    '<style>rect { fill: u/**/rl(other.svg) }</style>', '<style>rect { fill: u&#114;l(other.svg) }</style>',
+    '<style>rect { fill: u\\72l(other.svg) }</style>', '<style>rect { fill: red; unknown: green }</style>',
+    '<rect style="fill:url(data:image/png;base64,abcd)"/>', '<rect style="fill:url(#local) url(other.svg)"/>',
+    '<rect style="fill:red" onload="run()"/>', '<rect style="fill:blue" href="other.svg"/>',
+    '<rect style="fill:red; stroke:expression(1)"/>', '<rect style="fill:#fff} rect {fill:red"/>',
+  ]) {
+    await assert.rejects(renderWorkspaceSvg(statusSvg(body)), { code: "UNSUPPORTED_MEDIA_TYPE" }, body);
+  }
+});
+
+test("SVG style limits are shared by inline styles and separate sheets", async () => {
+  const rules = `<style>${".x{fill:red}".repeat(128)}</style>`;
+  await renderWorkspaceSvg(statusSvg(rules + rules));
+  await assert.rejects(renderWorkspaceSvg(statusSvg(rules + rules + "<style>.y{fill:red}</style>")), { code: "UNSUPPORTED_MEDIA_TYPE" });
+  const padded = `<style>${" ".repeat(16384)}</style><g style="${" ".repeat(16384)}"/>`;
+  await renderWorkspaceSvg(statusSvg(padded));
+  await assert.rejects(renderWorkspaceSvg(statusSvg(padded + '<g style=" "/>')), { code: "UNSUPPORTED_MEDIA_TYPE" });
 });

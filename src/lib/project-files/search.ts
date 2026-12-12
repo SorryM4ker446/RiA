@@ -261,8 +261,12 @@ export class ProjectSearch {
               start = lineEnd + 1;
               lineEnd = text.indexOf("\n", start);
             }
-            yield { path: file.relativePath, line, column: index - start + 1, hash,
-              snippet: text.slice(Math.max(start, index - 40), Math.min(lineEnd < 0 ? text.length : lineEnd, index + Math.min(length, 240) + 40)) };
+            let from = Math.max(start, index - 40);
+            let to = Math.min(lineEnd < 0 ? text.length : lineEnd, index + Math.min(length, 240) + 40);
+            // Shrink context at split surrogate pairs without changing the UTF-16 match column.
+            if (/[\uDC00-\uDFFF]/.test(text.charAt(from))) from++;
+            if (/[\uDC00-\uDFFF]/.test(text.charAt(to))) to--;
+            yield { path: file.relativePath, line, column: index - start + 1, hash, snippet: text.slice(from, to) };
           }
           this.matchingFile = undefined;
         }
