@@ -143,6 +143,32 @@ test("output waiting follows the chosen saved stream, preserves source line numb
   }
 });
 
+test("an immediate check includes the final output when a command exits while its log opens", async t => {
+  const grant = await folder();
+  const wait = win ? "while (!(Test-Path release)) { Start-Sleep -Milliseconds 20 }" : "while [ ! -e release ]; do sleep 0.02; done";
+  const run = await runTerminalCommand(await background(grant.id, `${wait}; ${print("READY")}`));
+  const metaPath = path.join(terminalLogRoot(), run.id, "meta.json");
+  const read = fs.readFile;
+  try {
+    t.mock.method(fs, "readFile", async (...args: Parameters<typeof read>) => {
+      if (args[0] === metaPath) {
+        writeFileSync(path.join(grant.realPath, "release"), "");
+        await eventually(() => !!getTerminalSession(run.id).finishedAt);
+      }
+      return read(...args);
+    });
+    syncBuiltinESMExports();
+    const result = await checkTerminalCommand(run.id, null, 0, undefined, { stream: "stdout", text: "READY" });
+    assert.equal(result.status, "completed");
+    assert.match(result.newStdout, /READY/);
+    assert.equal(result.outputEvidence?.outcome, "matched");
+  } finally {
+    t.mock.restoreAll();
+    syncBuiltinESMExports();
+    await stopTerminalCommand(run.id, null);
+  }
+});
+
 test("the saved log can reread a late match by source column or case-insensitive search", async () => {
   const grant = await folder();
   const prefix = "İ🚀".repeat(1_200);
@@ -291,7 +317,8 @@ test("deleting a conversation stops its background commands", async () => {
   await runTerminalCommand(input, undefined, null, { chatId: chat.id });
   await eventually(() => getTerminalSession(input.binding.sessionId).stdout.includes("ready"));
   await deleteChat(chat.id);
-  await eventually(() => getTerminalSession(input.binding.sessionId).status !== "running");
+  await eventually(() => !!getTerminalSession(input.binding.sessionId).finishedAt);
+  assert.equal(takeBackgroundCommandContext(chat.id), "");
   await revokeGrant(grant.id);
 });
 

@@ -156,7 +156,11 @@ export function stopTerminalCommandsForRun(runId: string) {
 }
 /** A deleted conversation leaves nothing running that nobody could see or stop. */
 export function stopTerminalCommandsForChat(chatId: string) {
-  for (const session of sessions().values()) if (session.chatId === chatId) session.stop();
+  for (const session of sessions().values()) if (session.chatId === chatId) {
+    // The asynchronous exit handler must not recreate a deleted chat's queue.
+    session.noticeTaken = true;
+    session.stop();
+  }
   notices().delete(chatId);
 }
 
@@ -227,8 +231,12 @@ export async function checkTerminalCommand(id: string, chatId: string | null | u
     const snapshot = session.logProgress(condition.stream);
     if (!snapshot) evidence = { outcome: "unavailable" };
     else {
-      const progress = () => ({ bytes: waitSeconds ? session.logProgress(condition.stream)?.bytes ?? 0 : snapshot.bytes,
-        ended: !waitSeconds || Boolean(session.view.finishedAt), revision: session.outputRevision });
+      // An immediate check does not chase a live stream. If the command ends
+      // during the read, search the final bytes before reporting an exit.
+      const progress = () => ({
+        bytes: waitSeconds || session.view.finishedAt ? session.logProgress(condition.stream)?.bytes ?? snapshot.bytes : snapshot.bytes,
+        ended: !waitSeconds || Boolean(session.view.finishedAt), revision: session.outputRevision,
+      });
       try {
         const found = await findTerminalOutput(id, condition, progress, (revision, abort) => waitForProgress(session, revision, abort), active);
         const outcome = timeout?.aborted ? "wait-expired" : session.view.finishedAt
