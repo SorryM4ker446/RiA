@@ -697,7 +697,7 @@ test("without a language chosen in the app, the one the desktop passed at start 
   } finally { delete process.env.RIA_INTERFACE_LOCALE; await db.interfacePreference.deleteMany({}); }
 });
 
-test("a task's conversation has what a general-assistant conversation has, apart from the memory it starts without", async (t) => {
+test("scheduled runs exclude interactive questions and external file access independently of memory", async (t) => {
   const offered: string[][] = [];
   const stream = languageModel.doStream;
   t.mock.method(languageModel, "doStream", async (options: Parameters<typeof stream>[0]) => {
@@ -718,15 +718,16 @@ test("a task's conversation has what a general-assistant conversation has, apart
   assert.deepEqual([taskChat.assistantConfig, taskChat.workspaceGrantId], [general.assistantConfig, general.workspaceGrantId]);
   const [generalTools, taskTools] = offered;
   assert.ok(generalTools.includes("createTask") && generalTools.includes("extractMemory"));
-  // Long-term memory is off in a task's conversation, so the tool that writes it differs; and no one is
-  // there to answer a question, so a task is never offered one.
-  assert.ok(generalTools.includes("askUser"));
-  assert.deepEqual(taskTools, generalTools.filter(name => name !== "extractMemory" && name !== "askUser"));
-  // Turning memory on for the task gives its conversation everything a general conversation has but the question.
+  // External files require a live user's request even when memory is enabled.
+  const interactive = ["askUser", "findExternalProjectFiles", "readExternalProjectFile",
+    "editExternalProjectFile", "organizeExternalProjectFile"];
+  for (const tool of interactive) assert.ok(generalTools.includes(tool), tool);
+  const scheduled = generalTools.filter(name => !interactive.includes(name));
+  assert.deepEqual(taskTools, scheduled.filter(name => name !== "extractMemory"));
   await updateTask(task.id, { usesMemory: true });
   await makeDue(task.id);
   await runDueTask(new Date());
-  assert.deepEqual(offered[2], generalTools.filter(name => name !== "askUser"));
+  assert.deepEqual(offered[2], scheduled);
 });
 
 // --- what a task decides for its conversation ---------------------------------

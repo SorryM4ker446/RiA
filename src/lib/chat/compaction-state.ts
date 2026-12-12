@@ -63,6 +63,11 @@ export function toolCallsIn(messages: ModelMessage[]): ToolCall[] {
   const results = new Map<string, unknown>();
   for (const message of messages) if (typeof message.content !== "string") for (const part of message.content) {
     if (part.type === "tool-result" && (part.output.type === "json" || part.output.type === "text" || part.output.type === "error-text")) results.set(part.toolCallId, part.output.value);
+    // Projected image receipts become content parts even when the pixels
+    // cannot be sent. Retain their kind without carrying any image bytes.
+    if (part.type === "tool-result" && part.toolName === "readProjectFile" && part.output.type === "content") {
+      results.set(part.toolCallId, { kind: "local-file-image" });
+    }
   }
   return messages.flatMap(message => typeof message.content === "string" ? [] : message.content.flatMap(part =>
     part.type === "tool-call" ? [{ toolCallId: part.toolCallId, toolName: part.toolName, input: part.input, output: results.get(part.toolCallId) }] : []));
@@ -76,7 +81,7 @@ const latestFirstSeen = <T>(items: T[], key: (item: T) => string, limit: number)
 };
 
 /** What a call did, for those whose effects outlast the conversation. */
-function logLine({ toolCallId, toolName, input, output }: ToolCall): string | null {
+function logLine({ toolCallId, toolName, input, output }: ToolCall, files: SummaryState["files"]): string | null {
   const fields = (input ?? {}) as { path?: unknown; command?: unknown };
   const result = (output ?? {}) as { exitCode?: unknown; status?: unknown; created?: unknown; added?: unknown; removed?: unknown; path?: unknown };
   if (toolName === "runTerminalCommand" && typeof fields.command === "string") {
@@ -85,13 +90,20 @@ function logLine({ toolCallId, toolName, input, output }: ToolCall): string | nu
     const suffix = ` -> ${outcome}${toolCallId && toolCallId.length <= 128 ? `; toolCallId=${toolCallId}` : ""}`;
     return prefix + fields.command.slice(0, LOG_LINE_CHARACTERS - prefix.length - suffix.length) + suffix;
   }
-  if (toolName === "organizeExternalProjectFile" || toolName === "organizeProjectFile") {
-    const operation = (input as { operation?: unknown } | undefined)?.operation;
-    if (typeof operation !== "string" || typeof fields.path !== "string") return null;
-    const items = projectChangeItemsSchema.safeParse((output as { items?: unknown } | undefined)?.items);
-    const results = items.success ? items.data.map(item => `${item.outcome} ${item.path}`).join(", ") : fields.path;
+  if (toolName === "organizeExternalProjectFile" || toolName === "organizeProjectFile" || toolName === "editProjectFiles") {
+    const batch = toolName === "editProjectFiles";
+    const request = input as { operation?: unknown; grantId?: unknown } | undefined;
+    const operation = batch ? "batch edit" : request?.operation;
+    if (typeof operation !== "string" || (!batch && typeof fields.path !== "string")) return null;
+    const change = output as { items?: unknown; runId?: unknown } | undefined;
+    const items = projectChangeItemsSchema.safeParse(change?.items).data;
+    if (batch && typeof request?.grantId === "string") {
+      for (const item of items ?? []) if (item.outcome === "written") files.push({ grantId: request.grantId, path: item.path });
+    }
+    const results = items?.map(item => `${item.outcome} ${item.path}`).join(", ") ?? fields.path ?? "no result recorded";
     const status = typeof result.status === "string" ? result.status : "outcome unknown";
-    return `${operation} (${status}): ${results}`.slice(0, LOG_LINE_CHARACTERS);
+    const run = typeof change?.runId === "string" ? `; runId=${change.runId}` : "";
+    return `${operation} (${status}${run}): ${results}`.slice(0, LOG_LINE_CHARACTERS);
   }
   if ((toolName === "editProjectFile" || toolName === "editExternalProjectFile") && typeof fields.path === "string") {
     if (output === undefined || typeof result.path !== "string") return `edit of ${fields.path} did not complete`.slice(0, LOG_LINE_CHARACTERS);
@@ -154,7 +166,7 @@ export function foldIntoState(state: SummaryState, change: { calls?: string[]; t
       log.delete(terminal.id);
       log.set(terminal.id, terminal);
     } else {
-      const line = logLine(call);
+      const line = logLine(call, files);
       if (line) log.set(Symbol(), line);
     }
   }

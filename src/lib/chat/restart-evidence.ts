@@ -3,6 +3,7 @@ import { db } from "@/db";
 import { currentProcessStart, reconcileInterruptedRuns, RESTART_INTERRUPTION, UNKNOWN_STEP_OUTCOME } from "@/lib/agent/runs";
 import { resolveRunMessage } from "@/lib/agent/run-messages";
 import { conversationWorkspace } from "@/lib/local-files/workspace";
+import { projectChangeItemsSchema } from "@/lib/project-files/changes";
 import { backgroundLaunchId, backgroundTerminalResultSchema } from "@/lib/terminal/background-records";
 import { terminalGrant } from "@/lib/terminal/runtime";
 import { isTerminalOutputTool, stripLegacyTerminalFields } from "@/lib/terminal/model-output";
@@ -193,7 +194,12 @@ export async function readRestartEvidence(chatId: string, messageId: string | un
     }
     const input = excerpt(step.input, 220);
     const terminal = isTerminalOutputTool(step.toolName);
-    const output = excerpt(terminal ? stripLegacyTerminalFields(step.output) : step.output, 400);
+    const changes = step.toolName === "editProjectFiles" || step.toolName === "organizeProjectFile"
+      ? projectChangeItemsSchema.safeParse(record(step.output)?.items).data : undefined;
+    const output = changes
+      ? historyTextExcerpt(JSON.stringify({ status: record(step.output)?.status, runId: run.id,
+        items: changes.map(({ outcome, path }) => ({ outcome, path })) }), 800)
+      : excerpt(terminal ? stripLegacyTerminalFields(step.output) : step.output, 400);
     const log = terminal ? terminalLogReferenceSchema.safeParse(record(step.output)?.log).data : undefined;
     const external = EXTERNAL_FILE_TOOLS.has(step.toolName) && step.state !== "done";
     stepEvidence.push({

@@ -123,6 +123,7 @@ export async function listChatMessagePage(chatId: string, options: PageOptions) 
 export async function saveChatMessage(params: {
   chatId: string;
   role: MessageRole;
+  submittedAt?: Date;
   content: string;
   status?: MessageStatus;
   clientMessageId?: string;
@@ -139,6 +140,7 @@ export async function saveChatMessage(params: {
   const titleSeed = role === "user" && !userMessage?.notice ? (userMessage?.text ?? content).trim() : "";
   const data = {
     chatId, role, content: prepared.content, status,
+    ...(role === "user" && params.submittedAt ? { createdAt: params.submittedAt } : {}),
     ...(normalizedClientMessageId ? { clientMessageId: normalizedClientMessageId } : {}),
   };
   const writeMessage = (client: Prisma.TransactionClient) => normalizedClientMessageId

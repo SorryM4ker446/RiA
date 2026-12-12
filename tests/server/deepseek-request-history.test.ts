@@ -67,7 +67,7 @@ const { decodePersistedAssistantToolMessage, encodePersistedAssistantToolMessage
 const root = realpathSync.native(mkdtempSync(join(tmpdir(), "ria-history-")));
 after(async () => { globalThis.fetch = realFetch; await compactionsSettled(); await db.$disconnect(); rmSync(root, { recursive: true, force: true }); cleanup(); });
 
-test("a later turn repeats byte for byte what the last step of the turn before it sent", async t => {
+test("a later turn repeats the persisted prefix byte for byte without replaying a transient repetition warning", async t => {
   t.mock.method(console, "info", () => {}); t.mock.method(console, "error", () => {});
   writeFileSync(join(root, "a.txt"), "alpha\nbeta\n");
   const settings = await seedTestModelPreferences(db);
@@ -97,12 +97,19 @@ test("a later turn repeats byte for byte what the last step of the turn before i
   await send("First question");
   assert.equal(bodies.length, 4);
   const last = bodies.at(-1)!;
+  const warning = last.messages.at(-1)!;
+  assert.equal(warning.role, "user");
+  assert.match(warning.content!, /same tool calls and results repeated three times/);
+  const prefix = last.messages.slice(0, -1);
+  assert.equal(prefix.at(-1)?.tool_call_id, "call_c");
+  assert.equal(bodies.flatMap(body => body.messages).filter(message => message.content === warning.content).length, 1);
   script = [{ text: "Second answer." }];
   await send("Second question");
   const second = bodies.at(-1)!;
   assert.equal(JSON.stringify(second.tools), JSON.stringify(last.tools));
-  assert.deepEqual(second.messages.slice(0, last.messages.length), last.messages, "the turn is repeated exactly, context block and whitespace included");
-  assert.match(JSON.stringify(second.messages[last.messages.length]), /All done\.\\n/);
+  assert.deepEqual(second.messages.slice(0, prefix.length), prefix, "the turn is repeated exactly, context block and whitespace included");
+  assert.match(JSON.stringify(second.messages[prefix.length]), /All done\.\\n/);
+  assert.ok(!second.messages.some(message => message.content === warning.content));
   script = [{ text: "Third answer." }];
   await send("Third question");
   assert.deepEqual(bodies.at(-1)!.messages.slice(0, second.messages.length), second.messages, "and so is every turn after it");

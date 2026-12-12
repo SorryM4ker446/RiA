@@ -110,9 +110,13 @@ export async function prepareChatPersistence(input: ChatRequest, options: { defe
         })
         : latestUserMessage.text;
 
+    // Restart recovery locates runs started at or after their user message.
+    // Preflight can finish long after startRun, so retain the submission time.
+    const submittedAt = options.deferSubmission ? new Date() : undefined;
     const save = () => saveChatMessage({
       chatId: chat.id,
       role: "user",
+      submittedAt,
       content: userContent,
       status: "success",
       clientMessageId: latestUserMessage.id,

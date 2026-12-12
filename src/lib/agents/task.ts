@@ -1,4 +1,5 @@
-import { asSchema, generateText, type ModelMessage, type ToolSet } from "ai";
+import { generateText, type ModelMessage, type ToolSet } from "ai";
+import { prepareToolDefinitions } from "@/lib/chat/tool-definitions";
 import { getChatModel } from "@/lib/ai/client";
 import { addRunCost, reserveRunStep, updateStep } from "@/lib/agent/runs";
 import { createStepContext } from "@/lib/chat/step-context";
@@ -95,7 +96,8 @@ export async function runTaskAgent(params: {
     } }];
   }));
   // The offered set keeps its on-demand plan (activeToolIds reads it); the wrapped set has the same names.
-  const definitions = await Promise.all(Object.entries(tools).map(async ([name, tool]) => ({ type: "function", name, description: tool.description, inputSchema: tool.inputSchema ? await asSchema(tool.inputSchema).jsonSchema : {} })));
+  const budget = contextBudget(model, preferences.contextLimits[modelRefKey(params.modelRef)]);
+  const definitions = await prepareToolDefinitions(tools, budget);
 
   const selected = await conversationWorkspace(params.chatId);
   if (params.expectedGrantId !== undefined && (selected?.id ?? null) !== params.expectedGrantId) {
@@ -105,7 +107,6 @@ export async function runTaskAgent(params: {
   const project = await readProjectInstructions(workspace);
   if (project?.status === "too-large") return { status: "failed", report: "", notRun, toolCalls: 0, error: "The workspace AGENTS.md exceeds the file-read limit." };
   const system = instructions(new Date(), !!params.history?.length) + (project?.status === "loaded" ? project.prompt : "");
-  const budget = contextBudget(model, preferences.contextLimits[modelRefKey(params.modelRef)]);
   const context = createStepContext({
     budget, system, tools: definitions, signal: params.signal,
     ...(project?.status === "loaded" ? { projectInstructionsFile: project.file, sizes: { projectInstructions: project.prompt } } : {}),

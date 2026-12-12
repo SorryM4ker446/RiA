@@ -5,7 +5,7 @@ import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { after, beforeEach, test, type TestContext } from "node:test";
 import type { LanguageModelV3StreamPart } from "@ai-sdk/provider";
-import { jsonSchema, type ModelMessage, type ToolSet, type UIMessage } from "ai";
+import { asSchema, jsonSchema, type ModelMessage, type ToolSet, type UIMessage } from "ai";
 import { NextRequest } from "next/server";
 import { createTestDatabase } from "../helpers/database";
 import { localAccessCookie } from "../helpers/local-access";
@@ -239,6 +239,40 @@ test("an exhausted summary passes completed work to the current request without 
   assert.equal(chatAfter.summary, "[Task state v1]\nOld summary of the first turns.");
   const user = await db.message.findFirstOrThrow({ where: { chatId: chat.id, clientMessageId: "latest" } });
   assert.doesNotMatch(user.requestContext ?? "", /Incomplete summary from completed batches/);
+});
+
+test("tight context budgets compact built-in tool hints without changing validation, authorization or extension schemas", async () => {
+  const { prepareToolDefinitions } = await import("@/lib/chat/tool-definitions");
+  const { createChatToolSet } = await import("@/tools/execution");
+  const root = realpathSync.native(mkdtempSync(join(tmpdir(), "ria-tools-")));
+  const grant = await createGrant({ path: root });
+  try {
+    const chat = await db.chat.create({ data: { title: "Tool budget", workspaceGrantId: grant.id } });
+    const tools = await createChatToolSet({ chatId: chat.id });
+    const extension = "ext" + "a".repeat(56);
+    tools[extension] = { ...tools.readProjectFile };
+    const originalSchema = asSchema(tools.readProjectFile.inputSchema);
+    const full = await prepareToolDefinitions(tools, contextBudget({ contextLength: 200_000 }));
+    const compact = await prepareToolDefinitions(tools, contextBudget({ contextLength: 32_000 }));
+    assert.ok(estimateTextTokens(JSON.stringify(compact)) < estimateTextTokens(JSON.stringify(full)));
+    const constraints = (value: unknown) => JSON.stringify(value, (key, item) =>
+      key === "$schema" || (key === "description" && typeof item === "string") ? undefined : item);
+    assert.equal(constraints(compact), constraints(full));
+    assert.deepEqual(compact.find(item => item.name === extension), full.find(item => item.name === extension));
+    for (const item of compact) if (item.type === "function") {
+      assert.equal(item.description, tools[item.name].description);
+      assert.deepEqual(item.inputSchema, await asSchema(tools[item.name].inputSchema).jsonSchema);
+    }
+    const read = asSchema(tools.readProjectFile.inputSchema);
+    assert.notDeepEqual(await read.jsonSchema, await originalSchema.jsonSchema);
+    const data = { grantId: grant.id, path: "example.ts" };
+    assert.deepEqual(await read.validate!(data), await originalSchema.validate!(data));
+    assert.equal((await read.validate!({ ...data, startLine: 0 })).success, false);
+    assert.equal((await asSchema(tools.editProjectFile.inputSchema).validate!({ ...data, grantId: "other", content: "a" })).success, false);
+  } finally {
+    await revokeGrant(grant.id);
+    rmSync(root, { recursive: true, force: true });
+  }
 });
 
 test("an exhausted summary restores the current contents of a named file even when its draft dropped the value", async t => {
