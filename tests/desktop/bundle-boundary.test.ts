@@ -219,9 +219,6 @@ test("packaged verification ignores regenerated caches stripped by the packaging
 });
 
 test("packaging drops runtime caches and preserves immutable prerender seeds and metadata", async () => {
-  // Reproduce what the packager does: copy the extra resource into the staging
-  // resources directory, then run the afterCopyExtraResources hook the way
-  // promisifyHooks does, with the completion callback appended last.
   const staging = mkdtempSync(join(tmpdir(), "ria-staging-"));
   try {
     const runtime = seedValidRuntime(staging, join(staging, "source"));
@@ -239,15 +236,7 @@ test("packaging drops runtime caches and preserves immutable prerender seeds and
     cpSync(runtime, join(staging, "resources", ".desktop-runtime"), { recursive: true });
     assert.equal(existsSync(join(staging, "resources", ".desktop-runtime", ".next", "cache", "images")), true);
 
-    await new Promise<void>((resolvePromise, reject) => {
-      const returned: unknown = dropRuntimeCaches(staging, "1.0.0", "win32", "x64", (error) =>
-        error ? reject(error) : resolvePromise(),
-      );
-      // A hook that never calls back hangs the packaging step, so surface it.
-      // The declaration types the hook as returning void; a packaged build may promisify it.
-      const pending = returned as Promise<void> | undefined;
-      if (pending && typeof pending.then === "function") pending.then(resolvePromise, reject);
-    });
+    await dropRuntimeCaches({ buildPath: staging });
 
     assert.equal(existsSync(join(staging, "resources", ".desktop-runtime", ".next", "cache")), false);
     assert.equal(existsSync(join(staging, "resources", ".desktop-runtime", ".next", "server", "route-cache")), false);

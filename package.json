@@ -118,9 +118,9 @@
     "zod": "4.6.7"
   },
   "devDependencies": {
-    "@electron-forge/cli": "7.11.2",
-    "@electron-forge/maker-wix": "7.11.2",
-    "@electron-forge/shared-types": "7.11.2",
+    "@electron-forge/cli": "8.0.1",
+    "@electron-forge/maker-wix": "8.0.1",
+    "@electron-forge/shared-types": "8.0.1",
     "@playwright/test": "^1.59.1",
     "@types/node": "25.6.0",
     "@types/react": "19.2.14",
@@ -150,8 +150,8 @@
     "js-yaml": "4.3.2",
     "cross-spawn@^6.0.0": "6.0.10",
     "cross-spawn@^7.0.0": "7.1.2",
-    "minimatch@^9.0.0": "11.0.8",
-    "minimatch@^10.0.0": "11.0.8",
+    "minimatch@^9.0.0": "11.0.12",
+    "minimatch@^10.0.0": "11.0.12",
     "brace-expansion@^1.0.0": "1.1.21",
     "brace-expansion@^2.0.0": "2.1.7",
     "brace-expansion@^5.0.0": "5.0.12",
