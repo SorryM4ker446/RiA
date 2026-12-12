@@ -57,7 +57,7 @@ function localImageReceipt(part: ToolResultPart) {
     ...(value.instructions ? { instructions: value.instructions } : {}) } };
 }
 
-const scopedTools = new Set(["listProjectDirectory", "searchProjectFiles", "readProjectFile"]);
+const scopedTools = new Set(["listProjectDirectory", "searchProjectFiles", "navigateProjectCode", "readProjectFile"]);
 
 async function scopeProjectResults(messages: ModelMessage[], latestUser: number, chatId: string) {
   let workspace: ReturnType<typeof conversationWorkspace> | undefined;
@@ -67,14 +67,19 @@ async function scopeProjectResults(messages: ModelMessage[], latestUser: number,
     const content = await Promise.all(message.content.map(async part => {
       if (part.type !== "tool-result" || part.output.type !== "json" || !scopedTools.has(part.toolName)) return part;
       const output = part.output.value;
-      if (!output || typeof output !== "object" || Array.isArray(output) || !output.instructions) return part;
-      changed = true;
-      const { instructions, ...data } = output;
-      if (index <= latestUser) return { ...part, output: { type: "json" as const, value: data } };
+      if (!output || typeof output !== "object" || Array.isArray(output)) return part;
+      if (index <= latestUser) {
+        if (!output.instructions) return part;
+        changed = true;
+        const { instructions: _instructions, ...data } = output;
+        return { ...part, output: { type: "json" as const, value: data } };
+      }
+      if (typeof output.grantId !== "string" && !output.instructions) return part;
       workspace ??= conversationWorkspace(chatId);
-      if ((await workspace)?.id !== data.grantId) return { ...part,
-        output: { type: "error-text" as const, value: "The workspace changed. Read the selected workspace again if needed." } };
-      return part;
+      if (typeof output.grantId === "string" && (await workspace)?.id === output.grantId) return part;
+      changed = true;
+      return { ...part, output: { type: "error-text" as const,
+        value: "The workspace changed. Read the selected workspace again if needed." } };
     }));
     return changed ? { ...message, content } : message;
   }));

@@ -17,6 +17,15 @@
  * that merely closes a fixed phrase stays inside that phrase's key.
  */
 export const serverMessages = {
+  "server.navigation.position": "请指定符号所在的有效位置，行号和 UTF-16 列号均从 1 开始。",
+  "server.navigation.config": "无法解析工作区的 TypeScript 配置，请检查 tsconfig.json 或搜索源码。",
+  "server.navigation.unavailable": "TypeScript 语言服务不可用，可以改用源码搜索。",
+  "server.navigation.failed": "TypeScript 分析失败，可以改用源码搜索。",
+  "server.navigation.changed": "工作区快照已过期，请重新读取当前文件后再查询。",
+  "server.navigation.timeout": "TypeScript 分析超时，可以改用源码搜索。",
+  "server.navigation.limit": "工作区超出 TypeScript 分析范围，请直接搜索相关文件。",
+  "server.navigation.busy": "TypeScript 分析服务繁忙，请稍后再试或搜索源码。",
+  "server.navigation.unsupported": "代码导航仅支持当前工作区内的 .ts、.tsx、.mts 和 .cts 文件。",
   "server.projectBrowse.directoryChanged": "目录内容或位置已变化，请从第一页重新列出目录。",
   "server.projectBrowse.searchRestart": "无法继续本次搜索，请用原来的搜索条件重新开始。",
   "server.projectBrowse.invalidRegex": "单行正则表达式无效或不受 ripgrep 支持。请使用 Unicode 文本并简化表达式。",

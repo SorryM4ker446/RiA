@@ -31,6 +31,7 @@ const VALID_INPUTS: Record<string, unknown> = {
   stopTerminalCommand: { id: "8d9c6f0e-4b7a-4c1d-9e2f-3a5b6c7d8e9f" },
   listProjectDirectory: { grantId: "grant-1", directory: "packages/app" },
   searchProjectFiles: { grantId: "grant-1", literal: "render" },
+  navigateProjectCode: { grantId: "grant-1", operation: "definition", path: "src/app.ts", line: 3, column: 9 },
   readProjectDiff: { grantId: "grant-1", scope: "run", runId: "run-1" },
   organizeProjectFile: { grantId: "grant-1", operation: "rename", path: "src/app.ts", destination: "src/main.ts" },
   editProjectFiles: { grantId: "grant-1", changes: ["src/app.ts", "src/app.test.ts"].map(path => ({ path,

@@ -47,7 +47,7 @@ test("interactive local reads need no directory grant and local writes follow th
   const chat = await db.chat.create({ data: { title: "Individual file", approvalRule: "full" } });
   assert.equal(await db.directoryGrant.count({ where: { revokedAt: null } }), 0);
   const tools = await createChatToolSet({ chatId: chat.id, toolIds: ["runTerminalCommand"] });
-  for (const name of ["runTerminalCommand", "listProjectDirectory", "searchProjectFiles", "readProjectFile", "editProjectFile"]) {
+  for (const name of ["runTerminalCommand", "listProjectDirectory", "searchProjectFiles", "navigateProjectCode", "readProjectFile", "editProjectFile"]) {
     assert.equal(tools[name], undefined, name);
   }
   assert.ok(tools.findExternalProjectFiles);
@@ -227,7 +227,7 @@ test("folder tools see only the conversation's workspace and refuse other folder
   const chosen = await folder(), other = await folder();
   const chat = await db.chat.create({ data: { title: "Scoped tools", workspaceGrantId: chosen.id } });
   const tools = await createChatToolSet({ toolIds: ["runTerminalCommand", "readProjectFile", "editProjectFile"], chatId: chat.id });
-  for (const id of ["runTerminalCommand", "listProjectDirectory", "searchProjectFiles", "readProjectFile", "editProjectFile"]) {
+  for (const id of ["runTerminalCommand", "listProjectDirectory", "searchProjectFiles", "navigateProjectCode", "readProjectFile", "editProjectFile"]) {
     const description = String(tools[id].description);
     assert.ok(description.includes(chosen.id), id);
     assert.ok(!description.includes(other.id), `${id} must not advertise another granted folder`);
@@ -242,11 +242,15 @@ test("folder tools see only the conversation's workspace and refuse other folder
   await assert.rejects(tools.runTerminalCommand.execute!(await bindTerminalApproval({ grantId: other.id, command: echo }), {} as never), /不是当前会话的工作区/);
   await assert.rejects(tools.readProjectFile.execute!({ grantId: other.id, path: "a.txt" }, {} as never), /不是当前会话的工作区/);
   await assert.rejects(tools.searchProjectFiles.execute!({ grantId: other.id, literal: "fixture" }, {} as never), /不是当前会话的工作区/);
+  const navigation = { grantId: chosen.id, path: "app.ts", operation: "diagnostics" };
+  assert.equal(tools.navigateProjectCode.needsApproval, undefined);
+  await assert.rejects(tools.navigateProjectCode.execute!({ ...navigation, grantId: other.id }, {} as never), /不是当前会话的工作区/);
   // An approval given before the user switched workspaces cannot run in the old folder.
   const approved = await bindTerminalApproval({ grantId: chosen.id, command: echo });
   await db.chat.update({ where: { id: chat.id }, data: { workspaceGrantId: other.id } });
   await assert.rejects(tools.runTerminalCommand.execute!(approved, {} as never), /不是当前会话的工作区/);
   await assert.rejects(tools.listProjectDirectory.execute!({ grantId: chosen.id }, {} as never), /不是当前会话的工作区/);
+  await assert.rejects(tools.navigateProjectCode.execute!(navigation, {} as never), /不是当前会话的工作区/);
   const switched = await createChatToolSet({ toolIds: ["runTerminalCommand"], chatId: chat.id });
   assert.ok(String(switched.runTerminalCommand.description).includes(other.id));
   assert.equal((await switched.runTerminalCommand.execute!(await bindTerminalApproval({ grantId: other.id, command: echo }), {} as never) as { status: string }).status, "completed");

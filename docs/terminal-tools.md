@@ -387,6 +387,27 @@ tools they previously received through the terminal selection.
   A final `incomplete` result reports unavailable or skipped entries, such as
   files larger than the read limit. This is a live search as files are read, and
   each text match carries the hash of the version it came from.
+- `navigateProjectCode` is a read-only companion to workspace file reads. It uses
+  the bundled TypeScript language service for the lowercase extensions
+  `.ts`, `.tsx`, `.mts` and `.cts`.
+  For `definition` or `references`, pass a path and the 1-based line and UTF-16
+  column of the symbol. Pass the search hit's hash as `expectedHash` to reject
+  stale positions. Returned ranges have an exclusive end. References can include
+  declarations and other consumers of a renamed import. For `diagnostics`,
+  omit the position and request the file again
+  after edits. The result includes the target hash and a snapshot version.
+  Each call checks an in-memory snapshot against the current workspace before
+  returning. It uses the nearest tsconfig.json, including path aliases, or
+  strict ES2022 settings by default. It reads TypeScript sources, tsconfig*.json
+  and package.json within the grant. It skips linked entries and node_modules,
+  never loads workspace plugins and stops the worker after each call.
+  Missing dependencies can produce extra errors or incomplete results.
+  Diagnostics also report `partial` when a file skips type checking.
+  Treat `partial` or `truncated` as incomplete. Confirm project-wide conclusions
+  with the project's checks when available. Analysis is limited to 5,000
+  directory entries, 8 directory levels, 32 MiB of input and 15 seconds.
+  A query returns up to 80 locations or diagnostics and searches references
+  across up to six projects. Use file search and reads if analysis is unavailable.
 - `readProjectFile` reads UTF-8 and BOM-marked UTF-16 text by 1-based line range (default 400,
   at most 2,000 lines and 64 KiB per call, continuing at `nextLine`). It returns
   numbered lines, the encoding, line-ending style, BOM and a 16-hex-digit content hash.

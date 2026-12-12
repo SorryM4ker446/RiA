@@ -15,6 +15,8 @@
 export const toolsMessages = {
   "tools.listProjectDirectory.name": "浏览项目目录",
   "tools.listProjectDirectory.description": "分页列出已授权工作区中的一层目录。",
+  "tools.navigateProjectCode.name": "TypeScript 代码导航",
+  "tools.navigateProjectCode.description": "在工作区查找 TypeScript 符号的定义、引用或查看文件诊断。",
   "tools.searchProjectFiles.name": "搜索项目文件",
   "tools.searchProjectFiles.description": "按路径、文件名、类型、文本或正则表达式搜索工作区。",
   "tools.readProjectDiff.name": "审阅工作区差异",

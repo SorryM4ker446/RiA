@@ -81,6 +81,31 @@ async function subagentOutputs(chatId: string) {
   return rows.flatMap(row => decodePersistedAssistantToolMessage(row.content)?.tools ?? []).filter(tool => tool.toolName === "runSubagent").map(tool => tool.output as { title: string; status: string; report: string; notRun: Array<{ tool: string }>; toolCalls: number });
 }
 
+test("a read-only sub-agent can resolve workspace TypeScript symbols without terminal or edit tools", async t => {
+  const { createGrant, revokeGrant } = await import("@/lib/local-files/grants");
+  const root = await realpath(await mkdtemp(join(tmpdir(), "ria-subagent-code-")));
+  const grant = await createGrant({ path: root });
+  try {
+    await writeFile(join(root, "app.ts"), "import { render } from './view';\nrender();\n");
+    await writeFile(join(root, "view.ts"), "export function render() {}\n");
+    const { id: chatId } = await db.chat.create({ data: { title: "Find render", workspaceGrantId: grant.id } });
+    const seen = script(t, [], call => call === 0
+      ? { tool: { name: "navigateProjectCode", input: { grantId: grant.id, path: "app.ts", operation: "definition", line: 2, column: 1 } } }
+      : { text: "Located the definition." });
+    const task = "Find the definition of render used in app.ts.";
+    const result = await runTaskAgent({ task, chatId, modelRef: CHAT_MODEL_REF, parentToolCallId: "navigation",
+      userText: [task], toolIds: ["readProjectFile"] });
+    assert.equal(result.status, "done");
+    assert.ok(seen.subagent[0].tools.includes("navigateProjectCode"));
+    assert.ok(!seen.subagent[0].tools.includes("runTerminalCommand") && !seen.subagent[0].tools.includes("editProjectFile"));
+    assert.match(seen.subagent[1].prompt, /view\.ts/);
+  } finally {
+    await revokeGrant(grant.id);
+    if (dirname(root) !== await realpath(tmpdir()) || !basename(root).startsWith("ria-subagent-code-")) throw new Error("Unexpected test directory");
+    await rm(root, { recursive: true, force: true });
+  }
+});
+
 test("sub-agents see the authorized first frame with a vision model, but never receive pixels without vision or workspace access", async t => {
   const { createGrant, revokeGrant } = await import("@/lib/local-files/grants");
   const root = await realpath(await mkdtemp(join(tmpdir(), "ria-subagent-image-")));

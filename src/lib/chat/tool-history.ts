@@ -174,7 +174,7 @@ export function historicalToolText(part: UIMessage["parts"][number], limit = TOO
   } else if (tool === "readProjectFile" && result && Array.isArray(result.lines)) {
     text += `\noutput (excerpt):\n${fileReadExcerpt(result, limit - text.length)}`;
     return historyTextExcerpt(text, limit);
-  } else if (result && ["listProjectDirectory", "searchProjectFiles", "readProjectFile"].includes(tool) && result.instructions) {
+  } else if (result && ["listProjectDirectory", "searchProjectFiles", "navigateProjectCode", "readProjectFile"].includes(tool) && result.instructions) {
     const { instructions: _instructions, ...data } = result;
     add("output", data, 2200);
   } else add("output", output, 2200);

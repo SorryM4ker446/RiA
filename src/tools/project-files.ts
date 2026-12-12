@@ -6,6 +6,7 @@ import {
 } from "@/lib/project-files/service";
 import { t } from "@/lib/locale";
 import { listProjectDirectory, listProjectDirectoryInput, searchProjectFiles, searchProjectFilesInput } from "@/lib/project-files/discovery";
+import { navigateProjectCode, navigateProjectCodeInput } from "@/lib/project-files/navigation";
 import type { z } from "zod";
 import type { ToolDescriptor } from "./types";
 
@@ -29,6 +30,17 @@ export const searchProjectFilesTool: ToolDescriptor<z.infer<typeof searchProject
   surface: { category: "workspace", user: null, template: { follows: "readProjectFile" } },
   inputSchema: searchProjectFilesInput,
   execute: ({ input, chatId, signal, verifyWorkspaceTarget }) => searchProjectFiles(input, { chatId, signal, verifyWorkspace: verifyWorkspaceTarget }),
+};
+
+export const navigateProjectCodeTool: ToolDescriptor<z.infer<typeof navigateProjectCodeInput>, Awaited<ReturnType<typeof navigateProjectCode>>> = {
+  id: "navigateProjectCode",
+  displayName: t("tools.navigateProjectCode.name"),
+  description: t("tools.navigateProjectCode.description"),
+  modelDescription: "Resolve a TypeScript symbol in the current workspace (.ts, .tsx, .mts, .cts). For definition or references, pass the path and a position on the identifier using 1-based line and UTF-16 column. Use searchProjectFiles to locate a symbol by text, then pass the match's hash as expectedHash. For diagnostics, pass the target file without a position. Request fresh diagnostics after relevant changes. Results cover a bounded workspace snapshot without third-party node_modules. Missing dependencies can affect diagnostics. Treat partial or truncated results as incomplete. If analysis is unavailable, use searchProjectFiles and readProjectFile to inspect source. Read a file before editing it.",
+  modeSupport: ["chat"],
+  surface: { category: "workspace", user: null, template: { follows: "readProjectFile" } },
+  inputSchema: navigateProjectCodeInput,
+  execute: ({ input, signal, verifyWorkspaceTarget }) => navigateProjectCode(input, signal, verifyWorkspaceTarget),
 };
 
 export const readProjectFileTool: ToolDescriptor<z.infer<typeof readProjectFileToolInput>, Awaited<ReturnType<typeof readProjectFileForChat>>> = {

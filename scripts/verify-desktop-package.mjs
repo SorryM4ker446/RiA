@@ -81,6 +81,11 @@ function verifyRuntime(directory, { enforceWindowsPathBudget = false } = {}) {
   requireFile(join(directory, "desktop-runtime.json"), "Desktop runtime manifest");
   requireFile(join(directory, "prisma", "schema.prisma"), "Prisma schema");
   verifyRipgrep(directory);
+  requireFile(join(directory, "src/lib/project-files/typescript-worker.cjs"), "TypeScript navigation worker");
+  for (const entry of ["package.json", "LICENSE.txt", "ThirdPartyNoticeText.txt", "lib/typescript.js",
+    "lib/lib.d.ts", "lib/lib.es5.d.ts", "lib/lib.dom.d.ts", "lib/lib.esnext.full.d.ts"]) {
+    requireFile(join(directory, "node_modules/typescript", entry), "TypeScript navigation dependency");
+  }
   for (const entry of ["pdfjs-dist/legacy/build/pdf.mjs", "pdfjs-dist/legacy/build/pdf.worker.mjs", "mammoth/lib/index.js", "jszip/lib/index.js"]) {
     requireFile(join(directory, "node_modules", entry), "Document parser dependency");
   }

@@ -133,6 +133,31 @@ test("a multi-file preview survives restart and its two writes can be reviewed a
   expect(errors).toEqual([]);
 });
 
+test("a read-only template follows TypeScript aliases and checks diagnostics without approval", async ({ page, app }) => {
+  mkdirSync(join(app.folder, "lib"));
+  writeFileSync(join(app.folder, "tsconfig.json"), JSON.stringify({ compilerOptions: {
+    paths: { "@lib/*": ["./lib/*"] }, moduleResolution: "bundler", module: "esnext", strict: true,
+  } }));
+  writeFileSync(join(app.folder, "lib/price.ts"), "export const price = 42;");
+  writeFileSync(join(app.folder, "other.ts"), "export const price = 'unrelated';");
+  writeFileSync(join(app.folder, "app.ts"), "import { price } from '@lib/price';\nconst display: string = price;");
+  await openWorkspace(page, app.origin);
+  await configureOfflineModels(page, { chat: "anthropic/claude-opus-4.6" });
+  const grant = (await browserApi(page, "/api/directory-grants", "POST", { path: app.folder })).body.data;
+  const assistant = (await browserApi(page, "/api/assistants", "POST", {
+    name: "代码审阅", instructions: "只读分析。", tools: ["readProjectFile"], workspaceFileToolsExplicit: true,
+  })).body.data;
+  const chat = (await browserApi(page, "/api/conversations", "POST", { title: "代码导航", assistantTemplateId: assistant.id })).body.data;
+  expect(chat.approvalRule).toBe("ask");
+  expect((await browserApi(page, `/api/conversations/${chat.id}`, "PATCH", { workspaceGrantId: grant.id })).status).toBe(200);
+  await page.goto(`${app.origin}/chat?conversationId=${chat.id}`);
+  await trackChatStreams(page);
+  await page.getByPlaceholder(/输入你的问题/).fill(`OFFLINE_TYPESCRIPT_NAVIGATION GRANT_ID=${grant.id}`);
+  await page.getByRole("button", { name: "发送", exact: true }).click();
+  await waitForChatStream(page);
+  await expect(page.getByText("价格定义在 lib/price.ts，app.ts 第 2 行存在 TS2322。", { exact: true })).toBeVisible();
+});
+
 test("workspace PDF, SVG and CSV evidence reaches the model and remains previewable after reload", async ({ page, app }, testInfo) => {
   const errors: string[] = [];
   page.on("pageerror", error => errors.push(error.message));

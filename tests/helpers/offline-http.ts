@@ -396,6 +396,30 @@ if (process.env.RIA_HTTP_FIXTURE === "1") {
           }
           content = JSON.parse(result.content)?.status === "done" ? "已完成改名。" : "需检查改名结果。";
         }
+        if (prompt.includes("OFFLINE_TYPESCRIPT_NAVIGATION")) {
+          const name = "navigateProjectCode";
+          const grantId = /GRANT_ID=([\w-]+)/.exec(prompt)?.[1];
+          const results = sinceRequest.filter(message => message.role === "tool").map(message => JSON.parse(message.content));
+          const step = [
+            { operation: "definition", path: "app.ts", line: 2, column: 26 },
+            { operation: "references", path: "lib/price.ts", line: 1, column: 14 },
+            { operation: "diagnostics", path: "app.ts", expectedHash: results[0]?.hash },
+          ][results.length];
+          if (step) {
+            if (!body.tools?.some(tool => tool.function?.name === name)) throw new Error("Workspace code navigation is missing");
+            const call = { index: 0, id: `navigate-${results.length}`, type: "function", function: { name,
+              arguments: JSON.stringify({ grantId, ...step }) } };
+            return `data: ${JSON.stringify({ ...base, choices: [{ index: 0, delta: { role: "assistant", tool_calls: [call] }, finish_reason: "tool_calls" }] })}\n\ndata: [DONE]\n\n`;
+          }
+          const [definition, references, diagnostics] = results;
+          if (definition.items?.[0]?.path !== "lib/price.ts" || definition.items.length !== 1 ||
+            !references.items?.some((item: { path: string; line: number }) => item.path === "app.ts" && item.line === 2) ||
+            diagnostics.items?.[0]?.code !== 2322 || diagnostics.items.length !== 1 ||
+            results.some(result => result.partial || result.version !== definition.version)) {
+            throw new Error("Wrong TypeScript navigation evidence: " + JSON.stringify(results));
+          }
+          content = "价格定义在 lib/price.ts，app.ts 第 2 行存在 TS2322。";
+        }
         if (prompt.includes("OFFLINE_PROJECT_BROWSE")) {
           if (body.tools?.some(tool => tool.function?.name === "runTerminalCommand")) throw new Error("The workspace file template offered a terminal command");
           const grantId = /GRANT_ID=([\w-]+)/.exec(prompt)?.[1];

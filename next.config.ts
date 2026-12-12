@@ -62,8 +62,17 @@ const nextConfig: NextConfig = {
       `node_modules/@vscode/ripgrep-${process.platform}-${process.arch}/bin/${process.platform === "win32" ? "rg.exe" : "rg"}`,
     ],
     "/api/documents": documentRuntimeFiles(),
-    // The native decoder loads these DLLs next to the traced Sharp binding on Windows.
-    "/api/chat": ["node_modules/@img/sharp-win32-*/lib/*.dll"],
+    "/api/chat": [
+      // The native decoder loads these DLLs next to the traced Sharp binding on Windows.
+      "node_modules/@img/sharp-win32-*/lib/*.dll",
+      // The isolated navigation worker requires the bundled compiler and its standard libraries.
+      "src/lib/project-files/typescript-worker.cjs",
+      "node_modules/typescript/package.json",
+      "node_modules/typescript/LICENSE.txt",
+      "node_modules/typescript/ThirdPartyNoticeText.txt",
+      "node_modules/typescript/lib/typescript.js",
+      "node_modules/typescript/lib/lib*.d.ts",
+    ],
   },
   // The local-file tools touch filesystem paths the user chooses at run time,
   // which the tracer cannot resolve and answers by globbing the entire

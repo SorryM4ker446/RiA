@@ -2,6 +2,15 @@ import type { MessageKey } from "./zh-CN";
 
 /** English interface copy. Keys and placeholders match the Chinese catalog. */
 export const enUS = {
+  "server.navigation.position": "Choose a valid position on the symbol. Lines and UTF-16 columns start at 1.",
+  "server.navigation.config": "The workspace TypeScript configuration could not be parsed. Check tsconfig.json or search the source text.",
+  "server.navigation.unavailable": "The TypeScript language service is unavailable. Search the source text instead.",
+  "server.navigation.failed": "TypeScript analysis failed. Try searching the source text.",
+  "server.navigation.changed": "The workspace snapshot is out of date. Read the current file and repeat the query.",
+  "server.navigation.timeout": "TypeScript analysis timed out. Try searching the source text.",
+  "server.navigation.limit": "This workspace exceeds the TypeScript analysis limits. Search the relevant files directly.",
+  "server.navigation.busy": "TypeScript analysis is busy. Try again later or search the source text.",
+  "server.navigation.unsupported": "Code navigation supports .ts, .tsx, .mts and .cts files in the current workspace.",
   "server.projectBrowse.directoryChanged": "The directory contents or location changed. List the directory again from the first page.",
   "server.projectBrowse.searchRestart": "This search cannot be continued. Start again with the original search filters.",
   "server.projectBrowse.invalidRegex": "Invalid or unsupported single-line ripgrep expression. Use Unicode text and a simpler pattern.",
@@ -11,6 +20,8 @@ export const enUS = {
   "server.projectBrowse.fileChanged": "The file changed while it was being read.",
   "tools.listProjectDirectory.name": "Browse project directory",
   "tools.listProjectDirectory.description": "Lists one directory in the authorized workspace a page at a time.",
+  "tools.navigateProjectCode.name": "Navigate TypeScript code",
+  "tools.navigateProjectCode.description": "Finds definitions and references or checks a TypeScript file for errors in the workspace.",
   "tools.searchProjectFiles.name": "Search project files",
   "tools.searchProjectFiles.description": "Searches workspace files by path, name, type, text or regular expression.",
   "tools.readProjectDiff.name": "Review workspace diff",

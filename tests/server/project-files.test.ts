@@ -661,15 +661,25 @@ test("diff hunks follow the replaced regions, including joined lines and appends
   assert.match(truncated.diff, /diff truncated: \d+ more lines/);
 });
 
+test("navigation history preserves locations without replaying directory instructions", () => {
+  const part = { type: "tool-navigateProjectCode", toolCallId: "n1", state: "output-available",
+    input: { grantId: "workspace", path: "app.ts", operation: "definition", line: 2, column: 1 },
+    output: { items: [{ path: "view.ts", line: 9, column: 7 }], instructions: { text: "scoped-only" } },
+  } as UIMessage["parts"][number];
+  const history = historicalToolText(part);
+  assert.match(history, /view\.ts/);
+  assert.doesNotMatch(history, /scoped-only/);
+});
+
 test("edit tools come with a granted folder, ask only under the ask rule, and feed summaries and history", async () => {
   const { root, grant } = await folder();
   const chat = await db.chat.create({ data: { title: "Workspace", workspaceGrantId: grant.id } });
   const tools = await createChatToolSet({ toolIds: ["readProjectFile", "editProjectFile"], chatId: chat.id });
   const readOnly = await createChatToolSet({ toolIds: ["readProjectFile"], chatId: chat.id });
-  assert.ok(["listProjectDirectory", "searchProjectFiles", "readProjectFile"].every(id => id in readOnly));
+  assert.ok(["listProjectDirectory", "searchProjectFiles", "navigateProjectCode", "readProjectFile"].every(id => id in readOnly));
   assert.ok(!("editProjectFile" in readOnly) && !("runTerminalCommand" in readOnly));
   const commandOnly = await createChatToolSet({ toolIds: ["runTerminalCommand"], chatId: chat.id });
-  assert.ok(!("editProjectFile" in commandOnly) && !("readProjectFile" in commandOnly));
+  assert.ok(!("editProjectFile" in commandOnly) && !("readProjectFile" in commandOnly) && !("navigateProjectCode" in commandOnly));
   assert.ok("readProjectFile" in tools && "editProjectFile" in tools);
   assert.match(String(tools.editProjectFile.description), new RegExp(grant.id));
   assert.ok(!("editProjectFile" in await createChatToolSet({ toolIds: ["searchKnowledge"] })));

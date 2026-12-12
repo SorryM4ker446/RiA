@@ -117,6 +117,11 @@ function seedValidRuntime(root, runtime) {
   write("desktop-runtime.json", "{}");
   write("prisma/schema.prisma");
   write("prisma/migrations/0001_init/migration.sql");
+  write("src/lib/project-files/typescript-worker.cjs");
+  for (const entry of ["package.json", "LICENSE.txt", "ThirdPartyNoticeText.txt", "lib/typescript.js",
+    "lib/lib.d.ts", "lib/lib.es5.d.ts", "lib/lib.dom.d.ts", "lib/lib.esnext.full.d.ts"]) {
+    write(`node_modules/typescript/${entry}`);
+  }
   for (const entry of ["pdfjs-dist/legacy/build/pdf.mjs", "pdfjs-dist/legacy/build/pdf.worker.mjs", "mammoth/lib/index.js", "jszip/lib/index.js",
     "@napi-rs/canvas/package.json", "tesseract.js/src/index.js", "tesseract.js/src/worker-script/node/index.js",
     ...["tesseract-core-relaxedsimd", "tesseract-core-simd", "tesseract-core"].flatMap(core => [`tesseract.js-core/${core}.js`, `tesseract.js-core/${core}.wasm`]),
@@ -164,6 +169,18 @@ function packageFixture(root, build) {
   build(runtime);
   return packageDirectory;
 }
+
+test("packaged navigation requires its own worker, compiler and standard library", () => {
+  for (const entry of ["src/lib/project-files/typescript-worker.cjs", "node_modules/typescript/lib/typescript.js",
+    "node_modules/typescript/lib/lib.es5.d.ts"]) {
+    fixture("verify-desktop-package.mjs", (root, run) => {
+      const packageDirectory = packageFixture(root, runtime => rmSync(join(runtime, entry)));
+      const result = run(packageDirectory);
+      assert.notEqual(result.status, 0);
+      assert.match(result.stderr, /TypeScript navigation (worker|dependency) is missing/);
+    });
+  }
+});
 
 test("packaged verification rejects paths that overflow the reserved installation prefix", () => {
   fixture("verify-desktop-package.mjs", (root, run) => {
