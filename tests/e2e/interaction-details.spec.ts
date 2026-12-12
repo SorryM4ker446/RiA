@@ -41,10 +41,11 @@ test("text cut short with an ellipsis shows in full on hover", async ({ page, ap
   await expect(memorySwitch(page)).not.toHaveAttribute("title", /.*/);
   await closeChatMenu(page);
   // A plain title gets the same tooltip, and the browser's own one is held back while it shows.
-  const create = page.getByRole("button", { name: /^审批规则：/ });
-  const note = await create.getAttribute("title");
+  const create = page.locator(".sidebar-chats-header").getByRole("button", { name: "新会话", exact: true });
+  const note = "新会话";
+  await expect(create).toHaveAttribute("title", note);
   await create.hover();
-  await expect(page.getByRole("tooltip")).toHaveText(note!);
+  await expect(page.getByRole("tooltip")).toHaveText(note);
   // It sits wholly inside the window, beside its button rather than over it.
   const box = (await page.getByRole("tooltip").boundingBox())!;
   const view = page.viewportSize()!;
@@ -56,7 +57,15 @@ test("text cut short with an ellipsis shows in full on hover", async ({ page, ap
   expect(box.y >= anchor.y + anchor.height || box.y + box.height <= anchor.y).toBe(true);
   await expect(create).not.toHaveAttribute("title", /.*/);
   await page.mouse.move(0, 0);
-  await expect(create).toHaveAttribute("title", note!);
+  await expect(create).toHaveAttribute("title", note);
+
+  const approval = page.getByRole("button", { name: /^审批规则：/ });
+  await expect(approval).not.toHaveAttribute("title", /.*/);
+  await approval.hover();
+  await expect(tip).toHaveText("直接读取文件，编辑或整理文件前先问你。");
+  await expect(approval).toHaveAttribute("aria-describedby", (await tip.getAttribute("id"))!);
+  await page.mouse.move(0, 0);
+  await expect(tip).toHaveCount(0);
 });
 
 test("a pin shows at once and is put back when the save is refused", async ({ page, app }) => {
