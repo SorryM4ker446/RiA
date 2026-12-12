@@ -1,6 +1,6 @@
 import assert from "node:assert/strict";
-import { chmodSync, mkdirSync, mkdtempSync, readFileSync, realpathSync, rmSync, symlinkSync, writeFileSync, type BigIntStats } from "node:fs";
-import { open } from "node:fs/promises";
+import { chmodSync, linkSync, mkdirSync, mkdtempSync, readFileSync, realpathSync, rmSync, symlinkSync, writeFileSync, type BigIntStats } from "node:fs";
+import { open, opendir } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import path from "node:path";
 import { after, beforeEach, test } from "node:test";
@@ -249,6 +249,186 @@ test("a search charges the byte budget even if files change during their reads",
   assert.equal(search.status, "truncated");
   assert.equal(search.unavailable, 4);
   assert.deepEqual(search.matches, []);
+  assert.ok(search.nextCursor);
+  const rest = await searchProjectFiles(searchProjectFilesInput.parse({ grantId: grant.id, cursor: search.nextCursor }));
+  assert.equal(rest.status, "incomplete");
+  assert.equal(rest.unavailable, 5);
+  assert.equal(rest.nextCursor, null);
+});
+
+test("a search resumes after the read budget without skipping or repeating a file", async () => {
+  const { root, grant } = await folder();
+  const content = Buffer.alloc(LOCAL_FILE_LIMITS.fileBytes, 46);
+  content.write("budget marker\n");
+  const files = Array.from({ length: 5 }, (_, index) => `${index}.txt`);
+  for (const file of files) writeFileSync(path.join(root, file), content);
+  const search = (query: Record<string, unknown>) => searchProjectFiles(searchProjectFilesInput.parse({ grantId: grant.id, ...query }));
+  const first = await search({ literal: "budget marker" });
+  assert.equal(first.matches.length, 4);
+  assert.ok(first.nextCursor);
+  const second = await search({ cursor: first.nextCursor });
+  assert.equal(second.nextCursor, null);
+  assert.deepEqual([...first.matches, ...second.matches].map(hit => hit.path).sort(), files);
+});
+
+test("bundled ripgrep selects authorized stdin files and preserves a second BOM", async () => {
+  const { ripgrepCandidates } = await import("@/lib/project-files/ripgrep");
+  const files = [{ text: "\ufeffx[+]\n" }, { text: "wrong [+]" }, { text: "\ufeffx[+] finish" }];
+  assert.deepEqual(await ripgrepCandidates(files, "\ufeffx[+]", 5000), [files[0], files[2]]);
+});
+
+test("an unfiltered workspace text search excludes protected files, outside links and multiply-linked files", async () => {
+  const { root, grant } = await folder();
+  const outside = await folder();
+  const literal = "scope marker";
+  const external = path.join(outside.root, "external.txt");
+  writeFileSync(external, literal);
+  mkdirSync(path.join(root, ".git"));
+  for (const file of [".git/config", ".env", "fixture.pem", ".env.example", "ordinary.txt"]) {
+    writeFileSync(path.join(root, file), literal);
+  }
+  symlinkSync(outside.root, path.join(root, "outside"), process.platform === "win32" ? "junction" : "dir");
+  linkSync(external, path.join(root, "multiply-linked.txt"));
+  const search = (directory?: string) => searchProjectFiles(searchProjectFilesInput.parse({ grantId: grant.id, directory, literal }));
+  const page = await search();
+  assert.deepEqual(page.matches.map(hit => hit.path).sort(), [".env.example", "ordinary.txt"]);
+  assert.equal(page.status, "incomplete");
+  assert.equal(page.unavailable, 1);
+  assert.equal(page.nextCursor, null);
+  await assert.rejects(search("outside"), { reason: "symlink-escape" });
+  await assert.rejects(search(outside.root), { reason: "outside-grant" });
+});
+
+test("a search rechecks the grant when a read batch is ready for native matching", async () => {
+  const { root, grant } = await folder();
+  writeFileSync(path.join(root, "source.txt"), "workspace marker");
+  const query = searchProjectFilesInput.parse({ grantId: grant.id, literal: "workspace marker" });
+  let checks = 0;
+  await assert.rejects(searchProjectFiles(query, { verifyWorkspace: async () => {
+    if (++checks === 3) await revokeGrant(grant.id);
+  } }), { code: "FORBIDDEN" });
+  assert.equal(checks, 3);
+});
+
+test("a native output limit still returns the exact location on an oversized match line", async () => {
+  const { root, grant } = await folder();
+  const prefix = "x".repeat(4 * 1024 * 1024 + 1);
+  const filename = path.join(root, "long.txt");
+  writeFileSync(filename, `${prefix}marker\n`);
+  const result = await searchProjectFiles(searchProjectFilesInput.parse({ grantId: grant.id, literal: "marker" }));
+  assert.equal(result.status, "found");
+  assert.deepEqual(result.matches, [{ path: "long.txt", line: 1, column: prefix.length + 1,
+    hash: hashOf(filename), snippet: `${"x".repeat(40)}marker` }]);
+});
+
+test("search can finish across the entry limit without splitting the workspace into directory queries", async () => {
+  const { root, grant } = await folder();
+  const expected = [];
+  for (let directory = 0; directory < 9; directory++) {
+    const name = `packages-${directory}`;
+    mkdirSync(path.join(root, name));
+    for (let file = 0; file < 600; file++) writeFileSync(path.join(root, name, `${file}.txt`), "ordinary file\n");
+    // Place each match at the end of the directory's native read order. Whichever
+    // directory is traversed last, its hit therefore lies beyond the entry cap.
+    let last = "";
+    for await (const entry of await opendir(path.join(root, name))) last = entry.name;
+    const relative = `${name}/${last}`;
+    writeFileSync(path.join(root, relative), "🔎 marker + [.]");
+    expected.push(relative);
+  }
+  const search = (query: Record<string, unknown>) => searchProjectFiles(searchProjectFilesInput.parse({ grantId: grant.id, ...query }));
+  let result = await search({ literal: "marker + [.]" });
+  assert.equal(result.status, "truncated");
+  assert.ok(result.nextCursor);
+  assert.ok(result.matches.length < expected.length);
+  const found = [...result.matches];
+  let pages = 1;
+  while (result.nextCursor && pages < 10) {
+    result = await search({ cursor: result.nextCursor });
+    pages++;
+    found.push(...result.matches);
+  }
+  assert.equal(result.nextCursor, null);
+  assert.equal(result.status, "found");
+  assert.equal(result.skipped, 0);
+  assert.equal(result.unavailable, 0);
+  assert.deepEqual(found.map(hit => hit.path).sort(), expected);
+  assert.ok(found.every(hit => hit.line === 1 && hit.column === 4));
+});
+
+test("a continuation can finish a batch after the previous page reached its deadline", async t => {
+  const { root, grant } = await folder();
+  for (const file of ["a.txt", "b.txt", "c.txt"]) writeFileSync(path.join(root, file), "needle");
+  const opened = await opendir(root);
+  const handles = Object.getPrototypeOf(opened) as typeof opened;
+  const read = handles.read;
+  await opened.close();
+  let clock = 0, entries = 0;
+  t.mock.method(performance, "now", () => clock);
+  t.mock.method(handles, "read", async function(this: typeof opened) {
+    const entry = await read.call(this);
+    if (entry && ++entries === 2) clock += LOCAL_FILE_LIMITS.walkTimeoutMs + 1;
+    return entry;
+  });
+  const search = (query: Record<string, unknown>) => searchProjectFiles(searchProjectFilesInput.parse({ grantId: grant.id, ...query }));
+  const first = await search({ literal: "needle" });
+  assert.deepEqual(first.matches, []);
+  assert.ok(first.nextCursor);
+  const last = await search({ cursor: first.nextCursor });
+  assert.equal(last.nextCursor, null);
+  assert.deepEqual(last.matches.map(hit => hit.path).sort(), ["a.txt", "b.txt", "c.txt"]);
+});
+
+test("search cursor expiry applies even before the cleanup timer runs", async t => {
+  const { root, grant } = await folder();
+  writeFileSync(path.join(root, "entry.txt"), "needle needle");
+  let clock = 0;
+  t.mock.method(performance, "now", () => clock);
+  const search = (query: Record<string, unknown>) => searchProjectFiles(searchProjectFilesInput.parse({ grantId: grant.id, limit: 1, ...query }));
+  const first = await search({ literal: "needle" });
+  assert.ok(first.nextCursor);
+  clock += 120_000;
+  await assert.rejects(search({ cursor: first.nextCursor }), { code: "CONFLICT" });
+});
+
+test("a search cursor stays with its conversation and can resume exact columns within one file", async () => {
+  const { root, grant } = await folder();
+  const other = await folder();
+  const literal = "marker";
+  const content = Buffer.concat([Buffer.from([0xff, 0xfe]), Buffer.from("😀 marker marker\r\nmarker", "utf16le")]);
+  writeFileSync(path.join(root, "matches.txt"), content);
+  const search = async (query: Record<string, unknown>, chatId = "owner", grantId = grant.id, signal?: AbortSignal) =>
+    searchProjectFiles(searchProjectFilesInput.parse({ grantId, limit: 1, ...query }), { chatId, signal });
+  const first = await search({ literal });
+  assert.ok(first.nextCursor);
+  await assert.rejects(search({ cursor: first.nextCursor }, "another chat"), { code: "CONFLICT" });
+  await assert.rejects(search({ cursor: first.nextCursor }, "owner", other.grant.id), { code: "CONFLICT" });
+  await assert.rejects(search({ cursor: first.nextCursor, literal }), /no filters/);
+  const attempts = await Promise.allSettled([search({ cursor: first.nextCursor }), search({ cursor: first.nextCursor })]);
+  const successes = attempts.filter(attempt => attempt.status === "fulfilled");
+  const refusals = attempts.filter(attempt => attempt.status === "rejected");
+  assert.equal(successes.length, 1);
+  assert.equal(refusals.length, 1);
+  assert.equal(refusals[0].reason.code, "CONFLICT");
+  const second = successes[0].value;
+  assert.ok(second.nextCursor);
+  const last = await search({ cursor: second.nextCursor });
+  assert.equal(last.nextCursor, null);
+  const hits = [...first.matches, ...second.matches, ...last.matches];
+  assert.deepEqual(hits.map(hit => [hit.line, hit.column, hit.hash]), [[1, 4, contentHash(content)], [1, 11, contentHash(content)], [2, 1, contentHash(content)]]);
+
+  const pending = await search({ literal });
+  assert.ok(pending.nextCursor);
+  await assert.rejects(search({ cursor: pending.nextCursor }, "owner", grant.id, AbortSignal.abort()), { name: "AbortError" });
+  writeFileSync(path.join(root, "matches.txt"), "marker changed\n");
+  await assert.rejects(search({ cursor: pending.nextCursor }), { code: "CONFLICT" });
+  const folderPage = await search({ literal: "marker", limit: 1, namePattern: "*.txt" });
+  assert.equal(folderPage.nextCursor, null);
+  writeFileSync(path.join(root, "matches.txt"), "marker\nmarker\n");
+  const revoked = await search({ literal });
+  assert.ok(revoked.nextCursor);
+  await revokeGrant(grant.id);
+  await assert.rejects(search({ cursor: revoked.nextCursor }), { code: "FORBIDDEN" });
 });
 
 test("project paths allow configuration dot-files but refuse internals, credentials, escapes and non-text files", async () => {

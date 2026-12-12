@@ -383,12 +383,13 @@ if (process.env.RIA_HTTP_FIXTURE === "1") {
           if (body.tools?.some(tool => tool.function?.name === "runTerminalCommand")) throw new Error("The workspace file template offered a terminal command");
           const grantId = /GRANT_ID=([\w-]+)/.exec(prompt)?.[1];
           const results = sinceRequest.filter(message => message.role === "tool").map(message => JSON.parse(message.content));
-          const hit = results[1]?.matches?.[0];
+          const hit = [results[1], results[2]].flatMap(result => result?.matches ?? []).find(item => item.path === "README.md");
           const steps = [
             { name: "listProjectDirectory", input: { grantId } },
-            { name: "searchProjectFiles", input: { grantId, namePattern: results[0]?.entries?.find((item: { name: string }) => item.name === "README.md")?.name, literal: "# 旧标题" } },
+            { name: "searchProjectFiles", input: { grantId, namePattern: results[0]?.entries?.find((item: { name: string }) => item.name === "README.md")?.name, literal: "# 旧标题", limit: 1 } },
+            { name: "searchProjectFiles", input: { grantId, cursor: results[1]?.nextCursor, limit: 1 } },
             { name: "readProjectFile", input: { grantId, path: hit?.path, startLine: hit?.line, startColumn: hit?.column, expectedHash: hit?.hash } },
-            { name: "editProjectFile", input: { grantId, path: hit?.path, expectedHash: results[2]?.hash, edits: [{ oldText: results[2]?.lines?.[0]?.text, newText: "# 新标题" }] } },
+            { name: "editProjectFile", input: { grantId, path: hit?.path, expectedHash: results[3]?.hash, edits: [{ oldText: results[3]?.lines?.[0]?.text, newText: "# 新标题" }] } },
           ];
           const step = steps[results.length];
           if (step) {

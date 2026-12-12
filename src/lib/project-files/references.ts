@@ -34,7 +34,7 @@ export async function findWorkspaceReferenceEntries(chatId: string, grantId: str
     .map(entry => ({ path: entry.path, kind: entry.kind === "directory" ? "directory" as const : "file" as const }));
   if (query === "" || query === ".") entries.unshift({ path: ".", kind: "directory" });
   if (folder === "." && filter && !/[*?]/.test(filter) && entries.length < 12) {
-    const search = await searchProjectFiles({ grantId, directory: ".", namePattern: `*${prefix}*`, limit: 12 }, { signal, verifyWorkspace });
+    const search = await searchProjectFiles({ grantId, directory: ".", namePattern: `*${prefix}*`, limit: 12 }, { signal, verifyWorkspace, paginate: false });
     for (const match of search.matches) if (!entries.some(entry => entry.path === match.path)) entries.push({ path: match.path, kind: "file" });
   }
   return entries.slice(0, 24).map(entry => ({ ...entry, grantId, revision: grant.updatedAt.toISOString() }));

@@ -1,5 +1,5 @@
 import { expect, test as base, type Page } from "@playwright/test";
-import { existsSync, mkdtempSync, readFileSync, realpathSync, rmSync, writeFileSync } from "node:fs";
+import { existsSync, mkdirSync, mkdtempSync, readFileSync, realpathSync, rmSync, writeFileSync } from "node:fs";
 import { basename, dirname, join } from "node:path";
 import { tmpdir } from "node:os";
 import { DatabaseSync } from "node:sqlite";
@@ -14,7 +14,7 @@ import { decodePersistedAssistantToolMessage } from "../../src/lib/ai/ui-message
 
 type App = Awaited<ReturnType<typeof startStandaloneServer>> & { folder: string };
 const test = base.extend<{ app: App }>({ app: async ({}, provide) => {
-  const runtime = await startStandaloneServer({ modelFixture: true });
+  const runtime = await startStandaloneServer({ modelFixture: true, serverEntry: process.env.RIA_PROJECT_FILES_SERVER_ENTRY });
   const folder = realpathSync.native(mkdtempSync(join(tmpdir(), "ria-project-edit-browser-")));
   try { await provide({ ...runtime, folder }); } finally {
     await runtime.close();
@@ -25,6 +25,10 @@ const test = base.extend<{ app: App }>({ app: async ({}, provide) => {
 
 async function propose(page: Page, app: App, browse = false) {
   writeFileSync(join(app.folder, "README.md"), "# 旧标题\n\n正文保持不变。\n");
+  if (browse) {
+    mkdirSync(join(app.folder, "docs"));
+    writeFileSync(join(app.folder, "docs", "README.md"), "# 旧标题\n文档副本。\n");
+  }
   await openWorkspace(page, app.origin);
   await configureOfflineModels(page, { chat: "anthropic/claude-opus-4.6" });
   const grant = (await browserApi(page, "/api/directory-grants", "POST", { path: app.folder })).body.data;
@@ -248,7 +252,7 @@ test("workspace tools browse, search, read, approve and undo an edit without off
   const { chat, card } = await propose(page, app, true);
   await expect.poll(async () => (await browserData(page, `/api/conversations/${chat.id}/messages`)).flatMap(row => row.role === "assistant"
     ? (decodePersistedAssistantToolMessage(row.content)?.tools ?? []).map(tool => tool.toolName) : []))
-    .toEqual(["listProjectDirectory", "searchProjectFiles", "readProjectFile", "editProjectFile"]);
+    .toEqual(["listProjectDirectory", "searchProjectFiles", "searchProjectFiles", "readProjectFile", "editProjectFile"]);
   await page.screenshot({ path: join(tmpdir(), "ria-edit-approval-desktop.png"), animations: "disabled" });
   await page.setViewportSize({ width: 390, height: 844 });
   await expect(card).toBeVisible();

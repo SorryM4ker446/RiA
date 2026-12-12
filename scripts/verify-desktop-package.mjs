@@ -1,3 +1,4 @@
+import { spawnSync } from "node:child_process";
 import { existsSync, readdirSync, readFileSync, statSync } from "node:fs";
 import { dirname, extname, join, relative, resolve, sep } from "node:path";
 import { fileURLToPath } from "node:url";
@@ -22,6 +23,28 @@ function walk(directory) {
 
 function requireFile(path, label) {
   if (!existsSync(path) || !statSync(path).isFile()) throw new Error(`${label} is missing: ${path}`);
+}
+
+function verifyRipgrep(directory) {
+  const dependency = join(directory, "node_modules", "@vscode", `ripgrep-${process.platform}-${process.arch}`);
+  const executable = join(dependency, "bin", process.platform === "win32" ? "rg.exe" : "rg");
+  requireFile(join(dependency, "LICENSE"), "Workspace search license");
+  requireFile(executable, "Workspace search executable");
+  const decoy = "RiA fixture + x\n";
+  const fixture = "搜索 fixture + [.]\n";
+  const result = spawnSync(executable, ["--no-config", "--encoding", "none", "--json", "--regexp", "fixture \\+ \\[\\.\\].*$", "--", "-"], {
+    cwd: directory,
+    env: process.env.SystemRoot ? { SystemRoot: process.env.SystemRoot } : {},
+    encoding: "utf8",
+    input: decoy + fixture,
+    timeout: 5_000,
+    windowsHide: true,
+  });
+  if (result.error) throw result.error;
+  const matches = result.status === 0 ? result.stdout.trim().split("\n").map(line => JSON.parse(line)).filter(record => record.type === "match") : [];
+  if (matches.length !== 1 || matches[0].data.lines.text !== fixture || matches[0].data.absolute_offset !== Buffer.byteLength(decoy)) {
+    throw new Error(`Workspace search executable failed its stdin check: ${executable}`);
+  }
 }
 
 // Reserve space for the selected installation root, version directory and
@@ -55,6 +78,7 @@ function verifyRuntime(directory, { enforceWindowsPathBudget = false } = {}) {
   requireFile(join(directory, "package.json"), "Standalone package metadata");
   requireFile(join(directory, "desktop-runtime.json"), "Desktop runtime manifest");
   requireFile(join(directory, "prisma", "schema.prisma"), "Prisma schema");
+  verifyRipgrep(directory);
   for (const entry of ["pdfjs-dist/legacy/build/pdf.mjs", "pdfjs-dist/legacy/build/pdf.worker.mjs", "mammoth/lib/index.js", "jszip/lib/index.js"]) {
     requireFile(join(directory, "node_modules", entry), "Document parser dependency");
   }

@@ -356,7 +356,13 @@ tools they previously received through the terminal selection.
   case-sensitive literal text. Results give workspace-relative paths, and text
   matches include a line, UTF-16 column, snippet, and file hash. Searches skip
   links and common generated directories such as `node_modules` and `.next`.
-  A truncated or incomplete search can omit other matches.
+  While `nextCursor` is present, continue with that `cursor` and the same
+  `grantId`, even after an empty page. Each cursor advances once and remains valid
+  for up to two minutes in the same conversation and local server. Start a new
+  search if the cursor expires or the active directory or file has changed.
+  A final `incomplete` result reports unavailable or skipped entries, such as
+  files larger than the read limit. This is a live search as files are read, and
+  each text match carries the hash of the version it came from.
 - `readProjectFile` reads UTF-8 and BOM-marked UTF-16 text by 1-based line range (default 400,
   at most 2,000 lines and 64 KiB per call, continuing at `nextLine`). It returns
   numbered lines, the encoding, line-ending style, BOM and a 16-hex-digit content hash.

@@ -24,11 +24,11 @@ export const searchProjectFilesTool: ToolDescriptor<z.infer<typeof searchProject
   id: "searchProjectFiles",
   displayName: t("tools.searchProjectFiles.name"),
   description: t("tools.searchProjectFiles.description"),
-  modelDescription: "Find files by basename pattern or extension, or search literal single-line text in UTF-8 and BOM-marked UTF-16 files in the workspace. Narrow by directory, file name or extension. Paths are workspace-relative or absolute inside it. Content matches include a relative path, 1-based line and UTF-16 column, a bounded snippet and hash. If identically named files could be different targets, use the user's specified directory or ask which applies before editing. A truncated or incomplete search cannot rule out other matches. Read the target and copy exact text with readProjectFile before editing.",
+  modelDescription: "Find files by basename pattern or extension, or search literal single-line text in UTF-8 and BOM-marked UTF-16 files in the workspace. Narrow by directory, file name or extension. Paths are workspace-relative or absolute inside it. Content matches include a relative path, 1-based line and UTF-16 column, a bounded snippet and hash. To cover the whole search, follow nextCursor with only the cursor and the same grantId (optionally limit), even when a page has no matches. A final incomplete result means some entries could not be searched. If identically named files could be different targets, use the user's specified directory or ask which applies before editing. Read the target and copy exact text with readProjectFile before editing.",
   modeSupport: ["chat"],
   surface: { category: "workspace", user: null, template: { follows: "readProjectFile" } },
   inputSchema: searchProjectFilesInput,
-  execute: ({ input, signal, verifyWorkspaceTarget }) => searchProjectFiles(input, { signal, verifyWorkspace: verifyWorkspaceTarget }),
+  execute: ({ input, chatId, signal, verifyWorkspaceTarget }) => searchProjectFiles(input, { chatId, signal, verifyWorkspace: verifyWorkspaceTarget }),
 };
 
 export const readProjectFileTool: ToolDescriptor<z.infer<typeof readProjectFileToolInput>, Awaited<ReturnType<typeof readProjectFileForChat>>> = {

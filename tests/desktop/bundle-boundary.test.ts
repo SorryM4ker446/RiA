@@ -40,8 +40,8 @@ function fixture(script, check) {
   }
 }
 
-test("runtime preparation rejects traced user data and test diagnostics before replacing existing output", () => {
-  for (const forbidden of [".desktop-data", "test-results", "playwright-report"]) {
+test("runtime preparation rejects traced application data and package output before replacing the runtime", () => {
+  for (const forbidden of [".desktop-data", ".desktop-runtime", "out"]) {
     fixture("prepare-desktop.mjs", (root, run) => {
       mkdirSync(join(root, ".next", "standalone", forbidden));
       const result = run();
@@ -50,6 +50,34 @@ test("runtime preparation rejects traced user data and test diagnostics before r
       assert.equal(readFileSync(join(root, ".desktop-runtime", "retain.txt"), "utf8"), "Existing runtime");
     });
   }
+});
+
+test("runtime preparation strips repository metadata and test diagnostics from the traced output", () => {
+  fixture("prepare-desktop.mjs", (root, run) => {
+    const standalone = join(root, ".next", "standalone");
+    const runtime = join(root, ".desktop-runtime");
+    mkdirSync(join(root, ".next", "static"));
+    mkdirSync(join(root, "src", "db"), { recursive: true });
+    writeFileSync(join(root, "src", "db", "schema.prisma"), "");
+    mkdirSync(join(root, "src", "db", "migrations"));
+    for (const dependency of [".prisma", "@prisma"]) {
+      const client = join(standalone, "node_modules", dependency, "client");
+      mkdirSync(client, { recursive: true });
+      writeFileSync(join(client, "package.json"), "{}");
+    }
+    writeFileSync(join(root, "package.json"), "{}");
+    writeFileSync(join(standalone, ".git"), "gitdir: elsewhere");
+    for (const directory of ["test-results", "playwright-report", ".tmp-verify"]) {
+      mkdirSync(join(standalone, directory));
+      writeFileSync(join(standalone, directory, "private-report.txt"), "Fixture report");
+    }
+    const result = run();
+    assert.equal(result.status, 0, result.stderr);
+    for (const excluded of [".git", "test-results", "playwright-report", ".tmp-verify"]) {
+      assert.equal(existsSync(join(runtime, excluded)), false);
+    }
+    assert.equal(existsSync(join(runtime, "server.js")), true);
+  });
 });
 
 test("runtime preparation refuses to discard legacy generated videos", () => {
@@ -97,6 +125,15 @@ function seedValidRuntime(root, runtime) {
   }
   write("node_modules/.prisma/client/query_engine.dll.node");
   write("node_modules/@napi-rs/canvas-win32-x64-msvc/skia.win32-x64-msvc.node");
+  if (process.platform === "win32") {
+    const sharp = `node_modules/@img/sharp-win32-${process.arch}/lib`;
+    for (const file of ["sharp-fixture.node", "libvips-0.dll", "libvips-cpp-0.dll"]) write(`${sharp}/${file}`);
+  }
+  const ripgrep = `node_modules/@vscode/ripgrep-${process.platform}-${process.arch}`;
+  for (const file of ["LICENSE", "package.json", `bin/${process.platform === "win32" ? "rg.exe" : "rg"}`]) {
+    write(`${ripgrep}/${file}`);
+    copyFileSync(join(repositoryRoot, ripgrep, file), join(runtime, ripgrep, file));
+  }
   return runtime;
 }
 

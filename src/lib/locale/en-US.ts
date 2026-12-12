@@ -3,6 +3,7 @@ import type { MessageKey } from "./zh-CN";
 /** English interface copy. Keys and placeholders match the Chinese catalog. */
 export const enUS = {
   "server.projectBrowse.directoryChanged": "The directory contents or location changed. List the directory again from the first page.",
+  "server.projectBrowse.searchRestart": "This search cannot be continued. Start again with the original search filters.",
   "server.projectBrowse.fileChanged": "The file changed while it was being read.",
   "tools.listProjectDirectory.name": "Browse project directory",
   "tools.listProjectDirectory.description": "Lists one directory in the authorized workspace a page at a time.",
