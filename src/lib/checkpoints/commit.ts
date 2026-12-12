@@ -24,6 +24,7 @@ export type Expected = string | null;
 export type Next = { hash: string; write: (temporary: string) => Promise<boolean>; metadata?: FileRecoveryMetadata };
 
 export type Committed = {
+  publishedVersion?: string;
   status: "done";
   /** Removes what was moved aside; the change stands. */
   finish(): Promise<void>;
@@ -194,6 +195,13 @@ export async function commitFile(absolute: string, expected: Expected, next: Nex
     if (temporary) {
       try {
         await options.verifyBeforePublish?.();
+        // A writer holding an open handle can still modify the original
+        // after the rename, while the caller rechecks the preview baseline.
+        if (aside && original && options.fileVersion && options.verifyBeforePublish) {
+          const moved = await lstat(aside, { bigint: true });
+          if (!sameFile(original, moved) || moved.nlink !== 1n || moved.size !== original.size ||
+              await sha256OfFile(aside) !== expected) return await changed(aside);
+        }
         options.signal?.throwIfAborted();
         await placeNewFile(replacement ?? temporary, absolute, { allowCopy: !metadataSensitive });
       } catch (error) {
@@ -210,6 +218,7 @@ export async function commitFile(absolute: string, expected: Expected, next: Nex
     };
     return {
       status: "done",
+      publishedVersion: published ? fileVersionIdentity(published) : undefined,
       finish: async () => { if (movedAside) await rm(movedAside, { force: true }).catch(() => {}); },
       revert: async () => {
         // Take back exactly what this change left, then return what was there.

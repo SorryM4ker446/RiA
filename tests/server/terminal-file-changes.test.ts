@@ -114,5 +114,10 @@ test("a reply merges repeated edits and drops files created then deleted within 
   assert.equal(result.files[0].after?.lines, 2);
   assert.deepEqual(collectEditedFiles([part([first]), part([{ ...second, kind: "deleted", after: null }])]).files, []);
   assert.equal(collectEditedFiles([part([], false)]).complete, false);
+  for (const type of ["tool-checkTerminalCommand", "tool-stopTerminalCommand"]) {
+    const { output, state } = part([second]);
+    const result = collectEditedFiles([{ type, state, output: { ...output, workspaceRoot: "parent" } }]);
+    assert.deepEqual(result.files, [{ ...second, grantId: "folder", cwd: "parent", observed: true }]);
+  }
   assert.deepEqual(collectEditedFiles([{ type: "tool-runTerminalCommand", state: "output-available", output: {} }]), { files: [], complete: true });
 });

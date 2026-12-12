@@ -5,6 +5,7 @@ import { existsSync, mkdtempSync, readFileSync, realpathSync, rmSync, mkdirSync,
 import { basename, dirname, join } from "node:path";
 import { tmpdir } from "node:os";
 import { createHash } from "node:crypto";
+import { execFileSync } from "node:child_process";
 import { startStandaloneServer } from "../helpers/standalone-server";
 import { openWorkspace } from "../helpers/workspace-entry";
 import { configureOfflineModels } from "../helpers/model-fixture";
@@ -565,6 +566,11 @@ test("completed replies show real file changes, persist them and open validated 
   await app.restart(); await page.reload();
   await expect(files).toBeVisible();
   await expect(files.getByText("新增 2 个 · 修改 1 个 · 删除 1 个", { exact: true })).toHaveCount(1);
+  await files.getByRole("button", { name: "查看差异并恢复 src/theme.ts" }).click();
+  const recovery = page.getByRole("alertdialog");
+  await expect(recovery).toContainText("没有可用的 Git 基线或文件检查点");
+  await expect(recovery.getByRole("checkbox")).toHaveCount(0);
+  await recovery.getByRole("button", { name: "关闭", exact: true }).click();
   await page.evaluate(() => { (window as Window & { failFileOpen?: boolean }).failFileOpen = true; });
   await component.click();
   await expect(files.getByRole("alert")).toContainText("系统未能打开此文件");
@@ -579,6 +585,78 @@ test("completed replies show real file changes, persist them and open validated 
   await files.getByRole("button", { name: "打开文件 README.md", exact: true }).click();
   await expect(files.getByRole("alert")).toContainText("授权已撤销");
   expect(errors).toEqual([]);
+});
+
+test("terminal recovery refreshes a stale preview and restores only selected worktree changes", async ({ page, app }) => {
+  const grant = await setup(page, app, true, "full");
+  const git = (...args: string[]) => execFileSync("git", ["-C", app.folder, "-c", "core.autocrlf=false", ...args], {
+    windowsHide: true, encoding: "utf8", env: { ...process.env, GIT_CONFIG_NOSYSTEM: "1" },
+  });
+  const file = join(app.folder, "src", "theme.ts");
+  mkdirSync(join(app.folder, "src"));
+  const staged = "export const theme = {\n  radius: 8,\n  spacing: 16,\n  accent: 'slate',\n};\n";
+  writeFileSync(file, staged);
+  writeFileSync(join(app.folder, "old-draft.txt"), "旧草稿\n");
+  git("init", "--quiet");
+  git("add", "--", "src/theme.ts");
+  const chat = (await browserApi(page, "/api/conversations", "POST", { title: "恢复工作区差异" })).body.data;
+  await browserApi(page, `/api/conversations/${chat.id}`, "PATCH", { workspaceGrantId: grant.id });
+  await page.goto(`${app.origin}/chat?conversationId=${chat.id}`);
+  await trackChatStreams(page);
+  await page.getByPlaceholder(/输入你的问题/).fill("请整理个人资料卡片：统一配色，新增资料卡组件和使用说明，并移除旧草稿。");
+  await page.getByRole("button", { name: "发送", exact: true }).click();
+  await waitForChatStream(page);
+  const files = page.getByRole("region", { name: "文件改动", exact: true });
+  await expect(files).toBeVisible();
+  await expect(files.getByRole("button", { name: "撤销修改" })).toHaveCount(0);
+  await files.getByRole("button", { name: "展开其余 1 个文件", exact: true }).click();
+  const dialog = page.getByRole("alertdialog");
+  await files.getByRole("button", { name: "查看差异并恢复 old-draft.txt" }).click();
+  await expect(dialog).toContainText("文件已删除，无法按差异块恢复");
+  await dialog.getByRole("button", { name: "关闭", exact: true }).click();
+  await files.getByRole("button", { name: "查看差异并恢复 README.md" }).click();
+  await expect(dialog).toContainText("Git 未跟踪此文件");
+  await dialog.getByRole("button", { name: "关闭", exact: true }).click();
+
+  const written = readFileSync(file, "utf8");
+  expect(written).toBe(staged.replace("radius: 8", "radius: 12"));
+  writeFileSync(file, written + "// manual\n");
+  await page.setViewportSize({ width: 390, height: 844 });
+  await files.getByRole("button", { name: "查看差异并恢复 src/theme.ts" }).click();
+  await expect(dialog).toContainText("git diff --cached");
+  const changes = dialog.getByRole("checkbox");
+  await expect(changes).toHaveCount(2);
+  await expect(dialog.locator('[data-diff-line="added"]').first()).toContainText("radius: 8");
+  await expect(dialog).toContainText("// manual");
+  expect(await dialog.evaluate(node => node.scrollWidth <= node.clientWidth)).toBe(true);
+  const apply = dialog.getByRole("button", { name: /恢复选中的/ });
+  await expect(apply).toBeDisabled();
+  await changes.first().click();
+  await expect(apply).toBeEnabled();
+  const newer = written + "// newer manual edit\n";
+  writeFileSync(file, newer);
+  await apply.click();
+  await expect(dialog).toContainText("文件或恢复基线已变化");
+  expect(readFileSync(file, "utf8")).toBe(newer);
+  await dialog.getByRole("button", { name: "重新预览" }).click();
+  await expect(dialog).toContainText("// newer manual edit");
+  await expect(apply).toBeDisabled();
+  await changes.first().click();
+  await apply.click();
+  await expect(dialog).toContainText("已恢复选中的差异块");
+  expect(readFileSync(file, "utf8")).toBe(staged + "// newer manual edit\n");
+  await dialog.getByRole("button", { name: "关闭", exact: true }).click();
+  await page.reload();
+  await files.getByRole("button", { name: "查看差异并恢复 src/theme.ts" }).click();
+  await dialog.getByRole("button", { name: "撤销此次恢复" }).click();
+  await expect(dialog).toContainText("已撤销此次恢复");
+  expect(readFileSync(file, "utf8")).toBe(newer);
+  await dialog.getByRole("button", { name: "重做此次恢复" }).click();
+  await expect(dialog).toContainText("已重做此次恢复");
+  expect(readFileSync(file, "utf8")).toBe(staged + "// newer manual edit\n");
+  expect(git("show", ":src/theme.ts")).toBe(staged);
+  await dialog.getByRole("button", { name: "关闭", exact: true }).click();
+  await expect(files.getByRole("button", { name: "撤销修改" })).toHaveCount(0);
 });
 
 test("a scoped command verifies searched and edited files, with reviewable log lines, run diff and undo", async ({ page, app }, testInfo) => {

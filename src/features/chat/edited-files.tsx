@@ -18,6 +18,7 @@ import { Card, CardContent, CardDescription, CardHeader, CardTitle } from "@/com
 import { cn } from "@/lib/utils/cn";
 import { collectEditedFiles, type EditedFile } from "@/lib/terminal/file-change-summary";
 import type { UndoItem } from "@/lib/checkpoints/undo";
+import { TerminalRecovery } from "./terminal-recovery";
 
 const labels = () => ({ created: t("ui.chat.edited-files.added"), modified: t("ui.chat.edited-files.modified"), deleted: t("documents.delete") } as const);
 const bytes = (size: number) => size < 1024 ? `${size} B` : size < 1024 * 1024 ? `${(size / 1024).toFixed(1)} KB` : `${(size / (1024 * 1024)).toFixed(1)} MB`;
@@ -286,6 +287,9 @@ export function EditedFiles({ parts, chatId = null, runIds = [], fromRecords = f
               </span>
               {opening === refKey(file) || rowBusy ? <Spinner data-icon="inline-end" /> : (undone ? file.before : file.after) && canOpen ? <ExternalLink data-icon="inline-end" /> : null}
             </Button>
+            {file.observed && !file.external && chatId && runIds.length ? <TerminalRecovery
+              key={`${chatId}:${runKey}`} chatId={chatId} runIds={runIds} grantId={file.grantId} path={file.path}
+              disabled={busy || !!dialog} onApplied={refresh} /> : null}
             {canUndo && (!file.observed || state) ? <DropdownMenu modal={false}>
               <DropdownMenuTrigger asChild><Button type="button" size="icon-sm" variant="ghost" className="edited-files-more shrink-0 text-muted-foreground" disabled={rowBusy || !states} aria-label={tf("ui.chat.edited-files.fileActions", { path: file.path })}><MoreHorizontal aria-hidden="true" /></Button></DropdownMenuTrigger>
               <DropdownMenuContent align="end" className="max-w-72"><DropdownMenuGroup>

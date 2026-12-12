@@ -81,10 +81,10 @@ const gitBlobHash = (bytes: Buffer, expected: string) => createHash(expected.len
 
 const comparedAttributes = ["text", "eol", "crlf", "filter", "working-tree-encoding", "ident"] as const;
 
-async function checkoutAttributes(git: ReturnType<typeof gitReader>, names: string[]) {
+async function checkoutAttributes(git: ReturnType<typeof gitReader>, names: string[], cached = false) {
   const result = new Map<string, Map<string, string>>();
   if (!names.length) return result;
-  const fields = (await git(["check-attr", "-z", "--stdin", ...comparedAttributes], `${names.join("\0")}\0`)).toString("utf8").split("\0");
+  const fields = (await git(["check-attr", ...(cached ? ["--cached"] : []), "-z", "--stdin", ...comparedAttributes], `${names.join("\0")}\0`)).toString("utf8").split("\0");
   for (let offset = 0; offset + 2 < fields.length; offset += 3) {
     const [name, attribute, value] = fields.slice(offset, offset + 3);
     const current = result.get(name) ?? new Map<string, string>();
@@ -94,11 +94,14 @@ async function checkoutAttributes(git: ReturnType<typeof gitReader>, names: stri
   return result;
 }
 
+// Neither review nor restoration invokes checkout filters or custom encodings.
+function directText(attributes?: Map<string, string>): attributes is Map<string, string> {
+  return attributes?.size === comparedAttributes.length &&
+    ["filter", "working-tree-encoding", "ident"].every(name => ["unset", "unspecified"].includes(attributes.get(name)!));
+}
+
 function matchesIndex(bytes: Buffer, entry: Entry, attributes: Map<string, string> | undefined, autocrlf: string): boolean | null {
-  if (!attributes || attributes.size !== comparedAttributes.length) return null;
-  // A filter or encoding can change even an otherwise byte-identical file.
-  // The review never invokes those conversions.
-  if (["filter", "working-tree-encoding", "ident"].some(name => !["unset", "unspecified"].includes(attributes.get(name)!))) return null;
+  if (!directText(attributes)) return null;
   if (gitBlobHash(bytes, entry.oid) === entry.oid) return true;
   const text = attributes.get("text");
   const legacy = text === "unspecified" ? attributes.get("crlf") : undefined;
@@ -193,21 +196,22 @@ export async function readProjectDiff(input: Input, options: Options = {}) {
   return result;
 }
 
-async function workspaceChanges(input: Input, grant: Awaited<ReturnType<typeof terminalGrant>>, name?: string, signal?: AbortSignal) {
-  const executable = await installedGit(grant.realPath);
-  if (!executable) return { status: "git-unavailable" };
-  const localMetadata = await lstat(path.join(grant.realPath, ".git")).catch(() => null);
-  if (localMetadata && (!localMetadata.isDirectory() || localMetadata.isSymbolicLink())) return { status: "outside-workspace" };
-  const git = gitReader(executable, grant.realPath, signal);
+async function workspaceGit(root: string, name: string | undefined, signal?: AbortSignal, includeUntracked = true) {
+  const executable = await installedGit(root);
+  if (!executable) return { status: "git-unavailable" } as const;
+  const localMetadata = await lstat(path.join(root, ".git")).catch(() => null);
+  if (localMetadata && (!localMetadata.isDirectory() || localMetadata.isSymbolicLink())) return { status: "outside-workspace" } as const;
+  const git = gitReader(executable, root, signal);
   const output = await git(["rev-parse", "--show-toplevel"]).then(bytes => bytes.toString("utf8").trimEnd(), () => null);
   signal?.throwIfAborted();
-  if (!output) return { status: "not-a-repository", note: "Use run scope to review RiA's recorded writes." };
+  if (!output) return localMetadata ? { status: "git-read-incomplete", complete: false } as const
+    : { status: "not-a-repository", note: "Use run scope to review RiA's recorded writes." } as const;
   const top = await realpath(output).catch(() => null);
-  if (!top || !isSameOrInside(top, grant.realPath) || !isSameOrInside(grant.realPath, top)) return { status: "outside-workspace" };
+  if (!top || !isSameOrInside(top, root) || !isSameOrInside(root, top)) return { status: "outside-workspace" } as const;
   // Git worktrees can belong to a repository outside this grant. Check both metadata roots before reading the tree or index.
   const metadata = await Promise.all(["--absolute-git-dir", "--git-common-dir"].map(argument =>
     git(["rev-parse", "--path-format=absolute", argument]).then(bytes => realpath(bytes.toString("utf8").trimEnd()), () => null).catch(() => null)));
-  if (metadata.some(directory => !directory || directory === top || !isSameOrInside(directory, top))) return { status: "outside-workspace" };
+  if (metadata.some(directory => !directory || directory === top || !isSameOrInside(directory, top))) return { status: "outside-workspace" } as const;
   const outsideMetadata = async (directory: string, names: string[]) => (await Promise.all(names.map(async name => {
     const entry = path.join(directory, name);
     if (!await lstat(entry).then(() => true, () => false)) return false;
@@ -215,8 +219,9 @@ async function workspaceChanges(input: Input, grant: Awaited<ReturnType<typeof t
     return !real || !isSameOrInside(real, directory);
   }))).some(Boolean);
   const [gitDir, commonDir] = metadata as [string, string];
-  if (await outsideMetadata(gitDir, ["HEAD", "index"]) || await outsideMetadata(commonDir, ["objects", "refs", "packed-refs"]) ||
-      await lstat(path.join(commonDir, "objects", "info", "alternates")).then(() => true, () => false)) return { status: "outside-workspace" };
+  if (await outsideMetadata(gitDir, ["HEAD", "index", "config.worktree"]) ||
+      await outsideMetadata(commonDir, ["config", "objects", "refs", "packed-refs", "info/attributes"]) ||
+      await lstat(path.join(commonDir, "objects", "info", "alternates")).then(() => true, () => false)) return { status: "outside-workspace" } as const;
   const args = name ? ["--", name] : [];
   let head = "";
   let staged: Map<string, Entry>, base: Map<string, Entry>, others: Set<string>;
@@ -226,21 +231,76 @@ async function workspaceChanges(input: Input, grant: Awaited<ReturnType<typeof t
       throw error;
     });
     if (revision) {
-      head = (await git(["rev-parse", "--verify", "HEAD^{tree}"])).toString("ascii").trim();
+      if (!oid(revision)) throw new Error("Invalid HEAD");
+      head = (await git(["rev-parse", "--verify", `${revision}^{tree}`])).toString("ascii").trim();
       if (!oid(head)) throw new Error("Invalid HEAD tree");
     }
     const [index, tree, untracked] = await Promise.all([
       git(["ls-files", "--stage", "-z", ...args]),
       oid(head) ? git(["ls-tree", "-r", "-z", head, ...args]) : Buffer.alloc(0),
-      git(["ls-files", "--others", "--exclude-standard", "-z", ...args]),
+      includeUntracked ? git(["ls-files", "--others", "--exclude-standard", "-z", ...args]) : Buffer.alloc(0),
     ]);
     staged = entries(index, true);
     base = entries(tree);
     others = new Set(untracked.toString("utf8").split("\0").filter(file => file && !isSensitiveProjectPath(file)));
   } catch {
     signal?.throwIfAborted();
-    return { status: "git-read-incomplete", complete: false };
+    return { status: "git-read-incomplete", complete: false } as const;
   }
+  return { status: "ok", git, head, staged, base, others } as const;
+}
+
+async function readGitBlob(git: ReturnType<typeof gitReader>, entry: Entry, limit = blobLimit): Promise<Side> {
+  if (!entry.oid) return null;
+  if (!/^100(644|755)$/.test(entry.mode)) return "unavailable";
+  const size = await git(["cat-file", "-s", entry.oid]).then(value => Number(value.toString("ascii").trim()), () => NaN);
+  if (!Number.isSafeInteger(size) || size < 0) return "unavailable";
+  if (size > limit) return "too-large";
+  const bytes = await git(["cat-file", "blob", entry.oid]).catch(() => null);
+  return bytes && bytes.byteLength === size && gitBlobHash(bytes, entry.oid) === entry.oid ? bytes : "unavailable";
+}
+
+/** Read the index blob, never the HEAD blob, as a working-tree restoration target. */
+export async function readRestoreIndex(root: string, name: string, signal?: AbortSignal): Promise<
+  { status: "ok"; bytes: Buffer; version: string; staged: boolean } |
+  { status: "no-git" | "untracked" | "unsupported" | "git-unavailable" }
+> {
+  signal?.throwIfAborted();
+  try {
+    if (!name || name.includes("\0") || projectRelativeName(root, name) !== name) return { status: "unsupported" };
+    const repo = await workspaceGit(root, name, signal, false);
+    signal?.throwIfAborted();
+    if (repo.status === "git-unavailable") return { status: repo.status };
+    if (repo.status === "not-a-repository") return { status: "no-git" };
+    if (repo.status !== "ok") return { status: "unsupported" };
+    const current = repo.staged.get(name);
+    const old = repo.base.get(name) ?? emptyEntry;
+    if (!current) return { status: old.oid ? "unsupported" : "untracked" };
+    const [worktree, cached, bytes] = await Promise.all([
+      checkoutAttributes(repo.git, [name]), checkoutAttributes(repo.git, [name], true), readGitBlob(repo.git, current, 2 * 1024 * 1024),
+    ]);
+    signal?.throwIfAborted();
+    const attributes = worktree.get(name), indexed = cached.get(name);
+    if (!Buffer.isBuffer(bytes) || !directText(attributes) || !directText(indexed)) return { status: "unsupported" };
+    // An intent-to-add entry also points at the empty blob, but offers no
+    // staged content to recover. Distinguish it from a deliberately staged empty file.
+    if (!old.oid && !bytes.length) {
+      const added = await repo.git(["diff", "--cached", "--name-only", "--ita-invisible-in-index",
+        "--no-ext-diff", "--no-textconv", "--no-renames", "-z", "--", name]);
+      if (!added.equals(Buffer.from(`${name}\0`))) return { status: "unsupported" };
+    }
+    const version = sha256(Buffer.from(JSON.stringify([current, old, [...attributes], [...indexed]])));
+    return { status: "ok", bytes, version, staged: current.mode !== old.mode || current.oid !== old.oid };
+  } catch {
+    signal?.throwIfAborted();
+    return { status: "unsupported" };
+  }
+}
+
+async function workspaceChanges(input: Input, grant: Awaited<ReturnType<typeof terminalGrant>>, name?: string, signal?: AbortSignal) {
+  const repo = await workspaceGit(grant.realPath, name, signal);
+  if (repo.status !== "ok") return repo;
+  const { git, head, staged, base, others } = repo;
   const names = name ? [name] : [...new Set([...staged.keys(), ...base.keys(), ...others])].sort();
   const budget = { remaining: totalBytes };
   const files = [];
@@ -265,17 +325,9 @@ async function workspaceChanges(input: Input, grant: Awaited<ReturnType<typeof t
     if (!stagedState && !unstaged && !untracked && !name) continue;
     let diffs;
     if (name) {
-      const blob = async (entry: Entry): Promise<Side> => {
-        if (!entry.oid) return null;
-        if (!/^100/.test(entry.mode)) return "unavailable";
-        const size = await git(["cat-file", "-s", entry.oid]).then(value => Number(value.toString("ascii").trim()), () => NaN);
-        if (!Number.isSafeInteger(size) || size < 0) return "unavailable";
-        if (size > blobLimit) return "too-large";
-        return git(["cat-file", "blob", entry.oid]).catch(() => "unavailable" as const);
-      };
-      const index = await blob(current);
+      const index = await readGitBlob(git, current);
       diffs = {
-        ...(stagedState ? { staged: rendered(file, await blob(old), index) } : {}),
+        ...(stagedState ? { staged: rendered(file, await readGitBlob(git, old), index) } : {}),
         ...(unstaged ? { unstaged: unstaged === "unchecked" ? { status: "unavailable" as const } : rendered(file, index, bytes) } : {}),
         ...(untracked ? { untracked: rendered(file, null, bytes) } : {}),
       };

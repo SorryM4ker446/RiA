@@ -8,7 +8,7 @@ import { Button, type ButtonProps } from "@/components/ui/button";
 export const AlertDialog = AlertDialogPrimitive.Root;
 export const AlertDialogTrigger = AlertDialogPrimitive.Trigger;
 
-export function AlertDialogContent({ className, children, ...props }: React.ComponentPropsWithoutRef<typeof AlertDialogPrimitive.Content>) {
+export function AlertDialogContent({ className, children, ...props }: React.ComponentPropsWithRef<typeof AlertDialogPrimitive.Content>) {
   return (
     <AlertDialogPrimitive.Portal>
       <AlertDialogPrimitive.Overlay className="alert-dialog-overlay" />

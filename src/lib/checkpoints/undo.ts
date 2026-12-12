@@ -43,7 +43,7 @@ type Group = { first: Row; last: Row; ids: string[]; origins: Map<string, Row>; 
 
 /** New undos require an attributed tool write. Keep redo available for earlier undos. */
 const rowsFor = (chatId: string, runIds: string[], undone = false) => db.fileCheckpoint.findMany({
-  where: { chatId, runId: { in: runIds }, ...(undone ? { undoneAt: { not: null } } : { undoneAt: null, source: { in: ["edit", "external-edit", "organize"] } }) },
+  where: { chatId, runId: { in: runIds }, ...(undone ? { source: { not: "terminal-recovery" }, undoneAt: { not: null } } : { undoneAt: null, source: { in: ["edit", "external-edit", "organize"] } }) },
   orderBy: [{ createdAt: "asc" }, { id: "asc" }],
 });
 

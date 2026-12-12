@@ -527,6 +527,45 @@ The snapshots supply observations for the card and preserve no file contents for
 Observation covers the working directory. Revoking permission prevents a new
 post-command observation.
 
+### Restoring selected changes after a terminal command
+
+On a completed reply's **File changes** card, open the diff beside a file
+observed by a terminal command. This also works when checking or stopping a
+background command returns its final file changes. The comparison uses the
+file on disk now. It can include edits from before, during or after the
+command. Review the removed and added lines in each block. Nothing is selected
+initially. If a block mixes changes you want to keep and discard, leave it
+unchecked and edit it manually.
+
+For tracked files the proposed text comes from the Git index. Review staged
+changes separately with `git diff --cached`. Restoring writes only the chosen
+blocks to the working file and leaves the index alone. For an untracked file
+or a workspace without Git, RiA looks for an available pre-edit copy retained
+by a file tool in this conversation before the command started. Check the
+displayed checkpoint time. It may be older than the command's starting state.
+Files without a usable source require manual recovery.
+
+If the command reported a deletion, the preview can offer the whole file as
+one block. The path must still be missing and its parent directory must still
+exist inside the workspace. Restoring writes the exact bytes from the index
+or checkpoint. RiA creates the file with default permissions and does not
+restore the deleted file's permissions.
+
+The preview supports UTF-8 and BOM-marked UTF-16 text up to 2 MiB and 50,000
+lines per side. Restoring blocks preserves the working file's encoding, BOM
+and line endings, even when LF and CRLF occur in the same file. Inserted lines
+use a nearby line ending. Switching between LF and CRLF alone produces no
+block. Adding or removing the final newline does. Conflicted index entries,
+custom checkout filters and excessively complex or large diffs cannot be
+applied here. The preview is limited to 100 blocks and 60,000 characters.
+If the file or source changes, reopen the preview and choose the blocks again.
+
+You can undo or redo the latest recovery for each file in a given conversation,
+run and workspace grant. Undoing a recreation removes the file. Redo puts it
+back. If the file changes again, RiA leaves it alone. If RiA cannot save the
+recovery record, it rolls back the change. These actions are separate from
+undoing or redoing a reply's file changes.
+
 ### Undoing a reply's file changes
 
 Undo restores the contents replaced by a file tool or removes a file it created.

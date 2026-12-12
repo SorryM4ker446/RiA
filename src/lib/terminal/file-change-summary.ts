@@ -1,4 +1,5 @@
 import { terminalFileChangesSchema, type TerminalFileChange } from "./schema";
+import { isTerminalOutputTool } from "./model-output";
 import type { EditRecovery } from "@/lib/checkpoints/record";
 
 type EditRecoveryWarning = Exclude<EditRecovery, "tracked">;
@@ -12,10 +13,11 @@ export function collectEditedFiles(parts: readonly unknown[]): { files: EditedFi
     if (!value || typeof value !== "object") continue;
     const part = value as { type?: unknown; state?: unknown; output?: { grantId?: unknown; cwd?: unknown; workspaceRoot?: unknown; fileChanges?: unknown; recovery?: unknown } };
     // Exact edits report their changes in the same shape as terminal commands.
-    if (!["tool-runTerminalCommand", "tool-editProjectFile", "tool-editExternalProjectFile", "tool-editProjectFiles", "tool-organizeProjectFile"].some(type => type === part.type)
-      || part.state !== "output-available" || !part.output) continue;
+    if (typeof part.type !== "string" || part.state !== "output-available" || !part.output) continue;
+    const terminal = part.type.startsWith("tool-") && isTerminalOutputTool(part.type.slice(5));
+    if (!terminal && !["tool-editProjectFile", "tool-editExternalProjectFile", "tool-editProjectFiles", "tool-organizeProjectFile"].includes(part.type)) continue;
     const { grantId, workspaceRoot, recovery } = part.output;
-    const cwd = part.type === "tool-runTerminalCommand" && typeof workspaceRoot === "string" ? workspaceRoot : part.output.cwd;
+    const cwd = terminal && typeof workspaceRoot === "string" ? workspaceRoot : part.output.cwd;
     if (typeof grantId !== "string" || typeof cwd !== "string" || !part.output.fileChanges) continue;
     const parsed = terminalFileChangesSchema.safeParse(part.output.fileChanges);
     if (!parsed.success) { complete = false; continue; }
@@ -28,8 +30,8 @@ export function collectEditedFiles(parts: readonly unknown[]): { files: EditedFi
       files.delete(key);
       if (!before && !change.after) continue;
       const external = part.type === "tool-editExternalProjectFile" || previous?.external;
-      const observed = part.type === "tool-runTerminalCommand" || previous?.observed;
-      const recoveryWarning = part.type !== "tool-runTerminalCommand" && (recovery === "record-failed" || recovery === "snapshot-failed" || recovery === "too-large")
+      const observed = terminal || previous?.observed;
+      const recoveryWarning = !terminal && (recovery === "record-failed" || recovery === "snapshot-failed" || recovery === "too-large")
         ? recovery : previous?.recoveryWarning;
       files.set(key, { ...change, before, kind: !before ? "created" : !change.after ? "deleted" : "modified", grantId, cwd,
         ...(external ? { external: true } : {}), ...(observed ? { observed: true } : {}), ...(recoveryWarning ? { recoveryWarning } : {}) });

@@ -85,7 +85,7 @@ async function projectGrant(grantId: string) {
 }
 
 export async function readBoundVersion(absolutePath: string, identity: string, signal?: AbortSignal,
-  changed = () => refuse(t("server.externalFile.changed"))) {
+  changed: () => Error = () => refuse(t("server.externalFile.changed"))) {
   signal?.throwIfAborted();
   const file = await open(absolutePath, "r").catch(() => { throw changed(); });
   try {
