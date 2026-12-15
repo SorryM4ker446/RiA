@@ -55,12 +55,26 @@ export const shownExcerptCharacters = (inputTokens: number) => Math.min(24_000, 
 /** How much of a tool result a summary sees: more when its model has room, and always the data itself. */
 export const summaryRecordCharacters = (inputTokens: number) => Math.min(24_000, Math.max(SUMMARY_RECORD_FLOOR, Math.floor(inputTokens / 8)));
 
+type FileRead = Record<string, unknown> & { lines: { line: number; text: string; startColumn?: number; nextColumn?: number }[] };
+
+// Historical outputs may predate the current tool schema. Only format locations
+// when the rows and their accompanying fields can be displayed as plain data.
+function isFileRead(result: Record<string, unknown>): result is FileRead {
+  return [result.path, result.hash, result.grantId, result.totalLines, result.nextLine].every(value => value === null || typeof value !== "object")
+    && Array.isArray(result.lines) && result.lines.every(value => {
+      const row = record(value);
+      return row && Number.isInteger(row.line) && typeof row.text === "string"
+        && (row.startColumn === undefined || Number.isInteger(row.startColumn))
+        && (row.nextColumn === undefined || Number.isInteger(row.nextColumn));
+    });
+}
+
 /**
  * A file read as its first and last lines, saying which lines were left out and how to
  * get them, so the model reads only what it needs and not the whole file again.
  */
-function fileReadExcerpt(result: Record<string, unknown>, room: number): string {
-  const lines = (result.lines as { line?: unknown; text?: unknown; startColumn?: number; nextColumn?: number }[]).map(item => {
+function fileReadExcerpt(result: FileRead, room: number): string {
+  const lines = result.lines.map(item => {
     const location = item.startColumn ? `${item.line}:${item.startColumn}` : String(item.line);
     return `${location}: ${String(item.text)}${item.nextColumn ? ` [continues at column ${item.nextColumn}]` : ""}`;
   });
@@ -79,7 +93,7 @@ function fileReadExcerpt(result: Record<string, unknown>, room: number): string 
     if (fromHead) { head.push(line); from++; } else { tail.unshift(line); to--; }
   }
   if (from > to) return `${about}\n${lines.join("\n")}`;
-  const first = Number((result.lines as { line?: unknown }[])[from]?.line), last = Number((result.lines as { line?: unknown }[])[to]?.line);
+  const first = result.lines[from].line, last = result.lines[to].line;
   return `${about}\n${head.join("\n")}\n[lines ${first}-${last} left out; read them with startLine ${first}, lineCount ${last - first + 1}]\n${tail.join("\n")}`;
 }
 
@@ -171,7 +185,7 @@ export function historicalToolText(part: UIMessage["parts"][number], limit = TOO
     // The diff is the record of what changed; the input repeats it.
     add("diff", result.diff, 2800);
     return historyTextExcerpt(text, limit);
-  } else if (tool === "readProjectFile" && result && Array.isArray(result.lines)) {
+  } else if (tool === "readProjectFile" && result && isFileRead(result)) {
     text += `\noutput (excerpt):\n${fileReadExcerpt(result, limit - text.length)}`;
     return historyTextExcerpt(text, limit);
   } else if (result && ["listProjectDirectory", "searchProjectFiles", "navigateProjectCode", "readProjectFile"].includes(tool) && result.instructions) {

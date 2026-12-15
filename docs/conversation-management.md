@@ -125,7 +125,7 @@ Attachments are uploaded when they are chosen, and the draft keeps the reference
 
 When you send a message, the composer clears and the client keeps a pending copy until the service confirms the write. If the service refuses the submission, the draft returns to its conversation. If you have already started typing there, the refused message stays available to edit or remove in the queue. A saved question remains in history even if the model fails or you stop the answer.
 
-If a connection drops before confirmation, the client checks the message ID against the conversation. When the service is unreachable, the pending copy stays on hold until history reloads and the check succeeds. It never sends automatically.
+If a connection drops before confirmation, the client checks the message ID against the conversation and catches up on replies once it confirms the write. Each pending copy is stored separately so sending from another window leaves it intact. When the service is unreachable, pending copies stay on hold until history reloads and each check succeeds. They never send automatically.
 
 Replacing or deleting an assistant reply also closes automatic delivery for background reports launched by that reply. The underlying execution records remain available. A failed regeneration leaves the original reply and its pending reports intact.
 

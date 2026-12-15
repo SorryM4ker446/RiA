@@ -80,6 +80,22 @@ for (const status of [402, 429]) test(`a first-step ${status} keeps the submitte
   assert.equal(await db.message.count({ where: { chatId, role: "assistant" } }), 1);
 });
 
+test("a submission receipt requires the same user and content for a reused message id", async () => {
+  const { id: chatId } = await db.chat.create({ data: { title: "Retry" } });
+  for (const role of ["user", "assistant"] as const) {
+    await saveChatMessage({ chatId, role, clientMessageId: role, content: "Original" });
+    const response = await chat.POST(request({ chatId, messages: [ui(role, "user", role === "user" ? "Changed" : "Original")] }));
+    assert.equal(response.status, 409);
+    const { error } = await response.json();
+    assert.equal(error.code, "CONFLICT");
+    assert.equal(error.details.unsavedMessageId, role);
+  }
+  const retry = await chat.POST(request({ chatId, messages: [ui("user", "user", "Original")] }));
+  assert.match(await wireText(retry), /"type":"data-submission-saved","data":"user"/);
+  const users = await db.message.findMany({ where: { chatId, role: "user" }, select: { clientMessageId: true, content: true } });
+  assert.deepEqual(users, [{ clientMessageId: "user", content: "Original" }]);
+});
+
 test("a submission check during request parsing waits for that request only", async () => {
   const route = await import("@/app/api/conversations/[id]/messages/[messageId]/route");
   const chatId = randomUUID();

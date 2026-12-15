@@ -61,10 +61,49 @@ function readQueues(): Record<string, QueuedMessage[]> {
     return value && typeof value === "object" ? value : {};
   } catch { return {}; }
 }
-function writeQueue(chatId: string, queue: QueuedMessage[]) {
+// Each window owns only the submissions it starts. Writing a stale snapshot of
+// the shared queue must never replace another window's outstanding receipt.
+const submissionPrefix = (chatId: string) => `ria.chat.submission.${encodeURIComponent(chatId)}/`;
+
+function readSubmissions(chatId: string): QueuedMessage[] {
+  const prefix = submissionPrefix(chatId);
+  const pending: QueuedMessage[] = [];
+  try {
+    const storage = window.localStorage;
+    for (let i = 0; i < storage.length; i++) {
+      const key = storage.key(i);
+      if (!key?.startsWith(prefix)) continue;
+      try {
+        const item = JSON.parse(storage.getItem(key) ?? "null");
+        if (item?.held === "unconfirmed" && typeof item.id === "string" && key === prefix + item.id
+          && typeof item.text === "string" && Array.isArray(item.attachments)) pending.push(item);
+      } catch { /* One unreadable entry does not hide the others. */ }
+    }
+  } catch { /* Storage unavailable. */ }
+  return pending;
+}
+
+function writeQueue(chatId: string, previous: QueuedMessage[], queue: QueuedMessage[]) {
   if (typeof window === "undefined") return;
+  const prefix = submissionPrefix(chatId);
+  const removed = previous.filter(item => item.held === "unconfirmed" && !queue.includes(item));
+  try {
+    for (const item of queue) {
+      if (item.held === "unconfirmed" && !previous.includes(item)) window.localStorage.setItem(prefix + item.id, JSON.stringify(item));
+    }
+    for (const item of removed) window.localStorage.removeItem(prefix + item.id);
+  } catch { /* Kept for this visit only. */ }
+  const before = previous.filter(item => item.held !== "unconfirmed");
+  const next = queue.filter(item => item.held !== "unconfirmed");
+  const changed = before.length !== next.length || before.some((item, i) => item !== next[i]);
+  if (!changed && !removed.length) return;
   const queues = readQueues();
-  if (queue.length) queues[chatId] = queue; else delete queues[chatId];
+  // Older builds stored pending entries inline. Retain them until checked.
+  const stored = Array.isArray(queues[chatId]) ? queues[chatId] : [];
+  const retained = stored.filter(item => !removed.some(entry => entry.id === item?.id));
+  if (!changed && retained.length === stored.length) return;
+  const updated = changed ? [...retained.filter(item => item?.held === "unconfirmed"), ...next] : retained;
+  if (updated.length) queues[chatId] = updated; else delete queues[chatId];
   try { window.localStorage.setItem(QUEUE_STORAGE_KEY, JSON.stringify(queues)); } catch { /* Kept for this visit only. */ }
 }
 
@@ -230,7 +269,8 @@ export class ConversationSession {
       && (item.held === undefined || item.held === "failed" || item.held === "unconfirmed")) : [];
     // Something written before this ran (a draft moved in) is newer than what was stored.
     const draft = this.hasDraft ? this.state.draft : stored ? { text: stored.text, attachments: stored.attachments, workspaceReferences: stored.workspaceReferences } : EMPTY_DRAFT;
-    this.set({ draft, queue });
+    const pending = this.id === DRAFT_CHAT ? [] : readSubmissions(this.id).filter(item => !queue.some(entry => entry.id === item.id));
+    this.set({ draft, queue: [...pending, ...queue] });
   }
 
   private get storageId() { return this.id === DRAFT_CHAT ? null : this.id; }
@@ -273,10 +313,11 @@ export class ConversationSession {
   // --- queued messages ------------------------------------------------------------------------
 
   setQueue(change: (current: QueuedMessage[]) => QueuedMessage[]) {
-    const queue = change(this.state.queue);
-    if (queue === this.state.queue) return;
+    const previous = this.state.queue;
+    const queue = change(previous);
+    if (queue === previous) return;
     this.set({ queue });
-    if (this.id !== DRAFT_CHAT) writeQueue(this.id, queue);
+    if (this.id !== DRAFT_CHAT) writeQueue(this.id, previous, queue);
   }
 
   /** A newer draft keeps the input. A refused message stays editable, never auto-sent. */
@@ -313,8 +354,8 @@ export class ConversationSession {
     this.olderInFlight = false;
     this.set({ olderCursor: null, loadingOlder: false, ...(options.quiet ? {} : { history: "loading" as const }) });
     try {
-      const unresolved = this.state.queue.find(item => item.held === "unconfirmed" && item.id !== this.state.submitting);
-      if (unresolved) {
+      for (const unresolved of this.state.queue) {
+        if (unresolved.held !== "unconfirmed" || unresolved.id === this.state.submitting) continue;
         const saved = await this.isSaved(this.id, unresolved.id);
         if (request !== this.historyRequest) return {};
         if (this.state.queue.includes(unresolved)) {
@@ -384,7 +425,7 @@ export class ConversationSession {
   }
 
   private async readNewTurns(forReconnect: boolean): Promise<string | undefined> {
-    const canRead = () => this.state.history === "ready" && !isAnswering(this.chat) && !this.state.submitting && (!this.reconnecting || forReconnect);
+    const canRead = () => !this.disposed && this.state.history === "ready" && !isAnswering(this.chat) && !this.state.submitting && (!this.reconnecting || forReconnect);
     if (!canRead()) return;
     const before = this.chat.messages;
     const payload = await this.readHistory(this.id).catch(() => null);
@@ -453,6 +494,7 @@ export class ConversationSession {
     this.following = true;
     const id = message.id;
     let saved = false;
+    let catchUp = false;
     // Persist the in-flight draft alongside the queue. A reload before the
     // receipt arrives checks this id, and never sends the entry automatically.
     const draft = hooks.draft ?? { text: message.parts.map(part => part.type === "text" ? part.text : "").join(""), attachments: [] };
@@ -484,7 +526,14 @@ export class ConversationSession {
           return false;
         }
         if (this.disposed) return false;
-        if (found) { confirm(); return false; }
+        if (found) {
+          // The original reader disconnected. A finish notice may have been
+          // skipped during lookup, or the turn may still need a live reader.
+          this.following = false;
+          catchUp = true;
+          confirm();
+          return false;
+        }
       }
       if (optimistic?.id === id) this.chat.messages = this.chat.messages.filter(item => item !== optimistic);
       release();
@@ -492,6 +541,7 @@ export class ConversationSession {
     } finally {
       this.submission = undefined;
       this.set({ submitting: null });
+      if (catchUp) await this.addNewTurns();
     }
   }
 

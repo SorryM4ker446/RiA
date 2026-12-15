@@ -6,6 +6,8 @@ import type { ChatTransport, UIMessage, UIMessageChunk } from "ai";
 const storage = new Map<string, string>();
 (globalThis as { window?: unknown }).window = {
   localStorage: {
+    get length() { return storage.size; },
+    key: (index: number) => [...storage.keys()][index] ?? null,
     getItem: (key: string) => storage.get(key) ?? null,
     setItem: (key: string, value: string) => { storage.set(key, value); },
     removeItem: (key: string) => { storage.delete(key); },
@@ -158,6 +160,71 @@ for (const saved of [true, false]) test(`unknown sends survive a reload without 
   assert.deepEqual(texts(restored), saved ? ["Earlier", "Undecided"] : ["Earlier"]);
   assert.equal(restored.getSnapshot().draft.text, saved ? "" : "Undecided");
   assert.deepEqual(restored.getSnapshot().queue, []);
+});
+
+test("independent windows keep each pending submission until its own lookup settles", async () => {
+  const id = "shared-window";
+  const offline = async (): Promise<never> => { throw new TypeError("Offline"); };
+  const transport = { ...service(answer("unused")).transport, sendMessages: offline };
+  const windows = [offline, offline, async () => true].map(isSaved => {
+    const session = new ConversationSession(id, transport, { history: "ready", isSaved, readHistory: async () => ({ data: [] }) });
+    session.hydrate();
+    return session;
+  });
+  const messages = ["Unsaved", "Saved", "Confirmed elsewhere"].map(userMessage);
+  for (const [i, session] of windows.entries()) await session.send(messages[i], {});
+  const checked: string[] = [];
+  const reopened = new ConversationSession(id, transport, {
+    isSaved: async (_, key) => { checked.push(key); return key === messages[1].id; },
+    readHistory: async () => ({ data: [stored(messages[1].id, "user", "Saved")] }),
+  });
+  reopened.hydrate();
+  await reopened.loadHistory();
+  assert.deepEqual(checked.sort(), messages.slice(0, 2).map(message => message.id).sort());
+  assert.equal(reopened.getSnapshot().draft.text, "Unsaved");
+  assert.deepEqual(reopened.getSnapshot().queue, []);
+  const again = new ConversationSession(id, transport);
+  again.hydrate();
+  assert.deepEqual(again.getSnapshot().queue, []);
+});
+
+test("checking a legacy inline submission preserves other queued messages", async () => {
+  const id = "legacy-inline";
+  const next = { id: "next", text: "Next", attachments: [] };
+  storage.set("ria.chat.queue", JSON.stringify({ [id]: [{ ...next, id: "old", held: "unconfirmed" }, next] }));
+  const transport = service(answer("unused")).transport;
+  const session = new ConversationSession(id, transport, {
+    isSaved: async (_, key) => key === "old", readHistory: async () => ({ data: [] }),
+  });
+  session.hydrate();
+  await session.loadHistory();
+  const reopened = new ConversationSession(id, transport);
+  reopened.hydrate();
+  assert.deepEqual(reopened.getSnapshot().queue, [next]);
+});
+
+test("a saved submission catches up when the answer finished during the lookup", async () => {
+  const message = userMessage("Question");
+  let start!: () => void, finish!: (saved: boolean) => void;
+  const checking = new Promise<void>(resolve => { start = resolve; });
+  const lookup = new Promise<boolean>(resolve => { finish = resolve; });
+  const server = service(answer("unused"));
+  const session = new ConversationSession("catch-up", {
+    ...server.transport, async sendMessages() { throw new TypeError("Disconnected"); },
+  }, {
+    history: "ready", isSaved: () => { start(); return lookup; },
+    readHistory: async () => ({ data: [stored(message.id, "user", "Question"), stored("reply", "assistant", "Complete")] }),
+  });
+  const sending = session.send(message, {});
+  await checking;
+  await session.addNewTurns();
+  assert.deepEqual(texts(session), ["Question"]);
+  finish(true);
+  await sending;
+  assert.deepEqual(texts(session), ["Question", "Complete"]);
+  session.follow(true);
+  await settle();
+  assert.equal(server.reconnects(), 1);
 });
 
 test("a send the service answered has not failed, however its answer was cut short", async () => {

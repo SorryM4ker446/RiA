@@ -57,6 +57,22 @@ test("interrupted history keeps replayable pairs and presents obsolete and incom
   assert.equal((await parseChatRequest({ messages: [ask, reply({ type: "text", text: "x".repeat(100001) }), next] })).messages.length, 3);
 });
 
+test("obsolete file reads with malformed rows remain readable as historical data", async () => {
+  const read = { ...valid, type: "tool-readProjectFile", input: { oldPath: "notes.txt" } };
+  for (const row of [null, "legacy row", { line: 2, text: { toString: null } }]) {
+    const output = { lines: [{ line: 1, text: "saved excerpt" }, row], instructions: "obsolete guidance" };
+    const request = await parseChatRequest({ messages: [ask, reply({ ...read, output }), next] });
+    const part = request.messages[1].parts[0];
+    assert.equal(part.type, "text");
+    assert.match(part.text, /saved excerpt/);
+    assert.match(part.text, /"lines":\[/);
+    assert.doesNotMatch(part.text, /obsolete guidance|undefined: undefined/);
+    const { modelMessages } = await prepareModelContext(request);
+    assert.match(JSON.stringify(modelMessages), /saved excerpt/);
+    assert.doesNotMatch(JSON.stringify(modelMessages), /"type":"tool-call"/);
+  }
+});
+
 test("only a current decision can continue a tool even with an earlier approval in the same turn", async () => {
   const old = { ...decision, toolCallId: "old", approval: { id: "old-decision", approved: true } };
   const { id } = await createChat({ title: "Approval" });

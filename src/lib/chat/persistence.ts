@@ -121,6 +121,7 @@ export async function prepareChatPersistence(input: ChatRequest, options: { defe
       content: userContent,
       status: "success",
       clientMessageId: latestUserMessage.id,
+      requireMatchingSubmission: body.trigger !== "regenerate-message",
       ...(options.deliverSubagents?.length ? { alongside: (client: Prisma.TransactionClient) => deliverSubagentReports(client, options.deliverSubagents!) } : {}),
     }).then(() => {
       if (latestUserMessage.id) markSubmissionSaved(chat.id, latestUserMessage.id);

@@ -128,6 +128,8 @@ export async function saveChatMessage(params: {
   status?: MessageStatus;
   clientMessageId?: string;
   updateExisting?: boolean;
+  /** An ordinary chat submission may acknowledge only an identical retry. */
+  requireMatchingSubmission?: boolean;
   /** Other writes that stand or fall with this message, in the same transaction. */
   alongside?: (client: Prisma.TransactionClient) => Promise<unknown>;
 }) {
@@ -190,6 +192,12 @@ export async function saveChatMessage(params: {
       });
     }
     const message = await writeMessage(tx);
+    if (params.requireMatchingSubmission && (message.role !== role || message.content !== prepared.content)) {
+      throw new ApiError({
+        code: "CONFLICT", message: t("server.request.invalidId"),
+        details: { unsavedMessageId: clientMessageId },
+      });
+    }
     if (message.content === prepared.content) await replaceMessageMedia(tx, message.id, prepared);
     await alongside?.(tx);
     await tx.chat.update({ where: { id: chatId }, data: { lastMessageAt: new Date() } });
