@@ -16,6 +16,7 @@ import { ApiError, normalizeApiError } from "@/lib/server/api-error";
 import { type UIMessage } from "ai";
 import type { ChatRequest } from "@/lib/chat/request";
 import { contextReportSchema } from "./context-report";
+import { markSubmissionSaved } from "./live-turns";
 async function getOrCreateChat(params: {
   requestedChatId?: string;
   fallbackTitle: string;
@@ -121,6 +122,8 @@ export async function prepareChatPersistence(input: ChatRequest, options: { defe
       status: "success",
       clientMessageId: latestUserMessage.id,
       ...(options.deliverSubagents?.length ? { alongside: (client: Prisma.TransactionClient) => deliverSubagentReports(client, options.deliverSubagents!) } : {}),
+    }).then(() => {
+      if (latestUserMessage.id) markSubmissionSaved(chat.id, latestUserMessage.id);
     });
     if (options.deferSubmission) commitSubmission = save;
     else await save();
@@ -172,6 +175,9 @@ export async function persistChatResponse(params: { skippedTool?: string; thinki
     // tool: the next turn's request may need it, and it cannot be recovered
     // after the fact.
     const reasoning = getReasoningFromUIMessage(responseMessage);
+    // The run itself records an interruption. A start/step marker alone would
+    // otherwise turn into an invented tool reply when the conversation reloads.
+    if ((isAborted || generationFailed) && !assistantText && !reasoning && !toolItems.length) return;
     const steps = stepsOfMessage(responseMessage.parts);
     // Supplied directly because a stream that ends in an error emits no finish
     // metadata, and those are the turns whose context accounting matters most.

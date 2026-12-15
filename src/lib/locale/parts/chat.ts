@@ -328,6 +328,7 @@ export const chatMessages = {
   "chat.queue.remove": "移除这条排队的消息",
   "chat.queue.hint": "回答结束后按顺序自动发送",
   "chat.queue.heldNoModel": "未发送：请先选择模型",
+  "chat.queue.heldFailed": "未发送，请编辑或移除这条消息。",
   "chat.queue.heldNoImages": "未发送：{modelId} 不支持图片，请切换视觉模型或修改这条消息",
   "chat.thinking.organizing": "正在整理上下文…",
   "chat.subagent.untitled": "子代理",

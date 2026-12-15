@@ -15,12 +15,14 @@ export const identifierSchema = z.string().min(1).max(200).regex(/^[a-zA-Z0-9_-]
 // not add.
 export const chatModelSchema = modelRefSchema;
 const providerMetadata = z.record(z.string(), z.record(z.string(), z.json())).optional();
+// Citation ids come from the provider and never identify application resources.
+const sourceId = z.string().min(1).max(2000);
 const imageReference = z.strictObject({
   url: z.string().max(200).regex(/^\/api\/media\/[a-zA-Z0-9_-]+$/),
   mediaType: z.enum(IMAGE_MEDIA_TYPES).optional(),
 });
 const textPart = z.strictObject({
-  type: z.literal("text"), text: z.string().max(100_000),
+  type: z.literal("text"), text: z.string(),
   state: z.enum(["streaming", "done"]).optional(), providerMetadata,
 });
 // Reasoning is model protocol state. A tool loop can produce more of it than
@@ -52,7 +54,7 @@ function validSavedToolInput(type: string, input: unknown) {
   return Array.isArray(environmentNames) && environmentNames.every(name => typeof name === "string")
     && schema?.safeParse(command).success === true;
 }
-const toolPart = z.strictObject({
+export const toolPart = z.strictObject({
   // The cast keeps `tool-${string}` as the field's type so the parts union below
   // still discriminates on `type`; the values it accepts are still exactly the
   // catalog's, checked at parse time.
@@ -87,13 +89,16 @@ const messageSchema = z.strictObject({
   parts: z.array(z.union([
     textPart, reasoningPart, filePart, toolPart,
     z.strictObject({ type: z.literal("step-start") }),
-    z.strictObject({ type: z.literal("source-url"), sourceId: identifierSchema, url: z.url().max(2000), title: z.string().max(1000).optional(), providerMetadata }),
-    z.strictObject({ type: z.literal("source-document"), sourceId: identifierSchema, mediaType: z.string().max(100), title: z.string().max(1000), filename: z.string().max(255).optional(), providerMetadata }),
+    z.strictObject({ type: z.literal("source-url"), sourceId, url: z.url().max(2000), title: z.string().max(1000).optional(), providerMetadata }),
+    z.strictObject({ type: z.literal("source-document"), sourceId, mediaType: z.string().max(100), title: z.string().max(1000), filename: z.string().max(255).optional(), providerMetadata }),
   ])).min(1),
 }).superRefine((message, ctx) => {
   // Assistant messages grow with the tool loop; user/system inputs retain the
   // existing part-count bound as well as their role and attachment checks.
   if (message.role !== "assistant" && message.parts.length > 100) ctx.addIssue({ code: "custom", path: ["parts"], message: t("server.chat.tooManyParts") });
+  if (message.role !== "assistant") message.parts.forEach((part, index) => {
+    if (part.type === "text" && part.text.length > 100_000) ctx.addIssue({ code: "too_big", origin: "string", maximum: 100_000, inclusive: true, path: ["parts", index, "text"] });
+  });
   if (message.parts.filter((part) => part.type === "file").length > MEDIA_LIMITS.attachmentCount) ctx.addIssue({ code: "custom", message: t("server.attachment.tooMany") });
   if (message.role !== "assistant" && message.parts.some((part) => part.type !== "text" && !(message.role === "user" && part.type === "file"))) ctx.addIssue({ code: "custom", message: t("server.chat.partsNotAllowed") });
   if (message.role === "user" && !message.parts.some((part) => part.type === "file" || (part.type === "text" && part.text.trim()))) ctx.addIssue({ code: "custom", message: t("server.chat.emptyUserMessage") });

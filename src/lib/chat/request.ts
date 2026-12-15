@@ -5,9 +5,8 @@ import { isToolApprovalContinuation } from "@/lib/chat/context";
 import { resolveChatAttachments } from "@/lib/media/messages";
 import { ApiError } from "@/lib/server/api-error";
 import { readJsonBody } from "@/lib/server/request-body";
-import { chatRequestSchema } from "@/lib/server/request-schemas";
+import { validateChatHistory } from "./history-validation";
 import { preferredModel, modelInLibrary, getModelPreferences } from "@/lib/models/preferences";
-import { validateUIMessages, type UIMessage } from "ai";
 import { externalInputSchema, externalToolIdPattern } from "@/lib/extensions/schema";
 import { resolveToolDescriptor, toolAvailability } from "@/tools/registry";
 import { templateAllowsTool } from "@/tools/template-access";
@@ -25,10 +24,7 @@ export async function readChatRequest(req: Request) {
 
 /** A chat request from its body, wherever that came from: the page, or a task running on its own. */
 export async function parseChatRequest(raw: unknown) {
-  const body = chatRequestSchema.parse(raw);
-  const messages = await validateUIMessages<UIMessage>({ messages: body.messages }).catch(() => {
-    throw new ApiError({ code: "VALIDATION_ERROR", message: t("server.chat.invalidParts") });
-  });
+  const { body, messages, recovered } = await validateChatHistory(raw);
   const requestedChatId = body.chatId ?? body.conversationId ?? body.id;
   const existing = requestedChatId ? await db.chat.findUnique({ where: { id: requestedChatId }, select: {
     id: true, historyRevision: true, ...conversationModelSelect,
@@ -101,7 +97,7 @@ export async function parseChatRequest(raw: unknown) {
       throw new ApiError({ code: "NOT_FOUND", message: t("server.conversation.notFound") });
     }
   }
-  if (isApprovalResume && assistant && messages.some(message => message.parts.some(part => part.type.startsWith("tool-") && "state" in part && part.state === "approval-responded" && !templateAllowsTool(assistant.tools, part.type.slice(5))))) {
+  if (isApprovalResume && assistant && messages.at(-1)!.parts.some(part => part.type.startsWith("tool-") && "state" in part && part.state === "approval-responded" && !templateAllowsTool(assistant.tools, part.type.slice(5)))) {
     throw new ApiError({ code: "VALIDATION_ERROR", message: t("errors.theCurrentAssistantTemplateDoesNotAllowThis") });
   }
   if (!isApprovalResume && latestUserMessage?.files.length) await resolveChatAttachments(latestUserMessage.files);
@@ -125,6 +121,6 @@ export async function parseChatRequest(raw: unknown) {
 
   // The memory switch the turn honours is the task's for a task's conversation.
   const conversationPolicy = existing ? { ...existing, ephemeral: memoryOff ?? existing.ephemeral } : null;
-  return { body, messages, modelRef, model, reasoning, latestUserMessage, isApprovalResume, requestedChatId, assistant, conversationPolicy };
+  return { body, messages, recovered, modelRef, model, reasoning, latestUserMessage, isApprovalResume, requestedChatId, assistant, conversationPolicy };
 }
 export type ChatRequest = Awaited<ReturnType<typeof parseChatRequest>>;

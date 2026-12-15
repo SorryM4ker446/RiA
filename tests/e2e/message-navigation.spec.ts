@@ -220,7 +220,10 @@ async function delayedReply(page: Page) {
       const url = input instanceof Request ? input.url : String(input);
       if (new URL(url, location.href).pathname !== "/api/chat") return original(input, init);
       stream.started = true;
-      return new Response(new ReadableStream<Uint8Array>({ start(value) { controller = value; } }), { headers: { "content-type": "text/event-stream", "x-vercel-ai-ui-message-stream": "v1" } });
+      return new Response(new ReadableStream<Uint8Array>({ start(value) {
+        controller = value;
+        stream.emit([{ type: "data-submission-saved", data: JSON.parse(String(init?.body)).messages.at(-1).id, transient: true }]);
+      } }), { headers: { "content-type": "text/event-stream", "x-vercel-ai-ui-message-stream": "v1" } });
     };
   });
 }

@@ -7,7 +7,8 @@ import { ApiError, createApiErrorResponse, normalizeApiError } from "@/lib/serve
 import { readJsonBody } from "@/lib/server/request-body";
 import { migrateMessageMedia, prepareMessageMedia, replaceMessageMedia } from "@/lib/media/messages";
 
-import { invalidateChatSummary } from "@/lib/chat/store";
+import { invalidateChatSummary, retireLaunches } from "@/lib/chat/store";
+import { waitForSubmission } from "@/lib/chat/live-turns";
 
 import { t } from "@/lib/locale";
 const updateMessageSchema = z.strictObject({
@@ -32,6 +33,14 @@ async function GETHandler(req: NextRequest, context: Params) {
   try {
     await requireLocalWorkspace(req);const { id: conversationId, messageId } = await context.params;
 
+    if (req.nextUrl.searchParams.get("submission") === "1") {
+      await waitForSubmission(conversationId, messageId, req.signal);
+      const saved = await db.message.findUnique({
+        where: { chatId_clientMessageId: { chatId: conversationId, clientMessageId: messageId } },
+        select: { role: true },
+      });
+      return Response.json({ data: saved?.role === "user" }, { headers: { "Cache-Control": "no-store" } });
+    }
     const message = await getScopedMessage(conversationId, messageId);
     if (!message) {
       throw new ApiError({ code: "NOT_FOUND", message: t("server.message.notFound") });
@@ -62,14 +71,17 @@ async function PATCHHandler(req: NextRequest, context: Params) {
     const updated = await db.$transaction(async (tx) => {
       await invalidateChatSummary(tx, conversationId);
       const message = await tx.message.update({
-        where: { id: existing.id },
+        where: { id: existing.id, content: existing.content },
         data: {
           ...(prepared ? { content: prepared.content } : {}),
           ...(parsed.data.status ? { status: parsed.data.status } : {}),
         },
       });
 
-      if (prepared) await replaceMessageMedia(tx, message.id, prepared);
+      if (prepared) {
+        await retireLaunches(tx, conversationId, [existing], prepared.content);
+        await replaceMessageMedia(tx, message.id, prepared);
+      }
       return message;
     });
     return Response.json({ data: updated });
@@ -91,7 +103,8 @@ async function DELETEHandler(req: NextRequest, context: Params) {
     await db.$transaction(async (tx) => {
       await tx.mediaAsset.updateMany({ where: { references: { some: { messageId: existing.id } } }, data: { lastUsedAt: new Date() } });
       await invalidateChatSummary(tx, conversationId);
-      await tx.message.delete({ where: { id: existing.id } });
+      const removed = await tx.message.delete({ where: { id: existing.id } });
+      await retireLaunches(tx, conversationId, [removed]);
     });
 
     return Response.json({ success: true });

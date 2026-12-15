@@ -16,11 +16,17 @@ const pendingMessage: HistoryMessage = { id: "row-p", clientMessageId: "pending-
   tools: [{ toolName: "createTask", toolCallId: "call-1", state: "approval-requested", input: { title: "Task" }, approval: { id: "approval-1" } }],
 }) };
 
+const submissionLookup = /\/api\/conversations\/chat-actions\/messages\/[^/]+\?submission=1$/;
+
 // These browser tests isolate UI interactions; server/SQLite behavior is tested by test:server.
 async function mockHistory(page: Page, history: HistoryMessage[]) {
   await page.route("**/api/models", (route) => route.fulfill({ json: modelsRouteFixture([fixtureLibraryItem("anthropic/claude-opus-4.6", ["chat"])], { chat: "anthropic/claude-opus-4.6" }) }));
   await page.route("**/api/conversations", (route) => route.fulfill({ json: { data: [{ id: "chat-actions", title: "Actions", lastMessageAt: now, messageCount: history.length }] } }));
   await page.route("**/api/conversations/*/messages", (route) => route.fulfill({ json: { data: history } }));
+  await page.route(submissionLookup, route => {
+    const id = new URL(route.request().url()).pathname.split("/").at(-1);
+    return route.fulfill({ json: { data: history.some(row => row.role === "user" && row.clientMessageId === id) } });
+  });
   await page.route("**/api/conversations/*/runs?*", (route) => route.fulfill({ json: { data: [] } }));
   await page.route("**/api/tasks**", (route) => route.fulfill({ json: { data: [] } }));
   await page.route("**/api/tools?*", (route) => route.fulfill({ json: { data: [] } }));
@@ -521,6 +527,121 @@ test("running step summaries show the newest call first and preserve expanded de
   expect(errors).toEqual([]);
 });
 
+test("a rejected submission preserves the reading position and restores only the draft, even on retry", async ({ page }) => {
+  await mockHistory(page, [userMessage, { ...assistantMessage, content: "Earlier paragraph.\n\n".repeat(60) }]);
+  const prompt = "继续上次的任务";
+  const draft = page.locator("textarea[data-chat-draft]");
+  const transcript = page.getByTestId("message-list");
+  const send = page.getByRole("button", { name: "发送", exact: true });
+  const alert = page.getByRole("alert").filter({ hasText: "请求失败" });
+  await page.emulateMedia({ reducedMotion: "reduce" });
+  await page.goto("/chat");
+  await expect(transcript).toContainText("Earlier paragraph.");
+  await draft.fill(prompt);
+  await expect.poll(() => transcript.evaluate(node => node.scrollTop)).toBeGreaterThan(300);
+  await transcript.evaluate(node => {
+    node.scrollTop = 160;
+    node.addEventListener("scroll", () => { if (node.scrollTop !== 160) node.dataset.movedTo = String(node.scrollTop); });
+  });
+  for (let attempt = 0; attempt < 2; attempt++) {
+    let release!: () => void;
+    const gate = new Promise<void>(resolve => { release = resolve; });
+    await page.route("**/api/chat", async route => {
+      await gate;
+      await route.fulfill({ status: 400, json: { error: { code: "VALIDATION_ERROR", message: "请求内容无效。" } } });
+    }, { times: 1 });
+    try {
+      const request = page.waitForRequest("**/api/chat");
+      await send.click();
+      expect((await request).postDataJSON().messages).toHaveLength(3);
+      await expect(draft).toHaveValue("");
+      expect(await transcript.evaluate(node => node.scrollTop)).toBe(160);
+    } finally { release(); }
+    await expect(alert).toContainText("请求内容无效");
+    await expect(draft).toHaveValue(prompt);
+    await expect(transcript.getByText(prompt, { exact: true })).toHaveCount(0);
+    await expect(send).toBeEnabled();
+    expect(await transcript.evaluate(node => node.scrollTop)).toBe(160);
+    expect(await transcript.getAttribute("data-moved-to")).toBeNull();
+  }
+  await page.reload();
+  await expect(transcript).toContainText("Earlier paragraph.");
+  await expect(transcript.getByText(prompt, { exact: true })).toHaveCount(0);
+  await expect(draft).toHaveValue(prompt);
+});
+
+for (const saved of [true, false]) {
+  test(`an unconfirmed submission is reconciled after reload when the server ${saved ? "saved" : "did not save"} it`, async ({ page }) => {
+    const history = [userMessage, assistantMessage];
+    await mockHistory(page, history);
+    const prompt = "网络断开前的问题";
+    const draft = page.locator("textarea[data-chat-draft]");
+    const transcript = page.getByTestId("message-list");
+    const send = page.getByRole("button", { name: "发送", exact: true });
+    const posts: string[] = [];
+    await page.route("**/api/chat", route => {
+      const { id } = route.request().postDataJSON().messages.at(-1);
+      posts.push(id);
+      if (saved) history.push({ ...userMessage, id: "saved-row", clientMessageId: id, content: prompt });
+      return route.abort("connectionreset");
+    });
+    let online = false;
+    const checks: string[] = [];
+    await page.route(submissionLookup, route => {
+      checks.push(new URL(route.request().url()).pathname.split("/").at(-1)!);
+      return online ? route.fulfill({ json: { data: saved } }) : route.abort("connectionreset");
+    });
+    await page.goto("/chat");
+    await draft.fill(prompt);
+    await send.click();
+    await expect(page.getByRole("alert").filter({ hasText: "无法确认消息是否已保存" })).toBeVisible();
+    expect(posts).toHaveLength(1);
+    expect(checks).toEqual(posts);
+    online = true;
+    await page.reload();
+    await expect(transcript).toContainText("Original answer");
+    await expect(transcript.getByText(prompt, { exact: true })).toHaveCount(saved ? 1 : 0);
+    await expect(draft).toHaveValue(saved ? "" : prompt);
+    expect(checks).toEqual([posts[0], posts[0]]);
+    expect(posts).toHaveLength(1);
+  });
+}
+
+test("a saved submission survives a first-step stream error without an empty reply in the next request", async ({ page }) => {
+  const history = [userMessage, assistantMessage];
+  await mockHistory(page, history);
+  const prompt = "已经保存的问题";
+  const draft = page.locator("textarea[data-chat-draft]");
+  const send = page.getByRole("button", { name: "发送", exact: true });
+  await page.route("**/api/chat", route => {
+    const saved = route.request().postDataJSON().messages.at(-1);
+    history.push({ ...userMessage, id: "saved-row", clientMessageId: saved.id, content: prompt });
+    return route.fulfill({ contentType: "text/event-stream", headers: { "x-vercel-ai-ui-message-stream": "v1" }, body: streamBody([
+      { type: "data-submission-saved", data: saved.id, transient: true },
+      { type: "start", messageId: "empty-answer" },
+      { type: "error", errorText: JSON.stringify({ error: { code: "UPSTREAM_FAILED", message: "模型暂时不可用" } }) },
+    ]) });
+  }, { times: 1 });
+  await page.goto("/chat");
+  await draft.fill(prompt);
+  await send.click();
+  await expect(page.getByRole("alert").filter({ hasText: "请求失败" })).toContainText("模型暂时不可用");
+  await expect(send).toBeVisible();
+  await expect(draft).toHaveValue("");
+  await expect(page.getByTestId("message-list").getByText(prompt, { exact: true })).toHaveCount(1);
+  await page.route("**/api/chat", route => route.fulfill({ contentType: "text/event-stream", headers: { "x-vercel-ai-ui-message-stream": "v1" }, body: streamBody([
+    { type: "start", messageId: "next-answer" }, { type: "text-start", id: "t" },
+    { type: "text-delta", id: "t", delta: "恢复完成" }, { type: "text-end", id: "t" }, { type: "finish", finishReason: "stop" },
+  ]) }));
+  await draft.fill("再试一次");
+  const next = page.waitForRequest("**/api/chat");
+  await send.click();
+  const messages = (await next).postDataJSON().messages;
+  expect(messages.map((message: { role: string }) => message.role)).toEqual(["user", "assistant", "user", "user"]);
+  expect(messages[2].id).toBe(history[2].clientMessageId);
+  await expect(page.getByText("恢复完成", { exact: true })).toBeVisible();
+});
+
 for (const code of ["RATE_LIMITED", "CONFLICT"]) {
   test(`chat displays a readable ${code} error`, async ({ page }) => {
     await mockHistory(page, [userMessage, assistantMessage]);
@@ -786,8 +907,17 @@ async function controlledChatStream(page: Page) {
     window.fetch = async (input, init) => {
       const url = input instanceof Request ? input.url : String(input);
       if (new URL(url, location.href).pathname !== '/api/chat') return originalFetch(input, init);
-      requests.push(JSON.parse(String(init?.body)));
-      return new Response(new ReadableStream<Uint8Array>({ start(controller) { controllers.push(controller); } }), {
+      const request = JSON.parse(String(init?.body));
+      requests.push(request);
+      return new Response(new ReadableStream<Uint8Array>({ start(controller) {
+        controllers.push(controller);
+        const last = request.messages.at(-1);
+        if (last?.role === "user" && request.trigger !== "regenerate-message") {
+          (window as unknown as StreamWindow).approvalStream.emit(controllers.length - 1, [
+            { type: "data-submission-saved", data: last.id, transient: true },
+          ]);
+        }
+      } }), {
         headers: { 'content-type': 'text/event-stream', 'x-vercel-ai-ui-message-stream': 'v1' },
       });
     };

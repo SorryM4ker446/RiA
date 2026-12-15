@@ -67,8 +67,16 @@ if (suite === "real") {
     process.exit(2);
   }
   if (!(Number(maxUsd) > 0)) { console.error("--max-usd must be a positive amount in US dollars."); process.exit(2); }
-  const key = process.env.RIA_REAL_API_KEY?.trim() || (await askHidden(`API key for ${provider} (not shown, not saved): `)).trim();
-  if (!key) { console.error("No API key given."); process.exit(2); }
+  const configured = process.env.RIA_REAL_API_KEY?.trim();
+  let key = configured;
+  while (true) {
+    key ??= (await askHidden(`API key for ${provider} (not shown, not saved): `)).trim();
+    if (!key) { console.error("No API key given."); process.exit(2); }
+    if (/^[\x21-\x7e]+$/.test(key)) break;
+    console.error("Expected only the API key, without spaces or explanatory text.");
+    if (configured) process.exit(2);
+    key = undefined;
+  }
   console.log(`Real-model scenarios with ${provider} / ${model}${imageModel ? ` (pictures: ${imageModel})` : ""}, stopping once more than $${maxUsd} is spent.`);
   Object.assign(env, { RIA_REAL_PROVIDER: provider, RIA_REAL_MODEL: model, RIA_REAL_IMAGE_MODEL: imageModel, RIA_REAL_MAX_USD: maxUsd, RIA_REAL_API_KEY: key });
   // One at a time: the spending cap is counted as the scenarios run.

@@ -42,6 +42,8 @@ type LiveTurn = {
   source: TurnSource;
   /** The last message of the request that started it (the user's message, or the answer an approval resumes). */
   requestMessageId: string | null;
+  submissionSaved?: boolean;
+  submissionReaders?: Set<() => void>;
   controller: AbortController;
   headers: Headers | null;
   /** What the answer has said so far, as sent: server-sent events, in order. */
@@ -57,7 +59,12 @@ type LiveTurn = {
   waiting: Set<() => void>;
 };
 
-type Registry = { turns: Map<string, LiveTurn>; listeners: Set<(event: TurnEvent) => void>; stopListeners?: Set<(chatId: string) => void> };
+type Registry = {
+  turns: Map<string, LiveTurn>;
+  listeners: Set<(event: TurnEvent) => void>;
+  stopListeners?: Set<(chatId: string) => void>;
+  incoming?: Map<string, { count: number; readers: Set<() => void> }>;
+};
 // Kept on the process, so a reloaded module in development still finds the turns already running.
 const registry: Registry = ((globalThis as { __riaLiveTurns?: Registry }).__riaLiveTurns ??= { turns: new Map(), listeners: new Set() });
 const encoder = new TextEncoder();
@@ -108,10 +115,46 @@ export function liveTurnIds(): string[] {
 export function waitForTurnEnd(chatId: string, signal?: AbortSignal): Promise<void> {
   const turn = registry.turns.get(chatId);
   if (!turn || turn.done) return Promise.resolve();
+  return waitForSignal(turn.finished, signal);
+}
+
+/** Cover parsing before holdTurn registers the request. The header is a
+ * rendezvous hint only. The validated body still determines the write. */
+export function trackIncomingSubmission(key: string | null) {
+  if (!key || !/^[\w-]{1,200}\.[\w-]{1,200}$/.test(key)) return;
+  const incoming: NonNullable<Registry["incoming"]> = registry.incoming ??= new Map();
+  const entry = incoming.get(key) ?? { count: 0, readers: new Set<() => void>() };
+  entry.count++;
+  incoming.set(key, entry);
+  return () => {
+    if (--entry.count) return;
+    incoming.delete(key);
+    entry.readers.forEach(end => end());
+  };
+}
+
+/** A lookup racing preflight must not report a missing user row before the
+ * matching submission has either committed or left the service. */
+export async function waitForSubmission(chatId: string, messageId: string, signal: AbortSignal) {
+  const incoming = registry.incoming?.get(`${chatId}.${messageId}`);
+  if (incoming) await waitForSignal(incoming.readers, signal);
+  const turn = registry.turns.get(chatId);
+  if (!turn || turn.requestMessageId !== messageId || turn.submissionSaved) return;
+  return waitForSignal(turn.submissionReaders ??= new Set(), signal);
+}
+
+export function markSubmissionSaved(chatId: string, messageId: string) {
+  const turn = registry.turns.get(chatId);
+  if (!turn || turn.requestMessageId !== messageId) return;
+  turn.submissionSaved = true;
+  turn.submissionReaders?.forEach(end => end());
+}
+
+function waitForSignal(listeners: Set<() => void>, signal?: AbortSignal) {
   return new Promise<void>((resolve, reject) => {
-    const end = () => { turn.finished.delete(end); signal?.removeEventListener("abort", abort); resolve(); };
-    const abort = () => { turn.finished.delete(end); reject(signal!.reason); };
-    turn.finished.add(end);
+    const end = () => { listeners.delete(end); signal?.removeEventListener("abort", abort); resolve(); };
+    const abort = () => { listeners.delete(end); reject(signal!.reason); };
+    listeners.add(end);
     if (signal?.aborted) abort(); else signal?.addEventListener("abort", abort, { once: true });
   });
 }
@@ -254,6 +297,7 @@ export async function holdTurn(chatId: string, start: (signal: AbortSignal) => P
     turn.queued = false;
     wakeAll(turn);
     if (registry.turns.get(turn.chatId) === turn) registry.turns.delete(turn.chatId);
+    turn.submissionReaders?.forEach(end => end());
     for (const end of turn.finished) end();
   };
   /** Ends the turn: records how it went and tells everyone. */

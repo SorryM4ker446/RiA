@@ -123,7 +123,11 @@ What is typed into the composer is kept per conversation. Switching conversation
 
 Attachments are uploaded when they are chosen, and the draft keeps the reference the server returned rather than the file: a file cannot be handed back after a reload, a reference can, so a draft is still sendable after a restart. An uploaded attachment that is never sent becomes an unreferenced file, which the media store's existing grace-period cleanup reclaims — an abandoned draft costs disk for a while and nothing more.
 
-A draft is cleared only once the turn actually produced an answer. A send that fails puts the text back so it can be retried. Stopping does not: the question was delivered and is in the conversation, and putting it back would invite sending it twice.
+When you send a message, the composer clears and the client keeps a pending copy until the service confirms the write. If the service refuses the submission, the draft returns to its conversation. If you have already started typing there, the refused message stays available to edit or remove in the queue. A saved question remains in history even if the model fails or you stop the answer.
+
+If a connection drops before confirmation, the client checks the message ID against the conversation. When the service is unreachable, the pending copy stays on hold until history reloads and the check succeeds. It never sends automatically.
+
+Replacing or deleting an assistant reply also closes automatic delivery for background reports launched by that reply. The underlying execution records remain available. A failed regeneration leaves the original reply and its pending reports intact.
 
 Drafts and the conversation/task panel layout are kept in the browser's local storage under `ria.chat.*` keys. Values saved by builds from before the RiA rename, under `private-ai.chat.*`, are read the first time they are needed and moved to the current keys; the panel layout is applied from either key before the first paint. A value already saved under the current key wins over the old one.
 

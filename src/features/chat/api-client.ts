@@ -36,6 +36,13 @@ const conversationPath = (id: string) => `/api/conversations/${encodeURIComponen
 const messagePath = (chatId: string, messageId: string) => `${conversationPath(chatId)}/messages/${encodeURIComponent(messageId)}`;
 const withCursor = (path: string, cursor?: string) => cursor ? `${path}?${new URLSearchParams({ cursor })}` : path;
 
+export async function isSubmissionSaved(chatId: string, messageId: string): Promise<boolean> {
+  const fallback = t("chatState.unconfirmed");
+  const result = await requestJson<Data<boolean>>(`${messagePath(chatId, messageId)}?submission=1`, fallback);
+  if (typeof result.data !== "boolean") throw new Error(fallback);
+  return result.data;
+}
+
 export const chatApi = {
   listConversations: (cursor?: string) => requestJson<Page<ChatSummary> & { workspaces?: ConversationWorkspace[] }>(withCursor("/api/conversations", cursor), t("chatApi.listConversationsFailed")),
   listProjectConversations: (workspaceId: string, cursor?: string, signal?: AbortSignal) => {

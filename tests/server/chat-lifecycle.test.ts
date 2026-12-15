@@ -56,6 +56,91 @@ function request(body, signal = undefined) {
   return new NextRequest("http://localhost/api/chat", { method: "POST", headers: { cookie, "content-type": "application/json" }, body: JSON.stringify({ manualToolsOnly: true, ...body }), signal });
 }
 
+for (const status of [402, 429]) test(`a first-step ${status} keeps the submitted message and failed run without an empty assistant`, async t => {
+  const failure = t.mock.method(languageModel, "doStream", async () => ({
+    stream: new ReadableStream<LanguageModelV3StreamPart>({ start(controller) {
+      controller.enqueue({ type: "stream-start", warnings: [] });
+      controller.enqueue({ type: "error", error: Object.assign(new Error("Provider unavailable"), { statusCode: status }) });
+      controller.close();
+    } }),
+  }));
+  const chatId = randomUUID();
+  const message = ui("first", "user", "Start");
+  const response = await chat.POST(request({ chatId, messages: [message] }));
+  const wire = await wireText(response);
+  assert.match(wire, /"type":"error"/);
+  assert.match(wire, /"type":"data-submission-saved","data":"first","transient":true/);
+  assert.equal(await db.agentRun.count({ where: { chatId, status: "failed" } }), 1);
+  const rows = await db.message.findMany({ where: { chatId } });
+  assert.deepEqual(rows.map(row => [row.role, row.clientMessageId]), [["user", "first"]]);
+  failure.mock.restore();
+  const next = await chat.POST(request({ chatId, messages: [...mapStoredMessagesToUI(rows).uiMessages, ui("next", "user", "Continue")] }));
+  assert.match(await wireText(next), /Generated answer/);
+  assert.equal(await db.message.count({ where: { chatId, role: "user" } }), 2);
+  assert.equal(await db.message.count({ where: { chatId, role: "assistant" } }), 1);
+});
+
+test("a submission check during request parsing waits for that request only", async () => {
+  const route = await import("@/app/api/conversations/[id]/messages/[messageId]/route");
+  const chatId = randomUUID();
+  const lookup = async (messageId: string) => {
+    const response = await route.GET(new NextRequest(`http://localhost/api/conversations/${chatId}/messages/${messageId}?submission=1`, { headers: { cookie } }),
+      { params: Promise.resolve({ id: chatId, messageId }) });
+    return (await response.json()).data;
+  };
+  for (const valid of [true, false]) {
+    const id = valid ? "accepted" : "refused";
+    let started!: () => void, release!: () => void;
+    const reading = new Promise<void>(resolve => { started = resolve; });
+    const gate = new Promise<void>(resolve => { release = resolve; });
+    const body = new ReadableStream<Uint8Array>({ async pull(controller) {
+      started();
+      await gate;
+      controller.enqueue(new TextEncoder().encode(JSON.stringify({ chatId, messages: valid ? [ui(id, "user", "Start")] : [] })));
+      controller.close();
+    } }, { highWaterMark: 0 });
+    const posted = chat.POST(new NextRequest("http://localhost/api/chat", { method: "POST",
+      headers: { cookie, "content-type": "application/json", "x-ria-submission": `${chatId}.${id}` }, body }));
+    await reading;
+    let resolved = false;
+    const check = lookup(id).then(saved => { resolved = true; return saved; });
+    try {
+      assert.equal(await lookup("other"), false);
+      assert.equal(resolved, false);
+    } finally { release(); }
+    const response = await posted;
+    await response.text();
+    assert.equal(response.status, valid ? 200 : 400);
+    assert.equal(await check, valid);
+  }
+});
+
+test("a submission lookup joins only its pending write and reads the committed user row", async () => {
+  const { holdTurn } = await import("@/lib/chat/live-turns");
+  const route = await import("@/app/api/conversations/[id]/messages/[messageId]/route");
+  const chatId = randomUUID(), messageId = "draft";
+  const lookup = async (id: string, key = messageId) => {
+    const response = await route.GET(new NextRequest(`http://localhost/api/conversations/${id}/messages/${key}?submission=1`, { headers: { cookie } }),
+      { params: Promise.resolve({ id, messageId: key }) });
+    assert.equal(response.status, 200);
+    return (await response.json()).data;
+  };
+  const input = await readChatRequest(request({ chatId, messages: [ui(messageId, "user", "Start")] }));
+  const pending = await prepareChatPersistence(input, { deferSubmission: true });
+  let finish!: () => void;
+  const turn = await holdTurn(chatId, async () => new Response(new ReadableStream({ start(controller) {
+    finish = () => controller.close();
+  } })), { source: "chat", requestMessageId: messageId });
+  try {
+    const checking = lookup(chatId);
+    assert.equal(await lookup(chatId, "different"), false);
+    await pending.commitSubmission!();
+    assert.equal(await checking, true);
+    assert.equal(await lookup(chatId), true);
+    assert.equal(await lookup(randomUUID()), false);
+  } finally { finish(); await turn.text(); }
+});
+
 test("long tool turns accept follow-ups from both live and reloaded history", async t => {
   let calls = 0;
   t.mock.method(languageModel, "doStream", async () => {

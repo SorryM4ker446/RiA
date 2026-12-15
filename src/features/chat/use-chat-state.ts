@@ -23,7 +23,7 @@ import { parseModelRefValue } from "@/features/chat/preferences";
 import { TASK_DEFAULT_MODEL } from "@/features/chat/types";
 import { useConversationStore, type MemoryNotice } from "@/features/chat/conversation-store";
 import {
-  ConversationSession, DRAFT_CHAT, forgetSession, HistoryUnavailableError, isAnswering as chatIsAnswering, keptSession, sessionFor,
+  ConversationSession, DRAFT_CHAT, forgetSession, HistoryUnavailableError, isAnswering as chatIsAnswering, keptSession, MAX_QUEUED, sessionFor,
   type ComposerDraft, type QueuedMessage,
 } from "@/features/chat/conversation-session";
 import { useActiveSession } from "@/features/chat/use-active-session";
@@ -83,9 +83,6 @@ export function useChatState() {
     isDocumentScopeSaving, assistants, assistantsError, loadAssistants, applyAssistant, canApplyAssistant,
     setWorkspace, isWorkspaceSaving, setApprovalRule, isApprovalSaving, restoringChatId, isRestoringChat,
   } = useConversations({ activeChatId, setActiveChatId, preferences: { modelMode, selectedChatModel: preferredChatModel, selectedImageModel, selectedVideoModel }, applyChatPreferences, resetConversation, setPageError });
-  // A remembered conversation the list has not confirmed yet is not one to send to,
-  // and a send waits for a workspace switch so the turn uses the folder the picker shows.
-  const isConversationReady = !isLoadingPreferences && restoringChatId === null && !isWorkspaceSaving && !isApprovalSaving && (activeChatId !== null || !isLoadingChats);
   // The open conversation once it is known to exist: what history-bound panels may show.
   const confirmedChatId = restoringChatId === null ? activeChatId : null;
   // A task's conversation uses the task's model, or the default chat model while
@@ -110,6 +107,10 @@ export function useChatState() {
   const transportFor = (chatId: string) => createChatTransport(chatId === DRAFT_CHAT ? null : chatId, { selectedChatModel: sentChatModel, modelMode });
   const makeSession = (chatId: string, fresh = false) => new ConversationSession(chatId, transportFor(chatId), fresh ? { history: "ready" } : {});
   const { session, state, messages, setMessages, regenerate, addToolApprovalResponse: respondToApproval, status, error, clearError, stop } = useActiveSession(activeChatId, chatId => transportFor(chatId));
+  const unconfirmed = !state.submitting && state.queue.some(item => item.held === "unconfirmed");
+  // Confirm both the conversation and the last submission before starting another turn.
+  const fullHeldQueue = state.queue.length >= MAX_QUEUED && state.queue[0]?.held === "failed";
+  const isConversationReady = !unconfirmed && !fullHeldQueue && !isLoadingPreferences && restoringChatId === null && !isWorkspaceSaving && !isApprovalSaving && (activeChatId !== null || !isLoadingChats);
   // The session's transport was created when this conversation opened. A decision
   // continues with the model selected when the user gives it.
   const addToolApprovalResponse: typeof respondToApproval = ({ options, ...response }) => respondToApproval({
@@ -148,7 +149,7 @@ export function useChatState() {
     setInputNotice(null);
     const history = session.getSnapshot().history;
     if (history === "idle" || history === "error") void readHistoryOf(session);
-    else if (history === "ready" && session.historyRead) void readHistoryOf(session, { quiet: true });
+    else if (history === "ready" && (session.historyRead || unconfirmed)) void readHistoryOf(session, { quiet: true });
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [activeChatId]);
 
@@ -189,7 +190,7 @@ export function useChatState() {
   // A send between leaving the message box and reaching its conversation's client
   // (creating the conversation, waiting for its history to be read).
   const [startingSend, setStartingSend] = useState(false);
-  const answeringNow = startingSend || chatIsAnswering(session.chat) || status === "submitted" || status === "streaming";
+  const answeringNow = startingSend || !!state.submitting || chatIsAnswering(session.chat) || status === "submitted" || status === "streaming";
   // Work in flight that the "generating" status and the stop control stand for.
   // Reading the saved preferences is not part of it: it blocks sending like the
   // rest, but showing it as a running turn flashed both every time chat opened.
@@ -225,7 +226,7 @@ export function useChatState() {
   const modelHint: "add" | "choose" | null = isLoadingPreferences || selectedModel ? null
     : !modelLibrary.some(model => model.modes.includes(modelMode)) ? "add" : sentWithoutModel ? "choose" : null;
   const { visibility: panelVisibility, toggle: togglePanel } = usePanelVisibility();
-  const effectiveError = pageError ?? preferencesError ?? (error ? readApiErrorMessage(error.message, t("chatState.requestFailed")) : null);
+  const effectiveError = unconfirmed ? t("chatState.unconfirmed") : pageError ?? preferencesError ?? (error ? readApiErrorMessage(error.message, t("chatState.requestFailed")) : null);
 
   /**
    * One failure, one message.
@@ -253,7 +254,8 @@ export function useChatState() {
         if (!(await window.riaDesktop?.openFile?.(data.absolutePath))?.opened) throw new Error();
       } catch { toast(t("ui.chat.edited-files.couldNotOpenFile")); }
     } : undefined;
-  const retryChatOnly = !pageError && !preferencesError && error && refusedSubmission(error.message)?.canChatOnly &&
+  const refusal = error && refusedSubmission(error.message);
+  const retryChatOnly = !pageError && !preferencesError && refusal?.canChatOnly && refusal.id === session.restoredMessageId &&
     modelMode === "chat" && !isPending && !isWorkspaceSaving && !activeChat?.awaitingApproval &&
     !choice.tool && !invocationOf(choice, localizeMessage) && !pendingQuestion(messages) && session.hasDraft
     ? () => { void onSubmit(undefined, undefined, true); } : undefined;
@@ -298,6 +300,9 @@ export function useChatState() {
     event?.preventDefault();
     // A picture still being added from the conversation belongs to this message: it waits for it.
     if (isPending || isDocumentScopeSaving || !isConversationReady || (!queued && attachingImageKey)) return;
+    // A second event may still carry the render from before takeDraft or dequeue.
+    const current = session.getSnapshot();
+    if (queued ? current.queue[0] !== queued : current.draft !== draft) return;
     setInputNotice(null);
     const source = session;
     const typed = queued ? queued.text : draft.text;
@@ -382,9 +387,11 @@ export function useChatState() {
       ...(workspaceReferences?.length ? { workspaceReferences } : {}), createdAt: new Date().toISOString() }, parts: [...uploadParts, ...(hasContent ? [{ type: "text" as const, text: content }] : [])] };
     let target: ConversationSession = source;
     /** The message goes back where it can be seen: the conversation it was meant for. */
+    let accepted = false;
     const putBack = () => {
+      if (accepted) return;
       const into = source.id === DRAFT_CHAT && target !== source ? target : source;
-      if (into.restoreDraft(taken) && sessionRef.current === into && !queued) setChoice(sentChoice);
+      if (into.recoverDraft(message.id, taken) && sessionRef.current === into && !queued) setChoice(sentChoice);
     };
     setStartingSend(true);
     try {
@@ -392,12 +399,16 @@ export function useChatState() {
       // is made empty and ready here, before it opens: it has no history to wait for.
       const chatId = await ensureActiveChatId(content || t("chatState.defaultChatTitle"), undefined, created => { sessionFor(created, () => makeSession(created, true)); });
       target = chatId === source.id ? source : keptSession(chatId) ?? sessionFor(chatId, () => makeSession(chatId)).session;
-      const failed = await target.send(message, { body: { chatId, ...(chatOnly ? { chatOnly: true } : {}), ...(sentChatModel ? { model: sentChatModel } : {}), mode: "chat" } }, { onStarted: () => {
-        if (!queued && (sessionRef.current === source || sessionRef.current === target)) setSentMessage({ chatId, id: message.id });
-        setStartingSend(false);
-      } });
+      const failed = await target.send(message, { body: { chatId, ...(chatOnly ? { chatOnly: true } : {}), ...(sentChatModel ? { model: sentChatModel } : {}), mode: "chat" } }, {
+        draft: taken,
+        onStarted: () => setStartingSend(false),
+        onSaved: () => {
+          accepted = true;
+          if (!queued && sessionRef.current === target) setSentMessage({ chatId, id: message.id });
+        },
+      });
       if (failed) { putBack(); return; }
-      await loadChats();
+      if (accepted) await loadChats();
     } catch (submitError) {
       putBack();
       if (sessionRef.current === target || sessionRef.current === source) {
@@ -433,7 +444,7 @@ export function useChatState() {
   // --- the message box, the queue, and message actions ------------------------------------------
 
   const composer = useComposer({
-    session, draft, queue: state.queue, activeChatId,
+    session, draft, queue: state.queue.filter(item => item.held !== "unconfirmed"), activeChatId,
     answeringThere: Boolean(activeChat?.answering), awaitingApprovalThere: Boolean(activeChat?.awaitingApproval), answeringHere: isAnsweringHere,
     isPending, isConversationReady, isHistoryReady: Boolean(confirmedChatId) && isHistoryReady, isDocumentScopeSaving, isUploadingAttachments,
     modelMode, choice, selectedModel, selectedModelInfo, appendAttachments, setPageError, onSubmit, onStop,
@@ -453,7 +464,7 @@ export function useChatState() {
   const [othersTurn, setOthersTurn] = useState(0);
   useEffect(() => {
     if (confirmedChatId && !startingSend) session.follow(Boolean(activeChat?.answering));
-  }, [session, confirmedChatId, startingSend, activeChat?.answering, status, state.history, othersTurn]);
+  }, [session, confirmedChatId, startingSend, activeChat?.answering, status, state.history, state.submitting, othersTurn]);
   const isWorkingRef = useRef(isWorking);
   isWorkingRef.current = isWorking;
   const confirmedRef = useRef(confirmedChatId);
@@ -596,6 +607,7 @@ export function useChatState() {
   }, [arrivingQuestion, askRecorded, askShown]);
 
   return {
+    submitting: state.submitting,
     declineApprovals,
     toggleEphemeral, isEphemeralSaving, isDocumentScopeSaving, assistants, assistantsError, loadAssistants, applyAssistant, canApplyAssistant,
     setWorkspace, isWorkspaceSaving, setApprovalRule, isApprovalSaving, loadChats,

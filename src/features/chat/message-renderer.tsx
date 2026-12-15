@@ -114,14 +114,14 @@ type Props = Pick<ChatState,
   | "isPending" | "startEditingMessage" | "regenerateMessage" | "requestDeleteMessage" | "setEditingMessageText" | "editingMessageText"
   | "saveEditedMessage" | "cancelEditingMessage" | "attachingImageKey" | "onReuseImageForEditing" | "reuseImageActionLabel"
   | "addToolApprovalResponse" | "olderMessagesCursor" | "isLoadingOlderMessages" | "loadOlderMessages" | "selectedChatModel"
-  | "memoryNoteByMessageId" | "sentMessage"
+  | "memoryNoteByMessageId" | "sentMessage" | "submitting"
 > & { onShowSources?: (messageId: string) => void };
 export function MessageRenderer({
   compaction, isOrganizing, turnNotice, isCompacting, tools, selectedModelInfo, onShowSources, modelMode, activeChatId,
   isLoadingHistory, isOpeningConversation, arrivingQuestion, messages, imageByMessageId, videoByMessageId, status, editingMessageId,
   isPending, startEditingMessage, regenerateMessage, requestDeleteMessage, setEditingMessageText, editingMessageText,
   saveEditedMessage, cancelEditingMessage, attachingImageKey, onReuseImageForEditing, reuseImageActionLabel, olderMessagesCursor,
-  isLoadingOlderMessages, loadOlderMessages, memoryNoteByMessageId, sentMessage,
+  isLoadingOlderMessages, loadOlderMessages, memoryNoteByMessageId, sentMessage, submitting,
 }: Props) {
   useLocale();
   // Opening counts as loading: before it is known which conversation is open, or
@@ -231,7 +231,7 @@ export function MessageRenderer({
 
   const followLayout = useCallback(() => {
     const panel = scrollRef.current;
-    if (!panel || !followingRef.current || waitForSendOutput.current || olderAnchorRef.current || scrollMotion.current) return;
+    if (!panel || submitting || !followingRef.current || waitForSendOutput.current || olderAnchorRef.current || scrollMotion.current) return;
     // A user scroll may already have moved before its queued scroll event runs.
     const position = scrollPosition(panel);
     const previous = lastScrollRef.current;
@@ -241,7 +241,7 @@ export function MessageRenderer({
     }
     panel.scrollTo({ top: panel.scrollHeight, behavior: "instant" });
     lastScrollRef.current = scrollPosition(panel);
-  }, []);
+  }, [submitting]);
 
   useLayoutEffect(() => {
     const panel = scrollRef.current;
@@ -332,7 +332,7 @@ export function MessageRenderer({
     // Follow the reader's scroll intent. Growing text changes scrollHeight
     // even when they have stayed at the end of the conversation.
     const panel = scrollRef.current;
-    if (!panel || awaitingFirstHistoryLoad) return;
+    if (!panel || awaitingFirstHistoryLoad || submitting) return;
     const output = latestMessageOutput(messages);
     if (output) output.counts.push(Number(Boolean(imageByMessageId[output.id] || videoByMessageId[output.id])), visibleChanges);
     const previous = previousOutput.current;
@@ -418,7 +418,7 @@ export function MessageRenderer({
         publishUnread();
       }
     }
-  }, [messages, lastReply, visibleChanges, imageByMessageId, videoByMessageId, activeChatId, awaitingFirstHistoryLoad, sentMessage, cancelScrollMotion, followLayout, publishUnread]);
+  }, [messages, lastReply, visibleChanges, imageByMessageId, videoByMessageId, activeChatId, awaitingFirstHistoryLoad, sentMessage, submitting, cancelScrollMotion, followLayout, publishUnread]);
 
   function jumpToLatest(event: MouseEvent<HTMLButtonElement>) {
     const panel = scrollRef.current;

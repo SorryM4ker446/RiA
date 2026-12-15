@@ -30,7 +30,7 @@ function service(script: (push: (chunk: UIMessageChunk) => void, end: () => void
         // Stopping reading ends the request, as it does for the real transport.
         abortSignal?.addEventListener("abort", () => controller.error(new DOMException("Aborted", "AbortError")), { once: true });
       } });
-      if (script(chunk => push(chunk), () => end()) === "refuse") throw new Error("Service unavailable");
+      if (script(chunk => push(chunk), () => end()) === "refuse") throw new Error(JSON.stringify({ error: { code: "VALIDATION_ERROR" } }));
       return stream;
     },
     async reconnectToStream() { reconnects++; return null; },
@@ -63,12 +63,101 @@ test("a sent message leaves the message box, and a refused one comes back unless
   refused.setDraft({ text: "Lost?", attachments: [] });
   const sent = refused.takeDraft();
   assert.equal(await refused.send(userMessage(sent.text), {}), true, "the request failed");
+  assert.deepEqual(texts(refused), []);
   assert.equal(refused.restoreDraft(sent), true);
   assert.equal(refused.getSnapshot().draft.text, "Lost?");
   // Written again meanwhile: what is new stays.
   refused.setDraft({ text: "Newer", attachments: [] });
   assert.equal(refused.restoreDraft(sent), false);
   assert.equal(refused.getSnapshot().draft.text, "Newer");
+});
+
+test("a chat-only retry belongs to the restored draft and expires on edit", () => {
+  const session = new ConversationSession("retry", service(answer("unused")).transport);
+  const original = { text: "Original", attachments: [] };
+  assert.equal(session.recoverDraft("first", original), true);
+  assert.equal(session.restoredMessageId, "first");
+  session.setDraft({ text: "Different", attachments: [] });
+  assert.equal(session.restoredMessageId, undefined);
+  assert.equal(session.recoverDraft("second", original), false);
+  assert.equal(session.restoredMessageId, undefined);
+  assert.equal(session.getSnapshot().draft.text, "Different");
+  assert.equal(session.getSnapshot().queue[0].held, "failed");
+});
+
+test("only a matching receipt confirms a submission, even if the model fails before answering", async () => {
+  const message = userMessage("Keep this");
+  let saved = 0;
+  const transport = service((push, end) => {
+    push({ type: "data-context-status", data: { organizing: true }, transient: true });
+    for (const data of ["unrelated", message.id, message.id]) push({ type: "data-submission-saved", data, transient: true });
+    push({ type: "start", messageId: "empty", messageMetadata: { runId: "failed-run" } });
+    push({ type: "start-step" });
+    push({ type: "error", errorText: "Provider refused the call" });
+    end();
+  }).transport;
+  const session = new ConversationSession("receipt", transport, { history: "ready" });
+  assert.equal(await session.send(message, {}, { onSaved: () => saved++ }), false);
+  assert.equal(saved, 1);
+  assert.deepEqual(texts(session), ["Keep this"]);
+  assert.deepEqual(session.getSnapshot().queue, []);
+});
+
+test("a service stop before the first token leaves no empty reply in the next submission", async () => {
+  const question = userMessage("First");
+  let first = true;
+  const server = service((push, end) => {
+    if (!first) return answer("Done")(push, end);
+    first = false;
+    push({ type: "data-submission-saved", data: question.id, transient: true });
+    push({ type: "start", messageId: "stopped", messageMetadata: { runId: "run" } });
+    push({ type: "abort" });
+    end();
+  });
+  const session = new ConversationSession("service-stop", server.transport, { history: "ready" });
+  await session.send(question, {});
+  assert.deepEqual(texts(session), ["First"]);
+  const next = userMessage("Continue");
+  await session.send(next, {});
+  assert.deepEqual(server.requests[1].map(item => item.id), [question.id, next.id]);
+  assert.deepEqual(texts(session), ["First", "Continue", "Done"]);
+});
+
+for (const saved of [true, false]) test(`a disconnected submission is reconciled by id (saved=${saved})`, async () => {
+  const message = userMessage("Pending");
+  const id = `dropped-${saved}`;
+  let confirmations = 0;
+  const session = new ConversationSession(id, {
+    ...service(answer("unused")).transport,
+    async sendMessages() { throw new TypeError("Failed to fetch"); },
+  }, { history: "ready", isSaved: async (chatId, messageId) => {
+    assert.equal(chatId, id);
+    assert.equal(messageId, message.id);
+    return saved;
+  } });
+  assert.equal(await session.send(message, {}, { onSaved: () => confirmations++ }), !saved);
+  assert.equal(confirmations, Number(saved));
+  assert.deepEqual(texts(session), saved ? ["Pending"] : []);
+  assert.deepEqual(session.getSnapshot().queue, []);
+});
+
+for (const saved of [true, false]) test(`unknown sends survive a reload without auto-resending (saved=${saved})`, async () => {
+  const message = userMessage("Undecided");
+  const id = `unknown-${saved}`;
+  const offline = async (): Promise<never> => { throw new TypeError("Offline"); };
+  const transport = { ...service(answer("unused")).transport, sendMessages: offline };
+  const session = new ConversationSession(id, transport, { history: "ready", isSaved: offline });
+  assert.equal(await session.send(message, {}), false);
+  assert.equal(session.getSnapshot().queue[0]?.held, "unconfirmed");
+  const restored = new ConversationSession(id, transport, {
+    isSaved: async (_, key) => saved && key === message.id,
+    readHistory: async () => ({ data: [stored("before", "user", "Earlier"), ...(saved ? [stored(message.id, "user", "Undecided")] : [])] }),
+  });
+  restored.hydrate();
+  await restored.loadHistory();
+  assert.deepEqual(texts(restored), saved ? ["Earlier", "Undecided"] : ["Earlier"]);
+  assert.equal(restored.getSnapshot().draft.text, saved ? "" : "Undecided");
+  assert.deepEqual(restored.getSnapshot().queue, []);
 });
 
 test("a send the service answered has not failed, however its answer was cut short", async () => {
@@ -296,6 +385,7 @@ test("a stop names the turn it was pressed for, and a late one leaves the next t
   const submitted = session.turnBinding();
   assert.match(submitted.turnId ?? "", /^[a-f0-9-]{36}$/);
   assert.equal(submitted.messageId, question.id);
+  held.turns[0].push({ type: "data-submission-saved", data: question.id, transient: true });
   held.turns[0].push({ type: "start", messageId: "answer-1", messageMetadata: { runId: "run-1" } });
   await settle();
   const pressed = session.turnBinding();
@@ -370,4 +460,33 @@ test("a history read that comes back while an answer is being read leaves the an
   held.turns[0].end();
   await sending;
   assert.deepEqual(texts(session), ["Earlier", "Now", "Half an answer"]);
+});
+
+test("a late submission lookup from an evicted session cannot overwrite the reopened conversation's queue", async () => {
+  const id = "reopened-queue";
+  const message = userMessage("Before eviction");
+  const transport = { ...service(answer("unused")).transport, async sendMessages() { throw new TypeError("Failed to fetch"); } };
+  let started!: () => void, complete!: (saved: boolean) => void;
+  const checking = new Promise<void>(resolve => { started = resolve; });
+  const lookup = new Promise<boolean>(resolve => { complete = resolve; });
+  const old = new ConversationSession(id, transport, { history: "ready", isSaved: () => { started(); return lookup; } });
+  const sending = old.send(message, {});
+  await checking;
+  old.dispose();
+
+  const reopened = new ConversationSession(id, transport, {
+    isSaved: async (_, key) => key === message.id,
+    readHistory: async () => ({ data: [stored(message.id, "user", "Before eviction")] }),
+  });
+  reopened.hydrate();
+  assert.equal(reopened.getSnapshot().queue[0]?.held, "unconfirmed");
+  await reopened.loadHistory();
+  assert.deepEqual(reopened.getSnapshot().queue, []);
+  reopened.setQueue(() => [{ id: "next", text: "After reopening", attachments: [] }]);
+  complete(true);
+  await sending;
+
+  const restored = new ConversationSession(id, transport);
+  restored.hydrate();
+  assert.deepEqual(restored.getSnapshot().queue, reopened.getSnapshot().queue);
 });

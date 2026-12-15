@@ -1,4 +1,5 @@
 import type { UIMessage } from "ai";
+import { z } from "zod";
 import { historicalToolText, historyTextExcerpt } from "./tool-history";
 import { estimateTextTokens } from "@/lib/models/context-budget";
 import type { PersistedStep } from "@/lib/ai/ui-message";
@@ -149,10 +150,14 @@ function withCurrentToolNames(message: UIMessage): UIMessage {
   return { ...message, parts: message.parts.map(part => part.type.startsWith("tool-") ? { ...part, type: `tool-${currentToolId(part.type.slice(5))}` } as UIMessage["parts"][number] : part) };
 }
 
+const displaySteps = z.array(z.object({ calls: z.array(z.string()), text: z.string().optional(), reasoning: z.string().optional() }));
+
 /** A message read back from storage, laid out in the steps it was recorded with. */
 export function withSteps(message: UIMessage, savedSteps?: PersistedStep[]): UIMessage {
-  const steps = savedSteps ?? (message.metadata as { steps?: PersistedStep[] } | undefined)?.steps;
-  if (!steps?.length || (!savedSteps && message.parts.some(part => part.type === "step-start"))) return message;
+  const display = (message.metadata as { steps?: unknown } | undefined)?.steps;
+  if (!savedSteps && (!display || message.parts.some(part => part.type === "step-start"))) return message;
+  const steps: PersistedStep[] | undefined = savedSteps ?? displaySteps.safeParse(display).data;
+  if (!steps?.length) return message;
   const calls = new Map(message.parts.flatMap(part => "toolCallId" in part && typeof part.toolCallId === "string" ? [[part.toolCallId, part] as const] : []));
   const parts = steps.flatMap((step, index): UIMessage["parts"] => [
     ...(index || savedSteps ? [{ type: "step-start" as const }] : []),
@@ -225,7 +230,7 @@ export function buildChatContext(messages: UIMessage[], options: ContextOptions 
   conversation.forEach((message, index) => { if (message.role === "user") latestUserIndex = index; });
   const normalized = conversation.map((message, index): UIMessage => {
     // Preserve the active approval call and its response together for AI SDK conversion.
-    if (approvalResume && index >= latestUserIndex) return message.role === "assistant" ? withSteps(message) : message;
+    if (approvalResume && index === conversation.length - 1) return withSteps(message);
     if (message.role === "user") return message;
     if (options.toolRecords) return historyTurn(message);
     return { id: message.id, role: "assistant", parts: [{ type: "text", text: historicalText(referencedProjectReads(message, options.projectInstructions)) || "(empty response)" }] };

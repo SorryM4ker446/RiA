@@ -46,10 +46,10 @@ export function useComposer(options: Options) {
   const { session, draft, queue, activeChatId, isPending, isConversationReady, modelMode, choice, selectedModel, selectedModelInfo } = options;
   const conversationBusy = options.answeringHere || options.answeringThere;
   const canQueue = Boolean(activeChatId) && isConversationReady && conversationBusy && modelMode === "chat" && !choice.tool && !choice.skills.length
-    && !options.isUploadingAttachments && (draft.text.trim().length > 0 || draft.attachments.length > 0) && queue.length < MAX_QUEUED;
+    && !options.isUploadingAttachments && (draft.text.trim().length > 0 || draft.attachments.length > 0) && session.getSnapshot().queue.length < MAX_QUEUED;
 
   function queueMessage() {
-    if (!canQueue) return;
+    if (!canQueue || session.getSnapshot().draft !== draft) return;
     const taken = session.takeDraft();
     session.setQueue(current => [...current, { ...taken, id: crypto.randomUUID(), text: taken.text.trim(), attachments: [...taken.attachments] }]);
   }
@@ -66,6 +66,7 @@ export function useComposer(options: Options) {
   // changed or removed, and the queue says why instead of seeming stuck.
   const nextQueued = queue[0];
   const queueHeldBy: { key: MessageKey; values?: Record<string, string> } | null = !nextQueued || modelMode !== "chat" ? null
+    : nextQueued.held === "failed" ? { key: "chat.queue.heldFailed" }
     : !selectedModel ? { key: "chat.queue.heldNoModel" }
     : nextQueued.attachments.some((part: UploadableFilePart) => part.mediaType.startsWith("image/")) && !selectedModelInfo?.supportsImageInput
       ? { key: "chat.queue.heldNoImages", values: { modelId: selectedModel.modelId } }

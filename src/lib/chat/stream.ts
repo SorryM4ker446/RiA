@@ -13,6 +13,7 @@ import { prepareToolDefinitions } from "./tool-definitions";
 import { convertToLanguageModelPrompt, standardizePrompt } from "ai/internal";
 import { isContextOverflow } from "@/lib/models/context-overflow";
 import { claimChatApproval, persistChatResponse, type ChatPersistence } from "@/lib/chat/persistence";
+import { backgroundLaunchIds } from "./store";
 import type { ChatRequest } from "@/lib/chat/request";
 import { retainDataOperation } from "@/lib/server/data-operations";
 import { addRunCost, currentProcessStart, finishRun, runStillAllowsStep, runStepCeiling } from "@/lib/agent/runs";
@@ -163,7 +164,15 @@ export async function streamChatResponse(params: Omit<ChatAnswer, "modelMessages
     // The SDK continues consuming after the HTTP reader disconnects. Hold
     // the restore gate until that consumer and message persistence finish.
     const release = retainDataOperation(), reader = stream.getReader();
-    try { for (;;) { const item = await reader.read(); if (item.done) break; writer.write(item.value); } }
+    try {
+      // All paths reach relay only after openChatAnswer has committed the draft.
+      // Earlier context-status events alone say nothing about persistence.
+      const { latestUserMessage, isApprovalResume, body } = params.input;
+      if (latestUserMessage?.id && !isApprovalResume && body.trigger !== "regenerate-message") {
+        writer.write({ type: "data-submission-saved", data: latestUserMessage.id, transient: true });
+      }
+      for (;;) { const item = await reader.read(); if (item.done) break; writer.write(item.value); }
+    }
     finally { reader.releaseLock(); release(); }
   };
   if (!params.settleContext) {
@@ -469,6 +478,9 @@ async function openChatAnswer(params: ChatAnswer) {
    */
   const subagentReports: string[] = [];
   const heldReports: string[] = [];
+  // Exclude reports from the branch being replaced, but leave them pending
+  // until the replacement actually commits.
+  const replacedLaunches = conversation.regenerationSnapshot ? backgroundLaunchIds(conversation.regenerationSnapshot.messages) : [];
   let finalAnswerOnly = false;
   const result = withModelCallSource(params.callSource ?? "chat", () => streamText({
     model,
@@ -497,7 +509,7 @@ async function openChatAnswer(params: ChatAnswer) {
           const result = part.output.value as { id?: string; background?: boolean; status?: string } | null;
           if (result?.id && result.background && result.status !== "running") heldReports.push(result.id);
         }
-        const reports = await pendingSubagentReports(chat.id, heldReports).catch(() => ({ ids: [] as string[], text: "", titles: [] }));
+        const reports = await pendingSubagentReports(chat.id, [...heldReports, ...replacedLaunches]).catch(() => ({ ids: [] as string[], text: "", titles: [] }));
         if (reports.text) { subagentReports.push(reports.text); heldReports.push(...reports.ids); }
       }
       // A reminder about the checklist rides on this step only, after everything else, so the prompt before it stays as it was.

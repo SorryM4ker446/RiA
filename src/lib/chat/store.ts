@@ -327,6 +327,33 @@ export async function releaseUnclaimedToolApproval(chatId: string, message: UIMe
   });
 }
 
+/** Only a background launch receipt links an answer to a pending report.
+ * Neither a shared tool name nor a reused call id identifies that report. */
+export function backgroundLaunchIds(messages: Pick<Message, "role" | "content">[]) {
+  const ids = new Set<string>();
+  for (const message of messages) {
+    if (message.role !== "assistant") continue;
+    for (const tool of decodePersistedAssistantToolMessage(message.content)?.tools ?? []) {
+      if (tool.toolName !== "runSubagent" || tool.state !== "output-available") continue;
+      const output = tool.output as { background?: unknown; id?: unknown } | undefined;
+      if (output?.background === true && typeof output.id === "string") ids.add(output.id);
+    }
+  }
+  return ids;
+}
+
+/** Close delivery in the same transaction as the rewrite, including reports
+ * still running. Keep the underlying report and run available for inspection. */
+export async function retireLaunches(tx: Prisma.TransactionClient, chatId: string, removed: Pick<Message, "role" | "content">[], replacement?: string) {
+  const ids = backgroundLaunchIds(removed);
+  if (!ids.size) return;
+  if (replacement) for (const id of backgroundLaunchIds([{ role: "assistant", content: replacement }])) ids.delete(id);
+  await tx.subagentRun.updateMany({
+    where: { chatId, id: { in: [...ids] }, background: true, delivered: false },
+    data: { delivered: true },
+  });
+}
+
 export async function saveRegeneratedResponse(params: {
   snapshot: Awaited<ReturnType<typeof getRegenerationSnapshot>>;
   userMessageId: string;
@@ -357,6 +384,7 @@ export async function saveRegeneratedResponse(params: {
     const removedIds = current.slice(index + 1).map((message) => message.id);
     await tx.mediaAsset.updateMany({ where: { references: { some: { messageId: { in: removedIds } } } }, data: { lastUsedAt: new Date() } });
     await invalidateChatSummary(tx, snapshot.chatId);
+    await retireLaunches(tx, snapshot.chatId, current.slice(index + 1), prepared.content);
     await tx.message.deleteMany({ where: { id: { in: removedIds } } });
     const message = await tx.message.create({ data: {
       chatId: snapshot.chatId,

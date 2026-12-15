@@ -1,6 +1,6 @@
 import { Chat } from "@ai-sdk/react";
 import { lastAssistantMessageIsCompleteWithApprovalResponses, type ChatTransport, type UIMessage } from "ai";
-import { chatApi } from "@/features/chat/api-client";
+import { chatApi, isSubmissionSaved } from "@/features/chat/api-client";
 import { isApprovalRetained, refusedSubmission } from "@/lib/api-error-message";
 import { clearChatDraft, readChatDraft, writeChatDraft } from "@/features/chat/draft";
 import { mapStoredMessagesToUI, type TurnNotice, type UploadableFilePart } from "@/features/chat/page-utils";
@@ -27,7 +27,7 @@ import type { WorkspaceReference } from "@/lib/project-files/reference-schema";
 export const DRAFT_CHAT = "draft";
 
 /** A message written while its conversation was answering, waiting to be sent. */
-export type QueuedMessage = ComposerDraft & { id: string };
+export type QueuedMessage = ComposerDraft & { id: string; held?: "failed" | "unconfirmed" };
 /** What the message box holds. */
 export type ComposerDraft = { text: string; attachments: UploadableFilePart[]; workspaceReferences?: WorkspaceReference[] };
 /** idle: not read yet; loading: the first read is under way; ready: read; error: could not be read. */
@@ -43,6 +43,8 @@ export type SessionState = {
   organizing: boolean;
   draft: ComposerDraft;
   queue: QueuedMessage[];
+  /** The SDK already appended this message, but the service has not confirmed it. */
+  submitting: string | null;
   images: Record<string, string>;
   videos: Record<string, string>;
 };
@@ -72,6 +74,17 @@ export class HistoryUnavailableError extends Error {
 }
 
 export const isAnswering = (chat: Chat<UIMessage>) => chat.status === "submitted" || chat.status === "streaming";
+
+function emptyAssistant(message: UIMessage) {
+  return message.role === "assistant" && message.parts.every(part =>
+    part.type === "step-start" || ((part.type === "text" || part.type === "reasoning") && !part.text.trim()));
+}
+
+function invalidRequest(error: unknown) {
+  if (!(error instanceof Error)) return false;
+  try { return JSON.parse(error.message)?.error?.code === "VALIDATION_ERROR"; }
+  catch { return false; }
+}
 
 /**
  * The saved history, with every message that says the same as the one shown
@@ -105,17 +118,12 @@ export class ConversationSession {
   private olderInFlight = false;
   private noticeTimer: ReturnType<typeof setTimeout> | undefined;
   private hydrated = false;
+  private disposed = false;
   /** Typed in this visit (not only read back from storage): it moves with the user when the conversation is created. */
   private typedHere = false;
-  /** Sends whose request failed, by the user message they carried. */
-  private readonly failedSends = new Set<string>();
-  /**
-   * Sends the service answered, by the user message they carried. The service
-   * keeps a message before it answers, so a send it answered is in the
-   * conversation even if its answer is cut short later (stopped, or the page
-   * reloaded): that is not a send to write again.
-   */
-  private readonly acceptedSends = new Set<string>();
+  private restoredId?: string;
+  private readonly isSaved: typeof isSubmissionSaved;
+  private submission?: { id: string; confirm: () => void; refused: boolean };
   private readonly historyWaiters: { resolve: () => void; reject: (error: Error) => void }[] = [];
   /** This window reads the turn under way: its own, or one it attached to. */
   private following = false;
@@ -131,15 +139,15 @@ export class ConversationSession {
   private turnId: string | null = null;
   private readSequence = 0;
 
-  constructor(id: string, transport: ChatTransport<UIMessage>, options: { history?: HistoryState; readHistory?: HistorySource } = {}) {
+  constructor(id: string, transport: ChatTransport<UIMessage>, options: { history?: HistoryState; readHistory?: HistorySource; isSaved?: typeof isSubmissionSaved } = {}) {
     this.id = id;
     this.readHistory = options.readHistory ?? ((chatId, cursor) => chatApi.listMessages(chatId, cursor));
+    this.isSaved = options.isSaved ?? isSubmissionSaved;
     this.state = {
       history: options.history ?? (id === DRAFT_CHAT ? "ready" : "idle"),
       olderCursor: null, loadingOlder: false, notice: null, organizing: false,
-      draft: EMPTY_DRAFT, queue: [], images: {}, videos: {},
+      draft: EMPTY_DRAFT, queue: [], submitting: null, images: {}, videos: {},
     };
-    const accepted = this.acceptedSends;
     const reading = (messageId: string | null, turnId: string | null) => {
       this.requestMessageId = messageId;
       this.turnId = turnId;
@@ -148,15 +156,22 @@ export class ConversationSession {
     this.chat = new Chat<UIMessage>({
       id,
       transport: {
-        async sendMessages(request) {
+        sendMessages: async request => {
           const sent = request.messages.at(-1);
           const turnId = crypto.randomUUID();
           reading(sent?.id ?? null, turnId);
           const headers = new Headers(request.headers);
           headers.set("x-ria-turn-id", turnId);
-          const stream = await transport.sendMessages({ ...request, headers });
-          if (request.trigger === "submit-message" && sent?.role === "user") accepted.add(sent.id);
-          return stream;
+          if (sent?.role === "user" && sent.id === this.submission?.id) {
+            headers.set("x-ria-submission", `${this.id}.${sent.id}`);
+          }
+          try { return await transport.sendMessages({ ...request, headers }); }
+          catch (error) {
+            // Only an entry-point validation error establishes refusal without
+            // an id. A stream error with the same code can come after a write.
+            if (this.submission && sent?.id === this.submission.id && invalidRequest(error)) this.submission.refused = true;
+            throw error;
+          }
         },
         reconnectToStream: request => { reading(null, null); return transport.reconnectToStream(request); },
       },
@@ -165,16 +180,24 @@ export class ConversationSession {
         if (isApprovalRetained(error.message)) void this.loadHistory({ quiet: true });
       },
       onData: part => {
+        if (part.type === "data-submission-saved" && this.submission && part.data === this.submission.id) this.submission.confirm();
         if (part.type === "data-turn-identity" && typeof part.data === "string") this.turnId = part.data;
         if (part.type === "data-turn-status") this.noteNotice(part.data as TurnNotice | { state: "running" });
         if (part.type === "data-context-status") this.set({ organizing: (part.data as { organizing: boolean }).organizing });
       },
-      onFinish: ({ messages, isError }) => {
+      onFinish: ({ messages, message }) => {
         this.noteNotice({ state: "running" });
         this.set({ organizing: false });
-        if (!isError) return;
-        const latestUser = [...messages].reverse().find(message => message.role === "user");
-        if (latestUser) this.failedSends.add(latestUser.id);
+        const last = messages.at(-1);
+        if (!last || last.id !== message.id || last.role !== "assistant") return;
+        if (!emptyAssistant(last)) {
+          // Older services sent the answer without a separate receipt.
+          if (this.submission && messages.at(-2)?.id === this.submission.id) this.submission.confirm();
+          return;
+        }
+        // A server-side stop can end the stream normally without setting the
+        // SDK's local abort flag. Never carry an empty shell into the next turn.
+        this.chat.messages = messages.slice(0, -1);
       },
     });
   }
@@ -201,7 +224,10 @@ export class ConversationSession {
     if (this.hydrated || typeof window === "undefined") return;
     this.hydrated = true;
     const stored = readChatDraft(this.storageId);
-    const queue = this.id === DRAFT_CHAT ? [] : readQueues()[this.id] ?? [];
+    const storedQueue = this.id === DRAFT_CHAT ? [] : readQueues()[this.id];
+    const queue = this.state.queue.length ? this.state.queue : Array.isArray(storedQueue) ? storedQueue.filter(item =>
+      typeof item?.id === "string" && typeof item.text === "string" && Array.isArray(item.attachments)
+      && (item.held === undefined || item.held === "failed" || item.held === "unconfirmed")) : [];
     // Something written before this ran (a draft moved in) is newer than what was stored.
     const draft = this.hasDraft ? this.state.draft : stored ? { text: stored.text, attachments: stored.attachments, workspaceReferences: stored.workspaceReferences } : EMPTY_DRAFT;
     this.set({ draft, queue });
@@ -216,12 +242,14 @@ export class ConversationSession {
 
   get hasDraft() { return this.state.draft.text.length > 0 || this.state.draft.attachments.length > 0; }
   get draftTypedHere() { return this.typedHere; }
+  get restoredMessageId() { return this.restoredId; }
 
   /** What the user writes (or attaches); kept in this browser like any draft. */
-  setDraft(change: ComposerDraft | ((current: ComposerDraft) => ComposerDraft), options: { typed?: boolean } = {}) {
+  setDraft(change: ComposerDraft | ((current: ComposerDraft) => ComposerDraft), options: { typed?: boolean; restoredId?: string } = {}) {
     const draft = typeof change === "function" ? change(this.state.draft) : change;
     if (draft.text === this.state.draft.text && draft.attachments === this.state.draft.attachments && draft.workspaceReferences === this.state.draft.workspaceReferences) return;
     if (options.typed !== false) this.typedHere = true;
+    this.restoredId = options.restoredId;
     this.set({ draft });
     if (draft.text || draft.attachments.length) writeChatDraft(this.storageId, draft);
     else clearChatDraft(this.storageId);
@@ -236,9 +264,9 @@ export class ConversationSession {
   }
 
   /** A send that did not reach the service: what it said goes back, unless something new was written meanwhile. */
-  restoreDraft(draft: ComposerDraft) {
+  restoreDraft(draft: ComposerDraft, restoredId?: string) {
     if (this.hasDraft) return false;
-    this.setDraft(draft, { typed: false });
+    this.setDraft(draft, { typed: false, restoredId });
     return true;
   }
 
@@ -249,6 +277,13 @@ export class ConversationSession {
     if (queue === this.state.queue) return;
     this.set({ queue });
     if (this.id !== DRAFT_CHAT) writeQueue(this.id, queue);
+  }
+
+  /** A newer draft keeps the input. A refused message stays editable, never auto-sent. */
+  recoverDraft(id: string, draft: ComposerDraft) {
+    if (this.restoreDraft(draft, id)) return true;
+    this.setQueue(queue => [{ ...draft, id, held: "failed" }, ...queue]);
+    return false;
   }
 
   // --- notices --------------------------------------------------------------------------------
@@ -274,16 +309,32 @@ export class ConversationSession {
   async loadHistory(options: { quiet?: boolean } = {}): Promise<{ error?: unknown }> {
     if (this.id === DRAFT_CHAT) return {};
     const request = ++this.historyRequest;
-    const before = this.chat.messages;
+    let before = this.chat.messages;
     this.olderInFlight = false;
     this.set({ olderCursor: null, loadingOlder: false, ...(options.quiet ? {} : { history: "loading" as const }) });
     try {
+      const unresolved = this.state.queue.find(item => item.held === "unconfirmed" && item.id !== this.state.submitting);
+      if (unresolved) {
+        const saved = await this.isSaved(this.id, unresolved.id);
+        if (request !== this.historyRequest) return {};
+        if (this.state.queue.includes(unresolved)) {
+          this.setQueue(queue => queue.filter(item => item !== unresolved));
+          if (!saved) {
+            if (this.chat.messages === before && before.some(item => item.id === unresolved.id)) {
+              this.chat.messages = before.filter(item => item.id !== unresolved.id);
+              before = this.chat.messages;
+            }
+            const { text, attachments, workspaceReferences } = unresolved;
+            this.recoverDraft(unresolved.id, { text, attachments, workspaceReferences });
+          }
+        }
+      }
       const payload = await this.readHistory(this.id);
       if (request !== this.historyRequest) return {};
       const mapped = mapStoredMessagesToUI((payload.data ?? []) as Parameters<typeof mapStoredMessagesToUI>[0]);
       // A read that comes back after something happened here (an answer started, or one ended) is
       // older than what is shown: it never replaces it; the next read adds what is new.
-      const unchangedHere = this.chat.messages === before && !isAnswering(this.chat);
+      const unchangedHere = this.chat.messages === before && !isAnswering(this.chat) && !this.state.submitting;
       if (!options.quiet) { if (unchangedHere) this.chat.messages = mapped.uiMessages; }
       else if (unchangedHere) {
         const merged = keepUnchanged(before, mapped.uiMessages);
@@ -333,7 +384,7 @@ export class ConversationSession {
   }
 
   private async readNewTurns(forReconnect: boolean): Promise<string | undefined> {
-    const canRead = () => this.state.history === "ready" && !isAnswering(this.chat) && (!this.reconnecting || forReconnect);
+    const canRead = () => this.state.history === "ready" && !isAnswering(this.chat) && !this.state.submitting && (!this.reconnecting || forReconnect);
     if (!canRead()) return;
     const before = this.chat.messages;
     const payload = await this.readHistory(this.id).catch(() => null);
@@ -393,25 +444,55 @@ export class ConversationSession {
 
   // --- sending and following ------------------------------------------------------------------
 
-  /**
-   * Sends a message once the history shown is the saved one. Resolves to whether
-   * the send failed: the service refused it, or it never got there. A send the
-   * service answered has not failed, however its answer ended (stopped, cut off
-   * by a reload, an error part way): the message is in the conversation. Rejects
-   * when the history cannot be read.
-   */
-  async send(message: UIMessage, options: Parameters<Chat<UIMessage>["sendMessage"]>[1], hooks: { onStarted?: () => void } = {}): Promise<boolean> {
+  /** Only a confirmed refusal returns true and permits the caller to restore the draft. */
+  async send(message: UIMessage, options: Parameters<Chat<UIMessage>["sendMessage"]>[1], hooks: {
+    onStarted?: () => void; onSaved?: () => void; draft?: ComposerDraft;
+  } = {}): Promise<boolean> {
     await this.historyReady();
+    if (this.disposed || this.submission || this.state.queue.some(item => item.held === "unconfirmed")) throw new HistoryUnavailableError();
     this.following = true;
-    hooks.onStarted?.();
-    await this.chat.sendMessage(message, options);
-    // Context preparation may have already opened a status stream before
-    // refusing the draft. Only discard the optimistic copy named by the server.
-    const refused = refusedSubmission(this.chat.error?.message)?.id === message.id;
-    const failed = this.failedSends.delete(message.id) && (!this.acceptedSends.has(message.id) || refused);
-    if (refused) this.chat.messages = this.chat.messages.filter(item => item.id !== message.id);
-    this.acceptedSends.delete(message.id);
-    return failed;
+    const id = message.id;
+    let saved = false;
+    // Persist the in-flight draft alongside the queue. A reload before the
+    // receipt arrives checks this id, and never sends the entry automatically.
+    const draft = hooks.draft ?? { text: message.parts.map(part => part.type === "text" ? part.text : "").join(""), attachments: [] };
+    const pending: QueuedMessage = { ...draft, id, held: "unconfirmed" };
+    const release = () => this.setQueue(queue => queue.filter(item => item !== pending));
+    const confirm = () => {
+      if (saved || this.disposed) return;
+      saved = true;
+      hooks.onSaved?.();
+      release();
+      this.set({ submitting: null });
+    };
+    this.submission = { id, confirm, refused: false };
+    this.set({ submitting: id });
+    this.setQueue(queue => [pending, ...queue]);
+    try {
+      hooks.onStarted?.();
+      const sending = this.chat.sendMessage(message, options);
+      const optimistic = this.chat.lastMessage;
+      await sending;
+      if (saved || this.disposed) return false;
+      if (!this.submission.refused && refusedSubmission(this.chat.error?.message)?.id !== id) {
+        // A status stream may open before the transaction commits. A dropped
+        // connection, stop or server error alone says nothing about that write.
+        let found: boolean;
+        try { found = await this.isSaved(this.id, id); }
+        catch {
+          // Leave it held until the next history read can resolve it.
+          return false;
+        }
+        if (this.disposed) return false;
+        if (found) { confirm(); return false; }
+      }
+      if (optimistic?.id === id) this.chat.messages = this.chat.messages.filter(item => item !== optimistic);
+      release();
+      return true;
+    } finally {
+      this.submission = undefined;
+      this.set({ submitting: null });
+    }
   }
 
   /**
@@ -421,6 +502,7 @@ export class ConversationSession {
    * it ended while the service is still said to be answering.
    */
   follow(answering: boolean) {
+    if (this.state.submitting) return;
     if (isAnswering(this.chat)) { this.following = true; return; }
     if (!answering) { this.following = false; return; }
     if (this.state.history !== "ready" || this.following || this.reconnecting) return;
@@ -466,6 +548,10 @@ export class ConversationSession {
 
   /** Stops reading here (the service goes on with the answer) and lets go of timers. */
   dispose() {
+    // A reopened session owns the persisted queue and any outstanding receipt.
+    // The evicted reader must never write its older queue back over it.
+    this.disposed = true;
+    this.historyRequest++;
     clearTimeout(this.noticeTimer);
     if (isAnswering(this.chat)) void this.chat.stop();
     for (const waiter of this.historyWaiters.splice(0)) waiter.reject(new HistoryUnavailableError());

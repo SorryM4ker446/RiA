@@ -122,11 +122,28 @@ export const test = base.extend<{ real: RealModel }>({
   real: async ({ page }, runTest, info) => {
     const { provider, modelId, imageModelId, key, maxUsd } = settings();
     test.skip(spent.usd >= maxUsd, `The run has spent $${spent.usd.toFixed(4)}, at or over its $${maxUsd} cap.`);
+    if (provider === "openrouter") {
+      const status = await fetch("https://openrouter.ai/api/v1/key", {
+        headers: { Authorization: `Bearer ${key}` }, redirect: "error", signal: AbortSignal.timeout(12_000),
+      });
+      expect(status.status, "OpenRouter key status before model calls").toBe(200);
+      const { data } = await status.json();
+      if (typeof data.limit_remaining === "number") {
+        expect(data.limit_remaining, "OpenRouter key has remaining quota").toBeGreaterThan(0);
+      }
+    }
     const service = await startService(provider, key);
     try {
       await openWorkspace(page, service.origin);
       const model = { providerId: provider, modelId };
-      expect((await browserApi(page, `${service.origin}/api/models/catalog`, "POST", { providerId: provider, mode: "chat" })).status, "the provider's catalog could be read with this key").toBe(200);
+      const catalog = await browserApi(page, `${service.origin}/api/models/catalog`, "POST", { providerId: provider, mode: "chat" });
+      expect(catalog.status, "the catalog request reached the isolated service").toBe(200);
+      // The catalog endpoint also returns 200 for an empty or stale fallback.
+      // Report the refresh failure before an add would obscure it with a 404.
+      const listing = catalog.body.catalogs[provider].chat;
+      expect(listing.failure, `${provider} chat catalog refresh`).toBeNull();
+      expect(listing.models.some((row: { modelId: string }) => row.modelId === modelId),
+        `${modelId} is listed in the ${provider} chat catalog`).toBe(true);
       const registered = await browserApi(page, `${service.origin}/api/models/library`, "POST", { action: "add", model });
       expect(registered.status, `${modelId} is offered by ${provider}`).toBe(200);
       const preferences = (await browserApi(page, `${service.origin}/api/models`)).body.data;

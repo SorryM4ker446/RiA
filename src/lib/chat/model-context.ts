@@ -1,4 +1,5 @@
 import { buildChatContext, withSteps } from "@/lib/chat/context";
+import { historyPart } from "./history-validation";
 import { decodePersistedAssistantToolMessage } from "@/lib/ai/ui-message";
 import { withoutReasoningReplay } from "@/lib/models/reasoning-replay";
 import { terminalInputSchema } from "@/lib/terminal/schema";
@@ -97,7 +98,7 @@ const fromOn = (row: StoredPosition) => ({ OR: [{ createdAt: { gt: row.createdAt
  * the new message too, so the model answers the conversation as it is rather
  * than as the page last saw it.
  */
-async function storedConversation(chatId: string | undefined, messages: UIMessage[], options: { fillNewer: boolean; approvalResume: boolean }): Promise<{ messages: UIMessage[]; anchor: string[] }> {
+async function storedConversation(chatId: string | undefined, messages: UIMessage[], options: { fillNewer: boolean; approvalResume: boolean; recovered: ReadonlySet<string> }): Promise<{ messages: UIMessage[]; anchor: string[] }> {
   const restore = (message: UIMessage, content?: string) => {
     if (message.role !== "assistant") return message;
     // UI history carries decisions and display text. Only stored data can supply native replay blocks.
@@ -138,12 +139,22 @@ async function storedConversation(chatId: string | undefined, messages: UIMessag
     storedAssistant.set(row.id, row.content);
     if (row.clientMessageId) storedAssistant.set(row.clientMessageId, row.content);
   }
-  const fromStore = (message: UIMessage) => restore(message, storedAssistant.get(message.id));
+  const fromStore = (message: UIMessage) => {
+    const restored = restore(message, storedAssistant.get(message.id));
+    if (restored.role !== "assistant") return restored;
+    return { ...restored, parts: restored.parts.map(part => historyPart(part)) as UIMessage["parts"] };
+  };
   const approvalRow = options.approvalResume && latest ? storedSent.find(row => row.role === "assistant" && (row.id === latest.id || row.clientMessageId === latest.id)) : undefined;
   const restored = messages.map(message => {
-    if (!approvalRow || message !== latest) return fromStore(message);
+    if (!approvalRow || message !== latest) {
+      if (options.recovered.has(message.id)) {
+        const row = storedSent.find(row => row.role === "assistant" && (row.id === message.id || row.clientMessageId === message.id));
+        if (row) return fromStore({ ...mapStoredMessagesToUI([row]).uiMessages[0], id: message.id });
+      }
+      return restore(message, storedAssistant.get(message.id));
+    }
     const [storedReply] = mapStoredMessagesToUI([approvalRow]).uiMessages;
-    if (!storedReply) return fromStore(message);
+    if (!storedReply) return restore(message);
     const decisions = message.parts.filter(part => "toolCallId" in part && "state" in part && part.state === "approval-responded");
     const parts = storedReply.parts.map(part => {
       if (!("toolCallId" in part)) return part;
@@ -300,6 +311,7 @@ export async function prepareModelContext(input: ChatRequest, signal?: AbortSign
   currentWorkspaceText?: () => Promise<string>) {
   const { model } = input;
   const stored = await storedConversation(input.requestedChatId, input.messages, {
+    recovered: input.recovered,
     fillNewer: input.body.trigger !== "regenerate-message" && !input.isApprovalResume, approvalResume: input.isApprovalResume,
   });
   const { anchor } = stored;
@@ -315,7 +327,11 @@ export async function prepareModelContext(input: ChatRequest, signal?: AbortSign
     const user = effectiveMessages.filter(message => message.role === "user").at(-1);
     if (user) requestContexts.set(user.id, refreshWorkspace(requestContexts.get(user.id) ?? [], await currentWorkspaceText()));
   }
-  const context = buildChatContext(effectiveMessages, {
+  // Keep the full stored reply for persistence. Only the active decisions
+  // need to pass through verbatim alongside older, completed calls.
+  const replay = approvalMessage ? effectiveMessages.map((message, i) => i !== effectiveMessages.length - 1 ? message
+    : { ...message, parts: message.parts.map(part => historyPart(part, true)) as UIMessage["parts"] }) : effectiveMessages;
+  const context = buildChatContext(replay, {
     ...await conversationWindow(model, input.modelRef, messages),
     maxMessages: effectiveMessages.length,
     projectInstructions,

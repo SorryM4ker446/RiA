@@ -548,6 +548,54 @@ test("a message sent while a new conversation is still being created goes into i
   expect(chats[0].title).toBe("新会话里的第一句话");
 });
 
+test("interrupted tool history allows follow-ups after page changes and a server restart", { tag: "@integration" }, async ({ page, app }) => {
+  await register(page, app.origin);
+  await configureOfflineModels(page, { chat: "anthropic/claude-opus-4.6" });
+  const id = await create(page, "中断后的会话");
+  const { DatabaseSync } = await import("node:sqlite");
+  const file = (app.readRows("PRAGMA database_list") as { file: string }[])[0].file;
+  const writer = new DatabaseSync(file);
+  const interrupted = "__ASSISTANT_TOOL_MESSAGE__:" + JSON.stringify({
+    type: "assistant-tool-message", text: "已完成第一步。", tools: [
+      { toolName: "readProjectFile", toolCallId: "call|1:read.0", state: "input-available", input: {} },
+      { toolName: "retiredTool", toolCallId: "call-2", state: "output-error", errorText: "Unknown tool" },
+    ],
+  });
+  try {
+    writer.exec("PRAGMA busy_timeout=5000");
+    const insert = writer.prepare("INSERT INTO messages (id, chatId, role, content, status, createdAt) VALUES (?, ?, ?, ?, ?, ?)");
+    const now = Date.now();
+    insert.run("earlier", id, "user", "查看进度", "success", now - 2);
+    insert.run("interrupted", id, "assistant", interrupted, "error", now - 1);
+  } finally { writer.close(); }
+  const url = `${app.origin}/chat?conversationId=${id}`;
+  const transcript = page.getByTestId("message-list");
+  const send = page.getByRole("button", { name: "发送", exact: true });
+  const ask = async (text: string) => {
+    await page.getByPlaceholder(/输入你的问题/).fill(text);
+    const posted = page.waitForRequest(request => request.method() === "POST" && new URL(request.url()).pathname === "/api/chat");
+    await send.click();
+    const messageId = (await posted).postDataJSON().messages.at(-1).id;
+    await expect(transcript.getByText(`离线回答：${text}`, { exact: true })).toBeVisible();
+    await expect(send).toBeVisible();
+    expect(app.readRows("SELECT role FROM messages WHERE chatId = ? AND clientMessageId = ?", id, messageId)).toEqual([{ role: "user" }]);
+  };
+  await page.goto(url);
+  await expect(transcript).toContainText("已完成第一步。");
+  await ask("继续确认");
+  await manage(page, app.origin);
+  await page.goto(url);
+  await expect(transcript.getByText("继续确认", { exact: true })).toHaveCount(1);
+  await ask("切页后确认");
+  await page.goto("about:blank");
+  await app.restart();
+  await page.goto(url);
+  await expect(transcript.getByText("切页后确认", { exact: true })).toHaveCount(1);
+  await ask("重启后确认");
+  expect(app.readRows("SELECT content FROM messages WHERE id = ?", "interrupted")).toEqual([{ content: interrupted }]);
+  expect(app.readRows("SELECT id FROM agent_steps WHERE toolName IN ('readProjectFile', 'retiredTool')")).toEqual([]);
+});
+
 test("a conversation is named after its first request, not its greeting; the top bar and the list agree, a reload keeps it, a name given meanwhile wins, and a failure keeps the first message", async ({ page, app }) => {
   await register(page, app.origin);
   await configureOfflineModels(page, { chat: "anthropic/claude-opus-4.6" });
