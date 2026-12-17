@@ -2,6 +2,7 @@
 
 These rules apply to all Codex work in this repository.
 
+- RiA ships as an Electron desktop application. Use the desktop runtime as the baseline for design, implementation, and acceptance. Verify Electron-specific behavior in the desktop app and use browser development and tests to check shared behavior. Scope browser-specific logic to supported use cases.
 - Continue work on the `codex` branch by default. Do not create or switch to another branch unless the user explicitly approves it.
 - Do not run `git commit`, `git push`, create or merge a pull request, or otherwise publish changes. The user performs all of these operations manually.
 - After completing the requested changes, run the relevant validation, summarize the changes and results, and stop for user acceptance.
