@@ -1,16 +1,18 @@
 import assert from "node:assert/strict";
 import { randomUUID } from "node:crypto";
+import { mkdir, mkdtemp, writeFile } from "node:fs/promises";
+import { dirname, join } from "node:path";
 import { after, beforeEach, test } from "node:test";
 import type { TestContext } from "node:test";
 import type { LanguageModelV3StreamPart, LanguageModelV3TextPart } from "@ai-sdk/provider";
 import type { UIMessage } from "ai";
-import { readUIMessageStream, type UIMessageChunk } from "ai";
+import { DefaultChatTransport, readUIMessageStream, type UIMessageChunk } from "ai";
 import type { StoredMessage } from "@/features/chat/page-utils";
 import { NextRequest } from "next/server";
 import { createTestDatabase } from "../helpers/database";
 import { localAccessCookie } from "../helpers/local-access";
 import { languageModel, providerState } from "../helpers/model-provider";
-import { seedTestModelPreferences } from "../helpers/model-library";
+import { CHAT_MODEL_REF, seedTestModelPreferences } from "../helpers/model-library";
 import { wireText } from "../helpers/wire-text";
 
 // A prompt message body is either plain text or a list of parts; the
@@ -25,14 +27,17 @@ const { saveChatMessage } = await import("@/lib/chat/store");
 const { readChatRequest } = await import("@/lib/chat/request");
 const { prepareChatPersistence, persistChatResponse } = await import("@/lib/chat/persistence");
 const chat = await import("@/app/api/chat/route");
-const { stopTurn, isTurnLive } = await import("@/lib/chat/live-turns");
+const { stopTurn, isTurnLive, onTurnEvent } = await import("@/lib/chat/live-turns");
+const { ConversationSession } = await import("@/features/chat/conversation-session");
 const { indexDocument, deleteDocument } = await import("@/lib/documents/store");
-const { decodePersistedAssistantToolMessage, encodePersistedAssistantToolMessage } = await import("@/lib/ai/ui-message");
+const { decodePersistedAssistantToolMessage, decodePersistedUserMessage, encodePersistedAssistantToolMessage, encodePersistedUserMessage } = await import("@/lib/ai/ui-message");
+const { createGrant, revokeGrant } = await import("@/lib/local-files/grants");
 const { mapStoredMessagesToUI } = await import("@/features/chat/page-utils");
 const { getDocumentSources } = await import("@/features/chat/message-presentation");
 const { exclusiveDataOperation } = await import("@/lib/server/data-operations");
 let cookie;
 beforeEach(async (t: TestContext) => {
+  globalThis.__riaRateLimitStore?.clear();
   t.mock.method(console, "info", () => {});
   t.mock.method(console, "error", () => {});
   t.mock.method(console, "warn", () => {});
@@ -73,11 +78,43 @@ for (const status of [402, 429]) test(`a first-step ${status} keeps the submitte
   assert.equal(await db.agentRun.count({ where: { chatId, status: "failed" } }), 1);
   const rows = await db.message.findMany({ where: { chatId } });
   assert.deepEqual(rows.map(row => [row.role, row.clientMessageId]), [["user", "first"]]);
+  const attempts = failure.mock.callCount();
+  const replay = await chat.POST(request({ chatId, messages: [message] }));
+  const replayWire = await wireText(replay);
+  assert.match(replayWire, /"type":"data-submission-saved","data":"first"/);
+  assert.doesNotMatch(replayWire, /"type":"error"/);
+  assert.equal(failure.mock.callCount(), attempts, "replaying the receipt does not repeat the failed model call");
+  assert.equal(await db.agentRun.count({ where: { chatId } }), 1);
+  assert.equal(await db.message.count({ where: { chatId, role: "assistant" } }), 0);
   failure.mock.restore();
   const next = await chat.POST(request({ chatId, messages: [...mapStoredMessagesToUI(rows).uiMessages, ui("next", "user", "Continue")] }));
   assert.match(await wireText(next), /Generated answer/);
   assert.equal(await db.message.count({ where: { chatId, role: "user" } }), 2);
   assert.equal(await db.message.count({ where: { chatId, role: "assistant" } }), 1);
+});
+
+test("replaying a completed submission does not open another turn or generate another reply", async t => {
+  const stream = t.mock.method(languageModel, "doStream");
+  const { id: chatId } = await db.chat.create({ data: { title: "Retry completed turn", titleSource: "manual" } });
+  const payload = { chatId, messages: [ui("already-saved", "user", "Write a summary")] };
+  let started = 0;
+  const unsubscribe = onTurnEvent(event => {
+    if (event.chatId === chatId && event.type === "turn-started") started++;
+  });
+  try {
+    const first = await chat.POST(request(payload));
+    assert.match(await wireText(first), /Generated answer/);
+    const replay = await chat.POST(request(payload));
+    assert.equal(replay.status, 200);
+    const wire = await wireText(replay);
+    assert.match(wire, /"type":"data-submission-saved","data":"already-saved"/);
+    assert.doesNotMatch(wire, /"type":"text-delta"/);
+    assert.equal(started, 1);
+    assert.equal(stream.mock.callCount(), 1);
+    assert.equal(await db.agentRun.count({ where: { chatId } }), 1);
+    assert.equal(await db.message.count({ where: { chatId, role: "user" } }), 1);
+    assert.equal(await db.message.count({ where: { chatId, role: "assistant" } }), 1);
+  } finally { unsubscribe(); }
 });
 
 test("a submission receipt requires the same user and content for a reused message id", async () => {
@@ -95,6 +132,158 @@ test("a submission receipt requires the same user and content for a reused messa
   const users = await db.message.findMany({ where: { chatId, role: "user" }, select: { clientMessageId: true, content: true } });
   assert.deepEqual(users, [{ clientMessageId: "user", content: "Original" }]);
 });
+
+test("a saved receipt can be replayed while its original answer is streaming", async () => {
+  const { id: chatId } = await db.chat.create({ data: { title: "Retry a live turn", titleSource: "manual" } });
+  const payload = { chatId, messages: [ui("live-retry", "user", "Original question")] };
+  let release!: () => void;
+  providerState.streamGate = new Promise<void>(resolve => { release = resolve; });
+  const original = await chat.POST(request(payload));
+  const reader = original.body!.getReader();
+  const decoder = new TextDecoder();
+  let wire = "";
+  try {
+    while (!wire.includes('"data":"live-retry"')) {
+      const chunk = await reader.read();
+      assert.equal(chunk.done, false, "the original turn must emit a write receipt");
+      wire += decoder.decode(chunk.value, { stream: true });
+    }
+    assert.equal(isTurnLive(chatId), true);
+    const replay = await chat.POST(request(payload));
+    assert.equal(replay.status, 200);
+    const receipt = await wireText(replay);
+    assert.match(receipt, /"type":"data-submission-saved","data":"live-retry"/);
+    assert.doesNotMatch(receipt, /"type":"text-delta"/);
+    assert.equal((await chat.POST(request({ chatId, messages: [ui("fresh", "user", "Another question")] }))).status, 409);
+    assert.equal(isTurnLive(chatId), true);
+  } finally {
+    release();
+    while (!(await reader.read()).done) { /* Drain the original turn before checking persistence. */ }
+    reader.releaseLock();
+  }
+  assert.equal(await db.agentRun.count({ where: { chatId } }), 1);
+  assert.equal(await db.message.count({ where: { chatId, role: "user" } }), 1);
+  assert.equal(await db.message.count({ where: { chatId, role: "assistant" } }), 1);
+});
+
+test("saved submissions replay receipts after their model or workspace reference becomes unavailable", async t => {
+  const stream = t.mock.method(languageModel, "doStream");
+  const chatId = (await db.chat.create({ data: { title: "Receipt after settings change", titleSource: "manual" } })).id;
+  const payload = { chatId, model: CHAT_MODEL_REF, messages: [ui("original", "user", "Write a summary")] };
+  assert.match(await wireText(await chat.POST(request(payload))), /Generated answer/);
+
+  // Persisted workspace references carry a resolved version. The browser may
+  // have submitted its reference without that version before the grant expired.
+  const reference = { path: "notes.md", kind: "file" as const, grantId: "old-grant", revision: "2026-01-01T00:00:00.000Z" };
+  const text = 'Read @"notes.md"';
+  await saveChatMessage({ chatId, role: "user", clientMessageId: "with-reference", content: encodePersistedUserMessage({
+    type: "user-message", text, files: [], workspaceReferences: [{ ...reference, version: "saved-version" }],
+  }) });
+  const withReference = { chatId, model: CHAT_MODEL_REF, messages: [{
+    ...ui("with-reference", "user", text), metadata: { workspaceReferences: [reference] },
+  }] };
+  const settings = await seedTestModelPreferences(db);
+  await db.workspacePreference.update({ where: { id: "local" }, data: {
+    settings: { ...settings, library: settings.library.filter(row => row.modelId !== CHAT_MODEL_REF.modelId) },
+  } });
+  for (const [body, id] of [[payload, "original"], [withReference, "with-reference"]] as const) {
+    const replay = await chat.POST(request(body));
+    assert.equal(replay.status, 200);
+    const wire = await wireText(replay);
+    assert.match(wire, new RegExp(`"type":"data-submission-saved","data":"${id}"`));
+    assert.doesNotMatch(wire, /"type":"text-delta"/);
+  }
+  const wrongVersion = { ...withReference, messages: [{
+    ...withReference.messages[0], metadata: { workspaceReferences: [{ ...reference, version: "different-version" }] },
+  }] };
+  assert.equal((await chat.POST(request(wrongVersion))).status, 409);
+  const fresh = { ...payload, messages: [ui("fresh", "user", "Write a summary")] };
+  assert.equal((await chat.POST(request(fresh))).status, 503);
+  assert.equal(stream.mock.callCount(), 1);
+  assert.equal(await db.agentRun.count({ where: { chatId } }), 1);
+});
+
+test("a saved workspace reference keeps the typed path and replays after its grant is revoked", async t => {
+  const stream = t.mock.method(languageModel, "doStream");
+  const folder = await mkdtemp(join(dirname(process.env.MEDIA_DIRECTORY!), "receipt-"));
+  await mkdir(join(folder, "project"));
+  await writeFile(join(folder, "project", "notes.md"), "Original workspace evidence");
+  const grant = await createGrant({ path: folder });
+  const { id: chatId } = await db.chat.create({ data: { title: "Path alias", titleSource: "manual", workspaceGrantId: grant.id } });
+  const reference = { path: "project\\notes.md", kind: "file", grantId: grant.id, revision: grant.updatedAt };
+  const payload = { chatId, messages: [{ ...ui("workspace-reference", "user", `Read @${JSON.stringify(reference.path)}`),
+    metadata: { workspaceReferences: [reference] } }] };
+
+  assert.match(await wireText(await chat.POST(request(payload))), /Generated answer/);
+  assert.match(JSON.stringify(stream.mock.calls[0].arguments[0].prompt), /Original workspace evidence/);
+  const row = await db.message.findFirstOrThrow({ where: { chatId, role: "user" } });
+  const stored = decodePersistedUserMessage(row.content)?.workspaceReferences?.[0];
+  assert.equal(stored?.path, reference.path);
+  assert.ok(stored?.version);
+  await revokeGrant(grant.id);
+  const retry = await chat.POST(request(payload));
+  assert.equal(retry.status, 200);
+  const receipt = await wireText(retry);
+  assert.match(receipt, /"type":"data-submission-saved","data":"workspace-reference"/);
+  assert.doesNotMatch(receipt, /"type":"text-delta"/);
+  assert.equal(stream.mock.calls.length, 1);
+});
+
+for (const reason of ["stop", "length", "content-filter", "other"] as const) {
+  test(`a tool reply ending with ${reason} is consistent in the live reader, saved conversation and run record`, async t => {
+    const { id: chatId } = await db.chat.create({ data: { title: "Finish status" } });
+    let calls = 0;
+    const usage = { inputTokens: { total: 1, noCache: 1, cacheRead: 0, cacheWrite: 0 }, outputTokens: { total: 1, text: 1, reasoning: 0 } };
+    t.mock.method(languageModel, "doStream", async () => ({
+      stream: new ReadableStream<LanguageModelV3StreamPart>({ start(controller) {
+        controller.enqueue({ type: "stream-start", warnings: [] });
+        const firstStep = ++calls === 1;
+        if (firstStep) {
+          controller.enqueue({ type: "tool-call", toolCallId: "read-first", toolName: "searchKnowledge", input: JSON.stringify({ query: "finish reason" }) });
+        } else {
+          controller.enqueue({ type: "text-start", id: "answer" });
+          controller.enqueue({ type: "text-delta", id: "answer", delta: "Evidence before the provider stopped." });
+          controller.enqueue({ type: "text-end", id: "answer" });
+        }
+        controller.enqueue({ type: "finish", finishReason: { unified: firstStep ? "tool-calls" : reason, raw: undefined }, usage });
+        controller.close();
+      } }),
+    }));
+    const transport = new DefaultChatTransport<UIMessage>({
+      api: "http://localhost/api/chat",
+      fetch: (url, init) => {
+        const headers = new Headers(init?.headers);
+        headers.set("cookie", cookie);
+        return chat.POST(new NextRequest(String(url), { ...init, headers }));
+      },
+    });
+    const session = new ConversationSession(chatId, transport, { history: "ready" });
+    let finishTurn!: (outcome: string) => void;
+    const turnOutcome = new Promise<string>(resolve => { finishTurn = resolve; });
+    const unsubscribe = onTurnEvent(event => {
+      if (event.chatId === chatId && event.type === "turn-finished") finishTurn(event.outcome);
+    });
+    try {
+      assert.equal(await session.send(ui("finish-status", "user", "Search and report"), {}), false);
+      const failed = reason !== "stop";
+      assert.equal(await turnOutcome, failed ? "failed" : "succeeded");
+      assert.equal(calls, 2);
+      const live = session.chat.lastMessage!;
+      const row = await db.message.findFirstOrThrow({ where: { chatId, role: "assistant" } });
+      const restored = mapStoredMessagesToUI([row]).uiMessages[0];
+      for (const message of [live, restored]) {
+        assert.equal(Boolean((message.metadata as { interrupted?: boolean } | undefined)?.interrupted), failed);
+        assert.ok(message.parts.some(part => part.type === "tool-searchKnowledge" && part.state === "output-available"));
+        assert.match(message.parts.map(part => part.type === "text" ? part.text : "").join(""), /Evidence before the provider stopped/);
+      }
+      assert.equal(row.status, failed ? "error" : "success");
+      const run = await db.agentRun.findFirstOrThrow({ where: { chatId } });
+      assert.equal(run.status, failed ? "failed" : "succeeded");
+    } finally {
+      unsubscribe();
+    }
+  });
+}
 
 test("a submission check during request parsing waits for that request only", async () => {
   const route = await import("@/app/api/conversations/[id]/messages/[messageId]/route");
@@ -301,8 +490,10 @@ test("citations stored by an earlier answer stay readable, and survive deleting 
 for (const regenerate of [false, true]) {
   test(`stopping ${regenerate ? "regeneration preserves the original answer" : "a chat stream never records partial output as successful"}`, { timeout: 15_000 }, async () => {
     const owned = await db.chat.create({ data: { title: "Abort" } });
-    await saveChatMessage({ chatId: owned.id, role: "user", content: "Question", clientMessageId: "user-1" });
-    if (regenerate) await saveChatMessage({ chatId: owned.id, role: "assistant", content: "Original answer", clientMessageId: "answer-1" });
+    if (regenerate) {
+      await saveChatMessage({ chatId: owned.id, role: "user", content: "Question", clientMessageId: "user-1" });
+      await saveChatMessage({ chatId: owned.id, role: "assistant", content: "Original answer", clientMessageId: "answer-1" });
+    }
     let release;
     providerState.streamGate = new Promise((resolve) => { release = resolve; });
     const response = await chat.POST(request({ chatId: owned.id, ...(regenerate ? { trigger: "regenerate-message" } : {}), messages: [ui("user-1", "user", "Question")] }));

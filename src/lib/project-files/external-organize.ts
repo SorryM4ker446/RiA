@@ -164,7 +164,7 @@ export async function applyExternalOrganize(raw: Input, owner: Owner, signal?: A
       await result.finish();
     };
 
-    const write = (entry: Entry) => ({ path: entry.absolute, apply: async (): Promise<ChangedFile[]> => {
+    const write = (entry: Entry) => ({ path: entry.absolute, action: "write" as const, apply: async (): Promise<ChangedFile[]> => {
       const verifyNew = async () => {
         if (metadata) {
           await verify(source, source.identity);
@@ -193,7 +193,7 @@ export async function applyExternalOrganize(raw: Input, owner: Owner, signal?: A
       });
       return [{ ...ref(entry), kind: "created", before: null, after: stats }];
     } });
-    const remove = { path: source.absolute, apply: async (): Promise<ChangedFile[]> => {
+    const remove = { path: source.absolute, action: "remove" as const, apply: async (): Promise<ChangedFile[]> => {
       const saved = await checkpoint(source, metadata!, null);
       if (saved.snapshotFailure) throw new ApiError({ code: "SERVICE_UNAVAILABLE", message: t("server.projectChange.snapshotRequired") });
       const result = await commitFile(source.absolute, hash, null, { signal, fileVersion: source.identity!, respectReadOnly: true,

@@ -5,17 +5,20 @@ import { MarkdownMessage } from "@/components/chat/markdown-message";
 import { AnswerSources } from "@/features/chat/answer-sources";
 import { DocumentAttachment } from "@/components/chat/document-attachment";
 import { DocumentDownload } from "@/features/document-processor/document-download";
+import { documentDownload } from "@/lib/document-processor/schema";
+import { collectEditedFiles } from "@/lib/terminal/file-change-summary";
 import { EditedFiles } from "./edited-files";
-import { ProjectChangeResult } from "./project-change-result";
+import { toolActivity } from "./tool-activity";
+import { hasSubagentResult, questionRecords } from "./turn-outcomes";
 import { TaskPlan, shownPlan } from "./task-plan";
 import { Reveal } from "@/components/ui/reveal";
 import { QuestionRecords } from "./question-card";
 import { MessageThinking, ReplyPending, ToolRunning } from "./message-thinking";
 import { CompactionMarker } from "./compaction-marker";
 import { formatMessageTime, fullMessageTime, readMessageTime } from "./message-time";
-import { readThinking, runningToolCall } from "@/lib/chat/thinking";
+import { readThinking } from "@/lib/chat/thinking";
 import { readMessageNotice } from "@/lib/chat/invocation-schema";
-import { SubagentCard, SubagentNoticeLine } from "@/features/chat/subagent-card";
+import { SubagentCard, SubagentNoticeLine, useSubagentViews } from "@/features/chat/subagent-card";
 import { toolLabel } from "./use-tools";
 import { MessageChoices } from "./composer-choices";
 import { readMessageInvocation } from "@/lib/chat/invocation-schema";
@@ -37,7 +40,7 @@ import { memo, useCallback, useEffect, useLayoutEffect, useRef, useState, type K
 import type { ChatState } from "@/features/chat/use-chat-state";
 import type { UIMessage } from "ai";
 import { removalKey } from "@/lib/ui/removal";
-import type { TurnNotice } from "./page-utils";
+import type { ToolPart, TurnNotice } from "./page-utils";
 
 import type { MemoryNotice } from "./conversation-store";
 import { SettingsLink } from "@/features/settings/settings-context";
@@ -159,11 +162,61 @@ export function TranscriptSkeleton() {
   </div>;
 }
 
-const readRunIds = (metadata: unknown) => {
+const readRuns = (metadata: unknown) => {
   const value = metadata as { runId?: unknown; runIds?: unknown } | undefined;
-  const ids = [...(Array.isArray(value?.runIds) ? value.runIds : []), ...(value?.runId ? [value.runId] : [])].filter((id): id is string => typeof id === "string");
-  return [...new Set(ids)];
+  const runId = typeof value?.runId === "string" ? value.runId : undefined;
+  const ids = Array.isArray(value?.runIds) ? value.runIds.filter((id): id is string => typeof id === "string") : [];
+  const runIds = [...new Set(runId ? [...ids, runId] : ids)];
+  return { runId: runId ?? (runIds.length === 1 ? runIds[0] : undefined), runIds };
 };
+
+function toolArtifacts(parts: ToolPart[], chatId: string | null) {
+  const items = new Map<string, React.ReactNode>();
+  for (const part of parts) {
+    if (part.state !== "output-available") continue;
+    if (part.type === "tool-convertDocument") {
+      const file = documentDownload(part.output);
+      if (file) items.set(file.downloadUrl, <DocumentDownload key={file.downloadUrl} output={file} />);
+    } else if (chatId && (part.type === "tool-readProjectFile" || part.type === "tool-readExternalProjectFile")) {
+      const image = localImageReceiptSchema.safeParse(part.output).data;
+      if (!image) continue;
+      const key = JSON.stringify([image.grantId, image.grantRevision, image.path, image.version, image.format === "pdf" ? image.pageNumber : null]);
+      items.set(key, <LocalImageSource key={key} chatId={chatId} image={image} />);
+    }
+  }
+  return [...items.values()];
+}
+
+function ToolArtifacts({ items }: { items: React.ReactNode[] }) {
+  const grouped = items.length > 3;
+  // Keep existing downloads and previews mounted when the group grows.
+  const [expanded, setExpanded] = useState(!grouped);
+  return <details className={grouped ? "my-2" : undefined} open={!grouped || expanded}
+    onToggle={event => { if (grouped) setExpanded(event.currentTarget.open); }}>
+    <summary hidden={!grouped} className="cursor-pointer text-sm text-muted-foreground">
+      {tf("chat.messages.artifacts", { count: items.length })}
+    </summary>
+    {items}
+  </details>;
+}
+
+function ToolFallback({ parts, runId, text }: { parts: ToolPart[]; runId?: string; text: string }) {
+  const views = useSubagentViews();
+  if (parts.some(part => hasSubagentResult(part, views, runId)) || questionRecords(parts).length || collectEditedFiles(parts).files.length) return null;
+  return <p className="text-sm text-muted-foreground" data-chat-copy-ignore>{text}</p>;
+}
+
+function PendingReply({ launches, runId, reasoning, notice, showIdle, showLaunch }: {
+  launches: ToolPart[]; runId?: string; reasoning: boolean; notice: TurnNotice | null; showIdle: boolean; showLaunch: boolean;
+}) {
+  const views = useSubagentViews();
+  const hasCard = (part: ToolPart) => hasSubagentResult(part, views, runId);
+  const pendingLaunch = showLaunch && launches.some(part =>
+    (part.state === "input-streaming" || part.state === "input-available") && !hasCard(part));
+  return notice || pendingLaunch || (showIdle && !launches.some(hasCard))
+    ? <ReplyPending reasoning={reasoning} notice={notice} />
+    : null;
+}
 
 /** What a row does when acted on; read when used, as the chat's handlers are new on every render. */
 export type RowActions = Pick<ChatState,
@@ -217,7 +270,7 @@ export const MessageRow = memo(function MessageRow({
   message, previousMetadata, isLast, arriving = false, status, isPending, isEditing, editingText, resendsEdited, copyState, imageUrl, videoUrl,
   attachingImageKey, reuseImageActionLabel, canAttachImage, tools, alwaysReasons, notice = null, canShowSources, compactionSummary, actions, memoryNote, chatId,
 }: MessageRowProps) {
-  useLocale();
+  const locale = useLocale();
   const toolName = (id: string) => {
     // The checklist and questions show as themselves, not as tools the answer used.
     if (id === "updatePlan" || id === "askUser") return null;
@@ -236,9 +289,6 @@ export const MessageRow = memo(function MessageRow({
   const isLastAssistantStreaming = status === "streaming" && message.role === "assistant";
   const isLive = !isUser && isLast && (status === "streaming" || status === "submitted" || toolParts.some(part => part.state === "approval-requested"));
   const waitingFor = toolParts.find(part => part.state === "approval-requested");
-  // The call the turn is waiting on while it runs; the checklist and questions show as themselves.
-  const running = runningToolCall(toolParts, isLive);
-  const runningName = running ? toolName(running.tool) : null;
   const plan = isUser ? null : shownPlan(message, isLive);
   const isReasoning = isLastAssistantStreaming && message.parts.some(part => part.type === "reasoning" && part.state === "streaming");
   const isEditable = isUser && fileParts.length === 0 && !isEditing && !isPending;
@@ -248,6 +298,17 @@ export const MessageRow = memo(function MessageRow({
   // An answer that made pictures shows them where they were made, between the text written before and after.
   const pieces = isUser ? null : answerPieces(message);
   const savedPictures = !isUser && !pieces ? generatedPictures(toolParts) : [];
+  const artifacts = toolArtifacts(toolParts, chatId);
+  const launches = toolParts.filter(part => part.type === "tool-runSubagent");
+  const { runId, runIds } = readRuns(message.metadata);
+  const hasPictureProgress = pieces?.some(piece => piece.kind === "picture" && (piece.picture || piece.state === "input-available"));
+  const activity = !isUser && (toolParts.length || message.parts.some(part => part.type === "dynamic-tool"))
+    ? toolActivity(message.parts, toolName, { imagePreview: Boolean(pieces), locale }) : null;
+  const interrupted = !isLive && !!(message.metadata as { interrupted?: boolean } | undefined)?.interrupted;
+  const warning = !isLive && activity && !waitingFor
+    ? [interrupted ? t("chat.messages.interruptedTools") : null, activity.warning].filter(Boolean).join(" ") : null;
+  const fallback = !isLive && !warning && !text && !skippedTool && !imageUrl && !videoUrl && !fileParts.length
+    && !artifacts.length && !savedPictures.length && !pieces?.some(piece => piece.kind === "picture" && piece.picture) && activity?.fallback;
   const hasCopyBody = !isEditing && Boolean(text || imageUrl || pieces || savedPictures.length || fileParts.some(file => file.mediaType.startsWith("image/")));
   const [viewing, setViewing] = useState<{ image: ViewedImage; returnTo: () => HTMLElement | null } | null>(null);
   const openPicture = (image: ViewedImage, returnTo: () => HTMLElement | null) => setViewing({ image, returnTo });
@@ -412,12 +473,14 @@ export const MessageRow = memo(function MessageRow({
           reasoning={isReasoning}
           answering={answerStarted(message)} /> : null}
         {/* With a checklist on show, the plain "replying" line says nothing it does not; a queue, retry or review still shows. */}
-        {isLive && (notice?.state === "reviewing" || (!isReasoning && !text && !runningName && !(thinking && thinking.kind !== "hidden"))) && !toolParts.some(part => part.state === "approval-requested") && (!plan || notice)
-          ? <ReplyPending reasoning={alwaysReasons} notice={notice} />
+        {activity?.lines.length ? <ToolRunning key={message.id} lines={activity.lines} live={isLive}
+          interrupted={interrupted || Boolean(warning)} paused={!!waitingFor || !!notice} /> : null}
+        {isLive && !waitingFor
+          ? <PendingReply launches={launches} runId={runId} reasoning={alwaysReasons} notice={notice}
+            showLaunch={!isReasoning && !activity?.lines.some(line => line.active)}
+            showIdle={!plan && !isReasoning && !text && !activity?.lines.length && !hasPictureProgress && (!thinking || thinking.kind === "hidden")} />
           : null}
-        {/* A sub-agent has a card of its own, which says what it is doing; any other tool says so in a line. */}
-        {running && running.tool !== "runSubagent" && !(running.tool === "generateImage" && pieces) && runningName && !isReasoning && notice?.state !== "reviewing" ? <ToolRunning key={running.callId} name={runningName} /> : null}
-        {!isUser ? toolParts.filter(part => part.type === "tool-runSubagent").map(part => <SubagentCard key={`subagent-${part.toolCallId}`} part={part} runIds={readRunIds(message.metadata)} toolName={toolName} />) : null}
+        {!isUser ? launches.map(part => <SubagentCard key={`subagent-${part.toolCallId}`} part={part} runId={runId} toolName={toolName} />) : null}
         {isLive && !text && waitingFor ? <p className="reply-waiting" role="status">{t(waitingFor.type === "tool-askUser" ? "chat.messages.waitingForAnswer" : "chat.messages.waitingForApproval")}</p> : null}
         {isUser && !isEditing && invocation ? <MessageChoices invocation={invocation} /> : null}
         {/* Leaves with a fold, not a jump, once the final answer starts. */}
@@ -465,12 +528,7 @@ export const MessageRow = memo(function MessageRow({
           {memoryNote.outcome === "full" ? <> · <SettingsLink section="ria" className="underline-offset-4 hover:underline">{t("chat.memoryNote.manage")}</SettingsLink></> : null}
         </p> : null}
         {!isUser && !isLastAssistantStreaming && canShowSources ? <AnswerSources message={message} onShowAll={() => actions.current?.onShowSources?.(message.id)} /> : null}
-        {toolParts.map(part => part.type === "tool-convertDocument" && part.state === "output-available" ? <DocumentDownload key={`download-${part.toolCallId}`} output={part.output} /> : null)}
-        {chatId ? toolParts.flatMap(part => {
-          if ((part.type !== "tool-readProjectFile" && part.type !== "tool-readExternalProjectFile") || part.state !== "output-available") return [];
-          const image = localImageReceiptSchema.safeParse(part.output).data;
-          return image ? [<LocalImageSource key={image.imageId} chatId={chatId} image={image} />] : [];
-        }) : null}
+        {artifacts.length ? <ToolArtifacts items={artifacts} /> : null}
         </div>
         {savedPictures.map(picture => (
           <ChatPicture key={`picture-${picture.callId}`} url={picture.url} alt={t("chat.messages.generatedImage")} testId="generated-picture" open={openPicture}>
@@ -530,9 +588,9 @@ export const MessageRow = memo(function MessageRow({
           );
         })}
         </div>
-        {toolParts.map(part => (part.type === "tool-editProjectFiles" || part.type === "tool-organizeProjectFile" || part.type === "tool-organizeExternalProjectFile") && part.state === "output-available"
-          ? <ProjectChangeResult key={part.toolCallId} output={part.output} /> : null)}
-        {!isUser && !pendingHere && !toolParts.some(part => part.state === "approval-requested") ? <EditedFiles parts={toolParts} chatId={chatId} runIds={readRunIds(message.metadata)} /> : null}
+        {warning ? <p role="status" className="mt-2 text-xs text-warning" data-chat-copy-ignore>{warning}</p> : null}
+        {fallback ? <ToolFallback parts={toolParts} runId={runId} text={fallback} /> : null}
+        {!isUser && !pendingHere && !toolParts.some(part => part.state === "approval-requested") ? <EditedFiles parts={toolParts} chatId={chatId} runIds={runIds} /> : null}
         {!isUser ? (
           <footer className="chat-assistant-actions mt-2 flex flex-wrap items-center gap-1" data-has-fold={fold.overflows || undefined} data-chat-copy-ignore>
             {fold.overflows ? (

@@ -4,7 +4,8 @@ import { decodePersistedAssistantToolMessage } from "@/lib/ai/ui-message";
 import { storedFromSummary } from "@/lib/chat/model-context";
 import { parseChatRequest } from "@/lib/chat/request";
 import { answerChatRequest } from "@/lib/chat/turn";
-import { holdTurn, isTurnLive, waitForTurnEnd, type TurnSource } from "@/lib/chat/live-turns";
+import { createTurnOutcomeReader, holdTurn, isTurnLive, waitForTurnEnd, type TurnSource } from "@/lib/chat/live-turns";
+import { ReportsAlreadyDelivered } from "@/lib/agents/subagents";
 import type { MessageNotice } from "@/lib/chat/invocation-schema";
 import { markTurnAnswered } from "@/lib/conversations/mutations";
 import { ApiError, normalizeApiError } from "@/lib/server/api-error";
@@ -30,7 +31,11 @@ import type { CallSource } from "@/lib/models/call-context";
  * answers it and the turn carries on as it would have with them present.
  */
 
-export type UnattendedOutcome = { status: "succeeded" | "failed" | "waiting_approval"; errorCode?: string };
+export type UnattendedOutcome = {
+  status: "succeeded" | "failed" | "waiting_approval";
+  errorCode?: string;
+  reportSelectionChanged?: true;
+};
 
 class ApprovalPending extends Error {}
 
@@ -44,43 +49,21 @@ export async function awaitsApproval(chatId: string): Promise<boolean> {
   return decodePersistedAssistantToolMessage(latest.content)?.tools.some(tool => tool.state === "approval-requested") ?? false;
 }
 
-function errorCodeOf(errorText: unknown): string {
-  try {
-    const code = (JSON.parse(String(errorText)) as { error?: { code?: unknown } }).error?.code;
-    return typeof code === "string" ? code : "INTERNAL_ERROR";
-  } catch { return "INTERNAL_ERROR"; }
-}
-
 /** Reads the answer's stream to its end and reports how the turn went. */
 async function readOutcome(response: Response, signal: AbortSignal): Promise<UnattendedOutcome> {
   if (!response.body) return { status: "failed", errorCode: "INTERNAL_ERROR" };
-  const decoder = new TextDecoder();
-  let pending = "", errorCode: string | null = null, asked = false, aborted = false;
-  const read = (event: string) => {
-    for (const line of event.split("\n")) {
-      if (!line.startsWith("data:")) continue;
-      let chunk: { type?: unknown; errorText?: unknown };
-      try { chunk = JSON.parse(line.slice(5)); } catch { continue; }
-      if (chunk.type === "error") errorCode ??= errorCodeOf(chunk.errorText);
-      else if (chunk.type === "tool-approval-request") asked = true;
-      else if (chunk.type === "abort") aborted = true;
-    }
-  };
+  const result = createTurnOutcomeReader();
   const reader = response.body.getReader();
   try {
     for (;;) {
       const { done, value } = await reader.read();
       if (done) break;
-      pending += decoder.decode(value, { stream: true });
-      const events = pending.split("\n\n");
-      pending = events.pop() ?? "";
-      events.forEach(read);
+      result.push(value);
     }
-    read(pending);
   } finally { reader.releaseLock(); }
-  if (aborted || signal.aborted) return { status: "failed", errorCode: "ABORTED" };
-  if (errorCode) return { status: "failed", errorCode };
-  return { status: asked ? "waiting_approval" : "succeeded" };
+  const { outcome, errorCode } = result.finish(signal.aborted);
+  if (outcome === "stopped") return { status: "failed", errorCode: "ABORTED" };
+  return { status: outcome, ...(errorCode ? { errorCode } : {}) };
 }
 
 export async function runUnattendedTurn(params: {
@@ -125,6 +108,7 @@ export async function runUnattendedTurn(params: {
     }
   } catch (error) {
     if (params.signal.aborted) return { status: "failed", errorCode: "ABORTED" };
+    if (error instanceof ReportsAlreadyDelivered) return { status: "failed", reportSelectionChanged: true };
     return { status: "failed", errorCode: normalizeApiError(error).code };
   }
 }

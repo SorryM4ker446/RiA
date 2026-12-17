@@ -5,6 +5,7 @@ import { useLocale } from "@/lib/locale/client";
 import { t, tf } from "@/lib/locale";
 import type { readThinking } from "@/lib/chat/thinking";
 import type { TurnNotice } from "./page-utils";
+import type { ToolActivityLine } from "./tool-activity";
 
 type Thinking = NonNullable<ReturnType<typeof readThinking>>;
 
@@ -139,15 +140,55 @@ export function MessageThinking({ thinking, live, reasoning, answering, toolName
   </details>;
 }
 
-/**
- * A tool the turn is waiting on. The reasoning above has stopped and nothing else on screen moves while
- * it runs, so this says what is running and for how long. A sub-agent has its card instead.
- */
-export function ToolRunning({ name }: { name: string }) {
-  useLocale();
-  const taken = seconds(useElapsed(true));
-  const text = taken ? tf("chat.thinking.toolRunningTime", { tool: name, seconds: taken }) : tf("chat.thinking.toolRunning", { tool: name });
-  return <p className="reply-pending" role="status"><span className="thinking-live">{text}</span></p>;
+/** Only a row that was live can leave with motion. The final Markdown
+ * commits alongside the exit state and stays mounted throughout the fold. */
+export function ToolRunning({ lines, live, interrupted, paused }: {
+  lines: ToolActivityLine[]; live: boolean; interrupted: boolean; paused: boolean;
+}) {
+  const node = useRef<HTMLDivElement>(null);
+  const [shown, setShown] = useState(live);
+  if (live && !shown) setShown(true);
+  const closing = !live && shown;
+  useLayoutEffect(() => {
+    if (!closing || !node.current) return;
+    const activity = node.current;
+    const panel = activity.closest<HTMLElement>(".chat-transcript");
+    // The transcript disables native scroll anchoring. If the reader is
+    // midway through a long reply, compensate only for the fold above them.
+    // The transcript's own resize observer already handles following the end.
+    const bounds = activity.getBoundingClientRect();
+    let height = bounds.height;
+    let remainder = 0;
+    const compensate = (next: number) => {
+      if (!panel || activity.getBoundingClientRect().bottom > panel.getBoundingClientRect().top) return;
+      const top = panel.scrollTop + next - height + remainder;
+      height = next;
+      panel.scrollTop = top;
+      remainder = top - panel.scrollTop;
+    };
+    const anchor = panel && bounds.bottom <= panel.getBoundingClientRect().top && panel.scrollHeight - panel.scrollTop - panel.clientHeight > 2
+      ? new ResizeObserver(() => compensate(activity.getBoundingClientRect().height)) : null;
+    anchor?.observe(activity);
+    const animations = interrupted ? [] : activity.getAnimations();
+    let current = true;
+    void Promise.allSettled(animations.map(animation => animation.finished)).then(() => {
+      if (!current) return;
+      anchor?.disconnect();
+      if (anchor) compensate(0);
+      setShown(false);
+    });
+    return () => { current = false; anchor?.disconnect(); };
+  }, [closing, interrupted]);
+  if (!live && !closing) return null;
+  return <div ref={node} className="tool-activity" data-closing={(closing && !interrupted) || undefined} data-chat-copy-ignore
+    aria-hidden={closing || undefined} aria-live="polite" aria-relevant="additions text">
+    <div>{lines.map(line => {
+      const active = live && !paused && line.active;
+      return <p key={line.id} className={active ? "reply-pending" : "message-reasoning-step"}>
+        <span className={active ? "thinking-live" : undefined}>{line.text}</span>
+      </p>;
+    })}</div>
+  </div>;
 }
 
 /** Between sending and the first thing the model returns: waiting for a place, a retry, or the model itself. */

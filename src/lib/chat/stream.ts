@@ -55,6 +55,7 @@ import { pendingSubagentReports } from "@/lib/agents/subagents";
 import { stepToolOffer } from "@/tools/deferred";
 import { createTurnFailureReader } from "./tool-failure";
 import { projectReasoning } from "@/lib/models/reasoning-replay";
+import { completedChatFinish } from "./finish-reason";
 /** OpenRouter passes along reasoning it cannot show as encrypted details. */
 function hasEncryptedReasoning(metadata: unknown) {
   const details = (metadata as { openrouter?: { reasoning_details?: unknown } } | undefined)?.openrouter?.reasoning_details;
@@ -88,28 +89,6 @@ function showReviewedCalls() {
       controller.enqueue(part);
     },
   });
-}
-
-type TurnOutcome = { finishReason: unknown; generationFailed: boolean; aborted: boolean };
-
-/**
- * How a turn ended, as the run record should read it.
- *
- * A stop the user asked for is a cancellation and says so; a provider failure is
- * a failure; anything else that ran out of steps is a plain success, because the
- * answer was delivered.
- */
-function runStatusFor(outcome: TurnOutcome): "succeeded" | "failed" | "cancelled" {
-  if (outcome.aborted) return "cancelled";
-  if (outcome.generationFailed || outcome.finishReason === "error" || outcome.finishReason === "length") return "failed";
-  return "succeeded";
-}
-
-function runStopReason(outcome: TurnOutcome): string | undefined {
-  if (outcome.aborted) return "stopped-by-user";
-  if (outcome.finishReason === "length") return "output-limit";
-  if (outcome.generationFailed || outcome.finishReason === "error") return "provider-error";
-  return undefined;
 }
 
 /**
@@ -261,12 +240,12 @@ async function openChatAnswer(params: ChatAnswer) {
    * when the generator's finish callback is skipped.
    */
   let runClosed = false;
-  let completedTurn: { outcome: TurnOutcome; cost: number | null } | undefined;
-  const closeRun = async (outcome: TurnOutcome, costUsd: number | null, reason?: string) => {
+  let turnCost: number | null = null;
+  const closeRun = async (status: "succeeded" | "failed" | "cancelled", reason?: string) => {
     if (!runId || runClosed) return;
     runClosed = true;
-    await addRunCost(runId, costUsd).catch(() => null);
-    await finishRun(runId, runStatusFor(outcome), reason ?? runStopReason(outcome)).catch(() => null);
+    await addRunCost(runId, turnCost).catch(() => null);
+    await finishRun(runId, status, reason).catch(() => null);
   };
 
   const preferences = await getModelPreferences();
@@ -467,7 +446,7 @@ async function openChatAnswer(params: ChatAnswer) {
             (details as { projectLimit?: string })?.projectLimit ? { canChatOnly: true } : {}) };
       }
     }
-    await closeRun({ finishReason: "error", generationFailed: true, aborted: signal.aborted }, null,
+    await closeRun(signal.aborted ? "cancelled" : "failed",
       error instanceof ApiError && error.code === "CONTEXT_LIMIT" ? "context-limit" : "preflight-error");
     throw error;
   }
@@ -552,16 +531,12 @@ async function openChatAnswer(params: ChatAnswer) {
     // Historical bounded runs keep their recorded ceiling; new runs have none.
     stopWhen: [...(stepCeiling !== null ? [stepCountIs(stepCeiling)] : []), async () => finalAnswerOnly || !(await runStillAllowsStep(runId))],
     onError: ({ error }) => { generationFailed = true; contextLimitFailed = error instanceof ApiError && error.code === "CONTEXT_LIMIT"; },
-    onFinish: async ({ model, finishReason, totalUsage, response }) => {
-      if (finishReason === "error" || finishReason === "length") generationFailed = true;
-      completedTurn = {
-        outcome: { finishReason, generationFailed, aborted: signal.aborted },
-        cost: await costOfTurn({
-          usage: totalUsage,
-          providerMetadata: (response as { providerMetadata?: unknown } | undefined)?.providerMetadata,
-          modelRef: activeRef,
-        }),
-      };
+    onFinish: async ({ model, totalUsage, response }) => {
+      turnCost = await costOfTurn({
+        usage: totalUsage,
+        providerMetadata: (response as { providerMetadata?: unknown } | undefined)?.providerMetadata,
+        modelRef: activeRef,
+      });
       console.info("chat.finish", {
         chatId: chat.id,
         modelId: activeRef.modelId,
@@ -583,17 +558,20 @@ async function openChatAnswer(params: ChatAnswer) {
     originalMessages: messages,
     messageMetadata: ({ part }) => part.type === "start" ? { ...answeredAt(), runId: params.runId ?? undefined, runIds, modelLabel: `${input.modelRef.providerId}/${input.modelRef.modelId}` }
       : part.type === "finish" ? { ...answeredAt(), runId: params.runId ?? undefined, runIds, modelLabel: `${input.modelRef.providerId}/${input.modelRef.modelId}`, contextBudget: contextReport(), ...(skippedTool ? { skippedTool } : {}), ...(thinkingClock.report() ? { thinking: thinkingClock.report() } : {}) } : undefined,
-    onFinish: async ({ responseMessage, isAborted }) => {
+    onFinish: async ({ responseMessage, isAborted, finishReason }) => {
+      // Use the same finish chunk the reader receives to classify the saved reply.
+      const aborted = isAborted || signal.aborted;
+      const failed = generationFailed || !completedChatFinish(finishReason);
+      const waiting = awaitsDecision(responseMessage);
       let persistenceFailed = false;
       try {
         await persistChatResponse({
-          // Ended by a stop, whether or not the stream got as far as saying so.
-          input, conversation, responseMessage, isAborted: isAborted || signal.aborted, generationFailed, skippedTool, thinking: thinkingClock.report(),
-          answeredBy: !awaitsDecision(responseMessage) && completedTurn?.outcome.finishReason === "stop" ? activeRef : undefined,
+          input, conversation, responseMessage, isAborted: aborted, generationFailed: failed, skippedTool, thinking: thinkingClock.report(),
+          answeredBy: !waiting && finishReason === "stop" ? activeRef : undefined,
           unavailableTools: params.unavailableTools, scheduled,
           runId: params.runId,
           contextReport: contextReport(),
-          heldReports: !generationFailed && !isAborted && !signal.aborted && !awaitsDecision(responseMessage) ? heldReports : [],
+          heldReports: !failed && !aborted && !waiting ? heldReports : [],
         });
       } catch (error) {
         persistenceFailed = true;
@@ -601,11 +579,12 @@ async function openChatAnswer(params: ChatAnswer) {
       } finally {
         // A planning cache: failing to update it must not affect the turn.
         await recordContextCalibration(activeRef, stepContext.observedRatio()).catch(() => console.error("chat.calibration.record.failed"));
-        await closeRun({
-          finishReason: completedTurn?.outcome.finishReason ?? null,
-          generationFailed: generationFailed || persistenceFailed,
-          aborted: isAborted || signal.aborted,
-        }, completedTurn?.cost ?? null, persistenceFailed && !isAborted && !signal.aborted ? "persistence-error" : contextLimitFailed ? "context-limit" : undefined);
+        if (isAborted || signal.aborted) await closeRun("cancelled", "stopped-by-user");
+        else if (persistenceFailed) await closeRun("failed", "persistence-error");
+        else if (contextLimitFailed) await closeRun("failed", "context-limit");
+        else if (failed) await closeRun("failed", finishReason === "length" ? "output-limit"
+          : finishReason === "content-filter" ? "content-filter" : "provider-error");
+        else await closeRun("succeeded");
       }
       await foldWrites;
       // Runs after the answer is saved, and nothing here waits for it.

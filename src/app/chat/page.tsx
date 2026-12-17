@@ -10,6 +10,7 @@ import { ChatHeader } from "@/features/chat/chat-toolbar";
 import { Composer } from "@/features/chat/composer";
 import { useChatContextMenu } from "@/features/chat/chat-context-menu";
 import { DeleteDialog } from "@/features/chat/delete-dialog";
+import { SubagentsProvider } from "@/features/chat/subagent-card";
 import { MessageRenderer } from "@/features/chat/message-renderer";
 import { RunRecords } from "@/features/chat/run-records";
 import { ApprovalDock } from "@/features/chat/approval-dock";
@@ -56,6 +57,7 @@ export default function ChatPage() {
     clearPreferencesError,
   } = chat;
   return (
+    <SubagentsProvider chatId={chat.activeChatId} enabled={chat.messages.some(message => message.parts.some(part => part.type === "tool-runSubagent"))}>
     <main className="chat-workspace relative flex h-full min-h-0 w-full overflow-hidden" {...contextMenu.events}>
       <ToolLessModelNotice {...chat} />
       <section className="flex min-h-0 min-w-0 flex-1 flex-col">
@@ -140,5 +142,6 @@ export default function ChatPage() {
       <DeleteDialog {...chat} />
       {contextMenu.menu}
     </main>
+    </SubagentsProvider>
   );
 }

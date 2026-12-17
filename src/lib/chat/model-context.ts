@@ -1,5 +1,6 @@
 import { buildChatContext, withSteps } from "@/lib/chat/context";
 import { historyPart } from "./history-validation";
+import { historicalToolText } from "./tool-history";
 import { decodePersistedAssistantToolMessage } from "@/lib/ai/ui-message";
 import { withoutReasoningReplay } from "@/lib/models/reasoning-replay";
 import { terminalInputSchema } from "@/lib/terminal/schema";
@@ -327,10 +328,15 @@ export async function prepareModelContext(input: ChatRequest, signal?: AbortSign
     const user = effectiveMessages.filter(message => message.role === "user").at(-1);
     if (user) requestContexts.set(user.id, refreshWorkspace(requestContexts.get(user.id) ?? [], await currentWorkspaceText()));
   }
-  // Keep the full stored reply for persistence. Only the active decisions
-  // need to pass through verbatim alongside older, completed calls.
+  // Keep the full stored reply for persistence. Unfinished calls have no
+  // result to pair with, even when another call is waiting for a decision.
   const replay = approvalMessage ? effectiveMessages.map((message, i) => i !== effectiveMessages.length - 1 ? message
-    : { ...message, parts: message.parts.map(part => historyPart(part, true)) as UIMessage["parts"] }) : effectiveMessages;
+    : { ...message, parts: message.parts.map(part => {
+      if ("state" in part && (part.state === "input-available" || part.state === "input-streaming")) {
+        return { type: "text", text: historicalToolText(part) };
+      }
+      return historyPart(part, true);
+    }) as UIMessage["parts"] }) : effectiveMessages;
   const context = buildChatContext(replay, {
     ...await conversationWindow(model, input.modelRef, messages),
     maxMessages: effectiveMessages.length,

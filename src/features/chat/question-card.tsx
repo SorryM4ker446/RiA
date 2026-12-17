@@ -7,8 +7,9 @@ import type { UIMessage } from "ai";
 import { Button } from "@/components/ui/button";
 import { Spinner } from "@/components/ui/spinner";
 import { cn } from "@/lib/utils/cn";
-import { askUserInput, ASK_LIMITS, type AskUserInput, type AskUserOutput } from "@/tools/definitions/ask-user";
+import { askUserInput, ASK_LIMITS, type AskUserInput } from "@/tools/definitions/ask-user";
 import { isToolPart, type ToolPart } from "./page-utils";
+import { questionRecords } from "./turn-outcomes";
 import type { ChatState } from "./use-chat-state";
 
 /** Told to the model when the user skips, in its language: it decides for itself and says what it assumed. */
@@ -153,22 +154,12 @@ export function QuestionCard({ part, input, approvalId, count, disabled, respond
  */
 export function QuestionRecords({ parts }: { parts: readonly ToolPart[] }) {
   useLocale();
-  const asked = parts.filter(part => part.type === "tool-askUser" && part.state !== "approval-requested" && part.state !== "input-streaming");
-  if (!asked.length) return null;
+  const records = questionRecords(parts);
+  if (!records.length) return null;
   return <div className="question-records">
-    {asked.map(part => {
-      const input = askUserInput.safeParse(part.input);
-      if (!input.success) return null;
-      const output = part.state === "output-available" ? part.output as AskUserOutput | undefined : undefined;
-      const skipped = part.state === "output-denied" || ("approval" in part && part.approval?.approved === false);
-      return input.data.questions.map((question, index) => {
-        const given = output?.answers[index];
-        const reply = given ? [...given.selected, ...(given.other ? [given.other] : [])].join(t("chat.composer.attachmentSeparator")) : null;
-        return <p key={`${part.toolCallId}:${index}`} className="question-record">
-          <span className="question-record-q">{question.question}</span>
-          <span className={cn("question-record-a", !reply && "text-muted-foreground")}>{reply ?? (skipped ? t("chat.ask.skipped") : t("chat.ask.waiting"))}</span>
-        </p>;
-      });
-    })}
+    {records.map(({ key, question, answer }) => <p key={key} className="question-record">
+      <span className="question-record-q">{question}</span>
+      <span className={cn("question-record-a", !answer && "text-muted-foreground")}>{answer?.join(t("chat.composer.attachmentSeparator")) ?? t("chat.ask.skipped")}</span>
+    </p>)}
   </div>;
 }

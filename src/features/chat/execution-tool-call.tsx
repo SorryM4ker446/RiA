@@ -6,6 +6,8 @@ import { ChevronRight } from "lucide-react";
 import { t, tf, localizeMessage } from "@/lib/locale";
 import { useLocale } from "@/lib/locale/client";
 import { Button } from "@/components/ui/button";
+import { useSubagentViews } from "./subagent-card";
+import { subagentOutcome, subagentView, type SubagentOutcome } from "./turn-outcomes";
 import { TerminalResult, terminalStatusLabels } from "./terminal-result";
 import { DiffText } from "./diff-text";
 import { formatToolState, safeJson } from "./page-utils";
@@ -13,8 +15,6 @@ import { executionGuidance } from "@/lib/execution-messages";
 import type { ExecutionCall } from "./execution-calls";
 import { ProjectChangeResult, ProjectDiffResult } from "./project-change-result";
 import { terminalOutputEvidenceSchema } from "@/lib/terminal/schema";
-
-type SubagentOutput = { title?: unknown; status?: unknown; report?: unknown; error?: unknown; notRun?: Array<{ tool?: unknown; reason?: unknown }> };
 
 function TerminalOutputMatch({ output }: { output: unknown }) {
   const result = output as { outputEvidence?: unknown; status?: keyof ReturnType<typeof terminalStatusLabels>; exitCode?: unknown } | null;
@@ -31,29 +31,33 @@ function TerminalOutputMatch({ output }: { output: unknown }) {
 }
 
 /** A sub-agent's result as it reads: its report, what it could not do, and how it ended. */
-function SubagentResult({ output }: { output: SubagentOutput }) {
-  const report = typeof output.report === "string" ? output.report : "";
-  const notRun = Array.isArray(output.notRun) ? output.notRun : [];
+function SubagentResult({ output }: { output: SubagentOutcome }) {
+  const { report, notRun } = output;
   return <div className="flex min-w-0 flex-col gap-2">
-    {output.status === "failed" ? <p className="break-words leading-5 text-destructive">{tf("ui.chat.subagent.failed", { error: typeof output.error === "string" ? output.error : "" })}</p> : null}
+    {output.status === "failed" ? <p className="break-words leading-5 text-destructive">{tf("ui.chat.subagent.failed", { error: output.error ?? "" })}</p> : null}
     {report ? <div className="flex min-w-0 flex-col gap-1">
       <p className="text-[11px] text-muted-foreground">{t("ui.chat.subagent.report")}</p>
       <p className="whitespace-pre-wrap break-words font-normal leading-5">{report}</p>
     </div> : null}
     {notRun.length ? <div className="flex min-w-0 flex-col gap-1">
       <p className="text-[11px] text-muted-foreground">{tf("ui.chat.subagent.notRun", { count: notRun.length })}</p>
-      <ul className="flex min-w-0 flex-col gap-0.5 pl-4">{notRun.map((item, index) => <li className="list-disc break-words font-normal leading-5" key={index}>{localizeMessage(String(item.tool ?? ""))}</li>)}</ul>
+      <ul className="flex min-w-0 flex-col gap-0.5 pl-4">{notRun.map((item, index) => <li className="list-disc break-words font-normal leading-5" key={index}>{localizeMessage(item.tool)}</li>)}</ul>
     </div> : null}
   </div>;
 }
 
-export function ExecutionToolCall({ call, isLatest, waiting, onReviewApproval, nested = false }: {
-  call: ExecutionCall; isLatest: boolean; waiting: boolean; onReviewApproval: () => void; nested?: boolean;
+export function ExecutionToolCall({ runId, call, isLatest, waiting, onReviewApproval, nested = false }: {
+  runId?: string; call: ExecutionCall; isLatest: boolean; waiting: boolean; onReviewApproval: () => void; nested?: boolean;
 }) {
   useLocale();
   const { part, step } = call;
   const terminal = part?.type === "tool-runTerminalCommand";
   const toolId = part?.type.replace(/^tool-/, "") ?? step?.toolName;
+  const subagent = toolId === "runSubagent";
+  const views = useSubagentViews(subagent);
+  const launch = part ?? (step?.toolCallId ? { toolCallId: step.toolCallId, state: step.state, output: step.output } : null);
+  const view = subagent && launch ? subagentView(launch, views, runId) : undefined;
+  const result = subagent ? subagentOutcome(part?.state === "output-available" ? part.output : undefined, view) : undefined;
   const batch = toolId === "editProjectFiles";
   const organize = toolId === "organizeProjectFile" || toolId === "organizeExternalProjectFile";
   const projectDiff = toolId === "readProjectDiff";
@@ -79,7 +83,9 @@ export function ExecutionToolCall({ call, isLatest, waiting, onReviewApproval, n
   // A command that ran but did not succeed says how it ended, so a folded call
   // reads "stopped" rather than "finished" (the call itself did return).
   const terminalStatus = terminal && part?.state === "output-available" && part.output && typeof part.output === "object" && "status" in part.output ? String(part.output.status) : "";
-  const state = step?.errorCode === "OUTCOME_UNKNOWN" ? t("runs.step.outcomeUnknown")
+  const state = result?.status === "running" ? t("runs.step.running")
+    : result?.status === "failed" || result?.status === "interrupted" || result?.status === "stopped" || result?.status === "done" ? t(`chat.subagent.${result.status}`)
+    : step?.errorCode === "OUTCOME_UNKNOWN" ? t("runs.step.outcomeUnknown")
     : step?.errorCode === "INTERRUPTED" ? t("runs.step.interruptedBeforeExecution")
     : startedInBackground ? t("ui.chat.terminal-result.startedInBackground")
     : ["stopped", "failed", "timed-out"].includes(terminalStatus) ? terminalStatusLabels()[terminalStatus as "stopped" | "failed" | "timed-out"]
@@ -91,11 +97,10 @@ export function ExecutionToolCall({ call, isLatest, waiting, onReviewApproval, n
   // What the Auto rule's review decided, when the call went through one.
   const reviewed = (part?.input as { autoReview?: { decision?: unknown; reason?: unknown } } | undefined)?.autoReview;
   const autoReview = reviewed && (reviewed.decision === "allow" || reviewed.decision === "ask") ? { decision: reviewed.decision, reason: typeof reviewed.reason === "string" ? reviewed.reason.trim() : "" } : null;
-  const subagent = part?.type === "tool-runSubagent";
   const subagentTitle = subagent && part?.input && typeof part.input === "object" && typeof (part.input as { title?: unknown }).title === "string" ? (part.input as { title: string }).title : "";
   // A step recorded without its message part (a sub-agent's own call) still reads by the tool's name.
   const builtinName = t(`tools.${toolName}.displayName` as Parameters<typeof t>[0]) ?? t(`tools.${toolName}.name` as Parameters<typeof t>[0]) ?? toolName;
-  const name = subagentTitle ? tf("ui.chat.subagent.name", { title: subagentTitle })
+  const name = view?.title || subagentTitle ? tf("ui.chat.subagent.name", { title: view?.title || subagentTitle })
     : localizeMessage(part?.title ?? (toolName === "runTerminalCommand" ? t("ui.chat.approval-dock.runTerminalCommand") : part ? toolName : builtinName));
 
   return <details className="execution-disclosure text-xs" data-call-id={part?.toolCallId ?? step?.toolCallId ?? step?.id}
@@ -105,6 +110,7 @@ export function ExecutionToolCall({ call, isLatest, waiting, onReviewApproval, n
       setExpanded(current => !(current ?? defaultExpanded));
     }}><ChevronRight aria-hidden="true" /><span className="min-w-0 truncate">{tf("chat.messages.toolDetails", { name, state, extra: "" })}</span></summary>
     <div className="flex min-w-0 flex-col gap-2 py-2">
+      {result ? <SubagentResult output={result} /> : null}
       {changeOutput ? <ProjectChangeResult output={changeOutput} /> : null}
       {part ? <>
         {autoReview ? <p className="text-[11px] text-muted-foreground">{autoReview.decision === "allow"
@@ -122,7 +128,6 @@ export function ExecutionToolCall({ call, isLatest, waiting, onReviewApproval, n
           <pre className="execution-code chat-list-scroll">{safeJson(part.input && typeof part.input === "object" && "arguments" in part.input && ("binding" in part.input || "autoReview" in part.input) ? part.input.arguments : part.input)}</pre>
         </div> : null}
         {pendingApproval ? <Button disabled={!isLatest || !!stoppedStep} onClick={onReviewApproval} size="sm" type="button" variant="outline" className="w-fit">{t("ui.chat.execution-turn-details.returnToChatToApprove")}</Button> : null}
-        {subagent && part.state === "output-available" && part.output && typeof part.output === "object" ? <SubagentResult output={part.output as SubagentOutput} /> : null}
         {!terminal && !edit && !subagent && !changeOutput && part.state === "output-available" && part.output !== undefined ? <div className="flex min-w-0 flex-col gap-1">
           <p className="text-[11px] text-muted-foreground">{t("ui.chat.execution-turn-details.executionResult")}</p>
           {typeof referencePath === "string" && typeof fileRead?.path === "string" ? <p className="break-all text-[11px] text-muted-foreground">

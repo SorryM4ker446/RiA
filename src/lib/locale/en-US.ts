@@ -1,7 +1,14 @@
 import type { MessageKey } from "./zh-CN";
+import { toolActivityEnglish } from "./parts/tool-activity";
 
 /** English interface copy. Keys and placeholders match the Chinese catalog. */
 export const enUS = {
+  ...toolActivityEnglish,
+  "chat.projectChanges.rmdir": "Remove empty directory",
+  "chat.projectChanges.write": "Write file",
+  "chat.projectChanges.remove": "Remove file",
+  "chat.messages.interruptedTools": "Reply interrupted. Check the execution record for unfinished work.",
+  "chat.messages.artifacts": "Images and downloads ({count})",
   "server.navigation.position": "Choose a valid position on the symbol. Lines and UTF-16 columns start at 1.",
   "server.navigation.config": "The workspace TypeScript configuration could not be parsed. Check tsconfig.json or search the source text.",
   "server.navigation.unavailable": "The TypeScript language service is unavailable. Search the source text instead.",

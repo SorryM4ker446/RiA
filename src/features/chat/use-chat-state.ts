@@ -24,7 +24,7 @@ import { TASK_DEFAULT_MODEL } from "@/features/chat/types";
 import { useConversationStore, type MemoryNotice } from "@/features/chat/conversation-store";
 import {
   ConversationSession, DRAFT_CHAT, forgetSession, HistoryUnavailableError, isAnswering as chatIsAnswering, keptSession, MAX_QUEUED, sessionFor,
-  type ComposerDraft, type QueuedMessage,
+  type QueuedMessage,
 } from "@/features/chat/conversation-session";
 import { useActiveSession } from "@/features/chat/use-active-session";
 import { useComposer } from "@/features/chat/use-composer";
@@ -377,13 +377,12 @@ export function useChatState() {
       return;
     }
     // What is sent leaves the message box (or the queue) now, and comes back if the request fails.
-    const taken: ComposerDraft = queued ?? source.takeDraft();
-    if (queued) source.setQueue(current => current.filter(item => item.id !== queued.id));
+    const { draft: taken, release } = queued ? { draft: queued, release: undefined } : source.takeDraftForSubmission();
     const sentChoice = queued ? EMPTY_CHOICE : choice;
     const invocation = modelMode === "chat" && !queued ? invocationOf(choice, localizeMessage) : null;
     if (!queued) clearChoice();
     const workspaceReferences = chatOnly ? undefined : taken.workspaceReferences?.filter(ref => content.includes(workspaceReferenceText(ref.path)));
-    const message = { id: crypto.randomUUID(), role: "user" as const, metadata: { ...(invocation ? { invocation } : {}),
+    const message = { id: queued?.id ?? crypto.randomUUID(), role: "user" as const, metadata: { ...(invocation ? { invocation } : {}),
       ...(workspaceReferences?.length ? { workspaceReferences } : {}), createdAt: new Date().toISOString() }, parts: [...uploadParts, ...(hasContent ? [{ type: "text" as const, text: content }] : [])] };
     let target: ConversationSession = source;
     /** The message goes back where it can be seen: the conversation it was meant for. */
@@ -391,6 +390,8 @@ export function useChatState() {
     const putBack = () => {
       if (accepted) return;
       const into = source.id === DRAFT_CHAT && target !== source ? target : source;
+      if (queued && into.getSnapshot().queue.includes(queued)) return;
+      release?.();
       if (into.recoverDraft(message.id, taken) && sessionRef.current === into && !queued) setChoice(sentChoice);
     };
     setStartingSend(true);
@@ -401,9 +402,14 @@ export function useChatState() {
       target = chatId === source.id ? source : keptSession(chatId) ?? sessionFor(chatId, () => makeSession(chatId)).session;
       const failed = await target.send(message, { body: { chatId, ...(chatOnly ? { chatOnly: true } : {}), ...(sentChatModel ? { model: sentChatModel } : {}), mode: "chat" } }, {
         draft: taken,
-        onStarted: () => setStartingSend(false),
+        queued,
+        onStarted: pendingPersisted => {
+          if (pendingPersisted) release?.();
+          setStartingSend(false);
+        },
         onSaved: () => {
           accepted = true;
+          release?.();
           if (!queued && sessionRef.current === target) setSentMessage({ chatId, id: message.id });
         },
       });

@@ -91,6 +91,7 @@ export function useMessageActions(options: Options) {
         { id: crypto.randomUUID(), role: "user", metadata: { ...(invocation ? { invocation } : {}),
           ...(workspaceReferences?.length ? { workspaceReferences } : {}), createdAt: new Date().toISOString() }, parts: [{ type: "text", text }] },
         { body: { chatId, ...(options.sentChatModel ? { model: options.sentChatModel } : {}), mode: "chat" } },
+        { draft: { text, attachments: [], workspaceReferences } },
       );
       if (failed) restore(); else await options.loadChats();
     } catch (sendError) {

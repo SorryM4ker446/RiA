@@ -119,20 +119,22 @@ function fileChangesText(value: unknown): string {
   if (!changes || !Array.isArray(changes.files)) return "";
   const files = changes.files;
   const selected = files.length > 5 ? [...files.slice(0, 3), ...files.slice(-2)] : files;
+  const complete = typeof changes.complete === "boolean" ? String(changes.complete) : "unknown";
   return [
-    `captureComplete=${String(changes.complete)}; reportedFiles=${files.length}; omittedFromHistory=${files.length - selected.length}`,
+    `captureComplete=${complete}; reportedFiles=${files.length}; omittedFromHistory=${files.length - selected.length}`,
     ...selected.map(item => {
       const file = record(item);
-      if (!file) return "[invalid file observation]";
+      if (!file || typeof file.path !== "string") return "[invalid file observation]";
+      const kind = typeof file.kind === "string" ? historyTextExcerpt(file.kind, 40) : "unknown change";
       const hash = record(file.after)?.hash;
-      return `${String(file.kind)}: ${historyTextExcerpt(String(file.path), 100)}${typeof hash === "string" ? ` (after hash ${historyTextExcerpt(hash, 80)})` : ""}`;
+      return `${kind}: ${historyTextExcerpt(file.path, 100)}${typeof hash === "string" ? ` (after hash ${historyTextExcerpt(hash, 80)})` : ""}`;
     }),
   ].join("\n");
 }
 
 /** Historical evidence only; active calls and persisted messages are untouched. */
 export function historicalToolText(part: UIMessage["parts"][number], limit = TOOL_HISTORY_CHARACTERS): string {
-  const tool = part.type === "dynamic-tool" && "toolName" in part ? String(part.toolName) : part.type.slice(5);
+  const tool = part.type === "dynamic-tool" ? (typeof part.toolName === "string" ? part.toolName : part.type) : part.type.slice(5);
   const output = "output" in part ? part.output : undefined;
   const result = record(output);
   const terminal = isTerminalOutputTool(tool);
@@ -140,7 +142,7 @@ export function historicalToolText(part: UIMessage["parts"][number], limit = TOO
   const metadata = {
     tool: historyTextExcerpt(tool, 160), state: "state" in part ? part.state : undefined,
     approved: "approval" in part ? part.approval?.approved : undefined,
-    toolCallId: "toolCallId" in part ? historyTextExcerpt(String(part.toolCallId), 128) : undefined,
+    toolCallId: "toolCallId" in part && typeof part.toolCallId === "string" ? historyTextExcerpt(part.toolCallId, 128) : undefined,
     ...(terminal && result ? {
       sessionId: typeof result.id === "string" ? historyTextExcerpt(result.id, 128) : undefined,
       status: typeof result.status === "string" ? historyTextExcerpt(result.status, 40) : undefined,

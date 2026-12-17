@@ -12,6 +12,7 @@ import type { RunningNextServer } from "./next-server";
 import type { DesktopPaths } from "./paths";
 import type { DesktopLogger } from "./logger";
 import type { DesktopSettingsStore } from "./settings";
+import type { DesktopChatStorage } from "./chat-storage";
 import type { TaskNotice, TaskReminderPoller } from "./task-reminders";
 import type { ConversationAlerts } from "./conversation-alerts";
 import type { UpdateService } from "./updater";
@@ -37,6 +38,7 @@ export const runtime: {
   desktopPaths: DesktopPaths | null;
   logger: DesktopLogger | null;
   settingsStore: DesktopSettingsStore | null;
+  chatStorage: DesktopChatStorage | null;
   desktopSessionToken: string;
   serverPort: number;
   isQuitting: boolean;
@@ -82,7 +84,7 @@ export const runtime: {
    */
   activeAccelerator: string;
 } = {
-  mainWindow: null, nextServer: null, desktopPaths: null, logger: null, settingsStore: null,
+  mainWindow: null, nextServer: null, desktopPaths: null, logger: null, settingsStore: null, chatStorage: null,
   desktopSessionToken: "", serverPort: 0, isQuitting: false, restartInProgress: null, restartAbort: null, dataLocation: null,
   reminderPoller: null, conversationAlerts: null, tray: null, closeBehaviour: "quit",
   updateService: null, notifiedUpdateVersion: null, updateNotification: null, activeAccelerator: "",

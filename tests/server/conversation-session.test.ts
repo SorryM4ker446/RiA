@@ -4,12 +4,13 @@ import type { ChatTransport, UIMessage, UIMessageChunk } from "ai";
 
 // The browser's storage, as the session keeps drafts and queues in it.
 const storage = new Map<string, string>();
+let beforeStorageWrite: ((key: string) => void) | undefined;
 (globalThis as { window?: unknown }).window = {
   localStorage: {
     get length() { return storage.size; },
     key: (index: number) => [...storage.keys()][index] ?? null,
     getItem: (key: string) => storage.get(key) ?? null,
-    setItem: (key: string, value: string) => { storage.set(key, value); },
+    setItem: (key: string, value: string) => { beforeStorageWrite?.(key); storage.set(key, value); },
     removeItem: (key: string) => { storage.delete(key); },
   },
 };
@@ -87,6 +88,91 @@ test("a chat-only retry belongs to the restored draft and expires on edit", () =
   assert.equal(session.getSnapshot().queue[0].held, "failed");
 });
 
+test("starting a send keeps the draft recoverable until its pending submission is stored", async () => {
+  const transport = service(answer("Delivered")).transport;
+  const source = new ConversationSession(DRAFT_CHAT, transport);
+  source.setDraft({ text: "First question", attachments: [] });
+  const { draft, release } = source.takeDraftForSubmission();
+  assert.equal(source.hasDraft, false);
+  const whileCreating = new ConversationSession(DRAFT_CHAT, transport);
+  whileCreating.hydrate();
+  assert.deepEqual(whileCreating.getSnapshot().draft, { ...draft, workspaceReferences: undefined });
+
+  const target = new ConversationSession("first-submission", transport, { history: "ready" });
+  const message = userMessage(draft.text);
+  await target.send(message, {}, { draft, onStarted: persisted => {
+    assert.equal(persisted, true);
+    release?.();
+    const restored = new ConversationSession(target.id, transport);
+    restored.hydrate();
+    assert.equal(restored.getSnapshot().queue[0]?.id, message.id);
+    const afterTransfer = new ConversationSession(DRAFT_CHAT, transport);
+    afterTransfer.hydrate();
+    assert.equal(afterTransfer.hasDraft, false);
+  } });
+});
+
+test("handing off an outgoing draft preserves edits made in another window", () => {
+  const transport = service(answer("unused")).transport;
+  const source = new ConversationSession("draft-handoff", transport);
+  source.setDraft({ text: "Original text", attachments: [] });
+  const { release } = source.takeDraftForSubmission();
+  const other = new ConversationSession(source.id, transport);
+  other.setDraft({ text: "Newer text", attachments: [] });
+  release?.();
+  const reopened = new ConversationSession(source.id, transport);
+  reopened.hydrate();
+  assert.equal(reopened.getSnapshot().draft.text, "Newer text");
+});
+
+test("desktop keeps drafts, queued messages and unsettled receipts across renderer origins", async () => {
+  const entries = new Map<string, string>();
+  const native = {
+    getItem: (key: string) => entries.get(key) ?? null,
+    setItem: (key: string, value: string) => { entries.set(key, value); },
+    removeItem: (key: string) => { entries.delete(key); },
+    keys: (prefix: string) => [...entries.keys()].filter(key => key.startsWith(prefix)),
+  };
+  const originalWindow = window;
+  const setRenderer = (port: number) => {
+    (globalThis as { window?: unknown }).window = {
+      location: { origin: `http://127.0.0.1:${port}` }, riaDesktop: { chatStorage: native },
+      get localStorage(): never { throw new Error("desktop chat storage must be independent of the renderer origin"); },
+    };
+  };
+  const id = "desktop-draft";
+  const pending = userMessage("Saved before shutdown");
+  const queued = { id: "queued", text: "On the queue", attachments: [] };
+  let posts = 0;
+  const offline = async () => { throw new TypeError("Offline"); };
+  const transport = { ...service(answer("unused")).transport, async sendMessages() { posts++; return offline(); } };
+  try {
+    setRenderer(38551);
+    const firstRun = new ConversationSession(id, transport, { history: "ready", isSaved: offline });
+    firstRun.setDraft({ text: "Still writing", attachments: [] });
+    firstRun.setQueue(() => [queued]);
+    await firstRun.send(pending, {});
+    const noChat = new ConversationSession(DRAFT_CHAT, transport);
+    noChat.setDraft({ text: "Before creating any conversation", attachments: [] });
+
+    setRenderer(49108);
+    const nextRun = new ConversationSession(id, transport, {
+      isSaved: async (_, messageId) => messageId === pending.id,
+      readHistory: async () => ({ data: [stored(pending.id, "user", "Saved before shutdown")] }),
+    });
+    nextRun.hydrate();
+    assert.equal(nextRun.getSnapshot().draft.text, "Still writing");
+    assert.deepEqual(nextRun.getSnapshot().queue.map(item => [item.id, item.held]), [[pending.id, "unconfirmed"], [queued.id, undefined]]);
+    await nextRun.loadHistory();
+    assert.deepEqual(texts(nextRun), ["Saved before shutdown"]);
+    assert.deepEqual(nextRun.getSnapshot().queue, [queued]);
+    assert.equal(posts, 1);
+    const reopenedNoChat = new ConversationSession(DRAFT_CHAT, transport);
+    reopenedNoChat.hydrate();
+    assert.equal(reopenedNoChat.getSnapshot().draft.text, "Before creating any conversation");
+  } finally { (globalThis as { window?: unknown }).window = originalWindow; }
+});
+
 test("only a matching receipt confirms a submission, even if the model fails before answering", async () => {
   const message = userMessage("Keep this");
   let saved = 0;
@@ -103,6 +189,29 @@ test("only a matching receipt confirms a submission, even if the model fails bef
   assert.equal(saved, 1);
   assert.deepEqual(texts(session), ["Keep this"]);
   assert.deepEqual(session.getSnapshot().queue, []);
+});
+
+test("a refused continuation restores the pending approval without marking its reply interrupted", async () => {
+  const content = encodePersistedAssistantToolMessage({
+    type: "assistant-tool-message", text: "Review this change", tools: [{
+      toolCallId: "edit", toolName: "editProjectFile", input: {}, state: "approval-requested", approval: { id: "review" },
+    }],
+  });
+  let reads = 0;
+  const session = new ConversationSession("retained", {
+    ...service(answer("unused")).transport,
+    async sendMessages() { throw new Error(JSON.stringify({ error: { code: "CONFLICT", details: { approvalRetained: true } } })); },
+  }, { readHistory: async () => {
+    reads++;
+    return { data: [stored("ask", "user", "Edit"), stored("answer", "assistant", content)] };
+  } });
+  await session.loadHistory();
+  await session.chat.addToolApprovalResponse({ id: "review", approved: true });
+  await settle();
+  assert.equal(reads, 2);
+  assert.equal(session.chat.status, "error");
+  assert.equal((session.chat.lastMessage?.metadata as { interrupted?: boolean } | undefined)?.interrupted, undefined);
+  assert.ok(session.chat.lastMessage?.parts.some(part => "state" in part && part.state === "approval-requested"));
 });
 
 test("a service stop before the first token leaves no empty reply in the next submission", async () => {
@@ -188,6 +297,158 @@ test("independent windows keep each pending submission until its own lookup sett
   assert.deepEqual(again.getSnapshot().queue, []);
 });
 
+test("reconciling in two windows preserves a newer shared draft and restores a refused submission once", async () => {
+  const id = "shared-draft";
+  const offline = async (): Promise<never> => { throw new TypeError("Offline"); };
+  const transport = { ...service(answer("unused")).transport, sendMessages: offline };
+  const writer = new ConversationSession(id, transport, { history: "ready", isSaved: offline });
+  writer.hydrate();
+  const original = userMessage("Original");
+  await writer.send(original, {});
+  let finish!: (saved: boolean) => void;
+  const lookup = new Promise<boolean>(resolve => { finish = resolve; });
+  const checkers = Array.from({ length: 2 }, () => {
+    const window = new ConversationSession(id, transport, { isSaved: () => lookup, readHistory: async () => ({ data: [] }) });
+    window.hydrate();
+    return window;
+  });
+  const checking = checkers.map(window => window.loadHistory());
+  writer.setDraft({ text: "Newer text", attachments: [] });
+  writer.setQueue(queue => [...queue, { id: "next", text: "Also queued", attachments: [] }]);
+  finish(false);
+  await Promise.all(checking);
+  const reopened = new ConversationSession(id, transport);
+  reopened.hydrate();
+  assert.equal(reopened.getSnapshot().draft.text, "Newer text");
+  assert.deepEqual(reopened.getSnapshot().queue.map(item => item.id), [original.id, "next"]);
+  assert.equal(reopened.getSnapshot().queue[0].held, "failed");
+  assert.equal(checkers.flatMap(window => window.getSnapshot().queue).filter(item => item.id === original.id).length, 1);
+  const editor = checkers.find(window => window.getSnapshot().queue.some(item => item.id === original.id))!;
+  await editor.editQueued(original.id);
+  assert.equal(editor.getSnapshot().draft.text, "Newer text");
+  assert.ok(editor.getSnapshot().queue.some(item => item.id === original.id));
+  const afterEdit = new ConversationSession(id, transport);
+  afterEdit.hydrate();
+  assert.equal(afterEdit.getSnapshot().draft.text, "Newer text");
+  assert.deepEqual(afterEdit.getSnapshot().queue.map(item => item.id), [original.id, "next"]);
+});
+
+test("another window waits for an in-flight POST even before the server can see it", async () => {
+  const id = "unseen-post";
+  const message = userMessage("Send once");
+  let open!: () => void, contacted!: () => void, close!: () => void;
+  const delay = new Promise<void>(resolve => { open = resolve; });
+  const requested = new Promise<void>(resolve => { contacted = resolve; });
+  const transport: ChatTransport<UIMessage> = {
+    async sendMessages() {
+      contacted();
+      await delay;
+      return new ReadableStream<UIMessageChunk>({ start(controller) {
+        controller.enqueue({ type: "data-submission-saved", data: message.id, transient: true });
+        close = () => { controller.enqueue({ type: "finish", finishReason: "stop" }); controller.close(); };
+      } });
+    },
+    async reconnectToStream() { return null; },
+  };
+  const sender = new ConversationSession(id, transport, { history: "ready" });
+  const sending = sender.send(message, {});
+  await requested;
+  let checks = 0;
+  const other = new ConversationSession(id, transport, {
+    isSaved: async () => { checks++; return false; },
+    readHistory: async () => ({ data: [stored(message.id, "user", "Send once")] }),
+  });
+  other.hydrate();
+  assert.equal(other.getSnapshot().queue[0]?.id, message.id);
+  const reading = other.loadHistory();
+  await settle();
+  assert.equal(checks, 0);
+  assert.equal(other.hasDraft, false);
+  open();
+  try {
+    await reading;
+    assert.deepEqual(texts(other), ["Send once"]);
+    assert.equal(other.hasDraft, false);
+    assert.deepEqual(other.getSnapshot().queue, []);
+  } finally { close(); await sending; }
+});
+
+test("two windows observing one queued item send it only once under its original identity", async () => {
+  const id = "shared-ready-queue";
+  const queued = { id: "queued-message", text: "One command", attachments: [] };
+  storage.set("ria.chat.queue", JSON.stringify({ [id]: [queued] }));
+  const serviceSide = service(answer("Finished"));
+  const open = () => {
+    const session = new ConversationSession(id, serviceSide.transport, {
+      history: "ready", readHistory: async () => ({ data: [stored(queued.id, "user", queued.text)] }),
+    });
+    session.hydrate();
+    return session;
+  };
+  const a = open(), b = open();
+  const send = (session: Session) => {
+    const item = session.getSnapshot().queue[0];
+    return session.send({ ...userMessage(item.text), id: item.id }, {}, { queued: item });
+  };
+  await Promise.all([send(a), send(b)]);
+  assert.equal(serviceSide.requests.length, 1);
+  assert.equal(serviceSide.requests[0].at(-1)?.id, queued.id);
+  assert.deepEqual(a.getSnapshot().queue, []);
+  assert.deepEqual(b.getSnapshot().queue, []);
+  assert.equal(b.hasDraft, false);
+});
+
+test("an already saved queue item is held if its pending record cannot be written", async () => {
+  const id = "queue-transfer-failed";
+  const serviceSide = service(answer("Already sent"));
+  const session = new ConversationSession(id, serviceSide.transport, { history: "ready" });
+  const queued = { id: "saved-item", text: "Keep the queued text", attachments: [] };
+  session.setQueue(() => [queued]);
+  beforeStorageWrite = key => {
+    if (key === `ria.chat.submission.${id}/${queued.id}`) throw new DOMException("Storage full", "QuotaExceededError");
+  };
+  try {
+    await session.send({ ...userMessage(queued.text), id: queued.id }, {}, { queued });
+  } finally { beforeStorageWrite = undefined; }
+
+  assert.equal(serviceSide.requests.length, 0);
+  assert.deepEqual(session.getSnapshot().queue, [{ ...queued, held: "failed" }]);
+  const reopened = new ConversationSession(id, serviceSide.transport);
+  reopened.hydrate();
+  assert.deepEqual(reopened.getSnapshot().queue, session.getSnapshot().queue);
+});
+
+test("reopening a queued send prefers its pending record if retiring the original queue entry failed", async () => {
+  const id = "queue-retirement-failed";
+  const queued = { id: "saved-item", text: "Send from the queue once", attachments: [] };
+  const serviceSide = service((push, end) => {
+    push({ type: "data-submission-saved", data: queued.id, transient: true });
+    end();
+  });
+  const session = new ConversationSession(id, serviceSide.transport, { history: "ready" });
+  session.setQueue(() => [queued]);
+  beforeStorageWrite = key => {
+    if (key === "ria.chat.queue") throw new DOMException("Storage unavailable", "QuotaExceededError");
+  };
+  try {
+    await session.send({ ...userMessage(queued.text), id: queued.id }, {}, { queued });
+  } finally { beforeStorageWrite = undefined; }
+
+  const reopened = new ConversationSession(id, serviceSide.transport, {
+    isSaved: async (_, checked) => checked === queued.id,
+    readHistory: async () => ({ data: [stored(queued.id, "user", queued.text)] }),
+  });
+  reopened.hydrate();
+  assert.deepEqual(reopened.getSnapshot().queue, [{ ...queued, held: "unconfirmed" }]);
+  await reopened.loadHistory();
+  assert.deepEqual(texts(reopened), [queued.text]);
+  assert.deepEqual(reopened.getSnapshot().queue, []);
+  assert.equal(serviceSide.requests.length, 1);
+  const afterChecking = new ConversationSession(id, serviceSide.transport);
+  afterChecking.hydrate();
+  assert.deepEqual(afterChecking.getSnapshot().queue, []);
+});
+
 test("checking a legacy inline submission preserves other queued messages", async () => {
   const id = "legacy-inline";
   const next = { id: "next", text: "Next", attachments: [] };
@@ -201,6 +462,44 @@ test("checking a legacy inline submission preserves other queued messages", asyn
   const reopened = new ConversationSession(id, transport);
   reopened.hydrate();
   assert.deepEqual(reopened.getSnapshot().queue, [next]);
+});
+
+test("a receipt followed by a network disconnect still catches up with the saved reply", async () => {
+  const message = userMessage("Question");
+  let disconnect!: () => void;
+  const transport = {
+    ...service(answer("unused")).transport,
+    async sendMessages() {
+      return new ReadableStream<UIMessageChunk>({ start(controller) {
+        controller.enqueue({ type: "data-submission-saved", data: message.id, transient: true });
+        disconnect = () => controller.error(new TypeError("Failed to fetch"));
+      } });
+    },
+  };
+  const session = new ConversationSession("receipted-disconnect", transport, {
+    history: "ready",
+    isSaved: async () => assert.fail("the receipt already confirmed the submission"),
+    readHistory: async () => ({ data: [stored(message.id, "user", "Question"), stored("reply", "assistant", "Finished")] }),
+  });
+  const sending = session.send(message, {}, { onSaved: () => queueMicrotask(disconnect) });
+  assert.equal(await sending, false);
+  assert.deepEqual(texts(session), ["Question", "Finished"]);
+});
+
+test("a replayed submission receipt recovers the existing reply without another send", async () => {
+  const message = userMessage("Question from the previous request");
+  const transport = service((push, end) => {
+    push({ type: "data-submission-saved", data: message.id, transient: true });
+    end();
+  });
+  const session = new ConversationSession("replayed-receipt", transport.transport, {
+    history: "ready",
+    isSaved: async () => assert.fail("the receipt already confirmed the submission"),
+    readHistory: async () => ({ data: [stored(message.id, "user", "Question from the previous request"), stored("reply", "assistant", "Prior answer")] }),
+  });
+  assert.equal(await session.send(message, {}), false);
+  assert.deepEqual(texts(session), ["Question from the previous request", "Prior answer"]);
+  assert.equal(transport.requests.length, 1);
 });
 
 test("a saved submission catches up when the answer finished during the lookup", async () => {

@@ -222,7 +222,7 @@ export async function applyOrganize(input: Input, owner: ChangeOwner, signal?: A
   for (const { source, destination, bytes, metadata, before, beforeMetadata, binding } of entries) {
     if (binding.directory || binding.operation === "mkdir") {
       const entry = destination ?? source;
-      if (destination || binding.operation === "mkdir") steps.push({ path: entry.relativePath,
+      if (destination || binding.operation === "mkdir") steps.push({ path: entry.relativePath, action: "mkdir",
         apply: () => withFileWriteLock(entry.absolutePath, async () => {
           if (destination) await verifyEntry(source, binding.instructions);
           await verifyEntry(entry, destination ? binding.destinationInstructions : binding.instructions);
@@ -230,7 +230,7 @@ export async function applyOrganize(input: Input, owner: ChangeOwner, signal?: A
           folders.set(entry.relativePath, await identity(entry.absolutePath));
           return [];
         }) });
-      if (binding.directory && binding.operation !== "copy") emptyFolders.unshift({ path: source.relativePath,
+      if (binding.directory && binding.operation !== "copy") emptyFolders.unshift({ path: source.relativePath, action: "rmdir",
         apply: () => withFileWriteLock(source.absolutePath, async () => {
           if (destination) {
             await rules(grant, destination.relativePath, binding.destinationInstructions, signal);
@@ -260,7 +260,7 @@ export async function applyOrganize(input: Input, owner: ChangeOwner, signal?: A
     };
     // Overwriting preserves the existing destination's permissions.
     const publishedMetadata = beforeMetadata ?? fileMetadata;
-    if (destination) steps.push({ path: destination.relativePath, apply: () => withFileWriteLock(destination.absolutePath, async () => {
+    if (destination) steps.push({ path: destination.relativePath, action: "write", apply: () => withFileWriteLock(destination.absolutePath, async () => {
       const saved = await checkpoint(destination, before, fileBytes, { before: beforeMetadata, after: publishedMetadata });
       if (saved.snapshotFailure) throw new ApiError({ code: "SERVICE_UNAVAILABLE", message: t("server.projectChange.snapshotRequired") });
       const verify = async (claimed = false) => {
@@ -280,7 +280,7 @@ export async function applyOrganize(input: Input, owner: ChangeOwner, signal?: A
       return [{ path: destination.relativePath, kind: before ? "modified" as const : "created" as const,
         before: before ? { bytes: before.length } : null, after: stats }];
     }) });
-    if (binding.operation !== "copy") removals.push({ path: source.relativePath, apply: () => withFileWriteLock(source.absolutePath, async () => {
+    if (binding.operation !== "copy") removals.push({ path: source.relativePath, action: "remove", apply: () => withFileWriteLock(source.absolutePath, async () => {
       const saved = await checkpoint(source, fileBytes, null, { before: fileMetadata, after: null });
       if (saved.snapshotFailure) throw new ApiError({ code: "SERVICE_UNAVAILABLE", message: t("server.projectChange.snapshotRequired") });
       const result = await commitFile(source.absolutePath, hash, null, { signal, fileVersion: source.expectedIdentity, respectReadOnly: true,

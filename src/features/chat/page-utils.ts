@@ -280,7 +280,11 @@ export function mapStoredMessagesToUI(messages: StoredMessage[]): {
   const uiMessages = mapped.map((message, index): UIMessage => {
     const saved = messages[index].createdAt;
     const at = saved === undefined ? null : new Date(saved);
-    return at && !Number.isNaN(at.getTime()) ? { ...message, metadata: { ...(message.metadata as object | undefined), createdAt: at.toISOString() } } : message;
+    const createdAt = at && !Number.isNaN(at.getTime()) ? at.toISOString() : null;
+    const interrupted = message.role === "assistant" && messages[index].status === "error";
+    if (!createdAt && !interrupted) return message;
+    return { ...message, metadata: { ...(message.metadata as object | undefined),
+      ...(createdAt ? { createdAt } : {}), ...(interrupted ? { interrupted } : {}) } };
   });
   return { uiMessages, imageMap, videoMap };
 }

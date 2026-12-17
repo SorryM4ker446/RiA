@@ -11,10 +11,10 @@ import {
   getTextFromUIMessage,
   type PersistedAssistantToolItem
 } from "@/lib/ai/ui-message";
-import { approvalIsScheduled, claimToolApproval, createChat, getChat, getRegenerationSnapshot, releaseUnclaimedToolApproval, saveChatMessage, saveRegeneratedResponse } from "@/lib/chat/store";
+import { approvalIsScheduled, claimToolApproval, createChat, getChat, getRegenerationSnapshot, isMatchingSavedSubmission, releaseUnclaimedToolApproval, saveChatMessage, saveRegeneratedResponse } from "@/lib/chat/store";
 import { ApiError, normalizeApiError } from "@/lib/server/api-error";
 import { type UIMessage } from "ai";
-import type { ChatRequest } from "@/lib/chat/request";
+import type { ChatRequest, ChatSubmission } from "@/lib/chat/request";
 import { contextReportSchema } from "./context-report";
 import { markSubmissionSaved } from "./live-turns";
 async function getOrCreateChat(params: {
@@ -98,19 +98,6 @@ export async function prepareChatPersistence(input: ChatRequest, options: { defe
 
   let commitSubmission: (() => Promise<unknown>) | undefined;
   if (latestUserMessage && !isApprovalResume) {
-    const userContent =
-      latestUserMessage.files.length > 0 || latestUserMessage.invocation || latestUserMessage.notice || latestUserMessage.resumeRunId || latestUserMessage.workspaceReferences?.length
-        ? encodePersistedUserMessage({
-          type: "user-message",
-          text: latestUserMessage.text,
-          files: latestUserMessage.files,
-          ...(latestUserMessage.workspaceReferences?.length ? { workspaceReferences: latestUserMessage.workspaceReferences } : {}),
-          ...(latestUserMessage.invocation ? { invocation: latestUserMessage.invocation } : {}),
-          ...(latestUserMessage.notice ? { notice: latestUserMessage.notice } : {}),
-          ...(latestUserMessage.resumeRunId ? { resumeRunId: latestUserMessage.resumeRunId } : {}),
-        })
-        : latestUserMessage.text;
-
     // Restart recovery locates runs started at or after their user message.
     // Preflight can finish long after startRun, so retain the submission time.
     const submittedAt = options.deferSubmission ? new Date() : undefined;
@@ -118,7 +105,7 @@ export async function prepareChatPersistence(input: ChatRequest, options: { defe
       chatId: chat.id,
       role: "user",
       submittedAt,
-      content: userContent,
+      content: submissionContent(latestUserMessage),
       status: "success",
       clientMessageId: latestUserMessage.id,
       requireMatchingSubmission: body.trigger !== "regenerate-message",
@@ -137,6 +124,27 @@ export async function prepareChatPersistence(input: ChatRequest, options: { defe
     : null;
 
   return { chat, regenerationSnapshot, previousRunIds, ...(commitSubmission ? { commitSubmission } : {}), ...(scheduledApproval ? { scheduledApproval: true } : {}), ...(isApprovalResume && options.deferApproval ? { approvalDeferred: true } : {}) };
+}
+
+function submissionContent(message: NonNullable<ChatRequest["latestUserMessage"]>): string {
+  const { text, files, workspaceReferences, invocation, notice, resumeRunId } = message;
+  if (!files.length && !workspaceReferences?.length && !invocation && !notice && !resumeRunId) return text;
+  return encodePersistedUserMessage({
+    type: "user-message", text, files,
+    ...(workspaceReferences?.length ? { workspaceReferences } : {}),
+    ...(invocation ? { invocation } : {}),
+    ...(notice ? { notice } : {}),
+    ...(resumeRunId ? { resumeRunId } : {}),
+  });
+}
+
+/** Check under the conversation's turn reservation before opening new work. */
+export async function savedSubmission(input: ChatSubmission) {
+  const { requestedChatId, latestUserMessage } = input;
+  if (!requestedChatId || !latestUserMessage?.id || input.isApprovalResume
+    || input.body.trigger === "regenerate-message" || input.messages.at(-1)?.role !== "user") return null;
+  return await isMatchingSavedSubmission(requestedChatId, latestUserMessage.id, submissionContent(latestUserMessage))
+    ? { chatId: requestedChatId, messageId: latestUserMessage.id } : null;
 }
 export type ChatPersistence = Omit<Awaited<ReturnType<typeof prepareChatPersistence>>, "previousRunIds"> & { previousRunIds?: string[] };
 export async function claimChatApproval(chatId: string, message: UIMessage) {

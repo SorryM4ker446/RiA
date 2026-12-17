@@ -67,7 +67,7 @@ if (suite === "real") {
     process.exit(2);
   }
   if (!(Number(maxUsd) > 0)) { console.error("--max-usd must be a positive amount in US dollars."); process.exit(2); }
-  const configured = process.env.RIA_REAL_API_KEY?.trim();
+  const configured = process.env.RIA_REAL_API_KEY?.trim() || undefined;
   let key = configured;
   while (true) {
     key ??= (await askHidden(`API key for ${provider} (not shown, not saved): `)).trim();

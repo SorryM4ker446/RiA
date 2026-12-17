@@ -116,6 +116,27 @@ export function registerIpcHandlers() {
     return true;
   });
 
+  // The renderer moves a draft to pending storage before sending it. It must
+  // know the write survived before it can discard the draft it already kept.
+  ipcMain.on("desktop:chat:storage", (event, operation: unknown, key: unknown, value: unknown) => {
+    try {
+      assertTrustedIpcSender(event);
+      const store = runtime.chatStorage;
+      if (event.senderFrame !== event.sender.mainFrame || !store) throw new Error("Desktop chat storage is unavailable.");
+      let result: string | string[] | null | void;
+      switch (operation) {
+        case "getItem": result = store.getItem(key); break;
+        case "setItem": result = store.setItem(key, value); break;
+        case "removeItem": result = store.removeItem(key); break;
+        case "keys": result = store.keys(key); break;
+        default: throw new Error("Unknown desktop chat storage operation.");
+      }
+      event.returnValue = { ok: true, value: result };
+    } catch {
+      event.returnValue = { ok: false };
+    }
+  });
+
   /*
    * Where things really are, for the diagnostics the settings copy. The data is
    * opened at a fixed path, which after a move is only a link to where it lives;

@@ -38,7 +38,7 @@ export function ExecutionTurnDetails({ message, run, isLatest, loading = false, 
     {calls.length > 0 ? <section className="flex min-w-0 flex-col gap-1" aria-label={t("models.catalog.toolCall")}>
       <div className="flex items-center gap-2 text-[11px] font-medium text-muted-foreground">{t("models.catalog.toolCall")}<Badge variant="secondary">{calls.length}</Badge></div>
       {toolParts.some(part => part.state === "approval-requested") ? <p role="status" className="py-1 text-xs text-muted-foreground">{t("chat.messages.approvalPending")}</p> : null}
-      {calls.map(call => <ExecutionToolCall key={call.key} call={call} isLatest={isLatest} waiting={waiting} onReviewApproval={onReviewApproval} />)}
+      {calls.map(call => <ExecutionToolCall runId={run?.id} key={call.key} call={call} isLatest={isLatest} waiting={waiting} onReviewApproval={onReviewApproval} />)}
     </section> : null}
     {hasUnreportedWrites && run?.chatId ? <EditedFiles parts={[]} chatId={run.chatId} runIds={[run.id]} fromRecords /> : null}
     {sourceCount > 0 ? <section className="flex min-w-0 flex-col gap-1" aria-label={t("ui.chat.execution-turn-details.sourcesUsed")}>

@@ -2,6 +2,7 @@ import { readRenamedStorageItem } from "@/lib/ui-preferences";
 import { t } from "@/lib/locale";
 import type { UploadableFilePart } from "@/features/chat/page-utils";
 import { workspaceReferencesSchema, type WorkspaceReference } from "@/lib/project-files/reference-schema";
+import { chatStorage } from "./chat-storage";
 
 /**
  * An unsent message, kept per conversation.
@@ -53,7 +54,7 @@ function getLegacyChatDraftKey(chatId: string | null) {
 export function readChatDraft(chatId: string | null): ChatDraft | null {
   if (typeof window === "undefined") return null;
   try {
-    const raw = readRenamedStorageItem(window.localStorage, getChatDraftKey(chatId), getLegacyChatDraftKey(chatId));
+    const raw = readRenamedStorageItem(chatStorage(), getChatDraftKey(chatId), getLegacyChatDraftKey(chatId));
     if (!raw) return null;
     const parsed = JSON.parse(raw) as Partial<ChatDraft>;
     const text = typeof parsed.text === "string" ? parsed.text.slice(0, MAX_TEXT) : "";
@@ -76,9 +77,10 @@ export function readChatDraft(chatId: string | null): ChatDraft | null {
 export function writeChatDraft(chatId: string | null, draft: Omit<ChatDraft, "updatedAt">) {
   if (typeof window === "undefined") return;
   try {
-    window.localStorage.removeItem(getLegacyChatDraftKey(chatId));
+    const storage = chatStorage();
+    storage.removeItem(getLegacyChatDraftKey(chatId));
     if (!draft.text && draft.attachments.length === 0) {
-      window.localStorage.removeItem(getChatDraftKey(chatId));
+      storage.removeItem(getChatDraftKey(chatId));
       return;
     }
     const value: ChatDraft = {
@@ -87,17 +89,37 @@ export function writeChatDraft(chatId: string | null, draft: Omit<ChatDraft, "up
       workspaceReferences: draft.workspaceReferences,
       updatedAt: Date.now(),
     };
-    window.localStorage.setItem(getChatDraftKey(chatId), JSON.stringify(value));
+    storage.setItem(getChatDraftKey(chatId), JSON.stringify(value));
   } catch {
     // A full or unavailable store must not stop the user from typing.
   }
 }
 
+/** Keep the copy on disk until a pending submission can replace it. */
+export function releaseStoredChatDraft(chatId: string | null, draft: Omit<ChatDraft, "updatedAt">) {
+  try {
+    const storage = chatStorage();
+    const key = getChatDraftKey(chatId);
+    let value = readRenamedStorageItem(storage, key, getLegacyChatDraftKey(chatId));
+    if (!value) return;
+    const saved = JSON.parse(value) as Partial<ChatDraft>;
+    if (saved.text !== draft.text.slice(0, MAX_TEXT)
+      || JSON.stringify(saved.attachments) !== JSON.stringify(draft.attachments.slice(0, MAX_ATTACHMENTS))
+      || JSON.stringify(saved.workspaceReferences) !== JSON.stringify(draft.workspaceReferences)) return;
+    return () => {
+      try { if (value !== null && storage.getItem(key) === value) clearChatDraft(chatId); }
+      catch { /* Leave the stored draft if it cannot be checked. */ }
+      finally { value = null; }
+    };
+  } catch { /* The draft is only available in this window. */ }
+}
+
 export function clearChatDraft(chatId: string | null) {
   if (typeof window === "undefined") return;
   try {
-    window.localStorage.removeItem(getChatDraftKey(chatId));
-    window.localStorage.removeItem(getLegacyChatDraftKey(chatId));
+    const storage = chatStorage();
+    storage.removeItem(getChatDraftKey(chatId));
+    storage.removeItem(getLegacyChatDraftKey(chatId));
   } catch {
     // Nothing to do: a draft that cannot be cleared is overwritten on the next write.
   }

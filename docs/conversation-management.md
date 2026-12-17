@@ -117,15 +117,25 @@ When an answer ends while its conversation is not open, the row gets the **New a
 
 The service keeps running answers only while it runs: an answer still being written when the application quits is lost, as before, and its run record says it was interrupted.
 
+## Tool activity and results
+
+While RiA works, up to three lines below the reasoning show recent tool activity. Consecutive operations can share a line. Only the current action moves, and the lines stay visible while the answer streams. They fold away when the reply finishes normally. Copying the answer excludes these lines.
+
+Open **Execution records** above the composer to inspect individual operations. For file batches, each path has its own outcome. New records also identify writes, removals and directory operations. Older records show the information available when the operation ran. A partial batch keeps a short warning beside the answer. Check the affected paths before repeating an uncertain change.
+
+Background agents keep their own cards after the main reply finishes. Their execution details use the latest available report. Repeated image reads of the same version and duplicate download links share an entry. When there are more than three distinct images and downloads, expand the group to access them.
+
 ## Unsent drafts
 
 What is typed into the composer is kept per conversation. Switching conversations, switching pages, reloading or restarting the application all return it to the same conversation.
+
+The desktop app stores drafts, queued messages and pending submissions in its active data folder. They remain available when the local service starts on a different port.
 
 Attachments are uploaded when they are chosen, and the draft keeps the reference the server returned rather than the file: a file cannot be handed back after a reload, a reference can, so a draft is still sendable after a restart. An uploaded attachment that is never sent becomes an unreferenced file, which the media store's existing grace-period cleanup reclaims — an abandoned draft costs disk for a while and nothing more.
 
 When you send a message, the composer clears and the client keeps a pending copy until the service confirms the write. If the service refuses the submission, the draft returns to its conversation. If you have already started typing there, the refused message stays available to edit or remove in the queue. A saved question remains in history even if the model fails or you stop the answer.
 
-If a connection drops before confirmation, the client checks the message ID against the conversation and catches up on replies once it confirms the write. Each pending copy is stored separately so sending from another window leaves it intact. When the service is unreachable, pending copies stay on hold until history reloads and each check succeeds. They never send automatically.
+If a connection drops before confirmation, the client checks the message ID against the conversation and catches up on replies once it confirms the write. Each pending copy is stored separately. A second window waits for the sending window to confirm or check the write before recovering it. Queued messages keep their ID across windows so they are sent only once. Editing a queued message into an empty composer also checks for a draft saved in another window. When the service is unreachable, pending copies stay on hold until history reloads and each check succeeds. Pending copies never send automatically.
 
 Replacing or deleting an assistant reply also closes automatic delivery for background reports launched by that reply. The underlying execution records remain available. A failed regeneration leaves the original reply and its pending reports intact.
 

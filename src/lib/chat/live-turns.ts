@@ -1,6 +1,8 @@
 import { ApiError, normalizeApiError } from "@/lib/server/api-error";
 import { compactBacklog } from "@/lib/chat/stream-backlog";
+import { completedChatFinish } from "@/lib/chat/finish-reason";
 import { runInTurn, type TurnContext, type SlotNotice } from "@/lib/models/call-slots";
+import { createUIMessageStream, createUIMessageStreamResponse } from "ai";
 
 import { t } from "@/lib/locale";
 /*
@@ -118,6 +120,13 @@ export function waitForTurnEnd(chatId: string, signal?: AbortSignal): Promise<vo
   return waitForSignal(turn.finished, signal);
 }
 
+/** A reserved turn can release without publishing a turn-finished event. */
+export function waitForUnstartedTurnRelease(chatId: string, signal?: AbortSignal): Promise<boolean> | undefined {
+  const turn = registry.turns.get(chatId);
+  if (!turn || turn.done || turn.headers) return;
+  return waitForSignal(turn.finished, signal).then(() => turn.headers === null);
+}
+
 /** Cover parsing before holdTurn registers the request. The header is a
  * rendezvous hint only. The validated body still determines the write. */
 export function trackIncomingSubmission(key: string | null) {
@@ -150,6 +159,20 @@ export function markSubmissionSaved(chatId: string, messageId: string) {
   turn.submissionReaders?.forEach(end => end());
 }
 
+const replayedSubmissions = new WeakSet<Response>();
+
+/** Return the original write receipt without starting another visible turn. */
+export function replaySubmissionReceipt(chatId: string, messageId: string, modelId?: string) {
+  const response = createUIMessageStreamResponse({
+    stream: createUIMessageStream({
+      execute: ({ writer }) => writer.write({ type: "data-submission-saved", data: messageId, transient: true }),
+    }),
+    headers: { "x-chat-id": chatId, ...(modelId ? { "x-model-id": modelId } : {}), "Cache-Control": "no-store" },
+  });
+  replayedSubmissions.add(response);
+  return response;
+}
+
 function waitForSignal(listeners: Set<() => void>, signal?: AbortSignal) {
   return new Promise<void>((resolve, reject) => {
     const end = () => { listeners.delete(end); signal?.removeEventListener("abort", abort); resolve(); };
@@ -160,17 +183,18 @@ function waitForSignal(listeners: Set<() => void>, signal?: AbortSignal) {
 }
 
 /** Reads what a turn's stream says about how it went, one server-sent event at a time. */
-function outcomeReader() {
+export function createTurnOutcomeReader() {
   const decoder = new TextDecoder();
-  let pending = "", errorCode: string | null = null, asked = false, aborted = false;
+  let pending = "", errorCode: string | null = null, finishReason: unknown, asked = false, aborted = false;
   const read = (event: string) => {
     for (const line of event.split("\n")) {
       if (!line.startsWith("data:")) continue;
-      let chunk: { type?: unknown; errorText?: unknown };
+      let chunk: { type?: unknown; errorText?: unknown; finishReason?: unknown };
       try { chunk = JSON.parse(line.slice(5)); } catch { continue; }
       if (chunk.type === "error") errorCode ??= errorCodeOf(chunk.errorText);
       else if (chunk.type === "tool-approval-request") asked = true;
       else if (chunk.type === "abort") aborted = true;
+      else if (chunk.type === "finish") finishReason = chunk.finishReason;
     }
   };
   return {
@@ -185,7 +209,10 @@ function outcomeReader() {
       pending = "";
       if (aborted || stopped) return { outcome: "stopped" };
       if (errorCode) return { outcome: "failed", errorCode };
-      return { outcome: asked ? "waiting_approval" : "succeeded" };
+      // A tool can request approval before a provider runs out of output.
+      if (asked) return { outcome: "waiting_approval" };
+      if (!completedChatFinish(finishReason)) return { outcome: "failed", errorCode: "UPSTREAM_FAILED" };
+      return { outcome: "succeeded" };
     },
   };
 }
@@ -289,7 +316,7 @@ export async function holdTurn(chatId: string, start: (signal: AbortSignal) => P
     notify(turn, notice);
   } };
 
-  const outcome = outcomeReader();
+  const outcome = createTurnOutcomeReader();
   const release = () => {
     options.outer?.removeEventListener("abort", stopWithOuter);
     context.ended = true;
@@ -335,6 +362,10 @@ export async function holdTurn(chatId: string, start: (signal: AbortSignal) => P
     // It could not start: it leaves without a trace, and the caller hears why.
     release();
     throw error;
+  }
+  if (replayedSubmissions.has(response)) {
+    release();
+    return response;
   }
   turn.headers = new Headers(response.headers);
   // A conversation made for this turn is known by the id the service gave it.

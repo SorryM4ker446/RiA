@@ -600,6 +600,115 @@ test("a woken turn whose notice cannot be saved leaves the report for the next c
   assert.equal((await userRows(chat.id)).length, 2, "no woken notice besides");
 });
 
+test("a task settles when a receipt replay releases the only remaining turn reservation", async t => {
+  const chat = await createChat({ title: "Settling after a receipt replay" });
+  const seen = script(t, [], () => ({}));
+  const release = gate();
+  const cancel = new AbortController();
+  let complete = false;
+  const replay = liveTurns.holdTurn(chat.id, async () => {
+    await release.wait();
+    return liveTurns.replaySubmissionReceipt(chat.id, "saved-message", "test-model");
+  }, { source: "chat", requestMessageId: "saved-message" });
+  const settlement = continuation.settleSubagentWork(chat.id, cancel.signal).then(outcome => {
+    complete = true;
+    return outcome;
+  });
+  try {
+    assert.equal(liveTurns.isTurnLive(chat.id), true);
+    assert.equal(complete, false);
+    release.open();
+    assert.match(await (await replay).text(), /data-submission-saved/);
+    assert.equal(liveTurns.isTurnLive(chat.id), false);
+    await until(async () => complete, "the task to settle after receipt replay");
+    assert.equal(await settlement, null);
+    assert.equal(seen.parent.length, 0);
+  } finally {
+    release.open();
+    cancel.abort();
+    await settlement;
+  }
+});
+
+test("a report that comes due during a receipt replay wakes the conversation when the reservation ends", async t => {
+  const chat = await createChat({ title: "Background report" });
+  await db.subagentRun.create({ data: {
+    id: "report-during-replay", chatId: chat.id, toolCallId: "report-call",
+    title: "Background check", report: "The background check is complete.", task: "Run the background check.",
+    background: true, status: "done", finishedAt: new Date(),
+  } });
+  const seen = script(t, [{ text: "Here is the background finding." }], () => ({}));
+  const release = gate();
+  const replay = liveTurns.holdTurn(chat.id, async () => {
+    await release.wait();
+    return liveTurns.replaySubmissionReceipt(chat.id, "old-message", "test-model");
+  }, { source: "chat", requestMessageId: "old-message" });
+  try {
+    continuation.wakeForSubagentReports(chat.id);
+    assert.equal(seen.parent.length, 0);
+  } finally { release.open(); }
+  assert.match(await (await replay).text(), /data-submission-saved/);
+  await until(async () => (await userRows(chat.id)).length === 1, "the report to arrive after receipt replay");
+  await idle(chat.id);
+  assert.equal(seen.parent.length, 1);
+  assert.match(seen.parent[0].prompt, /The background check is complete\./);
+});
+
+test("deleting a selected report's launch still delivers the rest of that batch", async t => {
+  const { DELETE } = await import("@/app/api/conversations/[id]/messages/[messageId]/route");
+  const { encodePersistedAssistantToolMessage } = await import("@/lib/ai/ui-message");
+  const chat = await createChat({ title: "Background reports" });
+  const launch = await db.message.create({ data: {
+    chatId: chat.id, role: "assistant", status: "success",
+    content: encodePersistedAssistantToolMessage({ type: "assistant-tool-message", text: "Started the first check.", tools: [{
+      toolName: "runSubagent", toolCallId: "retired-launch", state: "output-available",
+      output: { id: "report-retired", status: "running", background: true },
+    }] }),
+  } });
+  for (const [id, title, report] of [
+    ["report-retired", "Retired", "A retired finding."],
+    ["report-remaining", "Remaining", "The other finding."],
+  ]) {
+    await db.subagentRun.create({ data: {
+      id, chatId: chat.id, toolCallId: id === "report-retired" ? "retired-launch" : "other-launch",
+      title, report, task: title, background: true, status: "done", finishedAt: new Date(),
+    } });
+  }
+
+  const seen = script(t, [{ text: "Here is the remaining result." }], () => ({}));
+  const releaseSelection = gate();
+  let selected = false;
+  const findTask = db.scheduledJob.findFirst;
+  // Prisma resolves delegate methods through a proxy instead of a value descriptor.
+  assert.ok(Reflect.set(db.scheduledJob, "findFirst", async (...args: Parameters<typeof findTask>) => {
+    if (!selected) {
+      selected = true;
+      await releaseSelection.wait();
+    }
+    return findTask(...args);
+  }));
+  t.after(() => { Reflect.set(db.scheduledJob, "findFirst", findTask); });
+
+  continuation.wakeForSubagentReports(chat.id);
+  try {
+    // The wake looks up the task after selecting reports and before it saves the notice.
+    await until(async () => selected, "the wake to select its reports");
+    const url = `http://localhost/api/conversations/${chat.id}/messages/${launch.id}`;
+    const response = await DELETE(new NextRequest(url, { method: "DELETE", headers: { cookie: localAccessCookie() } }),
+      { params: Promise.resolve({ id: chat.id, messageId: launch.id }) });
+    assert.equal(response.status, 200);
+  } finally { releaseSelection.open(); }
+
+  await until(async () => (await userRows(chat.id)).length === 1, "the remaining report to arrive without another wake request");
+  await idle(chat.id);
+  assert.equal(seen.parent.length, 1);
+  assert.match(seen.parent[0].prompt, /The other finding\./);
+  assert.doesNotMatch(seen.parent[0].prompt, /A retired finding\./);
+  const [notice] = await userRows(chat.id);
+  assert.deepEqual(decodePersistedUserMessage(notice.content)?.notice?.titles, ["Remaining"]);
+  assert.ok((await db.subagentRun.findMany({ where: { chatId: chat.id } })).every(row => row.delivered));
+});
+
 test("reports that end one after another each wake once, and two readers never both hand over the same report", async t => {
   continuation.watchSubagentReports();
   const first = gate(), second = gate();

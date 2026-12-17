@@ -1,4 +1,5 @@
 import { contextBridge, ipcRenderer } from "electron";
+import type { ChatStorageOperation, ChatStorageReply } from "./chat-storage";
 import type { DesktopSettingsInput } from "./settings";
 
 // The window controls are only drawn where the native caption is hidden. On
@@ -9,12 +10,24 @@ const drawsOwnCaption = process.platform === "win32";
 // gets a new preload, while the main process keeps the window's consumed claim.
 let startupClaim: Promise<string | null> | undefined;
 
+function chatStorage<T>(operation: ChatStorageOperation, key: string, value?: string): T {
+  const reply = ipcRenderer.sendSync("desktop:chat:storage", operation, key, value) as ChatStorageReply<T> | undefined;
+  if (!reply?.ok) throw new Error("Desktop chat storage is unavailable.");
+  return reply.value;
+}
+
 contextBridge.exposeInMainWorld("riaDesktop", {
   startup: {
     claim: () => startupClaim ??= ipcRenderer.invoke("desktop:startup:claim"),
     present: (token: string) => ipcRenderer.invoke("desktop:startup:present", token) as Promise<boolean>,
   },
   getRuntimeInfo: () => ipcRenderer.invoke("desktop:runtime:get"),
+  chatStorage: {
+    getItem: (key: string) => chatStorage<string | null>("getItem", key),
+    setItem: (key: string, value: string) => chatStorage<void>("setItem", key, value),
+    removeItem: (key: string) => chatStorage<void>("removeItem", key),
+    keys: (prefix: string) => chatStorage<string[]>("keys", prefix),
+  },
   pasteIntoChat: () => {
     const input = document.activeElement;
     if (!navigator.userActivation.isActive || !(input instanceof HTMLTextAreaElement)

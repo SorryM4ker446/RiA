@@ -141,8 +141,14 @@ test("a multi-file preview survives restart and its two writes can be reviewed a
   expect(read("unrelated.txt")).toBe("before\n");
   await app.restart();
   await page.reload();
-  const result = page.getByRole("region", { name: "文件变更结果" });
+  await expect(page.getByText("已核对两个文件的写入。", { exact: true })).toBeVisible();
+  await expect(page.getByRole("region", { name: "文件变更结果" })).toHaveCount(0);
+  const record = await openExecutionDetails(page);
+  await record.locator('details[data-call-id="workspace-write-0"] > summary').click();
+  const result = record.getByRole("region", { name: "文件变更结果" });
   await expect(result.getByText("已执行", { exact: true })).toHaveCount(2);
+  await expect(result.getByText("写入文件", { exact: true })).toHaveCount(2);
+  await record.getByRole("button", { name: "关闭", exact: true }).click();
   const edited = page.getByRole("region", { name: "最近编辑的文件", exact: true });
   for (const file of ["source.txt", "test.txt"]) {
     await edited.getByRole("button", { name: `${file} 的更多操作`, exact: true }).click();
@@ -340,7 +346,13 @@ for (const approvalRule of ["ask", "full"] as const) test(`a managed rename foll
   await expect(page.getByText("已完成改名。", { exact: true })).toBeVisible();
   expect(existsSync(source)).toBe(false);
   expect(readFileSync(destination, "utf8")).toBe("bytes to retain\n");
-  await expect(page.getByRole("region", { name: "文件变更结果" }).getByText("已执行", { exact: true })).toHaveCount(2);
+  await expect(page.getByRole("region", { name: "文件变更结果" })).toHaveCount(0);
+  const record = await openExecutionDetails(page);
+  await record.locator('details[data-call-id="workspace-rename"] > summary').click();
+  const result = record.getByRole("region", { name: "文件变更结果" });
+  await expect(result.getByText("已执行", { exact: true })).toHaveCount(2);
+  await expect(result.getByRole("listitem").filter({ hasText: "renamed.txt" })).toContainText("写入文件");
+  await expect(result.getByRole("listitem").filter({ hasText: "source.txt" })).toContainText("移除文件");
 });
 
 test("workspace organization shows all recursive targets and explicit overwrites before approval after restart", async ({ page, app }) => {

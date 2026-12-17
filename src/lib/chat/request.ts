@@ -17,15 +17,38 @@ import { TERMINAL_FOLDER_TOOLS } from "@/tools/terminal-companions";
 import { bindWorkspaceReference } from "@/lib/project-files/references";
 
 export async function readChatRequest(req: Request) {
-  // Terminal scripts are echoed in approvals and later history. Read them in
-  // full rather than imposing a per-request limit on their input length.
-  return parseChatRequest(await readJsonBody(req, null));
+  return resolveChatRequest(await readChatSubmission(req));
 }
 
-/** A chat request from its body, wherever that came from: the page, or a task running on its own. */
+export async function readChatSubmission(req: Request) {
+  // Terminal scripts are echoed in approvals and later history. Read them in
+  // full rather than imposing a per-request limit on their input length.
+  return parseChatSubmission(await readJsonBody(req, null));
+}
+
 export async function parseChatRequest(raw: unknown) {
+  return resolveChatRequest(await parseChatSubmission(raw));
+}
+
+/** Validate the submitted content before looking up the resources needed to answer it. */
+async function parseChatSubmission(raw: unknown) {
   const { body, messages, recovered } = await validateChatHistory(raw);
   const requestedChatId = body.chatId ?? body.conversationId ?? body.id;
+  const latestUserMessage = getLatestUserMessage(messages);
+  const isApprovalResume = isToolApprovalContinuation(messages);
+  if (body.chatOnly) {
+    if (!latestUserMessage || latestUserMessage.notice || latestUserMessage.resumeRunId || latestUserMessage.invocation || isApprovalResume) {
+      throw new ApiError({ code: "VALIDATION_ERROR", message: t("server.chat.invalidParts") });
+    }
+    delete latestUserMessage.workspaceReferences;
+  }
+  return { body, messages, recovered, requestedChatId, latestUserMessage, isApprovalResume };
+}
+export type ChatSubmission = Awaited<ReturnType<typeof parseChatSubmission>>;
+
+/** Resolve the model and authorize the resources needed to open a new turn. */
+export async function resolveChatRequest(submission: ChatSubmission) {
+  const { body, messages, requestedChatId, latestUserMessage, isApprovalResume } = submission;
   const existing = requestedChatId ? await db.chat.findUnique({ where: { id: requestedChatId }, select: {
     id: true, historyRevision: true, ...conversationModelSelect,
   } }) : null;
@@ -41,14 +64,6 @@ export async function parseChatRequest(raw: unknown) {
   const modelRef = await preferredModel("chat", bound ?? body.model);
   const model = await modelInLibrary("chat", modelRef);
   const reasoning = thinking ?? settings.thinking;
-  const latestUserMessage = getLatestUserMessage(messages);
-  const isApprovalResume = isToolApprovalContinuation(messages);
-  if (body.chatOnly) {
-    if (!latestUserMessage || latestUserMessage.notice || latestUserMessage.resumeRunId || latestUserMessage.invocation || isApprovalResume) {
-      throw new ApiError({ code: "VALIDATION_ERROR", message: t("server.chat.invalidParts") });
-    }
-    delete latestUserMessage.workspaceReferences;
-  }
   if (latestUserMessage?.id && existing && (isApprovalResume || body.trigger === "regenerate-message")) {
     const chatId = existing.id;
     const messageId = isApprovalResume ? messages.at(-1)!.id : latestUserMessage.id;
@@ -103,7 +118,12 @@ export async function parseChatRequest(raw: unknown) {
   if (!isApprovalResume && latestUserMessage?.files.length) await resolveChatAttachments(latestUserMessage.files);
   if (!isApprovalResume && body.trigger !== "regenerate-message" && latestUserMessage?.workspaceReferences?.length) {
     if (!existing) throw new ApiError({ code: "FORBIDDEN", message: t("server.workspace.notChosen") });
-    latestUserMessage.workspaceReferences = await Promise.all(latestUserMessage.workspaceReferences.map(ref => bindWorkspaceReference(existing.id, ref)));
+    // Keep the path the user typed so the saved reference still matches the
+    // citation in the message. Reads resolve it again against the pinned version.
+    latestUserMessage.workspaceReferences = await Promise.all(latestUserMessage.workspaceReferences.map(async reference => {
+      const { version } = await bindWorkspaceReference(existing.id, reference);
+      return { ...reference, version };
+    }));
   }
 
   if (!isApprovalResume && latestUserMessage?.files.some(file => file.mediaType.startsWith("image/")) && !model?.supportsImageInput) {
@@ -121,6 +141,6 @@ export async function parseChatRequest(raw: unknown) {
 
   // The memory switch the turn honours is the task's for a task's conversation.
   const conversationPolicy = existing ? { ...existing, ephemeral: memoryOff ?? existing.ephemeral } : null;
-  return { body, messages, recovered, modelRef, model, reasoning, latestUserMessage, isApprovalResume, requestedChatId, assistant, conversationPolicy };
+  return { ...submission, modelRef, model, reasoning, assistant, conversationPolicy };
 }
 export type ChatRequest = Awaited<ReturnType<typeof parseChatRequest>>;

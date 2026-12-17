@@ -56,10 +56,7 @@ export function useComposer(options: Options) {
   function removeQueued(id: string) { session.setQueue(current => current.filter(item => item.id !== id)); }
   /** Back into the message box to change, out of the queue. Only into an empty box, so nothing typed is lost. */
   function editQueued(id: string) {
-    const item = queue.find(entry => entry.id === id);
-    if (!item || session.hasDraft) return;
-    removeQueued(id);
-    session.setDraft({ text: item.text, attachments: item.attachments, workspaceReferences: item.workspaceReferences });
+    void session.editQueued(id);
   }
 
   // What sending would refuse keeps the next message queued, where it can be

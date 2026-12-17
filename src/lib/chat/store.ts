@@ -1,11 +1,13 @@
 import { defaultApprovalRule } from "@/lib/approvals/preferences";
 import { MessageRole, MessageStatus, type Message, type Prisma } from "@prisma/client";
 import { randomUUID } from "node:crypto";
+import { isDeepStrictEqual } from "node:util";
 import type { UIMessage } from "ai";
 import { db } from "@/db";
 import { decodePersistedAssistantToolMessage, decodePersistedUserMessage, encodePersistedAssistantToolMessage, placeholderTitle, truncateTitle } from "@/lib/ai/ui-message";
 import { ApiError } from "@/lib/server/api-error";
 import { migrateMessageMedia, prepareMessageMedia, replaceMessageMedia } from "@/lib/media/messages";
+import { isDocumentAttachment } from "@/lib/media/limits";
 import { pageResult, type PageOptions } from "@/lib/server/pagination";
 import { deleteConversations } from "@/lib/conversations/mutations";
 import { resolveAssistant } from "@/lib/assistants/store";
@@ -192,12 +194,7 @@ export async function saveChatMessage(params: {
       });
     }
     const message = await writeMessage(tx);
-    if (params.requireMatchingSubmission && (message.role !== role || message.content !== prepared.content)) {
-      throw new ApiError({
-        code: "CONFLICT", message: t("server.request.invalidId"),
-        details: { unsavedMessageId: clientMessageId },
-      });
-    }
+    if (params.requireMatchingSubmission) assertSameSubmission(message, message.content === prepared.content, clientMessageId);
     if (message.content === prepared.content) await replaceMessageMedia(tx, message.id, prepared);
     await alongside?.(tx);
     await tx.chat.update({ where: { id: chatId }, data: { lastMessageAt: new Date() } });
@@ -205,6 +202,48 @@ export async function saveChatMessage(params: {
   });
   announceConversationsChanged();
   return saved;
+}
+
+function assertSameSubmission(saved: Pick<Message, "role">, contentMatches: boolean, clientMessageId: string | undefined) {
+  if (saved.role !== "user" || !contentMatches) {
+    throw new ApiError({
+      code: "CONFLICT", message: t("server.request.invalidId"),
+      details: { unsavedMessageId: clientMessageId },
+    });
+  }
+}
+
+/** A receipt can be replayed only for the same user content. */
+export async function isMatchingSavedSubmission(chatId: string, clientMessageId: string, content: string) {
+  const saved = await db.message.findUnique({
+    where: { chatId_clientMessageId: { chatId, clientMessageId } },
+    select: { role: true, content: true },
+  });
+  if (!saved) return false;
+  assertSameSubmission(saved, matchesSubmissionContent(saved.content, content), clientMessageId);
+  return true;
+}
+
+function matchesSubmissionContent(saved: string, submitted: string) {
+  if (saved === submitted) return true;
+  const old = decodePersistedUserMessage(saved);
+  const next = decodePersistedUserMessage(submitted);
+  if (!old || !next) return false;
+  const { files: oldFiles, workspaceReferences: oldReferences = [], ...oldFields } = old;
+  const { files, workspaceReferences = [], ...fields } = next;
+  if (!isDeepStrictEqual(oldFields, fields) || oldFiles.length !== files.length
+    || oldReferences.length !== workspaceReferences.length) return false;
+  // The saved row has indexed asset metadata, canonical document names and
+  // pinned workspace versions. Replaying its receipt does not read them again.
+  return files.every((file, index) => {
+    const oldFile = oldFiles[index];
+    return file.url === oldFile.url && file.mediaType === oldFile.mediaType
+      && (file.filename === oldFile.filename || isDocumentAttachment(file.mediaType));
+  }) && workspaceReferences.every((reference, index) => {
+    const oldReference = oldReferences[index];
+    const version = reference.version ?? oldReference.version;
+    return isDeepStrictEqual({ ...reference, ...(version ? { version } : {}) }, oldReference);
+  });
 }
 
 export async function getRegenerationSnapshot(chatId: string, messageId: string) {

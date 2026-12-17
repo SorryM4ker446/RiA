@@ -88,6 +88,13 @@ test("a provider that sent only summary details is not presented as the reasonin
 });
 
 test("tool calls split the reasoning into stretches, live and from what was stored", () => {
+  assert.deepEqual(thinkingMarks([
+    { type: "reasoning", text: "Checking" },
+    { type: "tool-webSearch", toolCallId: "a", state: "input-streaming", input: {} },
+    { type: "tool-webSearch", toolCallId: "b", state: "input-available", input: {} },
+    { type: "tool-webSearch", toolCallId: "c", state: "output-available", input: {}, output: { skipped: "temporarilyUnavailable" } },
+    { type: "tool-createTask", toolCallId: "d", state: "approval-requested", input: {}, approval: { id: "review" } },
+  ]), []);
   const parts = [
     { type: "step-start" }, { type: "reasoning", text: "  先查一下", state: "done" },
     { type: "tool-webSearch", toolCallId: "a", state: "output-available", input: {}, output: {} },

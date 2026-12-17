@@ -98,6 +98,12 @@ interface Window {
       present: (token: string) => Promise<boolean>;
     };
     getRuntimeInfo: () => Promise<DesktopRuntimeInfo>;
+    chatStorage?: {
+      getItem: (key: string) => string | null;
+      setItem: (key: string, value: string) => void;
+      removeItem: (key: string) => void;
+      keys: (prefix: string) => string[];
+    };
     pasteIntoChat?: () => Promise<boolean>;
     openLogsFolder: () => Promise<{ opened: boolean }>;
     getSettings: () => Promise<DesktopSettingsView>;

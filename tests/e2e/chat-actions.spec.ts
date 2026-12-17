@@ -7,7 +7,7 @@ import { openExecutionDetails } from "../helpers/execution-records";
 import { testPng } from "../helpers/model-provider";
 import { createHash } from "node:crypto";
 
-type HistoryMessage = { id: string; clientMessageId: string; role: "user" | "assistant"; content: string; createdAt: string };
+type HistoryMessage = { id: string; clientMessageId: string; role: "user" | "assistant"; content: string; createdAt: string; status?: "success" | "error" };
 const now = "2026-08-30T00:00:00Z";
 const userMessage: HistoryMessage = { id: "row-u", clientMessageId: "user-1", role: "user", content: "Original question", createdAt: now };
 const assistantMessage: HistoryMessage = { id: "row-a", clientMessageId: "assistant-1", role: "assistant", content: "Original answer", createdAt: now };
@@ -35,6 +35,43 @@ async function mockHistory(page: Page, history: HistoryMessage[]) {
 function streamBody(chunks: object[]) {
   return chunks.map((chunk) => `data: ${JSON.stringify(chunk)}\n\n`).join("") + "data: [DONE]\n\n";
 }
+
+test("another window waits to recover a submission until its delayed POST is acknowledged", async ({ page, context }) => {
+  const history = [userMessage, assistantMessage];
+  await mockHistory(page, history);
+  let release!: () => void, posted!: () => void;
+  const gate = new Promise<void>(resolve => { release = resolve; });
+  const request = new Promise<void>(resolve => { posted = resolve; });
+  const text = "A slow submission shared by two windows";
+  await page.route("**/api/chat", async route => {
+    const { id } = route.request().postDataJSON().messages.at(-1);
+    posted();
+    await gate;
+    history.push({ id: "slow-row", clientMessageId: id, role: "user", content: text, createdAt: now });
+    await route.fulfill({
+      contentType: "text/event-stream", headers: { "x-vercel-ai-ui-message-stream": "v1" },
+      body: streamBody([{ type: "data-submission-saved", data: id, transient: true }, { type: "finish", finishReason: "stop" }]),
+    });
+  });
+  const other = await context.newPage();
+  let lookups = 0;
+  try {
+    await mockHistory(other, history);
+    await other.route(submissionLookup, route => { lookups++; return route.fulfill({ json: { data: false } }); });
+    await page.goto("/chat?conversationId=chat-actions");
+    await page.locator("textarea[data-chat-draft]").fill(text);
+    await page.getByRole("button", { name: "发送", exact: true }).click();
+    await request;
+    await other.goto("/chat?conversationId=chat-actions");
+    await expect.poll(() => other.evaluate(async () =>
+      (await navigator.locks.query()).pending?.some(lock => lock.name?.startsWith("ria.chat.submission/chat-actions/")))).toBe(true);
+    expect(lookups).toBe(0);
+    release();
+    await expect(other.getByText(text, { exact: true })).toBeVisible();
+    await expect(other.locator("textarea[data-chat-draft]")).toHaveValue("");
+    expect(lookups).toBe(0);
+  } finally { release(); await other.close(); }
+});
 
 test("the chat context menu preserves the draft selection and scopes select all to the message or code", async ({ page }) => {
   await mockHistory(page, [userMessage, { ...assistantMessage, content: "Before the code.\n\n```text\nkeep this line\n```\n\nAfter the code." }]);
@@ -570,6 +607,29 @@ test("a rejected submission preserves the reading position and restores only the
   await expect(draft).toHaveValue(prompt);
 });
 
+test("reloading while the first conversation is being created keeps its draft", async ({ page }) => {
+  await mockHistory(page, []);
+  let release!: () => void;
+  const pendingCreation = new Promise<void>(resolve => { release = resolve; });
+  await page.route("**/api/conversations", async route => {
+    if (route.request().method() === "GET") return route.fulfill({ json: { data: [] } });
+    await pendingCreation;
+    await route.abort();
+  });
+  await page.goto("/chat");
+  const draft = page.locator("textarea[data-chat-draft]");
+  const prompt = "对话创建完成前写下的第一条消息";
+  await draft.fill(prompt);
+  try {
+    const creating = page.waitForRequest(request => new URL(request.url()).pathname === "/api/conversations" && request.method() === "POST");
+    await page.getByRole("button", { name: "发送", exact: true }).click();
+    await creating;
+    await expect(draft).toHaveValue("");
+    await page.reload();
+    await expect(draft).toHaveValue(prompt);
+  } finally { release(); }
+});
+
 for (const saved of [true, false]) {
   test(`an unconfirmed submission is reconciled after reload when the server ${saved ? "saved" : "did not save"} it`, async ({ page }) => {
     const history = [userMessage, assistantMessage];
@@ -923,6 +983,170 @@ async function controlledChatStream(page: Page) {
     };
   });
 }
+
+for (const { reduced, interrupted } of [
+  { reduced: false, interrupted: false },
+  { reduced: true, interrupted: false },
+  { reduced: false, interrupted: true },
+]) test(`tool activity stays bounded and preserves the reading position when the answer ends (reduced=${reduced}, interrupted=${interrupted})`, async ({ page }) => {
+  await page.setViewportSize({ width: reduced ? 390 : 1100, height: 800 });
+  await page.emulateMedia({ reducedMotion: reduced ? "reduce" : "no-preference" });
+  await mockHistory(page, [userMessage, assistantMessage]);
+  await controlledChatStream(page);
+  await page.goto("/chat");
+  await page.getByPlaceholder(/输入你的问题/).fill("Prepare the folders");
+  await page.getByRole("button", { name: "发送", exact: true }).click();
+  await expect.poll(() => page.evaluate(() => (window as unknown as StreamWindow).approvalStream.requests.length)).toBe(1);
+  const emit = (chunks: object[], end = false) => page.evaluate(({ chunks, end }) =>
+    (window as unknown as StreamWindow).approvalStream.emit(0, chunks, end), { chunks, end });
+  const row = page.locator('[data-message-id="folders"]');
+  const activity = row.locator(".tool-activity");
+  const batch = (i: number) => [
+    { type: "tool-input-available", toolName: "organizeProjectFile", toolCallId: String(i), input: { operation: "mkdir", path: "private/" + i } },
+    { type: "tool-output-available", toolCallId: String(i), output: { status: "done", items: [{ path: "private/" + i, outcome: "written" }] } },
+  ];
+  await emit([{ type: "start", messageId: "folders" }, { type: "start-step" },
+    ...(!reduced ? [{ type: "reasoning-start", id: "reason" }, { type: "reasoning-delta", id: "reason", delta: "Plan" }, { type: "reasoning-end", id: "reason" }] : []),
+    ...batch(0)]);
+  await expect(activity.locator("p")).toHaveCount(1);
+  await expect(activity).toContainText("已创建 1 个目录");
+  if (!reduced) await expect(row.locator(".message-reasoning + .tool-activity")).toBeVisible();
+  await emit([...Array.from({ length: 23 }, (_, i) => batch(i + 1)).flat(),
+    { type: "tool-input-available", toolName: "searchProjectFiles", toolCallId: "search", input: {} },
+    { type: "tool-output-available", toolCallId: "search", output: {} },
+    { type: "tool-input-available", toolName: "readProjectFile", toolCallId: "read", input: { path: "private/README.md" } }]);
+  await expect(activity.locator("p")).toHaveCount(3);
+  await expect(activity).toContainText("已创建 24 个目录");
+  await expect(activity.locator(".thinking-live")).toHaveText(/README.md/);
+  await expect(row).not.toContainText(/已执行|private/);
+  await emit([{ type: "tool-output-available", toolCallId: "read", output: {} }, { type: "finish-step" }, { type: "start-step" },
+    { type: "text-start", id: "first" }, { type: "text-delta", id: "first", delta: "First paragraph.\n\n" }, { type: "text-end", id: "first" }]);
+  await expect(row.locator(".markdown-message")).toContainText("First paragraph.");
+  await expect(activity.locator(".thinking-live")).toHaveCount(0);
+  await expect(activity).toBeVisible();
+  for (const [data, label] of [
+    [{ state: "queued", ahead: 0 }, "排队中，马上开始"],
+    [{ state: "retrying", attempt: 1, seconds: 30 }, "服务繁忙"],
+  ] as const) {
+    await emit([{ type: "data-turn-status", transient: true, data }]);
+    await expect(row.locator("article > .reply-pending")).toContainText(label);
+    await expect(activity.locator(".thinking-live")).toHaveCount(0);
+  }
+  await emit([{ type: "data-turn-status", transient: true, data: { state: "running" } }]);
+  await expect(row.locator("article > .reply-pending")).toHaveCount(0);
+  const body = await row.locator(".markdown-message").elementHandle();
+  await emit([...batch(25), { type: "finish-step" }, { type: "start-step" },
+    { type: "text-start", id: "final" }, { type: "text-delta", id: "final", delta: "More detail.\n\n".repeat(70) }]);
+  await expect(row.locator(".markdown-message")).toContainText("More detail.");
+  await expect(activity).toBeVisible();
+  const panel = page.getByTestId("message-list");
+  await expect.poll(() => panel.evaluate(node => node.scrollHeight - node.scrollTop - node.clientHeight)).toBeLessThanOrEqual(2);
+  await panel.hover();
+  await page.mouse.wheel(0, -500);
+  await expect.poll(() => panel.evaluate(node => node.scrollHeight - node.scrollTop - node.clientHeight)).toBeGreaterThan(400);
+  const paragraphs = row.locator(".markdown-message p");
+  const index = await paragraphs.evaluateAll(nodes => nodes.findIndex(node => node.getBoundingClientRect().top >= innerHeight / 3));
+  expect(index).toBeGreaterThan(0);
+  const middle = paragraphs.nth(index);
+  await expect(middle).toBeInViewport();
+  const reading = await middle.evaluate(node => node.getBoundingClientRect().top);
+  await emit([{ type: "text-delta", id: "final", delta: "Final paragraph." }, { type: "text-end", id: "final" }]);
+  await expect(row.locator(".markdown-message")).toContainText("Final paragraph.");
+  await expect(page.getByRole("button", { name: "回到最新", exact: true })).toBeVisible();
+  expect(await activity.evaluate(node => node.getBoundingClientRect().bottom)).toBeLessThan(await panel.evaluate(node => node.getBoundingClientRect().top));
+  await emit([{ type: "finish-step" }, interrupted ? { type: "abort" } : { type: "finish", finishReason: "stop" }], true);
+  await expect(activity).toHaveCount(0);
+  expect(Math.abs(await middle.evaluate(node => node.getBoundingClientRect().top) - reading)).toBeLessThanOrEqual(2);
+  expect(await body.evaluate(node => node.isConnected)).toBe(true);
+  await expect(row).not.toContainText(/已创建|已执行|private/);
+  if (interrupted) await expect(row).toContainText("回复已中断");
+  else await expect(row).not.toContainText("中断");
+  await expect(row.locator("[data-chat-copy-body]")).toContainText(/First paragraph.*Final paragraph/s);
+});
+
+for (const interrupted of [true, false]) test(`a tool-only reply distinguishes interruption from confirmed directory creation (interrupted=${interrupted})`, async ({ page }) => {
+  await mockHistory(page, [userMessage, assistantMessage]);
+  await controlledChatStream(page);
+  await page.goto("/chat");
+  await page.getByPlaceholder(/输入你的问题/).fill("Create a directory");
+  await page.getByRole("button", { name: "发送", exact: true }).click();
+  await expect.poll(() => page.evaluate(() => (window as unknown as StreamWindow).approvalStream.requests.length)).toBe(1);
+  const row = page.locator('[data-message-id="directory"]');
+  await page.evaluate(() => (window as unknown as StreamWindow).approvalStream.emit(0, [
+    { type: "start", messageId: "directory" },
+    { type: "tool-input-available", toolCallId: "create", toolName: "organizeProjectFile", input: { operation: "mkdir", path: "notes" } },
+    { type: "tool-output-available", toolCallId: "create", output: { status: "done", items: [{ path: "notes", action: "mkdir", outcome: "written" }] } },
+  ]));
+  await expect(row.locator(".tool-activity")).toContainText("已创建 1 个目录");
+  await page.evaluate(abort => (window as unknown as StreamWindow).approvalStream.emit(0,
+    [abort ? { type: "abort" } : { type: "finish", finishReason: "stop" }], true), interrupted);
+  await expect(row.locator(".tool-activity")).toHaveCount(0);
+  await expect(row).toContainText(interrupted ? "回复已中断" : "已创建 1 个目录");
+  await expect(row).not.toContainText(interrupted ? "已创建" : "中断");
+});
+
+test("a download in progress survives more results joining its group", async ({ page }) => {
+  await mockHistory(page, [userMessage, assistantMessage]);
+  await controlledChatStream(page);
+  let start!: () => void;
+  let release!: () => void;
+  const requested = new Promise<void>(resolve => { start = resolve; });
+  const response = new Promise<void>(resolve => { release = resolve; });
+  await page.route("**/api/media/export-1/export?format=md", async route => {
+    start();
+    await response;
+    await route.fulfill({ body: "First result", contentType: "text/markdown" });
+  });
+  await page.goto("/chat");
+  await page.getByPlaceholder(/输入你的问题/).fill("Export the documents");
+  await page.getByRole("button", { name: "发送", exact: true }).click();
+  await expect.poll(() => page.evaluate(() => (window as unknown as StreamWindow).approvalStream.requests.length)).toBe(1);
+  const emit = (chunks: object[], end = false) => page.evaluate(({ chunks, end }) =>
+    (window as unknown as StreamWindow).approvalStream.emit(0, chunks, end), { chunks, end });
+  const file = (id: number) => [
+    { type: "tool-input-available", toolCallId: "export-" + id, toolName: "convertDocument", input: {} },
+    { type: "tool-output-available", toolCallId: "export-" + id, output: {
+      attachmentId: "export-" + id, downloadUrl: "/api/media/export-" + id + "/export?format=md",
+      format: "md", filename: "report-" + id + ".md",
+    } },
+  ];
+  await emit([{ type: "start", messageId: "artifacts" }, ...file(1)]);
+  const first = page.getByRole("button", { name: /report-1\.md/ });
+  try {
+    await first.click();
+    await requested;
+    await emit([...file(2), ...file(3), ...file(4)]);
+    await expect(page.getByText("图片和下载（4）")).toBeVisible();
+    await expect(first).toBeDisabled();
+    const download = page.waitForEvent("download");
+    release();
+    expect((await download).suggestedFilename()).toBe("report-1.md");
+  } finally { release(); }
+  await emit([{ type: "finish", finishReason: "stop" }], true);
+});
+
+test("reloaded interrupted replies summarize partial changes and retain distinct image versions and downloads", async ({ page }) => {
+  const tool = (toolName: string, toolCallId: string, output: unknown) => ({ toolName, toolCallId, state: "output-available", input: {}, output });
+  const image = { kind: "local-file-image", format: "png", path: "one/chart.png", version: "first", imageId: "local-a",
+    grantId: null, grantRevision: null, width: 1, height: 1, byteSize: 1, frame: "still" };
+  const download = { attachmentId: "abc", filename: "report.md", format: "md", downloadUrl: "/api/media/abc/export?format=md" };
+  const tools = [tool("editProjectFiles", "partial", { status: "partial", items: ["written", "needs-check", "not-run", "not-run"].map((outcome, i) => ({ path: String(i), outcome })) }),
+    ...[image, { ...image, imageId: "local-b" }, { ...image, version: "second", imageId: "local-c" }, { ...image, path: "two/chart.png", imageId: "local-d" }]
+      .map((output, i) => tool("readProjectFile", "image-" + i, output)),
+    tool("convertDocument", "doc1", download), tool("convertDocument", "doc2", download),
+    tool("convertDocument", "doc3", { ...download, attachmentId: "def", downloadUrl: "/api/media/def/export?format=md" })];
+  await mockHistory(page, [userMessage, { ...assistantMessage, status: "error",
+    content: "__ASSISTANT_TOOL_MESSAGE__:" + JSON.stringify({ type: "assistant-tool-message", text: "Review changes", tools }) }]);
+  await page.goto("/chat");
+  const row = page.locator('[data-message-id="assistant-1"]');
+  await expect(row.getByRole("status")).toContainText(/回复已中断.*1 项待核验.*2 项未执行/);
+  await expect(row.locator(".tool-activity")).toHaveCount(0);
+  const summary = row.getByText("图片和下载（5）");
+  await summary.focus();
+  await page.keyboard.press("Enter");
+  await expect(row.getByText("chart.png", { exact: true })).toHaveCount(3);
+  await expect(row.getByRole("button", { name: /report.md/ })).toHaveCount(2);
+});
 
 for (const { width, reducedMotion } of [
   { width: 1440, reducedMotion: false },

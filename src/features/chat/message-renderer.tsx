@@ -2,7 +2,6 @@
 import { useLocale } from "@/lib/locale/client";
 import { t } from "@/lib/locale";
 import { ReplyPending } from "./message-thinking";
-import { SubagentsProvider } from "./subagent-card";
 import { useDayRollover } from "./message-time";
 import { readThinking } from "@/lib/chat/thinking";
 import { MessageNavigator } from "./message-navigator";
@@ -537,7 +536,7 @@ export function MessageRenderer({
         </h1>
         <p className="chat-welcome-description">{t("chat.messages.empty")}</p>
       </div>
-    ) : (<SubagentsProvider chatId={activeChatId} enabled={shown.some(message => message.parts.some(part => part.type === "tool-runSubagent"))}>
+    ) : (<>
       {shown.map((message, index) => {
         const isLast = index === shown.length - 1;
         // The message just sent arrives with motion; history that is loaded appears at once.
@@ -557,7 +556,7 @@ export function MessageRenderer({
       {isCompacting || (shownStatus === "submitted" && modelMode === "chat" && shown.at(-1)?.role === "user")
         ? <ReplyPending reasoning={alwaysReasons} organizing={isCompacting || isOrganizing} notice={turnNotice} />
         : null}
-    </SubagentsProvider>)}
+    </>)}
   </div>
   </div>
   {/* Floats at the bottom centre of the transcript frame, right above the composer, without shifting scroll geometry. */}

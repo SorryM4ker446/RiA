@@ -2,8 +2,11 @@ import { Chat } from "@ai-sdk/react";
 import { lastAssistantMessageIsCompleteWithApprovalResponses, type ChatTransport, type UIMessage } from "ai";
 import { chatApi, isSubmissionSaved } from "@/features/chat/api-client";
 import { isApprovalRetained, refusedSubmission } from "@/lib/api-error-message";
-import { clearChatDraft, readChatDraft, writeChatDraft } from "@/features/chat/draft";
+import { clearChatDraft, readChatDraft, releaseStoredChatDraft, writeChatDraft } from "@/features/chat/draft";
 import { mapStoredMessagesToUI, type TurnNotice, type UploadableFilePart } from "@/features/chat/page-utils";
+import { completedChatFinish } from "@/lib/chat/finish-reason";
+import { chatStorage } from "./chat-storage";
+import { holdSubmissionLock, withSubmissionLock } from "./submission-lock";
 import type { WorkspaceReference } from "@/lib/project-files/reference-schema";
 
 /*
@@ -54,12 +57,12 @@ const QUEUE_STORAGE_KEY = "ria.chat.queue";
 /** Enough to keep writing; the queue is not a place to park a backlog. */
 export const MAX_QUEUED = 10;
 
-function readQueues(): Record<string, QueuedMessage[]> {
-  if (typeof window === "undefined") return {};
+function readQueues(): Record<string, QueuedMessage[]> | undefined {
+  if (typeof window === "undefined") return;
   try {
-    const value = JSON.parse(window.localStorage.getItem(QUEUE_STORAGE_KEY) ?? "{}") as Record<string, QueuedMessage[]>;
+    const value = JSON.parse(chatStorage().getItem(QUEUE_STORAGE_KEY) ?? "{}") as Record<string, QueuedMessage[]>;
     return value && typeof value === "object" ? value : {};
-  } catch { return {}; }
+  } catch { return undefined; }
 }
 // Each window owns only the submissions it starts. Writing a stale snapshot of
 // the shared queue must never replace another window's outstanding receipt.
@@ -69,10 +72,8 @@ function readSubmissions(chatId: string): QueuedMessage[] {
   const prefix = submissionPrefix(chatId);
   const pending: QueuedMessage[] = [];
   try {
-    const storage = window.localStorage;
-    for (let i = 0; i < storage.length; i++) {
-      const key = storage.key(i);
-      if (!key?.startsWith(prefix)) continue;
+    const storage = chatStorage();
+    for (const key of storage.keys(prefix)) {
       try {
         const item = JSON.parse(storage.getItem(key) ?? "null");
         if (item?.held === "unconfirmed" && typeof item.id === "string" && key === prefix + item.id
@@ -83,28 +84,61 @@ function readSubmissions(chatId: string): QueuedMessage[] {
   return pending;
 }
 
-function writeQueue(chatId: string, previous: QueuedMessage[], queue: QueuedMessage[]) {
-  if (typeof window === "undefined") return;
+function storedSubmission(chatId: string, id: string) {
+  try {
+    if (chatStorage().getItem(submissionPrefix(chatId) + id) !== null) return true;
+    const queues = readQueues();
+    if (!queues) return undefined;
+    const inline = queues[chatId];
+    return Array.isArray(inline) && inline.some(item => item?.id === id && item.held === "unconfirmed");
+  } catch { return undefined; }
+}
+
+function writeQueue(chatId: string, previous: QueuedMessage[], queue: QueuedMessage[], persisted: WeakSet<QueuedMessage>) {
+  if (typeof window === "undefined") return true;
   const prefix = submissionPrefix(chatId);
   const removed = previous.filter(item => item.held === "unconfirmed" && !queue.includes(item));
-  try {
-    for (const item of queue) {
-      if (item.held === "unconfirmed" && !previous.includes(item)) window.localStorage.setItem(prefix + item.id, JSON.stringify(item));
+  for (const item of queue) {
+    if (item.held !== "unconfirmed" || previous.includes(item)) continue;
+    try {
+      chatStorage().setItem(prefix + item.id, JSON.stringify(item));
+      persisted.add(item);
+    } catch {
+      // A failed transfer cannot discard an already durable queue entry.
+      if (previous.some(entry => entry.id === item.id && persisted.has(entry))) return false;
     }
-    for (const item of removed) window.localStorage.removeItem(prefix + item.id);
-  } catch { /* Kept for this visit only. */ }
+  }
   const before = previous.filter(item => item.held !== "unconfirmed");
   const next = queue.filter(item => item.held !== "unconfirmed");
   const changed = before.length !== next.length || before.some((item, i) => item !== next[i]);
-  if (!changed && !removed.length) return;
+  if (!changed && !removed.length) return true;
   const queues = readQueues();
+  if (!queues) return true;
   // Older builds stored pending entries inline. Retain them until checked.
   const stored = Array.isArray(queues[chatId]) ? queues[chatId] : [];
-  const retained = stored.filter(item => !removed.some(entry => entry.id === item?.id));
-  if (!changed && retained.length === stored.length) return;
-  const updated = changed ? [...retained.filter(item => item?.held === "unconfirmed"), ...next] : retained;
-  if (updated.length) queues[chatId] = updated; else delete queues[chatId];
-  try { window.localStorage.setItem(QUEUE_STORAGE_KEY, JSON.stringify(queues)); } catch { /* Kept for this visit only. */ }
+  const removedPendingIds = new Set(removed.map(item => item.id));
+  const removedIds = new Set(before.filter(item => !next.some(entry => entry.id === item.id)).map(item => item.id));
+  const retained = stored.filter(item => item && !(item.held === "unconfirmed" ? removedPendingIds.has(item.id)
+    : removedIds.has(item.id) || (item.held === undefined && removedPendingIds.has(item.id))));
+  // Apply this window's queue edits without restoring deleted entries or
+  // dropping entries another window added after this one loaded.
+  const additions = next.filter(item => !before.includes(item));
+  const additionIds = new Set(additions.map(item => item.id));
+  const kept = retained.filter(item => !additionIds.has(item.id));
+  const updated = changed ? [...additions.filter(item => item.held === "failed"), ...kept,
+    ...additions.filter(item => item.held !== "failed")] : retained;
+  try {
+    const storage = chatStorage();
+    if (changed || retained.length !== stored.length) {
+      if (updated.length) queues[chatId] = updated; else delete queues[chatId];
+      storage.setItem(QUEUE_STORAGE_KEY, JSON.stringify(queues));
+      for (const item of additions) persisted.add(item);
+    }
+    // A leftover ready entry must be retired before its pending record or a
+    // reloaded window could treat it as a new send.
+    for (const item of removed) storage.removeItem(prefix + item.id);
+  } catch { /* Kept for this visit only. */ }
+  return true;
 }
 
 /** A send that could not go because the conversation's history could not be read. */
@@ -162,7 +196,8 @@ export class ConversationSession {
   private typedHere = false;
   private restoredId?: string;
   private readonly isSaved: typeof isSubmissionSaved;
-  private submission?: { id: string; confirm: () => void; refused: boolean };
+  private submission?: { id: string; confirm: () => void; unlock: () => void; refused: boolean; needsCatchUp: boolean };
+  private readonly persistedQueue = new WeakSet<QueuedMessage>();
   private readonly historyWaiters: { resolve: () => void; reject: (error: Error) => void }[] = [];
   /** This window reads the turn under way: its own, or one it attached to. */
   private following = false;
@@ -215,21 +250,37 @@ export class ConversationSession {
         reconnectToStream: request => { reading(null, null); return transport.reconnectToStream(request); },
       },
       sendAutomaticallyWhen: lastAssistantMessageIsCompleteWithApprovalResponses,
-      onError: error => {
-        if (isApprovalRetained(error.message)) void this.loadHistory({ quiet: true });
-      },
       onData: part => {
         if (part.type === "data-submission-saved" && this.submission && part.data === this.submission.id) this.submission.confirm();
         if (part.type === "data-turn-identity" && typeof part.data === "string") this.turnId = part.data;
         if (part.type === "data-turn-status") this.noteNotice(part.data as TurnNotice | { state: "running" });
         if (part.type === "data-context-status") this.set({ organizing: (part.data as { organizing: boolean }).organizing });
       },
-      onFinish: ({ messages, message }) => {
+      onFinish: ({ messages, message, isAbort, isError, isDisconnect, finishReason }) => {
+        const last = messages.at(-1);
+        // A replayed receipt or a stream cut off before the reply can close
+        // without either a finish chunk or an SDK network error.
+        if (this.submission && (isDisconnect || (!isAbort && !isError && finishReason === undefined
+          && last && (last.id === this.submission.id || emptyAssistant(last))))) this.submission.needsCatchUp = true;
         this.noteNotice({ state: "running" });
         this.set({ organizing: false });
-        const last = messages.at(-1);
+        // A refused continuation never started. Restore the pending decision
+        // after the SDK settles, without replacing the snapshot being read.
+        if (isError && isApprovalRetained(this.chat.error?.message)) {
+          void this.loadHistory({ quiet: true });
+          return;
+        }
         if (!last || last.id !== message.id || last.role !== "assistant") return;
         if (!emptyAssistant(last)) {
+          // A server stop can close the reader without a finish chunk. Keep
+          // that distinct from a successful finish even when text was written.
+          if (last.parts.some(part => part.type.startsWith("tool-") || part.type === "dynamic-tool")) {
+            const interrupted = isAbort || isError || isDisconnect || !completedChatFinish(finishReason);
+            const metadata = last.metadata as { interrupted?: boolean } | undefined;
+            if (Boolean(metadata?.interrupted) !== interrupted) {
+              this.chat.messages = [...messages.slice(0, -1), { ...last, metadata: { ...metadata, interrupted } }];
+            }
+          }
           // Older services sent the answer without a separate receipt.
           if (this.submission && messages.at(-2)?.id === this.submission.id) this.submission.confirm();
           return;
@@ -263,14 +314,18 @@ export class ConversationSession {
     if (this.hydrated || typeof window === "undefined") return;
     this.hydrated = true;
     const stored = readChatDraft(this.storageId);
-    const storedQueue = this.id === DRAFT_CHAT ? [] : readQueues()[this.id];
-    const queue = this.state.queue.length ? this.state.queue : Array.isArray(storedQueue) ? storedQueue.filter(item =>
+    const storedQueue = this.id === DRAFT_CHAT ? [] : readQueues()?.[this.id];
+    const hasQueue = this.state.queue.length > 0;
+    const queue = hasQueue ? this.state.queue : Array.isArray(storedQueue) ? storedQueue.filter(item =>
       typeof item?.id === "string" && typeof item.text === "string" && Array.isArray(item.attachments)
       && (item.held === undefined || item.held === "failed" || item.held === "unconfirmed")) : [];
     // Something written before this ran (a draft moved in) is newer than what was stored.
     const draft = this.hasDraft ? this.state.draft : stored ? { text: stored.text, attachments: stored.attachments, workspaceReferences: stored.workspaceReferences } : EMPTY_DRAFT;
-    const pending = this.id === DRAFT_CHAT ? [] : readSubmissions(this.id).filter(item => !queue.some(entry => entry.id === item.id));
-    this.set({ draft, queue: [...pending, ...queue] });
+    const pending = this.id === DRAFT_CHAT ? [] : readSubmissions(this.id).filter(item =>
+      !queue.some(entry => entry.id === item.id && entry.held === "unconfirmed"));
+    for (const item of pending) this.persistedQueue.add(item);
+    if (!hasQueue) for (const item of queue) this.persistedQueue.add(item);
+    this.set({ draft, queue: [...pending, ...queue.filter(entry => !pending.some(item => item.id === entry.id))] });
   }
 
   private get storageId() { return this.id === DRAFT_CHAT ? null : this.id; }
@@ -285,22 +340,28 @@ export class ConversationSession {
   get restoredMessageId() { return this.restoredId; }
 
   /** What the user writes (or attaches); kept in this browser like any draft. */
-  setDraft(change: ComposerDraft | ((current: ComposerDraft) => ComposerDraft), options: { typed?: boolean; restoredId?: string } = {}) {
+  setDraft(change: ComposerDraft | ((current: ComposerDraft) => ComposerDraft), options: { typed?: boolean; restoredId?: string; persist?: boolean } = {}) {
     const draft = typeof change === "function" ? change(this.state.draft) : change;
     if (draft.text === this.state.draft.text && draft.attachments === this.state.draft.attachments && draft.workspaceReferences === this.state.draft.workspaceReferences) return;
     if (options.typed !== false) this.typedHere = true;
     this.restoredId = options.restoredId;
     this.set({ draft });
+    if (options.persist === false) return;
     if (draft.text || draft.attachments.length) writeChatDraft(this.storageId, draft);
     else clearChatDraft(this.storageId);
   }
 
   /** Empties the message box for a send, returning what it held. */
-  takeDraft(): ComposerDraft {
+  takeDraft({ persist = true } = {}): ComposerDraft {
     const taken = this.state.draft;
     this.typedHere = false;
-    this.setDraft(EMPTY_DRAFT, { typed: false });
+    this.setDraft(EMPTY_DRAFT, { typed: false, persist });
     return taken;
+  }
+
+  takeDraftForSubmission() {
+    const release = releaseStoredChatDraft(this.storageId, this.state.draft);
+    return { draft: this.takeDraft({ persist: false }), release };
   }
 
   /** A send that did not reach the service: what it said goes back, unless something new was written meanwhile. */
@@ -315,15 +376,45 @@ export class ConversationSession {
   setQueue(change: (current: QueuedMessage[]) => QueuedMessage[]) {
     const previous = this.state.queue;
     const queue = change(previous);
-    if (queue === previous) return;
+    if (queue === previous) return true;
+    if (this.id !== DRAFT_CHAT && !writeQueue(this.id, previous, queue, this.persistedQueue)) return false;
     this.set({ queue });
-    if (this.id !== DRAFT_CHAT) writeQueue(this.id, previous, queue);
+    return true;
+  }
+
+  /** Shared drafts may have changed since this window opened the conversation. */
+  async editQueued(id: string) {
+    await withSubmissionLock(this.id, id, () => {
+      const item = this.state.queue.find(entry => entry.id === id && entry.held !== "unconfirmed");
+      if (!item || this.disposed || this.hasDraft) return;
+      const shared = readChatDraft(this.storageId);
+      if (shared) {
+        const { text, attachments, workspaceReferences } = shared;
+        this.set({ draft: { text, attachments, workspaceReferences } });
+        return;
+      }
+      if (this.queuedElsewhereWasRemoved(item)) {
+        this.setQueue(queue => queue.filter(entry => entry !== item));
+        return;
+      }
+      const { text, attachments, workspaceReferences } = item;
+      this.setDraft({ text, attachments, workspaceReferences });
+      this.setQueue(queue => queue.filter(entry => entry !== item));
+    });
+  }
+
+  private queuedElsewhereWasRemoved(item: QueuedMessage) {
+    if (!this.persistedQueue.has(item)) return false;
+    const queues = readQueues();
+    if (!queues) return false;
+    const stored = queues[this.id];
+    return !Array.isArray(stored) || !stored.some(entry => entry?.id === item.id && entry.held === item.held);
   }
 
   /** A newer draft keeps the input. A refused message stays editable, never auto-sent. */
   recoverDraft(id: string, draft: ComposerDraft) {
-    if (this.restoreDraft(draft, id)) return true;
-    this.setQueue(queue => [{ ...draft, id, held: "failed" }, ...queue]);
+    if (!readChatDraft(this.storageId) && this.restoreDraft(draft, id)) return true;
+    this.setQueue(queue => [{ ...draft, id, held: "failed" }, ...queue.filter(item => item.id !== id)]);
     return false;
   }
 
@@ -356,10 +447,11 @@ export class ConversationSession {
     try {
       for (const unresolved of this.state.queue) {
         if (unresolved.held !== "unconfirmed" || unresolved.id === this.state.submitting) continue;
-        const saved = await this.isSaved(this.id, unresolved.id);
-        if (request !== this.historyRequest) return {};
-        if (this.state.queue.includes(unresolved)) {
-          this.setQueue(queue => queue.filter(item => item !== unresolved));
+        await withSubmissionLock(this.id, unresolved.id, async () => {
+          if (request !== this.historyRequest || !this.state.queue.includes(unresolved)) return;
+          const resolvedElsewhere = this.persistedQueue.has(unresolved) && storedSubmission(this.id, unresolved.id) === false;
+          const saved = resolvedElsewhere || await this.isSaved(this.id, unresolved.id);
+          if (request !== this.historyRequest || !this.state.queue.includes(unresolved)) return;
           if (!saved) {
             if (this.chat.messages === before && before.some(item => item.id === unresolved.id)) {
               this.chat.messages = before.filter(item => item.id !== unresolved.id);
@@ -368,7 +460,9 @@ export class ConversationSession {
             const { text, attachments, workspaceReferences } = unresolved;
             this.recoverDraft(unresolved.id, { text, attachments, workspaceReferences });
           }
-        }
+          this.setQueue(queue => queue.filter(item => item !== unresolved));
+        });
+        if (request !== this.historyRequest) return {};
       }
       const payload = await this.readHistory(this.id);
       if (request !== this.historyRequest) return {};
@@ -487,10 +581,25 @@ export class ConversationSession {
 
   /** Only a confirmed refusal returns true and permits the caller to restore the draft. */
   async send(message: UIMessage, options: Parameters<Chat<UIMessage>["sendMessage"]>[1], hooks: {
-    onStarted?: () => void; onSaved?: () => void; draft?: ComposerDraft;
+    onStarted?: (pendingPersisted: boolean) => void; onSaved?: () => void; draft?: ComposerDraft; queued?: QueuedMessage;
   } = {}): Promise<boolean> {
     await this.historyReady();
+    const unlock = await holdSubmissionLock(this.id, message.id);
+    try {
+      return await this.sendLocked(message, options, hooks, unlock);
+    } finally { unlock(); }
+  }
+
+  private async sendLocked(message: UIMessage, options: Parameters<Chat<UIMessage>["sendMessage"]>[1], hooks: {
+    onStarted?: (pendingPersisted: boolean) => void; onSaved?: () => void; draft?: ComposerDraft; queued?: QueuedMessage;
+  }, unlock: () => void): Promise<boolean> {
     if (this.disposed || this.submission || this.state.queue.some(item => item.held === "unconfirmed")) throw new HistoryUnavailableError();
+    const { queued } = hooks;
+    if (queued && (!this.state.queue.includes(queued) || this.queuedElsewhereWasRemoved(queued))) {
+      this.setQueue(queue => queue.includes(queued) ? queue.filter(item => item !== queued) : queue);
+      await this.addNewTurns();
+      return false;
+    }
     this.following = true;
     const id = message.id;
     let saved = false;
@@ -505,17 +614,28 @@ export class ConversationSession {
       saved = true;
       hooks.onSaved?.();
       release();
+      unlock();
       this.set({ submitting: null });
     };
-    this.submission = { id, confirm, refused: false };
+    this.submission = { id, confirm, unlock, refused: false, needsCatchUp: false };
     this.set({ submitting: id });
-    this.setQueue(queue => [pending, ...queue]);
     try {
-      hooks.onStarted?.();
+      if (!this.setQueue(queue => [pending, ...queue.filter(item => item !== queued)])) {
+        this.setQueue(queue => queue.map(item => item === queued ? { ...item, held: "failed" } : item));
+        return false;
+      }
+      hooks.onStarted?.(this.persistedQueue.has(pending));
       const sending = this.chat.sendMessage(message, options);
       const optimistic = this.chat.lastMessage;
       await sending;
-      if (saved || this.disposed) return false;
+      if (this.disposed) return false;
+      if (saved) {
+        if (this.submission.needsCatchUp) {
+          this.following = false;
+          catchUp = true;
+        }
+        return false;
+      }
       if (!this.submission.refused && refusedSubmission(this.chat.error?.message)?.id !== id) {
         // A status stream may open before the transaction commits. A dropped
         // connection, stop or server error alone says nothing about that write.
@@ -604,6 +724,7 @@ export class ConversationSession {
     this.historyRequest++;
     clearTimeout(this.noticeTimer);
     if (isAnswering(this.chat)) void this.chat.stop();
+    this.submission?.unlock();
     for (const waiter of this.historyWaiters.splice(0)) waiter.reject(new HistoryUnavailableError());
   }
 }

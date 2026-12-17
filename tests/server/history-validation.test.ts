@@ -5,6 +5,7 @@ import { createTestDatabase } from "../helpers/database";
 import { localAccessCookie } from "../helpers/local-access";
 import { seedTestModelPreferences } from "../helpers/model-library";
 import { languageModel } from "../helpers/model-provider";
+import { wireText } from "../helpers/wire-text";
 
 const cleanup = createTestDatabase();
 process.env.RIA_TEST_PROVIDER = "1";
@@ -73,21 +74,75 @@ test("obsolete file reads with malformed rows remain readable as historical data
   }
 });
 
+test("malformed historical identifiers and terminal observations do not prevent recovery", async () => {
+  const malformed = { toString: null, valueOf: null };
+  const terminal = { ...obsolete, type: "tool-runTerminalCommand", output: {
+    fileChanges: { complete: malformed, files: [{ kind: malformed, path: "notes.txt" }, { kind: "modified", path: malformed }] },
+    stdout: "Saved terminal output",
+  } };
+  const request = await parseChatRequest({ messages: [ask, reply(
+    { ...obsolete, toolCallId: malformed },
+    { ...obsolete, type: "dynamic-tool", toolName: malformed },
+    terminal,
+  ), next] });
+  const parts = request.messages[1].parts;
+  assert.ok(parts.every(part => part.type === "text"));
+  const evidence = parts.map(part => part.type === "text" ? part.text : "").join("\n");
+  assert.match(evidence, /retired-421/);
+  assert.match(evidence, /unknown change: notes\.txt/);
+  assert.match(evidence, /invalid file observation/);
+  assert.match(evidence, /Saved terminal output/);
+});
+
 test("only a current decision can continue a tool even with an earlier approval in the same turn", async () => {
   const old = { ...decision, toolCallId: "old", approval: { id: "old-decision", approved: true } };
   const { id } = await createChat({ title: "Approval" });
   const denied = { ...decision, type: "tool-retired", state: "output-denied", toolCallId: "gone", approval: { id: "denied", approved: false } };
-  const run = (part: unknown) => parseChatRequest({ id, messages: [ask, { ...reply(old), id: "old-answer" }, reply(obsolete, denied, part)] });
+  const interrupted = { type: "tool-retired", toolCallId: "old-unfinished", state: "input-available", input: { task: "abandoned call" } };
+  const run = (part: unknown) => parseChatRequest({ id, messages: [ask, { ...reply(old), id: "old-answer" }, reply(obsolete, denied, interrupted, part)] });
   for (const approved of [true, false]) {
     const request = await run({ ...decision, approval: { ...decision.approval, approved } });
     assert.equal(request.isApprovalResume, true);
     const { modelMessages } = await prepareModelContext(request);
+    assert.ok(JSON.stringify(modelMessages).includes("abandoned call"));
     const responses = modelMessages.flatMap(message => message.role === "tool" ? message.content.filter(part => part.type === "tool-approval-response") : []);
     assert.deepEqual(responses.map(part => [part.approvalId, part.approved]), [["approval-live", approved]]);
   }
   for (const change of [{ type: "tool-retired" }, { input: {} }, { toolCallId: "provider:01" }, { approval: { id: "bad:id", approved: true } }]) {
     await assert.rejects(run({ ...decision, ...change }), { code: "VALIDATION_ERROR" });
   }
+});
+
+test("answering a restored approval carries unfinished calls as historical evidence", async t => {
+  const stream = t.mock.method(languageModel, "doStream");
+  const { id: chatId } = await createChat({ title: "Approval after interruption" });
+  await saveChatMessage({ chatId, role: "user", clientMessageId: ask.id, content: "Find evidence", submittedAt: new Date(0) });
+  const question = { questions: [{ question: "Which format?", options: [{ label: "Short", description: "A summary" }, { label: "Long", description: "A detailed answer" }] }] };
+  const content = encodePersistedAssistantToolMessage({ type: "assistant-tool-message", text: "", tools: [
+    { toolName: "searchKnowledge", toolCallId: "unfinished", state: "input-available", input: { query: "pending evidence" } },
+    { toolName: "askUser", toolCallId: "question", state: "approval-requested", input: question, approval: { id: "question-approval" } },
+    { toolName: "searchKnowledge", toolCallId: "provider:id", state: "input-streaming", input: { query: "partial evidence" } },
+  ] });
+  await saveChatMessage({ chatId, role: "assistant", clientMessageId: "answer", content });
+  const rows = await db.message.findMany({ where: { chatId }, orderBy: { createdAt: "asc" } });
+  const messages = mapStoredMessagesToUI(rows).uiMessages;
+  const last = messages.at(-1)!;
+  last.parts = last.parts.map(part => part.type === "tool-askUser" && part.state === "approval-requested"
+    ? { ...part, state: "approval-responded", approval: { ...part.approval, approved: true, reason: JSON.stringify({ answers: [{ selected: ["Short"] }] }) } }
+    : part);
+  const response = await POST(new NextRequest("http://localhost/api/chat", { method: "POST",
+    headers: { cookie: localAccessCookie(), "content-type": "application/json" }, body: JSON.stringify({ chatId, messages }) }));
+  assert.equal(response.status, 200);
+  assert.match(await wireText(response), /Generated answer/);
+  assert.equal(stream.mock.calls.length, 1);
+  const prompt = JSON.stringify(stream.mock.calls[0].arguments[0].prompt);
+  assert.match(prompt, /pending evidence/);
+  assert.match(prompt, /partial evidence/);
+  assert.doesNotMatch(prompt, /"type":"tool-call","toolCallId":"(?:unfinished|provider:id)"/);
+  const saved = await db.message.findFirstOrThrow({ where: { chatId, clientMessageId: "answer" } });
+  assert.match(saved.content, /"toolCallId":"unfinished","state":"input-available"/);
+  assert.match(saved.content, /"toolCallId":"provider:id","state":"input-streaming"/);
+  assert.match(saved.content, /"toolCallId":"question","state":"output-available"/);
 });
 
 test("schema and SDK diagnostics omit dynamic names, submitted values and message ids", async t => {

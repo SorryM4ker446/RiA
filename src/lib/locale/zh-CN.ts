@@ -8,6 +8,7 @@
  */
 import { apiMessages } from "./parts/api";
 import { chatMessages } from "./parts/chat";
+import { toolActivityMessages } from "./parts/tool-activity";
 import { clientMessages } from "./parts/client";
 import { libraryMessages } from "./parts/library";
 import { pageMessages } from "./parts/pages";
@@ -85,6 +86,6 @@ const base = {
  * one stays owned by a single area; spreading duplicates silently, so the parts
  * must keep disjoint key prefixes.
  */
-export const zhCN = { ...base, ...errorMessages, ...interfaceMessages, ...pageMessages, ...chatMessages, ...libraryMessages, ...serverMessages, ...apiMessages, ...clientMessages, ...toolsMessages, ...locationMessages };
+export const zhCN = { ...base, ...errorMessages, ...interfaceMessages, ...pageMessages, ...chatMessages, ...toolActivityMessages, ...libraryMessages, ...serverMessages, ...apiMessages, ...clientMessages, ...toolsMessages, ...locationMessages };
 
 export type MessageKey = keyof typeof zhCN;

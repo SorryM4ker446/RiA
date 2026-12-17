@@ -52,7 +52,7 @@ export async function applyBatchEdit(input: Input, owner: ChangeOwner, signal?: 
   await verifyBatchEdit(input, owner.verifyWorkspaceTarget, signal);
   const binding = input.binding!;
   return runProjectChanges({ grantId: input.grantId, cwd: binding.cwd }, binding.files.map((file, index) => ({
-    path: file.path,
+    path: file.path, action: "write",
     apply: async () => (await applyProjectEdit({ ...input.changes[index], path: file.path, grantId: input.grantId, binding: file }, signal,
       { ...owner, requireRecovery: true })).fileChanges.files,
   })), owner, signal);

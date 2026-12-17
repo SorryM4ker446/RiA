@@ -62,7 +62,14 @@ function recoverHistory(raw: unknown, recovered: Set<string>) {
     if (!record(message) || message.role !== "assistant" || !Array.isArray(message.parts)) return message;
     const active = index === messages.length - 1;
     const original = message.parts;
-    const parts = original.map(part => historyPart(part, active));
+    const hasDecision = active && original.some(part => record(part) && part.state === "approval-responded");
+    const parts = original.map(part => {
+      // An interrupted parallel call can appear on either side of the
+      // decision. Only its historical evidence is recoverable.
+      const interrupted = hasDecision && record(part)
+        && (part.state === "input-available" || part.state === "input-streaming");
+      return historyPart(part, active && !interrupted);
+    });
     if ((active || parts.length) && parts.every((part, i) => part === original[i])) return message;
     if (typeof message.id === "string") recovered.add(message.id);
     // A saved step list indexes the original calls. Reconstruct it from the

@@ -4,7 +4,10 @@ import { ApiError } from "@/lib/server/api-error";
 import { t } from "@/lib/locale";
 
 export const changeOutcomeSchema = z.enum(["written", "not-run", "needs-check"]);
-export const projectChangeItemsSchema = z.array(z.object({ path: z.string(), outcome: changeOutcomeSchema, detail: z.string().optional() }));
+export const projectChangeItemsSchema = z.array(z.object({
+  path: z.string(), outcome: changeOutcomeSchema, detail: z.string().optional(),
+  action: z.enum(["mkdir", "rmdir", "write", "remove"]).optional(),
+}));
 export type ProjectChangeItems = z.infer<typeof projectChangeItemsSchema>;
 
 export type ChangeOwner = {
@@ -23,13 +26,13 @@ export type ProjectChangeResult<Scope extends object = { grantId: string; cwd: s
 
 /** Record the uncertain item before acting. Completed file checkpoints remain available if the process stops. */
 export async function runProjectChanges<Scope extends object, File extends TerminalFileChange = TerminalFileChange>(scope: Scope, changes: {
-  path: string; apply: () => Promise<NoInfer<File>[]>;
+  path: string; action: ProjectChangeItems[number]["action"]; apply: () => Promise<NoInfer<File>[]>;
 }[], owner: ChangeOwner, signal?: AbortSignal): Promise<ProjectChangeResult<Scope, File>> {
   if (!owner.chatId || !owner.runId || !owner.recordProgress) {
     throw new ApiError({ code: "SERVICE_UNAVAILABLE", message: t("server.projectChange.snapshotRequired") });
   }
   const { runId } = owner;
-  const items: ProjectChangeItems = changes.map(change => ({ path: change.path, outcome: "not-run" }));
+  const items: ProjectChangeItems = changes.map(({ path, action }) => ({ path, action, outcome: "not-run" }));
   const files: File[] = [];
   const report = (status: ProjectChangeResult["status"]): ProjectChangeResult<Scope, File> => ({ ...scope, runId, status, items, fileChanges: {
     complete: items.every(item => item.outcome !== "needs-check"), files,
