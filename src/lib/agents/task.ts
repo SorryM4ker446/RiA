@@ -1,16 +1,17 @@
 import { generateText, type ModelMessage, type ToolSet } from "ai";
+import { convertToLanguageModelPrompt, standardizePrompt } from "ai/internal";
 import { prepareToolDefinitions } from "@/lib/chat/tool-definitions";
 import { getChatModel } from "@/lib/ai/client";
-import { addRunCost, reserveRunStep, updateStep } from "@/lib/agent/runs";
+import { reserveRunStep, updateStep } from "@/lib/agent/runs";
 import { createStepContext } from "@/lib/chat/step-context";
 import { repetitionAdvice } from "@/lib/chat/repeated-tools";
 import { summarizeWithInternalAgent, type CompactionAllowance } from "@/lib/chat/task-summary";
 import { withModelCallSource } from "@/lib/models/call-context";
 import { contextBudget } from "@/lib/models/context-budget";
 import { contextCalibration } from "@/lib/models/context-calibration";
+import { projectReasoning } from "@/lib/models/reasoning-replay";
 import { getModelPreferences, modelInLibrary } from "@/lib/models/preferences";
 import { modelRefKey, type ModelRef } from "@/lib/models/preferences-schema";
-import { usageCost } from "@/lib/models/usage";
 import { stepToolOffer } from "@/tools/deferred";
 import { createChatToolSet, summarizeForRecord } from "@/tools/execution";
 import { TERMINAL_FOLDER_TOOLS } from "@/tools/terminal-companions";
@@ -18,6 +19,7 @@ import { createLocalFileImages } from "@/lib/project-files/content";
 import { prepareStepImages } from "@/lib/chat/step-images";
 import { conversationWorkspace, requireConversationWorkspace } from "@/lib/local-files/workspace";
 import { readProjectInstructions } from "@/lib/local-files/project-instructions";
+import type { ReviewHistory } from "@/lib/approvals/auto-review";
 
 /*
  * Task sub-agents: a piece of work the model hands off with the runSubagent tool.
@@ -61,22 +63,29 @@ function instructions(now: Date, continuation: boolean) {
 export async function runTaskAgent(params: {
   task: string; chatId?: string | null; runId?: string | null; modelRef: ModelRef; toolIds?: string[]; documentCollections?: string[];
   signal?: AbortSignal; parentToolCallId: string; userText: readonly string[];
+  reviewHistory?: ReviewHistory;
   /** The turn runs with nobody watching (a scheduled task); a turn someone can stop is not. */
-  unattended?: boolean; compactionAllowance?: CompactionAllowance;
+  unattended?: boolean;
+  /** A user answering an approval is present, but the automatic task still owns the cost. */
+  scheduled?: boolean;
+  compactionAllowance?: CompactionAllowance;
   /** Told the id of each tool as the sub-agent starts it, so its card can say what it is doing. */
   onStep?: (tool: string) => void;
   history?: ModelMessage[];
   expectedGrantId?: string | null;
 }): Promise<TaskAgentResult> {
+  const scheduled = params.scheduled ?? params.unattended ?? false;
   const notRun: NotRun[] = [];
   const preferences = await getModelPreferences();
   const model = await modelInLibrary("chat", params.modelRef);
   if (!model) return { status: "failed", report: "", notRun, toolCalls: 0, error: "The conversation's model is not available." };
 
-  const localFileImages = createLocalFileImages(() => model.supportsImageInput);
+  let activeRef = params.modelRef, imageInput = model.supportsImageInput;
+  const localFileImages = createLocalFileImages(() => imageInput);
   const budget = contextBudget(model, preferences.contextLimits[modelRefKey(params.modelRef)]);
   const offered = await createChatToolSet({ budget, modelRef: params.modelRef, chatId: params.chatId, runId: params.runId, toolIds: params.toolIds, usesMemory: false,
-    documentCollections: params.documentCollections, unattended: params.unattended ?? false, localFileImages,
+    documentCollections: params.documentCollections, unattended: params.unattended ?? false, scheduled, localFileImages, activeModel: () => activeRef,
+    reviewHistory: params.reviewHistory, reviewUserText: params.userText,
     subagent: { parentToolCallId: params.parentToolCallId, userText: params.userText } });
   // A call the rule would ask about is answered "not run" instead of waiting for an approval nobody can give.
   const tools: ToolSet = Object.fromEntries(Object.entries(offered).map(([id, tool]) => {
@@ -104,6 +113,10 @@ export async function runTaskAgent(params: {
     return { status: "failed", report: "", notRun, toolCalls: 0, error: "The workspace changed before the sub-agent started." };
   }
   const workspace = Object.keys(offered).some(id => TERMINAL_FOLDER_TOOLS.has(id)) ? selected : null;
+  const checkWorkspace = async () => {
+    if (selected) await requireConversationWorkspace(params.chatId, selected.id);
+    else if (params.expectedGrantId === null && await conversationWorkspace(params.chatId)) throw new Error("The workspace changed while the sub-agent was running.");
+  };
   const project = await readProjectInstructions(workspace);
   if (project?.status === "too-large") return { status: "failed", report: "", notRun, toolCalls: 0, error: "The workspace AGENTS.md exceeds the file-read limit." };
   const system = instructions(new Date(), !!params.history?.length) + (project?.status === "loaded" ? project.prompt : "");
@@ -111,47 +124,61 @@ export async function runTaskAgent(params: {
     budget, system, signal: params.signal,
     ...(project?.status === "loaded" ? { projectInstructionsFile: project.file, sizes: { projectInstructions: project.prompt } } : {}),
     calibration: await contextCalibration(params.modelRef),
-    summarize: async (records, previous) => (await summarizeWithInternalAgent({ main: params.modelRef, records, previous, signal: params.signal, allowance: params.compactionAllowance })).state,
+    summarize: async (records, previous) => (await summarizeWithInternalAgent({ main: activeRef, records, previous, signal: params.signal, allowance: params.compactionAllowance })).state,
   });
   const messages: ModelMessage[] = [...(params.history ?? []), { role: "user", content: params.task }];
-  let costUsd = 0, toolCalls = 0, finalAnswerOnly = false;
-  const rate = preferences.rates[modelRefKey(params.modelRef)];
+  let currentMessages = messages;
+  const projectStep = () => prepareStepImages(projectReasoning(currentMessages, activeRef), {
+    chatId: params.chatId ?? "", supportsImages: imageInput, inputTokens: context.report.budget.inputTokens, localFileImages, signal: params.signal,
+  });
+  let toolCalls = 0, finalAnswerOnly = false;
   try {
+    const agentModel: ReturnType<typeof getChatModel> = withModelCallSource("agent", () => getChatModel(params.modelRef, {
+      reasoning: preferences.thinking, scheduled, beforeSubmit: checkWorkspace,
+      onSwitch: async ref => {
+        await checkWorkspace();
+        activeRef = ref;
+        const next = await modelInLibrary("chat", ref);
+        imageInput = next?.supportsImageInput === true;
+        context.retarget(contextBudget(next, preferences.contextLimits[modelRefKey(ref)]), await contextCalibration(ref));
+        // The provider attempt retains the tool offer already dispatched by the SDK.
+        const prepared = await context.prepare(await projectStep());
+        return convertToLanguageModelPrompt({ prompt: await standardizePrompt({ system, ...prepared }),
+          supportedUrls: await agentModel.supportedUrls, download: undefined });
+      },
+    }));
     const result = await withModelCallSource("agent", () => generateText({
-      model: getChatModel(params.modelRef, { reasoning: preferences.thinking }),
+      model: agentModel,
       system, messages, tools, maxRetries: 0, abortSignal: params.signal,
       // No step cap, as for the main turn: it ends when the work is done, or with the turn.
       stopWhen: () => finalAnswerOnly,
       prepareStep: async ({ messages: stepMessages, steps }) => {
-        if (selected) await requireConversationWorkspace(params.chatId, selected.id);
-        else if (params.expectedGrantId === null && await conversationWorkspace(params.chatId)) throw new Error("The workspace changed while the sub-agent was running.");
+        await checkWorkspace();
         const advice = repetitionAdvice(steps);
-        const projected = await prepareStepImages(stepMessages, { chatId: params.chatId ?? "", supportsImages: model.supportsImageInput,
-          inputTokens: budget.inputTokens, localFileImages, signal: params.signal });
+        currentMessages = stepMessages;
+        const projected = await projectStep();
         if (advice.stop) {
           finalAnswerOnly = true;
           for (const id of Object.keys(tools)) delete tools[id];
         }
         let active: string[] | null = null;
+        context.setStepNotes(advice.messages);
         const { messages: prepared } = await context.prepare(projected, { selectTools: covered => {
           const offer = stepToolOffer(offered, definitions, stepMessages, covered, advice.stop ? [] : undefined);
           active = offer.activeTools;
           return offer;
         } });
-        return { messages: [...prepared, ...advice.messages], ...(advice.stop ? { toolChoice: "none" as const } : {}),
+        return { messages: prepared, ...(advice.stop ? { toolChoice: "none" as const } : {}),
           ...(active ? { activeTools: active } : {}) };
       },
       onStepFinish: step => {
         context.observeUsage(step.usage.inputTokens);
         toolCalls += step.toolCalls.length;
-        costUsd += usageCost("chat", step.usage, step.providerMetadata, rate)?.costUsd ?? 0;
       },
     }));
     return { status: "done", report: result.text.trim() || "The sub-agent ended without writing a report.", notRun, toolCalls };
   } catch (error) {
     params.signal?.throwIfAborted();
     return { status: "failed", report: "", notRun, toolCalls, error: (error instanceof Error ? error.message : String(error)).slice(0, 500) };
-  } finally {
-    if (params.runId && costUsd > 0) await addRunCost(params.runId, costUsd).catch(() => null);
   }
 }

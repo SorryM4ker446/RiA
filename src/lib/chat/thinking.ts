@@ -38,7 +38,11 @@ export function thinkingMarks(parts: UIMessage["parts"]): NonNullable<ThinkingRe
   for (const part of parts) {
     if (part.type === "reasoning" && typeof part.text === "string") { text += part.text; continue; }
     const tool = part.type === "dynamic-tool" ? (part as { toolName?: string }).toolName : part.type.startsWith("tool-") ? part.type.slice(5) : null;
-    if (!tool) continue;
+    // Preparation and approval are shown by the activity line or the dock.
+    // Neither establishes that a tool actually ran.
+    if (!tool || !("state" in part) || part.state !== "output-available" || part.preliminary) continue;
+    const skipped = (part.output as { skipped?: unknown } | null)?.skipped;
+    if (typeof skipped === "string" || skipped === true) continue;
     const at = text.trimStart().length;
     const last = marks.at(-1);
     if (last?.at === at) { if (!last.tools.includes(tool)) last.tools.push(tool); }

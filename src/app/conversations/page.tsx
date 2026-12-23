@@ -153,6 +153,15 @@ export default function ConversationsPage() {
       router.push("/chat");
     });
   }
+  // The search field is disabled until React commits the end of the mutation.
+  const focusAfterDelete = useRef(false);
+  useEffect(() => {
+    if (busy || !focusAfterDelete.current) return;
+    focusAfterDelete.current = false;
+    if (document.activeElement === document.body || document.activeElement?.closest(".selection-bar, dialog")) {
+      document.getElementById("conversation-search")?.focus({ preventScroll: true });
+    }
+  }, [busy]);
   function removeSelected() {
     const ids = [...selected];
     dialog.current?.close();
@@ -162,12 +171,7 @@ export default function ConversationsPage() {
       await remove(ids);
       await load();
       toast(`${t("conversations.notice.deletedBefore")} ${result.data.deletedCount} ${t("conversations.notice.deletedAfter")}`);
-    }).then(saved => {
-      if (saved) requestAnimationFrame(() => {
-        if (document.activeElement === document.body || document.activeElement?.closest(".selection-bar, dialog")) {
-          document.getElementById("conversation-search")?.focus({ preventScroll: true });
-        }
-      });
+      focusAfterDelete.current = true;
     });
   }
   const disabled = loading || busy;

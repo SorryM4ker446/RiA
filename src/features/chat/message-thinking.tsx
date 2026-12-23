@@ -5,6 +5,7 @@ import { useLocale } from "@/lib/locale/client";
 import { t, tf } from "@/lib/locale";
 import type { readThinking } from "@/lib/chat/thinking";
 import type { TurnNotice } from "./page-utils";
+import type { ToolActivityLine } from "./tool-activity";
 
 type Thinking = NonNullable<ReturnType<typeof readThinking>>;
 
@@ -102,7 +103,9 @@ export function MessageThinking({ thinking, live, reasoning, answering, toolName
     const node = disclosure.current;
     if (!node) return;
     // A reply already in view opens where it stands; only a change after that moves.
-    if (placed.current) moveDisclosure(node, open); else node.open = open;
+    const targetOpen = node.dataset.folding ? node.dataset.folding === "opening" : node.open;
+    if (!placed.current) node.open = open;
+    else if (targetOpen !== open) moveDisclosure(node, open);
     placed.current = true;
   }, [open, moveDisclosure]);
   // Keeps the newest reasoning in view, unless the reader scrolled back through it.
@@ -139,15 +142,95 @@ export function MessageThinking({ thinking, live, reasoning, answering, toolName
   </details>;
 }
 
-/**
- * A tool the turn is waiting on. The reasoning above has stopped and nothing else on screen moves while
- * it runs, so this says what is running and for how long. A sub-agent has its card instead.
- */
-export function ToolRunning({ name }: { name: string }) {
-  useLocale();
-  const taken = seconds(useElapsed(true));
-  const text = taken ? tf("chat.thinking.toolRunningTime", { tool: name, seconds: taken }) : tf("chat.thinking.toolRunning", { tool: name });
-  return <p className="reply-pending" role="status"><span className="thinking-live">{text}</span></p>;
+/** A batch can continue within one fade. Coalesce its short gaps so the
+ * label and dot don't alternate between running and done on every write. */
+function ActivityRow({ line, index, tail, paused }: {
+  line: ToolActivityLine; index: number; tail: boolean; paused: boolean;
+}) {
+  const running = !paused && line.active;
+  const [lastAction, setLastAction] = useState<string | null>(null);
+  const settling = !running && !paused && tail && line.batchDone && lastAction !== null;
+  if (running && lastAction !== line.text) setLastAction(line.text);
+  if (!running && !settling && lastAction !== null) setLastAction(null);
+  useEffect(() => {
+    if (!settling) return;
+    const timer = window.setTimeout(() => setLastAction(null), tokenMs("--dur-fast"));
+    return () => window.clearTimeout(timer);
+  }, [settling]);
+  return <p style={{ "--index": index } as React.CSSProperties}
+    data-active={running || settling || undefined} data-tone={line.tone}>
+    <span>{settling ? lastAction : line.text}</span>
+  </p>;
+}
+
+/** Keep just the displaced top line while its neighbours move up. */
+function ActivityRows({ lines, paused }: { lines: ToolActivityLine[]; paused: boolean }) {
+  const [head, setHead] = useState({ first: lines[0], next: lines[1]?.id });
+  const [leaving, setLeaving] = useState<ToolActivityLine | null>(null);
+  if (head.first.id !== lines[0].id || head.first.text !== lines[0].text || head.next !== lines[1]?.id) {
+    setHead({ first: lines[0], next: lines[1]?.id });
+    if (head.first.id !== lines[0].id) setLeaving(head.next === lines[0].id ? head.first : null);
+  }
+  return <div style={{ "--rows": lines.length } as React.CSSProperties}>
+    {leaving && !lines.some(line => line.id === leaving.id) ?
+      <div key={leaving.id} className="tool-departing" aria-hidden="true" onAnimationEnd={() => setLeaving(null)}>
+        <span>{leaving.text}</span>
+      </div> : null}
+    {lines.map((line, index) =>
+      <ActivityRow key={line.id} line={line} index={index} tail={index === lines.length - 1} paused={paused} />)}
+  </div>;
+}
+
+/** Only a row that was live can leave with motion. The final Markdown
+ * commits alongside the exit state and stays mounted throughout the fold. */
+export function ToolRunning({ lines, live, interrupted, paused }: {
+  lines: ToolActivityLine[]; live: boolean; interrupted: boolean; paused: boolean;
+}) {
+  const node = useRef<HTMLDivElement>(null);
+  const [shown, setShown] = useState(live);
+  if (live && !shown) setShown(true);
+  const closing = !live && shown;
+  // Interrupting an exit must not reset its height or start a second anchor.
+  const finishAnchor = useRef<(() => void) | null>(null);
+  useLayoutEffect(() => {
+    if (!closing || !node.current) return;
+    const activity = node.current;
+    const panel = activity.closest<HTMLElement>(".chat-transcript");
+    // The transcript disables native scroll anchoring. If the reader is
+    // midway through a long reply, compensate only for the fold above them.
+    // The transcript's own resize observer already handles following the end.
+    const bounds = activity.getBoundingClientRect();
+    let height = bounds.height;
+    let remainder = 0;
+    const compensate = (next: number) => {
+      if (!panel || activity.getBoundingClientRect().bottom > panel.getBoundingClientRect().top) return;
+      const top = panel.scrollTop + next - height + remainder;
+      height = next;
+      panel.scrollTop = top;
+      remainder = top - panel.scrollTop;
+    };
+    if (!panel || bounds.bottom > panel.getBoundingClientRect().top || panel.scrollHeight - panel.scrollTop - panel.clientHeight <= 2) return;
+    const anchor = new ResizeObserver(() => compensate(activity.getBoundingClientRect().height));
+    anchor.observe(activity);
+    finishAnchor.current = () => { anchor.disconnect(); compensate(0); };
+    return () => { anchor.disconnect(); finishAnchor.current = null; };
+  }, [closing]);
+  useLayoutEffect(() => {
+    if (!closing || !node.current) return;
+    const animations = interrupted ? [] : node.current.getAnimations();
+    let current = true;
+    void Promise.allSettled(animations.map(animation => animation.finished)).then(() => {
+      if (!current) return;
+      finishAnchor.current?.();
+      setShown(false);
+    });
+    return () => { current = false; };
+  }, [closing, interrupted]);
+  if (!live && !closing) return null;
+  return <div ref={node} className="tool-activity" data-closing={closing || undefined} data-chat-copy-ignore
+    aria-hidden={closing || undefined} aria-live="polite" aria-relevant="additions text">
+    <ActivityRows lines={lines} paused={!live || paused} />
+  </div>;
 }
 
 /** Between sending and the first thing the model returns: waiting for a place, a retry, or the model itself. */

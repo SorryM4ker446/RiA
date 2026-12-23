@@ -29,7 +29,10 @@ export function executionEntries(runs: RunView[], messages: UIMessage[]) {
     if (messageId) attached.add(messageId);
     const entry = grouped.get(groupKey);
     if (entry?.run) {
-      entry.run = { ...entry.run, steps: [...run.steps, ...entry.run.steps] };
+      // The message may be outside the loaded page. Keep the links from each
+      // stage even while its full details are loading or unavailable.
+      const usageIds = new Set([...(run.usageIds ?? []), run.id, ...(entry.run.usageIds ?? []), entry.run.id]);
+      entry.run = { ...entry.run, usageIds: [...usageIds], steps: [...run.steps, ...entry.run.steps] };
       if (run.canResume) entry.resumeRunId ??= run.id;
       entry.key = requestKey;
       entry.stages++;

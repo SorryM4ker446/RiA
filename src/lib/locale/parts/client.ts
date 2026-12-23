@@ -82,7 +82,15 @@ export const clientMessages = {
   // it as soon as the model answers.
   "chatState.defaultChatTitle": "聊天消息",
   "chatState.sendFailed": "发送消息失败",
+  "chatState.storageUnavailable": "暂时无法保存草稿或消息队列，请检查可用存储空间后重试。",
+  "chatState.damagedQueue": "消息队列无法读取，已保留原始数据。请先核对会话历史，再手动补发缺失的消息。",
+  "chatState.editConflict": "其他窗口已修改或移走这条消息。本次编辑已单独保留，请核对后再发送。",
+  "chatState.draftTransferFailed": "新会话草稿未能转入。最新输入可能仅保存在此窗口，请在关闭或刷新前选择输入框为空的会话重试。",
+  "chatState.retryDraftTransfer": "重试转入当前会话",
+  "chatState.draftAvailable": "有尚未归入会话的草稿。请选择输入框为空的会话，逐条恢复并检查后再发送。",
+  "chatState.restoreDraft": "恢复草稿到当前会话",
   "chatState.sendContextLost": "会话已切换或历史加载失败，请重新加载会话后再发送。",
+  "chatState.unconfirmed": "暂时无法确认消息是否已保存，请重新加载会话核对后再发送。",
   "chatState.historyRecovery": "请重新加载会话后再发送。",
 
   // --- manual tool field validation (src/features/chat/tool-input.ts) ------

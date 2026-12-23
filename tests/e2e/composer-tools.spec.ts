@@ -1,4 +1,7 @@
-import { test as base, expect } from "@playwright/test";
+import { test as base, expect, type Page } from "@playwright/test";
+import { mkdir, writeFile } from "node:fs/promises";
+import { join } from "node:path";
+import { browserApi } from "../helpers/browser-api";
 import { openWorkspace } from "../helpers/workspace-entry";
 import { startStandaloneServer } from "../helpers/standalone-server";
 import { configureOfflineModels } from "../helpers/model-fixture";
@@ -9,6 +12,109 @@ const test = base.extend<{ app: Awaited<ReturnType<typeof startStandaloneServer>
     const app = await startStandaloneServer({ modelFixture: true });
     try { await runTest(app); } finally { await app.close(); }
   },
+});
+
+async function expectMenuSelection(page: Page, index: number) {
+  await expect.poll(() => page.locator(".slash-menu-list").evaluate((list, index) => {
+    const row = list.querySelector<HTMLElement>('[aria-selected="true"]');
+    const marker = list.querySelector<HTMLElement>(".slash-menu-marker")!;
+    if (!row || row.dataset.slashIndex !== String(index)) return false;
+    const box = list.getBoundingClientRect(), selected = row.getBoundingClientRect();
+    const highlight = marker.getBoundingClientRect();
+    return document.querySelector(".composer-input")?.getAttribute("aria-activedescendant") === row.id &&
+      getComputedStyle(marker).opacity === "1" && Math.abs(highlight.top - selected.top) < 1 &&
+      Math.abs(highlight.height - selected.height) < 1 &&
+      selected.top >= box.top - 1 && selected.bottom <= box.bottom + 1 &&
+      box.top >= 0 && box.bottom <= innerHeight && box.left >= 0 && box.right <= innerWidth &&
+      box.width <= 481 && box.height <= 273;
+  }, index)).toBe(true);
+}
+
+test("file references stay visible after asynchronous filtering and short-window resizing", async ({ page, app }, info) => {
+  const root = info.outputPath("references");
+  await mkdir(root);
+  await Promise.all(Array.from({ length: 25 }, (_, i) => writeFile(join(root, `long-root-file-name-for-selection-${i}.txt`), "")));
+  await openWorkspace(page, app.origin);
+  await configureOfflineModels(page, { chat: "anthropic/claude-opus-4.6" });
+  const grant = (await browserApi(page, "/api/directory-grants", "POST", { path: root })).body.data;
+  const chat = (await browserApi(page, "/api/conversations", "POST", { title: "文件引用" })).body.data;
+  expect((await browserApi(page, `/api/conversations/${chat.id}`, "PATCH", { workspaceGrantId: grant.id })).status).toBe(200);
+  await page.goto(`${app.origin}/chat?conversationId=${chat.id}`);
+  const input = composerInput(page);
+  await input.fill("@long");
+  const list = page.getByRole("listbox", { name: "工作区文件和目录" });
+  const options = list.getByRole("option");
+  await expect(options).toHaveCount(24);
+  await expectMenuSelection(page, 0);
+  await expect(list.locator(".slash-item-description")).toHaveCount(0);
+  expect(await options.first().evaluate(row => row.querySelector(".slash-item-label")!.clientWidth > row.clientWidth / 2)).toBe(true);
+  await input.press("ArrowUp");
+  await expectMenuSelection(page, 23);
+  await page.setViewportSize({ width: 300, height: 520 });
+  const clipped = options.nth(23).locator(".slash-item-label");
+  await expect.poll(() => clipped.evaluate(node => node.scrollWidth > node.clientWidth)).toBe(true);
+  await clipped.hover();
+  await expect(page.getByRole("tooltip")).toHaveText(await clipped.innerText());
+  await page.mouse.move(0, 0);
+  await page.setViewportSize({ width: 710, height: 365 });
+  await expectMenuSelection(page, 23);
+  await input.dispatchEvent("keydown", { key: "Enter", isComposing: true });
+  await expect(input).toHaveValue("@long");
+  await input.fill("@not-present");
+  await expect(list.getByRole("status")).toHaveText("没有匹配的文件或目录。");
+  await expect(page.locator(".slash-menu-list [role=option]")).toHaveCount(0);
+  await expect(input).not.toHaveAttribute("aria-activedescendant");
+  await input.press("Enter");
+  await expect(input).toHaveValue("@not-present");
+  await input.fill("@long-root-file-name-for-selection-12");
+  await expect(options).toHaveCount(1);
+  await expectMenuSelection(page, 0);
+  let release!: () => void;
+  const gate = new Promise<void>(resolve => { release = resolve; });
+  await page.route("**/workspace-references?*", async route => {
+    await gate;
+    await route.continue();
+  });
+  try {
+    await input.fill("@other");
+    await input.fill("@long-root-file-name-for-selection-12");
+    await expect(list.getByRole("status")).toHaveText("正在查找工作区文件…");
+    await input.press("Enter");
+    await expect(input).toHaveValue("@long-root-file-name-for-selection-12");
+  } finally {
+    release();
+  }
+  await expect(options).toHaveCount(1);
+  await expectMenuSelection(page, 0);
+  await input.press("Enter");
+  await expect(input).toHaveValue('@"long-root-file-name-for-selection-12.txt" ');
+});
+
+test("a long slash list highlights the keyboard target on first open and after filtering", async ({ page, app }) => {
+  await openWorkspace(page, app.origin);
+  await configureOfflineModels(page, { chat: "anthropic/claude-opus-4.6" });
+  for (let i = 0; i < 21; i++) {
+    const saved = await browserApi(page, "/api/assistants", "POST", { name: "菜单助理" + i, instructions: "整理资料", tools: [] });
+    expect(saved.status).toBe(201);
+  }
+  await page.reload();
+  const input = composerInput(page);
+  await input.fill("/菜单助理");
+  const options = page.locator(".slash-menu-list [role=option]");
+  await expect(options).toHaveCount(21);
+  await expectMenuSelection(page, 0);
+  // Simulate a strip of available space that fits one row but not the whole heading.
+  await page.locator(".slash-menu-list").evaluate(node => node.style.maxHeight = "38px");
+  await expectMenuSelection(page, 0);
+  await page.locator(".slash-menu-list").evaluate(node => node.style.removeProperty("max-height"));
+  await input.press("ArrowUp");
+  await expectMenuSelection(page, 20);
+  await page.setViewportSize({ width: 640, height: 350 });
+  await expectMenuSelection(page, 20);
+  await input.fill("/知识检索");
+  await expectMenuSelection(page, 0);
+  await input.press("Enter");
+  await expect(chosenWords(page)).toHaveText(["知识检索"]);
 });
 
 test("the slash menu offers only what a person can call, by keyboard and mouse, and reopens after Escape", async ({ page, app }) => {

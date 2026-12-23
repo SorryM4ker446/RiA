@@ -1,4 +1,5 @@
 import { AsyncLocalStorage } from "node:async_hooks";
+import { outsideUsageStage } from "@/lib/models/call-context";
 import { randomUUID } from "node:crypto";
 import { t } from "@/lib/locale";
 import { ApiError, createApiErrorResponse } from "@/lib/server/api-error";
@@ -17,10 +18,13 @@ export function retainDataOperation() {
   return () => { if (!released) { released = true; operations.active--; } };
 }
 
-export async function runBackgroundDataOperation<T>(operation: () => Promise<T>): Promise<T> {
+export async function runBackgroundDataOperation<T>(operation: () => Promise<T>, options?: { chargeToTurn: boolean }): Promise<T> {
   const release = retainDataOperation();
   try {
-    return await operations.context.run({ requestId: randomUUID() }, operation);
+    // Independent maintenance (memory, indexing, post-answer compaction) has
+    // its own lifetime. Only work requested for this answer keeps its owner.
+    return await operations.context.run({ requestId: randomUUID() }, () =>
+      options?.chargeToTurn ? operation() : outsideUsageStage(operation));
   } finally {
     release();
   }

@@ -1,6 +1,6 @@
 import { ApiError } from "@/lib/server/api-error";
 import type { ModelMessage, ToolResultPart } from "ai";
-import { estimateImageTokens } from "@/lib/models/context-budget";
+import { estimateImageTokens, imagePartData } from "@/lib/models/context-budget";
 import type { ConversationImageScope, ImageRead } from "@/lib/media/conversation-images";
 import { MEDIA_LIMITS } from "@/lib/media/limits-constants";
 import { ASSET_ID_PATTERN } from "@/lib/media/message-codec";
@@ -13,26 +13,22 @@ import { conversationWorkspace } from "@/lib/local-files/workspace";
 
 type MediaStats = { count: number; encodedBytes: number; visualTokens: number };
 type ImageContentPart = Extract<ToolResultPart["output"], { type: "content" }>["value"][number];
-const base64Head = (data: string) => Buffer.from(data.slice(0, 87_380), "base64");
-const base64Bytes = (data: string) => Math.floor(data.length * 3 / 4) - (data.endsWith("==") ? 2 : data.endsWith("=") ? 1 : 0);
 const encoded = (bytes: number) => 4 * Math.ceil(bytes / 3);
 
 export function stepImageStats(messages: ModelMessage[]): MediaStats {
   const stats = { count: 0, encodedBytes: 0, visualTokens: 0 };
-  const add = (data: string | Uint8Array) => {
-    const bytes = typeof data === "string" ? base64Bytes(data) : data.byteLength;
+  const add = (part: unknown) => {
+    const data = imagePartData(part);
+    if (data === undefined) return;
     stats.count++;
-    stats.encodedBytes += encoded(bytes);
-    stats.visualTokens += estimateImageTokens(typeof data === "string" ? base64Head(data) : data, bytes);
+    stats.encodedBytes += typeof data === "string" ? 4 * Math.ceil(data.length / 4) : encoded(data.byteLength);
+    stats.visualTokens += estimateImageTokens(data);
   };
   for (const message of messages) {
     if (typeof message.content === "string") continue;
     for (const part of message.content) {
-      if (part.type === "file" && part.mediaType.startsWith("image/")) {
-        if (typeof part.data === "string" && part.data.startsWith("data:image/")) add(part.data.slice(part.data.indexOf(",") + 1));
-        else if (part.data instanceof Uint8Array) add(part.data);
-      }
-      if (part.type === "tool-result" && part.output.type === "content") for (const item of part.output.value) if (item.type === "image-data") add(item.data);
+      if (part.type === "tool-result" && part.output.type === "content") part.output.value.forEach(add);
+      else add(part);
     }
   }
   return stats;

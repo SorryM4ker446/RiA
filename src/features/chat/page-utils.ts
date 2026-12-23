@@ -224,9 +224,10 @@ export function mapStoredMessagesToUI(messages: StoredMessage[]): {
       return {
         id: uiMessageId,
         role: message.role,
-          ...(parsedAssistantToolMessage.thinking || parsedAssistantToolMessage.steps || parsedAssistantToolMessage.skippedTool || parsedAssistantToolMessage.runId || parsedAssistantToolMessage.runIds?.length || parsedAssistantToolMessage.modelLabel || parsedAssistantToolMessage.contextBudget || parsedAssistantToolMessage.documentSources?.length || parsedAssistantToolMessage.unavailableTools?.length || parsedAssistantToolMessage.documentDiagnostics
+          ...(parsedAssistantToolMessage.thinking || parsedAssistantToolMessage.steps || parsedAssistantToolMessage.skippedTool || parsedAssistantToolMessage.usageId || parsedAssistantToolMessage.runId || parsedAssistantToolMessage.runIds?.length || parsedAssistantToolMessage.modelLabel || parsedAssistantToolMessage.contextBudget || parsedAssistantToolMessage.documentSources?.length || parsedAssistantToolMessage.unavailableTools?.length || parsedAssistantToolMessage.documentDiagnostics
           ? { metadata: {
               ...(parsedAssistantToolMessage.runId ? { runId: parsedAssistantToolMessage.runId } : {}),
+              ...(parsedAssistantToolMessage.usageId ? { usageId: parsedAssistantToolMessage.usageId } : {}),
               ...(parsedAssistantToolMessage.runIds?.length ? { runIds: parsedAssistantToolMessage.runIds } : {}),
               ...(parsedAssistantToolMessage.modelLabel ? { modelLabel: parsedAssistantToolMessage.modelLabel } : {}),
                 ...(parsedAssistantToolMessage.contextBudget ? { contextBudget: parsedAssistantToolMessage.contextBudget } : {}),
@@ -280,7 +281,11 @@ export function mapStoredMessagesToUI(messages: StoredMessage[]): {
   const uiMessages = mapped.map((message, index): UIMessage => {
     const saved = messages[index].createdAt;
     const at = saved === undefined ? null : new Date(saved);
-    return at && !Number.isNaN(at.getTime()) ? { ...message, metadata: { ...(message.metadata as object | undefined), createdAt: at.toISOString() } } : message;
+    const createdAt = at && !Number.isNaN(at.getTime()) ? at.toISOString() : null;
+    const interrupted = message.role === "assistant" && messages[index].status === "error";
+    if (!createdAt && !interrupted) return message;
+    return { ...message, metadata: { ...(message.metadata as object | undefined),
+      ...(createdAt ? { createdAt } : {}), ...(interrupted ? { interrupted } : {}) } };
   });
   return { uiMessages, imageMap, videoMap };
 }

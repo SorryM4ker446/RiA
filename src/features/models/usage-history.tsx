@@ -12,12 +12,43 @@ export type UsageRow = { id: string; source: string; estimatedUsd: number | null
 export const sourceNames = (): Record<string, string> => ({ chat: t("lib.models.catalogMode.chat"), summary: t("ui.models.usage-history.historySummary"), scheduled: t("ui.models.usage-history.scheduledReview"), tool: t("ui.models.usage-history.internalTasks"), agent: t("ui.models.usage-history.subagents"), embedding: t("lib.models.catalogMode.embedding"), media: t("ui.models.usage-history.mediaGeneration"), unattributed: t("ui.models.usage-history.sourceNotRecorded") });
 const cost = (value: number | null) => value === null ? t("models.unknown") : `$${value.toFixed(6)}`;
 
-function UsageList({ rows }: { rows: UsageRow[] }) {
+type SourceFilter = {
+  source: string;
+  displayedSource?: string;
+  busy: boolean;
+  error: string;
+  onLoad: (source: string) => void;
+};
+
+export function UsageSourceFilter({ source, displayedSource, busy, error, onLoad, inHistory }: SourceFilter & { inHistory?: boolean }) {
+  const names: Record<string, string> = { all: t("ui.models.allSources"), ...sourceNames() };
+  const loading = tf("ui.models.usageLoading", { source: names[source] });
+  return <>
+    <div className="flex flex-wrap items-center gap-x-3 gap-y-1">
+      <label className="flex flex-wrap items-center gap-3 text-sm">
+        {t("ui.models.callSource")}
+        <SelectField aria-label={inHistory ? t("ui.models.usage-history.callSourceFilter") : t("ui.models.callSource")} value={source} onValueChange={onLoad}>
+          {Object.entries(names).map(([value, label]) => <SelectOption key={value} value={value}>{label}</SelectOption>)}
+        </SelectField>
+      </label>
+      <span className="text-xs text-muted-foreground" role="status">
+        {busy && <span className={displayedSource ? "sr-only" : undefined}>{loading}</span>}
+        {displayedSource && displayedSource !== source && tf("ui.models.usageShowing", { source: names[displayedSource] })}
+      </span>
+    </div>
+    {error && <p role="alert" className="text-sm text-destructive">
+      {tf("ui.models.usageFailed", { source: names[source], detail: localizeMessage(error) })}
+      <Button size="sm" variant="ghost" className="ml-2 h-auto px-2 py-0.5 align-baseline" onClick={() => onLoad(source)}>{t("ui.chat.chat-toolbar.retry")}</Button>
+    </p>}
+  </>;
+}
+
+function UsageList({ rows, busy }: { rows: UsageRow[]; busy: boolean }) {
   useLocale();
   const [limit, setLimit] = useState(8);
   const previousTop = useRef(0);
   const count = Math.min(limit, rows.length);
-  return <div className="usage-history-scroll min-h-0 flex-1 overflow-y-auto overscroll-contain px-5 pb-5" role="region" aria-label={t("ui.models.usage-history.callDetailsList")} tabIndex={0} onScroll={event => {
+  return <div className="usage-history-scroll min-h-0 flex-1 overflow-y-auto overscroll-contain px-5 pb-5" role="region" aria-busy={busy} aria-label={t("ui.models.usage-history.callDetailsList")} tabIndex={0} onScroll={event => {
     const node = event.currentTarget;
     const movingDown = node.scrollTop > previousTop.current;
     previousTop.current = node.scrollTop;
@@ -32,14 +63,14 @@ function UsageList({ rows }: { rows: UsageRow[] }) {
   </div>;
 }
 
-export function UsageHistory({ rows, source, onSourceChange, error }: { rows: UsageRow[] | undefined; source: string; onSourceChange: (value: string) => void; error: string }) {
+export function UsageHistory({ rows, filter }: { rows: UsageRow[] | undefined; filter: SourceFilter }) {
   useLocale();
   return <Sheet><SheetTrigger asChild><Button variant="outline" size="sm"><History aria-hidden="true" />{t("ui.models.usage-history.viewCallDetails")}</Button></SheetTrigger>
     <SheetContent side="right" className="usage-history-sheet flex flex-col" closeLabel={t("ui.models.usage-history.closeCallDetails")}>
       <div className="flex shrink-0 flex-col gap-3 p-5 pr-14"><SheetTitle className="text-lg font-semibold">{t("ui.models.usage-history.modelCallDetails")}</SheetTitle><SheetDescription className="text-xs text-muted-foreground">{t("ui.models.usage-history.last30DaysUpTo100")}</SheetDescription>
-        <label className="flex flex-wrap items-center gap-3 text-sm">{t("ui.models.callSource")}<SelectField aria-label={t("ui.models.usage-history.callSourceFilter")} value={source} onValueChange={onSourceChange}><SelectOption value="all">{t("ui.models.allSources")}</SelectOption>{Object.entries(sourceNames()).map(([value, label]) => <SelectOption key={value} value={value}>{label}</SelectOption>)}</SelectField></label>
+        <UsageSourceFilter {...filter} inHistory />
       </div>
-      {error ? <p role="alert" className="px-5 text-sm text-destructive">{localizeMessage(error)}</p> : rows ? <UsageList key={source} rows={rows} /> : <p role="status" className="px-5 text-sm text-muted-foreground">{t("ui.models.usage-history.loadingCallRecords")}</p>}
+      {rows && <UsageList key={filter.displayedSource} rows={rows} busy={filter.busy} />}
     </SheetContent>
   </Sheet>;
 }

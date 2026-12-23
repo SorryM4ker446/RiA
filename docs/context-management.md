@@ -114,8 +114,8 @@ Measured against the cl100k and o200k encodings, this overestimates prose, code
 and JSON by roughly 1.7-2x and Chinese by roughly 1.6x; the earlier UTF-8 byte
 count overestimated them 3-5x and 3x. Images (PNG, JPEG, GIF, WebP) are counted
 from their dimensions: scaled to a long edge of at most 2048 pixels, as common
-providers resize them, at one token per 750 pixels and never more than their
-byte size. A 4000x3000 photo therefore counts about 4,200 tokens instead of its
+providers resize them, at one token per 750 pixels regardless of file compression.
+If dimensions are unavailable, the estimate falls back to the decoded byte count. A 4000x3000 photo therefore counts about 4,200 tokens instead of its
 millions of bytes. Other binary attachments still count one token per byte.
 Adjacent OpenRouter summary fragments with the same response index count as a single
 summary for planning. The original reasoning replay blocks still go to the provider.
@@ -144,14 +144,25 @@ The saved context report records the actual image count, estimated visual tokens
 and Base64 size separately. [Media storage](media-storage.md)
 
 Within a tool loop, a step is measured from provider usage when it can be: while
-nothing has been folded since the previous step, its size is the input tokens the
-provider reported for that step plus the calibrated estimate of the messages
-appended after it. The ratio the provider reports also calibrates the remaining
+the prepared prefix, system instructions and tool definitions are unchanged,
+its size is the positive input count the provider reported for that step plus the calibrated estimate of the messages
+appended after it. Request framing is counted once. If a different model takes over,
+chat and task agents discard the previous count and project the messages, images
+and compatible reasoning for the receiving model. The retry keeps the tool
+definitions already offered for that step. The ratio the provider reports also calibrates the remaining
 estimates of the stream: the first step counted replaces the guess the stream began
 with, and from there the scale only rises, so a model with a less efficient tokenizer
 compacts or refuses a later step instead of overflowing. The scale, the count the
 provider last reported and how it compares with the estimate are saved in the
 execution details, including for turns that end in an error.
+
+The saved context report identifies the model used for planning, how many
+messages fell outside the initial history window and whether the request waited
+for a summary. It also records the latest in-step fold's trigger, the input
+estimates immediately before and after replacing the history, the number of
+covered turns and whether the replacement used fallback excerpts. Final fitting
+can still remove supplemental material. These estimates are for diagnosis.
+Use the model call records to total actual usage.
 
 A conversation is scaled by its own latest request, since what it is written in
 matters most: DeepSeek counts about 0.62 of the estimate on English with tools and
@@ -179,9 +190,12 @@ within the request as needed. The window starts right after the last message the
 current summary covers for as long as the turns after it fit. Only when they no
 longer fit are older turns dropped, down to 30% of the window, and the summary
 extended to the new start. Tool calls the summary stands in for are not sent and take
-no room. The turn just before a request stays however large its tool results, as long
-as what cannot be shortened fits: the per-step check shortens the results below, so
-the model still knows what it just did, such as a command it ran. The start therefore holds for many turns: the summary is
+no room. The per-step check prefers to keep the preceding exchange and shorten
+large tool results. If the full request still exceeds the input budget or the
+provider reports an overflow, it can also summarize that completed exchange.
+If inserting the new summary still leaves the request over budget, RiA checks
+for more completed history to fold once more within the same call allowance.
+The latest user message, its photos and pending approvals stay intact. The start therefore holds for many turns: the summary is
 reused instead of being regenerated before every answer, and the prompt prefix
 stays the same, so provider prompt caches keep matching it. When excerpts are
 needed for uncovered turns, their budget grows with the window: at least 4,000
@@ -200,18 +214,23 @@ Older messages with unknown provenance retain their visible reasoning, answer,
 and tool results. Only the answer and tool evidence from those messages are
 available to the next model. [DeepSeek thinking mode](https://api-docs.deepseek.com/guides/thinking_mode/) · [OpenRouter reasoning tokens](https://openrouter.ai/docs/guides/best-practices/reasoning-tokens)
 
-A finished turn keeps the summary ahead of the limit. Once the turns after the
+A completed answer can start a background check. Cancelled or failed answers
+and answers waiting for approval skip it. Once the turns after the
 current summary reach 85% of the window, or sooner if another turn the size of the
 latest would not fit (never below 50%), a background job folds them down to the same
 tail, so the next request usually finds it ready. When what the provider counted for
 the latest request, which includes the instructions and tool definitions, plus another
 such turn would come within 5% of the compaction trigger, it folds whatever the window
-says. If a request
+says. This lookahead only uses the latest answer's report when the model,
+window, input budget and trigger still match. If a request
 still has to fold before it can start, its response starts first and tells the reader
 context is being organized, and a refusal after that arrives as a stream error. After three consecutive
 failures a conversation stops trying until it has grown by ten messages, so a failing
 provider or a summary that never fits does not cost a call on every turn. At most one job runs per
-conversation. A request with an existing summary can proceed immediately if all
+conversation. Concurrent manual requests recheck the boundary in sequence.
+A request waiting on a background check can still summarize a missing interval
+if the check found room or the completed job covered too little. Cancelling the
+wait prevents that extra call. A request with an existing summary can proceed immediately if all
 uncovered messages outside the window fit in full. If a first summary is needed,
 or the uncovered interval would be clipped, the request waits for compaction to
 read the stored history. If compaction fails, the answer gets labelled excerpts
@@ -227,7 +246,7 @@ a summary still being written from the old text is refused; the stored summary
 is cleared only if it does not provably end before the rewritten message.
 
 After a fold, the restored content stays stable for the provider's prompt cache while
-the workspace grant matches. A workspace switch or revocation triggers a fresh restore
+the workspace grant and input budget match. A budget change, workspace switch or revocation triggers a fresh restore
 from the current grant. Snapshots saved under earlier restore rules are rebuilt from the
 saved file and skill references. A queued or retried request checks the grant again before
 submitting a prompt with restored file content. The restore includes up to five
@@ -235,7 +254,9 @@ files previously read or edited in the conversation's current folder, ordered by
 modification time with the newest first.
 A file over 5,000 tokens is given as a path to read again. It also restores the skills it used, up
 to 5,000 tokens each and 25,000 in all, keeping the start of each and dropping the
-oldest first. All of it together stays under 15% of the input budget, so on a small
+oldest first. Headings, file references and truncation notices count toward
+the combined 15% limit. The same token estimator checks each retained skill
+prefix, including mixed-language text and emoji. On a small
 window files go back as paths. A file still in the conversation is not repeated. A fold
 during a turn puts them back straight away, within the same limits; any other fold does
 so at the next request.
@@ -243,6 +264,9 @@ so at the next request.
 Each request checks up to twenty files the model has seen against the hash it last saw,
 and the context block names any that something else changed or removed, so it reads
 them again before relying on them. Only the tool's own edits and reads update that hash.
+Batch edits record the resulting hash of each successful write. Failed and
+unattempted entries do not establish a new version. An older successful batch
+entry without a resulting hash leaves the version unknown.
 
 Every chat model step checks its budget, including steps after terminal or other
 tool results. Before a pending approval is claimed or executed, the complete
@@ -269,8 +293,11 @@ a task handoff, targeting approximately 60% usage when the retained input allows
 it. While the step still fits, a fold that would free less than a fifth of the input
 budget, or 32,768 tokens on a very large window, is not paid for: once results are excerpts there may be little left to free,
 and the summary, which itself takes room, would cost more than it saves. The latest user request, the preceding user/assistant interaction, newest
-tool interaction, and pending protocol parts are retained. Packed tool histories
-can fold completed calls by exact identity while preserving a pending approval.
+tool interaction, and pending protocol parts are retained. RiA folds a prefix
+of complete older turns toward the target, leaving later turns in their original
+form when there is room. Packed tool histories can fold a prefix of completed
+call/result pairs while preserving a pending approval. Calls with reused IDs
+can only be removed with their complete message block.
 If a step still does not fit after folding, what was put back under the summary is dropped
 and then the newest tool results are shortened to excerpts too, so the model can carry
 on and read less at a time. A pending approval's input is never shortened. If a turn
@@ -455,9 +482,11 @@ marks an execution failed with `output-limit` rather than declaring it complete.
   still finish, at the cost of those reads, or be stopped by the limit on folds.
 - A summary holding only tool work folded during a turn ends at no message, so the
   transcript shows no marker for it.
-- This does not add repeat-action detection or a default aggregate time, cost,
-  failure or step ceiling. New tool runs and terminal commands still rely on
-  manual cancellation, permissions and configured controls for those limits.
+- Chat and task agents warn after three identical tool cycles and request a
+  final reply without tools after four. A bounded terminal wait that expires
+  while work continues or an actual user answer breaks the cycle. Immediate
+  polling, elapsed time alone and unchanged log pages still count. This guard
+  does not set an aggregate time, cost, failure or step ceiling.
 - Terminal output beyond the capture is recoverable only while its log exists:
   logs expire after seven days, are bounded in size and are removed with the
   folder's permission. See [terminal tools](terminal-tools.md).

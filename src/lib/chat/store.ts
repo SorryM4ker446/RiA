@@ -1,11 +1,13 @@
 import { defaultApprovalRule } from "@/lib/approvals/preferences";
 import { MessageRole, MessageStatus, type Message, type Prisma } from "@prisma/client";
 import { randomUUID } from "node:crypto";
+import { isDeepStrictEqual } from "node:util";
 import type { UIMessage } from "ai";
 import { db } from "@/db";
 import { decodePersistedAssistantToolMessage, decodePersistedUserMessage, encodePersistedAssistantToolMessage, placeholderTitle, truncateTitle } from "@/lib/ai/ui-message";
 import { ApiError } from "@/lib/server/api-error";
 import { migrateMessageMedia, prepareMessageMedia, replaceMessageMedia } from "@/lib/media/messages";
+import { isDocumentAttachment } from "@/lib/media/limits";
 import { pageResult, type PageOptions } from "@/lib/server/pagination";
 import { deleteConversations } from "@/lib/conversations/mutations";
 import { resolveAssistant } from "@/lib/assistants/store";
@@ -128,6 +130,8 @@ export async function saveChatMessage(params: {
   status?: MessageStatus;
   clientMessageId?: string;
   updateExisting?: boolean;
+  /** An ordinary chat submission may acknowledge only an identical retry. */
+  requireMatchingSubmission?: boolean;
   /** Other writes that stand or fall with this message, in the same transaction. */
   alongside?: (client: Prisma.TransactionClient) => Promise<unknown>;
 }) {
@@ -190,6 +194,7 @@ export async function saveChatMessage(params: {
       });
     }
     const message = await writeMessage(tx);
+    if (params.requireMatchingSubmission) assertSameSubmission(message, message.content === prepared.content, clientMessageId);
     if (message.content === prepared.content) await replaceMessageMedia(tx, message.id, prepared);
     await alongside?.(tx);
     await tx.chat.update({ where: { id: chatId }, data: { lastMessageAt: new Date() } });
@@ -197,6 +202,48 @@ export async function saveChatMessage(params: {
   });
   announceConversationsChanged();
   return saved;
+}
+
+function assertSameSubmission(saved: Pick<Message, "role">, contentMatches: boolean, clientMessageId: string | undefined) {
+  if (saved.role !== "user" || !contentMatches) {
+    throw new ApiError({
+      code: "CONFLICT", message: t("server.request.invalidId"),
+      details: { unsavedMessageId: clientMessageId },
+    });
+  }
+}
+
+/** A receipt can be replayed only for the same user content. */
+export async function isMatchingSavedSubmission(chatId: string, clientMessageId: string, content: string) {
+  const saved = await db.message.findUnique({
+    where: { chatId_clientMessageId: { chatId, clientMessageId } },
+    select: { role: true, content: true },
+  });
+  if (!saved) return false;
+  assertSameSubmission(saved, matchesSubmissionContent(saved.content, content), clientMessageId);
+  return true;
+}
+
+function matchesSubmissionContent(saved: string, submitted: string) {
+  if (saved === submitted) return true;
+  const old = decodePersistedUserMessage(saved);
+  const next = decodePersistedUserMessage(submitted);
+  if (!old || !next) return false;
+  const { files: oldFiles, workspaceReferences: oldReferences = [], ...oldFields } = old;
+  const { files, workspaceReferences = [], ...fields } = next;
+  if (!isDeepStrictEqual(oldFields, fields) || oldFiles.length !== files.length
+    || oldReferences.length !== workspaceReferences.length) return false;
+  // The saved row has indexed asset metadata, canonical document names and
+  // pinned workspace versions. Replaying its receipt does not read them again.
+  return files.every((file, index) => {
+    const oldFile = oldFiles[index];
+    return file.url === oldFile.url && file.mediaType === oldFile.mediaType
+      && (file.filename === oldFile.filename || isDocumentAttachment(file.mediaType));
+  }) && workspaceReferences.every((reference, index) => {
+    const oldReference = oldReferences[index];
+    const version = reference.version ?? oldReference.version;
+    return isDeepStrictEqual({ ...reference, ...(version ? { version } : {}) }, oldReference);
+  });
 }
 
 export async function getRegenerationSnapshot(chatId: string, messageId: string) {
@@ -239,7 +286,7 @@ export async function approvalIsScheduled(chatId: string, messageId: string) {
 }
 
 /** Claim a persisted pending approval once, before any side effect is executed. */
-export async function claimToolApproval(chatId: string, message: UIMessage) {
+export async function claimToolApproval(chatId: string, message: UIMessage, historyRevision?: number) {
   const existing = await approvalMessage(chatId, message.id);
   const persisted = existing ? decodePersistedAssistantToolMessage(existing.content) : null;
   if (!existing || !persisted) {
@@ -264,12 +311,22 @@ export async function claimToolApproval(chatId: string, message: UIMessage) {
     stored.state = "approval-responded";
     stored.approval = part.approval;
   }
+  // Preflight can outlive the history it checked. Rewrites change the revision,
+  // while an append only advances the tail. Require both in the claim itself.
   const claimed = await db.message.updateMany({
-    where: { id: existing.id, content: existing.content },
+    where: {
+      id: existing.id, content: existing.content,
+      ...(historyRevision === undefined ? {} : { chat: {
+        historyRevision, messages: { none: { OR: [
+          { createdAt: { gt: existing.createdAt } },
+          { createdAt: existing.createdAt, id: { gt: existing.id } },
+        ] } },
+      } }),
+    },
     data: { content: encodePersistedAssistantToolMessage(persisted) },
   });
   if (claimed.count !== 1) {
-    throw new ApiError({ code: "CONFLICT", message: t("server.approval.alreadyProcessed") });
+    throw new ApiError({ code: "CONFLICT", message: t(historyRevision === undefined ? "server.approval.alreadyProcessed" : "server.approval.noLongerPending") });
   }
   return [...new Set([...(persisted.runIds ?? []), ...(persisted.runId ? [persisted.runId] : [])])];
 }
@@ -327,6 +384,33 @@ export async function releaseUnclaimedToolApproval(chatId: string, message: UIMe
   });
 }
 
+/** Only a background launch receipt links an answer to a pending report.
+ * Neither a shared tool name nor a reused call id identifies that report. */
+export function backgroundLaunchIds(messages: Pick<Message, "role" | "content">[]) {
+  const ids = new Set<string>();
+  for (const message of messages) {
+    if (message.role !== "assistant") continue;
+    for (const tool of decodePersistedAssistantToolMessage(message.content)?.tools ?? []) {
+      if (tool.toolName !== "runSubagent" || tool.state !== "output-available") continue;
+      const output = tool.output as { background?: unknown; id?: unknown } | undefined;
+      if (output?.background === true && typeof output.id === "string") ids.add(output.id);
+    }
+  }
+  return ids;
+}
+
+/** Close delivery in the same transaction as the rewrite, including reports
+ * still running. Keep the underlying report and run available for inspection. */
+export async function retireLaunches(tx: Prisma.TransactionClient, chatId: string, removed: Pick<Message, "role" | "content">[], replacement?: string) {
+  const ids = backgroundLaunchIds(removed);
+  if (!ids.size) return;
+  if (replacement) for (const id of backgroundLaunchIds([{ role: "assistant", content: replacement }])) ids.delete(id);
+  await tx.subagentRun.updateMany({
+    where: { chatId, id: { in: [...ids] }, background: true, delivered: false },
+    data: { delivered: true },
+  });
+}
+
 export async function saveRegeneratedResponse(params: {
   snapshot: Awaited<ReturnType<typeof getRegenerationSnapshot>>;
   userMessageId: string;
@@ -357,6 +441,7 @@ export async function saveRegeneratedResponse(params: {
     const removedIds = current.slice(index + 1).map((message) => message.id);
     await tx.mediaAsset.updateMany({ where: { references: { some: { messageId: { in: removedIds } } } }, data: { lastUsedAt: new Date() } });
     await invalidateChatSummary(tx, snapshot.chatId);
+    await retireLaunches(tx, snapshot.chatId, current.slice(index + 1), prepared.content);
     await tx.message.deleteMany({ where: { id: { in: removedIds } } });
     const message = await tx.message.create({ data: {
       chatId: snapshot.chatId,

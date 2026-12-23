@@ -72,9 +72,14 @@ export function UpdateProvider({ children }: { children: ReactNode }) {
   </UpdateContext.Provider>;
 }
 
+export function updateLocationText(issue: DesktopUpdateState["locationIssue"]) {
+  return t(`settings.updates.location.${issue ?? "detection-failed"}`);
+}
+
 /** Why the last update action failed, in words; a lack of space names the drive and the megabytes. */
 export function updateFailureText(state: DesktopUpdateState): string | null {
   if (!state.failure) return null;
+  if (state.failure === "location") return updateLocationText(state.locationIssue);
   if (state.failure === "space" && state.shortfall) {
     const megabytes = (bytes: number) => Math.ceil(bytes / 1024 / 1024);
     return tf("settings.updates.failure.space", { volume: state.shortfall.volume, required: megabytes(state.shortfall.required), available: Math.floor(state.shortfall.available / 1024 / 1024) });
@@ -87,7 +92,7 @@ function UpdateDialog({ open, state, unavailable, onClose, onRetry }: { open: bo
   const percent = updatePercent(state);
   const failure = unavailable ? t("settings.updates.unavailable") : updateFailureText(state);
   // A failed install leaves the verified download in place ("ready"), so a failure outranks that phase.
-  const failed = Boolean(failure) && state.phase !== "downloading" && state.phase !== "installing";
+  const failed = Boolean(failure);
   const working = !failed && (state.phase === "downloading" || state.phase === "ready" || state.phase === "installing");
   // A cancelled download returns to "available" without a failure: nothing left to show.
   const visible = open && (working || failed);
@@ -143,7 +148,7 @@ function UpdateDialog({ open, state, unavailable, onClose, onRetry }: { open: bo
           </div>
         ) : null}
         <AlertDialogFooter>
-          {state.phase === "downloading" ? <>
+          {working && state.phase === "downloading" ? <>
             {/* The dialog's cancel: it takes the focus when the dialog opens, and only hides the dialog. */}
             <AlertDialogCancel type="button">{t("update.dialog.background")}</AlertDialogCancel>
             <Button onClick={() => void cancel()} size="sm" type="button" variant="outline">{t("update.dialog.cancel")}</Button>

@@ -7,6 +7,7 @@ import { libraryModel, modelRefKey, type ModelLibraryItem, type ModelPreferences
 import { assertContextFits, contextBudget, estimateContextTokens, type ContextBudget } from "@/lib/models/context-budget";
 import { contextCalibration } from "@/lib/models/context-calibration";
 import { getModelProvider } from "@/lib/models/providers";
+import { prepareToolDefinitions } from "./tool-definitions";
 import { historyTextExcerpt } from "./tool-history";
 
 export const TASK_STATE_VERSION = "[Task state v1]";
@@ -23,6 +24,11 @@ export function taskStateInstructions(handoffTokens: number) {
 
 const clamp = (value: number, min: number, max: number) => Math.min(max, Math.max(min, value));
 
+function summaryInputTokens(budget: ContextBudget, outputTokens: number) {
+  // The chat input budget already reserves output and the safety margin.
+  return Math.max(0, budget.inputTokens - Math.max(0, outputTokens - budget.outputTokens));
+}
+
 /**
  * Summary room grows with the model it runs on: a larger window gets a longer
  * handoff, and evidence goes in one call whenever the model can hold it, so a long
@@ -30,7 +36,7 @@ const clamp = (value: number, min: number, max: number) => Math.min(max, Math.ma
  */
 export function summaryCapacity(budget: ContextBudget) {
   const outputTokens = Math.min(budget.outputLimit ?? 16_384, clamp(Math.floor(budget.contextWindow / 16), 2048, 16_384));
-  const inputTokens = Math.max(0, budget.inputTokens - outputTokens);
+  const inputTokens = summaryInputTokens(budget, outputTokens);
   return { outputTokens, inputTokens, stateTokens: Math.min(Math.floor(inputTokens / 2), Math.max(10_000, outputTokens * 4)) };
 }
 
@@ -74,7 +80,8 @@ async function summarizeConversation(params: { modelRef: ModelRef; conversation:
   const scale = await contextCalibration(params.modelRef);
   const { system, messages, tools } = params.conversation;
   const asked = `${taskStateInstructions(Math.floor(capacity.outputTokens * 0.75))} Write the handoff now for the whole conversation above, including any summary at its start, as plain text. Do not call a tool.`;
-  const size = (text: string) => estimateContextTokens({ system, messages: [...messages, { role: "user", content: text }], tools }, scale);
+  const definitions = tools ? await prepareToolDefinitions(tools) : undefined;
+  const size = (text: string) => estimateContextTokens({ system, messages: [...messages, { role: "user", content: text }], tools: definitions }, scale);
   // Fit is checked before anything is spent; a conversation over the budget is summarized from records.
   if (size(asked) > capacity.inputTokens) throw new Error("The conversation does not leave room for a summary");
   let prompt = asked;
@@ -193,7 +200,7 @@ async function summarizeBeforeDownshift(params: RecordSummary & { main: ModelRef
   const nextOverhead = estimateContextTokens({ system, prompt: recordPrompt(params.request, "", []) }, currentScale) + Math.floor(outputTokens * 0.75);
   const available = Math.max(0, next.inputTokens - firstOverhead) + (allowance.remaining - 1) * Math.max(0, next.inputTokens - nextOverhead);
   if (estimateContextTokens({ system, prompt }, currentScale) - firstOverhead <= available) return null;
-  if (estimateContextTokens({ system, prompt }, previousScale) > previousBudget.inputTokens - outputTokens) return null;
+  if (estimateContextTokens({ system, prompt }, previousScale) > summaryInputTokens(previousBudget, outputTokens)) return null;
 
   signal?.throwIfAborted();
   allowance.remaining--;
@@ -232,17 +239,29 @@ export async function summarizeTaskState(params: RecordSummary & { modelRef: Mod
   // A small model must also have room for the growing handoff on later batches.
   const pieceLength = Math.max(32, Math.floor((summaryBudget.inputTokens - estimate(instructions)) / 16));
   const pieces = params.records.flatMap(record => {
-    const result: string[] = [];
-    for (let offset = 0; offset < record.length; offset += pieceLength) result.push(record.slice(offset, offset + pieceLength));
+    const result = [];
+    for (let offset = 0; offset < record.length;) {
+      let end = Math.min(record.length, offset + pieceLength);
+      if (end < record.length && /[\uD800-\uDBFF]/.test(record[end - 1])) end--;
+      result.push({ text: record.slice(offset, end), startsRecord: offset === 0 });
+      offset = end;
+    }
     return result;
   });
-  while (pieces.length) {
+  let cursor = 0;
+  while (cursor < pieces.length) {
     params.signal?.throwIfAborted();
-    const batch: string[] = [];
-    const promptFor = (next: string[]) => recordPrompt(params.request, state, next);
-    while (pieces.length && estimate({ system: instructions, prompt: promptFor([...batch, pieces[0]]) }) <= summaryBudget.inputTokens) batch.push(pieces.shift()!);
-    if (!batch.length) throw new Error("Task state cannot fit the summary model's context");
-    const prompt = promptFor(batch);
+    let batch = "";
+    // A sizing boundary inside a record must not insert whitespace into the evidence.
+    while (cursor < pieces.length) {
+      const piece = pieces[cursor];
+      const next = batch + (batch && piece.startsRecord ? "\n\n" : "") + piece.text;
+      if (estimate({ system: instructions, prompt: recordPrompt(params.request, state, [next]) }) > summaryBudget.inputTokens) break;
+      batch = next;
+      cursor++;
+    }
+    if (!batch) throw new Error("Task state cannot fit the summary model's context");
+    const prompt = recordPrompt(params.request, state, [batch]);
     assertContextFits(summaryBudget, { system: instructions, prompt }, scale);
     if (params.allowance) {
       if (params.allowance.remaining <= 0) {

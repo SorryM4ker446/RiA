@@ -165,10 +165,21 @@ function packageFixture(root, build) {
   const icon = join(packageDirectory, "resources", "assets", "desktop-icon.png");
   mkdirSync(dirname(icon), { recursive: true });
   writeFileSync(icon, "");
+  writeFileSync(join(packageDirectory, "resources", "RiA.UpdateProbe.exe"), "");
   const runtime = seedValidRuntime(root, join(packageDirectory, "resources", ".desktop-runtime"));
   build(runtime);
   return packageDirectory;
 }
+
+test("a package must include the update location probe", () => {
+  fixture("verify-desktop-package.mjs", (root, run) => {
+    const packageDirectory = packageFixture(root, () => {});
+    rmSync(join(packageDirectory, "resources", "RiA.UpdateProbe.exe"));
+    const result = run(packageDirectory);
+    assert.notEqual(result.status, 0);
+    assert.match(result.stderr, /Update location probe is missing/);
+  });
+});
 
 test("packaged navigation requires its own worker, compiler and standard library", () => {
   for (const entry of ["src/lib/project-files/typescript-worker.cjs", "node_modules/typescript/lib/typescript.js",

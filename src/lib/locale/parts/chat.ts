@@ -10,6 +10,8 @@
  * translator can move the surrounding words without losing the pairing.
  */
 export const chatMessages = {
+  "chat.messages.interruptedTools": "回复已中断，请在执行记录中核对未完成的操作。",
+  "chat.messages.artifacts": "图片和下载（{count}）",
   // --- shared across the chat surface -------------------------------------
   "chat.common.cancel": "取消",
   "chat.common.save": "保存",
@@ -70,6 +72,9 @@ export const chatMessages = {
   "chat.projectChanges.directoryUndo": "包含子目录。撤销只还原文件，不还原空目录或目录属性。",
   "chat.projectChanges.keepCopy": "删除前会保存用于撤销的副本，受检查点保留期限和空间限制。",
   "chat.projectChanges.mkdir": "创建目录",
+  "chat.projectChanges.rmdir": "移除空目录",
+  "chat.projectChanges.write": "写入文件",
+  "chat.projectChanges.remove": "移除文件",
   "chat.projectChanges.copy": "复制文件",
   "chat.projectChanges.rename": "改名",
   "chat.projectChanges.move": "移动文件",
@@ -328,6 +333,7 @@ export const chatMessages = {
   "chat.queue.remove": "移除这条排队的消息",
   "chat.queue.hint": "回答结束后按顺序自动发送",
   "chat.queue.heldNoModel": "未发送：请先选择模型",
+  "chat.queue.heldFailed": "未发送，请编辑或移除这条消息。",
   "chat.queue.heldNoImages": "未发送：{modelId} 不支持图片，请切换视觉模型或修改这条消息",
   "chat.thinking.organizing": "正在整理上下文…",
   "chat.subagent.untitled": "子代理",

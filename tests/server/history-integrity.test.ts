@@ -5,6 +5,7 @@ import { createTestDatabase } from "../helpers/database";
 import { localAccessCookie } from "../helpers/local-access";
 import { seedTestModelPreferences } from "../helpers/model-library";
 import { languageModel } from "../helpers/model-provider";
+import { encodePersistedAssistantToolMessage } from "@/lib/ai/ui-message";
 const cleanup = createTestDatabase();
 process.env.RIA_TEST_PROVIDER = "1";
 const { db } = await import("@/db");
@@ -33,6 +34,34 @@ test("editing or deleting stored history clears compression atomically and subse
   row = await db.chat.findUniqueOrThrow({ where: { id: chat.id } }); assert.equal(row.summary, null); assert.equal(row.historyRevision, 2);
   assert.equal(await summarizeOlderTurns({ chatId: chat.id, messages, keepRecent: 24 }), null);
 });
+for (const operation of ["PATCH", "DELETE", "regenerate"] as const) {
+  test(`${operation} retires only reports launched by the removed answer, even if they finish later`, async () => {
+    const { pendingSubagentReports } = await import("@/lib/agents/subagents");
+    const { chat } = await history();
+    const content = encodePersistedAssistantToolMessage({ type: "assistant-tool-message", text: "Started", tools: [
+      { toolName: "runSubagent", toolCallId: "launch", state: "output-available", output: { id: "old", background: true, status: "running" } },
+    ] });
+    await db.message.update({ where: { id: "covered-1" }, data: { content } });
+    await db.subagentRun.createMany({ data: ["old", "other"].map(id => ({
+      id, chatId: chat.id, title: id, task: id, background: true, toolCallId: "launch",
+    })) });
+    if (operation === "regenerate") {
+      const snapshot = await getRegenerationSnapshot(chat.id, "covered-0");
+      await saveRegeneratedResponse({ snapshot, userMessageId: "covered-0", content: "New", clientMessageId: "new" });
+    } else {
+      const url = `http://localhost/api/conversations/${chat.id}/messages/covered-1`;
+      const response = await route[operation](new NextRequest(url, { method: operation,
+        headers: { cookie: localAccessCookie(), "Content-Type": "application/json" },
+        ...(operation === "PATCH" ? { body: JSON.stringify({ content: "Edited" }) } : {}),
+      }), { params: Promise.resolve({ id: chat.id, messageId: "covered-1" }) });
+      assert.equal(response.status, 200);
+    }
+    await db.subagentRun.updateMany({ where: { chatId: chat.id }, data: { status: "done", report: "Late result" } });
+    assert.deepEqual((await pendingSubagentReports(chat.id)).ids, ["other"]);
+    assert.equal((await db.subagentRun.findUniqueOrThrow({ where: { id: "old" } })).report, "Late result");
+  });
+}
+
 test("a slow summary cannot restore stale compression after a concurrent edit", async t => {
   const { chat, messages } = await history();
   await db.chat.update({ where: { id: chat.id }, data: { summary: null } });

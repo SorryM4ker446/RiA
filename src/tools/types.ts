@@ -1,7 +1,7 @@
 import type { z } from "zod";
 import type { FlexibleSchema } from "ai";
 import type { ModelRef } from "@/lib/models/preferences-schema";
-import type { ReviewedAction } from "@/lib/approvals/auto-review";
+import type { ReviewedAction, ReviewHistory } from "@/lib/approvals/auto-review";
 import type { ConversationImageScope } from "@/lib/media/conversation-images";
 import type { ApiError } from "@/lib/server/api-error";
 import type { LocalFileImages } from "@/lib/project-files/content";
@@ -33,6 +33,8 @@ type ToolExecutionContext<Input> = {
   scheduled?: boolean;
   /** The user's own words in the conversation (or, for a tool the user ran by hand, its input): what the user asked for, as opposed to what a tool returned. */
   userText?: readonly string[];
+  /** A delegated task reviews actions against its parent's conversation branch. */
+  reviewHistory?: ReviewHistory;
   /** The reason the user's approval of this call carried: for a question, the answer. */
   approvalReason?: string;
   /** This call's identity in the conversation. */

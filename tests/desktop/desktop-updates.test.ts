@@ -12,6 +12,7 @@ const { outputText } = ts.transpileModule(readFileSync(new URL("../../electron/d
 function fixture({ enabled = true, packaged = true, smoke = false, launch = async () => {} } = {}) {
   const state = { phase: "available", availableVersion: "1.2.4", checkedAt: null as string | null };
   const calls: string[] = [];
+  const destinations: { installRoot: string; relaunch: string }[] = [];
   const timeouts: (() => void)[] = [];
   const intervals: (() => void)[] = [];
   const resumes: (() => void)[] = [];
@@ -35,7 +36,13 @@ function fixture({ enabled = true, packaged = true, smoke = false, launch = asyn
         apply: () => { calls.push("apply"); },
       },
     } },
-    "./updater": { installationRoot: paths.dirname, launchInstaller: launch },
+    "./updater": {
+      installationRoot: paths.dirname,
+      launchInstaller: ({ installRoot, relaunch }: import("../../electron/updater").InstallPlan) => {
+        destinations.push({ installRoot, relaunch });
+        return launch();
+      },
+    },
     "./desktop-presence": { quitFromTray: () => calls.push("quit") },
   };
   runInNewContext(outputText, {
@@ -45,7 +52,7 @@ function fixture({ enabled = true, packaged = true, smoke = false, launch = asyn
     setTimeout: (fn: () => void) => timeouts.push(fn),
     setInterval: (fn: () => void) => { intervals.push(fn); return { unref() {} }; },
   });
-  return { ...exports, calls, timeouts, intervals, resumes };
+  return { ...exports, destinations, calls, timeouts, intervals, resumes };
 }
 
 test("startup immediately checks once without starting the offered update", async () => {
@@ -64,12 +71,24 @@ test("startup immediately checks once without starting the offered update", asyn
   }
 });
 
+test("Setup verifies the running location and an MSI receives the registered destination", async () => {
+  const desktop = fixture();
+  const plan = { installLog: "install.log", resultFile: "result.json" };
+  await desktop.launchUpdateInstaller({ ...plan, installer: "setup.exe" }, "registered");
+  await desktop.launchUpdateInstaller({ ...plan, installer: "legacy.msi" }, "registered");
+  const relaunch = paths.join("registered", paths.basename(process.execPath));
+  assert.deepEqual(desktop.destinations, [
+    { installRoot: paths.dirname(process.execPath), relaunch },
+    { installRoot: "registered", relaunch },
+  ]);
+});
+
 test("RiA only schedules its quit after the installer handoff succeeds", async () => {
   const plan = { installer: "setup.exe", installLog: "install.log", resultFile: "result.json" };
   let ready!: () => void;
   const waiting = new Promise<void>(resolve => { ready = resolve; });
   const desktop = fixture({ launch: () => waiting });
-  const launch = desktop.launchUpdateInstaller(plan);
+  const launch = desktop.launchUpdateInstaller(plan, "registered");
   assert.equal(desktop.timeouts.length, 0);
   ready();
   await launch;
@@ -78,6 +97,6 @@ test("RiA only schedules its quit after the installer handoff succeeds", async (
   assert.deepEqual(desktop.calls, ["quit"]);
 
   const failed = fixture({ launch: async () => { throw new Error("launcher not ready"); } });
-  await assert.rejects(failed.launchUpdateInstaller(plan), /launcher not ready/);
+  await assert.rejects(failed.launchUpdateInstaller(plan, "registered"), /launcher not ready/);
   assert.equal(failed.timeouts.length, 0);
 });

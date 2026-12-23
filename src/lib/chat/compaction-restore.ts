@@ -14,7 +14,20 @@ const MAX_CHECKED_FILES = 20;
 /** The start of the text, cut to fit; a skill's opening instructions matter most. */
 function fitted(text: string, tokens: number) {
   const size = estimateTextTokens(text);
-  return size <= tokens ? text : `${text.slice(0, Math.floor(text.length * tokens / size))}\n… [cut to fit]`;
+  if (size <= tokens) return { text, size };
+  const suffix = "\n… [cut to fit]";
+  const available = tokens - estimateTextTokens(suffix);
+  if (available <= 0) return;
+  let low = 0, high = text.length;
+  while (low < high) {
+    const end = Math.ceil((low + high) / 2);
+    if (estimateTextTokens(text.slice(0, end)) <= available) low = end;
+    else high = end - 1;
+  }
+  if (low && /[\uD800-\uDBFF]/.test(text[low - 1])) low--;
+  if (!low) return;
+  const prefix = text.slice(0, low) + suffix;
+  return { text: prefix, size: estimateTextTokens(prefix) };
 }
 
 type RestoredFile = SummaryState["files"][number];
@@ -43,11 +56,20 @@ async function fileLines(files: RestoredFile[], room: { tokens: number }, seen: 
       if (isProjectInstructionFile(projectInstructions, read)) continue;
       const content = read.lines.map(line => line.text).join("\n");
       const size = estimateTextTokens(content);
-      if (read.nextLine === null && size <= Math.min(FILE_TOKENS, room.tokens)) {
-        room.tokens -= size;
+      const label = `File ${file.path} ${asOf}:\n`;
+      const separator = lines.length ? 2 : 0;
+      const required = size + estimateTextTokens(label) + separator;
+      if (read.nextLine === null && size <= FILE_TOKENS && required <= room.tokens) {
+        room.tokens -= required;
         seen.push({ ...file, hash: read.hash });
-        lines.push(`File ${file.path} ${asOf}:\n${content}`);
-      } else lines.push(`Referenced file: ${file.path} (too large to include; read it again if needed)`);
+        lines.push(label + content);
+      } else {
+        const reference = `Referenced file: ${file.path} (too large to include; read it again if needed)`;
+        const cost = estimateTextTokens(reference) + separator;
+        if (cost > room.tokens) continue;
+        room.tokens -= cost;
+        lines.push(reference);
+      }
     } catch (error) {
       signal?.throwIfAborted();
       // Moved, deleted, or the folder's access was withdrawn: nothing to put back.
@@ -75,11 +97,15 @@ async function skillLines(packageIds: string[], room: { tokens: number }, signal
   // The most recently used come first, so the oldest are the ones left out.
   for (const packageId of [...packageIds].reverse()) {
     const skill = active.find(item => item.row.packageId === packageId);
-    const limit = Math.min(SKILL_TOKENS, total, room.tokens);
+    const label = `Skill ${packageId}, used earlier in this conversation:\n`;
+    const overhead = estimateTextTokens(label) + (lines.length ? 2 : 0);
+    const limit = Math.min(SKILL_TOKENS, total, room.tokens - overhead);
     if (!skill || limit <= 0) continue;
     const body = fitted(skill.manifest.skills.map(item => `${item.name}\n${item.instructions}`).join("\n\n"), limit);
-    total -= estimateTextTokens(body); room.tokens -= estimateTextTokens(body);
-    lines.push(`Skill ${packageId}, used earlier in this conversation:\n${body}`);
+    if (!body) continue;
+    total -= body.size;
+    room.tokens -= overhead + body.size;
+    lines.push(label + body.text);
   }
   return lines;
 }
@@ -90,14 +116,16 @@ async function skillLines(packageIds: string[], room: { tokens: number }, signal
  * Also says which files it saw as they are now, which a later change is measured against.
  */
 export async function restoredContext(params: { state: SummaryState; inUse: Set<string>; workspaceId: string | null; allowFiles: boolean; allowSkills: boolean; inputTokens: number; signal?: AbortSignal; projectInstructions?: ProjectInstructionFile }) {
-  const room = { tokens: Math.floor(params.inputTokens * RESTORED_SHARE) };
+  const header = "Files and skills in use before the summary of earlier conversation:\n\n";
+  const room = { tokens: Math.floor(params.inputTokens * RESTORED_SHARE) - estimateTextTokens(header) };
   const seen: RestoredFile[] = [];
   const files = params.allowFiles ? params.state.files.filter(file => file.grantId === params.workspaceId && !params.inUse.has(file.path)
     && !isProjectInstructionFile(params.projectInstructions, file)) : [];
   const fileText = files.length ? await fileLines(await selectFiles(files, params.signal), room, seen, params) : [];
+  if (fileText.length) room.tokens -= 2;
   const skillText = params.allowSkills && params.state.skills.length ? await skillLines(params.state.skills, room, params.signal) : [];
   const lines = [...fileText, ...skillText];
-  return { text: lines.length ? `Files and skills in use before the summary of earlier conversation:\n\n${lines.join("\n\n")}` : "", seen };
+  return { text: lines.length ? header + lines.join("\n\n") : "", seen };
 }
 
 /**

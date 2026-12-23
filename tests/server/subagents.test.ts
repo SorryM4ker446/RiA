@@ -10,12 +10,16 @@ import { NextRequest } from "next/server";
 import { createTestDatabase } from "../helpers/database";
 import { localAccessCookie } from "../helpers/local-access";
 import { CHAT_MODEL_REF, seedTestModelPreferences } from "../helpers/model-library";
-import { languageModel, resetProviderState } from "../helpers/model-provider";
+import { languageModel, providerState, resetProviderState } from "../helpers/model-provider";
 import { wireText } from "../helpers/wire-text";
 
 const cleanup = createTestDatabase();
 process.env.RIA_TEST_PROVIDER = "1";
 const { db } = await import("@/db");
+const { observeLanguageModel } = await import("@/lib/models/observe-language");
+function accountCalls() {
+  providerState.chatFactory = (ref, options) => observeLanguageModel(languageModel, ref, () => languageModel, options);
+}
 const chatRoute = await import("@/app/api/chat/route");
 const { createChat } = await import("@/lib/chat/store");
 const { runTaskAgent } = await import("@/lib/agents/task");
@@ -108,6 +112,65 @@ test("a task agent loads specialized tools without exposing excluded tools", asy
   assert.ok(!seen.subagent[1].tools.includes("readExternalProjectFile"));
 });
 
+test("a task agent refuses to send old workspace instructions after a switch during fallback", async t => {
+  const { clearChatDegradations } = await import("@/lib/models/observe-language");
+  const { createGrant, revokeGrant } = await import("@/lib/local-files/grants");
+  const root = await realpath(await mkdtemp(join(tmpdir(), "ria-fallback-workspace-")));
+  const grant = await createGrant({ path: root });
+  t.after(async () => {
+    clearChatDegradations();
+    await revokeGrant(grant.id);
+    await rm(root, { recursive: true, force: true });
+  });
+  await writeFile(join(root, "AGENTS.md"), "Initial workspace instructions");
+  const chat = await db.chat.create({ data: { title: "Scope", workspaceGrantId: grant.id } });
+  const settings = await getModelPreferences();
+  settings.chat.fallback = { providerId: "openrouter", modelId: "google/gemini-3-flash-preview" };
+  await saveModelPreferences(settings);
+  accountCalls();
+  const seen = script(t, [], async () => {
+    await db.chat.update({ where: { id: chat.id }, data: { workspaceGrantId: null } });
+    throw Object.assign(new Error("Primary unavailable"), { statusCode: 404 });
+  });
+  const result = await runTaskAgent({ task: "Review", chatId: chat.id, modelRef: CHAT_MODEL_REF, parentToolCallId: "switch",
+    userText: ["Review"], toolIds: ["readProjectFile"] });
+  assert.equal(result.status, "failed");
+  assert.equal(seen.subagent.length, 1);
+  assert.match(seen.subagent[0].prompt, /Initial workspace instructions/);
+});
+
+test("a task agent refits its history for a smaller fallback and uses it for the handoff", async t => {
+  const { clearChatDegradations } = await import("@/lib/models/observe-language");
+  t.after(clearChatDegradations);
+  const fallback = { providerId: "openrouter" as const, modelId: "google/gemini-3-flash-preview" };
+  const settings = await getModelPreferences();
+  settings.chat.fallback = fallback;
+  settings.contextLimits[`openrouter:${fallback.modelId}`] = { contextLength: 16_000, maxOutputTokens: 2048 };
+  await saveModelPreferences(settings);
+  const summaries: string[] = [];
+  providerState.chatFactory = (ref, options) => {
+    if (!options?.onSwitch) summaries.push(ref.modelId);
+    return observeLanguageModel(languageModel, ref, () => languageModel, options);
+  };
+  const seen = script(t, [], call => {
+    if (!call) throw Object.assign(new Error("Primary unavailable"), { statusCode: 404 });
+    return { text: "Report on fallback." };
+  });
+  const history = Array.from({ length: 8 }, (_, i) => [
+    { role: "user" as const, content: `Check ${i}` },
+    { role: "assistant" as const, content: `Result ${i}: ` + "1".repeat(2000) },
+  ]).flat();
+  const result = await runTaskAgent({ task: "Continue review", modelRef: CHAT_MODEL_REF, parentToolCallId: "switch",
+    userText: ["Review"], history, toolIds: ["readProjectFile"] });
+  assert.equal(result.status, "done", result.error);
+  assert.equal(seen.subagent.length, 2);
+  assert.deepEqual(seen.subagent[1].tools, seen.subagent[0].tools);
+  assert.match(seen.subagent[0].prompt, /Result 0/);
+  assert.match(seen.subagent[1].prompt, /Summary of earlier conversation[\s\S]*Result 7[\s\S]*Continue review/);
+  assert.ok(seen.subagent[1].prompt.length < seen.subagent[0].prompt.length);
+  assert.ok(summaries.length && summaries.every(model => model === fallback.modelId));
+});
+
 test("a read-only sub-agent can resolve workspace TypeScript symbols without terminal or edit tools", async t => {
   const { createGrant, revokeGrant } = await import("@/lib/local-files/grants");
   const root = await realpath(await mkdtemp(join(tmpdir(), "ria-subagent-code-")));
@@ -176,6 +239,7 @@ test("a sub-agent gets the conversation's tools without questions, scheduling, t
 });
 
 test("an action the approval rule would ask about is not run and is reported; under full access it runs; both are recorded under the sub-agent's call", async t => {
+  accountCalls();
   const steps: Step[] = [{ tool: { name: "saveKnowledgeEntry", input: { key: "Travel policy", value: "Hotels are booked through the travel desk." } } }, { text: "Saved what I could." }];
   for (const [rule, saved] of [["ask", false], ["full", true]] as const) {
     script(t, [{ tool: { name: "runSubagent", input: brief } }, { text: "Done." }], call => steps[call] ?? { text: "Saved what I could." });
@@ -200,6 +264,7 @@ test("an action the approval rule would ask about is not run and is reported; un
 });
 
 test("sub-agents started in one step run at the same time", async t => {
+  accountCalls();
   let entered = 0; let release!: () => void;
   const both = new Promise<void>(resolve => { release = resolve; });
   const seen = script(t, [{ tools: [{ name: "runSubagent", input: { ...brief, title: "First" } }, { name: "runSubagent", input: { ...brief, title: "Second" } }] }, { text: "Both done." }], async call => {
@@ -213,6 +278,11 @@ test("sub-agents started in one step run at the same time", async t => {
   const chat = await createChat({ title: "Parallel" });
   await ask(chat.id, "Do both.");
   assert.equal(seen.subagent.length, 2);
+  const totals = await db.turnUsage.findFirstOrThrow({ where: { chatId: chat.id } });
+  assert.equal(totals.calls, 4);
+  assert.equal(totals.providerCalls, 2);
+  assert.equal(totals.providerUsd, 0.004);
+  assert.equal(totals.outputTokens, 20);
   assert.deepEqual((await subagentOutputs(chat.id)).map(output => output.status), ["done", "done"]);
 });
 
@@ -461,6 +531,7 @@ test("a background sub-agent hands back its id at once, the turn goes on, and it
 });
 
 test("a report that arrives after the turn has ended wakes the conversation with an automatic notice", async t => {
+  accountCalls();
   continuation.watchSubagentReports();
   const hold = gate();
   const seen = script(t, [{ tool: { name: "runSubagent", input: background } }, { text: "Started it; I will tell you." }, { text: "Here is what it found." }], async () => { await hold.wait(); return { text: "Hotels go through the travel desk." }; });
@@ -474,6 +545,10 @@ test("a report that arrives after the turn has ended wakes the conversation with
   assert.deepEqual(decodePersistedUserMessage(notice.content)?.notice, { kind: "subagents", titles: ["Look in the background"] }, "it is RiA's notice, not the user's message");
   await until(async () => !liveTurns.isTurnLive(chat.id) && await db.message.count({ where: { chatId: chat.id, role: "assistant" } }) === 2, "the woken turn to answer");
   assert.match(seen.parent[2].prompt, /Automatic notice from RiA[\s\S]*Hotels go through the travel desk/);
+  const runs = await db.agentRun.findMany({ where: { chatId: chat.id }, orderBy: { startedAt: "asc" } });
+  const totals = await Promise.all(runs.map(run => db.turnUsage.findUniqueOrThrow({ where: { id: run.id } })));
+  assert.deepEqual(totals.map(row => [row.calls, row.providerUsd]), [[3, 0.002], [1, 0]]);
+
 });
 
 test("a sub-agent can be stopped from its card, and stopping a turn stops all of the conversation's", async t => {
@@ -576,6 +651,7 @@ test("a report taken by a step before an approval is asked for waits with it, an
 });
 
 test("a woken turn whose notice cannot be saved leaves the report for the next chance, where it goes once", async t => {
+  accountCalls();
   continuation.watchSubagentReports();
   const hold = gate();
   const seen = script(t, [{ tool: { name: "runSubagent", input: background } }, { text: "Started it." }, { text: "Here is what it found." }], async () => { await hold.wait(); return { text: "Hotels go through the travel desk." }; });
@@ -594,10 +670,123 @@ test("a woken turn whose notice cannot be saved leaves the report for the next c
   // The user's next message is the next chance: its step takes the report, and nothing else wakes for it.
   await ask(chat.id, "Anything back yet?");
   assert.match(seen.parent[2].prompt, /Automatic notice from RiA[\s\S]*Hotels go through the travel desk/);
+  const runs = await db.agentRun.findMany({ where: { chatId: chat.id }, orderBy: { startedAt: "asc" } });
+  const totals = await Promise.all(runs.map(run => db.turnUsage.findUniqueOrThrow({ where: { id: run.id } })));
+  assert.deepEqual(totals.map(row => [row.calls, row.providerUsd]), [[3, 0.002], [1, 0]]);
+
   await idle(chat.id);
   await continuation.settleSubagentWork(chat.id, new AbortController().signal);
   assert.equal((await db.subagentRun.findFirstOrThrow({ where: { chatId: chat.id } })).delivered, true);
   assert.equal((await userRows(chat.id)).length, 2, "no woken notice besides");
+});
+
+test("a task settles when a receipt replay releases the only remaining turn reservation", async t => {
+  const chat = await createChat({ title: "Settling after a receipt replay" });
+  const seen = script(t, [], () => ({}));
+  const release = gate();
+  const cancel = new AbortController();
+  let complete = false;
+  const replay = liveTurns.holdTurn(chat.id, async () => {
+    await release.wait();
+    return liveTurns.replaySubmissionReceipt(chat.id, "saved-message", "test-model");
+  }, { source: "chat", requestMessageId: "saved-message" });
+  const settlement = continuation.settleSubagentWork(chat.id, cancel.signal).then(outcome => {
+    complete = true;
+    return outcome;
+  });
+  try {
+    assert.equal(liveTurns.isTurnLive(chat.id), true);
+    assert.equal(complete, false);
+    release.open();
+    assert.match(await (await replay).text(), /data-submission-saved/);
+    assert.equal(liveTurns.isTurnLive(chat.id), false);
+    await until(async () => complete, "the task to settle after receipt replay");
+    assert.equal(await settlement, null);
+    assert.equal(seen.parent.length, 0);
+  } finally {
+    release.open();
+    cancel.abort();
+    await settlement;
+  }
+});
+
+test("a report that comes due during a receipt replay wakes the conversation when the reservation ends", async t => {
+  const chat = await createChat({ title: "Background report" });
+  await db.subagentRun.create({ data: {
+    id: "report-during-replay", chatId: chat.id, toolCallId: "report-call",
+    title: "Background check", report: "The background check is complete.", task: "Run the background check.",
+    background: true, status: "done", finishedAt: new Date(),
+  } });
+  const seen = script(t, [{ text: "Here is the background finding." }], () => ({}));
+  const release = gate();
+  const replay = liveTurns.holdTurn(chat.id, async () => {
+    await release.wait();
+    return liveTurns.replaySubmissionReceipt(chat.id, "old-message", "test-model");
+  }, { source: "chat", requestMessageId: "old-message" });
+  try {
+    continuation.wakeForSubagentReports(chat.id);
+    assert.equal(seen.parent.length, 0);
+  } finally { release.open(); }
+  assert.match(await (await replay).text(), /data-submission-saved/);
+  await until(async () => (await userRows(chat.id)).length === 1, "the report to arrive after receipt replay");
+  await idle(chat.id);
+  assert.equal(seen.parent.length, 1);
+  assert.match(seen.parent[0].prompt, /The background check is complete\./);
+});
+
+test("deleting a selected report's launch still delivers the rest of that batch", async t => {
+  const { DELETE } = await import("@/app/api/conversations/[id]/messages/[messageId]/route");
+  const { encodePersistedAssistantToolMessage } = await import("@/lib/ai/ui-message");
+  const chat = await createChat({ title: "Background reports" });
+  const launch = await db.message.create({ data: {
+    chatId: chat.id, role: "assistant", status: "success",
+    content: encodePersistedAssistantToolMessage({ type: "assistant-tool-message", text: "Started the first check.", tools: [{
+      toolName: "runSubagent", toolCallId: "retired-launch", state: "output-available",
+      output: { id: "report-retired", status: "running", background: true },
+    }] }),
+  } });
+  for (const [id, title, report] of [
+    ["report-retired", "Retired", "A retired finding."],
+    ["report-remaining", "Remaining", "The other finding."],
+  ]) {
+    await db.subagentRun.create({ data: {
+      id, chatId: chat.id, toolCallId: id === "report-retired" ? "retired-launch" : "other-launch",
+      title, report, task: title, background: true, status: "done", finishedAt: new Date(),
+    } });
+  }
+
+  const seen = script(t, [{ text: "Here is the remaining result." }], () => ({}));
+  const releaseSelection = gate();
+  let selected = false;
+  const findTask = db.scheduledJob.findFirst;
+  // Prisma resolves delegate methods through a proxy instead of a value descriptor.
+  assert.ok(Reflect.set(db.scheduledJob, "findFirst", async (...args: Parameters<typeof findTask>) => {
+    if (!selected) {
+      selected = true;
+      await releaseSelection.wait();
+    }
+    return findTask(...args);
+  }));
+  t.after(() => { Reflect.set(db.scheduledJob, "findFirst", findTask); });
+
+  continuation.wakeForSubagentReports(chat.id);
+  try {
+    // The wake looks up the task after selecting reports and before it saves the notice.
+    await until(async () => selected, "the wake to select its reports");
+    const url = `http://localhost/api/conversations/${chat.id}/messages/${launch.id}`;
+    const response = await DELETE(new NextRequest(url, { method: "DELETE", headers: { cookie: localAccessCookie() } }),
+      { params: Promise.resolve({ id: chat.id, messageId: launch.id }) });
+    assert.equal(response.status, 200);
+  } finally { releaseSelection.open(); }
+
+  await until(async () => (await userRows(chat.id)).length === 1, "the remaining report to arrive without another wake request");
+  await idle(chat.id);
+  assert.equal(seen.parent.length, 1);
+  assert.match(seen.parent[0].prompt, /The other finding\./);
+  assert.doesNotMatch(seen.parent[0].prompt, /A retired finding\./);
+  const [notice] = await userRows(chat.id);
+  assert.deepEqual(decodePersistedUserMessage(notice.content)?.notice?.titles, ["Remaining"]);
+  assert.ok((await db.subagentRun.findMany({ where: { chatId: chat.id } })).every(row => row.delivered));
 });
 
 test("reports that end one after another each wake once, and two readers never both hand over the same report", async t => {
@@ -632,6 +821,44 @@ test("reports that end one after another each wake once, and two readers never b
   const results = await Promise.allSettled([0, 1].map(() => db.$transaction(tx => subagents.deliverSubagentReports(tx, held.ids))));
   assert.deepEqual(results.map(result => result.status).sort(), ["fulfilled", "rejected"]);
   assert.ok(results.some(result => result.status === "rejected" && result.reason instanceof subagents.ReportsAlreadyDelivered));
+});
+
+test("a manual task's delayed report keeps foreground billing and unattended tools", async t => {
+  accountCalls();
+  const chat = await createChat({ title: "Manual task" });
+  await db.scheduledJob.create({ data: { kind: "prompt", title: "Task", prompt: "Read", timeZone: "UTC", chatId: chat.id } });
+  const prefs = await getModelPreferences();
+  await saveModelPreferences({ ...prefs, callLimits: { ...prefs.callLimits, backgroundMaxEstimatedUsd: 0.01 } });
+  const hold = gate();
+  const seen = script(t, [{ tool: { name: "runSubagent", input: background } }, { text: "Started." }, { text: "Report read." }],
+    async () => { await hold.wait(); return { text: "Finished." }; });
+  const { runUnattendedTurn } = await import("@/lib/chat/unattended");
+  const signal = new AbortController().signal;
+  try {
+    assert.equal((await runUnattendedTurn({ chatId: chat.id, text: "Read", signal, callSource: "chat" })).status, "succeeded");
+    assert.equal((await db.subagentRun.findFirstOrThrow({ where: { chatId: chat.id } })).scheduled, false);
+  } finally { hold.open(); }
+  await continuation.settleSubagentWork(chat.id, signal);
+  assert.equal(seen.parent.length, 3);
+  assert.ok(!seen.parent[2].tools.includes("askUser"));
+  const stages = await db.turnUsage.findMany({ where: { chatId: chat.id } });
+  const rows = await db.modelRequest.findMany({ where: { usageId: { in: stages.map(stage => stage.id) } } });
+  assert.deepEqual(rows.map(row => row.source).sort(), ["agent", "chat", "chat", "chat"]);
+});
+
+test("mixed reports retain automatic spending limits even after the task is removed", async t => {
+  accountCalls();
+  const chat = await createChat({ title: "Mixed" });
+  const prefs = await getModelPreferences();
+  await saveModelPreferences({ ...prefs, callLimits: { ...prefs.callLimits, backgroundMaxEstimatedUsd: 0.01 } });
+  for (const scheduled of [false, true]) {
+    await db.subagentRun.create({ data: { id: "mixed-" + scheduled, chatId: chat.id, toolCallId: "launch-" + scheduled,
+      title: "Report", task: "Read", background: true, status: "done", scheduled, report: "Done", finishedAt: new Date() } });
+  }
+  assert.equal((await subagents.pendingSubagentReports(chat.id)).scheduled, true);
+  const outcome = await continuation.settleSubagentWork(chat.id, new AbortController().signal);
+  assert.equal(outcome?.status, "failed");
+  assert.equal(outcome?.errorCode, "BACKGROUND_LIMIT");
 });
 
 test("a task's run waits for its background sub-agents and the turns their reports wake", async t => {

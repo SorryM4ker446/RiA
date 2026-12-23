@@ -1,4 +1,5 @@
 import { test as base, expect, type Page } from "@playwright/test";
+import { phonePhoto } from "../helpers/photo-fixture";
 import { useLightTheme } from "../helpers/theme";
 import { mkdir } from "node:fs/promises";
 import { tmpdir } from "node:os";
@@ -26,6 +27,26 @@ async function openChat(page: Page, origin: string) {
   await expect(page.getByLabel("选择要上传的附件", { exact: true })).toBeEnabled();
   return chat;
 }
+
+test("a phone photo reaches the vision model unchanged and stays out of stored chat text", async ({ page, app }) => {
+  const chat = await openChat(page, app.origin);
+  const photo = await phonePhoto();
+  await page.getByLabel("选择要上传的附件", { exact: true }).setInputFiles({
+    name: "教材照片.jpg", mimeType: "image/jpeg", buffer: photo,
+  });
+  await expect(page.getByRole("list", { name: "已添加的附件" }).getByRole("img", { name: "教材照片.jpg" })).toBeVisible();
+  await page.locator(".composer-input").fill("请整理这页教材的目录");
+  await page.getByRole("button", { name: "发送", exact: true }).click();
+  await expect.poll(() => app.providerCalls.filter(call => call.stream).length).toBe(1);
+  const messages = app.providerCalls.find(call => call.stream)!.messages;
+  expect(JSON.stringify(messages).includes("data:image/jpeg;base64," + photo.toString("base64"))).toBe(true);
+  await expect(page.getByRole("button", { name: "停止", exact: true })).toBeHidden();
+  const history = await browserData(page, "/api/conversations/" + chat.id + "/messages");
+  const stored = history.find(message => message.role === "user").content;
+  expect(stored).toContain("教材照片.jpg");
+  expect(stored).not.toContain("base64");
+  expect(history.some(message => message.role === "assistant" && message.content.includes("离线回答"))).toBe(true);
+});
 
 test("restoring a conversation blocks file selection, paste and drop until attachments have a stable owner", async ({ page, app }) => {
   const errors: string[] = [];

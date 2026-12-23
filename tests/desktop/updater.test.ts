@@ -11,6 +11,7 @@ import {
   updateInstallInProgress, type UpdateManifest, type UpdateState,
 } from "../../electron/updater";
 import type { DesktopLogger } from "../../electron/logger";
+import { probeUpdateLocation } from "../../electron/update-location";
 
 const silent = { info: () => {}, warn: () => {}, error: () => {} };
 const keys = generateKeyPairSync("ed25519");
@@ -49,12 +50,13 @@ function streamed(bytes: Buffer, gate?: Promise<void>): Response {
   }));
 }
 
-function service(directory: string, options: { manifest?: unknown; installer?: () => Response; launch?: () => Promise<void>; status?: number; freeSpace?: (path: string) => Promise<number>; logger?: DesktopLogger; blocked?: () => boolean } = {}) {
+function service(directory: string, options: { checkLocation?: ConstructorParameters<typeof UpdateService>[0]["checkLocation"]; manifest?: unknown; installer?: () => Response; launch?: () => Promise<void>; status?: number; freeSpace?: (path: string) => Promise<number>; logger?: DesktopLogger; blocked?: () => boolean } = {}) {
   const requests: string[] = [];
   const launched: unknown[] = [];
   const states: UpdateState[] = [];
   const updates = new UpdateService({
     supported: true, currentVersion: "1.2.3", directory, publicKey, logger: options.logger ?? silent,
+    checkLocation: options.checkLocation ?? (async () => ({ reason: "ok", directory })),
     installerCacheDirectory: join(directory, "..", "installer-cache"),
     freeSpace: options.freeSpace ?? (async () => Number.MAX_SAFE_INTEGER),
     manifestUrl: "https://updates.invalid/manifest.json",
@@ -73,6 +75,92 @@ function service(directory: string, options: { manifest?: unknown; installer?: (
   });
   return { updates, requests, launched, states };
 }
+
+test("an unavailable or malformed location probe cannot authorize an update", async () => {
+  const folder = temporary("ria-update-probe-");
+  try {
+    const missing = join(folder.root, "missing.exe");
+    assert.deepEqual(await probeUpdateLocation(missing, folder.root, silent), { reason: "detection-failed" });
+    const script = join(folder.root, "report.cjs");
+    for (const report of ["invalid", JSON.stringify({ reason: "ok", requested: script }),
+      JSON.stringify({ reason: "ok", requested: "different", registered: "D:\\App", directory: "D:\\App" })]) {
+      writeFileSync(script, "console.log(" + JSON.stringify(report) + ")");
+      assert.deepEqual(await probeUpdateLocation(process.execPath, script, silent), { reason: "detection-failed" });
+    }
+  } finally {
+    folder.remove();
+  }
+});
+
+test("location failures stop before any installer request and a corrected location can retry", async () => {
+  const folder = temporary("ria-update-location-");
+  try {
+    for (const reason of ["missing-product", "missing-directory", "invalid-directory", "invalid-request", "mismatch", "detection-failed"] as const) {
+      const run = service(folder.root, { checkLocation: async () => ({ reason }) });
+      await run.updates.check();
+      const state = await run.updates.apply();
+      assert.deepEqual([state.phase, state.failure, state.locationIssue, run.requests.length, run.launched.length],
+        ["available", "location", reason, 1, 0]);
+      assert.deepEqual(readdirSync(folder.root), []);
+    }
+    let checks = 0;
+    const run = service(folder.root, { checkLocation: async () => ++checks === 2 ?
+      { reason: "mismatch" } : { reason: "ok", directory: folder.root } });
+    await run.updates.check();
+    const held = await run.updates.apply();
+    assert.deepEqual([held.phase, held.locationIssue, run.launched.length], ["ready", "mismatch", 0]);
+    assert.equal(existsSync(join(folder.root, "pending.json")), false);
+    const installed = await run.updates.apply();
+    assert.deepEqual([installed.phase, installed.locationIssue, checks, run.requests.length, run.launched.length],
+      ["installing", null, 3, 2, 1]);
+  } finally {
+    folder.remove();
+  }
+});
+
+test("the final installer verification includes changes made during location detection", async () => {
+  const folder = temporary("ria-update-verify-");
+  try {
+    let checks = 0;
+    const run = service(folder.root, { checkLocation: async () => {
+      if (++checks === 2) writeFileSync(join(folder.root, "RiA-1.2.4-x64.msi"), "changed");
+      return { reason: "ok", directory: folder.root };
+    } });
+    await run.updates.check();
+    assert.equal((await run.updates.apply()).failure, "verification");
+    assert.equal(run.launched.length, 0);
+    assert.deepEqual(readdirSync(folder.root), []);
+  } finally {
+    folder.remove();
+  }
+});
+
+test("cancelling during location detection cannot install a later download", async () => {
+  const folder = temporary("ria-update-late-probe-");
+  try {
+    let release!: () => void;
+    const gate = new Promise<void>(resolve => { release = resolve; });
+    let first = true;
+    const run = service(folder.root, { checkLocation: async signal => {
+      if (first) {
+        first = false;
+        await gate;
+        assert.equal(signal?.aborted, true);
+      }
+      return { reason: "ok", directory: folder.root };
+    } });
+    await run.updates.check();
+    const cancelled = run.updates.apply();
+    run.updates.cancelDownload();
+    assert.equal((await run.updates.startDownload()).phase, "ready");
+    release();
+    assert.equal((await cancelled).phase, "ready");
+    assert.equal(run.launched.length, 0);
+    assert.equal(run.requests.length, 2);
+  } finally {
+    folder.remove();
+  }
+});
 
 test("release versions compare numerically and anything else is refused", () => {
   assert.equal(compareVersions("0.1.10", "0.1.9"), 1);
@@ -406,6 +494,17 @@ test("the update folder is emptied at start-up and the outcome of the last insta
     assert.deepEqual(await reconcile("1.2.3"), { outcome: "failed", version: "1.2.4", exitCode: 1603, logFile: join(logs, "update-install.log"), diskFull: null });
     assert.equal(readFileSync(join(logs, "update-install.log"), "utf8"), "failure details");
     assert.equal(existsSync(directory), false);
+
+    for (const [message, reason] of [
+      ["\uFEFFRIA_UPDATE_LOCATION=mismatch\r\nRequested: D:\\RiA", "mismatch"],
+      ["The installed MSI directory does not match the requested update directory.", "detection-failed"],
+      ["RIA_UPDATE_LOCATION=unknown", undefined],
+    ] as const) {
+      prepare({ "pending.json": '{"version":"1.2.4"}', "install-result.json": '{"exitCode":1603}', "install.log": message });
+      const result = await reconcile("1.2.3");
+      assert.ok(result?.outcome === "failed");
+      assert.equal(result.locationIssue, reason);
+    }
 
     // Windows Installer's own UTF-16 log says which drive ran out of space while it cached the package.
     const msiLog = (text: string) => Buffer.concat([Buffer.from([0xff, 0xfe]), Buffer.from(text, "utf16le")]);

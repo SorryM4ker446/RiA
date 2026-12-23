@@ -3,7 +3,7 @@ import { z } from "zod";
 import { projectChangeItemsSchema } from "@/lib/project-files/changes";
 import type { BackgroundTerminalOutcome } from "@/lib/terminal/background-records";
 import { isTerminalOutputTool } from "@/lib/terminal/model-output";
-import { terminalLogReferenceSchema } from "@/lib/terminal/schema";
+import { terminalFileChangesSchema, terminalLogReferenceSchema } from "@/lib/terminal/schema";
 
 const terminalObservationSchema = z.object({
   id: z.uuid(),
@@ -22,6 +22,7 @@ const terminalRecordSchema = terminalObservationSchema.extend({
 type TerminalRecord = z.infer<typeof terminalRecordSchema>;
 
 const restoredContextSchema = z.object({ version: z.literal(1), workspaceId: z.string().nullable(), text: z.string(),
+  inputTokens: z.number().int().nonnegative().optional(),
   /** The path excluded when its full text was supplied as AGENTS.md. */
   projectInstructionsPath: z.string().optional() });
 export type RestoredContextSnapshot = z.infer<typeof restoredContextSchema>;
@@ -56,21 +57,28 @@ export function readSummaryState(stored: string | null | undefined): SummaryStat
   try { return summaryStateSchema.parse(JSON.parse(stored)); } catch { return EMPTY_SUMMARY_STATE; }
 }
 
-type ToolCall = { toolCallId?: string; toolName: string; input: unknown; output?: unknown };
+type ToolCall = { toolCallId?: string; toolName: string; input?: unknown; output?: unknown };
 
 /** The tool calls in model messages, in order, each with its result when it has one. */
 export function toolCallsIn(messages: ModelMessage[]): ToolCall[] {
-  const results = new Map<string, unknown>();
+  const calls: ToolCall[] = [];
+  const pending = new Map<string, ToolCall>();
   for (const message of messages) if (typeof message.content !== "string") for (const part of message.content) {
-    if (part.type === "tool-result" && (part.output.type === "json" || part.output.type === "text" || part.output.type === "error-text")) results.set(part.toolCallId, part.output.value);
+    if (part.type === "tool-call") {
+      const call = { toolCallId: part.toolCallId, toolName: part.toolName, input: part.input };
+      calls.push(call);
+      pending.set(part.toolCallId, call);
+    }
+    if (part.type !== "tool-result") continue;
+    const call = pending.get(part.toolCallId);
+    if (!call || call.toolName !== part.toolName) continue;
+    pending.delete(part.toolCallId);
+    if (part.output.type === "json" || part.output.type === "text" || part.output.type === "error-text") call.output = part.output.value;
     // Projected image receipts become content parts even when the pixels
     // cannot be sent. Retain their kind without carrying any image bytes.
-    if (part.type === "tool-result" && part.toolName === "readProjectFile" && part.output.type === "content") {
-      results.set(part.toolCallId, { kind: "local-file-image" });
-    }
+    if (part.toolName === "readProjectFile" && part.output.type === "content") call.output = { kind: "local-file-image" };
   }
-  return messages.flatMap(message => typeof message.content === "string" ? [] : message.content.flatMap(part =>
-    part.type === "tool-call" ? [{ toolCallId: part.toolCallId, toolName: part.toolName, input: part.input, output: results.get(part.toolCallId) }] : []));
+  return calls;
 }
 
 /** Newest last, each entry once. */
@@ -79,6 +87,23 @@ const latestFirstSeen = <T>(items: T[], key: (item: T) => string, limit: number)
   for (const item of items) { seen.delete(key(item)); seen.set(key(item), item); }
   return [...seen.values()].slice(-limit);
 };
+
+/** A batch can stop partway through. Only completed writes establish file versions.
+ * Long calls may have only an input excerpt left, but the result identifies the grant. */
+export function writtenBatchFiles(input: unknown, output: unknown,
+  items = projectChangeItemsSchema.safeParse((output as { items?: unknown } | undefined)?.items).data): SummaryState["files"] {
+  const request = input as { grantId?: unknown } | undefined;
+  const result = output as { grantId?: unknown; fileChanges?: unknown } | undefined;
+  const grantId = request?.grantId ?? result?.grantId;
+  if (!items || typeof grantId !== "string" || (result?.grantId !== undefined && result.grantId !== grantId)) return [];
+  const changes = terminalFileChangesSchema.safeParse(result?.fileChanges).data;
+  const versions = new Map(changes?.files.map(file => [file.path, file.after?.hash]));
+  return items.flatMap(item => {
+    if (item.outcome !== "written") return [];
+    const hash = versions.get(item.path);
+    return [{ grantId, path: item.path, ...(hash ? { hash } : {}) }];
+  });
+}
 
 /** What a call did, for those whose effects outlast the conversation. */
 function logLine({ toolCallId, toolName, input, output }: ToolCall, files: SummaryState["files"]): string | null {
@@ -92,14 +117,12 @@ function logLine({ toolCallId, toolName, input, output }: ToolCall, files: Summa
   }
   if (toolName === "organizeExternalProjectFile" || toolName === "organizeProjectFile" || toolName === "editProjectFiles") {
     const batch = toolName === "editProjectFiles";
-    const request = input as { operation?: unknown; grantId?: unknown } | undefined;
+    const request = input as { operation?: unknown } | undefined;
     const operation = batch ? "batch edit" : request?.operation;
     if (typeof operation !== "string" || (!batch && typeof fields.path !== "string")) return null;
     const change = output as { items?: unknown; runId?: unknown } | undefined;
     const items = projectChangeItemsSchema.safeParse(change?.items).data;
-    if (batch && typeof request?.grantId === "string") {
-      for (const item of items ?? []) if (item.outcome === "written") files.push({ grantId: request.grantId, path: item.path });
-    }
+    if (batch && items) files.push(...writtenBatchFiles(input, output, items));
     const results = items?.map(item => `${item.outcome} ${item.path}`).join(", ") ?? fields.path ?? "no result recorded";
     const status = typeof result.status === "string" ? result.status : "outcome unknown";
     const run = typeof change?.runId === "string" ? `; runId=${change.runId}` : "";
@@ -132,15 +155,16 @@ function terminalRecord(call: ToolCall): TerminalRecord | undefined {
 }
 
 /** Adds what these calls worked with and did, and the calls now folded. What was put back goes, as it belonged to the summary before. */
-export function foldIntoState(state: SummaryState, change: { calls?: string[]; toolCalls?: ToolCall[] }): SummaryState {
+export function foldIntoState(state: SummaryState, change: { calls?: string[]; toolCalls?: ToolCall[]; retiredCalls?: ReadonlySet<string> }): SummaryState {
   const files: SummaryState["files"] = [], skills: string[] = [];
   const log = new Map<string | symbol, SummaryState["log"][number]>(state.log.map(entry => [typeof entry === "string" ? Symbol() : entry.id, entry]));
   for (const call of change.toolCalls ?? []) {
     const fields = (call.input ?? {}) as { grantId?: unknown; path?: unknown; packageId?: unknown };
-    const result = call.output as { hash?: unknown; kind?: unknown } | undefined;
+    const result = call.output as { path?: unknown; hash?: unknown; kind?: unknown } | undefined;
     const textRead = call.toolName === "readProjectFile" && result?.kind !== "local-file-image" && result?.kind !== "local-file-document" && result?.kind !== "local-file-table";
     if ((textRead || call.toolName === "editProjectFile") && typeof fields.grantId === "string" && typeof fields.path === "string") {
-      files.push({ grantId: fields.grantId, path: fields.path, ...(typeof result?.hash === "string" ? { hash: result.hash } : {}) });
+      const path = typeof result?.path === "string" ? result.path : fields.path;
+      files.push({ grantId: fields.grantId, path, ...(typeof result?.hash === "string" ? { hash: result.hash } : {}) });
     }
     if (call.toolName === "readPluginSkill" && typeof fields.packageId === "string") skills.push(fields.packageId);
     const terminal = terminalRecord(call);
@@ -177,7 +201,7 @@ export function foldIntoState(state: SummaryState, change: { calls?: string[]; t
     : state.plan;
   return {
     ...(plan?.length ? { plan } : {}),
-    calls: [...new Set([...state.calls, ...(change.calls ?? [])])].slice(-MAX_CALLS),
+    calls: [...new Set([...state.calls, ...(change.calls ?? [])])].filter(id => !change.retiredCalls?.has(id)).slice(-MAX_CALLS),
     files: latestFirstSeen([...state.files, ...files], file => `${file.grantId}\n${file.path}`, MAX_FILES),
     skills: latestFirstSeen([...state.skills, ...skills], skill => skill, MAX_SKILLS),
     log: [...log.values()].slice(-MAX_LOG),

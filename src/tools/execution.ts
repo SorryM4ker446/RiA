@@ -23,14 +23,13 @@ import type { LocalFileImages } from "@/lib/project-files/content";
 import { localImageReceiptSchema } from "@/lib/project-files/image-receipt";
 import { templateAllowsTool } from "./template-access";
 import { conversationApprovalRule, conversationWorkspace, requireConversationWorkspace } from "@/lib/local-files/workspace";
-import { reviewAction, userWords } from "@/lib/approvals/auto-review";
+import { reviewAction, userWords, type ReviewHistory } from "@/lib/approvals/auto-review";
 import { approvalReasonFor } from "@/tools/definitions/ask-user";
 import { autoReviewSchema } from "@/lib/approvals/auto-review-schema";
 import { currentTurn } from "@/lib/models/call-slots";
-import { db } from "@/db";
 import { t } from "@/lib/locale";
 
-type ExecutionOptions = { modelRef?: ModelRef; chatId?: string | null; runId?: string | null; toolCallId?: string; parentToolCallId?: string; toolIds?: string[]; compactionAllowance?: CompactionAllowance; usesMemory?: boolean; documentCollections?: string[]; signal?: AbortSignal; trigger: ToolTriggerType; resultBudgetUsed?: Map<string, number>; unattended?: boolean; scheduled?: boolean; userText?: readonly string[]; approvalReason?: string; imageScope?: ConversationImageScope; localFileImages?: LocalFileImages; preflightRefusal?: ToolApprovalRefusal };
+type ExecutionOptions = { modelRef?: ModelRef; chatId?: string | null; runId?: string | null; toolCallId?: string; parentToolCallId?: string; toolIds?: string[]; compactionAllowance?: CompactionAllowance; usesMemory?: boolean; documentCollections?: string[]; signal?: AbortSignal; trigger: ToolTriggerType; resultBudgetUsed?: Map<string, number>; unattended?: boolean; scheduled?: boolean; userText?: readonly string[]; reviewHistory?: ReviewHistory; approvalReason?: string; imageScope?: ConversationImageScope; localFileImages?: LocalFileImages; preflightRefusal?: ToolApprovalRefusal };
 
 function skipReasonForRunRefusal(reason: string): ToolSkipReason {
   if (reason === "run-budget-unreadable") return "run-budget-unreadable";
@@ -242,7 +241,7 @@ export async function executeRegisteredTool(tool: AnyToolDescriptor, input: unkn
       ? () => requireConversationWorkspace(options.chatId, (parsedInput.data as { grantId: string }).grantId)
       : undefined;
     if (verifyWorkspaceTarget) await verifyWorkspaceTarget();
-    if (tool.id === "runTerminalCommand" && (options.parentToolCallId || options.scheduled) &&
+    if (tool.id === "runTerminalCommand" && (options.parentToolCallId || options.scheduled || options.unattended) &&
       (parsedInput.data as { interactive?: boolean }).interactive) {
       throw new ApiError({ code: "FORBIDDEN", message: t("server.terminal.interactiveChat") });
     }
@@ -343,6 +342,7 @@ export async function executeRegisteredTool(tool: AnyToolDescriptor, input: unkn
         scheduled: options.scheduled,
         // A tool run by hand was given its input by the user.
         userText: trigger === "manual" ? [JSON.stringify(preparedParsedInput.data)] : options.userText ?? [],
+        reviewHistory: tool.id === "runSubagent" ? options.reviewHistory : undefined,
         approvalReason: options.approvalReason,
         toolCallId: options.toolCallId,
         toolIds: options.toolIds,
@@ -431,6 +431,7 @@ async function knownContextWindow(modelRef?: ModelRef) {
 
 export async function createChatToolSet(options?: { budget?: ContextBudget; modelRef?: ModelRef; chatId?: string | null; toolIds?: string[]; runId?: string | null; usesMemory?: boolean; documentCollections?: string[]; unattended?: boolean; scheduled?: boolean; compactionAllowance?: CompactionAllowance;
   activeModel?: () => ModelRef; reviewMessages?: () => ModelMessage[] | undefined; reviewUserText?: readonly string[]; deferImageOutput?: boolean;
+  reviewHistory?: ReviewHistory;
   approvedImageCalls?: ReadonlySet<string>;
   approvedExternalFileCalls?: Set<string>;
   imageScope?: ConversationImageScope;
@@ -540,7 +541,7 @@ export async function createChatToolSet(options?: { budget?: ContextBudget; mode
           messages: options.subagent ? options.subagent.userText.map(text => ({ role: "user" as const, content: text })) : options.reviewMessages?.() ?? approvalOptions?.messages ?? [],
           ...(options.reviewUserText ? { userText: options.reviewUserText } : {}),
           chatId, runId: options.runId ?? null, scheduled: options.scheduled,
-          summary: async () => chatId ? (await db.chat.findUnique({ where: { id: chatId }, select: { summary: true } }))?.summary ?? null : null,
+          history: options.reviewHistory,
         }).finally(() => turn?.notify({ state: "running" }))
         : { decision: "ask" as const, reason: "" };
       Object.assign(input as object, { autoReview: review });
@@ -555,7 +556,9 @@ export async function createChatToolSet(options?: { budget?: ContextBudget; mode
           throw new ApiError({ code: "FORBIDDEN", message: t("server.approval.decisionRequired") });
         }
       }
-      const userText = tool.id === EXTERNAL_FILE_DISCOVERY || tool.id === "generateImage" ? options?.reviewUserText?.slice(-1) : ownWords(options?.reviewMessages?.() ?? callOptions?.messages ?? []);
+      const userText = tool.id === EXTERNAL_FILE_DISCOVERY || tool.id === "generateImage" ? options?.reviewUserText?.slice(-1)
+        : tool.id === "runSubagent" && options?.reviewUserText ? options.reviewUserText
+        : ownWords(options?.reviewMessages?.() ?? callOptions?.messages ?? []);
       try { return (await executeRegisteredTool(tool, input, { ...options, trigger: "auto", signal: callOptions?.abortSignal, toolCallId: callOptions?.toolCallId, parentToolCallId: options?.subagent?.parentToolCallId, resultBudgetUsed, userText, preflightRefusal: preflightRefusals.get(input as object),
         approvalReason: tool.requiresApproval ? approvalReasonFor(callOptions?.messages ?? [], callOptions?.toolCallId) : undefined })).output; }
       catch (error) {

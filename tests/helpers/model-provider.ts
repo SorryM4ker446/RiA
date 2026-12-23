@@ -2,11 +2,13 @@ import { MockEmbeddingModelV3, MockLanguageModelV3, MockImageModelV3 } from "ai/
 import type { LanguageModelV3GenerateResult } from "@ai-sdk/provider";
 import type { LibraryMode, ModelLibraryItem, ModelRef } from "@/lib/models/preferences-schema";
 
-export const providerState = { streamError: false, streamGate: undefined, imageGate: undefined, imageEntered: undefined, imageCalls: [], videoCalls: [],
+type ChatFactory = (ref: ModelRef, options?: import("@/lib/models/observe-language").ObserveOptions) => import("@ai-sdk/provider").LanguageModelV3;
+export const providerState = { chatFactory: undefined as ChatFactory | undefined, streamError: false, streamGate: undefined, imageGate: undefined, imageEntered: undefined, imageCalls: [], videoCalls: [],
   embeddingFunction: undefined as ((text: string) => number[]) | undefined,
   embeddingGate: undefined as Promise<void> | undefined, embeddingEntered: undefined as (() => void) | undefined,
   embeddingError: false, embeddingCalls: [] as string[][] };
 export function resetProviderState() {
+  providerState.chatFactory = undefined;
   providerState.streamError = false;
   providerState.streamGate = undefined;
   providerState.imageGate = undefined;
@@ -72,7 +74,7 @@ const embeddingModel = new MockEmbeddingModelV3({ doEmbed: async ({ values }) =>
   if (providerState.embeddingError) throw new Error("Synthetic embedding outage");
   return { embeddings: values.map(value => providerState.embeddingFunction?.(value) ?? [1, 0, 0]), warnings: [] };
 } });
-export const getChatModel = () => languageModel;
+export const getChatModel = (ref: ModelRef, options?: Parameters<ChatFactory>[1]) => providerState.chatFactory?.(ref, options) ?? languageModel;
 export const getEmbeddingModel = () => embeddingModel;
 // Provider calls take a lease on the exact model they will reach, so the mock
 // holds the same provider-qualified reference the request carried.

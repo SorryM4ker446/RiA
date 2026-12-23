@@ -3,7 +3,6 @@ using System.ComponentModel;
 using System.Runtime.InteropServices;
 using System.Text;
 using System.Threading;
-using Microsoft.Win32;
 
 [assembly: DefaultDllImportSearchPaths(DllImportSearchPath.System32)]
 
@@ -211,41 +210,5 @@ namespace RiA.Installer
         private static extern uint MsiRecordGetString(uint record, uint field, StringBuilder value, ref uint length);
         [DllImport("msi.dll", EntryPoint = "MsiFormatRecordW", CharSet = CharSet.Unicode, ExactSpelling = true)]
         private static extern uint MsiFormatRecord(uint install, uint record, StringBuilder value, ref uint length);
-    }
-
-    internal sealed class InstalledProduct
-    {
-        private const uint MachineContext = 4;
-        public Version Version;
-        public string Directory;
-
-        public static InstalledProduct Find(string upgradeCode)
-        {
-            InstalledProduct installed = null;
-            using (var machine = RegistryKey.OpenBaseKey(RegistryHive.LocalMachine, RegistryView.Registry64))
-            {
-                for (uint index = 0; ; index++)
-                {
-                    var productCode = new StringBuilder(39);
-                    var result = MsiEnumRelatedProducts(upgradeCode, 0, index, productCode);
-                    if (result == 259) return installed;
-                    if (result != 0) throw new Win32Exception((int)result);
-                    var versionText = new StringBuilder(32);
-                    var size = (uint)versionText.Capacity;
-                    result = MsiGetProductInfoEx(productCode.ToString(), null, MachineContext, "VersionString", versionText, ref size);
-                    if (result == 1605) continue;
-                    if (result != 0) throw new Win32Exception((int)result);
-                    var version = new Version(versionText.ToString());
-                    if (installed != null && installed.Version >= version) continue;
-                    using (var key = machine.OpenSubKey(@"SOFTWARE\Microsoft\Windows\CurrentVersion\Uninstall\" + productCode + ".msq"))
-                        installed = new InstalledProduct { Version = version, Directory = key == null ? null : key.GetValue("InstallPath") as string };
-                }
-            }
-        }
-
-        [DllImport("msi.dll", EntryPoint = "MsiEnumRelatedProductsW", CharSet = CharSet.Unicode, ExactSpelling = true)]
-        private static extern uint MsiEnumRelatedProducts(string upgradeCode, uint reserved, uint index, StringBuilder productCode);
-        [DllImport("msi.dll", EntryPoint = "MsiGetProductInfoExW", CharSet = CharSet.Unicode, ExactSpelling = true)]
-        private static extern uint MsiGetProductInfoEx(string productCode, string sid, uint context, string property, StringBuilder value, ref uint length);
     }
 }

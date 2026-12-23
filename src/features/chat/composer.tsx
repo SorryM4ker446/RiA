@@ -262,6 +262,9 @@ export function Composer({
   const rememberedModelLabel = useRememberedModelLabel(modelMode);
   const modelLabel = !selectedModel ? t("chat.toolbar.modelNone")
     : modelLibrary.find(model => modelRefKey(model) === modelRefKey(selectedModel) && model.modes.includes(modelMode))?.name ?? tf("chat.toolbar.modelUnavailable", { modelId: selectedModel.modelId });
+  const taskDefaultLabel = tf("chat.toolbar.taskDefaultModel", { name: defaultModelName });
+  const modelHintLabel = followsDefault ? taskDefaultLabel
+    : isLoadingPreferences ? rememberedModelLabel : selectedModel ? modelLabel : "";
   useEffect(() => {
     if (isLoadingPreferences) return;
     try { window.localStorage.setItem(modelLabelKey(modelMode), modelLabel); } catch { /* Only a starting label; nothing depends on it being kept. */ }
@@ -292,6 +295,7 @@ export function Composer({
         send action. Scattering those across separate full-width rows left the
         send button visually unconnected to what it submits. */}
       <SlashMenu
+        listLabel={t(workspaceMenu.open ? "chat.slash.group.workspace" : "chat.slash.label")}
         open={menu.open} notice={menu.notice} items={menu.items} activeIndex={menu.activeIndex} query={menu.query} listId={menu.listId}
         onActivate={menu.setActiveIndex} onSelect={menu.select} onDismiss={menu.dismiss}
         anchor={
@@ -408,11 +412,11 @@ export function Composer({
                 className="composer-control w-auto max-w-[200px]"
               >
                 <SelectValue className="truncate" placeholder={isLoadingPreferences ? rememberedModelLabel : t("chat.toolbar.modelNone")} />
-              </SelectTrigger></TooltipTrigger><TooltipContent side="top">{selectedModelInfo ? tf("chat.composer.modelHint", { model: selectedModelInfo.name })
+              </SelectTrigger></TooltipTrigger><TooltipContent side="top">{modelHintLabel ? tf("chat.composer.modelHint", { model: modelHintLabel })
                 : t("chat.toolbar.modelSelectLabel")}</TooltipContent></Tooltip>
               <SelectContent>
                 {activeChat?.task && modelMode === "chat" ? <>
-                  <SelectItem value={TASK_DEFAULT_MODEL}>{tf("chat.toolbar.taskDefaultModel", { name: defaultModelName })}</SelectItem>
+                  <SelectItem value={TASK_DEFAULT_MODEL}>{taskDefaultLabel}</SelectItem>
                   <SelectSeparator />
                 </> : null}
                 {!followsDefault && selectedModel &&

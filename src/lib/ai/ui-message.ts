@@ -78,6 +78,7 @@ export type PersistedAssistantToolMessagePayload = {
   documentDiagnostics?: DocumentDiagnostics;
   runId?: string;
   runIds?: string[];
+  usageId?: string;
   modelLabel?: string;
   answeredBy?: ModelRef;
   contextBudget?: ContextReport;
@@ -282,15 +283,18 @@ export function decodePersistedAssistantToolMessage(
       });
 
     const answeredBy = modelRefSchema.safeParse(parsed.answeredBy);
+    const report = contextReportSchema.safeParse(parsed.contextBudget);
+    if (report.success && answeredBy.success) report.data.modelLabel ??= `${answeredBy.data.providerId}/${answeredBy.data.modelId}`;
     return {
       type: "assistant-tool-message",
       text: parsed.text,
       ...(parsed.scheduled === true ? { scheduled: true } : {}),
+      ...(typeof parsed.usageId === "string" && /^[a-zA-Z0-9_-]{1,128}$/.test(parsed.usageId) ? { usageId: parsed.usageId } : {}),
       ...(typeof parsed.runId === "string" && /^[a-zA-Z0-9_-]{1,128}$/.test(parsed.runId) ? { runId: parsed.runId } : {}),
       ...(Array.isArray(parsed.runIds) ? { runIds: [...new Set(parsed.runIds.filter((id): id is string => typeof id === "string" && /^[a-zA-Z0-9_-]{1,128}$/.test(id)))].slice(-100) } : {}),
       ...(typeof parsed.modelLabel === "string" ? { modelLabel: parsed.modelLabel.slice(0, 240) } : {}),
       ...(answeredBy.success ? { answeredBy: answeredBy.data } : {}),
-      ...(contextReportSchema.safeParse(parsed.contextBudget).success ? { contextBudget: contextReportSchema.parse(parsed.contextBudget) } : {}),
+      ...(report.success ? { contextBudget: report.data } : {}),
       ...(reasoning ? { reasoning } : {}),
       ...(thinkingRecordSchema.safeParse(parsed.thinking).success ? { thinking: thinkingRecordSchema.parse(parsed.thinking) } : {}),
       ...(z.array(persistedStepSchema).safeParse(parsed.steps).success ? { steps: z.array(persistedStepSchema).parse(parsed.steps) } : {}),

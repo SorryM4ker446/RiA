@@ -4,11 +4,17 @@ import { NextRequest } from "next/server";
 import { createTestDatabase } from "../helpers/database";
 import { localAccessCookie } from "../helpers/local-access";
 import { seedTestModelPreferences, CHAT_MODEL_REF } from "../helpers/model-library";
-import { languageModel, resetProviderState } from "../helpers/model-provider";
+import { languageModel, providerState, resetProviderState } from "../helpers/model-provider";
 const cleanup = createTestDatabase();
 process.env.RIA_TEST_PROVIDER = "1";
 const { db } = await import("@/db");
 const chatRoute = await import("@/app/api/chat/route");
+const usageRoute = await import("@/app/api/conversations/[id]/turn-usage/route");
+const { observeLanguageModel } = await import("@/lib/models/observe-language");
+const { runBackgroundDataOperation } = await import("@/lib/server/data-operations");
+const { withUsageStage } = await import("@/lib/models/call-context");
+const { beginModelAttempt, recoverModelAttempts } = await import("@/lib/models/call-controls");
+const { recordModelAttempt } = await import("@/lib/models/usage");
 const runRoute = await import("@/app/api/conversations/[id]/runs/route");
 const { decodePersistedAssistantToolMessage } = await import("@/lib/ai/ui-message");
 const { mapStoredMessagesToUI } = await import("@/features/chat/page-utils");
@@ -87,6 +93,7 @@ test("approval continuations retain every server run link and display one reques
   assert.equal(payload.runId, second.id);
   const runs = await listRuns(chat.id);
   assert.ok(runs.every(run => run.messageId === "approval-message"));
+  assert.deepEqual((await listRuns(chat.id, 1))[0].usageIds, [first.id, second.id]);
   const entries = executionEntries(runs, mapStoredMessagesToUI([reply]).uiMessages);
   assert.equal(entries.length, 1);
   assert.equal(entries[0].stages, 2);
@@ -219,4 +226,79 @@ test("failed message persistence closes the run instead of leaving it running", 
     assert.equal(run.stopReason, "persistence-error");
     assert.ok(run.finishedAt);
   } finally { db.$transaction = original; }
+});
+
+const readUsage = (id: string, ids: string, auth?: string) => usageRoute.GET(
+  request(`/api/conversations/${id}/turn-usage?ids=${ids}`, "GET", undefined, auth), { params: Promise.resolve({ id }) });
+
+test("plain answers carry their own usage link from the stream through reload, even in an older run's time window", async () => {
+  providerState.chatFactory = (ref, options) => observeLanguageModel(languageModel, ref, () => languageModel, options);
+  const chat = await createChat({ title: "No tools" });
+  const response = await chatRoute.POST(request("/api/chat", "POST", { chatId: chat.id, chatOnly: true,
+    model: CHAT_MODEL_REF, messages: [{ id: "plain", role: "user", metadata: { usageId: "forged" }, parts: [{ type: "text", text: "Hello" }] }] }));
+  const stream = await response.text();
+  const answer = await db.message.findFirstOrThrow({ where: { chatId: chat.id, role: "assistant" } });
+  const { usageId } = mapStoredMessagesToUI([answer]).uiMessages[0].metadata as { usageId: string };
+  assert.ok(usageId && usageId !== "forged");
+  assert.match(stream.split("text-delta")[0], new RegExp(usageId));
+  assert.equal(await db.agentRun.count({ where: { chatId: chat.id } }), 0);
+  const result = await readUsage(chat.id, usageId);
+  assert.equal(result.status, 200);
+  assert.match(result.headers.get("cache-control")!, /no-store/);
+  const { data } = await result.json();
+  assert.deepEqual([data.calls, data.inputTokens, data.outputTokens, data.pending], [1, 5, 3, 0]);
+  const other = await createChat({ title: "Other" });
+  assert.equal((await (await readUsage(other.id, usageId)).json()).data, null);
+  assert.equal((await readUsage(chat.id, usageId, "")).status, 401);
+  assert.equal((await readUsage(chat.id, "one,,two")).status, 400);
+  await db.agentRun.create({ data: { chatId: chat.id, goal: "Previous generation", startedAt: answer.createdAt, status: "succeeded" } });
+  assert.equal((await listRuns(chat.id))[0].messageId, undefined);
+});
+
+test("approval stages count admitted calls once across cancellation, recovery, late settlement and usage pruning", async () => {
+  const { id: chatId } = await createChat({ title: "Cost" });
+  const first = await startRun({ chatId, goal: "First", budget: { maxCostUsd: 0.02 } });
+  const second = await startRun({ chatId, goal: "Resumed" });
+  const admit = (signal?: AbortSignal) => beginModelAttempt({ mode: "chat", ref: CHAT_MODEL_REF, signal });
+  const settle = (attemptId: string, extra: Partial<Parameters<typeof recordModelAttempt>[0]>) =>
+    recordModelAttempt({ attemptId, started: Date.now(), mode: "chat", modelId: CHAT_MODEL_REF.modelId, ...extra });
+  const stages = [first.id, second.id, first.id].join(",");
+  const totals = async () => (await (await readUsage(chatId, stages)).json()).data;
+  const [paid, stopped] = await withUsageStage({ chatId, id: first.id }, async () => {
+    await assert.rejects(admit(AbortSignal.abort()));
+    const independent = await runBackgroundDataOperation(() => admit());
+    await settle(independent.id, { metadata: { openrouter: { cost: 5 } } });
+    return Promise.all([runBackgroundDataOperation(() => admit(), { chargeToTurn: true }), admit()]);
+  });
+  const report = { usage: { inputTokens: 10, outputTokens: 0 }, metadata: { openrouter: { cost: 0.02 } } };
+  await Promise.all([settle(paid.id, report), settle(paid.id, report)]);
+  const { checkRunAllowance, finishRun } = await import("@/lib/agent/runs");
+  assert.equal((await checkRunAllowance(first.id)).reason, "cost-budget");
+  await finishRun(first.id, "cancelled");
+  await settle(stopped.id, { error: new DOMException("Stopped", "AbortError") });
+  const [estimated, lost] = await withUsageStage({ chatId, id: second.id }, () => Promise.all([admit(), admit()]));
+  await settle(estimated.id, { usage: { inputTokens: 20, outputTokens: 5 }, rate: { inputPerMillion: 1, outputPerMillion: 2, perRequest: null } });
+  await finishRun(second.id, "succeeded");
+  assert.deepEqual(await totals(), { calls: 4, inputTokens: 30, outputTokens: 5, missingInput: 2, missingOutput: 2,
+    providerUsd: 0.02, configuredUsd: 0.00003, providerCalls: 1, configuredCalls: 1, pending: 1, active: true, incomplete: false });
+  await recoverModelAttempts();
+  await settle(lost.id, report);
+  await db.modelRequest.deleteMany({});
+  const final = await totals();
+  assert.deepEqual([final.active, final.pending, final.calls, final.providerUsd, final.missingOutput], [false, 0, 4, 0.02, 2]);
+  assert.equal((await (await readUsage(chatId, stages + ",old")).json()).data.incomplete, true);
+  await db.chat.delete({ where: { id: chatId } });
+  assert.equal(await db.turnUsage.count({ where: { chatId } }), 0);
+});
+
+test("a failed settlement leaves an unknown charge without polling a dead attempt", async () => {
+  const { id: chatId } = await createChat({ title: "Storage failure" });
+  const id = "settlement-failed";
+  const attempt = await withUsageStage({ chatId, id }, () => beginModelAttempt({ mode: "chat", ref: CHAT_MODEL_REF }));
+  await db.$executeRawUnsafe("CREATE TRIGGER refuse_usage BEFORE UPDATE ON turn_usage BEGIN SELECT RAISE(ABORT, 'test'); END");
+  try {
+    await recordModelAttempt({ attemptId: attempt.id, started: Date.now(), mode: "chat", modelId: CHAT_MODEL_REF.modelId, metadata: { openrouter: { cost: 5 } } });
+    const { data } = await (await readUsage(chatId, id)).json();
+    assert.deepEqual([data.calls, data.pending, data.active, data.providerCalls, data.configuredCalls], [1, 0, false, 0, 0]);
+  } finally { await db.$executeRawUnsafe("DROP TRIGGER refuse_usage"); }
 });

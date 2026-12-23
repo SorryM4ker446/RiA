@@ -140,6 +140,196 @@ test("the model's reasoning is shown above the answer and stays out of it", asyn
   await expect(answer).toBeVisible();
 });
 
+for (const occupied of [false, true]) {
+  test(`a home question stays editable after a queue write fails${occupied ? " without replacing another draft" : ""}`, async ({ page }) => {
+    const chat = { id: "home-question", title: "Home question", lastMessageAt: "2026-09-28T00:00:00Z", messageCount: 0 };
+    let created = 0;
+    const sent: Array<{ chatId: string; messages: { parts: { text: string }[] }[] }> = [];
+    await page.route("**/api/models", route => route.fulfill({ json: modelSettings }));
+    await page.route("**/api/conversations", route => {
+      if (route.request().method() === "POST") {
+        created++;
+        return route.fulfill({ status: 201, json: { data: chat } });
+      }
+      return route.fulfill({ json: { data: created ? [chat] : [] } });
+    });
+    await page.route("**/api/conversations/*/messages", route => route.fulfill({ json: { data: [] } }));
+    await page.route("**/api/tasks**", route => route.fulfill({ json: { data: [] } }));
+    await page.route("**/api/tools?*", route => route.fulfill({ json: { data: [] } }));
+    await page.route("**/api/chat", route => {
+      sent.push(route.request().postDataJSON());
+      return route.fulfill({ contentType: "text/event-stream", headers: { "x-vercel-ai-ui-message-stream": "v1" }, body: [
+        { type: "start", messageId: "answer" },
+        { type: "text-start", id: "text" },
+        { type: "text-delta", id: "text", delta: "Manual send accepted" },
+        { type: "text-end", id: "text" },
+        { type: "finish", finishReason: "stop" },
+      ].map(chunk => `data: ${JSON.stringify(chunk)}\n\n`).join("") + "data: [DONE]\n\n" });
+    });
+    await page.goto("/");
+    const ask = page.getByRole("textbox", { name: "快速提问", exact: true });
+    await ask.fill("Question from home");
+    await page.evaluate(hasDraft => {
+      if (hasDraft) localStorage.setItem("ria.chat.draft.:new", JSON.stringify({ text: "Keep this draft", attachments: [], updatedAt: Date.now() }));
+      const original = Storage.prototype.setItem;
+      Storage.prototype.setItem = function(key, value) {
+        if (key === "ria.chat.queue" && !sessionStorage.getItem("allowQueueWrites")) throw new DOMException("Full", "QuotaExceededError");
+        original.call(this, key, value);
+      };
+    }, occupied);
+    await ask.press("Enter");
+    await expect(page.getByText(/暂时无法保存草稿或消息队列/)).toBeVisible();
+    await expect(page.getByTestId("message-list").locator('[data-message-role="user"]')).toHaveCount(0);
+    const composer = page.locator("textarea[data-chat-draft]");
+    await page.evaluate(() => sessionStorage.setItem("allowQueueWrites", "1"));
+    if (occupied) {
+      await expect(composer).toHaveValue("Keep this draft");
+      await expect(page.locator(".composer-queue")).toContainText("Question from home");
+      await expect(page.getByText("未发送，请编辑或移除这条消息。")).toBeVisible();
+      await composer.fill("");
+      await page.getByRole("button", { name: "改这条排队的消息" }).click();
+    }
+    await expect(composer).toHaveValue("Question from home");
+    await page.reload();
+    await expect(composer).toHaveValue("Question from home");
+    await expect(page.locator(".composer-queue")).toHaveCount(0);
+    expect(sent).toHaveLength(0);
+    await composer.fill("Edited question");
+    await page.getByRole("button", { name: "发送", exact: true }).click();
+    await expect(page.getByText("Manual send accepted", { exact: true })).toBeVisible();
+    expect(created).toBe(1);
+    expect(sent).toHaveLength(1);
+    expect(sent[0].chatId).toBe(chat.id);
+    expect(sent[0].messages[0].parts[0].text).toBe("Edited question");
+  });
+}
+
+test("a failed new draft transfer remains available across conversations until an explicit retry", async ({ page }) => {
+  const first = { id: "draft-first", title: "First", lastMessageAt: "2026-09-28T00:00:00Z", messageCount: 0 };
+  const second = { ...first, id: "draft-second", title: "Second" };
+  let release!: () => void;
+  const gate = new Promise<void>(resolve => { release = resolve; });
+  await page.route("**/api/models", route => route.fulfill({ json: modelSettings }));
+  await page.route("**/api/conversations", async route => {
+    await gate;
+    await route.fulfill({ json: { data: [first, second] } });
+  });
+  await page.route("**/api/conversations/*/messages", route => route.fulfill({ json: { data: [] } }));
+  await page.route("**/api/tasks**", route => route.fulfill({ json: { data: [] } }));
+  await page.route("**/api/tools?*", route => route.fulfill({ json: { data: [] } }));
+  const composer = page.locator("textarea[data-chat-draft]");
+  try {
+    await page.goto("/chat");
+    await composer.fill("Previously saved");
+    await expect.poll(() => page.evaluate(() => localStorage.getItem("ria.chat.draft.:new"))).toContain("Previously saved");
+    await page.evaluate(() => {
+      const original = Storage.prototype.setItem;
+      Storage.prototype.setItem = function(key, value) {
+        if (key.startsWith("ria.chat.draft.") && !sessionStorage.getItem("allowDraftWrites")) throw new DOMException("Full", "QuotaExceededError");
+        original.call(this, key, value);
+      };
+    });
+    await composer.fill("Latest text held in memory");
+  } finally { release(); }
+  const retry = page.getByRole("button", { name: "重试转入当前会话" });
+  await expect(retry).toBeVisible();
+  await expect(composer).toHaveValue("");
+  await openRecentConversations(page);
+  await page.getByRole("button", { name: /^Second/ }).click();
+  await expect(page.getByRole("heading", { name: second.title, exact: true })).toBeVisible();
+  await expect(retry).toBeVisible();
+  await page.evaluate(() => sessionStorage.setItem("allowDraftWrites", "1"));
+  await retry.click();
+  await expect(retry).toHaveCount(0);
+  await expect(composer).toHaveValue("Latest text held in memory");
+  expect(await page.evaluate(() => localStorage.getItem("ria.chat.draft.:new"))).toBeNull();
+  await page.reload();
+  await expect(composer).toHaveValue("Latest text held in memory");
+});
+
+test("a stale remembered id cannot take the new draft before the conversation list confirms its destination", async ({ page }) => {
+  const valid = { id: "valid", title: "Available", lastMessageAt: "2026-09-28T00:00:00Z", messageCount: 0 };
+  let release!: () => void;
+  const gate = new Promise<void>(resolve => { release = resolve; });
+  await page.addInitScript(() => {
+    localStorage.setItem("chat:last-active-id", "gone");
+    localStorage.setItem("ria.chat.draft.:new", JSON.stringify({ text: "Before startup", attachments: [], updatedAt: Date.now() }));
+  });
+  await page.route("**/api/models", route => route.fulfill({ json: modelSettings }));
+  await page.route("**/api/conversations", async route => {
+    await gate;
+    await route.fulfill({ json: { data: [valid] } });
+  });
+  await page.route("**/api/conversations/valid/messages", route => route.fulfill({ json: { data: [] } }));
+  await page.route("**/api/conversations/gone/messages", route => route.fulfill({ status: 404, json: { error: { code: "NOT_FOUND", message: "Missing" } } }));
+  await page.route("**/api/tasks**", route => route.fulfill({ json: { data: [] } }));
+  await page.route("**/api/tools?*", route => route.fulfill({ json: { data: [] } }));
+  const composer = page.locator("textarea[data-chat-draft]");
+  try {
+    const history = page.waitForResponse("**/api/conversations/gone/messages");
+    await page.goto("/chat");
+    await history;
+    await expect(composer).toHaveValue("Before startup");
+    await composer.fill("Edited while verifying");
+    expect(await page.evaluate(() => localStorage.getItem("ria.chat.draft.gone"))).toBeNull();
+    expect(await page.evaluate(() => JSON.parse(localStorage.getItem("ria.chat.draft.:new")!).text)).toBe("Edited while verifying");
+  } finally { release(); }
+  await expect(page.getByRole("heading", { name: valid.title, exact: true })).toBeVisible();
+  await expect(composer).toHaveValue("Edited while verifying");
+  expect(await page.evaluate(() => localStorage.getItem("ria.chat.draft.:new"))).toBeNull();
+  expect(await page.evaluate(() => JSON.parse(localStorage.getItem("ria.chat.draft.valid")!).text)).toBe("Edited while verifying");
+});
+
+test("new-chat drafts remain individually recoverable when a saved conversation opens with its own text", async ({ page }) => {
+  const first = { id: "existing", title: "Existing", lastMessageAt: "2026-09-28T00:00:00Z", messageCount: 0 };
+  const second = { ...first, id: "target", title: "Target" };
+  await page.addInitScript(() => {
+    if (localStorage.getItem("seeded")) return;
+    localStorage.setItem("seeded", "1");
+    localStorage.setItem("chat:last-active-id", "existing");
+    for (const [id, text] of [["existing", "Keep my work"], [":new", "Earlier draft"]]) {
+      localStorage.setItem("ria.chat.draft." + id, JSON.stringify({ text, attachments: [], updatedAt: Date.now() }));
+    }
+    localStorage.setItem("ria.chat.queue", JSON.stringify({ draft: [
+      { id: "one", held: "failed", text: "Imported first", attachments: [] },
+      { id: "two", held: "failed", text: "Imported second", attachments: [] },
+    ] }));
+  });
+  let submissions = 0;
+  await page.route("**/api/chat", route => { submissions++; return route.abort(); });
+  await page.route("**/api/models", route => route.fulfill({ json: modelSettings }));
+  await page.route("**/api/conversations", route => route.fulfill({ json: { data: [first, second] } }));
+  await page.route("**/api/conversations/*/messages", route => route.fulfill({ json: { data: [] } }));
+  await page.route("**/api/tasks**", route => route.fulfill({ json: { data: [] } }));
+  await page.route("**/api/tools?*", route => route.fulfill({ json: { data: [] } }));
+  const composer = page.locator("textarea[data-chat-draft]");
+  const restore = page.getByRole("button", { name: "恢复草稿到当前会话" });
+  await page.goto("/chat");
+  await expect(composer).toHaveValue("Keep my work");
+  await expect(restore).toBeDisabled();
+  await openRecentConversations(page);
+  await page.getByRole("button", { name: /^Target/ }).click();
+  await expect(restore).toBeEnabled();
+  await expect(composer).toHaveValue("");
+  await restore.click();
+  await expect(composer).toHaveValue("Earlier draft");
+  await expect(restore).toBeDisabled();
+  await page.reload();
+  await expect(composer).toHaveValue("Earlier draft");
+  for (const expected of ["Imported first", "Imported second"]) {
+    await composer.fill("");
+    await restore.click();
+    await expect(composer).toHaveValue(expected);
+    await page.reload();
+    await expect(composer).toHaveValue(expected);
+  }
+  await expect(restore).toHaveCount(0);
+  expect(await page.evaluate(() => JSON.parse(localStorage.getItem("ria.chat.draft.existing")!).text)).toBe("Keep my work");
+  expect(await page.evaluate(() => localStorage.getItem("ria.chat.draft.:new"))).toBeNull();
+  expect(await page.evaluate(() => JSON.parse(localStorage.getItem("ria.chat.queue") ?? "{}").draft)).toBeUndefined();
+  expect(submissions).toBe(0);
+});
+
 test("an unsent draft survives switching conversations and a reload, and is cleared by a sent message", async ({ page }) => {
   const modelSettings2 = modelsRouteFixture([fixtureLibraryItem("anthropic/claude-opus-4.6", ["chat"])], { chat: "anthropic/claude-opus-4.6" });
   const first = { id: "draft-one", title: "First", lastMessageAt: "2026-09-28T00:00:00Z", messageCount: 0 };
@@ -247,6 +437,9 @@ test("a streaming answer does not drag the view away from history, and offers a 
     role: "assistant" as const,
     content: `第 ${index + 1} 条较长的历史回答，用来把消息列表撑到需要滚动的长度。`.repeat(4),
   }));
+  const history: Array<{ id: string; clientMessageId: string | null; role: "user" | "assistant"; content: string; status: "success" }> = filler.map((item, index) => ({
+    id: `m${index}`, clientMessageId: null, role: item.role, content: item.content, status: "success",
+  }));
   const chat = { id: "scroll-conversation", title: "Scrolling", lastMessageAt: "2026-09-28T00:00:00Z", messageCount: filler.length };
   await page.route("**/api/models", (route) => route.fulfill({ json: modelSettings3 }));
   await page.route("**/api/conversations", (route) =>
@@ -254,7 +447,7 @@ test("a streaming answer does not drag the view away from history, and offers a 
       ? route.fulfill({ status: 201, json: { data: chat } })
       : route.fulfill({ json: { data: [chat] } }));
   await page.route("**/api/conversations/*/messages", (route) =>
-    route.fulfill({ json: { data: filler.map((item, index) => ({ id: `m${index}`, clientMessageId: null, role: item.role, content: item.content, status: "success" })) } }));
+    route.fulfill({ json: { data: history } }));
   await page.route("**/api/tasks**", (route) => route.fulfill({ json: { data: [] } }));
   await page.route("**/api/tools?*", (route) => route.fulfill({ json: { data: [] } }));
 
@@ -264,7 +457,11 @@ test("a streaming answer does not drag the view away from history, and offers a 
   const gate = new Promise<void>((resolve) => { release = resolve; });
   await page.route("**/api/chat", async (route) => {
     await gate;
+    const id = route.request().postDataJSON().messages.at(-1).id;
+    history.push({ id, clientMessageId: id, role: "user", content: "接着问", status: "success" },
+      { id: "last", clientMessageId: "last", role: "assistant", content: "最新的一条回答", status: "success" });
     await route.fulfill({ contentType: "text/event-stream", headers: { "x-vercel-ai-ui-message-stream": "v1" }, body: [
+      { type: "data-submission-saved", data: id, transient: true },
       { type: "start", messageId: "last" },
       { type: "text-start", id: "text" },
       { type: "text-delta", id: "text", delta: "最新的一条回答" },

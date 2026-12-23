@@ -1,10 +1,11 @@
+import { estimateAdmissionInput } from "./context-budget";
 import { randomUUID } from "node:crypto";
 import { db } from "@/db";
 import { ApiError } from "@/lib/server/api-error";
 import { dataRequestContext } from "@/lib/server/data-operations";
 import { getModelPreferences } from "@/lib/models/preferences";
 import { modelRefKey, defaultModelPreferences, upgradeModelPreferences, type LibraryMode, type ModelRef } from "@/lib/models/preferences-schema";
-import { modelCallSource, type CallSource } from "./call-context";
+import { currentUsageStage, modelCallSource, type CallSource } from "./call-context";
 import { holdForAttempt, slotForCall } from "./call-slots";
 
 import { t } from "@/lib/locale";
@@ -13,13 +14,12 @@ export function budgetDay(now: Date, timeZone: string) {
   const part = (name: string) => parts.find(value => value.type === name)!.value;
   return `${part("year")}-${part("month")}-${part("day")}:${timeZone}`;
 }
-export function estimatedCallCost(prompt: unknown, maxOutputTokens: number | undefined, rate: Awaited<ReturnType<typeof getModelPreferences>>["rates"][string] | undefined): number | null {
+export function estimatedCallCost(prompt: unknown, maxOutputTokens: number | undefined, rate: Awaited<ReturnType<typeof getModelPreferences>>["rates"][string] | undefined, tools?: readonly unknown[]): number | null {
   if (!rate || rate.inputPerMillion == null || rate.outputPerMillion == null || maxOutputTokens == null) return null;
-  // UTF-8 bytes are an application estimate, not a provider tokenizer or bill.
-  const input = Buffer.byteLength(JSON.stringify(prompt) ?? "", "utf8");
+  const input = estimateAdmissionInput(prompt, tools);
   return (input * Math.max(rate.inputPerMillion, rate.cacheReadPerMillion ?? 0, rate.cacheWritePerMillion ?? 0) + maxOutputTokens * rate.outputPerMillion) / 1_000_000;
 }
-export async function beginModelAttempt(input: { mode: LibraryMode; ref: ModelRef; prompt?: unknown; maxOutputTokens?: number; fallback?: boolean; source?: CallSource; background?: boolean; signal?: AbortSignal }) {
+export async function beginModelAttempt(input: { mode: LibraryMode; ref: ModelRef; prompt?: unknown; tools?: readonly unknown[]; maxOutputTokens?: number; fallback?: boolean; source?: CallSource; background?: boolean; signal?: AbortSignal }) {
   input.signal?.throwIfAborted();
   const source = input.source ?? modelCallSource();
   const background = input.background === true || source === "scheduled";
@@ -37,7 +37,7 @@ export async function beginModelAttempt(input: { mode: LibraryMode; ref: ModelRe
   }
 }
 
-async function admit(input: { mode: LibraryMode; ref: ModelRef; prompt?: unknown; maxOutputTokens?: number; fallback?: boolean; signal?: AbortSignal }, source: CallSource, background: boolean) {
+async function admit(input: { mode: LibraryMode; ref: ModelRef; prompt?: unknown; tools?: readonly unknown[]; maxOutputTokens?: number; fallback?: boolean; signal?: AbortSignal }, source: CallSource, background: boolean) {
   const now = new Date(), id = randomUUID();
   return db.$transaction(async tx => {
     // Acquire SQLite's writer before reading counters, so concurrent admissions
@@ -50,7 +50,7 @@ async function admit(input: { mode: LibraryMode; ref: ModelRef; prompt?: unknown
     const limits = preferences.callLimits;
     const rate = preferences.rates[modelRefKey(input.ref)];
     const isMedia = input.mode === "image" || input.mode === "video";
-    const estimate = isMedia ? rate?.perRequest ?? null : estimatedCallCost(input.prompt, input.maxOutputTokens, rate);
+    const estimate = isMedia ? rate?.perRequest ?? null : estimatedCallCost(input.prompt, input.maxOutputTokens, rate, input.tools);
     if (background) {
       if ((limits.backgroundMaxEstimatedUsd !== null || limits.backgroundDailyEstimatedUsd !== null) && estimate === null) {
         throw new ApiError({ code: "BACKGROUND_LIMIT", message: t(isMedia ? "errors.backgroundCostLimitsConfigureMediaRate" : "errors.backgroundCostLimitsAreEnabledConfigureModelInput") });
@@ -71,7 +71,14 @@ async function admit(input: { mode: LibraryMode; ref: ModelRef; prompt?: unknown
       await tx.modelCallDay.update({ where: { day }, data: { estimatedUsd: { increment: estimate ?? 0 } } });
     }
     input.signal?.throwIfAborted();
-    await tx.modelRequest.create({ data: { id, requestId: dataRequestContext()?.requestId ?? randomUUID(), source, mode: input.mode, modelId: input.ref.modelId, modelProvider: input.ref.providerId,
+    const stage = currentUsageStage();
+    if (stage) await tx.turnUsage.upsert({
+      where: { id: stage.id },
+      create: { id: stage.id, chatId: stage.chatId, calls: 1 },
+      update: { calls: { increment: 1 } },
+    });
+    input.signal?.throwIfAborted();
+    await tx.modelRequest.create({ data: { id, usageId: stage?.id, requestId: dataRequestContext()?.requestId ?? randomUUID(), source, mode: input.mode, modelId: input.ref.modelId, modelProvider: input.ref.providerId,
       status: "pending", durationMs: 0, costSource: "unknown", estimatedUsd: estimate, fallback: input.fallback ?? false, createdAt: now } });
     await tx.modelCallDay.deleteMany({ where: { day: { lt: new Date(now.getTime() - 90 * 86_400_000).toISOString().slice(0, 10) } } });
     return { id, rate };

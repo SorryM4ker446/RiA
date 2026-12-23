@@ -32,8 +32,8 @@ test("old sub-agent reports survive the upgrade without acquiring a scope or a p
     assert.deepEqual(runDesktopMigrations(options).applied, []);
     const current = new DatabaseSync(databaseFile);
     try {
-      assert.deepEqual({ ...current.prepare("SELECT report, delivered, scopeHash, previousId FROM subagent_runs WHERE id='sa_01'").get() },
-        { report: "Reviewed", delivered: 1, scopeHash: null, previousId: null });
+      assert.deepEqual({ ...current.prepare("SELECT report, delivered, scopeHash, previousId, scheduled FROM subagent_runs WHERE id='sa_01'").get() },
+        { report: "Reviewed", delivered: 1, scopeHash: null, previousId: null, scheduled: null });
       assert.deepEqual(current.prepare("PRAGMA foreign_key_check").all(), []);
     } finally { current.close(); }
   } finally {

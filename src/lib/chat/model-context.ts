@@ -1,4 +1,6 @@
 import { buildChatContext, withSteps } from "@/lib/chat/context";
+import { historyPart } from "./history-validation";
+import { historicalToolText } from "./tool-history";
 import { decodePersistedAssistantToolMessage } from "@/lib/ai/ui-message";
 import { withoutReasoningReplay } from "@/lib/models/reasoning-replay";
 import { terminalInputSchema } from "@/lib/terminal/schema";
@@ -21,7 +23,7 @@ import { modelRefKey } from "@/lib/models/preferences-schema";
 import { COMPACTED_TAIL, contextBudget } from "@/lib/models/context-budget";
 import { db } from "@/db";
 import { conversationCalibration } from "@/lib/models/context-calibration";
-import { readSummaryState } from "./compaction-state";
+import { readSummaryState, writtenBatchFiles } from "./compaction-state";
 import { REQUEST_CONTEXT_HEADER } from "./context-report";
 import { readMemoryDocument, withoutWithheldMemory } from "@/lib/memory/document";
 import { mapStoredMessagesToUI } from "@/features/chat/page-utils";
@@ -29,6 +31,7 @@ import { t } from "@/lib/locale";
 import { assetIdFromUrl, decodeMediaMessage, IMAGE_MESSAGE_PREFIX } from "@/lib/media/message-codec";
 import { generatedImageForModel, generateImageModelFields } from "@/tools/definitions/generate-image";
 import type { ProjectInstructionFile } from "@/lib/local-files/project-instructions";
+import type { Prisma } from "@prisma/client";
 /**
  * A model that cannot see images gets a line where each one was, with its media
  * id: it cannot look at the picture, but it can still hand it to a tool that
@@ -97,7 +100,7 @@ const fromOn = (row: StoredPosition) => ({ OR: [{ createdAt: { gt: row.createdAt
  * the new message too, so the model answers the conversation as it is rather
  * than as the page last saw it.
  */
-async function storedConversation(chatId: string | undefined, messages: UIMessage[], options: { fillNewer: boolean; approvalResume: boolean }): Promise<{ messages: UIMessage[]; anchor: string[] }> {
+async function storedConversation(chatId: string | undefined, messages: UIMessage[], options: { fillNewer: boolean; approvalResume: boolean; recovered: ReadonlySet<string>; regenerationFrom?: StoredPosition }): Promise<{ messages: UIMessage[]; anchor: string[] }> {
   const restore = (message: UIMessage, content?: string) => {
     if (message.role !== "assistant") return message;
     // UI history carries decisions and display text. Only stored data can supply native replay blocks.
@@ -109,7 +112,7 @@ async function storedConversation(chatId: string | undefined, messages: UIMessag
     return withSteps({ ...message, parts }, steps);
   };
   if (!chatId) return { messages: messages.map(message => restore(message)), anchor: [] };
-  const covered = await coveredMessage(chatId);
+  const covered = options.regenerationFrom ? null : await coveredMessage(chatId);
   const anchor = idsOf(covered);
   const select = { id: true, clientMessageId: true, role: true, content: true, createdAt: true } as const;
   const sent = new Set(messages.map(message => message.id));
@@ -118,7 +121,7 @@ async function storedConversation(chatId: string | undefined, messages: UIMessag
     ? await db.message.findMany({ where: { chatId, OR: [{ id: { in: sentIds } }, { clientMessageId: { in: sentIds } }] }, orderBy: [{ createdAt: "asc" }, { id: "asc" }], select })
     : [];
   const first = messages[0];
-  const firstStored = first ? storedSent.find(row => row.id === first.id || row.clientMessageId === first.id) ?? null : null;
+  const firstStored = options.regenerationFrom ?? (first ? storedSent.find(row => row.id === first.id || row.clientMessageId === first.id) ?? null : null);
   const older = firstStored ? await db.message.findMany({
     where: { chatId, AND: [before(firstStored), ...(covered ? [fromOn(covered)] : [])] },
     orderBy: [{ createdAt: "asc" }, { id: "asc" }], select,
@@ -138,12 +141,22 @@ async function storedConversation(chatId: string | undefined, messages: UIMessag
     storedAssistant.set(row.id, row.content);
     if (row.clientMessageId) storedAssistant.set(row.clientMessageId, row.content);
   }
-  const fromStore = (message: UIMessage) => restore(message, storedAssistant.get(message.id));
+  const fromStore = (message: UIMessage) => {
+    const restored = restore(message, storedAssistant.get(message.id));
+    if (restored.role !== "assistant") return restored;
+    return { ...restored, parts: restored.parts.map(part => historyPart(part)) as UIMessage["parts"] };
+  };
   const approvalRow = options.approvalResume && latest ? storedSent.find(row => row.role === "assistant" && (row.id === latest.id || row.clientMessageId === latest.id)) : undefined;
   const restored = messages.map(message => {
-    if (!approvalRow || message !== latest) return fromStore(message);
+    if (!approvalRow || message !== latest) {
+      if (options.recovered.has(message.id)) {
+        const row = storedSent.find(row => row.role === "assistant" && (row.id === message.id || row.clientMessageId === message.id));
+        if (row) return fromStore({ ...mapStoredMessagesToUI([row]).uiMessages[0], id: message.id });
+      }
+      return restore(message, storedAssistant.get(message.id));
+    }
     const [storedReply] = mapStoredMessagesToUI([approvalRow]).uiMessages;
-    if (!storedReply) return fromStore(message);
+    if (!storedReply) return restore(message);
     const decisions = message.parts.filter(part => "toolCallId" in part && "state" in part && part.state === "approval-responded");
     const parts = storedReply.parts.map(part => {
       if (!("toolCallId" in part)) return part;
@@ -225,17 +238,29 @@ export async function conversationWindow(model: ChatRequest["model"], modelRef: 
  * The files the model has seen in this conversation and the hash of what it saw, oldest
  * first: those behind the summary, then the calls still in the conversation in order.
  */
-export function filesSeen(state: { files: { grantId: string; path: string; hash?: string }[] } | undefined, messages: UIMessage[], grantId: string) {
+export function filesSeen(state: { files: { grantId: string; path: string; hash?: string }[]; calls?: string[] } | undefined, messages: UIMessage[], grantId: string) {
   const seen = new Map<string, string>();
+  const covered = new Set(state?.calls);
   const note = (path: unknown, hash: unknown) => {
     if (typeof path !== "string" || typeof hash !== "string") return;
     seen.delete(path); seen.set(path, hash);
   };
   for (const file of state?.files ?? []) if (file.grantId === grantId) note(file.path, file.hash);
   for (const message of messages) for (const part of message.parts) {
+    // Calls folded within a turn can still be in its saved reply. Replaying them
+    // here would replace the newer file versions restored under the summary.
+    if ("toolCallId" in part && covered.delete(part.toolCallId)) continue;
+    if (part.type === "tool-editProjectFiles" && part.state === "output-available") {
+      for (const file of writtenBatchFiles(part.input, part.output)) {
+        if (file.grantId !== grantId) continue;
+        // A legacy write without a hash still invalidates the earlier read.
+        if (file.hash) note(file.path, file.hash);
+        else seen.delete(file.path);
+      }
+    }
     if (part.type !== "tool-readProjectFile" && part.type !== "tool-editProjectFile") continue;
-    const { input, output } = part as { input?: { grantId?: unknown; path?: unknown }; output?: { hash?: unknown } };
-    if (input?.grantId === grantId) note(input.path, output?.hash);
+    const { input, output } = part as { input?: { grantId?: unknown; path?: unknown }; output?: { path?: unknown; hash?: unknown } };
+    if (input?.grantId === grantId) note(output?.path ?? input.path, output?.hash);
   }
   return seen;
 }
@@ -278,10 +303,12 @@ async function sentRequestContexts(chatId: string, ephemeral: boolean | undefine
  * prompt cache matches a prefix exactly: without this, everything after the previous
  * user message would miss it on every turn. Only a failure to reuse it is at stake.
  */
-export async function keepRequestContext(chatId: string, messageId: string | undefined, texts: string[]) {
+export async function keepRequestContext(chatId: string, messageId: string | undefined, texts: string[], transaction?: Prisma.TransactionClient) {
   if (!messageId) return;
   const kept = texts.join("").length <= MAX_KEPT_REQUEST_CONTEXT ? JSON.stringify(texts) : null;
-  await db.message.updateMany({ where: { chatId, OR: [{ id: messageId }, { clientMessageId: messageId }] }, data: { requestContext: kept } }).catch(() => console.error("chat.request-context.save.failed"));
+  const write = (transaction ?? db).message.updateMany({ where: { chatId, OR: [{ id: messageId }, { clientMessageId: messageId }] }, data: { requestContext: kept } });
+  if (transaction) await write;
+  else await write.catch(() => console.error("chat.request-context.save.failed"));
 }
 
 // Only the server-generated block for the resumed turn can change. Earlier
@@ -299,15 +326,23 @@ function refreshWorkspace(texts: string[], workspace: string) {
 export async function prepareModelContext(input: ChatRequest, signal?: AbortSignal, projectInstructions?: ProjectInstructionFile,
   currentWorkspaceText?: () => Promise<string>) {
   const { model } = input;
-  const stored = await storedConversation(input.requestedChatId, input.messages, {
-    fillNewer: input.body.trigger !== "regenerate-message" && !input.isApprovalResume, approvalResume: input.isApprovalResume,
+  // The app may have missed a replacement or deletion in another window.
+  // The app supplies only a new question or the decision on a saved reply.
+  // Regeneration already resolved the stored question in resolveChatRequest.
+  // Keep explicit history for integrations that supply it.
+  const newUserTurn = input.body.trigger !== "regenerate-message" && !input.isApprovalResume;
+  const history = input.body.storedHistory && input.requestedChatId ? input.messages.slice(-1) : input.messages;
+  const stored = await storedConversation(input.requestedChatId, history, {
+    recovered: input.recovered,
+    fillNewer: newUserTurn, approvalResume: input.isApprovalResume,
+    regenerationFrom: input.regenerationSnapshot?.from,
   });
   const { anchor } = stored;
   const messages = await withGeneratedImageIds(input.requestedChatId, stored.messages);
   const effectiveMessages = model?.supportsImageInput
     ? messages
     : stripFilePartsForTextOnlyModel(messages);
-  const summary = input.requestedChatId ? await storedSummary(input.requestedChatId) : null;
+  const summary = input.requestedChatId && !input.regenerationSnapshot ? await storedSummary(input.requestedChatId) : null;
   const requestContexts = !input.body.chatOnly && input.requestedChatId ? await sentRequestContexts(input.requestedChatId, input.conversationPolicy?.ephemeral) : undefined;
   const approvalMessage = input.isApprovalResume ? stored.messages.at(-1) : undefined;
   if (requestContexts && currentWorkspaceText && approvalMessage?.parts.some(part =>
@@ -315,7 +350,16 @@ export async function prepareModelContext(input: ChatRequest, signal?: AbortSign
     const user = effectiveMessages.filter(message => message.role === "user").at(-1);
     if (user) requestContexts.set(user.id, refreshWorkspace(requestContexts.get(user.id) ?? [], await currentWorkspaceText()));
   }
-  const context = buildChatContext(effectiveMessages, {
+  // Keep the full stored reply for persistence. Unfinished calls have no
+  // result to pair with, even when another call is waiting for a decision.
+  const replay = approvalMessage ? effectiveMessages.map((message, i) => i !== effectiveMessages.length - 1 ? message
+    : { ...message, parts: message.parts.map(part => {
+      if ("state" in part && (part.state === "input-available" || part.state === "input-streaming")) {
+        return { type: "text", text: historicalToolText(part) };
+      }
+      return historyPart(part, true);
+    }) as UIMessage["parts"] }) : effectiveMessages;
+  const context = buildChatContext(replay, {
     ...await conversationWindow(model, input.modelRef, messages),
     maxMessages: effectiveMessages.length,
     projectInstructions,
@@ -335,7 +379,8 @@ export async function prepareModelContext(input: ChatRequest, signal?: AbortSign
     },
   });
 
-  return { context, modelMessages, historyAttachments, approvalMessage };
+  // Preserve the same branch before adding references, request notes or excerpts.
+  return { context, modelMessages, historyAttachments, historyMessages: stored.messages };
 }
 /**
  * The user's stated preferences, rendered as instructions.

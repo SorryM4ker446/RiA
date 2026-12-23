@@ -8,7 +8,8 @@ export function ProjectChangeResult({ output }: { output: unknown }) {
   if (!items?.length) return null;
   return <section className="flex min-w-0 flex-col gap-1 text-xs" aria-label={t("chat.projectChanges.items")}>
     <ul className="flex min-w-0 flex-col gap-1">
-      {items.map(item => <li key={item.path} className="flex min-w-0 flex-wrap gap-x-2 gap-y-1">
+      {items.map((item, index) => <li key={index} className="flex min-w-0 flex-wrap gap-x-2 gap-y-1">
+        {item.action ? <span>{t(`chat.projectChanges.${item.action}`)}</span> : null}
         <span className="break-all font-medium">{item.path}</span>
         <span className={item.outcome === "needs-check" ? "text-warning" : "text-muted-foreground"}>{t(`chat.projectChanges.${item.outcome}`)}</span>
         {item.detail ? <p className="basis-full break-words text-muted-foreground">{item.detail}</p> : null}

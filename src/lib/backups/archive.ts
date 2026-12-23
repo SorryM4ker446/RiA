@@ -92,7 +92,7 @@ export async function createAccountBackup(prune = true) {
     // revision only tells the search index what to reload and is not workspace content.
     db.knowledgeDocument.findMany({ omit: { vectorRevision: true, pages: true }, include: { _count: { select: { chunks: true } } }, orderBy: { id: "asc" } }),
     db.mediaAsset.findMany({ where: { deletedAt: null }, include: { references: true, inputs: true } }),
-    getModelPreferences(), db.modelRequest.findMany({ orderBy: [{ createdAt: "desc" }, { id: "desc" }], take: 5000 }),
+    getModelPreferences(), db.modelRequest.findMany({ omit: { usageId: true }, orderBy: [{ createdAt: "desc" }, { id: "desc" }], take: 5000 }),
     db.workspaceEvent.findMany({ orderBy: [{ occurredAt: "asc" }, { id: "asc" }] }),
     db.workspaceActivityState.findUnique({ where: { id: "local" } }),
     db.workspaceReview.findMany({ orderBy: [{ createdAt: "desc" }, { id: "desc" }] }),

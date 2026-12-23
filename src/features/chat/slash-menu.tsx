@@ -59,9 +59,19 @@ function highlighted(text: string, query: string): ReactNode {
   return <>{text.slice(0, at)}<mark className="slash-item-match">{text.slice(at, at + wanted.length)}</mark>{text.slice(at + wanted.length)}</>;
 }
 
-const MAX_LIST_HEIGHT = 272;
+// Track the item rather than its index when asynchronous results change order.
+export function useMenuSelection(word: string | null, items: SlashItem[]) {
+  const [selection, setSelection] = useState<{ word: string; key: string } | null>(null);
+  const index = selection && selection.word === word ? items.findIndex(item => item.key === selection.key) : -1;
+  if (selection && index < 0) setSelection(null);
+  const activeIndex = items.length ? Math.max(0, index) : -1;
+  function setActiveIndex(next: number) {
+    if (word && items[next]) setSelection({ word, key: items[next].key });
+  }
+  return { activeIndex, setActiveIndex };
+}
 
-export function SlashMenu({ open, notice: liveNotice, items: liveItems, activeIndex, query: liveQuery, listId, anchor, onActivate, onSelect, onDismiss }: {
+type MenuProps = {
   open: boolean;
   /** Why some of what is usually here is not. */
   notice?: string;
@@ -69,84 +79,95 @@ export function SlashMenu({ open, notice: liveNotice, items: liveItems, activeIn
   activeIndex: number;
   query: string;
   listId: string;
+  listLabel: string;
   anchor: ReactNode;
   onActivate: (index: number) => void;
   onSelect: (item: SlashItem) => void;
   onDismiss: () => void;
-}) {
+};
+
+export function SlashMenu({ open, notice: liveNotice, items: liveItems, activeIndex, query: liveQuery, listId, listLabel, anchor, onActivate, onSelect, onDismiss }: MenuProps) {
   // Closing clears the list, and the panel is still fading out then. It keeps what
   // it showed, or it would collapse to a bright sliver above the composer.
   const [shown, setShown] = useState({ items: liveItems, query: liveQuery, notice: liveNotice });
   if (open && (shown.items !== liveItems || shown.query !== liveQuery || shown.notice !== liveNotice)) setShown({ items: liveItems, query: liveQuery, notice: liveNotice });
   const { items, query, notice } = open ? { items: liveItems, query: liveQuery, notice: liveNotice } : shown;
-  const listRef = useRef<HTMLDivElement>(null);
-  const contentRef = useRef<HTMLDivElement>(null);
-  const markerRef = useRef<HTMLDivElement>(null);
-  // Follows the content rather than jumping when a filter changes how much there is.
-  useLayoutEffect(() => {
-    const content = contentRef.current;
-    if (!open || !content) return;
-    const measure = () => { if (listRef.current) listRef.current.style.height = `${Math.min(content.offsetHeight, MAX_LIST_HEIGHT)}px`; };
-    measure();
-    const observer = new ResizeObserver(measure);
-    observer.observe(content);
-    return () => observer.disconnect();
-  }, [open]);
-  // One marker glides between rows, so moving through the list reads as one motion.
-  useLayoutEffect(() => {
-    const list = listRef.current, marker = markerRef.current;
-    const row = list?.querySelector<HTMLElement>(`[data-slash-index="${activeIndex}"]`);
-    if (!list || !marker) return;
-    marker.style.opacity = row ? "1" : "0";
-    if (!row) return;
-    marker.style.transform = `translateY(${row.offsetTop}px)`;
-    marker.style.height = `${row.offsetHeight}px`;
-    if (row.offsetTop < list.scrollTop) list.scrollTop = Math.max(0, row.offsetTop - 28);
-    else if (row.offsetTop + row.offsetHeight > list.scrollTop + list.clientHeight) list.scrollTop = row.offsetTop + row.offsetHeight - list.clientHeight + 6;
-  }, [activeIndex, items, open]);
-
   return <PopoverPrimitive.Root open={open} modal={false}>
     <PopoverPrimitive.Anchor asChild>{anchor}</PopoverPrimitive.Anchor>
     <PopoverPrimitive.Portal>
       <PopoverPrimitive.Content
         className="slash-menu"
+        inert={!open}
         side="top" align="start" sideOffset={8} collisionPadding={8}
         onOpenAutoFocus={event => event.preventDefault()}
         onCloseAutoFocus={event => event.preventDefault()}
         onEscapeKeyDown={event => event.preventDefault()}
         onInteractOutside={event => { if (!(event.target as Element | null)?.closest?.(".composer-input")) onDismiss(); else event.preventDefault(); }}
       >
-        <div ref={listRef} id={listId} role="listbox" aria-label={t(items[0]?.group === "workspace" ? "chat.slash.group.workspace" : "chat.slash.label")} className="slash-menu-list">
-          <div ref={contentRef} className="slash-menu-content">
-            <div ref={markerRef} aria-hidden="true" className="slash-menu-marker" />
-            {notice ? <p role="status" className="slash-menu-notice">{notice}</p> : null}
-            {items.map((item, index) => {
-              const heading = item.group !== items[index - 1]?.group ? t(`chat.slash.group.${item.group}`) : null;
-              const Icon = item.icon;
-              return <div key={`${item.group}:${item.key}`} role="presentation">
-                {heading ? <div role="presentation" className="slash-menu-heading">{heading}</div> : null}
-                <div
-                  id={`${listId}-${index}`}
-                  role="option"
-                  aria-selected={index === activeIndex}
-                  aria-disabled={item.blocked ? true : undefined}
-                  data-slash-index={index}
-                  className={cn("slash-item", index === activeIndex && "slash-item-active")}
-                  onMouseMove={() => { if (index !== activeIndex) onActivate(index); }}
-                  // The caret stays in the message box the whole time the menu is open.
-                  onMouseDown={event => event.preventDefault()}
-                  onClick={() => onSelect(item)}
-                >
-                  <Icon aria-hidden={true} className="slash-item-icon" />
-                  <span className="slash-item-label">{highlighted(item.label, query)}</span>
-                  <span className="slash-item-description">{item.blocked ?? item.description}</span>
-                  {item.chosen ? <Check aria-label={t("chat.slash.chosen")} className="slash-item-check" /> : item.meta ? <span className="slash-item-meta">{item.meta}</span> : null}
-                </div>
-              </div>;
-            })}
-          </div>
-        </div>
+        <MenuList items={items} query={query} notice={notice} listId={listId} listLabel={listLabel}
+          activeIndex={activeIndex} onActivate={onActivate} onSelect={onSelect} />
       </PopoverPrimitive.Content>
     </PopoverPrimitive.Portal>
   </PopoverPrimitive.Root>;
+}
+
+// Mount the observers with the portal's actual DOM, including on the first open.
+function MenuList({ items, query, notice, listId, listLabel, activeIndex, onActivate, onSelect }: Omit<MenuProps, "open" | "anchor" | "onDismiss">) {
+  const listRef = useRef<HTMLDivElement>(null);
+  const contentRef = useRef<HTMLDivElement>(null);
+  const markerRef = useRef<HTMLDivElement>(null);
+  useLayoutEffect(() => {
+    const list = listRef.current!, content = contentRef.current!, marker = markerRef.current!;
+    const row = content.querySelector<HTMLElement>('[aria-selected="true"]');
+    const measure = () => {
+      // CSS caps the animated height at the available space on the chosen side.
+      list.style.height = content.offsetHeight + "px";
+      marker.hidden = !row;
+      if (!row) return;
+      const top = row.offsetTop, height = row.offsetHeight;
+      marker.style.transform = "translateY(" + top + "px)";
+      marker.style.height = height + "px";
+      if (activeIndex === 0) list.scrollTop = Math.max(0, top + height - list.clientHeight);
+      else if (top < list.scrollTop) list.scrollTop = Math.max(0, top - Math.min(28, Math.max(0, list.clientHeight - height)));
+      else if (top + height > list.scrollTop + list.clientHeight) list.scrollTop = top + height - list.clientHeight;
+    };
+    measure();
+    const observer = new ResizeObserver(measure);
+    observer.observe(content);
+    observer.observe(list);
+    return () => observer.disconnect();
+  }, [activeIndex, items, notice]);
+
+  return (
+    <div ref={listRef} id={listId} role="listbox" aria-label={listLabel} className="slash-menu-list">
+      <div ref={contentRef} className="slash-menu-content">
+        <div ref={markerRef} aria-hidden="true" className="slash-menu-marker" />
+        {notice ? <p role="status" className="slash-menu-notice">{notice}</p> : null}
+        {items.map((item, index) => {
+          const heading = item.group !== items[index - 1]?.group ? t(`chat.slash.group.${item.group}`) : null;
+          const Icon = item.icon;
+          return <div key={`${item.group}:${item.key}`} role="presentation">
+            {heading ? <div role="presentation" className="slash-menu-heading">{heading}</div> : null}
+            <div
+              id={`${listId}-${index}`}
+              role="option"
+              aria-selected={index === activeIndex}
+              aria-disabled={item.blocked ? true : undefined}
+              data-slash-index={index}
+              className={cn("slash-item", index === activeIndex && "slash-item-active")}
+              onMouseMove={() => { if (index !== activeIndex) onActivate(index); }}
+              // The caret stays in the message box the whole time the menu is open.
+              onMouseDown={event => event.preventDefault()}
+              onClick={() => onSelect(item)}
+            >
+              <Icon aria-hidden={true} className="slash-item-icon" />
+              <span className="slash-item-label truncate">{highlighted(item.label, query)}</span>
+              {item.blocked || item.description ? <span className="slash-item-description truncate">{item.blocked ?? item.description}</span> : null}
+              {item.chosen ? <Check aria-label={t("chat.slash.chosen")} className="slash-item-check" /> : item.meta ? <span className="slash-item-meta truncate">{item.meta}</span> : null}
+            </div>
+          </div>;
+        })}
+      </div>
+    </div>
+  );
 }

@@ -1016,6 +1016,53 @@ body:has(.alert-dialog-content) :is(.dialog-overlay, .dialog-content)[data-state
 .message-reasoning-static { display: flex; flex-wrap: wrap; align-items: baseline; gap: 2px 8px; min-height: 22px; margin-bottom: 10px; font-size: 13px; color: hsl(var(--muted-foreground)); }
 .message-reasoning-note { font-size: 12px; color: hsl(var(--muted-foreground) / .75); }
 .reply-pending { min-height: 22px; font-size: 13px; line-height: 22px; animation: tool-bar-in var(--dur-base) var(--ease-out); }
+.tool-activity { display: grid; grid-template-rows: 1fr; min-width: 0; }
+.tool-activity > div { position: relative; min-height: 0; min-width: 0; overflow: hidden; }
+.tool-activity > div::before { content: ""; display: block; height: calc(var(--rows) * 24px + 6px); }
+.tool-activity :where(p, .tool-departing) {
+  display: flex; align-items: center; gap: 10px; position: absolute; inset: 0 0 auto; margin: 0;
+  padding-inline-start: 4px; translate: 0 calc(var(--index, 0) * 24px);
+  font-size: 13px; line-height: 24px; font-variant-numeric: tabular-nums; color: hsl(var(--muted-foreground));
+}
+.tool-activity :is(p, .tool-departing)::before {
+  content: ""; flex: none; width: 5px; height: 5px; border-radius: 50%;
+  background: currentColor; opacity: .62; scale: .62;
+}
+.tool-activity p[data-active] { color: hsl(var(--foreground) / .92); }
+.tool-activity p[data-active]::before { scale: 1; opacity: 1; box-shadow: 0 0 0 3px hsl(var(--foreground) / .08); }
+.tool-activity p[data-tone="warning"]::before { color: hsl(var(--warning)); opacity: 1; scale: 1; }
+.tool-activity p[data-tone="error"]::before { color: hsl(var(--destructive)); opacity: 1; scale: 1; }
+.tool-activity .tool-departing { visibility: hidden; }
+.tool-activity span { display: block; overflow: hidden; white-space: nowrap; text-overflow: ellipsis; }
+@media (prefers-reduced-motion: no-preference) {
+  .tool-activity > div::before { transition: height var(--dur-base) var(--ease-out); }
+  .tool-activity p { transition: translate var(--dur-base) var(--ease-out), color var(--dur-base) var(--ease-out), opacity var(--dur-fast) var(--ease-out); }
+  @starting-style {
+    .tool-activity p { opacity: 0; translate: 0 calc(var(--index) * 24px + 7px); }
+    .tool-activity > div::before { height: 0; }
+  }
+  .tool-activity p::before { transition: scale var(--dur-base) var(--ease-out), opacity var(--dur-base) var(--ease-out), box-shadow var(--dur-base) var(--ease-out); }
+  .tool-activity p[data-active]::before { animation: tool-pulse calc(var(--dur-slow) * 5) var(--ease-in-out) infinite; }
+  @media (forced-colors: none) {
+    .tool-activity p[data-active] > span {
+      color: transparent;
+      background: linear-gradient(100deg, hsl(var(--foreground) / .77) 34%, hsl(var(--foreground)) 50%, hsl(var(--foreground) / .77) 66%) 0 0 / 240% 100%;
+      background-clip: text;
+      animation: thinking-light calc(var(--dur-slow) * 8) var(--ease-linear) infinite;
+    }
+  }
+  .tool-activity .tool-departing { visibility: visible; animation: tool-line-out var(--dur-base) var(--ease-out) forwards; }
+  .tool-activity[data-closing] { animation: tool-activity-out var(--dur-base) var(--ease-in-out) forwards; }
+  /* Let the actual disclosure finish first, including a fold already in progress. */
+  .message-reasoning[data-folding="closing"] + .tool-activity[data-closing] { animation-play-state: paused; }
+}
+@keyframes tool-pulse { 50% { opacity: .52; } }
+@keyframes tool-line-out { to { translate: 0 -24px; opacity: 0; } }
+@keyframes tool-activity-out {
+  0% { opacity: 1; grid-template-rows: 1fr; }
+  65% { opacity: 0; }
+  100% { opacity: 0; grid-template-rows: 0fr; }
+}
 .reply-pending:not(article *) { width: 100%; max-width: 42rem; margin-inline: auto; padding: 12px 16px; }
 /* A soft light passing over the words while the model is at work. */
 .thinking-live { color: transparent; background: linear-gradient(100deg, hsl(var(--muted-foreground)) 35%, hsl(var(--foreground)) 50%, hsl(var(--muted-foreground)) 65%) 0 0 / 240% 100%; -webkit-background-clip: text; background-clip: text; animation: thinking-light calc(var(--dur-slow) * 6) var(--ease-in-out) infinite; }
@@ -1131,14 +1178,14 @@ article:focus-within .chat-assistant-actions .message-actions,
 .message-choices-document { color: hsl(var(--muted-foreground)); }
 @keyframes tool-bar-in { from { opacity: 0; transform: translateY(3px); } to { opacity: 1; transform: none; } }
 /* The slash menu grows out of the composer, and one marker glides between its rows. */
-.slash-menu { z-index: 50; width: var(--radix-popper-anchor-width); overflow: hidden; border-radius: 14px; background: hsl(var(--popover)); color: hsl(var(--popover-foreground)); box-shadow: 0 0 0 1px hsl(var(--foreground) / .07), 0 2px 6px hsl(var(--shadow) / .04), 0 16px 40px -16px hsl(var(--shadow) / .24); outline: none; transform-origin: var(--radix-popper-transform-origin); }
+.slash-menu { z-index: 50; width: min(30rem, var(--radix-popper-anchor-width), var(--radix-popover-content-available-width, 100vw)); overflow: hidden; border-radius: 14px; background: hsl(var(--popover)); color: hsl(var(--popover-foreground)); box-shadow: 0 0 0 1px hsl(var(--foreground) / .07), 0 2px 6px hsl(var(--shadow) / .04), 0 16px 40px -16px hsl(var(--shadow) / .24); outline: none; transform-origin: var(--radix-popper-transform-origin); }
 .dark .slash-menu { box-shadow: 0 0 0 1px hsl(var(--foreground) / .09), inset 0 1px 0 hsl(var(--foreground) / .04), 0 16px 40px -16px hsl(var(--shadow) / .8); }
 .slash-menu-notice { padding: 8px 12px; font-size: 12px; line-height: 18px; color: hsl(var(--muted-foreground)); }
 .slash-menu[data-state="open"] { animation: slash-menu-in var(--dur-base) var(--ease-out); }
 .slash-menu[data-state="closed"] { animation: slash-menu-out var(--dur-fast) var(--ease-in-out) forwards; }
 @keyframes slash-menu-in { from { opacity: 0; transform: translateY(6px) scale(.985); } to { opacity: 1; transform: none; } }
 @keyframes slash-menu-out { to { opacity: 0; transform: translateY(3px) scale(.99); } }
-.slash-menu-list { overflow-y: auto; overscroll-behavior: contain; scrollbar-width: thin; transition: height var(--dur-base) var(--ease-out); }
+.slash-menu-list { max-height: min(272px, var(--radix-popover-content-available-height, 50dvh)); overflow-y: auto; overscroll-behavior: contain; scrollbar-width: thin; transition: height var(--dur-base) var(--ease-out); }
 .slash-menu-content { position: relative; padding: 5px; }
 .slash-menu-marker { position: absolute; top: 0; left: 5px; right: 5px; border-radius: 9px; background: hsl(var(--accent)); pointer-events: none; transition: transform var(--dur-fast) var(--ease-out), height var(--dur-fast) var(--ease-out), opacity var(--dur-fast) var(--ease-out); }
 .slash-menu-heading { position: relative; padding: 8px 10px 3px; font-size: 12px; line-height: 16px; color: hsl(var(--muted-foreground)); }
@@ -1147,6 +1194,7 @@ article:focus-within .chat-assistant-actions .message-actions,
 .slash-item-icon { flex-shrink: 0; width: 14px; height: 14px; stroke-width: 1.75; color: hsl(var(--muted-foreground)); transition: color var(--dur-fast) var(--ease-out); }
 .slash-item-active .slash-item-icon { color: hsl(var(--foreground)); }
 .slash-item-label { flex-shrink: 0; max-width: 42%; overflow: hidden; font-weight: 500; text-overflow: ellipsis; white-space: nowrap; }
+.slash-item-label:last-child { flex: 1; min-width: 0; max-width: none; }
 .slash-item-match { background: none; color: inherit; font-weight: 700; }
 .slash-item-description { flex: 1; min-width: 0; padding-left: 3px; overflow: hidden; font-size: 12px; color: hsl(var(--muted-foreground)); text-overflow: ellipsis; white-space: nowrap; }
 .slash-item-meta { flex-shrink: 0; max-width: 24%; overflow: hidden; font-size: 12px; color: hsl(var(--muted-foreground) / .85); text-overflow: ellipsis; white-space: nowrap; }
@@ -1740,9 +1788,10 @@ article:focus-within .chat-assistant-actions .message-actions,
 
 /* A tooltip is a short note, not a panel: a small solid label in the theme's own colours, with a hairline
    and a shallow shadow instead of glass. The message preview is a real panel, and stays frosted above. */
+:where(.ui-tooltip-content:not(.message-nav-preview)) { max-width: min(22rem, calc(100vw - 24px)); overflow-wrap: anywhere; }
 .ui-tooltip-content:not(.message-nav-preview) { padding: 4px 8px; border: 0; border-radius: 6px; font-size: 12px; line-height: 1.4; color: hsl(var(--popover-foreground)); background: hsl(var(--popover)); box-shadow: 0 0 0 1px hsl(var(--border) / .7), 0 2px 8px -2px hsl(var(--shadow) / .14); }
 /* The app-wide tooltip: centred over (or under) what it describes, never catching the pointer. */
-.app-tooltip { position: fixed; z-index: 100; max-width: min(22rem, calc(100vw - 24px)); pointer-events: none; overflow-wrap: anywhere; animation: content-in var(--dur-fast) var(--ease-out); }
+.app-tooltip { position: fixed; z-index: 100; pointer-events: none; animation: content-in var(--dur-fast) var(--ease-out); }
 /* Leaving, it fades out quicker than it came. */
 .app-tooltip[data-state="closed"] { animation: content-out var(--dur-instant) var(--ease-in-out) forwards; }
 

@@ -17,7 +17,7 @@ export const LEGACY_PANEL_VISIBILITY_STORAGE_KEY = "private-ai.chat.panel-visibi
  * be written, the legacy value is still returned and the move is retried on
  * the next read.
  */
-export function readRenamedStorageItem(storage: Storage, key: string, legacyKey: string): string | null {
+export function readRenamedStorageItem(storage: Pick<Storage, "getItem" | "setItem" | "removeItem">, key: string, legacyKey: string): string | null {
   const current = storage.getItem(key);
   const legacy = storage.getItem(legacyKey);
   if (legacy === null) return current;

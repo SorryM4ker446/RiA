@@ -12,6 +12,102 @@ const test = base.extend<{ app: Awaited<ReturnType<typeof startStandaloneServer>
   },
 });
 
+for (const listStatus of [200, 503]) {
+  test(`the reply shows progress until the sub-agent has its own card (initial list HTTP ${listStatus})`, async ({ page, app }) => {
+    await openWorkspace(page, app.origin);
+    await configureOfflineModels(page, { chat: "anthropic/claude-opus-4.6" });
+    const chat = (await browserApi(page, "/api/conversations", "POST", { title: "子代理进度" })).body.data;
+    const listUrl = `${app.origin}/api/conversations/${chat.id}/subagents`;
+    const launch = {
+      id: "sa_preparation",
+      runId: "foreground-run",
+      toolCallId: "foreground-call",
+      title: "核对源文件",
+      background: false,
+      status: "running",
+      startedAt: new Date().toISOString(),
+      finishedAt: null,
+      currentStep: null,
+      toolCalls: 0,
+      report: null,
+      notRun: [],
+      error: null,
+    };
+    let releaseRead!: () => void;
+    const listReady = new Promise<void>(resolve => { releaseRead = resolve; });
+    await page.route(listUrl, async route => {
+      await listReady;
+      await route.fulfill({ status: listStatus, json: listStatus === 200 ? { data: [launch] } : {} });
+    });
+    type StreamWindow = Window & {
+      subagentStream: { ready: boolean; emit: (chunks: unknown[], finish?: boolean) => void };
+    };
+    await page.addInitScript(() => {
+      const originalFetch = window.fetch.bind(window);
+      const encoder = new TextEncoder();
+      let writer: ReadableStreamDefaultController<Uint8Array>;
+      const stream: StreamWindow["subagentStream"] = (window as unknown as StreamWindow).subagentStream = {
+        ready: false,
+        emit(chunks, finish = false) {
+          for (const chunk of chunks) writer.enqueue(encoder.encode(`data: ${JSON.stringify(chunk)}\n\n`));
+          if (finish) { writer.enqueue(encoder.encode("data: [DONE]\n\n")); writer.close(); }
+        },
+      };
+      window.fetch = async (input, init) => {
+        const url = input instanceof Request ? input.url : String(input);
+        if (new URL(url, location.href).pathname !== "/api/chat") return originalFetch(input, init);
+        const submission = JSON.parse(String(init?.body)).messages.at(-1);
+        return new Response(new ReadableStream<Uint8Array>({ start(controller) {
+          writer = controller;
+          stream.ready = true;
+          stream.emit([{ type: "data-submission-saved", data: submission.id, transient: true }]);
+        } }), { headers: { "content-type": "text/event-stream", "x-vercel-ai-ui-message-stream": "v1" } });
+      };
+    });
+    const emit = (chunks: unknown[], finish = false) => page.evaluate(([items, done]) =>
+      (window as unknown as StreamWindow).subagentStream.emit(items, done), [chunks, finish] as const);
+    const progress = page.locator('[data-message-id="foreground-answer"] .reply-pending');
+    const card = page.getByRole("group", { name: `子代理：${launch.title}`, exact: true });
+    try {
+      await page.goto(`${app.origin}/chat?conversationId=${chat.id}`);
+      await page.getByPlaceholder(/输入你的问题/).fill("请核对源文件");
+      await page.getByRole("button", { name: "发送", exact: true }).click();
+      await expect.poll(() => page.evaluate(() => (window as unknown as StreamWindow).subagentStream.ready)).toBe(true);
+      const listRequest = page.waitForRequest(listUrl);
+      await emit([
+        { type: "start", messageId: "foreground-answer", messageMetadata: { runId: launch.runId } },
+        { type: "start-step" },
+        { type: "tool-input-available", toolCallId: launch.toolCallId, toolName: "runSubagent", input: { title: launch.title, task: "核对源文件" } },
+      ]);
+      await listRequest;
+      await expect(progress).toBeVisible();
+      await expect(card).toHaveCount(0);
+
+      const listResponse = page.waitForResponse(listUrl);
+      releaseRead();
+      expect((await listResponse).status()).toBe(listStatus);
+      if (listStatus === 200) {
+        await expect(card).toHaveAttribute("data-status", "running");
+        await expect(progress).toHaveCount(0);
+      } else {
+        await expect(progress).toBeVisible();
+        await expect(card).toHaveCount(0);
+      }
+
+      await emit([{ type: "tool-output-available", toolCallId: launch.toolCallId, output: { id: launch.id, status: "done" } }]);
+      await expect(card).toHaveAttribute("data-status", "done");
+      await expect(progress).toHaveCount(0);
+      await emit([{ type: "finish-step" }, { type: "start-step" },
+        { type: "tool-input-available", toolCallId: "second-call", toolName: "runSubagent", input: { title: "核对测试", task: "核对测试" } }]);
+      await expect(card).toHaveAttribute("data-status", "done");
+      await expect(progress).toBeVisible();
+      await emit([{ type: "tool-output-available", toolCallId: "second-call", output: { id: "sa_second", status: "done" } }]);
+      await expect(progress).toHaveCount(0);
+      await emit([{ type: "finish-step" }, { type: "finish", finishReason: "stop" }], true);
+    } finally { releaseRead(); }
+  });
+}
+
 test("work handed to a sub-agent shows its report, what it did not run, and its own actions inside its entry", { tag: "@integration" }, async ({ page, app }) => {
   const errors: string[] = []; page.on("pageerror", error => errors.push(error.message));
   await openWorkspace(page, app.origin);

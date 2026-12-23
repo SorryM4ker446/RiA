@@ -16,22 +16,7 @@ type DesktopSettingsView = {
 
 type DesktopTaskNoticeEvent = "task-finished" | "task-failed" | "task-needs-approval" | "task-skipped" | "task-missed";
 
-type DesktopUpdateState = {
-  supported: boolean;
-  phase: "idle" | "checking" | "current" | "available" | "downloading" | "ready" | "installing";
-  currentVersion: string;
-  availableVersion: string | null;
-  checkedAt: string | null;
-  received: number;
-  total: number;
-  failure: "network" | "verification" | "install" | "space" | null;
-  /** Which volume lacked room, while the failure is "space". */
-  shortfall: { volume: string; required: number; available: number } | null;
-  previousInstall:
-    | { outcome: "installed" | "cancelled"; version: string }
-    | { outcome: "failed"; version: string; exitCode: number | null; logFile: string | null; diskFull: string | null }
-    | null;
-};
+type DesktopUpdateState = import("../../electron/updater").UpdateState;
 
 type DesktopLocationKind = "data" | "cache";
 type DesktopMoveResult = {
@@ -98,6 +83,14 @@ interface Window {
       present: (token: string) => Promise<boolean>;
     };
     getRuntimeInfo: () => Promise<DesktopRuntimeInfo>;
+    chatStorage?: {
+      getItem: (key: string) => string | null;
+      setItem: (key: string, value: string) => void;
+      removeItem: (key: string) => void;
+      keys: (prefix: string) => string[];
+      compareAndSet: (changes: { key: string; expected: string | null; value: string | null }[]) => boolean;
+      importLegacy: (entries: { key: string; value: string }[]) => boolean;
+    };
     pasteIntoChat?: () => Promise<boolean>;
     openLogsFolder: () => Promise<{ opened: boolean }>;
     getSettings: () => Promise<DesktopSettingsView>;

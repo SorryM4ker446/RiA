@@ -23,9 +23,12 @@ type Model = Extract<LanguageModel, { specificationVersion: "v3" }>;
 type Embed = Extract<EmbeddingModel, { specificationVersion: "v3" }>;
 type StreamResult = Awaited<ReturnType<Model["doStream"]>>;
 type Part = StreamResult["stream"] extends ReadableStream<infer T> ? T : never;
-type Prompt = Parameters<Model["doStream"]>[0]["prompt"];
+type StreamParams = Parameters<Model["doStream"]>[0];
+type Prompt = StreamParams["prompt"];
 
 export type ObserveOptions = {
+  /** An agent can inherit a scheduled turn’s spending limits while keeping its own usage source. */
+  scheduled?: boolean;
   /** Recheck request-specific access immediately before sending each attempt. */
   beforeSubmit?: () => Promise<void>;
   /** A speculative summary has one admitted attempt on the model it was planned for. */
@@ -115,11 +118,12 @@ export function observeLanguageModel(model: Model, ref: ModelRef, alternate: (re
   // The SDK uses one ID namespace for all tool parts in an assistant message.
   const usedToolIds = new Set<string>();
   const callSource = modelCallSource();
+  const background = callSource === "scheduled" || options.scheduled === true;
   // An unattended call under a money ceiling spends its allowance on every
   // attempt, so it is not retried; without one it is, like any other.
   const retriable = async () => {
     if (options.singleAttempt) return false;
-    if (callSource !== "scheduled") return true;
+    if (!background) return true;
     const limits = (await getModelPreferences()).callLimits;
     return limits.backgroundMaxEstimatedUsd === null && limits.backgroundDailyEstimatedUsd === null;
   };
@@ -129,7 +133,7 @@ export function observeLanguageModel(model: Model, ref: ModelRef, alternate: (re
   // one with no known limit, which otherwise sends none, is bounded by the
   // planning reservation: it needs a figure to be priced at all.
   const pricedCap = (cap: number | undefined, capacity: ContextBudget, limits: ModelPreferences["callLimits"]) =>
-    capacity.outputLimit === null && callSource === "scheduled" && (limits.backgroundMaxEstimatedUsd !== null || limits.backgroundDailyEstimatedUsd !== null) ? Math.min(cap ?? capacity.outputTokens, capacity.outputTokens) : cap;
+    capacity.outputLimit === null && background && (limits.backgroundMaxEstimatedUsd !== null || limits.backgroundDailyEstimatedUsd !== null) ? Math.min(cap ?? capacity.outputTokens, capacity.outputTokens) : cap;
   /**
    * The output cap for one attempt on `target`. Callers that plan context (the
    * chat step manager, summaries) measure input more precisely, so this gate
@@ -178,7 +182,7 @@ export function observeLanguageModel(model: Model, ref: ModelRef, alternate: (re
     return own ? { ...params, providerOptions: { ...params.providerOptions, ...own } } : params;
   };
 
-  const wrapped: Model = wrapLanguageModel({ model, middleware: {
+  return wrapLanguageModel({ model, middleware: {
     specificationVersion: "v3",
     async wrapGenerate({ params }) {
       const candidates = await candidatesFor(params);
@@ -197,7 +201,7 @@ export function observeLanguageModel(model: Model, ref: ModelRef, alternate: (re
           const selectedParams = await withReasoning(selected, { ...projected, maxOutputTokens: await plannedCap(selected, projected),
             ...(options?.readsCachedPrefix && needsCacheBreakpoints(selected) ? { prompt: withCacheBreakpoints(projected.prompt) } : {}) });
           const result = await withModelLease("chat", selected, async () => {
-            admission = await beginModelAttempt({ mode: "chat", ref: selected, source: callSource, prompt: selectedParams.prompt, maxOutputTokens: selectedParams.maxOutputTokens, fallback: isFallback, signal: params.abortSignal });
+            admission = await beginModelAttempt({ mode: "chat", ref: selected, source: callSource, background, prompt: selectedParams.prompt, tools: selectedParams.tools, maxOutputTokens: selectedParams.maxOutputTokens, fallback: isFallback, signal: params.abortSignal });
             if (options.beforeSubmit) {
               await options.beforeSubmit();
               params.abortSignal?.throwIfAborted();
@@ -218,13 +222,16 @@ export function observeLanguageModel(model: Model, ref: ModelRef, alternate: (re
         }
       }
     },
-    async wrapStream({ params }) {
-      const libraryModel = await modelInLibrary("chat", modelRef);
-      if (!libraryModel) throw new ApiError({ code: "CONFIGURATION_ERROR", message: `${t("lib.models.modelWord")} ${modelRef.modelId} ${t("lib.models.removedSuffix")}` });
-      if (params.tools?.length && !libraryModel.supportsTools) throw new ApiError({ code: "VALIDATION_ERROR", message: `${t("lib.models.chatPrefix")} ${modelRef.modelId} ${t("lib.models.chatNoTools")}` });
-      const candidates = await candidatesFor(params);
-      if (hasImages(params.prompt) && !libraryModel.supportsImageInput && candidates.some(ref => sameRef(ref, modelRef))) {
-        throw new ApiError({ code: "VALIDATION_ERROR", message: `${t("lib.models.chatPrefix")} ${modelRef.modelId} ${t("lib.models.chatNoImage")}` });
+    wrapStream: async function stream({ params, continuing }: { params: StreamParams; continuing?: ModelRef }): Promise<StreamResult> {
+      const target = continuing ?? modelRef;
+      const libraryModel = await modelInLibrary("chat", target);
+      if (!libraryModel) throw new ApiError({ code: "CONFIGURATION_ERROR", message: `${t("lib.models.modelWord")} ${target.modelId} ${t("lib.models.removedSuffix")}` });
+      if (params.tools?.length && !libraryModel.supportsTools) throw new ApiError({ code: "VALIDATION_ERROR", message: `${t("lib.models.chatPrefix")} ${target.modelId} ${t("lib.models.chatNoTools")}` });
+      // A continuation appends to text already delivered. Rebuilding the step
+      // for a different model would discard that text and the continuation prompt.
+      const candidates = continuing ? [continuing] : await candidatesFor(params);
+      if (hasImages(params.prompt) && !libraryModel.supportsImageInput && candidates.some(ref => sameRef(ref, target))) {
+        throw new ApiError({ code: "VALIDATION_ERROR", message: `${t("lib.models.chatPrefix")} ${target.modelId} ${t("lib.models.chatNoImage")}` });
       }
       // The call as sent to the model now answering; re-planned when that changes.
       let base = params;
@@ -249,7 +256,7 @@ export function observeLanguageModel(model: Model, ref: ModelRef, alternate: (re
           } finally { await releaseLease?.(); }
         };
         try {
-          if (!sameRef(selected, current)) {
+          if (!continuing && !sameRef(selected, current)) {
             base = await switchTo(selected, params);
             reserveToolIds(base.prompt, usedToolIds);
           }
@@ -260,7 +267,7 @@ export function observeLanguageModel(model: Model, ref: ModelRef, alternate: (re
             // Chat steps repeat their prefix across turns and tool steps, so a
             // cache write is read back; one-off generated calls are not marked.
             ...(needsCacheBreakpoints(selected) ? { prompt: withCacheBreakpoints(projected.prompt) } : {}) });
-          admission = await beginModelAttempt({ mode: "chat", ref: selected, source: callSource, prompt: selectedParams.prompt, maxOutputTokens: selectedParams.maxOutputTokens, fallback: isFallback, signal: params.abortSignal });
+          admission = await beginModelAttempt({ mode: "chat", ref: selected, source: callSource, background, prompt: selectedParams.prompt, tools: selectedParams.tools, maxOutputTokens: selectedParams.maxOutputTokens, fallback: isFallback, signal: params.abortSignal });
           if (options.beforeSubmit) {
             await options.beforeSubmit();
             params.abortSignal?.throwIfAborted();
@@ -326,7 +333,7 @@ export function observeLanguageModel(model: Model, ref: ModelRef, alternate: (re
           noteAnswered(selected);
           // A continuation is a call of its own through this same wrapper:
           // admitted, recorded, retried and context-checked like any other.
-          return { ...result, stream: continueTruncated(observed, base, next => wrapped.doStream(next)) };
+          return { ...result, stream: continueTruncated(observed, base, next => stream({ params: next, continuing: selected })) };
         } catch (error) {
           try { await reader?.cancel(); } catch { /* Preserve the original provider failure. */ }
           reader?.releaseLock();
@@ -341,7 +348,6 @@ export function observeLanguageModel(model: Model, ref: ModelRef, alternate: (re
       }
     },
   } });
-  return wrapped;
 }
 
 export function observeEmbeddingModel(model: Embed, ref: ModelRef) {

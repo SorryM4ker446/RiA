@@ -113,8 +113,10 @@ then it stays waiting:
   approval: answering it resumes a turn that takes the reports, and declining it wakes
   the conversation for them. Nothing is woken after a turn the user stopped, or for a
   sub-agent that was stopped or interrupted; those are told at the next chance. A woken
-  turn ends with the usual completion alert; in a task's conversation it runs as the
-  task's would.
+  turn ends with the usual completion alert. In a task conversation it keeps
+  unattended tool restrictions. [Spending limits](model-usage.md#turn-usage)
+  follow the launch that produced the report, including when a manual task
+  finishes its work in a later turn.
 - **On demand.** `checkSubagents` lists the conversation's sub-agents with their status,
   run time and current tool, and with an id gives one report. The model need not poll.
 

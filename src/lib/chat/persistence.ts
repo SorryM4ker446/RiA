@@ -11,11 +11,13 @@ import {
   getTextFromUIMessage,
   type PersistedAssistantToolItem
 } from "@/lib/ai/ui-message";
-import { approvalIsScheduled, claimToolApproval, createChat, getChat, getRegenerationSnapshot, releaseUnclaimedToolApproval, saveChatMessage, saveRegeneratedResponse } from "@/lib/chat/store";
+import { approvalIsScheduled, claimToolApproval, createChat, getChat, getRegenerationSnapshot, isMatchingSavedSubmission, releaseUnclaimedToolApproval, saveChatMessage, saveRegeneratedResponse } from "@/lib/chat/store";
 import { ApiError, normalizeApiError } from "@/lib/server/api-error";
 import { type UIMessage } from "ai";
-import type { ChatRequest } from "@/lib/chat/request";
+import type { ChatRequest, ChatSubmission } from "@/lib/chat/request";
 import { contextReportSchema } from "./context-report";
+import { markSubmissionSaved } from "./live-turns";
+import { keepRequestContext } from "./model-context";
 async function getOrCreateChat(params: {
   requestedChatId?: string;
   fallbackTitle: string;
@@ -86,30 +88,18 @@ function getToolItemsFromResponseMessage(message: UIMessage): PersistedAssistant
 export async function prepareChatPersistence(input: ChatRequest, options: { deferApproval?: boolean; deferSubmission?: boolean; deliverSubagents?: string[] } = {}) {
   const { body, messages, latestUserMessage, isApprovalResume, requestedChatId } = input;
   const titleSeed = latestUserMessage?.text || "New Chat";
-  const chat = await getOrCreateChat({
+  const chat = input.regenerationSnapshot ? await getChat(input.regenerationSnapshot.chatId) : await getOrCreateChat({
     requestedChatId,
     fallbackTitle: placeholderTitle(titleSeed),
   });
+  if (!chat) throw new ApiError({ code: "NOT_FOUND", message: t("server.chat.regenerateMissing") });
 
   let previousRunIds: string[] = [];
   const scheduledApproval = isApprovalResume && await approvalIsScheduled(chat.id, messages.at(-1)!.id);
-  if (isApprovalResume && !options.deferApproval) previousRunIds = await claimChatApproval(chat.id, messages.at(-1)!);
+  if (isApprovalResume && !options.deferApproval) previousRunIds = await claimChatApproval(chat.id, input);
 
   let commitSubmission: (() => Promise<unknown>) | undefined;
-  if (latestUserMessage && !isApprovalResume) {
-    const userContent =
-      latestUserMessage.files.length > 0 || latestUserMessage.invocation || latestUserMessage.notice || latestUserMessage.resumeRunId || latestUserMessage.workspaceReferences?.length
-        ? encodePersistedUserMessage({
-          type: "user-message",
-          text: latestUserMessage.text,
-          files: latestUserMessage.files,
-          ...(latestUserMessage.workspaceReferences?.length ? { workspaceReferences: latestUserMessage.workspaceReferences } : {}),
-          ...(latestUserMessage.invocation ? { invocation: latestUserMessage.invocation } : {}),
-          ...(latestUserMessage.notice ? { notice: latestUserMessage.notice } : {}),
-          ...(latestUserMessage.resumeRunId ? { resumeRunId: latestUserMessage.resumeRunId } : {}),
-        })
-        : latestUserMessage.text;
-
+  if (latestUserMessage && !isApprovalResume && !input.regenerationSnapshot) {
     // Restart recovery locates runs started at or after their user message.
     // Preflight can finish long after startRun, so retain the submission time.
     const submittedAt = options.deferSubmission ? new Date() : undefined;
@@ -117,10 +107,13 @@ export async function prepareChatPersistence(input: ChatRequest, options: { defe
       chatId: chat.id,
       role: "user",
       submittedAt,
-      content: userContent,
+      content: submissionContent(latestUserMessage),
       status: "success",
       clientMessageId: latestUserMessage.id,
+      requireMatchingSubmission: body.trigger !== "regenerate-message",
       ...(options.deliverSubagents?.length ? { alongside: (client: Prisma.TransactionClient) => deliverSubagentReports(client, options.deliverSubagents!) } : {}),
+    }).then(() => {
+      if (latestUserMessage.id) markSubmissionSaved(chat.id, latestUserMessage.id);
     });
     if (options.deferSubmission) commitSubmission = save;
     else await save();
@@ -128,16 +121,46 @@ export async function prepareChatPersistence(input: ChatRequest, options: { defe
 
   // Keep existing replies until a complete replacement has been generated.
   // Approval continuations update their assistant row and never truncate history.
-  const regenerationSnapshot = body.trigger === "regenerate-message" && !isApprovalResume && latestUserMessage?.id
+  const regenerationSnapshot = input.regenerationSnapshot ?? (body.trigger === "regenerate-message" && !isApprovalResume && latestUserMessage?.id
     ? await getRegenerationSnapshot(chat.id, latestUserMessage.id)
-    : null;
+    : null);
 
-  return { chat, regenerationSnapshot, previousRunIds, ...(commitSubmission ? { commitSubmission } : {}), ...(scheduledApproval ? { scheduledApproval: true } : {}), ...(isApprovalResume && options.deferApproval ? { approvalDeferred: true } : {}) };
+  return { chat, regenerationSnapshot, previousRunIds, regenerationRequestContext: undefined as string[] | undefined,
+    ...(commitSubmission ? { commitSubmission } : {}), ...(scheduledApproval ? { scheduledApproval: true } : {}), ...(isApprovalResume && options.deferApproval ? { approvalDeferred: true } : {}) };
 }
-export type ChatPersistence = Omit<Awaited<ReturnType<typeof prepareChatPersistence>>, "previousRunIds"> & { previousRunIds?: string[] };
-export async function claimChatApproval(chatId: string, message: UIMessage) {
+
+function submissionContent(message: NonNullable<ChatRequest["latestUserMessage"]>): string {
+  const { text, files, workspaceReferences, invocation, notice, resumeRunId } = message;
+  if (!files.length && !workspaceReferences?.length && !invocation && !notice && !resumeRunId) return text;
+  return encodePersistedUserMessage({
+    type: "user-message", text, files,
+    ...(workspaceReferences?.length ? { workspaceReferences } : {}),
+    ...(invocation ? { invocation } : {}),
+    ...(notice ? { notice } : {}),
+    ...(resumeRunId ? { resumeRunId } : {}),
+  });
+}
+
+/** Check under the conversation's turn reservation before opening new work. */
+export async function savedSubmission(input: ChatSubmission) {
+  const { requestedChatId, latestUserMessage } = input;
+  if (!requestedChatId || !latestUserMessage?.id || input.isApprovalResume
+    || input.body.trigger === "regenerate-message" || input.messages.at(-1)?.role !== "user") return null;
+  return await isMatchingSavedSubmission(requestedChatId, latestUserMessage.id, submissionContent(latestUserMessage))
+    ? { chatId: requestedChatId, messageId: latestUserMessage.id } : null;
+}
+export type ChatPersistence = Omit<Awaited<ReturnType<typeof prepareChatPersistence>>, "previousRunIds" | "regenerationRequestContext"> & {
+  previousRunIds?: string[];
+  regenerationRequestContext?: string[];
+};
+export async function claimChatApproval(chatId: string, input: ChatRequest) {
+  const message = input.messages.at(-1)!;
   try {
-    const runIds = await claimToolApproval(chatId, message);
+    const revision = input.body.storedHistory ? input.conversationPolicy?.historyRevision : undefined;
+    if (input.body.storedHistory && revision === undefined) {
+      throw new ApiError({ code: "CONFLICT", message: t("server.approval.noLongerPending") });
+    }
+    const runIds = await claimToolApproval(chatId, message, revision);
     // A task waiting on this approval is no longer waiting. Loaded here because
     // the task runner reaches back into the chat modules.
     // Bookkeeping: failing it must not refuse the approval the user just gave.
@@ -151,7 +174,7 @@ export async function claimChatApproval(chatId: string, message: UIMessage) {
     throw error;
   }
 }
-export async function persistChatResponse(params: { skippedTool?: string; thinking?: Pick<ThinkingRecord, "kind" | "durationMs"> | null; input: ChatRequest; conversation: ChatPersistence; responseMessage: UIMessage; isAborted: boolean; generationFailed: boolean; unavailableTools?: string[]; runId?: string | null; contextReport?: unknown; scheduled?: boolean; heldReports?: string[]; answeredBy?: ChatRequest["modelRef"] }) {
+export async function persistChatResponse(params: { usageId?: string; skippedTool?: string; thinking?: Pick<ThinkingRecord, "kind" | "durationMs"> | null; input: ChatRequest; conversation: ChatPersistence; responseMessage: UIMessage; isAborted: boolean; generationFailed: boolean; unavailableTools?: string[]; runId?: string | null; contextReport?: unknown; scheduled?: boolean; heldReports?: string[]; answeredBy?: ChatRequest["modelRef"] }) {
   const { input, conversation, responseMessage, isAborted, generationFailed } = params;
   const { latestUserMessage, modelRef } = input;
   const { unavailableTools = [] } = params;
@@ -172,6 +195,9 @@ export async function persistChatResponse(params: { skippedTool?: string; thinki
     // tool: the next turn's request may need it, and it cannot be recovered
     // after the fact.
     const reasoning = getReasoningFromUIMessage(responseMessage);
+    // The run itself records an interruption. A start/step marker alone would
+    // otherwise turn into an invented tool reply when the conversation reloads.
+    if ((isAborted || generationFailed) && !assistantText && !reasoning && !toolItems.length) return;
     const steps = stepsOfMessage(responseMessage.parts);
     // Supplied directly because a stream that ends in an error emits no finish
     // metadata, and those are the turns whose context accounting matters most.
@@ -189,6 +215,7 @@ export async function persistChatResponse(params: { skippedTool?: string; thinki
           // Recorded so the note about a tool this turn could not use survives a
           // reload and is stated once, instead of only existing in the model's
           // prose or only in the live stream.
+          ...(params.usageId ? { usageId: params.usageId } : {}),
           ...(params.runId ? { runId: params.runId } : {}),
           ...(params.runId ? { runIds: [...new Set([...(conversation.previousRunIds ?? []), params.runId])] } : {}),
           modelLabel: `${input.modelRef.providerId}/${input.modelRef.modelId}`,
@@ -202,7 +229,10 @@ export async function persistChatResponse(params: { skippedTool?: string; thinki
     if (!content.trim()) return;
 
     const reports = params.heldReports ?? [];
-    const alongside = reports.length ? (client: Prisma.TransactionClient) => settleHeldSubagentReports(reports, client) : undefined;
+    const alongside = reports.length || conversation.regenerationRequestContext ? async (client: Prisma.TransactionClient) => {
+      if (reports.length) await settleHeldSubagentReports(reports, client);
+      if (conversation.regenerationRequestContext) await keepRequestContext(chat.id, latestUserMessage?.id, conversation.regenerationRequestContext, client);
+    } : undefined;
     if (regenerationSnapshot && latestUserMessage?.id) {
       if (isAborted || generationFailed) return;
       await saveRegeneratedResponse({

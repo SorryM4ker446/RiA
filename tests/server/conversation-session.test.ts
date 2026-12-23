@@ -4,10 +4,13 @@ import type { ChatTransport, UIMessage, UIMessageChunk } from "ai";
 
 // The browser's storage, as the session keeps drafts and queues in it.
 const storage = new Map<string, string>();
+let beforeStorageWrite: ((key: string) => void) | undefined;
 (globalThis as { window?: unknown }).window = {
   localStorage: {
+    get length() { return storage.size; },
+    key: (index: number) => [...storage.keys()][index] ?? null,
     getItem: (key: string) => storage.get(key) ?? null,
-    setItem: (key: string, value: string) => { storage.set(key, value); },
+    setItem: (key: string, value: string) => { beforeStorageWrite?.(key); storage.set(key, value); },
     removeItem: (key: string) => { storage.delete(key); },
   },
 };
@@ -30,7 +33,7 @@ function service(script: (push: (chunk: UIMessageChunk) => void, end: () => void
         // Stopping reading ends the request, as it does for the real transport.
         abortSignal?.addEventListener("abort", () => controller.error(new DOMException("Aborted", "AbortError")), { once: true });
       } });
-      if (script(chunk => push(chunk), () => end()) === "refuse") throw new Error("Service unavailable");
+      if (script(chunk => push(chunk), () => end()) === "refuse") throw new Error(JSON.stringify({ error: { code: "VALIDATION_ERROR" } }));
       return stream;
     },
     async reconnectToStream() { reconnects++; return null; },
@@ -56,19 +59,485 @@ test("a sent message leaves the message box, and a refused one comes back unless
   session.setDraft({ text: "Hi", attachments: [] });
   const taken = session.takeDraft();
   assert.deepEqual(session.getSnapshot().draft, { text: "", attachments: [] });
-  assert.equal(await session.send(userMessage(taken.text), {}), false);
+  assert.equal(await session.send(userMessage(taken.text), {}), "saved");
   assert.deepEqual(texts(session), ["Hi", "Hello"]);
 
   const refused = new ConversationSession("send-refused", service(() => "refuse").transport, { history: "ready" });
   refused.setDraft({ text: "Lost?", attachments: [] });
   const sent = refused.takeDraft();
-  assert.equal(await refused.send(userMessage(sent.text), {}), true, "the request failed");
+  assert.equal(await refused.send(userMessage(sent.text), {}), "refused", "the request failed");
+  assert.deepEqual(texts(refused), []);
   assert.equal(refused.restoreDraft(sent), true);
   assert.equal(refused.getSnapshot().draft.text, "Lost?");
   // Written again meanwhile: what is new stays.
   refused.setDraft({ text: "Newer", attachments: [] });
   assert.equal(refused.restoreDraft(sent), false);
   assert.equal(refused.getSnapshot().draft.text, "Newer");
+});
+
+test("a chat-only retry belongs to the restored draft and expires on edit", () => {
+  const session = new ConversationSession("retry", service(answer("unused")).transport);
+  const original = { text: "Original", attachments: [] };
+  assert.equal(session.recoverDraft("first", original), true);
+  assert.equal(session.restoredMessageId, "first");
+  session.setDraft({ text: "Different", attachments: [] });
+  assert.equal(session.restoredMessageId, undefined);
+  assert.equal(session.recoverDraft("second", original), false);
+  assert.equal(session.restoredMessageId, undefined);
+  assert.equal(session.getSnapshot().draft.text, "Different");
+  assert.equal(session.getSnapshot().queue[0].held, "failed");
+});
+
+test("starting a send keeps the draft recoverable until its pending submission is stored", async () => {
+  const transport = service(answer("Delivered")).transport;
+  const source = new ConversationSession(DRAFT_CHAT, transport);
+  source.setDraft({ text: "First question", attachments: [] });
+  const { draft, release } = source.takeDraftForSubmission();
+  assert.equal(source.hasDraft, false);
+  const whileCreating = new ConversationSession(DRAFT_CHAT, transport);
+  whileCreating.hydrate();
+  assert.deepEqual(whileCreating.getSnapshot().draft, { ...draft, workspaceReferences: undefined });
+
+  const target = new ConversationSession("first-submission", transport, { history: "ready" });
+  const message = userMessage(draft.text);
+  await target.send(message, {}, { draft, onStarted: persisted => {
+    assert.equal(persisted, true);
+    release?.();
+    const restored = new ConversationSession(target.id, transport);
+    restored.hydrate();
+    assert.equal(restored.getSnapshot().queue[0]?.id, message.id);
+    const afterTransfer = new ConversationSession(DRAFT_CHAT, transport);
+    afterTransfer.hydrate();
+    assert.equal(afterTransfer.hasDraft, false);
+  } });
+});
+
+test("handing off an outgoing draft preserves edits made in another window", () => {
+  const transport = service(answer("unused")).transport;
+  const source = new ConversationSession("draft-handoff", transport);
+  source.setDraft({ text: "Original text", attachments: [] });
+  const { release } = source.takeDraftForSubmission();
+  const other = new ConversationSession(source.id, transport);
+  other.setDraft({ text: "Newer text", attachments: [] });
+  release?.();
+  const reopened = new ConversationSession(source.id, transport);
+  reopened.hydrate();
+  assert.equal(reopened.getSnapshot().draft.text, "Newer text");
+});
+
+test("desktop keeps drafts, queued messages and unsettled receipts across renderer origins", async () => {
+  const entries = new Map<string, string>();
+  const native = {
+    getItem: (key: string) => entries.get(key) ?? null,
+    setItem: (key: string, value: string) => { entries.set(key, value); },
+    removeItem: (key: string) => { entries.delete(key); },
+    keys: (prefix: string) => [...entries.keys()].filter(key => key.startsWith(prefix)),
+    compareAndSet: (changes: { key: string; expected: string | null; value: string | null }[]) => {
+      if (changes.some(change => (entries.get(change.key) ?? null) !== change.expected)) return false;
+      for (const { key, value } of changes) { if (value === null) entries.delete(key); else entries.set(key, value); }
+      return true;
+    },
+  };
+  const originalWindow = window;
+  const setRenderer = (port: number) => {
+    (globalThis as { window?: unknown }).window = {
+      location: { origin: `http://127.0.0.1:${port}` }, riaDesktop: { chatStorage: native },
+      get localStorage(): never { throw new Error("desktop chat storage must be independent of the renderer origin"); },
+    };
+  };
+  const id = "desktop-draft";
+  const pending = userMessage("Saved before shutdown");
+  const queued = { id: "queued", text: "On the queue", attachments: [] };
+  let posts = 0;
+  const offline = async () => { throw new TypeError("Offline"); };
+  const transport = { ...service(answer("unused")).transport, async sendMessages() { posts++; return offline(); } };
+  try {
+    setRenderer(38551);
+    const firstRun = new ConversationSession(id, transport, { history: "ready", isSaved: offline });
+    firstRun.setDraft({ text: "Still writing", attachments: [] });
+    firstRun.setQueue(() => [queued]);
+    await firstRun.send(pending, {});
+    const noChat = new ConversationSession(DRAFT_CHAT, transport);
+    noChat.setDraft({ text: "Before creating any conversation", attachments: [] });
+
+    setRenderer(49108);
+    const nextRun = new ConversationSession(id, transport, {
+      isSaved: async (_, messageId) => messageId === pending.id,
+      readHistory: async () => ({ data: [stored(pending.id, "user", "Saved before shutdown")] }),
+    });
+    nextRun.hydrate();
+    assert.equal(nextRun.getSnapshot().draft.text, "Still writing");
+    assert.deepEqual(nextRun.getSnapshot().queue.map(item => [item.id, item.held]), [[pending.id, "unconfirmed"], [queued.id, undefined]]);
+    await nextRun.loadHistory();
+    assert.deepEqual(texts(nextRun), ["Saved before shutdown"]);
+    assert.deepEqual(nextRun.getSnapshot().queue, [queued]);
+    assert.equal(posts, 1);
+    const reopenedNoChat = new ConversationSession(DRAFT_CHAT, transport);
+    reopenedNoChat.hydrate();
+    assert.equal(reopenedNoChat.getSnapshot().draft.text, "Before creating any conversation");
+  } finally { (globalThis as { window?: unknown }).window = originalWindow; }
+});
+
+test("only a matching receipt confirms a submission, even if the model fails before answering", async () => {
+  const message = userMessage("Keep this");
+  let saved = 0;
+  const transport = service((push, end) => {
+    push({ type: "data-context-status", data: { organizing: true }, transient: true });
+    for (const data of ["unrelated", message.id, message.id]) push({ type: "data-submission-saved", data, transient: true });
+    push({ type: "start", messageId: "empty", messageMetadata: { runId: "failed-run" } });
+    push({ type: "start-step" });
+    push({ type: "error", errorText: "Provider refused the call" });
+    end();
+  }).transport;
+  const session = new ConversationSession("receipt", transport, { history: "ready" });
+  assert.equal(await session.send(message, {}, { onSaved: () => saved++ }), "saved");
+  assert.equal(saved, 1);
+  assert.deepEqual(texts(session), ["Keep this"]);
+  assert.deepEqual(session.getSnapshot().queue, []);
+});
+
+test("a refused continuation restores the pending approval without marking its reply interrupted", async () => {
+  const content = encodePersistedAssistantToolMessage({
+    type: "assistant-tool-message", text: "Review this change", tools: [{
+      toolCallId: "edit", toolName: "editProjectFile", input: {}, state: "approval-requested", approval: { id: "review" },
+    }],
+  });
+  let reads = 0;
+  const session = new ConversationSession("retained", {
+    ...service(answer("unused")).transport,
+    async sendMessages() { throw new Error(JSON.stringify({ error: { code: "CONFLICT", details: { approvalRetained: true } } })); },
+  }, { readHistory: async () => {
+    reads++;
+    return { data: [stored("ask", "user", "Edit"), stored("answer", "assistant", content)] };
+  } });
+  await session.loadHistory();
+  await session.chat.addToolApprovalResponse({ id: "review", approved: true });
+  await settle();
+  assert.equal(reads, 2);
+  assert.equal(session.chat.status, "error");
+  assert.equal((session.chat.lastMessage?.metadata as { interrupted?: boolean } | undefined)?.interrupted, undefined);
+  assert.ok(session.chat.lastMessage?.parts.some(part => "state" in part && part.state === "approval-requested"));
+});
+
+test("a service stop before the first token leaves no empty reply in the next submission", async () => {
+  const question = userMessage("First");
+  let first = true;
+  const server = service((push, end) => {
+    if (!first) return answer("Done")(push, end);
+    first = false;
+    push({ type: "data-submission-saved", data: question.id, transient: true });
+    push({ type: "start", messageId: "stopped", messageMetadata: { runId: "run" } });
+    push({ type: "abort" });
+    end();
+  });
+  const session = new ConversationSession("service-stop", server.transport, { history: "ready" });
+  await session.send(question, {});
+  assert.deepEqual(texts(session), ["First"]);
+  const next = userMessage("Continue");
+  await session.send(next, {});
+  assert.deepEqual(server.requests[1].map(item => item.id), [question.id, next.id]);
+  assert.deepEqual(texts(session), ["First", "Continue", "Done"]);
+});
+
+for (const saved of [true, false]) test(`a disconnected submission is reconciled by id (saved=${saved})`, async () => {
+  const message = userMessage("Pending");
+  const id = `dropped-${saved}`;
+  let confirmations = 0;
+  const session = new ConversationSession(id, {
+    ...service(answer("unused")).transport,
+    async sendMessages() { throw new TypeError("Failed to fetch"); },
+  }, { history: "ready", isSaved: async (chatId, messageId) => {
+    assert.equal(chatId, id);
+    assert.equal(messageId, message.id);
+    return saved;
+  } });
+  assert.equal(await session.send(message, {}, { onSaved: () => confirmations++ }), saved ? "saved" : "refused");
+  assert.equal(confirmations, Number(saved));
+  assert.deepEqual(texts(session), saved ? ["Pending"] : []);
+  assert.deepEqual(session.getSnapshot().queue, []);
+});
+
+for (const saved of [true, false]) test(`unknown sends survive a reload without auto-resending (saved=${saved})`, async () => {
+  const message = userMessage("Undecided");
+  const id = `unknown-${saved}`;
+  const offline = async (): Promise<never> => { throw new TypeError("Offline"); };
+  const transport = { ...service(answer("unused")).transport, sendMessages: offline };
+  const session = new ConversationSession(id, transport, { history: "ready", isSaved: offline });
+  assert.equal(await session.send(message, {}), "unconfirmed");
+  assert.equal(session.getSnapshot().queue[0]?.held, "unconfirmed");
+  const restored = new ConversationSession(id, transport, {
+    isSaved: async (_, key) => saved && key === message.id,
+    readHistory: async () => ({ data: [stored("before", "user", "Earlier"), ...(saved ? [stored(message.id, "user", "Undecided")] : [])] }),
+  });
+  restored.hydrate();
+  await restored.loadHistory();
+  assert.deepEqual(texts(restored), saved ? ["Earlier", "Undecided"] : ["Earlier"]);
+  assert.equal(restored.getSnapshot().draft.text, saved ? "" : "Undecided");
+  assert.deepEqual(restored.getSnapshot().queue, []);
+});
+
+test("independent windows keep each pending submission until its own lookup settles", async () => {
+  const id = "shared-window";
+  const offline = async (): Promise<never> => { throw new TypeError("Offline"); };
+  const transport = { ...service(answer("unused")).transport, sendMessages: offline };
+  const windows = [offline, offline, async () => true].map(isSaved => {
+    const session = new ConversationSession(id, transport, { history: "ready", isSaved, readHistory: async () => ({ data: [] }) });
+    session.hydrate();
+    return session;
+  });
+  const messages = ["Unsaved", "Saved", "Confirmed elsewhere"].map(userMessage);
+  for (const [i, session] of windows.entries()) await session.send(messages[i], {});
+  const checked: string[] = [];
+  const reopened = new ConversationSession(id, transport, {
+    isSaved: async (_, key) => { checked.push(key); return key === messages[1].id; },
+    readHistory: async () => ({ data: [stored(messages[1].id, "user", "Saved")] }),
+  });
+  reopened.hydrate();
+  await reopened.loadHistory();
+  assert.deepEqual(checked.sort(), messages.slice(0, 2).map(message => message.id).sort());
+  assert.equal(reopened.getSnapshot().draft.text, "Unsaved");
+  assert.deepEqual(reopened.getSnapshot().queue, []);
+  const again = new ConversationSession(id, transport);
+  again.hydrate();
+  assert.deepEqual(again.getSnapshot().queue, []);
+});
+
+test("reconciling in two windows preserves a newer shared draft and restores a refused submission once", async () => {
+  const id = "shared-draft";
+  const offline = async (): Promise<never> => { throw new TypeError("Offline"); };
+  const transport = { ...service(answer("unused")).transport, sendMessages: offline };
+  const writer = new ConversationSession(id, transport, { history: "ready", isSaved: offline });
+  writer.hydrate();
+  const original = userMessage("Original");
+  await writer.send(original, {});
+  let finish!: (saved: boolean) => void;
+  const lookup = new Promise<boolean>(resolve => { finish = resolve; });
+  const checkers = Array.from({ length: 2 }, () => {
+    const window = new ConversationSession(id, transport, { isSaved: () => lookup, readHistory: async () => ({ data: [] }) });
+    window.hydrate();
+    return window;
+  });
+  const checking = checkers.map(window => window.loadHistory());
+  writer.setDraft({ text: "Newer text", attachments: [] });
+  writer.setQueue(queue => [...queue, { id: "next", text: "Also queued", attachments: [] }]);
+  finish(false);
+  await Promise.all(checking);
+  const reopened = new ConversationSession(id, transport);
+  reopened.hydrate();
+  assert.equal(reopened.getSnapshot().draft.text, "Newer text");
+  assert.deepEqual(reopened.getSnapshot().queue.map(item => item.id), [original.id, "next"]);
+  assert.equal(reopened.getSnapshot().queue[0].held, "failed");
+  assert.equal(checkers.flatMap(window => window.getSnapshot().queue).filter(item => item.id === original.id).length, 1);
+  const editor = checkers.find(window => window.getSnapshot().queue.some(item => item.id === original.id))!;
+  await editor.editQueued(original.id);
+  assert.equal(editor.getSnapshot().draft.text, "Newer text");
+  assert.ok(editor.getSnapshot().queue.some(item => item.id === original.id));
+  const afterEdit = new ConversationSession(id, transport);
+  afterEdit.hydrate();
+  assert.equal(afterEdit.getSnapshot().draft.text, "Newer text");
+  assert.deepEqual(afterEdit.getSnapshot().queue.map(item => item.id), [original.id, "next"]);
+});
+
+test("another window waits for an in-flight POST even before the server can see it", async () => {
+  const id = "unseen-post";
+  const message = userMessage("Send once");
+  let open!: () => void, contacted!: () => void, close!: () => void;
+  const delay = new Promise<void>(resolve => { open = resolve; });
+  const requested = new Promise<void>(resolve => { contacted = resolve; });
+  const transport: ChatTransport<UIMessage> = {
+    async sendMessages() {
+      contacted();
+      await delay;
+      return new ReadableStream<UIMessageChunk>({ start(controller) {
+        controller.enqueue({ type: "data-submission-saved", data: message.id, transient: true });
+        close = () => { controller.enqueue({ type: "finish", finishReason: "stop" }); controller.close(); };
+      } });
+    },
+    async reconnectToStream() { return null; },
+  };
+  const sender = new ConversationSession(id, transport, { history: "ready" });
+  const sending = sender.send(message, {});
+  await requested;
+  let checks = 0;
+  const other = new ConversationSession(id, transport, {
+    isSaved: async () => { checks++; return false; },
+    readHistory: async () => ({ data: [stored(message.id, "user", "Send once")] }),
+  });
+  other.hydrate();
+  assert.equal(other.getSnapshot().queue[0]?.id, message.id);
+  const reading = other.loadHistory();
+  await settle();
+  assert.equal(checks, 0);
+  assert.equal(other.hasDraft, false);
+  open();
+  try {
+    await reading;
+    assert.deepEqual(texts(other), ["Send once"]);
+    assert.equal(other.hasDraft, false);
+    assert.deepEqual(other.getSnapshot().queue, []);
+  } finally { close(); await sending; }
+});
+
+test("two windows observing one queued item send it only once under its original identity", async () => {
+  const id = "shared-ready-queue";
+  const queued = { id: "queued-message", text: "One command", attachments: [] };
+  storage.set("ria.chat.queue", JSON.stringify({ [id]: [queued] }));
+  const serviceSide = service(answer("Finished"));
+  const open = () => {
+    const session = new ConversationSession(id, serviceSide.transport, {
+      history: "ready", readHistory: async () => ({ data: [stored(queued.id, "user", queued.text)] }),
+    });
+    session.hydrate();
+    return session;
+  };
+  const a = open(), b = open();
+  const send = (session: Session) => {
+    const item = session.getSnapshot().queue[0];
+    return session.send({ ...userMessage(item.text), id: item.id }, {}, { queued: item });
+  };
+  await Promise.all([send(a), send(b)]);
+  assert.equal(serviceSide.requests.length, 1);
+  assert.equal(serviceSide.requests[0].at(-1)?.id, queued.id);
+  assert.deepEqual(a.getSnapshot().queue, []);
+  assert.deepEqual(b.getSnapshot().queue, []);
+  assert.equal(b.hasDraft, false);
+});
+
+test("an already saved queue item is held if its pending record cannot be written", async () => {
+  const id = "queue-transfer-failed";
+  const serviceSide = service(answer("Already sent"));
+  const session = new ConversationSession(id, serviceSide.transport, { history: "ready" });
+  const queued = { id: "saved-item", text: "Keep the queued text", attachments: [] };
+  session.setQueue(() => [queued]);
+  beforeStorageWrite = key => {
+    if (key === `ria.chat.submission.${id}/${queued.id}`) throw new DOMException("Storage full", "QuotaExceededError");
+  };
+  try {
+    await session.send({ ...userMessage(queued.text), id: queued.id }, {}, { queued });
+  } finally { beforeStorageWrite = undefined; }
+
+  assert.equal(serviceSide.requests.length, 0);
+  assert.deepEqual(session.getSnapshot().queue, [{ ...queued, held: "failed" }]);
+  const reopened = new ConversationSession(id, serviceSide.transport);
+  reopened.hydrate();
+  assert.deepEqual(reopened.getSnapshot().queue, session.getSnapshot().queue);
+});
+
+for (const retry of [false, true]) test(`reopening a queued send prefers its pending record if retiring the original queue entry failed (retry=${retry})`, async () => {
+  const id = "queue-retirement-failed-" + retry;
+  const queued = { id: "saved-item", text: "Send from the queue once", attachments: [], ...(retry ? { held: "failed" as const } : {}) };
+  const serviceSide = service((push, end) => {
+    push({ type: "data-submission-saved", data: queued.id, transient: true });
+    end();
+  });
+  const session = new ConversationSession(id, serviceSide.transport, { history: "ready" });
+  session.setQueue(() => [queued]);
+  const stale = new ConversationSession(id, serviceSide.transport, { history: "ready", readHistory: async () => ({ data: [] }) });
+  stale.hydrate();
+  const editor = new ConversationSession(id, serviceSide.transport);
+  editor.hydrate();
+  beforeStorageWrite = key => {
+    if (key === "ria.chat.queue") throw new DOMException("Storage unavailable", "QuotaExceededError");
+  };
+  try {
+    await session.send({ ...userMessage(queued.text), id: queued.id }, {}, { queued });
+  } finally { beforeStorageWrite = undefined; }
+
+  const original = stale.getSnapshot().queue[0];
+  assert.equal(await stale.send({ ...userMessage(original.text), id: original.id }, {}, { queued: original }), "conflict");
+  assert.equal(serviceSide.requests.length, 1);
+  await editor.editQueued(queued.id);
+  assert.equal(editor.hasDraft, false);
+  const reopened = new ConversationSession(id, serviceSide.transport, {
+    isSaved: async (_, checked) => checked === queued.id,
+    readHistory: async () => ({ data: [stored(queued.id, "user", queued.text)] }),
+  });
+  reopened.hydrate();
+  assert.deepEqual(reopened.getSnapshot().queue, [{ ...queued, held: "unconfirmed" }]);
+  await reopened.loadHistory();
+  assert.deepEqual(texts(reopened), [queued.text]);
+  assert.deepEqual(reopened.getSnapshot().queue, []);
+  assert.equal(serviceSide.requests.length, 1);
+  const afterChecking = new ConversationSession(id, serviceSide.transport);
+  afterChecking.hydrate();
+  assert.deepEqual(afterChecking.getSnapshot().queue, []);
+});
+
+test("checking a legacy inline submission preserves other queued messages", async () => {
+  const id = "legacy-inline";
+  const next = { id: "next", text: "Next", attachments: [] };
+  storage.set("ria.chat.queue", JSON.stringify({ [id]: [{ ...next, id: "old", held: "unconfirmed" }, next] }));
+  const transport = service(answer("unused")).transport;
+  const session = new ConversationSession(id, transport, {
+    isSaved: async (_, key) => key === "old", readHistory: async () => ({ data: [] }),
+  });
+  session.hydrate();
+  await session.loadHistory();
+  const reopened = new ConversationSession(id, transport);
+  reopened.hydrate();
+  assert.deepEqual(reopened.getSnapshot().queue, [next]);
+});
+
+test("a receipt followed by a network disconnect still catches up with the saved reply", async () => {
+  const message = userMessage("Question");
+  let disconnect!: () => void;
+  const transport = {
+    ...service(answer("unused")).transport,
+    async sendMessages() {
+      return new ReadableStream<UIMessageChunk>({ start(controller) {
+        controller.enqueue({ type: "data-submission-saved", data: message.id, transient: true });
+        disconnect = () => controller.error(new TypeError("Failed to fetch"));
+      } });
+    },
+  };
+  const session = new ConversationSession("receipted-disconnect", transport, {
+    history: "ready",
+    isSaved: async () => assert.fail("the receipt already confirmed the submission"),
+    readHistory: async () => ({ data: [stored(message.id, "user", "Question"), stored("reply", "assistant", "Finished")] }),
+  });
+  const sending = session.send(message, {}, { onSaved: () => queueMicrotask(disconnect) });
+  assert.equal(await sending, "saved");
+  assert.deepEqual(texts(session), ["Question", "Finished"]);
+});
+
+test("a replayed submission receipt recovers the existing reply without another send", async () => {
+  const message = userMessage("Question from the previous request");
+  const transport = service((push, end) => {
+    push({ type: "data-submission-saved", data: message.id, transient: true });
+    end();
+  });
+  const session = new ConversationSession("replayed-receipt", transport.transport, {
+    history: "ready",
+    isSaved: async () => assert.fail("the receipt already confirmed the submission"),
+    readHistory: async () => ({ data: [stored(message.id, "user", "Question from the previous request"), stored("reply", "assistant", "Prior answer")] }),
+  });
+  assert.equal(await session.send(message, {}), "saved");
+  assert.deepEqual(texts(session), ["Question from the previous request", "Prior answer"]);
+  assert.equal(transport.requests.length, 1);
+});
+
+test("a saved submission catches up when the answer finished during the lookup", async () => {
+  const message = userMessage("Question");
+  let start!: () => void, finish!: (saved: boolean) => void;
+  const checking = new Promise<void>(resolve => { start = resolve; });
+  const lookup = new Promise<boolean>(resolve => { finish = resolve; });
+  const server = service(answer("unused"));
+  const session = new ConversationSession("catch-up", {
+    ...server.transport, async sendMessages() { throw new TypeError("Disconnected"); },
+  }, {
+    history: "ready", isSaved: () => { start(); return lookup; },
+    readHistory: async () => ({ data: [stored(message.id, "user", "Question"), stored("reply", "assistant", "Complete")] }),
+  });
+  const sending = session.send(message, {});
+  await checking;
+  await session.addNewTurns();
+  assert.deepEqual(texts(session), ["Question"]);
+  finish(true);
+  await sending;
+  assert.deepEqual(texts(session), ["Question", "Complete"]);
+  session.follow(true);
+  await settle();
+  assert.equal(server.reconnects(), 1);
 });
 
 test("a send the service answered has not failed, however its answer was cut short", async () => {
@@ -94,7 +563,7 @@ test("a send the service answered has not failed, however its answer was cut sho
       });
     },
   }, { history: "ready" });
-  assert.equal(await dropped.send(userMessage("Keep me"), {}), false, "not a send to write again");
+  assert.equal(await dropped.send(userMessage("Keep me"), {}), "saved", "not a send to write again");
 });
 
 test("a send waits for the history, so reading it cannot replace what was sent", async () => {
@@ -107,7 +576,7 @@ test("a send waits for the history, so reading it cannot replace what was sent",
   await settle();
   assert.equal(session.getSnapshot().history, "loading", "an unread history is read first");
   release();
-  assert.equal(await sending, false);
+  assert.equal(await sending, "saved");
   assert.deepEqual(texts(session), ["Earlier", "Earlier answer", "Now", "Answer"]);
 
   const unreadable = new ConversationSession("unreadable", service(answer("x")).transport, { readHistory: async () => { throw new Error("down"); } });
@@ -296,6 +765,7 @@ test("a stop names the turn it was pressed for, and a late one leaves the next t
   const submitted = session.turnBinding();
   assert.match(submitted.turnId ?? "", /^[a-f0-9-]{36}$/);
   assert.equal(submitted.messageId, question.id);
+  held.turns[0].push({ type: "data-submission-saved", data: question.id, transient: true });
   held.turns[0].push({ type: "start", messageId: "answer-1", messageMetadata: { runId: "run-1" } });
   await settle();
   const pressed = session.turnBinding();
@@ -370,4 +840,604 @@ test("a history read that comes back while an answer is being read leaves the an
   held.turns[0].end();
   await sending;
   assert.deepEqual(texts(session), ["Earlier", "Now", "Half an answer"]);
+});
+
+test("a late submission lookup from an evicted session cannot overwrite the reopened conversation's queue", async () => {
+  const id = "reopened-queue";
+  const message = userMessage("Before eviction");
+  const transport = { ...service(answer("unused")).transport, async sendMessages() { throw new TypeError("Failed to fetch"); } };
+  let started!: () => void, complete!: (saved: boolean) => void;
+  const checking = new Promise<void>(resolve => { started = resolve; });
+  const lookup = new Promise<boolean>(resolve => { complete = resolve; });
+  const old = new ConversationSession(id, transport, { history: "ready", isSaved: () => { started(); return lookup; } });
+  const sending = old.send(message, {});
+  await checking;
+  old.dispose();
+
+  const reopened = new ConversationSession(id, transport, {
+    isSaved: async (_, key) => key === message.id,
+    readHistory: async () => ({ data: [stored(message.id, "user", "Before eviction")] }),
+  });
+  reopened.hydrate();
+  assert.equal(reopened.getSnapshot().queue[0]?.held, "unconfirmed");
+  await reopened.loadHistory();
+  assert.deepEqual(reopened.getSnapshot().queue, []);
+  reopened.setQueue(() => [{ id: "next", text: "After reopening", attachments: [] }]);
+  complete(true);
+  await sending;
+
+  const restored = new ConversationSession(id, transport);
+  restored.hydrate();
+  assert.deepEqual(restored.getSnapshot().queue, reopened.getSnapshot().queue);
+});
+
+/** A renderer stand-in with the same all-or-nothing checked write contract as IPC. */
+function atomicComposerStore(initial = new Map<string, string>()) {
+  const entries = initial;
+  let beforeCompare: (() => void) | undefined;
+  let unavailable = false;
+  const native = {
+    getItem: (key: string) => entries.get(key) ?? null,
+    setItem: (key: string, value: string) => { entries.set(key, value); },
+    removeItem: (key: string) => { entries.delete(key); },
+    keys: (prefix: string) => [...entries.keys()].filter(key => key.startsWith(prefix)),
+    compareAndSet(changes: { key: string; expected: string | null; value: string | null }[]) {
+      const callback = beforeCompare;
+      beforeCompare = undefined;
+      callback?.();
+      if (changes.some(change => (entries.get(change.key) ?? null) !== change.expected)) return false;
+      if (unavailable) throw new Error("storage full or unavailable");
+      for (const { key, value } of changes) {
+        if (value === null) entries.delete(key); else entries.set(key, value);
+      }
+      return true;
+    },
+  };
+  const originalWindow = window;
+  (globalThis as { window?: unknown }).window = { riaDesktop: { chatStorage: native } };
+  return { entries, failWrites(value: boolean) { unavailable = value; }, interleave(callback: () => void) { beforeCompare = callback; },
+    restore() { (globalThis as { window?: unknown }).window = originalWindow; } };
+}
+
+test("a rejected recovery retains the durable pending message until its destination can commit", async () => {
+  const store = atomicComposerStore();
+  const id = "failed-recovery", messageId = "old-pending";
+  const item = { id: messageId, held: "unconfirmed", text: "Do not lose this message", attachments: [] };
+  const key = `ria.chat.submission.${id}/${messageId}`;
+  const transport = service(answer("unused")).transport;
+  try {
+    store.entries.set(key, JSON.stringify(item));
+    const open = () => {
+      const session = new ConversationSession(id, transport, { isSaved: async () => false, readHistory: async () => ({ data: [] }) });
+      session.hydrate();
+      return session;
+    };
+    store.failWrites(true);
+    const failed = open();
+    await failed.loadHistory();
+    assert.deepEqual(failed.getSnapshot().queue, [item]);
+    assert.equal(failed.hasDraft, false);
+    assert.equal(store.entries.get(key), JSON.stringify(item));
+    store.failWrites(false);
+    const recovered = open();
+    await recovered.loadHistory();
+    assert.equal(recovered.getSnapshot().draft.text, item.text);
+    assert.equal(store.entries.has(key), false);
+    assert.equal(open().getSnapshot().draft.text, item.text);
+  } finally { store.restore(); }
+});
+
+test("an unavailable store cannot retire a queued message before its edit is durable", async () => {
+  const store = atomicComposerStore();
+  const transport = service(answer("unused")).transport;
+  const id = "failed-queue-edit", item = { id: "queued", text: "Important text", attachments: [] };
+  try {
+    const open = () => { const session = new ConversationSession(id, transport); session.hydrate(); return session; };
+    const first = open();
+    assert.equal(first.setQueue(() => [item]), true);
+    store.failWrites(true);
+    await first.editQueued(item.id);
+    assert.deepEqual(open().getSnapshot().queue, [item]);
+    assert.equal(first.hasDraft, false);
+    store.failWrites(false);
+    await first.editQueued(item.id);
+    const reopened = open();
+    assert.deepEqual(reopened.getSnapshot().queue, []);
+    assert.equal(reopened.getSnapshot().draft.text, item.text);
+  } finally { store.restore(); }
+});
+
+test("a concurrent queue write and a concurrent draft replacement survive another window's mutations", () => {
+  const store = atomicComposerStore();
+  const transport = service(answer("unused")).transport;
+  try {
+    const a = new ConversationSession("chat-A", transport), b = new ConversationSession("chat-B", transport);
+    const first = { id: "first", text: "First", attachments: [] }, second = { id: "second", text: "Second", attachments: [] };
+    store.interleave(() => { assert.equal(b.setQueue(() => [second]), true); });
+    assert.equal(a.setQueue(() => [first]), true);
+    const reopenedA = new ConversationSession(a.id, transport), reopenedB = new ConversationSession(b.id, transport);
+    reopenedA.hydrate(); reopenedB.hydrate();
+    assert.deepEqual(reopenedA.getSnapshot().queue, [first]);
+    assert.deepEqual(reopenedB.getSnapshot().queue, [second]);
+
+    a.setDraft({ text: "Going out", attachments: [] });
+    const { release } = a.takeDraftForSubmission();
+    const other = new ConversationSession(a.id, transport);
+    store.interleave(() => other.setDraft({ text: "A newer draft", attachments: [] }));
+    release?.();
+    const reopenedDraft = new ConversationSession(a.id, transport);
+    reopenedDraft.hydrate();
+    assert.equal(reopenedDraft.getSnapshot().draft.text, "A newer draft");
+  } finally { store.restore(); }
+});
+
+test("a refused composer submission moves back to its draft before leaving the pending state", async () => {
+  const store = atomicComposerStore();
+  const transport = service(() => "refuse").transport;
+  try {
+    const session = new ConversationSession("composer-refusal", transport, { history: "ready" });
+    session.setDraft({ text: "Please retain this", attachments: [] });
+    const { draft, release } = session.takeDraftForSubmission();
+    assert.equal(await session.send(userMessage(draft.text), {}, { draft, sourceDraft: release, recoverRefused: true,
+      onStarted: persisted => { assert.equal(persisted, true); assert.equal(store.entries.has("ria.chat.draft.composer-refusal"), false); } }), "refused");
+    const reopened = new ConversationSession(session.id, transport);
+    reopened.hydrate();
+    assert.equal(reopened.getSnapshot().draft.text, draft.text);
+    assert.deepEqual(reopened.getSnapshot().queue, []);
+  } finally { store.restore(); }
+});
+
+test("moving a new draft keeps a distinct existing draft and guards a newly written destination", () => {
+  const store = atomicComposerStore();
+  const transport = service(answer("unused")).transport;
+  try {
+    const source = new ConversationSession(DRAFT_CHAT, transport);
+    source.setDraft({ text: "Typed before opening", attachments: [] });
+    const target = new ConversationSession("existing-chat", transport);
+    target.setDraft({ text: "Already in this conversation", attachments: [] });
+    assert.equal(source.moveDraftTo(target), true);
+    const reopened = new ConversationSession(target.id, transport);
+    reopened.hydrate();
+    assert.equal(reopened.getSnapshot().draft.text, "Typed before opening");
+    assert.equal(reopened.getSnapshot().queue[0]?.text, "Already in this conversation");
+    assert.equal(reopened.getSnapshot().queue[0]?.held, "failed");
+
+    source.setDraft({ text: "Still here", attachments: [] });
+    const empty = new ConversationSession("empty-chat", transport);
+    const other = new ConversationSession(empty.id, transport);
+    store.interleave(() => other.setDraft({ text: "Written in another window", attachments: [] }));
+    assert.equal(source.moveDraftTo(empty), false);
+    const reopenSource = new ConversationSession(DRAFT_CHAT, transport), reopenTarget = new ConversationSession(empty.id, transport);
+    reopenSource.hydrate(); reopenTarget.hydrate();
+    assert.equal(reopenSource.getSnapshot().draft.text, "Still here");
+    assert.equal(reopenTarget.getSnapshot().draft.text, "Written in another window");
+  } finally { store.restore(); }
+});
+
+test("an unsaved new draft retains its source and every input across a failed transfer and retry", () => {
+  const store = atomicComposerStore();
+  const transport = service(answer("unused")).transport;
+  try {
+    const source = new ConversationSession(DRAFT_CHAT, transport);
+    const target = new ConversationSession("move-retry", transport);
+    const previous = { text: "Previously saved", attachments: [] };
+    const latest = {
+      text: 'Please review @"notes.md"',
+      attachments: [{ type: "file" as const, mediaType: "image/png", url: "/api/media/preview" }],
+      workspaceReferences: [{ path: "notes.md", kind: "file" as const, grantId: "work", revision: "2026-11-01T00:00:00Z" }],
+    };
+    source.setDraft(previous);
+    target.setDraft({ text: "Existing text", attachments: [] });
+    store.failWrites(true);
+    source.setDraft(latest);
+    assert.equal(source.moveDraftTo(target), false);
+    assert.deepEqual(source.getSnapshot().draft, latest);
+    assert.equal(JSON.parse(store.entries.get("ria.chat.draft.:new")!).text, previous.text);
+    assert.equal(target.getSnapshot().draft.text, "Existing text");
+    store.failWrites(false);
+    assert.equal(source.moveDraftTo(target, true), true);
+    assert.equal(store.entries.has("ria.chat.draft.:new"), false);
+    const reopened = new ConversationSession(target.id, transport);
+    reopened.hydrate();
+    assert.deepEqual(reopened.getSnapshot().draft, latest);
+    assert.equal(reopened.getSnapshot().queue.length, 1);
+    assert.equal(reopened.getSnapshot().queue[0].text, "Existing text");
+    assert.equal(reopened.getSnapshot().queue[0].held, "failed");
+  } finally { store.restore(); }
+});
+
+test("a concurrent source update stops a transfer and survives explicit recovery of the other edit", () => {
+  const store = atomicComposerStore();
+  const transport = service(answer("unused")).transport;
+  try {
+    const source = new ConversationSession(DRAFT_CHAT, transport);
+    const other = new ConversationSession(DRAFT_CHAT, transport);
+    const target = new ConversationSession("move-conflict", transport);
+    source.setDraft({ text: "Local text", attachments: [] });
+    store.interleave(() => other.setDraft({ text: "Remote text", attachments: [] }));
+    assert.equal(source.moveDraftTo(target), false);
+    assert.equal(target.hasDraft, false);
+    assert.equal(store.entries.has("ria.chat.draft.move-conflict"), false);
+    assert.equal(source.moveDraftTo(target), false);
+    assert.equal(source.moveDraftTo(target, true), true);
+    assert.equal(JSON.parse(store.entries.get("ria.chat.draft.:new")!).text, "Remote text");
+    assert.equal(JSON.parse(store.entries.get("ria.chat.draft.move-conflict")!).text, "Local text");
+  } finally { store.restore(); }
+});
+
+test("an editable recovered new-conversation message survives opening the draft anew", async () => {
+  const store = atomicComposerStore();
+  const transport = service(answer("unused")).transport;
+  try {
+    const recovered = { id: "older-draft", text: "Recovered draft", attachments: [], held: "failed" as const };
+    store.entries.set("ria.chat.queue", JSON.stringify({ [DRAFT_CHAT]: [recovered] }));
+    const session = new ConversationSession(DRAFT_CHAT, transport);
+    session.hydrate();
+    assert.deepEqual(session.getSnapshot().queue, [recovered]);
+    await session.editQueued(recovered.id);
+    const reopened = new ConversationSession(DRAFT_CHAT, transport);
+    reopened.hydrate();
+    assert.deepEqual(reopened.getSnapshot().queue, []);
+    assert.equal(reopened.getSnapshot().draft.text, recovered.text);
+  } finally { store.restore(); }
+});
+
+test("a send waiting for its submission lock rechecks whether the session is answering", async () => {
+  const { holdSubmissionLock } = await import("@/features/chat/submission-lock");
+  const id = "lock-then-answer", message = userMessage("Waiting for the lock");
+  let finish!: () => void, begin!: () => void;
+  const entered = new Promise<void>(resolve => { begin = resolve; });
+  const server = service((_push, end) => { finish = end; begin(); });
+  const session = new ConversationSession(id, server.transport, { history: "ready" });
+  const unlock = await holdSubmissionLock(id, message.id);
+  const waiting = session.send(message, {});
+  await settle();
+  const answering = session.chat.sendMessage(userMessage("Another turn"));
+  await entered;
+  unlock();
+  try {
+    await assert.rejects(waiting, HistoryUnavailableError);
+    assert.equal(server.requests.length, 1);
+  } finally { finish(); await answering; }
+});
+
+test("a queued send cannot resurrect an item deleted by another window during its transfer", async () => {
+  const store = atomicComposerStore();
+  const server = service(answer("unused"));
+  const item = { id: "removed", text: "Do not send", attachments: [] };
+  try {
+    const sender = new ConversationSession("queue-deletion", server.transport, { history: "ready" });
+    sender.setQueue(() => [item]);
+    const editor = new ConversationSession(sender.id, server.transport);
+    editor.hydrate();
+    store.interleave(() => { assert.ok(editor.setQueue(() => [])); });
+    assert.equal(await sender.send({ ...userMessage(item.text), id: item.id }, {}, { queued: item }), "conflict");
+    const reopened = new ConversationSession(sender.id, server.transport);
+    reopened.hydrate();
+    assert.deepEqual(sender.getSnapshot().queue, []);
+    assert.deepEqual(reopened.getSnapshot().queue, []);
+    assert.equal(server.requests.length, 0);
+  } finally { store.restore(); }
+});
+
+test("a stale queue observer cannot edit, replace or discard a newer version of the same message", async () => {
+  const store = atomicComposerStore();
+  const server = service(answer("unused"));
+  const item = { id: "editable", text: "Original failed question", attachments: [], held: "failed" as const };
+  try {
+    const open = () => {
+      const session = new ConversationSession("queue-edit-version", server.transport, { history: "ready" });
+      session.hydrate();
+      return session;
+    };
+    const writer = open();
+    assert.ok(writer.setQueue(() => [item]));
+    const staleEdit = open(), staleWrite = open(), staleDelete = open(), staleSend = open();
+    const latest = { ...item, text: "Latest edit" };
+    assert.ok(writer.setQueue(queue => queue.map(entry => entry === item ? latest : entry), undefined, item));
+    const obsolete = staleWrite.getSnapshot().queue[0];
+    assert.equal(staleWrite.setQueue(queue => queue.map(entry => ({ ...entry, text: "Another stale edit" })), undefined, obsolete), false);
+    assert.ok(await staleEdit.editQueued(item.id));
+    assert.equal(staleEdit.hasDraft, false);
+    assert.ok(staleDelete.setQueue(() => []));
+    assert.equal(await staleSend.send({ ...userMessage(item.text), id: item.id }, {}, { queued: staleSend.getSnapshot().queue[0] }), "conflict");
+    assert.deepEqual(open().getSnapshot().queue, [latest]);
+    assert.equal(server.requests.length, 0);
+  } finally { store.restore(); }
+});
+
+test("a concurrent queue text update wins over a stale send's transfer", async () => {
+  const store = atomicComposerStore();
+  const server = service(answer("unused"));
+  const item = { id: "queued", text: "Original", attachments: [], held: "failed" as const };
+  try {
+    const sender = new ConversationSession("queue-update-interleave", server.transport, { history: "ready" });
+    sender.setQueue(() => [item]);
+    const editor = new ConversationSession(sender.id, server.transport);
+    editor.hydrate();
+    const old = editor.getSnapshot().queue[0];
+    const latest = { ...item, text: "Preserve this edit" };
+    store.interleave(() => { assert.ok(editor.setQueue(() => [latest], undefined, old)); });
+    assert.equal(await sender.send({ ...userMessage(item.text), id: item.id }, {}, { queued: item }), "conflict");
+    const reopened = new ConversationSession(sender.id, server.transport);
+    reopened.hydrate();
+    assert.deepEqual(reopened.getSnapshot().queue, [latest]);
+    assert.deepEqual(sender.getSnapshot().queue, []);
+    assert.equal(server.requests.length, 0);
+  } finally { store.restore(); }
+});
+
+test("a failed pre-request persistence keeps the outgoing draft available without contacting the model", async () => {
+  const store = atomicComposerStore();
+  const server = service(answer("unused"));
+  try {
+    const session = new ConversationSession("store-offline-send", server.transport, { history: "ready" });
+    session.setDraft({ text: "Original draft", attachments: [] });
+    const { draft, release } = session.takeDraftForSubmission();
+    const message = userMessage(draft.text);
+    store.failWrites(true);
+    await assert.rejects(session.send(message, {}, { draft, sourceDraft: release, recoverRefused: true }));
+    session.recoverDraft(message.id, draft, release);
+    assert.equal(session.getSnapshot().draft.text, draft.text);
+    assert.equal(server.requests.length, 0);
+    store.failWrites(false);
+    const reopened = new ConversationSession(session.id, server.transport);
+    reopened.hydrate();
+    assert.equal(reopened.getSnapshot().draft.text, draft.text);
+    assert.deepEqual(reopened.getSnapshot().queue, []);
+  } finally { store.restore(); }
+});
+
+test("edited resend refusal stays in its dedicated held queue, including after an unsettled restart", async () => {
+  const store = atomicComposerStore();
+  try {
+    const refused = service(() => "refuse").transport;
+    const session = new ConversationSession("edited-refusal", refused, { history: "ready" });
+    session.setDraft({ text: "Other composer text", attachments: [] });
+    const draft = { text: "Edited question", attachments: [] };
+    const message = userMessage(draft.text);
+    assert.equal(await session.send(message, {}, { draft, recoverRefused: "queue" }), "refused");
+    const reopened = new ConversationSession(session.id, refused);
+    reopened.hydrate();
+    assert.equal(reopened.getSnapshot().draft.text, "Other composer text");
+    const queued = reopened.getSnapshot().queue[0];
+    assert.equal(queued.id, message.id);
+    assert.equal(queued.held, "failed");
+    assert.equal(queued.text, draft.text);
+
+    const offline = async (): Promise<never> => { throw new TypeError("Offline"); };
+    const unsettled = new ConversationSession("edited-offline", { ...refused, sendMessages: offline }, { history: "ready", isSaved: offline });
+    const interrupted = userMessage(draft.text);
+    await unsettled.send(interrupted, {}, { draft, recoverRefused: "queue" });
+    const recovering = new ConversationSession(unsettled.id, refused, { isSaved: async () => false, readHistory: async () => ({ data: [] }) });
+    recovering.hydrate();
+    await recovering.loadHistory();
+    assert.equal(recovering.hasDraft, false);
+    assert.equal(recovering.getSnapshot().queue[0]?.id, interrupted.id);
+    assert.equal(recovering.getSnapshot().queue[0]?.held, "failed");
+  } finally { store.restore(); }
+});
+test("a damaged shared queue preserves evidence while other conversations send and queue", async () => {
+  const store = atomicComposerStore(new Map([["ria.chat.queue", "{bad"]]));
+  try {
+    const server = service(answer("ok"));
+    for (const id of ["healthy-one", "healthy-two"]) {
+      const session = new ConversationSession(id, server.transport, { history: "ready" });
+      session.hydrate();
+      await session.send(userMessage("independent"), {});
+      assert.ok(session.setQueue(() => [{ id: "later", text: "later", attachments: [] }]));
+      const reopened = new ConversationSession(id, server.transport);
+      reopened.hydrate();
+      assert.equal(reopened.getSnapshot().queue[0]?.text, "later");
+    }
+    assert.equal(server.requests.length, 2);
+    assert.equal(store.entries.get("ria.chat.damaged-queue"), "{bad");
+  } finally { store.restore(); }
+});
+
+test("rejected long submissions keep every code unit, attachment and reference after reload", async () => {
+  const store = atomicComposerStore();
+  try {
+    for (const size of [60_000, 100_000, 100_001]) {
+      const id = "long-" + size;
+      const server = service(() => "refuse");
+      const session = new ConversationSession(id, server.transport, { history: "ready" });
+      const draft = { text: '@"a.txt"' + "文".repeat(size - 10) + "🙂",
+        attachments: Array.from({ length: 6 }, (_, i) => ({ type: "file" as const, mediaType: "image/png", url: "/api/media/sample-" + i })),
+        workspaceReferences: [{ kind: "file" as const, path: "a.txt", grantId: "g", revision: new Date().toISOString() }] };
+      const message = userMessage(draft.text);
+      await session.send(message, {}, { draft, recoverRefused: true });
+      assert.equal(server.requests[0].at(-1)?.id, message.id);
+      const reopened = new ConversationSession(id, server.transport);
+      reopened.hydrate();
+      assert.equal(reopened.getSnapshot().draft.text.length, size);
+      assert.deepEqual(reopened.getSnapshot().draft, draft);
+      assert.deepEqual(reopened.getSnapshot().queue, []);
+    }
+  } finally { store.restore(); }
+});
+
+test("a browser queue edit interrupted after the draft write cannot auto-send after reload", async () => {
+  const id = "browser-interrupted-edit";
+  const item = { id: "edit-me", text: "edit once", attachments: [] };
+  const server = service(answer("unused"));
+  const open = () => {
+    const session = new ConversationSession(id, server.transport, { history: "ready" });
+    session.hydrate();
+    return session;
+  };
+  const session = open();
+  assert.ok(session.setQueue(() => [item]));
+  beforeStorageWrite = key => {
+    if (key === "ria.chat.queue" && storage.has("ria.chat.draft." + id)) throw new Error("interrupted");
+  };
+  try {
+    assert.equal(await session.editQueued(item.id), false);
+    assert.equal(session.hasDraft, false);
+    assert.equal(open().getSnapshot().queue.some(entry => !entry.held), false);
+    assert.equal(open().hasDraft, false);
+  } finally { beforeStorageWrite = undefined; }
+  const reopened = open();
+  assert.equal(reopened.getSnapshot().draft.text, item.text);
+  assert.deepEqual(reopened.getSnapshot().queue, []);
+  assert.equal(server.requests.length, 0);
+});
+
+test("a browser draft can be queued once after its removal failed", () => {
+  const id = "browser-queue-retry";
+  const server = service(answer("unused"));
+  const session = new ConversationSession(id, server.transport);
+  session.setDraft({ text: "preserve once", attachments: [] });
+  const remove = window.localStorage.removeItem;
+  window.localStorage.removeItem = key => {
+    if (key === "ria.chat.draft." + id) throw new Error("interrupted");
+    remove(key);
+  };
+  try {
+    assert.equal(session.queueDraft(), false);
+    assert.equal(session.getSnapshot().draft.text, "preserve once");
+    const interrupted = new ConversationSession(id, server.transport);
+    interrupted.hydrate();
+    assert.deepEqual(interrupted.getSnapshot().queue, []);
+  } finally { window.localStorage.removeItem = remove; }
+  assert.equal(session.queueDraft(), true);
+  const reopened = new ConversationSession(id, server.transport);
+  reopened.hydrate();
+  assert.equal(reopened.hasDraft, false);
+  assert.deepEqual(reopened.getSnapshot().queue.map(item => [item.text, item.held]), [["preserve once", undefined]]);
+});
+
+test("malformed attachments are retained for recovery without entering the send queue", () => {
+  const id = "broken-attachment";
+  const bad = { id: "invalid", text: "bad", attachments: [null] };
+  const good = { id: "valid", text: "good", attachments: [] };
+  const store = atomicComposerStore(new Map([
+    ["ria.chat.queue", JSON.stringify({ [id]: [bad, good] })],
+    ["ria.chat.submission." + id + "/invalid", JSON.stringify({ ...bad, held: "unconfirmed" })],
+  ]));
+  try {
+    const session = new ConversationSession(id, service(answer("unused")).transport);
+    session.hydrate();
+    assert.equal(session.getSnapshot().damagedQueue, true);
+    assert.deepEqual(session.getSnapshot().queue, [good]);
+    assert.ok(session.setQueue(() => []));
+    assert.deepEqual(JSON.parse(store.entries.get("ria.chat.queue")!)[id], [bad]);
+    assert.ok(store.entries.has("ria.chat.submission." + id + "/invalid"));
+  } finally { store.restore(); }
+});
+
+for (const stage of ["hold", "draft", "retire"]) test(`browser queue editing remains recoverable if the ${stage} write fails`, async () => {
+  const id = "interrupted-edit-" + stage;
+  const item = { id: "queued", text: "keep this once", attachments: [] };
+  const server = service(answer("unused"));
+  const session = new ConversationSession(id, server.transport);
+  assert.ok(session.setQueue(() => [item]));
+  let writes = 0;
+  beforeStorageWrite = key => {
+    if (key === "ria.chat.queue") writes++;
+    if ((stage === "hold" && writes === 1) || (stage === "draft" && key === "ria.chat.draft." + id)
+      || (stage === "retire" && writes === 2)) throw new Error("write failed");
+  };
+  try {
+    assert.equal(await session.editQueued(item.id), false);
+    assert.equal(session.hasDraft, false);
+    assert.equal(session.getSnapshot().queue.length, 1);
+  } finally { beforeStorageWrite = undefined; }
+  assert.ok(await session.editQueued(item.id));
+  session.setDraft({ text: "edited after retry", attachments: [] });
+  const reopened = new ConversationSession(id, server.transport);
+  reopened.hydrate();
+  assert.deepEqual(reopened.getSnapshot().queue, []);
+  assert.equal(reopened.getSnapshot().draft.text, "edited after retry");
+  assert.equal(server.requests.length, 0);
+});
+
+test("a damaged browser queue cannot block an independent receipt, even when its backup is occupied", async () => {
+  const previous = storage.get("ria.chat.queue");
+  storage.set("ria.chat.queue", "[");
+  storage.set("ria.chat.damaged-queue", "older");
+  const id = "damaged-browser-queue";
+  try {
+    const message = userMessage("independent");
+    const server = service((push, end) => {
+      push({ type: "data-submission-saved", data: message.id, transient: true });
+      end();
+    });
+    const session = new ConversationSession(id, server.transport, { history: "ready" });
+    session.hydrate();
+    assert.equal(session.getSnapshot().damagedQueue, true);
+    assert.equal(await session.send(message, {}), "saved");
+    assert.equal(storage.has("ria.chat.submission." + id + "/" + message.id), false);
+    assert.equal(storage.get("ria.chat.damaged-queue"), "older");
+    assert.equal(storage.get("ria.chat.queue"), "[");
+    assert.equal(server.requests.length, 1);
+  } finally {
+    storage.delete("ria.chat.damaged-queue");
+    if (previous === undefined) storage.delete("ria.chat.queue");
+    else storage.set("ria.chat.queue", previous);
+  }
+});
+
+for (const action of ["send", "queue"]) test(`a recovered store retires only the saved predecessor of an unsaved draft on ${action}`, async () => {
+  const store = atomicComposerStore();
+  const server = service(answer("ok"));
+  try {
+    for (const concurrent of [false, true]) {
+      const id = "unsaved-" + action + "-" + concurrent;
+      const session = new ConversationSession(id, server.transport, { history: "ready" });
+      session.setDraft({ text: "old", attachments: [] });
+      store.failWrites(true);
+      session.setDraft({ text: "latest", attachments: [] });
+      store.failWrites(false);
+      if (concurrent) new ConversationSession(id, server.transport).setDraft({ text: "other", attachments: [] });
+      if (action === "send") {
+        const { draft, release } = session.takeDraftForSubmission();
+        await session.send(userMessage(draft.text), {}, { draft, sourceDraft: release });
+        assert.deepEqual(server.requests.at(-1)?.at(-1)?.parts, [{ type: "text", text: "latest" }]);
+      } else assert.ok(session.queueDraft());
+      const reopened = new ConversationSession(id, server.transport);
+      reopened.hydrate();
+      assert.equal(reopened.getSnapshot().draft.text, concurrent ? "other" : "");
+      assert.deepEqual(reopened.getSnapshot().queue.map(item => item.text), action === "queue" ? ["latest"] : []);
+    }
+  } finally { store.restore(); }
+});
+
+for (const replace of [false, true]) test(`discarding an unfinished queue edit retires only its own draft (replaced=${replace})`, async () => {
+  const id = "discard-transfer-" + replace;
+  const item = { id: "queued", text: "discard", attachments: [] };
+  const server = service(answer("unused"));
+  const owner = new ConversationSession(id, server.transport);
+  assert.ok(owner.setQueue(() => [item]));
+  beforeStorageWrite = key => {
+    if (key === "ria.chat.queue" && storage.has("ria.chat.draft." + id)) throw new Error("interrupted");
+  };
+  try { assert.equal(await owner.editQueued(item.id), false); }
+  finally { beforeStorageWrite = undefined; }
+  if (replace) new ConversationSession(id, server.transport).setDraft({ text: "replacement", attachments: [] });
+  assert.ok(owner.setQueue(current => current.filter(entry => entry.id !== item.id)));
+  const reopened = new ConversationSession(id, server.transport);
+  reopened.hydrate();
+  assert.deepEqual(reopened.getSnapshot().queue, []);
+  assert.equal(reopened.getSnapshot().draft.text, replace ? "replacement" : "");
+});
+
+test("an unreadable conversation queue is not overwritten when another message is queued", async () => {
+  const broken = { id: "bad", text: "preserve" };
+  const store = atomicComposerStore(new Map([["ria.chat.queue", JSON.stringify({ malformed: broken })]]));
+  try {
+    const server = service(answer("ok"));
+    const session = new ConversationSession("malformed", server.transport, { history: "ready" });
+    session.hydrate();
+    assert.equal(session.getSnapshot().damagedQueue, true);
+    session.setDraft({ text: "unsent", attachments: [] });
+    assert.equal(session.queueDraft(), false);
+    assert.equal(session.getSnapshot().draft.text, "unsent");
+    const other = new ConversationSession("healthy", server.transport);
+    assert.ok(other.setQueue(() => [{ id: "ok", text: "next", attachments: [] }]));
+    assert.deepEqual(JSON.parse(store.entries.get("ria.chat.queue")!).malformed, broken);
+    const { draft, release } = session.takeDraftForSubmission();
+    assert.equal(await session.send(userMessage(draft.text), {}, { draft, sourceDraft: release }), "saved");
+    assert.deepEqual(JSON.parse(store.entries.get("ria.chat.queue")!).malformed, broken);
+  } finally { store.restore(); }
 });

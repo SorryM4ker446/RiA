@@ -13,13 +13,14 @@ import { isToolPart } from "./page-utils";
 import type { RunView } from "@/lib/agent/runs";
 import { executionCalls } from "./execution-calls";
 import { ExecutionToolCall } from "./execution-tool-call";
+import { TurnUsage } from "./turn-usage";
 import { EditedFiles } from "./edited-files";
 import { getDocumentSources, getLocalFileUses, getRetrievalDiagnostics, getWebSearchSources } from "./message-presentation";
 import { contextReportSchema } from "@/lib/chat/context-report";
 
-type Props = { message?: UIMessage; run?: RunView; isLatest: boolean; loading?: boolean; onReviewApproval: () => void };
+type Props = { usageChatId?: string; message?: UIMessage; run?: RunView; isLatest: boolean; loading?: boolean; onReviewApproval: () => void };
 
-export function ExecutionTurnDetails({ message, run, isLatest, loading = false, onReviewApproval }: Props) {
+export function ExecutionTurnDetails({ usageChatId, message, run, isLatest, loading = false, onReviewApproval }: Props) {
   useLocale();
   const toolParts = message?.parts.filter(isToolPart) ?? [];
   const calls = executionCalls(run, message);
@@ -28,7 +29,15 @@ export function ExecutionTurnDetails({ message, run, isLatest, loading = false, 
   const documentSources = message ? getDocumentSources(message) : [];
   const localFiles = message ? getLocalFileUses(message) : [];
   const sourceCount = webSources.length + documentSources.length + localFiles.length;
-  const metadata = message?.metadata as { modelLabel?: string; contextBudget?: unknown } | undefined;
+  const metadata = message?.metadata as { modelLabel?: string; contextBudget?: unknown; runIds?: string[]; runId?: string; usageId?: string } | undefined;
+  const stages = new Set(metadata?.runIds);
+  if (metadata?.runId) stages.add(metadata.runId);
+  for (const id of run?.usageIds ?? []) stages.add(id);
+  if (run?.id) stages.add(run.id);
+  if (!stages.size && metadata?.usageId) stages.add(metadata.usageId);
+  // Keep recent stages at the API limit, then give the same set a stable key
+  // when links arrive in a different order from the list and message.
+  const ids = [...stages].slice(-101).sort().join(",");
   const contextReport = contextReportSchema.safeParse(metadata?.contextBudget);
   const hasUnreportedWrites = !waiting && run?.steps.some(step =>
     (step.toolName === "editProjectFiles" || step.toolName === "organizeProjectFile" || step.toolName === "organizeExternalProjectFile") && !!step.output &&
@@ -38,7 +47,7 @@ export function ExecutionTurnDetails({ message, run, isLatest, loading = false, 
     {calls.length > 0 ? <section className="flex min-w-0 flex-col gap-1" aria-label={t("models.catalog.toolCall")}>
       <div className="flex items-center gap-2 text-[11px] font-medium text-muted-foreground">{t("models.catalog.toolCall")}<Badge variant="secondary">{calls.length}</Badge></div>
       {toolParts.some(part => part.state === "approval-requested") ? <p role="status" className="py-1 text-xs text-muted-foreground">{t("chat.messages.approvalPending")}</p> : null}
-      {calls.map(call => <ExecutionToolCall key={call.key} call={call} isLatest={isLatest} waiting={waiting} onReviewApproval={onReviewApproval} />)}
+      {calls.map(call => <ExecutionToolCall runId={run?.id} key={call.key} call={call} isLatest={isLatest} waiting={waiting} onReviewApproval={onReviewApproval} />)}
     </section> : null}
     {hasUnreportedWrites && run?.chatId ? <EditedFiles parts={[]} chatId={run.chatId} runIds={[run.id]} fromRecords /> : null}
     {sourceCount > 0 ? <section className="flex min-w-0 flex-col gap-1" aria-label={t("ui.chat.execution-turn-details.sourcesUsed")}>
@@ -59,6 +68,7 @@ export function ExecutionTurnDetails({ message, run, isLatest, loading = false, 
       </details> : null}
     </section> : null}
     <RetrievalDiagnostics value={message ? getRetrievalDiagnostics(message) : undefined} compact />
+    {usageChatId && ids ? <TurnUsage key={`${usageChatId}/${ids}`} chatId={usageChatId} ids={ids} /> : null}
     {contextReport.success && contextReport.data.compactions > 0 ? <p className="text-xs text-muted-foreground">{tf("chat.context.compacted", { count: contextReport.data.compactions })}{contextReport.data.degraded ? ` ${t("chat.context.degraded")}` : ""}{contextReport.data.compactionAllowanceExhausted ? ` ${t("chat.context.allowanceExhausted")}` : ""}</p> : null}
   </section>;
 }

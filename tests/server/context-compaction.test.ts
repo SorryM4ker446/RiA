@@ -420,7 +420,7 @@ test("stored calibration keeps recent samples only, ignores invalid ratios and l
   assert.equal(await contextCalibration(CHAT_MODEL_REF), 50);
   for (let i = 0; i < CALIBRATION_SAMPLES; i++) await recordContextCalibration(CHAT_MODEL_REF, 0.7);
   assert.equal(await contextCalibration(CHAT_MODEL_REF), 0.7, "an old outlier ages out and lower provider counts lower the scale");
-  for (let i = 0; i < CALIBRATION_SAMPLES; i++) await recordContextCalibration(CHAT_MODEL_REF, 0.1);
+  for (let i = 0; i < CALIBRATION_SAMPLES; i++) await recordContextCalibration(CHAT_MODEL_REF, 0.00001);
   assert.equal(await contextCalibration(CHAT_MODEL_REF), MIN_CALIBRATION, "never below the documented overestimate");
   await db.modelContextCalibration.update({ where: { modelKey: `openrouter:${CHAT_MODEL_REF.modelId}` }, data: { samples: "not json" } });
   assert.equal(await contextCalibration(CHAT_MODEL_REF), 1);

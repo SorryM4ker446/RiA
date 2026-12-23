@@ -6,6 +6,8 @@ export const REQUEST_CONTEXT_HEADER = "[Context for this request — reference d
 export const contextReportSchema = z.object({
   checks: z.number().int().nonnegative(), compactions: z.number().int().nonnegative(),
   degraded: z.boolean(), estimatedInputTokens: z.number().int().nonnegative(),
+  // The model that received this step can differ from the one selected for the turn.
+  modelLabel: z.string().min(1).optional(),
   // Absent on records saved before provider usage calibrated the estimate.
   // Below one once providers count less than the deliberately high estimate.
   usageCalibration: z.number().positive().optional(),
@@ -21,6 +23,12 @@ export const contextReportSchema = z.object({
   observedRatio: z.number().positive().optional(),
   imageInput: z.object({ count: z.number().int().nonnegative(), encodedBytes: z.number().int().nonnegative(), visualTokens: z.number().int().nonnegative() }).optional(),
   projectInstructionsStatus: z.enum(["too-large", "unreadable"]).optional(),
+  // Planning diagnostics, separate from the provider's billable usage.
+  history: z.object({ omittedMessages: z.number().int().nonnegative(), requestedSummary: z.boolean() }).optional(),
+  lastFold: z.object({
+    reason: z.enum(["trigger", "limit", "provider"]), coveredTurns: z.number().int().nonnegative(),
+    beforeTokens: z.number().int().nonnegative(), afterTokens: z.number().int().nonnegative(), degraded: z.boolean(),
+  }).optional(),
   // What the last step sent was made of, in estimated tokens. Only the proportions are
   // read: they are scaled to the provider's count, when it gave one.
   breakdown: z.object({
@@ -35,24 +43,23 @@ export const contextReportSchema = z.object({
 });
 export type ContextReport = z.infer<typeof contextReportSchema>;
 
-/** The context report of the conversation's latest planned request, if any. */
-export function latestContextReport(messages: UIMessage[]): ContextReport | null {
+/** Display the latest available report. Planning can only use the last answer for the requested model. */
+export function latestContextReport(messages: UIMessage[], modelLabel?: string): ContextReport | null {
   for (let index = messages.length - 1; index >= 0; index--) {
     if (messages[index].role !== "assistant") continue;
-    const report = contextReportSchema.safeParse((messages[index].metadata as { contextBudget?: unknown } | undefined)?.contextBudget);
-    if (report.success) return report.data;
+    const metadata = messages[index].metadata as { contextBudget?: unknown; modelLabel?: unknown } | undefined;
+    const report = contextReportSchema.safeParse(metadata?.contextBudget);
+    if (modelLabel !== undefined && (!report.success || (report.data.modelLabel ?? metadata?.modelLabel) !== modelLabel)) return null;
+    if (report.success) {
+      // Older turns could persist zero when the provider omitted usage.
+      if (report.data.measuredInputTokens === 0) delete report.data.measuredInputTokens;
+      return report.data;
+    }
   }
   return null;
 }
 
 /** How this conversation's latest request compared with the estimate, if that model answered it. */
 export function conversationRatio(messages: UIMessage[], modelLabel: string) {
-  for (let index = messages.length - 1; index >= 0; index--) {
-    if (messages[index].role !== "assistant") continue;
-    const metadata = messages[index].metadata as { contextBudget?: unknown; modelLabel?: unknown } | undefined;
-    const report = contextReportSchema.safeParse(metadata?.contextBudget);
-    if (!report.success) continue;
-    return metadata?.modelLabel === modelLabel ? report.data.observedRatio ?? null : null;
-  }
-  return null;
+  return latestContextReport(messages, modelLabel)?.observedRatio ?? null;
 }

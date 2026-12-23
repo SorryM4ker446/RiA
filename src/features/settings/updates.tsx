@@ -15,7 +15,7 @@ import { useToast } from "@/components/ui/toast";
 import { RefreshCw } from "lucide-react";
 import { SettingsSection } from "@/features/settings/settings-section";
 import { useDesktopRuntime } from "@/lib/use-desktop-runtime";
-import { updateFailureText, updatePercent, useUpdate } from "@/features/updates/update-provider";
+import { updateFailureText, updateLocationText, updatePercent, useUpdate } from "@/features/updates/update-provider";
 
 type Bridge = NonNullable<NonNullable<Window["riaDesktop"]>["updates"]>;
 
@@ -98,6 +98,9 @@ export function UpdateSettings() {
 }
 
 function UpdateAction({ state, check, start, show }: { state: DesktopUpdateState; check: () => Promise<void>; start: () => void; show: () => void }) {
+  if ((state.phase === "available" || state.phase === "ready") && state.failure) {
+    return <Button onClick={start} size="sm" type="button">{t("update.dialog.retry")}</Button>;
+  }
   switch (state.phase) {
     case "available":
       return <Button onClick={start} size="sm" type="button">{t("settings.updates.update")}</Button>;
@@ -133,7 +136,8 @@ function PreviousInstallNote({ previous }: { previous: NonNullable<DesktopUpdate
       {/* No exit code means Windows Installer never ran, which an error code of "—" did not say. */}
       <span>{previous.exitCode === null ? tf("settings.updates.notStarted", { version: previous.version })
         : previous.diskFull ? tf("settings.updates.failedDiskFull", { version: previous.version, volume: previous.diskFull, code: previous.exitCode })
-        : tf("settings.updates.failed", { version: previous.version, code: previous.exitCode })}</span>
+        : tf("settings.updates.failed", { version: previous.version, code: previous.exitCode })}
+        {previous.locationIssue ? ` ${updateLocationText(previous.locationIssue)}` : null}</span>
       {logFile ? <Button onClick={() => void window.riaDesktop?.revealPath(logFile)} size="sm" type="button" variant="ghost">{t("settings.updates.showLog")}</Button> : null}
     </div>
   );

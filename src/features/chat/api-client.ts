@@ -36,6 +36,13 @@ const conversationPath = (id: string) => `/api/conversations/${encodeURIComponen
 const messagePath = (chatId: string, messageId: string) => `${conversationPath(chatId)}/messages/${encodeURIComponent(messageId)}`;
 const withCursor = (path: string, cursor?: string) => cursor ? `${path}?${new URLSearchParams({ cursor })}` : path;
 
+export async function isSubmissionSaved(chatId: string, messageId: string): Promise<boolean> {
+  const fallback = t("chatState.unconfirmed");
+  const result = await requestJson<Data<boolean>>(`${messagePath(chatId, messageId)}?submission=1`, fallback);
+  if (typeof result.data !== "boolean") throw new Error(fallback);
+  return result.data;
+}
+
 export const chatApi = {
   listConversations: (cursor?: string) => requestJson<Page<ChatSummary> & { workspaces?: ConversationWorkspace[] }>(withCursor("/api/conversations", cursor), t("chatApi.listConversationsFailed")),
   listProjectConversations: (workspaceId: string, cursor?: string, signal?: AbortSignal) => {
@@ -75,7 +82,8 @@ export const chatApi = {
   },
   setApprovalRule: (id: string, approvalRule: ApprovalRule) => requestJson<Data<ChatSummary>>(conversationPath(id), t("approval.saveFailed"), jsonBody("PATCH", { approvalRule })),
   deleteConversation: (id: string) => requestJson<unknown>(conversationPath(id), t("chatApi.deleteConversationFailed"), { method: "DELETE" }),
-  listMessages: (id: string, cursor?: string) => requestJson<Page<StoredMessage>>(withCursor(`${conversationPath(id)}/messages`, cursor), t("chatApi.listMessagesFailed")),
+  listMessages: (id: string, cursor?: string, turnId?: string, signal?: AbortSignal) => requestJson<Page<StoredMessage>>(withCursor(`${conversationPath(id)}/messages`, cursor), t("chatApi.listMessagesFailed"),
+    { ...(turnId ? { headers: { "x-ria-wait-turn-id": turnId } } : {}), signal }),
   editMessage: (chatId: string, messageId: string, content: string) => requestJson<unknown>(messagePath(chatId, messageId), t("chatApi.saveEditFailed"), jsonBody("PATCH", { content })),
   deleteMessage: (chatId: string, messageId: string) => requestJson<unknown>(messagePath(chatId, messageId), t("chatApi.deleteMessageFailed"), { method: "DELETE" }),
   listDocuments: (signal: AbortSignal) => requestJson<Data<Array<{ id: string; filename: string; collection: string | null }>>>("/api/documents", t("ui.chat.api-client.couldNotLoadKnowledgeDocuments"), { signal }),
@@ -142,7 +150,7 @@ export function createChatTransport(activeChatId: string | null, preferences: Pi
       mode: preferences.modelMode,
     },
     prepareSendMessagesRequest: ({ id, messages, trigger, messageId, body }) => ({
-      body: { ...body, id, messages: messages.slice(-100), trigger, messageId },
+      body: { ...body, id, messages: messages.slice(-100), trigger, messageId, storedHistory: true },
     }),
   });
 }

@@ -26,32 +26,36 @@ export function canFallback(error: unknown, signal?: AbortSignal) {
 export function usageCost(mode: Mode, usage: unknown, metadata: unknown, rate?: ModelPreferences["rates"][string]) {
   const values = object(usage);
   const input = object(values.inputTokens);
-  const inputTokens = finite(typeof values.inputTokens === "number" ? values.inputTokens : input.total ?? values.tokens);
-  const outputTokens = finite(typeof values.outputTokens === "number" ? values.outputTokens : object(values.outputTokens).total);
-  // A cache read is not an ordinary input token: providers bill it at a
-  // different rate, and charging it at the full input price overstates the cost
-  // of exactly the requests that are cheapest. An unset cache rate falls back
-  // to the input rate, so a configuration without one means what it always did.
-  const cacheRead = finite(input.cacheRead);
-  const cacheWrite = finite(input.cacheWrite);
-  const noCache = finite(input.noCache) ?? (inputTokens !== null && (cacheRead !== null || cacheWrite !== null) ? Math.max(0, inputTokens - (cacheRead ?? 0) - (cacheWrite ?? 0)) : null);
+  const inputTotal = finite(typeof values.inputTokens === "number" ? values.inputTokens : input.total ?? values.tokens);
+  const outputTotal = finite(typeof values.outputTokens === "number" ? values.outputTokens : object(values.outputTokens).total);
+  // The SDK moves provider cache counts into inputTokenDetails on each step.
+  const details = object(values.inputTokenDetails);
+  const cacheRead = finite(input.cacheRead ?? details.cacheReadTokens);
+  const cacheWrite = finite(input.cacheWrite ?? details.cacheWriteTokens);
   const provider = object(object(metadata).openrouter);
+  // OpenRouter fills both totals with zero when a non-streaming response omits
+  // usage. An explicit usage record, including a zero count, retains its raw data.
+  const missing = mode === "chat" && provider.usage != null && values.raw == null && inputTotal === 0 && outputTotal === 0;
+  const inputTokens = missing ? null : inputTotal;
+  const outputTokens = missing ? null : outputTotal;
   const imageRequestCost = mode === "image" && Array.isArray(provider.images) ? object(provider.images[0]).requestCost : undefined;
   const upstream = finite(provider.cost ?? object(provider.usage).cost ?? imageRequestCost);
   if (upstream !== null) return { inputTokens, outputTokens, cacheReadTokens: cacheRead, cacheWriteTokens: cacheWrite, costUsd: upstream, costSource: "provider" };
   let cost: number | null = null;
   if (rate && (mode === "image" || mode === "video") && rate.perRequest != null) cost = rate.perRequest;
   else if (rate && inputTokens !== null && rate.inputPerMillion != null && (mode === "embedding" || outputTokens !== null && rate.outputPerMillion != null)) {
-    const fresh = noCache ?? inputTokens;
+    // OpenRouter includes writes in noCache. Derive disjoint counts from the
+    // total and leave the estimate unknown if the split exceeds that total.
+    const fresh = inputTokens - (cacheRead ?? 0) - (cacheWrite ?? 0);
     const readRate = rate.cacheReadPerMillion ?? rate.inputPerMillion;
     const writeRate = rate.cacheWritePerMillion ?? rate.inputPerMillion;
-    cost = (fresh * rate.inputPerMillion + (cacheRead ?? 0) * readRate + (cacheWrite ?? 0) * writeRate + (outputTokens ?? 0) * (rate.outputPerMillion ?? 0)) / 1_000_000;
+    if (fresh >= 0) cost = (fresh * rate.inputPerMillion + (cacheRead ?? 0) * readRate + (cacheWrite ?? 0) * writeRate + (outputTokens ?? 0) * (rate.outputPerMillion ?? 0)) / 1_000_000;
   }
   return { inputTokens, outputTokens, cacheReadTokens: cacheRead, cacheWriteTokens: cacheWrite, costUsd: cost, costSource: cost === null ? "unknown" : "configured" };
 }
 export async function recordModelAttempt(input: { attemptId?: string; source?: CallSource; requestId?: string; mode: Mode; modelId: string; modelProvider?: string; started: number; usage?: unknown; metadata?: unknown; error?: unknown; fallback?: boolean; rate?: ModelPreferences["rates"][string] }) {
   // The attempt has ended: its place is free for the next, whatever is recorded.
-  releaseForAttempt(input.attemptId);
+  const finished = releaseForAttempt(input.attemptId);
   const errorCode = input.error === undefined ? null : modelErrorCode(input.error);
   const measured = usageCost(input.mode, input.usage, input.metadata, input.rate);
   // A failed or interrupted request may still have been billed. Never present
@@ -72,13 +76,37 @@ export async function recordModelAttempt(input: { attemptId?: string; source?: C
       const settlement = { ...data };
       delete (settlement as Partial<typeof data>).source;
       delete (settlement as Partial<typeof data>).requestId;
-      await db.modelRequest.updateMany({ where: { id: input.attemptId, status: "pending" }, data: settlement });
+      const id = input.attemptId;
+      // Only the writer that settled this attempt may add its measured values.
+      // The owner comes from admission, even for cancellation outside the stream.
+      await db.$transaction(async tx => {
+        const [attempt] = await tx.modelRequest.updateManyAndReturn({
+          where: { id, status: "pending" }, data: settlement, select: { usageId: true },
+        });
+        if (!attempt?.usageId) return;
+        const provider = data.costSource === "provider";
+        const configured = data.costSource === "configured";
+        await tx.turnUsage.updateMany({ where: { id: attempt.usageId }, data: {
+          inputTokens: { increment: data.inputTokens ?? 0 },
+          outputTokens: { increment: data.outputTokens ?? 0 },
+          knownInput: { increment: Number(data.inputTokens !== null) },
+          knownOutput: { increment: Number(data.outputTokens !== null) },
+          providerCalls: { increment: Number(provider) },
+          configuredCalls: { increment: Number(configured) },
+          providerUsd: { increment: provider ? data.costUsd! : 0 },
+          configuredUsd: { increment: configured ? data.costUsd! : 0 },
+        } });
+        if (data.costUsd) await tx.agentRun.updateMany({
+          where: { id: attempt.usageId }, data: { spentCostUsd: { increment: data.costUsd } },
+        });
+      });
     }
     else await db.modelRequest.create({ data });
     await db.modelRequest.deleteMany({ where: { status: { not: "pending" }, createdAt: { lt: new Date(Date.now() - 90 * 86_400_000) } } });
     const boundary = await db.modelRequest.findMany({ where: { status: { not: "pending" } }, orderBy: [{ createdAt: "desc" }, { id: "desc" }], skip: 5000, take: 1, select: { id: true, createdAt: true } });
     if (boundary[0]) await db.modelRequest.deleteMany({ where: { status: { not: "pending" }, OR: [{ createdAt: { lt: boundary[0].createdAt } }, { createdAt: boundary[0].createdAt, id: { lte: boundary[0].id } }] } });
   } catch { console.error("model.usage.write_failed"); }
+  finally { finished?.(); }
 }
 export async function usageSummary(source?: CallSource) {
   const since = new Date(Date.now() - 30 * 86_400_000);

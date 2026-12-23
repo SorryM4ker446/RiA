@@ -46,26 +46,23 @@ export function useComposer(options: Options) {
   const { session, draft, queue, activeChatId, isPending, isConversationReady, modelMode, choice, selectedModel, selectedModelInfo } = options;
   const conversationBusy = options.answeringHere || options.answeringThere;
   const canQueue = Boolean(activeChatId) && isConversationReady && conversationBusy && modelMode === "chat" && !choice.tool && !choice.skills.length
-    && !options.isUploadingAttachments && (draft.text.trim().length > 0 || draft.attachments.length > 0) && queue.length < MAX_QUEUED;
+    && !options.isUploadingAttachments && (draft.text.trim().length > 0 || draft.attachments.length > 0) && session.getSnapshot().queue.length < MAX_QUEUED;
 
   function queueMessage() {
-    if (!canQueue) return;
-    const taken = session.takeDraft();
-    session.setQueue(current => [...current, { ...taken, id: crypto.randomUUID(), text: taken.text.trim(), attachments: [...taken.attachments] }]);
+    if (!canQueue || session.getSnapshot().draft !== draft) return;
+    if (!session.queueDraft()) options.setPageError(t("chatState.storageUnavailable"));
   }
-  function removeQueued(id: string) { session.setQueue(current => current.filter(item => item.id !== id)); }
+  function removeQueued(id: string) { if (!session.setQueue(current => current.filter(item => item.id !== id))) options.setPageError(t("chatState.storageUnavailable")); }
   /** Back into the message box to change, out of the queue. Only into an empty box, so nothing typed is lost. */
   function editQueued(id: string) {
-    const item = queue.find(entry => entry.id === id);
-    if (!item || session.hasDraft) return;
-    removeQueued(id);
-    session.setDraft({ text: item.text, attachments: item.attachments, workspaceReferences: item.workspaceReferences });
+    void session.editQueued(id).then(saved => { if (!saved) options.setPageError(t("chatState.storageUnavailable")); });
   }
 
   // What sending would refuse keeps the next message queued, where it can be
   // changed or removed, and the queue says why instead of seeming stuck.
   const nextQueued = queue[0];
   const queueHeldBy: { key: MessageKey; values?: Record<string, string> } | null = !nextQueued || modelMode !== "chat" ? null
+    : nextQueued.held === "failed" ? { key: "chat.queue.heldFailed" }
     : !selectedModel ? { key: "chat.queue.heldNoModel" }
     : nextQueued.attachments.some((part: UploadableFilePart) => part.mediaType.startsWith("image/")) && !selectedModelInfo?.supportsImageInput
       ? { key: "chat.queue.heldNoImages", values: { modelId: selectedModel.modelId } }

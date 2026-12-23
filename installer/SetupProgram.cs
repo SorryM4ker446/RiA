@@ -17,6 +17,7 @@ namespace RiA.Installer
         private readonly string log;
         private readonly string updateRoot;
         private readonly SetupWindow setup;
+        private UpdateLocation initialUpdate;
         private string directory;
         private int exitCode = Cancelled;
 
@@ -72,12 +73,12 @@ namespace RiA.Installer
         {
             try
             {
-                var installed = InstalledProduct.Find(SetupBuild.UpgradeCode);
-                var currentLocation = CheckLocation(installed);
-                if (installed != null && installed.Version >= SetupBuild.Version)
+                Version installed;
+                var currentLocation = CheckLocation(out installed);
+                if (installed != null && installed >= SetupBuild.Version)
                 {
                     directory = currentLocation;
-                    Finish(0, "RiA 已安装", "当前版本为 " + installed.Version + "。", true);
+                    Finish(0, "RiA 已安装", "当前版本为 " + installed + "。", true);
                     return;
                 }
                 var suggested = currentLocation ?? Path.Combine(Environment.GetFolderPath(Environment.SpecialFolder.ProgramFiles), "RiA");
@@ -87,17 +88,37 @@ namespace RiA.Installer
             catch (Exception error) { Fail(Failed, error.Message); }
         }
 
-        private string CheckLocation(InstalledProduct installed)
+        private string CheckLocation(out Version version)
         {
-            var actual = installed == null ? null : SetupWindow.NormalizeLocation(installed.Directory ?? "");
-            if (updateRoot != null && (actual == null || !SameDirectory(actual, SetupWindow.NormalizeLocation(updateRoot))))
+            if (updateRoot != null)
             {
-                AppendLog(log, "The installed MSI directory does not match the requested update directory.");
-                throw new InvalidOperationException("当前安装目录已变更，无法在原位置更新 RiA。");
+                var location = UpdateLocation.Check(SetupBuild.UpgradeCode, updateRoot);
+                if (location.Reason != "ok" || (initialUpdate != null && !location.SameTarget(initialUpdate)))
+                {
+                    var reason = location.Reason == "ok" ? "mismatch" : location.Reason;
+                    AppendLog(log, "RIA_UPDATE_LOCATION=" + reason
+                        + Environment.NewLine + "Requested: " + LogValue(location.Requested)
+                        + Environment.NewLine + "Registered: " + LogValue(location.Registered)
+                        + Environment.NewLine + "MSI version: " + location.Version
+                        + Environment.NewLine + "Detail: " + LogValue(location.Reason == "ok"
+                            ? "The installation directory changed during staging." : location.Detail));
+                    throw new InvalidOperationException("无法确认当前安装目录。请从已安装的 RiA 重试，或手动运行安装程序。");
+                }
+                initialUpdate = location;
+                version = location.Version;
+                return location.Directory;
             }
+            var installed = InstalledProduct.Find(SetupBuild.UpgradeCode);
+            version = installed == null ? null : installed.Version;
+            var actual = installed == null ? null : UpdateLocation.NormalizeLocation(installed.Directory);
             if (installed != null && actual == null)
                 throw new InvalidOperationException("无法确认当前安装目录。请查看安装日志。");
             return actual;
+        }
+
+        private static string LogValue(string value)
+        {
+            return (value ?? "(none)").Replace("\r", "\\r").Replace("\n", "\\n");
         }
 
         private static bool SameDirectory(string a, string b)
@@ -130,11 +151,11 @@ namespace RiA.Installer
                     {
                         using (var staged = new StagedPackage(cancel.Token))
                         {
-                            var installed = InstalledProduct.Find(SetupBuild.UpgradeCode);
-                            var currentLocation = CheckLocation(installed);
+                            Version installed;
+                            var currentLocation = CheckLocation(out installed);
                             if (!SameDirectory(previousLocation, currentLocation))
                                 throw new InvalidOperationException("安装状态已变更。请重新打开安装程序。");
-                            if (installed != null && installed.Version >= SetupBuild.Version)
+                            if (installed != null && installed >= SetupBuild.Version)
                                 return new MsiResult(0, null);
                             cancel.Token.ThrowIfCancellationRequested();
                             return WindowsInstaller.Install(staged.Path, directory, log, owner, cancel.Token, progress);

@@ -1,5 +1,5 @@
 import { db } from "@/db";
-import { isTurnLive, onTurnEvent, stopTurn } from "@/lib/chat/live-turns";
+import { isTurnLive, onTurnEvent, stopTurn, waitForUnstartedTurnRelease } from "@/lib/chat/live-turns";
 import { awaitsApproval, runUnattendedTurn, type UnattendedOutcome } from "@/lib/chat/unattended";
 import { hasReportToContinue, hasRunningBackgroundSubagents, onSubagentFinished, pendingSubagentReports, stopChatSubagents, undeliveredSubagentReports } from "@/lib/agents/subagents";
 
@@ -73,33 +73,40 @@ async function wakeIfDue(chatId: string): Promise<void> {
     return;
   }
   // The live turn takes the reports at its next step or wakes them when it ends.
-  if (isTurnLive(chatId)) return;
+  const reservation = waitForUnstartedTurnRelease(chatId);
+  if (!reservation && isTurnLive(chatId)) return;
   state.waking.add(chatId);
-  let delivered = false;
+  let reportsChanged = false;
   try {
+    if (reservation && (!(await reservation) || isTurnLive(chatId))) return;
     if (await awaitsApproval(chatId) || !(await hasReportToContinue(chatId))) return;
     const reports = await pendingSubagentReports(chatId);
     if (!reports.text) return;
-    // A task's conversation is one nobody is watching: its woken turn runs as the task's would.
+    // A task can also be started by hand. Its report is still unattended,
+    // but the launch determines which spending limits apply.
     const task = await db.scheduledJob.findFirst({ where: { chatId }, select: { id: true } });
     // The reports count as given only once the notice carrying them is saved, in the same write.
     const outcome = await runUnattendedTurn({
-      chatId, text: reports.text, signal: new AbortController().signal, source: task ? "task" : "chat", callSource: task ? "scheduled" : "chat",
+      chatId, text: reports.text, signal: new AbortController().signal, source: task ? "task" : "chat",
+      callSource: (reports.scheduled ?? !!task) ? "scheduled" : "chat",
       notice: { kind: "subagents", titles: reports.titles.slice(0, 50).map(title => title.slice(0, 80)) },
       deliverSubagents: reports.ids,
     });
-    state.lastOutcome.set(chatId, outcome);
-    // None of them saved (the turn could not start, its message could not be written, or an approval
-    // came first): they wait for the next request or the next change that lets the conversation go
-    // on, rather than being tried again at once. Some given by another reader first: the rest go now.
-    delivered = outcome.status === "succeeded" && await undeliveredSubagentReports(reports.ids) < reports.ids.length;
+    if (outcome.reportSelectionChanged) {
+      // An edit or another reader consumed part of the batch. The rejected
+      // notice saved nothing. Select the remaining reports from storage again.
+      reportsChanged = true;
+    } else {
+      state.lastOutcome.set(chatId, outcome);
+      reportsChanged = outcome.status === "succeeded" && await undeliveredSubagentReports(reports.ids) < reports.ids.length;
+    }
   } catch {
     console.error("subagent.wake.failed");
   } finally {
     const recheck = state.recheck.delete(chatId);
     state.waking.delete(chatId);
     // Wait for a fresh event when approval blocks the wake or the write failed.
-    if (recheck || delivered) void wakeIfDue(chatId);
+    if (recheck || reportsChanged) void wakeIfDue(chatId);
     else wakeWaiters(chatId);
   }
 }
@@ -122,10 +129,22 @@ export async function settleSubagentWork(chatId: string, signal: AbortSignal): P
     if (!working && (!due || woke)) break;
     await new Promise<void>(resolve => {
       const waiting = state.waiters.get(chatId) ?? new Set();
-      const done = () => { waiting.delete(done); signal.removeEventListener("abort", done); resolve(); };
+      const reservationWait = new AbortController();
+      const done = () => {
+        if (!waiting.delete(done)) return;
+        if (!waiting.size && state.waiters.get(chatId) === waiting) state.waiters.delete(chatId);
+        signal.removeEventListener("abort", done);
+        reservationWait.abort();
+        resolve();
+      };
       waiting.add(done);
       state.waiters.set(chatId, waiting);
+      if (signal.aborted) { done(); return; }
       signal.addEventListener("abort", done, { once: true });
+      // Receipt replays and failed starts release their reservation without a
+      // turn-finished event. Published turns still wake us after settlement.
+      const reservation = waitForUnstartedTurnRelease(chatId, reservationWait.signal);
+      void reservation?.then(unstarted => { if (unstarted) done(); }, () => { /* Another event already woke us. */ });
       // A report due but not yet woken for (the turn that would take it had just ended) is woken now.
       if (due) { woke = true; void wakeIfDue(chatId); }
     });

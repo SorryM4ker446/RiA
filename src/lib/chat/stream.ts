@@ -13,11 +13,11 @@ import { prepareToolDefinitions } from "./tool-definitions";
 import { convertToLanguageModelPrompt, standardizePrompt } from "ai/internal";
 import { isContextOverflow } from "@/lib/models/context-overflow";
 import { claimChatApproval, persistChatResponse, type ChatPersistence } from "@/lib/chat/persistence";
+import { backgroundLaunchIds } from "./store";
 import type { ChatRequest } from "@/lib/chat/request";
 import { retainDataOperation } from "@/lib/server/data-operations";
-import { addRunCost, currentProcessStart, finishRun, runStillAllowsStep, runStepCeiling } from "@/lib/agent/runs";
+import { currentProcessStart, finishRun, runStillAllowsStep, runStepCeiling } from "@/lib/agent/runs";
 import { readBackgroundTerminalOutcomes } from "@/lib/terminal/background-records";
-import { usageCost } from "@/lib/models/usage";
 import { getModelPreferences, modelInLibrary } from "@/lib/models/preferences";
 import { conversationCollections } from "@/lib/conversations/document-scope";
 import { contextBudget } from "@/lib/models/context-budget";
@@ -39,6 +39,7 @@ import { summarizeWithInternalAgent, type CompactionAllowance } from "./task-sum
 import { commitTurnFold, keepRestoredContext } from "./summary";
 import { storedSummary } from "./model-context";
 import { repetitionAdvice } from "./repeated-tools";
+import type { ContextReport } from "./context-report";
 import { prepareStepImages, stepImageStats } from "./step-images";
 import type { ConversationImageScope } from "@/lib/media/conversation-images";
 import { EMPTY_SUMMARY_STATE, foldIntoState, recordedFacts, toolCallsIn, type SummaryState } from "./compaction-state";
@@ -54,6 +55,7 @@ import { pendingSubagentReports } from "@/lib/agents/subagents";
 import { stepToolOffer } from "@/tools/deferred";
 import { createTurnFailureReader } from "./tool-failure";
 import { projectReasoning } from "@/lib/models/reasoning-replay";
+import { completedChatFinish } from "./finish-reason";
 /** OpenRouter passes along reasoning it cannot show as encrypted details. */
 function hasEncryptedReasoning(metadata: unknown) {
   const details = (metadata as { openrouter?: { reasoning_details?: unknown } } | undefined)?.openrouter?.reasoning_details;
@@ -89,55 +91,16 @@ function showReviewedCalls() {
   });
 }
 
-type TurnOutcome = { finishReason: unknown; generationFailed: boolean; aborted: boolean };
-
-/**
- * How a turn ended, as the run record should read it.
- *
- * A stop the user asked for is a cancellation and says so; a provider failure is
- * a failure; anything else that ran out of steps is a plain success, because the
- * answer was delivered.
- */
-function runStatusFor(outcome: TurnOutcome): "succeeded" | "failed" | "cancelled" {
-  if (outcome.aborted) return "cancelled";
-  if (outcome.generationFailed || outcome.finishReason === "error" || outcome.finishReason === "length") return "failed";
-  return "succeeded";
-}
-
-function runStopReason(outcome: TurnOutcome): string | undefined {
-  if (outcome.aborted) return "stopped-by-user";
-  if (outcome.finishReason === "length") return "output-limit";
-  if (outcome.generationFailed || outcome.finishReason === "error") return "provider-error";
-  return undefined;
-}
-
-/**
- * What a turn cost, priced the same way the usage view prices it.
- *
- * Returned rather than thrown: a run record is bookkeeping, and failing to
- * price a finished turn must not fail the turn. Null means unknown, which the
- * run records as unknown rather than as free.
- */
-async function costOfTurn(params: { usage: unknown; providerMetadata: unknown; modelRef: { providerId: string; modelId: string } }): Promise<number | null> {
-  try {
-    const preferences = await getModelPreferences();
-    const rate = preferences.rates[`${params.modelRef.providerId}:${params.modelRef.modelId}`];
-    return usageCost("chat", params.usage, params.providerMetadata, rate)?.costUsd ?? null;
-  } catch {
-    return null;
-  }
-}
-
-type ChatAnswer = { projectGrantId?: string; input: ChatRequest; conversation: ChatPersistence; systemPrompt: string; modelMessages: ModelMessage[]; toolsEnabled: boolean; signal: AbortSignal; unavailableTools?: string[]; runId?: string | null; usesMemory?: boolean; compactionAllowance?: CompactionAllowance; chosenTool?: string | null;
+type ChatAnswer = { unattendedReport?: boolean; usageId?: string; projectGrantId?: string; input: ChatRequest; conversation: ChatPersistence; systemPrompt: string; modelMessages: ModelMessage[]; toolsEnabled: boolean; signal: AbortSignal; unavailableTools?: string[]; runId?: string | null; usesMemory?: boolean; compactionAllowance?: CompactionAllowance; chosenTool?: string | null;
   /** The part of the system prompt listing skills, which the usage view counts separately. */
   skillsPrompt?: string;
   projectInstructions: ProjectInstructions;
   restartEvidence?: RestartEvidence;
   historyAttachments?: { count: number; bytes: number };
-  approvalMessage?: UIMessage;
+  historyMessages?: UIMessage[];
   partialHistory?: PartialHistory;
   /** The messages this request sent, and whether they and the summary leave nothing out. */
-  foldHistory?: { messages: { id: string; role: string }[]; complete: () => boolean; revision: number };
+  foldHistory?: { messages: UIMessage[]; complete: () => boolean; revision: number; selection: ContextReport["history"] };
   onModelFold?: () => void;
   /** Whose calls these are: a turn the user is waiting on, or a task that started on its own and is held to the background limits. */
   callSource?: CallSource };
@@ -155,7 +118,7 @@ export async function streamChatResponse(params: Omit<ChatAnswer, "modelMessages
     headers: {
       "x-chat-id": params.conversation.chat.id,
       "x-model-id": params.input.modelRef.modelId,
-      ...(params.runId ? { "x-chat-run-id": params.runId } : {}),
+      ...(params.runId ? { "x-chat-run-id": params.runId } : params.usageId ? { "x-chat-usage-id": params.usageId } : {}),
       "Cache-Control": "no-store",
     },
   });
@@ -163,7 +126,15 @@ export async function streamChatResponse(params: Omit<ChatAnswer, "modelMessages
     // The SDK continues consuming after the HTTP reader disconnects. Hold
     // the restore gate until that consumer and message persistence finish.
     const release = retainDataOperation(), reader = stream.getReader();
-    try { for (;;) { const item = await reader.read(); if (item.done) break; writer.write(item.value); } }
+    try {
+      // All paths reach relay only after openChatAnswer has committed the draft.
+      // Earlier context-status events alone say nothing about persistence.
+      const { latestUserMessage, isApprovalResume, body } = params.input;
+      if (latestUserMessage?.id && !isApprovalResume && body.trigger !== "regenerate-message") {
+        writer.write({ type: "data-submission-saved", data: latestUserMessage.id, transient: true });
+      }
+      for (;;) { const item = await reader.read(); if (item.done) break; writer.write(item.value); }
+    }
     finally { reader.releaseLock(); release(); }
   };
   if (!params.settleContext) {
@@ -229,7 +200,7 @@ function endsWhenStopped(signal: AbortSignal) {
 async function openChatAnswer(params: ChatAnswer) {
   const { input, conversation, systemPrompt, toolsEnabled, signal } = params;
   const { modelRef, body } = input;
-  const messages = params.approvalMessage ? [...input.messages.slice(0, -1), params.approvalMessage] : input.messages;
+  const messages = params.historyMessages ?? input.messages;
   const { chat } = conversation;
   if (toolsEnabled && input.model?.supportsTools !== true) {
     throw new ApiError({ code: "VALIDATION_ERROR", message: `${t("lib.models.chatPrefix")} ${modelRef.modelId} ${t("lib.models.chatNoTools")}` });
@@ -244,31 +215,30 @@ async function openChatAnswer(params: ChatAnswer) {
   let runIds = [...new Set([...(conversation.previousRunIds ?? []), ...(runId ? [runId] : [])])];
   const stepCeiling = await runStepCeiling(runId);
   /**
-   * Close the run, and account for what it spent. Both are best-effort: a
-   * bookkeeping failure must not be the reason an answer fails.
+   * A bookkeeping failure must not be the reason an answer fails.
    *
    * Closing follows message persistence, so a terminal run status never races
    * ahead of its saved details. The UI stream finish also fires on cancellation
    * when the generator's finish callback is skipped.
    */
   let runClosed = false;
-  let completedTurn: { outcome: TurnOutcome; cost: number | null } | undefined;
-  const closeRun = async (outcome: TurnOutcome, costUsd: number | null, reason?: string) => {
+  const closeRun = async (status: "succeeded" | "failed" | "cancelled", reason?: string) => {
     if (!runId || runClosed) return;
     runClosed = true;
-    await addRunCost(runId, costUsd).catch(() => null);
-    await finishRun(runId, runStatusFor(outcome), reason ?? runStopReason(outcome)).catch(() => null);
+    await finishRun(runId, status, reason).catch(() => null);
   };
 
   const preferences = await getModelPreferences();
   const { projectInstructions } = params;
   const projectPrompt = projectInstructions?.status === "loaded" ? projectInstructions.prompt : "";
   const projectFile = projectInstructions?.status === "loaded" ? projectInstructions.file : undefined;
-  const unattended = params.callSource === "scheduled";
-  const scheduled = unattended || conversation.scheduledApproval === true;
+  const unattended = params.unattendedReport === true || params.callSource === "scheduled";
+  const scheduled = params.callSource === "scheduled" || conversation.scheduledApproval === true;
+  const source = scheduled ? "scheduled" : params.callSource ?? "chat";
   let activeRef = modelRef;
   let activeSystem = systemPrompt;
   let reviewMessages: ModelMessage[] | undefined;
+  const stored = input.regenerationSnapshot ? null : await storedSummary(chat.id);
   const reviewUserText = input.latestUserMessage?.notice ? [] : messages.flatMap(message =>
     message.role === "user" && !readMessageNotice(message.metadata) ? [getTextFromUIMessage(message)] : []);
   const imageScope: ConversationImageScope | undefined = conversation.regenerationSnapshot
@@ -281,14 +251,16 @@ async function openChatAnswer(params: ChatAnswer) {
   const localFileImages = createLocalFileImages(() => imageInput);
   const budget = contextBudget(input.model, preferences.contextLimits[modelRefKey(modelRef)]);
   const tools = toolsEnabled ? await createChatToolSet({ budget, modelRef, chatId: chat.id, runId, toolIds: input.assistant?.tools, usesMemory: params.usesMemory !== false, documentCollections: conversationCollections(input.conversationPolicy ?? chat), unattended, scheduled, compactionAllowance: params.compactionAllowance,
+    reviewHistory: { revision: params.foldHistory?.revision ?? chat.historyRevision, requestId: input.latestUserMessage?.id,
+      regenerating: !!conversation.regenerationSnapshot, summary: conversation.regenerationSnapshot ? null : stored?.summary,
+      covered: !!stored?.coveredIds.length },
     activeModel: () => activeRef, reviewMessages: () => reviewMessages, reviewUserText, deferImageOutput: true, imageScope, approvedImageCalls, approvedExternalFileCalls, localFileImages }) : undefined;
   // An assistant's tools can all be unavailable this turn, leaving none to send.
   const modelMessages = tools && !Object.keys(tools).length && !input.isApprovalResume ? withoutToolRecords(params.modelMessages) : params.modelMessages;
-  let imageBudget = budget.inputTokens;
   const request = input.latestUserMessage?.text ?? "";
   const priorLocalImages = request && !input.latestUserMessage?.notice && (tools?.readProjectFile || tools?.readExternalProjectFile)
     ? selectPriorLocalImages(await latestRecordedImages(chat.id, new Date(), imageScope), request, !!tools.readProjectFile, !!tools.readExternalProjectFile) : [];
-  const projectStep = (stepMessages: ModelMessage[]) => prepareStepImages(projectReasoning(stepMessages, activeRef), { chatId: chat.id, supportsImages: imageInput, inputTokens: imageBudget, historyAttachments: params.historyAttachments, signal, imageScope, localFileImages, priorLocalImages, workspaceReferences: input.latestUserMessage?.workspaceReferences });
+  const projectStep = (stepMessages: ModelMessage[]) => prepareStepImages(projectReasoning(stepMessages, activeRef), { chatId: chat.id, supportsImages: imageInput, inputTokens: stepContext.report.budget.inputTokens, historyAttachments: params.historyAttachments, signal, imageScope, localFileImages, priorLocalImages, workspaceReferences: input.latestUserMessage?.workspaceReferences });
   const toolDefinitions = tools ? await prepareToolDefinitions(tools) : undefined;
   let activeTools: string[] | null = null;
   const selectTools = (history: ModelMessage[], step: number, stop = false) => (covered: ReadonlySet<string>) => {
@@ -301,13 +273,14 @@ async function openChatAnswer(params: ChatAnswer) {
   const sentTools = () => tools && activeTools
     ? activeTools.length ? Object.fromEntries(Object.entries(tools).filter(([name]) => activeTools!.includes(name))) : undefined
     : tools;
-  const calibration = await conversationCalibration(modelRef, messages);
-  const contextReport = () => ({ ...stepContext.report,
+  // Explicit-history clients opt into conversation-specific usage samples by
+  // including them. Additional rows restored for review must not change that scale.
+  const calibration = await conversationCalibration(modelRef, body.storedHistory ? messages : input.messages);
+  const contextReport = () => ({ ...stepContext.report, modelLabel: `${activeRef.providerId}/${activeRef.modelId}`, history: params.foldHistory?.selection,
     ...(projectInstructions?.status === "unreadable" ? { projectInstructionsStatus: projectInstructions.status } : {}),
     ...(params.compactionAllowance?.exhausted ? { compactionAllowanceExhausted: true } : {}) });
   // The conversation's one summary. A fold during this turn updates it, so the next
   // request, or this turn resuming after an approval, does not pay for the work again.
-  const stored = await storedSummary(chat.id);
   let keptSummary = stored?.summary ?? null, summaryModel = "", foldState = stored?.state ?? EMPTY_SUMMARY_STATE;
   let foldWrites: Promise<unknown> = Promise.resolve();
   let restoredSeen: SummaryState["files"] = [];
@@ -332,14 +305,15 @@ async function openChatAnswer(params: ChatAnswer) {
     },
     ...(toolsEnabled ? {
       restoreWorkspace: async () => tools?.readProjectFile ? (await conversationWorkspace(chat.id))?.id ?? null : null,
-      restoreAfterFold: async (inUse: Set<string>, workspaceId: string | null) => {
-        const { text, seen } = await restoredContext({ state: foldState, inUse, signal, inputTokens: budget.inputTokens, allowSkills: true,
+      restoreAfterFold: async (inUse: Set<string>, workspaceId: string | null, inputTokens: number) => {
+        const { text, seen } = await restoredContext({ state: foldState, inUse, signal, inputTokens, allowSkills: true,
           workspaceId, allowFiles: workspaceId !== null, projectInstructions: projectFile });
         restoredSeen = seen;
         return text;
       },
       onRestored: restored => {
         const seen = restoredSeen;
+        if (input.regenerationSnapshot) return;
         foldWrites = foldWrites.then(async () => { if (keptSummary) await keepRestoredContext({ chatId: chat.id, expected: keptSummary, restored, seen }); }).catch(() => console.error("chat.fold.save.failed"));
       },
     } : {}),
@@ -348,12 +322,15 @@ async function openChatAnswer(params: ChatAnswer) {
       foldState = foldIntoState(foldState, { toolCalls });
       // A later fold can build on excerpts from an earlier failed fold. Neither
       // may replace the persisted summary, even if the later model call succeeds.
-      if (stepContext.report.degraded) return;
+      if (stepContext.report.degraded || input.regenerationSnapshot) return;
       const history = params.foldHistory?.messages ?? [];
       const firstKept = history.flatMap((message, index) => message.role === "user" ? [index] : [])[fold.coveredTurns];
-      const coveredMessageIds = fold.coveredTurns > 0 && firstKept > 0 && params.foldHistory?.complete() ? history.slice(0, firstKept).map(message => message.id) : undefined;
+      const prefix = fold.coveredTurns > 0 && firstKept > 0 && params.foldHistory?.complete() ? history.slice(0, firstKept) : undefined;
+      const coveredMessageIds = prefix?.map(message => message.id);
+      const retiredCalls = new Set(prefix?.flatMap(message => message.parts.flatMap(part => "toolCallId" in part ? [part.toolCallId] : [])));
+      const modelId = summaryModel;
       foldWrites = foldWrites.then(async () => {
-        if (await commitTurnFold({ chatId: chat.id, historyRevision: params.foldHistory?.revision ?? chat.historyRevision, expected: keptSummary, summary: fold.state, change: { calls: fold.calls, toolCalls }, coveredMessageIds, modelId: summaryModel })) keptSummary = fold.state;
+        if (await commitTurnFold({ chatId: chat.id, historyRevision: params.foldHistory?.revision ?? chat.historyRevision, expected: keptSummary, summary: fold.state, change: { calls: fold.calls, toolCalls, retiredCalls }, coveredMessageIds, modelId })) keptSummary = fold.state;
       }).catch(() => console.error("chat.fold.save.failed"));
     },
   });
@@ -369,7 +346,7 @@ async function openChatAnswer(params: ChatAnswer) {
   const toPrompt = async (stepMessages: ModelMessage[]): Promise<LanguageModelV3Prompt> => {
     return convertToLanguageModelPrompt({ prompt: await standardizePrompt({ system: activeSystem + projectPrompt, messages: stepMessages }), supportedUrls: await observed.supportedUrls, download: undefined });
   };
-  const observed: ReturnType<typeof getChatModel> = withModelCallSource(params.callSource ?? "chat", () => getChatModel(modelRef, {
+  const observed: ReturnType<typeof getChatModel> = withModelCallSource(source, () => getChatModel(modelRef, {
     reasoning: input.reasoning,
     beforeSubmit: async () => {
       await stepContext.authorizeRestoredContext();
@@ -383,7 +360,6 @@ async function openChatAnswer(params: ChatAnswer) {
       const next = await modelInLibrary("chat", ref);
       const nextBudget = contextBudget(next, preferences.contextLimits[modelRefKey(ref)]);
       imageInput = next?.supportsImageInput === true;
-      imageBudget = nextBudget.inputTokens;
       stepContext.retarget(nextBudget, await contextCalibration(ref));
       const projected = await projectStep(reviewMessages ?? modelMessages);
       setStepInstructions(projected);
@@ -442,7 +418,7 @@ async function openChatAnswer(params: ChatAnswer) {
         }
       }
       signal.throwIfAborted();
-      const previous = await claimChatApproval(chat.id, input.messages.at(-1)!);
+      const previous = await claimChatApproval(chat.id, input);
       for (const id of approvedFiles) approvedExternalFileCalls.add(id);
       conversation.previousRunIds = previous;
       runIds = [...new Set([...previous, ...(runId ? [runId] : [])])];
@@ -458,7 +434,7 @@ async function openChatAnswer(params: ChatAnswer) {
             (details as { projectLimit?: string })?.projectLimit ? { canChatOnly: true } : {}) };
       }
     }
-    await closeRun({ finishReason: "error", generationFailed: true, aborted: signal.aborted }, null,
+    await closeRun(signal.aborted ? "cancelled" : "failed",
       error instanceof ApiError && error.code === "CONTEXT_LIMIT" ? "context-limit" : "preflight-error");
     throw error;
   }
@@ -469,8 +445,11 @@ async function openChatAnswer(params: ChatAnswer) {
    */
   const subagentReports: string[] = [];
   const heldReports: string[] = [];
+  // Exclude reports from the branch being replaced, but leave them pending
+  // until the replacement actually commits.
+  const replacedLaunches = conversation.regenerationSnapshot ? backgroundLaunchIds(conversation.regenerationSnapshot.messages) : [];
   let finalAnswerOnly = false;
-  const result = withModelCallSource(params.callSource ?? "chat", () => streamText({
+  const result = withModelCallSource(source, () => streamText({
     model,
     maxRetries: 0,
     system: systemPrompt,
@@ -486,8 +465,6 @@ async function openChatAnswer(params: ChatAnswer) {
       const projected = await projectStep(stepMessages);
       setStepInstructions(projected);
       const advice = repetitionAdvice(steps);
-      const prepared = await stepContext.prepare(projected, { selectTools: selectTools(stepMessages, stepNumber, advice.stop) });
-      thinkingClock.stepStarted();
       // Background sub-agents that ended since the last step: their reports join the turn here and stay
       // with every later step of it. A later turn reads them with checkSubagents.
       if (tools && "runSubagent" in tools) {
@@ -497,20 +474,22 @@ async function openChatAnswer(params: ChatAnswer) {
           const result = part.output.value as { id?: string; background?: boolean; status?: string } | null;
           if (result?.id && result.background && result.status !== "running") heldReports.push(result.id);
         }
-        const reports = await pendingSubagentReports(chat.id, heldReports).catch(() => ({ ids: [] as string[], text: "", titles: [] }));
+        const reports = await pendingSubagentReports(chat.id, [...heldReports, ...replacedLaunches]).catch(() => ({ ids: [] as string[], text: "", titles: [] }));
         if (reports.text) { subagentReports.push(reports.text); heldReports.push(...reports.ids); }
       }
       // A reminder about the checklist rides on this step only, after everything else, so the prompt before it stays as it was.
       const reminder = tools && "updatePlan" in tools ? planReminder(stepMessages) : null;
-      const messages = [...prepared.messages, ...[...subagentReports, ...(reminder ? [reminder] : [])].map(text => ({ role: "user" as const, content: [{ type: "text" as const, text }] }))];
-      messages.push(...advice.messages);
+      const notes = [...subagentReports, ...(reminder ? [reminder] : [])].map(text => ({ role: "user" as const, content: [{ type: "text" as const, text }] }));
+      stepContext.setStepNotes([...notes, ...advice.messages]);
+      const prepared = await stepContext.prepare(projected, { selectTools: selectTools(stepMessages, stepNumber, advice.stop) });
+      thinkingClock.stepStarted();
       if (advice.stop && tools) {
         // The provider can ignore toolChoice. Remove executable entries from
         // this turn's private registry before requesting the final answer.
         finalAnswerOnly = true;
         for (const id of Object.keys(tools)) delete tools[id];
       }
-      return { ...prepared, messages, system: activeSystem + projectPrompt, ...(advice.stop ? { toolChoice: "none" as const } : {}), ...(activeTools ? { activeTools } : {}) };
+      return { ...prepared, system: activeSystem + projectPrompt, ...(advice.stop ? { toolChoice: "none" as const } : {}), ...(activeTools ? { activeTools } : {}) };
     },
     onStepFinish: ({ usage, toolCalls, stepNumber, reasoning, providerMetadata }) => {
       stepContext.observeUsage(usage.inputTokens);
@@ -540,16 +519,7 @@ async function openChatAnswer(params: ChatAnswer) {
     // Historical bounded runs keep their recorded ceiling; new runs have none.
     stopWhen: [...(stepCeiling !== null ? [stepCountIs(stepCeiling)] : []), async () => finalAnswerOnly || !(await runStillAllowsStep(runId))],
     onError: ({ error }) => { generationFailed = true; contextLimitFailed = error instanceof ApiError && error.code === "CONTEXT_LIMIT"; },
-    onFinish: async ({ model, finishReason, totalUsage, response }) => {
-      if (finishReason === "error" || finishReason === "length") generationFailed = true;
-      completedTurn = {
-        outcome: { finishReason, generationFailed, aborted: signal.aborted },
-        cost: await costOfTurn({
-          usage: totalUsage,
-          providerMetadata: (response as { providerMetadata?: unknown } | undefined)?.providerMetadata,
-          modelRef: activeRef,
-        }),
-      };
+    onFinish: ({ model }) => {
       console.info("chat.finish", {
         chatId: chat.id,
         modelId: activeRef.modelId,
@@ -564,24 +534,28 @@ async function openChatAnswer(params: ChatAnswer) {
   // Sent at the start too, for an answer stopped before it finishes. A resumed turn
   // keeps the time of the message it continues, as its stored row does.
   const answeredAt = () => input.isApprovalResume ? {} : { createdAt: new Date().toISOString() };
+  const usageLink = !runId && params.usageId ? { usageId: params.usageId } : {};
   const readFailure = createTurnFailureReader(() => { try { return getModelProvider(activeRef.providerId).displayName; } catch { return undefined; } });
   return result.toUIMessageStream({
     generateMessageId: generateId,
     onError: (error) => streamError(readFailure(error)),
     originalMessages: messages,
-    messageMetadata: ({ part }) => part.type === "start" ? { ...answeredAt(), runId: params.runId ?? undefined, runIds, modelLabel: `${input.modelRef.providerId}/${input.modelRef.modelId}` }
-      : part.type === "finish" ? { ...answeredAt(), runId: params.runId ?? undefined, runIds, modelLabel: `${input.modelRef.providerId}/${input.modelRef.modelId}`, contextBudget: contextReport(), ...(skippedTool ? { skippedTool } : {}), ...(thinkingClock.report() ? { thinking: thinkingClock.report() } : {}) } : undefined,
-    onFinish: async ({ responseMessage, isAborted }) => {
+    messageMetadata: ({ part }) => part.type === "start" ? { ...answeredAt(), ...usageLink, runId: params.runId ?? undefined, runIds, modelLabel: `${input.modelRef.providerId}/${input.modelRef.modelId}` }
+      : part.type === "finish" ? { ...answeredAt(), ...usageLink, runId: params.runId ?? undefined, runIds, modelLabel: `${input.modelRef.providerId}/${input.modelRef.modelId}`, contextBudget: contextReport(), ...(skippedTool ? { skippedTool } : {}), ...(thinkingClock.report() ? { thinking: thinkingClock.report() } : {}) } : undefined,
+    onFinish: async ({ responseMessage, isAborted, finishReason }) => {
+      // Use the same finish chunk the reader receives to classify the saved reply.
+      const aborted = isAborted || signal.aborted;
+      const failed = generationFailed || !completedChatFinish(finishReason);
+      const waiting = awaitsDecision(responseMessage);
       let persistenceFailed = false;
       try {
         await persistChatResponse({
-          // Ended by a stop, whether or not the stream got as far as saying so.
-          input, conversation, responseMessage, isAborted: isAborted || signal.aborted, generationFailed, skippedTool, thinking: thinkingClock.report(),
-          answeredBy: !awaitsDecision(responseMessage) && completedTurn?.outcome.finishReason === "stop" ? activeRef : undefined,
+          input, conversation, responseMessage, isAborted: aborted, generationFailed: failed, skippedTool, thinking: thinkingClock.report(),
+          answeredBy: !waiting && finishReason === "stop" ? activeRef : undefined,
           unavailableTools: params.unavailableTools, scheduled,
-          runId: params.runId,
+          runId: params.runId, ...usageLink,
           contextReport: contextReport(),
-          heldReports: !generationFailed && !isAborted && !signal.aborted && !awaitsDecision(responseMessage) ? heldReports : [],
+          heldReports: !failed && !aborted && !waiting ? heldReports : [],
         });
       } catch (error) {
         persistenceFailed = true;
@@ -589,15 +563,18 @@ async function openChatAnswer(params: ChatAnswer) {
       } finally {
         // A planning cache: failing to update it must not affect the turn.
         await recordContextCalibration(activeRef, stepContext.observedRatio()).catch(() => console.error("chat.calibration.record.failed"));
-        await closeRun({
-          finishReason: completedTurn?.outcome.finishReason ?? null,
-          generationFailed: generationFailed || persistenceFailed,
-          aborted: isAborted || signal.aborted,
-        }, completedTurn?.cost ?? null, persistenceFailed && !isAborted && !signal.aborted ? "persistence-error" : contextLimitFailed ? "context-limit" : undefined);
+        if (isAborted || signal.aborted) await closeRun("cancelled", "stopped-by-user");
+        else if (persistenceFailed) await closeRun("failed", "persistence-error");
+        else if (contextLimitFailed) await closeRun("failed", "context-limit");
+        else if (failed) await closeRun("failed", finishReason === "length" ? "output-limit"
+          : finishReason === "content-filter" ? "content-filter" : "provider-error");
+        else await closeRun("succeeded");
       }
       await foldWrites;
       // Runs after the answer is saved, and nothing here waits for it.
-      if (!isAborted && !signal.aborted && !persistenceFailed && (body.mode ?? "chat") === "chat") void compactAfterTurn({ chatId: chat.id, modelRef });
+      if (!failed && !waiting && !isAborted && !signal.aborted && !persistenceFailed && (body.mode ?? "chat") === "chat") {
+        void compactAfterTurn({ chatId: chat.id, modelRef, answerId: responseMessage.id });
+      }
     },
   });
 }

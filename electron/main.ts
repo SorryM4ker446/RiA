@@ -2,7 +2,7 @@
 import { createResumeRecovery } from "./resume-recovery";
 import { randomBytes } from "node:crypto";
 import { readFileSync } from "node:fs";
-import { join } from "node:path";
+import { dirname, join } from "node:path";
 import { app, BrowserWindow, dialog, net, Notification, powerMonitor, globalShortcut } from "electron";
 import { createDesktopLogger } from "./logger";
 import { runDesktopMigrations } from "./migrations";
@@ -11,7 +11,10 @@ import { findAvailablePort } from "./next-server";
 import { resolveDataRoot, resolveDesktopPaths } from "./paths";
 import { dataMoveRequested, removeLegacyWebCache, settleDataLocation, webCacheForThisRun, writeNotes } from "./desktop-data-location";
 import { DesktopSettingsStore } from "./settings";
-import { reconcileUpdateDirectory, removeEmptyVersionFolders, updateInstallInProgress, UpdateService } from "./updater";
+import { DesktopChatStorage } from "./chat-storage";
+import { importLegacyChatStorage } from "./legacy-chat-storage";
+import { probeUpdateLocation } from "./update-location";
+import { installationRoot, reconcileUpdateDirectory, removeEmptyVersionFolders, updateInstallInProgress, UpdateService } from "./updater";
 import { DEVELOPMENT_APP_USER_MODEL_ID, INSTALLED_APP_USER_MODEL_ID } from "./app-identity";
 import { UPDATE_SIGNING_PUBLIC_KEY } from "./update-signing-key";
 import { createTaskNotificationDelivery, TaskReminderPoller, type TaskNotice } from "./task-reminders";
@@ -55,6 +58,12 @@ const updateDirectory = join(app.getPath("temp"), `${PRODUCT_NAME}-updates`);
 const singleInstanceLock = !(updatesSupported && updateInstallInProgress(updateDirectory)) && app.requestSingleInstanceLock();
 if (!singleInstanceLock) {
   app.quit();
+}
+
+function exitDesktop(code: number) {
+  try { runtime.chatStorage?.close(); }
+  catch { runtime.logger?.warn("Unable to close desktop chat storage"); }
+  app.exit(code);
 }
 
 async function bootstrap() {
@@ -109,6 +118,9 @@ async function bootstrap() {
     logger: runtime.logger,
   });
   runtime.settingsStore = new DesktopSettingsStore(runtime.desktopPaths.settingsFile);
+  runtime.chatStorage = new DesktopChatStorage(join(dirname(runtime.desktopPaths.settingsFile), "chat-storage.db"));
+  await importLegacyChatStorage({ store: runtime.chatStorage, logFile: runtime.desktopPaths.logFile, logger: runtime.logger, quitting: () => runtime.isQuitting });
+  if (runtime.isQuitting) return;
   if (smokeTest) {
     const smokeSecret = `desktop-smoke-key-${process.pid}`;
     // Both providers are seeded so the smoke proves a second key is stored and
@@ -153,6 +165,7 @@ async function bootstrap() {
     // Chromium's network stack, so the system proxy configuration applies.
     fetch: (url, init) => net.fetch(url, init),
     logger: runtime.logger,
+    checkLocation: signal => probeUpdateLocation(join(process.resourcesPath, "RiA.UpdateProbe.exe"), installationRoot(process.execPath), runtime.logger!, signal),
     launch: launchUpdateInstaller,
     onChange: broadcastUpdateState,
     blocked: dataMoveRequested,
@@ -235,7 +248,7 @@ async function bootstrap() {
     await runtime.reminderPoller.stop();
     await runtime.conversationAlerts?.stop();
     await runtime.nextServer.stop();
-    app.exit(0);
+    exitDesktop(0);
   }
 }
 
@@ -290,7 +303,7 @@ app.on("before-quit", (event) => {
       if (window.isVisible() || window.isMinimized()) window.hide();
     }
   }, () => globalShortcut.unregisterAll());
-  void shutdown?.catch(error => runtime.logger?.error("Desktop shutdown failed", error)).finally(() => app.exit(0));
+  void shutdown?.catch(error => runtime.logger?.error("Desktop shutdown failed", error)).finally(() => exitDesktop(0));
 });
 
 if (singleInstanceLock) {
@@ -300,6 +313,6 @@ if (singleInstanceLock) {
     runtime.logger?.error("Desktop application failed to start", error);
     if (!smokeTest) dialog.showErrorBox(`${PRODUCT_NAME} failed to start`, `${message}\n\nSee the desktop log for details.`);
     runtime.isQuitting = true;
-    void (async () => { await runtime.reminderPoller?.stop(); await runtime.conversationAlerts?.stop(); await runtime.nextServer?.stop(); })().finally(() => app.exit(1));
+    void (async () => { await runtime.reminderPoller?.stop(); await runtime.conversationAlerts?.stop(); await runtime.nextServer?.stop(); })().finally(() => exitDesktop(1));
   });
 }

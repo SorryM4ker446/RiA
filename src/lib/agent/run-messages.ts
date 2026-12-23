@@ -25,6 +25,6 @@ export async function resolveRunMessage(chatId: string, run: { id: string; start
   ]);
   if (count !== 1 || replies.length !== 1) return null;
   const payload = decodePersistedAssistantToolMessage(replies[0].content);
-  if (!payload || payload.runId || payload.runIds?.length) return null;
+  if (!payload || payload.usageId || payload.runId || payload.runIds?.length) return null;
   return replies[0];
 }

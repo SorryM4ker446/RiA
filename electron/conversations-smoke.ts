@@ -17,6 +17,31 @@ export async function prepareConversationSmoke(origin: string, cookie: string, i
 export async function verifyConversationSmoke(window: BrowserWindow, origin: string, cookie: string, id: string, dataDirectory: string) {
   requireSmokeMode();
   const headers = { Cookie: cookie };
+  // Exercise the renderer, IPC and native store together after a service restart.
+  const pendingKey = `ria.chat.submission.${id}/interrupted`;
+  await window.webContents.executeJavaScript(`(() => {
+    const store = window.riaDesktop.chatStorage;
+    store.setItem("ria.chat.queue", "{broken");
+    store.setItem(${JSON.stringify(pendingKey)}, JSON.stringify({
+      id: "interrupted", held: "unconfirmed", text: "文".repeat(60000), attachments: []
+    }));
+  })()`);
+  await window.loadURL(`${origin}/chat?conversationId=${encodeURIComponent(id)}`);
+  await window.webContents.executeJavaScript(`(async () => {
+    const store = window.riaDesktop.chatStorage;
+    const deadline = Date.now() + 10000;
+    const expected = "文".repeat(60000);
+    while (document.querySelector("textarea[data-chat-draft]")?.value !== expected) {
+      if (Date.now() > deadline) throw new Error("The interrupted submission was not restored to the composer");
+      // A hidden smoke window can suspend animation frames indefinitely.
+      await new Promise(resolve => setTimeout(resolve, 100));
+    }
+    if (store.getItem(${JSON.stringify(pendingKey)}) !== null ||
+        store.getItem("ria.chat.damaged-queue") !== "{broken" ||
+        JSON.parse(store.getItem(${JSON.stringify("ria.chat.draft." + id)}))?.text !== expected) {
+      throw new Error("Desktop recovery failed to preserve the draft or isolate damaged data");
+    }
+  })()`);
   const response = await fetch(`${origin}/api/conversations?${new URLSearchParams({ q: "Smoke attachment", tag: "DESKTOP" })}`, { headers });
   const search = await response.json() as { data?: Array<{ id: string; pinned: boolean; tags: string[] }> };
   if (!response.ok || !search.data?.some(chat => chat.id === id && chat.pinned && chat.tags.includes("验证"))) throw new Error("Desktop conversation search or metadata did not survive restart");

@@ -92,7 +92,9 @@ export function projectReasoning<Message extends ModelMessage | LanguageModelV3P
       }
       return [{ ...part, providerOptions: withoutReasoningReplay(options, compatible) }];
     });
-    if (!content.length) return [];
+    // Step compaction tracks message positions across model switches. Keep
+    // empty slots until the step renderer filters them from the actual prompt.
+    if (!content.length && toProvider) return [];
     const details = Array.from(responses.values()).flatMap(response => response.reasoning ?? response.tool ?? []);
     return [{ ...message, content, providerOptions: details.length ? { ...providerOptions, openrouter: { ...providerOptions?.openrouter, reasoning_details: details } } : providerOptions } as Message];
   });

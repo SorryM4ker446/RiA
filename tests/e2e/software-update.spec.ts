@@ -136,6 +136,63 @@ test("too little disk space names the drive and the megabytes, and an install th
   await expect(card.getByRole("alert")).toContainText("C: 盘空间不足：更新需要 600 MB 可用空间，目前只有 0 MB。");
 });
 
+test("a background preflight failure can be inspected before retrying the download", async ({ page, app }) => {
+  await updateBridge(page, { phase: "available", availableVersion: "0.1.16" });
+  await openWorkspace(page, app.origin);
+  const notice = page.getByRole("button", { name: /新版本 0\.1\.16/ });
+  await notice.click();
+  await page.getByRole("button", { name: "后台下载", exact: true }).click();
+  await set(page, { phase: "available", failure: "location", locationIssue: "missing-directory" });
+  await expect(notice).toContainText("更新未完成");
+  await notice.click();
+  const failed = page.getByRole("alertdialog", { name: "更新未完成" });
+  await expect(failed).toContainText("缺少 RiA 的安装目录");
+  expect((await recorded(page)).calls).toEqual(["apply"]);
+  await failed.getByRole("button", { name: "重试", exact: true }).click();
+  await expect(page.getByRole("alertdialog").getByRole("progressbar")).toBeVisible();
+  expect((await recorded(page)).calls).toEqual(["apply", "apply"]);
+});
+
+test("a directory check failure replaces progress and explains how to resume safely", async ({ page, app }) => {
+  await updateBridge(page, { phase: "available", availableVersion: "0.1.16" });
+  await openWorkspace(page, app.origin);
+  const notice = page.getByRole("button", { name: /新版本 0\.1\.16/ });
+  await notice.click();
+  await expect(page.getByRole("alertdialog").getByRole("progressbar")).toBeVisible();
+  await set(page, { phase: "ready", failure: "location", locationIssue: "mismatch" });
+  const failed = page.getByRole("alertdialog", { name: "更新未完成" });
+  await expect(failed).toContainText("与 Windows 登记的安装目录不一致");
+  await expect(failed).toContainText("确认原安装目录后手动更新");
+  await expect(failed.getByRole("progressbar")).toHaveCount(0);
+  await failed.getByRole("button", { name: "关闭", exact: true }).click();
+  await expect(notice).toContainText("更新未完成");
+  await notice.click();
+  await failed.getByRole("button", { name: "重试", exact: true }).click();
+  await expect(page.getByRole("alertdialog", { name: "更新到 0.1.16" })).toContainText("即将重启");
+  expect((await recorded(page)).calls).toEqual(["apply", "apply"]);
+});
+
+test("settings distinguish a missing installation record from a previous directory mismatch", async ({ page, app }) => {
+  const logFile = "C:\\RiA\\logs\\update-install.log";
+  await updateBridge(page, {
+    phase: "available", availableVersion: "0.1.16", failure: "location", locationIssue: "missing-product",
+    previousInstall: { outcome: "failed", version: "0.1.16", exitCode: 1603, logFile, diskFull: null, locationIssue: "mismatch" },
+  });
+  await openWorkspace(page, app.origin);
+  await page.goto(`${app.origin}/chat?settings=application`);
+  const card = settingsDialog(page).locator("#updates");
+  await expect(card.getByRole("alert")).toContainText("Windows 未找到面向所有用户的 RiA 安装记录");
+  await expect(card.getByRole("alert")).toContainText("如果旧版仅为当前用户安装");
+  await expect(card.getByRole("button", { name: "重试", exact: true })).toBeVisible();
+  await expect(card).toContainText("错误代码 1603");
+  await expect(card).toContainText("与 Windows 登记的安装目录不一致");
+  await set(page, { failure: "location", locationIssue: "missing-directory" });
+  await expect(card.getByRole("alert")).toContainText("通过 Windows 修复 RiA 安装");
+  await expect(card).not.toContainText(logFile);
+  await card.getByRole("button", { name: "查看安装日志" }).click();
+  expect((await recorded(page)).revealed).toEqual([logFile]);
+});
+
 test("an installer that never ran is reported as not run, not as an error code", async ({ page, app }) => {
   await updateBridge(page, { previousInstall: { outcome: "failed", version: "0.1.16", exitCode: null, logFile: null, diskFull: null } });
   await openWorkspace(page, app.origin);

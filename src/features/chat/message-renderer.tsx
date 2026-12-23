@@ -2,7 +2,6 @@
 import { useLocale } from "@/lib/locale/client";
 import { t } from "@/lib/locale";
 import { ReplyPending } from "./message-thinking";
-import { SubagentsProvider } from "./subagent-card";
 import { useDayRollover } from "./message-time";
 import { readThinking } from "@/lib/chat/thinking";
 import { MessageNavigator } from "./message-navigator";
@@ -114,14 +113,14 @@ type Props = Pick<ChatState,
   | "isPending" | "startEditingMessage" | "regenerateMessage" | "requestDeleteMessage" | "setEditingMessageText" | "editingMessageText"
   | "saveEditedMessage" | "cancelEditingMessage" | "attachingImageKey" | "onReuseImageForEditing" | "reuseImageActionLabel"
   | "addToolApprovalResponse" | "olderMessagesCursor" | "isLoadingOlderMessages" | "loadOlderMessages" | "selectedChatModel"
-  | "memoryNoteByMessageId" | "sentMessage"
+  | "memoryNoteByMessageId" | "sentMessage" | "submitting"
 > & { onShowSources?: (messageId: string) => void };
 export function MessageRenderer({
   compaction, isOrganizing, turnNotice, isCompacting, tools, selectedModelInfo, onShowSources, modelMode, activeChatId,
   isLoadingHistory, isOpeningConversation, arrivingQuestion, messages, imageByMessageId, videoByMessageId, status, editingMessageId,
   isPending, startEditingMessage, regenerateMessage, requestDeleteMessage, setEditingMessageText, editingMessageText,
   saveEditedMessage, cancelEditingMessage, attachingImageKey, onReuseImageForEditing, reuseImageActionLabel, olderMessagesCursor,
-  isLoadingOlderMessages, loadOlderMessages, memoryNoteByMessageId, sentMessage,
+  isLoadingOlderMessages, loadOlderMessages, memoryNoteByMessageId, sentMessage, submitting,
 }: Props) {
   useLocale();
   // Opening counts as loading: before it is known which conversation is open, or
@@ -231,7 +230,7 @@ export function MessageRenderer({
 
   const followLayout = useCallback(() => {
     const panel = scrollRef.current;
-    if (!panel || !followingRef.current || waitForSendOutput.current || olderAnchorRef.current || scrollMotion.current) return;
+    if (!panel || submitting || !followingRef.current || waitForSendOutput.current || olderAnchorRef.current || scrollMotion.current) return;
     // A user scroll may already have moved before its queued scroll event runs.
     const position = scrollPosition(panel);
     const previous = lastScrollRef.current;
@@ -241,7 +240,7 @@ export function MessageRenderer({
     }
     panel.scrollTo({ top: panel.scrollHeight, behavior: "instant" });
     lastScrollRef.current = scrollPosition(panel);
-  }, []);
+  }, [submitting]);
 
   useLayoutEffect(() => {
     const panel = scrollRef.current;
@@ -333,12 +332,22 @@ export function MessageRenderer({
     // even when they have stayed at the end of the conversation.
     const panel = scrollRef.current;
     if (!panel || awaitingFirstHistoryLoad) return;
+    if (!submitting && positionedSend.current && !messages.some(message => message.id === positionedSend.current)) {
+      positionedSend.current = null;
+    }
+    // A reader already following the conversation can see the optimistic
+    // question while its write is pending. A reader in history only moves
+    // when the service confirms the submission.
+    const pendingSend = submitting && followingRef.current && positionedSend.current !== submitting
+      ? messageElement(panel, submitting) : null;
+    if (submitting && !pendingSend) return;
     const output = latestMessageOutput(messages);
     if (output) output.counts.push(Number(Boolean(imageByMessageId[output.id] || videoByMessageId[output.id])), visibleChanges);
     const previous = previousOutput.current;
     previousOutput.current = output;
-    const newSend = sentMessage?.chatId === activeChatId && positionedSend.current !== sentMessage.id
-      ? messageElement(panel, sentMessage.id) : null;
+    const confirmedSend = sentMessage?.chatId === activeChatId && positionedSend.current !== sentMessage.id ? sentMessage.id : null;
+    const sentId = pendingSend ? submitting : confirmedSend;
+    const newSend = pendingSend ?? (sentId ? messageElement(panel, sentId) : null);
     const opening = shouldOpenOnLayout({
       openedChatId: openedChatIdRef.current,
       activeChatId,
@@ -363,8 +372,8 @@ export function MessageRenderer({
       ? output.counts.some((count, index) => count > previous.counts[index])
       : messages.some(message => message.id === previous.id) && output.counts.some(Boolean));
     if (grew) waitForSendOutput.current = false;
-    if (newSend && sentMessage) {
-      positionedSend.current = sentMessage.id;
+    if (newSend && sentId) {
+      positionedSend.current = sentId;
       const row = newSend.getBoundingClientRect();
       const viewport = panel.getBoundingClientRect();
       // Use the bubble's layout height so its entrance animation and the row's
@@ -418,7 +427,7 @@ export function MessageRenderer({
         publishUnread();
       }
     }
-  }, [messages, lastReply, visibleChanges, imageByMessageId, videoByMessageId, activeChatId, awaitingFirstHistoryLoad, sentMessage, cancelScrollMotion, followLayout, publishUnread]);
+  }, [messages, lastReply, visibleChanges, imageByMessageId, videoByMessageId, activeChatId, awaitingFirstHistoryLoad, sentMessage, submitting, cancelScrollMotion, followLayout, publishUnread]);
 
   function jumpToLatest(event: MouseEvent<HTMLButtonElement>) {
     const panel = scrollRef.current;
@@ -537,7 +546,7 @@ export function MessageRenderer({
         </h1>
         <p className="chat-welcome-description">{t("chat.messages.empty")}</p>
       </div>
-    ) : (<SubagentsProvider chatId={activeChatId} enabled={shown.some(message => message.parts.some(part => part.type === "tool-runSubagent"))}>
+    ) : (<>
       {shown.map((message, index) => {
         const isLast = index === shown.length - 1;
         // The message just sent arrives with motion; history that is loaded appears at once.
@@ -557,7 +566,7 @@ export function MessageRenderer({
       {isCompacting || (shownStatus === "submitted" && modelMode === "chat" && shown.at(-1)?.role === "user")
         ? <ReplyPending reasoning={alwaysReasons} organizing={isCompacting || isOrganizing} notice={turnNotice} />
         : null}
-    </SubagentsProvider>)}
+    </>)}
   </div>
   </div>
   {/* Floats at the bottom centre of the transcript frame, right above the composer, without shifting scroll geometry. */}

@@ -140,6 +140,7 @@ verifyRuntime(runtimeDirectory);
 
 if (packageDirectory) {
   requireFile(join(packageDirectory, "RiA.exe"), "Packaged application executable");
+  requireFile(join(packageDirectory, "resources", "RiA.UpdateProbe.exe"), "Update location probe");
   // The tray icon is only reachable as a loose file under `resources`. Nothing
   // else in the application reads it, so its absence is invisible until someone
   // chooses to run in the tray and the app becomes a process with no icon and

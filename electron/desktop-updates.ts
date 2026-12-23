@@ -21,13 +21,15 @@ export function broadcastUpdateState(state: UpdateState) {
  * Runs the installer once this process has gone, from a helper that outlives it
  * (see launchInstaller). The downloaded Setup or Windows Installer receives the handoff.
  */
-export async function launchUpdateInstaller(plan: Pick<InstallPlan, "installer" | "installLog" | "resultFile">): Promise<void> {
+export async function launchUpdateInstaller(plan: Pick<InstallPlan, "installer" | "installLog" | "resultFile">, registeredRoot: string): Promise<void> {
   const system = join(process.env.SystemRoot || "C:\\Windows", "System32");
-  const installRoot = installationRoot(process.execPath);
+  // Setup independently checks the running path. A legacy MSI needs the verified registered path.
+  const installRoot = plan.installer.endsWith(".exe") ? installationRoot(process.execPath) : registeredRoot;
   await launchInstaller({
     ...plan,
     installRoot,
-    relaunch: join(installRoot, basename(process.execPath)),
+    // The running alias may disappear or point elsewhere while Setup runs.
+    relaunch: join(registeredRoot, basename(process.execPath)),
     waitForPid: process.pid,
   }, { directory: dirname(plan.installer), system });
   runtime.logger?.info("Quitting so the update can install", { installRoot });

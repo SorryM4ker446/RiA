@@ -10,6 +10,7 @@ import { ChatHeader } from "@/features/chat/chat-toolbar";
 import { Composer } from "@/features/chat/composer";
 import { useChatContextMenu } from "@/features/chat/chat-context-menu";
 import { DeleteDialog } from "@/features/chat/delete-dialog";
+import { SubagentsProvider } from "@/features/chat/subagent-card";
 import { MessageRenderer } from "@/features/chat/message-renderer";
 import { RunRecords } from "@/features/chat/run-records";
 import { ApprovalDock } from "@/features/chat/approval-dock";
@@ -56,6 +57,7 @@ export default function ChatPage() {
     clearPreferencesError,
   } = chat;
   return (
+    <SubagentsProvider chatId={chat.activeChatId} enabled={chat.messages.some(message => message.parts.some(part => part.type === "tool-runSubagent"))}>
     <main className="chat-workspace relative flex h-full min-h-0 w-full overflow-hidden" {...contextMenu.events}>
       <ToolLessModelNotice {...chat} />
       <section className="flex min-h-0 min-w-0 flex-1 flex-col">
@@ -74,6 +76,15 @@ export default function ChatPage() {
                 <ComposerNotice modelHint={chat.modelHint} notice={chat.inputNotice} imageQuestion={chat.modelMode === "image" && looksLikeQuestion(chat.input)} dimmed={chat.isModelMenuOpen}
                   onChooseModel={() => chat.setIsModelMenuOpen(true)} onDismiss={chat.dismissInputNotice} onSwitchToChat={() => chat.onModeSelect("chat")} />
 
+                {chat.draftRecovery ? (
+                  <Alert variant={chat.draftRecovery.failed ? "destructive" : "default"} className="mx-auto w-full max-w-[42rem]">
+                    <AlertDescription>{t(chat.draftRecovery.failed ? "chatState.draftTransferFailed" : "chatState.draftAvailable")}</AlertDescription>
+                    <Button className="mt-2" size="sm" type="button" variant="outline" onClick={chat.draftRecovery.restore}
+                      disabled={chat.draftRecovery.occupied || !chat.isConversationReady || chat.isPending || chat.isUploadingAttachments}>
+                      {t(chat.draftRecovery.failed ? "chatState.retryDraftTransfer" : "chatState.restoreDraft")}
+                    </Button>
+                  </Alert>
+                ) : null}
                 {/* As wide as the composer it sits on, not across the whole row. */}
                 {effectiveError ? (
                   <Alert variant="destructive" className="chat-error mx-auto w-full max-w-[42rem]">
@@ -140,5 +151,6 @@ export default function ChatPage() {
       <DeleteDialog {...chat} />
       {contextMenu.menu}
     </main>
+    </SubagentsProvider>
   );
 }
