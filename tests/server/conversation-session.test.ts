@@ -1,5 +1,8 @@
 import assert from "node:assert/strict";
-import { test } from "node:test";
+import { test, type TestContext } from "node:test";
+import { join } from "node:path";
+import { DesktopChatStorage, type ComposerEdit } from "../../electron/chat-storage";
+import { createTempDirectory } from "../helpers/temp-directory";
 import type { ChatTransport, UIMessage, UIMessageChunk } from "ai";
 
 // The browser's storage, as the session keeps drafts and queues in it.
@@ -52,6 +55,307 @@ const userMessage = (text: string): UIMessage => ({ id: crypto.randomUUID(), rol
 const stored = (id: string, role: "user" | "assistant", content: string) => ({ id, clientMessageId: null, role, content, status: "success" as const });
 const settle = () => new Promise(resolve => setTimeout(resolve, 0));
 const texts = (session: Session) => session.chat.messages.map(message => message.parts.map(part => part.type === "text" ? part.text : "").join(""));
+
+/** The real database and edit ordering, with IPC calls counted at the bridge. */
+function desktopComposer(t: TestContext) {
+  const { root, remove } = createTempDirectory("ria-composer-");
+  const file = join(root, "chat-storage.db");
+  const store = new DesktopChatStorage(file);
+  const previous = window;
+  const calls = { sync: 0, edits: 0 };
+  const native = {
+    getItem(key: string) { calls.sync++; return store.getItem(key); },
+    keys(prefix: string) { calls.sync++; return store.keys(prefix); },
+    compareAndSet(input: unknown) { calls.sync++; return store.compareAndSet(input); },
+    edit(input: ComposerEdit) { calls.edits++; return store.edit(1, input); },
+    flushEdits(ticket: string) { calls.sync++; return store.flushEdits(1, ticket); },
+  };
+  (globalThis as { window?: unknown }).window = { riaDesktop: { chatStorage: native } };
+  const server = service(answer("Delivered"));
+  const open = (id = "editor") => {
+    const session = new ConversationSession(id, server.transport, { history: "ready" });
+    session.hydrate();
+    return session;
+  };
+  t.after(() => { (globalThis as { window?: unknown }).window = previous; store.close(); remove(); });
+  return { store, calls, open, file, server };
+}
+
+test("desktop input, attachment changes and clearing hand off immediately and survive closing before a reply", async t => {
+  const { open, store, calls, file } = desktopComposer(t);
+  const previous = JSON.stringify({ text: "legacy", updatedAt: Date.now(), attachments: [] });
+  store.setItem("private-ai.chat.draft.editor", previous);
+  const session = open();
+  assert.equal(session.getSnapshot().draft.text, "legacy");
+  const writes = t.mock.method(store, "compareAndSet");
+  const before = calls.sync;
+  for (const text of ["输入", "", "new"]) session.setDraft({ text, attachments: [] });
+  session.setDraft(draft => ({ ...draft, attachments: [{ type: "file", mediaType: "image/png", url: "/image" }] }));
+  assert.equal(session.getSnapshot().draft.text, "new");
+  assert.equal(calls.sync, before);
+  assert.equal(calls.edits, 4);
+  store.close();
+  assert.equal(writes.mock.callCount(), 1);
+  const reopened = new DesktopChatStorage(file);
+  try {
+    assert.equal(JSON.parse(reopened.getItem("ria.chat.draft.editor")!).attachments[0].url, "/image");
+    assert.equal(reopened.getItem("private-ai.chat.draft.editor"), null);
+  } finally { reopened.close(); }
+  await settle();
+  assert.equal(session.getSnapshot().draftStorageError, undefined);
+});
+
+test("an unacknowledged edit is retired atomically and typing before submission replaces only its own source", async t => {
+  const { open, store } = desktopComposer(t);
+  const session = open();
+  session.setDraft({ text: "outgoing", attachments: [] });
+  const { draft, release } = session.takeDraftForSubmission();
+  session.setDraft({ text: "next", attachments: [] });
+  const key = "ria.chat.draft.editor";
+  session.flushEdits();
+  const duringLock = open().getSnapshot();
+  assert.equal(duringLock.draft.text, "next");
+  assert.deepEqual(duringLock.queue.map(item => [item.text, item.held]), [["outgoing", "failed"]]);
+  const message = userMessage(draft.text);
+  assert.equal(await session.send(message, {}, { draft, sourceDraft: release, onStarted: () => {
+    assert.equal(open().getSnapshot().draft.text, "next");
+    assert.equal(open().getSnapshot().queue[0].id, message.id);
+    release?.();
+  } }), "saved");
+  session.setDraft({ text: "next edited", attachments: [] });
+  assert.ok(session.queueDraft());
+  await settle();
+  assert.equal(store.getItem(key), null);
+  assert.deepEqual(open().getSnapshot().queue.map(item => item.text), ["next edited"]);
+});
+
+test("a conflicting draft survives creation or lock wait, and reservation failure leaves the field intact", t => {
+  const { open, store } = desktopComposer(t);
+  const local = open(), remote = open();
+  remote.setDraft({ text: "winner", attachments: [] });
+  remote.flushEdits();
+  local.setDraft({ text: "local", attachments: [] });
+  local.flushEdits();
+  const unavailable = t.mock.method(store, "compareAndSet", () => false);
+  assert.throws(() => local.takeDraftForSubmission());
+  assert.equal(local.getSnapshot().draft.text, "local");
+  unavailable.mock.restore();
+  local.takeDraftForSubmission();
+  const restart = open().getSnapshot();
+  assert.equal(restart.draft.text, "winner");
+  assert.deepEqual(restart.queue.map(item => [item.held, item.text]), [["failed", "local"]]);
+  local.setDraft({ text: "second", attachments: [] });
+  local.flushEdits();
+  assert.deepEqual(open().getSnapshot().queue.map(item => item.text), ["second", "local"]);
+  local.setDraft({ text: "second edited", attachments: [] });
+  local.flushEdits();
+  assert.deepEqual(open().getSnapshot().queue.map(item => item.text), ["second edited", "local"]);
+  const peer = open();
+  const discarded = peer.getSnapshot().queue[0].id;
+  assert.ok(peer.discardFailedEdit(discarded));
+  local.setDraft({ text: "more", attachments: [] });
+  local.flushEdits();
+  assert.deepEqual(open().getSnapshot().queue.map(item => item.text), ["more", "local"]);
+  assert.notEqual(open().getSnapshot().queue[0].id, discarded);
+  local.setDraft({ text: "", attachments: [] });
+  local.flushEdits();
+  assert.equal(local.getSnapshot().draftStorageError, false);
+  assert.deepEqual(open().getSnapshot().queue.map(item => item.text), ["local"]);
+  assert.equal(open().getSnapshot().draft.text, "winner");
+});
+
+test("a new-chat conflict cannot automatically transfer the other window's text", t => {
+  const { open } = desktopComposer(t);
+  const a = open(DRAFT_CHAT), b = open(DRAFT_CHAT);
+  b.setDraft({ text: "external", attachments: [] });
+  b.flushEdits();
+  a.setDraft({ text: "here", attachments: [] });
+  const destination = open();
+  if (a.leaveComposer()) a.moveDraftTo(destination);
+  assert.equal(destination.hasDraft, false);
+  const restored = open(DRAFT_CHAT).getSnapshot();
+  assert.equal(restored.draft.text, "external");
+  assert.deepEqual(restored.queue.map(item => item.text), ["here"]);
+});
+
+test("a stale clear never licenses a later write and a conflicting draft is kept separately on leave", async t => {
+  const { open, store } = desktopComposer(t);
+  const owner = open();
+  owner.setDraft({ text: "original", attachments: [] });
+  owner.flushEdits();
+  const other = open();
+  other.setDraft({ text: "external", attachments: [] });
+  other.flushEdits();
+  owner.setDraft({ text: "", attachments: [] });
+  store.flushEdits();
+  owner.setDraft({ text: "local", attachments: [] });
+  owner.flushEdits();
+  assert.equal(owner.getSnapshot().draftStorageError, "conflict");
+  assert.equal(owner.getSnapshot().draft.text, "local");
+  owner.leaveComposer();
+  await settle();
+  const reopened = open().getSnapshot();
+  assert.equal(reopened.draft.text, "external");
+  assert.deepEqual(reopened.queue.map(item => [item.text, item.held]), [["local", "failed"]]);
+  assert.equal(owner.getSnapshot().draft.text, "external");
+  owner.setDraft({ text: "editing the refreshed version", attachments: [] });
+  owner.flushEdits();
+  assert.equal(open().getSnapshot().draft.text, "editing the refreshed version");
+});
+
+for (const separate of [false, true]) test(`leaving retries a failed clear of only this window's version (separate=${separate})`, t => {
+  const { open, store } = desktopComposer(t);
+  const owner = open();
+  if (separate) {
+    const peer = open();
+    peer.setDraft({ text: "external", attachments: [] });
+    peer.flushEdits();
+  }
+  owner.setDraft({ text: "", attachments: [{ type: "file", mediaType: "image/png", url: "/last" }] });
+  owner.flushEdits();
+  const unavailable = t.mock.method(store, "applyEdit", () => { throw new Error("temporarily unavailable"); });
+  owner.setDraft({ text: "", attachments: [] });
+  owner.flushEdits();
+  assert.equal(owner.getSnapshot().draftStorageError, true);
+  unavailable.mock.restore();
+  const blocked = t.mock.method(store, "compareAndSet", () => { throw new Error("temporarily unavailable"); });
+  assert.equal(owner.leaveComposer(), false);
+  assert.equal(owner.hasDraft, false);
+  assert.equal(owner.getSnapshot().draftStorageError, true);
+  blocked.mock.restore();
+  owner.leaveComposer();
+  assert.equal(owner.getSnapshot().draftStorageError, false);
+  const reopened = open().getSnapshot();
+  assert.deepEqual(reopened.draft.attachments, []);
+  assert.equal(reopened.draft.text, separate ? "external" : "");
+  assert.deepEqual(reopened.queue, []);
+});
+
+for (const separate of [false, true]) test(`a clear that failed before leaving never deletes a newer version (separate=${separate})`, t => {
+  const { open, store } = desktopComposer(t);
+  const owner = open();
+  if (separate) {
+    const writer = open();
+    writer.setDraft({ text: "winner", attachments: [] });
+    writer.flushEdits();
+  }
+  owner.setDraft({ text: "first", attachments: [] });
+  owner.flushEdits();
+  const peer = open();
+  const unavailable = t.mock.method(store, "applyEdit", () => { throw new Error("temporarily unavailable"); });
+  owner.setDraft({ text: "", attachments: [] });
+  owner.flushEdits();
+  unavailable.mock.restore();
+  if (separate) {
+    const copy = peer.getSnapshot().queue[0];
+    peer.updateFailedEdit(copy, { ...copy, text: "external" }, () => assert.fail());
+  } else peer.setDraft({ text: "external", attachments: [] });
+  peer.flushEdits();
+  assert.equal(owner.leaveComposer(), false);
+  const reopened = open().getSnapshot();
+  assert.equal(reopened.draft.text, separate ? "winner" : "external");
+  assert.deepEqual(reopened.queue.map(item => item.text), separate ? ["external"] : []);
+});
+
+test("a failed desktop batch keeps the last committed predecessor and ignores delayed acknowledgements", async t => {
+  const { open, store } = desktopComposer(t);
+  const session = open();
+  session.setDraft({ text: "saved", attachments: [] });
+  store.flushEdits();
+  session.setDraft({ text: "x".repeat(2621441), attachments: [] });
+  session.flushEdits();
+  assert.equal(session.getSnapshot().draftStorageError, true);
+  assert.equal(open().getSnapshot().draft.text, "saved");
+  session.setDraft({ text: "shorter", attachments: [] });
+  session.flushEdits();
+  await settle();
+  assert.equal(session.getSnapshot().draftStorageError, false);
+  assert.equal(open().getSnapshot().draft.text, "shorter");
+});
+
+test("editing a refused send never rewrites another window's version or loses an unrelated queue", async t => {
+  const { open, calls, server } = desktopComposer(t);
+  const session = open();
+  const draft = { text: "first", attachments: [] };
+  assert.ok(session.recoverDraftToQueue("rejected", draft));
+  const other = open();
+  assert.ok(open("other").setQueue(() => [{ ...draft, id: "unrelated" }]));
+  const before = calls.sync;
+  const edit = (owner: Session, text: string, failed: (copyId?: string) => void = () => assert.fail()) => {
+    const item = owner.getSnapshot().queue[0];
+    owner.updateFailedEdit(item, { ...item, text }, failed);
+  };
+  edit(session, "second");
+  edit(session, "third");
+  assert.equal(calls.sync, before);
+  session.flushEdits();
+  let conflict: string | undefined;
+  edit(other, "foreign edit", id => { conflict = id; });
+  other.leaveComposer();
+  assert.ok(conflict);
+  assert.deepEqual(open().getSnapshot().queue.map(item => [item.id, item.text]), [[conflict, "foreign edit"], ["rejected", "third"]]);
+  assert.ok(other.discardFailedEdit(conflict));
+  assert.equal(open("other").getSnapshot().queue[0].id, "unrelated");
+  const queued = session.getSnapshot().queue[0];
+  assert.equal(await session.send(userMessage(queued.text), {}, { queued, shouldStart: () => false }), "superseded");
+  assert.equal(server.requests.length, 0);
+  edit(session, "before cancel");
+  assert.ok(session.setQueue(() => []));
+  await settle();
+  assert.deepEqual(open().getSnapshot().queue, []);
+});
+
+test("leaving a refused edit after a temporary storage failure persists the latest version", t => {
+  const { open, store } = desktopComposer(t);
+  const session = open();
+  assert.ok(session.recoverDraftToQueue("rejected", { text: "first", attachments: [] }));
+  const original = session.getSnapshot().queue[0];
+  const failure = t.mock.method(store, "applyEdit", () => { throw new Error("temporarily unavailable"); });
+  const report = t.mock.fn();
+  session.updateFailedEdit(original, { ...original, text: "last" }, report);
+  session.flushEdits();
+  assert.equal(report.mock.callCount(), 1);
+  failure.mock.restore();
+  session.leaveComposer();
+  assert.deepEqual(open().getSnapshot().queue.map(item => item.text), ["last"]);
+});
+
+test("discarding an edit before its conflict receipt never re-creates it or removes the winner", t => {
+  const { open } = desktopComposer(t);
+  const a = open();
+  assert.ok(a.recoverDraftToQueue("rejected", { text: "first", attachments: [] }));
+  const b = open();
+  for (const [session, text] of [[b, "winner"], [a, "discard"]] as const) {
+    const original = session.getSnapshot().queue[0];
+    session.updateFailedEdit(original, { ...original, text }, () => assert.fail());
+    if (session === b) b.flushEdits();
+  }
+  assert.ok(a.discardFailedEdit("rejected"));
+  assert.deepEqual(open().getSnapshot().queue.map(item => item.text), ["winner"]);
+});
+
+test("uploads keep their session across eviction, but removal revokes late writes", () => {
+  const server = service(answer("unused"));
+  const ids = Array.from({ length: 10 }, (_, i) => "upload-owner-" + i);
+  const visit = (id: string) => {
+    const { session } = sessionFor(id, () => new ConversationSession(id, server.transport));
+    openSession(id);
+    return session;
+  };
+  try {
+    const origin = visit(ids[0]);
+    const release = origin.holdUpload();
+    ids.slice(1).forEach(visit);
+    assert.equal(visit(ids[0]), origin);
+    origin.setDraft({ text: "latest", attachments: [] });
+    release();
+    forgetSession(ids[0]);
+    const reopened = visit(ids[0]);
+    reopened.setDraft({ text: "new owner", attachments: [] });
+    origin.setDraft({ text: "late", attachments: [] });
+    assert.equal(JSON.parse(storage.get("ria.chat.draft." + origin.id)!).text, "new owner");
+  } finally { ids.forEach(forgetSession); openSession(null); }
+});
 
 test("a sent message leaves the message box, and a refused one comes back unless something new was written", async () => {
   const ok = service(answer("Hello"));
@@ -203,16 +507,27 @@ test("a refused continuation restores the pending approval without marking its r
     }],
   });
   let reads = 0;
+  let release!: () => void;
+  const gate = new Promise<void>(resolve => { release = resolve; });
   const session = new ConversationSession("retained", {
     ...service(answer("unused")).transport,
     async sendMessages() { throw new Error(JSON.stringify({ error: { code: "CONFLICT", details: { approvalRetained: true } } })); },
   }, { readHistory: async () => {
     reads++;
+    if (reads === 2) await gate;
     return { data: [stored("ask", "user", "Edit"), stored("answer", "assistant", content)] };
   } });
   await session.loadHistory();
   await session.chat.addToolApprovalResponse({ id: "review", approved: true });
   await settle();
+  assert.equal(session.getSnapshot().recoveringApprovalId, session.chat.lastMessage?.id);
+  await session.addNewTurns();
+  session.follow(true);
+  await settle();
+  assert.equal(reads, 2);
+  release();
+  await settle();
+  assert.equal(session.getSnapshot().recoveringApprovalId, undefined);
   assert.equal(reads, 2);
   assert.equal(session.chat.status, "error");
   assert.equal((session.chat.lastMessage?.metadata as { interrupted?: boolean } | undefined)?.interrupted, undefined);
@@ -1420,6 +1735,30 @@ for (const replace of [false, true]) test(`discarding an unfinished queue edit r
   reopened.hydrate();
   assert.deepEqual(reopened.getSnapshot().queue, []);
   assert.equal(reopened.getSnapshot().draft.text, replace ? "replacement" : "");
+});
+
+test("a desktop draft can transfer directly to a receipt alongside a damaged queue", async t => {
+  const { open, store } = desktopComposer(t);
+  const broken = JSON.stringify({ malformed: { id: "bad", text: "preserve" } });
+  store.setItem("ria.chat.queue", broken);
+  const session = open("malformed");
+  session.setDraft({ text: "send", attachments: [] });
+  const { draft, release } = session.takeDraftForSubmission();
+  assert.equal(JSON.parse(store.getItem("ria.chat.draft.malformed")!).text, "send");
+  assert.equal(await session.send(userMessage(draft.text), {}, { draft, sourceDraft: release }), "saved");
+  assert.equal(store.getItem("ria.chat.queue"), broken);
+  assert.equal(store.getItem("ria.chat.draft.malformed"), null);
+});
+
+test("retiring a new-chat reservation preserves the destination's unreadable queue", async t => {
+  const { open, store } = desktopComposer(t);
+  const broken = JSON.stringify({ malformed: { id: "bad", text: "preserve" } });
+  store.setItem("ria.chat.queue", broken);
+  const source = open(DRAFT_CHAT), target = open("malformed");
+  source.setDraft({ text: "send", attachments: [] });
+  const { draft, release } = source.takeDraftForSubmission();
+  assert.equal(await target.send(userMessage(draft.text), {}, { draft, sourceDraft: release }), "saved");
+  assert.equal(store.getItem("ria.chat.queue"), broken);
 });
 
 test("an unreadable conversation queue is not overwritten when another message is queued", async () => {

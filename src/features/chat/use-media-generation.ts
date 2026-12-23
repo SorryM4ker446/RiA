@@ -257,6 +257,9 @@ export function useMediaGeneration({ session, activeChatId, isConversationReady,
     if (!nextFiles.length) return;
     if (uploadLockRef.current.busy) { setPageError(t("ui.chat.use-media-generation.attachmentsAreProcessingWaitBeforeAdding")); return; }
     const origin = session;
+    // The upload belongs to this draft even if the user opens enough other
+    // conversations to evict it. Explicit removal still revokes its writes.
+    const release = origin.holdUpload();
     await runAttachmentUpload({
       files: nextFiles,
       isReady: () => isConversationReady,
@@ -266,11 +269,11 @@ export function useMediaGeneration({ session, activeChatId, isConversationReady,
       setPageError: (error) => { if (viewRef.current.session === origin) setPageError(error); },
       getVersion: () => viewVersionRef.current,
       getConversationId: () => origin.id,
-      getModelMode: () => modeRef.current,
+      getModelMode: () => viewRef.current.session === origin ? modeRef.current : modelMode,
       commit: (uploaded) => setAttachmentsOf(origin, current => [...current, ...uploaded]),
       setUploading: setIsUploadingAttachments,
       lock: uploadLockRef.current
-    });
+    }).finally(release);
   }
   async function onReuseImageForEditing(params: { imageUrl: string; key: string; filenameBase: string }) {
     if (!isConversationReady) return;
