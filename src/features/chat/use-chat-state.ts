@@ -609,8 +609,16 @@ export function useChatState() {
   useEffect(() => {
     const ask = pendingAsk.current;
     if (!ask || activeChatId !== ask.chatId || session.id !== ask.chatId || !isConversationReady) return;
+    const id = crypto.randomUUID();
+    const question = { text: ask.text, attachments: [] };
+    if (!session.setQueue(current => [...current, { id, ...question }])) {
+      // The home command has already been consumed. Keep the question editable
+      // without replacing a draft or retrying the send on the next render.
+      session.recoverDraft(id, question);
+      setArrivingQuestion(null);
+      setPageError(t("chatState.storageUnavailable"));
+    }
     pendingAsk.current = null;
-    session.setQueue(current => [...current, { id: crypto.randomUUID(), text: ask.text, attachments: [] }]);
   }, [activeChatId, isConversationReady, session, askRecorded]);
   // The question has arrived once it shows as a message, or once the queue says why it is held back
   // (no model, a mode that sends nothing), which the empty conversation has to be there to say.

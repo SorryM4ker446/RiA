@@ -140,6 +140,70 @@ test("the model's reasoning is shown above the answer and stays out of it", asyn
   await expect(answer).toBeVisible();
 });
 
+for (const occupied of [false, true]) {
+  test(`a home question stays editable after a queue write fails${occupied ? " without replacing another draft" : ""}`, async ({ page }) => {
+    const chat = { id: "home-question", title: "Home question", lastMessageAt: "2026-09-28T00:00:00Z", messageCount: 0 };
+    let created = 0;
+    const sent: Array<{ chatId: string; messages: { parts: { text: string }[] }[] }> = [];
+    await page.route("**/api/models", route => route.fulfill({ json: modelSettings }));
+    await page.route("**/api/conversations", route => {
+      if (route.request().method() === "POST") {
+        created++;
+        return route.fulfill({ status: 201, json: { data: chat } });
+      }
+      return route.fulfill({ json: { data: created ? [chat] : [] } });
+    });
+    await page.route("**/api/conversations/*/messages", route => route.fulfill({ json: { data: [] } }));
+    await page.route("**/api/tasks**", route => route.fulfill({ json: { data: [] } }));
+    await page.route("**/api/tools?*", route => route.fulfill({ json: { data: [] } }));
+    await page.route("**/api/chat", route => {
+      sent.push(route.request().postDataJSON());
+      return route.fulfill({ contentType: "text/event-stream", headers: { "x-vercel-ai-ui-message-stream": "v1" }, body: [
+        { type: "start", messageId: "answer" },
+        { type: "text-start", id: "text" },
+        { type: "text-delta", id: "text", delta: "Manual send accepted" },
+        { type: "text-end", id: "text" },
+        { type: "finish", finishReason: "stop" },
+      ].map(chunk => `data: ${JSON.stringify(chunk)}\n\n`).join("") + "data: [DONE]\n\n" });
+    });
+    await page.goto("/");
+    const ask = page.getByRole("textbox", { name: "快速提问", exact: true });
+    await ask.fill("Question from home");
+    await page.evaluate(hasDraft => {
+      if (hasDraft) localStorage.setItem("ria.chat.draft.:new", JSON.stringify({ text: "Keep this draft", attachments: [], updatedAt: Date.now() }));
+      const original = Storage.prototype.setItem;
+      Storage.prototype.setItem = function(key, value) {
+        if (key === "ria.chat.queue" && !sessionStorage.getItem("allowQueueWrites")) throw new DOMException("Full", "QuotaExceededError");
+        original.call(this, key, value);
+      };
+    }, occupied);
+    await ask.press("Enter");
+    await expect(page.getByText(/暂时无法保存草稿或消息队列/)).toBeVisible();
+    await expect(page.getByTestId("message-list").locator('[data-message-role="user"]')).toHaveCount(0);
+    const composer = page.locator("textarea[data-chat-draft]");
+    await page.evaluate(() => sessionStorage.setItem("allowQueueWrites", "1"));
+    if (occupied) {
+      await expect(composer).toHaveValue("Keep this draft");
+      await expect(page.locator(".composer-queue")).toContainText("Question from home");
+      await expect(page.getByText("未发送，请编辑或移除这条消息。")).toBeVisible();
+      await composer.fill("");
+      await page.getByRole("button", { name: "改这条排队的消息" }).click();
+    }
+    await expect(composer).toHaveValue("Question from home");
+    await page.reload();
+    await expect(composer).toHaveValue("Question from home");
+    await expect(page.locator(".composer-queue")).toHaveCount(0);
+    expect(sent).toHaveLength(0);
+    await composer.fill("Edited question");
+    await page.getByRole("button", { name: "发送", exact: true }).click();
+    await expect(page.getByText("Manual send accepted", { exact: true })).toBeVisible();
+    expect(created).toBe(1);
+    expect(sent).toHaveLength(1);
+    expect(sent[0].chatId).toBe(chat.id);
+    expect(sent[0].messages[0].parts[0].text).toBe("Edited question");
+  });
+}
+
 test("a failed new draft transfer remains available across conversations until an explicit retry", async ({ page }) => {
   const first = { id: "draft-first", title: "First", lastMessageAt: "2026-09-28T00:00:00Z", messageCount: 0 };
   const second = { ...first, id: "draft-second", title: "Second" };
