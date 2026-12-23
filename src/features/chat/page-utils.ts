@@ -224,9 +224,10 @@ export function mapStoredMessagesToUI(messages: StoredMessage[]): {
       return {
         id: uiMessageId,
         role: message.role,
-          ...(parsedAssistantToolMessage.thinking || parsedAssistantToolMessage.steps || parsedAssistantToolMessage.skippedTool || parsedAssistantToolMessage.runId || parsedAssistantToolMessage.runIds?.length || parsedAssistantToolMessage.modelLabel || parsedAssistantToolMessage.contextBudget || parsedAssistantToolMessage.documentSources?.length || parsedAssistantToolMessage.unavailableTools?.length || parsedAssistantToolMessage.documentDiagnostics
+          ...(parsedAssistantToolMessage.thinking || parsedAssistantToolMessage.steps || parsedAssistantToolMessage.skippedTool || parsedAssistantToolMessage.usageId || parsedAssistantToolMessage.runId || parsedAssistantToolMessage.runIds?.length || parsedAssistantToolMessage.modelLabel || parsedAssistantToolMessage.contextBudget || parsedAssistantToolMessage.documentSources?.length || parsedAssistantToolMessage.unavailableTools?.length || parsedAssistantToolMessage.documentDiagnostics
           ? { metadata: {
               ...(parsedAssistantToolMessage.runId ? { runId: parsedAssistantToolMessage.runId } : {}),
+              ...(parsedAssistantToolMessage.usageId ? { usageId: parsedAssistantToolMessage.usageId } : {}),
               ...(parsedAssistantToolMessage.runIds?.length ? { runIds: parsedAssistantToolMessage.runIds } : {}),
               ...(parsedAssistantToolMessage.modelLabel ? { modelLabel: parsedAssistantToolMessage.modelLabel } : {}),
                 ...(parsedAssistantToolMessage.contextBudget ? { contextBudget: parsedAssistantToolMessage.contextBudget } : {}),

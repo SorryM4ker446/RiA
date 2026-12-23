@@ -96,7 +96,7 @@ export async function runUnattendedTurn(params: {
             trigger: "submit-message",
             messages: [...messages.slice(-(SENT_MESSAGES - 1)), { id: generateId(), role: "user", parts: [{ type: "text", text: params.text }], ...(params.notice ? { metadata: { notice: params.notice } } : {}) }],
           });
-          return answerChatRequest(input, signal, { callSource: params.callSource, requestNote: params.requestNote, deliverSubagents: params.deliverSubagents });
+          return answerChatRequest(input, signal, { unattendedReport: params.source === "task" && !!params.deliverSubagents, callSource: params.callSource, requestNote: params.requestNote, deliverSubagents: params.deliverSubagents });
         }, { source: params.source ?? "task", outer: params.signal, settle: markTurnAnswered });
       } catch (error) {
         if (error instanceof ApprovalPending) return { status: "waiting_approval" };

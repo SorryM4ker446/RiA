@@ -1,3 +1,4 @@
+import { currentUsageStage } from "@/lib/models/call-context";
 import type { UIMessage } from "ai";
 import { conversationModelOf } from "@/lib/chat/conversation-model";
 import { db } from "@/db";
@@ -36,12 +37,17 @@ const LOOKAHEAD_MARGIN = 0.95;
 const FAILURES_BEFORE_PAUSE = 3, MESSAGES_BEFORE_RETRY = 10;
 const MAX_TRACKED_FAILURES = 200;
 
+type Job = { result: Promise<SummaryAttempt>; usageId?: string };
 type Failures = { count: number; atMessages: number };
-const state = globalThis as typeof globalThis & { chatCompactions?: Map<string, Promise<SummaryAttempt>>; chatCompactionFailures?: Map<string, Failures> };
-const jobs = state.chatCompactions ??= new Map<string, Promise<SummaryAttempt>>();
+const state = globalThis as typeof globalThis & { chatCompactions?: Map<string, Job>; chatCompactionFailures?: Map<string, Failures> };
+const jobs = state.chatCompactions ??= new Map<string, Job>();
 const failures = state.chatCompactionFailures ??= new Map<string, Failures>();
 
-function startJob(chatId: string, work: () => Promise<SummaryAttempt>) {
+export function compactionUsageId(chatId: string) {
+  return jobs.get(chatId)?.usageId;
+}
+
+function startJob(chatId: string, work: () => Promise<SummaryAttempt>, usageId?: string) {
   const job = (async () => {
     try { return await work(); }
     catch (error) {
@@ -51,7 +57,7 @@ function startJob(chatId: string, work: () => Promise<SummaryAttempt>) {
     }
     finally { jobs.delete(chatId); }
   })();
-  jobs.set(chatId, job);
+  jobs.set(chatId, { result: job, usageId });
   return job;
 }
 
@@ -77,7 +83,7 @@ const turnAllowance = async () => createCompactionAllowance((await getModelPrefe
  */
 export function compactAfterTurn(params: { chatId: string; modelRef: ModelRef }) {
   const { chatId, modelRef } = params;
-  return jobs.get(chatId) ?? startJob(chatId, async () => {
+  return jobs.get(chatId)?.result ?? startJob(chatId, async () => {
     const model = await modelInLibrary("chat", modelRef);
     if (!model) return null;
     const { messages, anchor } = await storedFromSummary(chatId);
@@ -118,13 +124,13 @@ export function compactAfterTurn(params: { chatId: string; modelRef: ModelRef })
 export function compactForRequest(params: { chatId: string; messages: UIMessage[]; keepRecent: number; modelRef: ModelRef; allowance: CompactionAllowance; allowPreviousModel?: boolean }) {
   const { chatId, messages, keepRecent, modelRef, allowance, allowPreviousModel } = params;
   const running = jobs.get(chatId);
-  if (running) return running;
+  if (running) return running.result;
   if (paused(chatId, messages.length)) return Promise.resolve(null);
   return startJob(chatId, async () => {
-    const result = await runBackgroundDataOperation(() => attemptOlderTurnSummary({ chatId, messages, keepRecent, force: true, modelRef, allowance, allowPreviousModel }));
+    const result = await runBackgroundDataOperation(() => attemptOlderTurnSummary({ chatId, messages, keepRecent, force: true, modelRef, allowance, allowPreviousModel }), { chargeToTurn: true });
     recordOutcome(chatId, messages.length, result !== null && "summary" in result);
     return result;
-  });
+  }, currentUsageStage()?.id);
 }
 
 /**
@@ -137,7 +143,7 @@ export async function compactOnRequest(params: { chatId?: string | null; focus?:
   const chat = await db.chat.findUnique({ where: { id: chatId }, select: { id: true } });
   if (!chat) throw new ApiError({ code: "NOT_FOUND", message: t("server.conversation.notFound") });
   // Waits out a running job, so what it wrote is what this one builds on.
-  for (let running = jobs.get(chatId); running; running = jobs.get(chatId)) await running;
+  for (let running = jobs.get(chatId); running; running = jobs.get(chatId)) await running.result;
   const { messages } = await storedFromSummary(chatId);
   let latestUser = -1;
   messages.forEach((message, index) => { if (message.role === "user") latestUser = index; });
@@ -157,5 +163,5 @@ export async function compactOnRequest(params: { chatId?: string | null; focus?:
 
 /** Settles once no job is running; lets a caller that shuts down, or a test, wait them out. */
 export async function compactionsSettled() {
-  while (jobs.size) await Promise.all(jobs.values());
+  while (jobs.size) await Promise.all([...jobs.values()].map(job => job.result));
 }

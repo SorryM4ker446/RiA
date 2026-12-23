@@ -55,7 +55,7 @@ export function usageCost(mode: Mode, usage: unknown, metadata: unknown, rate?: 
 }
 export async function recordModelAttempt(input: { attemptId?: string; source?: CallSource; requestId?: string; mode: Mode; modelId: string; modelProvider?: string; started: number; usage?: unknown; metadata?: unknown; error?: unknown; fallback?: boolean; rate?: ModelPreferences["rates"][string] }) {
   // The attempt has ended: its place is free for the next, whatever is recorded.
-  releaseForAttempt(input.attemptId);
+  const finished = releaseForAttempt(input.attemptId);
   const errorCode = input.error === undefined ? null : modelErrorCode(input.error);
   const measured = usageCost(input.mode, input.usage, input.metadata, input.rate);
   // A failed or interrupted request may still have been billed. Never present
@@ -76,13 +76,37 @@ export async function recordModelAttempt(input: { attemptId?: string; source?: C
       const settlement = { ...data };
       delete (settlement as Partial<typeof data>).source;
       delete (settlement as Partial<typeof data>).requestId;
-      await db.modelRequest.updateMany({ where: { id: input.attemptId, status: "pending" }, data: settlement });
+      const id = input.attemptId;
+      // Only the writer that settled this attempt may add its measured values.
+      // The owner comes from admission, even for cancellation outside the stream.
+      await db.$transaction(async tx => {
+        const [attempt] = await tx.modelRequest.updateManyAndReturn({
+          where: { id, status: "pending" }, data: settlement, select: { usageId: true },
+        });
+        if (!attempt?.usageId) return;
+        const provider = data.costSource === "provider";
+        const configured = data.costSource === "configured";
+        await tx.turnUsage.updateMany({ where: { id: attempt.usageId }, data: {
+          inputTokens: { increment: data.inputTokens ?? 0 },
+          outputTokens: { increment: data.outputTokens ?? 0 },
+          knownInput: { increment: Number(data.inputTokens !== null) },
+          knownOutput: { increment: Number(data.outputTokens !== null) },
+          providerCalls: { increment: Number(provider) },
+          configuredCalls: { increment: Number(configured) },
+          providerUsd: { increment: provider ? data.costUsd! : 0 },
+          configuredUsd: { increment: configured ? data.costUsd! : 0 },
+        } });
+        if (data.costUsd) await tx.agentRun.updateMany({
+          where: { id: attempt.usageId }, data: { spentCostUsd: { increment: data.costUsd } },
+        });
+      });
     }
     else await db.modelRequest.create({ data });
     await db.modelRequest.deleteMany({ where: { status: { not: "pending" }, createdAt: { lt: new Date(Date.now() - 90 * 86_400_000) } } });
     const boundary = await db.modelRequest.findMany({ where: { status: { not: "pending" } }, orderBy: [{ createdAt: "desc" }, { id: "desc" }], skip: 5000, take: 1, select: { id: true, createdAt: true } });
     if (boundary[0]) await db.modelRequest.deleteMany({ where: { status: { not: "pending" }, OR: [{ createdAt: { lt: boundary[0].createdAt } }, { createdAt: boundary[0].createdAt, id: { lte: boundary[0].id } }] } });
   } catch { console.error("model.usage.write_failed"); }
+  finally { finished?.(); }
 }
 export async function usageSummary(source?: CallSource) {
   const since = new Date(Date.now() - 30 * 86_400_000);

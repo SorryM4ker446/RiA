@@ -1,5 +1,15 @@
 # Database migrations
 
+`20261223090000_subagent_budget_source` records whether each new sub-agent
+was launched under automatic spending limits. Existing reports have a null
+source and keep their previous task-based handling.
+
+`20261223080000_turn_usage` adds a nullable stage link to model attempts and
+conversation-owned counters in `turn_usage`. Historical attempts keep a null
+link. They lack reliable execution ownership. Deleting a conversation removes
+its counters while individual attempts follow the existing retention policy.
+Older builds can read the database but cannot update these counters.
+
 `20261126100000_chat_title_source` records who a conversation's title is from (`auto`, `named`,
 `manual`), so a short model-written title replaces only the placeholder the app made from the
 first message. The default, and every existing conversation, is `named`: kept as it is. Additive;

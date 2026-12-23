@@ -267,7 +267,7 @@ export function RunRecords({ activeChatId, refreshKey, messages, open, onOpenCha
                           }}>{t("chat.run.resume")}</Button>
                         </div>
                       ) : null}
-                      {isExpanded ? <ExecutionTurnDetails message={message} run={run} loading={!!run && !message && detail?.key !== entry.key} isLatest={messages.at(-1)?.id === message?.id} onReviewApproval={() => setOpen(false)} /> : null}
+                      {isExpanded ? <ExecutionTurnDetails usageChatId={open ? activeChatId : undefined} message={message} run={run} loading={!!run && !message && detail?.key !== entry.key} isLatest={messages.at(-1)?.id === message?.id} onReviewApproval={() => setOpen(false)} /> : null}
                       {isExpanded && run && !message && !run.steps.length && detail?.key !== entry.key ? <p role="status" className="text-muted-foreground">{t("ui.chat.run-records.loadingDetails")}</p> : null}
                       {isExpanded && detail?.key === entry.key && detail.error ? <p role="alert" className="text-destructive">{detail.error}</p> : null}
                       {run ? <details className="execution-disclosure text-muted-foreground">

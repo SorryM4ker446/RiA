@@ -96,6 +96,12 @@ export function onTurnStopRequested(listener: (chatId: string) => void): () => v
   return () => { listeners.delete(listener); };
 }
 
+/** Includes the interval before a plain answer has acquired a model slot. */
+export function liveUsageId(chatId: string) {
+  const turn = registry.turns.get(chatId);
+  return turn && !turn.done ? turn.headers?.get("x-chat-usage-id") ?? turn.headers?.get("x-chat-run-id") : null;
+}
+
 /** Whether a turn is running in this conversation now, or waiting for a place to run. */
 export function isTurnLive(chatId: string): boolean {
   const turn = registry.turns.get(chatId);

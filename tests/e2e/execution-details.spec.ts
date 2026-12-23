@@ -17,7 +17,111 @@ async function workspace(page: Page) {
   await page.route("**/api/conversations/*/messages", route => route.fulfill({ json: { data: [user] } }));
   await page.route("**/api/tasks**", route => route.fulfill({ json: { data: [] } }));
   await page.route("**/api/tools?*", route => route.fulfill({ json: { data: [] } }));
+  await page.route("**/api/conversations/*/turn-usage?*", route => route.fulfill({ json: { data: null } }));
 }
+
+test("turn usage combines approval stages and settles background calls after the run ends", async ({ page }) => {
+  await workspace(page);
+  await page.clock.install();
+  await page.setViewportSize({ width: 390, height: 700 });
+  await page.addInitScript(() => localStorage.setItem("ui:locale", "en-US"));
+  const answer = { id: "saved", clientMessageId: "saved", role: "assistant", createdAt: now,
+    content: "__ASSISTANT_TOOL_MESSAGE__:" + JSON.stringify({ type: "assistant-tool-message", text: "Done", tools: [],
+      runId: "previous", runIds: ["first", "previous"] }) };
+  await page.route("**/api/conversations/*/messages", route => route.fulfill({ json: { data: [user, answer] } }));
+  await page.route("**/api/conversations/*/runs?*", route => route.fulfill({ json: { data: [
+    { id: "latest", messageId: "saved", goal: "Inspect the files", status: "succeeded", startedAt: now, steps: [], budget },
+  ] } }));
+  const requests: string[] = [];
+  const usage = { calls: 4, inputTokens: 12000, outputTokens: 0, missingInput: 2, missingOutput: 4,
+    providerUsd: 0, configuredUsd: 0.002, providerCalls: 1, configuredCalls: 1, pending: 1, active: true, incomplete: true };
+  let settled = false;
+  await page.route("**/api/conversations/details-chat/turn-usage?*", route => {
+    requests.push(new URL(route.request().url()).searchParams.get("ids")!);
+    return route.fulfill({ json: { data: settled ? { ...usage, providerUsd: 0.001, providerCalls: 2,
+      outputTokens: 3, missingOutput: 3, pending: 0, active: false } : usage } });
+  });
+  await page.goto("/chat?conversationId=details-chat");
+  await expect(page.getByText("Done", { exact: true }).first()).toBeVisible();
+  await page.getByRole("button", { name: "Execution records", exact: true }).click();
+  const drawer = page.getByRole("dialog", { name: "Execution records" });
+  await expect(drawer.locator(".run-record-trigger")).toHaveCount(1);
+  await expect(drawer.locator(".run-record-trigger")).toContainText("Completed");
+  expect(requests).toEqual([]);
+  await drawer.locator(".run-record-trigger").click();
+  const panel = drawer.getByRole("region", { name: "Turn usage" });
+  await expect(panel).toContainText("Calls · 4");
+  await expect(panel.locator("dd")).toHaveText(["12,000 (2 unreported)", "Unknown", "$0.002000"]);
+  await expect(panel).toContainText("Provider reported $0.000000");
+  await expect(panel).toContainText("Configured estimate $0.002000");
+  await expect(panel).toContainText("Pending · 1");
+  await expect(panel).toContainText("Unknown cost · 1");
+  await expect(panel).toContainText("Totals cover available records and may omit some stages.");
+  expect(await panel.evaluate(node => node.scrollWidth <= node.clientWidth)).toBe(true);
+  settled = true;
+  await expect(panel.locator("dd")).toHaveText(["12,000 (2 unreported)", "3 (3 unreported)", "$0.003000"]);
+  await expect(panel).not.toContainText("Pending");
+  expect(new Set(requests)).toEqual(new Set(["first,latest,previous"]));
+  const count = requests.length;
+  await page.clock.runFor(4500);
+  expect(requests).toHaveLength(count);
+});
+
+test("turn usage keeps every linked stage when saved details cannot be loaded", async ({ page }) => {
+  await workspace(page);
+  const runs = ["first", "middle", "latest"].map((id, index) => ({
+    id, messageId: "outside-page", goal: "Inspect the files", status: "succeeded", steps: [], budget,
+    startedAt: new Date(Date.parse(now) + index * 1000).toISOString(),
+    usageIds: index === 0 ? ["earlier", "first"] : ["first", "linked"],
+  }));
+  await page.route("**/api/conversations/*/runs?*", route =>
+    new URL(route.request().url()).searchParams.has("runId")
+      ? route.fulfill({ status: 503, json: { error: { code: "SERVICE_UNAVAILABLE", message: "Details unavailable" } } })
+      : route.fulfill({ json: { data: runs } }));
+  const requests: string[] = [];
+  await page.route("**/api/conversations/details-chat/turn-usage?*", route => {
+    requests.push(new URL(route.request().url()).searchParams.get("ids")!);
+    return route.fulfill({ json: { data: { calls: 5, inputTokens: 12, outputTokens: 3, missingInput: 0, missingOutput: 0,
+      providerUsd: 0.001, configuredUsd: 0, providerCalls: 5, configuredCalls: 0, pending: 0, active: false, incomplete: false } } });
+  });
+  await page.goto("/chat?conversationId=details-chat");
+  await page.getByRole("button", { name: "执行记录", exact: true }).click();
+  const drawer = page.getByRole("dialog", { name: "执行记录" });
+  await drawer.locator(".run-record-trigger").click();
+  await expect(drawer.getByRole("alert")).toBeVisible();
+  await expect(drawer.getByRole("region", { name: "本轮用量" })).toContainText("调用 5 次");
+  expect(requests).toEqual(["earlier,first,latest,linked,middle"]);
+});
+
+test("plain chat turn usage retries missing data and stops polling when collapsed", async ({ page }) => {
+  await workspace(page);
+  await page.clock.install();
+  const answer = { id: "plain", clientMessageId: "plain", role: "assistant", createdAt: now,
+    content: "__ASSISTANT_TOOL_MESSAGE__:" + JSON.stringify({ type: "assistant-tool-message", text: "Done", tools: [], usageId: "plain-usage" }) };
+  await page.route("**/api/conversations/*/messages", route => route.fulfill({ json: { data: [user, answer] } }));
+  await page.route("**/api/conversations/*/runs?*", route => route.fulfill({ json: { data: [] } }));
+  let requests = 0;
+  await page.route("**/api/conversations/details-chat/turn-usage?ids=plain-usage", route => {
+    if (++requests === 1) return route.fulfill({ status: 503, json: {} });
+    return route.fulfill({ json: { data: { calls: 1, inputTokens: 0, outputTokens: 0, missingInput: 0, missingOutput: 1,
+      providerUsd: 0, configuredUsd: 0, providerCalls: 0, configuredCalls: 0, pending: 0, active: true, incomplete: false } } });
+  });
+  await page.goto("/chat?conversationId=details-chat");
+  await page.getByRole("button", { name: "执行记录", exact: true }).click();
+  const drawer = page.getByRole("dialog", { name: "执行记录" });
+  const trigger = drawer.locator(".run-record-trigger");
+  await trigger.click();
+  await expect(drawer).toContainText("无法更新本轮用量");
+  await drawer.getByRole("button", { name: "重试", exact: true }).click();
+  const panel = drawer.getByRole("region", { name: "本轮用量" });
+  await expect(panel.locator("dd")).toHaveText(["0", "未知", "未知"]);
+  await expect(panel).toContainText("费用未知 1 次");
+  await trigger.click();
+  await expect(panel).toHaveCount(0);
+  const count = requests;
+  await page.clock.runFor(4500);
+  expect(requests).toBe(count);
+});
 
 for (const width of [1440, 390]) test(`saved summaries acquire full details without replacing expanded calls or moving the reader at ${width}px`, async ({ page }) => {
   const english = width === 390;

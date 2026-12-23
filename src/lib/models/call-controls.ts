@@ -5,7 +5,7 @@ import { ApiError } from "@/lib/server/api-error";
 import { dataRequestContext } from "@/lib/server/data-operations";
 import { getModelPreferences } from "@/lib/models/preferences";
 import { modelRefKey, defaultModelPreferences, upgradeModelPreferences, type LibraryMode, type ModelRef } from "@/lib/models/preferences-schema";
-import { modelCallSource, type CallSource } from "./call-context";
+import { currentUsageStage, modelCallSource, type CallSource } from "./call-context";
 import { holdForAttempt, slotForCall } from "./call-slots";
 
 import { t } from "@/lib/locale";
@@ -71,7 +71,14 @@ async function admit(input: { mode: LibraryMode; ref: ModelRef; prompt?: unknown
       await tx.modelCallDay.update({ where: { day }, data: { estimatedUsd: { increment: estimate ?? 0 } } });
     }
     input.signal?.throwIfAborted();
-    await tx.modelRequest.create({ data: { id, requestId: dataRequestContext()?.requestId ?? randomUUID(), source, mode: input.mode, modelId: input.ref.modelId, modelProvider: input.ref.providerId,
+    const stage = currentUsageStage();
+    if (stage) await tx.turnUsage.upsert({
+      where: { id: stage.id },
+      create: { id: stage.id, chatId: stage.chatId, calls: 1 },
+      update: { calls: { increment: 1 } },
+    });
+    input.signal?.throwIfAborted();
+    await tx.modelRequest.create({ data: { id, usageId: stage?.id, requestId: dataRequestContext()?.requestId ?? randomUUID(), source, mode: input.mode, modelId: input.ref.modelId, modelProvider: input.ref.providerId,
       status: "pending", durationMs: 0, costSource: "unknown", estimatedUsd: estimate, fallback: input.fallback ?? false, createdAt: now } });
     await tx.modelCallDay.deleteMany({ where: { day: { lt: new Date(now.getTime() - 90 * 86_400_000).toISOString().slice(0, 10) } } });
     return { id, rate };

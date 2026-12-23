@@ -82,11 +82,13 @@ async function wakeIfDue(chatId: string): Promise<void> {
     if (await awaitsApproval(chatId) || !(await hasReportToContinue(chatId))) return;
     const reports = await pendingSubagentReports(chatId);
     if (!reports.text) return;
-    // A task's conversation is one nobody is watching: its woken turn runs as the task's would.
+    // A task can also be started by hand. Its report is still unattended,
+    // but the launch determines which spending limits apply.
     const task = await db.scheduledJob.findFirst({ where: { chatId }, select: { id: true } });
     // The reports count as given only once the notice carrying them is saved, in the same write.
     const outcome = await runUnattendedTurn({
-      chatId, text: reports.text, signal: new AbortController().signal, source: task ? "task" : "chat", callSource: task ? "scheduled" : "chat",
+      chatId, text: reports.text, signal: new AbortController().signal, source: task ? "task" : "chat",
+      callSource: (reports.scheduled ?? !!task) ? "scheduled" : "chat",
       notice: { kind: "subagents", titles: reports.titles.slice(0, 50).map(title => title.slice(0, 80)) },
       deliverSubagents: reports.ids,
     });

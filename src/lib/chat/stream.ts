@@ -16,9 +16,8 @@ import { claimChatApproval, persistChatResponse, type ChatPersistence } from "@/
 import { backgroundLaunchIds } from "./store";
 import type { ChatRequest } from "@/lib/chat/request";
 import { retainDataOperation } from "@/lib/server/data-operations";
-import { addRunCost, currentProcessStart, finishRun, runStillAllowsStep, runStepCeiling } from "@/lib/agent/runs";
+import { currentProcessStart, finishRun, runStillAllowsStep, runStepCeiling } from "@/lib/agent/runs";
 import { readBackgroundTerminalOutcomes } from "@/lib/terminal/background-records";
-import { usageCost } from "@/lib/models/usage";
 import { getModelPreferences, modelInLibrary } from "@/lib/models/preferences";
 import { conversationCollections } from "@/lib/conversations/document-scope";
 import { contextBudget } from "@/lib/models/context-budget";
@@ -91,24 +90,7 @@ function showReviewedCalls() {
   });
 }
 
-/**
- * What a turn cost, priced the same way the usage view prices it.
- *
- * Returned rather than thrown: a run record is bookkeeping, and failing to
- * price a finished turn must not fail the turn. Null means unknown, which the
- * run records as unknown rather than as free.
- */
-async function costOfTurn(params: { usage: unknown; providerMetadata: unknown; modelRef: { providerId: string; modelId: string } }): Promise<number | null> {
-  try {
-    const preferences = await getModelPreferences();
-    const rate = preferences.rates[`${params.modelRef.providerId}:${params.modelRef.modelId}`];
-    return usageCost("chat", params.usage, params.providerMetadata, rate)?.costUsd ?? null;
-  } catch {
-    return null;
-  }
-}
-
-type ChatAnswer = { projectGrantId?: string; input: ChatRequest; conversation: ChatPersistence; systemPrompt: string; modelMessages: ModelMessage[]; toolsEnabled: boolean; signal: AbortSignal; unavailableTools?: string[]; runId?: string | null; usesMemory?: boolean; compactionAllowance?: CompactionAllowance; chosenTool?: string | null;
+type ChatAnswer = { unattendedReport?: boolean; usageId?: string; projectGrantId?: string; input: ChatRequest; conversation: ChatPersistence; systemPrompt: string; modelMessages: ModelMessage[]; toolsEnabled: boolean; signal: AbortSignal; unavailableTools?: string[]; runId?: string | null; usesMemory?: boolean; compactionAllowance?: CompactionAllowance; chosenTool?: string | null;
   /** The part of the system prompt listing skills, which the usage view counts separately. */
   skillsPrompt?: string;
   projectInstructions: ProjectInstructions;
@@ -135,7 +117,7 @@ export async function streamChatResponse(params: Omit<ChatAnswer, "modelMessages
     headers: {
       "x-chat-id": params.conversation.chat.id,
       "x-model-id": params.input.modelRef.modelId,
-      ...(params.runId ? { "x-chat-run-id": params.runId } : {}),
+      ...(params.runId ? { "x-chat-run-id": params.runId } : params.usageId ? { "x-chat-usage-id": params.usageId } : {}),
       "Cache-Control": "no-store",
     },
   });
@@ -232,19 +214,16 @@ async function openChatAnswer(params: ChatAnswer) {
   let runIds = [...new Set([...(conversation.previousRunIds ?? []), ...(runId ? [runId] : [])])];
   const stepCeiling = await runStepCeiling(runId);
   /**
-   * Close the run, and account for what it spent. Both are best-effort: a
-   * bookkeeping failure must not be the reason an answer fails.
+   * A bookkeeping failure must not be the reason an answer fails.
    *
    * Closing follows message persistence, so a terminal run status never races
    * ahead of its saved details. The UI stream finish also fires on cancellation
    * when the generator's finish callback is skipped.
    */
   let runClosed = false;
-  let turnCost: number | null = null;
   const closeRun = async (status: "succeeded" | "failed" | "cancelled", reason?: string) => {
     if (!runId || runClosed) return;
     runClosed = true;
-    await addRunCost(runId, turnCost).catch(() => null);
     await finishRun(runId, status, reason).catch(() => null);
   };
 
@@ -252,8 +231,9 @@ async function openChatAnswer(params: ChatAnswer) {
   const { projectInstructions } = params;
   const projectPrompt = projectInstructions?.status === "loaded" ? projectInstructions.prompt : "";
   const projectFile = projectInstructions?.status === "loaded" ? projectInstructions.file : undefined;
-  const unattended = params.callSource === "scheduled";
-  const scheduled = unattended || conversation.scheduledApproval === true;
+  const unattended = params.unattendedReport === true || params.callSource === "scheduled";
+  const scheduled = params.callSource === "scheduled" || conversation.scheduledApproval === true;
+  const source = scheduled ? "scheduled" : params.callSource ?? "chat";
   let activeRef = modelRef;
   let activeSystem = systemPrompt;
   let reviewMessages: ModelMessage[] | undefined;
@@ -363,7 +343,7 @@ async function openChatAnswer(params: ChatAnswer) {
   const toPrompt = async (stepMessages: ModelMessage[]): Promise<LanguageModelV3Prompt> => {
     return convertToLanguageModelPrompt({ prompt: await standardizePrompt({ system: activeSystem + projectPrompt, messages: stepMessages }), supportedUrls: await observed.supportedUrls, download: undefined });
   };
-  const observed: ReturnType<typeof getChatModel> = withModelCallSource(params.callSource ?? "chat", () => getChatModel(modelRef, {
+  const observed: ReturnType<typeof getChatModel> = withModelCallSource(source, () => getChatModel(modelRef, {
     reasoning: input.reasoning,
     beforeSubmit: async () => {
       await stepContext.authorizeRestoredContext();
@@ -467,7 +447,7 @@ async function openChatAnswer(params: ChatAnswer) {
   // until the replacement actually commits.
   const replacedLaunches = conversation.regenerationSnapshot ? backgroundLaunchIds(conversation.regenerationSnapshot.messages) : [];
   let finalAnswerOnly = false;
-  const result = withModelCallSource(params.callSource ?? "chat", () => streamText({
+  const result = withModelCallSource(source, () => streamText({
     model,
     maxRetries: 0,
     system: systemPrompt,
@@ -537,12 +517,7 @@ async function openChatAnswer(params: ChatAnswer) {
     // Historical bounded runs keep their recorded ceiling; new runs have none.
     stopWhen: [...(stepCeiling !== null ? [stepCountIs(stepCeiling)] : []), async () => finalAnswerOnly || !(await runStillAllowsStep(runId))],
     onError: ({ error }) => { generationFailed = true; contextLimitFailed = error instanceof ApiError && error.code === "CONTEXT_LIMIT"; },
-    onFinish: async ({ model, totalUsage, response }) => {
-      turnCost = await costOfTurn({
-        usage: totalUsage,
-        providerMetadata: (response as { providerMetadata?: unknown } | undefined)?.providerMetadata,
-        modelRef: activeRef,
-      });
+    onFinish: ({ model }) => {
       console.info("chat.finish", {
         chatId: chat.id,
         modelId: activeRef.modelId,
@@ -557,13 +532,14 @@ async function openChatAnswer(params: ChatAnswer) {
   // Sent at the start too, for an answer stopped before it finishes. A resumed turn
   // keeps the time of the message it continues, as its stored row does.
   const answeredAt = () => input.isApprovalResume ? {} : { createdAt: new Date().toISOString() };
+  const usageLink = !runId && params.usageId ? { usageId: params.usageId } : {};
   const readFailure = createTurnFailureReader(() => { try { return getModelProvider(activeRef.providerId).displayName; } catch { return undefined; } });
   return result.toUIMessageStream({
     generateMessageId: generateId,
     onError: (error) => streamError(readFailure(error)),
     originalMessages: messages,
-    messageMetadata: ({ part }) => part.type === "start" ? { ...answeredAt(), runId: params.runId ?? undefined, runIds, modelLabel: `${input.modelRef.providerId}/${input.modelRef.modelId}` }
-      : part.type === "finish" ? { ...answeredAt(), runId: params.runId ?? undefined, runIds, modelLabel: `${input.modelRef.providerId}/${input.modelRef.modelId}`, contextBudget: contextReport(), ...(skippedTool ? { skippedTool } : {}), ...(thinkingClock.report() ? { thinking: thinkingClock.report() } : {}) } : undefined,
+    messageMetadata: ({ part }) => part.type === "start" ? { ...answeredAt(), ...usageLink, runId: params.runId ?? undefined, runIds, modelLabel: `${input.modelRef.providerId}/${input.modelRef.modelId}` }
+      : part.type === "finish" ? { ...answeredAt(), ...usageLink, runId: params.runId ?? undefined, runIds, modelLabel: `${input.modelRef.providerId}/${input.modelRef.modelId}`, contextBudget: contextReport(), ...(skippedTool ? { skippedTool } : {}), ...(thinkingClock.report() ? { thinking: thinkingClock.report() } : {}) } : undefined,
     onFinish: async ({ responseMessage, isAborted, finishReason }) => {
       // Use the same finish chunk the reader receives to classify the saved reply.
       const aborted = isAborted || signal.aborted;
@@ -575,7 +551,7 @@ async function openChatAnswer(params: ChatAnswer) {
           input, conversation, responseMessage, isAborted: aborted, generationFailed: failed, skippedTool, thinking: thinkingClock.report(),
           answeredBy: !waiting && finishReason === "stop" ? activeRef : undefined,
           unavailableTools: params.unavailableTools, scheduled,
-          runId: params.runId,
+          runId: params.runId, ...usageLink,
           contextReport: contextReport(),
           heldReports: !failed && !aborted && !waiting ? heldReports : [],
         });

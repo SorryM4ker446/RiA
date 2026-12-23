@@ -490,6 +490,14 @@ test("approving a picture requested by a scheduled turn still checks its backgro
   const outcome = await runUnattendedTurn({ chatId: chat.id, text: "Summarise the morning news", callSource: "scheduled", signal: new AbortController().signal });
   assert.equal(outcome.status, "waiting_approval", JSON.stringify(outcome));
   assert.deepEqual(reviewSources, ["scheduled"]);
+  // Resume through the production observer. The unpriced main model must
+  // still be held to the automatic task's limit after the image is refused.
+  const { observeLanguageModel } = await import("@/lib/models/observe-language");
+  const resumedSources: string[] = [];
+  providerState.chatFactory = (ref, options) => {
+    resumedSources.push(modelCallSource());
+    return observeLanguageModel(languageModel, ref, () => languageModel, options);
+  };
   const { messages } = await storedFromSummary(chat.id);
   const pending = messages.at(-1)?.parts.find(part => "state" in part && part.type === "tool-generateImage" && part.state === "approval-requested");
   assert.ok(pending && "approval" in pending && pending.approval);
@@ -497,6 +505,8 @@ test("approving a picture requested by a scheduled turn still checks its backgro
   const response = await route.POST(request({ chatId: chat.id, messages }));
   assert.equal(response.status, 200, response.ok ? undefined : await response.text());
   await response.text();
+  assert.ok(resumedSources.includes("scheduled"));
+  assert.equal(await db.modelRequest.count({ where: { mode: "chat", usageId: { not: null } } }), 0);
   assert.equal(providerState.imageCalls.length, 0);
   const steps = await db.agentStep.findMany({ where: { run: { chatId: chat.id }, toolName: "generateImage", errorCode: "BACKGROUND_LIMIT" } });
   assert.equal(steps.length, 1);

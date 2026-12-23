@@ -155,8 +155,16 @@ test("stopping while context is being organized closes the run and the summary s
   await reader.cancel().catch(() => null);
   await t.waitFor(async () => assert.equal((await db.agentRun.findFirstOrThrow({ where: { chatId: chat.id } })).status, "cancelled"));
   assert.equal(prompts.length, 0, "a stopped turn asks the model nothing");
-  summary.release();
+  const usageRoute = await import("@/app/api/conversations/[id]/turn-usage/route");
+  const id = response.headers.get("x-chat-run-id");
+  const readUsage = async () => (await (await usageRoute.GET(
+    new NextRequest(`http://localhost/api/conversations/${chat.id}/turn-usage?ids=${id}`, { headers: { cookie: localAccessCookie() } }),
+    { params: Promise.resolve({ id: chat.id }) })).json()).data;
+  try {
+    assert.equal((await readUsage()).active, true, "the summary still owns this stage between attempts");
+  } finally { summary.release(); }
   await compactionsSettled();
+  assert.ok(!(await readUsage())?.active);
   assert.match((await db.chat.findUniqueOrThrow({ where: { id: chat.id } })).summary!, /Lisbon/);
 });
 

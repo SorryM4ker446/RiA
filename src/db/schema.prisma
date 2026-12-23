@@ -36,6 +36,7 @@ model ModelCatalogSnapshot {
 model ModelRequest {
   id           String   @id @default(cuid())
   requestId    String
+  usageId      String?
   source       String   @default("unattributed")
   estimatedUsd Float?
   mode         String
@@ -52,6 +53,7 @@ model ModelRequest {
   createdAt    DateTime @default(now())
 
   @@index([createdAt, id])
+  @@index([usageId, status])
   @@map("model_requests")
 }
 
@@ -125,6 +127,7 @@ model Chat {
   tags            ChatTag[]
   generatedMedia  MediaAsset[]
   agentRuns       AgentRun[]
+  turnUsage       TurnUsage[]
   subagentRuns    SubagentRun[]
   fileCheckpoints FileCheckpoint[]
   scheduledRuns   ScheduledRun[]
@@ -156,6 +159,25 @@ model ChatTag {
   @@id([chatId, label])
   @@index([label, chatId])
   @@map("chat_tags")
+}
+
+// A server-created execution stage, retained with the conversation after call history expires.
+model TurnUsage {
+  id               String @id
+  chatId           String
+  chat             Chat   @relation(fields: [chatId], references: [id], onDelete: Cascade)
+  calls            Int    @default(0)
+  inputTokens      Float  @default(0)
+  outputTokens     Float  @default(0)
+  knownInput       Int    @default(0)
+  knownOutput      Int    @default(0)
+  providerUsd      Float  @default(0)
+  configuredUsd    Float  @default(0)
+  providerCalls    Int    @default(0)
+  configuredCalls  Int    @default(0)
+
+  @@index([chatId])
+  @@map("turn_usage")
 }
 
 /*
@@ -224,6 +246,8 @@ model SubagentRun {
   title       String
   task        String
   background  Boolean  @default(false)
+  /// Whether this launch draws on automatic-task limits. Null for legacy reports.
+  scheduled   Boolean?
   /// running, done, failed, stopped or interrupted.
   status      String   @default("running")
   report      String?

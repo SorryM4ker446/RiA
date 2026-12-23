@@ -241,7 +241,7 @@ export async function executeRegisteredTool(tool: AnyToolDescriptor, input: unkn
       ? () => requireConversationWorkspace(options.chatId, (parsedInput.data as { grantId: string }).grantId)
       : undefined;
     if (verifyWorkspaceTarget) await verifyWorkspaceTarget();
-    if (tool.id === "runTerminalCommand" && (options.parentToolCallId || options.scheduled) &&
+    if (tool.id === "runTerminalCommand" && (options.parentToolCallId || options.scheduled || options.unattended) &&
       (parsedInput.data as { interactive?: boolean }).interactive) {
       throw new ApiError({ code: "FORBIDDEN", message: t("server.terminal.interactiveChat") });
     }

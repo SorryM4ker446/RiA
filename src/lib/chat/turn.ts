@@ -29,7 +29,8 @@ import { resolveInvocation } from "@/lib/chat/invocation";
 import { db } from "@/db";
 import { takeBackgroundCommandContext } from "@/lib/terminal/runtime";
 import { takeUndoContext } from "@/lib/checkpoints/undo";
-import type { CallSource } from "@/lib/models/call-context";
+import { randomUUID } from "node:crypto";
+import { withUsageStage, type CallSource } from "@/lib/models/call-context";
 import { recentConversationImages } from "@/lib/media/conversation-images";
 import { readRestartEvidence } from "@/lib/chat/restart-evidence";
 import { getLatestUserMessage } from "@/lib/ai/ui-message";
@@ -44,7 +45,7 @@ import { getLatestUserMessage } from "@/lib/ai/ui-message";
  * or the task being stopped.
  */
 /** deliverSubagents: background sub-agent reports the new message carries, given to the conversation only if it is saved. */
-export async function answerChatRequest(input: ChatRequest, signal: AbortSignal, options: { callSource?: CallSource; requestNote?: string; deliverSubagents?: string[] } = {}): Promise<Response> {
+export async function answerChatRequest(input: ChatRequest, signal: AbortSignal, options: { unattendedReport?: boolean; callSource?: CallSource; requestNote?: string; deliverSubagents?: string[] } = {}): Promise<Response> {
   const { body, modelRef } = input;
   // Checked against the provider the chosen model actually belongs to. Naming
   // OpenRouter here refused every DeepSeek-only install before it could say so,
@@ -126,7 +127,7 @@ export async function answerChatRequest(input: ChatRequest, signal: AbortSignal,
   // a switch made between turns is what the model acts on next.
   const allowedTools = input.assistant?.tools;
   const workspace = toolsEnabled && !input.isApprovalResume && (!selectedWorkspace
-    ? options.callSource !== "scheduled" && !conversation.scheduledApproval && !unavailableTools.includes("readExternalProjectFile")
+    ? !options.unattendedReport && options.callSource !== "scheduled" && !conversation.scheduledApproval && !unavailableTools.includes("readExternalProjectFile")
     : !allowedTools || [...TERMINAL_FOLDER_TOOLS].some(id => templateAllowsTool(allowedTools, id)))
     ? await currentWorkspaceText()
     : "";
@@ -193,13 +194,15 @@ export async function answerChatRequest(input: ChatRequest, signal: AbortSignal,
     ? await startRun({ chatId: conversation.chat.id, goal: latestUserMessage?.text ?? t("chat.run.goalFromConversation") })
     : null;
 
-  return await streamChatResponse({
+  const stage = { id: run?.id ?? randomUUID(), chatId: conversation.chat.id };
+  return withUsageStage(stage, async () => streamChatResponse({
+    usageId: stage.id, unattendedReport: options.unattendedReport,
     input, conversation, systemPrompt, skillsPrompt, projectInstructions, restartEvidence, toolsEnabled, signal: signal, chosenTool: invocation?.toolId ?? null,
     historyAttachments, historyMessages, projectGrantId: selectedWorkspace?.id,
     ...(awaitsSummary ? {
       settleContext: async () => {
         const attempt = await untilAborted(compactForRequest({ chatId: conversation.chat.id, messages: context.allMessages, keepRecent: context.messages.length, modelRef, allowance: compactionAllowance,
-          allowPreviousModel: isChatMode && !input.isApprovalResume && body.trigger !== "regenerate-message" && options.callSource !== "scheduled" }), signal);
+          allowPreviousModel: isChatMode && !input.isApprovalResume && body.trigger !== "regenerate-message" && !options.unattendedReport && options.callSource !== "scheduled" }), signal);
         return withEarlierTurns(attempt && "draft" in attempt ? attempt : undefined);
       },
     } : await withEarlierTurns()),
@@ -213,7 +216,7 @@ export async function answerChatRequest(input: ChatRequest, signal: AbortSignal,
     unavailableTools,
     compactionAllowance,
     callSource: options.callSource,
-  });
+  }));
 }
 
 /** Stops waiting when the request does; the work it was waiting on carries on. */

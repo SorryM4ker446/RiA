@@ -1,7 +1,7 @@
 import { generateText, type ModelMessage, type ToolSet } from "ai";
 import { prepareToolDefinitions } from "@/lib/chat/tool-definitions";
 import { getChatModel } from "@/lib/ai/client";
-import { addRunCost, reserveRunStep, updateStep } from "@/lib/agent/runs";
+import { reserveRunStep, updateStep } from "@/lib/agent/runs";
 import { createStepContext } from "@/lib/chat/step-context";
 import { repetitionAdvice } from "@/lib/chat/repeated-tools";
 import { summarizeWithInternalAgent, type CompactionAllowance } from "@/lib/chat/task-summary";
@@ -10,7 +10,6 @@ import { contextBudget } from "@/lib/models/context-budget";
 import { contextCalibration } from "@/lib/models/context-calibration";
 import { getModelPreferences, modelInLibrary } from "@/lib/models/preferences";
 import { modelRefKey, type ModelRef } from "@/lib/models/preferences-schema";
-import { usageCost } from "@/lib/models/usage";
 import { stepToolOffer } from "@/tools/deferred";
 import { createChatToolSet, summarizeForRecord } from "@/tools/execution";
 import { TERMINAL_FOLDER_TOOLS } from "@/tools/terminal-companions";
@@ -64,12 +63,16 @@ export async function runTaskAgent(params: {
   signal?: AbortSignal; parentToolCallId: string; userText: readonly string[];
   reviewHistory?: ReviewHistory;
   /** The turn runs with nobody watching (a scheduled task); a turn someone can stop is not. */
-  unattended?: boolean; compactionAllowance?: CompactionAllowance;
+  unattended?: boolean;
+  /** A user answering an approval is present, but the automatic task still owns the cost. */
+  scheduled?: boolean;
+  compactionAllowance?: CompactionAllowance;
   /** Told the id of each tool as the sub-agent starts it, so its card can say what it is doing. */
   onStep?: (tool: string) => void;
   history?: ModelMessage[];
   expectedGrantId?: string | null;
 }): Promise<TaskAgentResult> {
+  const scheduled = params.scheduled ?? params.unattended ?? false;
   const notRun: NotRun[] = [];
   const preferences = await getModelPreferences();
   const model = await modelInLibrary("chat", params.modelRef);
@@ -78,7 +81,7 @@ export async function runTaskAgent(params: {
   const localFileImages = createLocalFileImages(() => model.supportsImageInput);
   const budget = contextBudget(model, preferences.contextLimits[modelRefKey(params.modelRef)]);
   const offered = await createChatToolSet({ budget, modelRef: params.modelRef, chatId: params.chatId, runId: params.runId, toolIds: params.toolIds, usesMemory: false,
-    documentCollections: params.documentCollections, unattended: params.unattended ?? false, localFileImages,
+    documentCollections: params.documentCollections, unattended: params.unattended ?? false, scheduled, localFileImages,
     reviewHistory: params.reviewHistory, reviewUserText: params.userText,
     subagent: { parentToolCallId: params.parentToolCallId, userText: params.userText } });
   // A call the rule would ask about is answered "not run" instead of waiting for an approval nobody can give.
@@ -117,11 +120,10 @@ export async function runTaskAgent(params: {
     summarize: async (records, previous) => (await summarizeWithInternalAgent({ main: params.modelRef, records, previous, signal: params.signal, allowance: params.compactionAllowance })).state,
   });
   const messages: ModelMessage[] = [...(params.history ?? []), { role: "user", content: params.task }];
-  let costUsd = 0, toolCalls = 0, finalAnswerOnly = false;
-  const rate = preferences.rates[modelRefKey(params.modelRef)];
+  let toolCalls = 0, finalAnswerOnly = false;
   try {
     const result = await withModelCallSource("agent", () => generateText({
-      model: getChatModel(params.modelRef, { reasoning: preferences.thinking, scheduled: params.unattended }),
+      model: getChatModel(params.modelRef, { reasoning: preferences.thinking, scheduled }),
       system, messages, tools, maxRetries: 0, abortSignal: params.signal,
       // No step cap, as for the main turn: it ends when the work is done, or with the turn.
       stopWhen: () => finalAnswerOnly,
@@ -148,14 +150,11 @@ export async function runTaskAgent(params: {
       onStepFinish: step => {
         context.observeUsage(step.usage.inputTokens);
         toolCalls += step.toolCalls.length;
-        costUsd += usageCost("chat", step.usage, step.providerMetadata, rate)?.costUsd ?? 0;
       },
     }));
     return { status: "done", report: result.text.trim() || "The sub-agent ended without writing a report.", notRun, toolCalls };
   } catch (error) {
     params.signal?.throwIfAborted();
     return { status: "failed", report: "", notRun, toolCalls, error: (error instanceof Error ? error.message : String(error)).slice(0, 500) };
-  } finally {
-    if (params.runId && costUsd > 0) await addRunCost(params.runId, costUsd).catch(() => null);
   }
 }

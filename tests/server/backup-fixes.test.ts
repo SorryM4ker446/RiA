@@ -68,10 +68,14 @@ after(async () => {
 test("portable restore interrupts pending model calls and retains local daily allowances", async () => {
   await seed();
   await db.modelRequest.create({ data: { requestId: "pending-request", mode: "chat", source: "summary", modelId: "fixture", status: "pending", durationMs: 0, costSource: "unknown", estimatedUsd: 0.01 } });
+  await db.modelRequest.create({ data: { requestId: "child", usageId: "local-only", mode: "chat", source: "agent", modelId: "fixture", status: "success", durationMs: 1, costSource: "provider", costUsd: 0.002 } });
   await db.modelCallDay.create({ data: { day: "2026-10-05:Asia/Shanghai", calls: 3, estimatedUsd: 0.03 } });
   const backup = await exclusiveDataOperation(() => archive.createAccountBackup());
   await exclusiveDataOperation(() => restoreAccountBackup(backup.id));
-  const row = await db.modelRequest.findFirstOrThrow();
+  const child = await db.modelRequest.findFirstOrThrow({ where: { source: "agent" } });
+  assert.equal(child.usageId, null);
+  assert.equal(child.costUsd, 0.002);
+  const row = await db.modelRequest.findFirstOrThrow({ where: { source: "summary" } });
   assert.equal(row.source, "summary"); assert.equal(row.status, "interrupted"); assert.equal(row.costUsd, null); assert.equal(row.estimatedUsd, 0.01);
   assert.equal((await db.modelCallDay.findUniqueOrThrow({ where: { day: "2026-10-05:Asia/Shanghai" } })).calls, 3);
 });

@@ -111,6 +111,7 @@ export async function startSubagent(params: StartSubagent): Promise<{ id: string
     }
     controller.signal.throwIfAborted();
     await db.subagentRun.create({ data: { id, previousId: params.previousId, scopeHash: scope.scopeHash,
+      scheduled: params.scheduled ?? params.unattended ?? false,
       chatId: params.chatId, runId: params.runId ?? null, toolCallId: params.parentToolCallId, title: params.title, task: params.task, background: params.background } });
   } catch (error) {
     registry.live.delete(id);
@@ -212,7 +213,7 @@ export async function hasReportToContinue(chatId: string): Promise<boolean> {
   return (await db.subagentRun.count({ where: { chatId, background: true, delivered: false, status: { in: ["done", "failed"] } } })) > 0;
 }
 
-export type PendingReports = { ids: string[]; text: string; titles: string[] };
+export type PendingReports = { scheduled?: boolean | null; ids: string[]; text: string; titles: string[] };
 
 /**
  * The reports of the conversation's background sub-agents that have ended since
@@ -228,7 +229,10 @@ export async function pendingSubagentReports(chatId: string, except: Iterable<st
     .filter(row => !held.has(row.id));
   if (!rows.length) return { ids: [], text: "", titles: [] };
   const running = [...registry.live.values()].filter(live => live.chatId === chatId && live.background).length;
-  return { ids: rows.map(row => row.id), text: formatReports(rows.map(view), running), titles: rows.map(row => row.title) };
+  // A mixed batch retains the stricter budget. For older reports only the
+  // conversation is known, so keep the original task-based fallback.
+  const scheduled = rows.some(row => row.scheduled) ? true : rows.some(row => row.scheduled === null) ? null : false;
+  return { scheduled, ids: rows.map(row => row.id), text: formatReports(rows.map(view), running), titles: rows.map(row => row.title) };
 }
 
 /** Another reader saved these reports into the conversation first. */

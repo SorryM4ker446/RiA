@@ -24,8 +24,9 @@ test("a new installation directory retains the workspace and upgrades historical
     const upgraded = runDesktopMigrations(options); assert.ok(upgraded.backupFile);
     const current = new DatabaseSync(next.databaseFile);
     try {
-      const row = current.prepare("SELECT source, estimatedUsd, costUsd FROM model_requests").get();
-      assert.deepEqual({ ...row }, { source: "unattributed", estimatedUsd: null, costUsd: 0.02 });
+      const row = current.prepare("SELECT source, estimatedUsd, costUsd, usageId FROM model_requests").get();
+      assert.deepEqual({ ...row }, { source: "unattributed", estimatedUsd: null, costUsd: 0.02, usageId: null });
+      assert.equal(current.prepare("SELECT count(*) AS count FROM turn_usage").get().count, 0);
       assert.equal(current.prepare("SELECT count(*) AS count FROM model_call_days").get().count, 0);
     } finally { current.close(); }
     assert.equal(readFileSync(next.settingsFile, "utf8"), '{"version":1,"encryptedOpenrouterApiKey":"opaque-encrypted-fixture"}');

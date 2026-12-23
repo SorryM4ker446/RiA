@@ -1,4 +1,5 @@
 import { db } from "@/db";
+import { decodePersistedAssistantToolMessage } from "@/lib/ai/ui-message";
 import { resolveRunMessage } from "./run-messages";
 import { stopTerminalCommandsForRun } from "@/lib/terminal/runtime";
 import { backgroundLaunchId } from "@/lib/terminal/background-records";
@@ -180,10 +181,6 @@ export async function runStillAllowsStep(runId: string | null): Promise<boolean>
   return allowance.allowed;
 }
 
-export async function addRunCost(runId: string, costUsd: number | null) {  if (costUsd === null) return;
-  await db.agentRun.update({ where: { id: runId }, data: { spentCostUsd: { increment: costUsd } } });
-}
-
 /** Stops a run and marks its unfinished steps, so nothing appears to be in flight. */
 export async function cancelRun(runId: string, reason: string) {
   const run = await db.agentRun.findUnique({ where: { id: runId } });
@@ -198,6 +195,7 @@ export async function cancelRun(runId: string, reason: string) {
 }
 
 export type RunView = {
+  usageIds?: string[];
   messageId?: string;
   id: string;
   chatId: string | null;
@@ -281,9 +279,15 @@ export async function listRuns(chatId: string, limit = 20): Promise<RunView[]> {
       backgroundCommands: { where: { startedAt: { lt: processStart } }, select: { id: true }, take: 1 },
     },
   });
-  const messages = await Promise.all(runs.map(run => resolveRunMessage(chatId, run)));
+  // The list may contain only the newest stage of a resumed answer.
+  const messages = await Promise.all(runs.map(async run => {
+    const message = await resolveRunMessage(chatId, run);
+    if (!message) return {};
+    const usageIds = decodePersistedAssistantToolMessage(message.content)?.runIds;
+    return { messageId: message.clientMessageId?.trim() || message.id, ...(usageIds?.length ? { usageIds } : {}) };
+  }));
   return runs.map((run, index) => ({
-    ...(messages[index] ? { messageId: messages[index]!.clientMessageId?.trim() || messages[index]!.id } : {}),
+    ...messages[index],
     id: run.id,
     chatId: run.chatId,
     goal: run.goal,

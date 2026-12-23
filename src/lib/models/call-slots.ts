@@ -109,7 +109,7 @@ export async function acquireSlot(options: { priority: SlotPriority; signal?: Ab
 }
 
 /** Places taken for single calls, by attempt, until the attempt is recorded as ended. */
-const attemptSlots: Map<string, () => void> = ((globalThis as { __riaAttemptSlots?: Map<string, () => void> }).__riaAttemptSlots ??= new Map());
+const attemptSlots: Map<string, (() => void) | null> = ((globalThis as { __riaAttemptSlots?: Map<string, (() => void) | null> }).__riaAttemptSlots ??= new Map());
 
 /** Keeps the place a call took until that call is recorded. */
 export function holdForAttempt(attemptId: string, release: () => void) { attemptSlots.set(attemptId, release); }
@@ -118,9 +118,15 @@ export function holdForAttempt(attemptId: string, release: () => void) { attempt
 export function releaseForAttempt(attemptId: string | undefined) {
   if (!attemptId) return;
   const release = attemptSlots.get(attemptId);
-  attemptSlots.delete(attemptId);
-  release?.();
+  if (!release) return;
+  // Give back the slot immediately. Keep the attempt visible until its
+  // settlement commits or fails, even when its answer has already stopped.
+  attemptSlots.set(attemptId, null);
+  release();
+  return () => attemptSlots.delete(attemptId);
 }
+
+export function activeAttemptIds() { return new Set(attemptSlots.keys()); }
 
 /** A turn under way, which the calls it makes tell when they wait for a place or retry. */
 export type TurnContext = {

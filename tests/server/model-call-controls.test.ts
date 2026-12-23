@@ -31,6 +31,7 @@ test("sub-agents inherit scheduled spending limits and keep their own usage sour
   const task = { task: "Report.", chatId: chat.id, modelRef: CHAT_MODEL_REF, parentToolCallId: "parent", userText: ["Report."] };
   await limits({ backgroundMaxEstimatedUsd: 0.000001 });
   assert.equal((await runTaskAgent({ ...task, unattended: true })).status, "failed");
+  assert.equal((await runTaskAgent({ ...task, unattended: false, scheduled: true })).status, "failed");
   assert.equal(provider.doGenerateCalls.length, 0);
   assert.equal((await runTaskAgent({ ...task, unattended: false })).status, "done");
   await limits({ backgroundMaxEstimatedUsd: 10 });
@@ -195,6 +196,7 @@ test("a fallback resolves the selected provider adapter and accounts for both at
   const fallback = { providerId: "deepseek" as const, modelId: "deepseek-v4-pro" };
   preferences.library.push({ ...preferences.library[0], ...fallback, modes: ["chat"] });
   preferences.chat.fallback = fallback;
+  preferences.rates["deepseek:" + fallback.modelId] = { inputPerMillion: 2, outputPerMillion: 4, perRequest: null };
   await db.workspacePreference.update({ where: { id: "local" }, data: { settings: preferences } });
   const adapters: string[] = [];
   t.mock.method(getModelProvider("openrouter"), "createChatModel", modelId => {
@@ -209,13 +211,20 @@ test("a fallback resolves the selected provider adapter and accounts for both at
       controller.close();
     } }) }) });
   });
-  const response = await getChatModel(CHAT_MODEL_REF).doStream({ prompt: [{ role: "user", content: [{ type: "text", text: "test" }] }] });
+  const { withUsageStage } = await import("@/lib/models/call-context");
+  const chat = await db.chat.create({ data: { title: "Fallback" } });
+  const stage = { id: "fallback-stage", chatId: chat.id };
+  const response = await withUsageStage(stage, () => getChatModel(CHAT_MODEL_REF).doStream({
+    prompt: [{ role: "user", content: [{ type: "text", text: "test" }] }],
+  }));
   for await (const _part of response.stream) { /* Consume the real observer lifecycle. */ }
   assert.deepEqual(adapters, [`openrouter:${CHAT_MODEL_REF.modelId}`, `deepseek:${fallback.modelId}`]);
   const rows = await db.modelRequest.findMany({ orderBy: { createdAt: "asc" } });
   // The transient failure is retried on the primary before the fallback is tried.
   const primaryAttempts = 1 + QUICK_RETRIES;
   assert.equal(rows.length, primaryAttempts + 1); assert.deepEqual(rows.slice(0, primaryAttempts).map(row => [row.status, row.fallback]), Array.from({ length: primaryAttempts }, () => ["error", false]));
+  const total = await db.turnUsage.findUniqueOrThrow({ where: { id: stage.id } });
+  assert.deepEqual([total.calls, total.configuredCalls, total.configuredUsd, total.knownInput], [primaryAttempts + 1, 1, 0.000006, 1]);
   assert.equal(rows[primaryAttempts].status, "success"); assert.equal(rows[primaryAttempts].modelProvider, "deepseek"); assert.equal(rows[primaryAttempts].fallback, true);
 });
 
