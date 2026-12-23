@@ -5,6 +5,7 @@ import { openWorkspace } from "../helpers/workspace-entry";
 import { browserApi, browserData } from "../helpers/browser-api";
 import { configureOfflineModels } from "../helpers/model-fixture";
 import { openRecentConversations } from "../helpers/conversations";
+import { testPng } from "../helpers/model-provider";
 
 /*
  * Answers the service holds: leaving a conversation while it answers leaves
@@ -39,6 +40,77 @@ async function send(page: Page, text: string) {
   await page.getByRole("button", { name: "发送", exact: true }).click();
 }
 const row = (sidebar: Awaited<ReturnType<typeof openRecentConversations>>, name: string) => sidebar.getByRole("button", { name: new RegExp(`^${name}`) });
+
+test("a late archive response cannot remove a conversation restored after the service notice", async ({ page, app }) => {
+  await openWorkspace(page, app.origin);
+  const first = await conversation(page, app.origin, "重开的会话");
+  await conversation(page, app.origin, "相邻会话");
+  await page.emulateMedia({ reducedMotion: "reduce" });
+  await page.goto(`${app.origin}/chat?conversationId=${first}`);
+  await expect(title(page)).toHaveText("重开的会话");
+  const sidebar = await openRecentConversations(page);
+  const other = await page.context().newPage();
+  await other.goto(`${app.origin}/api/health`);
+  let release!: () => void;
+  const gate = new Promise<void>(resolve => { release = resolve; });
+  await page.route(`**/api/conversations/${first}`, async route => {
+    if (route.request().method() !== "PATCH") return route.continue();
+    const response = await route.fetch();
+    await gate;
+    await route.fulfill({ response });
+  });
+  try {
+    await sidebar.getByRole("button", { name: "会话操作：重开的会话", exact: true }).click();
+    await page.getByRole("menuitem", { name: "归档", exact: true }).click();
+    await expect(row(sidebar, "重开的会话")).toHaveCount(0);
+    await expect(title(page)).toHaveText("相邻会话");
+    expect((await browserApi(other, `/api/conversations/${first}`, "PATCH", { archived: false })).status).toBe(200);
+    await row(sidebar, "重开的会话").click();
+    await expect(title(page)).toHaveText("重开的会话");
+  } finally { release(); }
+  await expect(page.getByText("已归档", { exact: true })).toBeVisible();
+  await expect(row(sidebar, "重开的会话")).toHaveAttribute("aria-current", "true");
+  await expect(title(page)).toHaveText("重开的会话");
+});
+
+test("archiving in another window revokes an offscreen upload without deleting the saved draft", async ({ page, app }) => {
+  await openWorkspace(page, app.origin);
+  await configureOfflineModels(page, { chat: "anthropic/claude-opus-4.6" }, ["chat"]);
+  const first = await conversation(page, app.origin, "上传会话");
+  await conversation(page, app.origin, "当前会话");
+  const other = await page.context().newPage();
+  await other.goto(`${app.origin}/api/health`);
+  await page.goto(`${app.origin}/chat?conversationId=${first}`);
+  await expect(title(page)).toHaveText("上传会话");
+  const sidebar = await openRecentConversations(page);
+  const draft = page.locator("textarea[data-chat-draft]");
+  await draft.fill("保留这段文字");
+  let release!: () => void;
+  const gate = new Promise<void>(resolve => { release = resolve; });
+  await page.route("**/api/media/upload", async route => { await gate; await route.continue(); });
+  const started = page.waitForRequest("**/api/media/upload");
+  const uploaded = page.waitForResponse("**/api/media/upload");
+  const archive = (archived: boolean) => browserApi(other, `/api/conversations/${first}`, "PATCH", { archived });
+  try {
+    await page.getByLabel("选择要上传的附件", { exact: true }).setInputFiles({ name: "late.png", mimeType: "image/png", buffer: testPng });
+    await started;
+    await row(sidebar, "当前会话").click();
+    await expect(title(page)).toHaveText("当前会话");
+    await draft.fill("另一个草稿");
+    expect((await archive(true)).status).toBe(200);
+    await expect(row(sidebar, "上传会话")).toHaveCount(0);
+  } finally { release(); }
+  const response = await uploaded;
+  expect(response.ok()).toBe(true);
+  await response.finished();
+  await expect(draft).toHaveValue("另一个草稿");
+  expect((await archive(false)).status).toBe(200);
+  await row(sidebar, "上传会话").click();
+  await expect(draft).toHaveValue("保留这段文字");
+  await expect(page.locator(".composer-attachment-remove")).toHaveCount(0);
+  const persisted = await page.evaluate(id => JSON.parse(localStorage.getItem("ria.chat.draft." + id)!), first);
+  expect(persisted).toMatchObject({ text: "保留这段文字", attachments: [] });
+});
 
 test("an answer keeps being written after leaving its conversation, shows live on return, and is unread until opened", async ({ page, app }) => {
   await openWorkspace(page, app.origin);
