@@ -6,6 +6,7 @@ import { assertContextFits, contextBudget, estimateContextTokens, estimateImageT
 import { createStepContext, modelHistoryRecords, withoutToolRecords } from "@/lib/chat/step-context";
 import { stepImageStats } from "@/lib/chat/step-images";
 import { contextReportSchema, latestContextReport } from "@/lib/chat/context-report";
+import { projectReasoning } from "@/lib/models/reasoning-replay";
 import { buildChatContext } from "@/lib/chat/context";
 import { summaryCapacity } from "@/lib/chat/task-summary";
 import { preferencesSchema, defaultModelPreferences } from "@/lib/models/preferences-schema";
@@ -176,7 +177,96 @@ test("later steps of a stream are measured from the provider's reported input pl
   manager.observeUsage(1234);
   const appended = block("two");
   await manager.prepare([...messages, ...appended]);
-  assert.equal(manager.report.estimatedInputTokens, 1234 + estimateContextTokens(appended, manager.report.usageCalibration));
+  const delta = estimateContextTokens([...messages, ...appended]) - estimateContextTokens(messages);
+  assert.equal(manager.report.estimatedInputTokens, 1234 + Math.ceil(delta * manager.report.usageCalibration));
+});
+
+test("a measured prefix near the limit pays for request framing only once", async () => {
+  const budget = contextBudget({ contextLength: 10_000 });
+  const manager = createStepContext({ budget, system: "S", summarize: async () => "state" });
+  const prefix: ModelMessage[] = [{ role: "user", content: "1".repeat(6400) }];
+  const messages: ModelMessage[] = [...prefix, { role: "assistant", content: "2".repeat(120) }];
+  await manager.prepare(prefix);
+  manager.observeUsage(estimateContextTokens({ system: "S", messages: prefix }));
+  await manager.prepare(messages);
+  assert.equal(manager.report.estimatedInputTokens, estimateContextTokens({ system: "S", messages }));
+});
+
+test("a fold keeps recent complete exchanges once the older prefix frees enough room", async () => {
+  for (const contextLength of [10_000, 32_000, 128_000, undefined]) {
+    const budget = contextBudget({ contextLength });
+    const history: ModelMessage[] = Array.from({ length: 10 }, (_, i): ModelMessage[] => [
+      { role: "user", content: "request " + i },
+      { role: "assistant", content: `evidence ${i} ` + "1".repeat(Math.floor(budget.inputTokens * 0.09)) },
+    ]).flat();
+    const messages: ModelMessage[] = [...history, { role: "user", content: "keep evidence 7" }];
+    const folds: string[][] = [];
+    const manager = createStepContext({ budget, system: "system", summarize: async records => { folds.push(records); return "summary"; } });
+    const sent = await manager.prepare(messages);
+    assert.equal(folds.length, 1);
+    const fold = contextReportSchema.parse(manager.report).lastFold!;
+    assert.equal(fold.beforeTokens, estimateContextTokens({ system: "system", messages }));
+    assert.equal(fold.afterTokens, estimateContextTokens({ system: "system", messages: sent.messages }));
+    assert.equal(folds[0].length, 2 * fold.coveredTurns);
+    assert.ok(fold.coveredTurns > 0 && fold.coveredTurns <= 7);
+    assert.deepEqual(sent.messages.slice(1), messages.slice(2 * fold.coveredTurns));
+    assert.ok(estimateContextTokens({ system: "system", messages: messages.slice(2 * (fold.coveredTurns - 1)) }) > budget.targetTokens);
+    assert.ok(fold.afterTokens <= budget.inputTokens);
+    assert.deepEqual((await manager.prepare(messages)).messages, sent.messages);
+    assert.equal(folds.length, 1);
+  }
+});
+
+test("removing incompatible reasoning on fallback preserves the folded boundary and current request", async () => {
+  const original = { providerId: "openrouter" as const, modelId: "model-one" };
+  const raw: ModelMessage[] = [
+    { role: "user", content: "Older" },
+    { role: "assistant", content: [{ type: "reasoning", text: "Only for model one", providerOptions: {
+      riaReasoning: { ...original, protocol: "openrouter-chat-completions-v1", responseId: "96aee9df-dca0-449e-9d42-17a4191d671d" },
+      openrouter: { reasoning_details: [{ type: "reasoning.text", text: "Private replay" }] },
+    } }] },
+    { role: "assistant", content: "1".repeat(7500) }, user,
+  ];
+  const manager = createStepContext({ budget: contextBudget({ contextLength: 10_000 }), system: "S", summarize: async () => "Earlier" });
+  const initial = await manager.prepare(projectReasoning(raw, original));
+  assert.equal(initial.messages.at(-1), user);
+  assert.equal(manager.report.compactions, 1);
+  for (const ref of [{ ...original, modelId: "model-two" }, { providerId: "deepseek" as const, modelId: "deepseek-v4-flash" }]) {
+    manager.retarget(contextBudget({ contextLength: 12_000 }));
+    const next = await manager.prepare(projectReasoning(raw, ref));
+    assert.deepEqual(next.messages, initial.messages);
+    assert.doesNotMatch(JSON.stringify(next), /Private replay|Only for model/);
+  }
+});
+
+test("folding an old call cannot hide a pending approval with the same provider id", async () => {
+  const pending: ModelMessage[] = [user, { role: "assistant", content: [
+    { type: "tool-call", toolCallId: "reused", toolName: "runTerminalCommand", input: { command: "exact-command" } },
+    { type: "tool-approval-request", toolCallId: "reused", approvalId: "approve" },
+  ] }, { role: "tool", content: [{ type: "tool-approval-response", approvalId: "approve", approved: true }] }];
+  const messages: ModelMessage[] = [{ role: "user", content: "1".repeat(6800) }, ...block("reused", 100),
+    { role: "user", content: "previous" }, { role: "assistant", content: "previous answer" }, ...pending];
+  const manager = createStepContext({ budget: contextBudget({ contextLength: 10_000 }), system: "S", summarize: async () => "Earlier" });
+  for (let step = 0; step < 2; step++) {
+    const sent = await manager.prepare(messages);
+    assert.deepEqual(sent.messages.slice(-3), pending);
+    assert.doesNotMatch(JSON.stringify(sent.messages), /test-reused/);
+  }
+  assert.equal(manager.report.compactions, 1);
+});
+
+test("identities from a previous summary cannot hide a new step or an unfinished approval", async () => {
+  const create = () => createStepContext({ budget: contextBudget({ contextLength: 12_000 }), system: "system",
+    handoff: { state: "Earlier work", calls: ["old"] }, summarize: async () => "summary" });
+  const manager = create();
+  await manager.prepare([user]);
+  const current = block("old", 10);
+  assert.deepEqual((await manager.prepare([user, ...current])).messages.slice(-2), current);
+  const pending: ModelMessage[] = [user, { role: "assistant", content: [
+    { type: "tool-call", toolCallId: "old", toolName: "runTerminalCommand", input: { command: "needs approval" } },
+    { type: "tool-approval-request", toolCallId: "old", approvalId: "decision" },
+  ] }];
+  assert.deepEqual((await create().prepare(pending)).messages.slice(-2), pending);
 });
 
 test("successive tool steps compact completed pairs while preserving the user and newest protocol verbatim", async () => {
@@ -336,13 +426,24 @@ test("completed calls packed beside a pending approval can be folded by identity
     { type: "tool-approval-response", approvalId: "approval", approved: true },
   ] as Extract<ModelMessage, { role: "tool" }>["content"] }];
   const source = structuredClone(messages);
+  const summarized: string[] = [];
   const manager = createStepContext({ budget: contextBudget({ contextLength: 10_000 }), system: "system", summarize: async records => {
-    assert.match(records.join("\n"), /TS2304 old/); return "Task state: previous build failed. Next: execute the approved exact command.";
+    summarized.push(...records);
+    return "Task state: previous build failed. Next: execute the approved exact command.";
   } });
   const prepared = await manager.prepare(messages);
   assert.match(JSON.stringify(prepared.messages), /exact-command/);
   assert.match(JSON.stringify(prepared.messages), /tool-approval-response/);
-  assert.doesNotMatch(JSON.stringify(prepared.messages), /progress/);
+  assert.match(summarized.join("\n"), /TS2304 old-1[\s\S]*TS2304 old-2/);
+  assert.doesNotMatch(summarized.join("\n"), /old-3|exact-command/);
+  assert.deepEqual(prepared.messages.slice(-2), [
+    { role: "assistant", content: [oldCalls[2], pending, { type: "tool-approval-request", toolCallId: "pending", approvalId: "approval" }] },
+    { role: "tool", content: [oldResults[2], { type: "tool-approval-response", approvalId: "approval", approved: true }] },
+  ]);
+  const forced = await manager.recoverFromOverflow();
+  assert.doesNotMatch(JSON.stringify(forced), /progress/);
+  assert.match(JSON.stringify(forced), /exact-command/);
+  assert.equal(manager.report.lastFold?.reason, "provider");
   assert.deepEqual(messages, source);
 });
 
@@ -358,6 +459,22 @@ test("an overflow recovery raises the scale and folds completed work before the 
   assert.equal(manager.report.compactions, 1);
   assert.ok(resent.length < messages.length);
   assert.deepEqual(resent.slice(-2), messages.slice(-2));
+});
+
+test("overflow recovery keeps its count but does not pin a replacement model's calibration", async () => {
+  const manager = createStepContext({ budget: contextBudget({ contextLength: 16_000 }), system: "system", summarize: async () => "state" });
+  const question: ModelMessage = { role: "user", content: "1".repeat(1500) };
+  await manager.prepare([question]);
+  await manager.recoverFromOverflow();
+  manager.observeUsage(896);
+  assert.ok(manager.report.usageCalibration > 1);
+  manager.retarget(contextBudget({ contextLength: 10_000 }));
+  await manager.prepare([question]);
+  manager.observeUsage(896);
+  assert.equal(manager.report.overflowRecoveries, 1);
+  assert.ok(manager.report.usageCalibration < 1);
+  const answer: ModelMessage = { role: "assistant", content: "2".repeat(8000) };
+  assert.deepEqual((await manager.prepare([question, answer])).messages, [question, answer]);
 });
 
 test("only a provider's own window refusal counts as a context overflow", async () => {

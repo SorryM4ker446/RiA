@@ -18,7 +18,7 @@ process.env.RIA_TEST_PROVIDER = "1";
 const { db } = await import("@/db");
 const chatRoute = await import("@/app/api/chat/route");
 const toolRoute = await import("@/app/api/tools/run/route");
-const { compactAfterTurn, compactForRequest, compactionsSettled } = await import("@/lib/chat/compaction");
+const { compactAfterTurn, compactForRequest, compactOnRequest, compactionsSettled } = await import("@/lib/chat/compaction");
 const { exclusiveDataOperation } = await import("@/lib/server/data-operations");
 const { internalAgentModel, getModelPreferences, modelInLibrary, removeModel, saveModelPreferences } = await import("@/lib/models/preferences");
 const { preferencesSchema } = await import("@/lib/models/preferences-schema");
@@ -34,7 +34,7 @@ const { conversationCalibration, recordContextCalibration } = await import("@/li
 const { estimateTextTokens, MIN_CALIBRATION } = await import("@/lib/models/context-budget");
 const { historicalToolText, shownExcerptCharacters, summaryRecordCharacters } = await import("@/lib/chat/tool-history");
 const { taskStateInstructions } = await import("@/lib/chat/task-summary");
-const { encodePersistedAssistantToolMessage } = await import("@/lib/ai/ui-message");
+const { decodePersistedAssistantToolMessage, encodePersistedAssistantToolMessage } = await import("@/lib/ai/ui-message");
 const { createGrant, revokeGrant } = await import("@/lib/local-files/grants");
 const { buildSystemPrompt, conversationWindow } = await import("@/lib/chat/model-context");
 const { createStepContext } = await import("@/lib/chat/step-context");
@@ -126,6 +126,10 @@ test("a conversation with no summary starts its response first, says it is organ
   assert.match(rest, /Answered/);
   assert.match(prompts[0], /planning a trip to Lisbon/);
   assert.doesNotMatch(prompts[0], /Incomplete excerpts/, "the summary covers everything the window dropped");
+  const row = await db.message.findFirstOrThrow({ where: { chatId: chat.id, role: "assistant" }, orderBy: { createdAt: "desc" } });
+  const budget = decodePersistedAssistantToolMessage(row.content)?.contextBudget;
+  assert.ok(budget?.history?.requestedSummary && budget.history.omittedMessages > 0);
+  assert.equal(budget.modelLabel, `${CHAT_MODEL_REF.providerId}/${CHAT_MODEL_REF.modelId}`);
   assert.match((await db.chat.findUniqueOrThrow({ where: { id: chat.id } })).summary!, /Lisbon/);
   assert.equal((await db.agentRun.findFirstOrThrow({ where: { chatId: chat.id }, orderBy: { startedAt: "desc" } })).status, "succeeded");
 });
@@ -446,6 +450,65 @@ test("a finished turn folds only once the window is nearly used, and only one jo
   assert.equal(summary.inputs.length, calls);
 });
 
+test("concurrent manual folds claim the conversation before reading what remains to summarize", async t => {
+  await capacity(200_000);
+  const { chat } = await longChat(4);
+  const summary = gatedSummary(t);
+  const requests = [compactOnRequest({ chatId: chat.id }), compactOnRequest({ chatId: chat.id })];
+  await summary.reached;
+  summary.release();
+  const results = await Promise.all(requests);
+  assert.deepEqual(results.map(item => item.status).sort(), ["compacted", "nothing"]);
+  assert.equal(summary.inputs.length, 1);
+});
+
+test("a request can still fold when the concurrent background check finds room", async t => {
+  await capacity(200_000);
+  const { chat, history } = await longChat(4);
+  const summary = gatedSummary(t);
+  const check = compactAfterTurn({ chatId: chat.id, modelRef: CHAT_MODEL_REF });
+  const request = compactForRequest({ chatId: chat.id, messages: history, keepRecent: 2, modelRef: CHAT_MODEL_REF, allowance: createCompactionAllowance(1) });
+  assert.equal(await check, null);
+  summary.release();
+  const result = await request;
+  assert.ok(result && "summary" in result);
+  assert.equal(summary.inputs.length, 1);
+  assert.match(summary.inputs[0], /assistant turn 2 marker-2/);
+});
+
+test("a waiting request shares the existing fold and only summarizes a longer uncovered interval", async t => {
+  await capacity(200_000);
+  const { chat, history } = await longChat(4);
+  const summary = gatedSummary(t);
+  const request = (keepRecent: number) => compactForRequest({ chatId: chat.id, messages: history, keepRecent, modelRef: CHAT_MODEL_REF, allowance: createCompactionAllowance(1) });
+  const first = request(4);
+  await summary.reached;
+  const shared = request(4), longer = request(2);
+  summary.release();
+  const [one, two, three] = await Promise.all([first, shared, longer]);
+  assert.equal(one, two);
+  assert.ok(one && "summary" in one && three && "summary" in three && one.upToMessageId !== three.upToMessageId);
+  assert.equal(summary.inputs.length, 2);
+  assert.match(summary.inputs[1], /Lisbon[\s\S]*assistant turn 2 marker-2/);
+  assert.doesNotMatch(summary.inputs[1], /assistant turn 1 marker-1/);
+});
+
+test("a cancelled waiter leaves a running summary intact without starting a second fold", async t => {
+  await capacity(200_000);
+  const { chat, history } = await longChat(4);
+  const summary = gatedSummary(t);
+  const first = compactForRequest({ chatId: chat.id, messages: history, keepRecent: 4, modelRef: CHAT_MODEL_REF, allowance: createCompactionAllowance(1) });
+  await summary.reached;
+  const abort = new AbortController(), allowance = createCompactionAllowance(1);
+  const next = compactForRequest({ chatId: chat.id, messages: history, keepRecent: 2, modelRef: CHAT_MODEL_REF, allowance, signal: abort.signal });
+  abort.abort();
+  summary.release();
+  assert.ok(await first);
+  assert.equal(await next, null);
+  assert.equal(allowance.remaining, 1);
+  assert.equal(summary.inputs.length, 1);
+});
+
 test("a job cannot overwrite a history that moved on, a deleted conversation, or run through a restore", async t => {
   await capacity(32_000);
   const edited = await longChat();
@@ -597,7 +660,28 @@ test("there is one summary: it leads the prompt, and tool work folded during a t
   assert.match(inputs[0], /Folded the first search/, "built on the summary");
   const after = await db.chat.findUniqueOrThrow({ where: { id: chat.id } });
   assert.ok(after.summaryUpToMessageId, "now it ends at a message");
+  assert.deepEqual(readSummaryState(after.summaryState).calls, [], "the whole message is covered, so its call ID is free to be reused");
   assert.deepEqual(JSON.parse(after.summaryState!).skills, ["pkg"], "what to put back carries over");
+});
+
+test("extending a summary never replays an older file version over the restored one", async t => {
+  const chat = await db.chat.create({ data: { title: "Restored version" } });
+  const read = { toolName: "readProjectFile", toolCallId: "read", state: "output-available" as const,
+    input: { grantId: "g", path: "a.ts" }, output: { path: "a.ts", hash: "old" } };
+  await db.message.create({ data: { chatId: chat.id, role: "assistant", content: encodePersistedAssistantToolMessage({
+    type: "assistant-tool-message", text: "Read the file", tools: [read],
+  }), createdAt: new Date(1000) } });
+  await db.message.create({ data: { chatId: chat.id, role: "user", content: "Continue", createdAt: new Date(2000) } });
+  const summary = "[Task state v1]\nRead the file";
+  assert.ok(await commitTurnFold({ chatId: chat.id, historyRevision: chat.historyRevision, expected: null, summary,
+    change: { calls: ["read"], toolCalls: [read] }, modelId: "openrouter:m" }));
+  assert.ok(await keepRestoredContext({ chatId: chat.id, expected: summary, restored: { text: "New contents", workspaceId: null, version: 1 },
+    seen: [{ grantId: "g", path: "a.ts", hash: "new" }] }));
+  t.mock.method(languageModel, "doGenerate", async () => summaryAnswer("Earlier work"));
+  assert.equal((await compactOnRequest({ chatId: chat.id })).status, "compacted");
+  const state = readSummaryState((await db.chat.findUniqueOrThrow({ where: { id: chat.id } })).summaryState);
+  assert.equal(state.files[0].hash, "new");
+  assert.deepEqual(state.calls, []);
 });
 
 test("after a fold the files in use come back as they are now, within bounds, and only from this conversation's folder", async () => {
@@ -625,7 +709,7 @@ test("after a fold the files in use come back as they are now, within bounds, an
     // On a small window the same files cannot all come back, or the request could never be sent.
     for (let index = 0; index < 5; index++) writeFileSync(join(root, `f${index + 3}.ts`), `const value = ${"1234567890".repeat(100)};\n`);
     const tight = await restoredText({ state: many, inUse: new Set(), workspaceId: grant.id, allowFiles: true, allowSkills: false, inputTokens: 15_000 });
-    assert.ok(estimateTextTokens(tight) <= 15_000 * RESTORED_SHARE + 200, `used ${estimateTextTokens(tight)}`);
+    assert.ok(estimateTextTokens(tight) <= 15_000 * RESTORED_SHARE, `used ${estimateTextTokens(tight)}`);
     assert.match(tight, /Referenced file/, "what does not fit goes back as a path");
     assert.equal(tight.match(/f\d\.ts/g)?.length, 5, "every file is still named");
     await revokeGrant(grant.id);
@@ -646,9 +730,81 @@ test("the skills used before a fold come back within their limits, and only whil
   assert.doesNotMatch(text, /pkg\.disabled|pkg\.missing/, "a skill since disabled is not brought back");
   assert.equal(await restoredText({ state, inUse: new Set(), workspaceId: null, allowFiles: true, allowSkills: false, inputTokens: 181_000 }), "");
   const tight = await restore(2_000);
-  assert.ok(estimateTextTokens(tight) <= 2_000 * RESTORED_SHARE + 80, `used ${estimateTextTokens(tight)}`);
+  assert.ok(estimateTextTokens(tight) <= 2_000 * RESTORED_SHARE, `used ${estimateTextTokens(tight)}`);
   assert.match(tight, /cut to fit/);
+  for (const instructions of ["中".repeat(4000) + "a".repeat(1800), "a".repeat(1800) + "中".repeat(4000), "🌙".repeat(2800)]) {
+    const mixed = manifest("pkg.large", 0);
+    mixed.skills[0].instructions = instructions;
+    await db.pluginPackage.update({ where: { id: "p2" }, data: { manifest: mixed } });
+    for (const budget of [100, 500, 1700, 32_000, 181_000]) {
+      const restored = await restore(budget);
+      assert.ok(estimateTextTokens(restored) <= Math.floor(budget * RESTORED_SHARE));
+      assert.doesNotMatch(restored, /[\uD800-\uDFFF]/u);
+      if (budget === 100) assert.equal(restored, "");
+      if (budget === 181_000) {
+        const body = restored.split("used earlier in this conversation:\n")[1].split("\n\nSkill ")[0];
+        assert.match(body, /cut to fit/);
+        assert.ok(estimateTextTokens(body) <= 5000 && estimateTextTokens(body) >= 4996);
+        assert.match(restored, /START-OF-pkg\.small/);
+      }
+    }
+  }
   await db.pluginPackage.deleteMany({});
+});
+
+test("switching windows rebuilds the restore snapshot with the receiving input budget", async t => {
+  const root = realpathSync.native(mkdtempSync(join(tmpdir(), "ria-window-")));
+  const grant = await createGrant({ path: root });
+  t.after(async () => { await revokeGrant(grant.id); rmSync(root, { recursive: true, force: true }); });
+  writeFileSync(join(root, "source.txt"), "ORIGINAL" + "1".repeat(3000));
+  const state = { ...EMPTY_SUMMARY_STATE, files: [{ grantId: grant.id, path: "source.txt" }] };
+  const large = contextBudget({ contextLength: 128_000 }), small = contextBudget({ contextLength: 12_000 });
+  const budgets: number[] = [];
+  const manager = createStepContext({
+    budget: large, system: "system", handoff: { state: "Earlier", calls: [], restored: { version: 1, workspaceId: grant.id, text: "legacy" } },
+    restoreWorkspace: async () => grant.id, summarize: async () => "Earlier",
+    restoreAfterFold: async (inUse, workspaceId, inputTokens) => {
+      budgets.push(inputTokens);
+      return restoredText({ state, inUse, workspaceId, inputTokens, allowFiles: true, allowSkills: false });
+    },
+  });
+  const messages: ModelMessage[] = [{ role: "user", content: "Continue" }];
+  const prepare = async () => JSON.stringify((await manager.prepare(messages)).messages);
+  assert.match(await prepare(), /ORIGINAL/);
+  manager.retarget(small);
+  const limited = await prepare();
+  assert.match(limited, /Referenced file: source.txt/);
+  assert.doesNotMatch(limited, /ORIGINAL/);
+  assert.equal(await prepare(), limited);
+  const history: ModelMessage[] = [{ role: "user", content: "Older" }, { role: "assistant", content: "2".repeat(9000) }, ...messages];
+  await manager.prepare(history);
+  assert.equal(manager.report.compactions, 1);
+  manager.retarget(large);
+  const expanded = await manager.prepare(history);
+  assert.match(JSON.stringify(expanded.messages), /ORIGINAL/);
+  assert.deepEqual(budgets, [large.inputTokens, small.inputTokens, small.inputTokens, large.inputTokens]);
+});
+
+test("only the restore snapshot actually sent to the answering model advances file evidence", async () => {
+  const saved: string[] = [];
+  const manager = createStepContext({
+    budget: contextBudget({ contextLength: 10_000 }), system: "system", handoff: { state: "Prior work", calls: [] },
+    summarize: async () => "state", restoreAfterFold: async () => "RESTORED" + "1".repeat(900),
+    onRestored: snapshot => saved.push(snapshot.text),
+  });
+  const messages: ModelMessage[] = [{ role: "user", content: "1".repeat(6100) }];
+  const small = await manager.prepare(messages);
+  assert.doesNotMatch(JSON.stringify(small.messages), /RESTORED/);
+  manager.observeUsage(6200);
+  assert.deepEqual(saved, []);
+  manager.retarget(contextBudget({ contextLength: 32_000 }));
+  assert.match(JSON.stringify((await manager.prepare(messages)).messages), /RESTORED/);
+  assert.deepEqual(saved, []);
+  manager.observeUsage(undefined);
+  assert.equal(saved.length, 1);
+  await manager.prepare(messages);
+  manager.observeUsage(7000);
+  assert.equal(saved.length, 1);
 });
 
 test("a step that still does not fit gives up what was put back, then shortens the newest result, before it is refused", async () => {
@@ -792,11 +948,15 @@ test("the provider's count is kept with the turn, and a conversation is scaled b
 
   await recordContextCalibration(CHAT_MODEL_REF, 0.9);
   const budget = { contextWindow: 100, capacitySource: "configured", counting: "character-class-estimate" };
-  const said = (observedRatio: number, modelLabel = `${CHAT_MODEL_REF.providerId}/${CHAT_MODEL_REF.modelId}`) => [{ id: "a", role: "assistant", parts: [], metadata: { modelLabel, contextBudget: { checks: 1, compactions: 0, degraded: false, estimatedInputTokens: 1, observedRatio, budget } } }] as UIMessage[];
+  const said = (observedRatio: number, modelLabel = `${CHAT_MODEL_REF.providerId}/${CHAT_MODEL_REF.modelId}`, actual?: string) => [{ id: "a", role: "assistant", parts: [], metadata: { modelLabel, contextBudget: { checks: 1, compactions: 0, degraded: false, estimatedInputTokens: 1, observedRatio, budget, modelLabel: actual } } }] as UIMessage[];
   assert.equal(await conversationCalibration(CHAT_MODEL_REF, said(0.6)), 0.6, "its own request first");
   assert.equal(await conversationCalibration(CHAT_MODEL_REF, said(0.41)), 0.41, "Chinese as DeepSeek counts it");
   assert.equal(await conversationCalibration(CHAT_MODEL_REF, said(0.2)), MIN_CALIBRATION, "never below the bound");
   assert.equal(await conversationCalibration(CHAT_MODEL_REF, said(0.6, "openrouter/another-model")), 0.9, "another model's count says nothing about this one");
+  const fallback = said(0.6, undefined, `${OTHER_MODEL.providerId}/${OTHER_MODEL.modelId}`);
+  assert.equal(await conversationCalibration(CHAT_MODEL_REF, fallback), 0.9);
+  assert.equal(await conversationCalibration(OTHER_MODEL, fallback), 0.6);
+  assert.equal(await conversationCalibration(CHAT_MODEL_REF, [...said(0.6), { id: "b", role: "assistant", parts: [] }]), 0.9);
   assert.equal(await conversationCalibration(CHAT_MODEL_REF, []), 0.9, "a new conversation goes by what the model has seen");
 });
 
@@ -977,7 +1137,7 @@ test("what was put back is read once and sent unchanged, and a later change is r
     let reads = 0;
     let workspaceId: string | null = grant.id;
     const manager = createStepContext({ budget: contextBudget({ contextLength: 200_000 }), system: "system", summarize: async () => "unused",
-      handoff: { state: "the summary", calls: [], restored: { version: 1, text: first.text, workspaceId } },
+      handoff: { state: "the summary", calls: [], restored: { version: 1, text: first.text, workspaceId, inputTokens: contextBudget({ contextLength: 200_000 }).inputTokens } },
       restoreWorkspace: async () => workspaceId, restoreAfterFold: async (_inUse, workspaceId) => { reads++; return workspaceId === grant.id ? "read again" : ""; } });
     writeFileSync(join(root, "old.ts"), "second version\n");
     const { messages } = await manager.prepare([{ role: "user", content: "go" }]);
@@ -1049,7 +1209,7 @@ test("the next chat request restores the five most recently modified files from 
     const revoked = await ask("after-revocation");
     assert.doesNotMatch(revoked, /FIRST-WORKSPACE-CONTRACT|SECOND-WORKSPACE-CONTRACT/);
     assert.match(revoked, /Earlier work completed/);
-    assert.deepEqual((await saved()).restored, { version: 1, workspaceId: null, text: "" });
+    assert.deepEqual((await saved()).restored, { version: 1, workspaceId: null, text: "", inputTokens: firstSnapshot.inputTokens });
   } finally {
     await revokeGrant(grant.id);
     await revokeGrant(nextGrant.id);
@@ -1326,7 +1486,7 @@ test("a finished turn folds when the measured input says the next request would 
   const budget = budgetOf(await modelInLibrary("chat", CHAT_MODEL_REF), (await getModelPreferences()).contextLimits[`openrouter:${CHAT_MODEL_REF.modelId}`]);
   const window = budget.triggerTokens;
   const sized = (tokens: number) => "word ".repeat(Math.ceil(tokens * 4 / 5));
-  const answer = (estimatedInputTokens: number) => encodePersistedAssistantToolMessage({ type: "assistant-tool-message", text: "ok", tools: [], modelLabel: "openrouter/test", contextBudget: { checks: 1, compactions: 0, degraded: false, estimatedInputTokens, budget } as never });
+  const answer = (estimatedInputTokens: number) => encodePersistedAssistantToolMessage({ type: "assistant-tool-message", text: "ok", tools: [], modelLabel: `${CHAT_MODEL_REF.providerId}/${CHAT_MODEL_REF.modelId}`, contextBudget: { checks: 1, compactions: 0, degraded: false, estimatedInputTokens, budget } });
   const chatWith = async (measured: number) => {
     const chat = await db.chat.create({ data: { title: "Measured" } });
     for (let index = 0; index < 3; index++) {
@@ -1341,6 +1501,29 @@ test("a finished turn folds when the measured input says the next request would 
   assert.equal(calls, 0, "60% used and a 20% turn: the next request fits");
   await compactAfterTurn({ chatId: (await chatWith(Math.floor(window * 0.85))).id, modelRef: CHAT_MODEL_REF });
   assert.ok(calls > 0, "85% used with instructions and tools counted, though the turns alone are only 60% of the window");
+});
+
+test("background lookahead uses only the latest answer for the planned model and budget", async t => {
+  const { saveChatMessage } = await import("@/lib/chat/store");
+  await capacity(100_000);
+  const budget = contextBudget(await modelInLibrary("chat", CHAT_MODEL_REF), (await getModelPreferences()).contextLimits[`openrouter:${CHAT_MODEL_REF.modelId}`]);
+  const selected = `${CHAT_MODEL_REF.providerId}/${CHAT_MODEL_REF.modelId}`, fallback = `${OTHER_MODEL.providerId}/${OTHER_MODEL.modelId}`;
+  const report = { checks: 1, compactions: 0, degraded: false, estimatedInputTokens: 1, measuredInputTokens: budget.triggerTokens, budget };
+  const summary = gatedSummary(t);
+  summary.release();
+  for (const scenario of ["legacy other model", "fallback", "changed budget", "no latest report", "later submission", "matching"] as const) {
+    const { chat } = await longChat(4);
+    const row = await db.message.findFirstOrThrow({ where: { chatId: chat.id, clientMessageId: scenario === "no latest report" ? "assistant-2" : "assistant-3" } });
+    const content = encodePersistedAssistantToolMessage({
+      type: "assistant-tool-message", text: row.content, tools: [], modelLabel: scenario === "legacy other model" ? fallback : selected,
+      contextBudget: { ...report, ...(scenario === "fallback" ? { modelLabel: fallback } : {}),
+        ...(scenario === "changed budget" ? { budget: { ...budget, inputTokens: budget.inputTokens - 100 } } : {}) },
+    });
+    await saveChatMessage({ chatId: chat.id, role: "assistant", clientMessageId: row.clientMessageId!, content, updateExisting: true });
+    if (scenario === "later submission") await db.message.create({ data: { chatId: chat.id, role: "user", content: "New request", createdAt: new Date(row.createdAt.getTime() + 1) } });
+    await compactAfterTurn({ chatId: chat.id, modelRef: CHAT_MODEL_REF, answerId: "assistant-3" });
+    assert.equal(summary.inputs.length, scenario === "matching" ? 1 : 0, scenario);
+  }
 });
 
 test("a request that must fold before it can start says so, and its response starts first", async t => {

@@ -201,13 +201,14 @@ export async function answerChatRequest(input: ChatRequest, signal: AbortSignal,
     historyAttachments, historyMessages, projectGrantId: selectedWorkspace?.id,
     ...(awaitsSummary ? {
       settleContext: async () => {
-        const attempt = await untilAborted(compactForRequest({ chatId: conversation.chat.id, messages: context.allMessages, keepRecent: context.messages.length, modelRef, allowance: compactionAllowance,
+        const attempt = await untilAborted(compactForRequest({ chatId: conversation.chat.id, messages: context.allMessages, keepRecent: context.messages.length, modelRef, allowance: compactionAllowance, signal,
           allowPreviousModel: isChatMode && !input.isApprovalResume && body.trigger !== "regenerate-message" && !options.unattendedReport && options.callSource !== "scheduled" }), signal);
         return withEarlierTurns(attempt && "draft" in attempt ? attempt : undefined);
       },
     } : await withEarlierTurns()),
     runId: run?.id ?? null, usesMemory,
-    foldHistory: { messages: context.messages, complete: () => historyComplete, revision: input.conversationPolicy?.historyRevision ?? conversation.chat.historyRevision },
+    foldHistory: { messages: context.messages, complete: () => historyComplete, revision: input.conversationPolicy?.historyRevision ?? conversation.chat.historyRevision,
+      selection: { omittedMessages: context.omittedMessages, requestedSummary: awaitsSummary } },
     // The prompt has been telling the model which tools this turn could not
     // use. Without this the list never reaches persistence, so the turn's own
     // record could not show it and the "this turn had no web search" badge

@@ -112,6 +112,65 @@ test("a task agent loads specialized tools without exposing excluded tools", asy
   assert.ok(!seen.subagent[1].tools.includes("readExternalProjectFile"));
 });
 
+test("a task agent refuses to send old workspace instructions after a switch during fallback", async t => {
+  const { clearChatDegradations } = await import("@/lib/models/observe-language");
+  const { createGrant, revokeGrant } = await import("@/lib/local-files/grants");
+  const root = await realpath(await mkdtemp(join(tmpdir(), "ria-fallback-workspace-")));
+  const grant = await createGrant({ path: root });
+  t.after(async () => {
+    clearChatDegradations();
+    await revokeGrant(grant.id);
+    await rm(root, { recursive: true, force: true });
+  });
+  await writeFile(join(root, "AGENTS.md"), "Initial workspace instructions");
+  const chat = await db.chat.create({ data: { title: "Scope", workspaceGrantId: grant.id } });
+  const settings = await getModelPreferences();
+  settings.chat.fallback = { providerId: "openrouter", modelId: "google/gemini-3-flash-preview" };
+  await saveModelPreferences(settings);
+  accountCalls();
+  const seen = script(t, [], async () => {
+    await db.chat.update({ where: { id: chat.id }, data: { workspaceGrantId: null } });
+    throw Object.assign(new Error("Primary unavailable"), { statusCode: 404 });
+  });
+  const result = await runTaskAgent({ task: "Review", chatId: chat.id, modelRef: CHAT_MODEL_REF, parentToolCallId: "switch",
+    userText: ["Review"], toolIds: ["readProjectFile"] });
+  assert.equal(result.status, "failed");
+  assert.equal(seen.subagent.length, 1);
+  assert.match(seen.subagent[0].prompt, /Initial workspace instructions/);
+});
+
+test("a task agent refits its history for a smaller fallback and uses it for the handoff", async t => {
+  const { clearChatDegradations } = await import("@/lib/models/observe-language");
+  t.after(clearChatDegradations);
+  const fallback = { providerId: "openrouter" as const, modelId: "google/gemini-3-flash-preview" };
+  const settings = await getModelPreferences();
+  settings.chat.fallback = fallback;
+  settings.contextLimits[`openrouter:${fallback.modelId}`] = { contextLength: 16_000, maxOutputTokens: 2048 };
+  await saveModelPreferences(settings);
+  const summaries: string[] = [];
+  providerState.chatFactory = (ref, options) => {
+    if (!options?.onSwitch) summaries.push(ref.modelId);
+    return observeLanguageModel(languageModel, ref, () => languageModel, options);
+  };
+  const seen = script(t, [], call => {
+    if (!call) throw Object.assign(new Error("Primary unavailable"), { statusCode: 404 });
+    return { text: "Report on fallback." };
+  });
+  const history = Array.from({ length: 8 }, (_, i) => [
+    { role: "user" as const, content: `Check ${i}` },
+    { role: "assistant" as const, content: `Result ${i}: ` + "1".repeat(2000) },
+  ]).flat();
+  const result = await runTaskAgent({ task: "Continue review", modelRef: CHAT_MODEL_REF, parentToolCallId: "switch",
+    userText: ["Review"], history, toolIds: ["readProjectFile"] });
+  assert.equal(result.status, "done", result.error);
+  assert.equal(seen.subagent.length, 2);
+  assert.deepEqual(seen.subagent[1].tools, seen.subagent[0].tools);
+  assert.match(seen.subagent[0].prompt, /Result 0/);
+  assert.match(seen.subagent[1].prompt, /Summary of earlier conversation[\s\S]*Result 7[\s\S]*Continue review/);
+  assert.ok(seen.subagent[1].prompt.length < seen.subagent[0].prompt.length);
+  assert.ok(summaries.length && summaries.every(model => model === fallback.modelId));
+});
+
 test("a read-only sub-agent can resolve workspace TypeScript symbols without terminal or edit tools", async t => {
   const { createGrant, revokeGrant } = await import("@/lib/local-files/grants");
   const root = await realpath(await mkdtemp(join(tmpdir(), "ria-subagent-code-")));

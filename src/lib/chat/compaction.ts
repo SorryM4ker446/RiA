@@ -37,7 +37,7 @@ const LOOKAHEAD_MARGIN = 0.95;
 const FAILURES_BEFORE_PAUSE = 3, MESSAGES_BEFORE_RETRY = 10;
 const MAX_TRACKED_FAILURES = 200;
 
-type Job = { result: Promise<SummaryAttempt>; usageId?: string };
+type Job = { result: Promise<SummaryAttempt>; usageId?: string; through?: string };
 type Failures = { count: number; atMessages: number };
 const state = globalThis as typeof globalThis & { chatCompactions?: Map<string, Job>; chatCompactionFailures?: Map<string, Failures> };
 const jobs = state.chatCompactions ??= new Map<string, Job>();
@@ -47,18 +47,19 @@ export function compactionUsageId(chatId: string) {
   return jobs.get(chatId)?.usageId;
 }
 
-function startJob(chatId: string, work: () => Promise<SummaryAttempt>, usageId?: string) {
-  const job = (async () => {
-    try { return await work(); }
+function startJob(chatId: string, work: (job: Job) => Promise<SummaryAttempt>, usageId?: string) {
+  // Claim the conversation before even reading the boundary to summarize.
+  const job: Job = { usageId, result: Promise.resolve().then(async () => {
+    try { return await work(job); }
     catch (error) {
       // Nothing awaits a job after a turn, so a failed log line must not become an unhandled rejection.
       try { console.error("chat.compaction.failed", normalizeApiError(error).code); } catch { /* the job's failure is already harmless */ }
       return null;
     }
     finally { jobs.delete(chatId); }
-  })();
-  jobs.set(chatId, { result: job, usageId });
-  return job;
+  }) };
+  jobs.set(chatId, job);
+  return job.result;
 }
 
 /** A provider that keeps failing, or a summary that never fits, must not cost a call on every turn. */
@@ -81,12 +82,15 @@ const turnAllowance = async () => createCompactionAllowance((await getModelPrefe
  * only; a restore is held off from the point there is something to write, since
  * the model call can then take a while and ends in a write.
  */
-export function compactAfterTurn(params: { chatId: string; modelRef: ModelRef }) {
+export function compactAfterTurn(params: { chatId: string; modelRef: ModelRef; answerId?: string }) {
   const { chatId, modelRef } = params;
-  return jobs.get(chatId)?.result ?? startJob(chatId, async () => {
+  return jobs.get(chatId)?.result ?? startJob(chatId, async job => {
     const model = await modelInLibrary("chat", modelRef);
     if (!model) return null;
     const { messages, anchor } = await storedFromSummary(chatId);
+    // A new submission may already have replaced the turn that requested this check.
+    const last = messages.at(-1);
+    if (params.answerId && (last?.role !== "assistant" || last.id !== params.answerId.trim())) return null;
     if (paused(chatId, messages.length)) return null;
     const window = await conversationWindow(model, modelRef, messages);
     const stored = await storedSummary(chatId);
@@ -101,14 +105,17 @@ export function compactAfterTurn(params: { chatId: string; modelRef: ModelRef })
     // request also includes the instructions and tool definitions, so it can see the
     // limit coming when the window cannot.
     const budget = contextBudget(model, (await getModelPreferences()).contextLimits[modelRefKey(modelRef)]);
-    const report = latestContextReport(messages);
-    const measured = report?.measuredInputTokens ?? report?.estimatedInputTokens;
+    const report = latestContextReport(messages, `${modelRef.providerId}/${modelRef.modelId}`);
+    const measured = report && report.budget.contextWindow === budget.contextWindow
+      && report.budget.inputTokens === budget.inputTokens && report.budget.triggerTokens === budget.triggerTokens
+      ? report.measuredInputTokens ?? report.estimatedInputTokens : undefined;
     const reachesTrigger = measured !== undefined && measured + latestTurn * await conversationCalibration(modelRef, messages) >= budget.triggerTokens * LOOKAHEAD_MARGIN;
     const context = buildChatContext(messages, { ...window, maxMessages: messages.length, anchorMessageIds: anchor, toolRecords,
       ...(reachesTrigger ? { maxTokens: Math.floor(window.maxTokens * COMPACTED_TAIL), refillRatio: 1 } : { maxTokens: Math.floor(threshold) }) });
     if (!context.omittedMessages) return null;
     const lastOlder = context.allMessages[context.omittedMessages - 1];
     if (stored?.coveredIds.includes(lastOlder.id)) return null;
+    job.through = lastOlder.id;
     const allowance = await turnAllowance();
     const result = await runBackgroundDataOperation(() => attemptOlderTurnSummary({ chatId, messages: context.allMessages, keepRecent: context.messages.length, force: true, modelRef, allowance }));
     recordOutcome(chatId, messages.length, result !== null && "summary" in result);
@@ -121,12 +128,21 @@ export function compactAfterTurn(params: { chatId: string; modelRef: ModelRef })
  * already running or start a new one. It keeps going if the request is cancelled,
  * because the next request needs the same summary.
  */
-export function compactForRequest(params: { chatId: string; messages: UIMessage[]; keepRecent: number; modelRef: ModelRef; allowance: CompactionAllowance; allowPreviousModel?: boolean }) {
+export async function compactForRequest(params: { chatId: string; messages: UIMessage[]; keepRecent: number; modelRef: ModelRef; allowance: CompactionAllowance; allowPreviousModel?: boolean; signal?: AbortSignal }) {
   const { chatId, messages, keepRecent, modelRef, allowance, allowPreviousModel } = params;
-  const running = jobs.get(chatId);
-  if (running) return running.result;
-  if (paused(chatId, messages.length)) return Promise.resolve(null);
-  return startJob(chatId, async () => {
+  const end = messages.length - keepRecent - 1;
+  if (!messages[end]) return null;
+  for (let running = jobs.get(chatId); running; running = jobs.get(chatId)) {
+    const result = await running.result;
+    // Background planning may skip the fold, or cover less than this request needs.
+    // Extend a successful summary from storage, but never retry a failed call here.
+    if (!running.through) continue;
+    if (!result || "draft" in result || messages.findIndex(message => message.id === running.through) >= end) return result;
+  }
+  // A cancelled waiter should not start a new call. A fold already started can still finish.
+  if (params.signal?.aborted || paused(chatId, messages.length)) return null;
+  return startJob(chatId, async job => {
+    job.through = messages[end].id;
     const result = await runBackgroundDataOperation(() => attemptOlderTurnSummary({ chatId, messages, keepRecent, force: true, modelRef, allowance, allowPreviousModel }), { chargeToTurn: true });
     recordOutcome(chatId, messages.length, result !== null && "summary" in result);
     return result;
@@ -144,20 +160,29 @@ export async function compactOnRequest(params: { chatId?: string | null; focus?:
   if (!chat) throw new ApiError({ code: "NOT_FOUND", message: t("server.conversation.notFound") });
   // Waits out a running job, so what it wrote is what this one builds on.
   for (let running = jobs.get(chatId); running; running = jobs.get(chatId)) await running.result;
-  const { messages } = await storedFromSummary(chatId);
-  let latestUser = -1;
-  messages.forEach((message, index) => { if (message.role === "user") latestUser = index; });
-  const older = messages.slice(0, Math.max(0, latestUser));
-  const lastOlder = older.at(-1);
-  const before = await storedSummary(chatId);
-  if (!lastOlder || before?.coveredIds.includes(lastOlder.id)) return { status: "nothing", freedTokens: 0 };
-  // The model the conversation's turns use: the task's for a task's conversation, a template's, or the default.
-  const modelRef = await conversationModelOf(chatId);
-  const allowance = await turnAllowance();
-  const result = await startJob(chatId, () => runBackgroundDataOperation(() => attemptOlderTurnSummary({ chatId, messages, keepRecent: messages.length - latestUser, force: true, modelRef, allowance, focus })));
-  if (!result || !("summary" in result)) throw new ApiError({ code: "UPSTREAM_FAILED", message: t("chat.compact.failed") });
-  recordOutcome(chatId, messages.length, true);
-  const freed = estimateContextTokens(older.map(message => message.parts)) + estimateTextTokens(before?.summary ?? "") - estimateTextTokens(result.summary);
+  let beforeTokens: number | null | undefined;
+  const result = await startJob(chatId, async job => {
+    const { messages } = await storedFromSummary(chatId);
+    let latestUser = -1;
+    messages.forEach((message, index) => { if (message.role === "user") latestUser = index; });
+    const older = messages.slice(0, Math.max(0, latestUser));
+    const lastOlder = older.at(-1);
+    const before = await storedSummary(chatId);
+    if (!lastOlder || before?.coveredIds.includes(lastOlder.id)) {
+      beforeTokens = null;
+      return null;
+    }
+    job.through = lastOlder.id;
+    beforeTokens = estimateContextTokens(older.map(message => message.parts)) + estimateTextTokens(before?.summary ?? "");
+    const modelRef = await conversationModelOf(chatId);
+    const allowance = await turnAllowance();
+    const attempt = await runBackgroundDataOperation(() => attemptOlderTurnSummary({ chatId, messages, keepRecent: messages.length - latestUser, force: true, modelRef, allowance, focus }));
+    if (attempt && "summary" in attempt) recordOutcome(chatId, messages.length, true);
+    return attempt;
+  });
+  if (beforeTokens === null) return { status: "nothing", freedTokens: 0 };
+  if (beforeTokens === undefined || !result || !("summary" in result)) throw new ApiError({ code: "UPSTREAM_FAILED", message: t("chat.compact.failed") });
+  const freed = beforeTokens - estimateTextTokens(result.summary);
   return { status: "compacted", freedTokens: Math.max(0, freed) };
 }
 

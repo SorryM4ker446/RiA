@@ -39,6 +39,7 @@ import { summarizeWithInternalAgent, type CompactionAllowance } from "./task-sum
 import { commitTurnFold, keepRestoredContext } from "./summary";
 import { storedSummary } from "./model-context";
 import { repetitionAdvice } from "./repeated-tools";
+import type { ContextReport } from "./context-report";
 import { prepareStepImages, stepImageStats } from "./step-images";
 import type { ConversationImageScope } from "@/lib/media/conversation-images";
 import { EMPTY_SUMMARY_STATE, foldIntoState, recordedFacts, toolCallsIn, type SummaryState } from "./compaction-state";
@@ -99,7 +100,7 @@ type ChatAnswer = { unattendedReport?: boolean; usageId?: string; projectGrantId
   historyMessages?: UIMessage[];
   partialHistory?: PartialHistory;
   /** The messages this request sent, and whether they and the summary leave nothing out. */
-  foldHistory?: { messages: { id: string; role: string }[]; complete: () => boolean; revision: number };
+  foldHistory?: { messages: UIMessage[]; complete: () => boolean; revision: number; selection: ContextReport["history"] };
   onModelFold?: () => void;
   /** Whose calls these are: a turn the user is waiting on, or a task that started on its own and is held to the background limits. */
   callSource?: CallSource };
@@ -256,11 +257,10 @@ async function openChatAnswer(params: ChatAnswer) {
     activeModel: () => activeRef, reviewMessages: () => reviewMessages, reviewUserText, deferImageOutput: true, imageScope, approvedImageCalls, approvedExternalFileCalls, localFileImages }) : undefined;
   // An assistant's tools can all be unavailable this turn, leaving none to send.
   const modelMessages = tools && !Object.keys(tools).length && !input.isApprovalResume ? withoutToolRecords(params.modelMessages) : params.modelMessages;
-  let imageBudget = budget.inputTokens;
   const request = input.latestUserMessage?.text ?? "";
   const priorLocalImages = request && !input.latestUserMessage?.notice && (tools?.readProjectFile || tools?.readExternalProjectFile)
     ? selectPriorLocalImages(await latestRecordedImages(chat.id, new Date(), imageScope), request, !!tools.readProjectFile, !!tools.readExternalProjectFile) : [];
-  const projectStep = (stepMessages: ModelMessage[]) => prepareStepImages(projectReasoning(stepMessages, activeRef), { chatId: chat.id, supportsImages: imageInput, inputTokens: imageBudget, historyAttachments: params.historyAttachments, signal, imageScope, localFileImages, priorLocalImages, workspaceReferences: input.latestUserMessage?.workspaceReferences });
+  const projectStep = (stepMessages: ModelMessage[]) => prepareStepImages(projectReasoning(stepMessages, activeRef), { chatId: chat.id, supportsImages: imageInput, inputTokens: stepContext.report.budget.inputTokens, historyAttachments: params.historyAttachments, signal, imageScope, localFileImages, priorLocalImages, workspaceReferences: input.latestUserMessage?.workspaceReferences });
   const toolDefinitions = tools ? await prepareToolDefinitions(tools) : undefined;
   let activeTools: string[] | null = null;
   const selectTools = (history: ModelMessage[], step: number, stop = false) => (covered: ReadonlySet<string>) => {
@@ -276,7 +276,7 @@ async function openChatAnswer(params: ChatAnswer) {
   // Explicit-history clients opt into conversation-specific usage samples by
   // including them. Additional rows restored for review must not change that scale.
   const calibration = await conversationCalibration(modelRef, body.storedHistory ? messages : input.messages);
-  const contextReport = () => ({ ...stepContext.report,
+  const contextReport = () => ({ ...stepContext.report, modelLabel: `${activeRef.providerId}/${activeRef.modelId}`, history: params.foldHistory?.selection,
     ...(projectInstructions?.status === "unreadable" ? { projectInstructionsStatus: projectInstructions.status } : {}),
     ...(params.compactionAllowance?.exhausted ? { compactionAllowanceExhausted: true } : {}) });
   // The conversation's one summary. A fold during this turn updates it, so the next
@@ -305,8 +305,8 @@ async function openChatAnswer(params: ChatAnswer) {
     },
     ...(toolsEnabled ? {
       restoreWorkspace: async () => tools?.readProjectFile ? (await conversationWorkspace(chat.id))?.id ?? null : null,
-      restoreAfterFold: async (inUse: Set<string>, workspaceId: string | null) => {
-        const { text, seen } = await restoredContext({ state: foldState, inUse, signal, inputTokens: budget.inputTokens, allowSkills: true,
+      restoreAfterFold: async (inUse: Set<string>, workspaceId: string | null, inputTokens: number) => {
+        const { text, seen } = await restoredContext({ state: foldState, inUse, signal, inputTokens, allowSkills: true,
           workspaceId, allowFiles: workspaceId !== null, projectInstructions: projectFile });
         restoredSeen = seen;
         return text;
@@ -325,9 +325,12 @@ async function openChatAnswer(params: ChatAnswer) {
       if (stepContext.report.degraded || input.regenerationSnapshot) return;
       const history = params.foldHistory?.messages ?? [];
       const firstKept = history.flatMap((message, index) => message.role === "user" ? [index] : [])[fold.coveredTurns];
-      const coveredMessageIds = fold.coveredTurns > 0 && firstKept > 0 && params.foldHistory?.complete() ? history.slice(0, firstKept).map(message => message.id) : undefined;
+      const prefix = fold.coveredTurns > 0 && firstKept > 0 && params.foldHistory?.complete() ? history.slice(0, firstKept) : undefined;
+      const coveredMessageIds = prefix?.map(message => message.id);
+      const retiredCalls = new Set(prefix?.flatMap(message => message.parts.flatMap(part => "toolCallId" in part ? [part.toolCallId] : [])));
+      const modelId = summaryModel;
       foldWrites = foldWrites.then(async () => {
-        if (await commitTurnFold({ chatId: chat.id, historyRevision: params.foldHistory?.revision ?? chat.historyRevision, expected: keptSummary, summary: fold.state, change: { calls: fold.calls, toolCalls }, coveredMessageIds, modelId: summaryModel })) keptSummary = fold.state;
+        if (await commitTurnFold({ chatId: chat.id, historyRevision: params.foldHistory?.revision ?? chat.historyRevision, expected: keptSummary, summary: fold.state, change: { calls: fold.calls, toolCalls, retiredCalls }, coveredMessageIds, modelId })) keptSummary = fold.state;
       }).catch(() => console.error("chat.fold.save.failed"));
     },
   });
@@ -357,7 +360,6 @@ async function openChatAnswer(params: ChatAnswer) {
       const next = await modelInLibrary("chat", ref);
       const nextBudget = contextBudget(next, preferences.contextLimits[modelRefKey(ref)]);
       imageInput = next?.supportsImageInput === true;
-      imageBudget = nextBudget.inputTokens;
       stepContext.retarget(nextBudget, await contextCalibration(ref));
       const projected = await projectStep(reviewMessages ?? modelMessages);
       setStepInstructions(projected);
@@ -570,7 +572,9 @@ async function openChatAnswer(params: ChatAnswer) {
       }
       await foldWrites;
       // Runs after the answer is saved, and nothing here waits for it.
-      if (!isAborted && !signal.aborted && !persistenceFailed && (body.mode ?? "chat") === "chat") void compactAfterTurn({ chatId: chat.id, modelRef });
+      if (!failed && !waiting && !isAborted && !signal.aborted && !persistenceFailed && (body.mode ?? "chat") === "chat") {
+        void compactAfterTurn({ chatId: chat.id, modelRef, answerId: responseMessage.id });
+      }
     },
   });
 }
