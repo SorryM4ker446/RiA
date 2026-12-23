@@ -66,6 +66,62 @@ test("partial and cancelled writes count only explicit outcomes, independently o
   assert.match(toolActivity(conflicts, label).warning!, /另有 13 条提示/);
 });
 
+test("project diff activity distinguishes an unavailable read, incomplete coverage and a complete result", () => {
+  const read = (output: unknown, locale: "zh-CN" | "en-US" = "zh-CN") =>
+    toolActivity([result("readProjectDiff", "diff", output)], label, { locale }).lines[0].text;
+  for (const status of ["git-unavailable", "not-a-repository", "outside-workspace", "run-unavailable", "git-read-incomplete"]) {
+    assert.equal(read({ status, ...(status === "git-read-incomplete" ? { complete: false } : {}) }), "readProjectDiff · 未完成");
+    assert.equal(read({ status }, "en-US"), "readProjectDiff · Incomplete");
+  }
+  for (const scope of ["run", "workspace"]) {
+    assert.equal(read({ status: "ok", scope, files: [], complete: false }), "readProjectDiff · 部分结果");
+    assert.equal(read({ status: "ok", scope, files: [], complete: false }, "en-US"), "readProjectDiff · Partial result");
+    assert.equal(read({ status: "ok", scope, files: [], complete: true }), "readProjectDiff · 已返回");
+  }
+});
+
+test("read activities follow the completeness contracts of their receipts", () => {
+  const incomplete: [string, unknown][] = [
+    ["listProjectDirectory", { status: "truncated", entries: [], nextOffset: null }],
+    ["searchProjectFiles", { status: "truncated", matches: [], nextCursor: "page" }],
+    ["searchProjectFiles", { status: "incomplete", matches: [], nextCursor: null }],
+    ["findExternalProjectFiles", { status: "incomplete", candidates: [] }],
+    ["navigateProjectCode", { partial: true, truncated: false, items: [] }],
+    ["navigateProjectCode", { partial: false, truncated: true, items: [] }],
+    ["readProjectFile", { kind: "local-file-table", complete: false, cells: [] }],
+    ["readExternalProjectFile", { status: "ok", lines: [{ line: 1, text: "excerpt", truncated: true }] }],
+    ["readTerminalLog", { complete: false, lines: [] }],
+    ["readWorkspaceActivity", { facts: { complete: false, counts: {} } }],
+    ["ext" + "1".repeat(56), { extension: "Test", tool: "query", truncated: true, result: "excerpt" }],
+  ];
+  for (const [tool, output] of incomplete) {
+    assert.equal(toolActivity([result(tool, "call", output)], label).lines[0].text, `${tool} · 部分结果`);
+  }
+  for (const tool of ["readProjectFile", "readExternalProjectFile"]) {
+    assert.equal(toolActivity([result(tool, "call", { status: "out-of-range", lines: [] })], label).lines[0].text, `${tool} · 未完成`);
+    assert.equal(toolActivity([result(tool, "call", { status: "empty", lines: [] })], label).lines[0].text, `${tool} · 已返回`);
+  }
+  assert.match(toolActivity([result("findExternalProjectFiles", "call", { status: "unavailable" })], label).lines[0].text, /未完成/);
+});
+
+test("ordinary paged reads and domain data do not inherit unrelated status semantics", () => {
+  const complete: [string, unknown][] = [
+    ["readProjectFile", { status: "ok", lines: [{ line: 1, text: "example" }], nextLine: 2 }],
+    ["readWebPage", { content: "example", nextOffset: 10 }],
+    ["listProjectDirectory", { status: "ok", entries: [], nextOffset: 5 }],
+    ["searchProjectFiles", { status: "not-found", matches: [] }],
+    ["findExternalProjectFiles", { status: "ambiguous", candidates: [{}, {}] }],
+    ["navigateProjectCode", { items: [{ severity: "error" }], partial: false, truncated: false }],
+    ["runTerminalCommand", { status: "completed", exitCode: 0, truncated: true, fileChanges: { complete: false } }],
+    ["readWorkspaceActivity", { facts: { complete: true, omitted: 10 } }],
+    ["ext" + "1".repeat(56), { extension: "Test", tool: "query", truncated: false, result: { status: "failed", complete: false, truncated: true } }],
+  ];
+  for (const [tool, output] of complete) {
+    assert.equal(toolActivity([result(tool, "call", output)], label).lines[0].text, `${tool} · 已返回`);
+  }
+  assert.match(toolActivity([result("extractMemory", "call", { status: "scheduled" })], label).lines[0].text, /已安排/);
+});
+
 test("a terminal check settles only its command, never a sibling failure", () => {
   const background = result("runTerminalCommand", "1", { id: "build", status: "running" });
   const failure = result("runTerminalCommand", "2", { id: "test", status: "failed", exitCode: 1, stderr: "private" });
