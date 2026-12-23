@@ -26,26 +26,30 @@ export function canFallback(error: unknown, signal?: AbortSignal) {
 export function usageCost(mode: Mode, usage: unknown, metadata: unknown, rate?: ModelPreferences["rates"][string]) {
   const values = object(usage);
   const input = object(values.inputTokens);
-  const inputTokens = finite(typeof values.inputTokens === "number" ? values.inputTokens : input.total ?? values.tokens);
-  const outputTokens = finite(typeof values.outputTokens === "number" ? values.outputTokens : object(values.outputTokens).total);
-  // A cache read is not an ordinary input token: providers bill it at a
-  // different rate, and charging it at the full input price overstates the cost
-  // of exactly the requests that are cheapest. An unset cache rate falls back
-  // to the input rate, so a configuration without one means what it always did.
-  const cacheRead = finite(input.cacheRead);
-  const cacheWrite = finite(input.cacheWrite);
-  const noCache = finite(input.noCache) ?? (inputTokens !== null && (cacheRead !== null || cacheWrite !== null) ? Math.max(0, inputTokens - (cacheRead ?? 0) - (cacheWrite ?? 0)) : null);
+  const inputTotal = finite(typeof values.inputTokens === "number" ? values.inputTokens : input.total ?? values.tokens);
+  const outputTotal = finite(typeof values.outputTokens === "number" ? values.outputTokens : object(values.outputTokens).total);
+  // The SDK moves provider cache counts into inputTokenDetails on each step.
+  const details = object(values.inputTokenDetails);
+  const cacheRead = finite(input.cacheRead ?? details.cacheReadTokens);
+  const cacheWrite = finite(input.cacheWrite ?? details.cacheWriteTokens);
   const provider = object(object(metadata).openrouter);
+  // OpenRouter fills both totals with zero when a non-streaming response omits
+  // usage. An explicit usage record, including a zero count, retains its raw data.
+  const missing = mode === "chat" && provider.usage != null && values.raw == null && inputTotal === 0 && outputTotal === 0;
+  const inputTokens = missing ? null : inputTotal;
+  const outputTokens = missing ? null : outputTotal;
   const imageRequestCost = mode === "image" && Array.isArray(provider.images) ? object(provider.images[0]).requestCost : undefined;
   const upstream = finite(provider.cost ?? object(provider.usage).cost ?? imageRequestCost);
   if (upstream !== null) return { inputTokens, outputTokens, cacheReadTokens: cacheRead, cacheWriteTokens: cacheWrite, costUsd: upstream, costSource: "provider" };
   let cost: number | null = null;
   if (rate && (mode === "image" || mode === "video") && rate.perRequest != null) cost = rate.perRequest;
   else if (rate && inputTokens !== null && rate.inputPerMillion != null && (mode === "embedding" || outputTokens !== null && rate.outputPerMillion != null)) {
-    const fresh = noCache ?? inputTokens;
+    // OpenRouter includes writes in noCache. Derive disjoint counts from the
+    // total and leave the estimate unknown if the split exceeds that total.
+    const fresh = inputTokens - (cacheRead ?? 0) - (cacheWrite ?? 0);
     const readRate = rate.cacheReadPerMillion ?? rate.inputPerMillion;
     const writeRate = rate.cacheWritePerMillion ?? rate.inputPerMillion;
-    cost = (fresh * rate.inputPerMillion + (cacheRead ?? 0) * readRate + (cacheWrite ?? 0) * writeRate + (outputTokens ?? 0) * (rate.outputPerMillion ?? 0)) / 1_000_000;
+    if (fresh >= 0) cost = (fresh * rate.inputPerMillion + (cacheRead ?? 0) * readRate + (cacheWrite ?? 0) * writeRate + (outputTokens ?? 0) * (rate.outputPerMillion ?? 0)) / 1_000_000;
   }
   return { inputTokens, outputTokens, cacheReadTokens: cacheRead, cacheWriteTokens: cacheWrite, costUsd: cost, costSource: cost === null ? "unknown" : "configured" };
 }
