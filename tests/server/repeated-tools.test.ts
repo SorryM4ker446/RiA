@@ -1,0 +1,162 @@
+import assert from "node:assert/strict";
+import { mkdtemp, realpath, rmdir } from "node:fs/promises";
+import { tmpdir } from "node:os";
+import { join } from "node:path";
+import { test } from "node:test";
+import type { LanguageModelV3CallOptions, LanguageModelV3GenerateResult, LanguageModelV3StreamPart } from "@ai-sdk/provider";
+import { NextRequest } from "next/server";
+import { repetitionAdvice } from "@/lib/chat/repeated-tools";
+import { createTestDatabase } from "../helpers/database";
+import { localAccessCookie } from "../helpers/local-access";
+import { CHAT_MODEL_REF, seedTestModelPreferences } from "../helpers/model-library";
+import { languageModel } from "../helpers/model-provider";
+
+type Interaction = { name: string; input: unknown; output: unknown };
+function trace(...calls: Interaction[]) {
+  return Array.from({ length: 4 }, (_, step) => ({
+    toolCalls: calls.map(({ name, input }, i) => ({ toolName: name, toolCallId: `${step}-${i}`, input })),
+    toolResults: calls.map(({ output }, i) => ({ toolCallId: `${step}-${i}`, output })).reverse(),
+  }));
+}
+const log = { name: "readTerminalLog", input: { logId: "a", stream: "stdout" }, output: { complete: true, lines: [] } };
+const check = (waitSeconds?: number, status = "running", outcome?: string) => ({
+  name: "checkTerminalCommand", input: { id: "a", waitSeconds, ...(outcome && { waitForOutput: { text: "ready" } }) },
+  output: { status, newStdout: "", ...(outcome && { outputEvidence: { outcome } }) },
+});
+
+test("only an outstanding bounded terminal wait interrupts a repeated check, even with parallel log reads", () => {
+  for (const waiting of [check(5), check(5, "running", "wait-expired")]) {
+    assert.deepEqual(repetitionAdvice(trace(waiting, log)), { stop: false, messages: [] });
+  }
+  for (const poll of [check(), check(0), check(0, "running", "pending"), check(5, "running", "matched"),
+    check(5, "running", "unavailable"), check(5, "completed"), check(5, "failed", "exited"), log]) {
+    const steps = trace(log, poll);
+    assert.equal(repetitionAdvice(steps.slice(0, 2)).messages.length, 0);
+    assert.equal(repetitionAdvice(steps.slice(0, 3)).messages.length, 1);
+    assert.equal(repetitionAdvice(steps).stop, true);
+    steps[3].toolResults[0].output = { newStdout: "ready" };
+    assert.equal(repetitionAdvice(steps).messages.length, 0);
+  }
+});
+
+test("a user response breaks a cycle while repeated unavailable tools and lookalike names do not", () => {
+  const question = { name: "askUser", input: { questions: [{ question: "Continue?" }] } };
+  assert.equal(repetitionAdvice(trace({ ...question, output: { answers: [{ selected: ["Continue"] }] } })).messages.length, 0);
+  for (const name of [question.name, "waitForStatus", "readTerminalReport"]) {
+    assert.equal(repetitionAdvice(trace({ ...question, name, output: { skipped: "unavailable" } })).stop, true);
+  }
+});
+
+test("sub-agent polling tracks work and ignores elapsed seconds in both views", () => {
+  for (const list of [true, false]) {
+    const steps = trace({ name: "checkSubagents", input: list ? {} : { id: "a" }, output: null });
+    const views = steps.map((step, seconds) => {
+      const view = { id: "a", status: "running", currentStep: "readProjectFile", seconds };
+      step.toolResults[0].output = list ? { subagents: [view] } : view;
+      return view;
+    });
+    assert.equal(repetitionAdvice(steps).stop, true);
+    assert.equal(views[3].seconds, 3);
+    views[3].currentStep = "editProjectFile";
+    assert.equal(repetitionAdvice(steps).messages.length, 0);
+  }
+});
+
+test("repeated failures compare the error, ignore its stack and require a completed result for every call", () => {
+  const steps = trace(check(5)).map(({ toolCalls }, i) => ({
+    toolCalls, toolResults: [],
+    content: [{ type: "tool-error", toolCallId: toolCalls[0].toolCallId,
+      error: Object.assign(new Error("Command not found"), { code: "NOT_FOUND", stack: `stack-${i}` }) }],
+  }));
+  assert.equal(repetitionAdvice(steps).stop, true);
+  const failure = steps[3].content[0].error;
+  failure.code = "FORBIDDEN";
+  assert.equal(repetitionAdvice(steps).messages.length, 0);
+  failure.code = "NOT_FOUND";
+  failure.message = "Log not found";
+  assert.equal(repetitionAdvice(steps).messages.length, 0);
+  for (const step of steps) step.content = [];
+  assert.equal(repetitionAdvice(steps).messages.length, 0);
+});
+
+test("chat can wait for a silent command and both agents stop repeated log reads alongside failed checks", async t => {
+  t.mock.method(console, "info", () => {});
+  const cleanup = createTestDatabase();
+  process.env.RIA_TEST_PROVIDER = "1";
+  process.env.OPENROUTER_API_KEY = "offline-fixture-placeholder";
+  const { db } = await import("@/db");
+  const { createGrant, revokeGrant } = await import("@/lib/local-files/grants");
+  const { bindTerminalApproval, runTerminalCommand, stopTerminalCommand } = await import("@/lib/terminal/runtime");
+  const { POST } = await import("@/app/api/chat/route");
+  const { runTaskAgent } = await import("@/lib/agents/task");
+  const { compactionsSettled } = await import("@/lib/chat/compaction");
+  const root = await realpath(await mkdtemp(join(tmpdir(), "ria-wait-")));
+  const grant = await createGrant({ path: root });
+  await seedTestModelPreferences(db);
+  const { id: chatId } = await db.chat.create({ data: { title: "Check command", workspaceGrantId: grant.id } });
+  const command = process.platform === "win32" ? "[Console]::ReadLine()" : "IFS= read -r line";
+  const bound = await bindTerminalApproval({ grantId: grant.id, command, interactive: true, timeoutSeconds: 60 });
+  const { id } = await runTerminalCommand(bound, undefined, null, { chatId });
+  t.after(async () => {
+    await compactionsSettled();
+    await stopTerminalCommand(id, chatId);
+    await revokeGrant(grant.id);
+    await db.$disconnect();
+    await rmdir(root);
+    cleanup();
+  });
+  const usage = { inputTokens: { total: 10, noCache: 10, cacheRead: 0, cacheWrite: 0 }, outputTokens: { total: 5, text: 5, reasoning: 0 } };
+  const finishReason = { unified: "tool-calls" as const, raw: undefined };
+  const read = { toolName: "readTerminalLog", input: JSON.stringify({ logId: id, stream: "stdout" }) };
+  const wait = { toolName: "checkTerminalCommand", input: JSON.stringify({ id, waitSeconds: 1 }) };
+  const missing = { toolName: "checkTerminalCommand", input: JSON.stringify({ id: crypto.randomUUID(), waitSeconds: 1 }) };
+  const main: LanguageModelV3CallOptions[] = [], sub: LanguageModelV3CallOptions[] = [];
+  // Both providers deliberately ignore the request to finish without tools.
+  t.mock.method(languageModel, "doStream", async (options: LanguageModelV3CallOptions) => {
+    const n = main.push(options);
+    assert.ok(n <= 9);
+    return { stream: new ReadableStream<LanguageModelV3StreamPart>({ start(controller) {
+      controller.enqueue({ type: "stream-start", warnings: [] });
+      controller.enqueue({ type: "tool-call", toolCallId: `main-${n}`, ...(n <= 4 ? wait : read) });
+      if (n > 4) controller.enqueue({ type: "tool-call", toolCallId: `missing-${n}`, ...missing });
+      controller.enqueue({ type: "finish", finishReason, usage });
+      controller.close();
+    } }) };
+  });
+  t.mock.method(languageModel, "doGenerate", async (options: LanguageModelV3CallOptions): Promise<LanguageModelV3GenerateResult> => {
+    const n = sub.push(options);
+    assert.ok(n <= 5);
+    return { content: [{ type: "tool-call", toolCallId: `sub-${n}`, ...read },
+      { type: "tool-call", toolCallId: `missing-${n}`, ...missing }], warnings: [], finishReason, usage };
+  });
+  const task = "Check the current command output.";
+  const response = await POST(new NextRequest("http://localhost/api/chat", { method: "POST", headers: { cookie: localAccessCookie(), "content-type": "application/json" },
+    body: JSON.stringify({ chatId, messages: [{ id: "wait", role: "user", parts: [{ type: "text", text: task }] }] }) }));
+  assert.equal(response.status, 200);
+  await response.text();
+  assert.equal(main.length, 9);
+  assert.doesNotMatch(JSON.stringify(main[3].prompt), /Change approach/);
+  const checks = main[4].prompt.flatMap(message => message.role === "tool" ? message.content : [])
+    .filter(part => part.type === "tool-result" && part.toolName === wait.toolName);
+  assert.equal(checks.length, 4);
+  for (const part of checks) {
+    assert.ok(part.type === "tool-result" && part.output.type === "json");
+    assert.equal((part.output.value as { status: string }).status, "running");
+  }
+  assert.equal(await db.agentStep.count({ where: { toolName: "readTerminalLog" } }), 4);
+  assert.equal(await db.agentStep.count({ where: { toolName: missing.toolName, state: "failed", errorCode: "NOT_FOUND" } }), 4);
+  const executed: string[] = [];
+  await runTaskAgent({ task, chatId, modelRef: CHAT_MODEL_REF, parentToolCallId: "parent", userText: [task],
+    toolIds: ["runTerminalCommand"], onStep: id => executed.push(id) });
+  assert.equal(sub.length, 5);
+  assert.equal(executed.filter(id => id === read.toolName).length, 4);
+  assert.equal(executed.filter(id => id === missing.toolName).length, 4);
+  for (const calls of [main, sub]) {
+    const errors = calls.at(-1)?.prompt.flatMap(message => message.role === "tool" ? message.content : [])
+      .filter(part => part.type === "tool-result" && part.toolName === missing.toolName && part.output.type === "error-text");
+    assert.equal(errors?.length, 4);
+    assert.match(JSON.stringify(calls.at(-2)?.prompt), /Change approach/);
+    assert.match(JSON.stringify(calls.at(-1)?.prompt), /Finish now/);
+    assert.equal(calls.at(-1)?.tools?.length ?? 0, 0);
+  }
+});
