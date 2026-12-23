@@ -966,8 +966,10 @@ require('node:test')('app one config and files', () => {
   await edited.getByRole("button", { name: "撤销修改", exact: true }).click();
   const undo = page.getByRole("alertdialog");
   await undo.getByRole("button", { name: "撤销 2 个文件", exact: true }).click();
+  // The original names can be briefly absent while undo publishes the replacements.
+  await expect(edited.getByText("已撤销 2 个", { exact: true })).toBeVisible();
   for (const name of files) {
-    await expect.poll(() => readFileSync(join(directory, name), "utf8")).toBe("before\n");
+    expect(readFileSync(join(directory, name), "utf8")).toBe("before\n");
     expect(readFileSync(join(other, name), "utf8")).toBe("before\n");
   }
   expect(errors).toEqual([]);

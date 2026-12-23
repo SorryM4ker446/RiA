@@ -14,6 +14,10 @@ namespace RiA.Installer
             var result = UpdateLocation.Inspect(product, requested);
             if (result.Reason != reason || (reason != "ok" && result.Directory != null))
                 throw new Exception("Expected " + reason + ", got " + result.Reason + " for " + registered + " / " + requested);
+            // .NET expands an 8.3 TEMP path. Keep the registered junction name
+            // distinct from its target when comparing the normalized spelling.
+            if (reason == "ok" && result.Directory != Path.GetFullPath(registered).TrimEnd('\\'))
+                throw new Exception("Setup must use the registered path: " + registered + ", got " + result.Directory);
             return result;
         }
 
@@ -39,8 +43,7 @@ namespace RiA.Installer
             Expect(other, alias, "mismatch");
 
             var initial = Expect(installed + @"\", alias, "ok");
-            if (initial.Directory != installed || Expect(alias, installed, "ok").Directory != alias)
-                throw new Exception("Setup must use the registered path, even when the caller supplies an alias.");
+            Expect(alias, installed, "ok");
             if (!Expect(installed, installed.ToUpperInvariant() + @"\.", "ok").SameTarget(initial))
                 throw new Exception("The same target should remain valid after staging.");
 
