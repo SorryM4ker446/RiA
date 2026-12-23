@@ -1,6 +1,6 @@
 import type { UIMessage } from "ai";
 import { historicalText } from "@/lib/chat/context";
-import { decodePersistedUserMessage, decodePersistedAssistantToolMessage } from "@/lib/ai/ui-message";
+import { decodePersistedUserMessage, decodePersistedAssistantToolMessage, type PersistedAssistantToolItem } from "@/lib/ai/ui-message";
 import { decodeMediaMessage } from "@/lib/media/message-codec";
 import { db } from "@/db";
 import { getModelPreferences, modelInLibrary, preferredModel } from "@/lib/models/preferences";
@@ -101,6 +101,7 @@ export async function attemptOlderTurnSummary(params: {
   const delta = snapshot.rows;
 
   const state = readSummaryState(snapshot.hasPrevious ? existing.summaryState : null);
+  const toolCalls: PersistedAssistantToolItem[] = [];
   try {
     const folded = new Set(state.calls);
     const preferences = await getModelPreferences();
@@ -108,14 +109,14 @@ export async function attemptOlderTurnSummary(params: {
     // A request may show only excerpts or skip intervening turns. Summarize the
     // stored interval whose end this write will mark as covered.
     const { state: summary, modelRef: chosen } = await summarizeWithInternalAgent({ main, previous, previousModel: snapshot.previousModel,
-      records: delta.map(message => `${message.role}: [messageId ${message.id}] ${summaryText(message, folded, recordCharacters)}`), signal: params.signal, allowance: params.allowance, focus: params.focus });
+      records: delta.map(message => `${message.role}: [messageId ${message.id}] ${summaryText(message, folded, recordCharacters, toolCalls)}`), signal: params.signal, allowance: params.allowance, focus: params.focus });
     if (!summary) return null;
     params.signal?.throwIfAborted();
     const saved = await db.chat.updateMany({
       where: { id: params.chatId, historyRevision: existing.historyRevision,
         summaryUpToMessageId: existing.summaryUpToMessageId, summaryRevision: existing.summaryRevision, summary: existing.summary },
       data: { summary, summaryUpToMessageId: snapshot.covered.id, summaryModelId: `${chosen.providerId}:${chosen.modelId}`, summaryRevision: existing.historyRevision,
-        summaryState: JSON.stringify(foldIntoState(state, { toolCalls: delta.flatMap(storedToolCalls) })) },
+        summaryState: JSON.stringify(foldIntoState({ ...state, calls: [...folded] }, { toolCalls })) },
     });
     if (!saved.count) return null;
     return { summary, upToMessageId: snapshot.covered.id, modelId: chosen.modelId };
@@ -125,7 +126,7 @@ export async function attemptOlderTurnSummary(params: {
       draft: error.draft, historyRevision: existing.historyRevision,
       previousSummary: snapshot.hasPrevious ? existing.summary : null,
       previousBoundary: snapshot.hasPrevious ? existing.summaryUpToMessageId : null,
-      files: foldIntoState(state, { toolCalls: delta.flatMap(storedToolCalls).filter(tool => tool.output !== undefined) }).files,
+      files: foldIntoState(state, { toolCalls: toolCalls.filter(tool => tool.output !== undefined) }).files,
     };
     // A summary is an optimisation. Failing to produce one leaves the excerpts
     // in place, which is why the excerpts are still built.
@@ -171,8 +172,6 @@ export async function commitTurnFold(params: { chatId: string; historyRevision: 
   });
 }
 
-const storedToolCalls = (message: { content: string }) => decodePersistedAssistantToolMessage(message.content)?.tools.map(tool => ({ toolCallId: tool.toolCallId, toolName: tool.toolName, input: tool.input, output: tool.output })) ?? [];
-
 /**
  * Keeps the restored content while it still belongs to this summary and workspace.
  */
@@ -198,19 +197,26 @@ export function describeSummaryCoverage(params: { upToMessageId: string | null }
   return params.upToMessageId ? t("chat.summary.coverage") : t("chat.summary.none");
 }
 
-function summaryText(message: { id: string; role: string; content: string }, folded: Set<string>, recordCharacters: number) {
+function summaryText(message: { id: string; role: string; content: string }, folded: Set<string>, recordCharacters: number,
+  toolCalls: PersistedAssistantToolItem[]) {
   const pictures = messageImages(message.id, message.content).map(image => `[Saved picture: ${image.name ?? image.source}, media id: ${image.mediaId}]`);
   const user = decodePersistedUserMessage(message.content);
   if (user) return [user.text, ...user.files.filter(file => !file.mediaType.startsWith("image/") || !file.url.startsWith("/api/media/")).map(file => `[attachment: ${file.filename ?? file.mediaType}]`), ...pictures].join("\n");
   const assistant = decodePersistedAssistantToolMessage(message.content);
   // Every tool call is kept, each in the bounded result-first record form the
   // in-stream compactor uses; the summarizer batches long records itself.
-  if (assistant) return historicalText({ id: message.id, role: "assistant", parts: [
-    { type: "text", text: assistant.text },
-    ...assistant.tools.filter(tool => !folded.has(tool.toolCallId)).map(tool => ({ type: `tool-${tool.toolName}`, toolCallId: tool.toolCallId, state: tool.state,
-      input: tool.input, output: tool.output, errorText: tool.errorText, approval: tool.approval,
-    })),
-  ] as UIMessage["parts"] }, undefined, recordCharacters);
+  if (assistant) {
+    // Once the boundary passes a folded call, retire its ID. Replaying its
+    // result into the file ledger could replace a newer restored version.
+    const added = assistant.tools.filter(tool => !folded.delete(tool.toolCallId));
+    toolCalls.push(...added);
+    return historicalText({ id: message.id, role: "assistant", parts: [
+      { type: "text", text: assistant.text },
+      ...added.map(tool => ({ type: `tool-${tool.toolName}`, toolCallId: tool.toolCallId, state: tool.state,
+        input: tool.input, output: tool.output, errorText: tool.errorText, approval: tool.approval,
+      })),
+    ] as UIMessage["parts"] }, undefined, recordCharacters);
+  }
   const media = decodeMediaMessage(message.content);
   return media ? [media.text, ...pictures].join("\n") : message.content;
 }

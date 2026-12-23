@@ -23,7 +23,7 @@ import { modelRefKey } from "@/lib/models/preferences-schema";
 import { COMPACTED_TAIL, contextBudget } from "@/lib/models/context-budget";
 import { db } from "@/db";
 import { conversationCalibration } from "@/lib/models/context-calibration";
-import { readSummaryState } from "./compaction-state";
+import { readSummaryState, writtenBatchFiles } from "./compaction-state";
 import { REQUEST_CONTEXT_HEADER } from "./context-report";
 import { readMemoryDocument, withoutWithheldMemory } from "@/lib/memory/document";
 import { mapStoredMessagesToUI } from "@/features/chat/page-utils";
@@ -238,17 +238,29 @@ export async function conversationWindow(model: ChatRequest["model"], modelRef: 
  * The files the model has seen in this conversation and the hash of what it saw, oldest
  * first: those behind the summary, then the calls still in the conversation in order.
  */
-export function filesSeen(state: { files: { grantId: string; path: string; hash?: string }[] } | undefined, messages: UIMessage[], grantId: string) {
+export function filesSeen(state: { files: { grantId: string; path: string; hash?: string }[]; calls?: string[] } | undefined, messages: UIMessage[], grantId: string) {
   const seen = new Map<string, string>();
+  const covered = new Set(state?.calls);
   const note = (path: unknown, hash: unknown) => {
     if (typeof path !== "string" || typeof hash !== "string") return;
     seen.delete(path); seen.set(path, hash);
   };
   for (const file of state?.files ?? []) if (file.grantId === grantId) note(file.path, file.hash);
   for (const message of messages) for (const part of message.parts) {
+    // Calls folded within a turn can still be in its saved reply. Replaying them
+    // here would replace the newer file versions restored under the summary.
+    if ("toolCallId" in part && covered.delete(part.toolCallId)) continue;
+    if (part.type === "tool-editProjectFiles" && part.state === "output-available") {
+      for (const file of writtenBatchFiles(part.input, part.output)) {
+        if (file.grantId !== grantId) continue;
+        // A legacy write without a hash still invalidates the earlier read.
+        if (file.hash) note(file.path, file.hash);
+        else seen.delete(file.path);
+      }
+    }
     if (part.type !== "tool-readProjectFile" && part.type !== "tool-editProjectFile") continue;
-    const { input, output } = part as { input?: { grantId?: unknown; path?: unknown }; output?: { hash?: unknown } };
-    if (input?.grantId === grantId) note(input.path, output?.hash);
+    const { input, output } = part as { input?: { grantId?: unknown; path?: unknown }; output?: { path?: unknown; hash?: unknown } };
+    if (input?.grantId === grantId) note(output?.path ?? input.path, output?.hash);
   }
   return seen;
 }

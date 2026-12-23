@@ -53,7 +53,10 @@ export async function applyBatchEdit(input: Input, owner: ChangeOwner, signal?: 
   const binding = input.binding!;
   return runProjectChanges({ grantId: input.grantId, cwd: binding.cwd }, binding.files.map((file, index) => ({
     path: file.path, action: "write",
-    apply: async () => (await applyProjectEdit({ ...input.changes[index], path: file.path, grantId: input.grantId, binding: file }, signal,
-      { ...owner, requireRecovery: true })).fileChanges.files,
+    apply: async () => {
+      const saved = await applyProjectEdit({ ...input.changes[index], path: file.path, grantId: input.grantId, binding: file }, signal,
+        { ...owner, requireRecovery: true });
+      return saved.fileChanges.files.map(change => ({ ...change, after: { ...change.after, hash: saved.hash } }));
+    },
   })), owner, signal);
 }
