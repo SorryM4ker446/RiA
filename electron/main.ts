@@ -11,7 +11,7 @@ import { findAvailablePort } from "./next-server";
 import { resolveDataRoot, resolveDesktopPaths } from "./paths";
 import { dataMoveRequested, removeLegacyWebCache, settleDataLocation, webCacheForThisRun, writeNotes } from "./desktop-data-location";
 import { DesktopSettingsStore } from "./settings";
-import { DesktopChatStorage } from "./chat-storage";
+import { createChatStorageWorker, DesktopChatStorage } from "./chat-storage";
 import { importLegacyChatStorage } from "./legacy-chat-storage";
 import { probeUpdateLocation } from "./update-location";
 import { installationRoot, reconcileUpdateDirectory, removeEmptyVersionFolders, updateInstallInProgress, UpdateService } from "./updater";
@@ -118,7 +118,7 @@ async function bootstrap() {
     logger: runtime.logger,
   });
   runtime.settingsStore = new DesktopSettingsStore(runtime.desktopPaths.settingsFile);
-  runtime.chatStorage = new DesktopChatStorage(join(dirname(runtime.desktopPaths.settingsFile), "chat-storage.db"));
+  runtime.chatStorage = new DesktopChatStorage(join(dirname(runtime.desktopPaths.settingsFile), "chat-storage.db"), createChatStorageWorker);
   await importLegacyChatStorage({ store: runtime.chatStorage, logFile: runtime.desktopPaths.logFile, logger: runtime.logger, quitting: () => runtime.isQuitting });
   if (runtime.isQuitting) return;
   if (smokeTest) {

@@ -84,6 +84,8 @@ interface Window {
     };
     getRuntimeInfo: () => Promise<DesktopRuntimeInfo>;
     chatStorage?: {
+      edit: (edit: import("../../electron/chat-storage").ComposerEdit) => Promise<import("../../electron/chat-storage").EditReceipt>;
+      flushEdits: (ticket: string) => import("../../electron/chat-storage").EditReceipt;
       getItem: (key: string) => string | null;
       setItem: (key: string, value: string) => void;
       removeItem: (key: string) => void;

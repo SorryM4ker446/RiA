@@ -116,6 +116,13 @@ export function registerIpcHandlers() {
     return true;
   });
 
+  ipcMain.handle("desktop:chat:edit", (event, edit: unknown) => {
+    assertTrustedIpcSender(event);
+    const store = runtime.chatStorage;
+    if (event.senderFrame !== event.sender.mainFrame || !store) throw new Error("Desktop chat storage is unavailable.");
+    return store.edit(event.sender.id, edit);
+  });
+
   // The renderer moves a draft to pending storage before sending it. It must
   // know the write survived before it can discard the draft it already kept.
   ipcMain.on("desktop:chat:storage", (event, operation: unknown, key: unknown, value: unknown) => {
@@ -123,6 +130,10 @@ export function registerIpcHandlers() {
       assertTrustedIpcSender(event);
       const store = runtime.chatStorage;
       if (event.senderFrame !== event.sender.mainFrame || !store) throw new Error("Desktop chat storage is unavailable.");
+      if (operation === "flushEdits") {
+        event.returnValue = { ok: true, value: store.flushEdits(event.sender.id, typeof key === "string" ? key : undefined) };
+        return;
+      }
       let result: string | string[] | null | boolean | void;
       switch (operation) {
         case "getItem": result = store.getItem(key); break;

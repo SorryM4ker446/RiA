@@ -1,5 +1,5 @@
 import { contextBridge, ipcRenderer } from "electron";
-import type { ChatStorageChange, ChatStorageOperation, ChatStorageReply, LegacyChatStorageEntry } from "./chat-storage";
+import type { ChatStorageChange, ChatStorageOperation, ChatStorageReply, ComposerEdit, EditReceipt, LegacyChatStorageEntry } from "./chat-storage";
 import type { DesktopSettingsInput } from "./settings";
 
 // The window controls are only drawn where the native caption is hidden. On
@@ -23,6 +23,8 @@ contextBridge.exposeInMainWorld("riaDesktop", {
   },
   getRuntimeInfo: () => ipcRenderer.invoke("desktop:runtime:get"),
   chatStorage: {
+    edit: (edit: ComposerEdit) => ipcRenderer.invoke("desktop:chat:edit", edit) as Promise<EditReceipt>,
+    flushEdits: (ticket: string) => chatStorage<EditReceipt>("flushEdits", ticket),
     getItem: (key: string) => chatStorage<string | null>("getItem", key),
     setItem: (key: string, value: string) => chatStorage<void>("setItem", key, value),
     removeItem: (key: string) => chatStorage<void>("removeItem", key),
