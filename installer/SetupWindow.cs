@@ -194,7 +194,7 @@ namespace RiA.Installer
 
         private void Submit()
         {
-            var directory = NormalizeLocation(location.Text);
+            var directory = UpdateLocation.NormalizeLocation(location.Text);
             if (directory == null)
             {
                 locationNote.Foreground = (Brush)window.Resources["Error"];
@@ -205,28 +205,6 @@ namespace RiA.Installer
             var start = beginInstall;
             beginInstall = null;
             if (start != null) start(directory);
-        }
-
-        internal static string NormalizeLocation(string input)
-        {
-            var path = input.Trim();
-            if (path.Length < 4 || path[1] != ':' || path[2] != '\\' || !Char.IsLetter(path[0]))
-                return null;
-            try
-            {
-                var fullPath = Path.GetFullPath(path).TrimEnd('\\');
-                var root = Path.GetPathRoot(fullPath);
-                if (root == null || fullPath.Length <= root.Length || File.Exists(fullPath)
-                    || new DriveInfo(root).DriveType != DriveType.Fixed)
-                    return null;
-                return fullPath;
-            }
-            catch (Exception error)
-            {
-                if (error is IOException || error is ArgumentException || error is NotSupportedException || error is UnauthorizedAccessException)
-                    return null;
-                throw;
-            }
         }
 
         internal static void Open(string file, string directory = null)

@@ -34,11 +34,12 @@ $common = @(
     ('/resource:' + (Join-Path $root 'assets/desktop-icon.png') + ',RiA-icon.png')
 )
 $windowSource = Join-Path $source 'SetupWindow.cs'
+$locationSource = Join-Path $source 'UpdateLocation.cs'
 if ($Preview -or $CheckPreview) {
     $output = Join-Path $work 'RiA-Setup-Preview.exe'
     Invoke-BuildTool $compiler ($common + @('/target:winexe', "/out:$output",
         ('/reference:' + (Join-Path $framework 'WPF/UIAutomationProvider.dll')),
-        $windowSource, (Join-Path $source 'SetupPreview.cs')))
+        $windowSource, $locationSource, (Join-Path $source 'SetupPreview.cs')))
     if ($CheckPreview) {
         $capture = Join-Path $work ('preview-check-' + [guid]::NewGuid().ToString('N'))
         $check = Start-Process -FilePath $output -ArgumentList ('"' + $capture + '"') -WindowStyle Hidden -PassThru
@@ -96,7 +97,7 @@ $candidate = Join-Path $work $filename
 Invoke-BuildTool $compiler ($common + @('/target:winexe', '/platform:x64', "/out:$candidate",
     ('/win32icon:' + (Join-Path $root 'assets/desktop-icon.ico')),
     ('/win32manifest:' + (Join-Path $source 'Setup.manifest')),
-    "/resource:$msi,RiA.msi", $windowSource, $buildInfo,
+    "/resource:$msi,RiA.msi", $windowSource, $locationSource, $buildInfo,
     (Join-Path $source 'SetupProgram.cs'), (Join-Path $source 'StagedPackage.cs'), (Join-Path $source 'WindowsInstaller.cs')))
 $checkRoot = Join-Path $work ('unrelated-install-' + [guid]::NewGuid().ToString('N'))
 $checkLog = Join-Path $work 'setup-check.log'
@@ -118,7 +119,7 @@ try {
     }
     if ($check.ExitCode -ne 1603 -or
         !(Test-Path -LiteralPath $checkLog) -or
-        !(Select-String -LiteralPath $checkLog -SimpleMatch 'The installed MSI directory does not match the requested update directory.' -Quiet)) {
+        !(Select-String -LiteralPath $checkLog -Pattern '^RIA_UPDATE_LOCATION=(missing-product|missing-directory|invalid-directory|invalid-request|mismatch)$' -Quiet)) {
         throw "Setup failed its non-installing update handoff check. See $checkLog."
     }
 }
