@@ -473,7 +473,8 @@ export const MessageRow = memo(function MessageRow({
           reasoning={isReasoning}
           answering={answerStarted(message)} /> : null}
         {/* With a checklist on show, the plain "replying" line says nothing it does not; a queue, retry or review still shows. */}
-        {activity?.lines.length ? <ToolRunning key={message.id} lines={activity.lines} live={isLive}
+        {activity?.lines.length ? <ToolRunning key={message.id} lines={activity.lines}
+          live={isLive && !activity.answered}
           interrupted={interrupted || Boolean(warning)} paused={!!waitingFor || !!notice} /> : null}
         {isLive && !waitingFor
           ? <PendingReply launches={launches} runId={runId} reasoning={alwaysReasons} notice={notice}

@@ -1017,16 +1017,50 @@ body:has(.alert-dialog-content) :is(.dialog-overlay, .dialog-content)[data-state
 .message-reasoning-note { font-size: 12px; color: hsl(var(--muted-foreground) / .75); }
 .reply-pending { min-height: 22px; font-size: 13px; line-height: 22px; animation: tool-bar-in var(--dur-base) var(--ease-out); }
 .tool-activity { display: grid; grid-template-rows: 1fr; min-width: 0; }
-.tool-activity > div { min-height: 0; min-width: 0; overflow: hidden; }
-.tool-activity p { line-height: 22px; margin: 0; animation: none; }
-.tool-activity p:last-child { margin-bottom: 6px; }
+.tool-activity > div { position: relative; min-height: 0; min-width: 0; overflow: hidden; }
+.tool-activity > div::before { content: ""; display: block; height: calc(var(--rows) * 24px + 6px); }
+.tool-activity :where(p, .tool-departing) {
+  display: flex; align-items: center; gap: 10px; position: absolute; inset: 0 0 auto; margin: 0;
+  padding-inline-start: 4px; translate: 0 calc(var(--index, 0) * 24px);
+  font-size: 13px; line-height: 24px; font-variant-numeric: tabular-nums; color: hsl(var(--muted-foreground));
+}
+.tool-activity :is(p, .tool-departing)::before {
+  content: ""; flex: none; width: 5px; height: 5px; border-radius: 50%;
+  background: currentColor; opacity: .62; scale: .62;
+}
+.tool-activity p[data-active] { color: hsl(var(--foreground) / .92); }
+.tool-activity p[data-active]::before { scale: 1; opacity: 1; box-shadow: 0 0 0 3px hsl(var(--foreground) / .08); }
+.tool-activity p[data-tone="warning"]::before { color: hsl(var(--warning)); opacity: 1; scale: 1; }
+.tool-activity p[data-tone="error"]::before { color: hsl(var(--destructive)); opacity: 1; scale: 1; }
+.tool-activity .tool-departing { visibility: hidden; }
 .tool-activity span { display: block; overflow: hidden; white-space: nowrap; text-overflow: ellipsis; }
 @media (prefers-reduced-motion: no-preference) {
-  .tool-activity[data-closing] { animation: tool-activity-out var(--dur-slow) var(--ease-out) forwards; }
+  .tool-activity > div::before { transition: height var(--dur-base) var(--ease-out); }
+  .tool-activity p { transition: translate var(--dur-base) var(--ease-out), color var(--dur-base), opacity var(--dur-fast); }
+  @starting-style {
+    .tool-activity p { opacity: 0; translate: 0 calc(var(--index) * 24px + 7px); }
+    .tool-activity > div::before { height: 0; }
+  }
+  .tool-activity p::before { transition: scale var(--dur-base), opacity var(--dur-base), box-shadow var(--dur-base); }
+  .tool-activity p[data-active]::before { animation: tool-pulse 1.8s ease-in-out infinite; }
+  @media (forced-colors: none) {
+    .tool-activity p[data-active] > span {
+      color: transparent;
+      background: linear-gradient(100deg, hsl(var(--foreground) / .77) 34%, hsl(var(--foreground)) 50%, hsl(var(--foreground) / .77) 66%) 0 0 / 240% 100%;
+      background-clip: text;
+      animation: thinking-light calc(var(--dur-slow) * 8) linear infinite;
+    }
+  }
+  .tool-activity .tool-departing { visibility: visible; animation: tool-line-out var(--dur-base) var(--ease-out) forwards; }
+  .tool-activity[data-closing] { animation: tool-activity-out var(--dur-base) var(--ease-in-out) forwards; }
+  /* Let the actual disclosure finish first, including a fold already in progress. */
+  .message-reasoning[data-folding="closing"] + .tool-activity[data-closing] { animation-play-state: paused; }
 }
+@keyframes tool-pulse { 50% { opacity: .52; } }
+@keyframes tool-line-out { to { translate: 0 -24px; opacity: 0; } }
 @keyframes tool-activity-out {
   0% { opacity: 1; grid-template-rows: 1fr; }
-  35% { opacity: 0; grid-template-rows: 1fr; }
+  65% { opacity: 0; }
   100% { opacity: 0; grid-template-rows: 0fr; }
 }
 .reply-pending:not(article *) { width: 100%; max-width: 42rem; margin-inline: auto; padding: 12px 16px; }

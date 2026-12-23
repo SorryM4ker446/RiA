@@ -28,14 +28,62 @@ test("the last activity row represents all live calls and pauses for approvals",
   const parts: Part[] = [mkdir("one", "1"), result("searchProjectFiles", "2", {}), result("readProjectFile", "3", {}, { path: "/private/path/name.txt" }),
     progress("4"), progress("5"), progress("6"), progress("7")];
   const { lines } = toolActivity(parts, label, { locale: "en-US" });
-  assert.equal(lines.length, 3);
-  assert.deepEqual(lines.map(line => line.active), [false, false, true]);
-  assert.match(lines[1].text, /name.txt/);
-  assert.match(lines[2].text, /Processing 4 actions/);
+  assert.equal(lines.length, 4);
+  assert.deepEqual(lines.map(line => line.active), [false, false, false, true]);
+  assert.match(lines[2].text, /name.txt/);
+  assert.match(lines[3].text, /Processing 4 actions/);
   assert.doesNotMatch(JSON.stringify(lines), /private/);
   const waiting = toolActivity([...parts, { type: "tool-askUser", toolCallId: "8", state: "approval-requested", approval: { id: "a" }, input: {} }], label);
   assert.ok(waiting.lines.every(line => !line.active));
   assert.equal(waiting.fallback, null);
+});
+
+test("consecutive mkdir calls use one stable slot and report only confirmed names and counts", () => {
+  const start = mkdir("one", "1");
+  const next: Part = { type: "tool-organizeProjectFile", state: "input-available", toolCallId: "2",
+    input: { operation: "mkdir", path: "private/week-02", additional: [{ operation: "mkdir", path: "private/week-03" }] } };
+  const preparing: Part = { ...next, state: "input-streaming" };
+  const end = result("organizeProjectFile", "2", { status: "done", items: ["week-02", "week-03"].map(path =>
+    ({ action: "mkdir", outcome: "written", path: "private/" + path })) });
+  for (const part of [preparing, next, end]) {
+    const { lines } = toolActivity([start, part], label);
+    assert.deepEqual(lines.map(line => line.id), ["1"]);
+    assert.doesNotMatch(lines[0].text, /private/);
+    if (part === preparing) assert.doesNotMatch(lines[0].text, /week/);
+    if (part === next) assert.equal(lines[0].text, "正在创建目录 week-02/ … week-03/");
+    if (part === end) assert.equal(lines[0].text, "已创建 3 个目录 · week/ … week-03/");
+  }
+});
+
+test("recent activities show up to five safe targets, including an active call", () => {
+  const parts = [
+    result("webSearch", "a", { query: "private" }),
+    result("listProjectDirectory", "b", {}, { directory: "private/课程/" }),
+    result("navigateProjectCode", "c", {}, { path: "private\\app.ts" }),
+    result("readDocument", "d", { filename: "private/课表.docx" }),
+    result("editProjectFiles", "e", { status: "done", items: [{ outcome: "written", path: "private/test.ts" }] }),
+    result("readProjectFile", "f", { status: "out-of-range" }, { path: "private/unsafe\nname" }),
+  ];
+  const { lines } = toolActivity(parts, label);
+  assert.deepEqual(lines.map(line => line.id), ["b", "c", "d", "e", "f"]);
+  for (const [i, leaf] of ["课程/", "app.ts", "课表.docx", "test.ts"].entries()) assert.ok(lines[i].text.includes(leaf));
+  assert.equal(lines[4].tone, "error");
+  assert.doesNotMatch(JSON.stringify(lines), /private|unsafe/);
+  assert.deepEqual(toolActivity([...parts, progress("g")], label).lines.map(line => line.id), ["c", "d", "e", "f", "g"]);
+});
+
+test("only nonempty answer text after the latest visible tool retires the activity", () => {
+  const parts: Part[] = [progress("1"), { type: "text", text: "  " }];
+  assert.equal(toolActivity(parts, label).answered, false);
+  parts.push({ type: "text", text: "Answer" }, result("updatePlan", "plan", {}));
+  assert.equal(toolActivity(parts, label).answered, true);
+  parts.push(result("generateImage", "image", {}));
+  assert.equal(toolActivity(parts, label, { imagePreview: true }).answered, true);
+  assert.equal(toolActivity(parts, label).answered, false);
+  parts.push({ type: "dynamic-tool", toolName: "extension", toolCallId: "ext", input: {}, state: "input-available" });
+  const later = toolActivity(parts, label, { imagePreview: true });
+  assert.equal(later.answered, false);
+  assert.deepEqual(later.lines.map(line => line.id), ["ext"]);
 });
 
 test("preparation does not expose partial paths or commands, and dedicated cards own their progress", () => {

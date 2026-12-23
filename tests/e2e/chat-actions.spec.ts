@@ -1129,34 +1129,74 @@ for (const { reduced, interrupted } of [
     ...batch(0)]);
   await expect(activity.locator("p")).toHaveCount(1);
   await expect(activity).toContainText("已创建 1 个目录");
-  if (!reduced) await expect(row.locator(".message-reasoning + .tool-activity")).toBeVisible();
+  if (!reduced) {
+    await expect(row.locator(".message-reasoning + .tool-activity")).toBeVisible();
+    const summary = row.locator(".message-reasoning-summary");
+    await summary.click();
+    await expect(row.locator(".message-reasoning")).not.toHaveAttribute("open", "");
+    await expect(activity).toBeVisible();
+    if (!interrupted) {
+      await summary.click();
+      await expect(row.locator(".message-reasoning[data-folding]")).toHaveCount(0);
+    }
+  }
   await emit([...Array.from({ length: 23 }, (_, i) => batch(i + 1)).flat(),
     { type: "tool-input-available", toolName: "searchProjectFiles", toolCallId: "search", input: {} },
     { type: "tool-output-available", toolCallId: "search", output: {} },
     { type: "tool-input-available", toolName: "readProjectFile", toolCallId: "read", input: { path: "private/README.md" } }]);
   await expect(activity.locator("p")).toHaveCount(3);
   await expect(activity).toContainText("已创建 24 个目录");
-  await expect(activity.locator(".thinking-live")).toHaveText(/README.md/);
+  await expect(activity.locator("[data-active]")).toHaveText(/README.md/);
+  const active = activity.locator("[data-active]");
+  await expect(active.locator("span")).toHaveCSS("animation-name", reduced ? "none" : "thinking-light");
+  expect(await active.evaluate(node => getComputedStyle(node, "::before").animationName)).toBe(reduced ? "none" : "tool-pulse");
+  await expect(activity.locator("p:not([data-active]) span").first()).toHaveCSS("animation-name", "none");
+  await expect(activity).toContainText("23/");
+  await expect(activity).not.toContainText("✓");
   await expect(row).not.toContainText(/已执行|private/);
+  await row.evaluate(node => {
+    const observer = new MutationObserver(() => {
+      const tools = node.querySelector(".tool-activity[data-closing]");
+      if (!tools) return;
+      node.setAttribute("data-exit-state", getComputedStyle(tools).animationPlayState);
+      observer.disconnect();
+    });
+    observer.observe(node, { subtree: true, attributes: true, attributeFilter: ["data-closing"] });
+  });
   await emit([{ type: "tool-output-available", toolCallId: "read", output: {} }, { type: "finish-step" }, { type: "start-step" },
     { type: "text-start", id: "first" }, { type: "text-delta", id: "first", delta: "First paragraph.\n\n" }, { type: "text-end", id: "first" }]);
   await expect(row.locator(".markdown-message")).toContainText("First paragraph.");
-  await expect(activity.locator(".thinking-live")).toHaveCount(0);
-  await expect(activity).toBeVisible();
+  if (!reduced) await expect(row).toHaveAttribute("data-exit-state", interrupted ? "running" : "paused");
+  await expect(activity).toHaveCount(0);
   for (const [data, label] of [
     [{ state: "queued", ahead: 0 }, "排队中，马上开始"],
     [{ state: "retrying", attempt: 1, seconds: 30 }, "服务繁忙"],
   ] as const) {
     await emit([{ type: "data-turn-status", transient: true, data }]);
     await expect(row.locator("article > .reply-pending")).toContainText(label);
-    await expect(activity.locator(".thinking-live")).toHaveCount(0);
+    await expect(activity).toHaveCount(0);
   }
   await emit([{ type: "data-turn-status", transient: true, data: { state: "running" } }]);
   await expect(row.locator("article > .reply-pending")).toHaveCount(0);
   const body = await row.locator(".markdown-message").elementHandle();
-  await emit([...batch(25), { type: "finish-step" }, { type: "start-step" },
+  await emit(batch(25));
+  await expect(activity).toContainText("25/");
+  await expect(activity.locator("p")).toHaveCount(1);
+  const read = (name: string) => [
+    { type: "tool-input-available", toolName: "readProjectFile", toolCallId: name, input: { path: "private/" + name } },
+    { type: "tool-output-available", toolCallId: name, output: {} },
+  ];
+  await emit(["a.md", "b.md", "c.md", "d.md"].flatMap(read));
+  await expect(activity.locator("p")).toHaveCount(5);
+  const retained = await activity.locator("p").nth(1).elementHandle();
+  await emit(read("e.md"));
+  await expect(activity.locator("p")).toHaveText([/a\.md/, /b\.md/, /c\.md/, /d\.md/, /e\.md/]);
+  expect(await retained.evaluate(node => node.isConnected)).toBe(true);
+  await emit([{ type: "finish-step" }, { type: "start-step" },
     { type: "text-start", id: "final" }, { type: "text-delta", id: "final", delta: "More detail.\n\n".repeat(70) }]);
   await expect(row.locator(".markdown-message")).toContainText("More detail.");
+  await expect(activity).toHaveCount(0);
+  await emit([{ type: "text-end", id: "final" }, ...batch(26)]);
   await expect(activity).toBeVisible();
   const panel = page.getByTestId("message-list");
   await expect.poll(() => panel.evaluate(node => node.scrollHeight - node.scrollTop - node.clientHeight)).toBeLessThanOrEqual(2);
@@ -1169,10 +1209,11 @@ for (const { reduced, interrupted } of [
   const middle = paragraphs.nth(index);
   await expect(middle).toBeInViewport();
   const reading = await middle.evaluate(node => node.getBoundingClientRect().top);
-  await emit([{ type: "text-delta", id: "final", delta: "Final paragraph." }, { type: "text-end", id: "final" }]);
+  expect(await activity.evaluate(node => node.getBoundingClientRect().bottom)).toBeLessThan(await panel.evaluate(node => node.getBoundingClientRect().top));
+  await emit([{ type: "finish-step" }, { type: "start-step" }, { type: "text-start", id: "tail" },
+    { type: "text-delta", id: "tail", delta: "Final paragraph." }, { type: "text-end", id: "tail" }]);
   await expect(row.locator(".markdown-message")).toContainText("Final paragraph.");
   await expect(page.getByRole("button", { name: "回到最新", exact: true })).toBeVisible();
-  expect(await activity.evaluate(node => node.getBoundingClientRect().bottom)).toBeLessThan(await panel.evaluate(node => node.getBoundingClientRect().top));
   await emit([{ type: "finish-step" }, interrupted ? { type: "abort" } : { type: "finish", finishReason: "stop" }], true);
   await expect(activity).toHaveCount(0);
   expect(Math.abs(await middle.evaluate(node => node.getBoundingClientRect().top) - reading)).toBeLessThanOrEqual(2);

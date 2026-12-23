@@ -103,7 +103,9 @@ export function MessageThinking({ thinking, live, reasoning, answering, toolName
     const node = disclosure.current;
     if (!node) return;
     // A reply already in view opens where it stands; only a change after that moves.
-    if (placed.current) moveDisclosure(node, open); else node.open = open;
+    const targetOpen = node.dataset.folding ? node.dataset.folding === "opening" : node.open;
+    if (!placed.current) node.open = open;
+    else if (targetOpen !== open) moveDisclosure(node, open);
     placed.current = true;
   }, [open, moveDisclosure]);
   // Keeps the newest reasoning in view, unless the reader scrolled back through it.
@@ -140,6 +142,45 @@ export function MessageThinking({ thinking, live, reasoning, answering, toolName
   </details>;
 }
 
+/** A batch can continue within one fade. Coalesce its short gaps so the
+ * label and dot don't alternate between running and done on every write. */
+function ActivityRow({ line, index, tail, paused }: {
+  line: ToolActivityLine; index: number; tail: boolean; paused: boolean;
+}) {
+  const running = !paused && line.active;
+  const [lastAction, setLastAction] = useState<string | null>(null);
+  const settling = !running && !paused && tail && line.batchDone && lastAction !== null;
+  if (running && lastAction !== line.text) setLastAction(line.text);
+  if (!running && !settling && lastAction !== null) setLastAction(null);
+  useEffect(() => {
+    if (!settling) return;
+    const timer = window.setTimeout(() => setLastAction(null), tokenMs("--dur-fast"));
+    return () => window.clearTimeout(timer);
+  }, [settling]);
+  return <p style={{ "--index": index } as React.CSSProperties}
+    data-active={running || settling || undefined} data-tone={line.tone}>
+    <span>{settling ? lastAction : line.text}</span>
+  </p>;
+}
+
+/** Keep just the displaced top line while its neighbours move up. */
+function ActivityRows({ lines, paused }: { lines: ToolActivityLine[]; paused: boolean }) {
+  const [head, setHead] = useState({ first: lines[0], next: lines[1]?.id });
+  const [leaving, setLeaving] = useState<ToolActivityLine | null>(null);
+  if (head.first.id !== lines[0].id || head.first.text !== lines[0].text || head.next !== lines[1]?.id) {
+    setHead({ first: lines[0], next: lines[1]?.id });
+    if (head.first.id !== lines[0].id) setLeaving(head.next === lines[0].id ? head.first : null);
+  }
+  return <div style={{ "--rows": lines.length } as React.CSSProperties}>
+    {leaving && !lines.some(line => line.id === leaving.id) ?
+      <div key={leaving.id} className="tool-departing" aria-hidden="true" onAnimationEnd={() => setLeaving(null)}>
+        <span>{leaving.text}</span>
+      </div> : null}
+    {lines.map((line, index) =>
+      <ActivityRow key={line.id} line={line} index={index} tail={index === lines.length - 1} paused={paused} />)}
+  </div>;
+}
+
 /** Only a row that was live can leave with motion. The final Markdown
  * commits alongside the exit state and stays mounted throughout the fold. */
 export function ToolRunning({ lines, live, interrupted, paused }: {
@@ -149,6 +190,8 @@ export function ToolRunning({ lines, live, interrupted, paused }: {
   const [shown, setShown] = useState(live);
   if (live && !shown) setShown(true);
   const closing = !live && shown;
+  // Interrupting an exit must not reset its height or start a second anchor.
+  const finishAnchor = useRef<(() => void) | null>(null);
   useLayoutEffect(() => {
     if (!closing || !node.current) return;
     const activity = node.current;
@@ -166,28 +209,27 @@ export function ToolRunning({ lines, live, interrupted, paused }: {
       panel.scrollTop = top;
       remainder = top - panel.scrollTop;
     };
-    const anchor = panel && bounds.bottom <= panel.getBoundingClientRect().top && panel.scrollHeight - panel.scrollTop - panel.clientHeight > 2
-      ? new ResizeObserver(() => compensate(activity.getBoundingClientRect().height)) : null;
-    anchor?.observe(activity);
-    const animations = interrupted ? [] : activity.getAnimations();
+    if (!panel || bounds.bottom > panel.getBoundingClientRect().top || panel.scrollHeight - panel.scrollTop - panel.clientHeight <= 2) return;
+    const anchor = new ResizeObserver(() => compensate(activity.getBoundingClientRect().height));
+    anchor.observe(activity);
+    finishAnchor.current = () => { anchor.disconnect(); compensate(0); };
+    return () => { anchor.disconnect(); finishAnchor.current = null; };
+  }, [closing]);
+  useLayoutEffect(() => {
+    if (!closing || !node.current) return;
+    const animations = interrupted ? [] : node.current.getAnimations();
     let current = true;
     void Promise.allSettled(animations.map(animation => animation.finished)).then(() => {
       if (!current) return;
-      anchor?.disconnect();
-      if (anchor) compensate(0);
+      finishAnchor.current?.();
       setShown(false);
     });
-    return () => { current = false; anchor?.disconnect(); };
+    return () => { current = false; };
   }, [closing, interrupted]);
   if (!live && !closing) return null;
-  return <div ref={node} className="tool-activity" data-closing={(closing && !interrupted) || undefined} data-chat-copy-ignore
+  return <div ref={node} className="tool-activity" data-closing={closing || undefined} data-chat-copy-ignore
     aria-hidden={closing || undefined} aria-live="polite" aria-relevant="additions text">
-    <div>{lines.map(line => {
-      const active = live && !paused && line.active;
-      return <p key={line.id} className={active ? "reply-pending" : "message-reasoning-step"}>
-        <span className={active ? "thinking-live" : undefined}>{line.text}</span>
-      </p>;
-    })}</div>
+    <ActivityRows lines={lines} paused={!live || paused} />
   </div>;
 }
 

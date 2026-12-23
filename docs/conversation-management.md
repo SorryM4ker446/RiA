@@ -119,7 +119,7 @@ The service keeps running answers only while it runs: an answer still being writ
 
 ## Tool activity and results
 
-While RiA works, up to three lines below the reasoning show recent tool activity. Consecutive operations can share a line. Only the current action moves, and the lines stay visible while the answer streams. They fold away when the reply finishes normally. Copying the answer excludes these lines.
+While RiA works, up to five lines show recent tool activity. A pulsing dot marks the current action. File and directory operations can show names, and consecutive batches can share a line. Closing the reasoning by hand leaves activity visible. When answer text starts, the reasoning folds first, then the activity fades away. Later tool calls can show activity again. Copying the answer excludes these lines.
 
 Open **Execution records** above the composer to inspect individual operations. For file batches, each path has its own outcome. New records also identify writes, removals and directory operations. Older records show the information available when the operation ran. A partial batch keeps a short warning beside the answer. Check the affected paths before repeating an uncertain change.
 
