@@ -129,8 +129,7 @@ export function waitForUnstartedTurnRelease(chatId: string, signal?: AbortSignal
 
 /** Cover parsing before holdTurn registers the request. The header is a
  * rendezvous hint only. The validated body still determines the write. */
-export function trackIncomingSubmission(key: string | null) {
-  if (!key || !/^[\w-]{1,200}\.[\w-]{1,200}$/.test(key)) return;
+function trackIncoming(key: string) {
   const incoming: NonNullable<Registry["incoming"]> = registry.incoming ??= new Map();
   const entry = incoming.get(key) ?? { count: 0, readers: new Set<() => void>() };
   entry.count++;
@@ -140,6 +139,25 @@ export function trackIncomingSubmission(key: string | null) {
     incoming.delete(key);
     entry.readers.forEach(end => end());
   };
+}
+
+export function trackIncomingSubmission(key: string | null) {
+  if (!key || !/^[\w-]{1,200}\.[\w-]{1,200}$/.test(key)) return;
+  return trackIncoming(key);
+}
+
+export function trackIncomingTurn(id: string | null) {
+  if (!id || !/^[a-f0-9-]{36}$/.test(id)) return;
+  return trackIncoming(`turn/${id}`);
+}
+
+/** The reader may disconnect before history replacement commits. Wait only
+ * for the request it read, including the interval before turn reservation. */
+export async function waitForTurnSettlement(chatId: string, turnId: string, signal: AbortSignal) {
+  const incoming = registry.incoming?.get(`turn/${turnId}`);
+  if (incoming) await waitForSignal(incoming.readers, signal);
+  const turn = registry.turns.get(chatId);
+  if (turn?.id === turnId && !turn.done) await waitForSignal(turn.finished, signal);
 }
 
 /** A lookup racing preflight must not report a missing user row before the

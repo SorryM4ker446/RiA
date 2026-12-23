@@ -23,6 +23,7 @@ test("chat transport bounds loaded history while retaining the active turn and r
   assert.equal(sent.messages.at(-1).id, "message-124");
   assert.equal(sent.messageId, "message-124");
   assert.equal(sent.trigger, "regenerate-message");
+  assert.equal(sent.storedHistory, true);
   assert.equal(sent.chatId, "chat");
   assert.equal(sent.manualToolsOnly, undefined);
   // The transport names the model by provider as well as id; a bare id is not

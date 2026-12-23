@@ -115,6 +115,7 @@ export const chatRequestSchema = z.strictObject({
   // Accepted for older clients; tool availability no longer depends on this flag.
   manualToolsOnly: z.boolean().optional(),
   chatOnly: z.boolean().optional(),
+  storedHistory: z.boolean().optional(),
   trigger: z.enum(["submit-message", "regenerate-message"]).optional(),
   messages: z.array(messageSchema).min(1).max(1000),
 }).superRefine((body, ctx) => {

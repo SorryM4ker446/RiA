@@ -18,6 +18,7 @@ import { createLocalFileImages } from "@/lib/project-files/content";
 import { prepareStepImages } from "@/lib/chat/step-images";
 import { conversationWorkspace, requireConversationWorkspace } from "@/lib/local-files/workspace";
 import { readProjectInstructions } from "@/lib/local-files/project-instructions";
+import type { ReviewHistory } from "@/lib/approvals/auto-review";
 
 /*
  * Task sub-agents: a piece of work the model hands off with the runSubagent tool.
@@ -61,6 +62,7 @@ function instructions(now: Date, continuation: boolean) {
 export async function runTaskAgent(params: {
   task: string; chatId?: string | null; runId?: string | null; modelRef: ModelRef; toolIds?: string[]; documentCollections?: string[];
   signal?: AbortSignal; parentToolCallId: string; userText: readonly string[];
+  reviewHistory?: ReviewHistory;
   /** The turn runs with nobody watching (a scheduled task); a turn someone can stop is not. */
   unattended?: boolean; compactionAllowance?: CompactionAllowance;
   /** Told the id of each tool as the sub-agent starts it, so its card can say what it is doing. */
@@ -77,6 +79,7 @@ export async function runTaskAgent(params: {
   const budget = contextBudget(model, preferences.contextLimits[modelRefKey(params.modelRef)]);
   const offered = await createChatToolSet({ budget, modelRef: params.modelRef, chatId: params.chatId, runId: params.runId, toolIds: params.toolIds, usesMemory: false,
     documentCollections: params.documentCollections, unattended: params.unattended ?? false, localFileImages,
+    reviewHistory: params.reviewHistory, reviewUserText: params.userText,
     subagent: { parentToolCallId: params.parentToolCallId, userText: params.userText } });
   // A call the rule would ask about is answered "not run" instead of waiting for an approval nobody can give.
   const tools: ToolSet = Object.fromEntries(Object.entries(offered).map(([id, tool]) => {

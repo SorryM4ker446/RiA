@@ -4,7 +4,7 @@ import { readChatSubmission, resolveChatRequest } from "@/lib/chat/request";
 import { answerChatRequest } from "@/lib/chat/turn";
 import { savedSubmission } from "@/lib/chat/persistence";
 import { nameConversation } from "@/lib/chat/conversation-title";
-import { holdTurn, isTurnLive, replaySubmissionReceipt, trackIncomingSubmission } from "@/lib/chat/live-turns";
+import { holdTurn, isTurnLive, replaySubmissionReceipt, trackIncomingSubmission, trackIncomingTurn } from "@/lib/chat/live-turns";
 import type { ModelRef } from "@/lib/models/preferences-schema";
 import { markTurnAnswered } from "@/lib/conversations/mutations";
 import { createApiErrorResponse, normalizeApiError } from "@/lib/server/api-error";
@@ -19,6 +19,8 @@ import { NextRequest } from "next/server";
  */
 async function POSTHandler(req: NextRequest) {
   let finishParsing = trackIncomingSubmission(req.headers.get("x-ria-submission"));
+  const requestTurnId = req.headers.get("x-ria-turn-id");
+  let finishTurnParsing = trackIncomingTurn(requestTurnId);
   try {
     await requireLocalWorkspace(req);
     enforceRateLimit("chat");
@@ -38,7 +40,6 @@ async function POSTHandler(req: NextRequest) {
     // started, the request ending no longer ends it.
     if (req.signal.aborted) return new Response(null, { status: 204 });
     const namesConversation = submission.latestUserMessage?.text.trim() && !submission.latestUserMessage.notice && !submission.isApprovalResume && submission.body.trigger !== "regenerate-message";
-    const requestTurnId = req.headers.get("x-ria-turn-id");
     let modelRef: ModelRef | undefined;
     const response = holdTurn(chatId, async signal => {
       const receipt = await replay();
@@ -59,12 +60,15 @@ async function POSTHandler(req: NextRequest) {
     });
     finishParsing?.();
     finishParsing = undefined;
+    finishTurnParsing?.();
+    finishTurnParsing = undefined;
     return await response;
   } catch (error) {
     console.error("/api/chat error", normalizeApiError(error).code);
     return createApiErrorResponse(error, "Failed to generate chat response");
   } finally {
     finishParsing?.();
+    finishTurnParsing?.();
   }
 }
 

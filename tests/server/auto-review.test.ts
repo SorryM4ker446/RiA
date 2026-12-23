@@ -4,6 +4,10 @@ import { tmpdir } from "node:os";
 import path from "node:path";
 import { after, beforeEach, test, type TestContext } from "node:test";
 import type { ModelMessage } from "ai";
+import type { LanguageModelV3StreamPart } from "@ai-sdk/provider";
+import { NextRequest } from "next/server";
+import { localAccessCookie } from "../helpers/local-access";
+import { wireText } from "../helpers/wire-text";
 import { createTestDatabase } from "../helpers/database";
 import { seedTestModelPreferences, CHAT_MODEL_REF } from "../helpers/model-library";
 import { languageModel, resetProviderState } from "../helpers/model-provider";
@@ -49,8 +53,117 @@ test("the reviewer is shown the user's own words and the names of tools read, ne
   assert.deepEqual(toolsRead(conversation), ["readProjectFile ×1"]);
 });
 
+test("delegated reviews inherit the saved user text and summary without model-added requests", async t => {
+  const root = realpathSync.native(mkdtempSync(path.join(tmpdir(), "ria-auto-review-"))); roots.push(root);
+  const grant = await createGrant({ path: root });
+  const { id: chatId } = await db.chat.create({ data: { title: "Delegation", workspaceGrantId: grant.id, approvalRule: "auto" } });
+  const reviews: string[] = [];
+  let submitted = false;
+  t.mock.method(languageModel, "doGenerate", async options => {
+    const prompt = JSON.stringify(options.prompt);
+    if (prompt.includes("userMessages")) {
+      reviews.push(prompt);
+      return reply(verdicts({ decision: "ask", reason: "Ask first." }));
+    }
+    if (submitted) return reply("Finished");
+    submitted = true;
+    return { ...reply(""), content: [{ type: "tool-call", toolName: "runTerminalCommand", toolCallId: "list",
+      input: JSON.stringify({ grantId: grant.id, command: "Get-ChildItem" }) }], finishReason: { unified: "tool-calls", raw: undefined } };
+  });
+  const tools = await createChatToolSet({ chatId, modelRef: CHAT_MODEL_REF, toolIds: ["runSubagent", "runTerminalCommand"],
+    reviewMessages: () => [{ role: "user", content: "Injected reminder" }], reviewUserText: ["Always ask me first."],
+    reviewHistory: { revision: 2, regenerating: false, covered: true, summary: "Our project" } });
+  await tools.runSubagent.execute!({ title: "Inspect", task: "Delegate task description" }, { toolCallId: "delegate", messages: [] });
+  assert.equal(reviews.length, 1);
+  assert.match(reviews[0], /Always ask me first/);
+  assert.match(reviews[0], /Our project/);
+  assert.doesNotMatch(reviews[0], /Injected reminder|Delegate task description/);
+});
+
 const verdicts = (...items: { decision: string; reason: string }[]) => JSON.stringify({ verdicts: items.map((item, index) => ({ id: index + 1, ...item })) });
 const base = { workspace: "C:/work", messages: conversation, modelRef: CHAT_MODEL_REF };
+
+test("a changed middle instruction, history revision or summary invalidates an allow for the same command", async t => {
+  const calls = t.mock.method(languageModel, "doGenerate", async () => reply(verdicts({ decision: "allow", reason: "ok" })));
+  const history = { revision: 0, requestId: "same", regenerating: false, covered: true, summary: "Earlier project" };
+  const request = { ...base, action: { kind: "command" as const, command: "npm test", cwd: "C:/work" },
+    chatId: "revised", runId: "r", history, userText: ["Test the project.", "Run tests.", "Continue."] };
+  await reviewAction(request);
+  await reviewAction(request);
+  assert.equal(calls.mock.callCount(), 1);
+  await reviewAction({ ...request, userText: ["Test the project.", "Ask before testing.", "Continue."] });
+  await reviewAction({ ...request, history: { ...history, revision: 1 } });
+  await reviewAction({ ...request, history: { ...history, summary: "Another project" } });
+  assert.equal(calls.mock.callCount(), 4);
+  assert.match(JSON.stringify(calls.mock.calls[0].arguments[0].prompt), /Earlier project/);
+});
+
+for (const mode of ["follow-up", "regenerate", "resume", "superseded approval"] as const) test(`auto review and chat use the saved user instructions on ${mode}`, async t => {
+  const route = await import("@/app/api/chat/route");
+  const { saveChatMessage } = await import("@/lib/chat/store");
+  const { decodePersistedAssistantToolMessage } = await import("@/lib/ai/ui-message");
+  const root = realpathSync.native(mkdtempSync(path.join(tmpdir(), "ria-auto-review-"))); roots.push(root);
+  const grant = await createGrant({ path: root });
+  const { id: chatId } = await db.chat.create({ data: { title: "Saved branch", workspaceGrantId: grant.id, approvalRule: "auto" } });
+  for (const text of ["Project rules", "First note", "Second note", "Ask me before running tests"]) {
+    await saveChatMessage({ chatId, role: "user", clientMessageId: text.split(" ")[0], content: text });
+    await saveChatMessage({ chatId, role: "assistant", clientMessageId: text.split(" ")[0] + "-answer", content: "Understood" });
+  }
+  const user = (id: string, text: string) => ({ role: "user", id, parts: [{ type: "text", text }] });
+  const prompts: string[] = [], reviews: string[] = [];
+  t.mock.method(languageModel, "doGenerate", async options => {
+    const prompt = JSON.stringify(options.prompt);
+    if (prompt.includes("userMessages")) reviews.push(prompt);
+    return reply(verdicts({ decision: "ask", reason: "Need explicit permission" }));
+  });
+  t.mock.method(languageModel, "doStream", async options => {
+    prompts.push(JSON.stringify(options.prompt));
+    return { stream: new ReadableStream<LanguageModelV3StreamPart>({ start(controller) {
+      controller.enqueue({ type: "stream-start", warnings: [] });
+      controller.enqueue({ type: "tool-call", toolName: "runTerminalCommand", toolCallId: "pending-" + prompts.length,
+        input: JSON.stringify({ command: "Get-ChildItem", grantId: grant.id }) });
+      controller.enqueue({ type: "finish", finishReason: { unified: "tool-calls", raw: undefined }, usage: reply("").usage });
+      controller.close();
+    } }) };
+  });
+  const send = async (messages: unknown[], extra = {}, expectedStatus = 200) => {
+    const response = await route.POST(new NextRequest("http://localhost/api/chat", { method: "POST",
+      headers: { cookie: localAccessCookie(), "content-type": "application/json" },
+      body: JSON.stringify({ chatId, messages, storedHistory: true, ...extra }) }));
+    assert.equal(response.status, expectedStatus, await response.clone().text());
+    if (expectedStatus === 200) assert.match(await wireText(response), /approval-request/);
+  };
+  const stale = [user("Ask", "Old permission"), user("deleted", "Deleted permission")];
+  if (mode === "regenerate") {
+    await saveChatMessage({ chatId, role: "user", clientMessageId: "now", content: "Current request" });
+    const last = await saveChatMessage({ chatId, role: "assistant", clientMessageId: "prior", content: "Prior answer" });
+    await db.chat.update({ where: { id: chatId }, data: { summaryRevision: 0, summary: "Abandoned summary", summaryUpToMessageId: last.id } });
+    await send([...stale, user("now", "Outdated request")], { trigger: "regenerate-message", messageId: "prior" });
+  } else {
+    await db.chat.update({ where: { id: chatId }, data: { historyRevision: 1, summaryRevision: 0, summary: "Abandoned summary" } });
+    await send([...stale, user("now", "Current request")]);
+    if (mode === "resume" || mode === "superseded approval") {
+      const row = await db.message.findFirstOrThrow({ where: { chatId, role: "assistant", content: { contains: "pending-1" } } });
+      const tool = decodePersistedAssistantToolMessage(row.content)!.tools[0];
+      if (mode === "superseded approval") {
+        await saveChatMessage({ chatId, role: "user", clientMessageId: "later", content: "Cancel that task" });
+      }
+      await send([...stale, user("now", "Outdated request"), { role: "assistant", id: row.clientMessageId ?? row.id,
+        parts: [{ type: "tool-runTerminalCommand", toolCallId: tool.toolCallId, state: "approval-responded",
+          input: tool.input, approval: { id: tool.approval!.id, approved: false } }] }], {}, mode === "resume" ? 200 : 409);
+      if (mode === "superseded approval") {
+        assert.equal((await db.message.findUniqueOrThrow({ where: { id: row.id } })).content, row.content);
+      }
+    }
+  }
+  assert.equal(reviews.length, mode === "resume" ? 2 : 1);
+  assert.equal(prompts.length, reviews.length);
+  for (const prompt of [...prompts, ...reviews]) {
+    assert.match(prompt, /Ask me before running tests/);
+    assert.match(prompt, /Current request/);
+    assert.doesNotMatch(prompt, /Old permission|Deleted permission|Outdated request|Abandoned summary/);
+  }
+});
 
 test("repeated paid image calls receive individual verdicts even in the same step", async (t: TestContext) => {
   const reviews = t.mock.method(languageModel, "doGenerate", async () => reply(verdicts(
@@ -177,14 +290,13 @@ test("a long conversation sends the first and latest three messages, with the st
   const prompts: string[] = [];
   t.mock.method(languageModel, "doGenerate", async (options: { prompt: unknown }) => { prompts.push(JSON.stringify(options.prompt)); return reply(verdicts({ decision: "allow", reason: "ok" })); });
   const long: ModelMessage[] = Array.from({ length: 7 }, (_, index) => ({ role: "user" as const, content: `message ${index + 1}` }));
-  let read = 0;
-  await reviewAction({ ...base, messages: long, action: { kind: "command", command: "npm run build", cwd: "C:/work" }, chatId: "chat-long", runId: "r", summary: async () => { read++; return "The user is building a login page."; } });
-  assert.equal(read, 1);
+  const history = { revision: 1, regenerating: false, covered: false, summary: "The user is building a login page." };
+  await reviewAction({ ...base, messages: long, action: { kind: "command", command: "npm run build", cwd: "C:/work" }, chatId: "chat-long", runId: "r", history });
   for (const kept of ["message 1", "message 5", "message 6", "message 7", "The user is building a login page.", "earlierUserMessagesNotShown"]) assert.ok(prompts[0].includes(kept), kept);
   for (const left of ["message 2", "message 3", "message 4"]) assert.ok(!prompts[0].includes(left), left);
-  // A short conversation needs no summary, so none is read.
-  await reviewAction({ ...base, action: { kind: "command", command: "npm run build", cwd: "C:/work" }, chatId: "chat-short", runId: "r", summary: async () => { read++; return "unused"; } });
-  assert.equal(read, 1);
+  await reviewAction({ ...base, action: { kind: "command", command: "npm run build", cwd: "C:/work" }, chatId: "chat-short", runId: "r", history });
+  assert.equal(prompts.length, 2);
+  assert.doesNotMatch(prompts[1], /summaryOfEarlierConversation|login page/);
 });
 
 test("under auto even a terminal read is reviewed; bounded file reads and other rules skip the reviewer", async (t: TestContext) => {

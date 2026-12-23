@@ -6,6 +6,7 @@ import { ApiError, createApiErrorResponse, normalizeApiError } from "@/lib/serve
 import { getChat, listChatMessagePage, saveChatMessage } from "@/lib/chat/store";
 import { readJsonBody } from "@/lib/server/request-body";
 import { readPageOptions } from "@/lib/server/pagination";
+import { waitForTurnSettlement } from "@/lib/chat/live-turns";
 
 import { t } from "@/lib/locale";
 const createMessageSchema = z.strictObject({
@@ -23,12 +24,18 @@ async function GETHandler(req: NextRequest, context: Params) {
   try {
     await requireLocalWorkspace(req);const { id: chatId } = await context.params;
 
-    const page = await listChatMessagePage(chatId, readPageOptions(req.nextUrl.searchParams, `messages:${chatId}`, 50));
+    const options = readPageOptions(req.nextUrl.searchParams, `messages:${chatId}`, 50);
+    const turnId = req.headers.get("x-ria-wait-turn-id");
+    if (turnId !== null) {
+      const id = z.string().regex(/^[a-f0-9-]{36}$/).parse(turnId);
+      await waitForTurnSettlement(chatId, id, req.signal);
+    }
+    const page = await listChatMessagePage(chatId, options);
     if (!page) {
       throw new ApiError({ code: "NOT_FOUND", message: t("server.conversation.notFound") });
     }
 
-    return Response.json(page);
+    return Response.json(page, { headers: { "Cache-Control": "no-store" } });
   } catch (error) {
     console.error("/api/conversations/[id]/messages GET error", normalizeApiError(error).code);
     return createApiErrorResponse(error, "Failed to fetch messages");

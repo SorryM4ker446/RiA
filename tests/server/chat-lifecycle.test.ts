@@ -61,6 +61,25 @@ function request(body, signal = undefined) {
   return new NextRequest("http://localhost/api/chat", { method: "POST", headers: { cookie, "content-type": "application/json" }, body: JSON.stringify({ manualToolsOnly: true, ...body }), signal });
 }
 
+for (const change of ["append", "rewrite"] as const) test(`a stored approval is not consumed after a concurrent history ${change} during preflight`, async () => {
+  const { answerChatRequest } = await import("@/lib/chat/turn");
+  const { id: chatId } = await db.chat.create({ data: { title: "Pending decision" } });
+  const user = ui("question", "user", "Plan my work");
+  await saveChatMessage({ chatId, role: "user", clientMessageId: user.id, content: user.parts[0].text });
+  const call = { toolCallId: "plan", input: { title: "Next task", prompt: "Plan my work", cron: "0 9 * * *", timeZone: "UTC" }, approval: { id: "confirm" } };
+  const pending = await saveChatMessage({ chatId, role: "assistant", clientMessageId: "reply",
+    content: encodePersistedAssistantToolMessage({ type: "assistant-tool-message", text: "", tools: [
+      { ...call, toolName: "createTask", state: "approval-requested" },
+    ] }) });
+  const decision = { id: "reply", role: "assistant", parts: [{ ...call, type: "tool-createTask",
+    state: "approval-responded", approval: { id: call.approval.id, approved: false } }] };
+  const input = await readChatRequest(request({ chatId, storedHistory: true, messages: [user, decision] }));
+  await saveChatMessage({ chatId, role: "user", content: "Change the plan",
+    clientMessageId: change === "append" ? "later" : user.id, updateExisting: change === "rewrite" });
+  await assert.rejects(answerChatRequest(input, new AbortController().signal), { code: "CONFLICT" });
+  assert.equal((await db.message.findUniqueOrThrow({ where: { id: pending.id } })).content, pending.content);
+});
+
 for (const status of [402, 429]) test(`a first-step ${status} keeps the submitted message and failed run without an empty assistant`, async t => {
   const failure = t.mock.method(languageModel, "doStream", async () => ({
     stream: new ReadableStream<LanguageModelV3StreamPart>({ start(controller) {
@@ -115,6 +134,89 @@ test("replaying a completed submission does not open another turn or generate an
     assert.equal(await db.message.count({ where: { chatId, role: "user" } }), 1);
     assert.equal(await db.message.count({ where: { chatId, role: "assistant" } }), 1);
   } finally { unsubscribe(); }
+});
+
+test("an app follow-up uses saved history even if another window still shows a replaced answer", async t => {
+  const { id: chatId } = await db.chat.create({ data: { title: "Saved history" } });
+  await saveChatMessage({ chatId, role: "user", clientMessageId: "earlier", content: "Saved earlier question" });
+  await saveChatMessage({ chatId, role: "assistant", clientMessageId: "committed", content: "Committed replacement answer" });
+  const received = t.mock.method(languageModel, "doStream");
+  const response = await chat.POST(request({ chatId, storedHistory: true, messages: [
+    ui("earlier", "user", "Stale edited question"), ui("abandoned", "assistant", "Abandoned original answer"),
+    ui("follow-up", "user", "Next question"),
+  ] }));
+  assert.match(await wireText(response), /Generated answer/);
+  const prompt = JSON.stringify(received.mock.calls[0].arguments[0].prompt);
+  assert.match(prompt, /Saved earlier question/);
+  assert.match(prompt, /Committed replacement answer/);
+  assert.match(prompt, /Next question/);
+  assert.doesNotMatch(prompt, /Abandoned original answer|Stale edited question/);
+});
+
+test("an app regeneration rejects a deleted question or a replaced reply without recreating either", async t => {
+  const { id: chatId } = await db.chat.create({ data: { title: "Saved branch" } });
+  await saveChatMessage({ chatId, role: "user", clientMessageId: "saved-question", content: "Saved question" });
+  await saveChatMessage({ chatId, role: "assistant", clientMessageId: "saved-answer", content: "Saved answer" });
+  const received = t.mock.method(languageModel, "doStream");
+  const missing = await chat.POST(request({ chatId, storedHistory: true, trigger: "regenerate-message", messageId: "deleted-answer", messages: [ui("deleted-question", "user", "Deleted question")] }));
+  assert.equal(missing.status, 404);
+  const replaced = await chat.POST(request({ chatId, storedHistory: true, trigger: "regenerate-message", messageId: "replaced-answer", messages: [ui("saved-question", "user", "Saved question")] }));
+  assert.equal(replaced.status, 409);
+  assert.equal(received.mock.callCount(), 0);
+  assert.deepEqual((await db.message.findMany({ where: { chatId }, orderBy: [{ createdAt: "asc" }, { id: "asc" }] })).map(message => message.clientMessageId), ["saved-question", "saved-answer"]);
+});
+
+test("an app regeneration reconstructs the saved prefix and skips summaries of the provisional suffix", async t => {
+  const { id: chatId } = await db.chat.create({ data: { title: "Replaced branch" } });
+  await saveChatMessage({ chatId, role: "user", clientMessageId: "earlier-user", content: "Canonical earlier question" });
+  await saveChatMessage({ chatId, role: "assistant", clientMessageId: "earlier-answer", content: "Canonical earlier answer" });
+  await saveChatMessage({ chatId, role: "user", clientMessageId: "saved-user", content: "Canonical request" });
+  const priorContext = JSON.stringify(["Original request context"]);
+  await db.message.updateMany({ where: { chatId, clientMessageId: "saved-user" }, data: { requestContext: priorContext } });
+  const reply = await saveChatMessage({ chatId, role: "assistant", clientMessageId: "saved-answer", content: "Prior saved response" });
+  await db.chat.update({ where: { id: chatId }, data: { summary: "Discarded branch summary", summaryUpToMessageId: reply.id, summaryRevision: 0 } });
+  const received = t.mock.method(languageModel, "doStream");
+  const response = await chat.POST(request({ chatId, storedHistory: true, trigger: "regenerate-message", messageId: "saved-answer", messages: [
+    ui("earlier-user", "user", "Stale earlier question"), ui("discarded-answer", "assistant", "Stale earlier answer"), ui("saved-user", "user", "Stale request"),
+  ] }));
+  assert.match(await wireText(response), /Generated answer/);
+  const prompt = JSON.stringify(received.mock.calls[0].arguments[0].prompt);
+  assert.match(prompt, /Canonical earlier question/);
+  assert.match(prompt, /Canonical earlier answer/);
+  assert.match(prompt, /Canonical request/);
+  assert.doesNotMatch(prompt, /Stale earlier|Stale request|Discarded branch summary|Prior saved response/);
+  const savedUser = await db.message.findFirst({ where: { chatId, clientMessageId: "saved-user" } });
+  assert.equal(savedUser?.content, "Canonical request");
+  assert.ok(savedUser?.requestContext);
+  assert.notEqual(savedUser.requestContext, priorContext);
+});
+
+test("a stopped app regeneration leaves the original request context with the original reply", async () => {
+  const { id: chatId } = await db.chat.create({ data: { title: "Interrupted replacement" } });
+  await saveChatMessage({ chatId, role: "user", clientMessageId: "saved-user", content: "Saved question" });
+  await saveChatMessage({ chatId, role: "assistant", clientMessageId: "saved-answer", content: "Saved answer" });
+  const originalContext = JSON.stringify(["Original request context"]);
+  await db.message.updateMany({ where: { chatId, clientMessageId: "saved-user" }, data: { requestContext: originalContext } });
+  let release!: () => void;
+  providerState.streamGate = new Promise<void>(resolve => { release = resolve; });
+  const response = await chat.POST(request({ chatId, storedHistory: true, trigger: "regenerate-message", messageId: "saved-answer", messages: [ui("saved-user", "user", "Saved question")] }));
+  const reader = response.body!.getReader();
+  try {
+    let wire = "";
+    while (!wire.includes("text-delta")) {
+      const chunk = await reader.read();
+      assert.equal(chunk.done, false);
+      wire += new TextDecoder().decode(chunk.value);
+    }
+    const whileGenerating = await db.message.findFirst({ where: { chatId, clientMessageId: "saved-user" } });
+    assert.equal(whileGenerating?.requestContext, originalContext);
+    assert.equal(stopTurn(chatId), true);
+    release();
+    while (!(await reader.read()).done) { /* Drain persistence before checking the branch. */ }
+  } finally { release(); reader.releaseLock(); }
+  const savedUser = await db.message.findFirst({ where: { chatId, clientMessageId: "saved-user" } });
+  assert.equal(savedUser?.requestContext, originalContext);
+  assert.equal((await db.message.findFirst({ where: { chatId, role: "assistant" } }))?.content, "Saved answer");
 });
 
 test("a submission receipt requires the same user and content for a reused message id", async () => {
@@ -264,7 +366,7 @@ for (const reason of ["stop", "length", "content-filter", "other"] as const) {
       if (event.chatId === chatId && event.type === "turn-finished") finishTurn(event.outcome);
     });
     try {
-      assert.equal(await session.send(ui("finish-status", "user", "Search and report"), {}), false);
+      assert.equal(await session.send(ui("finish-status", "user", "Search and report"), {}), "saved");
       const failed = reason !== "stop";
       assert.equal(await turnOutcome, failed ? "failed" : "succeeded");
       assert.equal(calls, 2);

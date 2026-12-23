@@ -31,6 +31,7 @@ import { t } from "@/lib/locale";
 import { assetIdFromUrl, decodeMediaMessage, IMAGE_MESSAGE_PREFIX } from "@/lib/media/message-codec";
 import { generatedImageForModel, generateImageModelFields } from "@/tools/definitions/generate-image";
 import type { ProjectInstructionFile } from "@/lib/local-files/project-instructions";
+import type { Prisma } from "@prisma/client";
 /**
  * A model that cannot see images gets a line where each one was, with its media
  * id: it cannot look at the picture, but it can still hand it to a tool that
@@ -99,7 +100,7 @@ const fromOn = (row: StoredPosition) => ({ OR: [{ createdAt: { gt: row.createdAt
  * the new message too, so the model answers the conversation as it is rather
  * than as the page last saw it.
  */
-async function storedConversation(chatId: string | undefined, messages: UIMessage[], options: { fillNewer: boolean; approvalResume: boolean; recovered: ReadonlySet<string> }): Promise<{ messages: UIMessage[]; anchor: string[] }> {
+async function storedConversation(chatId: string | undefined, messages: UIMessage[], options: { fillNewer: boolean; approvalResume: boolean; recovered: ReadonlySet<string>; regenerationFrom?: StoredPosition }): Promise<{ messages: UIMessage[]; anchor: string[] }> {
   const restore = (message: UIMessage, content?: string) => {
     if (message.role !== "assistant") return message;
     // UI history carries decisions and display text. Only stored data can supply native replay blocks.
@@ -111,7 +112,7 @@ async function storedConversation(chatId: string | undefined, messages: UIMessag
     return withSteps({ ...message, parts }, steps);
   };
   if (!chatId) return { messages: messages.map(message => restore(message)), anchor: [] };
-  const covered = await coveredMessage(chatId);
+  const covered = options.regenerationFrom ? null : await coveredMessage(chatId);
   const anchor = idsOf(covered);
   const select = { id: true, clientMessageId: true, role: true, content: true, createdAt: true } as const;
   const sent = new Set(messages.map(message => message.id));
@@ -120,7 +121,7 @@ async function storedConversation(chatId: string | undefined, messages: UIMessag
     ? await db.message.findMany({ where: { chatId, OR: [{ id: { in: sentIds } }, { clientMessageId: { in: sentIds } }] }, orderBy: [{ createdAt: "asc" }, { id: "asc" }], select })
     : [];
   const first = messages[0];
-  const firstStored = first ? storedSent.find(row => row.id === first.id || row.clientMessageId === first.id) ?? null : null;
+  const firstStored = options.regenerationFrom ?? (first ? storedSent.find(row => row.id === first.id || row.clientMessageId === first.id) ?? null : null);
   const older = firstStored ? await db.message.findMany({
     where: { chatId, AND: [before(firstStored), ...(covered ? [fromOn(covered)] : [])] },
     orderBy: [{ createdAt: "asc" }, { id: "asc" }], select,
@@ -290,10 +291,12 @@ async function sentRequestContexts(chatId: string, ephemeral: boolean | undefine
  * prompt cache matches a prefix exactly: without this, everything after the previous
  * user message would miss it on every turn. Only a failure to reuse it is at stake.
  */
-export async function keepRequestContext(chatId: string, messageId: string | undefined, texts: string[]) {
+export async function keepRequestContext(chatId: string, messageId: string | undefined, texts: string[], transaction?: Prisma.TransactionClient) {
   if (!messageId) return;
   const kept = texts.join("").length <= MAX_KEPT_REQUEST_CONTEXT ? JSON.stringify(texts) : null;
-  await db.message.updateMany({ where: { chatId, OR: [{ id: messageId }, { clientMessageId: messageId }] }, data: { requestContext: kept } }).catch(() => console.error("chat.request-context.save.failed"));
+  const write = (transaction ?? db).message.updateMany({ where: { chatId, OR: [{ id: messageId }, { clientMessageId: messageId }] }, data: { requestContext: kept } });
+  if (transaction) await write;
+  else await write.catch(() => console.error("chat.request-context.save.failed"));
 }
 
 // Only the server-generated block for the resumed turn can change. Earlier
@@ -311,16 +314,23 @@ function refreshWorkspace(texts: string[], workspace: string) {
 export async function prepareModelContext(input: ChatRequest, signal?: AbortSignal, projectInstructions?: ProjectInstructionFile,
   currentWorkspaceText?: () => Promise<string>) {
   const { model } = input;
-  const stored = await storedConversation(input.requestedChatId, input.messages, {
+  // The app may have missed a replacement or deletion in another window.
+  // The app supplies only a new question or the decision on a saved reply.
+  // Regeneration already resolved the stored question in resolveChatRequest.
+  // Keep explicit history for integrations that supply it.
+  const newUserTurn = input.body.trigger !== "regenerate-message" && !input.isApprovalResume;
+  const history = input.body.storedHistory && input.requestedChatId ? input.messages.slice(-1) : input.messages;
+  const stored = await storedConversation(input.requestedChatId, history, {
     recovered: input.recovered,
-    fillNewer: input.body.trigger !== "regenerate-message" && !input.isApprovalResume, approvalResume: input.isApprovalResume,
+    fillNewer: newUserTurn, approvalResume: input.isApprovalResume,
+    regenerationFrom: input.regenerationSnapshot?.from,
   });
   const { anchor } = stored;
   const messages = await withGeneratedImageIds(input.requestedChatId, stored.messages);
   const effectiveMessages = model?.supportsImageInput
     ? messages
     : stripFilePartsForTextOnlyModel(messages);
-  const summary = input.requestedChatId ? await storedSummary(input.requestedChatId) : null;
+  const summary = input.requestedChatId && !input.regenerationSnapshot ? await storedSummary(input.requestedChatId) : null;
   const requestContexts = !input.body.chatOnly && input.requestedChatId ? await sentRequestContexts(input.requestedChatId, input.conversationPolicy?.ephemeral) : undefined;
   const approvalMessage = input.isApprovalResume ? stored.messages.at(-1) : undefined;
   if (requestContexts && currentWorkspaceText && approvalMessage?.parts.some(part =>
@@ -357,7 +367,8 @@ export async function prepareModelContext(input: ChatRequest, signal?: AbortSign
     },
   });
 
-  return { context, modelMessages, historyAttachments, approvalMessage };
+  // Preserve the same branch before adding references, request notes or excerpts.
+  return { context, modelMessages, historyAttachments, historyMessages: stored.messages };
 }
 /**
  * The user's stated preferences, rendered as instructions.

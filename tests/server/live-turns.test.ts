@@ -1,7 +1,7 @@
 import assert from "node:assert/strict";
 import { test } from "node:test";
 
-const { attachTurn, createTurnOutcomeReader, holdTurn, isTurnLive, isTurnQueued, onTurnEvent, stopTurn, waitForTurnEnd } = await import("@/lib/chat/live-turns");
+const { attachTurn, createTurnOutcomeReader, holdTurn, isTurnLive, isTurnQueued, onTurnEvent, stopTurn, trackIncomingTurn, waitForTurnEnd, waitForTurnSettlement } = await import("@/lib/chat/live-turns");
 const { setSlotCapacity, slotForCall, slotUsage } = await import("@/lib/models/call-slots");
 let capacity = 8;
 setSlotCapacity(async () => capacity);
@@ -39,6 +39,26 @@ test("a refused turn releases another request waiting for its conversation", asy
   await assert.rejects(starting, /Could not start/);
   await waiting;
   assert.equal(isTurnLive("refused"), false);
+});
+
+test("history reconciliation waits for its incoming request and held turn, not an unrelated replacement", async () => {
+  const turnId = crypto.randomUUID();
+  const parsed = trackIncomingTurn(turnId)!;
+  const signal = AbortSignal.timeout(1000);
+  let settled = false;
+  const waiting = waitForTurnSettlement("replace", turnId, signal).then(() => { settled = true; });
+  await settle();
+  assert.equal(settled, false);
+  const turn = scriptedTurn();
+  const response = await holdTurn("replace", turn.start, { source: "chat", turnId });
+  parsed();
+  await settle();
+  assert.equal(settled, false);
+  await waitForTurnSettlement("replace", crypto.randomUUID(), signal);
+  await response.body!.cancel();
+  turn.end();
+  await waiting;
+  assert.equal(settled, true);
 });
 
 test("a held turn keeps running when its reader leaves, and anyone attaching reads it from the start", async () => {

@@ -286,7 +286,7 @@ export async function approvalIsScheduled(chatId: string, messageId: string) {
 }
 
 /** Claim a persisted pending approval once, before any side effect is executed. */
-export async function claimToolApproval(chatId: string, message: UIMessage) {
+export async function claimToolApproval(chatId: string, message: UIMessage, historyRevision?: number) {
   const existing = await approvalMessage(chatId, message.id);
   const persisted = existing ? decodePersistedAssistantToolMessage(existing.content) : null;
   if (!existing || !persisted) {
@@ -311,12 +311,22 @@ export async function claimToolApproval(chatId: string, message: UIMessage) {
     stored.state = "approval-responded";
     stored.approval = part.approval;
   }
+  // Preflight can outlive the history it checked. Rewrites change the revision,
+  // while an append only advances the tail. Require both in the claim itself.
   const claimed = await db.message.updateMany({
-    where: { id: existing.id, content: existing.content },
+    where: {
+      id: existing.id, content: existing.content,
+      ...(historyRevision === undefined ? {} : { chat: {
+        historyRevision, messages: { none: { OR: [
+          { createdAt: { gt: existing.createdAt } },
+          { createdAt: existing.createdAt, id: { gt: existing.id } },
+        ] } },
+      } }),
+    },
     data: { content: encodePersistedAssistantToolMessage(persisted) },
   });
   if (claimed.count !== 1) {
-    throw new ApiError({ code: "CONFLICT", message: t("server.approval.alreadyProcessed") });
+    throw new ApiError({ code: "CONFLICT", message: t(historyRevision === undefined ? "server.approval.alreadyProcessed" : "server.approval.noLongerPending") });
   }
   return [...new Set([...(persisted.runIds ?? []), ...(persisted.runId ? [persisted.runId] : [])])];
 }

@@ -114,7 +114,7 @@ type ChatAnswer = { projectGrantId?: string; input: ChatRequest; conversation: C
   projectInstructions: ProjectInstructions;
   restartEvidence?: RestartEvidence;
   historyAttachments?: { count: number; bytes: number };
-  approvalMessage?: UIMessage;
+  historyMessages?: UIMessage[];
   partialHistory?: PartialHistory;
   /** The messages this request sent, and whether they and the summary leave nothing out. */
   foldHistory?: { messages: { id: string; role: string }[]; complete: () => boolean; revision: number };
@@ -217,7 +217,7 @@ function endsWhenStopped(signal: AbortSignal) {
 async function openChatAnswer(params: ChatAnswer) {
   const { input, conversation, systemPrompt, toolsEnabled, signal } = params;
   const { modelRef, body } = input;
-  const messages = params.approvalMessage ? [...input.messages.slice(0, -1), params.approvalMessage] : input.messages;
+  const messages = params.historyMessages ?? input.messages;
   const { chat } = conversation;
   if (toolsEnabled && input.model?.supportsTools !== true) {
     throw new ApiError({ code: "VALIDATION_ERROR", message: `${t("lib.models.chatPrefix")} ${modelRef.modelId} ${t("lib.models.chatNoTools")}` });
@@ -257,6 +257,7 @@ async function openChatAnswer(params: ChatAnswer) {
   let activeRef = modelRef;
   let activeSystem = systemPrompt;
   let reviewMessages: ModelMessage[] | undefined;
+  const stored = input.regenerationSnapshot ? null : await storedSummary(chat.id);
   const reviewUserText = input.latestUserMessage?.notice ? [] : messages.flatMap(message =>
     message.role === "user" && !readMessageNotice(message.metadata) ? [getTextFromUIMessage(message)] : []);
   const imageScope: ConversationImageScope | undefined = conversation.regenerationSnapshot
@@ -269,6 +270,9 @@ async function openChatAnswer(params: ChatAnswer) {
   const localFileImages = createLocalFileImages(() => imageInput);
   const budget = contextBudget(input.model, preferences.contextLimits[modelRefKey(modelRef)]);
   const tools = toolsEnabled ? await createChatToolSet({ budget, modelRef, chatId: chat.id, runId, toolIds: input.assistant?.tools, usesMemory: params.usesMemory !== false, documentCollections: conversationCollections(input.conversationPolicy ?? chat), unattended, scheduled, compactionAllowance: params.compactionAllowance,
+    reviewHistory: { revision: params.foldHistory?.revision ?? chat.historyRevision, requestId: input.latestUserMessage?.id,
+      regenerating: !!conversation.regenerationSnapshot, summary: conversation.regenerationSnapshot ? null : stored?.summary,
+      covered: !!stored?.coveredIds.length },
     activeModel: () => activeRef, reviewMessages: () => reviewMessages, reviewUserText, deferImageOutput: true, imageScope, approvedImageCalls, approvedExternalFileCalls, localFileImages }) : undefined;
   // An assistant's tools can all be unavailable this turn, leaving none to send.
   const modelMessages = tools && !Object.keys(tools).length && !input.isApprovalResume ? withoutToolRecords(params.modelMessages) : params.modelMessages;
@@ -289,13 +293,14 @@ async function openChatAnswer(params: ChatAnswer) {
   const sentTools = () => tools && activeTools
     ? activeTools.length ? Object.fromEntries(Object.entries(tools).filter(([name]) => activeTools!.includes(name))) : undefined
     : tools;
-  const calibration = await conversationCalibration(modelRef, messages);
+  // Explicit-history clients opt into conversation-specific usage samples by
+  // including them. Additional rows restored for review must not change that scale.
+  const calibration = await conversationCalibration(modelRef, body.storedHistory ? messages : input.messages);
   const contextReport = () => ({ ...stepContext.report,
     ...(projectInstructions?.status === "unreadable" ? { projectInstructionsStatus: projectInstructions.status } : {}),
     ...(params.compactionAllowance?.exhausted ? { compactionAllowanceExhausted: true } : {}) });
   // The conversation's one summary. A fold during this turn updates it, so the next
   // request, or this turn resuming after an approval, does not pay for the work again.
-  const stored = await storedSummary(chat.id);
   let keptSummary = stored?.summary ?? null, summaryModel = "", foldState = stored?.state ?? EMPTY_SUMMARY_STATE;
   let foldWrites: Promise<unknown> = Promise.resolve();
   let restoredSeen: SummaryState["files"] = [];
@@ -328,6 +333,7 @@ async function openChatAnswer(params: ChatAnswer) {
       },
       onRestored: restored => {
         const seen = restoredSeen;
+        if (input.regenerationSnapshot) return;
         foldWrites = foldWrites.then(async () => { if (keptSummary) await keepRestoredContext({ chatId: chat.id, expected: keptSummary, restored, seen }); }).catch(() => console.error("chat.fold.save.failed"));
       },
     } : {}),
@@ -336,7 +342,7 @@ async function openChatAnswer(params: ChatAnswer) {
       foldState = foldIntoState(foldState, { toolCalls });
       // A later fold can build on excerpts from an earlier failed fold. Neither
       // may replace the persisted summary, even if the later model call succeeds.
-      if (stepContext.report.degraded) return;
+      if (stepContext.report.degraded || input.regenerationSnapshot) return;
       const history = params.foldHistory?.messages ?? [];
       const firstKept = history.flatMap((message, index) => message.role === "user" ? [index] : [])[fold.coveredTurns];
       const coveredMessageIds = fold.coveredTurns > 0 && firstKept > 0 && params.foldHistory?.complete() ? history.slice(0, firstKept).map(message => message.id) : undefined;
@@ -430,7 +436,7 @@ async function openChatAnswer(params: ChatAnswer) {
         }
       }
       signal.throwIfAborted();
-      const previous = await claimChatApproval(chat.id, input.messages.at(-1)!);
+      const previous = await claimChatApproval(chat.id, input);
       for (const id of approvedFiles) approvedExternalFileCalls.add(id);
       conversation.previousRunIds = previous;
       runIds = [...new Set([...previous, ...(runId ? [runId] : [])])];

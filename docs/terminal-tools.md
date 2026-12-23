@@ -58,11 +58,15 @@ first put to a separate model call, an internal sub-agent: the internal sub-agen
 when one is chosen in model settings, otherwise the conversation's model (used again if
 the chosen one fails). That call starts from a fresh context and sees only:
 
-- the user's own messages in the request (the first and the latest three; how many
-  were left out between them is stated, with the conversation's stored summary, up
-  to 1,500 characters, standing in for them), without the reference data RiA sends
-  with them. The summary is model-written and may restate material the assistant
-  read; the review is told to use it only for context and never as permission;
+- the user's own messages from the history prepared for the chat model, before
+  RiA adds reference data. In the app, a follow-up adds the new question to saved
+  history. Resuming an approval uses the saved history through the pending reply.
+  Regeneration uses the saved question and preceding turns, excluding the replaced
+  branch and its summary. The reviewer sees the first and latest three available
+  user messages, a count of any omitted between them and up to 1,500 characters
+  of a valid summary when earlier messages are omitted or covered by it.
+  A model-written summary only provides context and never grants permission.
+  Task sub-agents inherit the same user instructions and review context.
 - the workspace folder's path;
 - the names of the tools whose results the assistant has read, and how often, never
   what they returned;
@@ -97,9 +101,9 @@ approval. The same applies to `readExternalProjectFile` for an individual local 
 Reviews are kept few and short. The calls the model makes in one step are reviewed
 together in one model call, with a verdict for each. A turn has at most one review
 in flight; calls made meanwhile wait and go together in the next one. An **allow**
-can be reused for the same action in the same conversation while the user's request is
-the same (the first and the latest of their messages) and nothing else was done in
-the turn since, for up to 30 minutes: a repeated `npm test` is reviewed once, but the
+can be reused for the same action in the same conversation and workspace while
+the request, history revision, summary, user messages and other actions in the
+turn remain unchanged. Reuse lasts up to 30 minutes. A repeated `npm test` is reviewed once, but the
 same command after other steps is reviewed again with them. An **ask** is never
 reused. File organization outside the workspace and picture generation
 receive fresh reviews. The fixed review rules lead the prompt, so providers with prompt caching bill them at cache rates.

@@ -15,6 +15,8 @@ import { requireConversationWorkspace } from "@/lib/local-files/workspace";
 import { terminalInputSchema } from "@/lib/terminal/schema";
 import { TERMINAL_FOLDER_TOOLS } from "@/tools/terminal-companions";
 import { bindWorkspaceReference } from "@/lib/project-files/references";
+import { getRegenerationSnapshot } from "@/lib/chat/store";
+import { mapStoredMessagesToUI } from "@/features/chat/page-utils";
 
 export async function readChatRequest(req: Request) {
   return resolveChatRequest(await readChatSubmission(req));
@@ -48,10 +50,33 @@ export type ChatSubmission = Awaited<ReturnType<typeof parseChatSubmission>>;
 
 /** Resolve the model and authorize the resources needed to open a new turn. */
 export async function resolveChatRequest(submission: ChatSubmission) {
-  const { body, messages, requestedChatId, latestUserMessage, isApprovalResume } = submission;
+  const { body, requestedChatId, isApprovalResume } = submission;
+  let { messages, latestUserMessage } = submission;
   const existing = requestedChatId ? await db.chat.findUnique({ where: { id: requestedChatId }, select: {
     id: true, historyRevision: true, ...conversationModelSelect,
   } }) : null;
+  // A regeneration made by the app references an existing branch. Capture it
+  // before preparing the model request so a stale window cannot recreate a
+  // deleted question or replace a newer branch with an obsolete answer.
+  let regenerationSnapshot: Awaited<ReturnType<typeof getRegenerationSnapshot>> | undefined;
+  if (body.storedHistory && body.trigger === "regenerate-message" && !isApprovalResume) {
+    if (!existing || !latestUserMessage?.id) throw new ApiError({ code: "NOT_FOUND", message: t("server.chat.regenerateMissing") });
+    regenerationSnapshot = await getRegenerationSnapshot(existing.id, latestUserMessage.id);
+    const [user, ...suffix] = regenerationSnapshot.messages;
+    if (!user || user.id !== regenerationSnapshot.from.id || user.role !== "user") {
+      throw new ApiError({ code: "NOT_FOUND", message: t("server.chat.regenerateMissing") });
+    }
+    if (body.messageId && user.id !== body.messageId && user.clientMessageId !== body.messageId) {
+      const nextUser = suffix.findIndex(message => message.role === "user");
+      const reply = (nextUser < 0 ? suffix : suffix.slice(0, nextUser)).find(message =>
+        message.role === "assistant" && (message.id === body.messageId || message.clientMessageId === body.messageId));
+      if (!reply) throw new ApiError({ code: "CONFLICT", message: t("server.chat.changedWhileRegenerating") });
+    }
+    messages = mapStoredMessagesToUI([user]).uiMessages;
+    latestUserMessage = getLatestUserMessage(messages);
+    if (!latestUserMessage) throw new ApiError({ code: "VALIDATION_ERROR", message: t("server.chat.invalidParts") });
+    if (body.chatOnly) delete latestUserMessage.workspaceReferences;
+  }
   // Read once here so the chat call and every auxiliary call in the same turn
   // reason the same way, instead of each reading it at a different moment.
   const settings = await getModelPreferences();
@@ -64,7 +89,20 @@ export async function resolveChatRequest(submission: ChatSubmission) {
   const modelRef = await preferredModel("chat", bound ?? body.model);
   const model = await modelInLibrary("chat", modelRef);
   const reasoning = thinking ?? settings.thinking;
-  if (latestUserMessage?.id && existing && (isApprovalResume || body.trigger === "regenerate-message")) {
+  if (body.storedHistory && isApprovalResume && existing) {
+    // Only the current reply may continue. An older one could otherwise skip
+    // instructions received after it, even if its tool decision was still pending.
+    const tail = await db.message.findFirst({
+      where: { chatId: existing.id }, orderBy: [{ createdAt: "desc" }, { id: "desc" }],
+      select: { id: true, clientMessageId: true, role: true },
+    });
+    const decisionId = messages.at(-1)!.id;
+    if (tail?.role !== "assistant" || (tail.id !== decisionId && tail.clientMessageId !== decisionId)) {
+      throw new ApiError({ code: "CONFLICT", message: t("server.approval.noLongerPending") });
+    }
+    // The saved user message is restored alongside the rest of this branch in answerChatRequest.
+    latestUserMessage = null;
+  } else if (latestUserMessage?.id && existing && !regenerationSnapshot && (isApprovalResume || body.trigger === "regenerate-message")) {
     const chatId = existing.id;
     const messageId = isApprovalResume ? messages.at(-1)!.id : latestUserMessage.id;
     const identity = { OR: [{ id: messageId }, { clientMessageId: messageId }] };
@@ -141,6 +179,6 @@ export async function resolveChatRequest(submission: ChatSubmission) {
 
   // The memory switch the turn honours is the task's for a task's conversation.
   const conversationPolicy = existing ? { ...existing, ephemeral: memoryOff ?? existing.ephemeral } : null;
-  return { ...submission, modelRef, model, reasoning, assistant, conversationPolicy };
+  return { ...submission, messages, latestUserMessage, regenerationSnapshot, modelRef, model, reasoning, assistant, conversationPolicy };
 }
 export type ChatRequest = Awaited<ReturnType<typeof parseChatRequest>>;

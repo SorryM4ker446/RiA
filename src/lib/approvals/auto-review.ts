@@ -140,14 +140,17 @@ const verdictsSchema = z.object({ verdicts: z.array(autoReviewSchema.extend({ id
 
 type AskOptions = { timeoutMs: number; source?: "scheduled" };
 type Ask = (modelRef: ModelRef, request: { system: string; prompt: string; read: (text: string) => AutoReview[] }, options: AskOptions) => Promise<AutoReview[]>;
+/** The same validated branch and summary used to prepare the chat model. */
+export type ReviewHistory = {
+  revision: number; requestId?: string; regenerating: boolean; summary?: string | null; covered: boolean;
+};
 export type ReviewRequest = {
   action: ReviewedAction; workspace: string | null; messages: readonly ModelMessage[]; modelRef: ModelRef;
   /** Actual user message text, before attachment and application context was added. */
   userText?: readonly string[];
   chatId: string | null; runId: string | null;
   scheduled?: boolean;
-  /** The conversation's earlier summary, read only when messages were left out. */
-  summary?: () => Promise<string | null>;
+  history?: ReviewHistory;
   ask?: Ask;
 };
 
@@ -172,8 +175,8 @@ function sameAction(call: { toolName: string; input: Record<string, unknown> }, 
 }
 
 /**
- * The same action in the same conversation under the same request (the first
- * and the latest of the user's messages) after the same other actions this
+ * The same action in the same conversation under the same request (including
+ * revisions and messages outside the review excerpt) after the same other actions this
  * turn: an allow given before something else happened is reviewed again, so a
  * reused verdict never skips a step that changed what the action adds up to.
  */
@@ -181,9 +184,9 @@ function allowKey(input: ReviewRequest) {
   const { action } = input;
   if (action.kind === "image" || (action.kind === "organize" && (!action.cwd ||
       action.entries?.some(entry => entry.overwrite || entry.directory || entry.operation === "delete")))) return null;
-  const words = reviewWords(input);
+  const words = input.userText ?? userWords(input.messages);
   const others = turnActions(input.messages).calls.filter(call => !sameAction(call, action)).map(call => call.text.replace(/ \((ran|failed|denied by the user|no result)(, review: \w+)?\)$/, ""));
-  return createHash("sha256").update(JSON.stringify([input.chatId, words[0] ?? "", words.at(-1) ?? "", others, input.action])).digest("hex");
+  return createHash("sha256").update(JSON.stringify([input.chatId, input.workspace, input.history, words, others, input.action])).digest("hex");
 }
 
 function remember(key: string, review: AutoReview, now: number) {
@@ -249,7 +252,7 @@ async function judge(input: ReviewRequest, actions: ReviewedAction[]): Promise<A
   const failed = actions.map(() => ({ decision: "ask" as const, reason: "" }));
   try {
     const { messages, omitted } = cappedWords(reviewWords(input));
-    const summary = omitted && input.summary ? (await input.summary().catch(() => null))?.trim() : null;
+    const summary = (omitted || input.history?.covered) && !input.history?.regenerating ? input.history?.summary?.trim() : null;
     const prompt = JSON.stringify({
       workspaceFolder: input.workspace,
       userMessages: messages,

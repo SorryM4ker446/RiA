@@ -17,6 +17,7 @@ import { type UIMessage } from "ai";
 import type { ChatRequest, ChatSubmission } from "@/lib/chat/request";
 import { contextReportSchema } from "./context-report";
 import { markSubmissionSaved } from "./live-turns";
+import { keepRequestContext } from "./model-context";
 async function getOrCreateChat(params: {
   requestedChatId?: string;
   fallbackTitle: string;
@@ -87,17 +88,18 @@ function getToolItemsFromResponseMessage(message: UIMessage): PersistedAssistant
 export async function prepareChatPersistence(input: ChatRequest, options: { deferApproval?: boolean; deferSubmission?: boolean; deliverSubagents?: string[] } = {}) {
   const { body, messages, latestUserMessage, isApprovalResume, requestedChatId } = input;
   const titleSeed = latestUserMessage?.text || "New Chat";
-  const chat = await getOrCreateChat({
+  const chat = input.regenerationSnapshot ? await getChat(input.regenerationSnapshot.chatId) : await getOrCreateChat({
     requestedChatId,
     fallbackTitle: placeholderTitle(titleSeed),
   });
+  if (!chat) throw new ApiError({ code: "NOT_FOUND", message: t("server.chat.regenerateMissing") });
 
   let previousRunIds: string[] = [];
   const scheduledApproval = isApprovalResume && await approvalIsScheduled(chat.id, messages.at(-1)!.id);
-  if (isApprovalResume && !options.deferApproval) previousRunIds = await claimChatApproval(chat.id, messages.at(-1)!);
+  if (isApprovalResume && !options.deferApproval) previousRunIds = await claimChatApproval(chat.id, input);
 
   let commitSubmission: (() => Promise<unknown>) | undefined;
-  if (latestUserMessage && !isApprovalResume) {
+  if (latestUserMessage && !isApprovalResume && !input.regenerationSnapshot) {
     // Restart recovery locates runs started at or after their user message.
     // Preflight can finish long after startRun, so retain the submission time.
     const submittedAt = options.deferSubmission ? new Date() : undefined;
@@ -119,11 +121,12 @@ export async function prepareChatPersistence(input: ChatRequest, options: { defe
 
   // Keep existing replies until a complete replacement has been generated.
   // Approval continuations update their assistant row and never truncate history.
-  const regenerationSnapshot = body.trigger === "regenerate-message" && !isApprovalResume && latestUserMessage?.id
+  const regenerationSnapshot = input.regenerationSnapshot ?? (body.trigger === "regenerate-message" && !isApprovalResume && latestUserMessage?.id
     ? await getRegenerationSnapshot(chat.id, latestUserMessage.id)
-    : null;
+    : null);
 
-  return { chat, regenerationSnapshot, previousRunIds, ...(commitSubmission ? { commitSubmission } : {}), ...(scheduledApproval ? { scheduledApproval: true } : {}), ...(isApprovalResume && options.deferApproval ? { approvalDeferred: true } : {}) };
+  return { chat, regenerationSnapshot, previousRunIds, regenerationRequestContext: undefined as string[] | undefined,
+    ...(commitSubmission ? { commitSubmission } : {}), ...(scheduledApproval ? { scheduledApproval: true } : {}), ...(isApprovalResume && options.deferApproval ? { approvalDeferred: true } : {}) };
 }
 
 function submissionContent(message: NonNullable<ChatRequest["latestUserMessage"]>): string {
@@ -146,10 +149,18 @@ export async function savedSubmission(input: ChatSubmission) {
   return await isMatchingSavedSubmission(requestedChatId, latestUserMessage.id, submissionContent(latestUserMessage))
     ? { chatId: requestedChatId, messageId: latestUserMessage.id } : null;
 }
-export type ChatPersistence = Omit<Awaited<ReturnType<typeof prepareChatPersistence>>, "previousRunIds"> & { previousRunIds?: string[] };
-export async function claimChatApproval(chatId: string, message: UIMessage) {
+export type ChatPersistence = Omit<Awaited<ReturnType<typeof prepareChatPersistence>>, "previousRunIds" | "regenerationRequestContext"> & {
+  previousRunIds?: string[];
+  regenerationRequestContext?: string[];
+};
+export async function claimChatApproval(chatId: string, input: ChatRequest) {
+  const message = input.messages.at(-1)!;
   try {
-    const runIds = await claimToolApproval(chatId, message);
+    const revision = input.body.storedHistory ? input.conversationPolicy?.historyRevision : undefined;
+    if (input.body.storedHistory && revision === undefined) {
+      throw new ApiError({ code: "CONFLICT", message: t("server.approval.noLongerPending") });
+    }
+    const runIds = await claimToolApproval(chatId, message, revision);
     // A task waiting on this approval is no longer waiting. Loaded here because
     // the task runner reaches back into the chat modules.
     // Bookkeeping: failing it must not refuse the approval the user just gave.
@@ -217,7 +228,10 @@ export async function persistChatResponse(params: { skippedTool?: string; thinki
     if (!content.trim()) return;
 
     const reports = params.heldReports ?? [];
-    const alongside = reports.length ? (client: Prisma.TransactionClient) => settleHeldSubagentReports(reports, client) : undefined;
+    const alongside = reports.length || conversation.regenerationRequestContext ? async (client: Prisma.TransactionClient) => {
+      if (reports.length) await settleHeldSubagentReports(reports, client);
+      if (conversation.regenerationRequestContext) await keepRequestContext(chat.id, latestUserMessage?.id, conversation.regenerationRequestContext, client);
+    } : undefined;
     if (regenerationSnapshot && latestUserMessage?.id) {
       if (isAborted || generationFailed) return;
       await saveRegeneratedResponse({

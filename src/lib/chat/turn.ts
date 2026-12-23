@@ -32,6 +32,7 @@ import { takeUndoContext } from "@/lib/checkpoints/undo";
 import type { CallSource } from "@/lib/models/call-context";
 import { recentConversationImages } from "@/lib/media/conversation-images";
 import { readRestartEvidence } from "@/lib/chat/restart-evidence";
+import { getLatestUserMessage } from "@/lib/ai/ui-message";
 
 /**
  * One turn of a conversation: the request is saved, the model answers with its
@@ -44,7 +45,7 @@ import { readRestartEvidence } from "@/lib/chat/restart-evidence";
  */
 /** deliverSubagents: background sub-agent reports the new message carries, given to the conversation only if it is saved. */
 export async function answerChatRequest(input: ChatRequest, signal: AbortSignal, options: { callSource?: CallSource; requestNote?: string; deliverSubagents?: string[] } = {}): Promise<Response> {
-  const { body, modelRef, latestUserMessage } = input;
+  const { body, modelRef } = input;
   // Checked against the provider the chosen model actually belongs to. Naming
   // OpenRouter here refused every DeepSeek-only install before it could say so,
   // which is the one thing a user who only ever added a DeepSeek model needs
@@ -60,8 +61,13 @@ export async function answerChatRequest(input: ChatRequest, signal: AbortSignal,
   const projectFile = projectInstructions?.status === "loaded" ? projectInstructions.file : undefined;
   const currentWorkspaceText = async () => formatWorkspaceContext(selectedWorkspace,
     selectedWorkspace !== null || await db.directoryGrant.count({ where: { revokedAt: null } }) > 0);
-  const { context, modelMessages, historyAttachments, approvalMessage } = await prepareModelContext(input, signal, projectFile,
+  const { context, modelMessages, historyAttachments, historyMessages } = await prepareModelContext(input, signal, projectFile,
     input.isApprovalResume ? currentWorkspaceText : undefined);
+  if (body.storedHistory && input.isApprovalResume) {
+    // Keep the original decision for claimChatApproval, but use the saved task for the run.
+    input = { ...input, latestUserMessage: getLatestUserMessage(historyMessages) };
+  }
+  const { latestUserMessage } = input;
   const mode = body.mode ?? "chat";
   const isChatMode = mode === "chat";
   const canUseTools = !body.chatOnly && isChatMode && input.model?.supportsTools === true;
@@ -97,11 +103,13 @@ export async function answerChatRequest(input: ChatRequest, signal: AbortSignal,
   // One allowance per request covers older-turn summaries and in-stream compaction.
   const preferences = await getModelPreferences();
   const compactionAllowance = createCompactionAllowance(preferences.callLimits.compactionCallsPerTurn);
-  const beforeSummary = await storedSummary(conversation.chat.id);
+  // A saved summary can include replies after the regenerated question.
+  // Its replacement is provisional until the new branch commits.
+  const beforeSummary = input.regenerationSnapshot ? null : await storedSummary(conversation.chat.id);
   const beforeGap = context.historyGap(beforeSummary?.coveredIds);
   // A small uncovered interval can travel with the request. If only excerpts
   // fit, read it from storage for the summary before asking the chat model.
-  const awaitsSummary = beforeGap.missing && (!beforeSummary || beforeGap.incomplete);
+  const awaitsSummary = !input.regenerationSnapshot && beforeGap.missing && (!beforeSummary || beforeGap.incomplete);
 
   // The system prompt carries only rules that stay the same across turns. The
   // optional tools configured away this turn are named there, so the model
@@ -127,7 +135,7 @@ export async function answerChatRequest(input: ChatRequest, signal: AbortSignal,
   let historyComplete = !beforeGap.missing;
   // This turn's reference data travels with the user's message.
   const withEarlierTurns = async (incomplete?: IncompleteSummary) => {
-    const stored = await storedSummary(conversation.chat.id);
+    const stored = input.regenerationSnapshot ? null : await storedSummary(conversation.chat.id);
     const gap = context.historyGap(stored?.coveredIds);
     historyComplete = !gap.missing;
     const excerpt = gap.text + (gap.incomplete ? (toolsEnabled
@@ -169,7 +177,8 @@ export async function answerChatRequest(input: ChatRequest, signal: AbortSignal,
     // A note from whoever started the turn (a late task run) travels with the rest of the reference data.
     const texts = [block, options.requestNote ?? "", invocation?.directive ?? ""].filter(Boolean);
     const remember = () => keepRequestContext(conversation.chat.id, latestUserMessage?.id, texts);
-    if (conversation.commitSubmission) {
+    if (input.regenerationSnapshot) conversation.regenerationRequestContext = texts;
+    else if (conversation.commitSubmission) {
       const save = conversation.commitSubmission;
       conversation.commitSubmission = async () => { await save(); await remember(); };
     } else await remember();
@@ -186,7 +195,7 @@ export async function answerChatRequest(input: ChatRequest, signal: AbortSignal,
 
   return await streamChatResponse({
     input, conversation, systemPrompt, skillsPrompt, projectInstructions, restartEvidence, toolsEnabled, signal: signal, chosenTool: invocation?.toolId ?? null,
-    historyAttachments, approvalMessage, projectGrantId: selectedWorkspace?.id,
+    historyAttachments, historyMessages, projectGrantId: selectedWorkspace?.id,
     ...(awaitsSummary ? {
       settleContext: async () => {
         const attempt = await untilAborted(compactForRequest({ chatId: conversation.chat.id, messages: context.allMessages, keepRecent: context.messages.length, modelRef, allowance: compactionAllowance,
