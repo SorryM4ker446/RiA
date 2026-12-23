@@ -40,7 +40,11 @@ export function latestContextReport(messages: UIMessage[]): ContextReport | null
   for (let index = messages.length - 1; index >= 0; index--) {
     if (messages[index].role !== "assistant") continue;
     const report = contextReportSchema.safeParse((messages[index].metadata as { contextBudget?: unknown } | undefined)?.contextBudget);
-    if (report.success) return report.data;
+    if (report.success) {
+      // Older turns could persist zero when the provider omitted usage.
+      if (report.data.measuredInputTokens === 0) delete report.data.measuredInputTokens;
+      return report.data;
+    }
   }
   return null;
 }

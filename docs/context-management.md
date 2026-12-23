@@ -114,8 +114,8 @@ Measured against the cl100k and o200k encodings, this overestimates prose, code
 and JSON by roughly 1.7-2x and Chinese by roughly 1.6x; the earlier UTF-8 byte
 count overestimated them 3-5x and 3x. Images (PNG, JPEG, GIF, WebP) are counted
 from their dimensions: scaled to a long edge of at most 2048 pixels, as common
-providers resize them, at one token per 750 pixels and never more than their
-byte size. A 4000x3000 photo therefore counts about 4,200 tokens instead of its
+providers resize them, at one token per 750 pixels regardless of file compression.
+If dimensions are unavailable, the estimate falls back to the decoded byte count. A 4000x3000 photo therefore counts about 4,200 tokens instead of its
 millions of bytes. Other binary attachments still count one token per byte.
 Adjacent OpenRouter summary fragments with the same response index count as a single
 summary for planning. The original reasoning replay blocks still go to the provider.
@@ -144,8 +144,8 @@ The saved context report records the actual image count, estimated visual tokens
 and Base64 size separately. [Media storage](media-storage.md)
 
 Within a tool loop, a step is measured from provider usage when it can be: while
-nothing has been folded since the previous step, its size is the input tokens the
-provider reported for that step plus the calibrated estimate of the messages
+the prepared prefix, system instructions and tool definitions are unchanged,
+its size is the positive input count the provider reported for that step plus the calibrated estimate of the messages
 appended after it. The ratio the provider reports also calibrates the remaining
 estimates of the stream: the first step counted replaces the guess the stream began
 with, and from there the scale only rises, so a model with a less efficient tokenizer
@@ -179,9 +179,12 @@ within the request as needed. The window starts right after the last message the
 current summary covers for as long as the turns after it fit. Only when they no
 longer fit are older turns dropped, down to 30% of the window, and the summary
 extended to the new start. Tool calls the summary stands in for are not sent and take
-no room. The turn just before a request stays however large its tool results, as long
-as what cannot be shortened fits: the per-step check shortens the results below, so
-the model still knows what it just did, such as a command it ran. The start therefore holds for many turns: the summary is
+no room. The per-step check prefers to keep the preceding exchange and shorten
+large tool results. If the full request still exceeds the input budget or the
+provider reports an overflow, it can also summarize that completed exchange.
+If inserting the new summary still leaves the request over budget, RiA checks
+for more completed history to fold once more within the same call allowance.
+The latest user message, its photos and pending approvals stay intact. The start therefore holds for many turns: the summary is
 reused instead of being regenerated before every answer, and the prompt prefix
 stays the same, so provider prompt caches keep matching it. When excerpts are
 needed for uncovered turns, their budget grows with the window: at least 4,000

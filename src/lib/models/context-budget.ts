@@ -31,7 +31,7 @@ export const COMPACTED_TAIL = 0.3;
 /**
  * Lowest calibration scale. The local count overestimates, by about 2.4x on Chinese
  * as DeepSeek counts it, so provider usage may lower the estimate to a third and no
- * further, however small one turn's ratio (images count a token per byte).
+ * further, however small one turn's ratio.
  */
 export const MIN_CALIBRATION = 1 / 3;
 
@@ -106,8 +106,19 @@ export function estimateTextTokens(text: string): number {
   return Math.ceil(tokens);
 }
 
+const imageBytes = (data: string | Uint8Array) => typeof data === "string"
+  ? Math.max(0, Math.floor(data.length * 3 / 4) - (data.endsWith("==") ? 2 : data.endsWith("=") ? 1 : 0)) : data.byteLength;
+
+/** Decode aligned blocks on demand so large JPEG metadata need not be copied or scanned. */
+function imageHeader(data: string | Uint8Array, offset: number) {
+  if (typeof data !== "string") return data.subarray(offset);
+  const start = Math.floor(offset / 3) * 4;
+  return Buffer.from(data.slice(start, start + 4096), "base64").subarray(offset % 3);
+}
+
 /** Width and height from a PNG, GIF, WebP or JPEG header; null for anything else. */
-export function imageDimensions(bytes: Uint8Array): { width: number; height: number } | null {
+export function imageDimensions(data: Uint8Array | string): { width: number; height: number } | null {
+  const bytes = imageHeader(data, 0);
   const u16 = (offset: number, little = false) => little ? bytes[offset] | bytes[offset + 1] << 8 : bytes[offset] << 8 | bytes[offset + 1];
   const u24 = (offset: number) => bytes[offset] | bytes[offset + 1] << 8 | bytes[offset + 2] << 16;
   const ascii = (offset: number, length: number) => String.fromCharCode(...bytes.subarray(offset, offset + length));
@@ -122,12 +133,25 @@ export function imageDimensions(bytes: Uint8Array): { width: number; height: num
     return null;
   }
   if (bytes.length >= 4 && bytes[0] === 0xff && bytes[1] === 0xd8) {
-    for (let offset = 2; offset + 9 < bytes.length;) {
-      if (bytes[offset] !== 0xff) return null;
-      const marker = bytes[offset + 1];
+    let block = bytes, start = 0;
+    const length = imageBytes(data);
+    for (let offset = 2; offset + 9 <= length;) {
+      if (offset + 9 > start + block.length) {
+        start = offset;
+        block = imageHeader(data, offset);
+      }
+      const at = offset - start;
+      if (at + 9 > block.length || block[at] !== 0xff) return null;
+      const marker = block[at + 1];
+      if (marker === 0xff) { offset++; continue; }
+      if (marker === 0xda || marker === 0xd9) return null;
+      const segment = block[at + 2] << 8 | block[at + 3];
+      if (segment < 2 || offset + 2 + segment > length) return null;
       // Start-of-frame markers carry the size; C4, C8 and CC are other tables.
-      if (marker >= 0xc0 && marker <= 0xcf && ![0xc4, 0xc8, 0xcc].includes(marker)) return result(u16(offset + 7), u16(offset + 5));
-      offset += 2 + u16(offset + 2);
+      if (marker >= 0xc0 && marker <= 0xcf && ![0xc4, 0xc8, 0xcc].includes(marker)) {
+        return segment < 7 ? null : result(block[at + 7] << 8 | block[at + 8], block[at + 5] << 8 | block[at + 6]);
+      }
+      offset += 2 + segment;
     }
   }
   return null;
@@ -138,23 +162,11 @@ export function imageDimensions(bytes: Uint8Array): { width: number; height: num
  * encoding — the long edge is at most 2048 pixels for the common ones — and
  * the largest per-pixel rate among them is about one token per 750 pixels.
  */
-export function estimateImageTokens(bytes: Uint8Array, byteLength = bytes.byteLength): number {
-  const size = imageDimensions(bytes);
-  if (!size) return byteLength;
+export function estimateImageTokens(data: Uint8Array | string): number {
+  const size = imageDimensions(data);
+  if (!size) return imageBytes(data);
   const shrink = Math.min(1, 2048 / Math.max(size.width, size.height));
-  return Math.min(byteLength, Math.ceil(size.width * shrink * size.height * shrink / 750));
-}
-
-/**
- * A base64 picture priced as its bytes would be. Only the head is decoded: the
- * dimensions are near the start, and the byte count follows from the length.
- */
-function estimateBase64ImageTokens(base64: string): number {
-  const byteLength = Math.floor(base64.length * 3 / 4);
-  try {
-    // A whole number of base64 groups, so the head decodes on its own.
-    return estimateImageTokens(Uint8Array.from(atob(base64.slice(0, 87_380)), character => character.charCodeAt(0)), byteLength);
-  } catch { return byteLength; }
+  return Math.ceil(size.width * shrink * size.height * shrink / 750);
 }
 
 function objectRecord(value: unknown): Record<string, unknown> | undefined {
@@ -195,16 +207,34 @@ function replayDetails(options: Record<string, unknown> | undefined): unknown[] 
   return Array.isArray(details) && details.length ? details : undefined;
 }
 
-function messagesForEstimate(messages: unknown[]) {
+// The SDK strips the data URL prefix before model admission. Only actual
+// image parts carry encoded pixels. Text and tool JSON can contain lookalikes.
+export function imagePartData(value: unknown): string | Uint8Array | undefined {
+  const part = objectRecord(value);
+  if (!part || !(part.type === "image" || part.type === "image-data" ||
+      (part.type === "file" && typeof part.mediaType === "string" && part.mediaType.startsWith("image/")))) return;
+  const data = part.type === "image" ? part.image : part.data;
+  if (data instanceof Uint8Array) return data;
+  if (data instanceof ArrayBuffer) return new Uint8Array(data);
+  if (typeof data !== "string" || /^https?:/i.test(data)) return;
+  if (!data.startsWith("data:")) return data;
+  const comma = data.indexOf(",");
+  if (data.startsWith("data:image/") && comma > 0 && data.slice(0, comma).endsWith(";base64")) return data.slice(comma + 1);
+}
+
+type PartEstimator = (part: unknown) => unknown;
+
+function messagesForEstimate(messages: unknown[], estimatePart: PartEstimator) {
   return messages.map(value => {
     const message = objectRecord(value);
+    if ((message?.role === "user" || message?.role === "tool") && Array.isArray(message.content)) return { ...message, content: message.content.map(estimatePart) };
     if (message?.role !== "assistant") return value;
     const selected = objectRecord(message.providerOptions);
     const messageDetails = replayDetails(selected);
     const responses = new Map<string, { reasoning?: unknown[]; call?: unknown[] }>();
     const content = Array.isArray(message.content) ? message.content.map(value => {
       const part = objectRecord(value);
-      if (part?.type !== "reasoning" && part?.type !== "tool-call") return value;
+      if (part?.type !== "reasoning" && part?.type !== "tool-call") return estimatePart(value);
       const options = objectRecord(part.providerOptions);
       const details = replayDetails(options);
       const origin = objectRecord(options?.riaReasoning);
@@ -233,13 +263,14 @@ function messagesForEstimate(messages: unknown[]) {
   });
 }
 
-function shapeForEstimate(value: unknown): unknown {
-  if (Array.isArray(value)) return messagesForEstimate(value);
+function shapeForEstimate(value: unknown, estimatePart: PartEstimator): unknown {
+  if (Array.isArray(value)) return messagesForEstimate(value, estimatePart);
   const input = objectRecord(value);
   if (!input) return value;
-  if (Array.isArray(input.prompt)) return { ...input, prompt: messagesForEstimate(input.prompt) };
-  if (Array.isArray(input.messages)) return { ...input, messages: messagesForEstimate(input.messages) };
-  return value;
+  if (Array.isArray(input.prompt)) return { ...input, prompt: messagesForEstimate(input.prompt, estimatePart) };
+  if (Array.isArray(input.messages)) return { ...input, messages: messagesForEstimate(input.messages, estimatePart) };
+  if (Array.isArray(input.content)) return { ...input, content: input.content.map(estimatePart) };
+  return estimatePart(value);
 }
 
 /**
@@ -249,21 +280,49 @@ function shapeForEstimate(value: unknown): unknown {
  * no local tokenizer can price provider-specific document encoding.
  */
 export function estimateContextTokens(value: unknown, scale = 1): number {
+  return Math.ceil((estimateContentTokens(value) + 256) * Math.max(MIN_CALIBRATION, scale));
+}
+
+/** Estimate a component without charging the request framing again. */
+export function estimateContentTokens(value: unknown) {
+  const { encoded, binaryTokens } = measureInput(value);
+  return estimateTextTokens(encoded) + binaryTokens;
+}
+
+/** Monetary limits reserve UTF-8 bytes for text and schemas, and visual tokens for images. */
+export function estimateAdmissionInput(prompt: unknown, tools?: readonly unknown[]) {
+  const { encoded, binaryTokens } = measureInput(tools?.length ? { prompt, tools } : prompt);
+  return Buffer.byteLength(encoded, "utf8") + binaryTokens;
+}
+
+function measureInput(value: unknown) {
   let binaryTokens = 0;
-  const encoded = JSON.stringify(shapeForEstimate(value), (_key, item) => {
-    if (item instanceof Uint8Array) { binaryTokens += estimateImageTokens(item); return `[binary attachment: ${item.byteLength} bytes]`; }
-    // The same picture as base64 text: a data URL, or a tool result's image part.
-    if (typeof item === "string" && item.startsWith("data:image/")) {
-      const comma = item.indexOf(",");
-      if (comma > 0 && item.slice(0, comma).endsWith(";base64")) { binaryTokens += estimateBase64ImageTokens(item.slice(comma + 1)); return "[image attachment]"; }
+  const estimatePart = (value: unknown): unknown => {
+    const part = objectRecord(value);
+    if (!part) return value;
+    if (part.type === "tool-result") {
+      const output = objectRecord(part.output);
+      if (output?.type === "content" && Array.isArray(output.value)) {
+        return { ...part, output: { ...output, value: output.value.map(estimatePart) } };
+      }
+      return value;
     }
-    if (item && typeof item === "object" && (item as { type?: unknown }).type === "image-data" && typeof (item as { data?: unknown }).data === "string") {
-      binaryTokens += estimateBase64ImageTokens((item as { data: string }).data);
-      return { ...item, data: "[image attachment]" };
+    const data = imagePartData(part);
+    if (data === undefined) {
+      if (part.type !== "file" || !(part.data instanceof Uint8Array || part.data instanceof ArrayBuffer)) return value;
+      binaryTokens += part.data.byteLength;
+      return { ...part, data: "[binary attachment]" };
     }
+    binaryTokens += estimateImageTokens(data);
+    // Replace the payload before serialization, including Node Buffers whose
+    // toJSON would otherwise expand every byte into a number.
+    return { ...part, [part.type === "image" ? "image" : "data"]: "[image attachment]" };
+  };
+  const encoded = JSON.stringify(shapeForEstimate(value, estimatePart), (_key, item) => {
+    if (item instanceof Uint8Array) { binaryTokens += item.byteLength; return `[binary attachment: ${item.byteLength} bytes]`; }
     return item;
   });
-  return Math.ceil((estimateTextTokens(encoded ?? "") + binaryTokens + 256) * Math.max(MIN_CALIBRATION, scale));
+  return { encoded: encoded ?? "", binaryTokens };
 }
 
 export function assertContextFits(budget: ContextBudget, input: unknown, scale = 1) {

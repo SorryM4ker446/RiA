@@ -50,6 +50,6 @@ export async function recordContextCalibration(ref: ModelRef, ratio: number | nu
   if (ratio === null || !Number.isFinite(ratio) || ratio <= 0) return;
   const modelKey = modelRefKey(ref);
   const row = await db.modelContextCalibration.findUnique({ where: { modelKey } });
-  const samples = JSON.stringify([...(row ? parseSamples(row.samples) : []), Math.round(ratio * 1000) / 1000].slice(-CALIBRATION_SAMPLES));
+  const samples = JSON.stringify([...(row ? parseSamples(row.samples) : []), Number(ratio.toPrecision(3))].slice(-CALIBRATION_SAMPLES));
   await db.modelContextCalibration.upsert({ where: { modelKey }, create: { modelKey, samples }, update: { samples } });
 }

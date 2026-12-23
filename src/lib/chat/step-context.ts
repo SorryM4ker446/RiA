@@ -1,5 +1,6 @@
+import { isDeepStrictEqual } from "node:util";
 import type { ModelMessage, UIMessage } from "ai";
-import { assertInputFits, estimateContextTokens, estimateTextTokens, MIN_CALIBRATION, type ContextBudget } from "@/lib/models/context-budget";
+import { assertInputFits, estimateContentTokens, estimateContextTokens, estimateTextTokens, MIN_CALIBRATION, type ContextBudget } from "@/lib/models/context-budget";
 import { t, tf } from "@/lib/locale";
 import { ApiError } from "@/lib/server/api-error";
 import { REQUEST_CONTEXT_HEADER, type ContextReport } from "./context-report";
@@ -177,7 +178,10 @@ export function createStepContext(params: {
   // The tool definitions this step sends; they change when extension tools are loaded on demand.
   let tools = params.tools, extensionTools = params.sizes?.extensionTools;
   let system = params.system;
-  const input = (messages: ModelMessage[]) => ({ system, messages, tools });
+  // Reports and reminders are sent after the conversation. They consume room
+  // but must never move the boundary of the actual user request.
+  let stepNotes: ModelMessage[] = [];
+  const input = (messages: ModelMessage[]) => ({ system, messages: stepNotes.length ? [...messages, ...stepNotes] : messages, tools });
   // The scale starts as a guess from earlier requests. The first step the provider
   // counts replaces it, and from there it only rises within the stream, since one step's
   // lighter content says nothing about the next.
@@ -196,7 +200,7 @@ export function createStepContext(params: {
   // Provider-reported input of the last prepared step. While nothing has been
   // folded since, the next step is that prompt plus appended messages, so it is
   // measured as the reported count plus an estimate of the appended part only.
-  let version = 0, lastPrepared: { messages: number; version: number } | null = null;
+  let version = 0, lastPrepared: { messages: ModelMessage[]; version: number } | null = null;
   let recorded = "";
   const refreshRecorded = async () => {
     const next = await params.recorded?.() ?? "";
@@ -204,13 +208,14 @@ export function createStepContext(params: {
     if (next !== recorded) version++;
     recorded = next;
   };
-  let anchor: { tokens: number; messages: number; version: number } | null = null;
+  let anchor: { tokens: number; messages: ModelMessage[]; version: number } | null = null;
   // The raw messages of the last step.
   let lastMessages: ModelMessage[] | null = null;
   let steps = 0;
   const foldSteps: number[] = [];
-  const measure = (prepared: ModelMessage[]) => anchor && anchor.version === version && prepared.length >= anchor.messages
-    ? anchor.tokens + (prepared.length > anchor.messages ? estimateContextTokens(prepared.slice(anchor.messages), report.usageCalibration) : 0)
+  const measure = (prepared: ModelMessage[]) => anchor && anchor.version === version && prepared.length >= anchor.messages.length
+    && anchor.messages.every((message, index) => isDeepStrictEqual(message, prepared[index]))
+    ? anchor.tokens + (prepared.length > anchor.messages.length ? estimateContextTokens(prepared.slice(anchor.messages.length), report.usageCalibration) : 0)
     : estimate(prepared);
   /**
    * Reads the model is sent twice: each later result with the same identity as an earlier one
@@ -324,8 +329,8 @@ export function createStepContext(params: {
       for (const part of message.content) {
         if (part.type === "text" && scopedRules.includes(part.text)) continue;
         if (part.type === "text") parts[part.text.startsWith(REQUEST_CONTEXT_HEADER) ? "reference" : "messages"] += size(part.text);
-        else if (part.type === "file" || part.type === "image") parts.messages += estimateContextTokens(part);
-        else if (part.type === "tool-result" && part.output.type === "content") parts.toolResults += estimateContextTokens(part);
+        else if (part.type === "file" || part.type === "image") parts.messages += estimateContentTokens(part);
+        else if (part.type === "tool-result" && part.output.type === "content") parts.toolResults += estimateContentTokens(part);
         else parts[part.type === "reasoning" ? "messages" : "toolResults"] += size(part);
       }
     });
@@ -436,10 +441,14 @@ export function createStepContext(params: {
     const latest = prepared.at(-1);
     const readingLog = latest?.role === "tool" && latest.content.some(part => part.type === "tool-result" && part.toolName === "readTerminalLog");
     if (!force && readingLog && measure(prepared) > budget.inputTokens) shortenResults("log-pages");
-    const preparedSize = measure(prepared);
     // Let the model see a just-read page at full fidelity when it fits. Folding
     // here can remove other evidence needed to interpret the same log.
-    if (force || preparedSize > budget.inputTokens || (preparedSize >= budget.triggerTokens && !readingLog && !supplementalPressure)) {
+    // The first plan only knows the old summary size. Recheck the actual
+    // replacement once if it still leaves the request over the hard limit.
+    for (let pass = 0; pass < 2; pass++) {
+      const preparedSize = measure(prepared);
+      if (preparedSize <= budget.inputTokens &&
+          (pass > 0 || (!force && (preparedSize < budget.triggerTokens || readingLog || supplementalPressure)))) break;
       let latestUser = -1;
       messages.forEach((message, index) => { if (message.role === "user") latestUser = index; });
       const candidates: number[][] = [];
@@ -452,8 +461,9 @@ export function createStepContext(params: {
           if (older.length && completedBlock(older.map(index => messages[index]))) candidates.push(older);
         };
         addOlder(0, previousUser >= 0 ? previousUser : latestUser);
-        // Even the previous exchange can be folded when it prevents sending the complete project instructions.
-        if ((projectInstructions || scopedRules.length) && previousUser >= 0 && (force || measure(prepared) > budget.inputTokens)) addOlder(previousUser, latestUser);
+        // Preserve the previous exchange under normal pressure. On overflow it may
+        // be the only completed history that can make room for the new request.
+        if (previousUser >= 0 && (force || preparedSize > budget.inputTokens)) addOlder(previousUser, latestUser);
       }
       const blocks: number[][] = [];
       for (let index = latestUser + 1; index < messages.length; index++) {
@@ -494,7 +504,7 @@ export function createStepContext(params: {
       for (const id of foldedCalls) coveredCalls.add(id);
       const freed = size - estimate(render(messages, state, nextCovered));
       for (const id of foldedCalls) if (!foldedAlready.includes(id)) coveredCalls.delete(id);
-      if (delta.length && (force || size > budget.inputTokens || freed >= Math.min(budget.inputTokens * MIN_FOLD_GAIN, MIN_FOLD_GAIN_TOKENS))) {
+      if (delta.length && (force || preparedSize > budget.inputTokens || freed >= Math.min(budget.inputTokens * MIN_FOLD_GAIN, MIN_FOLD_GAIN_TOKENS))) {
         const records = modelHistoryRecords(delta, summaryRecordCharacters(budget.inputTokens));
         let nextState: string;
         let degraded = false;
@@ -535,7 +545,8 @@ export function createStepContext(params: {
         await refreshRecorded();
         await refreshRestored(messages, true);
         prepared = render(messages);
-      }
+        if (force || degraded) break;
+      } else break;
     }
     if (measure(prepared) > budget.inputTokens && partialHistory) trimPartialHistory();
     // An excerpt of the newest result lets the model carry on and read less at a
@@ -571,13 +582,14 @@ export function createStepContext(params: {
     const estimatedInputTokens = measure(prepared);
     if ((projectInstructions || scopedRules.length) && estimatedInputTokens > budget.inputTokens) throw projectContextLimit(estimatedInputTokens);
     report.estimatedInputTokens = assertInputFits(budget, estimatedInputTokens);
-    unscaledEstimate = estimateContextTokens(input(prepared));
-    report.breakdown = composition(prepared);
-    const imageInput = stepImageStats(prepared);
+    const sent = input(prepared);
+    unscaledEstimate = estimateContextTokens(sent);
+    report.breakdown = composition(sent.messages);
+    const imageInput = stepImageStats(sent.messages);
     if (imageInput.count) report.imageInput = imageInput;
     else delete report.imageInput;
-    lastPrepared = { messages: prepared.length, version };
-    return { messages: prepared };
+    lastPrepared = { messages: prepared, version };
+    return { messages: sent.messages };
   }
   return {
     report,
@@ -593,6 +605,10 @@ export function createStepContext(params: {
       if ((savedGrant != null && currentGrant !== savedGrant) || (draftGrant != null && currentGrant !== draftGrant)) {
         throw new ApiError({ code: "FORBIDDEN", message: t("server.workspace.notCurrent") });
       }
+    },
+    setStepNotes(notes: ModelMessage[]) {
+      if (!isDeepStrictEqual(notes, stepNotes)) version++;
+      stepNotes = notes;
     },
     setSystem(next: string) {
       if (system === next) return;
@@ -626,14 +642,21 @@ export function createStepContext(params: {
     },
     /** Provider-reported input tokens for the step most recently prepared. */
     observeUsage(inputTokens: number | undefined) {
-      if (!unscaledEstimate || typeof inputTokens !== "number" || !Number.isFinite(inputTokens)) return;
+      if (!unscaledEstimate) return;
+      // A step that finished without a usable count has no ratio of its own.
+      // Keep the last valid calibration for planning within this stream.
+      if (typeof inputTokens !== "number" || !Number.isFinite(inputTokens) || inputTokens <= 0) {
+        delete report.observedRatio;
+        delete report.measuredInputTokens;
+        return;
+      }
       const ratio = inputTokens / unscaledEstimate;
       observedRatio = Math.max(observedRatio ?? 0, ratio);
       report.measuredInputTokens = inputTokens;
       // Three significant digits, not three decimals: a provider counting far less than the estimate
       // (a tiny step after a large one) rounded to 0, which the saved report refuses, and the whole
       // report of the turn was dropped with it. A count of zero says nothing to compare.
-      if (ratio > 0) report.observedRatio = Number(ratio.toPrecision(3)); else delete report.observedRatio;
+      report.observedRatio = Number(ratio.toPrecision(3));
       // A provider's refusal has already said the count was too low; usage does not undo it.
       report.usageCalibration = report.overflowRecoveries ? Math.max(report.usageCalibration, ratio) : Math.max(MIN_CALIBRATION, observedRatio);
       if (lastPrepared) anchor = { tokens: inputTokens, ...lastPrepared };

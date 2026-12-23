@@ -483,8 +483,6 @@ async function openChatAnswer(params: ChatAnswer) {
       const projected = await projectStep(stepMessages);
       setStepInstructions(projected);
       const advice = repetitionAdvice(steps);
-      const prepared = await stepContext.prepare(projected, { selectTools: selectTools(stepMessages, stepNumber, advice.stop) });
-      thinkingClock.stepStarted();
       // Background sub-agents that ended since the last step: their reports join the turn here and stay
       // with every later step of it. A later turn reads them with checkSubagents.
       if (tools && "runSubagent" in tools) {
@@ -499,15 +497,17 @@ async function openChatAnswer(params: ChatAnswer) {
       }
       // A reminder about the checklist rides on this step only, after everything else, so the prompt before it stays as it was.
       const reminder = tools && "updatePlan" in tools ? planReminder(stepMessages) : null;
-      const messages = [...prepared.messages, ...[...subagentReports, ...(reminder ? [reminder] : [])].map(text => ({ role: "user" as const, content: [{ type: "text" as const, text }] }))];
-      messages.push(...advice.messages);
+      const notes = [...subagentReports, ...(reminder ? [reminder] : [])].map(text => ({ role: "user" as const, content: [{ type: "text" as const, text }] }));
+      stepContext.setStepNotes([...notes, ...advice.messages]);
+      const prepared = await stepContext.prepare(projected, { selectTools: selectTools(stepMessages, stepNumber, advice.stop) });
+      thinkingClock.stepStarted();
       if (advice.stop && tools) {
         // The provider can ignore toolChoice. Remove executable entries from
         // this turn's private registry before requesting the final answer.
         finalAnswerOnly = true;
         for (const id of Object.keys(tools)) delete tools[id];
       }
-      return { ...prepared, messages, system: activeSystem + projectPrompt, ...(advice.stop ? { toolChoice: "none" as const } : {}), ...(activeTools ? { activeTools } : {}) };
+      return { ...prepared, system: activeSystem + projectPrompt, ...(advice.stop ? { toolChoice: "none" as const } : {}), ...(activeTools ? { activeTools } : {}) };
     },
     onStepFinish: ({ usage, toolCalls, stepNumber, reasoning, providerMetadata }) => {
       stepContext.observeUsage(usage.inputTokens);
