@@ -8,6 +8,7 @@ const DELAY_MS = 300;
 const GAP = 6;
 /** The nearest a tooltip comes to the window's edges. */
 const MARGIN = 8;
+const EXPLICIT_TOOLTIP = "[data-tooltip-trigger], [data-tooltip-content]";
 
 /** A tip on screen; `leaving` while it fades out, after which it is removed. */
 type Tip = { text: string; anchor: { top: number; bottom: number; left: number; right: number }; leaving?: boolean };
@@ -79,7 +80,12 @@ export function AppTooltips() {
     let current: HTMLElement | null = null;
     const restore = () => {
       if (current?.dataset.tipTitle !== undefined) { current.setAttribute("title", current.dataset.tipTitle); delete current.dataset.tipTitle; }
-      current?.removeAttribute("aria-describedby");
+      const descriptions = current?.getAttribute("aria-describedby")?.split(/\s+/);
+      if (current && descriptions?.includes(id)) {
+        const remaining = descriptions.filter(value => value !== id).join(" ");
+        if (remaining) current.setAttribute("aria-describedby", remaining);
+        else current.removeAttribute("aria-describedby");
+      }
       current = null;
     };
     // Leaving, a tip fades out and is removed when that ends; with reduced motion nothing fades, so it goes at once.
@@ -89,6 +95,14 @@ export function AppTooltips() {
       setTip(current => !current || still ? null : current.leaving ? current : { ...current, leaving: true });
     };
     const show = (target: EventTarget | null) => {
+      // A clipped child (including one in a portalled preview) belongs to
+      // the explicit tooltip. It can open immediately after a previous tip.
+      if (target instanceof Element && target.closest(EXPLICIT_TOOLTIP)) {
+        clearTimeout(timer);
+        restore();
+        setTip(null);
+        return;
+      }
       const found = tipFor(target as Element | null);
       if (!found) { hide(); return; }
       if (found.element === current) return;
@@ -98,9 +112,12 @@ export function AppTooltips() {
       if (current.hasAttribute("title")) { current.dataset.tipTitle = current.getAttribute("title")!; current.removeAttribute("title"); }
       const element = current;
       timer = setTimeout(() => {
-        if (!element.isConnected) return;
+        if (!element.isConnected || element.closest(EXPLICIT_TOOLTIP)) { restore(); return; }
+        // A keyboard-focused Radix trigger can stay open while the pointer
+        // rests elsewhere. Keep any native title suppressed until pointerout.
+        if (document.querySelector('[data-tooltip-content]:not([data-state="closed"])')) return;
         const box = element.getBoundingClientRect();
-        element.setAttribute("aria-describedby", id);
+        element.setAttribute("aria-describedby", [element.getAttribute("aria-describedby"), id].filter(Boolean).join(" "));
         setTip({ text: found.text, anchor: { top: box.top, bottom: box.bottom, left: box.left, right: box.right } });
       }, DELAY_MS);
     };
@@ -110,8 +127,9 @@ export function AppTooltips() {
     // what the pointer rests on. A key press has already cleared it, so focus moved from the keyboard shows its own.
     const pointedAt = (target: EventTarget | null) => Boolean(current?.matches(":hover") && !current.contains(target as Node | null));
     const onFocus = (event: FocusEvent) => {
-      if (pointedAt(event.target)) return;
-      if ((event.target as Element | null)?.matches?.(":focus-visible")) show(event.target);
+      const target = event.target;
+      if (target instanceof Element && (target.closest(EXPLICIT_TOOLTIP) ||
+        (!pointedAt(target) && target.matches(":focus-visible")))) show(target);
     };
     const onBlur = (event: FocusEvent) => { if (!pointedAt(event.target)) hide(); };
     window.addEventListener("pointerover", onOver, true);

@@ -1144,14 +1144,14 @@ article:focus-within .chat-assistant-actions .message-actions,
 .message-choices-document { color: hsl(var(--muted-foreground)); }
 @keyframes tool-bar-in { from { opacity: 0; transform: translateY(3px); } to { opacity: 1; transform: none; } }
 /* The slash menu grows out of the composer, and one marker glides between its rows. */
-.slash-menu { z-index: 50; width: var(--radix-popper-anchor-width); overflow: hidden; border-radius: 14px; background: hsl(var(--popover)); color: hsl(var(--popover-foreground)); box-shadow: 0 0 0 1px hsl(var(--foreground) / .07), 0 2px 6px hsl(var(--shadow) / .04), 0 16px 40px -16px hsl(var(--shadow) / .24); outline: none; transform-origin: var(--radix-popper-transform-origin); }
+.slash-menu { z-index: 50; width: min(30rem, var(--radix-popper-anchor-width), var(--radix-popover-content-available-width, 100vw)); overflow: hidden; border-radius: 14px; background: hsl(var(--popover)); color: hsl(var(--popover-foreground)); box-shadow: 0 0 0 1px hsl(var(--foreground) / .07), 0 2px 6px hsl(var(--shadow) / .04), 0 16px 40px -16px hsl(var(--shadow) / .24); outline: none; transform-origin: var(--radix-popper-transform-origin); }
 .dark .slash-menu { box-shadow: 0 0 0 1px hsl(var(--foreground) / .09), inset 0 1px 0 hsl(var(--foreground) / .04), 0 16px 40px -16px hsl(var(--shadow) / .8); }
 .slash-menu-notice { padding: 8px 12px; font-size: 12px; line-height: 18px; color: hsl(var(--muted-foreground)); }
 .slash-menu[data-state="open"] { animation: slash-menu-in var(--dur-base) var(--ease-out); }
 .slash-menu[data-state="closed"] { animation: slash-menu-out var(--dur-fast) var(--ease-in-out) forwards; }
 @keyframes slash-menu-in { from { opacity: 0; transform: translateY(6px) scale(.985); } to { opacity: 1; transform: none; } }
 @keyframes slash-menu-out { to { opacity: 0; transform: translateY(3px) scale(.99); } }
-.slash-menu-list { overflow-y: auto; overscroll-behavior: contain; scrollbar-width: thin; transition: height var(--dur-base) var(--ease-out); }
+.slash-menu-list { max-height: min(272px, var(--radix-popover-content-available-height, 50dvh)); overflow-y: auto; overscroll-behavior: contain; scrollbar-width: thin; transition: height var(--dur-base) var(--ease-out); }
 .slash-menu-content { position: relative; padding: 5px; }
 .slash-menu-marker { position: absolute; top: 0; left: 5px; right: 5px; border-radius: 9px; background: hsl(var(--accent)); pointer-events: none; transition: transform var(--dur-fast) var(--ease-out), height var(--dur-fast) var(--ease-out), opacity var(--dur-fast) var(--ease-out); }
 .slash-menu-heading { position: relative; padding: 8px 10px 3px; font-size: 12px; line-height: 16px; color: hsl(var(--muted-foreground)); }
@@ -1160,6 +1160,7 @@ article:focus-within .chat-assistant-actions .message-actions,
 .slash-item-icon { flex-shrink: 0; width: 14px; height: 14px; stroke-width: 1.75; color: hsl(var(--muted-foreground)); transition: color var(--dur-fast) var(--ease-out); }
 .slash-item-active .slash-item-icon { color: hsl(var(--foreground)); }
 .slash-item-label { flex-shrink: 0; max-width: 42%; overflow: hidden; font-weight: 500; text-overflow: ellipsis; white-space: nowrap; }
+.slash-item-label:last-child { flex: 1; min-width: 0; max-width: none; }
 .slash-item-match { background: none; color: inherit; font-weight: 700; }
 .slash-item-description { flex: 1; min-width: 0; padding-left: 3px; overflow: hidden; font-size: 12px; color: hsl(var(--muted-foreground)); text-overflow: ellipsis; white-space: nowrap; }
 .slash-item-meta { flex-shrink: 0; max-width: 24%; overflow: hidden; font-size: 12px; color: hsl(var(--muted-foreground) / .85); text-overflow: ellipsis; white-space: nowrap; }
@@ -1753,9 +1754,10 @@ article:focus-within .chat-assistant-actions .message-actions,
 
 /* A tooltip is a short note, not a panel: a small solid label in the theme's own colours, with a hairline
    and a shallow shadow instead of glass. The message preview is a real panel, and stays frosted above. */
+:where(.ui-tooltip-content:not(.message-nav-preview)) { max-width: min(22rem, calc(100vw - 24px)); overflow-wrap: anywhere; }
 .ui-tooltip-content:not(.message-nav-preview) { padding: 4px 8px; border: 0; border-radius: 6px; font-size: 12px; line-height: 1.4; color: hsl(var(--popover-foreground)); background: hsl(var(--popover)); box-shadow: 0 0 0 1px hsl(var(--border) / .7), 0 2px 8px -2px hsl(var(--shadow) / .14); }
 /* The app-wide tooltip: centred over (or under) what it describes, never catching the pointer. */
-.app-tooltip { position: fixed; z-index: 100; max-width: min(22rem, calc(100vw - 24px)); pointer-events: none; overflow-wrap: anywhere; animation: content-in var(--dur-fast) var(--ease-out); }
+.app-tooltip { position: fixed; z-index: 100; pointer-events: none; animation: content-in var(--dur-fast) var(--ease-out); }
 /* Leaving, it fades out quicker than it came. */
 .app-tooltip[data-state="closed"] { animation: content-out var(--dur-instant) var(--ease-in-out) forwards; }
 

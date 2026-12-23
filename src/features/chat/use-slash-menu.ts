@@ -3,7 +3,7 @@ import { localizeMessage, t } from "@/lib/locale";
 import { useOpenSettings } from "@/features/settings/settings-context";
 import { SETTINGS_PARAM, type SettingsSectionId } from "@/lib/settings/sections";
 import { rememberSlashItem, recentSlashItems } from "@/features/chat/slash-recent";
-import { filterSlashItems, SKILL_ICON, slashQuery, TEMPLATE_ICON, toolIcon, type SlashItem } from "@/features/chat/slash-menu";
+import { filterSlashItems, SKILL_ICON, slashQuery, TEMPLATE_ICON, toolIcon, useMenuSelection, type SlashItem } from "@/features/chat/slash-menu";
 import { toolLabel } from "@/features/chat/use-tools";
 import type { ChatState } from "@/features/chat/use-chat-state";
 
@@ -32,7 +32,6 @@ export function useSlashMenu(options: Options) {
   const listId = useId();
   const [caret, setCaret] = useState(0);
   const [dismissedAt, setDismissedAt] = useState<number | null>(null);
-  const [activeRow, setActiveRow] = useState({ word: "", index: 0 });
   const slash = modelMode === "chat" ? slashQuery(input, caret) : null;
   const allItems = useMemo<SlashItem[]>(() => {
     const items: SlashItem[] = [];
@@ -84,8 +83,7 @@ export function useSlashMenu(options: Options) {
   useEffect(() => { if (open && !wasOpen.current) void loadToolCatalog(); wasOpen.current = open; }, [open, loadToolCatalog]);
   // Each new word starts from the top of what it finds.
   const slashWord = `${slash?.start}:${slash?.query}`;
-  const activeIndex = activeRow.word === slashWord ? activeRow.index : 0;
-  const setActiveIndex = (index: number) => setActiveRow({ word: slashWord, index });
+  const { activeIndex, setActiveIndex } = useMenuSelection(open ? slashWord : null, visibleItems);
   function select(item: SlashItem) {
     if (!slash) return;
     if (item.blocked && !item.opensSetup) return;
@@ -102,12 +100,12 @@ export function useSlashMenu(options: Options) {
       if (event.key === "ArrowDown" || event.key === "ArrowUp") {
         event.preventDefault();
         const step = event.key === "ArrowDown" ? 1 : -1;
-        setActiveIndex((activeIndex + step + visibleItems.length) % visibleItems.length);
+        if (visibleItems.length) setActiveIndex((activeIndex + step + visibleItems.length) % visibleItems.length);
         return;
       }
       if (event.key === "Enter" || event.key === "Tab") {
         event.preventDefault();
-        const item = visibleItems[Math.min(activeIndex, visibleItems.length - 1)];
+        const item = visibleItems[activeIndex];
         if (item) select(item);
         return;
       }

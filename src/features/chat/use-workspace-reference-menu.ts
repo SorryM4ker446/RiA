@@ -2,7 +2,7 @@ import { useEffect, useId, useState, type KeyboardEvent, type RefObject } from "
 import { FileText, Folder } from "lucide-react";
 import { t } from "@/lib/locale";
 import { workspaceReferenceSchema, workspaceReferenceText, type WorkspaceReference } from "@/lib/project-files/reference-schema";
-import type { SlashItem } from "./slash-menu";
+import { useMenuSelection, type SlashItem } from "./slash-menu";
 
 export function useWorkspaceReferenceMenu({ input, chatId, grantId, textarea, insert }: {
   input: string; chatId?: string | null; grantId?: string | null; textarea: RefObject<HTMLTextAreaElement | null>;
@@ -11,13 +11,14 @@ export function useWorkspaceReferenceMenu({ input, chatId, grantId, textarea, in
   const listId = useId();
   const [caret, setCaret] = useState(0);
   const [dismissed, setDismissed] = useState<string | null>(null);
-  const [activeRow, setActiveRow] = useState({ key: "", index: 0 });
   const [result, setResult] = useState<{ key: string; entries: WorkspaceReference[]; failed?: boolean } | null>(null);
   const match = /(?:^|[^A-Za-z0-9_./@-])@([^\s"@:*?]{0,180})$/u.exec(input.slice(0, caret));
   const query = match?.[1].replaceAll("\\", "/") ?? "";
   const start = caret - (match?.[1].length ?? 0) - 1;
   const key = chatId && grantId && match ? JSON.stringify([chatId, grantId, start, query]) : null;
   const open = !!key && dismissed !== key;
+  // A later visit to the same query must wait for its own workspace snapshot.
+  if (result && (!open || result.key !== key)) setResult(null);
   useEffect(() => {
     if (!key || !open || !chatId || !grantId) return;
     const abort = new AbortController();
@@ -34,10 +35,9 @@ export function useWorkspaceReferenceMenu({ input, chatId, grantId, textarea, in
     return () => { window.clearTimeout(timer); abort.abort(); };
   }, [key, open, chatId, grantId, query]);
   const entries = key === result?.key ? result.entries : [];
-  const activeIndex = key === activeRow.key ? Math.min(activeRow.index, entries.length - 1) : 0;
   const items: SlashItem[] = entries.map(entry => ({
     key: entry.path, group: "workspace", label: entry.path === "." ? t("chat.workspaceReference.root") : entry.path.split("/").at(-1) ?? entry.path,
-    description: entry.path, icon: entry.kind === "directory" ? Folder : FileText,
+    description: entry.path.includes("/") ? entry.path : "", icon: entry.kind === "directory" ? Folder : FileText,
     run: () => {
       if (!insert(entry, start, caret)) { setDismissed(key); return; }
       const end = start + workspaceReferenceText(entry.path).length + 1;
@@ -45,7 +45,7 @@ export function useWorkspaceReferenceMenu({ input, chatId, grantId, textarea, in
       requestAnimationFrame(() => { textarea.current?.focus(); textarea.current?.setSelectionRange(end, end); });
     },
   }));
-  const setActiveIndex = (index: number) => { if (key) setActiveRow({ key, index }); };
+  const { activeIndex, setActiveIndex } = useMenuSelection(open ? key : null, items);
   const dismiss = () => setDismissed(key);
   const onCaret = (value: number) => { setCaret(value); if (!match) setDismissed(null); };
   function onKeyDown(event: KeyboardEvent<HTMLTextAreaElement>) {

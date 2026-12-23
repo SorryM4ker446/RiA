@@ -9,7 +9,15 @@ const TooltipProvider = TooltipPrimitive.Provider
 
 const Tooltip = TooltipPrimitive.Root
 
-const TooltipTrigger = TooltipPrimitive.Trigger
+// Ownership starts before Radix opens. aria-describedby only exists once open,
+// and a nested Select or DropdownMenu may set its own data-state.
+const TooltipTrigger = React.forwardRef<
+  React.ElementRef<typeof TooltipPrimitive.Trigger>,
+  React.ComponentPropsWithoutRef<typeof TooltipPrimitive.Trigger>
+>((props, ref) => (
+  <TooltipPrimitive.Trigger {...props} ref={ref} data-tooltip-trigger="" />
+))
+TooltipTrigger.displayName = TooltipPrimitive.Trigger.displayName
 
 const TooltipContent = React.forwardRef<
   React.ElementRef<typeof TooltipPrimitive.Content>,
@@ -18,6 +26,7 @@ const TooltipContent = React.forwardRef<
   <TooltipPrimitive.Portal>
     <TooltipPrimitive.Content
       ref={ref}
+      data-tooltip-content=""
       sideOffset={sideOffset}
       className={cn(
         "ui-tooltip-content z-50 overflow-hidden rounded-xl px-3 py-2 text-xs text-popover-foreground origin-[--radix-tooltip-content-transform-origin]",
