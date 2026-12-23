@@ -1,6 +1,8 @@
 import assert from "node:assert/strict";
 import { after, beforeEach, test, type TestContext } from "node:test";
 import { MockLanguageModelV3 } from "ai/test";
+import { generateText } from "ai";
+import { phonePhoto } from "../helpers/photo-fixture";
 import { createTestDatabase } from "../helpers/database";
 import { skipRetryWaits } from "../helpers/retry-waits";
 import { seedTestModelPreferences, CHAT_MODEL_REF } from "../helpers/model-library";
@@ -14,6 +16,51 @@ const { observeLanguageModel } = await import("@/lib/models/observe-language");
 beforeEach(async () => { await db.modelRequest.deleteMany({}); await db.modelCallDay.deleteMany({}); await db.workspacePreference.deleteMany({}); await seedTestModelPreferences(db); });
 after(async () => { await db.$disconnect(); cleanup(); });
 const request = { mode: "chat" as const, ref: CHAT_MODEL_REF, prompt: "hello", maxOutputTokens: 512 };
+test("sub-agents inherit scheduled spending limits and keep their own usage source", async t => {
+  const { getModelProvider } = await import("@/lib/models/providers");
+  const { runTaskAgent } = await import("@/lib/agents/task");
+  const chat = await db.chat.create({ data: { title: "Agent admission" } });
+  const provider = new MockLanguageModelV3({ doGenerate: async () => ({
+    content: [{ type: "text", text: "Done" }], finishReason: { unified: "stop", raw: "stop" }, warnings: [],
+    usage: { inputTokens: { total: 10, noCache: 10, cacheRead: 0, cacheWrite: 0 }, outputTokens: { total: 5, text: 5, reasoning: 0 } },
+  }) });
+  t.mock.method(getModelProvider("openrouter"), "createChatModel", () => provider);
+  const prefs = await getModelPreferences();
+  const rates = { ["openrouter:" + CHAT_MODEL_REF.modelId]: { inputPerMillion: 1, outputPerMillion: 1, perRequest: null } };
+  await saveModelPreferences({ ...prefs, rates });
+  const task = { task: "Report.", chatId: chat.id, modelRef: CHAT_MODEL_REF, parentToolCallId: "parent", userText: ["Report."] };
+  await limits({ backgroundMaxEstimatedUsd: 0.000001 });
+  assert.equal((await runTaskAgent({ ...task, unattended: true })).status, "failed");
+  assert.equal(provider.doGenerateCalls.length, 0);
+  assert.equal((await runTaskAgent({ ...task, unattended: false })).status, "done");
+  await limits({ backgroundMaxEstimatedUsd: 10 });
+  assert.equal((await runTaskAgent({ ...task, unattended: true })).status, "done");
+  assert.equal(provider.doGenerateCalls.length, 2);
+  const summary = await usageSummary("agent");
+  assert.equal(summary.totals.requests, 2);
+  assert.ok(summary.controls.estimatedUsd > 0);
+  assert.equal(summary.controls.calls, 0);
+});
+
+test("scheduled estimates count visual input once and include tool definitions on both call paths", async () => {
+  const prefs = await getModelPreferences();
+  await saveModelPreferences({ ...prefs, rates: { [CHAT_MODEL_REF.providerId + ":" + CHAT_MODEL_REF.modelId]: { inputPerMillion: 1, outputPerMillion: 1, perRequest: null } } });
+  await limits({ backgroundMaxEstimatedUsd: 0.01 });
+  const bytes = await phonePhoto();
+  for (const data of [bytes, new Uint8Array(bytes), bytes.toString("base64")]) {
+    const prompt = [{ role: "user", content: [{ type: "file", mediaType: "image/jpeg", data }] }];
+    const { id } = await beginModelAttempt({ ...request, prompt, source: "scheduled" });
+    await settle(id);
+    const row = await db.modelRequest.findUniqueOrThrow({ where: { id } });
+    assert.ok(row.estimatedUsd! > 0.004 && row.estimatedUsd! < 0.006);
+  }
+  const provider = new MockLanguageModelV3({});
+  const model = withModelCallSource("scheduled", () => observeLanguageModel(provider, CHAT_MODEL_REF, () => provider));
+  const args = { prompt: [], maxOutputTokens: 512, tools: [{ type: "function" as const, name: "lookup", inputSchema: { type: "object" as const, description: "a".repeat(12_000) } }] };
+  await assert.rejects(async () => model.doGenerate(args), /单次上限/);
+  await assert.rejects(async () => model.doStream(args), /单次上限/);
+  assert.equal(await db.modelRequest.count(), 3);
+});
 async function limits(patch: Partial<Awaited<ReturnType<typeof getModelPreferences>>["callLimits"]>) {
   const preferences = await getModelPreferences();
   await saveModelPreferences({ ...preferences, callLimits: { ...preferences.callLimits, ...patch } });
@@ -191,6 +238,28 @@ test("a smaller fallback rejects oversized context before submission and release
   assert.equal(await db.modelRequest.count(), 1 + QUICK_RETRIES);
   const { removeModel } = await import("@/lib/models/preferences");
   await removeModel(fallback);
+});
+
+test("a phone-sized JPEG survives SDK conversion and the final context check without changing its bytes", async () => {
+  const photo = await phonePhoto();
+  assert.ok(photo.length > 1_800_000 && photo.length < 2_500_000);
+  const settings = await getModelPreferences();
+  settings.library = settings.library.map(row => row.modelId === CHAT_MODEL_REF.modelId
+    ? { ...row, contextLength: 131_072, supportsImageInput: true } : row);
+  await db.workspacePreference.update({ where: { id: "local" }, data: { settings } });
+  const provider = new MockLanguageModelV3({ doGenerate: async ({ prompt }) => {
+    const user = prompt.find(message => message.role === "user");
+    const file = user?.content.find(part => part.type === "file");
+    assert.ok(file && typeof file.data === "string" && file.data === photo.toString("base64"));
+    return { content: [{ type: "text", text: "ok" }], finishReason: { unified: "stop", raw: "stop" },
+      usage: { inputTokens: { total: 4200, noCache: 4200, cacheRead: 0, cacheWrite: 0 }, outputTokens: { total: 1, text: 1, reasoning: 0 } }, warnings: [] };
+  } });
+  const model = withModelCallSource("chat", () => observeLanguageModel(provider, CHAT_MODEL_REF, () => provider));
+  const result = await generateText({ model, maxRetries: 0, messages: [{ role: "user", content: [
+    { type: "text", text: "Read this page." },
+    { type: "file", mediaType: "image/jpeg", data: "data:image/jpeg;base64," + photo.toString("base64") },
+  ] }] });
+  assert.equal(result.text, "ok");
 });
 
 test("every chat call is capped by the known output limit that its input leaves room for, and sends none when it is unknown", async () => {

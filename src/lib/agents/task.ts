@@ -121,7 +121,7 @@ export async function runTaskAgent(params: {
   const rate = preferences.rates[modelRefKey(params.modelRef)];
   try {
     const result = await withModelCallSource("agent", () => generateText({
-      model: getChatModel(params.modelRef, { reasoning: preferences.thinking }),
+      model: getChatModel(params.modelRef, { reasoning: preferences.thinking, scheduled: params.unattended }),
       system, messages, tools, maxRetries: 0, abortSignal: params.signal,
       // No step cap, as for the main turn: it ends when the work is done, or with the turn.
       stopWhen: () => finalAnswerOnly,
@@ -136,12 +136,13 @@ export async function runTaskAgent(params: {
           for (const id of Object.keys(tools)) delete tools[id];
         }
         let active: string[] | null = null;
+        context.setStepNotes(advice.messages);
         const { messages: prepared } = await context.prepare(projected, { selectTools: covered => {
           const offer = stepToolOffer(offered, definitions, stepMessages, covered, advice.stop ? [] : undefined);
           active = offer.activeTools;
           return offer;
         } });
-        return { messages: [...prepared, ...advice.messages], ...(advice.stop ? { toolChoice: "none" as const } : {}),
+        return { messages: prepared, ...(advice.stop ? { toolChoice: "none" as const } : {}),
           ...(active ? { activeTools: active } : {}) };
       },
       onStepFinish: step => {

@@ -1,3 +1,4 @@
+import { estimateAdmissionInput } from "./context-budget";
 import { randomUUID } from "node:crypto";
 import { db } from "@/db";
 import { ApiError } from "@/lib/server/api-error";
@@ -13,13 +14,12 @@ export function budgetDay(now: Date, timeZone: string) {
   const part = (name: string) => parts.find(value => value.type === name)!.value;
   return `${part("year")}-${part("month")}-${part("day")}:${timeZone}`;
 }
-export function estimatedCallCost(prompt: unknown, maxOutputTokens: number | undefined, rate: Awaited<ReturnType<typeof getModelPreferences>>["rates"][string] | undefined): number | null {
+export function estimatedCallCost(prompt: unknown, maxOutputTokens: number | undefined, rate: Awaited<ReturnType<typeof getModelPreferences>>["rates"][string] | undefined, tools?: readonly unknown[]): number | null {
   if (!rate || rate.inputPerMillion == null || rate.outputPerMillion == null || maxOutputTokens == null) return null;
-  // UTF-8 bytes are an application estimate, not a provider tokenizer or bill.
-  const input = Buffer.byteLength(JSON.stringify(prompt) ?? "", "utf8");
+  const input = estimateAdmissionInput(prompt, tools);
   return (input * Math.max(rate.inputPerMillion, rate.cacheReadPerMillion ?? 0, rate.cacheWritePerMillion ?? 0) + maxOutputTokens * rate.outputPerMillion) / 1_000_000;
 }
-export async function beginModelAttempt(input: { mode: LibraryMode; ref: ModelRef; prompt?: unknown; maxOutputTokens?: number; fallback?: boolean; source?: CallSource; background?: boolean; signal?: AbortSignal }) {
+export async function beginModelAttempt(input: { mode: LibraryMode; ref: ModelRef; prompt?: unknown; tools?: readonly unknown[]; maxOutputTokens?: number; fallback?: boolean; source?: CallSource; background?: boolean; signal?: AbortSignal }) {
   input.signal?.throwIfAborted();
   const source = input.source ?? modelCallSource();
   const background = input.background === true || source === "scheduled";
@@ -37,7 +37,7 @@ export async function beginModelAttempt(input: { mode: LibraryMode; ref: ModelRe
   }
 }
 
-async function admit(input: { mode: LibraryMode; ref: ModelRef; prompt?: unknown; maxOutputTokens?: number; fallback?: boolean; signal?: AbortSignal }, source: CallSource, background: boolean) {
+async function admit(input: { mode: LibraryMode; ref: ModelRef; prompt?: unknown; tools?: readonly unknown[]; maxOutputTokens?: number; fallback?: boolean; signal?: AbortSignal }, source: CallSource, background: boolean) {
   const now = new Date(), id = randomUUID();
   return db.$transaction(async tx => {
     // Acquire SQLite's writer before reading counters, so concurrent admissions
@@ -50,7 +50,7 @@ async function admit(input: { mode: LibraryMode; ref: ModelRef; prompt?: unknown
     const limits = preferences.callLimits;
     const rate = preferences.rates[modelRefKey(input.ref)];
     const isMedia = input.mode === "image" || input.mode === "video";
-    const estimate = isMedia ? rate?.perRequest ?? null : estimatedCallCost(input.prompt, input.maxOutputTokens, rate);
+    const estimate = isMedia ? rate?.perRequest ?? null : estimatedCallCost(input.prompt, input.maxOutputTokens, rate, input.tools);
     if (background) {
       if ((limits.backgroundMaxEstimatedUsd !== null || limits.backgroundDailyEstimatedUsd !== null) && estimate === null) {
         throw new ApiError({ code: "BACKGROUND_LIMIT", message: t(isMedia ? "errors.backgroundCostLimitsConfigureMediaRate" : "errors.backgroundCostLimitsAreEnabledConfigureModelInput") });

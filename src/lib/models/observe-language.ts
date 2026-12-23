@@ -26,6 +26,8 @@ type Part = StreamResult["stream"] extends ReadableStream<infer T> ? T : never;
 type Prompt = Parameters<Model["doStream"]>[0]["prompt"];
 
 export type ObserveOptions = {
+  /** An agent can inherit a scheduled turn’s spending limits while keeping its own usage source. */
+  scheduled?: boolean;
   /** Recheck request-specific access immediately before sending each attempt. */
   beforeSubmit?: () => Promise<void>;
   /** A speculative summary has one admitted attempt on the model it was planned for. */
@@ -115,11 +117,12 @@ export function observeLanguageModel(model: Model, ref: ModelRef, alternate: (re
   // The SDK uses one ID namespace for all tool parts in an assistant message.
   const usedToolIds = new Set<string>();
   const callSource = modelCallSource();
+  const background = callSource === "scheduled" || options.scheduled === true;
   // An unattended call under a money ceiling spends its allowance on every
   // attempt, so it is not retried; without one it is, like any other.
   const retriable = async () => {
     if (options.singleAttempt) return false;
-    if (callSource !== "scheduled") return true;
+    if (!background) return true;
     const limits = (await getModelPreferences()).callLimits;
     return limits.backgroundMaxEstimatedUsd === null && limits.backgroundDailyEstimatedUsd === null;
   };
@@ -129,7 +132,7 @@ export function observeLanguageModel(model: Model, ref: ModelRef, alternate: (re
   // one with no known limit, which otherwise sends none, is bounded by the
   // planning reservation: it needs a figure to be priced at all.
   const pricedCap = (cap: number | undefined, capacity: ContextBudget, limits: ModelPreferences["callLimits"]) =>
-    capacity.outputLimit === null && callSource === "scheduled" && (limits.backgroundMaxEstimatedUsd !== null || limits.backgroundDailyEstimatedUsd !== null) ? Math.min(cap ?? capacity.outputTokens, capacity.outputTokens) : cap;
+    capacity.outputLimit === null && background && (limits.backgroundMaxEstimatedUsd !== null || limits.backgroundDailyEstimatedUsd !== null) ? Math.min(cap ?? capacity.outputTokens, capacity.outputTokens) : cap;
   /**
    * The output cap for one attempt on `target`. Callers that plan context (the
    * chat step manager, summaries) measure input more precisely, so this gate
@@ -197,7 +200,7 @@ export function observeLanguageModel(model: Model, ref: ModelRef, alternate: (re
           const selectedParams = await withReasoning(selected, { ...projected, maxOutputTokens: await plannedCap(selected, projected),
             ...(options?.readsCachedPrefix && needsCacheBreakpoints(selected) ? { prompt: withCacheBreakpoints(projected.prompt) } : {}) });
           const result = await withModelLease("chat", selected, async () => {
-            admission = await beginModelAttempt({ mode: "chat", ref: selected, source: callSource, prompt: selectedParams.prompt, maxOutputTokens: selectedParams.maxOutputTokens, fallback: isFallback, signal: params.abortSignal });
+            admission = await beginModelAttempt({ mode: "chat", ref: selected, source: callSource, background, prompt: selectedParams.prompt, tools: selectedParams.tools, maxOutputTokens: selectedParams.maxOutputTokens, fallback: isFallback, signal: params.abortSignal });
             if (options.beforeSubmit) {
               await options.beforeSubmit();
               params.abortSignal?.throwIfAborted();
@@ -260,7 +263,7 @@ export function observeLanguageModel(model: Model, ref: ModelRef, alternate: (re
             // Chat steps repeat their prefix across turns and tool steps, so a
             // cache write is read back; one-off generated calls are not marked.
             ...(needsCacheBreakpoints(selected) ? { prompt: withCacheBreakpoints(projected.prompt) } : {}) });
-          admission = await beginModelAttempt({ mode: "chat", ref: selected, source: callSource, prompt: selectedParams.prompt, maxOutputTokens: selectedParams.maxOutputTokens, fallback: isFallback, signal: params.abortSignal });
+          admission = await beginModelAttempt({ mode: "chat", ref: selected, source: callSource, background, prompt: selectedParams.prompt, tools: selectedParams.tools, maxOutputTokens: selectedParams.maxOutputTokens, fallback: isFallback, signal: params.abortSignal });
           if (options.beforeSubmit) {
             await options.beforeSubmit();
             params.abortSignal?.throwIfAborted();
