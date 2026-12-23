@@ -41,7 +41,7 @@ test("everyday interactions on long conversations @perf", async ({ page, app }, 
   test.setTimeout(600_000);
   await openWorkspace(page, app.origin);
   await configureOfflineModels(page, { chat: "anthropic/claude-opus-4.6" });
-  await longConversation(page, "长会话甲", 300);
+  const firstId = await longConversation(page, "长会话甲", 300);
   await longConversation(page, "长会话乙", 300);
   const results: Record<string, unknown> = {};
 
@@ -61,22 +61,32 @@ test("everyday interactions on long conversations @perf", async ({ page, app }, 
   await expect(page.getByText("长会话甲 第 299 段", { exact: true })).toBeVisible({ timeout: 60_000 });
   results.switchLongConversationMs = Date.now() - started;
 
-  // Typing: from each key press to the frame that shows it.
+  // Send real input through Chromium. Assigning area.value directly can
+  // update React's value tracker and skip the application's change handler.
   const composer = page.getByPlaceholder(/输入你的问题/);
   await composer.click();
-  const latencies = await composer.evaluate(async node => {
-    const area = node as HTMLTextAreaElement;
+  await composer.evaluate(node => {
     const samples: number[] = [];
-    for (let index = 0; index < 40; index++) {
+    const sample = () => {
       const start = performance.now();
-      area.value += "字";
-      area.dispatchEvent(new InputEvent("input", { bubbles: true, data: "字", inputType: "insertText" }));
-      await new Promise(resolve => requestAnimationFrame(() => setTimeout(resolve, 0)));
-      samples.push(performance.now() - start);
-    }
-    samples.sort((a, b) => a - b);
-    return { median: samples[Math.floor(samples.length / 2)], p95: samples[Math.floor(samples.length * 0.95)] };
+      requestAnimationFrame(() => samples.push(performance.now() - start));
+    };
+    node.addEventListener("input", sample, true);
+    Object.assign(node, { finishSampling: () => { node.removeEventListener("input", sample, true); return samples; } });
   });
+  for (let index = 0; index < 40; index++) {
+    await page.keyboard.insertText("字");
+    await page.evaluate(() => new Promise(resolve => requestAnimationFrame(resolve)));
+  }
+  const latencies = await composer.evaluate(node => {
+    const samples = (node as HTMLElement & { finishSampling(): number[] }).finishSampling();
+    samples.sort((a, b) => a - b);
+    return { count: samples.length, median: samples[Math.ceil(samples.length / 2) - 1],
+      p95: samples[Math.ceil(samples.length * 0.95) - 1], max: samples.at(-1), over50: samples.filter(ms => ms > 50).length };
+  });
+  expect(latencies.count).toBe(40);
+  await expect(composer).toHaveValue("字".repeat(40));
+  await expect.poll(() => page.evaluate(id => JSON.parse(localStorage.getItem("ria.chat.draft." + id) ?? "{}").text, firstId)).toBe("字".repeat(40));
   results.typingFrameMs = latencies;
 
   // Opening the command palette.

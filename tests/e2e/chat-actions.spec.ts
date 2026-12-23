@@ -4,6 +4,7 @@ import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { fixtureLibraryItem, modelsRouteFixture } from "../helpers/model-fixture";
 import { openExecutionDetails } from "../helpers/execution-records";
+import { chooseFromSlashMenu } from "../helpers/slash-menu";
 import { testPng } from "../helpers/model-provider";
 import { createHash } from "node:crypto";
 
@@ -657,6 +658,9 @@ for (const saved of [true, false]) {
     await expect(page.getByRole("alert").filter({ hasText: "无法确认消息是否已保存" })).toBeVisible();
     expect(posts).toHaveLength(1);
     expect(checks).toEqual(posts);
+    const unconfirmed = transcript.locator('[data-message-role="user"]').filter({ hasText: prompt });
+    await unconfirmed.hover();
+    await expect(unconfirmed.locator('[aria-label="删除消息"], [aria-label="编辑消息"]')).toHaveCount(0);
     online = true;
     await page.reload();
     await expect(transcript).toContainText("Original answer");
@@ -851,6 +855,68 @@ test("saving an edited user message regenerates from the edited text", async ({ 
   await expect(page.getByText("Original answer", { exact: true })).toHaveCount(0);
 });
 
+test("a pending approval holds automatic sends through a refused decision and delayed history", async ({ page }) => {
+  await mockHistory(page, [userMessage, pendingMessage]);
+  await page.addInitScript(() => localStorage.setItem("ria.chat.queue", JSON.stringify({
+    "chat-actions": [{ id: "later", text: "Not an approval", attachments: [] }],
+  })));
+  const requests: string[] = [];
+  await page.route("**/api/chat", async route => {
+    requests.push(route.request().postDataJSON().messages.at(-1).id);
+    await route.fulfill({ status: 409, json: { error: { code: "CONFLICT", message: "Review again", details: { approvalRetained: true } } } });
+  });
+  await page.goto("/chat");
+  const approve = page.getByRole("button", { name: "批准", exact: true });
+  await expect(approve).toBeEnabled();
+  const actions = page.locator('[data-message-id="pending-1"] :is([aria-label="删除消息"], [aria-label="重新生成"])');
+  let release!: () => void;
+  const gate = new Promise<void>(resolve => { release = resolve; });
+  await page.route("**/api/conversations/*/messages", async route => {
+    await gate;
+    await route.fallback();
+  });
+  const reread = page.waitForRequest("**/api/conversations/*/messages");
+  try {
+    await approve.click();
+    await reread;
+    await expect(approve).toHaveCount(0);
+    await expect(actions).toHaveCount(0);
+    expect(requests).toEqual(["pending-1"]);
+  } finally { release(); }
+  await expect(approve).toBeEnabled();
+  await expect(actions).toHaveCount(0);
+  expect(requests).toEqual(["pending-1"]);
+});
+
+for (const via of ["button", "focus"]) test(`a failed approval refresh can recover in place via ${via} without repeating the decision`, async ({ page }) => {
+  await mockHistory(page, [userMessage, pendingMessage]);
+  let decisions = 0;
+  await page.route("**/api/chat", async route => {
+    decisions++;
+    await route.fulfill({ status: 409, json: { error: { code: "CONFLICT", details: { approvalRetained: true } } } });
+  });
+  await page.goto("/chat");
+  const approve = page.getByRole("button", { name: "批准", exact: true });
+  await expect(approve).toBeEnabled();
+  const draft = page.locator("textarea[data-chat-draft]");
+  await draft.fill("Keep this draft");
+  let reads = 0;
+  await page.route("**/api/conversations/*/messages", route => ++reads === 1
+    ? route.fulfill({ status: 503, json: { error: { message: "History offline" } } }) : route.fallback());
+  await approve.click();
+  const retry = page.getByRole("button", { name: "重新加载会话", exact: true });
+  await expect(retry).toBeVisible();
+  await expect(page.locator('[data-message-id="pending-1"] [aria-label="删除消息"]')).toHaveCount(0);
+  await expect(page.getByRole("button", { name: "发送", exact: true })).toBeDisabled();
+  if (via === "button") await retry.click();
+  else await page.evaluate(() => window.dispatchEvent(new Event("focus")));
+  await expect(approve).toBeEnabled();
+  await expect(retry).toHaveCount(0);
+  await expect(draft).toHaveValue("Keep this draft");
+  expect(decisions).toBe(1);
+  expect(reads).toBe(2);
+});
+
 test("failed regeneration restores saved history before another message can use it", async ({ page }) => {
   const history = [userMessage, assistantMessage];
   await mockHistory(page, history);
@@ -882,9 +948,22 @@ test("failed regeneration restores saved history before another message can use 
   });
   await page.goto("/chat");
   await page.getByText("Original answer", { exact: true }).hover();
-  await page.getByRole("button", { name: "重新生成" }).click();
-  await expect.poll(() => regenerated).toBe(true);
+  let release!: () => void;
+  const gate = new Promise<void>(resolve => { release = resolve; });
+  await page.route("**/api/conversations/*/messages", async route => {
+    await gate;
+    await route.fallback();
+  });
+  const refresh = page.waitForRequest("**/api/conversations/*/messages");
+  try {
+    await page.getByRole("button", { name: "重新生成" }).click();
+    await expect.poll(() => regenerated).toBe(true);
+    await refresh;
+    await expect(page.getByText("Uncommitted fragment", { exact: true })).toBeVisible();
+    await expect(page.locator('article [aria-label="删除消息"]')).toHaveCount(0);
+  } finally { release(); }
   await expect(page.getByText("Original answer", { exact: true })).toBeVisible();
+  await expect(page.locator('article [aria-label="删除消息"]')).toHaveCount(2);
   await expect(page.getByText("Uncommitted fragment", { exact: true })).toHaveCount(0);
   const draft = page.locator("textarea[data-chat-draft]");
   await draft.fill("Follow-up");
@@ -1102,6 +1181,254 @@ async function controlledChatStream(page: Page) {
     };
   });
 }
+
+const searchAndEdit = [
+  { type: "tool-input-available", toolCallId: "lookup", toolName: "webSearch", input: { query: "notes" } },
+  { type: "tool-output-available", toolCallId: "lookup", output: { results: [{ title: "Documentation", url: "https://example.org/notes" }] } },
+  { type: "tool-input-available", toolCallId: "write", toolName: "editProjectFile", input: { path: "changes.md" } },
+  { type: "tool-output-available", toolCallId: "write", output: { grantId: "project", cwd: "project", fileChanges: {
+    complete: true, files: [{ path: "changes.md", kind: "created", before: null, after: { bytes: 42 } }],
+  } } },
+];
+
+test("a saved approval response alone does not resume the turn or replay result animations", async ({ page }) => {
+  const tools = [
+    { toolCallId: "search", toolName: "webSearch", state: "output-available", input: {}, output: searchAndEdit[1].output },
+    { toolCallId: "edit", toolName: "editProjectFile", state: "output-available", input: {}, output: searchAndEdit[3].output },
+    { toolCallId: "task", toolName: "createTask", state: "approval-responded", input: {}, approval: { id: "past", approved: true } },
+  ];
+  await mockHistory(page, [userMessage, { ...assistantMessage, content: "__ASSISTANT_TOOL_MESSAGE__:" + JSON.stringify({
+    type: "assistant-tool-message", text: "Saved reply", tools,
+  }) }]);
+  await page.goto("/chat");
+  const row = page.locator('[data-message-id="assistant-1"]');
+  await expect(row.locator(".answer-sources, .edited-files")).toHaveCount(2);
+  await expect(row.locator(".tool-activity, .reply-pending")).toHaveCount(0);
+  await expect(row.locator('[aria-label="删除消息"], [aria-label="重新生成"]')).toHaveCount(2);
+  await expect(row.locator(".answer-edits")).toHaveCSS("animation-name", "none");
+});
+
+test("loading older messages and manual compaction keep the mounted results of a finished reply", async ({ page }) => {
+  const history = [userMessage, { ...assistantMessage, content: "__ASSISTANT_TOOL_MESSAGE__:" + JSON.stringify({
+    type: "assistant-tool-message", text: "Saved reply", tools: [
+      { toolCallId: "search", toolName: "webSearch", state: "output-available", input: {}, output: searchAndEdit[1].output },
+      { toolCallId: "edit", toolName: "editProjectFile", state: "output-available", input: {}, output: searchAndEdit[3].output },
+    ],
+  }) }];
+  await mockHistory(page, history);
+  await page.unroute("**/api/tools?*");
+  await page.route("**/api/conversations/*/messages", route => route.fulfill({ json: { data: history, pageInfo: { nextCursor: "before" } } }));
+  await page.goto("/chat");
+  const row = page.locator('[data-message-id="assistant-1"]');
+  const card = await row.locator(".edited-files").elementHandle();
+  const sources = await row.locator(".answer-sources").elementHandle();
+  const intact = async (compacting = false) => {
+    await page.evaluate(() => new Promise(resolve => requestAnimationFrame(() => requestAnimationFrame(resolve))));
+    for (const element of [card, sources]) {
+      expect(await element.evaluate(node => node.isConnected && node.getBoundingClientRect().height > 0)).toBe(true);
+    }
+    await expect(page.locator(".chat-jump-latest")).toHaveCount(0);
+    if (compacting) await expect(page.locator(".reply-pending")).toHaveText("正在整理上下文…");
+    else await expect(page.locator(".reply-pending")).toHaveCount(0);
+    await expect(page.getByRole("button", { name: "停止", exact: true })).toHaveCount(0);
+  };
+  for (const older of [true, false]) {
+    const url = older ? "**/api/conversations/*/messages?*" : "**/api/tools/run";
+    let release!: () => void;
+    const gate = new Promise<void>(resolve => { release = resolve; });
+    await page.route(url, async route => {
+      await gate;
+      await route.fulfill({ json: { data: older
+        ? [{ ...userMessage, id: "earlier", clientMessageId: "earlier", content: "Earlier question" }]
+        : { status: "nothing", freedTokens: 0 } } });
+    });
+    if (!older) await chooseFromSlashMenu(page, "压缩上下文");
+    const request = page.waitForRequest(url);
+    try {
+      await page.getByRole("button", { name: older ? "加载更早消息" : "开始整理", exact: true }).click();
+      await request;
+      await intact(!older);
+    } finally { release(); }
+    await expect(page.getByText(older ? "Earlier question" : "前面的内容还不需要整理", { exact: true })).toBeVisible();
+    await intact();
+  }
+});
+
+test("a reply delivered in one batch animates its results when the submitted prompt was on screen", async ({ page }) => {
+  await page.emulateMedia({ reducedMotion: "no-preference" });
+  await mockHistory(page, [userMessage, assistantMessage]);
+  await controlledChatStream(page);
+  await page.goto("/chat");
+  await expect(page.getByTestId("message-list")).toContainText("Original answer");
+  await page.locator("textarea[data-chat-draft]").fill("Quick update");
+  await page.getByRole("button", { name: "发送", exact: true }).click();
+  await expect(page.locator(".reply-pending")).toBeVisible();
+  await expect.poll(() => page.evaluate(() => (window as unknown as StreamWindow).approvalStream.requests.length)).toBe(1);
+  await page.evaluate(parts => {
+    document.addEventListener("animationstart", event => {
+      if (event.target instanceof Element && event.target.matches(".answer-sources, .answer-edits")) {
+        event.target.setAttribute("data-entered", event.animationName);
+      }
+    });
+    (window as unknown as StreamWindow).approvalStream.emit(0, [
+      { type: "start", messageId: "quick" }, ...parts,
+      { type: "text-start", id: "answer" }, { type: "text-delta", id: "answer", delta: "Done." }, { type: "text-end", id: "answer" },
+      { type: "finish", finishReason: "stop" },
+    ], true);
+  }, searchAndEdit);
+  await expect(page.locator('[data-message-id="quick"] [data-entered="answer-result-in"]')).toHaveCount(2);
+});
+
+for (const reduced of [false, true]) test(`replay metadata never reopens the summary and results enter once (reduced=${reduced})`, async ({ page }) => {
+  await page.setViewportSize({ width: reduced ? 390 : 1100, height: 800 });
+  await page.emulateMedia({ reducedMotion: reduced ? "reduce" : "no-preference" });
+  await mockHistory(page, [userMessage, assistantMessage]);
+  await controlledChatStream(page);
+  await page.goto("/chat");
+  const panel = page.getByTestId("message-list");
+  await expect(panel).toContainText("Original answer");
+  await page.locator("textarea[data-chat-draft]").fill("Update notes");
+  await page.getByRole("button", { name: "发送", exact: true }).click();
+  await expect.poll(() => page.evaluate(() => (window as unknown as StreamWindow).approvalStream.requests.length)).toBe(1);
+  const emit = (chunks: object[]) => page.evaluate(parts => (window as unknown as StreamWindow).approvalStream.emit(0, parts), chunks);
+  const row = page.locator('[data-message-id="notes"]');
+  const destructive = row.locator('[aria-label="删除消息"], [aria-label="重新生成"]');
+  const question = panel.locator('[data-message-role="user"]').last();
+  await expect(question.locator('[aria-label="删除消息"], [aria-label="编辑消息"]')).toHaveCount(0);
+  await emit([{ type: "start", messageId: "notes" }, { type: "start-step" },
+    { type: "reasoning-start", id: "r" }, { type: "reasoning-delta", id: "r", delta: "Consider the changes.\n".repeat(15) },
+    { type: "reasoning-end", id: "r" }, ...searchAndEdit, { type: "finish-step" }]);
+  const summary = row.locator(".message-reasoning");
+  await expect(summary).toHaveAttribute("open", "");
+  await expect(row.locator(".tool-activity")).toBeVisible();
+  await row.hover();
+  await expect(destructive).toHaveCount(0);
+  await expect(panel.locator('[data-message-id="assistant-1"] [aria-label="删除消息"]')).toHaveCount(1);
+  await emit([{ type: "start-step" }, { type: "text-start", id: "t" },
+    { type: "text-delta", id: "t", delta: "Updated notes.\n\n".repeat(45) }]);
+  await expect(summary).not.toHaveAttribute("open", "");
+  await expect(row.locator(".tool-activity")).toHaveCount(0);
+  const copy = row.getByRole("button", { name: "复制这条回答", exact: true });
+  await copy.focus();
+  await expect(copy).toBeFocused();
+  await expect(destructive).toHaveCount(0);
+  await row.evaluate(node => {
+    const summary = node.querySelector("details.message-reasoning")!;
+    new MutationObserver(entries => {
+      if (entries.some(entry => entry.target === summary || node.querySelector(".tool-activity"))) node.setAttribute("data-reopened", "");
+    }).observe(node, { attributes: true, attributeFilter: ["open", "data-folding"], childList: true, subtree: true });
+  });
+  await emit([{ type: "text-end", id: "t" }, { type: "reasoning-start", id: "replay" },
+    { type: "reasoning-delta", id: "replay", delta: "  " }, { type: "reasoning-end", id: "replay" },
+    { type: "message-metadata", messageMetadata: { thinking: { kind: "summary", durationMs: 12000 } } }]);
+  await expect(summary.locator("summary")).toContainText("思考摘要");
+  await expect(summary).not.toHaveAttribute("open", "");
+  await expect(row.locator(".edited-files, .answer-sources")).toHaveCount(0);
+  await expect(destructive).toHaveCount(0);
+  const frames = await row.evaluate(async node => {
+    (window as unknown as StreamWindow).approvalStream.emit(0, [
+      { type: "finish-step" }, { type: "finish", finishReason: "stop", messageMetadata: { usage: { totalTokens: 100 } } },
+    ], true);
+    const heights: number[][] = [];
+    for (let i = 0; i < 90; i++) {
+      await new Promise(resolve => requestAnimationFrame(resolve));
+      const edits = node.querySelector(".answer-edits"), sources = node.querySelector(".answer-sources");
+      if (!edits || !sources) continue;
+      heights.push([edits.getBoundingClientRect().height, sources.getBoundingClientRect().height]);
+      if (!edits.getAnimations().length && !sources.getAnimations().length) break;
+    }
+    return heights;
+  });
+  await expect(row).not.toHaveAttribute("data-reopened", "");
+  await expect(row.locator(".edited-files")).toContainText("changes.md");
+  await expect(row.locator(".answer-sources")).toContainText("Documentation");
+  await expect(destructive).toHaveCount(2);
+  expect(frames.length).toBeGreaterThan(0);
+  for (const index of [0, 1]) {
+    const final = frames.at(-1)![index];
+    expect(final).toBeGreaterThan(10);
+    expect(frames.some(frame => frame[index] > 0 && frame[index] < final - 1)).toBe(!reduced);
+  }
+  await expect.poll(() => panel.evaluate(node => node.scrollHeight - node.scrollTop - node.clientHeight)).toBeLessThanOrEqual(2);
+  await panel.evaluate(node => { node.scrollTop = 0; });
+  await expect.poll(() => panel.evaluate(node => node.scrollTop)).toBe(0);
+  const card = await row.locator(".edited-files").elementHandle();
+  let release!: () => void;
+  const upload = new Promise<void>(resolve => { release = resolve; });
+  await page.route("**/api/media/upload", async route => {
+    await upload;
+    await route.fulfill({ json: { data: [] } });
+  });
+  const file = page.getByLabel("选择要上传的附件", { exact: true });
+  try {
+    await file.setInputFiles({ name: "next.png", mimeType: "image/png", buffer: testPng });
+    await expect(file).toBeDisabled();
+    await expect(page.getByRole("button", { name: "停止", exact: true })).toHaveCount(0);
+    expect(await card.evaluate(node => node.isConnected)).toBe(true);
+    await expect(row.locator(".answer-sources")).toBeVisible();
+  } finally { release(); }
+  await expect(file).toBeEnabled();
+  await panel.evaluate(() => new Promise(resolve => requestAnimationFrame(() => requestAnimationFrame(resolve))));
+  expect(await card.evaluate(node => node.isConnected)).toBe(true);
+  await expect(page.locator(".chat-jump-latest")).toHaveCount(0);
+  expect(await panel.evaluate(node => node.scrollTop)).toBe(0);
+});
+
+test("an approval keeps the current plan live and only the terminal reply exposes results and actions", async ({ page }) => {
+  await mockHistory(page, [userMessage, assistantMessage]);
+  await controlledChatStream(page);
+  await page.goto("/chat");
+  await expect(page.getByTestId("message-list")).toContainText("Original answer");
+  await page.locator("textarea[data-chat-draft]").fill("Prepare notes before creating a task");
+  await page.getByRole("button", { name: "发送", exact: true }).click();
+  await expect.poll(() => page.evaluate(() => (window as unknown as StreamWindow).approvalStream.requests.length)).toBe(1);
+  await page.evaluate(parts => (window as unknown as StreamWindow).approvalStream.emit(0, [
+    { type: "start", messageId: "planned" },
+    { type: "tool-input-available", toolCallId: "plan", toolName: "updatePlan", input: { items: [{ content: "Create task", status: "in_progress" }] } },
+    { type: "tool-output-available", toolCallId: "plan", output: {} },
+    ...parts,
+    { type: "tool-input-available", toolCallId: "task", toolName: "createTask", input: { title: "Check notes" } },
+    { type: "tool-approval-request", toolCallId: "task", approvalId: "decision" },
+    { type: "finish", finishReason: "tool-calls" },
+  ], true), searchAndEdit);
+  const row = page.locator('[data-message-id="planned"]');
+  const card = page.getByRole("region", { name: "操作审批", exact: true });
+  const approve = card.getByRole("button", { name: "批准", exact: true });
+  await expect(approve).toBeEnabled();
+  await expect(row.locator(".task-plan")).toBeVisible();
+  const strip = page.locator(".plan-strip");
+  await expect(strip).toBeVisible();
+  await expect(row.locator('.answer-sources, .edited-files, [aria-label="删除消息"], [aria-label="重新生成"]')).toHaveCount(0);
+  await approve.click();
+  await expect.poll(() => page.evaluate(() => (window as unknown as StreamWindow).approvalStream.requests.length)).toBe(2);
+  await expect(strip).toBeVisible();
+  await expect(row.locator(".answer-sources, .edited-files")).toHaveCount(0);
+  await page.evaluate(() => (window as unknown as StreamWindow).approvalStream.emit(1, [
+    { type: "start", messageId: "planned" },
+    { type: "tool-output-available", toolCallId: "task", output: { taskId: "created" } },
+    { type: "finish", finishReason: "stop" },
+  ], true));
+  await expect(strip).toBeHidden();
+  await expect(row.locator(".task-plan")).toBeHidden();
+  await expect(row.locator(".answer-sources, .edited-files")).toHaveCount(2);
+  await expect(row.locator('[aria-label="删除消息"], [aria-label="重新生成"]')).toHaveCount(2);
+  // A checklist without final prose used to reopen whenever the page got busy.
+  let release!: () => void;
+  const upload = new Promise<void>(resolve => { release = resolve; });
+  await page.route("**/api/media/upload", async route => {
+    await upload;
+    await route.fulfill({ json: { data: [] } });
+  });
+  const file = page.getByLabel("选择要上传的附件", { exact: true });
+  try {
+    await file.setInputFiles({ name: "next.png", mimeType: "image/png", buffer: testPng });
+    await expect(file).toBeDisabled();
+    await expect(page.getByRole("button", { name: "停止", exact: true })).toHaveCount(0);
+    await expect(page.locator(".reveal").filter({ has: strip })).toHaveAttribute("data-state", "closed");
+    await expect(row.locator(".answer-sources, .edited-files")).toHaveCount(2);
+  } finally { release(); }
+  await expect(file).toBeEnabled();
+});
 
 for (const { reduced, interrupted } of [
   { reduced: false, interrupted: false },

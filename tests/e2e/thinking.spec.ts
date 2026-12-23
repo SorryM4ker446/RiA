@@ -120,11 +120,31 @@ test("reasoning stays open while it arrives and folds as the answer starts, with
   expect(moves.filter(move => move.step > 0).every(move => Number.isInteger(Math.round(move.step * 100) / 100))).toBe(true);
   await expect(reasoning).not.toHaveAttribute("open", "");
   await expect(page.getByText("这是回答", { exact: true })).toBeVisible();
+  // A genuine second step is allowed to reopen. A manual close wins for
+  // the rest of that step, even as its text continues to grow.
+  await emit([{ type: "text-end", id: "t" }, { type: "finish-step" }, { type: "start-step" },
+    { type: "reasoning-start", id: "r3" }, { type: "reasoning-delta", id: "r3", delta: "再检查一步" }]);
+  await expect(reasoning).toHaveAttribute("open", "");
+  await expect(body).toContainText("再检查一步");
+  await reasoning.locator("summary").press("Enter");
+  await expect(reasoning).not.toHaveAttribute("open", "");
+  await emit([{ type: "reasoning-delta", id: "r3", delta: "，继续检查" }]);
+  await expect(body).toContainText("继续检查");
+  await expect(reasoning).not.toHaveAttribute("open", "");
+  await emit([{ type: "reasoning-end", id: "r3" }, { type: "text-start", id: "tail" },
+    { type: "text-delta", id: "tail", delta: "，已经检查" }]);
+  await expect(page.locator('[data-message-id="live"] .markdown-message')).toContainText("已经检查");
+  await expect(reasoning).not.toHaveAttribute("open", "");
   // Opening it by hand holds while the answer keeps arriving.
   await reasoning.locator(".message-reasoning-summary").click();
   await expect(reasoning).toHaveAttribute("open", "");
-  await emit([{ type: "text-delta", id: "t", delta: "，还有后半句" }]);
+  await emit([{ type: "text-delta", id: "tail", delta: "，还有后半句" }]);
   await expect(reasoning).toHaveAttribute("open", "");
-  await emit([{ type: "text-end", id: "t" }, { type: "finish-step" }, { type: "finish", finishReason: "stop", messageMetadata: { thinking: { kind: "full", durationMs: 12_400 } } }], true);
+  await emit([{ type: "text-end", id: "tail" }, { type: "reasoning-start", id: "replay" }, { type: "reasoning-end", id: "replay" },
+    { type: "message-metadata", messageMetadata: { thinking: { kind: "summary" } } }]);
+  await expect(reasoning.locator("summary")).toContainText("思考摘要");
+  await emit([{ type: "finish-step" }, { type: "finish", finishReason: "stop", messageMetadata: { thinking: { kind: "full", durationMs: 12_400 } } }], true);
   await expect(reasoning.locator(".message-reasoning-summary")).toHaveText("已思考 12 秒");
+  await expect(reasoning).not.toHaveAttribute("data-folding", /.+/);
+  await expect(reasoning).toHaveAttribute("open", "");
 });
