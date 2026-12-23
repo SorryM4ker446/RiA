@@ -354,6 +354,73 @@ test("a text answer cut off by the output limit is continued into the same text 
   assert.equal(await db.modelRequest.count(), 2, "each request is admitted and recorded");
 });
 
+test("a failed continuation cannot restart the answer on the fallback", async t => {
+  const { clearChatDegradations } = await import("@/lib/models/observe-language");
+  clearChatDegradations();
+  t.after(clearChatDegradations);
+  const settings = await getModelPreferences();
+  settings.chat.fallback = { providerId: "openrouter", modelId: "google/gemini-3-flash-preview" };
+  await saveModelPreferences(settings);
+  const cut = streamOf([{ type: "text-start", id: "t" }, { type: "text-delta", id: "t", delta: "Part one." },
+    { type: "text-end", id: "t" }, { type: "finish", finishReason: { unified: "length" }, usage: usage(100, 5) }]);
+  const unavailable = Object.assign(new Error("Continuation unavailable"), { statusCode: 404 });
+  let calls = 0, switches = 0;
+  const primary = new MockLanguageModelV3({ doStream: async () => {
+    if (calls++) throw unavailable;
+    return cut as never;
+  } });
+  const backup = new MockLanguageModelV3({ doStream: async () => streamOf([
+    { type: "finish", finishReason: { unified: "stop" }, usage: usage(30, 1) },
+  ]) as never });
+  const model = observeLanguageModel(primary, CHAT_MODEL_REF, () => backup, { onSwitch: async () => { switches++; return userPrompt; } });
+  let text = "";
+  await assert.rejects(async () => {
+    for await (const part of (await model.doStream({ prompt: userPrompt })).stream) if (part.type === "text-delta") text += part.delta;
+  }, unavailable);
+  assert.equal(text, "Part one.");
+  assert.equal(calls, 2);
+  assert.equal(switches, 0);
+  assert.equal(backup.doStreamCalls.length, 0);
+  assert.equal(await db.modelRequest.count({ where: { modelId: CHAT_MODEL_REF.modelId, status: "error" } }), 1);
+  assert.equal(await db.modelRequest.count(), 2);
+});
+
+test("a fallback that started the answer keeps its continuation and retries when settings change", async t => {
+  const { clearChatDegradations } = await import("@/lib/models/observe-language");
+  const { CONTINUE_INSTRUCTION } = await import("@/lib/models/continuation");
+  clearChatDegradations();
+  t.after(clearChatDegradations);
+  const settings = await getModelPreferences();
+  const fallback = { providerId: "openrouter" as const, modelId: "google/gemini-3-flash-preview" };
+  settings.chat.fallback = fallback;
+  await saveModelPreferences(settings);
+  const primary = new MockLanguageModelV3({ doStream: async () => { throw Object.assign(new Error("Unavailable"), { statusCode: 404 }); } });
+  const prompts: string[] = [];
+  const backup = new MockLanguageModelV3({ doStream: async ({ prompt }) => {
+    prompts.push(JSON.stringify(prompt));
+    const first = prompts.length === 1;
+    if (first) {
+      settings.chat.fallback = null;
+      await saveModelPreferences(settings);
+    }
+    if (prompts.length === 2) throw Object.assign(new Error("Throttled"), { statusCode: 429, responseHeaders: { "Retry-After": "0" } });
+    return streamOf([{ type: "text-start", id: "t" }, { type: "text-delta", id: "t", delta: first ? "First" : " last" },
+      { type: "text-end", id: "t" }, { type: "finish", finishReason: { unified: first ? "length" : "stop" }, usage: usage(first ? 100 : 160, 5) }]) as never;
+  } });
+  const switches: string[] = [];
+  const model = observeLanguageModel(primary, CHAT_MODEL_REF, () => backup, { onSwitch: async ref => { switches.push(ref.modelId); return userPrompt; } });
+  const parts: SeenPart[] = [];
+  for await (const part of (await model.doStream({ prompt: userPrompt })).stream) parts.push(part as never);
+  assert.deepEqual(switches, [fallback.modelId]);
+  assert.equal(parts.map(part => part.delta).join(""), "First last");
+  assert.equal(parts.at(-1)?.usage?.inputTokens.total, 100);
+  assert.equal(prompts.length, 3);
+  assert.ok(prompts[1].includes("First") && prompts[1].includes(CONTINUE_INSTRUCTION));
+  assert.equal(prompts[2], prompts[1]);
+  assert.equal(await db.modelRequest.count({ where: { modelId: fallback.modelId, fallback: true } }), 3);
+  assert.equal(await db.modelRequest.count(), 4);
+});
+
 test("a cut-off tool call is never continued and continuations are bounded", async () => {
   const { MAX_CONTINUATIONS } = await import("@/lib/models/continuation");
   let calls = 0;
