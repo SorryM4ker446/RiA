@@ -5,6 +5,8 @@ import { copyFile, mkdir, open, readdir, readFile, rm, rmdir, statfs, writeFile 
 import { basename, dirname, join, win32 } from "node:path";
 import { setTimeout as delay } from "node:timers/promises";
 import type { DesktopLogger } from "./logger";
+import { isLocationIssue, type UpdateLocationIssue, type LocationResult } from "./update-location";
+export type { UpdateLocationIssue } from "./update-location";
 
 export const UPDATE_REPOSITORY = "SorryM4ker446/RiA";
 export const UPDATE_MANIFEST_URL = `https://github.com/${UPDATE_REPOSITORY}/releases/latest/download/update-manifest.json`;
@@ -15,14 +17,14 @@ type UpdateArtifact = { filename: string; bytes: number; sha256: string };
 export type UpdateManifest = UpdateArtifact & { product: "RiA"; version: string; platform: "win32"; arch: "x64"; setup?: UpdateArtifact };
 
 export type UpdatePhase = "idle" | "checking" | "current" | "available" | "downloading" | "ready" | "installing";
-export type UpdateFailure = "network" | "verification" | "install" | "space";
+export type UpdateFailure = "network" | "verification" | "install" | "space" | "location";
 /** A volume without room for the update, in bytes. */
 export type SpaceShortfall = { volume: string; required: number; available: number };
 /** What became of the update the previous run handed to Windows Installer. */
 export type PreviousInstall =
   | { outcome: "installed"; version: string }
   | { outcome: "cancelled"; version: string }
-  | { outcome: "failed"; version: string; exitCode: number | null; logFile: string | null; diskFull: string | null };
+  | { outcome: "failed"; version: string; exitCode: number | null; logFile: string | null; diskFull: string | null; locationIssue?: UpdateLocationIssue | null };
 
 export type UpdateState = {
   supported: boolean;
@@ -34,6 +36,7 @@ export type UpdateState = {
   total: number;
   /** The last action that failed, cleared when the next one starts. */
   failure: UpdateFailure | null;
+  locationIssue?: UpdateLocationIssue | null;
   /** Which volume lacked room, while the failure is "space". */
   shortfall: SpaceShortfall | null;
   previousInstall: PreviousInstall | null;
@@ -372,8 +375,14 @@ export async function reconcileUpdateDirectory(input: { directory: string; curre
         const installerLog = packageLog ? join(directory, packageLog) : join(directory, INSTALL_LOG);
         const logFile = await copyFile(installerLog, kept).then(() => kept, () =>
           packageLog ? copyFile(join(directory, INSTALL_LOG), kept).then(() => kept, () => null) : null);
-        const diskFull = logFile ? await readFile(logFile).then(diskFullVolume, () => null) : null;
-        previous = { outcome: "failed", version, exitCode, logFile, diskFull };
+        const log = logFile ? await readFile(logFile).catch(() => null) : null;
+        const diskFull = log && diskFullVolume(log);
+        const firstLine = log?.subarray(0, 256).toString("utf8").split(/\r?\n/, 1)[0].replace(/^\uFEFF/, "");
+        const reason = /^RIA_UPDATE_LOCATION=(.+)$/.exec(firstLine ?? "")?.[1];
+        // Older Setup versions used a single message for all location failures.
+        const locationIssue = isLocationIssue(reason) ? reason :
+          firstLine === "The installed MSI directory does not match the requested update directory." ? "detection-failed" : null;
+        previous = { outcome: "failed", version, exitCode, logFile, diskFull, ...(locationIssue && { locationIssue }) };
       }
     }
   } catch {
@@ -417,7 +426,8 @@ export class UpdateService {
     publicKey: string;
     fetch: Fetch;
     logger: DesktopLogger;
-    launch: (plan: Omit<InstallPlan, "waitForPid" | "installRoot" | "relaunch">) => Promise<void>;
+    checkLocation: (signal?: AbortSignal) => Promise<LocationResult>;
+    launch: (plan: Omit<InstallPlan, "waitForPid" | "installRoot" | "relaunch">, registeredRoot: string) => Promise<void>;
     onChange: (state: UpdateState) => void;
     previousInstall?: PreviousInstall | null;
     manifestUrl?: string;
@@ -436,6 +446,7 @@ export class UpdateService {
   private update(change: Partial<UpdateState>) {
     // The shortfall describes a "space" failure and goes with it.
     if ("failure" in change && change.failure !== "space") change = { ...change, shortfall: null };
+    if ("failure" in change && change.failure !== "location") change = { ...change, locationIssue: null };
     this.state = { ...this.state, ...change };
     this.options.onChange(this.getState());
   }
@@ -504,7 +515,11 @@ export class UpdateService {
   }
 
   /** Starts the download of the offered update; the returned promise settles when it ends. */
-  async startDownload(): Promise<UpdateState> {
+  startDownload(): Promise<UpdateState> {
+    return this.downloadUpdate(false);
+  }
+
+  private async downloadUpdate(installAfterDownload: boolean): Promise<UpdateState> {
     const manifest = this.manifest;
     if (this.state.phase !== "available" || !manifest || this.options.blocked?.()) return this.getState();
     const controller = new AbortController();
@@ -520,6 +535,12 @@ export class UpdateService {
       stall.unref?.();
     };
     try {
+      const location = await this.options.checkLocation(controller.signal);
+      if (this.download !== controller) return this.getState();
+      if (location.reason !== "ok" || this.options.blocked?.()) {
+        this.update({ phase: "available", ...(location.reason !== "ok" && { failure: "location", locationIssue: location.reason }) });
+        return this.getState();
+      }
       await this.ensureSpace(manifest, false);
       if (this.download !== controller) throw new Error("The download was superseded.");
       await mkdir(this.options.directory, { recursive: true });
@@ -554,6 +575,7 @@ export class UpdateService {
       this.installer = final;
       this.options.logger.info("Update downloaded and verified", { version: manifest.version, bytes: received, seconds: Math.round((Date.now() - started) / 1000) });
       this.update({ phase: "ready", received });
+      if (installAfterDownload) return this.install();
     } catch (error) {
       await rm(partial, { force: true }).catch(() => {});
       // A cancelled download has already put the state back; nothing to report.
@@ -576,7 +598,7 @@ export class UpdateService {
    * download stops here, so nothing is installed that the user called off.
    */
   async apply(): Promise<UpdateState> {
-    if (this.state.phase === "available") await this.startDownload();
+    if (this.state.phase === "available") return this.downloadUpdate(true);
     return this.state.phase === "ready" ? this.install() : this.getState();
   }
 
@@ -603,12 +625,21 @@ export class UpdateService {
     this.update({ phase: "installing", failure: null });
     try {
       const artifact = manifest.setup ?? manifest;
+      await this.ensureSpace(manifest, true);
+      const location = await this.options.checkLocation();
+      if (location.reason !== "ok" || this.options.blocked?.()) {
+        this.update({ phase: "ready", ...(location.reason !== "ok" && { failure: "location", locationIssue: location.reason }) });
+        return this.getState();
+      }
       const digest = await fileDigest(installer);
       if (digest.bytes !== artifact.bytes || digest.sha256 !== artifact.sha256) throw new VerificationError("The downloaded installer changed after it was verified.");
-      await this.ensureSpace(manifest, true);
+      if (this.options.blocked?.()) {
+        this.update({ phase: "ready" });
+        return this.getState();
+      }
       await rm(join(this.options.directory, RESULT_FILE), { force: true });
       await writeFile(join(this.options.directory, PENDING_FILE), JSON.stringify({ version: manifest.version, startedAt: new Date().toISOString() }));
-      await this.options.launch({ installer, installLog: join(this.options.directory, INSTALL_LOG), resultFile: join(this.options.directory, RESULT_FILE) });
+      await this.options.launch({ installer, installLog: join(this.options.directory, INSTALL_LOG), resultFile: join(this.options.directory, RESULT_FILE) }, location.directory);
       this.options.logger.info("Update handed to Windows Installer", { version: manifest.version, installer, installLog: join(this.options.directory, INSTALL_LOG) });
     } catch (error) {
       if (error instanceof SpaceError) this.options.logger.warn("Update installation needs more free space", error.shortfall);

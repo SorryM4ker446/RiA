@@ -13,7 +13,8 @@ import { dataMoveRequested, removeLegacyWebCache, settleDataLocation, webCacheFo
 import { DesktopSettingsStore } from "./settings";
 import { DesktopChatStorage } from "./chat-storage";
 import { importLegacyChatStorage } from "./legacy-chat-storage";
-import { reconcileUpdateDirectory, removeEmptyVersionFolders, updateInstallInProgress, UpdateService } from "./updater";
+import { probeUpdateLocation } from "./update-location";
+import { installationRoot, reconcileUpdateDirectory, removeEmptyVersionFolders, updateInstallInProgress, UpdateService } from "./updater";
 import { DEVELOPMENT_APP_USER_MODEL_ID, INSTALLED_APP_USER_MODEL_ID } from "./app-identity";
 import { UPDATE_SIGNING_PUBLIC_KEY } from "./update-signing-key";
 import { createTaskNotificationDelivery, TaskReminderPoller, type TaskNotice } from "./task-reminders";
@@ -164,6 +165,7 @@ async function bootstrap() {
     // Chromium's network stack, so the system proxy configuration applies.
     fetch: (url, init) => net.fetch(url, init),
     logger: runtime.logger,
+    checkLocation: signal => probeUpdateLocation(join(process.resourcesPath, "RiA.UpdateProbe.exe"), installationRoot(process.execPath), runtime.logger!, signal),
     launch: launchUpdateInstaller,
     onChange: broadcastUpdateState,
     blocked: dataMoveRequested,
