@@ -290,6 +290,7 @@ export const serverMessages = {
   "server.run.notFound": "找不到这条执行记录。",
   "server.backup.inconsistent": "备份中的关联记录重复、不一致或过多。",
   "server.conversation.notFound": "找不到这个会话。",
+  "server.conversation.changed": "会话已发生变化，请重新打开会话并核对内容后再试。",
   "server.conversation.stillAnswering": "这个会话还在回答，请等它结束或先停止。",
   "server.undo.invalid": "撤销请求无效。",
   "server.undo.busy": "这些修改正在撤销。",

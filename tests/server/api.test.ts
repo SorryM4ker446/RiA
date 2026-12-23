@@ -216,6 +216,65 @@ test("regeneration rejects concurrent edits without deleting any messages", asyn
   assert.equal(await db.message.count({ where: { chatId: owned.id } }), 3);
 });
 
+async function editLastQuestion(chatId: string, content = "Edited question", expectedTailId = "a1") {
+  return messageRoute.PATCH(request("/api/messages", "PATCH", { content, expectedTailId }, cookie), context(chatId, "u1"));
+}
+
+test("edit preconditions require an update and regeneration of that stored question", async () => {
+  const { id: chatId } = await seedConversation();
+  const empty = await messageRoute.PATCH(request("/api/messages", "PATCH", { expectedTailId: "a1" }, cookie), context(chatId, "u1"));
+  assert.equal(empty.status, 400);
+  for (const invalid of [{ storedHistory: false }, { messageId: "a1" }, { trigger: "submit-message" }]) {
+    const response = await chat.POST(request("/api/chat", "POST", {
+      chatId, storedHistory: true, trigger: "regenerate-message", messageId: "u1", expectedEdit: { historyRevision: 0, tailId: "a1" },
+      messages: [uiMessage("u1", "user", "Original question")], ...invalid,
+    }, cookie));
+    assert.equal(response.status, 400);
+  }
+});
+
+test("editing an outdated last question preserves the later turn and history revision", async () => {
+  const { id, historyRevision } = await seedConversation();
+  await saveChatMessage({ chatId: id, role: "user", content: "Later question", clientMessageId: "u2" });
+  for (const tail of ["a1", "u2"]) assert.equal((await editLastQuestion(id, "Stale", tail)).status, 409);
+  assert.equal((await db.chat.findUniqueOrThrow({ where: { id } })).historyRevision, historyRevision);
+  assert.equal((await db.message.findFirstOrThrow({ where: { chatId: id, clientMessageId: "u1" } })).content, "Original question");
+});
+
+for (const change of ["question", "reply", "edit", "none"]) {
+  test(`regenerating immediately after an edit checks the saved version and tail (intervening change: ${change})`, async (t) => {
+    process.env.OPENROUTER_API_KEY = "test-provider-placeholder";
+    const { id: chatId } = await seedConversation();
+    const saved = await editLastQuestion(chatId);
+    assert.equal(saved.status, 200);
+    const { historyRevision } = await saved.json();
+    assert.equal(historyRevision, 1);
+    if (change === "question") await saveChatMessage({ chatId, role: "user", content: "Later question", clientMessageId: "u2" });
+    if (change === "reply") await saveChatMessage({ chatId, role: "assistant", content: "Later reply", clientMessageId: "a2" });
+    if (change === "edit") assert.equal((await editLastQuestion(chatId, "Newer edit")).status, 200);
+    const rows = () => db.message.findMany({ where: { chatId }, orderBy: [{ createdAt: "asc" }, { id: "asc" }] });
+    const before = await rows();
+    const model = t.mock.method(languageModel, "doStream");
+    const requestBody = { chatId, storedHistory: true, trigger: "regenerate-message", messages: [uiMessage("u1", "user", "Edited question")] };
+    const response = await chat.POST(request("/api/chat", "POST", {
+      ...requestBody, messageId: "u1", expectedEdit: { historyRevision, tailId: "a1" },
+    }, cookie));
+    await response.text();
+    if (change !== "none") {
+      assert.equal(response.status, 409);
+      assert.equal(model.mock.callCount(), 0);
+      assert.deepEqual(await rows(), before);
+      if (change !== "question") return;
+      // A deliberate branch replacement still accepts an earlier assistant.
+      const explicit = await chat.POST(request("/api/chat", "POST", { ...requestBody, messageId: "a1" }, cookie));
+      assert.equal(explicit.status, 200);
+      await explicit.text();
+    } else assert.equal(response.status, 200);
+    assert.equal(model.mock.callCount(), 1);
+    assert.deepEqual((await rows()).map(row => decodePersistedAssistantToolMessage(row.content)?.text ?? row.content), ["Edited question", "Generated answer"]);
+  });
+}
+
 for (const approved of [true, false]) {
   test(`tool approval ${approved ? "acceptance" : "denial"} survives persistence and cannot be replayed`, async () => {
     const owned = await seedConversation();

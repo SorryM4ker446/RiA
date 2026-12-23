@@ -40,7 +40,7 @@ export type TurnEvent =
 
 type LiveTurn = {
   id: string;
-  chatId: string;
+  readonly chatId: string;
   source: TurnSource;
   /** The last message of the request that started it (the user's message, or the answer an approval resumes). */
   requestMessageId: string | null;
@@ -63,6 +63,7 @@ type LiveTurn = {
 
 type Registry = {
   turns: Map<string, LiveTurn>;
+  deleting?: Set<string>;
   listeners: Set<(event: TurnEvent) => void>;
   stopListeners?: Set<(chatId: string) => void>;
   incoming?: Map<string, { count: number; readers: Set<() => void> }>;
@@ -106,6 +107,25 @@ export function liveUsageId(chatId: string) {
 export function isTurnLive(chatId: string): boolean {
   const turn = registry.turns.get(chatId);
   return Boolean(turn && !turn.done);
+}
+
+/** Reserve every target together before the first database await. A turn
+ * either already owns one of the targets or cannot start until deletion
+ * has committed or rolled back. Unrelated conversations stay independent. */
+export async function withConversationDeletion<T>(ids: string[], remove: () => Promise<T>): Promise<T> {
+  const deleting = registry.deleting ??= new Set<string>();
+  if (ids.some(id => deleting.has(id))) {
+    throw new ApiError({ code: "CONFLICT", message: t("server.conversation.changed") });
+  }
+  if (ids.some(isTurnLive)) {
+    throw new ApiError({ code: "CONFLICT", message: t("server.conversation.stillAnswering") });
+  }
+  for (const id of ids) deleting.add(id);
+  try {
+    return await remove();
+  } finally {
+    for (const id of ids) deleting.delete(id);
+  }
 }
 
 /** Whether one of this conversation's model calls is waiting for a place now. */
@@ -326,6 +346,7 @@ export async function holdTurn(chatId: string, start: (signal: AbortSignal) => P
   requestMessageId?: string | null;
   turnId?: string;
 }): Promise<Response> {
+  if (registry.deleting?.has(chatId)) throw new ApiError({ code: "CONFLICT", message: t("server.conversation.changed") });
   if (isTurnLive(chatId)) throw new ApiError({ code: "CONFLICT", message: t("server.conversation.stillAnswering") });
   const controller = new AbortController();
   const turn: LiveTurn = { id: options.turnId ?? crypto.randomUUID(), chatId, source: options.source, requestMessageId: options.requestMessageId ?? null, controller, headers: null, chunks: [], atBoundary: true, pendingNotices: [], queued: false, done: false, waiting: new Set(), finished: new Set() };
@@ -382,6 +403,14 @@ export async function holdTurn(chatId: string, start: (signal: AbortSignal) => P
   let response: Response;
   try {
     response = await runInTurn(context, () => start(controller.signal));
+    // The reservation is authoritative, including on a first send. A late
+    // header must never replace another turn or bypass a pending deletion.
+    const responseId = response.headers.get("x-chat-id");
+    if (responseId !== null && responseId !== chatId) {
+      controller.abort();
+      void response.body?.cancel().catch(() => console.warn("chat.turn.cancel_failed"));
+      throw new ApiError({ code: "CONFLICT", message: t("server.conversation.changed") });
+    }
   } catch (error) {
     // It could not start: it leaves without a trace, and the caller hears why.
     release();
@@ -392,13 +421,6 @@ export async function holdTurn(chatId: string, start: (signal: AbortSignal) => P
     return response;
   }
   turn.headers = new Headers(response.headers);
-  // A conversation made for this turn is known by the id the service gave it.
-  const madeId = turn.headers.get("x-chat-id");
-  if (madeId && madeId !== chatId) {
-    if (registry.turns.get(chatId) === turn) registry.turns.delete(chatId);
-    turn.chatId = madeId;
-    registry.turns.set(madeId, turn);
-  }
   emit({ type: "turn-started", chatId: turn.chatId, source: options.source, queued: turn.queued });
   runInTurn(context, () => { void pump(response); });
   return new Response(follow(turn), { status: response.status, headers: turn.headers });

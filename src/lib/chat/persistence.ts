@@ -18,41 +18,6 @@ import type { ChatRequest, ChatSubmission } from "@/lib/chat/request";
 import { contextReportSchema } from "./context-report";
 import { markSubmissionSaved } from "./live-turns";
 import { keepRequestContext } from "./model-context";
-async function getOrCreateChat(params: {
-  requestedChatId?: string;
-  fallbackTitle: string;
-}) {
-  const { requestedChatId, fallbackTitle } = params;
-
-  if (requestedChatId) {
-    const existing = await getChat(requestedChatId);
-
-    if (existing) {
-      return existing;
-    }
-
-    const alreadyExists = await db.chat.findUnique({
-      where: { id: requestedChatId },
-      select: { id: true },
-    });
-
-    if (alreadyExists) {
-      throw new ApiError({ code: "NOT_FOUND", message: t("server.conversation.notFound") });
-    }
-
-    // Made from the first message: a placeholder a model-written title may replace.
-    return createChat({
-      chatId: requestedChatId,
-      title: fallbackTitle,
-      titleSource: "auto",
-    });
-  }
-
-  return createChat({
-    title: fallbackTitle,
-    titleSource: "auto",
-  });
-}
 
 function getToolItemsFromResponseMessage(message: UIMessage): PersistedAssistantToolItem[] {
   const parts = Array.isArray(message.parts) ? message.parts : [];
@@ -88,11 +53,12 @@ function getToolItemsFromResponseMessage(message: UIMessage): PersistedAssistant
 export async function prepareChatPersistence(input: ChatRequest, options: { deferApproval?: boolean; deferSubmission?: boolean; deliverSubagents?: string[] } = {}) {
   const { body, messages, latestUserMessage, isApprovalResume, requestedChatId } = input;
   const titleSeed = latestUserMessage?.text || "New Chat";
-  const chat = input.regenerationSnapshot ? await getChat(input.regenerationSnapshot.chatId) : await getOrCreateChat({
-    requestedChatId,
-    fallbackTitle: placeholderTitle(titleSeed),
-  });
-  if (!chat) throw new ApiError({ code: "NOT_FOUND", message: t("server.chat.regenerateMissing") });
+  // Recheck after preflight. A missing target must never acquire a fresh
+  // conversation's default workspace, memory or approval policy.
+  const existingId = input.regenerationSnapshot?.chatId ?? requestedChatId;
+  const chat = existingId ? await getChat(existingId)
+    : await createChat({ chatId: input.targetChatId, title: placeholderTitle(titleSeed), titleSource: "auto" });
+  if (!chat) throw new ApiError({ code: "NOT_FOUND", message: t(input.regenerationSnapshot ? "server.chat.regenerateMissing" : "server.conversation.notFound") });
 
   let previousRunIds: string[] = [];
   const scheduledApproval = isApprovalResume && await approvalIsScheduled(chat.id, messages.at(-1)!.id);

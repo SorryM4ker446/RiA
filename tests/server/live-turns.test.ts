@@ -162,14 +162,18 @@ test("turn completion requires a successful finish or an actionable approval", (
     { outcome: "failed", errorCode: "INTERNAL_ERROR" });
 });
 
-test("a turn that cannot start leaves nothing behind, and one in a new conversation is known by the id it was given", async () => {
+test("a failed start releases its reservation and a response cannot displace another conversation", async () => {
   await assert.rejects(holdTurn("broken", async () => { throw new Error("no model"); }, { source: "chat" }));
   assert.equal(isTurnLive("broken"), false);
 
   const turn = scriptedTurn({ "x-chat-id": "made" });
-  const reading = readAll(await holdTurn("placeholder", turn.start, { source: "chat" }));
+  const reading = readAll(await holdTurn("made", turn.start, { source: "chat" }));
+  const other = scriptedTurn({ "x-chat-id": "made" });
+  await assert.rejects(holdTurn("other", other.start, { source: "chat" }), { code: "CONFLICT" });
+  assert.equal(other.signal().aborted, true);
+  assert.equal(isTurnLive("other"), false);
   assert.equal(isTurnLive("made"), true);
-  assert.equal(isTurnLive("placeholder"), false);
+  assert.equal(turn.signal().aborted, false);
   turn.end();
   await reading;
 });

@@ -116,14 +116,19 @@ export const chatRequestSchema = z.strictObject({
   manualToolsOnly: z.boolean().optional(),
   chatOnly: z.boolean().optional(),
   storedHistory: z.boolean().optional(),
+  expectedEdit: z.strictObject({ historyRevision: z.int().nonnegative(), tailId: identifierSchema }).optional(),
   trigger: z.enum(["submit-message", "regenerate-message"]).optional(),
   messages: z.array(messageSchema).min(1).max(1000),
 }).superRefine((body, ctx) => {
   const fail = (message: string) => ctx.addIssue({ code: "custom", message });
-  if (body.chatId && body.conversationId && body.chatId !== body.conversationId) fail("Conversation identifiers disagree");
+  if (new Set([body.id, body.chatId, body.conversationId].filter(Boolean)).size > 1) fail("Conversation identifiers disagree");
+  if ((body.storedHistory || body.trigger === "regenerate-message") && !(body.chatId || body.conversationId || body.id)) fail("An existing conversation is required");
   if (new Set(body.messages.map((message) => message.id)).size !== body.messages.length) fail("Message identifiers must be unique");
   if (!body.messages.some((message) => message.role === "user")) fail("A user message is required");
   const last = body.messages.at(-1);
+  if (body.expectedEdit && (!body.storedHistory || body.trigger !== "regenerate-message" || !body.messageId || body.messageId !== last?.id)) {
+    fail("An edit can only regenerate its saved question");
+  }
   if (body.chatOnly && (last?.role !== "user" || body.trigger === "regenerate-message")) fail("Chat only requires a new user message");
   if (last?.role !== "user" && !(last?.role === "assistant" && last.parts.some((part) => "state" in part && part.state === "approval-responded"))) fail("The last message must be a user message or an approval response");
   if (last?.role === "assistant" && !(body.chatId || body.conversationId || body.id)) fail("Approval continuation requires an existing conversation");

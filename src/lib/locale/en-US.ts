@@ -1555,6 +1555,7 @@ export const enUS = {
   "server.run.notFound": "Run not found.",
   "server.backup.inconsistent": "The backup contains duplicate, inconsistent or excessive relationships.",
   "server.conversation.notFound": "Conversation not found.",
+  "server.conversation.changed": "The conversation changed. Reopen it and check the messages before trying again.",
   "server.conversation.stillAnswering": "This conversation is still answering. Wait for it to finish or stop it first.",
   "server.undo.invalid": "Invalid undo request.",
   "server.undo.busy": "These changes are already being undone.",

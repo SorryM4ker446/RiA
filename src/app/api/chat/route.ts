@@ -25,7 +25,7 @@ async function POSTHandler(req: NextRequest) {
     await requireLocalWorkspace(req);
     enforceRateLimit("chat");
     const submission = await readChatSubmission(req);
-    const chatId = submission.requestedChatId ?? crypto.randomUUID();
+    const chatId = submission.targetChatId;
     const replay = async () => {
       const saved = await savedSubmission(submission);
       return saved ? replaySubmissionReceipt(saved.chatId, saved.messageId, submission.body.model?.modelId) : null;

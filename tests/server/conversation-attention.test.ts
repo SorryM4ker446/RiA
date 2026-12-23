@@ -15,6 +15,24 @@ after(async () => { await db.$disconnect(); cleanup(); });
 
 const answer = (state: string) => encodePersistedAssistantToolMessage({ type: "assistant-tool-message", text: "", tools: [{ toolCallId: "call", toolName: "runTerminalCommand", state, input: { command: "dir" } }] } as never);
 
+test("a full refresh retains every removed conversation even when notices are coalesced", async () => {
+  const notices: { read?: readonly string[]; removed?: readonly string[]; archivedAt?: Record<string, string> }[] = [];
+  const off = onConversationsChanged((read, removed, archivedAt) => notices.push({ read, removed, archivedAt }));
+  try {
+    announceConversationsChanged("read");
+    announceConversationsChanged(undefined, ["a", "b"], "2026-10-01T00:00:00.000Z");
+    announceConversationsChanged(undefined, ["b", "c"]);
+    announceConversationsChanged();
+    await Promise.resolve();
+    announceConversationsChanged("next");
+    await Promise.resolve();
+    assert.deepEqual(notices, [
+      { read: undefined, removed: ["a", "b", "c"], archivedAt: { a: "2026-10-01T00:00:00.000Z" } },
+      { read: ["next"], removed: undefined, archivedAt: undefined },
+    ]);
+  } finally { off(); }
+});
+
 test("a conversation in the list says when its latest answer waits for an approval, and when its task is running", async () => {
   const waiting = await db.chat.create({ data: { title: "Waiting", messages: { create: [{ role: "user", content: "Run it" }, { role: "assistant", content: answer("approval-requested"), createdAt: new Date(Date.now() + 1000) }] } } });
   const answered = await db.chat.create({ data: { title: "Answered", messages: { create: [{ role: "assistant", content: answer("approval-requested") }, { role: "user", content: "Never mind", createdAt: new Date(Date.now() + 1000) }] } } });

@@ -88,7 +88,7 @@ for (const status of [402, 429]) test(`a first-step ${status} keeps the submitte
       controller.close();
     } }),
   }));
-  const chatId = randomUUID();
+  const { id: chatId } = await db.chat.create({ data: { title: "First submission" } });
   const message = ui("first", "user", "Start");
   const response = await chat.POST(request({ chatId, messages: [message] }));
   const wire = await wireText(response);
@@ -389,7 +389,7 @@ for (const reason of ["stop", "length", "content-filter", "other"] as const) {
 
 test("a submission check during request parsing waits for that request only", async () => {
   const route = await import("@/app/api/conversations/[id]/messages/[messageId]/route");
-  const chatId = randomUUID();
+  const { id: chatId } = await db.chat.create({ data: { title: "Parsing" } });
   const lookup = async (messageId: string) => {
     const response = await route.GET(new NextRequest(`http://localhost/api/conversations/${chatId}/messages/${messageId}?submission=1`, { headers: { cookie } }),
       { params: Promise.resolve({ id: chatId, messageId }) });
@@ -425,7 +425,8 @@ test("a submission check during request parsing waits for that request only", as
 test("a submission lookup joins only its pending write and reads the committed user row", async () => {
   const { holdTurn } = await import("@/lib/chat/live-turns");
   const route = await import("@/app/api/conversations/[id]/messages/[messageId]/route");
-  const chatId = randomUUID(), messageId = "draft";
+  const { id: chatId } = await db.chat.create({ data: { title: "Pending write" } });
+  const messageId = "draft";
   const lookup = async (id: string, key = messageId) => {
     const response = await route.GET(new NextRequest(`http://localhost/api/conversations/${id}/messages/${key}?submission=1`, { headers: { cookie } }),
       { params: Promise.resolve({ id, messageId: key }) });

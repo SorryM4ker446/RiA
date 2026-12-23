@@ -8,10 +8,10 @@
  * It lives as long as the service process, like the turns it sits beside.
  */
 
-type Listener = (readIds?: readonly string[]) => void;
+type Listener = (readIds?: readonly string[], removedIds?: readonly string[], archivedAt?: Record<string, string>) => void;
 const listeners: Set<Listener> = ((globalThis as { __riaConversationListeners?: Set<Listener> }).__riaConversationListeners ??= new Set());
 
-type Pending = { scheduled: boolean; full: boolean; readIds: Set<string> };
+type Pending = { scheduled: boolean; full: boolean; readIds: Set<string>; removals?: Map<string, string | undefined> };
 const state = ((globalThis as { __riaPendingConversationChanges?: Pending }).__riaPendingConversationChanges ??= { scheduled: false, full: false, readIds: new Set() });
 
 /**
@@ -19,17 +19,23 @@ const state = ((globalThis as { __riaPendingConversationChanges?: Pending }).__r
  * message, its conversation and its task announces three times, and listeners
  * hear one.
  */
-export function announceConversationsChanged(readId?: string) {
+export function announceConversationsChanged(readId?: string, removedIds?: readonly string[], archivedAt?: string) {
+  // Even a full reload cannot identify a removed row outside the first page.
+  if (removedIds) for (const id of removedIds) (state.removals ??= new Map()).set(id, archivedAt);
   if (readId) state.readIds.add(readId);
   else state.full = true;
   if (state.scheduled) return;
   state.scheduled = true;
   queueMicrotask(() => {
     const readIds = state.full ? undefined : [...state.readIds];
+    const removed = state.removals?.size ? [...state.removals.keys()] : undefined;
+    const archives = state.removals && [...state.removals].filter((entry): entry is [string, string] => entry[1] !== undefined);
+    const revisions = archives?.length ? Object.fromEntries(archives) : undefined;
+    state.removals?.clear();
     state.readIds.clear();
     state.full = state.scheduled = false;
     for (const listener of listeners) {
-      try { listener(readIds); } catch { /* One listener failing does not keep the others from hearing it. */ }
+      try { listener(readIds, removed, revisions); } catch { /* One listener failing does not keep the others from hearing it. */ }
     }
   });
 }

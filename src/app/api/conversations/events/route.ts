@@ -57,7 +57,7 @@ export async function GET(req: NextRequest) {
         send("turn", { ...event, title: await titleOf(event) });
       };
       const offTurn = onTurnEvent(event => { void onTurn(event); });
-      const offChanged = onConversationsChanged(readIds => send("changed", readIds ? { readIds } : {}));
+      const offChanged = onConversationsChanged((readIds, removedIds, archivedAt) => send("changed", { readIds, removedIds, archivedAt }));
       const offMemory = onMemoryWrite(event => send("memory", event));
       const offSubagent = onSubagentEvent(event => send("subagent", event));
       const keepalive = setInterval(() => {

@@ -11,6 +11,7 @@ import { resolveAssistant } from "@/lib/assistants/store";
 import { assertSelectableWorkspace } from "@/lib/local-files/workspace";
 import { approvalRuleSchema } from "@/lib/approvals/rules";
 import { announceConversationsChanged } from "@/lib/conversations/events";
+import { withConversationDeletion } from "@/lib/chat/live-turns";
 
 import { warmFileSnapshot } from "@/lib/terminal/file-changes";
 import { terminalRuntimeAllowed } from "@/lib/terminal/schema";
@@ -86,7 +87,7 @@ export async function updateConversation(id: string, input: z.infer<typeof updat
     return conversationSummary(chat, (await awaitingApproval([chat.id], tx)).has(chat.id));
   });
   const readOnlyUpdate = input.unread === false && Object.keys(input).length === 1;
-  announceConversationsChanged(readOnlyUpdate ? id : undefined);
+  announceConversationsChanged(readOnlyUpdate ? id : undefined, input.archived ? [id] : undefined, input.archived ? updated.updatedAt.toISOString() : undefined);
   // Read the folder now, so its first command does not wait on a full read and its changes can be undone.
   if (input.workspaceGrantId && terminalRuntimeAllowed()) {
     const grant = await db.directoryGrant.findUnique({ where: { id: input.workspaceGrantId }, select: { realPath: true, revokedAt: true } });
@@ -106,6 +107,21 @@ export async function markTurnAnswered(chatId: string, outcome: string) {
 }
 
 export async function deleteConversations(ids: string[]) {
+  const deleted = await withConversationDeletion(ids, async () => {
+    // A background agent can still own work after the originating turn ended.
+    const { hasRunningBackgroundSubagents } = await import("@/lib/agents/subagents");
+    if (ids.some(hasRunningBackgroundSubagents)) {
+      throw new ApiError({ code: "CONFLICT", message: t("server.conversation.stillAnswering") });
+    }
+    return deleteIdleConversations(ids);
+  });
+  announceConversationsChanged(undefined, ids);
+  // Runs cascade with their conversations; remove the terminal logs they owned.
+  await pruneTerminalLogs(activeTerminalSessionIds()).catch(() => console.error("terminal.log.prune.failed"));
+  return deleted;
+}
+
+async function deleteIdleConversations(ids: string[]) {
   const deleted = await db.$transaction(async tx => {
     const count = await tx.chat.count({ where: { id: { in: ids } } });
     if (count !== ids.length) throw new ApiError({ code: "NOT_FOUND", message: t("server.conversation.someUnavailable") });
@@ -115,8 +131,5 @@ export async function deleteConversations(ids: string[]) {
   });
   // Nothing keeps running for a conversation that is gone, background commands included.
   for (const id of ids) stopTerminalCommandsForChat(id);
-  // Runs cascade with their conversations; remove the terminal logs they owned.
-  await pruneTerminalLogs(activeTerminalSessionIds()).catch(() => console.error("terminal.log.prune.failed"));
-  announceConversationsChanged();
   return deleted;
 }

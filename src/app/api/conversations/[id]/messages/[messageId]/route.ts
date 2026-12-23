@@ -5,6 +5,7 @@ import { db } from "@/db";
 import { currentWorkspaceId, requireLocalWorkspace } from "@/lib/local/workspace";
 import { ApiError, createApiErrorResponse, normalizeApiError } from "@/lib/server/api-error";
 import { readJsonBody } from "@/lib/server/request-body";
+import { identifierSchema } from "@/lib/server/request-schemas";
 import { migrateMessageMedia, prepareMessageMedia, replaceMessageMedia } from "@/lib/media/messages";
 
 import { invalidateChatSummary, retireLaunches } from "@/lib/chat/store";
@@ -14,7 +15,8 @@ import { t } from "@/lib/locale";
 const updateMessageSchema = z.strictObject({
   content: z.string().min(1).max(1_000_000).optional(),
   status: z.enum(["pending", "success", "error"]).optional(),
-}).refine((body) => Object.keys(body).length > 0, "At least one field is required");
+  expectedTailId: identifierSchema.optional(),
+}).refine((body) => body.content !== undefined || body.status !== undefined, "At least one field is required");
 
 type Params = {
   params: Promise<{ id: string; messageId: string }>;
@@ -68,8 +70,19 @@ async function PATCHHandler(req: NextRequest, context: Params) {
     }
 
     const prepared = parsed.data.content ? await prepareMessageMedia(parsed.data.content) : null;
-    const updated = await db.$transaction(async (tx) => {
+    const result = await db.$transaction(async (tx) => {
       await invalidateChatSummary(tx, conversationId);
+      // The composer edits the last question in place. A later turn means
+      // this edit must be submitted separately to preserve its context.
+      const { expectedTailId } = parsed.data;
+      if (expectedTailId) {
+        const orderBy = [{ createdAt: "desc" }, { id: "desc" }] as const;
+        const tail = await tx.message.findFirst({ where: { chatId: conversationId }, orderBy: [...orderBy], select: { id: true, clientMessageId: true } });
+        const lastUser = await tx.message.findFirst({ where: { chatId: conversationId, role: "user" }, orderBy: [...orderBy], select: { id: true } });
+        if (lastUser?.id !== existing.id || (tail?.clientMessageId?.trim() || tail?.id) !== expectedTailId) {
+          throw new ApiError({ code: "CONFLICT", message: t("server.conversation.changed") });
+        }
+      }
       const message = await tx.message.update({
         where: { id: existing.id, content: existing.content },
         data: {
@@ -82,9 +95,10 @@ async function PATCHHandler(req: NextRequest, context: Params) {
         await retireLaunches(tx, conversationId, [existing], prepared.content);
         await replaceMessageMedia(tx, message.id, prepared);
       }
-      return message;
+      const chat = await tx.chat.findUniqueOrThrow({ where: { id: conversationId }, select: { historyRevision: true } });
+      return { data: message, historyRevision: chat.historyRevision };
     });
-    return Response.json({ data: updated });
+    return Response.json(result);
   } catch (error) {
     console.error("/api/conversations/[id]/messages/[messageId] PATCH error", normalizeApiError(error).code);
     return createApiErrorResponse(error, "Failed to update message");
