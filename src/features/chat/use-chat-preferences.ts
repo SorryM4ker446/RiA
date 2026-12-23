@@ -19,7 +19,9 @@ function restorePreferences(chatId: string, saved: StoredPreferences): StoredPre
 export function useChatPreferences(activeChatId: string | null) {
   const store = useConversationStore();
   const chat = store.chats.find(item => item.id === activeChatId);
-  const waitingForChat = activeChatId !== null && store.isLoading && !chat;
+  // A notification can open a row beyond the loaded pages. A history read
+  // alone cannot authorize a queued send with the account's default model.
+  const waitingForChat = activeChatId !== null && !chat;
   const savedPreferences = JSON.stringify(chat?.modelPreferences ?? null);
   const [preferences, applyChatPreferences] = useState(getDefaultChatPreferences);
   const { modelMode, selectedChatModel, selectedImageModel, selectedVideoModel } = preferences;

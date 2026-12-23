@@ -2,7 +2,8 @@ import assert from "node:assert/strict";
 import { readFile } from "node:fs/promises";
 import { test } from "node:test";
 import type { UIMessage } from "ai";
-import { createUploadLock, runAttachmentUpload } from "@/features/chat/use-media-generation";
+import { runAttachmentUpload } from "@/features/chat/use-media-generation";
+import { createUploadLock } from "@/features/chat/conversation-session";
 
 function deferred<T>() {
   let resolve: (value: T) => void = () => {};
@@ -24,7 +25,6 @@ type Uploaded = Array<{ type: "file"; url: string; mediaType: string; filename: 
 function harness() {
   const state = { locked: false, calls: [] as boolean[], committed: [] as string[], error: null as string | null };
   const version = { current: 0 };
-  const lock = createUploadLock();
   return {
     state,
     version,
@@ -34,10 +34,9 @@ function harness() {
       existingNames: [],
       upload: async (): Promise<Uploaded> => [{ type: "file", url: "/api/media/asset-1", mediaType: "image/png", filename: "one.png" }],
       setPageError: (error: string | null) => { state.error = error; },
-      getVersion: () => version.current,
+      getOwner: () => version.current,
       commit: (uploaded: Array<{ url?: string }>) => { state.committed.push(...uploaded.map((part) => part.url ?? "")); },
-      setUploading: (uploading: boolean) => { state.locked = uploading; state.calls.push(uploading); },
-      lock
+      holdUpload: createUploadLock(uploading => { state.locked = uploading; state.calls.push(uploading); }),
     }
   };
 }

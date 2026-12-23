@@ -5,7 +5,8 @@ import type { MessageInvocation } from "@/lib/chat/invocation-schema";
 import { formatLabels, type ExportFormat } from "@/lib/document-processor/schema";
 import { assetIdFromUrl } from "@/lib/media/message-codec";
 import { UIMessage } from "ai";
-import type { Dispatch, SetStateAction } from "react";
+import { DRAFT_CHAT, type BeginDirect, type ConversationSession } from "./conversation-session";
+import { remainingAttachments } from "./use-media-generation";
 import { useCallback, useEffect, useMemo, useRef, useState } from "react";
 import { chatApi, persistConversationMessage } from "@/features/chat/api-client";
 import type { SkillCatalogItem, ToolCatalogItem, ToolDocumentSelection } from "@/features/chat/types";
@@ -29,21 +30,15 @@ export function invocationOf(choice: ComposerChoice, localize: (value: string) =
   };
 }
 
-type Options = { activeChatId: string | null; isHistoryReady: boolean; setMessages: Dispatch<SetStateAction<UIMessage[]>>; reloadMessages: (chatId: string) => Promise<void>; ensureActiveChatId: (title: string, shouldActivate?: () => boolean) => Promise<string>; loadChats: () => Promise<void>; modelMode: ModelMode };
+type Options = { session: ConversationSession; beginDirect: BeginDirect; loadChats: (options?: { silent?: boolean }) => Promise<void>; modelMode: ModelMode };
 
-export function useTools({ activeChatId, isHistoryReady, setMessages, reloadMessages, ensureActiveChatId, loadChats, modelMode }: Options) {
+export function useTools({ session, beginDirect, loadChats, modelMode }: Options) {
   const [tools, setTools] = useState<ToolCatalogItem[]>([]);
   const [skills, setSkills] = useState<SkillCatalogItem[]>([]);
   const [toolCatalogError, setToolCatalogError] = useState<string | null>(null);
   const [choice, setChoice] = useState<ComposerChoice>(EMPTY_CHOICE);
-  const [isConverting, setIsConverting] = useState(false);
-  const converting = useRef(false);
+  const firstSubmission = useRef<{ id: string; cleared: ComposerChoice; previous: ComposerChoice } | null>(null);
   const catalogRequest = useRef(0);
-  const previousChat = useRef(activeChatId);
-  // What is on screen now. A send that creates its conversation replaces the chat
-  // instance partway through, so the one it started with can no longer show anything.
-  const viewRef = useRef({ chatId: activeChatId, ready: isHistoryReady, setMessages, reloadMessages });
-  useEffect(() => { viewRef.current = { chatId: activeChatId, ready: isHistoryReady, setMessages, reloadMessages }; });
 
   const loadToolCatalog = useCallback(async () => {
     const request = ++catalogRequest.current;
@@ -60,12 +55,17 @@ export function useTools({ activeChatId, isHistoryReady, setMessages, reloadMess
   }, []);
   useEffect(() => { void loadToolCatalog(); }, [loadToolCatalog]);
 
-  // A choice belongs to the message being written in this conversation. A send has
-  // already taken its choice by the time it creates one, and puts it back on failure.
+  // The first send opens a new session. Keep its empty selection intact so
+  // that a refusal can restore the choice, even if it arrived before opening.
   useEffect(() => {
-    const previous = previousChat.current; previousChat.current = activeChatId;
-    if (previous !== activeChatId) setChoice(EMPTY_CHOICE);
-  }, [activeChatId]);
+    const first = firstSubmission.current;
+    firstSubmission.current = null;
+    const restored = session.restoredMessageId;
+    setChoice(current => {
+      if (!first || current !== first.cleared) return EMPTY_CHOICE;
+      return restored === first.id ? first.previous : current;
+    });
+  }, [session]);
   useEffect(() => { if (modelMode !== "chat") setChoice(EMPTY_CHOICE); }, [modelMode]);
 
   const chooseTool = useCallback((tool: ToolCatalogItem) => setChoice(current => current.tool?.id === tool.id ? { ...current, tool: null, document: null } : { ...current, tool, document: null }), []);
@@ -77,7 +77,14 @@ export function useTools({ activeChatId, isHistoryReady, setMessages, reloadMess
   const removeTool = useCallback(() => setChoice(current => ({ ...current, tool: null, document: null })), []);
   const setToolDocument = useCallback((document: ToolDocumentSelection | null) => setChoice(current => ({ ...current, document })), []);
   const setToolFormat = useCallback((format: ExportFormat) => setChoice(current => ({ ...current, format })), []);
-  const clearChoice = useCallback(() => setChoice(EMPTY_CHOICE), []);
+  // Restoring a failed operation must not displace a later choice, even if
+  // the user switched away and back or cleared that later choice again.
+  const clearChoice = useCallback((messageId?: string) => {
+    const cleared = { ...EMPTY_CHOICE };
+    firstSubmission.current = session.id === DRAFT_CHAT && messageId ? { id: messageId, cleared, previous: choice } : null;
+    setChoice(cleared);
+    return () => setChoice(current => current === cleared ? choice : current);
+  }, [choice, session]);
 
   // A tool that was disabled or removed since it was chosen does not stay chosen.
   const hasChosenTool = useMemo(() => !choice.tool || tools.some(tool => tool.id === choice.tool!.id && tool.available), [choice.tool, tools]);
@@ -88,53 +95,52 @@ export function useTools({ activeChatId, isHistoryReady, setMessages, reloadMess
    * is its own call: one unreadable file does not cost the others their result.
    */
   async function convertDocuments(params: { files: UploadableFilePart[]; document: ToolDocumentSelection | null; format: ExportFormat; text: string; invocation: MessageInvocation }) {
-    if (converting.current) throw new Error(t("ui.chat.use-tools.waitForTheCurrentToolTo"));
-    converting.current = true; setIsConverting(true);
+    const sources = params.files.length
+      ? params.files.map(file => ({ label: file.filename || t("mediaGen.untitledFile"), input: { attachmentId: assetIdFromUrl(file.url) ?? "", format: params.format } }))
+      : params.document ? [{ label: params.document.filename, input: { documentId: params.document.id, format: params.format } }] : [];
+    const text = params.text || tf("chat.convert.request", { format: formatLabels[params.format] });
+    const { target, finish } = await beginDirect("conversion", sources[0]?.label ?? text);
+    const { id: chatId, chat } = target;
+    const userMessageId = crypto.randomUUID(), assistantMessageId = crypto.randomUUID();
+    let persistedUser = false;
     try {
-      const sources = params.files.length
-        ? params.files.map(file => ({ label: file.filename || t("mediaGen.untitledFile"), input: { attachmentId: assetIdFromUrl(file.url) ?? "", format: params.format } }))
-        : params.document ? [{ label: params.document.filename, input: { documentId: params.document.id, format: params.format } }] : [];
-      const text = params.text || tf("chat.convert.request", { format: formatLabels[params.format] });
-      const origin = viewRef.current.chatId;
-      const chatId = await ensureActiveChatId(sources[0]?.label ?? text, () => viewRef.current.chatId === origin);
-      const userMessageId = crypto.randomUUID(), assistantMessageId = crypto.randomUUID();
       const calls = sources.map(source => ({ ...source, toolCallId: crypto.randomUUID() }));
       const part = (call: (typeof calls)[number], fields: Record<string, unknown>) => ({ type: "tool-convertDocument", toolCallId: call.toolCallId, input: call.input, ...fields }) as unknown as UIMessage["parts"][number];
-      // Only a conversation already open can show progress; a new one shows the stored result below.
-      const shownLive = origin === chatId && viewRef.current.chatId === chatId && viewRef.current.ready;
-      if (shownLive) viewRef.current.setMessages(previous => [...previous,
+      chat.messages = [...chat.messages,
         { id: userMessageId, role: "user", metadata: { invocation: params.invocation, createdAt: new Date().toISOString() }, parts: [{ type: "text", text }, ...params.files] },
         { id: assistantMessageId, role: "assistant", parts: [{ type: "text", text: t("chat.convert.running") }, ...calls.map(call => part(call, { state: "input-available" }))] },
-      ]);
+      ];
       await persistConversationMessage({ chatId, role: "user", content: encodePersistedUserMessage({ type: "user-message", text, files: params.files.map(file => ({ url: file.url, mediaType: file.mediaType, ...(file.filename ? { filename: file.filename } : {}) })), invocation: params.invocation }), clientMessageId: userMessageId });
+      persistedUser = true;
+      if (target.isDisposed) return { failed: true };
       const results = await Promise.all(calls.map(async call => {
         try { return { call, output: (await chatApi.runTool("convertDocument", call.input, chatId)).data }; }
         catch (error) { return { call, errorText: error instanceof Error ? error.message : t("chatApi.runToolFailed") }; }
       }));
+      if (target.isDisposed) return { failed: true };
       const failed = results.filter(result => "errorText" in result).length;
       const summary = failed === results.length ? t("chat.convert.failed") : failed ? tf("chat.convert.partlyDone", { done: results.length - failed, failed }) : t("chat.convert.done");
       const items: PersistedAssistantToolItem[] = results.map(result => ({ toolName: "convertDocument", toolCallId: result.call.toolCallId, input: result.call.input, ...("errorText" in result ? { state: "output-error", errorText: result.errorText } : { state: "output-available", output: result.output }) }));
       await persistConversationMessage({ chatId, role: "assistant", content: encodePersistedAssistantToolMessage({ type: "assistant-tool-message", text: summary, tools: items }), clientMessageId: assistantMessageId, ...(failed === results.length ? { status: "error" } : {}) });
-      // Whoever moved on to another conversation finds this one complete when they return.
-      const view = viewRef.current;
-      if (view.chatId === chatId) {
-        if (shownLive && view.ready) view.setMessages(previous => previous.map(message => message.id === assistantMessageId ? { ...message, metadata: { createdAt: new Date().toISOString() }, parts: [{ type: "text", text: summary }, ...results.map(result => part(result.call, "errorText" in result ? { state: "output-error", errorText: result.errorText } : { state: "output-available", output: result.output }))] } : message));
-        else await view.reloadMessages(chatId);
+      if (target.isDisposed) return { failed: true };
+      chat.messages = chat.messages.map(message => message.id === assistantMessageId ? { ...message, metadata: { createdAt: new Date().toISOString() }, parts: [{ type: "text", text: summary }, ...results.map(result => part(result.call, "errorText" in result ? { state: "output-error", errorText: result.errorText } : { state: "output-available", output: result.output }))] } : message);
+      if (failed < results.length && params.files.length) {
+        const sent = results.flatMap((result, index) => "errorText" in result ? [] : [params.files[index]]);
+        session.setDraft(current => ({ ...current, attachments: remainingAttachments(current.attachments, sent) }));
       }
-      await loadChats();
+      await loadChats({ silent: true });
       return { failed: failed === results.length };
-    } finally { converting.current = false; setIsConverting(false); }
+    } catch (error) {
+      if (!target.isDisposed) chat.messages = chat.messages.filter(message => message.id !== assistantMessageId && (persistedUser || message.id !== userMessageId));
+      throw error;
+    } finally { finish(); }
   }
 
   /** Folds the open conversation's earlier turns, keeping what `focus` names. */
   async function compactContext(focus: string) {
-    if (converting.current) throw new Error(t("ui.chat.use-tools.waitForTheCurrentToolTo"));
-    const chatId = viewRef.current.chatId;
-    if (!chatId) return { status: "nothing" as const, freedTokens: 0 };
-    converting.current = true; setIsConverting(true);
-    try { return (await chatApi.runTool(COMPACT_CONTEXT_TOOL, focus ? { focus } : {}, chatId)).data as { status: "compacted" | "nothing"; freedTokens: number }; }
-    finally { converting.current = false; setIsConverting(false); }
+    if (session.id === DRAFT_CHAT) return { status: "nothing" as const, freedTokens: 0 };
+    return (await chatApi.runTool(COMPACT_CONTEXT_TOOL, focus ? { focus } : {}, session.id)).data as { status: "compacted" | "nothing"; freedTokens: number };
   }
 
-  return { compactContext, tools, skills, toolCatalogError, loadToolCatalog, choice, setChoice, chooseTool, toggleSkill, removeLastChoice, removeTool, setToolDocument, setToolFormat, clearChoice, isConverting, convertDocuments };
+  return { compactContext, tools, skills, toolCatalogError, loadToolCatalog, choice, setChoice, chooseTool, toggleSkill, removeLastChoice, removeTool, setToolDocument, setToolFormat, clearChoice, convertDocuments };
 }

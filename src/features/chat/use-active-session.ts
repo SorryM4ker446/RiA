@@ -15,8 +15,12 @@ function subscribe(listener: () => void) {
 function nextHeld(source: ConversationSession) {
   return source.getSnapshot().queue.find(item => item.held === "failed");
 }
+function composing(source: ConversationSession) {
+  const { startingSend, directOperation } = source.getSnapshot();
+  return source.uploading || startingSend || directOperation;
+}
 function keepRemaining(source: ConversationSession | null, failed = false) {
-  recovery = source && (source.hasDraft || nextHeld(source)) ? { source, failed } : null;
+  recovery = source && (source.hasDraft || nextHeld(source) || composing(source)) ? { source, failed } : null;
   for (const notify of listeners) notify();
 }
 
@@ -85,7 +89,11 @@ export function useActiveSession(activeChatId: string | null, makeTransport: (ch
     [key],
   );
   const pending = useSyncExternalStore(subscribe, () => recovery, () => null);
-  const read = useMemo(() => pageSnapshot(session, !!pending), [session, pending]);
+  // An unbound upload may be the only part of the draft, arriving after the
+  // user explicitly opened another conversation. Offer it there for review.
+  const available = useSyncExternalStore(pending?.source.subscribe ?? subscribe,
+    () => !!pending && !composing(pending.source) && (pending.source.hasDraft || !!nextHeld(pending.source)), () => false);
+  const read = useMemo(() => pageSnapshot(session, available), [session, available]);
   const state = useSyncExternalStore(session.subscribe, read, read);
   const chat = useChat({
     chat: session.chat,
@@ -105,7 +113,7 @@ export function useActiveSession(activeChatId: string | null, makeTransport: (ch
     if (session === recovery?.source) keepRemaining(null);
     if (!from || from === session || from.id !== DRAFT_CHAT || session.id === DRAFT_CHAT) return;
     from.hydrate();
-    const transfer = mayTransfer && from.hasDraft && (from.draftTypedHere || !session.hasDraft);
+    const transfer = mayTransfer && !composing(from) && from.hasDraft && (from.draftTypedHere || !session.hasDraft);
     keepRemaining(from, transfer && !from.moveDraftTo(session));
   }, [key, session]);
   // Leaving the chat page leaves every answer to the background, within its bounds.
@@ -115,13 +123,17 @@ export function useActiveSession(activeChatId: string | null, makeTransport: (ch
     return () => {
       window.removeEventListener("pagehide", leave);
       leave();
+      // The unbound composer has no cache entry. Keep its live owner across
+      // route changes until the upload or creation has finished.
+      const current = previous.current;
+      if (current?.id === DRAFT_CHAT && composing(current)) keepRemaining(current);
       previous.current = null;
       openSession(null);
     };
   }, []);
 
   const recovering = useRef(false);
-  const draftRecovery = pending && session.id !== DRAFT_CHAT ? {
+  const draftRecovery = pending && available && session.id !== DRAFT_CHAT ? {
     failed: pending.failed,
     occupied: state.recoveryOccupied,
     async restore() {

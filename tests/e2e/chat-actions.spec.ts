@@ -826,14 +826,16 @@ test("saving an edited user message regenerates from the edited text", async ({ 
   await page.route("**/api/conversations/*/messages/user-1", async (route) => {
     expect(route.request().method()).toBe("PATCH");
     expect(route.request().postDataJSON().content).toBe("Edited question");
+    expect(route.request().postDataJSON().expectedTailId).toBe("assistant-1");
     saved = true;
     history[0] = { ...userMessage, content: "Edited question" };
-    await route.fulfill({ json: { data: { ...userMessage, content: "Edited question" } } });
+    await route.fulfill({ json: { data: { ...userMessage, content: "Edited question" }, historyRevision: 7 } });
   });
   await page.route("**/api/chat", async (route) => {
     const body = route.request().postDataJSON();
     expect(saved).toBe(true);
     expect(body.trigger).toBe("regenerate-message");
+    expect(body.expectedEdit).toEqual({ historyRevision: 7, tailId: "assistant-1" });
     expect(body.messages).toHaveLength(1);
     expect(body.messages[0].parts[0].text).toBe("Edited question");
     history[1] = { ...assistantMessage, id: "row-replacement", clientMessageId: "replacement", content: "New answer" };

@@ -1,5 +1,5 @@
 import { t } from "@/lib/locale";
-import { DRAFT_MAX_AGE_MS as MAX_AGE_MS, isStoredAttachment } from "../../../electron/chat-draft-policy";
+import { DRAFT_MAX_AGE_MS as MAX_AGE_MS, NEW_CONVERSATION_DRAFT, isStoredAttachment } from "../../../electron/chat-draft-policy";
 import type { UploadableFilePart } from "@/features/chat/page-utils";
 import { workspaceReferencesSchema, type WorkspaceReference } from "@/lib/project-files/reference-schema";
 import { chatStorage, mutateChatStorage, type ChatStorage, type ChatStorageChange, type StoredVersion } from "./chat-storage";
@@ -30,13 +30,6 @@ export type ChatDraft = {
 const DRAFT_KEY_PREFIX = "ria.chat.draft.";
 /** The draft key prefix before the product was renamed RiA. */
 const LEGACY_DRAFT_KEY_PREFIX = "private-ai.chat.draft.";
-
-/**
- * Where text typed before any conversation exists is kept: a null id is the
- * conversation that has not been created yet. No conversation id contains a
- * colon, so this cannot collide with a real one.
- */
-const NEW_CONVERSATION_DRAFT = ":new";
 
 function getChatDraftKey(chatId: string | null) {
   return `${DRAFT_KEY_PREFIX}${chatId ?? NEW_CONVERSATION_DRAFT}`;

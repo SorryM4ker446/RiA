@@ -131,16 +131,13 @@ export default function ConversationsPage() {
     catch (cause) { setError(cause instanceof Error ? cause.message : t("conversations.error.act")); return false; }
     finally { mutating.current = false; setBusy(false); }
   }
-  function forgetActive(ids: string[]) {
-    const active = window.localStorage.getItem(LAST_ACTIVE_CHAT_STORAGE_KEY);
-    if (active && ids.includes(active)) window.localStorage.removeItem(LAST_ACTIVE_CHAT_STORAGE_KEY);
-  }
   async function update(chat: Conversation, value: { pinned?: boolean; archived?: boolean; tags?: string[] }) {
     // A pin shows at once, and is put back if the save is refused (the error stays on screen).
     if (value.pinned !== undefined) setChats(previous => previous.map(item => item.id === chat.id ? { ...item, pinned: value.pinned! } : item));
     const saved = await act(async () => {
-      await conversationsApi.update(chat.id, value);
-      if (value.archived) forgetActive([chat.id]);
+      const save = () => conversationsApi.update(chat.id, value);
+      if (value.archived) await remove(chat.id, save);
+      else await save();
       toast(t("conversations.notice.updated")); await load();
     });
     if (!saved && value.pinned !== undefined) setChats(previous => previous.map(item => item.id === chat.id ? { ...item, pinned: chat.pinned } : item));
@@ -166,9 +163,7 @@ export default function ConversationsPage() {
     const ids = [...selected];
     dialog.current?.close();
     void act(async () => {
-      const result = await conversationsApi.delete(ids);
-      forgetActive(ids);
-      await remove(ids);
+      const result = await remove(ids, () => conversationsApi.delete(ids));
       await load();
       toast(`${t("conversations.notice.deletedBefore")} ${result.data.deletedCount} ${t("conversations.notice.deletedAfter")}`);
       focusAfterDelete.current = true;

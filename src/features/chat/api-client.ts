@@ -20,6 +20,7 @@ class ApiClientError extends Error {
 }
 
 export const isNotFoundError = (error: unknown) => error instanceof ApiClientError && error.status === 404;
+export const isConflictError = (error: unknown) => error instanceof ApiClientError && error.status === 409;
 
 async function requestJson<T>(url: string, fallback: string, options?: RequestInit): Promise<T> {
   const response = await fetch(url, { cache: "no-store", ...options });
@@ -84,7 +85,8 @@ export const chatApi = {
   deleteConversation: (id: string) => requestJson<unknown>(conversationPath(id), t("chatApi.deleteConversationFailed"), { method: "DELETE" }),
   listMessages: (id: string, cursor?: string, turnId?: string, signal?: AbortSignal) => requestJson<Page<StoredMessage>>(withCursor(`${conversationPath(id)}/messages`, cursor), t("chatApi.listMessagesFailed"),
     { ...(turnId ? { headers: { "x-ria-wait-turn-id": turnId } } : {}), signal }),
-  editMessage: (chatId: string, messageId: string, content: string) => requestJson<unknown>(messagePath(chatId, messageId), t("chatApi.saveEditFailed"), jsonBody("PATCH", { content })),
+  editMessage: (chatId: string, messageId: string, content: string, expectedTailId: string) =>
+    requestJson<{ historyRevision: number }>(messagePath(chatId, messageId), t("chatApi.saveEditFailed"), jsonBody("PATCH", { content, expectedTailId })),
   deleteMessage: (chatId: string, messageId: string) => requestJson<unknown>(messagePath(chatId, messageId), t("chatApi.deleteMessageFailed"), { method: "DELETE" }),
   listDocuments: (signal: AbortSignal) => requestJson<Data<Array<{ id: string; filename: string; collection: string | null }>>>("/api/documents", t("ui.chat.api-client.couldNotLoadKnowledgeDocuments"), { signal }),
   listTools: () => requestJson<Data<ToolCatalogItem[]> & { skills?: SkillCatalogItem[] }>("/api/tools?mode=chat", t("chatApi.listToolsFailed")),

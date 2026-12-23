@@ -22,7 +22,6 @@ type Options = {
   isConversationReady: boolean;
   isHistoryReady: boolean;
   isDocumentScopeSaving: boolean;
-  isUploadingAttachments: boolean;
   modelMode: ModelMode;
   choice: ComposerChoice;
   selectedModel: ModelRef | null;
@@ -47,7 +46,7 @@ export function useComposer(options: Options) {
   const { session, queue, activeChatId, isPending, isConversationReady, modelMode, choice, selectedModel, selectedModelInfo } = options;
   const conversationBusy = options.answeringHere || options.answeringThere;
   const canQueue = (draft: ComposerDraft) => Boolean(activeChatId) && isConversationReady && conversationBusy && modelMode === "chat" && !choice.tool && !choice.skills.length
-    && !options.isUploadingAttachments && (draft.text.trim().length > 0 || draft.attachments.length > 0) && session.getSnapshot().queue.length < MAX_QUEUED;
+    && !session.uploading && (draft.text.trim().length > 0 || draft.attachments.length > 0) && session.getSnapshot().queue.length < MAX_QUEUED;
 
   function queueMessage(draft: ComposerDraft) {
     if (!canQueue(draft) || session.getSnapshot().draft !== draft) return;

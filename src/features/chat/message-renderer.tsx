@@ -13,6 +13,7 @@ import { writeToClipboard } from "@/lib/clipboard";
 import { ArrowDown } from "lucide-react";
 import { useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState, type MouseEvent } from "react";
 import type { ChatState } from "@/features/chat/use-chat-state";
+import { DRAFT_CHAT } from "./conversation-session";
 import type { UIMessage } from "ai";
 import { MessageRow, TranscriptSkeleton, type RowActions } from "./message-row";
 
@@ -24,7 +25,7 @@ const ARRIVING_ROW = "arriving-question";
 // stays mounted until the new one arrives. A constant key left the first-load
 // gate permanently satisfied and the stale messages rendered under the new
 // chat's header, which the previous `isLoadingHistory` skeleton had masked.
-const DRAFT_HISTORY_QUERY = "draft";
+const DRAFT_HISTORY_QUERY = DRAFT_CHAT;
 
 function messageElement(panel: HTMLElement, id: string) {
   return panel.querySelector<HTMLElement>(`[data-message-id="${CSS.escape(id)}"]`);
@@ -607,7 +608,7 @@ export function MessageRenderer({
       </Button>
     </div>
   ) : null}
-  {showNavigation && <MessageNavigator key={activeChatId ?? "draft"} messages={messages} scrollRef={scrollRef} onNavigate={jumpToMessage}
+  {showNavigation && <MessageNavigator key={activeChatId ?? DRAFT_CHAT} messages={messages} scrollRef={scrollRef} onNavigate={jumpToMessage}
     hasOlder={!!olderMessagesCursor} loadingOlder={isLoadingOlderMessages} disabled={isPending} onLoadOlder={loadEarlier} />}
   </div>);
 }

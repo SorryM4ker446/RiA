@@ -1,6 +1,7 @@
 import { Chat } from "@ai-sdk/react";
+import { chatQueueKey, NEW_CONVERSATION_DRAFT } from "../../../electron/chat-draft-policy";
 import { lastAssistantMessageIsCompleteWithApprovalResponses, type ChatTransport, type UIMessage } from "ai";
-import { chatApi, isSubmissionSaved } from "@/features/chat/api-client";
+import { chatApi, isConflictError, isSubmissionSaved } from "@/features/chat/api-client";
 import { isApprovalRetained, refusedSubmission } from "@/lib/api-error-message";
 import { draftChanges, draftSnapshot, draftValue, isUploadablePart, readChatDraft, releaseStoredChatDraft, snapshotDraft, writeChatDraft, type DraftRelease } from "@/features/chat/draft";
 import { mapStoredMessagesToUI, type TurnNotice, type UploadableFilePart } from "@/features/chat/page-utils";
@@ -28,7 +29,7 @@ import { workspaceReferencesSchema, type WorkspaceReference } from "@/lib/projec
  */
 
 /** The new conversation before it has an id: never kept, it starts empty each time. */
-export const DRAFT_CHAT = "draft";
+export const DRAFT_CHAT = NEW_CONVERSATION_DRAFT;
 
 /** A message written while its conversation was answering, waiting to be sent. */
 export type QueuedMessage = ComposerDraft & { id: string; held?: "failed" | "unconfirmed"; recoverTo?: "queue"; queueTransfer?: string };
@@ -41,8 +42,32 @@ type SendHooks = {
 };
 /** idle: not read yet; loading: the first read is under way; ready: read; error: could not be read. */
 export type HistoryState = "idle" | "loading" | "ready" | "error";
+export type DirectOperation = "image" | "video" | "conversion" | "compaction";
+export type BeginDirect = (kind: Exclude<DirectOperation, "compaction">, title: string) => Promise<{ target: ConversationSession; finish: () => void }>;
+
+/** A composer stays reserved until the last batch settles. Releasing an old
+ * batch twice cannot unlock a new one. */
+export function createUploadLock(changed: (busy: boolean, imageKey?: string) => void) {
+  let count = 0;
+  return (imageKey?: string) => {
+    count++;
+    changed(true, imageKey);
+    let held = true;
+    return () => {
+      if (!held) return;
+      held = false;
+      if (!--count) changed(false);
+    };
+  };
+}
 
 export type SessionState = {
+  /** Composer operations belong to this session, including while its page is hidden. */
+  directOperation?: DirectOperation;
+  uploading?: boolean;
+  attachingImageKey?: string;
+  compaction?: { summary: string; coveredIds: string[] } | null;
+  freedByCompaction?: { lastMessageId?: string; tokens: number };
   draftStorageError?: boolean | "conflict";
   damagedQueue?: boolean;
   history: HistoryState;
@@ -54,6 +79,8 @@ export type SessionState = {
   organizing: boolean;
   draft: ComposerDraft;
   queue: QueuedMessage[];
+  /** Creating a conversation, reading history or waiting for the submission lock. */
+  startingSend?: boolean;
   /** The SDK already appended this message, but the service has not confirmed it. */
   submitting: string | null;
   /** The optimistic replacement cannot serve as another edit's rollback value. */
@@ -127,11 +154,12 @@ function readSubmissions(chatId: string, onDamage: () => void): QueuedMessage[] 
 }
 
 function storedSubmission(chatId: string, id: string) {
+  if (chatId === DRAFT_CHAT) return false;
   try {
     if (chatStorage().getItem(submissionPrefix(chatId) + id) !== null) return true;
     const queues = readQueues();
     if (!queues) return undefined;
-    const inline = queues[chatId];
+    const inline = queues[chatQueueKey(chatId, queues)];
     return Array.isArray(inline) && inline.some(item => item?.id === id && item.held === "unconfirmed");
   } catch { return undefined; }
 }
@@ -180,8 +208,9 @@ function writeQueue(chatId: string, previous: QueuedMessage[], queue: QueuedMess
       // Standalone receipts can still be settled when an unrelated queue is unreadable.
       if (!parsed && (changed || retire.length !== removed.length)) return null;
       const queues = parsed ?? {};
-      if (changed && Object.hasOwn(queues, chatId) && !Array.isArray(queues[chatId])) return null;
-      const stored = Array.isArray(queues[chatId]) ? queues[chatId] : [];
+      const key = chatQueueKey(chatId, queues);
+      if (changed && Object.hasOwn(queues, key) && !Array.isArray(queues[key])) return null;
+      const stored = Array.isArray(queues[key]) ? queues[key] : [];
       const stillStored = (item: QueuedMessage) => stored.some(entry => matchesQueueVersion(entry, persisted.get(item)))
         || (item.held === "unconfirmed" && retire.some(change => change.key === prefix + item.id));
       if (required && persisted.has(required)) {
@@ -223,7 +252,7 @@ function writeQueue(chatId: string, previous: QueuedMessage[], queue: QueuedMess
       // A reservation may belong to a different conversation. In that case
       // keep the destination verbatim, even if its queue is unreadable.
       if (changed || retained.length !== stored.length) {
-        if (updated.length) queues[chatId] = updated; else delete queues[chatId];
+        if (updated.length) queues[key] = updated; else delete queues[key];
       }
       const value = JSON.stringify(queues);
       if (raw !== value && (retiring || changed || retained.length !== stored.length)) changes.push({ key: QUEUE_STORAGE_KEY, expected: raw, value });
@@ -298,6 +327,7 @@ export class ConversationSession {
   private readonly readHistory: HistorySource;
   private historyRequest = 0;
   private recentRequest = 0;
+  private refreshAfterDirect = false;
   private olderRequest = 0;
   private unsettledRegeneration?: string;
   private regenerationRead?: AbortController;
@@ -314,7 +344,7 @@ export class ConversationSession {
   private readonly draftEdits = new ComposerEdits();
   private readonly retryEdits = new ComposerEdits();
   private retryId?: string;
-  private uploads = 0;
+  private compactionRequest = 0;
   private restoredId?: string;
   private readonly isSaved: typeof isSubmissionSaved;
   private submission?: { id: string; confirm: () => void; unlock: () => void; refused: boolean; needsCatchUp: boolean };
@@ -438,7 +468,8 @@ export class ConversationSession {
     const stored = readChatDraft(this.storageId, version => { this.draftVersion = version; });
     let damagedQueue = false;
     const onDamage = () => { damagedQueue = true; };
-    const storedQueue = readQueues(onDamage)?.[this.id];
+    const queues = readQueues(onDamage);
+    const storedQueue = queues?.[chatQueueKey(this.id, queues)];
     const hasQueue = this.state.queue.length > 0;
     const queue = hasQueue ? this.state.queue : Array.isArray(storedQueue) ? storedQueue.filter(validQueueEntry) : [];
     if (!hasQueue && storedQueue !== undefined && (!Array.isArray(storedQueue) || storedQueue.length !== queue.length)) onDamage();
@@ -466,20 +497,64 @@ export class ConversationSession {
   get draftTypedHere() { return this.typedHere; }
   get restoredMessageId() { return this.restoredId; }
 
-  /** An upload can complete while another conversation is open. Keep its
-   * original session until the attachment can join the current draft. */
-  holdUpload() {
-    this.uploads++;
+  get isDisposed() { return this.disposed; }
+  get uploading() { return !!this.state.uploading || !!this.state.attachingImageKey; }
+
+  /** A pending file belongs to this composer even when a different one opens. */
+  readonly holdUpload = createUploadLock((busy, attachingImageKey) => {
+    this.set({ uploading: busy && !attachingImageKey, attachingImageKey });
+    if (!busy) this.trimIfInactive();
+  });
+
+  private trimIfInactive() {
+    if (!this.disposed && kept.get(this.id)?.session === this && this.id !== active) openSession(active);
+  }
+
+  /** Direct tools and media publish messages outside the SDK stream. Protect
+   * their placeholders from history refreshes and keep the owning instance. */
+  holdDirectOperation(kind: DirectOperation) {
+    if (this.disposed || this.state.directOperation || this.state.startingSend || this.state.regenerating || this.state.submitting
+      || this.state.savingEditId || this.reconnecting || isAnswering(this.chat)) throw new HistoryUnavailableError();
+    this.set({ directOperation: kind });
     let held = true;
     return () => {
       if (!held) return;
       held = false;
-      this.uploads--;
-      if (!this.uploads && !this.disposed && kept.get(this.id)?.session === this && this.id !== active) openSession(active);
+      this.set({ directOperation: undefined });
+      if (this.refreshAfterDirect) {
+        this.refreshAfterDirect = false;
+        void this.addNewTurns();
+      }
+      this.trimIfInactive();
     };
   }
 
-  get uploading() { return this.uploads > 0; }
+  /** Keep the source draft reserved through first-send creation. It may still
+   * contain the references being sent when the new conversation is displayed. */
+  async beginDirect(kind: DirectOperation, resolveTarget: () => Promise<ConversationSession | undefined>) {
+    const releaseSource = this.holdDirectOperation(kind);
+    let releaseTarget: (() => void) | undefined;
+    const finish = () => { releaseTarget?.(); releaseSource(); };
+    try {
+      const target = await resolveTarget();
+      if (!target || this.disposed) throw new HistoryUnavailableError();
+      if (target !== this) releaseTarget = target.holdDirectOperation(kind);
+      await target.historyReady();
+      if (target.isDisposed) throw new HistoryUnavailableError();
+      return { target, finish };
+    } catch (error) {
+      finish();
+      throw error;
+    }
+  }
+
+  async loadCompaction(freed?: SessionState["freedByCompaction"]) {
+    if (this.disposed || this.id === DRAFT_CHAT) return;
+    const request = ++this.compactionRequest;
+    if (freed) this.set({ freedByCompaction: freed });
+    const compaction = await chatApi.conversationSummary(this.id).catch(() => undefined);
+    if (!this.disposed && request === this.compactionRequest && compaction !== undefined) this.set({ compaction });
+  }
 
   flushEdits() {
     this.draftEdits.flush();
@@ -550,7 +625,7 @@ export class ConversationSession {
         this.saveConflictDraft(this.conflictDraft);
         return;
       }
-      this.draftEdits.write("draft", this.storageId ?? ":new", this.draftVersion, draftValue(draft), (status, version) => {
+      this.draftEdits.write("draft", this.id, this.draftVersion, draftValue(draft), (status, version) => {
         if (this.disposed) return;
         this.draftVersion = version;
         this.unsavedDraftBase = status === "saved" ? undefined : snapshotDraft(version) ?? EMPTY_DRAFT;
@@ -612,6 +687,7 @@ export class ConversationSession {
   }
 
   takeDraftForSubmission() {
+    if (this.disposed || this.uploading || this.state.startingSend) throw new HistoryUnavailableError();
     const original = this.draftRelease();
     if (!this.hasDraft || !window.riaDesktop?.chatStorage?.edit) return { draft: this.takeDraft({ persist: false }), release: original };
     // Creation and the submission lock can outlive this window. Reserve the
@@ -636,12 +712,14 @@ export class ConversationSession {
       if (completed) return [];
       const raw = storage.getItem(QUEUE_STORAGE_KEY);
       const queues = decodeQueues(raw);
-      const items = queues?.[this.id];
+      if (!queues) throw new Error("The reserved draft changed.");
+      const key = chatQueueKey(this.id, queues);
+      const items = queues[key];
       const index = Array.isArray(items) ? items.findIndex(item => matchesQueueVersion(item, version)) : -1;
-      if (allowMissing && queues && index < 0 && (items === undefined || Array.isArray(items))) return [];
-      if (!queues || !items || index < 0) throw new Error("The reserved draft changed.");
+      if (allowMissing && index < 0 && (items === undefined || Array.isArray(items))) return [];
+      if (!items || index < 0) throw new Error("The reserved draft changed.");
       items.splice(index, 1);
-      if (!items.length) delete queues[this.id];
+      if (!items.length) delete queues[key];
       return [{ key: QUEUE_STORAGE_KEY, expected: raw, value: JSON.stringify(queues) }];
     };
     const committed = () => { completed = true; };
@@ -764,6 +842,7 @@ export class ConversationSession {
   }
 
   queueDraft() {
+    if (this.uploading) return false;
     const draft = this.state.draft;
     const release = this.draftRelease();
     const queued = { ...draft, id: crypto.randomUUID(), text: draft.text.trim(), attachments: [...draft.attachments] };
@@ -807,7 +886,7 @@ export class ConversationSession {
   async editQueued(id: string) {
     return await withSubmissionLock(this.id, id, () => {
       let item = this.state.queue.find(entry => entry.id === id && entry.held !== "unconfirmed");
-      if (!item || this.disposed || this.hasDraft) return true;
+      if (!item || this.disposed || this.uploading || this.hasDraft) return true;
       if (this.queuedElsewhereWasChanged(item)) {
         this.set({ queue: this.state.queue.filter(entry => entry !== item) });
         return true;
@@ -836,13 +915,14 @@ export class ConversationSession {
     if (item.held !== "unconfirmed" && storedSubmission(this.id, item.id)) return true;
     const queues = readQueues();
     if (!queues) return false;
-    const stored = queues[this.id];
+    const stored = queues[chatQueueKey(this.id, queues)];
     return !Array.isArray(stored) || !stored.some(entry => matchesQueueVersion(entry, this.persistedQueue.get(item)));
   }
 
   /** A newer draft keeps the input. A refused message stays editable, never auto-sent.
    * The pending copy is removed only in the same transaction as its destination. */
   recoverDraft(id: string, draft: ComposerDraft, source?: DraftRelease) {
+    if (this.disposed) return false;
     if (this.restoredId === id || this.state.queue.some(item => item.id === id && item.held === "failed")) return this.restoredId === id;
     const value = draftValue(draft);
     const pending = this.state.queue.find(item => item.id === id && item.held === "unconfirmed");
@@ -876,6 +956,7 @@ export class ConversationSession {
   /** An edited historical question has its own editor. Keep a refused copy in
    * the queue without replacing any composer text. */
   recoverDraftToQueue(id: string, draft: ComposerDraft) {
+    if (this.disposed) return false;
     const existing = this.state.queue.find(item => item.id === id);
     if (existing?.held === "failed" && matchesQueueVersion(existing, this.persistedQueue.get(existing))) return true;
     const failed: QueuedMessage = { ...draft, id, held: "failed", recoverTo: "queue" };
@@ -904,6 +985,7 @@ export class ConversationSession {
    * read failed.
    */
   async loadHistory(options: { quiet?: boolean } = {}): Promise<{ error?: unknown }> {
+    if (this.disposed || (this.state.directOperation && this.state.history === "ready")) return {};
     if (this.id === DRAFT_CHAT || this.state.regenerating || this.state.savingEditId) return {};
     const request = ++this.historyRequest;
     const unsettled = this.unsettledRegeneration;
@@ -914,7 +996,7 @@ export class ConversationSession {
     }
     let before = this.chat.messages;
     this.olderInFlight = false;
-    this.set({ olderCursor: null, loadingOlder: false, ...(options.quiet ? {} : { history: "loading" as const }) });
+    this.set({ loadingOlder: false, ...(options.quiet ? {} : { history: "loading" as const }) });
     try {
       for (const unresolved of this.state.queue) {
         if (unresolved.held !== "unconfirmed" || unresolved.id === this.state.submitting) continue;
@@ -938,26 +1020,31 @@ export class ConversationSession {
       const payload = await this.readHistory(this.id, undefined, unsettled, controller?.signal);
       if (request !== this.historyRequest) return {};
       if (!Array.isArray(payload.data)) throw new HistoryUnavailableError();
-      const mapped = mapStoredMessagesToUI((payload.data ?? []) as Parameters<typeof mapStoredMessagesToUI>[0]);
       // A read that comes back after something happened here (an answer started, or one ended) is
-      // older than what is shown: it never replaces it; the next read adds what is new.
+      // older than what is shown. Asset URLs and the page cursor belong to
+      // the same snapshot as the rows and must not be replaced independently.
       const unchangedHere = this.chat.messages === before && !isAnswering(this.chat) && !this.state.submitting;
       if (unsettled && !unchangedHere) throw new HistoryUnavailableError();
-      if (!options.quiet) { if (unchangedHere) this.chat.messages = mapped.uiMessages; }
-      else if (unchangedHere) {
-        const merged = keepUnchanged(before, mapped.uiMessages);
-        if (merged !== before) this.chat.messages = merged;
+      if (unchangedHere) {
+        this.applyRecentHistory(payload, options.quiet ? before : []);
       } else if (this.state.recoveringApprovalId && this.chat.lastMessage === before.at(-1) && !isAnswering(this.chat)) {
         // An older row changed while the decision was being restored. Never
         // put that row back from this read. Reconcile just the affected suffix.
+        const mapped = mapStoredMessagesToUI(payload.data as Parameters<typeof mapStoredMessagesToUI>[0]);
         const index = mapped.uiMessages.findIndex(message => message.id === this.state.recoveringApprovalId);
         if (index < 0) throw new HistoryUnavailableError();
-        this.chat.messages = [...this.chat.messages.slice(0, -1), ...mapped.uiMessages.slice(index)];
+        const suffix = mapped.uiMessages.slice(index);
+        this.chat.messages = [...this.chat.messages.slice(0, -1), ...suffix];
+        const images = { ...this.state.images }, videos = { ...this.state.videos };
+        for (const { id } of suffix) {
+          if (mapped.imageMap[id]) images[id] = mapped.imageMap[id]; else delete images[id];
+          if (mapped.videoMap[id]) videos[id] = mapped.videoMap[id]; else delete videos[id];
+        }
+        this.set({ images, videos });
       }
       this.readOnce = true;
       if (unchangedHere && unsettled === this.unsettledRegeneration) this.unsettledRegeneration = undefined;
-      this.set({ images: mapped.imageMap, videos: mapped.videoMap, olderCursor: payload.pageInfo?.nextCursor ?? null, history: "ready",
-        recoveringApprovalId: undefined });
+      this.set({ history: "ready", recoveringApprovalId: undefined });
       return {};
     } catch (error) {
       if (request !== this.historyRequest) return {};
@@ -1020,11 +1107,17 @@ export class ConversationSession {
 
   /** An ordinary history refresh also reconciles a branch replaced in another window. */
   async addNewTurns() {
+    // Another window or a task can finish an entire turn while a direct
+    // result still owns a placeholder. Reconcile once that result settles.
+    if (!this.disposed && this.state.directOperation) {
+      this.refreshAfterDirect = true;
+      return;
+    }
     await this.readNewTurns(false);
   }
 
   private async readNewTurns(forReconnect: boolean): Promise<string | undefined> {
-    const canRead = () => !this.disposed && this.state.history === "ready" && !isAnswering(this.chat) && !this.state.submitting
+    const canRead = () => !this.disposed && !this.state.directOperation && this.state.history === "ready" && !isAnswering(this.chat) && !this.state.submitting
       && !this.state.regenerating && !this.state.savingEditId && !this.state.recoveringApprovalId && (!this.reconnecting || forReconnect);
     if (!canRead()) return;
     const recent = ++this.recentRequest;
@@ -1051,22 +1144,34 @@ export class ConversationSession {
     return savedRunId;
   }
 
-  async saveUserEdit(original: UIMessage, edited: UIMessage, content: string) {
-    if (this.disposed || this.state.savingEditId || this.state.regenerating || this.state.submitting
+  async saveUserEdit(original: UIMessage, edited: UIMessage, content: string, draft: ComposerDraft) {
+    if (this.disposed || this.state.directOperation || this.state.startingSend || this.state.savingEditId || this.state.regenerating || this.state.submitting
       || this.state.history !== "ready" || this.reconnecting || isAnswering(this.chat)
       || !this.chat.messages.includes(original)) throw new HistoryUnavailableError();
     this.set({ savingEditId: original.id });
+    let conflict = false;
     try {
       this.chat.messages = this.chat.messages.map(item => item === original ? edited : item);
-      await chatApi.editMessage(this.id, original.id, content);
+      const tailId = this.chat.lastMessage!.id;
+      const { historyRevision } = await chatApi.editMessage(this.id, original.id, content, tailId);
+      // Older services can save an edit without issuing a revision.
+      return Number.isSafeInteger(historyRevision) ? { historyRevision, tailId } : undefined;
     } catch (error) {
       if (!this.disposed && this.chat.messages.includes(edited)) {
         this.chat.messages = this.chat.messages.map(item => item === edited ? original : item);
       }
+      if (!this.disposed && isConflictError(error)) {
+        // The saved branch belongs to the other writer. Retain the exact
+        // edit for review before an inactive session can be evicted.
+        conflict = true;
+        const saved = this.recoverDraftToQueue(crypto.randomUUID(), draft);
+        throw new Error(t(saved ? "chatState.editConflict" : "chatState.storageUnavailable"));
+      }
       throw error;
     } finally {
       this.set({ savingEditId: undefined });
-      if (!this.disposed && this.id !== active && kept.get(this.id)?.session === this) openSession(active);
+      this.trimIfInactive();
+      if (conflict && !this.disposed) void this.addNewTurns();
     }
   }
 
@@ -1075,7 +1180,7 @@ export class ConversationSession {
    * before any further request may use it. */
   async regenerate(options: Parameters<Chat<UIMessage>["regenerate"]>[0]) {
     await this.historyReady();
-    if (this.disposed || this.state.savingEditId || this.state.regenerating || this.state.submitting || this.reconnecting || isAnswering(this.chat)) throw new HistoryUnavailableError();
+    if (this.disposed || this.state.directOperation || this.state.startingSend || this.state.savingEditId || this.state.regenerating || this.state.submitting || this.reconnecting || isAnswering(this.chat)) throw new HistoryUnavailableError();
     const previous = this.chat.messages;
     const reading = this.readSequence;
     this.historyRequest++;
@@ -1118,6 +1223,7 @@ export class ConversationSession {
 
   /** Until the history shown is the saved one: a send before that would be replaced by it. */
   private historyReady(): Promise<void> {
+    if (this.disposed) return Promise.reject(new HistoryUnavailableError());
     if (this.state.history === "ready" && !this.unsettledRegeneration) return Promise.resolve();
     if (this.state.history === "ready") return Promise.reject(new HistoryUnavailableError());
     if (this.state.history === "error") return Promise.reject(new HistoryUnavailableError());
@@ -1134,20 +1240,31 @@ export class ConversationSession {
 
   // --- sending and following ------------------------------------------------------------------
 
+  /** The wait belongs to the sending session, even when its view is gone. */
+  holdSendStart() {
+    if (this.disposed || this.state.startingSend || this.state.directOperation) throw new HistoryUnavailableError();
+    this.set({ startingSend: true });
+    return () => {
+      this.set({ startingSend: false });
+      this.trimIfInactive();
+    };
+  }
+
   /** Only a refusal permits restoring a submitted message. A conflict never reached the service. */
   async send(message: UIMessage, options: Parameters<Chat<UIMessage>["sendMessage"]>[1], hooks: SendHooks = {}): Promise<SendResult> {
-    await this.historyReady();
-    if (this.state.regenerating) throw new HistoryUnavailableError();
-    const unlock = await holdSubmissionLock(this.id, message.id);
+    const started = this.holdSendStart();
     try {
-      return await this.sendLocked(message, options, hooks, unlock);
-    } finally { unlock(); }
+      await this.historyReady();
+      if (this.state.regenerating) throw new HistoryUnavailableError();
+      const unlock = await holdSubmissionLock(this.id, message.id);
+      return this.sendLocked(message, options, hooks, unlock).finally(unlock);
+    } finally { started(); }
   }
 
   private async sendLocked(message: UIMessage, options: Parameters<Chat<UIMessage>["sendMessage"]>[1], hooks: SendHooks, unlock: () => void): Promise<SendResult> {
     this.retryEdits.flush();
     if (hooks.shouldStart && !hooks.shouldStart()) return "superseded";
-    if (this.disposed || this.state.savingEditId || this.state.regenerating || this.state.history !== "ready" || this.reconnecting || isAnswering(this.chat)
+    if (this.disposed || this.state.directOperation || this.state.savingEditId || this.state.regenerating || this.state.history !== "ready" || this.reconnecting || isAnswering(this.chat)
       || this.submission || this.state.queue.some(item => item.held === "unconfirmed")) throw new HistoryUnavailableError();
     const { queued } = hooks;
     if (queued && (!this.state.queue.includes(queued) || this.queuedElsewhereWasChanged(queued))) {
@@ -1239,6 +1356,7 @@ export class ConversationSession {
    * it ended while the service is still said to be answering.
    */
   follow(answering: boolean) {
+    if (this.disposed || this.state.directOperation || this.state.startingSend) return;
     if (this.state.submitting || this.state.savingEditId || this.state.regenerating || this.state.recoveringApprovalId) return;
     if (isAnswering(this.chat)) { this.following = true; return; }
     if (!answering) { this.following = false; return; }
@@ -1250,7 +1368,7 @@ export class ConversationSession {
     // instead of being added to the last answer shown.
     void this.readNewTurns(true).catch(() => undefined)
       .then(runId => {
-        if (!isAnswering(this.chat)) return this.chat.resumeStream({ headers: runId ? { "x-ria-seen-run-id": runId } : undefined });
+        if (!this.disposed && !isAnswering(this.chat)) return this.chat.resumeStream({ headers: runId ? { "x-ria-seen-run-id": runId } : undefined });
       })
       .finally(() => {
         this.reconnecting = false;
@@ -1354,7 +1472,8 @@ export function openSession(id: string | null) {
   const others = [...kept.entries()].filter(([key]) => key !== active).sort((a, b) => b[1].seenAt - a[1].seenAt);
   let readers = 0, idle = 0;
   for (const [key, entry] of others) {
-    if (entry.session.uploading || entry.session.getSnapshot().savingEditId) continue;
+    const state = entry.session.getSnapshot();
+    if (entry.session.uploading || state.savingEditId || state.directOperation || state.startingSend) continue;
     if (isAnswering(entry.session.chat)) {
       if (++readers <= BACKGROUND_READERS) continue;
       entry.session.dispose();

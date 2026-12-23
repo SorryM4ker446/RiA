@@ -46,6 +46,7 @@ export type MemoryNotice = { chatId: string; outcome: "updated" | "unchanged" | 
 
 export type ReloadOutcome = { status: "read"; list: ChatSummary[] } | { status: "superseded" } | { status: "failed"; message: string };
 type RemovedListener = (id: string, remaining: ChatSummary[], removed: ChatSummary | undefined) => void;
+type RemovalPhase = "confirmed" | "after-animation";
 type ProjectPage = { cursor?: string | null; loading?: boolean; error?: string };
 
 type Store = {
@@ -75,9 +76,10 @@ type Store = {
   /** Replaces one conversation with what the service returned for it. */
   update: (chat: ChatSummary) => void;
   /** Takes a conversation out of the list (deleted or archived) and tells whoever has it open. */
-  remove: (id: string | string[]) => Promise<void>;
+  remove: <T>(ids: string | string[], commit: () => Promise<T>) => Promise<T>;
   /** `remaining` is the list without it, for a page that has to open another. */
-  onRemoved: (listener: RemovedListener) => () => void;
+  onRemoved: (listener: RemovedListener, phase?: RemovalPhase) => () => void;
+  checkAfterDisconnect: () => (id: string) => Promise<void>;
   /**
    * Hears that the service changed conversations or tasks (a run starting or
    * ending, a task edited elsewhere), as the service says it, and again on
@@ -131,18 +133,32 @@ export function ConversationStoreProvider({ children }: { children: ReactNode })
   useEffect(() => { visibleIdRef.current = activeId ?? selectedId; }, [activeId, selectedId]);
   const loadingMore = useRef(false);
   const cursorRef = useRef<string | null>(null);
-  const removedListeners = useRef(new Set<RemovedListener>());
-  const removing = useRef(new Set<string>());
+  const removedListeners = useRef(new Map<RemovedListener, RemovalPhase>());
+  const removing = useRef(new Map<string, Promise<void>>());
   const chatsRef = useRef(chats);
   useEffect(() => { chatsRef.current = chats; }, [chats]);
   const turnListeners = useRef(new Set<(notice: TurnNotice) => void>());
   const memoryListeners = useRef(new Set<(notice: MemoryNotice) => void>());
   const subagentListeners = useRef(new Set<(notice: SubagentNotice) => void>());
   const changedListeners = useRef(new Set<() => void>());
+  const connection = useRef<object | null>({});
+  const checkAfterDisconnect = useCallback(() => {
+    const initial = connection.current;
+    return async (id: string) => {
+      // The stream can miss a removal while disconnected, even for a row
+      // beyond the refreshed sidebar page. Only recheck interrupted writes.
+      if (initial && connection.current === initial) return;
+      const { data } = await chatApi.getConversation(id);
+      if (!data || data.archived) throw new Error(t("chatState.sendContextLost"));
+    };
+  }, []);
   // A change heard while a read is under way is read after it, not dropped.
   const readAgain = useRef(false);
 
-  const invalidate = useCallback(() => {
+  const invalidate = useCallback((replace = false) => {
+    // A write can invalidate the very read that would enable a conversation
+    // opened from search. Keep that read scheduled unless a new one replaces it.
+    if (!replace && inFlight.current) readAgain.current = true;
     request.current += 1;
     workspaceExit.current?.abort();
     for (const controller of projectRequests.current.values()) controller.abort();
@@ -176,7 +192,7 @@ export function ConversationStoreProvider({ children }: { children: ReactNode })
       return { status: "superseded" };
     }
     if (background && inFlight.current > 0) return { status: "superseded" };
-    invalidate();
+    invalidate(true);
     const id = request.current;
     inFlight.current += 1;
     loadingMore.current = false;
@@ -184,13 +200,32 @@ export function ConversationStoreProvider({ children }: { children: ReactNode })
     try {
       const payload = await chatApi.listConversations();
       const list = payload.data ?? [];
+      let unavailable = false;
       if (include && !list.some(chat => chat.id === include)) {
         const kept = await chatApi.getConversation(include);
         if (kept.data && !kept.data.archived) list.push(kept.data);
+        // A missing row in a paged list proves nothing. A second read can
+        // confirm another window deleted or archived this known conversation.
+        else unavailable = kept.data === null || !!kept.data?.archived;
       }
       if (id !== request.current) return { status: "superseded" };
+      if (include && unavailable) {
+        const removed = chatsRef.current.find(chat => chat.id === include);
+        setSelectedId(current => current === include ? null : current);
+        for (const listener of removedListeners.current.keys()) listener(include, list, removed);
+      }
       const grants = payload.workspaces;
       const commit = () => {
+        // A first page fetched for A may arrive after the user opens B from
+        // an older page. Preserve B's settings until its own read lands.
+        const current = visibleIdRef.current;
+        if (current && current !== include && !list.some(chat => chat.id === current)) {
+          const known = chatsRef.current.find(chat => chat.id === current);
+          if (known) {
+            list.push(known);
+            readAgain.current = true;
+          }
+        }
         // The scoped cursors belong to the old contents, which this reread replaces.
         clearProjectRequests();
         setProjectPages({});
@@ -284,37 +319,66 @@ export function ConversationStoreProvider({ children }: { children: ReactNode })
 
   const update = useCallback((chat: ChatSummary) => setChats(current => current.map(item => item.id === chat.id ? chat : item)), []);
 
-  const remove = useCallback(async (ids: string | string[]) => {
-    const targets = [...new Set(Array.isArray(ids) ? ids : [ids])].filter(id => !removing.current.has(id));
-    if (!targets.length) return;
-    for (const id of targets) removing.current.add(id);
+  const applyRemoval = useCallback(async (ids: string[]) => {
+    // The service event may precede the response to the same local action.
+    // Both callers must wait for the same DOM removal before restoring focus.
+    const requested = [...new Set(ids)];
+    const pending = requested.flatMap(id => removing.current.get(id) ?? []);
+    const targets = requested.filter(id => !removing.current.has(id));
+    if (!targets.length) { await Promise.all(pending); return; }
+    let finish!: () => void;
+    const finished = new Promise<void>(resolve => { finish = resolve; });
+    for (const id of targets) removing.current.set(id, finished);
     invalidate();
     loadingMore.current = false;
     setIsLoadingMore(false);
-    // The row folds away wherever it is shown before it leaves the list.
+    // Revoke writers as soon as the mutation succeeds. List rows can still
+    // finish their removal animation before they leave the DOM.
+    const notify = (phase: RemovalPhase) => {
+      const previous = chatsRef.current;
+      const remaining = previous.filter(chat => !removing.current.has(chat.id));
+      for (const id of targets) {
+        for (const [listener, timing] of removedListeners.current) {
+          if (phase === timing) listener(id, remaining, previous.find(chat => chat.id === id));
+        }
+      }
+    };
     try {
+      const remembered = window.localStorage.getItem(LAST_ACTIVE_CHAT_STORAGE_KEY);
+      if (remembered && targets.includes(remembered)) window.localStorage.removeItem(LAST_ACTIVE_CHAT_STORAGE_KEY);
+      notify("confirmed");
       await animateRemoval(targets, () => {
-        const previous = chatsRef.current;
-        const remaining = previous.filter(chat => !removing.current.has(chat.id));
         setChats(current => current.filter(chat => !targets.includes(chat.id)));
         setSelectedId(current => current && targets.includes(current) ? null : current);
-        for (const id of targets) {
-          for (const listener of removedListeners.current) listener(id, remaining, previous.find(chat => chat.id === id));
-        }
+        notify("after-animation");
       });
     } finally {
       for (const id of targets) removing.current.delete(id);
+      finish();
       if (!removing.current.size && !inFlight.current && readAgain.current) {
         readAgain.current = false;
         void reloadRef.current({ include: visibleIdRef.current, background: true });
       }
     }
+    await Promise.all(pending);
   }, [invalidate]);
 
-  const onRemoved = useCallback((listener: RemovedListener) => {
-    removedListeners.current.add(listener);
+  const onRemoved = useCallback((listener: RemovedListener, phase: RemovalPhase = "after-animation") => {
+    removedListeners.current.set(listener, phase);
     return () => { removedListeners.current.delete(listener); };
   }, []);
+
+  const remove = useCallback(async <T,>(ids: string | string[], commit: () => Promise<T>) => {
+    // A removed row can already have been restored and reopened when the
+    // original response arrives. Only apply removals not yet observed.
+    const remaining = new Set(Array.isArray(ids) ? ids : [ids]);
+    const off = onRemoved(id => { remaining.delete(id); });
+    try {
+      const result = await commit();
+      if (remaining.size) await applyRemoval([...remaining]);
+      return result;
+    } finally { off(); }
+  }, [applyRemoval, onRemoved]);
 
   const onChanged = useCallback((listener: () => void) => {
     changedListeners.current.add(listener);
@@ -365,10 +429,30 @@ export function ConversationStoreProvider({ children }: { children: ReactNode })
         try { listener(); } catch { /* One listener failing does not keep the others from hearing it. */ }
       }
     };
-    source.addEventListener("ready", () => { if (connected) { readSoon(); tellChanged(); } connected = true; });
+    source.addEventListener("error", () => { connection.current = null; });
+    source.addEventListener("ready", () => {
+      if (connected || !connection.current) {
+        connection.current = {};
+        readSoon();
+        tellChanged();
+      }
+      connected = true;
+    });
     source.addEventListener("changed", event => {
       let readIds: unknown;
-      try { readIds = JSON.parse((event as MessageEvent<string>).data)?.readIds; } catch { /* Older notices only request a full read. */ }
+      try {
+        const change = JSON.parse((event as MessageEvent<string>).data);
+        readIds = change?.readIds;
+        if (Array.isArray(change?.removedIds)) {
+          // A later unarchive may already have arrived over HTTP.
+          const ids = change.removedIds.filter((id: string) => {
+            const archivedAt = change.archivedAt?.[id];
+            const known = typeof archivedAt === "string" && chatsRef.current.find(chat => chat.id === id);
+            return !known || !known.updatedAt || known.updatedAt <= archivedAt;
+          });
+          if (ids.length) void applyRemoval(ids);
+        }
+      } catch { /* Older notices only request a full read. */ }
       if (!Array.isArray(readIds)) { readSoon(); tellChanged(); return; }
       const ids = new Set(readIds);
       const revision = request.current;
@@ -404,12 +488,13 @@ export function ConversationStoreProvider({ children }: { children: ReactNode })
       }
     });
     return () => { window.clearTimeout(timer); source.close(); };
-  }, []);
+  }, [applyRemoval]);
 
   const value = useMemo<Store>(() => ({
+    checkAfterDisconnect,
     chats, workspaces, sidebarFolds, setSidebarFold, setChats, isLoading, nextCursor, isLoadingMore, reload, readVersion, loadMore, projectPages, loadProjectPage, invalidate, update, remove, onRemoved, onChanged,
     activeId, selectedId, setActiveId, workingId, setWorkingId, isCreating, creatingWorkspaceId, setCreating, onTurn, onMemory, onSubagent,
-  }), [chats, workspaces, sidebarFolds, setSidebarFold, isLoading, nextCursor, isLoadingMore, reload, readVersion, loadMore, projectPages, loadProjectPage, invalidate, update, remove, onRemoved, onChanged, activeId, selectedId, setActiveId, workingId, isCreating, creatingWorkspaceId, setCreating, onTurn, onMemory, onSubagent]);
+  }), [chats, workspaces, sidebarFolds, setSidebarFold, isLoading, nextCursor, isLoadingMore, reload, readVersion, loadMore, projectPages, loadProjectPage, invalidate, update, remove, onRemoved, onChanged, checkAfterDisconnect, activeId, selectedId, setActiveId, workingId, isCreating, creatingWorkspaceId, setCreating, onTurn, onMemory, onSubagent]);
   return <ConversationStoreContext.Provider value={value}>{children}</ConversationStoreContext.Provider>;
 }
 

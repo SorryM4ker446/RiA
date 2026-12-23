@@ -11,7 +11,7 @@ import type { InputNotice } from "@/features/chat/composer-notice";
 import { useChatPreferences } from "@/features/chat/use-chat-preferences";
 import { useConversations } from "@/features/chat/use-conversations";
 import { useMediaGeneration } from "@/features/chat/use-media-generation";
-import { DOCUMENT_TOOLS, EMPTY_CHOICE, invocationOf, useTools } from "@/features/chat/use-tools";
+import { DOCUMENT_TOOLS, invocationOf, useTools } from "@/features/chat/use-tools";
 import { useToast } from "@/components/ui/toast";
 import { COMPACT_CONTEXT_TOOL } from "@/lib/chat/compact-context";
 import { workspaceReferenceLimit, workspaceReferenceText, type WorkspaceReference } from "@/lib/project-files/reference-schema";
@@ -106,7 +106,7 @@ export function useChatState() {
 
   const transportFor = (chatId: string) => createChatTransport(chatId === DRAFT_CHAT ? null : chatId, { selectedChatModel: sentChatModel, modelMode });
   const makeSession = (chatId: string, fresh = false) => new ConversationSession(chatId, transportFor(chatId), fresh ? { history: "ready" } : {});
-  const { session, state, draftRecovery, messages, setMessages, addToolApprovalResponse: respondToApproval, status, error, clearError } = useActiveSession(confirmedChatId, chatId => transportFor(chatId));
+  const { session, state, draftRecovery, messages, addToolApprovalResponse: respondToApproval, status, error, clearError } = useActiveSession(confirmedChatId, chatId => transportFor(chatId));
   // Confirm both the conversation and the last submission before starting another turn.
   const { unconfirmed, fullHeldQueue } = state;
   const isConversationReady = !unconfirmed && !fullHeldQueue && !isLoadingPreferences && restoringChatId === null && !isWorkspaceSaving && !isApprovalSaving && (activeChatId !== null || !isLoadingChats);
@@ -140,11 +140,6 @@ export function useChatState() {
     const reason = readError instanceof Error ? readError.message : t("chatApi.listMessagesFailed");
     setPageError(`${reason} ${t("chatState.historyRecovery")}`);
   }
-  const reloadMessages = useCallback(async (chatId: string) => {
-    const target = sessionRef.current.id === chatId ? sessionRef.current : keptSession(chatId);
-    if (target) await readHistoryOf(target);
-    // eslint-disable-next-line react-hooks/exhaustive-deps
-  }, []);
 
   // Opening a conversation reads its history; one this window kept is shown as it
   // was at once and checked against what is saved.
@@ -162,48 +157,53 @@ export function useChatState() {
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [activeChatId]);
 
-  // A conversation deleted or archived anywhere is not kept.
-  const { onRemoved: onConversationRemoved } = useConversationStore();
-  useEffect(() => onConversationRemoved(id => forgetSession(id)), [onConversationRemoved]);
+  // The provider and its listeners outlive this page, as does the
+  // session cache. Register one stable listener for the provider's lifetime.
+  const { onRemoved: onConversationRemoved, checkAfterDisconnect } = useConversationStore();
+  useEffect(() => { onConversationRemoved(forgetSession, "confirmed"); }, [onConversationRemoved]);
 
   // --- folding earlier turns -----------------------------------------------------------------
 
-  // The conversation whose earlier turns the person asked to have folded.
-  const [compactingChatId, setCompactingChatId] = useState<string | null>(null);
-  const [compaction, setCompaction] = useState<{ chatId: string; summary: string; coveredIds: string[] } | null>(null);
-  // Space freed by a fold since the latest request measured its input; the next one measures anew.
-  const [freedByCompaction, setFreedByCompaction] = useState<{ chatId: string; lastMessageId?: string; tokens: number } | null>(null);
-  const compactionRequest = useRef(0);
-  const loadCompaction = useCallback(async (chatId: string | null) => {
-    const request = ++compactionRequest.current;
-    const found = chatId ? await chatApi.conversationSummary(chatId).catch(() => null) : null;
-    if (request === compactionRequest.current) setCompaction(found && chatId ? { chatId, ...found } : null);
-  }, []);
   // A fold can happen during a turn or just after one, so a finished turn looks again.
-  useEffect(() => { if (status === "ready") void loadCompaction(confirmedChatId); }, [status, confirmedChatId, loadCompaction]);
+  useEffect(() => { if (status === "ready") void session.loadCompaction(); }, [status, session]);
 
   // --- media and tools -------------------------------------------------------------------------
 
+  // First sends reserve the draft until its real conversation exists. A later
+  // selection cannot redirect persistence, messages or busy state to a new view.
+  async function beginDirect(kind: "conversion" | "image" | "video", title: string) {
+    return session.beginDirect(kind, async () => {
+      const id = await ensureActiveChatId(title, () => sessionRef.current === session,
+        created => { sessionFor(created, () => makeSession(created, true)); });
+      return id === session.id ? session : keptSession(id);
+    });
+  }
+
+  const isUploadingAttachments = !!state.uploading;
+  const attachingImageKey = state.attachingImageKey ?? null;
+  const isGeneratingImage = state.directOperation === "image";
+  const isGeneratingVideo = state.directOperation === "video";
+  const isCompacting = state.directOperation === "compaction";
+  const converting = state.directOperation === "conversion";
+  const isConverting = converting || isCompacting;
   const {
-    isGeneratingImage, isGeneratingVideo, isUploadingAttachments, attachments,
-    attachingImageKey, fileInputRef, attachmentNames, reuseImageActionLabel, clearAttachments, removeAttachmentAt,
+    attachments, fileInputRef, attachmentNames, reuseImageActionLabel, clearAttachments, removeAttachmentAt,
     appendAttachments, onReuseImageForEditing, onAttachmentInputChange, generateImage, generateVideo,
-  } = useMediaGeneration({ session, activeChatId, isConversationReady, isHistoryReady, setMessages, reloadMessages, ensureActiveChatId, loadChats, setPageError, modelMode, selectedImageModel, selectedVideoModel, textareaRef, onUserMessage: setSentMessage });
+  } = useMediaGeneration({ session, beginDirect, checkAfterDisconnect, isConversationReady, loadChats, setPageError, modelMode, selectedImageModel, selectedVideoModel, textareaRef, onUserMessage: setSentMessage });
   const {
-    tools, skills, toolCatalogError, loadToolCatalog, choice, setChoice, chooseTool, toggleSkill, removeLastChoice, removeTool,
-    setToolDocument, setToolFormat, clearChoice, isConverting, convertDocuments, compactContext,
-  } = useTools({ activeChatId, isHistoryReady, setMessages, reloadMessages, ensureActiveChatId, loadChats, modelMode });
+    tools, skills, toolCatalogError, loadToolCatalog, choice, chooseTool, toggleSkill, removeLastChoice, removeTool,
+    setToolDocument, setToolFormat, clearChoice, convertDocuments, compactContext,
+  } = useTools({ session, beginDirect, loadChats, modelMode });
 
   // --- what the page is busy with --------------------------------------------------------------
 
   // A send between leaving the message box and reaching its conversation's client
   // (creating the conversation, waiting for its history to be read).
-  const [startingSend, setStartingSend] = useState(false);
+  const startingSend = !!state.startingSend;
   const canStop = chatIsAnswering(session.chat) || status === "submitted" || status === "streaming";
   const answeringNow = startingSend || !!state.submitting || canStop;
   // Uploads, reading history and compacting can block sending independently
   // of a turn. Only an active chat stream can accept a stop request.
-  const converting = isConverting && compactingChatId === null;
   const isWorking = answeringNow || state.regenerating || !!state.recoveringApprovalId || isGeneratingImage || isGeneratingVideo || converting;
   const isPending = isLoadingPreferences || isWorking || !!state.savingEditId || isUploadingAttachments || state.loadingOlder || isConverting;
   const continuationId = state.recoveringApprovalId ?? (decision?.session === session ? decision.id ?? null : null);
@@ -249,6 +249,10 @@ export function useChatState() {
     clearError();
     return session.loadHistory();
   } : null;
+  const retryConversation = retryApprovalHistory ?? (activeChatId && !activeChat && pageError ? () => {
+    setPageError(null);
+    return loadChats({ include: activeChatId });
+  } : null);
   const effectiveError = retryApprovalHistory ? t("chatState.approvalRecovery") : unconfirmed ? t("chatState.unconfirmed") : pageError ?? draftError ?? preferencesError
     ?? (error ? readApiErrorMessage(error.message, t("chatState.requestFailed")) : state.damagedQueue ? t("chatState.damagedQueue") : null);
 
@@ -322,10 +326,11 @@ export function useChatState() {
     const queued = "queued" in request ? request.queued : undefined;
     const chatOnly = "chatOnly" in request && request.chatOnly;
     // A picture still being added from the conversation belongs to this message: it waits for it.
-    if (isPending || isDocumentScopeSaving || !isConversationReady || (!queued && attachingImageKey)) return;
+    if (isPending || isDocumentScopeSaving || !isConversationReady || session.getSnapshot().directOperation || (!queued && session.uploading)) return;
     // A second event may still carry the render from before takeDraft or dequeue.
     const current = session.getSnapshot();
-    if (sessionRef.current !== session || ("queued" in request ? current.queue[0] !== request.queued : current.draft !== request.draft)) return;
+    if (sessionRef.current !== session || session.isDisposed || current.startingSend || current.submitting
+      || ("queued" in request ? current.queue[0] !== request.queued : current.draft !== request.draft)) return;
     if (queued && (reply.live || current.recoveringApprovalId || replyPresentation(session.chat.lastMessage, session.chat.status).live)) return;
     const draft = current.draft;
     setInputNotice(null);
@@ -347,37 +352,44 @@ export function useChatState() {
     if (isDocumentTool && !files.length && !choice.document) { setInputNotice({ key: "ui.chat.use-chat-state.chooseAKnowledgeDocumentFirst" }); return; }
     // Whatever was typed says what to keep; no model answers this one.
     if (chosenTool?.id === COMPACT_CONTEXT_TOOL) {
-      const focus = draft.text.trim(), sent = choice;
-      setPageError(null); clearChoice(); source.setDraft(current => ({ ...current, text: "" }), { typed: false }); setCompactingChatId(activeChatId);
+      const focus = draft.text.trim();
+      setPageError(null);
+      const restoreChoice = clearChoice();
+      source.setDraft(current => ({ ...current, text: "" }), { typed: false });
+      const cleared = source.getSnapshot().draft;
+      let finish: (() => void) | undefined;
       try {
+        finish = source.holdDirectOperation("compaction");
         const { status: outcome, freedTokens } = await compactContext(focus);
-        toast(t(outcome === "compacted" ? "chat.compact.done" : "chat.compact.nothing"));
-        if (outcome === "compacted" && activeChatId) {
-          setFreedByCompaction({ chatId: activeChatId, lastMessageId: messages.at(-1)?.id, tokens: freedTokens });
-          await loadCompaction(activeChatId);
+        if (source.isDisposed) return;
+        if (sessionRef.current === source) toast(t(outcome === "compacted" ? "chat.compact.done" : "chat.compact.nothing"));
+        if (outcome === "compacted") await source.loadCompaction({ lastMessageId: messages.at(-1)?.id, tokens: freedTokens });
+      } catch (submitError) {
+        if (source.isDisposed) return;
+        if (source.getSnapshot().draft === cleared) {
+          source.setDraft(draft, { typed: false });
+          if (sessionRef.current === source) restoreChoice();
         }
-      }
-      catch (submitError) {
-        source.restoreDraft({ text: focus, attachments: source.getSnapshot().draft.attachments });
         if (sessionRef.current !== source) return;
-        setChoice(sent);
         setPageError(submitError instanceof Error ? submitError.message : t("chat.compact.failed"));
+      } finally {
+        // Releasing an inactive session can evict it. Recover its draft first.
+        finish?.();
       }
-      finally { setCompactingChatId(null); }
       return;
     }
     // Nothing to say to a model: the choice itself is the whole request.
     if (chosenTool?.surface.user?.run === "direct" && !draft.text.trim()) {
-      const sent = choice;
-      setPageError(null); clearChoice();
+      setPageError(null);
+      const restoreChoice = clearChoice();
       try {
         const { failed } = await convertDocuments({ files: draft.attachments, document: choice.document, format: choice.format, text: "", invocation: invocationOf(choice, localizeMessage)! });
         if (failed) {
-          if (sessionRef.current === source) setChoice(sent);
-        } else if (source.getSnapshot().draft === draft) clearAttachments();
+          if (sessionRef.current === source && source.getSnapshot().draft === draft) restoreChoice();
+        }
       } catch (submitError) {
-        if (sessionRef.current !== source) return;
-        setChoice(sent);
+        if (source.isDisposed || sessionRef.current !== source) return;
+        if (source.getSnapshot().draft === draft) restoreChoice();
         setPageError(submitError instanceof Error ? submitError.message : t("chatState.toolRunFailed"));
       }
       return;
@@ -402,8 +414,7 @@ export function useChatState() {
     const uploadParts: UploadableFilePart[] = files;
     if (modelMode === "image" || modelMode === "video") {
       // A picture or video keeps its attachments until it is made: a failure leaves them to try again.
-      if (!queued) source.setDraft(current => ({ ...current, text: "" }), { typed: false });
-      await (modelMode === "image" ? generateImage : generateVideo)(content, uploadParts);
+      await (modelMode === "image" ? generateImage : generateVideo)(content, uploadParts, queued ? undefined : draft);
       return;
     }
     // What is sent leaves the message box (or the queue) now, and comes back if the request fails.
@@ -411,12 +422,11 @@ export function useChatState() {
     try { transfer = queued ? { draft: queued, release: undefined } : source.takeDraftForSubmission(); }
     catch { setPageError(t("chatState.storageUnavailable")); return; }
     const { draft: taken, release } = transfer;
-    const sentChoice = queued ? EMPTY_CHOICE : choice;
     const invocation = modelMode === "chat" && !queued ? invocationOf(choice, localizeMessage) : null;
-    if (!queued) clearChoice();
     const workspaceReferences = chatOnly ? undefined : taken.workspaceReferences?.filter(ref => content.includes(workspaceReferenceText(ref.path)));
     const message = { id: queued?.id ?? crypto.randomUUID(), role: "user" as const, metadata: { ...(invocation ? { invocation } : {}),
       ...(workspaceReferences?.length ? { workspaceReferences } : {}), createdAt: new Date().toISOString() }, parts: [...uploadParts, ...(hasContent ? [{ type: "text" as const, text: content }] : [])] };
+    const restoreChoice = queued ? undefined : clearChoice(message.id);
     let target: ConversationSession = source;
     /** The message goes back where it can be seen: the conversation it was meant for. */
     let accepted = false;
@@ -424,14 +434,22 @@ export function useChatState() {
       if (accepted) return;
       const into = source.id === DRAFT_CHAT && target !== source ? target : source;
       if (queued && into.getSnapshot().queue.includes(queued)) return;
-      if (into.recoverDraft(message.id, taken, release) && sessionRef.current === into && !queued) setChoice(sentChoice);
+      if (into.recoverDraft(message.id, taken, release) && sessionRef.current === into) restoreChoice?.();
     };
-    setStartingSend(true);
     try {
-      // A message written before any conversation exists creates one, whose session
-      // is made empty and ready here, before it opens: it has no history to wait for.
-      const chatId = await ensureActiveChatId(content || t("chatState.defaultChatTitle"), undefined, created => { sessionFor(created, () => makeSession(created, true)); });
-      target = chatId === source.id ? source : keptSession(chatId) ?? sessionFor(chatId, () => makeSession(chatId)).session;
+      // Once a message belongs to a conversation, a pending "New chat" must
+      // never take it, including automatic sends from a recovered queue.
+      if (source.id === DRAFT_CHAT) {
+        const created = source.holdSendStart();
+        try {
+          const id = await ensureActiveChatId(content || t("chatState.defaultChatTitle"), () => sessionRef.current === source,
+            chatId => { sessionFor(chatId, () => makeSession(chatId, true)); });
+          const destination = keptSession(id);
+          if (!destination) throw new HistoryUnavailableError();
+          target = destination;
+        } finally { created(); }
+      }
+      const chatId = target.id;
       const result = await target.send(message, { body: { chatId, ...(chatOnly ? { chatOnly: true } : {}), ...(sentChatModel ? { model: sentChatModel } : {}), mode: "chat" } }, {
         draft: taken,
         queued,
@@ -441,7 +459,6 @@ export function useChatState() {
         recoverRefused: true,
         onStarted: pendingPersisted => {
           if (pendingPersisted) release?.();
-          setStartingSend(false);
         },
         onSaved: () => {
           accepted = true;
@@ -457,8 +474,6 @@ export function useChatState() {
       if (sessionRef.current === target || sessionRef.current === source) {
         setPageError(submitError instanceof HistoryUnavailableError ? t("chatState.sendContextLost") : submitError instanceof Error ? submitError.message : t("chatState.sendFailed"));
       }
-    } finally {
-      setStartingSend(false);
     }
   }
 
@@ -469,18 +484,14 @@ export function useChatState() {
     if (!canResumeExecution || !confirmedChatId) return;
     const source = session;
     setPageError(null);
-    setStartingSend(true);
     try {
       const result = await source.send({
         id: crypto.randomUUID(), role: "user", metadata: { resumeRunId: runId, createdAt: new Date().toISOString() },
         parts: [{ type: "text", text: t("chat.run.resumeRequest") }],
-      }, { body: { chatId: confirmedChatId, ...(sentChatModel ? { model: sentChatModel } : {}), mode: "chat" } },
-      { onStarted: () => setStartingSend(false) });
+      }, { body: { chatId: confirmedChatId, ...(sentChatModel ? { model: sentChatModel } : {}), mode: "chat" } });
       if (result === "saved") await loadChats();
     } catch (error) {
       if (sessionRef.current === source) setPageError(error instanceof Error ? error.message : t("chatState.sendFailed"));
-    } finally {
-      setStartingSend(false);
     }
   }
 
@@ -500,7 +511,7 @@ export function useChatState() {
   const composer = useComposer({
     session, queue: queue.filter(item => item.held !== "unconfirmed"), activeChatId,
     answeringThere: Boolean(activeChat?.answering), awaitingApprovalThere: !!activeChat?.awaitingApproval || reply.live, answeringHere: isAnsweringHere,
-    isPending, isConversationReady, isHistoryReady: Boolean(confirmedChatId) && isHistoryReady, isDocumentScopeSaving, isUploadingAttachments,
+    isPending, isConversationReady, isHistoryReady: Boolean(confirmedChatId) && isHistoryReady, isDocumentScopeSaving,
     modelMode, choice, selectedModel, selectedModelInfo, appendAttachments, setPageError, onSubmit, onStop,
   });
 
@@ -514,7 +525,7 @@ export function useChatState() {
   const [othersTurn, setOthersTurn] = useState(0);
   useEffect(() => {
     if (confirmedChatId && !startingSend) session.follow(Boolean(activeChat?.answering));
-  }, [session, confirmedChatId, startingSend, activeChat?.answering, status, state.history, state.submitting, state.savingEditId, state.regenerating, state.recoveringApprovalId, othersTurn]);
+  }, [session, confirmedChatId, startingSend, activeChat?.answering, status, state.history, state.submitting, state.savingEditId, state.directOperation, state.regenerating, state.recoveringApprovalId, othersTurn]);
   const isWorkingRef = useRef(isWorking);
   isWorkingRef.current = isWorking;
   const confirmedRef = useRef(confirmedChatId);
@@ -531,10 +542,15 @@ export function useChatState() {
   const { onTurn, onMemory } = useConversationStore();
   useEffect(() => onTurn(notice => {
     const current = sessionRef.current;
-    if (notice.chatId !== confirmedRef.current || notice.chatId !== current.id || chatIsAnswering(current.chat)) return;
+    if (notice.chatId !== confirmedRef.current || notice.chatId !== current.id) {
+      const owner = keptSession(notice.chatId);
+      if (notice.type === "turn-finished" && owner?.getSnapshot().directOperation) void owner.addNewTurns();
+      return;
+    }
+    if (chatIsAnswering(current.chat)) return;
     if (notice.type === "turn-started") { current.othersTurnStarted(); setOthersTurn(count => count + 1); return; }
-    if (notice.type === "turn-finished") addNewTurns();
-  }), [onTurn, addNewTurns]);
+    if (notice.type === "turn-finished") void current.addNewTurns();
+  }), [onTurn]);
   // The model's "I'll remember that" only asks for a note; what was actually kept is said
   // under the answer that asked, in a line of small print once that answer has ended.
   const [memoryNoteByMessageId, setMemoryNoteByMessageId] = useState<Record<string, MemoryNotice>>({});
@@ -566,9 +582,6 @@ export function useChatState() {
    */
   const openRequestedConversation = useEffectEvent((id: string) => {
     void switchActiveChat(id);
-    // Sidebar rows already have their summary. Only a link to an unloaded
-    // conversation needs another read of the list and the named conversation.
-    if (!chats.some(chat => chat.id === id)) void loadChats({ include: id });
   });
   // Another page, a notice or a system notification asked for a conversation.
   useEffect(() => {
@@ -601,15 +614,17 @@ export function useChatState() {
   // A model that cannot call tools cannot carry on from an answer, so this records the
   // rejection without a model call and leaves the conversation free for the next message.
   const declineApprovals = useCallback(async (messageId: string) => {
-    if (!activeChatId) return;
+    const original = session.chat.messages.find(message => message.id === messageId);
+    if (!activeChatId || session.id !== activeChatId || session.isDisposed || !original) return;
     const response = await fetch(`/api/conversations/${activeChatId}/messages/${encodeURIComponent(messageId)}/decline`, { method: "POST" });
     if (!response.ok) throw new Error(readApiErrorMessage(await response.json().catch(() => null), t("chatState.requestFailed")));
     const reason = t("chat.messages.approvalRejectedReason");
-    setMessages(current => current.map(message => message.id !== messageId ? message : { ...message, parts: message.parts.map(part =>
+    if (session.isDisposed || !session.chat.messages.includes(original)) return;
+    session.chat.messages = session.chat.messages.map(message => message !== original ? message : { ...message, parts: message.parts.map(part =>
       "state" in part && part.state === "approval-requested" && "approval" in part && part.approval
         ? { ...part, state: "output-denied", approval: { ...part.approval, approved: false, reason } } as unknown as typeof part
-        : part) }));
-  }, [activeChatId, setMessages]);
+        : part) });
+  }, [activeChatId, session]);
 
   const setInput = useCallback((text: string | ((current: string) => string)) => {
     if (sessionRef.current !== session) return;
@@ -671,10 +686,10 @@ export function useChatState() {
     nextChatsCursor, isLoadingMoreChats, loadMoreChats, olderMessagesCursor: state.olderCursor, isLoadingOlderMessages: state.loadingOlder, loadOlderMessages,
     isLoadingChats, isCreatingChat, createNewChat, askInNewChat, chats, activeChatId, switchActiveChat,
     requestDeleteConversation: actions.requestDeleteConversation,
-    compaction: compaction?.chatId === activeChatId ? compaction : null,
-    freedByCompaction: freedByCompaction?.chatId === activeChatId && freedByCompaction.lastMessageId === messages.at(-1)?.id ? freedByCompaction.tokens : 0,
+    compaction: state.compaction ?? null,
+    freedByCompaction: state.freedByCompaction && state.freedByCompaction.lastMessageId === messages.at(-1)?.id ? state.freedByCompaction.tokens : 0,
     queuedMessages: composer.queuedMessages.filter(item => item.id !== actions.editingQueuedId), queueHeldBy: composer.queueHeldBy, canQueue: composer.canQueue, queueMessage: composer.queueMessage, removeQueued: composer.removeQueued, editQueued: composer.editQueued,
-    isOrganizing, turnNotice, isCompacting: compactingChatId !== null && compactingChatId === activeChatId, activeChat, isPending, isWorking, isLoadingPreferences, isOpeningConversation, arrivingQuestion: askArriving ? arrivingQuestion : null, isConversationReady, isConverting, modelMode, selectedModel, selectedModelInfo, defaultChatModel, onModeSelect,
+    isOrganizing, turnNotice, isCompacting, activeChat, isPending, isWorking, isLoadingPreferences, isOpeningConversation, arrivingQuestion: askArriving ? arrivingQuestion : null, isConversationReady, isConverting, modelMode, selectedModel, selectedModelInfo, defaultChatModel, onModeSelect,
     onModelSelect, modelHint, inputNotice, dismissInputNotice: () => setInputNotice(null), isModelMenuOpen, setIsModelMenuOpen, isHistoryReady: historyShown, isLoadingHistory, confirmedChatId, messages, sentMessage, imageByMessageId: state.images, videoByMessageId: state.videos,
     status, editingMessageId: actions.editingMessageId, startEditingMessage: actions.startEditingMessage, regenerateMessage: actions.regenerateMessage, requestDeleteMessage: actions.requestDeleteMessage,
     setEditingMessageText: actions.setEditingMessageText, editingMessageText: actions.editingMessageText, saveEditedMessage: actions.saveEditedMessage, cancelEditingMessage: actions.cancelEditingMessage,
@@ -685,7 +700,7 @@ export function useChatState() {
     textareaRef, session, reply, onAttachmentInputChange, fileInputRef, attachments,
     clearAttachments, attachmentNames, selectedImageModel, selectedVideoModel,
     selectedChatModel, pendingDelete: actions.pendingDelete, isDeleting: actions.isDeleting, closeDeleteDialog: actions.closeDeleteDialog, confirmDelete: actions.confirmDelete,
-    effectiveError, errorFix, openProjectRules, retryChatOnly, retryApprovalHistory, draftRecovery, memoryNoteByMessageId, setPageError, clearError, clearPreferencesError, modelLibrary,
+    effectiveError, errorFix, openProjectRules, retryChatOnly, retryConversation, draftRecovery, memoryNoteByMessageId, setPageError, clearError, clearPreferencesError, modelLibrary,
     panelVisibility, togglePanel,
   };
 }

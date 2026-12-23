@@ -3,7 +3,7 @@ import { DatabaseSync } from "node:sqlite";
 import { createHash } from "node:crypto";
 import { join } from "node:path";
 import { Worker } from "node:worker_threads";
-import { DRAFT_MAX_AGE_MS, isStoredAttachment } from "./chat-draft-policy";
+import { DRAFT_MAX_AGE_MS, NEW_CONVERSATION_DRAFT, chatQueueKey, isStoredAttachment } from "./chat-draft-policy";
 
 const QUEUE_KEY = "ria.chat.queue";
 const DRAFT_KEY = /^(?:ria|private-ai)\.chat\.draft\.(?:[A-Za-z0-9_-]{1,200}|:new)$/;
@@ -259,19 +259,20 @@ export class DesktopChatStorage {
     return this.transaction(database => {
       const raw = this.getItem(QUEUE_KEY);
       const queues = queueObject(raw) as Record<string, unknown[]>;
-      if (this.getItem(`ria.chat.submission.${chatId}/${item.id}`) !== null) return false;
-      const items = Object.hasOwn(queues, chatId) ? queues[chatId] : [];
+      if (chatId !== NEW_CONVERSATION_DRAFT && this.getItem(`ria.chat.submission.${chatId}/${item.id}`) !== null) return false;
+      const key = chatQueueKey(chatId, queues);
+      const items = Object.hasOwn(queues, key) ? queues[key] : [];
       if (!Array.isArray(items)) return false;
       const index = items.findIndex(existing => (existing as { id?: string } | null)?.id === item.id);
       if (expected === null) {
         if (index >= 0 || chatId === "__proto__") return false;
-        queues[chatId] = [item, ...items];
+        queues[key] = [item, ...items];
       } else {
         const existing = items[index];
         if (!validQueuedItem(existing) || existing.held !== "failed" || JSON.stringify(existing) !== expected) return false;
         if (value === null) {
           items.splice(index, 1);
-          if (!items.length) delete queues[chatId];
+          if (!items.length) delete queues[key];
         } else items[index] = item;
       }
       this.writeChanges(database, [{ key: QUEUE_KEY, expected: raw, value: JSON.stringify(queues) }]);
@@ -430,13 +431,16 @@ export class DesktopChatStorage {
       let queue: Map<string, unknown> | undefined;
       let queueChanged = false;
       let complete = true;
-      const append = (chatId: string, item: QueuedItem) => {
+      const append = (key: string, item: QueuedItem) => {
         if (!queue) {
           nativeQueue = this.getItem(QUEUE_KEY);
           queue = new Map(Object.entries(queueObject(nativeQueue)));
         }
         // Preserve malformed native records in place. Only the destination
         // list or a conflicting identity can block this particular import.
+        // The old "draft" bucket and the new unbound key name the same queue.
+        const chatId = (key === "draft" || key === NEW_CONVERSATION_DRAFT)
+          ? (queue.has(NEW_CONVERSATION_DRAFT) ? NEW_CONVERSATION_DRAFT : "draft") : key;
         const items = queue.has(chatId) ? queue.get(chatId) : [];
         if (!Array.isArray(items)) return false;
         const match = items.find(existing => existing?.id === item.id);
@@ -448,7 +452,7 @@ export class DesktopChatStorage {
       };
       if (key === QUEUE_KEY) {
         for (const [chatId, items] of Object.entries(queueObject(value))) {
-          if (!/^[A-Za-z0-9_-]{1,200}$/.test(chatId) || !Array.isArray(items)) { complete = false; continue; }
+          if (!/^(?:[A-Za-z0-9_-]{1,200}|:new|:draft)$/.test(chatId) || !Array.isArray(items)) { complete = false; continue; }
           for (const item of items) {
             if (!validQueuedItem(item)) { complete = false; continue; }
             const record = `queue:${fingerprint(JSON.stringify([chatId, item.id]))}`;
@@ -488,7 +492,7 @@ export class DesktopChatStorage {
             const chatId = key.slice(key.lastIndexOf(".") + 1);
             // A distinct older draft is still the user's unsent message.
             // Keep it editable in that conversation (or the new-chat queue).
-            if (!append(chatId === ":new" ? "draft" : chatId,
+            if (!append(chatQueueKey(chatId, {}),
               { ...draft, id: `legacy-${fingerprint(JSON.stringify([origin, record]))}`, held: "failed" })) return false;
           }
         }

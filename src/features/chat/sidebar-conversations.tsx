@@ -427,22 +427,22 @@ function Row({ chat, active, state, onOpen }: { chat: ChatSummary; active: boole
   }
   async function archive() {
     try {
-      await chatApi.setArchived(chat.id, true);
-      await removeRow();
+      await removeRow(() => chatApi.setArchived(chat.id, true));
       toast({ title: t("sidebar.archived"), description: t("sidebar.archivedHint") });
     } catch (cause) { failed(cause); }
   }
   async function remove() {
     if (!await confirm({ title: t("chat.delete.titleChat"), description: t("chat.delete.bodyChat"), action: t("chat.delete.confirm"), destructive: true })) return;
-    try { await chatApi.deleteConversation(chat.id); await removeRow(); } catch (cause) { failed(cause); }
+    try { await removeRow(() => chatApi.deleteConversation(chat.id)); } catch (cause) { failed(cause); }
   }
-  async function removeRow() {
+  async function removeRow(commit: () => Promise<unknown>) {
+    // A service event can unmount the row before the HTTP response arrives.
     const item = row.current;
     const sameGroup = item?.closest("section");
     const next = [item?.nextElementSibling, item?.previousElementSibling].flatMap(sibling => sibling?.querySelector<HTMLButtonElement>(".sidebar-chat-open") ?? []);
     const groupButton = sameGroup?.querySelector<HTMLButtonElement>(".sidebar-project-toggle");
     const sidebar = item?.closest(".sidebar-chats");
-    await store.remove(chat.id);
+    await store.remove(chat.id, commit);
     requestAnimationFrame(() => {
       if (document.activeElement !== document.body && !item?.contains(document.activeElement)) return;
       const target = [...next, sidebar?.querySelector<HTMLButtonElement>('.sidebar-chat-open[aria-current="true"]'),

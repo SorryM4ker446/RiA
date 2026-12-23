@@ -17,6 +17,7 @@ import { ApprovalDock } from "@/features/chat/approval-dock";
 import { DirectoryPermissions } from "@/features/chat/directory-permissions";
 import { ComposerNotice } from "@/features/chat/composer-notice";
 import { useChatState, type ChatState } from "@/features/chat/use-chat-state";
+import { DRAFT_CHAT } from "@/features/chat/conversation-session";
 import { useChatCommands } from "@/features/commands/chat-commands";
 import { TriangleAlert } from "lucide-react";
 import { ToolLessModelNotice } from "@/features/chat/tool-less-model-notice";
@@ -116,8 +117,8 @@ export default function ChatPage() {
                           {t(errorFix === "apiKeys" ? "chatPage.openApiKeys" : "chatPage.openModels")}
                         </Button>
                       ) : null}
-                      {chat.retryApprovalHistory ? (
-                        <Button size="sm" type="button" onClick={chat.retryApprovalHistory}>{t("chatState.reloadConversation")}</Button>
+                      {chat.retryConversation ? (
+                        <Button size="sm" type="button" onClick={chat.retryConversation}>{t("chatState.reloadConversation")}</Button>
                       ) : <Button size="sm" type="button" variant="outline" onClick={() => { setPageError(null); clearError(); clearPreferencesError(); }}>
                         {t("chatPage.dismissError")}
                       </Button>}
@@ -138,7 +139,7 @@ export default function ChatPage() {
                   /> : null}
                   {/* Records belong to a conversation known to exist, not one still being restored. */}
                   <RunRecords
-                    key={chat.confirmedChatId ?? "draft"}
+                    key={chat.confirmedChatId ?? DRAFT_CHAT}
                     messages={chat.isHistoryReady ? chat.messages : []}
                     open={!!chat.activeChatId && executionPanel?.chatId === chat.activeChatId}
                     focusedMessageId={executionPanel?.chatId === chat.activeChatId ? executionPanel.messageId : undefined}

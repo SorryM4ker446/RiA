@@ -39,9 +39,12 @@ export function useMessageActions(options: Options) {
   const editingText = useRef("");
   const editRevision = useRef(0);
   const submittingEdit = useRef<number | null>(null);
-  const activeSession = useRef(session);
-  activeSession.current = session;
-  useLayoutEffect(() => () => { editRevision.current++; }, [session]);
+  const activeSession = useRef<ConversationSession | null>(session);
+  useLayoutEffect(() => {
+    activeSession.current = session;
+    editRevision.current++;
+    return () => { activeSession.current = null; };
+  }, [session]);
   const editingMessageId = editor?.session === session ? editor.messageId : null;
   const editingQueuedId = editingMessageId ? editor?.queueId : undefined;
   const [pendingDelete, setPendingDelete] = useState<(DeleteTarget & { owner?: ConversationSession }) | null>(null);
@@ -59,7 +62,7 @@ export function useMessageActions(options: Options) {
   }
 
   function canChange(message: UIMessage) {
-    return activeSession.current === session && session.chat.messages.includes(message) && !protectedMessage(message.id);
+    return activeSession.current === session && !session.isDisposed && session.chat.messages.includes(message) && !protectedMessage(message.id);
   }
 
   function startEditingMessage(message: UIMessage) {
@@ -105,19 +108,25 @@ export function useMessageActions(options: Options) {
     if (editingQueuedId || hasLaterUserMessage(messages, message.id)) { await resendEditedMessage(message, nextText, activeChatId); return; }
 
     const workspaceReferences = readWorkspaceReferences(message.metadata, nextText);
+    const revision = editRevision.current;
     setEditor(null);
     const edited: UIMessage = {
       ...message, parts: [{ type: "text", text: nextText }], metadata: { ...(message.metadata as object), workspaceReferences },
     };
+    let expectedEdit: Awaited<ReturnType<ConversationSession["saveUserEdit"]>>;
     try {
       const invocation = readMessageInvocation(message.metadata);
-      await session.saveUserEdit(message, edited, invocation || workspaceReferences?.length
-        ? encodePersistedUserMessage({ type: "user-message", text: nextText, files: [], invocation: invocation ?? undefined, workspaceReferences }) : nextText);
+      const content = invocation || workspaceReferences?.length
+        ? encodePersistedUserMessage({ type: "user-message", text: nextText, files: [], invocation: invocation ?? undefined, workspaceReferences }) : nextText;
+      expectedEdit = await session.saveUserEdit(message, edited, content, { text: editingText.current, attachments: [], workspaceReferences });
     } catch (editError) {
       if (activeSession.current === session) setPageError(editError instanceof Error ? editError.message : t("chatApi.saveEditFailed"));
       return;
     }
-    if (session.chat.messages.includes(edited) && !hasLaterUserMessage(session.chat.messages, message.id)) await regenerateMessage(message.id);
+    // A completed PATCH belongs to its original session. A follow-up using
+    // the old view's model and mode can start only while that view survives.
+    if (expectedEdit && revision === editRevision.current && session.chat.messages.includes(edited)
+      && !hasLaterUserMessage(session.chat.messages, message.id)) await regenerateMessage(message.id, expectedEdit);
   }
 
   /** The original and everything after it stay as they are. A failure reopens the edit. */
@@ -182,14 +191,14 @@ export function useMessageActions(options: Options) {
     await options.loadChats();
   }
 
-  async function regenerateMessage(messageId: string) {
+  async function regenerateMessage(messageId: string, expectedEdit?: { historyRevision: number; tailId: string }) {
     const target = session.chat.messages.find(item => item.id === messageId);
     if (isPending || isDocumentScopeSaving || !activeChatId || reply.live || !target || !canChange(target)) return;
     setPageError(null);
     try {
       // The chat client keeps the transport it was made with, so the current
       // preferences travel with the request itself.
-      await session.regenerate({ messageId, body: { chatId: activeChatId, ...(options.sentChatModel ? { model: options.sentChatModel } : {}), mode: options.modelMode } });
+      await session.regenerate({ messageId, body: { chatId: activeChatId, ...(options.sentChatModel ? { model: options.sentChatModel } : {}), mode: options.modelMode, expectedEdit } });
       await options.loadChats();
     } catch (regenerateError) {
       if (activeSession.current === session) setPageError(regenerateError instanceof Error ? regenerateError.message : t("chatState.regenerateFailed"));
@@ -207,6 +216,7 @@ export function useMessageActions(options: Options) {
     await animateRemoval(message.id, async () => {
       if (!canChange(message)) return;
       await chatApi.deleteMessage(activeChatId, message.id);
+      if (session.isDisposed) return;
       session.chat.messages = session.chat.messages.filter(item => item.id !== message.id);
       await options.loadChats();
     });

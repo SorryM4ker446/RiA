@@ -9,7 +9,8 @@ import type { UploadableFilePart } from "@/features/chat/page-utils";
 
 const cleanup = createTestDatabase();
 const { db } = await import("@/db");
-const { createUploadLock, remainingAttachments, runAttachmentUpload } = await import("@/features/chat/use-media-generation");
+const { remainingAttachments, runAttachmentUpload } = await import("@/features/chat/use-media-generation");
+const { createUploadLock } = await import("@/features/chat/conversation-session");
 const knowledgeRoute = await import("@/app/api/knowledge/route");
 const knowledgeIdRoute = await import("@/app/api/knowledge/[id]/route");
 const { modelRefKey, upgradeModelPreferences } = await import("@/lib/models/preferences-schema");
@@ -32,22 +33,18 @@ const part = (url: string, filename: string): UploadableFilePart => ({ type: "fi
 function uploadHarness() {
   const state = { committed: [] as string[], error: null as string | null, locked: false };
   const view = { version: 0, chatId: "A" as string | null };
-  const lock = createUploadLock();
   return {
     state,
     view,
-    lock,
     options: {
       files: [png("one.png")],
       modelMode: "image" as const,
       existingNames: [] as string[],
       upload: async (): Promise<UploadableFilePart[]> => [part("/api/media/asset-1", "one.png")],
       setPageError: (error: string | null) => { state.error = error; },
-      getVersion: () => view.version,
-      getConversationId: () => view.chatId,
+      getOwner: () => view.chatId,
       commit: (uploaded: UploadableFilePart[]) => { state.committed.push(...uploaded.map((entry) => entry.url)); },
-      setUploading: (uploading: boolean) => { state.locked = uploading; },
-      lock
+      holdUpload: createUploadLock(uploading => { state.locked = uploading; }),
     }
   };
 }
