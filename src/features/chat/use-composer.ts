@@ -50,13 +50,12 @@ export function useComposer(options: Options) {
 
   function queueMessage() {
     if (!canQueue || session.getSnapshot().draft !== draft) return;
-    const taken = session.takeDraft();
-    session.setQueue(current => [...current, { ...taken, id: crypto.randomUUID(), text: taken.text.trim(), attachments: [...taken.attachments] }]);
+    if (!session.queueDraft()) options.setPageError(t("chatState.storageUnavailable"));
   }
-  function removeQueued(id: string) { session.setQueue(current => current.filter(item => item.id !== id)); }
+  function removeQueued(id: string) { if (!session.setQueue(current => current.filter(item => item.id !== id))) options.setPageError(t("chatState.storageUnavailable")); }
   /** Back into the message box to change, out of the queue. Only into an empty box, so nothing typed is lost. */
   function editQueued(id: string) {
-    void session.editQueued(id);
+    void session.editQueued(id).then(saved => { if (!saved) options.setPageError(t("chatState.storageUnavailable")); });
   }
 
   // What sending would refuse keeps the next message queued, where it can be

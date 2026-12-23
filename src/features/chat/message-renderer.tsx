@@ -331,13 +331,23 @@ export function MessageRenderer({
     // Follow the reader's scroll intent. Growing text changes scrollHeight
     // even when they have stayed at the end of the conversation.
     const panel = scrollRef.current;
-    if (!panel || awaitingFirstHistoryLoad || submitting) return;
+    if (!panel || awaitingFirstHistoryLoad) return;
+    if (!submitting && positionedSend.current && !messages.some(message => message.id === positionedSend.current)) {
+      positionedSend.current = null;
+    }
+    // A reader already following the conversation can see the optimistic
+    // question while its write is pending. A reader in history only moves
+    // when the service confirms the submission.
+    const pendingSend = submitting && followingRef.current && positionedSend.current !== submitting
+      ? messageElement(panel, submitting) : null;
+    if (submitting && !pendingSend) return;
     const output = latestMessageOutput(messages);
     if (output) output.counts.push(Number(Boolean(imageByMessageId[output.id] || videoByMessageId[output.id])), visibleChanges);
     const previous = previousOutput.current;
     previousOutput.current = output;
-    const newSend = sentMessage?.chatId === activeChatId && positionedSend.current !== sentMessage.id
-      ? messageElement(panel, sentMessage.id) : null;
+    const confirmedSend = sentMessage?.chatId === activeChatId && positionedSend.current !== sentMessage.id ? sentMessage.id : null;
+    const sentId = pendingSend ? submitting : confirmedSend;
+    const newSend = pendingSend ?? (sentId ? messageElement(panel, sentId) : null);
     const opening = shouldOpenOnLayout({
       openedChatId: openedChatIdRef.current,
       activeChatId,
@@ -362,8 +372,8 @@ export function MessageRenderer({
       ? output.counts.some((count, index) => count > previous.counts[index])
       : messages.some(message => message.id === previous.id) && output.counts.some(Boolean));
     if (grew) waitForSendOutput.current = false;
-    if (newSend && sentMessage) {
-      positionedSend.current = sentMessage.id;
+    if (newSend && sentId) {
+      positionedSend.current = sentId;
       const row = newSend.getBoundingClientRect();
       const viewport = panel.getBoundingClientRect();
       // Use the bubble's layout height so its entrance animation and the row's

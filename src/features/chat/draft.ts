@@ -1,8 +1,8 @@
-import { readRenamedStorageItem } from "@/lib/ui-preferences";
 import { t } from "@/lib/locale";
+import { DRAFT_MAX_AGE_MS as MAX_AGE_MS, isStoredAttachment } from "../../../electron/chat-draft-policy";
 import type { UploadableFilePart } from "@/features/chat/page-utils";
 import { workspaceReferencesSchema, type WorkspaceReference } from "@/lib/project-files/reference-schema";
-import { chatStorage } from "./chat-storage";
+import { chatStorage, mutateChatStorage, type ChatStorage, type ChatStorageChange } from "./chat-storage";
 
 /**
  * An unsent message, kept per conversation.
@@ -24,16 +24,12 @@ export type ChatDraft = {
   attachments: UploadableFilePart[];
   workspaceReferences?: WorkspaceReference[];
   updatedAt: number;
+  queueTransfer?: string;
 };
 
 const DRAFT_KEY_PREFIX = "ria.chat.draft.";
 /** The draft key prefix before the product was renamed RiA. */
 const LEGACY_DRAFT_KEY_PREFIX = "private-ai.chat.draft.";
-const MAX_TEXT = 40_000;
-const MAX_ATTACHMENTS = 4;
-// A draft older than this is treated as abandoned: re-opening a week-old
-// conversation should not silently put back a half-written question.
-const MAX_AGE_MS = 14 * 24 * 60 * 60_000;
 
 /**
  * Where text typed before any conversation exists is kept: a null id is the
@@ -50,86 +46,97 @@ function getLegacyChatDraftKey(chatId: string | null) {
   return `${LEGACY_DRAFT_KEY_PREFIX}${chatId ?? NEW_CONVERSATION_DRAFT}`;
 }
 
+export function draftSnapshot(storage: ChatStorage, chatId: string | null) {
+  const key = getChatDraftKey(chatId), legacyKey = getLegacyChatDraftKey(chatId);
+  return { key, legacyKey, current: storage.getItem(key), legacy: storage.getItem(legacyKey) };
+}
+
+type DraftSnapshot = ReturnType<typeof draftSnapshot>;
+
+export function draftChanges(snapshot: DraftSnapshot, value: string | null): ChatStorageChange[] {
+  return [
+    { key: snapshot.key, expected: snapshot.current, value },
+    { key: snapshot.legacyKey, expected: snapshot.legacy, value: null },
+  ];
+}
+
+export function draftValue(draft: Omit<ChatDraft, "updatedAt">) {
+  if (!draft.text && draft.attachments.length === 0) return null;
+  // Even a server rejection for excessive length must return the full editable input.
+  return JSON.stringify({ text: draft.text, queueTransfer: draft.queueTransfer, attachments: draft.attachments,
+    workspaceReferences: draft.workspaceReferences, updatedAt: Date.now() } satisfies ChatDraft);
+}
+
+/** Only intact drafts can be expired or migrated on read. A partially
+ * readable draft may still contain useful text or attachment references. */
+function decodeDraft(raw: string | null): { draft: ChatDraft | null; damaged: boolean } {
+  if (raw === null) return { draft: null, damaged: false };
+  try {
+    const parsed = JSON.parse(raw) as Partial<ChatDraft>;
+    const text = typeof parsed.text === "string" ? parsed.text : "";
+    const attachments = Array.isArray(parsed.attachments) ? parsed.attachments.filter(isUploadablePart) : [];
+    const updatedAt = parsed.updatedAt;
+    if (typeof updatedAt !== "number" || !Number.isFinite(updatedAt)) return { draft: null, damaged: true };
+    const references = workspaceReferencesSchema.safeParse(parsed.workspaceReferences);
+    const damaged = typeof parsed.text !== "string" || !Array.isArray(parsed.attachments)
+      || attachments.length !== parsed.attachments.length || (parsed.workspaceReferences !== undefined && !references.success);
+    if ((!text && !attachments.length) || Date.now() - updatedAt > MAX_AGE_MS) return { draft: null, damaged };
+    return { damaged, draft: { text, attachments, updatedAt,
+      ...(typeof parsed.queueTransfer === "string" ? { queueTransfer: parsed.queueTransfer } : {}),
+      workspaceReferences: references.data } };
+  } catch { return { draft: null, damaged: true }; }
+}
+
+export function snapshotDraft(snapshot: DraftSnapshot) {
+  return decodeDraft(snapshot.current ?? snapshot.legacy).draft;
+}
+
 /** A null id reads the draft of the conversation not created yet. */
 export function readChatDraft(chatId: string | null): ChatDraft | null {
   if (typeof window === "undefined") return null;
   try {
-    const raw = readRenamedStorageItem(chatStorage(), getChatDraftKey(chatId), getLegacyChatDraftKey(chatId));
-    if (!raw) return null;
-    const parsed = JSON.parse(raw) as Partial<ChatDraft>;
-    const text = typeof parsed.text === "string" ? parsed.text.slice(0, MAX_TEXT) : "";
-    const attachments = Array.isArray(parsed.attachments)
-      ? parsed.attachments.filter(isUploadablePart).slice(0, MAX_ATTACHMENTS)
-      : [];
-    const updatedAt = typeof parsed.updatedAt === "number" ? parsed.updatedAt : 0;
-    if (!text && attachments.length === 0) return null;
-    if (Date.now() - updatedAt > MAX_AGE_MS) {
-      clearChatDraft(chatId);
-      return null;
+    const snapshot = draftSnapshot(chatStorage(), chatId);
+    const raw = snapshot.current ?? snapshot.legacy;
+    const { draft, damaged } = decodeDraft(raw);
+    if (damaged) return draft;
+    if (snapshot.legacy !== null || (raw !== null && !draft)) {
+      // Import or expire only the version actually inspected.
+      mutateChatStorage(storage => {
+        const live = draftSnapshot(storage, chatId);
+        return live.current === snapshot.current && live.legacy === snapshot.legacy ? draftChanges(live, draft ? raw : null) : null;
+      });
     }
-    return { text, attachments, updatedAt, workspaceReferences: workspaceReferencesSchema.safeParse(parsed.workspaceReferences).data };
-  } catch {
-    // A corrupt entry is dropped rather than allowed to break the composer.
-    return null;
-  }
+    return draft;
+  } catch { return null; }
 }
 
 export function writeChatDraft(chatId: string | null, draft: Omit<ChatDraft, "updatedAt">) {
-  if (typeof window === "undefined") return;
-  try {
-    const storage = chatStorage();
-    storage.removeItem(getLegacyChatDraftKey(chatId));
-    if (!draft.text && draft.attachments.length === 0) {
-      storage.removeItem(getChatDraftKey(chatId));
-      return;
-    }
-    const value: ChatDraft = {
-      text: draft.text.slice(0, MAX_TEXT),
-      attachments: draft.attachments.slice(0, MAX_ATTACHMENTS),
-      workspaceReferences: draft.workspaceReferences,
-      updatedAt: Date.now(),
-    };
-    storage.setItem(getChatDraftKey(chatId), JSON.stringify(value));
-  } catch {
-    // A full or unavailable store must not stop the user from typing.
-  }
+  const value = draftValue(draft);
+  return mutateChatStorage(storage => draftChanges(draftSnapshot(storage, chatId), value));
 }
 
-/** Keep the copy on disk until a pending submission can replace it. */
-export function releaseStoredChatDraft(chatId: string | null, draft: Omit<ChatDraft, "updatedAt">) {
+/** A transfer holds the exact persisted source until the destination is durable. */
+export type DraftRelease = (() => boolean) & { changes(storage: ChatStorage): ChatStorageChange[] };
+
+export function releaseStoredChatDraft(chatId: string | null, draft: Omit<ChatDraft, "updatedAt">): DraftRelease | undefined {
   try {
-    const storage = chatStorage();
-    const key = getChatDraftKey(chatId);
-    let value = readRenamedStorageItem(storage, key, getLegacyChatDraftKey(chatId));
-    if (!value) return;
-    const saved = JSON.parse(value) as Partial<ChatDraft>;
-    if (saved.text !== draft.text.slice(0, MAX_TEXT)
-      || JSON.stringify(saved.attachments) !== JSON.stringify(draft.attachments.slice(0, MAX_ATTACHMENTS))
+    const snapshot = draftSnapshot(chatStorage(), chatId);
+    const saved = snapshotDraft(snapshot);
+    if (!saved || saved.text !== draft.text
+      || JSON.stringify(saved.attachments) !== JSON.stringify(draft.attachments)
       || JSON.stringify(saved.workspaceReferences) !== JSON.stringify(draft.workspaceReferences)) return;
-    return () => {
-      try { if (value !== null && storage.getItem(key) === value) clearChatDraft(chatId); }
-      catch { /* Leave the stored draft if it cannot be checked. */ }
-      finally { value = null; }
+    const changes = (storage: ChatStorage) => {
+      const current = draftSnapshot(storage, chatId);
+      return current.current === snapshot.current && current.legacy === snapshot.legacy ? draftChanges(current, null) : [];
     };
-  } catch { /* The draft is only available in this window. */ }
+    return Object.assign(() => mutateChatStorage(changes), { changes });
+  } catch { /* The original draft may only be available in this window. */ }
 }
 
 export function clearChatDraft(chatId: string | null) {
-  if (typeof window === "undefined") return;
-  try {
-    const storage = chatStorage();
-    storage.removeItem(getChatDraftKey(chatId));
-    storage.removeItem(getLegacyChatDraftKey(chatId));
-  } catch {
-    // Nothing to do: a draft that cannot be cleared is overwritten on the next write.
-  }
+  return writeChatDraft(chatId, { text: "", attachments: [] });
 }
-
-function isUploadablePart(value: unknown): value is UploadableFilePart {
-  if (!value || typeof value !== "object") return false;
-  const part = value as { type?: unknown; url?: unknown; mediaType?: unknown };
-  return part.type === "file" && typeof part.url === "string" && typeof part.mediaType === "string";
-}
+export const isUploadablePart = isStoredAttachment;
 
 /** What the composer shows for an attachment that survived a restart. */
 export function attachmentLabel(part: UploadableFilePart) {

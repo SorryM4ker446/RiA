@@ -816,12 +816,14 @@ test("the approval card advances one decision at a time without opening executio
 });
 
 test("saving an edited user message regenerates from the edited text", async ({ page }) => {
-  await mockHistory(page, [userMessage, assistantMessage]);
+  const history = [userMessage, assistantMessage];
+  await mockHistory(page, history);
   let saved = false;
   await page.route("**/api/conversations/*/messages/user-1", async (route) => {
     expect(route.request().method()).toBe("PATCH");
     expect(route.request().postDataJSON().content).toBe("Edited question");
     saved = true;
+    history[0] = { ...userMessage, content: "Edited question" };
     await route.fulfill({ json: { data: { ...userMessage, content: "Edited question" } } });
   });
   await page.route("**/api/chat", async (route) => {
@@ -830,6 +832,7 @@ test("saving an edited user message regenerates from the edited text", async ({ 
     expect(body.trigger).toBe("regenerate-message");
     expect(body.messages).toHaveLength(1);
     expect(body.messages[0].parts[0].text).toBe("Edited question");
+    history[1] = { ...assistantMessage, id: "row-replacement", clientMessageId: "replacement", content: "New answer" };
     await route.fulfill({ contentType: "text/event-stream", headers: { "x-vercel-ai-ui-message-stream": "v1" }, body: streamBody([
       { type: "start", messageId: "replacement" },
       { type: "text-start", id: "answer" },
@@ -848,22 +851,132 @@ test("saving an edited user message regenerates from the edited text", async ({ 
   await expect(page.getByText("Original answer", { exact: true })).toHaveCount(0);
 });
 
+test("failed regeneration restores saved history before another message can use it", async ({ page }) => {
+  const history = [userMessage, assistantMessage];
+  await mockHistory(page, history);
+  let regenerated = false, submitted = false;
+  await page.route("**/api/chat", async route => {
+    const body = route.request().postDataJSON();
+    if (body.trigger === "regenerate-message") {
+      regenerated = true;
+      await route.fulfill({ contentType: "text/event-stream", headers: { "x-vercel-ai-ui-message-stream": "v1" }, body: streamBody([
+        { type: "start", messageId: "filtered" },
+        { type: "text-start", id: "answer" },
+        { type: "text-delta", id: "answer", delta: "Uncommitted fragment" },
+        { type: "text-end", id: "answer" },
+        { type: "finish", finishReason: "content-filter" },
+      ]) });
+      return;
+    }
+    submitted = true;
+    expect(body.messages.slice(0, -1).map((message: { id: string }) => message.id)).toEqual(["user-1", "assistant-1"]);
+    const id = body.messages.at(-1).id;
+    history.push({ ...userMessage, id: "row-follow-up", clientMessageId: id, content: "Follow-up" });
+    history.push({ ...assistantMessage, id: "row-follow-answer", clientMessageId: "follow-answer", content: "Follow-up answer" });
+    await route.fulfill({ contentType: "text/event-stream", headers: { "x-vercel-ai-ui-message-stream": "v1" }, body: streamBody([
+      { type: "data-submission-saved", data: id, transient: true },
+      { type: "start", messageId: "follow-answer" },
+      { type: "text-start", id: "answer" }, { type: "text-delta", id: "answer", delta: "Follow-up answer" },
+      { type: "text-end", id: "answer" }, { type: "finish", finishReason: "stop" },
+    ]) });
+  });
+  await page.goto("/chat");
+  await page.getByText("Original answer", { exact: true }).hover();
+  await page.getByRole("button", { name: "重新生成" }).click();
+  await expect.poll(() => regenerated).toBe(true);
+  await expect(page.getByText("Original answer", { exact: true })).toBeVisible();
+  await expect(page.getByText("Uncommitted fragment", { exact: true })).toHaveCount(0);
+  const draft = page.locator("textarea[data-chat-draft]");
+  await draft.fill("Follow-up");
+  await draft.press("Enter");
+  await expect(page.getByText("Follow-up answer", { exact: true })).toBeVisible();
+  expect(submitted).toBe(true);
+});
+
+for (const duringInput of [false, true]) test(`a conflicting edit remains in the editor and retries independently of the other window (during input=${duringInput})`, async ({ page, context }) => {
+  const history = [userMessage, assistantMessage, { ...userMessage, id: "row-u2", clientMessageId: "user-2", content: "Later question" }];
+  await mockHistory(page, history);
+  const sent: string[] = [];
+  await page.route("**/api/chat", async route => {
+    const message = route.request().postDataJSON().messages.at(-1);
+    sent.push(message.id);
+    if (sent.length === 1) {
+      await route.fulfill({ status: 400, json: { error: { code: "VALIDATION_ERROR", message: "暂时不可用" } } });
+      return;
+    }
+    expect(message.parts[0].text).toBe("Local edit");
+    await route.fulfill({ contentType: "text/event-stream", headers: { "x-vercel-ai-ui-message-stream": "v1" },
+      body: streamBody([{ type: "data-submission-saved", data: message.id, transient: true }, { type: "finish", finishReason: "stop" }]) });
+  });
+  await page.goto("/chat");
+  const original = page.locator('[data-message-id="user-1"]');
+  await original.hover();
+  await original.getByRole("button", { name: "编辑消息" }).click();
+  const editor = original.locator("textarea");
+  const resend = original.getByRole("button", { name: "重新发送", exact: true });
+  await editor.fill("Initial edit");
+  await resend.click();
+  const held = () => page.evaluate(() => JSON.parse(localStorage.getItem("ria.chat.queue") ?? "{}")["chat-actions"] ?? []);
+  await expect.poll(held).toEqual([expect.objectContaining({ text: "Initial edit", held: "failed" })]);
+  const localEdit = "Local edit  ";
+  if (!duringInput) await editor.fill(localEdit);
+  const other = await context.newPage();
+  try {
+    await mockHistory(other, history);
+    await other.goto("/chat");
+    await other.evaluate(() => {
+      const queues = JSON.parse(localStorage.getItem("ria.chat.queue")!);
+      queues["chat-actions"][0].text = "Other edit";
+      localStorage.setItem("ria.chat.queue", JSON.stringify(queues));
+    });
+  } finally { await other.close(); }
+  if (duringInput) await editor.fill(localEdit);
+  else await resend.click();
+  await expect(page.getByText(/其他窗口已修改或移走/)).toBeVisible();
+  await expect(editor).toHaveValue(localEdit);
+  expect(sent).toHaveLength(1);
+  const recovered = await held();
+  expect(recovered).toEqual([expect.objectContaining({ held: "failed", text: localEdit }),
+    expect.objectContaining({ held: "failed", text: "Other edit", id: sent[0] })]);
+  expect(recovered[0].id).not.toBe(sent[0]);
+  await page.evaluate(() => {
+    const write = Storage.prototype.setItem;
+    Storage.prototype.setItem = function (key, value) {
+      if (key === "ria.chat.queue") {
+        Storage.prototype.setItem = write;
+        throw new DOMException("Interrupted retirement", "QuotaExceededError");
+      }
+      write.call(this, key, value);
+    };
+  });
+  await resend.click();
+  await expect.poll(held).toEqual([recovered[1]]);
+  await expect(editor).toHaveCount(0);
+  expect(sent).toEqual([recovered[1].id, recovered[0].id]);
+});
+
 test("editing a message with later turns under it sends it again at the end and changes nothing above", async ({ page }) => {
   const later: HistoryMessage = { id: "row-u2", clientMessageId: "user-2", role: "user", content: "Later question", createdAt: now };
   const laterAnswer: HistoryMessage = { id: "row-a2", clientMessageId: "assistant-2", role: "assistant", content: "Later answer", createdAt: now };
-  await mockHistory(page, [userMessage, assistantMessage, later, laterAnswer]);
+  const history = [userMessage, assistantMessage, later, laterAnswer];
+  await mockHistory(page, history);
   let rewrites = 0, sends = 0;
   await page.route("**/api/conversations/*/messages/user-1", async route => { rewrites++; await route.fulfill({ status: 500, json: {} }); });
   let failNext = true;
+  let retryId = "";
   await page.route("**/api/chat", async route => {
     sends++;
     const body = route.request().postDataJSON();
     expect(body.trigger).toBe("submit-message");
-    expect(body.messages.at(-1).parts[0].text).toBe("Edited question");
+    expect(body.messages.at(-1).parts[0].text).toBe(failNext ? "Edited question" : "Edited question revised");
     expect(body.messages.at(-1).id).not.toBe("user-1");
     expect(body.messages.map((message: { id: string }) => message.id).slice(0, 2)).toEqual(["user-1", "assistant-1"]);
-    if (failNext) { failNext = false; await route.fulfill({ status: 500, json: { error: { code: "UPSTREAM_FAILED", message: "暂时不可用", details: {} } } }); return; }
+    if (failNext) { retryId = body.messages.at(-1).id; failNext = false; await route.fulfill({ status: 500, json: { error: { code: "UPSTREAM_FAILED", message: "暂时不可用", details: {} } } }); return; }
+    expect(body.messages.at(-1).id).toBe(retryId);
+    history.push({ ...userMessage, id: "row-resent-user", clientMessageId: retryId, content: "Edited question revised" });
+    history.push({ ...assistantMessage, id: "row-resent", clientMessageId: "resent", content: "Resent answer" });
     await route.fulfill({ contentType: "text/event-stream", headers: { "x-vercel-ai-ui-message-stream": "v1" }, body: streamBody([
+      { type: "data-submission-saved", data: retryId, transient: true },
       { type: "start", messageId: "resent" },
       { type: "text-start", id: "answer" },
       { type: "text-delta", id: "answer", delta: "Resent answer" },
@@ -881,6 +994,11 @@ test("editing a message with later turns under it sends it again at the end and 
   await original.getByRole("button", { name: "重新发送", exact: true }).click();
   // A failed send gives the edit back rather than losing it.
   await expect(original.locator("textarea")).toHaveValue("Edited question");
+  await expect.poll(() => retryId).not.toBe("");
+  const held = () => page.evaluate(() => (JSON.parse(localStorage.getItem("ria.chat.queue") ?? "{}") as Record<string, { id: string; text: string; held?: string }[]>)["chat-actions"] ?? []);
+  await expect.poll(held).toEqual([expect.objectContaining({ id: retryId, text: "Edited question", held: "failed" })]);
+  await original.locator("textarea").fill("Edited question revised");
+  await expect.poll(held).toEqual([expect.objectContaining({ id: retryId, text: "Edited question revised", held: "failed" })]);
   await original.getByRole("button", { name: "重新发送", exact: true }).click();
   await expect(page.getByText("Resent answer", { exact: true })).toBeVisible();
   expect(rewrites).toBe(0);
@@ -892,7 +1010,8 @@ test("editing a message with later turns under it sends it again at the end and 
   // At the very end, below everything that was already there.
   const order = await page.locator("[data-message-id]").evaluateAll(nodes => nodes.map(node => node.getAttribute("data-message-role")));
   expect(order.at(-1)).toBe("assistant");
-  await expect(page.locator('[data-message-role="user"]').last()).toContainText("Edited question");
+  await expect(page.locator('[data-message-role="user"]').last()).toContainText("Edited question revised");
+  await expect.poll(held).toEqual([]);
 });
 
 for (const width of [1440, 390]) {

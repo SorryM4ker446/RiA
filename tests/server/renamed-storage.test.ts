@@ -1,7 +1,7 @@
 import assert from "node:assert/strict";
 import { afterEach, test } from "node:test";
 import { LEGACY_PANEL_VISIBILITY_STORAGE_KEY, PANEL_VISIBILITY_STORAGE_KEY, readRenamedStorageItem } from "@/lib/ui-preferences";
-import { clearChatDraft, readChatDraft, writeChatDraft } from "@/features/chat/draft";
+import { clearChatDraft, isUploadablePart, readChatDraft, writeChatDraft } from "@/features/chat/draft";
 import { readPanelVisibility } from "@/features/chat/preferences";
 
 class MemoryStorage implements Storage {
@@ -73,4 +73,29 @@ test("an unsent draft saved before the rename is restored, moved, and cleared un
   clearChatDraft("chat-3");
   assert.equal(storage.getItem("private-ai.chat.draft.chat-3"), null);
   assert.equal(readChatDraft("chat-3"), null, "a cleared draft does not come back from its old name");
+});
+
+test("reading damaged composer data preserves the source and restores only usable content", () => {
+  const storage = browser();
+  const now = Date.now();
+  const file = { type: "file", url: "/api/media/old-id", mediaType: "image/png" };
+  const broken = { ...file, filename: 42 };
+  assert.equal(isUploadablePart(broken), false);
+  for (const prefix of ["private-ai", "ria"]) {
+    const key = prefix + ".chat.draft.partial";
+    for (const raw of ["{", JSON.stringify({ text: "", updatedAt: now, attachments: [null] })]) {
+      storage.setItem(key, raw);
+      assert.equal(readChatDraft("partial"), null);
+      assert.equal(storage.getItem(key), raw);
+    }
+    const raw = JSON.stringify({ text: "Keep this", updatedAt: now, attachments: [file, broken] });
+    storage.setItem(key, raw);
+    const draft = readChatDraft("partial");
+    assert.equal(draft?.text, "Keep this");
+    assert.deepEqual(draft?.attachments, [file]);
+    assert.equal(storage.getItem(key), raw);
+    storage.setItem(key, JSON.stringify({ text: "Expired", updatedAt: now - 15 * 86400_000, attachments: [] }));
+    assert.equal(readChatDraft("partial"), null);
+    assert.equal(storage.getItem(key), null);
+  }
 });

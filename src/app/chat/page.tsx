@@ -76,6 +76,15 @@ export default function ChatPage() {
                 <ComposerNotice modelHint={chat.modelHint} notice={chat.inputNotice} imageQuestion={chat.modelMode === "image" && looksLikeQuestion(chat.input)} dimmed={chat.isModelMenuOpen}
                   onChooseModel={() => chat.setIsModelMenuOpen(true)} onDismiss={chat.dismissInputNotice} onSwitchToChat={() => chat.onModeSelect("chat")} />
 
+                {chat.draftRecovery ? (
+                  <Alert variant={chat.draftRecovery.failed ? "destructive" : "default"} className="mx-auto w-full max-w-[42rem]">
+                    <AlertDescription>{t(chat.draftRecovery.failed ? "chatState.draftTransferFailed" : "chatState.draftAvailable")}</AlertDescription>
+                    <Button className="mt-2" size="sm" type="button" variant="outline" onClick={chat.draftRecovery.restore}
+                      disabled={chat.draftRecovery.occupied || !chat.isConversationReady || chat.isPending || chat.isUploadingAttachments}>
+                      {t(chat.draftRecovery.failed ? "chatState.retryDraftTransfer" : "chatState.restoreDraft")}
+                    </Button>
+                  </Alert>
+                ) : null}
                 {/* As wide as the composer it sits on, not across the whole row. */}
                 {effectiveError ? (
                   <Alert variant="destructive" className="chat-error mx-auto w-full max-w-[42rem]">
