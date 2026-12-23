@@ -103,6 +103,8 @@ interface Window {
       setItem: (key: string, value: string) => void;
       removeItem: (key: string) => void;
       keys: (prefix: string) => string[];
+      compareAndSet: (changes: { key: string; expected: string | null; value: string | null }[]) => boolean;
+      importLegacy: (entries: { key: string; value: string }[]) => boolean;
     };
     pasteIntoChat?: () => Promise<boolean>;
     openLogsFolder: () => Promise<{ opened: boolean }>;

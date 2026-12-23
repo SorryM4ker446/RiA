@@ -123,12 +123,14 @@ export function registerIpcHandlers() {
       assertTrustedIpcSender(event);
       const store = runtime.chatStorage;
       if (event.senderFrame !== event.sender.mainFrame || !store) throw new Error("Desktop chat storage is unavailable.");
-      let result: string | string[] | null | void;
+      let result: string | string[] | null | boolean | void;
       switch (operation) {
         case "getItem": result = store.getItem(key); break;
         case "setItem": result = store.setItem(key, value); break;
         case "removeItem": result = store.removeItem(key); break;
         case "keys": result = store.keys(key); break;
+        case "compareAndSet": result = store.compareAndSet(key); break;
+        case "importLegacy": result = store.importLegacy(runtime.nextServer!.origin, key); break;
         default: throw new Error("Unknown desktop chat storage operation.");
       }
       event.returnValue = { ok: true, value: result };

@@ -12,6 +12,7 @@ import { resolveDataRoot, resolveDesktopPaths } from "./paths";
 import { dataMoveRequested, removeLegacyWebCache, settleDataLocation, webCacheForThisRun, writeNotes } from "./desktop-data-location";
 import { DesktopSettingsStore } from "./settings";
 import { DesktopChatStorage } from "./chat-storage";
+import { importLegacyChatStorage } from "./legacy-chat-storage";
 import { reconcileUpdateDirectory, removeEmptyVersionFolders, updateInstallInProgress, UpdateService } from "./updater";
 import { DEVELOPMENT_APP_USER_MODEL_ID, INSTALLED_APP_USER_MODEL_ID } from "./app-identity";
 import { UPDATE_SIGNING_PUBLIC_KEY } from "./update-signing-key";
@@ -117,6 +118,8 @@ async function bootstrap() {
   });
   runtime.settingsStore = new DesktopSettingsStore(runtime.desktopPaths.settingsFile);
   runtime.chatStorage = new DesktopChatStorage(join(dirname(runtime.desktopPaths.settingsFile), "chat-storage.db"));
+  await importLegacyChatStorage({ store: runtime.chatStorage, logFile: runtime.desktopPaths.logFile, logger: runtime.logger, quitting: () => runtime.isQuitting });
+  if (runtime.isQuitting) return;
   if (smokeTest) {
     const smokeSecret = `desktop-smoke-key-${process.pid}`;
     // Both providers are seeded so the smoke proves a second key is stored and
