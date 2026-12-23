@@ -1,60 +1,75 @@
 "use client";
+
+import { useCallback, useEffect, useRef, useState } from "react";
+import { PageHeader } from "@/components/layout/page-header";
+import { UsageHistory, UsageSourceFilter, type UsageRow } from "@/features/models/usage-history";
+import { settingsRequest } from "@/features/settings/api-client";
+import { t } from "@/lib/locale";
 import { useLocale } from "@/lib/locale/client";
 import { useRefreshOnReturn } from "@/lib/use-refresh-on-return";
-import { Button } from "@/components/ui/button";
 
-import { t, localizeMessage } from "@/lib/locale";
+type Usage = {
+  recent: UsageRow[];
+  totals: { requests: number; inputTokens: number | null; outputTokens: number | null; costUsd: number | null; unknownCostRequests: number };
+};
 
-import { useEffect, useState } from "react";
-import { PageHeader } from "@/components/layout/page-header";
-import { Reveal } from "@/components/ui/reveal";
-import { SelectField, SelectOption } from "@/components/ui/select";
-import { UsageHistory, sourceNames, type UsageRow } from "@/features/models/usage-history";
-import { settingsRequest } from "@/features/settings/api-client";
-import type { ModelPreferences } from "@/lib/models/preferences-schema";
-
-type Usage = { controls?: ModelPreferences["callLimits"] & { day: string; calls: number; estimatedUsd: number; active: number }; recent: UsageRow[]; totals: { requests: number; inputTokens: number | null; outputTokens: number | null; costUsd: number | null; unknownCostRequests: number } };
 const cost = (value: number | null) => value === null ? t("models.unknown") : `$${value.toFixed(6)}`;
 
 /** Model calls, tokens and cost over the last 30 days, optionally for one source. */
 export function UsageSettings() {
   useLocale();
-  const [usage, setUsage] = useState<Usage | null>(null);
-  const [usageSource, setUsageSource] = useState("all");
-  const [usageError, setUsageError] = useState("");
-  // A reload is one more read of the same source. Counting reloads into the
-  // read's dependencies means a reload and a change of source go through the
-  // same request, so whichever is newer is the only one that can land.
-  const [revision, setRevision] = useState(0);
-  const [refreshing, setRefreshing] = useState(false);
-  const changeUsageSource = (value: string) => { if (value !== usageSource) { setUsage(null); setUsageError(""); setUsageSource(value); } };
-  useEffect(() => {
-    const controller = new AbortController();
-    settingsRequest<{ data: Usage }>(usageSource === "all" ? "/api/usage" : `/api/usage?source=${usageSource}`, { signal: controller.signal })
-      .then(history => { if (!controller.signal.aborted) { setUsage(history.data); setUsageError(""); } })
-      .catch(cause => { if (!controller.signal.aborted) setUsageError(cause instanceof Error ? cause.message : t("ui.models.couldNotLoadUsage")); })
-      .finally(() => { if (!controller.signal.aborted) setRefreshing(false); });
-    return () => controller.abort();
-  }, [usageSource, revision]);
+  const [request, setRequest] = useState({ source: "all", busy: true, error: "" });
+  const [shown, setShown] = useState<(Usage & { source: string }) | null>(null);
+  const active = useRef<AbortController | null>(null);
 
-  // Read again when the window comes back into view, instead of a refresh button.
-  useRefreshOnReturn(() => setRevision(value => value + 1));
+  // Selection, retry and focus refresh share one owner. Keep the last successful
+  // result (including its source) intact until both totals and records arrive.
+  const load = useCallback(async (source: string) => {
+    active.current?.abort();
+    const controller = new AbortController();
+    active.current = controller;
+    setRequest({ source, busy: true, error: "" });
+    try {
+      const path = source === "all" ? "/api/usage" : `/api/usage?source=${source}`;
+      const { data } = await settingsRequest<{ data: Usage }>(path, { signal: controller.signal });
+      if (controller.signal.aborted) return;
+      if (!data?.totals || !Array.isArray(data.recent)) throw new Error(t("ui.models.couldNotLoadUsage"));
+      setShown({ source, totals: data.totals, recent: data.recent });
+      setRequest({ source, busy: false, error: "" });
+    } catch (cause) {
+      if (!controller.signal.aborted) {
+        const error = cause instanceof Error && cause.message || t("ui.models.couldNotLoadUsage");
+        setRequest({ source, busy: false, error });
+      }
+    } finally {
+      if (active.current === controller) active.current = null;
+    }
+  }, []);
+
+  useEffect(() => {
+    void load("all");
+    return () => active.current?.abort();
+  }, [load]);
+  useRefreshOnReturn(() => { if (!active.current) return load(request.source); });
+
+  const filter = { ...request, displayedSource: shown?.source, onLoad: load };
+  const totals = shown?.totals;
   return <>
-    <PageHeader level={2} title={t("ui.settingsOverlay.usage")} description={t("models.usageTitle")} actions={<><UsageHistory rows={usage?.recent} source={usageSource} onSourceChange={changeUsageSource} error={localizeMessage(usageError)} /></>} />
+    <PageHeader level={2} title={t("ui.settingsOverlay.usage")} description={t("models.usageTitle")}
+      actions={<UsageHistory rows={shown?.recent} filter={filter} />} />
     <section id="model-usage" className="flex flex-col gap-5" aria-label={t("models.usageLabel")}>
-      <label className="flex items-center gap-3 text-sm">{t("ui.models.callSource")}<SelectField aria-label={t("ui.models.callSource")} value={usageSource} onValueChange={changeUsageSource}><SelectOption value="all">{t("ui.models.allSources")}</SelectOption>{Object.entries(sourceNames()).map(([value, label]) => <SelectOption key={value} value={value}>{label}</SelectOption>)}</SelectField></label>
-      <Reveal>{usageError ? <p role="alert" className="text-sm text-destructive"><span>{localizeMessage(usageError)}</span><Button size="sm" variant="ghost" className="ml-2 h-auto px-2 py-0.5 align-baseline" onClick={() => { setRefreshing(true); setRevision(value => value + 1); }}>{t("ui.chat.chat-toolbar.retry")}</Button></p> : null}</Reveal>
-      <dl className="stat-grid">
+      <UsageSourceFilter {...filter} />
+      <dl className="stat-grid" aria-busy={request.busy}>
         {[
-          { label: t("models.usage.calls"), value: `${usage?.totals.requests ?? 0} ${t("models.usage.times")}` },
-          { label: t("models.usage.input"), value: `${usage?.totals.inputTokens ?? t("models.unknown")} Token` },
-          { label: t("models.usage.output"), value: `${usage?.totals.outputTokens ?? t("models.unknown")} Token` },
-          { label: t("models.usage.knownCost"), value: cost(usage?.totals.costUsd ?? null) },
-          { label: t("models.usage.unknownCost"), value: `${usage?.totals.unknownCostRequests ?? 0} ${t("models.usage.times")}` },
+          { label: t("models.usage.calls"), value: totals && `${totals.requests} ${t("models.usage.times")}` },
+          { label: t("models.usage.input"), value: totals && `${totals.inputTokens ?? t("models.unknown")} Token` },
+          { label: t("models.usage.output"), value: totals && `${totals.outputTokens ?? t("models.unknown")} Token` },
+          { label: t("models.usage.knownCost"), value: totals && cost(totals.costUsd) },
+          { label: t("models.usage.unknownCost"), value: totals && `${totals.unknownCostRequests} ${t("models.usage.times")}` },
         ].map((metric) => (
           <div key={metric.label}>
             <dt>{metric.label}</dt>
-            <dd className="!text-base">{metric.value}</dd>
+            <dd className="!text-base">{metric.value ?? "—"}</dd>
           </div>
         ))}
       </dl>
