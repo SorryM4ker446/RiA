@@ -33,7 +33,7 @@ export function useConversations({ activeChatId, setActiveChatId, preferences, a
   // The conversation "New chat" is creating, until it is active. A message sent meanwhile
   // belongs to it: creating another would leave two, and the switch to the first would
   // drop the message as sent from a conversation the user had left.
-  const creatingChatRef = useRef<Promise<string | null> | null>(null);
+  const creatingChatRef = useRef<{ origin: string | null; result: Promise<string>; selected: boolean } | null>(null);
   const [isEphemeralSaving, setIsEphemeralSaving] = useState(false);
   const [isDocumentScopeSaving, setIsDocumentScopeSaving] = useState(false);
   const [isWorkspaceSaving, setIsWorkspaceSaving] = useState(false);
@@ -57,7 +57,11 @@ export function useConversations({ activeChatId, setActiveChatId, preferences, a
   // place: reopening the last one first is what showed its messages for a moment before the new one.
   const startingFreshRef = useRef(false);
   const activeIdRef = useRef(activeChatId);
-  useEffect(() => { activeIdRef.current = activeChatId; }, [activeChatId]);
+  useEffect(() => {
+    activeIdRef.current = activeChatId;
+    const creating = creatingChatRef.current;
+    if (creating && activeChatId !== creating.origin) creating.selected = false;
+  }, [activeChatId]);
   // The sidebar marks the conversation this page has open.
   const { setActiveId: publishActive, setCreating: publishCreating, onRemoved, readVersion } = store;
   useEffect(() => { publishActive(activeChatId); }, [activeChatId, publishActive]);
@@ -121,6 +125,15 @@ export function useConversations({ activeChatId, setActiveChatId, preferences, a
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }), [onRemoved]);
 
+  async function switchActiveChat(nextChatId: string) {
+    if (nextChatId === activeChatId) return;
+    // Invalidate selection before a pending POST can resolve, even if React
+    // has not committed the switch yet.
+    if (creatingChatRef.current) creatingChatRef.current.selected = false;
+    startingFreshRef.current = false;
+    setActiveChatId(nextChatId);
+  }
+
   async function loadMoreChats() {
     const failure = await store.loadMore();
     if (failure) setPageError(failure);
@@ -129,7 +142,7 @@ export function useConversations({ activeChatId, setActiveChatId, preferences, a
   /** Creates and opens a conversation; resolves to its id, or null when it could not be created. */
   async function createNewChat(workspaceGrantId?: string): Promise<string | null> {
     // A second click while one is being created asks for the same conversation.
-    if (creatingChatRef.current) return null;
+    if (isCreatingChat || creatingChatRef.current) return null;
     setCreation({ workspaceGrantId });
     setPageError(null);
     const creation = (async () => {
@@ -137,6 +150,7 @@ export function useConversations({ activeChatId, setActiveChatId, preferences, a
       const payload = await chatApi.createConversation(undefined, undefined, defaults.preferences, workspaceGrantId);
       const chat = payload.data;
       setChats(previous => [chat, ...previous.filter(item => item.id !== chat.id)]);
+      if (!creatingChatRef.current?.selected) return chat.id;
       applyChatPreferences(defaults.preferences);
 
       startingFreshRef.current = false;
@@ -144,9 +158,12 @@ export function useConversations({ activeChatId, setActiveChatId, preferences, a
       resetConversation();
       return chat.id;
     })();
-    creatingChatRef.current = creation.catch(() => null);
+    creatingChatRef.current = { origin: activeChatId, result: creation, selected: true };
     try {
       const id = await creation;
+      // Once created, the visible conversation owns subsequent sends, even
+      // if refreshing the sidebar is slow or the reader has switched back.
+      creatingChatRef.current = null;
       await loadChats();
       return id;
     } catch (createError) {
@@ -177,8 +194,8 @@ export function useConversations({ activeChatId, setActiveChatId, preferences, a
     const normalizedSeed = placeholderTitle(titleSeed);
 
     // Sent while "New chat" is still creating its conversation: the message goes there.
-    const creating = creatingChatRef.current ? await creatingChatRef.current : null;
-    if (creating) return creating;
+    const creating = creatingChatRef.current;
+    if (creating?.selected && creating.origin === activeChatId) return creating.result;
 
     if (activeChatId) return activeChatId;
 
@@ -352,7 +369,7 @@ export function useConversations({ activeChatId, setActiveChatId, preferences, a
     toggleEphemeral, isEphemeralSaving, isDocumentScopeSaving,
     setWorkspace, isWorkspaceSaving, setApprovalRule, isApprovalSaving, restoringChatId, isRestoringChat: (chatId: string) => restoringRef.current === chatId,
     chats, activeChat, isLoadingChats, isCreatingChat,
-    loadChats, createNewChat, performDeleteChat, ensureActiveChatId,
+    loadChats, createNewChat, performDeleteChat, ensureActiveChatId, switchActiveChat,
     nextChatsCursor, isLoadingMoreChats, loadMoreChats,
   };
 }

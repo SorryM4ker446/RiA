@@ -1010,7 +1010,7 @@ body:has(.alert-dialog-content) :is(.dialog-overlay, .dialog-content)[data-state
 .message-reasoning[open]:not([data-folding="closing"]) .reasoning-chevron { transform: rotate(90deg); }
 /* Six lines while it arrives, so the answer is never far away; more once it is there to read. */
 .message-reasoning-body { display: flex; flex-direction: column; gap: 8px; max-height: 21rem; margin: 6px 0 2px 6px; padding: 0 10px 0 12px; overflow-y: auto; overscroll-behavior: contain; border-left: 1px solid hsl(var(--border)); font-size: 13px; line-height: 1.6; color: hsl(var(--muted-foreground)); scrollbar-width: thin; }
-.message-reasoning[data-live] .message-reasoning-body { max-height: 9.6em; }
+.message-reasoning[data-compact] .message-reasoning-body { max-height: 9.6em; }
 .compaction-marker { margin: 8px 0 20px; }
 .message-reasoning-step { margin-top: 6px; font-size: 12px; color: hsl(var(--muted-foreground) / .8); }
 .message-reasoning-static { display: flex; flex-wrap: wrap; align-items: baseline; gap: 2px 8px; min-height: 22px; margin-bottom: 10px; font-size: 13px; color: hsl(var(--muted-foreground)); }
@@ -1035,6 +1035,12 @@ body:has(.alert-dialog-content) :is(.dialog-overlay, .dialog-content)[data-state
 .tool-activity .tool-departing { visibility: hidden; }
 .tool-activity span { display: block; overflow: hidden; white-space: nowrap; text-overflow: ellipsis; }
 @media (prefers-reduced-motion: no-preference) {
+  /* Only results of a reply observed live enter. The layout follows their
+     actual wrapped height, including the space above each result. */
+  [data-message-id][data-streamed] :is(.answer-sources, .answer-edits, .edited-files-incomplete, .answer-memory-note, .answer-skipped-tool) {
+    interpolate-size: allow-keywords;
+    animation: answer-result-in var(--dur-base) var(--ease-out);
+  }
   .tool-activity > div::before { transition: height var(--dur-base) var(--ease-out); }
   .tool-activity p { transition: translate var(--dur-base) var(--ease-out), color var(--dur-base) var(--ease-out), opacity var(--dur-fast) var(--ease-out); }
   @starting-style {
@@ -1055,6 +1061,10 @@ body:has(.alert-dialog-content) :is(.dialog-overlay, .dialog-content)[data-state
   .tool-activity[data-closing] { animation: tool-activity-out var(--dur-base) var(--ease-in-out) forwards; }
   /* Let the actual disclosure finish first, including a fold already in progress. */
   .message-reasoning[data-folding="closing"] + .tool-activity[data-closing] { animation-play-state: paused; }
+}
+@keyframes answer-result-in {
+  from { height: 0; margin-top: 0; opacity: 0; overflow: clip; }
+  to { height: auto; opacity: 1; overflow: clip; }
 }
 @keyframes tool-pulse { 50% { opacity: .52; } }
 @keyframes tool-line-out { to { translate: 0 -24px; opacity: 0; } }

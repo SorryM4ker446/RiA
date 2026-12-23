@@ -16,7 +16,7 @@ import { Reveal } from "@/components/ui/reveal";
 import { useToast } from "@/components/ui/toast";
 import { Card, CardContent, CardDescription, CardHeader, CardTitle } from "@/components/ui/card";
 import { cn } from "@/lib/utils/cn";
-import { collectEditedFiles, type EditedFile } from "@/lib/terminal/file-change-summary";
+import type { collectEditedFiles, EditedFile } from "@/lib/terminal/file-change-summary";
 import type { UndoItem } from "@/lib/checkpoints/undo";
 import { FileRecovery } from "./terminal-recovery";
 
@@ -120,9 +120,9 @@ function UndoDialog({ open, items, loading, onCancel, onConfirm }: {
   </AlertDialog>;
 }
 
-export function EditedFiles({ parts, chatId = null, runIds = [], fromRecords = false }: { parts: readonly unknown[]; chatId?: string | null; runIds?: string[]; fromRecords?: boolean }) {
+export function EditedFiles({ changes, chatId = null, runIds = [], fromRecords = false }: { changes?: ReturnType<typeof collectEditedFiles>; chatId?: string | null; runIds?: string[]; fromRecords?: boolean }) {
   useLocale();
-  const { files: messageFiles, complete } = collectEditedFiles(parts);
+  const { files: messageFiles, complete } = changes ?? { files: [], complete: true };
   const toast = useToast();
   const [expanded, setExpanded] = useState(false);
   const [opening, setOpening] = useState<string | null>(null);
@@ -317,7 +317,7 @@ export function EditedFiles({ parts, chatId = null, runIds = [], fromRecords = f
   };
   const observed = files.some(file => file.observed);
   const title = t(observed ? "ui.chat.edited-files.observedFiles" : "ui.chat.edited-files.recentlyEditedFiles");
-  return <div ref={cardRef} className="mt-5"><Card className="edited-files" role="region" aria-label={title}>
+  return <div ref={cardRef} className="answer-edits mt-5"><Card className="edited-files" role="region" aria-label={title}>
     <CardHeader className="gap-0 px-3 pb-1 pt-3">
       <CardTitle className="flex min-h-7 items-center gap-2 text-[13px] font-medium"><Files aria-hidden="true" className="size-4 text-muted-foreground" />{title}<Badge variant="secondary">{files.length}</Badge>
         {undoneCount ? <span className="text-xs font-normal text-muted-foreground">{tf("ui.chat.edited-files.undoneCount", { count: undoneCount })}</span> : null}

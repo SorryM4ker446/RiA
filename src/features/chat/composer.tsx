@@ -32,7 +32,7 @@ import type { ModelLibraryItem } from "@/lib/models/preferences-schema";
 import { ContextUsage } from "@/features/chat/context-usage";
 import { ApprovalRulePicker } from "@/features/chat/approval-rule-picker";
 import { COMPACT_CONTEXT_TOOL } from "@/lib/chat/compact-context";
-import { useCallback, useEffect, useLayoutEffect, useRef, useSyncExternalStore, type UIEvent } from "react";
+import { useCallback, useEffect, useLayoutEffect, useRef, useState, useSyncExternalStore, type ComponentPropsWithRef, type ReactNode, type UIEvent } from "react";
 import { pendingQuestion } from "./question-card";
 import { TASK_DEFAULT_MODEL } from "@/features/chat/types";
 
@@ -46,8 +46,8 @@ const ADD_MODEL = "__add_model";
 
 const modelLabelKey = (mode: ModelMode) => `chat:model-label:${mode}`;
 const noSubscription = () => () => {};
-function useRememberedModelLabel(mode: ModelMode) {
-  return useSyncExternalStore(noSubscription, () => { try { return window.localStorage.getItem(modelLabelKey(mode)) ?? ""; } catch { return ""; } }, () => "");
+function useRememberedModelLabel(mode: ModelMode, loading: boolean) {
+  return useSyncExternalStore(noSubscription, () => { if (!loading) return ""; try { return window.localStorage.getItem(modelLabelKey(mode)) ?? ""; } catch { return ""; } }, () => "");
 }
 
 type Props = Pick<
@@ -60,6 +60,7 @@ type Props = Pick<
   | "isPending"
   | "isDocumentScopeSaving"
   | "isWorking"
+  | "canStop"
   | "isLoadingPreferences"
   | "isConversationReady"
   | "isConverting"
@@ -84,7 +85,7 @@ type Props = Pick<
   | "onTextareaPaste"
   | "textareaRef"
   | "activeChatId"
-  | "input"
+  | "session"
   | "onAttachmentInputChange"
   | "fileInputRef"
   | "attachments"
@@ -114,75 +115,16 @@ type Props = Pick<
   | "editQueued"
   | "attachingImageKey"
 >;
-export function Composer({
-  attachingImageKey,
-  onStop,
-  onSubmit,
-  modelMode,
-  isPending,
-  isDocumentScopeSaving,
-  isWorking,
-  isLoadingPreferences,
-  isConversationReady,
-  isConverting,
-  freedByCompaction,
-  tools,
-  skills,
-  choice,
-  chooseTool,
-  toggleSkill,
-  removeLastChoice,
-  removeTool,
-  setToolDocument,
-  setToolFormat,
-  loadToolCatalog,
-  toolCatalogError,
-  assistants,
-  applyAssistant,
-  canApplyAssistant,
-  setInput,
-  insertWorkspaceReference,
-  handleTextareaKeyDown,
-  onTextareaPaste,
-  textareaRef,
-  activeChatId,
-  input,
-  onAttachmentInputChange,
-  fileInputRef,
-  attachments,
-  isUploadingAttachments,
-  isDraggingFiles,
-  onComposerDragOver,
-  onComposerDragLeave,
-  onComposerDrop,
-  removeAttachmentAt,
-  attachmentNames,
-  activeChat,
-  selectedModel,
-  selectedModelInfo,
-  defaultChatModel,
-  onModeSelect,
-  onModelSelect,
-  modelLibrary,
-  isModelMenuOpen,
-  setIsModelMenuOpen,
-  messages,
-  setApprovalRule,
-  isApprovalSaving,
-  isLoadingChats,
-  queuedMessages,
-  queueHeldBy,
-  canQueue,
-  queueMessage,
-  removeQueued,
-  editQueued,
-}: Props) {
+
+export function Composer(props: Props) {
+  const { activeChat, activeChatId, modelMode, selectedModelInfo, choice, removeTool, setToolFormat, attachments,
+    queuedMessages, queueHeldBy, editQueued, removeQueued, toolCatalogError, removeAttachmentAt, isUploadingAttachments,
+    messages, setInput, onAttachmentInputChange, fileInputRef, attachmentNames, selectedModel, defaultChatModel,
+    onModeSelect, onModelSelect, modelLibrary, isModelMenuOpen, setIsModelMenuOpen, setApprovalRule, isApprovalSaving,
+    isLoadingChats, isLoadingPreferences, isConversationReady, isPending, setToolDocument, freedByCompaction } = props;
   useLocale();
   const isDocumentTool = modelMode === "chat" && DOCUMENT_TOOLS.has(choice.tool?.id ?? "");
   const isConvertTool = modelMode === "chat" && choice.tool?.id === "convertDocument";
-  const isDirectRun = modelMode === "chat" && choice.tool?.surface.user?.run === "direct" && !input.trim();
-  const isCompact = modelMode === "chat" && choice.tool?.id === COMPACT_CONTEXT_TOOL;
-  const canSend = isCompact || (isDocumentTool ? attachments.length > 0 || Boolean(choice.document) : Boolean(input.trim()) || attachments.length > 0);
   const allowedToolIds = activeChat?.assistantConfig?.tools;
   // A task's conversation that names no model follows the default chat model.
   const followsDefault = modelMode === "chat" && Boolean(activeChat?.task) && !activeChat?.task?.model;
@@ -200,10 +142,215 @@ export function Composer({
   const sourceIsWord = attachments.length ? attachments.every(part => part.mediaType === DOCUMENT_ATTACHMENT_TYPES[1]) : /\.docx$/i.test(choice.document?.filename ?? "");
   useEffect(() => { if (choice.tool?.id === "convertDocument" && sourceIsWord && choice.format === "docx") setToolFormat("md"); }, [choice.tool?.id, choice.format, sourceIsWord, setToolFormat]);
 
+  const draftOwner = useRef(activeChatId);
+  useLayoutEffect(() => { draftOwner.current = activeChatId; }, [activeChatId]);
+  const canChooseLocalFile = useSyncExternalStore(noSubscription, () => Boolean(window.riaDesktop?.chooseLocalFile), () => false);
+  async function chooseLocalFile() {
+    const result = await window.riaDesktop?.chooseLocalFile?.().catch(() => undefined);
+    if (result && !result.canceled && draftOwner.current === activeChatId) setInput(current => `${current}${current ? "\n" : ""}${result.path}`);
+  }
+  const rememberedModelLabel = useRememberedModelLabel(modelMode, isLoadingPreferences);
+  const modelLabel = !selectedModel ? t("chat.toolbar.modelNone")
+    : modelLibrary.find(model => modelRefKey(model) === modelRefKey(selectedModel) && model.modes.includes(modelMode))?.name ?? tf("chat.toolbar.modelUnavailable", { modelId: selectedModel.modelId });
+  const taskDefaultLabel = tf("chat.toolbar.taskDefaultModel", { name: defaultModelName });
+  const modelHintLabel = followsDefault ? taskDefaultLabel
+    : isLoadingPreferences ? rememberedModelLabel : selectedModel ? modelLabel : "";
+  useEffect(() => {
+    if (isLoadingPreferences) return;
+    try { window.localStorage.setItem(modelLabelKey(modelMode), modelLabel); } catch { /* Only a starting label; nothing depends on it being kept. */ }
+  }, [isLoadingPreferences, modelMode, modelLabel]);
+  const placeholder = modelMode === "image"
+    ? t("chat.composer.placeholderImage")
+    : modelMode === "video"
+      ? t("chat.composer.placeholderVideo")
+      : choice.tool?.surface.user
+        ? localizeMessage(choice.tool.surface.user.hint)
+        : choice.skills.length
+          ? t("chat.slash.skillHint")
+          : pendingQuestion(messages)
+            ? t("chat.ask.placeholder")
+            : t("chat.composer.placeholderChat");
+
+  return <DraftForm {...props} placeholder={placeholder} isDocumentTool={isDocumentTool}
+    before={<>
+      <QueuedMessages queuedMessages={queuedMessages} queueHeldBy={queueHeldBy} editQueued={editQueued} removeQueued={removeQueued} />
+      {modelMode === "chat" && toolCatalogError ? (
+        <p className="text-[11px] text-warning">
+          {tf("chat.composer.toolCatalogError", { detail: toolCatalogError })}
+        </p>
+      ) : null}
+    </>}
+    attachmentRow={<Reveal className="composer-attachments-reveal">{attachments.length || isUploadingAttachments
+      ? <ComposerAttachments attachments={attachments} removeAttachmentAt={removeAttachmentAt} isUploadingAttachments={isUploadingAttachments} /> : null}</Reveal>}>
+    <TooltipProvider delayDuration={300} disableHoverableContent><div className="composer-controls flex min-w-0 flex-1 flex-wrap items-center">
+      <Tooltip><TooltipTrigger asChild>
+        <Button type="button" variant="ghost" size="icon-sm" className="size-7 shrink-0 text-muted-foreground"
+          aria-label={t("chat.composer.chooseFile")} disabled={!isConversationReady || isUploadingAttachments}
+          onClick={() => fileInputRef.current?.click()}>
+          <Paperclip aria-hidden="true" className="size-3.5" />
+        </Button>
+      </TooltipTrigger><TooltipContent side="top">{t(modelMode === "chat" ? "chat.composer.attachHint" : "chat.composer.attachImageHint")}</TooltipContent></Tooltip>
+      <input
+          accept={modelMode === "chat" ? [...CHAT_ATTACHMENT_TYPES, ".pdf", ".docx"].join(",") : IMAGE_MEDIA_TYPES.join(",")}
+          aria-label={t("chat.composer.fileInputLabel")}
+          className="sr-only"
+          tabIndex={-1}
+          disabled={!isConversationReady || isUploadingAttachments}
+          multiple
+          onChange={onAttachmentInputChange}
+          ref={fileInputRef}
+          type="file"
+      />
+      {canChooseLocalFile && modelMode === "chat" && !isDocumentTool ? <Tooltip><TooltipTrigger asChild>
+        <Button type="button" variant="ghost" size="icon-sm" className="size-7 text-muted-foreground" aria-label={t("ui.chat.externalFile.choose")}
+          disabled={!isConversationReady} onClick={() => void chooseLocalFile()}><FileInput aria-hidden="true" className="size-3.5" /></Button>
+      </TooltipTrigger><TooltipContent side="top">{t("chat.composer.insertFilePathHint")}</TooltipContent></Tooltip> : null}
+      {/* Choosing a document tool already says what kind of work this is, and a
+        conversion needs no model, so their controls make way for its own. */}
+      {isDocumentTool ? null : <Select
+        disabled={isPending || isLoadingPreferences}
+        onValueChange={(value) => onModeSelect(value as ModelMode)}
+        value={modelMode}
+      >
+        <Tooltip><TooltipTrigger asChild><SelectTrigger
+          aria-label={t("chat.toolbar.modeChat")}
+          variant="ghost"
+          size="sm"
+          className="composer-control w-auto"
+        >
+          <SelectValue />
+        </SelectTrigger></TooltipTrigger><TooltipContent side="top">{t("chat.composer.modeHint")}</TooltipContent></Tooltip>
+        <SelectContent>
+          <SelectItem value="chat">
+            {t("chat.toolbar.modeChat")}
+          </SelectItem>
+          <SelectItem value="image">
+            {t("chat.toolbar.modeImage")}
+          </SelectItem>
+          <SelectItem value="video">
+            {t("chat.toolbar.modeVideo")}
+          </SelectItem>
+        </SelectContent>
+      </Select>}
+      {isConvertTool ? null : <Select
+        disabled={isPending || isLoadingPreferences || (modelMode === "chat" && !!activeChat?.assistantConfig?.model)}
+        open={isModelMenuOpen}
+        onOpenChange={setIsModelMenuOpen}
+        // "添加模型…" opens the model settings instead of becoming the selection.
+        onValueChange={value => value === ADD_MODEL ? openSettings("models") : onModelSelect(value)}
+        // Until the saved choice is read, the last model shown stands in for
+        // it, rather than "选择模型" claiming no model is chosen. With no
+        // model the placeholder says so; it is not an item to tick.
+        // A task that follows the default chat model shows that choice, not the model it resolves to.
+        value={followsDefault ? TASK_DEFAULT_MODEL : selectedModel && !isLoadingPreferences ? modelRefKey(selectedModel) : ""}
+      >
+        {/* Sized to the name; a different name eases to its width instead of pushing the tools aside. */}
+        <Tooltip><TooltipTrigger asChild><SelectTrigger
+          aria-label={t("chat.toolbar.modelSelectLabel")}
+          variant="ghost"
+          size="sm"
+          fluid
+          className="composer-control w-auto max-w-[200px]"
+        >
+          <SelectValue className="truncate" placeholder={isLoadingPreferences ? rememberedModelLabel : t("chat.toolbar.modelNone")} />
+        </SelectTrigger></TooltipTrigger><TooltipContent side="top">{modelHintLabel ? tf("chat.composer.modelHint", { model: modelHintLabel })
+          : t("chat.toolbar.modelSelectLabel")}</TooltipContent></Tooltip>
+        <SelectContent>
+          {activeChat?.task && modelMode === "chat" ? <>
+            <SelectItem value={TASK_DEFAULT_MODEL}>{taskDefaultLabel}</SelectItem>
+            <SelectSeparator />
+          </> : null}
+          {!followsDefault && selectedModel &&
+          !modelLibrary.some(
+            (model) =>
+              modelRefKey(model) === modelRefKey(selectedModel) &&
+              model.modes.includes(modelMode),
+          ) ? (
+            <SelectItem value={modelRefKey(selectedModel)}>
+              {tf("chat.toolbar.modelUnavailable", {
+                modelId: selectedModel.modelId,
+              })}
+            </SelectItem>
+          ) : null}
+          {modelLibrary
+            .filter((model: ModelLibraryItem) =>
+              model.modes.includes(modelMode),
+            )
+            .map((model) => (
+              <SelectItem
+                key={modelRefKey(model)}
+                value={modelRefKey(model)}
+              >
+                {model.name}
+              </SelectItem>
+            ))}
+          <SelectSeparator />
+          <SelectItem value={ADD_MODEL}>{t("chat.modelHint.addMenuItem")}</SelectItem>
+        </SelectContent>
+      </Select>}
+      {isDocumentTool ? (
+        <DocumentToolBar
+          document={choice.document}
+          onDocumentChange={setToolDocument}
+          format={choice.format}
+          onFormatChange={setToolFormat}
+          showFormat={choice.tool?.id === "convertDocument"}
+          hasAttachments={attachments.length > 0}
+          scope={activeChat?.documentScope}
+          disabled={isPending}
+        />
+      ) : null}
+
+      {/* Choosing a folder already lets the assistant work there; the rule beside the
+        context ring says what waits for the user first. */}
+      {modelMode === "chat" && selectedModelInfo?.supportsTools !== false ? <ApprovalRulePicker
+        rule={activeChat?.approvalRule ?? null}
+        locked={isPending}
+        saving={isApprovalSaving || isLoadingChats}
+        onSelect={setApprovalRule}
+      /> : null}
+      {modelMode === "chat" && !isConvertTool ? <ContextUsage messages={messages} freedTokens={freedByCompaction} /> : null}
+
+      {/* The attachments show as thumbnails above, each named and removable there, so this row
+        keeps to the controls; these hidden nodes let a screen reader hear the attachment state in
+        the interface language instead of the browser's own wording. */}
+      {attachmentNames.length === 0 ? <span className="sr-only">{t("chat.composer.pasteHint")}</span> : null}
+      <span aria-live="polite" className="sr-only">
+        {attachmentNames.length > 0
+          ? tf("chat.composer.attachmentsSelected", {
+              count: attachmentNames.length,
+              names: attachmentNames.join(
+                t("chat.composer.attachmentSeparator"),
+              ),
+            })
+          : ""}
+      </span>
+    </div></TooltipProvider>
+  </DraftForm>;
+}
+
+/** The field, its suggestions and the send action update as the user types.
+ * Controls, attachments and queued rows come from the parent and stay put. */
+function DraftForm({
+  session, onSubmit, onStop, modelMode, isPending, isWorking, canStop, isConverting, isDocumentScopeSaving,
+  isConversationReady, tools, skills, choice, chooseTool, toggleSkill, removeLastChoice, removeTool,
+  loadToolCatalog, assistants, applyAssistant, canApplyAssistant, setInput, insertWorkspaceReference,
+  handleTextareaKeyDown, onTextareaPaste, textareaRef, activeChatId, activeChat, selectedModelInfo,
+  isDraggingFiles, onComposerDragOver, onComposerDragLeave, onComposerDrop, canQueue, queueMessage,
+  attachingImageKey, placeholder, isDocumentTool, before, attachmentRow, children,
+}: Props & { placeholder: string; isDocumentTool: boolean; before: ReactNode; attachmentRow: ReactNode; children: ReactNode }) {
+  const readDraft = () => session.getSnapshot().draft;
+  const draft = useSyncExternalStore(session.subscribe, readDraft, readDraft);
+  const { text: input, attachments } = draft;
+  const allowedToolIds = activeChat?.assistantConfig?.tools;
+  const modelCanCallTools = selectedModelInfo?.supportsTools !== false;
+  const isDirectRun = modelMode === "chat" && choice.tool?.surface.user?.run === "direct" && !input.trim();
+  const isCompact = modelMode === "chat" && choice.tool?.id === COMPACT_CONTEXT_TOOL;
+  const canSend = isCompact || (isDocumentTool ? attachments.length > 0 || Boolean(choice.document) : Boolean(input.trim()) || attachments.length > 0);
   // ---- The slash menu: what the word being typed offers, and moving through it.
   const slash = useSlashMenu({
     modelMode, input, setInput, tools, skills, assistants, choice, chooseTool, toggleSkill, applyAssistant, canApplyAssistant, isPending, loadToolCatalog,
-    removeLastChoice, handleTextareaKeyDown, textareaRef, allowedToolIds, modelCanCallTools, activeTemplateId: activeChat?.assistantConfig?.templateId,
+    removeLastChoice, handleTextareaKeyDown: event => handleTextareaKeyDown(event, draft), textareaRef, allowedToolIds, modelCanCallTools, activeTemplateId: activeChat?.assistantConfig?.templateId,
   });
   const workspaceMenu = useWorkspaceReferenceMenu({ input, chatId: activeChatId,
     grantId: modelMode === "chat" && !isPending ? activeChat?.workspaceGrantId : null, textarea: textareaRef, insert: insertWorkspaceReference });
@@ -221,13 +368,6 @@ export function Composer({
   ];
   const choicesRef = useRef<HTMLDivElement>(null);
   const keepDraftFocus = useRef(false);
-  const draftOwner = useRef(activeChatId);
-  useLayoutEffect(() => { draftOwner.current = activeChatId; }, [activeChatId]);
-  const canChooseLocalFile = useSyncExternalStore(noSubscription, () => Boolean(window.riaDesktop?.chooseLocalFile), () => false);
-  async function chooseLocalFile() {
-    const result = await window.riaDesktop?.chooseLocalFile?.().catch(() => undefined);
-    if (result && !result.canceled && draftOwner.current === activeChatId) setInput(current => `${current}${current ? "\n" : ""}${result.path}`);
-  }
   const bindDraft = useCallback((node: HTMLTextAreaElement | null) => {
     textareaRef.current = node;
     if (!node) return;
@@ -257,18 +397,8 @@ export function Composer({
     box.querySelectorAll("[data-choice-word]").forEach(word => observer.observe(word));
     void document.fonts?.ready.then(measure);
     return () => observer.disconnect();
-  }, [activeChatId, wordKeys, textareaRef]);
+  }, [session, wordKeys, textareaRef]);
   const followScroll = (event: UIEvent<HTMLTextAreaElement>) => { if (choicesRef.current) choicesRef.current.style.transform = `translateY(${-event.currentTarget.scrollTop}px)`; };
-  const rememberedModelLabel = useRememberedModelLabel(modelMode);
-  const modelLabel = !selectedModel ? t("chat.toolbar.modelNone")
-    : modelLibrary.find(model => modelRefKey(model) === modelRefKey(selectedModel) && model.modes.includes(modelMode))?.name ?? tf("chat.toolbar.modelUnavailable", { modelId: selectedModel.modelId });
-  const taskDefaultLabel = tf("chat.toolbar.taskDefaultModel", { name: defaultModelName });
-  const modelHintLabel = followsDefault ? taskDefaultLabel
-    : isLoadingPreferences ? rememberedModelLabel : selectedModel ? modelLabel : "";
-  useEffect(() => {
-    if (isLoadingPreferences) return;
-    try { window.localStorage.setItem(modelLabelKey(modelMode), modelLabel); } catch { /* Only a starting label; nothing depends on it being kept. */ }
-  }, [isLoadingPreferences, modelMode, modelLabel]);
   return (
     <form
       className={cn(
@@ -282,15 +412,9 @@ export function Composer({
       onDragLeave={onComposerDragLeave}
       onDragOver={onComposerDragOver}
       onDrop={onComposerDrop}
-      onSubmit={onSubmit}
+      onSubmit={event => { event.preventDefault(); void onSubmit({ draft }); }}
     >
-      <QueuedMessages queuedMessages={queuedMessages} queueHeldBy={queueHeldBy} editQueued={editQueued} removeQueued={removeQueued} />
-      {modelMode === "chat" && toolCatalogError ? (
-        <p className="text-[11px] text-warning">
-          {tf("chat.composer.toolCatalogError", { detail: toolCatalogError })}
-        </p>
-      ) : null}
-
+      {before}
       {/* One bordered surface holds the prompt, the controls that shape it, and the
         send action. Scattering those across separate full-width rows left the
         send button visually unconnected to what it submits. */}
@@ -303,28 +427,16 @@ export function Composer({
         <div className="composer-body">
           <div className="composer-field">
             {choiceWords.length ? <ComposerChoices ref={choicesRef} words={choiceWords} /> : null}
-            <Textarea
-              key={activeChatId ?? "draft"}
+            <DraftTextarea
+              key={session.id}
               data-chat-draft
               className="composer-input block h-full min-h-0 w-full resize-none overflow-y-auto rounded-none px-4 py-3 shadow-none focus-visible:ring-0"
-              onChange={event => { slash.onChange(event); workspaceMenu.onCaret(event.currentTarget.selectionStart); }}
+              onValue={box => { slash.onChange(box); workspaceMenu.onCaret(box.selectionStart); }}
               onKeyDown={event => { if (!workspaceMenu.onKeyDown(event)) slash.onKeyDown(event); }}
               onSelect={event => { slash.onCaret(event.currentTarget.selectionStart); workspaceMenu.onCaret(event.currentTarget.selectionStart); }}
               onScroll={followScroll}
               onPaste={onTextareaPaste}
-              placeholder={
-                modelMode === "image"
-                  ? t("chat.composer.placeholderImage")
-                  : modelMode === "video"
-                    ? t("chat.composer.placeholderVideo")
-                    : choice.tool?.surface.user
-                      ? localizeMessage(choice.tool.surface.user.hint)
-                      : choice.skills.length
-                        ? t("chat.slash.skillHint")
-                        : pendingQuestion(messages)
-                          ? t("chat.ask.placeholder")
-                          : t("chat.composer.placeholderChat")
-              }
+              placeholder={placeholder}
               ref={bindDraft}
               rows={3}
               value={input}
@@ -336,170 +448,23 @@ export function Composer({
             />
           </div>
         </div>
-        {/* The row opens as smoothly as a notice does, so the message box grows into it instead of jumping. */}
-        <Reveal className="composer-attachments-reveal">{attachments.length || isUploadingAttachments
-          ? <ComposerAttachments attachments={attachments} removeAttachmentAt={removeAttachmentAt} isUploadingAttachments={isUploadingAttachments} /> : null}</Reveal>
-
+        {attachmentRow}
         <div className="flex items-end justify-between gap-2 px-3 pb-3">
-          <TooltipProvider delayDuration={300} disableHoverableContent><div className="composer-controls flex min-w-0 flex-1 flex-wrap items-center">
-            <Tooltip><TooltipTrigger asChild>
-              <Button type="button" variant="ghost" size="icon-sm" className="size-7 shrink-0 text-muted-foreground"
-                aria-label={t("chat.composer.chooseFile")} disabled={!isConversationReady || isUploadingAttachments}
-                onClick={() => fileInputRef.current?.click()}>
-                <Paperclip aria-hidden="true" className="size-3.5" />
-              </Button>
-            </TooltipTrigger><TooltipContent side="top">{t(modelMode === "chat" ? "chat.composer.attachHint" : "chat.composer.attachImageHint")}</TooltipContent></Tooltip>
-            <input
-                accept={modelMode === "chat" ? [...CHAT_ATTACHMENT_TYPES, ".pdf", ".docx"].join(",") : IMAGE_MEDIA_TYPES.join(",")}
-                aria-label={t("chat.composer.fileInputLabel")}
-                className="sr-only"
-                tabIndex={-1}
-                disabled={!isConversationReady || isUploadingAttachments}
-                multiple
-                onChange={onAttachmentInputChange}
-                ref={fileInputRef}
-                type="file"
-            />
-            {canChooseLocalFile && modelMode === "chat" && !isDocumentTool ? <Tooltip><TooltipTrigger asChild>
-              <Button type="button" variant="ghost" size="icon-sm" className="size-7 text-muted-foreground" aria-label={t("ui.chat.externalFile.choose")}
-                disabled={!isConversationReady} onClick={() => void chooseLocalFile()}><FileInput aria-hidden="true" className="size-3.5" /></Button>
-            </TooltipTrigger><TooltipContent side="top">{t("chat.composer.insertFilePathHint")}</TooltipContent></Tooltip> : null}
-            {/* Choosing a document tool already says what kind of work this is, and a
-              conversion needs no model, so their controls make way for its own. */}
-            {isDocumentTool ? null : <Select
-              disabled={isPending || isLoadingPreferences}
-              onValueChange={(value) => onModeSelect(value as ModelMode)}
-              value={modelMode}
-            >
-              <Tooltip><TooltipTrigger asChild><SelectTrigger
-                aria-label={t("chat.toolbar.modeChat")}
-                variant="ghost"
-                size="sm"
-                className="composer-control w-auto"
-              >
-                <SelectValue />
-              </SelectTrigger></TooltipTrigger><TooltipContent side="top">{t("chat.composer.modeHint")}</TooltipContent></Tooltip>
-              <SelectContent>
-                <SelectItem value="chat">
-                  {t("chat.toolbar.modeChat")}
-                </SelectItem>
-                <SelectItem value="image">
-                  {t("chat.toolbar.modeImage")}
-                </SelectItem>
-                <SelectItem value="video">
-                  {t("chat.toolbar.modeVideo")}
-                </SelectItem>
-              </SelectContent>
-            </Select>}
-            {isConvertTool ? null : <Select
-              disabled={isPending || isLoadingPreferences || (modelMode === "chat" && !!activeChat?.assistantConfig?.model)}
-              open={isModelMenuOpen}
-              onOpenChange={setIsModelMenuOpen}
-              // "添加模型…" opens the model settings instead of becoming the selection.
-              onValueChange={value => value === ADD_MODEL ? openSettings("models") : onModelSelect(value)}
-              // Until the saved choice is read, the last model shown stands in for
-              // it, rather than "选择模型" claiming no model is chosen. With no
-              // model the placeholder says so; it is not an item to tick.
-              // A task that follows the default chat model shows that choice, not the model it resolves to.
-              value={followsDefault ? TASK_DEFAULT_MODEL : selectedModel && !isLoadingPreferences ? modelRefKey(selectedModel) : ""}
-            >
-              {/* Sized to the name; a different name eases to its width instead of pushing the tools aside. */}
-              <Tooltip><TooltipTrigger asChild><SelectTrigger
-                aria-label={t("chat.toolbar.modelSelectLabel")}
-                variant="ghost"
-                size="sm"
-                fluid
-                className="composer-control w-auto max-w-[200px]"
-              >
-                <SelectValue className="truncate" placeholder={isLoadingPreferences ? rememberedModelLabel : t("chat.toolbar.modelNone")} />
-              </SelectTrigger></TooltipTrigger><TooltipContent side="top">{modelHintLabel ? tf("chat.composer.modelHint", { model: modelHintLabel })
-                : t("chat.toolbar.modelSelectLabel")}</TooltipContent></Tooltip>
-              <SelectContent>
-                {activeChat?.task && modelMode === "chat" ? <>
-                  <SelectItem value={TASK_DEFAULT_MODEL}>{taskDefaultLabel}</SelectItem>
-                  <SelectSeparator />
-                </> : null}
-                {!followsDefault && selectedModel &&
-                !modelLibrary.some(
-                  (model) =>
-                    modelRefKey(model) === modelRefKey(selectedModel) &&
-                    model.modes.includes(modelMode),
-                ) ? (
-                  <SelectItem value={modelRefKey(selectedModel)}>
-                    {tf("chat.toolbar.modelUnavailable", {
-                      modelId: selectedModel.modelId,
-                    })}
-                  </SelectItem>
-                ) : null}
-                {modelLibrary
-                  .filter((model: ModelLibraryItem) =>
-                    model.modes.includes(modelMode),
-                  )
-                  .map((model) => (
-                    <SelectItem
-                      key={modelRefKey(model)}
-                      value={modelRefKey(model)}
-                    >
-                      {model.name}
-                    </SelectItem>
-                  ))}
-                <SelectSeparator />
-                <SelectItem value={ADD_MODEL}>{t("chat.modelHint.addMenuItem")}</SelectItem>
-              </SelectContent>
-            </Select>}
-            {isDocumentTool ? (
-              <DocumentToolBar
-                document={choice.document}
-                onDocumentChange={setToolDocument}
-                format={choice.format}
-                onFormatChange={setToolFormat}
-                showFormat={choice.tool?.id === "convertDocument"}
-                hasAttachments={attachments.length > 0}
-                scope={activeChat?.documentScope}
-                disabled={isPending}
-              />
-            ) : null}
-
-            {/* Choosing a folder already lets the assistant work there; the rule beside the
-              context ring says what waits for the user first. */}
-            {modelMode === "chat" && selectedModelInfo?.supportsTools !== false ? <ApprovalRulePicker
-              rule={activeChat?.approvalRule ?? null}
-              locked={isPending}
-              saving={isApprovalSaving || isLoadingChats}
-              onSelect={setApprovalRule}
-            /> : null}
-            {modelMode === "chat" && !isConvertTool ? <ContextUsage messages={messages} freedTokens={freedByCompaction} /> : null}
-
-            {/* The attachments show as thumbnails above, each named and removable there, so this row
-              keeps to the controls; these hidden nodes let a screen reader hear the attachment state in
-              the interface language instead of the browser's own wording. */}
-            {attachmentNames.length === 0 ? <span className="sr-only">{t("chat.composer.pasteHint")}</span> : null}
-            <span aria-live="polite" className="sr-only">
-              {attachmentNames.length > 0
-                ? tf("chat.composer.attachmentsSelected", {
-                    count: attachmentNames.length,
-                    names: attachmentNames.join(
-                      t("chat.composer.attachmentSeparator"),
-                    ),
-                  })
-                : ""}
-            </span>
-          </div></TooltipProvider>
-
+          {children}
           {/* Stopping replaces sending while a turn is running. The label says
             exactly that: the request to the provider is abandoned, not undone,
             and anything already produced stays on screen. */}
           {/* While an answer is coming, what is written now can wait its turn (Enter does the same). */}
-          {isWorking && canQueue ? (
-            <Button type="button" size="icon" variant="ghost" className="rounded-full" aria-label={t("chat.queue.add")} title={t("chat.queue.add")} onClick={queueMessage}>
+          {isWorking && canQueue(draft) ? (
+            <Button type="button" size="icon" variant="ghost" className="rounded-full" aria-label={t("chat.queue.add")} title={t("chat.queue.add")} onClick={() => queueMessage(draft)}>
               <ListPlus aria-hidden="true" />
             </Button>
           ) : null}
-          {isConverting ? (
+          {isConverting && !canStop ? (
             <Button size="icon" className="rounded-full" disabled aria-label={t("ui.chat.composer.runningTool")}>
               <Spinner data-icon="inline-start" />
             </Button>
-          ) : isWorking ? (
+          ) : canStop ? (
             <Button
               aria-label={t("chat.composer.stop")}
               className="rounded-full"
@@ -516,7 +481,7 @@ export function Composer({
               size="icon"
               className="rounded-full"
               // A picture being added from the conversation joins this message; sending waits for it.
-              disabled={!isConversationReady || isDocumentScopeSaving || !canSend || Boolean(attachingImageKey)}
+              disabled={isPending || !isConversationReady || isDocumentScopeSaving || !canSend || Boolean(attachingImageKey)}
               type="submit"
             >
               <ArrowUp aria-hidden="true" strokeWidth={2.25} />
@@ -530,4 +495,25 @@ export function Composer({
       } />
     </form>
   );
+}
+
+/** An input method owns its provisional text. Keep it visible through stream
+ * updates, without replacing the committed draft or handling candidate keys. */
+function DraftTextarea({ value, onValue, onKeyDown, ...props }: ComponentPropsWithRef<"textarea"> & {
+  onValue: (box: HTMLTextAreaElement) => void;
+}) {
+  const [preedit, setPreedit] = useState<string | null>(null);
+  return <Textarea {...props}
+    value={preedit ?? value}
+    onCompositionStart={event => setPreedit(event.currentTarget.value)}
+    onCompositionEnd={event => { setPreedit(null); onValue(event.currentTarget); }}
+    onChange={event => {
+      if (preedit !== null || (event.nativeEvent as InputEvent).isComposing) setPreedit(event.currentTarget.value);
+      else onValue(event.currentTarget);
+    }}
+    onKeyDown={event => {
+      if (preedit !== null || event.nativeEvent.isComposing || event.keyCode === 229) return;
+      onKeyDown?.(event);
+    }}
+  />;
 }

@@ -664,6 +664,8 @@ export const enUS = {
   "chatState.sendContextLost": "The conversation changed or history failed to load. Reload the conversation before sending.",
   "chatState.unconfirmed": "Could not confirm whether the message was saved. Reload the conversation and check before sending again.",
   "chatState.historyRecovery": "Reload the conversation before sending.",
+  "chatState.approvalRecovery": "Could not load the pending decision. Reload the conversation to review it and continue.",
+  "chatState.reloadConversation": "Reload conversation",
   "tools.needChatModel": "Add and select a chat model in Settings > Models first.",
   "tools.runningPrefix": "Running",
   "mediaGen.kindImage": "Image",

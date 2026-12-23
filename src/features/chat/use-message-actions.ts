@@ -1,5 +1,5 @@
 import type { UIMessage } from "ai";
-import { type Dispatch, type SetStateAction, useEffect, useRef, useState } from "react";
+import { type Dispatch, type SetStateAction, useEffect, useLayoutEffect, useRef, useState } from "react";
 import { t } from "@/lib/locale";
 import { encodePersistedUserMessage } from "@/lib/ai/ui-message";
 import { readMessageInvocation } from "@/lib/chat/invocation-schema";
@@ -10,12 +10,13 @@ import { chatApi } from "@/features/chat/api-client";
 import { hasLaterUserMessage, readText, type ChatSummary, type ModelMode, type UploadableFilePart } from "@/features/chat/page-utils";
 import type { DeleteTarget } from "@/features/chat/types";
 import { HistoryUnavailableError, type ConversationSession } from "@/features/chat/conversation-session";
+import { isLiveTurnMessage, type ReplyPresentation } from "./reply-presentation";
 
 type Options = {
   session: ConversationSession;
   activeChatId: string | null;
   messages: UIMessage[];
-  setMessages: (messages: UIMessage[] | ((current: UIMessage[]) => UIMessage[])) => void;
+  reply: ReplyPresentation;
   isPending: boolean;
   isDocumentScopeSaving: boolean;
   selectedModel: ModelRef | null;
@@ -27,87 +28,96 @@ type Options = {
   performDeleteChat: (chatId: string) => Promise<void>;
   setPageError: Dispatch<SetStateAction<string | null>>;
   setSentWithoutModel: (value: boolean) => void;
-  onStop: () => void;
 };
 
 /** Editing, answering again and deleting messages, and deleting conversations, with the dialog that confirms it. */
 export function useMessageActions(options: Options) {
-  const { session, activeChatId, messages, setMessages, isPending, isDocumentScopeSaving, setPageError } = options;
-  const [editingMessageId, setEditingMessageId] = useState<string | null>(null);
-  const [editingMessageText, updateEditingText] = useState("");
-  const [retryEdit, setRetryEdit] = useState<{ chatId: string; messageId: string; queueId: string } | null>(null);
+  const { session, activeChatId, messages, reply, isPending, isDocumentScopeSaving, setPageError } = options;
+  // Only opening/closing an editor changes the transcript. Its field owns
+  // keystrokes, and save reads the exact value at the time of the action.
+  const [editor, setEditor] = useState<{ session: ConversationSession; messageId: string; initial: string; queueId?: string } | null>(null);
+  const editingText = useRef("");
   const editRevision = useRef(0);
   const submittingEdit = useRef<number | null>(null);
   const activeSession = useRef(session);
   activeSession.current = session;
-  const editingQueuedId = retryEdit?.chatId === activeChatId && retryEdit.messageId === editingMessageId ? retryEdit.queueId : undefined;
-  const [pendingDelete, setPendingDelete] = useState<DeleteTarget | null>(null);
+  useLayoutEffect(() => () => { editRevision.current++; }, [session]);
+  const editingMessageId = editor?.session === session ? editor.messageId : null;
+  const editingQueuedId = editingMessageId ? editor?.queueId : undefined;
+  const [pendingDelete, setPendingDelete] = useState<(DeleteTarget & { owner?: ConversationSession }) | null>(null);
   const [isDeleting, setIsDeleting] = useState(false);
+  if (editor && editor.session !== session) setEditor(null);
+  if (pendingDelete?.kind === "message" && !isDeleting && (pendingDelete.owner !== session
+    || !messages.includes(pendingDelete.message) || protectedMessage(pendingDelete.message.id))) {
+    setPendingDelete(null);
+  }
+
+  function protectedMessage(id: string) {
+    const state = session.getSnapshot();
+    return state.regenerating || state.savingEditId === id || state.submitting === id || state.queue.some(item => item.id === id && item.held === "unconfirmed")
+      || isLiveTurnMessage(session.chat.messages, id, session.chat.status, reply.live);
+  }
+
+  function canChange(message: UIMessage) {
+    return activeSession.current === session && session.chat.messages.includes(message) && !protectedMessage(message.id);
+  }
 
   function startEditingMessage(message: UIMessage) {
+    if (isPending || reply.live || !canChange(message)) return;
     editRevision.current++;
-    setRetryEdit(null);
-    setEditingMessageId(message.id);
-    updateEditingText(readText(message));
+    editingText.current = readText(message);
+    setEditor({ session, messageId: message.id, initial: editingText.current });
   }
   function cancelEditingMessage() {
-    if (editingQueuedId && !session.setQueue(queue => queue.filter(item => item.id !== editingQueuedId))) {
+    // A conflict receipt delivered by flush must not re-create a cancelled edit.
+    editRevision.current++;
+    if (editingQueuedId && !session.discardFailedEdit(editingQueuedId)) {
       setPageError(t("chatState.storageUnavailable"));
       return;
     }
-    editRevision.current++;
-    setRetryEdit(null);
-    setEditingMessageId(null);
-    updateEditingText("");
+    setEditor(null);
   }
 
   function setEditingMessageText(text: string) {
-    editRevision.current++;
-    updateEditingText(text);
-    if (!editingQueuedId || !text.trim()) return;
+    const revision = ++editRevision.current;
+    editingText.current = text;
+    if (!editingQueuedId) return;
     const item = session.getSnapshot().queue.find(entry => entry.id === editingQueuedId && entry.held === "failed");
     const original = messages.find(message => message.id === editingMessageId);
     if (!item || !original) return;
     const workspaceReferences = readWorkspaceReferences(original.metadata, text);
-    if (!session.setQueue(queue => queue.map(entry => entry === item ? { ...entry, text, workspaceReferences } : entry), undefined, item)) {
-      if (activeChatId && session.queuedElsewhereWasChanged(item)) {
-        const queueId = crypto.randomUUID();
-        const copy = { ...item, id: queueId, text, workspaceReferences };
-        if (session.setQueue(queue => [copy, ...queue.filter(entry => entry !== item)])) {
-          setRetryEdit({ chatId: activeChatId, messageId: original.id, queueId });
-          setPageError(t("chatState.editConflict"));
-          return;
-        }
+    session.updateFailedEdit(item, { ...item, text, workspaceReferences }, queueId => {
+      if (revision !== editRevision.current || activeSession.current !== session) return;
+      if (queueId) {
+        editRevision.current++;
+        setEditor({ session, messageId: original.id, initial: text, queueId });
       }
-      setPageError(t("chatState.storageUnavailable"));
-    }
+      setPageError(t(queueId ? "chatState.editConflict" : "chatState.storageUnavailable"));
+    });
   }
 
   async function saveEditedMessage(message: UIMessage) {
-    if (isPending || isDocumentScopeSaving) return;
-    const nextText = editingMessageText.trim();
+    if (isPending || isDocumentScopeSaving || reply.live || !canChange(message) || message.id !== editingMessageId) return;
+    const nextText = editingText.current.trim();
     if (!nextText || !activeChatId) return;
     // Later turns were answered from the message as it was, so rewriting it would
     // leave them answering something no longer there. It goes out again at the end.
     if (editingQueuedId || hasLaterUserMessage(messages, message.id)) { await resendEditedMessage(message, nextText, activeChatId); return; }
 
     const workspaceReferences = readWorkspaceReferences(message.metadata, nextText);
-    const previous = messages;
-    setEditingMessageId(null);
-    updateEditingText("");
-    setMessages((current) => current.map((item) => item.id === message.id ? {
-      ...item, parts: [{ type: "text", text: nextText }], metadata: { ...(item.metadata as object), workspaceReferences },
-    } : item));
+    setEditor(null);
+    const edited: UIMessage = {
+      ...message, parts: [{ type: "text", text: nextText }], metadata: { ...(message.metadata as object), workspaceReferences },
+    };
     try {
       const invocation = readMessageInvocation(message.metadata);
-      await chatApi.editMessage(activeChatId, message.id, invocation || workspaceReferences?.length
+      await session.saveUserEdit(message, edited, invocation || workspaceReferences?.length
         ? encodePersistedUserMessage({ type: "user-message", text: nextText, files: [], invocation: invocation ?? undefined, workspaceReferences }) : nextText);
     } catch (editError) {
-      setMessages(previous);
-      setPageError(editError instanceof Error ? editError.message : t("chatApi.saveEditFailed"));
+      if (activeSession.current === session) setPageError(editError instanceof Error ? editError.message : t("chatApi.saveEditFailed"));
       return;
     }
-    await regenerateMessage(message.id);
+    if (session.chat.messages.includes(edited) && !hasLaterUserMessage(session.chat.messages, message.id)) await regenerateMessage(message.id);
   }
 
   /** The original and everything after it stay as they are. A failure reopens the edit. */
@@ -120,9 +130,7 @@ export function useMessageActions(options: Options) {
     const id = queued?.id ?? crypto.randomUUID();
     const close = () => {
       if (editRevision.current !== revision) return;
-      setRetryEdit(null);
-      setEditingMessageId(null);
-      updateEditingText("");
+      setEditor(null);
     };
     setPageError(null);
     if (options.modelMode === "image") { close(); await options.generateImage(text, []); return; }
@@ -130,12 +138,10 @@ export function useMessageActions(options: Options) {
     const invocation = readMessageInvocation(message.metadata);
     const workspaceReferences = readWorkspaceReferences(message.metadata, text);
     // The request is trimmed, but recovery must match the exact saved edit.
-    const draft = { text: editingMessageText, attachments: [], workspaceReferences };
+    const draft = { text: editingText.current, attachments: [], workspaceReferences };
     const restore = (queueId = id) => {
       if (activeSession.current !== session || editRevision.current !== revision) return;
-      setRetryEdit({ chatId, messageId: message.id, queueId });
-      setEditingMessageId(message.id);
-      updateEditingText(draft.text);
+      setEditor({ session, messageId: message.id, initial: draft.text, queueId });
     };
     const preserveConflict = () => {
       // Another window owns the original identity now. Keep this edit separate
@@ -152,10 +158,10 @@ export function useMessageActions(options: Options) {
         { id, role: "user", metadata: { ...(invocation ? { invocation } : {}),
           ...(workspaceReferences?.length ? { workspaceReferences } : {}), createdAt: new Date().toISOString() }, parts: [{ type: "text", text }] },
         { body: { chatId, ...(options.sentChatModel ? { model: options.sentChatModel } : {}), mode: "chat" } },
-        { draft, queued, recoverRefused: "queue", onStarted: close },
+        { draft, queued, recoverRefused: "queue", onStarted: close, shouldStart: () => editRevision.current === revision && canChange(message) },
       );
       if (result === "conflict") {
-        if (editRevision.current === revision) preserveConflict();
+        if (editRevision.current === revision && activeSession.current === session) preserveConflict();
         return;
       }
       if (result === "storage-error") {
@@ -177,7 +183,8 @@ export function useMessageActions(options: Options) {
   }
 
   async function regenerateMessage(messageId: string) {
-    if (isPending || isDocumentScopeSaving || !activeChatId) return;
+    const target = session.chat.messages.find(item => item.id === messageId);
+    if (isPending || isDocumentScopeSaving || !activeChatId || reply.live || !target || !canChange(target)) return;
     setPageError(null);
     try {
       // The chat client keeps the transport it was made with, so the current
@@ -185,62 +192,53 @@ export function useMessageActions(options: Options) {
       await session.regenerate({ messageId, body: { chatId: activeChatId, ...(options.sentChatModel ? { model: options.sentChatModel } : {}), mode: options.modelMode } });
       await options.loadChats();
     } catch (regenerateError) {
-      setPageError(regenerateError instanceof Error ? regenerateError.message : t("chatState.regenerateFailed"));
+      if (activeSession.current === session) setPageError(regenerateError instanceof Error ? regenerateError.message : t("chatState.regenerateFailed"));
     }
   }
 
   function requestDeleteConversation(chat: ChatSummary) { setPendingDelete({ kind: "chat", chat }); }
-  function requestDeleteMessage(message: UIMessage) { setPendingDelete({ kind: "message", message }); }
+  function requestDeleteMessage(message: UIMessage) {
+    if (canChange(message)) setPendingDelete({ kind: "message", message, owner: session });
+  }
   function closeDeleteDialog() { if (!isDeleting) setPendingDelete(null); }
 
-  async function performDeleteMessage(messageId: string) {
-    if (!activeChatId) return;
-    const previous = messages;
-    await animateRemoval(messageId, () => setMessages((current) => current.filter((message) => message.id !== messageId)));
-    try {
-      await chatApi.deleteMessage(activeChatId, messageId);
+  async function performDeleteMessage(message: UIMessage) {
+    if (!activeChatId || !canChange(message)) return;
+    await animateRemoval(message.id, async () => {
+      if (!canChange(message)) return;
+      await chatApi.deleteMessage(activeChatId, message.id);
+      session.chat.messages = session.chat.messages.filter(item => item.id !== message.id);
       await options.loadChats();
-    } catch (deleteError) {
-      setMessages(previous);
-      throw deleteError;
-    }
+    });
   }
 
   async function confirmDelete() {
-    if (!pendingDelete) return;
+    if (!pendingDelete || isDeleting) return;
     setPageError(null);
     setIsDeleting(true);
     try {
       if (pendingDelete.kind === "chat") await options.performDeleteChat(pendingDelete.chat.id);
-      else await performDeleteMessage(pendingDelete.message.id);
+      else if (pendingDelete.owner === session) await performDeleteMessage(pendingDelete.message);
     } catch (deleteError) {
-      setPageError(deleteError instanceof Error ? deleteError.message : t("chatState.deleteFailed"));
+      if (activeSession.current === session) setPageError(deleteError instanceof Error ? deleteError.message : t("chatState.deleteFailed"));
     } finally {
       setIsDeleting(false);
       setPendingDelete(null);
     }
   }
 
-  const { onStop } = options;
   useEffect(() => {
     if (!pendingDelete) return;
     function onKeyDown(event: globalThis.KeyboardEvent) {
       if (event.key !== "Escape" || isDeleting) return;
-      if (pendingDelete) {
-        setPendingDelete(null);
-        return;
-      }
-      // Escape stops a running turn. The composer is left alone: someone
-      // pressing Escape to dismiss something should not silently abandon an
-      // answer they were watching.
-      if (isPending) onStop();
+      setPendingDelete(null);
     }
     window.addEventListener("keydown", onKeyDown);
     return () => window.removeEventListener("keydown", onKeyDown);
-  }, [pendingDelete, isDeleting, isPending, onStop]);
+  }, [pendingDelete, isDeleting]);
 
   return {
-    editingMessageId, editingMessageText, editingQueuedId, setEditingMessageText, startEditingMessage, cancelEditingMessage, saveEditedMessage, regenerateMessage,
+    editingMessageId, editingMessageText: editor?.initial ?? "", editingQueuedId, setEditingMessageText, startEditingMessage, cancelEditingMessage, saveEditedMessage, regenerateMessage,
     pendingDelete, isDeleting, requestDeleteConversation, requestDeleteMessage, closeDeleteDialog, confirmDelete,
   };
 }

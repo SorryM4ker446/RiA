@@ -1,4 +1,4 @@
-import { useEffect, useId, useMemo, useRef, useState, type ChangeEvent, type KeyboardEvent, type RefObject } from "react";
+import { useEffect, useId, useMemo, useRef, useState, type KeyboardEvent, type RefObject } from "react";
 import { localizeMessage, t } from "@/lib/locale";
 import { useOpenSettings } from "@/features/settings/settings-context";
 import { SETTINGS_PARAM, type SettingsSectionId } from "@/lib/settings/sections";
@@ -8,9 +8,11 @@ import { toolLabel } from "@/features/chat/use-tools";
 import type { ChatState } from "@/features/chat/use-chat-state";
 
 type Options = Pick<ChatState,
-  | "modelMode" | "input" | "setInput" | "tools" | "skills" | "assistants" | "choice" | "chooseTool" | "toggleSkill"
-  | "applyAssistant" | "canApplyAssistant" | "isPending" | "loadToolCatalog" | "removeLastChoice" | "handleTextareaKeyDown"
+  | "modelMode" | "setInput" | "tools" | "skills" | "assistants" | "choice" | "chooseTool" | "toggleSkill"
+  | "applyAssistant" | "canApplyAssistant" | "isPending" | "loadToolCatalog" | "removeLastChoice"
 > & {
+  input: string;
+  handleTextareaKeyDown: (event: KeyboardEvent<HTMLTextAreaElement>) => void;
   textareaRef: RefObject<HTMLTextAreaElement | null>;
   /** The tools the conversation's template allows, when it limits them. */
   allowedToolIds: string[] | undefined;
@@ -32,8 +34,10 @@ export function useSlashMenu(options: Options) {
   const listId = useId();
   const [caret, setCaret] = useState(0);
   const [dismissedAt, setDismissedAt] = useState<number | null>(null);
-  const slash = modelMode === "chat" ? slashQuery(input, caret) : null;
+  const slash = useMemo(() => modelMode === "chat" && input.includes("/") ? slashQuery(input, caret) : null, [modelMode, input, caret]);
+  const requested = !!slash && dismissedAt !== slash.start && !isPending;
   const allItems = useMemo<SlashItem[]>(() => {
+    if (!requested) return [];
     const items: SlashItem[] = [];
     for (const tool of tools) {
       const user = tool.surface.user;
@@ -66,18 +70,18 @@ export function useSlashMenu(options: Options) {
       });
     }
     return items;
-  }, [tools, skills, assistants, allowedToolIds, modelCanCallTools, choice.tool, choice.skills, activeTemplateId, chooseTool, toggleSkill, applyAssistant, canApplyAssistant, openSettings]);
+  }, [requested, tools, skills, assistants, allowedToolIds, modelCanCallTools, choice.tool, choice.skills, activeTemplateId, chooseTool, toggleSkill, applyAssistant, canApplyAssistant, openSettings]);
   const visibleItems = useMemo(() => {
-    if (!slash) return [];
+    if (!requested || !slash) return [];
     if (slash.query) return filterSlashItems(allItems, slash.query);
     // Before anything is typed, only what can be used now, led by what was used last.
     const usable = allItems.filter(item => !item.blocked);
     const recent = recentSlashItems().flatMap(key => usable.filter(item => item.key === key)).slice(0, 4);
     return [...recent.map(item => ({ ...item, group: "recent" as const })), ...usable.filter(item => !recent.includes(item))];
-  }, [allItems, slash]);
+  }, [requested, allItems, slash]);
   // Said where the missing tools would be, so a short or empty list explains itself.
   const notice = slash && !modelCanCallTools ? t("chat.slash.toolLessNotice") : undefined;
-  const open = Boolean(slash) && (visibleItems.length > 0 || Boolean(notice)) && dismissedAt !== slash?.start && !isPending;
+  const open = requested && (visibleItems.length > 0 || Boolean(notice));
   // The catalog may have changed in settings since this page loaded.
   const wasOpen = useRef(false);
   useEffect(() => { if (open && !wasOpen.current) void loadToolCatalog(); wasOpen.current = open; }, [open, loadToolCatalog]);
@@ -93,7 +97,7 @@ export function useSlashMenu(options: Options) {
     setCaret(slash.start);
     item.run();
     const box = textareaRef.current, at = slash.start;
-    requestAnimationFrame(() => { box?.focus(); box?.setSelectionRange(at, at); });
+    requestAnimationFrame(() => { if (box && textareaRef.current === box) { box.focus(); box.setSelectionRange(at, at); } });
   }
   function onKeyDown(event: KeyboardEvent<HTMLTextAreaElement>) {
     if (open && !event.nativeEvent.isComposing) {
@@ -122,10 +126,10 @@ export function useSlashMenu(options: Options) {
     }
     handleTextareaKeyDown(event);
   }
-  function onChange(event: ChangeEvent<HTMLTextAreaElement>) {
-    setInput(event.target.value); setCaret(event.target.selectionStart);
+  function onChange(box: HTMLTextAreaElement) {
+    setInput(box.value); setCaret(box.selectionStart);
     // A closed menu stays closed only for the word it was closed on.
-    if (slashQuery(event.target.value, event.target.selectionStart)?.start !== dismissedAt) setDismissedAt(null);
+    if (dismissedAt !== null && slashQuery(box.value, box.selectionStart)?.start !== dismissedAt) setDismissedAt(null);
   }
   return {
     listId, open, notice, items: visibleItems, activeIndex, setActiveIndex, query: slash?.query ?? "",

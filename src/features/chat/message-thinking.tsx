@@ -64,7 +64,7 @@ export function useDisclosureMotion() {
     const duration = tokenMs("--dur-slow");
     const began = performance.now();
     const step = (now: number) => {
-      const progress = duration ? Math.min(1, (now - began) / duration) : 1;
+      const progress = duration ? Math.max(0, Math.min(1, (now - began) / duration)) : 1;
       const eased = progress < 0.5 ? 2 * progress * progress : 1 - (-2 * progress + 2) ** 2 / 2;
       const height = Math.round(start + (end - start) * eased);
       if (height !== shown.current) { shown.current = height; node.style.setProperty("--fold-block", `${height}px`); }
@@ -95,19 +95,27 @@ export function MessageThinking({ thinking, live, reasoning, answering, toolName
   const disclosure = useRef<HTMLDetailsElement>(null);
   const body = useRef<HTMLDivElement>(null);
   const following = useRef(true);
-  const open = reasoning || (live && !answering);
+  const open = live && !answering;
+  const hidden = thinking.kind === "hidden";
   const elapsed = useElapsed(reasoning);
   const moveDisclosure = useDisclosureMotion();
-  const placed = useRef(false);
+  const placed = useRef<HTMLDetailsElement | null>(null);
+  useLayoutEffect(() => {
+    const node = disclosure.current;
+    if (!node) return;
+    // Preserve the live height through a fast finish, even if the reader
+    // opened this summary by hand. A later manual opening uses the full size.
+    if (live) node.dataset.compact = "";
+  }, [live, hidden]);
   useLayoutEffect(() => {
     const node = disclosure.current;
     if (!node) return;
     // A reply already in view opens where it stands; only a change after that moves.
     const targetOpen = node.dataset.folding ? node.dataset.folding === "opening" : node.open;
-    if (!placed.current) node.open = open;
+    if (placed.current !== node) node.open = open;
     else if (targetOpen !== open) moveDisclosure(node, open);
-    placed.current = true;
-  }, [open, moveDisclosure]);
+    placed.current = node;
+  }, [open, moveDisclosure, hidden]);
   // Keeps the newest reasoning in view, unless the reader scrolled back through it.
   useLayoutEffect(() => {
     const node = body.current;
@@ -115,7 +123,7 @@ export function MessageThinking({ thinking, live, reasoning, answering, toolName
   }, [thinking.text.length, live]);
 
   const taken = seconds(thinking.durationMs ?? elapsed);
-  if (thinking.kind === "hidden") return <p className="message-reasoning-static">
+  if (hidden) return <p className="message-reasoning-static">
     {taken ? tf("chat.thinking.hiddenDone", { seconds: taken }) : t("chat.thinking.hiddenDoneShort")}
     <span className="message-reasoning-note">{t("chat.thinking.hiddenNote")}</span>
   </p>;
@@ -126,7 +134,13 @@ export function MessageThinking({ thinking, live, reasoning, answering, toolName
       ? (taken ? tf("chat.thinking.summaryDone", { seconds: taken }) : t("chat.thinking.summary"))
       : (taken ? tf("chat.thinking.done", { seconds: taken }) : t("chat.messages.reasoningTitle"));
   return <details ref={disclosure} className="message-reasoning" data-live={live || undefined}>
-    <summary className="message-reasoning-summary" onClick={event => { event.preventDefault(); const node = disclosure.current!; moveDisclosure(node, node.dataset.folding ? node.dataset.folding === "closing" : !node.open); }}>
+    <summary className="message-reasoning-summary" onClick={event => {
+      event.preventDefault();
+      const node = disclosure.current!;
+      const opening = node.dataset.folding ? node.dataset.folding === "closing" : !node.open;
+      if (opening && !live) delete node.dataset.compact;
+      moveDisclosure(node, opening);
+    }}>
       <ChevronRight aria-hidden="true" className="reasoning-chevron" />
       <span className={reasoning ? "thinking-live" : undefined}>{title}</span>
     </summary>
