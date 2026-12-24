@@ -109,6 +109,7 @@ export async function startStandaloneServer(options: { modelFixture?: boolean; m
   }
   return {
     origin, root, cacheDirectory, providerCalls, close,
+    releaseProvider(gate: string) { server!.send("release:" + gate); },
     async restart(prepare?: () => void) { await stop(); prepare?.(); await start(); },
     readRows(sql: string, ...parameters: Array<string | number>) {
       const sqlite = new DatabaseSync(database, { readOnly: true });

@@ -1,3 +1,4 @@
+import { CONTINUE_INSTRUCTION } from "../../src/lib/models/continuation.ts";
 import { createHash } from "node:crypto";
 import { fetch as undiciFetch, MockAgent, setGlobalDispatcher } from "undici";
 import { registryFixtureEntries } from "./registry-fixture.ts";
@@ -22,9 +23,45 @@ setGlobalDispatcher(agent);
 // Node's bundled Undici need not share the installed package's global symbol.
 globalThis.fetch = async (input, options) => {
   const request = new Request(input, options);
+  const payload = ["GET", "HEAD"].includes(request.method) ? undefined : await request.text();
+  if (process.env.RIA_HTTP_FIXTURE === "1" && request.url.endsWith("/chat/completions")
+    && request.method === "POST" && payload?.includes("OFFLINE_STREAM_GATE_")) {
+    const body = JSON.parse(payload);
+    const last = body.messages?.findLast((message: { role: string }) => message.role === "user");
+    const gate = body.stream && /OFFLINE_STREAM_GATE_(\w+)/.exec(JSON.stringify(last))?.[1];
+    if (gate) {
+      process.send?.({ type: "provider-call", stream: true, messages: body.messages, toolCount: body.tools?.length ?? 0 });
+      const encoder = new TextEncoder();
+      const chunk = (content: string, finish: boolean) => encoder.encode("data: " + JSON.stringify({
+        model: body.model, id: gate, choices: [{ index: 0, delta: { role: "assistant", content }, finish_reason: finish ? "stop" : null }],
+      }) + "\n\n" + (finish ? "data: [DONE]\n\n" : ""));
+      let cleanup: () => void;
+      const stream = new ReadableStream({
+        start(controller) {
+          const abort = () => { cleanup(); controller.error(request.signal.reason); };
+          const release = (message: unknown) => {
+            if (message !== "release:" + gate) return;
+            cleanup();
+            controller.enqueue(chunk(gate + "End", true));
+            controller.close();
+          };
+          cleanup = () => {
+            process.off("message", release);
+            request.signal.removeEventListener("abort", abort);
+          };
+          process.on("message", release);
+          request.signal.addEventListener("abort", abort, { once: true });
+          if (request.signal.aborted) return abort();
+          controller.enqueue(chunk(gate + "Start ", false));
+        },
+        cancel() { cleanup(); },
+      });
+      return new Response(stream, { headers: { "content-type": "text/event-stream" } });
+    }
+  }
   const response = await undiciFetch(request.url, {
     method: request.method, headers: Object.fromEntries(request.headers), signal: request.signal,
-    ...(!["GET", "HEAD"].includes(request.method) ? { body: await request.text() } : {}),
+    body: payload,
     dispatcher: agent,
   });
   // Undici's ReadableStream type is distinct from the DOM one native Response
@@ -170,7 +207,9 @@ if (process.env.RIA_HTTP_FIXTURE === "1") {
       // The request's context block travels ahead of the user's own text.
       const requestContext = latestTexts.filter(text => text.startsWith("[Context for this request")).join("\n");
       const prompt = latestTexts.filter(text => !text.startsWith("[Context for this request")).join("\n");
-      let content = `离线回答：${prompt}`;
+      const outputLimited = prompt === "OFFLINE_OUTPUT_LIMIT"
+        || (prompt === CONTINUE_INSTRUCTION && JSON.stringify(body.messages).includes("OFFLINE_OUTPUT_LIMIT"));
+      let content = outputLimited && prompt === CONTINUE_INSTRUCTION ? "（续写片段）" : `离线回答：${prompt}`;
       const fileEditRequest = prompt === "请整理个人资料卡片：统一配色，新增资料卡组件和使用说明，并移除旧草稿。";
       const toolEditRequest = prompt === "用文件工具整理个人资料卡片，并通过终端移除旧草稿。";
       if (fileEditRequest || toolEditRequest) content = "已完成个人资料卡片的整理。\n\n- 统一了界面配色与间距。\n- 新增资料卡组件和使用说明。\n- 清理了不再使用的旧草稿。\n\n下方是本轮文件变更，点击文件即可继续检查。";
@@ -654,7 +693,7 @@ if (process.env.RIA_HTTP_FIXTURE === "1") {
         const chunks = [
           { ...base, choices: [{ index: 0, delta: { role: "assistant", content: content.slice(0, 5) }, finish_reason: null }] },
           { ...base, choices: [{ index: 0, delta: { content: content.slice(5) }, finish_reason: null }] },
-          { ...base, choices: [{ index: 0, delta: {}, finish_reason: "stop" }] },
+          { ...base, choices: [{ index: 0, delta: {}, finish_reason: outputLimited ? "length" : "stop" }] },
         ];
         return chunks.map((chunk) => `data: ${JSON.stringify(chunk)}\n\n`).join("") + "data: [DONE]\n\n";
       }
