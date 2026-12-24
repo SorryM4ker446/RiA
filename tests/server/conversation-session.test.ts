@@ -1100,7 +1100,9 @@ function heldService() {
   return { transport, turns };
 }
 
-test("a stop names the turn it was pressed for, and a late one leaves the next turn reading", async () => {
+test("a stop names the turn it was pressed for, and a late one leaves the next turn reading", async t => {
+  const { chatApi } = await import("@/features/chat/api-client");
+  const stop = t.mock.method(chatApi, "stopTurn", async () => true);
   const held = heldService();
   const session = new ConversationSession("bound-stop", held.transport, { history: "ready" });
   const question = userMessage("First");
@@ -1124,11 +1126,15 @@ test("a stop names the turn it was pressed for, and a late one leaves the next t
   const second = session.send(again, {});
   await settle();
   assert.notEqual(session.turnBinding().turnId, pressed.turnId);
-  assert.equal(session.stopReading(pressed), false, "the stop meant for the first turn");
+  assert.equal(await session.requestStop(pressed), false, "the stop meant for the first turn");
+  assert.equal(stop.mock.callCount(), 0);
   assert.equal(held.turns[1].aborted(), false);
-  assert.equal(session.stopReading(session.turnBinding()), true);
+  assert.equal(await session.requestStop(session.turnBinding()), true);
+  assert.deepEqual(stop.mock.calls.map(call => call.arguments), [["bound-stop", session.turnBinding()]]);
+  held.turns[1].push({ type: "abort" });
+  held.turns[1].end();
   await second;
-  assert.equal(held.turns[1].aborted(), true);
+  assert.equal(session.chat.status, "ready");
 });
 
 test("external turns completed during a direct operation reconcile once after its placeholder settles", async () => {

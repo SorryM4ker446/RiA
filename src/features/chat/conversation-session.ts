@@ -363,6 +363,7 @@ export class ConversationSession {
   private requestMessageId: string | null = null;
   private turnId: string | null = null;
   private readSequence = 0;
+  private opening?: Promise<boolean>;
 
   constructor(id: string, transport: ChatTransport<UIMessage>, options: { history?: HistoryState; readHistory?: HistorySource; isSaved?: typeof isSubmissionSaved } = {}) {
     this.id = id;
@@ -387,20 +388,25 @@ export class ConversationSession {
           reading(sent?.id ?? null, turnId);
           const headers = new Headers(request.headers);
           headers.set("x-ria-turn-id", turnId);
+          headers.set("x-ria-turn-chat-id", this.id);
           if (sent?.role === "user" && sent.id === this.submission?.id) {
             headers.set("x-ria-submission", `${this.id}.${sent.id}`);
           }
-          try { return await transport.sendMessages({ ...request, headers }); }
+          const sentRequest = transport.sendMessages({ ...request, headers });
+          const opening = this.opening = sentRequest.then(() => true, () => false);
+          try { return await sentRequest; }
           catch (error) {
             // Only an entry-point validation error establishes refusal without
             // an id. A stream error with the same code can come after a write.
             if (this.submission && sent?.id === this.submission.id && invalidRequest(error)) this.submission.refused = true;
             throw error;
+          } finally {
+            if (this.opening === opening) this.opening = undefined;
           }
         },
         reconnectToStream: request => { reading(null, null); return transport.reconnectToStream(request); },
       },
-      sendAutomaticallyWhen: lastAssistantMessageIsCompleteWithApprovalResponses,
+      sendAutomaticallyWhen: options => !this.state.recoveringApprovalId && lastAssistantMessageIsCompleteWithApprovalResponses(options),
       onData: part => {
         if (part.type === "data-submission-saved" && this.submission && part.data === this.submission.id) this.submission.confirm();
         if (part.type === "data-turn-identity" && typeof part.data === "string") this.turnId = part.data;
@@ -415,9 +421,11 @@ export class ConversationSession {
           && last && (last.id === this.submission.id || emptyAssistant(last))))) this.submission.needsCatchUp = true;
         this.noteNotice({ state: "running" });
         this.set({ organizing: false });
-        // A refused continuation never started. Restore the pending decision
-        // after the SDK settles, without replacing the snapshot being read.
-        if (isError && isApprovalRetained(this.chat.error?.message)) {
+        // A stop can arrive while the optimistic approval response is still
+        // the last step. Read back the saved decision before allowing any
+        // automatic continuation, or the SDK would submit the decision again.
+        if ((isError && isApprovalRetained(this.chat.error?.message)) ||
+          (finishReason === undefined && lastAssistantMessageIsCompleteWithApprovalResponses({ messages }))) {
           this.set({ recoveringApprovalId: last?.id });
           void this.loadHistory({ quiet: true });
           return;
@@ -427,8 +435,9 @@ export class ConversationSession {
           // A server stop can close the reader without a finish chunk. Keep
           // that distinct from a successful finish even when text was written.
           if (last.parts.some(part => part.type.startsWith("tool-") || part.type === "dynamic-tool")) {
-            const interrupted = isAbort || isError || isDisconnect || !completedChatFinish(finishReason);
-            const metadata = last.metadata as { interrupted?: boolean } | undefined;
+            const metadata = last.metadata as { interrupted?: boolean; completion?: { delivery: string } } | undefined;
+            const interrupted = isAbort || isError || isDisconnect || (metadata?.completion
+              ? ["incomplete", "stopped"].includes(metadata.completion.delivery) : !completedChatFinish(finishReason));
             if (Boolean(metadata?.interrupted) !== interrupted) {
               this.chat.messages = [...messages.slice(0, -1), { ...last, metadata: { ...metadata, interrupted } }];
             }
@@ -1386,14 +1395,15 @@ export class ConversationSession {
     return { turnId: this.turnId, messageId: this.requestMessageId, readSequence: this.readSequence };
   }
 
-  /**
-   * Stops reading here the turn a stop was meant for, when the service had none to stop: only while
-   * this window still reads that same request, so a late stop never ends the next one.
-   */
-  stopReading(binding: { readSequence: number }) {
-    if (!isAnswering(this.chat) || this.readSequence !== binding.readSequence) return false;
-    void this.chat.stop();
-    return true;
+  /** DELETE may reach the server before POST. In that case the response
+   * headers establish a reservation for this exact request. Never detach the
+   * reader as a substitute for the service acknowledging cancellation. */
+  async requestStop(binding: ReturnType<ConversationSession["turnBinding"]>) {
+    if (!binding.turnId || this.readSequence !== binding.readSequence) return false;
+    const opening = this.opening;
+    if (await chatApi.stopTurn(this.id, binding)) return true;
+    if (!opening || !await opening || this.readSequence !== binding.readSequence || !isAnswering(this.chat)) return false;
+    return chatApi.stopTurn(this.id, binding);
   }
 
   /** A turn someone else started here, heard while this window was not reading one: it is new, so it can be followed. */

@@ -294,8 +294,8 @@ export function useChatState() {
   /**
    * Stops the answer. The service holds the turn, so it is the service that is
    * asked: it stops the model, saves what was written and ends the stream, which
-   * this page reads to its end like any other. Only when it holds nothing (the
-   * request had not reached it, or it already ended) does the page stop alone.
+   * this page reads to its end like any other. A failed stop keeps the
+   * reader attached so progress remains visible and the user can try again.
    * Stopping abandons the request, not the question: the message is in the
    * conversation, and what is in the message box stays where it is.
    *
@@ -310,11 +310,12 @@ export function useChatState() {
     const target = sessionRef.current;
     if (chatId && (chatIsAnswering(target.chat) || target.getSnapshot().regenerating)) {
       const binding = target.turnBinding();
-      const stopHere = () => { target.stopReading(binding); };
-      if (binding.turnId) void chatApi.stopTurn(chatId, binding).then(stopped => { if (!stopped) stopHere(); }).catch(stopHere);
-      else stopHere();
+      void target.requestStop(binding).catch(() => false).then(stopped => {
+        if (!stopped && sessionRef.current === target && target.turnBinding().readSequence === binding.readSequence
+          && chatIsAnswering(target.chat)) toast(t("runs.error.stop"));
+      });
     }
-  }, [canStop, session]);
+  }, [canStop, session, toast]);
 
   // --- sending ----------------------------------------------------------------------------------
 

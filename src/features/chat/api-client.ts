@@ -80,7 +80,7 @@ export const chatApi = {
     if (binding.runId) query.set("runId", binding.runId);
     if (binding.messageId) query.set("messageId", binding.messageId);
     const url = `/api/chat/${encodeURIComponent(id)}/stream${query.size ? `?${query}` : ""}`;
-    return (await requestJson<Data<{ stopped: boolean }>>(url, t("chatState.requestFailed"), { method: "DELETE" })).data.stopped;
+    return (await requestJson<Data<{ stopped: boolean }>>(url, t("chatState.requestFailed"), { method: "DELETE" })).data.stopped === true;
   },
   setApprovalRule: (id: string, approvalRule: ApprovalRule) => requestJson<Data<ChatSummary>>(conversationPath(id), t("approval.saveFailed"), jsonBody("PATCH", { approvalRule })),
   deleteConversation: (id: string) => requestJson<unknown>(conversationPath(id), t("chatApi.deleteConversationFailed"), { method: "DELETE" }),

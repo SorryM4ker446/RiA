@@ -20,7 +20,7 @@ import { NextRequest } from "next/server";
 async function POSTHandler(req: NextRequest) {
   let finishParsing = trackIncomingSubmission(req.headers.get("x-ria-submission"));
   const requestTurnId = req.headers.get("x-ria-turn-id");
-  let finishTurnParsing = trackIncomingTurn(requestTurnId);
+  let finishTurnParsing = trackIncomingTurn(requestTurnId, req.headers.get("x-ria-turn-chat-id"));
   try {
     await requireLocalWorkspace(req);
     enforceRateLimit("chat");
@@ -44,7 +44,9 @@ async function POSTHandler(req: NextRequest) {
     const response = holdTurn(chatId, async signal => {
       const receipt = await replay();
       if (receipt) return receipt;
+      signal.throwIfAborted();
       const input = await resolveChatRequest(submission);
+      signal.throwIfAborted();
       modelRef = input.modelRef;
       return answerChatRequest(input, signal);
     }, {
