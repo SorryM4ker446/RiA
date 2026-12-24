@@ -83,10 +83,11 @@ function useTurnChoices() {
  * each run works with: its model and folder, what happens to a missed time and
  * the time zone the schedule is read in.
  */
-export function TaskEditor({ task, template = "custom", onSave, onCancel, onChanged }: {
+export function TaskEditor({ task, template = "custom", saving, onSave, onCancel, onChanged }: {
   task: TaskView | null;
   /** The template a new task starts from. */
   template?: TaskTemplateId;
+  saving: boolean;
   onSave: (draft: TaskDraft) => Promise<void>;
   onCancel: () => void;
   /** Told whether the form differs from how it opened, for whoever closes it to ask before discarding that. */
@@ -118,7 +119,7 @@ export function TaskEditor({ task, template = "custom", onSave, onCancel, onChan
   const [notify, setNotify] = useState<TaskNotify>(task?.notify ?? "all");
   const [effort, setEffort] = useState<string>(task?.reasoningEffort ?? APP_EFFORT);
   const [advanced, setAdvanced] = useState(false);
-  const [saving, setSaving] = useState(false);
+  const submitting = useRef(false);
   const [error, setError] = useState<string | null>(null);
   const choices = useTurnChoices();
   const changed = useFormChanged([templateId, kind, title, prompt, timeZone, repeat, time, minute, dayOfWeek, dayOfMonth, cron, runAt, catchUp, model, folder, approvalRule, usesMemory, notify, effort]);
@@ -150,6 +151,7 @@ export function TaskEditor({ task, template = "custom", onSave, onCancel, onChan
   };
 
   async function submit() {
+    if (saving || submitting.current) return;
     const chosen = preset();
     const zoneProblem = !isTimeZone(timeZone.trim());
     const problem = !title.trim() ? t("tasks.error.title")
@@ -161,7 +163,7 @@ export function TaskEditor({ task, template = "custom", onSave, onCancel, onChan
     // A problem in a folded field opens it, so the message points at something on screen.
     if (zoneProblem) setAdvanced(true);
     if (problem) { setError(problem); return; }
-    setSaving(true);
+    submitting.current = true;
     setError(null);
     try {
       // The template a new task comes from, or the one an existing task keeps.
@@ -183,7 +185,7 @@ export function TaskEditor({ task, template = "custom", onSave, onCancel, onChan
     } catch (cause) {
       setError(cause instanceof Error ? cause.message : t("tasks.saveFailed"));
     } finally {
-      setSaving(false);
+      submitting.current = false;
     }
   }
 
@@ -209,7 +211,8 @@ export function TaskEditor({ task, template = "custom", onSave, onCancel, onChan
   const missingModel = model !== DEFAULT_MODEL && choices.models.length > 0 && !choices.models.some(item => modelRefKey(item) === model);
   const missingFolder = folder !== NO_FOLDER && !choices.grants.some(grant => grant.id === folder);
   return (
-    <form className="dialog-form" onSubmit={event => { event.preventDefault(); void submit(); }}>
+    <form className="dialog-form" aria-busy={saving} onSubmit={event => { event.preventDefault(); void submit(); }}>
+      <fieldset className="contents" disabled={saving}>
       <DialogBody>
       <div className="flex flex-col gap-2">
         <label className="sr-only" htmlFor={field("title")}>{t("tasks.field.title")}</label>
@@ -226,20 +229,20 @@ export function TaskEditor({ task, template = "custom", onSave, onCancel, onChan
             exists: its conversation and history belong to that kind. */}
         {!task ? (
           <Row label={t("tasks.field.template")} htmlFor={field("template")}>
-            <SelectField id={field("template")} variant="ghost" size="sm" value={templateId} onValueChange={value => chooseTemplate(value as TaskTemplateId)}>
+            <SelectField disabled={saving} id={field("template")} variant="ghost" size="sm" value={templateId} onValueChange={value => chooseTemplate(value as TaskTemplateId)}>
               {TASK_TEMPLATES.map(value => <SelectOption key={value} value={value}>{t(`tasks.template.${value}`)}</SelectOption>)}
             </SelectField>
           </Row>
         ) : null}
         <Row label={t("tasks.field.repeat")} htmlFor={field("repeat")}>
-          <SelectField id={field("repeat")} variant="ghost" size="sm" value={repeat} onValueChange={value => setRepeat(value as Repeat)}>
+          <SelectField disabled={saving} id={field("repeat")} variant="ghost" size="sm" value={repeat} onValueChange={value => setRepeat(value as Repeat)}>
             {REPEATS.map(value => <SelectOption key={value} value={value}>{t(`tasks.repeat.${value}`)}</SelectOption>)}
           </SelectField>
         </Row>
         {repeat === "once" ? (
           <Row label={t("tasks.field.runAt")}>
             <span className="text-xs text-muted-foreground">{zoneLabel(timeZone)}</span>
-            <TaskDateTimeButton label={t("tasks.field.runAt")} value={runAt} onChange={setRunAt} />
+            <TaskDateTimeButton disabled={saving} label={t("tasks.field.runAt")} value={runAt} onChange={setRunAt} />
           </Row>
         ) : null}
         {repeat === "hourly" ? (
@@ -249,7 +252,7 @@ export function TaskEditor({ task, template = "custom", onSave, onCancel, onChan
         ) : null}
         {repeat === "weekly" ? (
           <Row label={t("tasks.field.dayOfWeek")} htmlFor={field("weekday")}>
-            <SelectField id={field("weekday")} variant="ghost" size="sm" value={dayOfWeek} onValueChange={value => setDayOfWeek(Number(value))}>
+            <SelectField disabled={saving} id={field("weekday")} variant="ghost" size="sm" value={dayOfWeek} onValueChange={value => setDayOfWeek(Number(value))}>
               {WEEKDAYS.map(day => <SelectOption key={day} value={String(day)}>{weekdayName(day)}</SelectOption>)}
             </SelectField>
           </Row>
@@ -286,42 +289,42 @@ export function TaskEditor({ task, template = "custom", onSave, onCancel, onChan
             <div className="form-rows">
               {kind === "prompt" ? <>
                 <Row label={t("tasks.field.model")} htmlFor={field("model")}>
-                  <SelectField id={field("model")} variant="ghost" size="sm" fluid className="max-w-60" value={model} onValueChange={setModel}>
+                  <SelectField disabled={saving} id={field("model")} variant="ghost" size="sm" fluid className="max-w-60" value={model} onValueChange={setModel}>
                     <SelectOption value={DEFAULT_MODEL}>{defaultModelName ? `${t("tasks.model.default")} · ${defaultModelName}` : t("tasks.model.default")}</SelectOption>
                     {missingModel && task?.model ? <SelectOption value={model}>{tf("tasks.model.unavailable", { modelId: task.model.modelId })}</SelectOption> : null}
                     {choices.models.map(item => <SelectOption key={modelRefKey(item)} value={modelRefKey(item)}>{item.name}</SelectOption>)}
                   </SelectField>
                 </Row>
                 <Row label={t("tasks.field.folder")} htmlFor={field("folder")}>
-                  <SelectField id={field("folder")} variant="ghost" size="sm" fluid className="max-w-60" value={folder} onValueChange={setFolder}>
+                  <SelectField disabled={saving} id={field("folder")} variant="ghost" size="sm" fluid className="max-w-60" value={folder} onValueChange={setFolder}>
                     <SelectOption value={NO_FOLDER}>{t("tasks.folder.none")}</SelectOption>
                     {missingFolder ? <SelectOption value={folder}>{t("tasks.folder.revoked")}</SelectOption> : null}
                     {choices.grants.map(grant => <SelectOption key={grant.id} value={grant.id} title={grant.realPath}>{grant.label}</SelectOption>)}
                   </SelectField>
                 </Row>
                 <Row label={t("tasks.field.approval")} htmlFor={field("approval")}>
-                  <SelectField id={field("approval")} variant="ghost" size="sm" value={approvalRule} onValueChange={value => setApprovalRule(value as ApprovalRule)}>
+                  <SelectField disabled={saving} id={field("approval")} variant="ghost" size="sm" value={approvalRule} onValueChange={value => setApprovalRule(value as ApprovalRule)}>
                     {APPROVAL_RULES.map(rule => <SelectOption key={rule} value={rule}>{t(`approval.rule.${rule}`)}</SelectOption>)}
                   </SelectField>
                 </Row>
                 <Row label={t("tasks.field.memory")} htmlFor={field("memory")}>
-                  <Checkbox id={field("memory")} checked={usesMemory} onCheckedChange={value => setUsesMemory(value === true)} />
+                  <Checkbox disabled={saving} id={field("memory")} checked={usesMemory} onCheckedChange={value => setUsesMemory(value === true)} />
                 </Row>
                 <Row label={t("tasks.field.effort")} htmlFor={field("effort")}>
-                  <SelectField id={field("effort")} variant="ghost" size="sm" value={effort} onValueChange={setEffort}>
+                  <SelectField disabled={saving} id={field("effort")} variant="ghost" size="sm" value={effort} onValueChange={setEffort}>
                     <SelectOption value={APP_EFFORT}>{t("tasks.effort.default")}</SelectOption>
                     {TASK_EFFORTS.map(value => <SelectOption key={value} value={value}>{t(`tasks.effort.${value}`)}</SelectOption>)}
                   </SelectField>
                 </Row>
                 <Row label={t("tasks.field.notify")} htmlFor={field("notify")}>
-                  <SelectField id={field("notify")} variant="ghost" size="sm" value={notify} onValueChange={value => setNotify(value as TaskNotify)}>
+                  <SelectField disabled={saving} id={field("notify")} variant="ghost" size="sm" value={notify} onValueChange={value => setNotify(value as TaskNotify)}>
                     {TASK_NOTIFY.map(value => <SelectOption key={value} value={value}>{t(`tasks.notifyLevel.${value}`)}</SelectOption>)}
                   </SelectField>
                 </Row>
               </> : null}
               {repeat !== "manual" ? <>
                 <Row label={t("tasks.field.missed")} htmlFor={field("missed")}>
-                  <SelectField id={field("missed")} variant="ghost" size="sm" value={catchUp ? "catchUp" : "skip"} onValueChange={value => setCatchUp(value === "catchUp")}>
+                  <SelectField disabled={saving} id={field("missed")} variant="ghost" size="sm" value={catchUp ? "catchUp" : "skip"} onValueChange={value => setCatchUp(value === "catchUp")}>
                     <SelectOption value="catchUp">{t("tasks.missed.catchUp")}</SelectOption>
                     <SelectOption value="skip">{t("tasks.missed.skip")}</SelectOption>
                   </SelectField>
@@ -339,6 +342,7 @@ export function TaskEditor({ task, template = "custom", onSave, onCancel, onChan
       </div>
 
       </DialogBody>
+      </fieldset>
       {/* Outside what scrolls, so a refusal is read wherever the form was scrolled to. */}
       <Reveal className="-mt-4">{error ? <Alert variant="destructive" className="mt-4"><AlertDescription>{localizeMessage(error)}</AlertDescription></Alert> : null}</Reveal>
       <DialogFooter>

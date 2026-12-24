@@ -1,9 +1,10 @@
 "use client";
 
 import Link from "next/link";
-import { useCallback, useEffect, useRef, useState } from "react";
+import { useCallback, useEffect, useLayoutEffect, useRef, useState } from "react";
 import { Archive, BellRing, Info, MessageSquareText, MoreHorizontal, Pause, PencilLine, Play, Plus, Sparkles, Square, Trash2 } from "lucide-react";
 import { PageHeader } from "@/components/layout/page-header";
+import { AlertDialog, AlertDialogAction, AlertDialogCancel, AlertDialogContent, AlertDialogDescription, AlertDialogFooter, AlertDialogHeader, AlertDialogTitle } from "@/components/ui/alert-dialog";
 import { Button } from "@/components/ui/button";
 import { useConfirm } from "@/components/ui/confirm-dialog";
 import { useConfirmDiscard } from "@/components/ui/discard-guard";
@@ -31,6 +32,7 @@ const TONES: Record<TaskState, "neutral" | "success" | "warning" | "danger"> = {
 
 /** Changes said together (a run's claim, its conversation, its end) are read once. */
 const CHANGE_COALESCE_MS = 120;
+type Editor = { task: TaskView | null; enable?: boolean; template?: TaskTemplateId };
 
 export default function TasksPage() {
   useLocale();
@@ -40,7 +42,6 @@ export default function TasksPage() {
   const mayDiscard = useConfirmDiscard();
   const formChanged = useRef(false);
   const noteFormChanged = useCallback((changed: boolean) => { formChanged.current = changed; }, []);
-  async function closeEditor() { if (await mayDiscard(formChanged.current)) setEditing(null); }
   const [tasks, setTasks] = useState<TaskView[]>([]);
   const [runs, setRuns] = useState<ScheduledRunView[]>([]);
   const [automatic, setAutomatic] = useState(true);
@@ -50,7 +51,19 @@ export default function TasksPage() {
   const [error, setError] = useState<string | null>(null);
   const [loadError, setLoadError] = useState<string | null>(null);
   // The task in the editor: null for a new one. `enable` switches it on with the save.
-  const [editing, setEditing] = useState<{ task: TaskView | null; enable?: boolean; template?: TaskTemplateId } | null>(null);
+  const [editing, setEditing] = useState<Editor | null>(null);
+  const currentEditor = useRef(editing);
+  useLayoutEffect(() => { currentEditor.current = editing; return () => { currentEditor.current = null; }; }, [editing]);
+  // A write can outlive its dialog. Keep that target unavailable while
+  // allowing another task to open with its own draft and save.
+  const [pending, setPending] = useState<Editor[]>([]);
+  const busy = (task: TaskView | null) => pending.some(editor => editor.task?.id === task?.id);
+  const [closing, setClosing] = useState<Editor | null>(null);
+  async function closeEditor() {
+    if (!editing) return;
+    if (pending.includes(editing)) { setClosing(editing); return; }
+    if (await mayDiscard(formChanged.current) && currentEditor.current === editing) setEditing(null);
+  }
   // What the dialog shows stays while it closes: taking the form out at once left the dialog to
   // shrink to its title and fade as a small box of its own.
   const [shown, setShown] = useState(editing);
@@ -83,7 +96,11 @@ export default function TasksPage() {
   const { onChanged } = useConversationStore();
   useEffect(() => {
     let timer = 0;
-    const off = onChanged(() => { window.clearTimeout(timer); timer = window.setTimeout(() => void load(), CHANGE_COALESCE_MS); });
+    const off = onChanged(source => {
+      if (source === "notices") return;
+      window.clearTimeout(timer);
+      timer = window.setTimeout(() => void load(), CHANGE_COALESCE_MS);
+    });
     return () => { off(); window.clearTimeout(timer); };
   }, [onChanged, load]);
 
@@ -100,16 +117,26 @@ export default function TasksPage() {
   }
 
   async function save(draft: TaskDraft) {
-    const target = editing?.task;
-    if (target) {
-      const { kind: _kind, ...patch } = draft;
-      await taskApi.update(target.id, { ...patch, ...(editing?.enable ? { enabled: true } : {}) });
-    } else {
-      await taskApi.create({ ...draft, enabled: true });
+    if (!editing || busy(editing.task)) return;
+    const target = editing.task;
+    setPending(list => [...list, editing]);
+    try {
+      if (target) {
+        const { kind: _kind, ...patch } = draft;
+        await taskApi.update(target.id, { ...patch, ...(editing.enable ? { enabled: true } : {}) });
+      } else {
+        await taskApi.create({ ...draft, enabled: true });
+      }
+      setEditing(current => current === editing ? null : current);
+      toast(target ? t("tasks.toast.saved") : t("tasks.toast.created"));
+      await load();
+    } catch (cause) {
+      if (currentEditor.current === editing) throw cause;
+      toast({ title: t("tasks.saveFailed"), description: cause instanceof Error ? cause.message : undefined, tone: "error" });
+    } finally {
+      setClosing(current => current === editing ? null : current);
+      setPending(list => list.filter(item => item !== editing));
     }
-    setEditing(null);
-    toast(target ? t("tasks.toast.saved") : t("tasks.toast.created"));
-    await load();
   }
 
   async function remove(task: TaskView) {
@@ -136,7 +163,7 @@ export default function TasksPage() {
       <PageHeader
         title={t("tasks.title")}
         description={t("tasks.description")}
-        actions={<Button size="sm" onClick={() => setEditing({ task: null })}><Plus data-icon="inline-start" aria-hidden="true" />{t("tasks.create")}</Button>}
+        actions={<Button size="sm" disabled={busy(null)} onClick={() => setEditing({ task: null })}><Plus data-icon="inline-start" aria-hidden="true" />{t("tasks.create")}</Button>}
       />
       {!automatic ? (
         <div role="note" className="page-notice -mt-2" data-tone="warning">
@@ -154,7 +181,7 @@ export default function TasksPage() {
             {/* Starting points, not tasks: each opens the form filled in, and nothing runs until it is saved. */}
             <div className="flex flex-wrap items-center gap-2" role="group" aria-label={t("tasks.templates.label")}>
               {TASK_TEMPLATES.filter(id => id !== "custom").map(id => (
-                <Button key={id} size="sm" variant="outline" onClick={() => setEditing({ task: null, template: id })}>{t(`tasks.template.${id}`)}</Button>
+                <Button key={id} size="sm" variant="outline" disabled={busy(null)} onClick={() => setEditing({ task: null, template: id })}>{t(`tasks.template.${id}`)}</Button>
               ))}
             </div>
           </div>
@@ -173,7 +200,7 @@ export default function TasksPage() {
                     <h2 className="text-sm font-medium">
                       {task.chatId
                         ? <Link className="item-row-open break-words" href={conversationHref(task.chatId)}>{taskTitle(task)}</Link>
-                        : <button type="button" className="item-row-open break-words text-left" onClick={() => setEditing({ task })}>{taskTitle(task)}</button>}
+                        : <button type="button" className="item-row-open break-words text-left" disabled={busy(task)} onClick={() => setEditing({ task })}>{taskTitle(task)}</button>}
                     </h2>
                     <p className="line-clamp-1 break-words text-xs text-muted-foreground">
                       {describeSchedule(task)}
@@ -184,7 +211,7 @@ export default function TasksPage() {
                   <Status tone={TONES[state]}>{t(`tasks.state.${state}`)}</Status>
                   <DropdownMenu modal={false}>
                     <DropdownMenuTrigger asChild>
-                      <Button size="icon-sm" variant="ghost" className="item-row-action" aria-label={tf("ui.assistants.moreActionsFor", { v0: taskTitle(task) })}><MoreHorizontal aria-hidden="true" /></Button>
+                      <Button size="icon-sm" variant="ghost" disabled={busy(task)} className="item-row-action" aria-label={tf("ui.assistants.moreActionsFor", { v0: taskTitle(task) })}><MoreHorizontal aria-hidden="true" /></Button>
                     </DropdownMenuTrigger>
                     <DropdownMenuContent align="end">
                       <DropdownMenuGroup>
@@ -222,9 +249,21 @@ export default function TasksPage() {
         <DialogContent>
           <DialogHeader title={shown?.task ? t("tasks.editTitle") : t("tasks.create")} description={t("tasks.editorDescription")} />
           {/* Keyed by the opening, so each one starts from the values of what it edits, a second opening of the same task included. */}
-          {shown ? <TaskEditor key={opening} task={shown.task} template={shown.template} onSave={save} onCancel={() => void closeEditor()} onChanged={noteFormChanged} /> : null}
+          {shown ? <TaskEditor key={opening} task={shown.task} template={shown.template} saving={pending.includes(shown)} onSave={save} onCancel={() => void closeEditor()} onChanged={noteFormChanged} /> : null}
         </DialogContent>
       </Dialog>
+      <AlertDialog open={!!closing && closing === editing} onOpenChange={open => { if (!open) setClosing(null); }}>
+        <AlertDialogContent>
+          <AlertDialogHeader>
+            <AlertDialogTitle>{t("tasks.confirm.closeSavingTitle")}</AlertDialogTitle>
+            <AlertDialogDescription>{t("tasks.confirm.closeSavingDescription")}</AlertDialogDescription>
+          </AlertDialogHeader>
+          <AlertDialogFooter>
+            <AlertDialogCancel>{t("ui.confirm.cancel")}</AlertDialogCancel>
+            <AlertDialogAction onClick={() => setEditing(current => current === closing ? null : current)}>{t("window.close")}</AlertDialogAction>
+          </AlertDialogFooter>
+        </AlertDialogContent>
+      </AlertDialog>
     </main>
   );
 }

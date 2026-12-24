@@ -640,6 +640,8 @@ export const pageMessages = {
   "tasks.toast.started": "任务开始运行",
   "tasks.toast.stopping": "正在停止任务",
   "tasks.confirm.deleteTitle": "删除这个任务？",
+  "tasks.confirm.closeSavingTitle": "保存仍在进行，关闭编辑器？",
+  "tasks.confirm.closeSavingDescription": "关闭不会取消本次保存。若保存失败，当前输入将丢失。",
   "tasks.confirm.deleteDescription": "任务不会再运行。它的对话会保留。",
   "tasks.history.title": "执行记录",
   "tasks.history.empty": "还没有执行记录。",

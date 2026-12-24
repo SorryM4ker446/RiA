@@ -3067,6 +3067,8 @@ export const enUS = {
   "tasks.toast.started": "Task started",
   "tasks.toast.stopping": "Stopping the task",
   "tasks.confirm.deleteTitle": "Delete this task?",
+  "tasks.confirm.closeSavingTitle": "Close the editor while saving?",
+  "tasks.confirm.closeSavingDescription": "Closing won’t cancel this save. If it fails, your edits will be lost.",
   "tasks.confirm.deleteDescription": "The task will not run again. Its conversation is kept.",
   "tasks.history.title": "Run history",
   "tasks.history.empty": "No runs yet.",
