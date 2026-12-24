@@ -309,6 +309,36 @@ test("after compacting history, project instructions and required input must sti
   assert.equal(manager.report.estimatedInputTokens, 0, "no oversized request was prepared");
 });
 
+test("saved user excerpts follow the committed boundary and yield to the pending approval in a smaller window", async () => {
+  const history: { messageId: string; text: string }[] = [];
+  const manager = createStepContext({ budget: contextBudget({ contextLength: 32_000 }), system: "system",
+    userHistory: () => history, summarize: async () => "Earlier discussion",
+    onFold: async fold => {
+      assert.equal(fold.coveredTurns, 1);
+      await Promise.resolve();
+      history.push({ messageId: "original", text: "Keep the initial document intact." });
+    },
+  });
+  const messages: ModelMessage[] = [
+    { role: "user", content: "Original request and app references" }, { role: "assistant", content: "Understood." }, user,
+  ];
+  const folded = await manager.prepare(messages, { force: true });
+  assert.match(folded.messages[0].content as string, /original.*Keep the initial document intact/);
+  assert.doesNotMatch(JSON.stringify(folded.messages), /app references/);
+  const budget = contextBudget({ contextLength: 10_000 });
+  manager.retarget(budget);
+  const approval: ModelMessage = { role: "assistant", content: [
+    { type: "tool-call", toolName: "editProjectFile", toolCallId: "pending", input: { content: "0".repeat(budget.triggerTokens) } },
+    { type: "tool-approval-request", toolCallId: "pending", approvalId: "decision" },
+  ] };
+  const prepared = await manager.prepare([...messages, approval]);
+  assert.deepEqual(prepared.messages.slice(1), [user, approval]);
+  assert.doesNotMatch(JSON.stringify(prepared.messages), /Keep the initial document/);
+  assert.equal(manager.report.compactions, 1);
+  assert.ok(manager.report.estimatedInputTokens <= budget.inputTokens);
+  assert.equal(history.length, 1);
+});
+
 test("older tool results are shortened to excerpts before any model call, keeping each call and result paired", async () => {
   const messages = [user, ...block("one"), ...block("two"), ...block("three")], original = structuredClone(messages);
   let summaries = 0;
@@ -334,7 +364,7 @@ test("older tool results are shortened to excerpts before any model call, keepin
 test("a fold done before an approval pause is picked up again on resume, with no second model call", async () => {
   const messages = [user, ...bulkyBlock("one"), ...bulkyBlock("two")];
   const saved: { state: string; calls: string[] }[] = [];
-  const paused = createStepContext({ budget: contextBudget({ contextLength: 10_000 }), system: "system", summarize: async () => "[Task state v1]\nchecked one", onFold: next => saved.push(next) });
+  const paused = createStepContext({ budget: contextBudget({ contextLength: 10_000 }), system: "system", summarize: async () => "[Task state v1]\nchecked one", onFold: next => { saved.push(next); } });
   await paused.prepare(messages);
   assert.equal(saved.length, 1);
   assert.ok(saved[0].calls.includes("one"));
@@ -640,4 +670,100 @@ test("a provider count far below the estimate keeps a positive ratio, so the tur
   manager.observeUsage(0);
   assert.equal(manager.report.observedRatio, undefined, "a count of zero compares nothing");
   assert.ok(contextReportSchema.safeParse(manager.report).success);
+});
+
+test("a shortened report search keeps whole matches and pending counts ahead of routine metadata", async () => {
+  const { historicalToolText } = await import("@/lib/chat/tool-history");
+  const matches = [0, 1000, 2000].map(start => ({ start, matchStart: start + 3, text: "   Line " + start + ": " + "\n".repeat(325) }));
+  const output = { id: "sa_review", previousId: null, title: "Review", status: "done", background: true,
+    seconds: 9, currentStep: null, toolCalls: 3, matches, more: false, notRunCount: 2, error: null };
+  const part = { type: "dynamic-tool", toolName: "checkSubagents", state: "output-available", toolCallId: "search",
+    input: { id: output.id, search: "Line" }, output } as const;
+  const text = historicalToolText(part, 1600);
+  assert.ok(text.length <= 1600);
+  const kept = JSON.parse(text.split("\n").at(-1)!);
+  assert.equal(kept.id, output.id);
+  assert.equal(kept.notRunCount, 2);
+  assert.equal(kept.search, "Line");
+  assert.equal(kept.more, true);
+  assert.ok(kept.matches.length > 0 && kept.matches.length < matches.length);
+  assert.deepEqual(kept.matches, matches.slice(0, kept.matches.length));
+  assert.equal(kept.nextSearchOffset, matches[kept.matches.length].matchStart);
+  assert.equal(matches.length, 3);
+  const partial = { ...part, output: { ...output, more: true, nextSearchOffset: 3003 } };
+  const shortened = JSON.parse(historicalToolText(partial, 1600).split("\n").at(-1)!);
+  assert.equal(shortened.search, "Line");
+  assert.equal(shortened.nextSearchOffset, matches[shortened.matches.length].matchStart);
+  const whole = JSON.parse(historicalToolText(partial, 4000).split("\n").at(-1)!);
+  assert.equal(whole.nextSearchOffset, 3003);
+  const legacy = { ...part, output: { ...output, matches: matches.map(({ start, text }) => ({ start, text })) } };
+  assert.equal(JSON.parse(historicalToolText(legacy, 1600).split("\n").at(-1)!).nextSearchOffset, undefined);
+  const miss = historicalToolText({ ...part, output: { ...output, matches: [] } }, 1600);
+  assert.equal(JSON.parse(miss.split("\n").at(-1)!).more, false);
+});
+
+test("a shortened sub-agent page advances only past the fragment the model can still see", async () => {
+  const { reportPage } = await import("@/lib/agents/report-context");
+  const source = { id: "sa_report", title: "Report", status: "done" as const, report: "Review evidence. ".repeat(1000), notRun: [], error: null };
+  const page = reportPage(source);
+  assert.ok(page && "fragment" in page && page.fragment);
+  const context = createStepContext({ budget: contextBudget({ contextLength: 10_000 }), system: "X".repeat(9800), summarize: async () => "Summary" });
+  const result = await context.prepare([user,
+    { role: "assistant", content: [{ type: "tool-call", toolName: "checkSubagents", toolCallId: "check", input: { id: source.id } }] },
+    { role: "tool", content: [{ type: "tool-result", toolName: "checkSubagents", toolCallId: "check",
+      output: { type: "json", value: { id: source.id, title: source.title, status: source.status, ...page } } }] },
+  ]);
+  const message = result.messages.at(-1);
+  assert.ok(message?.role === "tool");
+  const part = message.content[0];
+  assert.ok(part.type === "tool-result" && part.output.type === "text");
+  const shown = JSON.parse(part.output.value.split("\n").at(-1)!);
+  assert.ok(shown.fragment && page.fragment.startsWith(shown.fragment));
+  assert.equal(shown.nextOffset, shown.fragment.length);
+  const more = reportPage(source, shown.nextOffset);
+  assert.ok(more && "fragment" in more);
+  assert.ok(JSON.stringify({ report: source.report, notRun: [] }).startsWith(shown.fragment + more.fragment));
+});
+
+
+test("optional historical quotes yield before live evidence and its reader", async () => {
+  const budget = contextBudget({ contextLength: 10_000 });
+  const context = createStepContext({ budget, system: "system", summarize: async () => "Earlier discussion",
+    userHistory: () => [{ messageId: "old", text: "Old request " + "1".repeat(300) }] });
+  const messages: ModelMessage[] = [{ role: "user", content: "Old" }, { role: "assistant", content: "OK" }, user];
+  const first = await context.prepare(messages, { force: true });
+  assert.match(JSON.stringify(first.messages), /Old request/);
+  const offers: boolean[] = [];
+  // Cross the trigger only when the optional quotes accompany the report.
+  const body = "1".repeat(budget.triggerTokens - context.report.estimatedInputTokens);
+  context.setStepNotes([{ role: "user", content: "Live report " + body }],
+    [{ role: "user", content: "Receipt" }]);
+  const result = await context.prepare(messages, { selectTools: (_, expanded) => {
+    offers.push(expanded);
+    return { tools: expanded ? [{ name: "checkSubagents" }] : undefined };
+  } });
+  assert.deepEqual(offers, [true]);
+  assert.match(JSON.stringify(result.messages), /Live report/);
+  assert.doesNotMatch(JSON.stringify(result.messages), /Old request/);
+});
+
+test("a report yields room to the user's latest instructions before triggering a fold", async () => {
+  const { reportNotice, reportPreview } = await import("@/lib/agents/report-context");
+  const budget = contextBudget({ contextLength: 10_000 });
+  const context = createStepContext({ budget, system: "system", summarize: async () => assert.fail("no fold needed") });
+  const report = reportPreview({ id: "sa_late", status: "done", title: "Review", report: "Long result. ".repeat(3000), notRun: [], error: null });
+  const notes = (room: number): ModelMessage[] => [
+    { role: "user", content: reportNotice([report], 0, room) }, { role: "user", content: "Keep the original." },
+  ];
+  context.setStepNotes(notes(budget.inputTokens), notes(0));
+  const question: ModelMessage = { role: "user", content: "0".repeat(6250) };
+  const offers: boolean[] = [];
+  const result = await context.prepare([question], { selectTools: (_, expanded) => {
+    offers.push(expanded);
+    return { tools: expanded ? [{ name: "checkSubagents", description: "0".repeat(900) }] : undefined };
+  } });
+  assert.deepEqual(offers, [true, false]);
+  assert.equal(context.report.breakdown?.tools, 0);
+  assert.deepEqual(result.messages, [question, ...notes(0)]);
+  assert.match(JSON.stringify(result.messages), /checkSubagents.*sa_late/);
 });

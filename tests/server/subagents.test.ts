@@ -993,3 +993,100 @@ test("a provider ignoring the final answer request cannot keep invoking the same
     await rm(root, { recursive: true, force: true });
   }
 });
+
+test("an abbreviated notice offers its reader directly and one search brings the matching original text to the model", async t => {
+  const preferences = await seedTestModelPreferences(db);
+  preferences.contextLimits[`${CHAT_MODEL_REF.providerId}:${CHAT_MODEL_REF.modelId}`] = { contextLength: 32_000, maxOutputTokens: 2048 };
+  await db.workspacePreference.update({ where: { id: "local" }, data: { settings: preferences } });
+  const chat = await createChat({ title: "Delivery notes" });
+  const id = "sa_delivery_12";
+  const padding = "The carrier checked the route. ".repeat(900);
+  const report = padding + "Dispatched at 14:36 from Bremen." + padding;
+  await db.subagentRun.create({ data: { id, chatId: chat.id, title: "Carrier", toolCallId: "carrier",
+    task: "Check", background: true, report, status: "done", finishedAt: new Date() } });
+  const seen = script(t, [
+    { tool: { name: "checkSubagents", input: { id, search: "dispatched" } } },
+    { text: "14:36" },
+  ], () => assert.fail("no new work"));
+  await ask(chat.id, "When was the parcel dispatched?");
+  assert.equal(seen.parent.length, 2);
+  assert.ok(seen.parent[0].tools.includes("checkSubagents"));
+  assert.ok(!seen.parent[0].tools.includes("runSubagent"));
+  assert.doesNotMatch(seen.parent[0].prompt, /14:36/);
+  assert.match(seen.parent[1].prompt, /Dispatched at 14:36 from Bremen/);
+  assert.match(seen.parent[0].prompt, /Omitted text/);
+  assert.match(seen.parent[1].prompt, /Previously announced background reports/);
+  assert.doesNotMatch(seen.parent[1].prompt, /Omitted text/);
+  assert.ok(!seen.parent[1].prompt.includes(padding));
+  assert.deepEqual((await subagents.pendingSubagentReports(chat.id)).ids, []);
+  assert.equal((await subagents.readSubagent(chat.id, id))?.report, report);
+});
+
+test("partial pages and empty searches leave the missing report detail open for verification", async t => {
+  const preferences = await seedTestModelPreferences(db);
+  preferences.contextLimits[`${CHAT_MODEL_REF.providerId}:${CHAT_MODEL_REF.modelId}`] = { contextLength: 32_000, maxOutputTokens: 2048 };
+  await db.workspacePreference.update({ where: { id: "local" }, data: { settings: preferences } });
+  const chat = await createChat({ title: "Release notes" });
+  const id = "sa_release_notes";
+  const padding = "Unchanged component.\n".repeat(500);
+  await db.subagentRun.create({ data: { id, chatId: chat.id, title: "Release", toolCallId: "release",
+    task: "Review", background: true, report: padding + "Renderer updated to v4.7\n" + padding, status: "done", finishedAt: new Date() } });
+  const seen = script(t, [
+    { tool: { name: "checkSubagents", input: { id } } },
+    { tool: { name: "checkSubagents", input: { id, search: "renderer version" } } },
+    { tool: { name: "checkSubagents", input: { id, search: "renderer" } } },
+    { text: "v4.7" },
+  ], () => assert.fail("no new work"));
+  await ask(chat.id, "Which renderer version shipped?");
+  for (const step of seen.parent.slice(0, 3)) {
+    assert.doesNotMatch(step.prompt, /v4\.7|Previously announced background reports/);
+    assert.match(step.prompt, /Omitted text/);
+  }
+  assert.match(seen.parent[1].prompt, /Partial record/);
+  assert.match(seen.parent[2].prompt, /No literal match/);
+  assert.match(seen.parent[3].prompt, /Renderer updated to v4\.7/);
+  assert.match(seen.parent[3].prompt, /Previously announced background reports/);
+});
+
+test("a report finishing during a search still announces its result when the literal is absent", async t => {
+  const chat = await createChat({ title: "Late result" });
+  const id = "sa_late_search";
+  const seen = script(t, [
+    { tool: { name: "checkSubagents", input: { id, search: "dispatched" } }, before: async () => {
+      await db.subagentRun.create({ data: { id, chatId: chat.id, title: "Carrier", toolCallId: "late",
+        task: "Check", background: true, report: "Pickup cancelled by vendor.", status: "done", finishedAt: new Date() } });
+    } },
+    { text: "The pickup was cancelled." },
+  ], () => assert.fail("no new work"));
+  await ask(chat.id, "Was the shipment dispatched?");
+  assert.doesNotMatch(seen.parent[0].prompt, /Pickup cancelled/);
+  assert.match(seen.parent[1].prompt, /"matches":\[\]/);
+  assert.match(seen.parent[1].prompt, /Automatic notice from RiA.*Pickup cancelled by vendor/);
+  assert.deepEqual((await subagents.pendingSubagentReports(chat.id)).ids, []);
+});
+
+test("multiple completed reports are delivered once as a shared preview while full records remain readable", async t => {
+  const chat = await createChat({ title: "Parallel review" });
+  const report = "Begin evidence " + "细节".repeat(20_000) + " End evidence";
+  const add = (i: number) => db.subagentRun.create({ data: {
+    id: "sa_report_" + i, chatId: chat.id, toolCallId: "sub-" + i, title: "Review " + i, task: "Check",
+    background: true, report, status: "done", finishedAt: new Date(i + 1),
+  } });
+  await add(0);
+  const seen = script(t, [
+    { tool: { name: "checkSubagents", input: {} }, before: async () => { await add(1); } },
+    { text: "Reviewed." },
+  ], () => assert.fail("no new work"));
+  await ask(chat.id, "Combine the two reports.");
+  assert.equal(seen.parent.length, 2);
+  const prompt = seen.parent[1].prompt;
+  assert.equal(prompt.split("Automatic notice from RiA").length, 2);
+  assert.doesNotMatch(prompt, /Previously announced background reports/, "a later arrival makes the batch new again");
+  assert.match(prompt, /Begin evidence.*End evidence/);
+  assert.match(prompt, /sa_report_0.*sa_report_1/);
+  assert.ok(!prompt.includes(report));
+  const saved = await subagents.listSubagents(chat.id);
+  assert.deepEqual(saved.map(item => item.report), [report, report]);
+  assert.deepEqual((await subagents.pendingSubagentReports(chat.id)).ids, []);
+  assert.equal(await db.message.count({ where: { chatId: chat.id, role: "user" } }), 1);
+});

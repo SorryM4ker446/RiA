@@ -23,7 +23,7 @@ import { recordRunInstructions, currentProcessStart, finishRun, runStillAllowsSt
 import { readBackgroundTerminalOutcomes } from "@/lib/terminal/background-records";
 import { getModelPreferences, modelInLibrary } from "@/lib/models/preferences";
 import { conversationCollections } from "@/lib/conversations/document-scope";
-import { contextBudget } from "@/lib/models/context-budget";
+import { contextBudget, estimateTextTokens } from "@/lib/models/context-budget";
 import { modelRefKey } from "@/lib/models/preferences-schema";
 import { createStepContext, withoutToolRecords, type PartialHistory } from "./step-context";
 import { restartEvidenceWorkspace, type RestartEvidence } from "./restart-evidence";
@@ -56,7 +56,8 @@ import { planReminder } from "@/tools/definitions/update-plan";
 import { hasUnseenGeneratedImage } from "@/tools/definitions/generate-image";
 import { UNSEEN_IMAGE_REPLY_INSTRUCTION } from "@/lib/prompts";
 import { pendingSubagentReports } from "@/lib/agents/subagents";
-import { stepToolOffer } from "@/tools/deferred";
+import { prepareReportNotice, type ReportPreview } from "@/lib/agents/report-context";
+import { stepToolOffer, toolLoadingOf } from "@/tools/deferred";
 import { createTurnFailureReader } from "./tool-failure";
 import { projectReasoning } from "@/lib/models/reasoning-replay";
 import { classifyAnswer, type TurnResult, type TurnExecution } from "./finish-reason";
@@ -314,11 +315,15 @@ async function openChatAnswer(params: ChatAnswer & { onSettled: (result: TurnRes
     ? selectPriorLocalImages(await latestRecordedImages(chat.id, new Date(), imageScope), request, !!tools.readProjectFile, !!tools.readExternalProjectFile) : [];
   const projectStep = (stepMessages: ModelMessage[]) => prepareStepImages(projectReasoning(stepMessages, activeRef), { chatId: chat.id, supportsImages: imageInput, inputTokens: stepContext.report.budget.inputTokens, historyAttachments: params.historyAttachments, signal, imageScope, localFileImages, priorLocalImages, workspaceReferences: input.latestUserMessage?.workspaceReferences });
   const toolDefinitions = tools ? await prepareToolDefinitions(tools) : undefined;
+  const reader = toolLoadingOf(tools)?.deferred.has("checkSubagents")
+    ? toolDefinitions?.find(tool => tool.name === "checkSubagents") : undefined;
+  const readerTokens = reader ? estimateTextTokens(JSON.stringify(reader)) + 1 : 0;
+  let offerReportLookup = false;
   let activeTools: string[] | null = null;
-  const selectTools = (history: ModelMessage[], step: number, stop = false) => (covered: ReadonlySet<string>) => {
+  const selectTools = (history: ModelMessage[], step: number, stop = false) => (covered: ReadonlySet<string>, expandedNotes: boolean) => {
     if (!tools || !toolDefinitions) return {};
     const override = stop ? [] : !fittedInstructions && step === 0 && params.chosenTool ? [params.chosenTool] : undefined;
-    const offer = stepToolOffer(tools, toolDefinitions, history, covered, override);
+    const offer = stepToolOffer(tools, toolDefinitions, history, covered, override, expandedNotes && offerReportLookup ? reader?.name : undefined);
     activeTools = offer.activeTools;
     return offer;
   };
@@ -340,6 +345,7 @@ async function openChatAnswer(params: ChatAnswer & { onSettled: (result: TurnRes
     sizes: { skills: params.skillsPrompt, projectInstructions: projectPrompt },
     handoff: stored ? { state: stored.summary, calls: stored.state.calls, restored: toolsEnabled ? stored.state.restored : undefined } : null,
     partialHistory: params.partialHistory,
+    userHistory: () => foldState.userHistory,
     restartEvidence: params.restartEvidence && { ...params.restartEvidence, currentWorkspace: () => restartEvidenceWorkspace(chat.id, params.restartEvidence!) },
     recorded: async () => {
       const backgroundIds = foldState.log.flatMap(entry => typeof entry !== "string" && entry.background ? [entry.id] : []);
@@ -350,8 +356,16 @@ async function openChatAnswer(params: ChatAnswer & { onSettled: (result: TurnRes
       return [recordedFacts(foldState, outcomes, currentProcessStart()), tools?.readConversationHistory ? LOOKUP_HINT : ""].filter(Boolean).join("\n");
     },
     summarize: async (records, previous, sent) => {
-      const { state, modelRef: used } = await summarizeWithInternalAgent({ main: activeRef, records, previous, signal, allowance: params.compactionAllowance, request: getLatestUserMessage(messages)?.text,
-        ...(sent && !stepImageStats(sent.messages).count && params.foldHistory?.complete() !== false ? { conversation: { system: activeSystem, tools: sentTools(), beforeSubmit: stepContext.authorizeRestoredContext, ...sent } } : {}) });
+      // Replayed updates already travel in history. Only revisions accepted
+      // by an earlier model step can explain the evidence being folded now.
+      const latest = getLatestUserMessage(messages);
+      const revisions = appliedInstructions(steering?.snapshot().records.slice(resumedRecords.length));
+      const updates = revisions.map(text => ({ role: "user" as const, content: "[User update during this task]\n" + text }));
+      const goal = [latest?.notice ? undefined : latest?.text, ...updates.map(item => item.content)].filter(Boolean).join("\n");
+      const { state, modelRef: used } = await summarizeWithInternalAgent({ main: activeRef, records, previous, signal, allowance: params.compactionAllowance, request: goal,
+        ...(sent && !stepImageStats(sent.messages).count && params.foldHistory?.complete() !== false ? { conversation: {
+          system: activeSystem, tools: sentTools(), beforeSubmit: stepContext.authorizeRestoredContext, ...sent, messages: [...sent.messages, ...updates],
+        } } : {}) });
       summaryModel = `${used.providerId}:${used.modelId}`;
       return state;
     },
@@ -382,8 +396,10 @@ async function openChatAnswer(params: ChatAnswer & { onSettled: (result: TurnRes
       const retiredCalls = new Set(prefix?.flatMap(message => message.parts.flatMap(part => "toolCallId" in part ? [part.toolCallId] : [])));
       const modelId = summaryModel;
       foldWrites = foldWrites.then(async () => {
-        if (await commitTurnFold({ chatId: chat.id, historyRevision: params.foldHistory?.revision ?? chat.historyRevision, expected: keptSummary, summary: fold.state, change: { calls: fold.calls, toolCalls, retiredCalls }, coveredMessageIds, modelId })) keptSummary = fold.state;
+        if (await commitTurnFold({ chatId: chat.id, historyRevision: params.foldHistory?.revision ?? chat.historyRevision, expected: keptSummary, summary: fold.state, change: { calls: fold.calls, toolCalls, retiredCalls }, coveredMessageIds, modelId,
+          onSaved: coveredMessageIds?.length ? userHistory => { foldState = { ...foldState, userHistory }; } : undefined })) keptSummary = fold.state;
       }).catch(() => console.error("chat.fold.save.failed"));
+      if (coveredMessageIds?.length) return foldWrites;
     },
   });
   function setStepInstructions(projected: ModelMessage[]) {
@@ -418,6 +434,7 @@ async function openChatAnswer(params: ChatAnswer & { onSettled: (result: TurnRes
       const nextBudget = contextBudget(next, preferences.contextLimits[modelRefKey(ref)]);
       imageInput = next?.supportsImageInput === true;
       stepContext.retarget(nextBudget, await contextCalibration(ref));
+      refreshStepNotes();
       const projected = await projectStep(reviewMessages ?? modelMessages);
       setStepInstructions(projected);
       return toPrompt((await stepContext.prepare(projected)).messages);
@@ -542,7 +559,20 @@ async function openChatAnswer(params: ChatAnswer & { onSettled: (result: TurnRes
    * them. They count as given once the answer is saved; a turn that fails, is stopped or stops for an
    * approval leaves them for the next turn (the resumed one takes them again).
    */
-  const subagentReports: string[] = [];
+  const subagentReports: ReportPreview[] = [];
+  let replayReports = false;
+  let stillRunning = 0;
+  let otherNotes: ModelMessage[] = [];
+  function refreshStepNotes() {
+    if (!subagentReports.length) return stepContext.setStepNotes(otherNotes);
+    const { budget, usageCalibration } = stepContext.report;
+    const { text: notice, offerLookup } = prepareReportNotice(subagentReports, stillRunning,
+      budget.inputTokens / Math.max(1, usageCalibration), readerTokens, replayReports);
+    offerReportLookup = offerLookup;
+    const receipts = prepareReportNotice(subagentReports, stillRunning, 0, 0, replayReports).text;
+    const withReports = (text: string): ModelMessage[] => [{ role: "user", content: [{ type: "text", text }] }, ...otherNotes];
+    stepContext.setStepNotes(withReports(notice), estimateTextTokens(receipts) < estimateTextTokens(notice) ? withReports(receipts) : undefined);
+  }
   const heldReports: string[] = [];
   // Exclude reports from the branch being replaced, but leave them pending
   // until the replacement actually commits.
@@ -575,23 +605,36 @@ async function openChatAnswer(params: ChatAnswer & { onSettled: (result: TurnRes
       const advice = repetitionAdvice(previousSteps.length ? [...previousSteps, ...steps] : steps);
       // Background sub-agents that ended since the last step: their reports join the turn here and stay
       // with every later step of it. A later turn reads them with checkSubagents.
+      replayReports = false;
       if (tools && "runSubagent" in tools) {
         // A check for a specific agent may have already returned its report in a tool result.
         for (const part of stepMessages.at(-1)?.content ?? []) {
           if (typeof part === "string" || part.type !== "tool-result" || part.toolName !== "checkSubagents" || part.output.type !== "json") continue;
-          const result = part.output.value as { id?: string; background?: boolean; status?: string } | null;
-          if (result?.id && result.background && result.status !== "running") heldReports.push(result.id);
+          const result = part.output.value as { id?: string; background?: boolean; status?: string; matches?: unknown[]; more?: boolean } | null;
+          // Reuse guidance is only appropriate when a search actually
+          // supplied evidence. A fragment or a miss can still need lookup.
+          if (result?.id && result.status === "done" && result.matches?.length && result.more === false
+            && heldReports.includes(result.id)) replayReports = true;
+          // A search only returned snippets, so a newly finished report
+          // must still supply its own status and pending-action notice.
+          if (result?.id && result.background && result.status !== "running" && !result.matches) heldReports.push(result.id);
         }
-        const reports = await pendingSubagentReports(chat.id, [...heldReports, ...replacedLaunches]).catch(() => ({ ids: [] as string[], text: "", titles: [], unverified: true }));
-        unverified ||= reports.unverified;
-        if (reports.text) { subagentReports.push(reports.text); heldReports.push(...reports.ids); }
+        const reports = await pendingSubagentReports(chat.id, [...heldReports, ...replacedLaunches], turn?.taskRunId ?? null, subagentReports).catch(() => null);
+        unverified ||= !reports || reports.unverified;
+        if (reports) {
+          if (reports.previews.length) replayReports = false;
+          subagentReports.push(...reports.previews);
+          stillRunning = reports.running;
+          heldReports.push(...reports.ids);
+        }
       }
       // A reminder about the checklist rides on this step only, after everything else, so the prompt before it stays as it was.
       const reminder = tools && "updatePlan" in tools ? planReminder(stepMessages) : null;
-      const notes = [...subagentReports, ...(reminder ? [reminder] : [])].map(text => ({ role: "user" as const, content: [{ type: "text" as const, text }] }));
+      const notes: ModelMessage[] = reminder ? [{ role: "user", content: [{ type: "text", text: reminder }] }] : [];
       if (updates.length) notes.push({ role: "user", content: [{ type: "text", text:
         "[RiA: The user updated this task while it ran. The following messages are in order. Reconsider the plan, pending actions, approvals and delegated work. Check effects already started before proceeding. Do not reuse earlier approvals or repeat completed actions.]" }] });
-      stepContext.setStepNotes([...notes, ...advice.messages, ...updates]);
+      otherNotes = [...notes, ...advice.messages, ...updates];
+      refreshStepNotes();
       const prepared = await stepContext.prepare(projected, { selectTools: selectTools(updates.length ? [...stepMessages, ...updates] : stepMessages, completedSteps + stepNumber, advice.stop) });
       for (const name of Object.keys(sentTools() ?? {})) offeredTools.add(name);
       thinkingClock.stepStarted();

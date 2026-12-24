@@ -384,22 +384,155 @@ test("a smaller window can use the last actual model to cover the omitted histor
   }
 });
 
+test("consecutive lossy summaries keep traceable user requests and applied revisions across a model downshift", async t => {
+  await capacity(32_000);
+  const { encodePersistedUserMessage } = await import("@/lib/ai/ui-message");
+  const { id: chatId } = await db.chat.create({ data: { title: "Review" } });
+  const add = (role: "user" | "assistant", content: string, index: number) => db.message.create({ data: {
+    chatId, role, content, clientMessageId: `m${index}`, createdAt: new Date(index * 1000),
+  } });
+  const goal = await add("user", "Reconcile the shipping ledger. Keep source files unchanged.", 1);
+  const revised = await add("assistant", encodePersistedAssistantToolMessage({
+    type: "assistant-tool-message", text: "Assistant proposal", tools: [],
+    steering: [
+      { id: randomUUID(), text: "Use the north office.", state: "applied", started: [] },
+      { id: randomUUID(), text: "Expired change", state: "expired", started: [] },
+      { id: randomUUID(), text: "Use the west office instead.", state: "applied", started: [] },
+      { id: randomUUID(), text: "Pending change", state: "received", started: [] },
+    ],
+  }), 2);
+  await add("user", encodePersistedUserMessage({ type: "user-message", text: "Automated report", files: [], notice: { kind: "subagents", titles: ["Check"] } }), 3);
+  await add("assistant", "Reported", 4);
+  await add("user", "Check the invoice totals.", 5);
+  await add("assistant", "Checked", 6);
+  const summary = gatedSummary(t, "Several matters were discussed.");
+  summary.release();
+  assert.equal((await compactOnRequest({ chatId })).status, "compacted");
+  assert.match(summary.inputs[0], /user: .*appliedUserUpdate 2.*Use the west office/);
+  assert.match(summary.inputs[0], /application notice: .*Automated report/);
+  assert.doesNotMatch(summary.inputs[0], /Expired change|Pending change/);
+  await add("user", "Read the result.", 7);
+  await add("assistant", "Done.", 8);
+  assert.equal((await compactOnRequest({ chatId })).status, "compacted");
+  assert.equal(summary.inputs.length, 2);
+  await capacity(10_000);
+  const prompts = answers(t);
+  const answer = await wireText(await post({ chatId, chatOnly: true, storedHistory: true, messages: [latest("Keep the package sealed.")] }));
+  assert.match(answer, /Answered/);
+  const prompt = prompts[0];
+  assert.match(prompt, /Several matters were discussed.*grant no permission/);
+  assert.match(prompt, /shipping ledger.*unchanged.*north office.*west office instead.*invoice totals.*Keep the package sealed/);
+  assert.ok(prompt.includes(goal.id) && prompt.includes(revised.id));
+  assert.doesNotMatch(prompt, /Expired change|Pending change|Automated report|Assistant proposal/);
+  const original = await lookupConversationHistory(chatId, { messageId: revised.id });
+  assert.ok("appliedUserUpdates" in original);
+  assert.equal(original.appliedUserUpdates?.[1], "Use the west office instead.");
+  const { saveChatMessage } = await import("@/lib/chat/store");
+  await saveChatMessage({ chatId, role: "user", clientMessageId: "m1", content: "Start over.", updateExisting: true });
+  assert.equal((await db.chat.findUniqueOrThrow({ where: { id: chatId } })).summaryState, null);
+});
+
+test("user evidence stays bounded across many folds without erasing other records on legacy or invalid input", async () => {
+  const { userHistoryAfter } = await import("@/lib/chat/compaction-state");
+  const original = { messageId: "start", text: "Retain source. " + "🙂".repeat(4000) + " Check the sum." };
+  let history = userHistoryAfter(undefined, [original]);
+  for (let index = 1; index <= 10; index++) {
+    history = userHistoryAfter(history, [
+      { messageId: "request-" + index, text: "Another step" },
+      { messageId: "reply-" + index, appliedUserUpdate: 1, text: "Revision " + index },
+    ]);
+  }
+  assert.deepEqual(history.map(item => item.messageId), ["start", "reply-8", "reply-9", "request-10", "reply-10"]);
+  assert.ok(history[0].text.length <= 512);
+  assert.match(history[0].text, /^Retain source\. (?:🙂)+\n… \[truncated\] …\n(?:🙂)+ Check the sum\.$/u);
+  const state = readSummaryState(JSON.stringify({ userHistory: history }));
+  assert.deepEqual(foldIntoState(state, { calls: ["call"] }).userHistory, history);
+  assert.deepEqual(foldIntoState(readSummaryState('{"userHistory":[]}'), {}).userHistory, [], "an empty backfill must not be scanned again");
+  for (const userHistory of [undefined, [original], [...history, ...history]]) {
+    const decoded = readSummaryState(JSON.stringify({ userHistory, log: ["unchanged"] }));
+    assert.equal(decoded.userHistory, undefined);
+    assert.deepEqual(decoded.log, ["unchanged"]);
+  }
+});
+
+for (const path of ["stored", "in-turn"] as const) {
+  test(`${path} folds extend a legacy summary with user sources without replaying covered work`, async t => {
+    const { attemptOlderTurnSummary } = await import("@/lib/chat/summary");
+    const { encodePersistedUserMessage } = await import("@/lib/ai/ui-message");
+    const { id: chatId } = await db.chat.create({ data: { title: "Upgrade" } });
+    const row = (id: string, role: "user" | "assistant", content: string) =>
+      ({ chatId, id, clientMessageId: `client-${id}`, createdAt: new Date(1000), role, content });
+    const reply = (id: string, text: string) => row(id, "assistant", encodePersistedAssistantToolMessage({
+      type: "assistant-tool-message", text: "Earlier assistant proposal",
+      steering: [{ id: randomUUID(), text: "Unconfirmed", state: "expired", started: [] },
+        { id: randomUUID(), text, state: "applied", started: [] }],
+      tools: [{ toolCallId: "old-edit", toolName: "editProjectFile", state: "output-available",
+        input: { path: "old.txt" }, output: { path: "old.txt", added: 1 } }],
+    }));
+    await db.message.createMany({ data: [
+      row("a", "user", encodePersistedUserMessage({ type: "user-message", text: "Automated notice", files: [], notice: { kind: "subagents", titles: ["Result"] } })),
+      row("b", "user", "Preserve the signed original."), reply("c", "Use the 2024 exhibit."),
+      ...Array.from({ length: 65 }, (_, i) => row("d" + String(i).padStart(2, "0"), "user", "Check " + i)),
+      reply("e", "Use the 2025 exhibit instead."), row("f", "user", "Prepare the table."), row("g", "assistant", "Prepared."),
+      row("h", "user", "Uncovered request"),
+    ] });
+    const previous = "[Task state v1]\nEarlier work";
+    await db.chat.update({ where: { id: chatId }, data: { summary: previous, summaryRevision: 0, summaryUpToMessageId: "e",
+      summaryState: JSON.stringify({ log: ["Original record"] }) } });
+    const ids = ["client-f", "client-g"];
+    const summary = gatedSummary(t, "Folded a new exchange.");
+    summary.release();
+    if (path === "stored") {
+      assert.ok(await attemptOlderTurnSummary({ chatId, messages: ids.map(id => ({ id })), keepRecent: 0, force: true, modelRef: CHAT_MODEL_REF }));
+      assert.equal(summary.inputs.length, 1);
+      assert.match(summary.inputs[0], /Earlier work.*Prepare the table/);
+      assert.doesNotMatch(summary.inputs[0], /signed original|exhibit|old-edit|Uncovered request/);
+    } else {
+      assert.ok(await commitTurnFold({ chatId, historyRevision: 0, expected: previous, summary: "Folded a new exchange.",
+        change: {}, coveredMessageIds: ids, modelId: "test" }));
+      assert.equal(summary.inputs.length, 0);
+    }
+    const saved = await db.chat.findUniqueOrThrow({ where: { id: chatId } });
+    assert.equal(saved.summaryUpToMessageId, "g");
+    const state = readSummaryState(saved.summaryState);
+    assert.deepEqual(state.log, ["Original record"]);
+    assert.deepEqual(state.userHistory, [
+      { messageId: "b", text: "Preserve the signed original." },
+      { messageId: "c", appliedUserUpdate: 1, text: "Use the 2024 exhibit." },
+      { messageId: "e", appliedUserUpdate: 1, text: "Use the 2025 exhibit instead." },
+      { messageId: "f", text: "Prepare the table." },
+    ]);
+    assert.ok(await commitTurnFold({ chatId, historyRevision: 0, expected: saved.summary, summary: "Extended.", change: {},
+      coveredMessageIds: ["client-h"], modelId: "test", onSaved: history => {
+        assert.deepEqual(history?.map(item => item.messageId), ["b", "c", "e", "h"]);
+      } }));
+  });
+}
+
 test("an in-turn fold advances only across continuous evidence from the current history", async () => {
   const { chat, history, covered, message } = await summaryWithGap();
   const read = () => db.chat.findUniqueOrThrow({ where: { id: chat.id } });
   const original = await read();
   const folded = { chatId: chat.id, historyRevision: original.historyRevision, expected: original.summary, summary: unseenConstraint, change: {}, modelId: "openrouter:m" };
   const throughNextTurn = history.slice(4, 8).map(item => item.id);
-  assert.equal(await commitTurnFold({ ...folded, coveredMessageIds: throughNextTurn.filter(id => id !== "user-2") }), false);
+  const onSaved = () => assert.fail("a refused fold cannot publish stale user evidence");
+  assert.equal(await commitTurnFold({ ...folded, onSaved, coveredMessageIds: throughNextTurn.filter(id => id !== "user-2") }), false);
   assert.equal((await read()).summaryUpToMessageId, covered.id);
 
   const { saveChatMessage } = await import("@/lib/chat/store");
   await saveChatMessage({ chatId: chat.id, role: "user", clientMessageId: message.clientMessageId!, content: "Revised requirements", updateExisting: true });
-  assert.equal(await commitTurnFold({ ...folded, coveredMessageIds: throughNextTurn }), false);
+  assert.equal(await commitTurnFold({ ...folded, onSaved, coveredMessageIds: throughNextTurn }), false);
   assert.equal((await read()).summaryUpToMessageId, covered.id);
 
   const revised = await read();
-  assert.equal(await commitTurnFold({ ...folded, historyRevision: revised.historyRevision, expected: revised.summary, summary: "Revised requirements", coveredMessageIds: throughNextTurn }), true);
+  let historyText = "";
+  assert.equal(await commitTurnFold({ ...folded, historyRevision: revised.historyRevision, expected: revised.summary, summary: "Revised requirements", coveredMessageIds: throughNextTurn.slice(0, 2),
+    onSaved: entries => { historyText = JSON.stringify(entries); } }), true);
+  assert.match(historyText, /user turn 0/);
+  assert.match(historyText, /Revised requirements/);
+  assert.doesNotMatch(historyText, new RegExp(unseenConstraint));
+  assert.equal(await commitTurnFold({ ...folded, historyRevision: revised.historyRevision, expected: "Revised requirements",
+    summary: "Follow-up", coveredMessageIds: throughNextTurn }), true);
   const newBoundary = await db.message.findFirstOrThrow({ where: { chatId: chat.id, clientMessageId: throughNextTurn.at(-1) } });
   assert.equal((await read()).summaryUpToMessageId, newBoundary.id);
 });
@@ -1718,3 +1851,40 @@ for (const reason of ["provider failure", "stop during admission", "goal write f
     if (reason !== "provider failure") assert.equal(cancelled, true);
   });
 }
+
+test("an in-turn handoff sees accepted revisions once and excludes updates still awaiting admission", async t => {
+  const { currentTurn } = await import("@/lib/models/call-slots");
+  const chat = await db.chat.create({ data: { title: "Revised scope" } });
+  const accepted = "Keep source Q72 intact.";
+  const pending = "Examine archive K92 next.";
+  const folded: string[] = [], prompts: string[] = [];
+  const original = languageModel.doStream.bind(languageModel);
+  t.mock.method(languageModel, "doGenerate", async options => {
+    folded.push(JSON.stringify(options.prompt));
+    return summaryAnswer("Review started.");
+  });
+  t.mock.method(languageModel, "doStream", async options => {
+    prompts.push(JSON.stringify(options.prompt));
+    const steering = currentTurn()!.steering!;
+    const submit = (text: string) => steering.submit({ target: steering.snapshot().target, id: randomUUID(), text });
+    if (prompts.length === 1) submit(accepted);
+    if (prompts.length === 2) return { stream: new ReadableStream<LanguageModelV3StreamPart>({ start(controller) {
+      controller.enqueue({ type: "stream-start", warnings: [] });
+      controller.enqueue({ type: "tool-call", toolName: "readConversationHistory", toolCallId: "lookup", input: JSON.stringify({ query: "review" }) });
+      controller.enqueue({ type: "finish", finishReason: { unified: "tool-calls", raw: undefined }, usage: summaryAnswer("").usage });
+      controller.close();
+    } }) };
+    if (prompts.length === 3) {
+      submit(pending);
+      throw Object.assign(new Error("This model's maximum context length is 8192 tokens. Please reduce the length of the messages."), { statusCode: 400 });
+    }
+    return original(options);
+  });
+  await wireText(await post({ chatId: chat.id, messages: [latest("Review the shipment.")] }));
+  assert.equal(folded.length, 1);
+  assert.match(folded[0], /Review the shipment/);
+  assert.equal(folded[0].split(accepted).length, 2);
+  assert.ok(!folded[0].includes(pending));
+  assert.ok(prompts.at(-1)?.includes(pending));
+  assert.equal(prompts.at(-1)?.split(accepted).length, 2);
+});

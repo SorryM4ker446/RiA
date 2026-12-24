@@ -91,7 +91,7 @@ test("desktop shows the outcome of a background report once after leaving chat @
     const url = server.origin + "/chat?conversationId=" + chat.id;
     await page.goto(url);
     const draft = page.locator("textarea[data-chat-draft]");
-    await draft.fill("OFFLINE_SUBAGENT_BG 整理差旅资料");
+    await draft.fill("OFFLINE_SUBAGENT_BG 整理差旅资料，附上长报告");
     await draft.press("Enter");
     await expect.poll(() => server.readRows("SELECT id FROM subagent_runs WHERE chatId=?", chat.id).length).toBe(1);
     await page.goto(server.origin + "/tasks");
@@ -102,6 +102,14 @@ test("desktop shows the outcome of a background report once after leaving chat @
     await expect(page.locator(".subagent-card")).toHaveCount(1);
     await expect(page.locator(".subagent-card")).toContainText("待核实");
     expect(result()).toEqual([{ status: "done", delivered: 1 }]);
+    const [record] = server.readRows("SELECT report FROM subagent_runs WHERE chatId=?", chat.id);
+    expect(record.report).toContain("资料明细。".repeat(3000));
+    const notices = server.providerCalls.filter(call => call.stream && JSON.stringify(call.messages).includes("[Automatic notice from RiA"));
+    expect(notices).toHaveLength(1);
+    const notice = JSON.stringify(notices[0].messages);
+    expect(notice).toContain("核验结束。");
+    expect(notice).toContain("1 not run");
+    expect(notice).not.toContain("资料明细。".repeat(1000));
   } finally { await session.close(); }
 });
 
