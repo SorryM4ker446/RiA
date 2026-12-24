@@ -96,6 +96,7 @@ interface Window {
     pasteIntoChat?: () => Promise<boolean>;
     openLogsFolder: () => Promise<{ opened: boolean }>;
     getSettings: () => Promise<DesktopSettingsView>;
+    restartService?: () => Promise<void>;
     saveSettings: (
       input: DesktopSettingsInput,
     ) => Promise<{ settings: DesktopSettingsView; restarting: boolean }>;

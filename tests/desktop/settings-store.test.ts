@@ -101,6 +101,19 @@ app.whenReady().then(async () => {
       // The credential path is the one that awaits mid-write, which is what makes
       // the two writers overlap: the snapshot is taken, then the write pauses on
       // encryption while the geometry write lands, then the stale snapshot returns.
+      const effective = new DesktopSettingsStore(join(root, "effective.json"));
+      let acquisitions = 0;
+      const guard = { acquire: async () => { acquisitions++; }, assertCurrent() {} };
+      const input = { openrouterApiKey: "settings-store-regression-key", outboundProxyUrl: "http://proxy.invalid" };
+      assert.equal((await effective.saveConfiguration(input, guard)).restarting, true);
+      assert.equal((await effective.saveConfiguration({ ...input, outboundProxyUrl: " http://proxy.invalid/ ", openrouterSiteName: "RiA Desktop", clearDeepseekApiKey: true }, guard)).restarting, false);
+      assert.equal(acquisitions, 1);
+      await assert.rejects(effective.saveConfiguration({ clearOpenrouterApiKey: true }, { ...guard, async acquire() { throw new Error("busy"); } }), /busy/);
+      assert.equal((await effective.getView()).hasOpenrouterApiKey, true);
+      await assert.rejects(effective.saveConfiguration({ openrouterSiteName: "Draft" }, {
+        ...guard, async acquire() { await new DesktopSettingsStore(join(root, "effective.json")).save({ openrouterSiteName: "Updated" }); },
+      }), /settings changed/);
+      assert.equal((await effective.getView()).openrouterSiteName, "Updated");
       const savingKey = concurrent.save({ openrouterApiKey: "settings-store-regression-key" });
       await concurrent.saveWindowBounds(bounds);
       await savingKey;

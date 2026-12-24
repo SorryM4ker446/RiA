@@ -9,7 +9,7 @@ import { runDesktopMigrations } from "./migrations";
 import { runWorkspaceUpgrade } from "./desktop-workspace-upgrade";
 import { findAvailablePort } from "./next-server";
 import { resolveDataRoot, resolveDesktopPaths } from "./paths";
-import { dataMoveRequested, removeLegacyWebCache, settleDataLocation, webCacheForThisRun, writeNotes } from "./desktop-data-location";
+import { removeLegacyWebCache, settleDataLocation, webCacheForThisRun, writeNotes } from "./desktop-data-location";
 import { DesktopSettingsStore } from "./settings";
 import { createChatStorageWorker, DesktopChatStorage } from "./chat-storage";
 import { importLegacyChatStorage } from "./legacy-chat-storage";
@@ -22,7 +22,8 @@ import { ConversationAlerts, createConversationNotificationDelivery } from "./co
 import { runtime, PRODUCT_NAME, DESKTOP_COOKIE_NAME, packagedRuntime, smokeTest, applicationVersion, smokeReminders } from "./runtime-state";
 import { exitDesktop, registerDesktopShutdown } from "./app-shutdown";
 import { focusMainWindow, notificationIcon, openFromNotice, applyDesktopPresence, registerGlobalHotkey } from "./desktop-presence";
-import { launchNextServer, restartLocalService, setDesktopCookie } from "./local-service";
+import { reserveDesktopHandoff } from "./desktop-handoff";
+import { startLocalService, restartLocalService, setDesktopCookie } from "./local-service";
 import { broadcastUpdateState, launchUpdateInstaller, scheduleUpdateChecks, updatesSupported } from "./desktop-updates";
 import { registerIpcHandlers } from "./ipc-handlers";
 import { createMainWindow } from "./main-window";
@@ -140,7 +141,8 @@ async function bootstrap() {
   }
   runtime.desktopSessionToken = randomBytes(32).toString("hex");
   runtime.serverPort = await findAvailablePort();
-  runtime.nextServer = await launchNextServer();
+  await startLocalService();
+  if (runtime.isQuitting || !runtime.nextServer) return;
   /*
    * Release acceptance has to update a test machine to a build that is not
    * published yet, so a folder served over HTTP can stand in for the release.
@@ -162,7 +164,9 @@ async function bootstrap() {
     checkLocation: signal => probeUpdateLocation(join(process.resourcesPath, "RiA.UpdateProbe.exe"), installationRoot(process.execPath), runtime.logger!, signal),
     launch: launchUpdateInstaller,
     onChange: broadcastUpdateState,
-    blocked: dataMoveRequested,
+    blocked: () => runtime.isQuitting || !!runtime.restartInProgress
+      || (!!runtime.handoff && runtime.handoff.kind !== "update"),
+    reserveInstall: () => reserveDesktopHandoff(runtime, "update"),
     previousInstall: updatesSupported
       ? await reconcileUpdateDirectory({ directory: updateDirectory, currentVersion: applicationVersion, logsDirectory: runtime.desktopPaths.logsDirectory, logger: runtime.logger })
       : null,
@@ -214,7 +218,7 @@ async function bootstrap() {
   }
   const recoverAfterResume = createResumeRecovery({
     current: () => runtime.nextServer,
-    quitting: () => runtime.isQuitting || runtime.restartInProgress !== null,
+    quitting: () => runtime.isQuitting || runtime.restartInProgress !== null || runtime.handoff !== null,
     healthy: async service => {
       try { return (await fetch(`${service.origin}/api/health`, { signal: AbortSignal.timeout(5000), redirect: "error" })).ok; }
       catch { return false; }
@@ -294,6 +298,6 @@ if (singleInstanceLock) {
     runtime.logger?.error("Desktop application failed to start", error);
     if (!smokeTest) dialog.showErrorBox(`${PRODUCT_NAME} failed to start`, `${message}\n\nSee the desktop log for details.`);
     runtime.isQuitting = true;
-    void (async () => { await runtime.reminderPoller?.stop(); await runtime.conversationAlerts?.stop(); await runtime.nextServer?.stop(); })().finally(() => exitDesktop(1));
+    void (async () => { await runtime.reminderPoller?.stop(); await runtime.conversationAlerts?.stop(); await (runtime.nextServer ?? runtime.pendingServer)?.stop(); })().finally(() => exitDesktop(1));
   });
 }

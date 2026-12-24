@@ -3,6 +3,8 @@ import { existsSync, rmSync } from "node:fs";
 import { statfs } from "node:fs/promises";
 import { join, parse, resolve } from "node:path";
 import type { DesktopLogger } from "./logger";
+import { runtime } from "./runtime-state";
+import { DesktopBusy, reserveDesktopHandoff } from "./desktop-handoff";
 import { DATABASE_FILE_NAME } from "./paths";
 import {
   acknowledgeResult, assertUpdateSettled, availableDataCopies, DataLocationError, deleteDataCopy, folderSize, forgetDataCopy,
@@ -306,10 +308,6 @@ export function removeLegacyWebCache(userDataPath: string, logger: DesktopLogger
 
 // --- what the settings page reads and asks for -----------------------------
 
-/** Set once a move is recorded, until the restart that runs it; an update may not start in between. */
-let moveRequested = false;
-export const dataMoveRequested = () => moveRequested;
-
 export type DataLocationView = {
   defaultPath: string;
   data: { path: string; moved: boolean };
@@ -357,6 +355,7 @@ export type CheckOutcome =
   | Refusal;
 
 function refusal(error: unknown): Refusal {
+  if (error instanceof DesktopBusy) return { ok: false, code: "busy" };
   if (error instanceof DataLocationError) return { ok: false, code: error.code, details: error.details };
   return { ok: false, code: "unknown" };
 }
@@ -380,19 +379,23 @@ export async function checkLocation(dataRoot: string, kind: LocationKind, target
  * application itself, and the two must not race for the start-up.
  */
 export async function moveLocation(input: { dataRoot: string; kind: LocationKind; target: string | null; updatePhase: string | null; restart: () => void }): Promise<{ ok: true } | Refusal> {
+  let reservation: ReturnType<typeof reserveDesktopHandoff> | undefined;
   try {
     assertUpdateSettled(input.updatePhase);
+    reservation = reserveDesktopHandoff(runtime, "move");
     if (input.kind === "data") {
       if (input.target === null) throw new DataLocationError("not-absolute", "Choose a folder");
-      await requestDataMove({ dataRoot: input.dataRoot, target: input.target, databaseFileName: DATABASE_FILE_NAME });
+      await requestDataMove({ reservation, dataRoot: input.dataRoot, target: input.target, databaseFileName: DATABASE_FILE_NAME });
     } else {
-      await requestCacheMove({ dataRoot: input.dataRoot, target: input.target });
+      await requestCacheMove({ reservation, dataRoot: input.dataRoot, target: input.target });
     }
-    moveRequested = true;
     // The reply reaches the page before the window goes.
     setTimeout(input.restart, 300);
     return { ok: true };
-  } catch (error) { return refusal(error); }
+  } catch (error) {
+    reservation?.release();
+    return refusal(error);
+  }
 }
 
 export async function deleteCopy(dataRoot: string, path: string): Promise<{ ok: true } | Refusal> {

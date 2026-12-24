@@ -4,7 +4,8 @@ import { type WindowAction } from "./window-transitions";
 import { realpathSync } from "node:fs";
 import { dirname, isAbsolute, resolve } from "node:path";
 import { app, BrowserWindow, dialog, ipcMain, Notification, shell, type IpcMainInvokeEvent } from "electron";
-import { type DesktopSettingsInput } from "./settings";
+import { reserveDesktopHandoff, type DesktopHandoff } from "./desktop-handoff";
+import { includesServiceSettings, type DesktopSettingsInput } from "./settings";
 import { runtime, PRODUCT_NAME, packagedRuntime, smokeTest, applicationVersion, windowTransitions, startupPresentations } from "./runtime-state";
 import { quitFromTray, registerGlobalHotkey, updateTrayMenu, applyDesktopPresence } from "./desktop-presence";
 import { restartLocalService } from "./local-service";
@@ -60,6 +61,17 @@ function realPath(path: string) {
   try { return realpathSync.native(path); } catch { return path; }
 }
 const samePlace = (a: string, b: string) => process.platform === "win32" ? resolve(a).toLowerCase() === resolve(b).toLowerCase() : resolve(a) === resolve(b);
+
+function scheduleServiceRestart(reservation: DesktopHandoff, destination?: string) {
+  // Keep the exclusive reservation while the save acknowledgement reaches the page.
+  setTimeout(() => {
+    if (runtime.isQuitting) return;
+    void restartLocalService(destination).catch(error => {
+      runtime.logger?.error("Unable to restart the local service", error);
+      if (!smokeTest && !runtime.isQuitting) dialog.showErrorBox("Unable to restart", "See the desktop log for details.");
+    }).finally(reservation.release);
+  }, 150);
+}
 
 export function registerIpcHandlers() {
   // The caption is drawn by the page, so the verbs live here rather than in the
@@ -234,13 +246,34 @@ export function registerIpcHandlers() {
   ipcMain.handle("desktop:folder:choose", choosePath("openDirectory"));
   ipcMain.handle("desktop:file:choose", choosePath("openFile"));
 
+  ipcMain.handle("desktop:service:restart", async event => {
+    assertTrustedIpcSender(event);
+    const reservation = reserveDesktopHandoff(runtime, "settings");
+    try {
+      await reservation.acquire();
+      reservation.assertCurrent();
+      scheduleServiceRestart(reservation, "/chat?settings=services&restarted=1");
+    } catch (error) {
+      reservation.release();
+      throw error;
+    }
+  });
+
   ipcMain.handle("desktop:settings:save", async (event, input: DesktopSettingsInput) => {
     assertTrustedIpcSender(event);
     if (!runtime.settingsStore) throw new Error("Desktop settings store is not ready.");
     if (!input || typeof input !== "object" || Array.isArray(input)) {
       throw new Error("Invalid desktop settings payload.");
     }
-    const settings = await runtime.settingsStore.save(input);
+    const reservation = includesServiceSettings(input) ? reserveDesktopHandoff(runtime, "settings") : undefined;
+    const result = await runtime.settingsStore.saveConfiguration(input, reservation).catch(error => {
+      reservation?.release();
+      throw error;
+    });
+    if (reservation) {
+      if (result.restarting) scheduleServiceRestart(reservation);
+      else reservation.release();
+    }
     if (input.locale !== undefined && runtime.tray) updateTrayMenu(runtime.tray);
     /*
      * The close behaviour and the tray follow the setting immediately, rather
@@ -259,24 +292,7 @@ export function registerIpcHandlers() {
        */
       await applyDesktopPresence();
     }
-    const needsRestart = Boolean(
-      input.openrouterApiKey
-      || input.deepseekApiKey
-      || input.clearOpenrouterApiKey
-      || input.clearDeepseekApiKey
-      || input.outboundProxyUrl !== undefined
-      || input.webFakeIpDoh !== undefined
-      || input.openrouterSiteName !== undefined
-      || input.openrouterHttpReferer !== undefined,
-    );
-    if (!needsRestart) return { settings, restarting: false };
-    setTimeout(() => {
-      void restartLocalService().catch((error) => {
-        runtime.logger?.error("Unable to restart local service after settings update", error);
-        if (!smokeTest) dialog.showErrorBox("Unable to restart", "See the desktop log for details.");
-      });
-    }, 150);
-    return { settings, restarting: true };
+    return result;
   });
 
   /*
@@ -313,6 +329,7 @@ export function registerIpcHandlers() {
       dataRoot: settledLocation().dataRoot, kind, target,
       updatePhase: runtime.updateService?.getState().phase ?? null,
       restart: () => {
+        if (runtime.isQuitting) return;
         runtime.logger?.info("Restarting to move the data or cache folder", { kind });
         app.relaunch();
         quitFromTray();

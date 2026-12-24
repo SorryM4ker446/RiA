@@ -1,6 +1,7 @@
 import { existsSync, readFileSync, renameSync, writeFileSync } from "node:fs";
 import { dirname, join } from "node:path";
 import { app, safeStorage } from "electron";
+import { isDeepStrictEqual } from "node:util";
 import { randomBytes } from "node:crypto";
 
 /**
@@ -109,6 +110,27 @@ function normalizeHttpUrl(value: string | undefined, label: string): string {
     throw new Error(`${label} must use http or https.`);
   }
   return parsed.toString();
+}
+
+type ServiceChange = {
+  acquire(): Promise<void>;
+  assertCurrent(): void;
+};
+
+export function includesServiceSettings(input: DesktopSettingsInput) {
+  return input.openrouterApiKey !== undefined || input.deepseekApiKey !== undefined
+    || input.clearOpenrouterApiKey || input.clearDeepseekApiKey
+    || input.outboundProxyUrl !== undefined || input.webFakeIpDoh !== undefined
+    || input.openrouterSiteName !== undefined || input.openrouterHttpReferer !== undefined;
+}
+
+function connectionSettings(stored: StoredDesktopSettings) {
+  return {
+    OUTBOUND_PROXY_URL: stored.outboundProxyUrl || "",
+    RIA_WEB_FAKE_IP_DOH: stored.webFakeIpDoh === true ? "1" : "0",
+    OPENROUTER_SITE_NAME: stored.openrouterSiteName || "RiA Desktop",
+    OPENROUTER_HTTP_REFERER: stored.openrouterHttpReferer || "",
+  };
 }
 
 export class DesktopSettingsStore {
@@ -248,10 +270,14 @@ export class DesktopSettingsStore {
   }
 
   async save(input: DesktopSettingsInput): Promise<DesktopSettingsView> {
-    return this.enqueue(() => this.applySave(input));
+    return (await this.saveConfiguration(input)).settings;
   }
 
-  private async applySave(input: DesktopSettingsInput): Promise<DesktopSettingsView> {
+  saveConfiguration(input: DesktopSettingsInput, change?: ServiceChange) {
+    return this.enqueue(() => this.applySave(input, change));
+  }
+
+  private async applySave(input: DesktopSettingsInput, change?: ServiceChange) {
     const current = this.readStored();
     if (input.locale !== undefined && input.locale !== "zh-CN" && input.locale !== "en-US") {
       throw new Error("Unsupported interface language.");
@@ -290,11 +316,22 @@ export class DesktopSettingsStore {
 
     const openrouterApiKey = normalizeText(input.openrouterApiKey, 4096);
     const deepseekApiKey = normalizeText(input.deepseekApiKey, 4096);
-    if (openrouterApiKey) next.encryptedOpenrouterApiKey = await this.encrypt(openrouterApiKey);
-    if (deepseekApiKey) next.encryptedDeepseekApiKey = await this.encrypt(deepseekApiKey);
-
+    // Re-encryption produces fresh ciphertext. Compare the effective value
+    // before replacing a key. A damaged saved key can still be replaced.
+    if (openrouterApiKey && !input.clearOpenrouterApiKey && openrouterApiKey !== await this.decrypt(current.encryptedOpenrouterApiKey).catch(() => "")) {
+      next.encryptedOpenrouterApiKey = await this.encrypt(openrouterApiKey);
+    }
+    if (deepseekApiKey && !input.clearDeepseekApiKey && deepseekApiKey !== await this.decrypt(current.encryptedDeepseekApiKey).catch(() => "")) {
+      next.encryptedDeepseekApiKey = await this.encrypt(deepseekApiKey);
+    }
+    const restarting = current.encryptedOpenrouterApiKey !== next.encryptedOpenrouterApiKey
+      || current.encryptedDeepseekApiKey !== next.encryptedDeepseekApiKey
+      || !isDeepStrictEqual(connectionSettings(current), connectionSettings(next));
+    if (restarting) await change?.acquire();
+    change?.assertCurrent();
+    if (!isDeepStrictEqual(current, this.readStored())) throw new Error("Desktop settings changed. Reopen settings before saving.");
     this.writeStored(next);
-    return this.getView();
+    return { settings: await this.getView(), restarting };
   }
 
   async getServerEnvironment(): Promise<Record<string, string>> {
@@ -316,10 +353,7 @@ export class DesktopSettingsStore {
       RIA_EXTENSION_KEY: extensionKey,
       OPENROUTER_API_KEY: openrouterApiKey,
       DEEPSEEK_API_KEY: deepseekApiKey,
-      OUTBOUND_PROXY_URL: stored.outboundProxyUrl || "",
-      RIA_WEB_FAKE_IP_DOH: stored.webFakeIpDoh === true ? "1" : "0",
-      OPENROUTER_SITE_NAME: stored.openrouterSiteName || "RiA Desktop",
-      OPENROUTER_HTTP_REFERER: stored.openrouterHttpReferer || "",
+      ...connectionSettings(stored),
       // Until the user chooses a language in the app, unattended work is worded in this one.
       RIA_INTERFACE_LOCALE: this.resolveLocale(stored.locale),
     };

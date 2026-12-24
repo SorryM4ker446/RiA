@@ -40,6 +40,7 @@ contextBridge.exposeInMainWorld("riaDesktop", {
   },
   openLogsFolder: () => ipcRenderer.invoke("desktop:logs:open") as Promise<{ opened: boolean }>,
   getSettings: () => ipcRenderer.invoke("desktop:settings:get"),
+  restartService: () => ipcRenderer.invoke("desktop:service:restart"),
   saveSettings: (input: DesktopSettingsInput) => ipcRenderer.invoke("desktop:settings:save", input),
   // A folder the user chose with the operating system dialog. There is no other
   // way to obtain one: the assistant has no channel that could add a grant.
