@@ -54,7 +54,7 @@ test("a failed quit retains the child and handoff until retry, another Quit, or 
   const { outputText } = ts.transpileModule(readFileSync(new URL("../../electron/app-shutdown.ts", import.meta.url), "utf8"), {
     compilerOptions: { module: ts.ModuleKind.CommonJS, target: ts.ScriptTarget.ES2022 },
   });
-  for (const action of ["retry", "quit", "exit"]) {
+  for (const action of ["retry", "quit", "exit", "startup failure"]) {
     const calls: string[] = [];
     let finish!: (code: number) => void;
     const exited = new Promise<number>(resolve => { finish = resolve; });
@@ -69,7 +69,8 @@ test("a failed quit retains the child and handoff until retry, another Quit, or 
       },
     };
     const runtime = {
-      nextServer: service, isQuitting: false, pendingServer: null,
+      nextServer: action === "startup failure" ? null : service, isQuitting: false,
+      pendingServer: action === "startup failure" ? service : null,
       handoff: { release() { calls.push("release"); } },
     };
     let notify!: (signal: AbortSignal) => void, retry!: () => void;
@@ -84,17 +85,18 @@ test("a failed quit retains the child and handoff until retry, another Quit, or 
     };
     const exports = {} as typeof import("../../electron/app-shutdown");
     runInNewContext(outputText, { exports, process, AbortController, require: (name: keyof typeof modules) => modules[name] });
-    exports.registerDesktopShutdown();
+    const shutdown = exports.registerDesktopShutdown();
     const quit = () => app.emit("before-quit", { preventDefault() {} });
-    quit();
+    if (action === "startup failure") shutdown(1);
+    else quit();
     const signal = await prompted;
     assert.deepEqual(calls, ["stop"]);
     assert.equal(runtime.nextServer, null);
     assert.equal(runtime.pendingServer, service);
     if (action === "retry") retry();
-    else if (action === "quit") quit();
+    else if (action === "quit" || action === "startup failure") quit();
     else { child.exitCode = 0; child.emit("exit"); }
-    assert.equal(await exited, 0);
+    assert.equal(await exited, action === "startup failure" ? 1 : 0);
     assert.equal(signal.aborted, true);
     assert.equal(runtime.pendingServer, null);
     assert.equal(child.listenerCount("exit"), 0);

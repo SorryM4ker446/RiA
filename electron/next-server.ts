@@ -146,11 +146,15 @@ async function waitForHealth(
 function waitForExit(child: ChildProcess, timeoutMs: number): Promise<boolean> {
   if (child.exitCode !== null || child.signalCode !== null) return Promise.resolve(true);
   return new Promise((resolve) => {
-    const timeout = setTimeout(() => resolve(false), timeoutMs);
-    child.once("exit", () => {
+    function exited() {
       clearTimeout(timeout);
       resolve(true);
-    });
+    }
+    const timeout = setTimeout(() => {
+      child.off("exit", exited);
+      resolve(false);
+    }, timeoutMs);
+    child.once("exit", exited);
   });
 }
 

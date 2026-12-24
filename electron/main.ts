@@ -20,7 +20,7 @@ import { UPDATE_SIGNING_PUBLIC_KEY } from "./update-signing-key";
 import { createTaskNotificationDelivery, TaskReminderPoller, type TaskNotice } from "./task-reminders";
 import { ConversationAlerts, createConversationNotificationDelivery } from "./conversation-alerts";
 import { runtime, PRODUCT_NAME, DESKTOP_COOKIE_NAME, packagedRuntime, smokeTest, applicationVersion, smokeReminders } from "./runtime-state";
-import { exitDesktop, registerDesktopShutdown } from "./app-shutdown";
+import { registerDesktopShutdown } from "./app-shutdown";
 import { focusMainWindow, notificationIcon, openFromNotice, applyDesktopPresence, registerGlobalHotkey } from "./desktop-presence";
 import { reserveDesktopHandoff } from "./desktop-handoff";
 import { startLocalService, restartLocalService, setDesktopCookie } from "./local-service";
@@ -242,11 +242,7 @@ async function bootstrap() {
 
   if (smokeTest) {
     await runSmokeAssertion();
-    runtime.isQuitting = true;
-    await runtime.reminderPoller.stop();
-    await runtime.conversationAlerts?.stop();
-    await runtime.nextServer.stop();
-    exitDesktop(0);
+    shutdownDesktop(0);
   }
 }
 
@@ -289,7 +285,7 @@ app.on("window-all-closed", () => {
   app.quit();
 });
 
-registerDesktopShutdown();
+const shutdownDesktop = registerDesktopShutdown();
 
 if (singleInstanceLock) {
   void bootstrap().catch((error) => {
@@ -297,7 +293,6 @@ if (singleInstanceLock) {
     const message = error instanceof Error ? error.message : String(error);
     runtime.logger?.error("Desktop application failed to start", error);
     if (!smokeTest) dialog.showErrorBox(`${PRODUCT_NAME} failed to start`, `${message}\n\nSee the desktop log for details.`);
-    runtime.isQuitting = true;
-    void (async () => { await runtime.reminderPoller?.stop(); await runtime.conversationAlerts?.stop(); await (runtime.nextServer ?? runtime.pendingServer)?.stop(); })().finally(() => exitDesktop(1));
+    shutdownDesktop(1);
   });
 }

@@ -2,7 +2,7 @@ import { app, BrowserWindow, dialog, globalShortcut } from "electron";
 import { runtime, startupPresentations, windowTransitions } from "./runtime-state";
 import { beginDesktopShutdown } from "./desktop-shutdown";
 
-export function exitDesktop(code: number) {
+function exitDesktop(code: number) {
   try { runtime.chatStorage?.close(); }
   catch { runtime.logger?.warn("Unable to close desktop chat storage"); }
   app.exit(code);
@@ -40,10 +40,7 @@ export function registerDesktopShutdown() {
     });
   }
 
-  app.on("before-quit", (event) => {
-    // Keep Electron from destroying a still-visible window or bypassing service
-    // cleanup on a repeated Quit. The handler below completes the exit.
-    event.preventDefault();
+  function shutdownDesktop(code: number) {
     if (retry) { retry(); return; }
     const shutdown = beginDesktopShutdown(runtime, () => {
       if (process.platform !== "win32") return;
@@ -53,9 +50,16 @@ export function registerDesktopShutdown() {
         if (window.isVisible() || window.isMinimized()) window.hide();
       }
     }, () => globalShortcut.unregisterAll(), waitForRetry);
-    void shutdown?.then(() => exitDesktop(0), error => {
+    void shutdown?.then(() => exitDesktop(code), error => {
       runtime.logger?.error("Desktop shutdown failed", error);
       if (!runtime.pendingServer) exitDesktop(1);
     });
+  }
+
+  app.on("before-quit", event => {
+    // Keep Electron from destroying windows or bypassing a pending shutdown.
+    event.preventDefault();
+    shutdownDesktop(0);
   });
+  return shutdownDesktop;
 }
