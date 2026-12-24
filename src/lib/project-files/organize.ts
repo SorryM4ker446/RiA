@@ -10,7 +10,7 @@ import { sha256 } from "@/lib/checkpoints/store";
 import { withFileWriteLocks } from "@/lib/local-files/file-writes";
 import { LOCAL_FILE_LIMITS, LocalFileRefused } from "@/lib/local-files/limits";
 import { readScopedProjectInstructions } from "@/lib/local-files/project-instructions";
-import { projectRelativeName, resolveProjectDirectory, resolveProjectFile } from "@/lib/local-files/safe-path";
+import { fileVersionIdentity, projectRelativeName, resolveProjectDirectory, resolveProjectFile } from "@/lib/local-files/safe-path";
 import { t } from "@/lib/locale";
 import { ApiError } from "@/lib/server/api-error";
 import { terminalGrant } from "@/lib/terminal/runtime";
@@ -90,9 +90,20 @@ async function rules(grant: Grant, name: string, expected: string | null, signal
   return files;
 }
 
-async function sourceMetadata(absolutePath: string, deleting: boolean) {
-  if (deleting && !((await lstat(absolutePath)).mode & 0o222)) throw metadataUnavailable();
-  return readFileRecoveryMetadata(absolutePath).catch(() => { throw metadataUnavailable(); });
+async function sourceMetadata({ absolutePath, expectedIdentity }: Target, deleting: boolean) {
+  try {
+    if (deleting && !((await lstat(absolutePath)).mode & 0o222)) throw metadataUnavailable();
+    return await readFileRecoveryMetadata(absolutePath);
+  } catch {
+    // Another writer can move the bound file while the OS reads its metadata.
+    // Report a conflict only when we can establish that the target changed.
+    const current = await lstat(absolutePath, { bigint: true }).catch((error: NodeJS.ErrnoException) => {
+      if (error.code === "ENOENT" || error.code === "ENOTDIR") throw changed();
+      throw metadataUnavailable();
+    });
+    if (!current.isFile() || fileVersionIdentity(current) !== expectedIdentity) throw changed();
+    throw metadataUnavailable();
+  }
 }
 
 const invalidTree = () => new ApiError({ code: "VALIDATION_ERROR", message: t("server.projectChange.invalidTree") });
@@ -146,9 +157,9 @@ async function plan(input: Input, signal?: AbortSignal) {
     const destinationRules = destination && !depth ? await rules(grant, destination.relativePath, destinationInstructions, signal) : [];
     total += source.byteSize + (destination?.byteSize ?? 0);
     if (total > 32 * 1024 * 1024) throw tooLarge();
-    const metadata = make || directory ? null : await sourceMetadata(source.absolutePath, request.operation !== "copy");
+    const metadata = make || directory ? null : await sourceMetadata(source, request.operation !== "copy");
     const bytes = metadata ? await readBoundVersion(source.absolutePath, source.expectedIdentity!, signal, changed) : null;
-    const beforeMetadata = destination?.expectedIdentity ? await sourceMetadata(destination.absolutePath, true) : null;
+    const beforeMetadata = destination?.expectedIdentity ? await sourceMetadata(destination, true) : null;
     const before = destination?.expectedIdentity ? await readBoundVersion(destination.absolutePath, destination.expectedIdentity, signal, changed) : null;
     const binding: Entry = { operation: request.operation, directory, path: name, parent: source.parent,
       ...(destination ? { destination: destination.relativePath, destinationParent: destination.parent } : {}),

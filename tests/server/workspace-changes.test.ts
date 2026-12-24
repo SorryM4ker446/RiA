@@ -417,6 +417,41 @@ test("a reverse move from another chat waits for both endpoints and refuses a st
   assert.deepEqual(await readFileRecoveryMetadata(target), metadata);
 });
 
+test("a replacement that disappears during metadata capture conflicts without publishing a file", async () => {
+  const ws = await fixture();
+  const source = ws.file("input.bin"), target = ws.file("output.bin"), moved = ws.file("elsewhere.bin");
+  await writeFile(source, "new");
+  await writeFile(target, "prior");
+  const bound = await bindOrganize({ grantId: ws.grant.id, operation: "move", path: "input.bin", destination: "output.bin", overwrite: true });
+  const stat = fs.lstat;
+  let displace = false;
+  let displaced = false;
+  try {
+    fs.lstat = (async (file, options) => {
+      const info = await stat(file, options);
+      if (file === target && !options && !displaced) {
+        if (!displace) throw Object.assign(new Error("Metadata access denied"), { code: "EACCES" });
+        displaced = true;
+        await rename(target, moved);
+      }
+      return info;
+    }) as typeof stat;
+    syncBuiltinESMExports();
+    await assert.rejects(applyOrganize(bound, ws), { code: "FORBIDDEN" });
+    assert.equal(await readFile(target, "utf8"), "prior");
+    displace = true;
+    await assert.rejects(applyOrganize(bound, ws), { code: "CONFLICT" });
+  } finally {
+    fs.lstat = stat;
+    syncBuiltinESMExports();
+  }
+  assert.ok(displaced);
+  assert.equal(await readFile(source, "utf8"), "new");
+  assert.equal(await readFile(moved, "utf8"), "prior");
+  await assert.rejects(readFile(target), { code: "ENOENT" });
+  assert.equal(await db.fileCheckpoint.count({ where: { chatId: ws.chatId } }), 0);
+});
+
 test("cancelling a queued move never starts it or releases the previous writer's path", async () => {
   const ws = await fixture();
   const a = ws.file("a"), b = ws.file("b");
