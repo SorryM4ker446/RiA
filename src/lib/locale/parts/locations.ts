@@ -97,6 +97,7 @@ export const locationMessages = {
   "dataLocation.error.in-use": "有其他程序正在使用这个文件夹，关闭后再试。",
   "dataLocation.error.database-check-failed": "复制的数据库没有通过完整性检查。",
   "dataLocation.error.move-pending": "已经有一次移动等着重启后执行。",
+  "dataLocation.error.busy": "还有工作未结束，或数据位置已发生变化。请稍后重新检查并移动。",
   "dataLocation.error.update-in-progress": "正在下载或安装更新，完成或取消后再移动。",
   "dataLocation.error.cancelled": "移动已取消。",
   "dataLocation.error.unrecoverable": "移动无法完成。",
