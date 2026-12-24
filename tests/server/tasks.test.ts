@@ -15,7 +15,7 @@ const cleanup = createTestDatabase();
 process.env.RIA_TEST_PROVIDER = "1";
 const { db } = await import("@/db");
 const { nextCronOccurrence, parseCron, parseRunTime, presetOfCron, cronOfPreset } = await import("@/lib/scheduler/cron");
-const { createTask, updateTask, deleteTask, listTasks, claimDueTask, completeTask, releaseInterruptedTasks } = await import("@/lib/scheduler/jobs");
+const { createTask, updateTask, deleteTask, listTasks, claimDueTask, completeTask, releaseInterruptedTasks, TASK_LIMITS } = await import("@/lib/scheduler/jobs");
 const { runDueTask, startDueTask, startTaskNow, stopTask, startScheduler } = await import("@/lib/scheduler/runner");
 const { claimNoticesToAnnounce } = await import("@/lib/scheduler/notices");
 const { listScheduledRuns } = await import("@/lib/scheduler/history");
@@ -25,6 +25,15 @@ const runRoute = await import("@/app/api/tasks/[id]/run/route");
 const stopRoute = await import("@/app/api/tasks/[id]/stop/route");
 const runsRoute = await import("@/app/api/tasks/runs/route");
 const notificationsRoute = await import("@/app/api/tasks/notifications/route");
+
+const { getModelPreferences, saveModelPreferences } = await import("@/lib/models/preferences");
+const chatRoute = await import("@/app/api/chat/route");
+const tasksRoute = await import("@/app/api/tasks/route");
+const declineRoute = await import("@/app/api/conversations/[id]/messages/[messageId]/decline/route");
+const conversationRoute = await import("@/app/api/conversations/[id]/route");
+const localeRoute = await import("@/app/api/interface-locale/route");
+const { zhCN } = await import("@/lib/locale/zh-CN");
+const { enUS } = await import("@/lib/locale/en-US");
 
 const HOUR = 3_600_000;
 let cookie: string;
@@ -55,6 +64,14 @@ const daily = (overrides: Record<string, unknown> = {}) => ({ kind: "backupRemin
 const prompt = (overrides: Record<string, unknown> = {}) => ({ kind: "prompt" as const, title: "Morning note", prompt: "Write the morning note.", enabled: true, cron: "0 9 * * *", timeZone: "UTC", ...overrides });
 const makeDue = (id: string) => db.scheduledJob.update({ where: { id }, data: { nextRunAt: new Date(Date.now() - HOUR) } });
 const iso = (value: Date | null) => value?.toISOString();
+
+test("concurrent task creation cannot take the last available slot twice", async () => {
+  await db.scheduledJob.createMany({ data: Array.from({ length: TASK_LIMITS.tasks - 1 }, () => daily()) });
+  const results = await Promise.allSettled([createTask(daily()), createTask(daily())]);
+  assert.equal(results.filter(result => result.status === "fulfilled").length, 1);
+  assert.equal(results.find(result => result.status === "rejected")?.reason.code, "VALIDATION_ERROR");
+  assert.equal(await db.scheduledJob.count(), TASK_LIMITS.tasks);
+});
 
 // --- when a task runs ---------------------------------------------------------
 
@@ -710,7 +727,6 @@ test("running a one-off task by hand before its time leaves that time still to c
 
 // --- background limits ---------------------------------------------------------
 
-const { getModelPreferences, saveModelPreferences } = await import("@/lib/models/preferences");
 async function callLimits(patch: Record<string, number>) {
   const preferences = await getModelPreferences();
   await saveModelPreferences({ ...preferences, callLimits: { ...preferences.callLimits, ...patch } });
@@ -814,14 +830,7 @@ test("a run waiting for the user's answer does not hold up other due tasks meanw
 
 // --- answered approvals, stale pages, missed times, wording ---------------------
 
-const chatRoute = await import("@/app/api/chat/route");
-const tasksRoute = await import("@/app/api/tasks/route");
-const declineRoute = await import("@/app/api/conversations/[id]/messages/[messageId]/decline/route");
-const conversationRoute = await import("@/app/api/conversations/[id]/route");
-const localeRoute = await import("@/app/api/interface-locale/route");
 const putJson = (path: string, body: unknown) => new NextRequest(`http://localhost${path}`, { method: "PUT", headers: { host: "localhost", cookie, "content-type": "application/json" }, body: JSON.stringify(body) });
-const { zhCN } = await import("@/lib/locale/zh-CN");
-const { enUS } = await import("@/lib/locale/en-US");
 const jsonRequest = (path: string, body: unknown) => new NextRequest(`http://localhost${path}`, { method: "POST", headers: { host: "localhost", cookie, "content-type": "application/json" }, body: JSON.stringify(body) });
 function askFirst(t: TestContext) {
   t.mock.method(languageModel, "doStream", async () => ({ stream: new ReadableStream<LanguageModelV3StreamPart>({ start(controller) {
@@ -831,6 +840,66 @@ function askFirst(t: TestContext) {
     controller.close();
   } }) }));
 }
+
+test("a task keeps its conversation between turn completion and settlement", async () => {
+  const { deleteConversations } = await import("@/lib/conversations/mutations");
+  const task = await createTask(prompt());
+  const { chatId } = await (await startTaskNow(task.id)).finished;
+  assert.ok(chatId);
+  await makeDue(task.id);
+  const run = await claimDueTask();
+  assert.equal(run?.id, task.id);
+  await assert.rejects(deleteConversations([chatId]), { code: "CONFLICT" });
+  assert.equal(await completeTask(task.id, { status: "succeeded", chatId }, new Date(), run!.runId), true);
+  assert.equal(await deleteConversations([chatId]), 1);
+  assert.equal((await listTasks())[0].lastStatus, "done");
+  const notice = await db.appNotice.findFirstOrThrow({ where: { fingerprint: `task:${task.id}` } });
+  assert.equal(notice.readAt, null);
+  assert.equal(notice.href, "/tasks");
+});
+
+test("deleting a task conversation closes its outstanding approvals and retires the notice link", async t => {
+  const { deleteConversations } = await import("@/lib/conversations/mutations");
+  const { onSchedulerChange } = await import("@/lib/conversations/events");
+  askFirst(t);
+  const task = await createTask(prompt());
+  const { chatId, status } = await (await startTaskNow(task.id)).finished;
+  assert.equal(status, "waiting_approval");
+  assert.ok(chatId);
+  const changes: string[] = [];
+  t.after(onSchedulerChange(source => changes.push(source)));
+  await assert.rejects(deleteConversations([chatId, "missing"]));
+  assert.deepEqual(changes, []);
+  assert.equal((await listTasks())[0].lastStatus, "waiting_approval");
+  assert.equal(await deleteConversations([chatId]), 1);
+  assert.deepEqual(changes.sort(), ["notices", "tasks"]);
+  const [job] = await listTasks();
+  assert.equal(job.chatId, null);
+  assert.equal(job.lastStatus, "approval_closed");
+  assert.equal((await listScheduledRuns(task.id))[0].status, "approval_closed");
+  const notice = await db.appNotice.findFirstOrThrow({ where: { fingerprint: `task:${task.id}` } });
+  assert.ok(notice.readAt);
+  assert.equal(notice.href, "/tasks");
+  assert.deepEqual(await claimNoticesToAnnounce(), []);
+});
+
+test("answering a request after deleting its task settles the retained run and notice", async t => {
+  askFirst(t);
+  const task = await createTask(prompt());
+  const { chatId, status } = await (await startTaskNow(task.id)).finished;
+  assert.equal(status, "waiting_approval");
+  assert.ok(chatId);
+  const pending = await db.message.findFirstOrThrow({ where: { chatId, role: "assistant" } });
+  const messageId = pending.clientMessageId ?? pending.id;
+  await deleteTask(task.id);
+  assert.equal((await listScheduledRuns())[0].status, "waiting_approval");
+  const notice = () => db.appNotice.findFirstOrThrow({ where: { fingerprint: `task:${task.id}` } });
+  assert.equal((await notice()).readAt, null);
+  const declined = await declineRoute.POST(jsonRequest(`/api/conversations/${chatId}/messages/${messageId}/decline`, {}), { params: Promise.resolve({ id: chatId, messageId }) });
+  assert.equal(declined.status, 200);
+  assert.equal((await listScheduledRuns())[0].status, "approval_closed");
+  assert.ok((await notice()).readAt);
+});
 
 test("a task stops saying it needs approval once the request is answered in its conversation", async (t) => {
   askFirst(t);
@@ -1150,7 +1219,6 @@ test("a task's model must be one added for chat, and a built-in action takes no 
 test("a task's conversation works in the task's folder and takes no assistant template", async () => {
   const { conversationWorkspace } = await import("@/lib/local-files/workspace");
   const { updateConversation } = await import("@/lib/conversations/mutations");
-  const conversationRoute = await import("@/app/api/conversations/[id]/route");
   const grant = await db.directoryGrant.create({ data: { label: "Notes", path: "fixture/notes", realPath: "fixture/task-folder" } });
   try {
     const task = await createTask(prompt({ workspaceGrantId: grant.id }));
@@ -1221,6 +1289,18 @@ test("a task's memory switch is what its conversation uses, and turning it on re
   await updateTask(task.id, { usesMemory: true });
   assert.equal((await request()).conversationPolicy?.ephemeral, false);
   assert.ok((await db.chat.findUniqueOrThrow({ where: { id: chatId } })).memoryResumedAt!.getTime() >= before - 1000);
+});
+
+test("deleting a task keeps its latest memory choice even if the conversation started with the opposite setting", async () => {
+  for (const usesMemory of [true, false]) {
+    const task = await createTask(prompt({ usesMemory }));
+    const chatId = (await (await startTaskNow(task.id)).finished).chatId!;
+    await updateTask(task.id, { usesMemory: !usesMemory });
+    await deleteTask(task.id);
+    const chat = await db.chat.findUniqueOrThrow({ where: { id: chatId } });
+    assert.equal(chat.ephemeral, usesMemory);
+    if (!usesMemory) assert.ok(chat.memoryResumedAt);
+  }
 });
 
 test("a task's effort decides how hard its turns reason, and without one the app's setting stands", async () => {

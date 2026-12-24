@@ -24,7 +24,7 @@ A task made from the brief or the summary remembers its template. The model answ
 
 The first run of a prompt task creates a conversation named after the task. Every later run adds its prompt and answer to that same conversation, so the model sees what earlier runs said and you find all of the task's output in one place. Repeated runs never leave a trail of new conversations.
 
-The row's name opens the conversation, and so does **Open conversation** in its ⋯ menu, a run in the run history, the task's notice in the reminder center and a click on its system notification. Each opens that conversation even when chat last had another one open. If you delete the conversation, the next run starts a new one. Deleting the task keeps its conversation and its run history.
+The row's name opens the conversation, and so does **Open conversation** in its ⋯ menu, a run in the run history, the task's notice in the reminder center and a click on its system notification. Each opens that conversation even when chat last had another one open. If you delete the conversation, the next run starts a new one. Deleting the task keeps its conversation and its run history. You can still answer a pending request there. Answering it closes the wait in the run history and marks the corresponding notice as read.
 
 A run is a turn the service holds, like any other ([several conversations at once](conversation-management.md#several-conversations-at-once)). A conversation that is open while its task runs shows the answer as it is written, and **stop** there stops the run. A conversation answers one turn at a time: a run that falls due while you are getting an answer in its conversation waits for that answer to end and then goes ahead, reading the conversation as it is by then; other tasks that fall due meanwhile are not held up by it (if that answer ended asking for an approval, the run records **Needs approval** instead). A message sent from a page that had not caught up is still answered with the task's latest turn in view, because the service fills in turns the page did not have.
 
@@ -43,7 +43,7 @@ Besides its prompt and schedule, a task decides how every turn in its conversati
 - **Effort**: **Follow settings** (the default) uses the reasoning setting in Settings → Models; **No thinking**, **Low**, **High** or **Max** override it for the task's turns.
 - **Notifications**: which of its outcomes become system notifications, see [Being told](#being-told).
 
-The conversation's own controls for these show the task's values and save to the task; the service refuses a request to change them on the conversation itself. Once the task is deleted, its conversation becomes an ordinary one, with no folder until you choose one, and keeps the memory switch it had.
+The conversation's own controls for these show the task's values and save to the task. The service refuses a request to change them on the conversation itself. Once the task is deleted, its conversation becomes an ordinary one, with no folder until you choose one, and keeps the latest memory setting. A portable backup also saves the setting in effect when the backup was made.
 
 ## When a task runs
 
@@ -111,11 +111,11 @@ The kind of a task cannot be changed after it is created.
 
 ## Being told
 
-When a prompt task finishes, fails, needs approval, is skipped or misses its time, RiA raises a notice in **Settings → Automation & notifications → Reminder center**. Each task has one notice, updated by every run, which opens the task's conversation.
+When a prompt task finishes, fails, needs verification or approval, is skipped or misses its time, RiA raises a notice in **Settings → Automation & notifications → Reminder center**. Each task has one notice. Each new result updates its place in the list and its displayed time. Deleting the conversation closes pending approvals, marks their notice as read and redirects task notices for that conversation to **Tasks**.
 
 When a task runs again, its previous notice ID can refer to a new result. The home page and reminder center send the quoted `updatedAt` timestamp from the displayed notice in `If-Match` when marking it read or dismissing it. If the version has changed, the service returns HTTP 412 and leaves the newer notice untouched. Older clients can still omit this header.
 
-The desktop app also shows these as system notifications. **Task notifications** in the same section chooses which of the five do for all tasks; all are on until you turn one off, and the choice is kept with the desktop settings. Each task also chooses under **Notifications**: **Every run** (the default), **Important only** (everything but a run that simply finished) or **Off**. A notification is shown only when both allow it. The notice in the reminder center is kept either way. A notice is handed to the desktop once per run, and only while it is unread. It is marked before the notification is requested, so a crash or a refused notification is not retried. The notice stays in the app either way.
+**Task notifications** in the same section controls which outcomes produce desktop notifications. All six are on by default. Each task also has a **Notifications** setting of **Every run** (the default), **Important only** (everything but a plain success) or **Off**. The desktop shows a notification only when both settings allow it. RiA marks the notice as handed to the desktop before requesting the notification, so a crash or a refused notification does not cause a retry. The notice stays in the reminder center either way.
 
 Clicking a system notification brings the window forward on the task's conversation; the page moves there itself, so a draft elsewhere is kept. A system notification shows the task's name, which may appear on the lock screen. Windows notification settings, Focus Assist and Do Not Disturb can still hide it.
 
@@ -149,8 +149,8 @@ All endpoints require the normal local credential, Host and Origin checks, retur
 | `POST /api/tasks` | Creates a task; 201. See the fields below. |
 | `PATCH /api/tasks/:id` | Changes `title`, `prompt`, `enabled`, `cron`, `runAt`, `timeZone`, `catchUp`, `model`, `workspaceGrantId`, `approvalRule`, `usesMemory`, `notify` or `reasoningEffort`. A `runAt` ends a repeat; a `cron` replaces a one-off time; `cron: null` with `runAt: null` makes the task run only by hand. A schedule sent back unchanged leaves the next run where it was. |
 | `DELETE /api/tasks/:id` | Deletes the task; 409 while it runs, 404 when it is not there. |
-| `POST /api/tasks/:id/run` | Starts a run and answers 202 once it has started; 409 if it is already running. |
-| `POST /api/tasks/:id/stop` | Stops a run in progress; 202, or 409 when it is not running. |
+| `POST /api/tasks/:id/run` | Returns 202 with `data.runId` once the run starts, or 409 if one is already running. |
+| `POST /api/tasks/:id/stop?runId=...` | Returns 202 when cancellation is accepted, 400 for a missing or invalid ID, or 409 when that run is absent or already finishing. |
 | `GET /api/tasks/runs` | The latest 50 runs, optionally `?taskId=`. A run keeps its task's current name, or `null` after the task is deleted. |
 | `POST /api/tasks/notifications` | Desktop only (403 elsewhere). A **claim**, not a read: returns up to 10 notices not yet shown and marks them shown. |
 
@@ -171,7 +171,9 @@ Creation fields:
 | `notify` | `all` (default), `important` or `off`. Prompt tasks only. |
 | `reasoningEffort` | `null` (default, follow Settings → Models), `off`, `low`, `high` or `max`. Prompt tasks only. |
 
-A task reads back with `id`, `kind`, `title`, `prompt`, `enabled`, `cron`, `timeZone`, `catchUp`, `model`, `workspaceGrantId`, `approvalRule`, `usesMemory`, `notify`, `reasoningEffort`, `chatId`, `nextRunAt` (`null` for a task run only by hand), `lastRunAt`, `lastStatus` (`running`, `done`, `failed`, `interrupted`, `waiting_approval`, `skipped`, `missed` or null) and `lastError`. A run's status is `running`, `succeeded`, `failed`, `interrupted`, `waiting_approval`, `skipped` or `missed`; a run also has `scheduledFor` (when it was due, for one that started on its own), `late` and `missedCount`.
+A task reads back with `id`, `kind`, `title`, `prompt`, `enabled`, `cron`, `timeZone`, `catchUp`, `model`, `workspaceGrantId`, `approvalRule`, `usesMemory`, `notify`, `reasoningEffort`, `chatId`, `nextRunAt` (`null` for a task run only by hand), `lastRunAt`, `lastStatus` and `lastError`. Use the active task's `runningRunId` to stop that particular run.
+
+`lastStatus` starts as `null`. Possible values are `running`, `done`, `unverified`, `failed`, `interrupted`, `waiting_approval`, `approval_closed`, `skipped` and `missed`. Run history uses `succeeded` for `done` and also includes `scheduledFor` (when an automatic run was due), `late` and `missedCount`.
 
 `catchUp` (default `true`) can be given on creation and changed with `PATCH`. A prompt task may be created with `template` (`dailyBrief` or `weeklySummary`); its `title` may then be empty and its `prompt` left out, and `PATCH` with an empty `title` or a `null` prompt hands that part back to the template. A task reads back its stored `title` and `prompt` (empty and `null` while it uses the template) with its `template`. `PUT /api/interface-locale` with `{ "locale": "zh-CN" | "en-US" }` saves the interface language the user chose; the interface sends it when the language is switched.
 

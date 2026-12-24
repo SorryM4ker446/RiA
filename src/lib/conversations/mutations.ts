@@ -10,7 +10,8 @@ import { assistantIdSchema, readAssistantSnapshot } from "@/lib/assistants/schem
 import { resolveAssistant } from "@/lib/assistants/store";
 import { assertSelectableWorkspace } from "@/lib/local-files/workspace";
 import { approvalRuleSchema } from "@/lib/approvals/rules";
-import { announceConversationsChanged } from "@/lib/conversations/events";
+import { announceConversationsChanged, announceSchedulerChange } from "@/lib/conversations/events";
+import { detachTaskConversations } from "@/lib/scheduler/history";
 import { withConversationDeletion } from "@/lib/chat/live-turns";
 
 import { warmFileSnapshot } from "@/lib/terminal/file-changes";
@@ -122,13 +123,17 @@ export async function deleteConversations(ids: string[]) {
 }
 
 async function deleteIdleConversations(ids: string[]) {
-  const deleted = await db.$transaction(async tx => {
+  const { deleted, changes } = await db.$transaction(async tx => {
     const count = await tx.chat.count({ where: { id: { in: ids } } });
     if (count !== ids.length) throw new ApiError({ code: "NOT_FOUND", message: t("server.conversation.someUnavailable") });
     // Preserve shared assets and give newly unreferenced files the normal cleanup grace period.
     await tx.mediaAsset.updateMany({ where: { references: { some: { message: { chatId: { in: ids } } } } }, data: { lastUsedAt: new Date() } });
-    return (await tx.chat.deleteMany({ where: { id: { in: ids } } })).count;
+    const changes = await detachTaskConversations(tx, ids);
+    const deleted = await tx.chat.deleteMany({ where: { id: { in: ids } } });
+    return { deleted: deleted.count, changes };
   });
+  if (changes.tasks) announceSchedulerChange("tasks");
+  if (changes.notices) announceSchedulerChange("notices");
   // Nothing keeps running for a conversation that is gone, background commands included.
   for (const id of ids) stopTerminalCommandsForChat(id);
   return deleted;

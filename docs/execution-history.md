@@ -104,7 +104,7 @@ commands and user undo or redo actions remain available for the next turn.
 
 ## Task runs
 
-Every run of a [task](tasks.md) is recorded: when it started and finished, whether it was scheduled or started by hand, its status (`running`, `succeeded`, `failed`, `interrupted` or `waiting_approval`), a fixed failure category, and the conversation or backup it produced. **Tasks → Run history** shows the latest 50. A run keeps its task's current name, and keeps its record after the task is deleted. A deleted conversation clears the run's link to it; backup cleanup may remove an older archive, so its entry opens the backup list.
+Each run records its start and finish times, trigger, [status](tasks.md#api), failure category and any conversation or backup it produced. **Tasks → Run history** shows the latest 50. A run shows its task's current name and stays in the history after task deletion. Removing the conversation clears its link and closes any outstanding approval. Backup entries open the backup list because cleanup may have removed an older archive.
 
 Tasks run automatically only inside the desktop service. A browser development server says so on the task page. While a restore holds the workspace, polling defers without claiming a run. A restore switches every task off.
 
@@ -149,7 +149,7 @@ All endpoints require the normal local credential, Host and Origin checks and re
 | `POST /api/chat/:id/stream` | Send a text update with the live stream's server-issued `target`, a unique request `id` and `text`. The same ID and text are idempotent on the active target. An expired or mismatched target returns 409. |
 | `GET /api/tasks/runs` | Latest 50 runs, optionally for one task with `?taskId=`, and the retention constants |
 | `POST /api/tasks/:id/run` | Starts a run now; 202 once started, 409 while one is in progress |
-| `POST /api/tasks/:id/stop` | Stops the run in progress; 409 when there is none |
+| `POST /api/tasks/:id/stop?runId=...` | Requests cancellation of the specified run. Returns 409 if it is no longer active or already finishing. |
 | `GET /api/diagnostics` | Download bounded sanitized JSON diagnostics |
 
 Activity reviews are now read by the model through `readWorkspaceActivity` inside an ordinary prompt task, so their outcome is the run's own. See [factual workspace reviews](workspace-reviews.md).

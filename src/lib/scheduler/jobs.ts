@@ -231,7 +231,6 @@ export async function createTask(raw: TaskInput, now = new Date()): Promise<Task
   if (input.kind !== "prompt" && input.prompt) throw invalid("A built-in action takes no prompt");
   if (!input.title && !template) throw invalid("A task needs a name");
   if (input.cron && input.runAt) throw invalid("Give either a repeating schedule or a time to run once");
-  if (await db.scheduledJob.count() >= TASK_LIMITS.tasks) throw new ApiError({ code: "VALIDATION_ERROR", message: t("tasks.error.tooMany") });
   // With neither a repeat nor a time, the task runs only when started by hand.
   const manual = !input.cron && !input.runAt;
   const nextRunAt = manual ? null : firstRun({ cron: input.cron ?? null, runAt: input.runAt, timeZone: input.timeZone }, now);
@@ -239,12 +238,15 @@ export async function createTask(raw: TaskInput, now = new Date()): Promise<Task
   // what choosing a time means.
   if (!input.cron && nextRunAt && nextRunAt.getTime() < now.getTime()) throw invalid("The time to run has already passed");
   const settings = await turnSettings(input.kind, input);
-  const row = await db.scheduledJob.create({
-    data: {
-      kind: input.kind, title: input.title, template, prompt: input.kind === "prompt" ? input.prompt ?? null : null,
-      enabled: input.enabled, cron: input.cron ?? null, timeZone: input.timeZone, nextRunAt, catchUp: input.catchUp, ...settings,
-    },
-    select: taskSelect,
+  const row = await db.$transaction(async tx => {
+    if (await tx.scheduledJob.count() >= TASK_LIMITS.tasks) throw invalid(t("tasks.error.tooMany"));
+    return tx.scheduledJob.create({
+      data: {
+        kind: input.kind, title: input.title, template, prompt: input.kind === "prompt" ? input.prompt ?? null : null,
+        enabled: input.enabled, cron: input.cron ?? null, timeZone: input.timeZone, nextRunAt, catchUp: input.catchUp, ...settings,
+      },
+      select: taskSelect,
+    });
   });
   announceConversationsChanged();
   announceSchedulerChange("tasks");
@@ -290,6 +292,8 @@ export async function updateTask(id: string, patch: TaskPatch, now = new Date())
     const changed = await tx.scheduledJob.updateMany({
       where: {
         id,
+        // The transition below must be based on the setting we actually replace.
+        ...(patch.usesMemory === undefined ? {} : { usesMemory: existing.usesMemory }),
         // A deliberate schedule edit was validated against this exact schedule.
         ...(rescheduled || toggled ? {
           cron: existing.cron, timeZone: existing.timeZone, nextRunAt: existing.nextRunAt, enabled: existing.enabled,
@@ -306,7 +310,7 @@ export async function updateTask(id: string, patch: TaskPatch, now = new Date())
     });
     const current = await tx.scheduledJob.findUnique({ where: { id }, select: taskSelect });
     if (!current) return null;
-    if (!changed.count && (rescheduled || toggled)) throw new ApiError({ code: "CONFLICT", message: t("tasks.saveFailed") });
+    if (!changed.count && (rescheduled || toggled || patch.usesMemory !== undefined)) throw new ApiError({ code: "CONFLICT", message: t("tasks.saveFailed") });
     // Memory switched back on reads nothing said while it was off, as in any conversation.
     if (patch.usesMemory === true && !existing.usesMemory && current.chatId) {
       await tx.chat.updateMany({ where: { id: current.chatId }, data: { memoryResumedAt: now } });
@@ -321,16 +325,19 @@ export async function updateTask(id: string, patch: TaskPatch, now = new Date())
 
 export async function deleteTask(id: string): Promise<{ deleted: boolean }> {
   // The conversation is kept: what the task did there is the user's to read or delete.
-  const removed = await db.scheduledJob.deleteMany({ where: { id, OR: [{ lastStatus: null }, { lastStatus: { not: "running" } }] } });
-  announceConversationsChanged();
-  if (removed.count) {
+  const deleted = await db.$transaction(async tx => {
+    const task = await tx.scheduledJob.findUnique({ where: { id }, select: { chatId: true, usesMemory: true, lastStatus: true } });
+    if (!task) return false;
+    if (task.lastStatus === "running") throw new ApiError({ code: "CONFLICT", message: t("tasks.error.running") });
+    await tx.scheduledJob.delete({ where: { id } });
+    if (task.chatId) await tx.chat.update({ where: { id: task.chatId }, data: { ephemeral: !task.usesMemory } });
+    return true;
+  });
+  if (deleted) {
+    announceConversationsChanged();
     announceSchedulerChange("tasks");
-    return { deleted: true };
   }
-  if (await db.scheduledJob.findUnique({ where: { id }, select: { id: true } })) {
-    throw new ApiError({ code: "CONFLICT", message: t("tasks.error.running") });
-  }
-  return { deleted: false };
+  return { deleted };
 }
 
 export type ClaimedTask = {

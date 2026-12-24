@@ -108,12 +108,18 @@ test("raising more notices than the list can show keeps the newest, and the unre
 });
 
 test("a notice that repeats is refreshed in place and is not displaced by the bound", async () => {
-  for (let index = 0; index < NOTICE_LIMITS.kept + 5; index += 1) {
+  const reminder = { kind: "backupReminder", title: "backup-due", detail: "overdue", href: "/backups", fingerprint: "backup-reminder" };
+  const original = await raiseNotice(reminder);
+  await db.appNotice.update({ where: { id: original.id }, data: { createdAt: new Date(0) } });
+  for (let index = 0; index < NOTICE_LIMITS.kept - 1; index += 1) {
     await raiseNotice({ kind: "dailyBrief", title: "daily-brief-ready", detail: String(index), fingerprint: `dailyBrief:${index}` });
   }
-  await raiseNotice({ kind: "backupReminder", title: "backup-due", detail: "overdue", href: "/backups", fingerprint: "backup-reminder" });
+  const repeat = await raiseNotice(reminder);
+  assert.equal(repeat.id, original.id);
+  await raiseNotice({ kind: "dailyBrief", title: "daily-brief-ready", fingerprint: "dailyBrief:next" });
   const rows = await listNotices();
   assert.equal(rows.filter((row) => row.kind === "backupReminder").length, 1, "one row, and it is still on the list");
+  assert.equal(rows.find(row => row.kind === "backupReminder")?.id, original.id);
   assert.equal(await unreadNoticeCount(), rows.length);
 });
 

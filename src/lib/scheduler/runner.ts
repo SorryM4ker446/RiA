@@ -79,7 +79,7 @@ async function runScheduledBackup(): Promise<TaskOutcome> {
 async function taskConversation(task: ClaimedTask): Promise<string> {
   const current = await db.scheduledJob.findUnique({ where: { id: task.id }, select: { chatId: true } });
   if (current?.chatId) return current.chatId;
-  // The task's memory switch decides its turns; the conversation keeps it too, for after the task is gone.
+  // While linked, the task owns this setting. Deleting it copies the latest choice.
   const chat = await createChat({ title: task.title, ephemeral: !task.usesMemory });
   // Kept only while the task still has none, so two runs cannot each leave one behind.
   const kept = await db.scheduledJob.updateMany({ where: { id: task.id, chatId: null }, data: { chatId: chat.id } });
@@ -142,17 +142,18 @@ async function runPrompt(task: ClaimedTask, signal: AbortSignal): Promise<TaskOu
  * left saying "needs approval" after that would be describing a conversation
  * that is no longer in that state, and its notice would stay unread for nothing.
  */
-async function reconcileTaskApproval(jobId: string, chatId: string, lastRunAt?: Date | null): Promise<boolean> {
+async function reconcileTaskApproval(jobId: string | null, chatId: string, lastRunAt?: Date | null): Promise<boolean> {
   const result = await db.$transaction(async tx => {
     if (await awaitsApproval(chatId, tx)) return { waiting: true };
     // Claiming the next invocation already changed the job to running. Close
     // the previous waits before this invocation can ask for a new approval.
     const history = await tx.scheduledRun.updateMany({ where: { jobId, chatId, status: "waiting_approval" }, data: { status: "approval_closed" } });
-    const settled = lastRunAt === undefined ? null : await tx.scheduledJob.updateMany({
+    const settled = jobId === null || lastRunAt === undefined ? null : await tx.scheduledJob.updateMany({
       where: { id: jobId, chatId, lastRunAt, lastStatus: "waiting_approval" }, data: { lastStatus: "approval_closed", lastError: null },
     });
     if (!history.count && !settled?.count) return { waiting: false };
-    const notices = await tx.appNotice.updateMany({ where: { fingerprint: `task:${jobId}`, title: "task-needs-approval", readAt: null }, data: { readAt: new Date() } });
+    const owner = jobId === null ? { kind: "taskRun", href: `/chat?conversationId=${chatId}` } : { fingerprint: `task:${jobId}` };
+    const notices = await tx.appNotice.updateMany({ where: { ...owner, title: "task-needs-approval", readAt: null }, data: { readAt: new Date() } });
     return { waiting: false, changed: true, notices: notices.count };
   });
   if (result.changed) announceSchedulerChange("tasks");
@@ -167,6 +168,14 @@ export async function settleAnsweredApprovals(chatId?: string): Promise<void> {
   }, select: { id: true, chatId: true, lastRunAt: true } });
   for (const task of waiting) {
     if (task.chatId) await reconcileTaskApproval(task.id, task.chatId, task.lastRunAt);
+  }
+  // Deleting a task leaves its conversation and pending request answerable.
+  const detached = await db.scheduledRun.findMany({
+    where: { jobId: null, chatId: chatId ?? { not: null }, status: "waiting_approval" },
+    distinct: ["chatId"], select: { chatId: true },
+  });
+  for (const run of detached) {
+    if (run.chatId) await reconcileTaskApproval(null, run.chatId);
   }
 }
 

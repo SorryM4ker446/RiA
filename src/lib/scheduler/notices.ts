@@ -86,6 +86,7 @@ export async function raiseNotice(input: {
     // A repeated reminder keeps its ID. Give each occurrence a distinct
     // version even when two runs finish in the same millisecond.
     const previous = await tx.appNotice.findUnique({ where: { fingerprint: input.fingerprint }, select: { updatedAt: true } });
+    const occurredAt = new Date(Math.max(Date.now(), (previous?.updatedAt.getTime() ?? 0) + 1));
     const raised = await tx.appNotice.upsert({
       where: { fingerprint: input.fingerprint },
       create: {
@@ -97,7 +98,9 @@ export async function raiseNotice(input: {
         notifiedAt,
       },
       update: {
-        updatedAt: new Date(Math.max(Date.now(), (previous?.updatedAt.getTime() ?? 0) + 1)),
+        // Display and retain the latest occurrence, even for a very old task.
+        createdAt: occurredAt,
+        updatedAt: occurredAt,
         title: input.title.slice(0, 200),
         detail: (input.detail ?? null)?.slice(0, 2000) ?? null,
         href: input.href ?? null,
