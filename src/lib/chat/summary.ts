@@ -1,4 +1,5 @@
 import type { UIMessage } from "ai";
+import type { Prisma } from "@prisma/client";
 import { historicalText } from "@/lib/chat/context";
 import { appliedInstructions } from "./steering";
 import { deliveryNote } from "./finish-reason";
@@ -10,7 +11,7 @@ import { contextBudget } from "@/lib/models/context-budget";
 import { modelRefKey, type ModelRef } from "@/lib/models/preferences-schema";
 import { summaryRecordCharacters } from "./tool-history";
 import { IncompleteTaskSummary, summarizeWithInternalAgent, TASK_STATE_VERSION, type CompactionAllowance } from "./task-summary";
-import { foldIntoState, readSummaryState, type RestoredContextSnapshot, type SummaryState } from "./compaction-state";
+import { foldIntoState, readSummaryState, userHistoryAfter, type RestoredContextSnapshot, type SummaryState } from "./compaction-state";
 import { conversationWorkspace } from "@/lib/local-files/workspace";
 import { t } from "@/lib/locale";
 import { messageImages } from "@/lib/media/conversation-images";
@@ -19,6 +20,41 @@ type MessagePosition = { id: string; createdAt: Date };
 const throughMessage = ({ id, createdAt }: MessagePosition) => ({ OR: [{ createdAt: { lt: createdAt } }, { createdAt, id: { lte: id } }] });
 const afterMessage = ({ id, createdAt }: MessagePosition) => ({ OR: [{ createdAt: { gt: createdAt } }, { createdAt, id: { gt: id } }] });
 const compareMessages = (a: MessagePosition, b: MessagePosition) => a.createdAt.getTime() - b.createdAt.getTime() || (a.id < b.id ? -1 : a.id > b.id ? 1 : 0);
+
+/** Only stored user words can supply these excerpts. The rendered model prompt
+ * can also contain reference data, automated notices and other app messages. */
+function userStatements(message: { id: string; role: string; content: string }): NonNullable<SummaryState["userHistory"]> {
+  const messageId = message.id;
+  if (message.role === "user") {
+    const user = decodePersistedUserMessage(message.content);
+    const text = user?.text ?? decodeMediaMessage(message.content)?.text ?? message.content;
+    return !user?.notice && text.trim() ? [{ messageId, text }] : [];
+  }
+  if (message.role !== "assistant" || !message.content.includes('"steering"')) return [];
+  return appliedInstructions(decodePersistedAssistantToolMessage(message.content)?.steering)
+    .map((text, index) => ({ messageId, appliedUserUpdate: index + 1, text }));
+}
+
+/** Earlier summaries have no user excerpts. Read only possible sources when
+ * their boundary first advances. These rows must never re-enter a model call
+ * or the tool ledger. An empty array also records a completed scan. */
+async function earlierUserHistory(tx: Prisma.TransactionClient, chatId: string, end: MessagePosition, signal?: AbortSignal) {
+  const take = 32;
+  let cursor: MessagePosition | undefined;
+  let history: NonNullable<SummaryState["userHistory"]> = [];
+  for (;;) {
+    signal?.throwIfAborted();
+    const page = await tx.message.findMany({
+      where: { chatId, OR: [{ role: "user" }, { role: "assistant", content: { contains: '"steering"' } }],
+        AND: [throughMessage(end), ...(cursor ? [afterMessage(cursor)] : [])] },
+      orderBy: [{ createdAt: "asc" }, { id: "asc" }], take,
+      select: { id: true, createdAt: true, role: true, content: true },
+    });
+    history = userHistoryAfter(history, page.flatMap(userStatements));
+    if (page.length < take) return history;
+    cursor = page.at(-1);
+  }
+}
 
 /**
  * Compression for long conversations.
@@ -64,16 +100,21 @@ export async function attemptOlderTurnSummary(params: {
     const chat = await tx.chat.findUnique({ where: { id: params.chatId } });
     if (!chat) return null;
     const ids = older.map(message => message.id);
-    const rows = await tx.message.findMany({ where: { chatId: chat.id, OR: [{ id: { in: ids } }, { clientMessageId: { in: ids } }] }, orderBy: [{ createdAt: "asc" }, { id: "asc" }] });
+    const rows = await tx.message.findMany({ where: { chatId: chat.id, OR: [{ id: { in: ids } }, { clientMessageId: { in: ids } }] },
+      orderBy: [{ createdAt: "asc" }, { id: "asc" }], select: { id: true, clientMessageId: true, createdAt: true } });
     const covered = rows.find(row => row.id === lastCovered.id || row.clientMessageId === lastCovered.id);
     if (rows.length !== older.length || !covered || rows.at(-1)?.id !== covered.id) return null;
     const summaryValid = Boolean(chat.summary && chat.summaryRevision === chat.historyRevision);
     const previousCovered = summaryValid && chat.summaryUpToMessageId
-      ? await tx.message.findFirst({ where: { id: chat.summaryUpToMessageId, chatId: chat.id } }) : null;
+      ? await tx.message.findFirst({ where: { id: chat.summaryUpToMessageId, chatId: chat.id }, select: { id: true, createdAt: true } }) : null;
     // A summary of tool work alone ends at no message; any other must still find its own.
     const hasPrevious = summaryValid && (Boolean(previousCovered) || !chat.summaryUpToMessageId);
     if (previousCovered && compareMessages(previousCovered, covered) > 0) return null;
     const incremental = hasPrevious && Boolean(chat.summary?.startsWith(TASK_STATE_VERSION));
+    const state = readSummaryState(hasPrevious ? chat.summaryState : null);
+    const priorHistory = incremental && previousCovered && previousCovered.id !== covered.id
+      ? state.userHistory ?? await earlierUserHistory(tx, chat.id, previousCovered, params.signal)
+      : undefined;
     // The browser may only have a recent page. Cover every intervening stored
     // message, rather than silently skipping the gap after the last summary.
     const evidence = await tx.message.findMany({
@@ -87,7 +128,7 @@ export async function attemptOlderTurnSummary(params: {
       orderBy: [{ createdAt: "desc" }, { id: "desc" }], select: { content: true, status: true },
     }) : null;
     const previousModel = lastAnswer?.status === "success" ? decodePersistedAssistantToolMessage(lastAnswer.content)?.answeredBy : undefined;
-    return { chat, rows: evidence, covered, incremental, hasPrevious, previousModel };
+    return { chat, rows: evidence, covered, state, priorHistory, hasPrevious, previousModel };
   });
   if (!snapshot) return null;
   const existing = snapshot.chat;
@@ -102,7 +143,7 @@ export async function attemptOlderTurnSummary(params: {
   const previous = snapshot.hasPrevious ? existing.summary! : "";
   const delta = snapshot.rows;
 
-  const state = readSummaryState(snapshot.hasPrevious ? existing.summaryState : null);
+  const { state } = snapshot;
   const toolCalls: PersistedAssistantToolItem[] = [];
   try {
     const folded = new Set(state.calls);
@@ -111,14 +152,15 @@ export async function attemptOlderTurnSummary(params: {
     // A request may show only excerpts or skip intervening turns. Summarize the
     // stored interval whose end this write will mark as covered.
     const { state: summary, modelRef: chosen } = await summarizeWithInternalAgent({ main, previous, previousModel: snapshot.previousModel,
-      records: delta.map(message => `${message.role}: [messageId ${message.id}] ${summaryText(message, folded, recordCharacters, toolCalls)}`), signal: params.signal, allowance: params.allowance, focus: params.focus });
+      records: delta.map(message => summaryRecord(message, folded, recordCharacters, toolCalls)), signal: params.signal, allowance: params.allowance, focus: params.focus });
     if (!summary) return null;
     params.signal?.throwIfAborted();
     const saved = await db.chat.updateMany({
       where: { id: params.chatId, historyRevision: existing.historyRevision,
         summaryUpToMessageId: existing.summaryUpToMessageId, summaryRevision: existing.summaryRevision, summary: existing.summary },
       data: { summary, summaryUpToMessageId: snapshot.covered.id, summaryModelId: `${chosen.providerId}:${chosen.modelId}`, summaryRevision: existing.historyRevision,
-        summaryState: JSON.stringify(foldIntoState({ ...state, calls: [...folded] }, { toolCalls })) },
+        summaryState: JSON.stringify(foldIntoState({ ...state, calls: [...folded],
+          userHistory: userHistoryAfter(snapshot.priorHistory, delta.flatMap(userStatements)) }, { toolCalls })) },
     });
     if (!saved.count) return null;
     return { summary, upToMessageId: snapshot.covered.id, modelId: chosen.modelId };
@@ -147,12 +189,14 @@ export async function summarizeOlderTurns(params: Parameters<typeof attemptOlder
  * turn read it. A list of folded messages can move the summary's end only when
  * it includes the entire saved interval since the previous boundary.
  */
-export async function commitTurnFold(params: { chatId: string; historyRevision: number; expected: string | null; summary: string; change: Parameters<typeof foldIntoState>[1]; coveredMessageIds?: string[]; modelId: string }) {
-  return db.$transaction(async tx => {
+export async function commitTurnFold(params: { chatId: string; historyRevision: number; expected: string | null; summary: string; change: Parameters<typeof foldIntoState>[1]; coveredMessageIds?: string[]; modelId: string;
+  onSaved?: (history: SummaryState["userHistory"]) => void }) {
+  const saved = await db.$transaction(async tx => {
     const chat = await tx.chat.findUnique({ where: { id: params.chatId } });
     if (!chat || chat.historyRevision !== params.historyRevision) return false;
     const current = chat.summary && chat.summaryRevision === chat.historyRevision ? chat.summary : null;
     if (current !== params.expected) return false;
+    const state = foldIntoState(readSummaryState(current ? chat.summaryState : null), params.change);
     let upToMessageId = current ? chat.summaryUpToMessageId : null;
     const lastId = params.coveredMessageIds?.at(-1);
     if (lastId) {
@@ -160,18 +204,25 @@ export async function commitTurnFold(params: { chatId: string; historyRevision: 
       if (!end) return false;
       const previous = upToMessageId ? await tx.message.findFirst({ where: { id: upToMessageId, chatId: chat.id }, select: { id: true, createdAt: true } }) : null;
       if (upToMessageId && (!previous || compareMessages(previous, end) > 0)) return false;
-      const interval = await tx.message.findMany({ where: { chatId: chat.id, AND: [throughMessage(end), ...(previous ? [afterMessage(previous)] : [])] }, select: { id: true, clientMessageId: true } });
+      const interval = await tx.message.findMany({ where: { chatId: chat.id, AND: [throughMessage(end), ...(previous ? [afterMessage(previous)] : [])] },
+        orderBy: [{ createdAt: "asc" }, { id: "asc" }], select: { id: true, clientMessageId: true, role: true, content: true } });
       const folded = new Set(params.coveredMessageIds);
       if (interval.some(message => !folded.has(message.id) && !(message.clientMessageId && folded.has(message.clientMessageId)))) return false;
+      if (interval.length) {
+        const prior = state.userHistory ?? (previous ? await earlierUserHistory(tx, chat.id, previous) : undefined);
+        state.userHistory = userHistoryAfter(prior, interval.flatMap(userStatements));
+      }
       upToMessageId = end.id;
     }
-    const state: SummaryState = foldIntoState(current ? readSummaryState(chat.summaryState) : readSummaryState(null), params.change);
     await tx.chat.update({ where: { id: chat.id }, data: {
       summary: params.summary, summaryModelId: params.modelId, summaryRevision: chat.historyRevision, summaryState: JSON.stringify(state),
       summaryUpToMessageId: upToMessageId,
     } });
-    return true;
+    return state;
   });
+  if (!saved) return false;
+  params.onSaved?.(saved.userHistory);
+  return true;
 }
 
 /**
@@ -199,12 +250,13 @@ export function describeSummaryCoverage(params: { upToMessageId: string | null }
   return params.upToMessageId ? t("chat.summary.coverage") : t("chat.summary.none");
 }
 
-function summaryText(message: { id: string; role: string; content: string }, folded: Set<string>, recordCharacters: number,
+function summaryRecord(message: { id: string; role: string; content: string }, folded: Set<string>, recordCharacters: number,
   toolCalls: PersistedAssistantToolItem[]) {
   const pictures = messageImages(message.id, message.content).map(image => `[Saved picture: ${image.name ?? image.source}, media id: ${image.mediaId}]`);
-  const user = decodePersistedUserMessage(message.content);
-  if (user) return [user.text, ...user.files.filter(file => !file.mediaType.startsWith("image/") || !file.url.startsWith("/api/media/")).map(file => `[attachment: ${file.filename ?? file.mediaType}]`), ...pictures].join("\n");
-  const assistant = decodePersistedAssistantToolMessage(message.content);
+  const user = message.role === "user" && decodePersistedUserMessage(message.content);
+  const label = `${user && user.notice ? "application notice" : message.role}: [messageId ${message.id}] `;
+  if (user) return label + [user.text, ...user.files.filter(file => !file.mediaType.startsWith("image/") || !file.url.startsWith("/api/media/")).map(file => `[attachment: ${file.filename ?? file.mediaType}]`), ...pictures].join("\n");
+  const assistant = message.role === "assistant" && decodePersistedAssistantToolMessage(message.content);
   // Every tool call is kept, each in the bounded result-first record form the
   // in-stream compactor uses; the summarizer batches long records itself.
   if (assistant) {
@@ -212,13 +264,15 @@ function summaryText(message: { id: string; role: string; content: string }, fol
     // result into the file ledger could replace a newer restored version.
     const added = assistant.tools.filter(tool => !folded.delete(tool.toolCallId));
     toolCalls.push(...added);
-    return historicalText({ id: message.id, role: "assistant", parts: [
-      { type: "text", text: [...appliedInstructions(assistant.steering).map(text => "[User update during this task] " + text), deliveryNote(assistant.completion), assistant.text].filter(Boolean).join("\n") },
+    const updates = appliedInstructions(assistant.steering).map((text, index) =>
+      `user: [messageId ${message.id}, appliedUserUpdate ${index + 1}] ${text}\n`).join("");
+    return updates + label + historicalText({ id: message.id, role: "assistant", parts: [
+      { type: "text", text: [deliveryNote(assistant.completion), assistant.text].filter(Boolean).join("\n") },
       ...added.map(tool => ({ type: `tool-${tool.toolName}`, toolCallId: tool.toolCallId, state: tool.state,
         input: tool.input, output: tool.output, errorText: tool.errorText, approval: tool.approval,
       })),
     ] as UIMessage["parts"] }, undefined, recordCharacters);
   }
   const media = decodeMediaMessage(message.content);
-  return media ? [media.text, ...pictures].join("\n") : message.content;
+  return label + (media ? [media.text, ...pictures].join("\n") : message.content);
 }

@@ -4,6 +4,7 @@ import { projectChangeItemsSchema } from "@/lib/project-files/changes";
 import type { BackgroundTerminalOutcome } from "@/lib/terminal/background-records";
 import { isTerminalOutputTool } from "@/lib/terminal/model-output";
 import { terminalFileChangesSchema, terminalLogReferenceSchema } from "@/lib/terminal/schema";
+import { historyTextExcerpt } from "./tool-history";
 
 const terminalObservationSchema = z.object({
   id: z.uuid(),
@@ -27,12 +28,31 @@ const restoredContextSchema = z.object({ version: z.literal(1), workspaceId: z.s
   projectInstructionsPath: z.string().optional() });
 export type RestoredContextSnapshot = z.infer<typeof restoredContextSchema>;
 
+const userStatement = z.object({
+  messageId: z.string().min(1).max(256),
+  appliedUserUpdate: z.number().int().positive().optional(),
+  text: z.string().max(512),
+});
+type UserStatement = z.infer<typeof userStatement>;
+
+/** Keep the first and latest requests plus recent in-turn revisions, in source order.
+ * An update is looked up on the reply that stores it, by its applied-only ordinal. */
+export function userHistoryAfter(previous: UserStatement[] = [], added: UserStatement[]) {
+  const statements = [...previous, ...added];
+  const requests = statements.filter(item => !item.appliedUserUpdate);
+  const first = requests[0], latest = requests.at(-1);
+  const updates = statements.filter(item => item.appliedUserUpdate).slice(-3);
+  return statements.filter(item => item === first || item === latest || updates.includes(item))
+    .map(item => ({ ...item, text: historyTextExcerpt(item.text, 512) }));
+}
+
 /**
  * What goes with a conversation's summary besides its text: the tool calls it stands in
  * for in messages the summary does not otherwise cover, what the model was working with,
  * and an exact record of what was done, which no model wrote and so none can lose.
  */
 const summaryStateSchema = z.object({
+  userHistory: z.array(userStatement).max(5).optional().catch(undefined),
   calls: z.array(z.string()).default([]),
   files: z.array(z.object({ grantId: z.string(), path: z.string(), hash: z.string().optional() })).default([]),
   skills: z.array(z.string()).default([]),
@@ -200,6 +220,7 @@ export function foldIntoState(state: SummaryState, change: { calls?: string[]; t
     ? planItems.flatMap(item => typeof item?.content === "string" && typeof item?.status === "string" ? [{ content: item.content.slice(0, 200), status: item.status }] : []).slice(0, 20)
     : state.plan;
   return {
+    ...(state.userHistory ? { userHistory: state.userHistory } : {}),
     ...(plan?.length ? { plan } : {}),
     calls: [...new Set([...state.calls, ...(change.calls ?? [])])].filter(id => !change.retiredCalls?.has(id)).slice(-MAX_CALLS),
     files: latestFirstSeen([...state.files, ...files], file => `${file.grantId}\n${file.path}`, MAX_FILES),
