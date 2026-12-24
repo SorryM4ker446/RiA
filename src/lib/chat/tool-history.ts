@@ -133,6 +133,22 @@ function fileChangesText(value: unknown): string {
   ].join("\n");
 }
 
+// The SDK returns a skipped call as output-available. Excerpts and fixed
+// records share only known reason codes, never arbitrary output messages.
+const skipReasons = new Set([
+  "dependency-unmet", "approval-rule-changed", "user-instruction-changed",
+  "budget", "runStopped", "run-budget-unreadable",
+]);
+
+export function unexecutedReceipt(output: unknown) {
+  const result = record(output);
+  if (!result) return;
+  if (result.notRun === true) return { notRun: true, reason: "approval-required" };
+  const { skipped } = result;
+  if (typeof skipped === "string") return { skipped: skipReasons.has(skipped) ? skipped : true };
+  if (skipped === true || result.status === "skipped") return { skipped: true };
+}
+
 /** Historical evidence only; active calls and persisted messages are untouched. */
 export function historicalToolText(part: UIMessage["parts"][number], limit = TOOL_HISTORY_CHARACTERS): string {
   const tool = part.type === "dynamic-tool" ? (typeof part.toolName === "string" ? part.toolName : part.type) : part.type.slice(5);
@@ -142,6 +158,7 @@ export function historicalToolText(part: UIMessage["parts"][number], limit = TOO
   const logPage = tool === "readTerminalLog";
   const metadata = {
     tool: historyTextExcerpt(tool, 160), state: "state" in part ? part.state : undefined,
+    ...(terminal || logPage ? unexecutedReceipt(output) : undefined),
     approved: "approval" in part ? part.approval?.approved : undefined,
     toolCallId: "toolCallId" in part && typeof part.toolCallId === "string" ? historyTextExcerpt(part.toolCallId, 128) : undefined,
     ...(terminal && result ? {

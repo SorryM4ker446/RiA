@@ -4,7 +4,7 @@ import { projectChangeItemsSchema } from "@/lib/project-files/changes";
 import type { BackgroundTerminalOutcome } from "@/lib/terminal/background-records";
 import { isTerminalOutputTool } from "@/lib/terminal/model-output";
 import { terminalFileChangesSchema, terminalLogReferenceSchema } from "@/lib/terminal/schema";
-import { historyTextExcerpt } from "./tool-history";
+import { historyTextExcerpt, unexecutedReceipt } from "./tool-history";
 
 const terminalObservationSchema = z.object({
   id: z.uuid(),
@@ -125,6 +125,11 @@ export function writtenBatchFiles(input: unknown, output: unknown,
   });
 }
 
+const loggedFileActions = new Set([
+  "editProjectFile", "editExternalProjectFile",
+  "editProjectFiles", "organizeProjectFile", "organizeExternalProjectFile",
+]);
+
 /** What a call did, for those whose effects outlast the conversation. */
 function logLine({ toolCallId, toolName, input, output }: ToolCall, files: SummaryState["files"]): string | null {
   const fields = (input ?? {}) as { path?: unknown; command?: unknown };
@@ -178,7 +183,20 @@ function terminalRecord(call: ToolCall): TerminalRecord | undefined {
 export function foldIntoState(state: SummaryState, change: { calls?: string[]; toolCalls?: ToolCall[]; retiredCalls?: ReadonlySet<string> }): SummaryState {
   const files: SummaryState["files"] = [], skills: string[] = [];
   const log = new Map<string | symbol, SummaryState["log"][number]>(state.log.map(entry => [typeof entry === "string" ? Symbol() : entry.id, entry]));
+  let planCall: ToolCall | undefined;
   for (const call of change.toolCalls ?? []) {
+    const receipt = unexecutedReceipt(call.output);
+    if (receipt) {
+      // An unexecuted request supplies neither a file version nor a new plan.
+      // Keep a reference for inspection without copying its proposed payload.
+      if (isTerminalOutputTool(call.toolName) || loggedFileActions.has(call.toolName)) {
+        const reason = receipt.reason ?? receipt.skipped;
+        const id = call.toolCallId && /^[\w.:-]{1,128}$/.test(call.toolCallId) ? `; toolCallId=${call.toolCallId}` : "";
+        log.set(Symbol(), `${call.toolName} not run${typeof reason === "string" ? ` (${reason})` : ""}${id}`);
+      }
+      continue;
+    }
+    if (call.toolName === "updatePlan") planCall = call;
     const fields = (call.input ?? {}) as { grantId?: unknown; path?: unknown; packageId?: unknown };
     const result = call.output as { path?: unknown; hash?: unknown; kind?: unknown } | undefined;
     const textRead = call.toolName === "readProjectFile" && result?.kind !== "local-file-image" && result?.kind !== "local-file-document" && result?.kind !== "local-file-table";
@@ -214,7 +232,6 @@ export function foldIntoState(state: SummaryState, change: { calls?: string[]; t
       if (line) log.set(Symbol(), line);
     }
   }
-  const planCall = [...(change.toolCalls ?? [])].reverse().find(call => call.toolName === "updatePlan");
   const planItems = (planCall?.input as { items?: unknown } | undefined)?.items;
   const plan = Array.isArray(planItems)
     ? planItems.flatMap(item => typeof item?.content === "string" && typeof item?.status === "string" ? [{ content: item.content.slice(0, 200), status: item.status }] : []).slice(0, 20)
