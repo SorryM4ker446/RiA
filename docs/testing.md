@@ -90,17 +90,17 @@ npm run test:real -- --provider deepseek --model deepseek-flash --max-usd 0.05
 
 Each scenario starts its own service with a temporary database, the key in that service's environment only, and the model added to its library and chosen for chat (`tests/helpers/real-model.ts`). What a scenario spent is read from the application's usage records, printed and attached to the report; once the run passes `--max-usd` (default $0.05), the remaining scenarios are skipped. Timings are printed, not judged. `real-conversations.spec.ts` switches between four conversations answering at once, then reloads and stops an answer mid-way and asks a follow-up.
 
-`real-eval.spec.ts` (`@eval`) is a scored baseline of how the model behaves in RiA, run a few times per scenario (`RIA_EVAL_REPEATS`, default 3) because one answer says little about a model's habits: a question about an imported document is searched and cited while general knowledge is not; a lasting fact about the user is noted while small talk is not; a request for a file that is not there is reported rather than retried over and over; a long command is run in the background and its output read back. Each run is judged on observable facts (the tools in the execution record, the text of the saved answer), never on another model's opinion, and is written as one JSON line to `RIA_EVAL_OUT` (default `.desktop-data/eval/latest.jsonl`). `node scripts/eval-report.mjs <file>` turns the lines into a table of passes, checks, calls and cost; compare the tables of two runs before and after a change to prompts, tools or models.
+`real-eval.spec.ts` (`@eval`) scores observable results against fixed scenarios. Set `RIA_EVAL_REPEATS` (default 3) for repeated scenarios. Longer restart and verification cases run once. The configured Playwright reporter records the selected plan before workers start. Each attempt appends a start and a result to `RIA_EVAL_OUT` (default `.desktop-data/eval/latest.jsonl`). Preserve that reporter when collecting results.
+
+Run `node scripts/eval-report.mjs <file>` to compare suites. Each table shows the planned count and the actual starts. The pass denominator includes failures, timeouts, interruptions and attempts that never settled. Unstarted cases remain visible separately, including skips and setup failures. Historical one-line results have an unknown planned count. Individual checks count the values actually measured. Small samples show raw elapsed milliseconds. P50 and P95 appear at 20 measured durations. Cost per success divides the cost of all attempts by passes and is omitted if any cost is unknown.
+
+The evaluator matches each submitted message to its saved reply and linked runs in the isolated SQLite database. A restart scenario checks the interrupted execution and its continuation explicitly. The trace retains execution status, offered tools when available, steps, approvals, model calls, context limits and compaction counts. Calls without a usage link are counted separately and excluded from the attributed totals. Their presence marks cost comparisons as incomplete. The JSONL omits answer text, tool inputs and outputs, reasoning and free-form error text. Model and application failures with identifiable causes are separated from environment problems, unmet acceptance checks and unclassified exceptions.
 
 ```bash
 npm run test:real -- --provider openrouter --model deepseek/deepseek-v4.1-flash --max-usd 0.20 tests/e2e/real-eval.spec.ts
 ```
 
-The `workflow:` scenarios score a handoff written from local documents, exact
-conversation evidence recovered after two explicit compactions, and verification
-resumed after stopping a turn with a completed write. The JSON lines include
-elapsed time, provider token counts, known costs, unknown-cost attempts and the
-number of scripted user interventions. These scenarios use isolated fixtures.
+The `workflow:` scenarios cover cited handoffs, code and spreadsheet verification, long context, restart recovery, corrected file organization instructions and a manually triggered unattended task. Where the fixture provides independent evidence, checks count false completion claims, missed constraints, duplicate operations, successful recovery and scripted user interventions. Keep the same model, budget, repeat count and scenario filter when comparing changes.
 
 ```bash
 npm run test:real -- --provider openrouter --model google/gemini-3.1-flash-lite --max-usd 0.15 tests/e2e/real-eval.spec.ts --grep "workflow:"

@@ -25,6 +25,8 @@ type Provider = keyof typeof KEY_VARIABLES;
 export type Usage = { requests: number; inputTokens: number; outputTokens: number; costUsd: number; unknownCostRequests: number };
 export type RealModel = {
   origin: string;
+  /** The isolated service's SQLite file for read-only execution evidence. */
+  database: string;
   provider: Provider;
   modelId: string;
   chatImageInput: boolean;
@@ -158,7 +160,7 @@ export const test = base.extend<{ real: RealModel }>({
         preferences.image.model = image;
       }
       expect((await browserApi(page, `${service.origin}/api/models`, "PUT", preferences)).status).toBe(200);
-      await runTest({ origin: service.origin, provider, modelId, imageModelId, chatImageInput: registered.body.data.supportsImageInput === true,
+      await runTest({ origin: service.origin, database: service.database, provider, modelId, imageModelId, chatImageInput: registered.body.data.supportsImageInput === true,
         restart: service.restart,
         usage: target => readUsage(target, service.origin),
         disableChatImageInput() {

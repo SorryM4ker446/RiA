@@ -28,7 +28,9 @@ export default (async () => {
     reporter: [
       ["list"],
       ["html", { outputFolder: run.reportDirectory, open: "never" }],
-      ["json", { outputFile: resolve(run.resultsDirectory, "results.json") }],    ],
+      ["json", { outputFile: resolve(run.resultsDirectory, "results.json") }],
+      ...(onDemand === "real" ? [["./tests/helpers/eval-reporter.ts"] as [string]] : []),
+    ],
     metadata: { runId: run.id, origin: run.origin },
     retries: 0,
     workers: process.env.CI ? 2 : undefined,
