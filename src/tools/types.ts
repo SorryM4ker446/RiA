@@ -5,6 +5,7 @@ import type { ReviewedAction, ReviewHistory } from "@/lib/approvals/auto-review"
 import type { ConversationImageScope } from "@/lib/media/conversation-images";
 import type { ApiError } from "@/lib/server/api-error";
 import type { LocalFileImages } from "@/lib/project-files/content";
+import type { ToolAccess } from "@/lib/agent/tool-schedule";
 
 export type ToolMode = "chat" | "image" | "video";
 export type ToolTriggerType = "manual" | "auto";
@@ -132,6 +133,9 @@ export type ToolDescriptor<Input = unknown, Output = unknown> = {
   modelDescription: string;
   modeSupport: ToolMode[];
   surface: ToolSurface;
+  /** Runtime scheduling only. Undeclared tools run exclusively in their
+   * model loop. This never grants access or replaces execution checks. */
+  access?: ToolAccess | ((input: Input, workspace?: string, chatId?: string | null) => ToolAccess);
   /** Caps how many results one turn may pull, to bound cost and latency. */
   resultBudget?: {
     inputKey: string;

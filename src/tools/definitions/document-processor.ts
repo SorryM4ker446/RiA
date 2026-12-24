@@ -6,6 +6,7 @@ import { loadAttachmentDocument, loadProcessorDocument } from "@/lib/document-pr
 export const documentProcessorTools: Record<string, AnyToolDescriptor> = {
   readDocument: {
     id: "readDocument", displayName: "读取文档", description: "打开知识库里的文档，读需要的那部分。",
+    access: { resource: "documents", write: false },
     modelDescription: "Read extracted document text from the user's knowledge library. Find documentId using searchKnowledge first. Offset and limit are UTF-16 character positions over pages joined by two newlines. Returns a bounded excerpt once in text, pages naming the page each part of it comes from (pageNumber, and the document offset where that part starts), and nextOffset when there is more. Never use it to read arbitrary OS paths or claim to inspect the original layout or images.",
     modeSupport: ["chat"],
     surface: { category: "knowledge", user: { run: "model", hint: t("tools.readDocument.hint") }, template: "selectable" },
@@ -23,6 +24,7 @@ export const documentProcessorTools: Record<string, AnyToolDescriptor> = {
   },
   convertDocument: {
     id: "convertDocument", displayName: "转换并导出文档", description: "把文档或附件转成 Markdown、TXT、HTML 或 Word。",
+    access: { resource: "documents", write: false },
     modelDescription: "Prepare a version-bound download of a document in the user's knowledge library (documentId, found via searchKnowledge) or of a document attached to the conversation (attachmentId, given with the attachment). Pass exactly one of them. Choose md, txt, html or docx. Returns a downloadUrl for the user to click; it does not write to folders, upload content or modify the original. Conversion uses extracted text structure, not original layout, images or OCR. Do not claim the file was saved to the user's computer until the user downloads it.",
     modeSupport: ["chat"],
     surface: { category: "knowledge", user: { run: "direct", hint: t("tools.convertDocument.hint") }, template: "selectable" },
