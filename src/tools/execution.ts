@@ -1,5 +1,7 @@
 import { matchesUnconfirmedOperation } from "@/lib/chat/restart-evidence";
 import { toolStepState } from "@/lib/chat/finish-reason";
+import { createModelSchedule } from "./model-schedule";
+import { externalAccess } from "./file-access";
 import type { CompactionAllowance } from "@/lib/chat/task-summary";
 import { approvalFor } from "@/lib/approvals/rules";
 import { FIND_TOOLS_ID, findToolsDescription, planBuiltins, planToolLoading, rememberToolLoading } from "./deferred";
@@ -11,7 +13,7 @@ import { logToolExecution } from "@/lib/server/tool-log";
 import { LOCAL_WORKSPACE_ID } from "@/lib/local/workspace";
 import { isTerminalOutputTool } from "@/lib/terminal/model-output";
 import { terminalLogReferenceSchema } from "@/lib/terminal/schema";
-import { asSchema, jsonSchema, type ModelMessage, type ToolSet } from "ai";
+import { asSchema, jsonSchema, type JSONValue, type ModelMessage, type ToolSet } from "ai";
 import { modelRefKey, type ModelRef } from "@/lib/models/preferences-schema";
 import { contextBudget, type ContextBudget } from "@/lib/models/context-budget";
 import { getModelPreferences, modelInLibrary } from "@/lib/models/preferences";
@@ -37,6 +39,8 @@ type TurnConstraints = {
   steering?: import("@/lib/chat/steering").TurnSteering;
 };
 const superseded = { skipped: "user-instruction-changed", message: "Not executed. Reconsider this action under the updated user instructions." };
+const unmet = { skipped: "dependency-unmet", message: "Not executed. An earlier conflicting operation failed, is pending or did not finish. Check its result and current state before deciding what to do next." };
+const ruleChanged = { skipped: "approval-rule-changed", message: "Not executed. The approval rule changed before execution. Reconsider the action under the current rule." };
 type ExecutionOptions = TurnConstraints & { onStepRecordFailure?: () => void; modelRef?: ModelRef; chatId?: string | null; runId?: string | null; toolCallId?: string; parentToolCallId?: string; subagentId?: string; toolIds?: string[]; compactionAllowance?: CompactionAllowance; usesMemory?: boolean; documentCollections?: string[]; signal?: AbortSignal; trigger: ToolTriggerType; resultBudgetUsed?: Map<string, number>; unattended?: boolean; scheduled?: boolean; userText?: readonly string[]; reviewHistory?: ReviewHistory; approvalReason?: string; imageScope?: ConversationImageScope; localFileImages?: LocalFileImages; preflightRefusal?: ToolApprovalRefusal };
 
 function skipReasonForRunRefusal(reason: string): ToolSkipReason {
@@ -427,15 +431,17 @@ async function knownContextWindow(modelRef?: ModelRef) {
   return budget.capacitySource === "unknown" ? null : budget.contextWindow;
 }
 
-export async function createChatToolSet(options?: TurnConstraints & { budget?: ContextBudget; modelRef?: ModelRef; chatId?: string | null; toolIds?: string[]; runId?: string | null; usesMemory?: boolean; documentCollections?: string[]; unattended?: boolean; scheduled?: boolean; compactionAllowance?: CompactionAllowance;
+export async function createModelTools(options?: TurnConstraints & { budget?: ContextBudget; modelRef?: ModelRef; chatId?: string | null; toolIds?: string[]; runId?: string | null; usesMemory?: boolean; documentCollections?: string[]; unattended?: boolean; scheduled?: boolean; compactionAllowance?: CompactionAllowance;
   onStepRecordFailure?: () => void;
   activeModel?: () => ModelRef; reviewMessages?: () => ModelMessage[] | undefined; reviewUserText?: readonly string[]; deferImageOutput?: boolean;
   reviewHistory?: ReviewHistory;
   claimedCalls?: Map<string, string>;
+  signal?: AbortSignal;
   approvedExternalFileCalls?: Set<string>;
   imageScope?: ConversationImageScope;
   localFileImages?: LocalFileImages;
-  subagent?: { id?: string; parentToolCallId: string; userText: readonly string[] } }): Promise<ToolSet> {
+  subagent?: { id?: string; parentToolCallId: string; userText: readonly string[];
+    onStep?: (id: string) => void; hold?: (name: string, input: unknown) => { notRun: true; reason: string } } }) {
   const resultBudgetUsed = new Map<string, number>();
   const preflightRefusals = new WeakMap<object, ToolApprovalRefusal>();
   const approvedExternalFileCalls = options?.approvedExternalFileCalls ?? new Set<string>();
@@ -462,14 +468,26 @@ export async function createChatToolSet(options?: TurnConstraints & { budget?: C
   // Folder tools are told about the conversation's one workspace, never every
   // granted folder, so the model cannot pick a folder the user did not choose.
   const workspace = descriptors.some(tool => TERMINAL_FOLDER_TOOLS.has(tool.id)) ? await conversationWorkspace(options?.chatId) : null;
+  const dispatch = createModelSchedule(offered, workspace?.path, options?.chatId);
+  const automatic = new WeakMap<object, "allow" | "review">();
   const terminalFolders = workspace ? [{ id: workspace.id, label: workspace.label, realPath: workspace.path, approvalRule: workspace.approvalRule }] : [];
-  const authorizeFolder = (grantId: string) => requireConversationWorkspace(options?.chatId, grantId);
+  const folderMismatch = () => new ApiError({ code: "FORBIDDEN", message: t(workspace ? "server.workspace.notCurrent" : "server.workspace.notChosen") });
+  const authorizeFolder = async (grantId: string) => {
+    if (!workspace || workspace.id !== grantId) throw folderMismatch();
+    await requireConversationWorkspace(options?.chatId, grantId);
+  };
   const folderSchema = (tool: AnyToolDescriptor) => {
     if (EXTERNAL_FILE_TOOLS.has(tool.id) && tool.modelInputSchema && options?.chatId) {
       const chatId = options.chatId;
       const schema = asSchema(tool.modelInputSchema);
       return jsonSchema(() => schema.jsonSchema, { validate: async value => {
         try {
+          if (tool.id === "readExternalProjectFile" && !tool.requiresApproval) {
+            const { path, binding } = tool.inputSchema.parse(value);
+            // A fresh read captures its version after an earlier local edit.
+            // A saved approval must still match its original identity.
+            if (!binding) await dispatch.schedule.waitForWrites(externalAccess(false, { absolutePath: path }), options.signal);
+          }
           const prepared = tool.id === "organizeExternalProjectFile" ? await prepareExternalOrganizeApproval(value, chatId)
             : await prepareExternalFileApproval(tool.id, value, chatId);
           return { success: true, value: prepared };
@@ -493,7 +511,10 @@ export async function createChatToolSet(options?: TurnConstraints & { budget?: C
   const tools: ToolSet = Object.fromEntries(offered.map(tool => [tool.id, {
     ...(tool.extensionId || tool.id === "readPluginSkill" || tool.id === "saveKnowledgeEntry" || tool.id === "generateImage" || TERMINAL_FOLDER_TOOLS.has(tool.id) || EXTERNAL_FILE_TOOLS.has(tool.id) || tool.id === EXTERNAL_FILE_DISCOVERY ? { title: tool.displayName } : {}),
     ...(tool.modelOutput ? { toModelOutput: async ({ output }: { output: unknown }) => {
-      if (output && typeof output === "object" && "skipped" in output && output.skipped === superseded.skipped) return { type: "json" as const, value: superseded };
+      if (output && typeof output === "object" && ("notRun" in output && output.notRun === true ||
+        "skipped" in output && [superseded.skipped, unmet.skipped, ruleChanged.skipped].includes(String(output.skipped)))) {
+        return { type: "json" as const, value: output as JSONValue };
+      }
       const model = await modelInLibrary("chat", options?.activeModel?.() ?? options?.modelRef);
       return tool.modelOutput!(output, model?.supportsImageInput === true && !(options?.deferImageOutput && tool.id === "generateImage"));
     } } : {}),
@@ -519,15 +540,44 @@ export async function createChatToolSet(options?: TurnConstraints & { budget?: C
         allowedFileCalls.delete(input as object);
         if (callId && approvedExternalFileCalls.has(callId)) return true;
       }
-      const decision = (ask: boolean) => {
+      const operation = dispatch.prepare(tool, input, approvalOptions);
+      if (dispatch.schedule.shouldSkip(operation, callId)) {
+        preflightRefusals.set(input as object, { output: unmet });
+        return false;
+      }
+      const decision = async (ask: boolean, reviewed = false) => {
         if (options?.steering?.pending) return false;
-        if (ask) options?.steering?.close();
+        if (ask) {
+          // An approval can outlive this batch. Only offer it after the
+          // changes it depends on have settled, before closing steering.
+          await dispatch.schedule.waitForWrites(operation.access, options?.signal);
+          if (options?.steering?.pending) return false;
+          if (dispatch.schedule.shouldSkip(operation, callId)) {
+            preflightRefusals.set(input as object, { output: unmet });
+            return false;
+          }
+        }
+        if (ask && options?.subagent?.hold) {
+          // generateText checks approvals before dispatching the batch. Do
+          // not let a slow child review reorder a later read ahead of a write.
+          dispatch.schedule.refused(operation);
+          preflightRefusals.set(input as object, { output: options.subagent.hold(String(tool.displayName ?? tool.id), input) });
+          return false;
+        }
+        if (ask) {
+          options?.steering?.close();
+          if (callId) dispatch.schedule.refused(operation, callId);
+        } else if (tool.approval) automatic.set(input as object, reviewed ? "review" : "allow");
         if (externalFile && callId && !ask) allowedFileCalls.set(input as object, callId);
         return ask;
       };
       // Only this server's review sets it; whatever the model put there goes.
       if (input && typeof input === "object") delete (input as { autoReview?: unknown }).autoReview;
-      if (TERMINAL_FOLDER_TOOLS.has(tool.id) && (await conversationWorkspace(options?.chatId))?.id !== (input as { grantId?: unknown } | null)?.grantId) return false;
+      if (TERMINAL_FOLDER_TOOLS.has(tool.id) && (!workspace || workspace.id !== (input as { grantId?: unknown })?.grantId ||
+        workspace.id !== (await conversationWorkspace(options?.chatId))?.id)) {
+        preflightRefusals.set(input as object, { error: folderMismatch() });
+        return false;
+      }
       const refusal = await tool.bindForApproval?.(input, { chatId: options?.chatId, imageScope: options?.imageScope, request: options?.reviewUserText?.at(-1) });
       if (refusal) {
         // The SDK executes with this same parsed input when no approval is requested.
@@ -553,11 +603,12 @@ export async function createChatToolSet(options?: TurnConstraints & { budget?: C
         }).finally(() => turn?.notify({ state: "running" }))
         : { decision: "ask" as const, reason: "" };
       Object.assign(input as object, { autoReview: review });
-      return decision(review.decision !== "allow");
+      return decision(review.decision !== "allow", true);
     } } : {}),
     execute: async (input: unknown, callOptions?: { abortSignal?: AbortSignal; toolCallId?: string; messages?: ModelMessage[] }) => {
       if (options?.steering?.pending) return superseded;
-      if (tool.requiresApproval && EXTERNAL_FILE_TOOLS.has(tool.id)) {
+      const preflight = preflightRefusals.get(input as object);
+      if (!preflight && tool.requiresApproval && EXTERNAL_FILE_TOOLS.has(tool.id)) {
         const id = callOptions?.toolCallId;
         const allowed = allowedFileCalls.get(input as object);
         allowedFileCalls.delete(input as object);
@@ -572,10 +623,26 @@ export async function createChatToolSet(options?: TurnConstraints & { budget?: C
       // call. Only words already given to the model count as user input.
       const pageUpdates = tool.id === "readWebPage" && options?.steering && !options.subagent
         ? appliedInstructions(options.steering.snapshot().records) : [];
-      try { return (await executeRegisteredTool(tool, input, { ...options, trigger: "auto", signal: callOptions?.abortSignal, toolCallId: callOptions?.toolCallId, parentToolCallId: options?.subagent?.parentToolCallId, subagentId: options?.subagent?.id, resultBudgetUsed,
-        userText: pageUpdates.length ? [...(userText ?? []), ...userWords(pageUpdates.map(content => ({ role: "user", content })))] : userText,
-        preflightRefusal: preflightRefusals.get(input as object),
-        approvalReason: tool.requiresApproval ? approvalReasonFor(callOptions?.messages ?? [], callOptions?.toolCallId) : undefined })).output; }
+      try {
+        const operation = dispatch.operation(tool, input, callOptions);
+        return await dispatch.schedule.run(operation, callOptions?.abortSignal, async blocked => {
+          if (options?.steering?.pending) return superseded;
+          let refusal = preflight;
+          if (!refusal && blocked) refusal = { output: unmet };
+          if (!refusal && TERMINAL_FOLDER_TOOLS.has(tool.id) && (!workspace || workspace.id !== (input as { grantId?: unknown })?.grantId)) {
+            refusal = { error: folderMismatch() };
+          }
+          const permission = automatic.get(input as object);
+          if (!refusal && permission && tool.approval &&
+            approvalFor(await conversationApprovalRule(options?.chatId), tool.approval) !== permission) refusal = { output: ruleChanged };
+          callOptions?.abortSignal?.throwIfAborted();
+          options?.subagent?.onStep?.(tool.id);
+          return (await executeRegisteredTool(tool, input, { ...options, trigger: "auto", signal: callOptions?.abortSignal, toolCallId: callOptions?.toolCallId, parentToolCallId: options?.subagent?.parentToolCallId, subagentId: options?.subagent?.id, resultBudgetUsed,
+            userText: pageUpdates.length ? [...(userText ?? []), ...userWords(pageUpdates.map(content => ({ role: "user", content })))] : userText,
+            preflightRefusal: refusal,
+            approvalReason: tool.requiresApproval ? approvalReasonFor(callOptions?.messages ?? [], callOptions?.toolCallId) : undefined })).output;
+        }, output => toolStepState(tool.id, output) === "done" && (tool.id !== "runTerminalCommand" || output?.status === "completed"));
+      }
       catch (error) {
         if (error instanceof ApiError || (error as Error | null)?.name === "AbortError") throw error;
         throw new ToolRunError(error);
@@ -586,5 +653,9 @@ export async function createChatToolSet(options?: TurnConstraints & { budget?: C
   const finder = tools[FIND_TOOLS_ID];
   if (loading && finder) finder.description = findToolsDescription(finder.description ?? "", loading);
   else delete tools[FIND_TOOLS_ID];
-  return rememberToolLoading(tools, loading);
+  return dispatch.bind(rememberToolLoading(tools, loading));
+}
+
+export async function createChatToolSet(options?: Parameters<typeof createModelTools>[0]): Promise<ToolSet> {
+  return (await createModelTools(options)).sdk.tools;
 }

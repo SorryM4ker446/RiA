@@ -8,7 +8,7 @@ import { getLatestUserMessage, getTextFromUIMessage } from "@/lib/ai/ui-message"
 import { readMessageNotice } from "@/lib/chat/invocation-schema";
 import { t } from "@/lib/locale";
 import { ApiError, apiErrorPayload, normalizeApiError } from "@/lib/server/api-error";
-import { createChatToolSet } from "@/tools/catalog";
+import { createModelTools } from "@/tools/execution";
 import type { ModelMessage } from "ai";
 import type { LanguageModelV3Prompt } from "@ai-sdk/provider";
 import { createUIMessageStream, createUIMessageStreamResponse, generateId, smoothStream, stepCountIs, streamText, wrapLanguageModel, type TextStreamPart, type ToolSet, type UIMessage, type UIMessageChunk, type UIMessageStreamWriter } from "ai";
@@ -304,11 +304,12 @@ async function openChatAnswer(params: ChatAnswer & { onSettled: (result: TurnRes
       reviewUserText[reviewUserText.length - 1] = [request, ...reviewHistory.updates].join("\n");
   };
   refreshToolRequest();
-  const tools = toolsEnabled ? await createChatToolSet({ onStepRecordFailure: () => { unverified = true; },
-    steering, claimedCalls, restartHistory: params.restartEvidence?.history,
+  const modelTools = toolsEnabled ? await createModelTools({ onStepRecordFailure: () => { unverified = true; },
+    signal, steering, claimedCalls, restartHistory: params.restartEvidence?.history,
     budget, modelRef, chatId: chat.id, runId, toolIds: input.assistant?.tools, usesMemory: params.usesMemory !== false, documentCollections: conversationCollections(input.conversationPolicy ?? chat), unattended, scheduled, compactionAllowance: params.compactionAllowance,
     reviewHistory,
     activeModel: () => activeRef, reviewMessages: () => reviewMessages, reviewUserText, deferImageOutput: true, imageScope, approvedExternalFileCalls, localFileImages }) : undefined;
+  const tools = modelTools?.sdk.tools;
   // An assistant's tools can all be unavailable this turn, leaving none to send.
   const modelMessages = tools && !Object.keys(tools).length && !input.isApprovalResume ? withoutToolRecords(params.modelMessages) : params.modelMessages;
   const priorLocalImages = request && !input.latestUserMessage?.notice && (tools?.readProjectFile || tools?.readExternalProjectFile)
@@ -679,11 +680,7 @@ async function openChatAnswer(params: ChatAnswer & { onSettled: (result: TurnRes
       smoothStream({ delayInMs: 6, chunking: new Intl.Segmenter(undefined, { granularity: "word" }) }),
       endsWhenStopped(signal),
     ],
-    ...(toolsEnabled
-      ? {
-        tools,
-      }
-      : {}),
+    ...modelTools?.sdk,
     // An explicit stop condition also replaces the SDK's default one-step cap.
     // Historical bounded runs keep their recorded ceiling; new runs have none.
     stopWhen: [...(stepCeiling !== null ? [stepCountIs(stepCeiling - completedSteps)] : []), async () => finalAnswerOnly || !(await runStillAllowsStep(runId))],

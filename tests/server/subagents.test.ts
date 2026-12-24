@@ -1,8 +1,8 @@
 import assert from "node:assert/strict";
 import { after, beforeEach, test, type TestContext } from "node:test";
-import type { LanguageModelV3GenerateResult, LanguageModelV3StreamPart } from "@ai-sdk/provider";
+import type { LanguageModelV3GenerateResult, LanguageModelV3Prompt, LanguageModelV3StreamPart } from "@ai-sdk/provider";
 import type { UIMessage } from "ai";
-import { mkdtemp, realpath, rm, writeFile } from "node:fs/promises";
+import { mkdtemp, readFile, realpath, rm, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { basename, dirname, join } from "node:path";
 import sharp from "sharp";
@@ -195,6 +195,65 @@ test("a read-only sub-agent can resolve workspace TypeScript symbols without ter
     await rm(root, { recursive: true, force: true });
   }
 });
+
+for (const [scenario, title] of [
+  ["held", "a sub-agent skips a read dependent on a held edit and can read the original file on its next step"],
+  ["allowed", "a sub-agent reads the new contents after an allowed edit in the same batch"],
+  ["invalid", "an invalid sub-agent edit blocks only later calls in provider order"],
+] as const) {
+  test(title, async t => {
+    const approvalRule = scenario === "held" ? "ask" : "full";
+    const { createGrant, revokeGrant } = await import("@/lib/local-files/grants");
+    const { contentHash } = await import("@/lib/project-files/text");
+    const root = await realpath(await mkdtemp(join(tmpdir(), "ria-subagent-edit-")));
+    const grant = await createGrant({ path: root });
+    try {
+      const file = { grantId: grant.id, path: "notes.txt" };
+      const original = "Draft notes\n";
+      await writeFile(join(root, file.path), original);
+      const { id: chatId } = await db.chat.create({ data: { title: "Revise notes", workspaceGrantId: grant.id, approvalRule } });
+      const read = { name: "readProjectFile", input: file };
+      const edit = { name: "editProjectFile", input: { ...file, expectedHash: contentHash(Buffer.from(original)),
+        edits: [{ oldText: "Draft", newText: "Final" }] } };
+      const held = approvalRule === "ask";
+      const seen = script(t, [], call => {
+        if (!call && scenario === "invalid") return { tools: [edit, read, { ...edit, input: { ...file, edits: [] } }, read] };
+        if (!call && held) return { tools: [edit, read, { name: "runTerminalCommand", input: { grantId: grant.id, command: "echo verify" } }] };
+        if (!call) return { tools: [edit, read] };
+        if (held && call === 1) return { tool: read };
+        return { text: "Checked the file." };
+      });
+      const task = "Change Draft to Final in notes.txt and check the result.";
+      const result = await runTaskAgent({ task, chatId, modelRef: CHAT_MODEL_REF, parentToolCallId: "revise",
+        userText: [task], toolIds: ["editProjectFile", "readProjectFile", "runTerminalCommand"] });
+      assert.equal(result.status, "done", result.error);
+      assert.equal(result.notRun.length, held ? 1 : 0);
+      function output(step: number, toolCallId: string) {
+        const prompt: LanguageModelV3Prompt = JSON.parse(seen.subagent[step].prompt);
+        const part = prompt.filter(message => message.role === "tool").flatMap(message => message.content)
+          .find(item => item.type === "tool-result" && item.toolCallId === toolCallId);
+        assert.ok(part?.type === "tool-result" && part.output.type === "json", toolCallId);
+        return part.output.value as { notRun?: boolean; skipped?: string; lines?: { text: string }[] };
+      }
+      const sameBatchRead = output(1, "sub-0-1");
+      if (scenario === "invalid") assert.equal(output(1, "sub-0-3").skipped, "dependency-unmet");
+      if (held) {
+        assert.equal(output(1, "sub-0-0").notRun, true);
+        assert.equal(output(1, "sub-0-2").skipped, "dependency-unmet");
+        assert.equal(sameBatchRead.skipped, "dependency-unmet");
+        assert.ok(!sameBatchRead.lines?.length);
+      }
+      const expected = held ? original : "Final notes\n";
+      const observed = held ? output(2, "sub-1-0") : sameBatchRead;
+      assert.equal(observed.lines?.[0].text, expected.trimEnd());
+      assert.equal(await readFile(join(root, file.path), "utf8"), expected);
+    } finally {
+      await revokeGrant(grant.id);
+      if (dirname(root) !== await realpath(tmpdir()) || !basename(root).startsWith("ria-subagent-edit-")) throw new Error("Unexpected test directory");
+      await rm(root, { recursive: true, force: true });
+    }
+  });
+}
 
 test("sub-agents see the authorized first frame with a vision model, but never receive pixels without vision or workspace access", async t => {
   const { createGrant, revokeGrant } = await import("@/lib/local-files/grants");

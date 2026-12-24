@@ -3,7 +3,7 @@ import { mkdtempSync, readFileSync, realpathSync, rmSync, writeFileSync } from "
 import { tmpdir } from "node:os";
 import { basename, dirname, join } from "node:path";
 import { after, beforeEach, test, type TestContext } from "node:test";
-import type { LanguageModelV3StreamPart } from "@ai-sdk/provider";
+import type { LanguageModelV3Prompt, LanguageModelV3StreamPart } from "@ai-sdk/provider";
 import type { UIMessage } from "ai";
 import { NextRequest } from "next/server";
 import sharp from "sharp";
@@ -226,6 +226,122 @@ test("a model reads, fails an inexact edit, sees why, corrects it and the file c
   });
   const summary = collectEditedFiles(saved.tools.map(tool => ({ type: `tool-${tool.toolName}`, state: tool.state, output: tool.output })));
   assert.deepEqual(summary.files.map(file => [file.path, file.kind]), [["math.ts", "modified"]]);
+});
+
+for (const [outcome, title] of [
+  ["committed", "a read and a terminal check in the same model step both observe the committed edit"],
+  ["conflict", "a conflicting edit prevents the same model step from reading or testing the uncommitted change"],
+  ["mixed", "a command cannot obtain a resumable approval while its automatic prerequisite is failing"],
+  ["invalid", "a rejected edit input prevents a same-step command from verifying unchanged files"],
+  ["pending", "a read following an edit in the same model step is skipped while the edit awaits approval"],
+] as const) test(title, { timeout: 30_000 }, async t => {
+  const { getToolDescriptor } = await import("@/tools/catalog");
+  const root = realpathSync.native(mkdtempSync(join(tmpdir(), "ria-edit-chat-"))); roots.push(root);
+  const path = "state.txt", file = join(root, path);
+  writeFileSync(file, "pending");
+  const grant = await createGrant({ path: root });
+  const approvalRule = outcome === "pending" ? "ask" : outcome === "mixed" ? "acceptEdits" : "full";
+  const { id: chatId } = await db.chat.create({ data: { title: "Verify change", workspaceGrantId: grant.id, approvalRule } });
+  const target = { grantId: grant.id, path };
+  const command = process.platform === "win32" ? "Get-Content -LiteralPath 'state.txt'" : "cat state.txt";
+  const calls = [
+    { toolCallId: "publish", toolName: "editProjectFile", input: { ...target, expectedHash: contentHash(readFileSync(file)), edits: [{ oldText: outcome === "invalid" ? "missing" : "pending", newText: "published" }] } },
+    { toolCallId: "inspect", toolName: "readProjectFile", input: target },
+    { toolCallId: "verify", toolName: "runTerminalCommand", input: { grantId: grant.id, command } },
+  ];
+  // Pause after the edit has been bound to the original bytes, before it can publish them.
+  let started!: () => void, release!: () => void;
+  const entered = new Promise<void>(resolve => { started = resolve; });
+  const gate = new Promise<void>(resolve => { release = resolve; });
+  const events: string[] = [];
+  for (const { toolName } of calls) {
+    const descriptor = getToolDescriptor(toolName)!;
+    const execute = descriptor.execute;
+    t.mock.method(descriptor, "execute", async context => {
+      events.push(`start:${context.toolCallId}`);
+      if (toolName === "editProjectFile") { started(); await gate; }
+      const result = await execute(context);
+      events.push(`done:${context.toolCallId}`);
+      return result;
+    });
+  }
+  const prompts: LanguageModelV3Prompt[] = [];
+  t.mock.method(languageModel, "doStream", async options => {
+    prompts.push(options.prompt);
+    const first = prompts.length === 1;
+    return { stream: new ReadableStream<LanguageModelV3StreamPart>({ start(controller) {
+      controller.enqueue({ type: "stream-start", warnings: [] });
+      if (first) {
+        for (const call of calls) controller.enqueue({ type: "tool-call", ...call, input: JSON.stringify(call.input) });
+      } else {
+        controller.enqueue({ type: "text-start", id: "answer" });
+        controller.enqueue({ type: "text-delta", id: "answer", delta: "Results received." });
+        controller.enqueue({ type: "text-end", id: "answer" });
+      }
+      controller.enqueue({ type: "finish", finishReason: { unified: first ? "tool-calls" : "stop", raw: undefined }, usage });
+      controller.close();
+    } }) };
+  });
+  const response = await route.POST(request({ chatId, messages: [ui("publish-user", "Publish state.txt, then read it and check it in the terminal.")] }));
+  assert.equal(response.status, 200);
+  if (outcome === "conflict" || outcome === "mixed" || outcome === "committed") {
+    // Keep the edit blocked until the server has received all three calls.
+    const reader = response.clone().body!.pipeThrough(new TextDecoderStream()).getReader();
+    try {
+      let stream = "";
+      while (!stream.includes('"toolCallId":"verify"')) {
+        const item = await reader.read();
+        assert.ok(!item.done, "the terminal call never arrived");
+        stream += item.value;
+      }
+      await entered;
+      if (outcome !== "committed") writeFileSync(file, "external");
+    } finally { release(); void reader.cancel(); }
+  } else release();
+  const wire = await wireText(response);
+  const row = await db.message.findFirstOrThrow({ where: { chatId, role: "assistant" } });
+  const saved = decodePersistedAssistantToolMessage(row.content)!;
+  const identities = calls.map(call => [call.toolCallId, call.toolName]);
+  assert.deepEqual(saved.steps?.[0].calls, calls.map(call => call.toolCallId));
+  assert.deepEqual(saved.tools.map(tool => [tool.toolCallId, tool.toolName]), identities);
+  if (outcome === "pending") {
+    assert.equal(prompts.length, 1);
+    assert.deepEqual(events, []);
+    assert.equal(saved.tools[0].state, "approval-requested");
+    assert.equal((saved.tools[1].output as { skipped: string }).skipped, "dependency-unmet");
+    assert.equal((saved.tools[2].output as { skipped: string }).skipped, "dependency-unmet");
+    assert.equal(readFileSync(file, "utf8"), "pending");
+    return;
+  }
+  assert.match(wire, /Results received/);
+  assert.equal(prompts.length, 2);
+  const results = prompts[1].flatMap(message => message.role === "tool" ? message.content : []).filter(part => part.type === "tool-result");
+  assert.deepEqual(results.map(result => [result.toolCallId, result.toolName]), identities);
+  if (outcome === "conflict" || outcome === "mixed" || outcome === "invalid") {
+    assert.equal(readFileSync(file, "utf8"), outcome === "invalid" ? "pending" : "external");
+    assert.deepEqual(events, outcome === "invalid" ? [] : ["start:publish"]);
+    assert.equal(saved.tools[0].state, "output-error");
+    for (const index of [1, 2]) {
+      assert.equal((saved.tools[index].output as { skipped: string }).skipped, "dependency-unmet");
+      assert.match(JSON.stringify(results[index].output), /dependency-unmet/);
+    }
+  } else {
+    assert.equal(readFileSync(file, "utf8"), "published");
+    assert.deepEqual(events, ["start:publish", "done:publish", "start:inspect", "done:inspect", "start:verify", "done:verify"]);
+    const hash = contentHash(readFileSync(file));
+    assert.equal((saved.tools[0].output as { hash: string }).hash, hash);
+    assert.deepEqual((saved.tools[1].output as { lines: unknown[] }).lines, [{ line: 1, text: "published" }]);
+    const terminal = saved.tools[2].output as { exitCode: number; stdout: string };
+    assert.equal(terminal.exitCode, 0);
+    assert.equal(terminal.stdout.trim(), "published");
+    const [edit, read, check] = results.map(({ output }) => {
+      assert.equal(output.type, "json");
+      return output.value as Record<string, unknown>;
+    });
+    assert.equal(edit.hash, hash);
+    assert.deepEqual(read.lines, [{ line: 1, text: "published" }]);
+    assert.equal(check.stdout, terminal.stdout);
+  }
 });
 
 test("under the ask rule the edit waits with its diff and nothing is written until approved", { timeout: 30_000 }, async t => {
