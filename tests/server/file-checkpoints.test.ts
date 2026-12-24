@@ -801,6 +801,24 @@ test("an abandoned write and a failed recording both release their reservations"
   assert.equal(await hasBlob(sha256(after)), false);
 });
 
+test("checkpoint cleanup requested during a backup waits for exclusive access to end", async () => {
+  const { exclusiveDataOperation } = await import("@/lib/server/data-operations");
+  const orphan = await putBlob(Buffer.from("a retired version awaiting cleanup"));
+  const file = path.join(checkpointRoot(), "blobs", orphan.slice(0, 2), orphan);
+  utimesSync(file, new Date(0), new Date(0));
+  await exclusiveDataOperation(async () => {
+    await pruneCheckpoints();
+    await pruneCheckpoints();
+    assert.equal(await hasBlob(orphan), true);
+  });
+  // Releasing exclusivity starts the deferred pass. It owns the workspace
+  // through its last filesystem write, just like an ordinary pruning pass.
+  await assert.rejects(exclusiveDataOperation(async () => {}), { code: "CONFLICT" });
+  await pruneCheckpoints();
+  assert.equal(await hasBlob(orphan), false);
+  await exclusiveDataOperation(async () => {});
+});
+
 test("pruning drops expired rows and content nothing needs, and revoking a folder drops its checkpoints", async () => {
   const where = await workspace();
   writeFileSync(path.join(where.root, "p.txt"), "first");

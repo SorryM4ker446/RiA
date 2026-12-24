@@ -195,6 +195,24 @@ test("a file that cannot be read is reported, keeps the last good version, is no
   assert.equal(await db.knowledgeDocument.count({ where: { id: row.documentId! } }), 0);
 });
 
+test("a delayed Sync now still retries unchanged failures after a normal scan is queued", async t => {
+  const { id } = await folders.addKnowledgeFolder({ path: folder({ "note.txt": "Ready to read." }) });
+  await folders.knowledgeFolderSyncSettled();
+  await documentIndexingSettled();
+  await db.knowledgeFolderFile.updateMany({ where: { folderId: id }, data: { status: "failed" } });
+  const { exclusiveDataOperation } = await import("@/lib/server/data-operations");
+  t.mock.timers.enable({ apis: ["setTimeout"] });
+  await exclusiveDataOperation(async () => {
+    await synced(id, true);
+    await synced(id);
+    assert.equal((await view(id)).failed, 1);
+  });
+  t.mock.timers.tick(30_000);
+  t.mock.timers.reset();
+  await folders.knowledgeFolderSyncSettled();
+  assert.equal((await view(id)).failed, 0);
+});
+
 test("removing a folder keeps its documents or deletes them, as asked", async () => {
   const keep = await folders.addKnowledgeFolder({ path: folder({ "a.md": "Kept after removal." }, "Kept") });
   const drop = await folders.addKnowledgeFolder({ path: folder({ "b.md": "Deleted with the folder." }, "Dropped") });

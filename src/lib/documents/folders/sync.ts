@@ -58,10 +58,10 @@ type Folder = NonNullable<Awaited<ReturnType<typeof db.knowledgeFolder.findUniqu
 type Run = { folderId: string; controller: AbortController; done: Promise<void> };
 const state = globalThis as typeof globalThis & { knowledgeFolders?: {
   running: Promise<void> | null; queue: Map<string, { force: boolean }>; current: Run | null; removing: Set<string>;
-  watching: boolean; watchers: Map<string, { watcher: FSWatcher; timer?: NodeJS.Timeout; since?: number }>; retry: { timer: NodeJS.Timeout | null; folders: Set<string> };
+  watching: boolean; watchers: Map<string, { watcher: FSWatcher; timer?: NodeJS.Timeout; since?: number }>; retry: { timer: NodeJS.Timeout | null; folders: Map<string, boolean> };
   recheck?: NodeJS.Timeout | null;
 } };
-const work = state.knowledgeFolders ??= { running: null, queue: new Map(), current: null, removing: new Set(), watching: false, watchers: new Map(), retry: { timer: null, folders: new Set() }, recheck: null };
+const work = state.knowledgeFolders ??= { running: null, queue: new Map(), current: null, removing: new Set(), watching: false, watchers: new Map(), retry: { timer: null, folders: new Map() }, recheck: null };
 
 const folded = (value: string) => process.platform === "win32" ? value.toLowerCase() : value;
 const overlaps = (a: string, b: string) => {
@@ -136,6 +136,7 @@ export async function removeKnowledgeFolder(id: string, options: { deleteDocumen
     unwatchFolder(id);
     work.queue.delete(id);
     if (work.current?.folderId === id) { work.current.controller.abort(); await work.current.done.catch(() => {}); }
+    work.retry.folders.delete(id);
     if (options.deleteDocuments) {
       const files = await db.knowledgeFolderFile.findMany({ where: { folderId: id, documentId: { not: null } }, select: { documentId: true } });
       for (const { documentId } of files) await forgetDocument(documentId!);
@@ -152,7 +153,8 @@ async function forgetDocument(documentId: string) {
 /** Queues a scan; `force` also retries files that failed and have not changed since. */
 export function scheduleFolderSync(folderId: string, options: { force?: boolean } = {}) {
   if (work.removing.has(folderId)) return;
-  work.queue.set(folderId, { force: Boolean(work.queue.get(folderId)?.force || options.force) });
+  work.queue.set(folderId, { force: Boolean(work.queue.get(folderId)?.force || work.retry.folders.get(folderId) || options.force) });
+  work.retry.folders.delete(folderId);
   if (work.running) return;
   work.running = (async () => {
     try {
@@ -170,7 +172,7 @@ export function scheduleFolderSync(folderId: string, options: { force?: boolean 
         work.current = { folderId: id, controller, done };
         try { await done; }
         catch (error) {
-          if (busy(error)) retryLater(id);
+          if (busy(error)) retryLater(id, force);
           else console.error("documents.folders.sync.failed");
         } finally { work.current = null; }
       }
@@ -216,7 +218,7 @@ export function stopKnowledgeFolderWatching() {
   work.recheck = null;
   for (const id of [...work.watchers.keys()]) unwatchFolder(id);
   if (work.retry.timer) clearTimeout(work.retry.timer);
-  work.retry = { timer: null, folders: new Set() };
+  work.retry = { timer: null, folders: new Map() };
 }
 
 function watchFolder(folder: Folder) {
@@ -248,13 +250,14 @@ function unwatchFolder(id: string) {
 }
 
 /** A scan stopped by the parser being busy or a restore running picks up again a little later. */
-function retryLater(id: string) {
-  work.retry.folders.add(id);
+function retryLater(id: string, force: boolean) {
+  // A watcher event must not downgrade a pending request to retry unchanged failures.
+  work.retry.folders.set(id, force || !!work.retry.folders.get(id));
   if (work.retry.timer) return;
   work.retry.timer = setTimeout(() => {
     const folders = [...work.retry.folders];
-    work.retry = { timer: null, folders: new Set() };
-    for (const folder of folders) scheduleFolderSync(folder);
+    work.retry = { timer: null, folders: new Map() };
+    for (const [folder, force] of folders) scheduleFolderSync(folder, { force });
   }, 30_000);
   work.retry.timer.unref?.();
 }
@@ -326,7 +329,7 @@ async function syncFolder(id: string, force: boolean, signal: AbortSignal) {
     else {
       const imported = await importFile(folder, relativePath, file, filename, signal);
       if (imported === "stopped") return;
-      if (imported === "busy") { retryLater(id); return; }
+      if (imported === "busy") { retryLater(id, force); return; }
       outcome = imported.outcome;
       if (imported.changed) changed = true;
     }
@@ -342,7 +345,7 @@ async function syncFolder(id: string, force: boolean, signal: AbortSignal) {
       if (signal.aborted) return;
       if (row.documentId) {
         try { await forgetDocument(row.documentId); }
-        catch (error) { if (busy(error)) { retryLater(id); return; } throw error; }
+        catch (error) { if (busy(error)) { retryLater(id, force); return; } throw error; }
         changed = true;
       }
       await db.knowledgeFolderFile.deleteMany({ where: { id: row.id } });

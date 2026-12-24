@@ -1,6 +1,5 @@
 import { db } from "@/db";
-import { ApiError } from "@/lib/server/api-error";
-import { runBackgroundDataOperation } from "@/lib/server/data-operations";
+import { deferMaintenance, runBackgroundDataOperation } from "@/lib/server/data-operations";
 import { CHECKPOINT_LIMITS, listBlobs, pruneUnpinned, removeBlob, storeLimit } from "./store";
 
 /*
@@ -17,18 +16,23 @@ const DELAY_MS = 60_000;
 type State = { timer?: ReturnType<typeof setTimeout>; running?: Promise<void> };
 const state = () => ((globalThis as { __riaCheckpointPrune?: State }).__riaCheckpointPrune ??= {});
 
+function startPruning() {
+  void pruneCheckpoints().catch(() => console.error("checkpoints.prune.failed"));
+}
+
 export function pruneCheckpointsSoon() {
   const current = state();
   if (current.timer) return;
-  current.timer = setTimeout(() => { current.timer = undefined; void pruneCheckpoints().catch(() => console.error("checkpoints.prune.failed")); }, DELAY_MS);
+  current.timer = setTimeout(() => { current.timer = undefined; startPruning(); }, DELAY_MS);
   current.timer.unref?.();
 }
 
 export function pruneCheckpoints(now = Date.now()): Promise<void> {
+  // Coalesce timer firings during a backup and rescan the workspace after release.
+  if (deferMaintenance(startPruning)) return Promise.resolve();
   const current = state();
-  current.running ??= runBackgroundDataOperation(() => prune(now), { kind: "checkpoints" }).catch(error => {
-    if (!(error instanceof ApiError && error.code === "SERVICE_UNAVAILABLE")) throw error;
-  }).finally(() => { current.running = undefined; });
+  current.running ??= runBackgroundDataOperation(() => prune(now), { kind: "checkpoints" })
+    .finally(() => { current.running = undefined; });
   return current.running;
 }
 
