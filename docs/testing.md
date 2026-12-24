@@ -44,7 +44,7 @@ Before accepting a change, run lint, the type check, the server suite, the brows
 
 ## Continuous integration
 
-CI runs static and database checks, four server-test shards, three browser shards, and desktop packaging and smoke tests as separate jobs. A server shard is reproduced locally with:
+CI runs static and database checks, four server-test shards, five browser shards, and desktop packaging and smoke tests as separate jobs. A server shard is reproduced locally with:
 
 ```bash
 node --import ./tests/helpers/register-typescript.ts --test --test-concurrency=2 --test-shard=1/4 tests/server/*.test.ts
