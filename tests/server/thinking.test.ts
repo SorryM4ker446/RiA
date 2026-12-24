@@ -7,6 +7,7 @@ import { localAccessCookie } from "../helpers/local-access";
 import { seedTestModelPreferences } from "../helpers/model-library";
 import { languageModel, resetProviderState } from "../helpers/model-provider";
 import { wireText } from "../helpers/wire-text";
+import { replyStages } from "@/features/chat/steering-display";
 import { runningToolCall } from "@/lib/chat/thinking";
 
 const cleanup = createTestDatabase();
@@ -17,6 +18,7 @@ const { createChat } = await import("@/lib/chat/store");
 const { decodePersistedAssistantToolMessage } = await import("@/lib/ai/ui-message");
 const { mapStoredMessagesToUI } = await import("@/features/chat/page-utils");
 const { createThinkingClock, readThinking, reasoningKindOf, thinkingMarks } = await import("@/lib/chat/thinking");
+const { currentTurn } = await import("@/lib/models/call-slots");
 
 beforeEach(async (t: TestContext) => {
   t.mock.method(console, "error", () => {}); t.mock.method(console, "info", () => {});
@@ -29,11 +31,15 @@ after(async () => { await db.$disconnect(); cleanup(); });
 
 const usage = (reasoning = 0) => ({ inputTokens: { total: 10, noCache: 10, cacheRead: 0, cacheWrite: 0 }, outputTokens: { total: 10 + reasoning, text: 10, reasoning } });
 const post = (body: unknown) => chatRoute.POST(new NextRequest("http://localhost/api/chat", { method: "POST", headers: { cookie: localAccessCookie(), "content-type": "application/json" }, body: JSON.stringify(body) }));
-type Step = { reasoning?: string; reasoningMetadata?: Record<string, Record<string, never[] | unknown>>; tool?: string; text?: string; reasoningTokens?: number };
+type Step = { reasoning?: string; reasoningMetadata?: Record<string, Record<string, never[] | unknown>>; tool?: string; text?: string; reasoningTokens?: number; updates?: string[] };
 function script(t: TestContext, steps: Step[]) {
   let index = 0;
   t.mock.method(languageModel, "doStream", async () => {
     const step = steps[index++] ?? { text: "Done." };
+    for (const text of step.updates ?? []) {
+      const state = currentTurn()!.steering!;
+      assert.ok(state.submit({ target: state.snapshot().target, id: crypto.randomUUID(), text }));
+    }
     return { stream: new ReadableStream<LanguageModelV3StreamPart>({ start(controller) {
       controller.enqueue({ type: "stream-start", warnings: [] });
       if (step.reasoning) {
@@ -64,6 +70,7 @@ test("the clock counts each step's reasoning, not the tools or the answer around
   const clock = createThinkingClock(() => at);
   assert.equal(clock.report(), null, "nothing reasoned yet");
   clock.stepStarted(); at = 3000; clock.reasoning(); at = 5000; clock.output(); at = 9000;
+  assert.equal(clock.elapsedMs(), 3000, "the time shown during tool execution is already final");
   clock.stepFinished({ reasoning: [{ type: "reasoning", text: "想" }], hiddenReasoning: false });
   at = 20_000; clock.stepStarted(); at = 22_000; clock.output(); at = 30_000;
   clock.stepFinished({ reasoning: [], hiddenReasoning: false });
@@ -94,6 +101,8 @@ test("tool calls split the reasoning into stretches, live and from what was stor
     { type: "tool-webSearch", toolCallId: "b", state: "input-available", input: {} },
     { type: "tool-webSearch", toolCallId: "c", state: "output-available", input: {}, output: { skipped: "temporarilyUnavailable" } },
     { type: "tool-createTask", toolCallId: "d", state: "approval-requested", input: {}, approval: { id: "review" } },
+    { type: "tool-createTask", toolCallId: "e", state: "output-available", input: {}, output: { status: "skipped" } },
+    { type: "dynamic-tool", toolName: "lookup", toolCallId: "f", state: "output-available", input: {}, output: {}, preliminary: true },
   ]), []);
   const parts = [
     { type: "step-start" }, { type: "reasoning", text: "  先查一下", state: "done" },
@@ -145,6 +154,50 @@ test("a reasoning turn with tool steps stores where the tools fell", async t => 
   const { payload, ui } = await ask(t, [{ reasoning: "先查一下", tool: "searchKnowledge" }, { reasoning: "再想一步", text: "回答" }]);
   assert.deepEqual(payload?.thinking?.marks, [{ at: 4, tools: ["searchKnowledge"] }]);
   assert.deepEqual(readThinking(ui)?.segments, [{ text: "先查一下", tools: ["searchKnowledge"] }, { text: "再想一步", tools: [] }]);
+});
+
+test("updates admitted together share a boundary and later updates keep their own reasoning kind and time", async t => {
+  const { payload, ui } = await ask(t, [
+    { reasoning: "  First 📝\n ", tool: "searchKnowledge", updates: ["Shorter", "In English"] },
+    { reasoningTokens: 10, text: "Draft.", updates: ["Use bullets"] },
+    { reasoning: " Summary", reasoningMetadata: { openrouter: { reasoning_details: [{ type: "reasoning.summary" }] } }, text: "Final." },
+  ]);
+  const records = payload?.steering;
+  assert.ok(records);
+  assert.deepEqual(records.map(record => record.text), ["Shorter", "In English", "Use bullets"]);
+  assert.deepEqual(records.map(record => record.state), ["applied", "applied", "applied"]);
+  assert.deepEqual(records.map(record => record.toolCount), [1, 1, 1]);
+  assert.deepEqual(records.map(record => record.reasoningOffset), Array(3).fill("First 📝\n ".length));
+  assert.deepEqual(records.map(record => record.textOffset), [0, 0, "Draft.".length]);
+  assert.deepEqual(records.map(record => record.thinkingKind), ["full", "full", "hidden"]);
+  assert.equal(typeof records[0].thinkingMs, "number");
+  assert.equal(records[0].thinkingMs, records[1].thinkingMs);
+  assert.ok(records[2].thinkingMs! >= records[1].thinkingMs!);
+  assert.ok(payload!.thinking!.durationMs! >= records[2].thinkingMs!);
+  assert.equal(payload!.thinking!.tailKind, "summary");
+  const restored = replyStages(ui, payload!.text, null, records);
+  assert.deepEqual(restored.map(stage => stage.thinking?.kind), ["full", undefined, "hidden", "summary"]);
+  assert.deepEqual(restored.map(stage => stage.content), [[], [], [{ kind: "text", text: "Draft." }], [{ kind: "text", text: "Final." }]]);
+  assert.deepEqual(restored.map(stage => stage.parts.filter(part => "toolCallId" in part).length), [1, 0, 0, 0]);
+  assert.equal(restored.at(-1)?.thinking?.text, "Summary");
+  assert.equal(readThinking(ui)?.text, "First 📝\n  Summary");
+  assert.deepEqual((ui.metadata as { steering: unknown }).steering, records);
+});
+
+test("only the tools kept in history count toward the restored update position", async () => {
+  const { getToolItemsFromResponseMessage, storedSteering } = await import("@/lib/chat/persistence");
+  const parts = [
+    { type: "dynamic-tool", toolName: "other", toolCallId: "temp", state: "output-available", input: {}, output: {} },
+    { type: "dynamic-tool", toolName: "unknown", toolCallId: "invalid", state: "output-error", input: {}, errorText: "missing" },
+    { type: "tool-searchKnowledge", toolCallId: "saved", state: "output-available", input: {}, output: {} },
+  ] as const;
+  const tools = getToolItemsFromResponseMessage({ id: "answer", role: "assistant", parts: [...parts] });
+  const live = [0, 1, 2, 3, undefined].map(toolCount => ({
+    state: "applied" as const, id: crypto.randomUUID(), text: "Update", toolCount, started: [],
+  }));
+  assert.deepEqual(tools.map(tool => tool.toolCallId), ["invalid", "saved"]);
+  assert.deepEqual(storedSteering(live, [...parts], tools).map(record => record.toolCount), [0, 0, 1, 2, undefined]);
+  assert.deepEqual(live.map(record => record.toolCount), [0, 1, 2, 3, undefined]);
 });
 
 test("a running turn names the call it is waiting on, and a sub-agent the work it was handed", () => {

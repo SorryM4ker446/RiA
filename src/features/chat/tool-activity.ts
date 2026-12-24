@@ -1,4 +1,4 @@
-import { failedOperation, reportedOutcome } from "@/lib/chat/tool-outcome";
+import { failedOperation, reportedOutcome, skippedToolCall } from "@/lib/chat/tool-outcome";
 import { getToolName, isToolUIPart, type UIMessage } from "ai";
 import { formatList, t, tf, type Locale } from "@/lib/locale";
 
@@ -75,6 +75,19 @@ function callsOf(parts: UIMessage["parts"], imagePreview?: boolean) {
   return { calls, answered, restart };
 }
 
+/** Settled calls only. A receipt describes the outcome (including a
+ * refusal or a skipped call), never the contents of the command or result. */
+export function stageReceipts(parts: UIMessage["parts"], toolName: (id: string) => string | null,
+  options: { imagePreview?: boolean; locale?: Locale }) {
+  const receipts: ToolActivityLine[] = [];
+  for (const [id, call] of callsOf(parts).calls) {
+    if (phase(call) < 5 && call.approval?.approved !== false) continue;
+    const line = toolActivity([call], toolName, options).lines[0];
+    if (line && !line.active) receipts.push({ ...line, id });
+  }
+  return receipts;
+}
+
 /** A bounded projection of existing receipts. No inputs, logs or errors are
  * copied into the answer. Counts refer to operations, never distinct files. */
 export function toolActivity(parts: UIMessage["parts"], toolName: (id: string) => string | null,
@@ -110,8 +123,7 @@ export function toolActivity(parts: UIMessage["parts"], toolName: (id: string) =
     const file = preparing ? "" : targetName(tool, input, output, creating);
     const label = file ? name + " · " + file : name;
     const status = output.status;
-    const skipped = part.state === "output-denied" || part.approval?.approved === false || status === "skipped"
-      || typeof output.skipped === "string" || output.skipped === true;
+    const skipped = skippedToolCall(part);
     if (!skipped && phase(part) < 5) {
       const key = preparing ? "activity.preparing" : creating ? "activity.creating" : "activity.running";
       const action = !preparing && creating ? file : label;

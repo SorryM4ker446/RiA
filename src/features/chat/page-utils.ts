@@ -201,11 +201,18 @@ export function mapStoredMessagesToUI(messages: StoredMessage[]): {
 
       // The page receives display text. The server restores native replay data from storage.
       if (parsedAssistantToolMessage.reasoning) {
-        parts.push({ type: "reasoning", text: parsedAssistantToolMessage.reasoning, state: "done" } as UIMessage["parts"][number]);
+        const prefix = parsedAssistantToolMessage.tools.some(tool => tool.state === "approval-requested")
+          ? parsedAssistantToolMessage.steps?.map(step => step.reasoning ?? "").join("") : undefined;
+        parts.push({ type: "reasoning", state: "done",
+          text: prefix?.trim() === parsedAssistantToolMessage.reasoning ? prefix : parsedAssistantToolMessage.reasoning });
       }
 
       if (parsedAssistantToolMessage.text) {
-        parts.push({ type: "text", text: parsedAssistantToolMessage.text });
+        // The SDK appends a continuation to these parts. Preserve trailing
+        // step whitespace so later updates align with the server's reply.
+        const prefix = parsedAssistantToolMessage.tools.some(tool => tool.state === "approval-requested")
+          ? parsedAssistantToolMessage.steps?.map(step => step.text ?? "").join("") : undefined;
+        parts.push({ type: "text", text: prefix?.trim() === parsedAssistantToolMessage.text ? prefix : parsedAssistantToolMessage.text });
       }
 
       for (const tool of parsedAssistantToolMessage.tools) {
