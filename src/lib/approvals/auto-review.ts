@@ -104,7 +104,9 @@ export function turnActions(messages: readonly ModelMessage[]): { shown: string[
     for (const part of message.content) {
       if (part.type !== "tool-result") continue;
       const kind = part.output.type;
-      outcomes.set(part.toolCallId, kind === "execution-denied" ? "denied by the user" : kind === "error-text" || kind === "error-json" ? "failed" : "ran");
+      const skipped = part.output.type === "json" && typeof part.output.value === "object" && part.output.value !== null
+        && "skipped" in part.output.value && part.output.value.skipped === "user-instruction-changed";
+      outcomes.set(part.toolCallId, skipped ? "not executed after a user update" : kind === "execution-denied" ? "denied by the user" : kind === "error-text" || kind === "error-json" ? "failed" : "ran");
     }
   }
   const actions: string[] = [];
@@ -142,6 +144,7 @@ type AskOptions = { timeoutMs: number; source?: "scheduled" };
 type Ask = (modelRef: ModelRef, request: { system: string; prompt: string; read: (text: string) => AutoReview[] }, options: AskOptions) => Promise<AutoReview[]>;
 /** The same validated branch and summary used to prepare the chat model. */
 export type ReviewHistory = {
+  updates?: readonly string[];
   revision: number; requestId?: string; regenerating: boolean; summary?: string | null; covered: boolean;
 };
 export type ReviewRequest = {
@@ -256,6 +259,7 @@ async function judge(input: ReviewRequest, actions: ReviewedAction[]): Promise<A
     const prompt = JSON.stringify({
       workspaceFolder: input.workspace,
       userMessages: messages,
+      ...(input.history?.updates?.length ? { userUpdatesDuringTaskInOrder: input.history.updates } : {}),
       ...(omitted ? { earlierUserMessagesNotShown: omitted } : {}),
       ...(summary ? { summaryOfEarlierConversation: summary.length > MAX_SUMMARY_CHARACTERS ? `${summary.slice(0, MAX_SUMMARY_CHARACTERS)} …` : summary } : {}),
       toolsWhoseResultsTheAssistantRead: toolsRead(input.messages),

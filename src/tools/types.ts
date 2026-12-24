@@ -22,6 +22,7 @@ type ToolExecutionContext<Input> = {
   verifyWorkspaceTarget?: () => Promise<void>;
   recordProgress?: (output: unknown) => Promise<void>;
   imageScope?: ConversationImageScope;
+  restartHistory?: import("@/lib/chat/restart-evidence").RestartHistory;
   localFileImages?: LocalFileImages;
   localImageId?: string;
   runId?: string | null;

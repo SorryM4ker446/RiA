@@ -94,6 +94,7 @@ export function deliveryEvidence(operations: Operation[], unverified = false, re
   let evidence = received.length > 0;
   for (const { toolName, input, state, output } of operations) {
     const value = record(output);
+    if (value.skipped === "user-instruction-changed") continue;
     if (state === "output-denied" || value.notRun === true || (Array.isArray(value.notRun) && value.notRun.length)) {
       return { delivery: "blocked", reason: "operation-denied" };
     }

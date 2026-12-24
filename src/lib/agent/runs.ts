@@ -39,12 +39,22 @@ function budgetOf(run: RunBudget): RunBudget {
   return { maxSteps: run.maxSteps, maxFailures: run.maxFailures, deadlineMs: run.deadlineMs, maxCostUsd: run.maxCostUsd };
 }
 
-export async function startRun(params: { chatId: string | null; goal: string; budget?: Partial<RunBudget> }) {
+function runGoal(original: string, updates: readonly string[] = []) {
+  return [original.slice(0, 500), ...updates].join("\n[User update] ");
+}
+
+export async function recordRunInstructions(id: string, chatId: string, original: string, updates: readonly string[]) {
+  const goal = runGoal(original, updates);
+  const saved = await db.agentRun.updateMany({ where: { id, chatId, status: "running" }, data: { goal } });
+  if (!saved.count) throw new ApiError({ code: "CONFLICT", message: t("server.conversation.changed") });
+}
+
+export async function startRun(params: { chatId: string | null; goal: string; updates?: readonly string[]; budget?: Partial<RunBudget> }) {
   const budget = { ...DEFAULT_BUDGET, ...params.budget };
   return db.agentRun.create({
     data: {
       chatId: params.chatId,
-      goal: params.goal.slice(0, 500),
+      goal: runGoal(params.goal, params.updates),
       status: "running",
       maxSteps: budget.maxSteps,
       maxFailures: budget.maxFailures,
@@ -327,7 +337,8 @@ export async function listRuns(chatId: string, limit = 20): Promise<RunView[]> {
     status: run.status as RunStatus,
     stopReason: run.stopReason,
     canResume: (run.status === "paused" && run.stopReason === RESTART_INTERRUPTION)
-      || (run.finishedAt !== null && run.startedAt < processStart && (run.backgroundCommands.length > 0 || run.steps.slice(-8).some(backgroundLaunchId))),
+      || (run.finishedAt !== null && run.startedAt < processStart && (run.backgroundCommands.length > 0
+        || run.steps.some(step => step.errorCode === UNKNOWN_STEP_OUTCOME || backgroundLaunchId(step)))),
     startedAt: run.startedAt.toISOString(),
     finishedAt: run.finishedAt?.toISOString() ?? null,
     budget: { ...budgetOf(run), spentCostUsd: run.spentCostUsd },

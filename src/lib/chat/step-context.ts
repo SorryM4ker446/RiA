@@ -434,6 +434,12 @@ export function createStepContext(params: {
       restartEvidence = undefined;
       version++;
     }
+    if (restartEvidence?.history?.page) {
+      const history = restartEvidence.history;
+      restartEvidence = { ...restartEvidence, text: restartEvidence.history.page };
+      delete history.page;
+      version++;
+    }
     for (const message of messages) {
       if (typeof message.content === "string") continue;
       for (const part of message.content) if (part.type === "tool-approval-request" && coveredCalls.has(part.toolCallId)) coveredApprovals.add(part.approvalId);
