@@ -98,13 +98,14 @@ Auto reviews terminal commands that read files too. For exact text, the assistan
 can use the scoped `readProjectFile` tool without sending a shell command for
 approval. The same applies to `readExternalProjectFile` for an individual local file.
 
-Reviews are kept few and short. The calls the model makes in one step are reviewed
-together in one model call, with a verdict for each. A turn has at most one review
-in flight; calls made meanwhile wait and go together in the next one. An **allow**
+Calls that share the same review context are reviewed together, with a verdict
+for each. A turn has at most one review in flight. Pending calls are grouped
+by their instructions, model and evidence, including delegated work. An **allow**
 can be reused for the same action in the same conversation and workspace while
 the request, history revision, summary, user messages and other actions in the
-turn remain unchanged. Reuse lasts up to 30 minutes. A repeated `npm test` is reviewed once, but the
-same command after other steps is reviewed again with them. An **ask** is never
+turn remain unchanged. Reuse lasts up to 30 minutes. A successful `npm test`
+can reuse its review on an immediate repeat. A failed, cancelled, skipped or
+denied attempt, or intervening actions, require a fresh review. An **ask** is never
 reused. File organization outside the workspace and picture generation
 receive fresh reviews. The fixed review rules lead the prompt, so providers with prompt caching bill them at cache rates.
 Each review is billed and recorded like the conversation's other calls. A review

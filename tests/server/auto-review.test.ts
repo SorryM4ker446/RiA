@@ -85,6 +85,64 @@ test("delegated reviews inherit the saved user text and summary without model-ad
 const verdicts = (...items: { decision: string; reason: string }[]) => JSON.stringify({ verdicts: items.map((item, index) => ({ id: index + 1, ...item })) });
 const base = { workspace: "C:/work", messages: conversation, modelRef: CHAT_MODEL_REF };
 
+test("concurrent reviews sharing a run retain the action history of their own model step", async () => {
+  const prompts: string[] = [];
+  const ask: NonNullable<ReviewRequest["ask"]> = async (_, { prompt, read }) => {
+    prompts.push(prompt);
+    return read(verdicts({ decision: prompt.includes("notes.txt") ? "ask" : "allow", reason: "checked" }));
+  };
+  const request = { ...base, action: { kind: "command" as const, command: "npm test", cwd: "C:/work" },
+    userText: ["Test the project."], ask, chatId: "shared", runId: "r" };
+  const delegated = { ...request, messages: [{ role: "user" as const, content: request.userText[0] }] };
+  const reviews = await Promise.all([reviewAction(request), reviewAction(delegated)]);
+  assert.deepEqual(reviews.map(review => review.decision), ["ask", "allow"]);
+  assert.equal(prompts.length, 2);
+  assert.equal((await reviewAction(request)).decision, "ask");
+  assert.equal((await reviewAction(delegated)).decision, "allow");
+  assert.equal(prompts.length, 3, "only the delegated request has a reusable allow");
+});
+
+test("review history distinguishes skipped operations from execution without quoting tool output", () => {
+  for (const value of [{ skipped: "dependency-unmet" }, { skipped: "approval-rule-changed" },
+    { skipped: "user-instruction-changed" }, { skipped: "budget" }, { notRun: true }, { status: "skipped" }]) {
+    const messages: ModelMessage[] = [...conversation.slice(0, 2),
+      { role: "tool", content: [{ type: "tool-result", toolCallId: "c1", toolName: "readProjectFile",
+        output: { type: "json", value: { ...value, message: "arbitrary tool output" } } }] }];
+    const [line] = turnActions(messages).shown;
+    assert.match(line, /not executed/);
+    assert.doesNotMatch(line, /arbitrary tool output/);
+    assert.deepEqual(toolsRead(messages), []);
+  }
+});
+
+test("a cached allow cannot replace a review after a denied repeat or a change in earlier tool evidence", async () => {
+  const prompts: string[] = [];
+  const ask: NonNullable<ReviewRequest["ask"]> = async (_, { prompt, read }) => {
+    prompts.push(prompt);
+    return read(verdicts({ decision: prompts.length === 1 ? "allow" : "ask", reason: "checked" }));
+  };
+  const action = { kind: "command" as const, command: "npm test", cwd: "C:/work" };
+  const request = { ...base, action, ask, chatId: "repeats", runId: "same", userText: ["Test the project."] };
+  const original: ModelMessage[] = [{ role: "user", content: request.userText[0] }];
+  const review = (messages: ModelMessage[]) => reviewAction({ ...request, messages });
+  assert.equal((await review(original)).decision, "allow");
+  assert.equal((await review([...conversation, ...original])).decision, "ask");
+  const repeated: ModelMessage = { role: "assistant", content: [
+    { type: "tool-call", toolCallId: "repeat", toolName: "runTerminalCommand", input: { command: action.command } },
+  ] };
+  const result = (output: import("ai").ToolResultPart["output"]): ModelMessage => ({ role: "tool", content: [
+    { type: "tool-result", toolCallId: "repeat", toolName: "runTerminalCommand", output },
+  ] });
+  assert.equal((await review([...original, repeated, result({ type: "execution-denied" })])).decision, "ask");
+  for (const value of [{ status: "failed" }, { status: "timed-out" }, { status: "completed", exitCode: 1 }]) {
+    const prior = [...original, repeated, result({ type: "json", value })];
+    assert.equal((await review(prior)).decision, "ask");
+    assert.match(turnActions(prior).shown[0], /\(failed\)$/);
+  }
+  assert.equal((await review([...original, repeated, result({ type: "json", value: { status: "completed" } })])).decision, "allow");
+  assert.equal(prompts.length, 6);
+});
+
 test("a changed middle instruction, history revision or summary invalidates an allow for the same command", async t => {
   const calls = t.mock.method(languageModel, "doGenerate", async () => reply(verdicts({ decision: "allow", reason: "ok" })));
   const history = { revision: 0, requestId: "same", regenerating: false, covered: true, summary: "Earlier project" };
