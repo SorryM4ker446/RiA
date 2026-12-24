@@ -2,7 +2,7 @@ import { test as base, expect, type Page } from "@playwright/test";
 import { mkdtemp, rmdir, unlink, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
-import { controlledChatStream, type StreamWindow } from "../helpers/chat-stream";
+import { controlledChatStream, readChatError, trackChatStreams, type StreamWindow } from "../helpers/chat-stream";
 import { openWorkspace } from "../helpers/workspace-entry";
 import { startStandaloneServer } from "../helpers/standalone-server";
 import { configureOfflineModels, fixtureLibraryItem, modelsRouteFixture } from "../helpers/model-fixture";
@@ -54,11 +54,12 @@ test("context usage shows full project instructions and reports when the model h
     await info.attach("project instructions usage", { body: await page.screenshot(), contentType: "image/png" });
 
     await writeFile(instructions, "0".repeat(120_000));
+    await trackChatStreams(page);
     const refusal = page.waitForResponse(response => response.url() === `${app.origin}/api/chat` && response.request().method() === "POST");
     await send(page, "再次检查本地项目设置");
     const refused = await refusal;
     expect(refused.status()).toBe(413);
-    const { details } = (await refused.json()).error;
+    const { details } = (await readChatError(page)).error;
     expect(details.projectLimit).toBe("budget");
     expect(details.used).toBeGreaterThan(details.limit);
     await expect(page.getByText(/当前模型的上下文放不下完整的 AGENTS\.md.*工作区操作已暂停/).first()).toBeVisible();

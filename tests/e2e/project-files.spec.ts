@@ -4,7 +4,7 @@ import { basename, dirname, join } from "node:path";
 import { tmpdir } from "node:os";
 import { DatabaseSync } from "node:sqlite";
 import { openExecutionDetails } from "../helpers/execution-records";
-import { trackChatStreams, waitForChatStream } from "../helpers/chat-stream";
+import { readChatError, trackChatStreams, waitForChatStream } from "../helpers/chat-stream";
 import { startStandaloneServer } from "../helpers/standalone-server";
 import { openWorkspace } from "../helpers/workspace-entry";
 import { configureOfflineModels } from "../helpers/model-fixture";
@@ -445,7 +445,7 @@ test("approving an outdated preview keeps the user's save and reports where to r
   await card.getByRole("button", { name: "批准", exact: true }).click();
   const refused = await continuation;
   expect(refused.status()).toBe(409);
-  expect(await refused.json()).toMatchObject({ error: { code: "CONFLICT", details: {
+  expect(await readChatError(page)).toMatchObject({ error: { code: "CONFLICT", details: {
     reason: "version-changed", path: "README.md", readTool: "readProjectFile", ranges: [{ startLine: 1, lineCount: 4 }], approvalRetained: true,
   } } });
   await expect(page.getByText(/README\.md：文件自上次读取后已变化.*重读.*1–4.*readProjectFile/)).toBeVisible();
@@ -481,7 +481,7 @@ test("a preview whose target becomes binary can be declined without reloading", 
   await card.getByRole("button", { name: "批准", exact: true }).click();
   const refused = await continuation;
   expect(refused.status()).toBe(409);
-  expect(await refused.json()).toMatchObject({ error: { code: "CONFLICT", details: { reason: "target-changed", path: "README.md", approvalRetained: true } } });
+  expect(await readChatError(page)).toMatchObject({ error: { code: "CONFLICT", details: { reason: "target-changed", path: "README.md", approvalRetained: true } } });
   await expect(page.getByText(/README\.md.*已不是支持的文本格式/)).toBeVisible();
   await expect.poll(async () => (await storedEdits(page, chat.id)).map(tool => tool.state)).toEqual(["approval-requested"]);
   const settings = await page.context().newPage();
