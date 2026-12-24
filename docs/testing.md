@@ -88,9 +88,32 @@ Run shards 1 to 4 for the whole server suite. Browser jobs use two workers, no r
 npm run test:real -- --provider deepseek --model deepseek-flash --max-usd 0.05
 ```
 
-Each scenario starts its own service with a temporary database, the key in that service's environment only, and the model added to its library and chosen for chat (`tests/helpers/real-model.ts`). What a scenario spent is read from the application's usage records, printed and attached to the report; once the run passes `--max-usd` (default $0.05), the remaining scenarios are skipped. Timings are printed, not judged. `real-conversations.spec.ts` switches between four conversations answering at once, then reloads and stops an answer mid-way and asks a follow-up.
+Each scenario starts its own service with a temporary database and the selected chat model (`tests/helpers/real-model.ts`). Use one worker. The runner collects the application's reported usage after each test and keeps the total in the run's temporary directory across worker replacements. Once known charges reach `--max-usd` (default $0.05), it skips the remaining tests. A test can include multiple attempts and exceed this threshold. Calls of unknown cost are counted separately. Use a provider limit for a hard cap. If a worker exits without settling a started test, the next worker stops before making more calls.
+
+`real-conversations.spec.ts` checks message identities and saved replies across four simultaneous conversations, reload, stop and follow-up. `real-steering.spec.ts` holds a local extension's response while the user revises the request. It checks that the same turn uses the revised instruction, calls the extension once and restores the correct answer on reload. In delegation scenarios the evaluator waits for background reports and includes the resulting parent replies before removing the workspace.
 
 `real-eval.spec.ts` (`@eval`) scores observable results against fixed scenarios. Set `RIA_EVAL_REPEATS` (default 3) for repeated scenarios. Longer restart and verification cases run once. The configured Playwright reporter records the selected plan before workers start. Each attempt appends a start and a result to `RIA_EVAL_OUT` (default `.desktop-data/eval/latest.jsonl`). Preserve that reporter when collecting results.
+
+For a repeatable comparison, select `@baseline` in `real-eval.spec.ts`. With `RIA_EVAL_REPEATS=1`, the 12 tests register 15 scored attempts. They cover conversation, code repair and navigation, cited handoffs, corrections, unattended work, restart, repeated compaction, tool discovery and delegation. The background evidence case seeds finished reports in the temporary database. It measures the parent finding a detail in the middle of a report. It excludes generating the reports and running the children. Use the same checkout configuration, model, provider, context settings, inputs and repeat count on both sides. Record the revision and preserve separate result files for each run.
+
+To compare report retrieval, run `tests/e2e/real-eval.spec.ts -g "inside a long background report|long background ledgers|repeated background records" --repeat-each=2` with the same real-model options on each build. The cases cover a single detail, distracting identifiers, chronological order and matching two conditions. Each checks the exact answer, original evidence from the selected report, delivery and absence of new work. Compare total input across all model requests and the largest individual request. Keep failures in the totals and report provider charges separately because prompt caching can vary.
+
+`reportReads` counts successful reads by ID, including searches. `firstEvidenceRead` gives the first read that supplied the required passage, or zero if none did. It does not prove the model checked every candidate. `multipleExcerpts` counts searches with several passages. Nearby hits can share a passage. Inspect empty searches, other reports, repeat queries and continuation counts separately. Search continuation uses `nextSearchOffset` with the same ID and literal. Full JSON pages use a separate `nextOffset`.
+
+Check the provider's remaining quota first. Run the ordinary conversation alone to measure one sample before expanding. The spending threshold is checked between tests and carried across replacement workers in the same run. A single test can exceed the threshold through multiple calls or attempts. Stop on the first failure and check actual provider billing for unknown usage.
+
+```powershell
+$modelId = Read-Host "OpenRouter model ID"
+$env:RIA_EVAL_REPEATS = "1"
+$env:RIA_EVAL_OUT = ".desktop-data/eval/sample.jsonl"
+npm run test:real -- --provider openrouter --model $modelId --max-usd 0.05 --max-failures=1 tests/e2e/real-eval.spec.ts -g "workflow: answer a general knowledge"
+# After checking the sample, select the full comparison.
+$env:RIA_EVAL_OUT = ".desktop-data/eval/baseline.jsonl"
+npm run test:real -- --provider openrouter --model $modelId --max-usd 0.05 --max-failures=1 tests/e2e/real-eval.spec.ts -g "@baseline"
+node scripts/eval-report.mjs $env:RIA_EVAL_OUT
+```
+
+The usage table shows provider input and output totals from linked requests, linked summary calls, folds within turns, discovery calls, reads of earlier evidence, agent checks and failed tools. A fold may use several calls. Independent background summaries may lack a usage link. Tool definition size is an estimate averaged across the last step of each saved reply. It includes extension definitions once and never adds to billed tokens. Missing measurements appear as a dash or a count of available samples.
 
 Run `node scripts/eval-report.mjs <file>` to compare suites. Each table shows the planned count and the actual starts. The pass denominator includes failures, timeouts, interruptions and attempts that never settled. Unstarted cases remain visible separately, including skips and setup failures. Historical one-line results have an unknown planned count. Individual checks count the values actually measured. Small samples show raw elapsed milliseconds. P50 and P95 appear at 20 measured durations. Cost per success divides the cost of all attempts by passes and is omitted if any cost is unknown.
 

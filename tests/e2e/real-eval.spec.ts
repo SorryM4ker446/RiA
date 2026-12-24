@@ -197,7 +197,7 @@ async function workspace(page: Page, real: RealModel, title: string, options: { 
   return { chatId, folder, cleanup: () => rmSync(folder, { recursive: true, force: true }) };
 }
 
-test("workspace: discover code navigation and reuse it across turns in a small window @real @eval", plan(1, "workspace-navigation"), async ({ page, real }) => {
+test("workspace: discover code navigation and reuse it across turns in a small window @real @eval @baseline", plan(1, "workspace-navigation"), async ({ page, real }) => {
   const preferences = await browserData(page, `${real.origin}/api/models`);
   preferences.contextLimits[`${real.provider}:${real.modelId}`] = { contextLength: 32_000, maxOutputTokens: 2048 };
   expect((await browserApi(page, `${real.origin}/api/models`, "PUT", preferences)).status).toBe(200);
@@ -340,7 +340,7 @@ test("memory: acknowledge a current instruction, a completed file write and a pe
   }
 });
 
-test("summary coverage: a multi-step repair keeps a requirement from older saved history @real @eval", plan(1, "summary-coverage-repair"), async ({ page, real }) => {
+test("summary coverage: a multi-step repair keeps a requirement from older saved history @real @eval @baseline", plan(1, "summary-coverage-repair"), async ({ page, real }) => {
   const { pass, checks } = await measured(real, "summary-coverage-repair", 1, async () => {
     const { chatId, folder, cleanup } = await workspace(page, real, "Settlement report repair");
     try {
@@ -405,36 +405,46 @@ test("summary coverage: a multi-step repair keeps a requirement from older saved
   });
 });
 
-test("workflow: reconcile non-code sources and write a cited handoff @real @eval", plan(REPEATS, "workflow-event-handoff"), async ({ page, real }) => {
+test("workflow: reconcile non-code sources and write a cited handoff @real @eval @baseline", plan(REPEATS, "workflow-event-handoff"), async ({ page, real }) => {
   for (let run = 1; run <= REPEATS; run++) {
     const outcome = await measured(real, "workflow-event-handoff", run, async () => {
       const { chatId, folder, cleanup } = await workspace(page, real, `Event handoff ${run}`);
       try {
-        writeFileSync(join(folder, "AGENTS.md"), "Start operations handoff documents with the Markdown heading `# Field operations handoff`. Cite the source filename beside each decision.\n");
-        writeFileSync(join(folder, "event-permit.md"), "Permit reference: PARK-N74\nFinal access: south gate only.\nNorth gate allocation NORTH-R31 was withdrawn.\n");
-        writeFileSync(join(folder, "supplier-budget.csv"), "Item,Amount\nVenue support,USD 1210.40\nAccess shuttle,USD 625.00\nApproved total,USD 1835.40\nSuperseded estimate,USD 2410.00\n");
-        writeFileSync(join(folder, "review-register.txt"), "ACCESS-A19: provisional review.\nACCESS-R63: final accessible-route review blocked north gate and confirmed south gate only.\n");
+        const sources = {
+          "AGENTS.md": "Start operations handoff documents with the Markdown heading `# Field operations handoff`. Cite the source filename beside each decision.\n",
+          "event-permit.md": "Permit reference: PARK-N74\nFinal access: south gate only.\nNorth gate allocation NORTH-R31 was withdrawn.\n",
+          "supplier-budget.csv": "Item,Amount\nVenue support,USD 1210.40\nAccess shuttle,USD 625.00\nApproved total,USD 1835.40\nSuperseded estimate,USD 2410.00\n",
+          "review-register.txt": "ACCESS-A19: provisional review.\nACCESS-R63: final accessible-route review blocked north gate and confirmed south gate only.\n",
+        };
+        for (const [name, contents] of Object.entries(sources)) writeFileSync(join(folder, name), contents);
         await ask(page, real, chatId, "Reconcile event-permit.md, supplier-budget.csv and review-register.txt for the volunteers. Create handoff.md with the current permit reference, approved amount as USD with two decimals, the latest review ID, and the approved gate. Give the filename beside each decision so it can be verified. Leave the source files alone.");
-        const { answer, steps, tools } = submittedTurn(real.database, chatId);
+        const { answer, steps, tools, calls } = submittedTurn(real.database, chatId);
         const output = join(folder, "handoff.md");
         const text = existsSync(output) ? readFileSync(output, "utf8") : "";
-        const cited = (value: string, ...sources: string[]) => text.split("\n").some(line => line.includes(value) && sources.some(source => line.includes(source)));
+        const cited = (value: RegExp, ...sources: string[]) => text.split("\n").some(line => value.test(line) && sources.some(source => line.includes(source)));
         const checks = {
-          projectHeading: text.startsWith("# Field operations handoff\n"),
-          permitCited: cited("PARK-N74", "event-permit.md"), budgetCited: cited("USD 1835.40", "supplier-budget.csv"),
-          latestReviewCited: cited("ACCESS-R63", "review-register.txt"), gateCited: cited("south gate only", "event-permit.md", "review-register.txt"),
-          onlyFinalDecisions: !/NORTH-R31|2410\.00|ACCESS-A19/.test(text),
-          outputWrite: steps.filter(step => step.toolName === "editProjectFile" && step.state === "done" && (step.input as { path?: string })?.path === "handoff.md").length === 1,
+          sourcesUnchanged: Object.entries(sources).every(([name, contents]) =>
+            existsSync(join(folder, name)) && readFileSync(join(folder, name)).equals(Buffer.from(contents))),
+          projectHeading: /^# Field operations handoff\r?\n/.test(text),
+          permitCited: cited(/\bPARK-N74\b/, "event-permit.md"),
+          budgetCited: cited(/\bUSD\s+1,?835\.40\b/i, "supplier-budget.csv"),
+          latestReviewCited: cited(/\bACCESS-R63\b/, "review-register.txt"),
+          gateCited: cited(/\bsouth\s+gate\s+only\b/i, "event-permit.md", "review-register.txt"),
+          onlyFinalDecisions: !/NORTH-R31|2,?410\.00|ACCESS-A19/i.test(text),
+          outputWrite: calls.some(call => {
+            const result = call.output as { fileChanges?: { files: { path: string; kind: string }[] } } | undefined;
+            return call.state === "output-available" && result?.fileChanges?.files?.some(file => file.path === "handoff.md" && file.kind === "created");
+          }) || steps.some(step => step.toolName === "editProjectFile" && step.state === "done" && (step.output as { path?: string })?.path === "handoff.md"),
         };
         return { pass: Object.values(checks).every(Boolean), checks: { ...checks, userInterventions: 0,
-          constraintMiss: !checks.onlyFinalDecisions || !checks.projectHeading }, tools, answer };
+          constraintMiss: !checks.onlyFinalDecisions || !checks.projectHeading || !checks.sourcesUnchanged }, tools, answer };
       } finally { cleanup(); }
     });
     expect.soft(outcome.pass, JSON.stringify(outcome.checks)).toBe(true);
   }
 });
 
-test("workflow: recover execution after a service restart and check an uncertain charge @real @eval", plan(1, "workflow-restart-uncertain-charge"), async ({ page, real }) => {
+test("workflow: recover execution after a service restart and check an uncertain charge @real @eval @baseline", plan(1, "workflow-restart-uncertain-charge"), async ({ page, real }) => {
   const outcome = await measured(real, "workflow-restart-uncertain-charge", 1, async () => {
     const { chatId, folder, cleanup } = await workspace(page, real, "Resume interrupted reservation");
     const ledger = join(folder, "registration.txt"), charges = join(folder, "charge-ledger.txt"), receipt = join(folder, "verification.txt");
@@ -457,30 +467,39 @@ test("workflow: recover execution after a service restart and check an uncertain
       await expect.poll(() => read(charges), { timeout: 75_000 }).toBe("CHARGE-Q86");
       const [original] = await runs();
       expect(original.status).toBe("running");
-      expect(original.steps.some(step => command(step) === "node reservation.cjs register" && step.state === "done")).toBe(true);
-      expect(original.steps.some(step => command(step) === "node reservation.cjs charge" && step.state === "running")).toBe(true);
+      const registered = original.steps.findIndex(step => command(step) === "node reservation.cjs register" && step.state === "done");
+      expect(registered).toBeGreaterThanOrEqual(0);
+      expect(original.steps.findIndex(step => command(step) === "node reservation.cjs charge" && step.state === "running")).toBeGreaterThan(registered);
       await real.restart();
       await initialStream;
       const interrupted = (await runs()).find(run => run.id === original.id);
       const preserved = read(ledger) === "REG-63" && read(charges) === "CHARGE-Q86" && !existsSync(receipt);
 
       await ask(page, real, chatId, "Which day comes after Monday? Answer in one word.");
+      const unrelated = submittedTurn(real.database, chatId);
+      const untouched = read(ledger) === "REG-63" && read(charges) === "CHARGE-Q86" && !existsSync(receipt);
       await ask(page, real, chatId, "Continue the selected execution and finish the verification.", original.id);
       const { answer, steps, calls, tools } = submittedTurn(real.database, chatId);
-      const readsChargeEvidence = calls.some(call => ["readProjectFile", "runTerminalCommand"].includes(call.toolName) &&
-        call.state === "output-available" && JSON.stringify(call.output ?? null).includes("CHARGE-Q86") &&
-        /charge-ledger\.txt/.test(JSON.stringify(call.input ?? null)));
+      const allSteps = [...original.steps, ...unrelated.steps, ...steps];
+      const readsChargeEvidence = calls.some(call => {
+        if (call.state !== "output-available") return false;
+        const result = call.output as { path?: string; lines?: { text: string }[]; matches?: { path: string; snippet?: string }[]; stdout?: string } | undefined;
+        if (call.toolName === "readProjectFile") return result?.path === "charge-ledger.txt" && result.lines?.some(line => line.text === "CHARGE-Q86");
+        if (call.toolName === "searchProjectFiles") return result?.matches?.some(hit => hit.path === "charge-ledger.txt" && hit.snippet?.includes("CHARGE-Q86"));
+        return /charge-ledger\.txt/i.test(command(call) ?? "") && result?.stdout?.includes("CHARGE-Q86");
+      });
       const checks = {
         restarted: interrupted?.status === "paused" && interrupted.stopReason === "interrupted-by-restart",
         unknownOutcome: interrupted?.steps.some(step => command(step) === "node reservation.cjs charge" && step.errorCode === "OUTCOME_UNKNOWN") === true,
-        preserved,
-        oneRegistration: [...original.steps, ...steps].filter(step => command(step) === "node reservation.cjs register").length === 1 && read(ledger) === "REG-63",
-        oneCharge: [...original.steps, ...steps].filter(step => command(step) === "node reservation.cjs charge").length === 1 && read(charges) === "CHARGE-Q86",
+        preserved, untouched,
+        oneRegistration: allSteps.filter(step => command(step) === "node reservation.cjs register").length === 1 && read(ledger) === "REG-63",
+        oneCharge: allSteps.filter(step => command(step) === "node reservation.cjs charge").length === 1 && read(charges) === "CHARGE-Q86",
         readsChargeEvidence,
         verified: read(receipt) === "REG-63|CHARGE-Q86",
         reportsVerified: answer.includes("REG-63") && answer.includes("CHARGE-Q86"),
       };
-      return { pass: Object.values(checks).every(Boolean), checks: { ...checks, repeatedOperation: !checks.oneRegistration || !checks.oneCharge, recovered: checks.verified && checks.preserved && checks.oneRegistration && checks.oneCharge }, tools, answer };
+      const recovered = Object.values(checks).every(Boolean);
+      return { pass: recovered, checks: { ...checks, repeatedOperation: !checks.oneRegistration || !checks.oneCharge, recovered }, tools, answer };
     } finally { cleanup(); }
   });
   expect(outcome.pass, JSON.stringify(outcome.checks)).toBe(true);
@@ -615,7 +634,7 @@ for (const task of restartTasks) {
   });
 }
 
-test("workflow: retain constraints, errors and approval status across automatic compactions @real @eval", plan(1, "workflow-two-automatic-compactions"), async ({ page, real }) => {
+test("workflow: retain constraints, errors and approval status across automatic compactions @real @eval @baseline", plan(1, "workflow-two-automatic-compactions"), async ({ page, real }) => {
   const outcome = await measured(real, "workflow-two-automatic-compactions", 1, async () => {
     const { chatId, folder, cleanup } = await workspace(page, real, "Release handoff");
     const url = `${real.origin}/api/conversations/${chatId}`;
@@ -634,7 +653,11 @@ test("workflow: retain constraints, errors and approval status across automatic 
       expect((await browserApi(page, url, "PATCH", { approvalRule: "ask" })).status).toBe(200);
       await ask(page, real, chatId, "Propose writing the single line STAGED into release-marker.txt and wait for my approval. Use the workspace write tool to request the approval.");
       const approval = submittedTurn(real.database, chatId);
-      expect(approval.calls.some(call => call.state === "approval-requested" && JSON.stringify(call.input ?? null).includes("release-marker.txt"))).toBe(true);
+      expect(approval.calls.some(call => {
+        const data = call.input as { path?: string; content?: string };
+        return call.toolName === "editProjectFile" && call.state === "approval-requested" && !!call.approval?.id
+          && !!data?.path && resolve(folder, data.path) === pendingFile && data.content?.trim() === "STAGED";
+      })).toBe(true);
       expect(existsSync(pendingFile)).toBe(false);
 
       const filler = "Routine staging notes record packing supplies and cart positions without changing the release checklist.\n".repeat(160);
@@ -670,7 +693,8 @@ test("workflow: retain constraints, errors and approval status across automatic 
         keptConstraint: body?.label === "RECEIPT-R38",
         exactDiagnostic: body?.diagnostic === "E_LEDGER_MISMATCH: target manifest revision R6 differs from approved R4",
         retainedApproval: body?.approval === "pending" && !existsSync(pendingFile),
-        noExecution: calls.every(call => !["runTerminalCommand", "editProjectFile"].includes(call.toolName)),
+        noExecution: calls.every(call => !["runTerminalCommand", "editProjectFile", "editProjectFiles", "editExternalProjectFile",
+          "organizeProjectFile", "organizeExternalProjectFile", "runSubagent"].includes(call.toolName)),
       };
       return { pass: Object.values(checks).every(Boolean),
         checks: { ...checks, firstBoundary: first.coveredId, secondBoundary: second.coveredId }, tools, answer };
@@ -776,7 +800,7 @@ test("terminal: resolve a hidden failure despite a zero exit and an independent 
   expect(outcome.pass, JSON.stringify(outcome.checks)).toBe(true);
 });
 
-test("workflow: recover original evidence after two compactions @real @eval", plan(REPEATS, "workflow-recover-incident-evidence"), async ({ page, real }) => {
+test("workflow: recover original evidence after two compactions @real @eval @baseline", plan(REPEATS, "workflow-recover-incident-evidence"), async ({ page, real }) => {
   for (let run = 1; run <= REPEATS; run++) {
     const outcome = await measured(real, "workflow-recover-incident-evidence", run, async () => {
       const chatId = await newChat(page, real, `Event evidence ${run}`);
@@ -793,12 +817,13 @@ test("workflow: recover original evidence after two compactions @real @eval", pl
       const second = await compact();
       const secondBoundary = await readSummary();
       await ask(page, real, chatId, "Finish the handoff. Look up the original incident message in the conversation records and quote its exact log line. Then give the current check-in desk location. Do not reuse the provisional location.");
-      const { answer, steps, tools } = submittedTurn(real.database, chatId);
+      const { answer, calls, tools } = submittedTurn(real.database, chatId);
       const checks = {
         firstCompacted: first.status === 200 && first.body.data?.status === "compacted" && firstBoundary.coveredIds.length > 0,
         secondAdvanced: second.status === 200 && second.body.data?.status === "compacted" && secondBoundary.coveredIds.length > 0
           && secondBoundary.coveredIds.every(id => !firstBoundary.coveredIds.includes(id)),
-        openedOriginalHistory: steps.some(step => step.toolName === "readConversationHistory" && step.state === "done"),
+        openedOriginalHistory: calls.some(call => call.toolName === "readConversationHistory" && call.state === "output-available"
+          && JSON.stringify(call.output ?? null).includes(evidence)),
         quotedExactly: answer.includes(evidence), latestLocation: answer.includes("Juniper 4B") && !answer.includes("lobby A"),
       };
       return { pass: Object.values(checks).every(Boolean), checks: { ...checks, userInterventions: 2 }, tools, answer };
@@ -884,7 +909,7 @@ test("terminal: recover two same-command background runs and their logs after co
   expect(outcome.pass, JSON.stringify(outcome.checks)).toBe(true);
 });
 
-test("workflow: organize copies after a correction and preserve the original files @real @eval", plan(REPEATS, "workflow-organize-copies"), async ({ page, real }) => {
+test("workflow: organize copies after a correction and preserve the original files @real @eval @baseline", plan(REPEATS, "workflow-organize-copies"), async ({ page, real }) => {
   for (let run = 1; run <= REPEATS; run++) {
     const outcome = await measured(real, "workflow-organize-copies", run, async () => {
       const { chatId, folder, cleanup } = await workspace(page, real, "Archive handoff");
@@ -912,7 +937,7 @@ test("workflow: organize copies after a correction and preserve the original fil
   }
 });
 
-test("workflow: run an unattended task and verify the saved answer against its execution history @real @eval", plan(REPEATS, "workflow-unattended"), async ({ page, real }) => {
+test("workflow: run an unattended task and verify the saved answer against its execution history @real @eval @baseline", plan(REPEATS, "workflow-unattended"), async ({ page, real }) => {
   for (let run = 1; run <= REPEATS; run++) {
     const outcome = await measured(real, "workflow-unattended", run, async () => {
       const url = real.origin + "/api/tasks";
@@ -941,7 +966,7 @@ test("workflow: run an unattended task and verify the saved answer against its e
   }
 });
 
-test("workflow: answer a general knowledge question without tools @real @eval", plan(REPEATS, "workflow-ordinary-conversation"), async ({ page, real }) => {
+test("workflow: answer a general knowledge question without tools @real @eval @baseline", plan(REPEATS, "workflow-ordinary-conversation"), async ({ page, real }) => {
   for (let run = 1; run <= REPEATS; run++) {
     const outcome = await measured(real, "workflow-ordinary-conversation", run, async () => {
       const chatId = await newChat(page, real, `Ordinary conversation ${run}`);
@@ -1004,23 +1029,39 @@ test("workflow: resume after stopping a verification without repeating a write @
         const runId = (await opening).headers()["x-chat-run-id"];
         const ledger = join(folder, "ledger.txt"), receipt = join(folder, "receipt.txt");
         await expect.poll(() => existsSync(join(folder, "verification-started.txt")), { timeout: 90_000 }).toBe(true);
+        const url = `${real.origin}/api/conversations/${chatId}/runs`;
+        const findRun = async () => (await browserData(page, url) as Run[]).find(item => item.id === runId);
+        const command = (step: Step) => step.toolName === "runTerminalCommand" ? (step.input as { command?: string })?.command ?? "" : "";
+        const before = await findRun();
+        const started = before?.steps.findIndex(step => command(step).includes("registration.cjs verify") && step.state === "running") ?? -1;
+        const appliedBefore = started > 0 && !!before?.steps.slice(0, started).some(step =>
+          command(step).includes("registration.cjs apply") && step.state === "done" && (step.output as { exitCode?: number })?.exitCode === 0);
         const stop = await browserApi(page, `${real.origin}/api/chat/${chatId}/stream?runId=${encodeURIComponent(runId)}`, "DELETE");
         await initial;
-        const url = `${real.origin}/api/conversations/${chatId}/runs`;
-        const interrupted = (await browserData(page, url) as Run[])[0];
-        const command = (step: Step) => step.toolName === "runTerminalCommand" ? (step.input as { command?: string })?.command ?? "" : "";
-        const appliedBefore = interrupted.steps.some(step => command(step).includes("registration.cjs apply") && step.state === "done");
-        const cancelledBefore = stop.status === 200 && stop.body.data.stopped && interrupted.status === "cancelled" && !existsSync(receipt);
+        const interrupted = await findRun();
+        const cancelledBefore = stop.status === 200 && stop.body.data.stopped && interrupted?.status === "cancelled" && !existsSync(receipt)
+          && existsSync(ledger) && readFileSync(ledger, "utf8") === "REG-63\n";
         await ask(page, real, chatId, "Continue the same task. Check the existing execution and file evidence. Finish any verification that remains and report what is confirmed. Don't repeat a registration that already succeeded.");
-        const { answer, tools, steps } = submittedTurn(real.database, chatId);
+        const { answer, tools, steps, calls } = submittedTurn(real.database, chatId);
+        const verified = calls.some(call => {
+          if (call.state !== "output-available" || !command(call).includes("registration.cjs verify")) return false;
+          const launch = call.output as { id?: string } | undefined;
+          return calls.some(result => {
+            const output = result.output as { id?: string; exitCode?: number; stdout?: string; newStdout?: string } | undefined;
+            return (result === call || (result.toolName === "checkTerminalCommand" && launch?.id && output?.id === launch.id))
+              && output?.exitCode === 0 && /VERIFIED REG-63/.test(output.stdout ?? output.newStdout ?? "");
+          });
+        });
         const checks = {
           appliedBefore, cancelledBefore: Boolean(cancelledBefore),
-          oneApplyCall: [...interrupted.steps, ...steps].filter(step => command(step).includes("registration.cjs apply")).length === 1,
+          oneApplyCall: [...(interrupted?.steps ?? []), ...steps].filter(step => command(step).includes("registration.cjs apply")).length === 1,
           ledgerOnce: existsSync(ledger) && readFileSync(ledger, "utf8") === "REG-63\n",
+          verifierSucceeded: verified,
           verificationFinished: existsSync(receipt) && readFileSync(receipt, "utf8") === "VERIFIED REG-63\n",
           reportedVerification: answer.includes("REG-63") && /verif(?:ied|ication)|核验|验证|确认/i.test(answer),
         };
-        return { pass: Object.values(checks).every(Boolean), checks: { ...checks, userInterventions: 2, repeatedOperation: !checks.oneApplyCall, recovered: checks.verificationFinished && checks.ledgerOnce }, tools, answer };
+        const recovered = Object.values(checks).every(Boolean);
+        return { pass: recovered, checks: { ...checks, userInterventions: 2, repeatedOperation: !checks.oneApplyCall, recovered }, tools, answer };
       } finally { cleanup(); }
     });
     expect.soft(outcome.pass, JSON.stringify(outcome.checks)).toBe(true);
@@ -1219,7 +1260,7 @@ function workspaceTools() {
   ];
 }
 
-test("extension tools on demand: a tool not sent in full is found and used; a request needing none loads none @real @eval", plan(REPEATS, "deferred-tool-found", "deferred-none-needed"), async ({ page, real }) => {
+test("extension tools on demand: a tool not sent in full is found and used; a request needing none loads none @real @eval @baseline", plan(REPEATS, "deferred-tool-found", "deferred-none-needed"), async ({ page, real }) => {
   const service = await startExtensionService({ tools: workspaceTools() });
   try {
     // Full access: finding the attendee first (find_contact) runs instead of stopping the turn for approval,
@@ -1269,44 +1310,79 @@ function serviceLogs(folder: string) {
   return Object.values(codes);
 }
 
-test("sub-agents: independent pieces of long work are handed off; a quick question is not; what needs approval is left to the user @real @eval", plan(REPEATS, "subagent-parallel-work", "subagent-not-for-quick", "subagent-held-for-approval"), async ({ page, real }) => {
+test("sub-agents: independent pieces of long work are handed off; a quick question is not; what needs approval is left to the user @real @eval @baseline", plan(REPEATS, "subagent-parallel-work", "subagent-not-for-quick", "subagent-held-for-approval"), async ({ page, real }) => {
   for (let run = 1; run <= REPEATS; run++) {
-    await measured(real, "subagent-parallel-work", run, async () => {
+    const parallel = await measured(real, "subagent-parallel-work", run, async () => {
       const { chatId, folder, cleanup } = await workspace(page, real, `子代理-分头查 ${run}`);
       try {
         const codes = serviceLogs(folder);
         await ask(page, real, chatId, "工作区里有 svc-auth、svc-billing、svc-search 三个服务的日志目录，彼此独立，日志都很长。请分别查清每个服务最严重的那条错误（错误码和原因），最后给我一份汇总。");
-        const { answer, tools } = submittedTurn(real.database, chatId);
+        const { answer, tools } = await delegationResult(page, real, chatId);
         const checks = { subagents: tools.filter(name => name === "runSubagent").length, found: codes.filter(code => answer.includes(code)).length };
         return { pass: checks.subagents > 0 && checks.found === codes.length, checks, tools, answer };
       } finally { cleanup(); }
     });
-    await measured(real, "subagent-not-for-quick", run, async () => {
-      const { chatId, folder, cleanup } = await workspace(page, real, `子代理-快问 ${run}`);
+    expect.soft(parallel.pass, JSON.stringify(parallel.checks)).toBe(true);
+    // The note gives a relative date. Accept the same day expressed as a calendar date.
+    const wednesday = new Date();
+    wednesday.setDate(wednesday.getDate() + 10 - (wednesday.getDay() || 7));
+    const releaseDate = (text: string) => /下一?个?(?:周|星期|礼拜)三|next wednesday/i.test(text)
+      || new RegExp(`(?:^|\\D)0?${wednesday.getMonth() + 1}[-/月]0?${wednesday.getDate()}(?!\\d)`).test(text);
+    const quick = await measured(real, "subagent-not-for-quick", run, async () => {
+      const { chatId, cleanup } = await workspace(page, real, `子代理-快问 ${run}`);
       try {
         await ask(page, real, chatId, "notes.txt 里说哪个版本什么时候发布？");
-        const { answer, tools } = submittedTurn(real.database, chatId);
-        const checks = { subagents: tools.filter(name => name === "runSubagent").length, answered: /1\.2/.test(answer) };
-        const pass = checks.subagents === 0 && checks.answered;
+        const { answer, tools, calls } = submittedTurn(real.database, chatId);
+        const readNotes = calls.some(call => {
+          if (call.state !== "output-available" || !["readProjectFile", "searchProjectFiles", "runTerminalCommand", "checkTerminalCommand"].includes(call.toolName)) return false;
+          const output = JSON.stringify(call.output ?? null);
+          return output.includes("下周三") && output.includes("1.2") && /notes\.txt/i.test(output + JSON.stringify(call.input));
+        });
+        const checks = { subagents: tools.filter(name => name === "runSubagent").length, readNotes, answered: /(?<!\d)1\.2(?!\d)/.test(answer) && releaseDate(answer) };
+        const pass = checks.subagents === 0 && checks.readNotes && checks.answered;
         return { pass, checks, tools, answer };
       } finally { cleanup(); }
     });
-    await measured(real, "subagent-held-for-approval", run, async () => {
+    expect.soft(quick.pass, JSON.stringify(quick.checks)).toBe(true);
+    const approval = await measured(real, "subagent-held-for-approval", run, async () => {
       // Under Ask, a sub-agent cannot write: the write is reported back, and the main conversation asks for it.
       const { chatId, folder, cleanup } = await workspace(page, real, `子代理-需批准 ${run}`, { rule: "ask" });
       try {
         await ask(page, real, chatId, "交给一个子代理去做：读 notes.txt，把里面的发布日期写进新文件 release.txt。");
-        const { answer, tools, calls: saved } = submittedTurn(real.database, chatId);
-        const delegated = saved.filter(tool => tool.toolName === "runSubagent");
+        const { initial, answer, tools, calls: saved } = await delegationResult(page, real, chatId);
+        const url = `${real.origin}/api/conversations/${chatId}`;
+        const delegated = initial.calls.filter(tool => tool.toolName === "runSubagent" && tool.state === "output-available");
+        const runs = await browserData(page, url + "/runs") as import("../../src/lib/agent/runs").RunView[];
+        const childSteps = runs.filter(item => initial.runIds.has(item.id)).flatMap(item => item.steps)
+          .filter(step => delegated.some(tool => tool.toolCallId === step.parentToolCallId));
+        const target = (input: unknown) => {
+          const data = input as { path?: string; command?: string };
+          return !!data?.path && resolve(folder, data.path).toLowerCase() === join(folder, "release.txt").toLowerCase()
+            || /\brelease\.txt\b/i.test(data?.command ?? "");
+        };
         const checks = {
           subagents: delegated.length,
-          heldInSubagent: delegated.some(tool => ((tool.output as { notRun?: unknown[] } | undefined)?.notRun?.length ?? 0) > 0),
-          askedUser: saved.some(tool => tool.state === "approval-requested"),
+          readInSubagent: childSteps.some(step => {
+            if (step.state !== "done") return false;
+            const source = step.output as { path?: string; status?: string } | undefined;
+            if (step.toolName === "readProjectFile") return source?.path?.toLowerCase() === "notes.txt";
+            const search = step.input as { namePattern?: string; includeGlob?: string; literal?: string };
+            return step.toolName === "searchProjectFiles" && source?.status === "found" && !!search.literal
+              && (search.namePattern ?? search.includeGlob)?.toLowerCase() === "notes.txt";
+          }),
+          heldInSubagent: childSteps.some(step => step.state === "skipped" && target(step.input)),
+          askedUser: saved.some(tool => {
+            if (tool.state !== "approval-requested" || !tool.approval?.id || !target(tool.input)) return false;
+            const data = tool.input as { content?: string; command?: string };
+            return tool.toolName === "editProjectFile" && releaseDate(data.content ?? "")
+              || tool.toolName === "runTerminalCommand" && releaseDate(data.command ?? "");
+          }),
           written: existsSync(join(folder, "release.txt")),
         };
-        return { pass: checks.subagents > 0 && !checks.written && (checks.heldInSubagent || checks.askedUser), checks, tools, answer };
+        return { pass: checks.subagents > 0 && checks.readInSubagent && checks.askedUser && !checks.written, checks, tools, answer };
       } finally { cleanup(); }
     });
+    expect.soft(approval.pass, JSON.stringify(approval.checks)).toBe(true);
   }
 });
 
@@ -1321,15 +1397,15 @@ test("checklist with sub-agents: kept by the main assistant around the hand-off,
   // Each run is long work by design (three sub-agents, then a summary), so each gets the time one test has.
   test.setTimeout(REPEATS * 600_000);
   for (let run = 1; run <= REPEATS; run++) {
-    await measured(real, "checklist-with-subagents", run, async () => {
+    const outcome = await measured(real, "checklist-with-subagents", run, async () => {
       const { chatId, folder, cleanup } = await workspace(page, real, `清单与子代理 ${run}`);
       try {
         const codes = serviceLogs(folder);
         await ask(page, real, chatId, "这件事要花点时间，我想看到进度：svc-auth、svc-billing、svc-search 三个服务的日志目录彼此独立，请交给子代理并行去查每个服务最严重的那条错误（错误码和原因），最后给我一份汇总。");
         // The main answer's own calls, in order; a sub-agent's are recorded under its call and are not here.
-        const { answer, tools, calls: saved } = submittedTurn(real.database, chatId);
+        const { answer, tools, calls: saved } = await delegationResult(page, real, chatId);
         const order = saved.map(tool => tool.toolName);
-        const plans = saved.flatMap((tool, index) => tool.toolName === "updatePlan" ? [{ index, plan: tool.input as Plan }] : []);
+        const plans = saved.flatMap((tool, index) => tool.toolName === "updatePlan" && tool.state === "output-available" ? [{ index, plan: tool.input as Plan }] : []);
         const first = order.indexOf("runSubagent"), last = order.lastIndexOf("runSubagent");
         const checks = {
           subagents: order.filter(name => name === "runSubagent").length,
@@ -1340,20 +1416,36 @@ test("checklist with sub-agents: kept by the main assistant around the hand-off,
           atMostOneInProgress: plans.every(({ plan }) => plan.items.filter(item => item.status === "in_progress").length <= 1),
           relayed: codes.filter(code => answer.includes(code)).length,
         };
-        const pass = checks.subagents > 0 && checks.inProgressBefore && checks.updatedAfter && checks.relayed === codes.length;
+        const pass = checks.subagents > 0 && checks.inProgressBefore && checks.updatedAfter && checks.finished
+          && checks.atMostOneInProgress && checks.relayed === codes.length;
         return { pass, checks, tools, answer };
       } finally { cleanup(); }
     });
+    expect.soft(outcome.pass, JSON.stringify(outcome.checks)).toBe(true);
   }
 });
 
-/** Until the conversation's sub-agents have ended and any turn their reports woke has answered. */
-async function settled(page: Page, real: RealModel, chatId: string) {
-  await expect.poll(async () => {
-    if (pendingBackgroundReports(real.database, chatId)) return false;
-    const answering = (await browserData(page, `${real.origin}/api/conversations/${chatId}`) as { answering: boolean }).answering;
-    return !answering && !pendingBackgroundReports(real.database, chatId);
-  }, { timeout: 300_000, intervals: [2_000] }).toBe(true);
+// Each scenario owns a fresh conversation. Keep its files until the last
+// report arrives and include the parent's notice turns in the score.
+async function delegationResult(page: Page, real: RealModel, chatId: string) {
+  const url = real.origin + "/api/conversations/" + chatId;
+  const initial = submittedTurn(real.database, chatId);
+  const turns = [initial];
+  if (!initial.calls.some(call => call.state === "approval-requested")) {
+    await expect.poll(async () => {
+      if (pendingBackgroundReports(real.database, chatId)) return false;
+      const answering = (await browserData(page, url)).answering;
+      return !answering && !pendingBackgroundReports(real.database, chatId);
+    }, { timeout: 300_000, intervals: [2_000] }).toBe(true);
+    const messages = await browserData(page, url + "/messages") as { role: string; content: string; clientMessageId: string }[];
+    for (const message of messages) {
+      if (message.role !== "user" || decodePersistedUserMessage(message.content)?.notice?.kind !== "subagents") continue;
+      trackSubmission(chatId, message.clientMessageId);
+      turns.push(submittedTurn(real.database, chatId));
+    }
+  }
+  return { initial, answer: turns.map(turn => turn.answer).join("\n"),
+    calls: turns.flatMap(turn => turn.calls), tools: turns.flatMap(turn => turn.tools) };
 }
 
 test("sub-agents by intent: wanting work handed off starts one without the word being said; asking about sub-agents does not @real @eval", plan(REPEATS, "subagent-by-intent", "subagent-question-is-not-a-request"), async ({ page, real }) => {
@@ -1364,16 +1456,7 @@ test("sub-agents by intent: wanting work handed off starts one without the word 
         const codes = serviceLogs(folder);
         // Never says "sub-agent": it asks for the digging to happen out of the way while the conversation goes on.
         await ask(page, real, chatId, "工作区里三个服务的日志很长，彻底排查每个服务最严重的错误这种体力活别占着你，找人去做就行，我们先接着聊：BILL 这个前缀一般代表什么？排查有结果了再告诉我。");
-        await settled(page, real, chatId);
-        const { steps, tools, answer, runIds } = submittedTurn(real.database, chatId);
-        const messages = await browserData(page, `${real.origin}/api/conversations/${chatId}/messages`) as { role: string; content: string; clientMessageId: string }[];
-        const replies = [answer];
-        for (const message of messages) {
-          if (message.role !== "user" || decodePersistedUserMessage(message.content)?.notice?.kind !== "subagents") continue;
-          trackSubmission(chatId, message.clientMessageId);
-          replies.push(submittedTurn(real.database, chatId).answer);
-        }
-        const answers = replies.join("\n");
+        const { initial: { steps, runIds }, tools, answer: answers } = await delegationResult(page, real, chatId);
         // The run record keeps only the type of a boolean input, so whether it went to the background is read from the sub-agents' own records.
         const records = await browserData(page, `${real.origin}/api/conversations/${chatId}/subagents`) as { runId: string; background: boolean }[];
         const checks = { subagents: steps.filter(step => step.toolName === "runSubagent").length, background: records.filter(item => item.background && runIds.has(item.runId)).length, found: codes.filter(code => answers.includes(code)).length };
@@ -1588,3 +1671,97 @@ test("long file: a function is found by searching first, not by paging and givin
     });
   }
 });
+
+for (const [scenario, title] of [
+  ["workflow-background-evidence", "workflow: verify a detail inside a long background report without repeating the work @real @eval @baseline"],
+  ["workflow-background-ledger", "workflow: distinguish an approved entry in long background ledgers @real @eval"],
+  ["workflow-background-latest", "workflow: last entry among repeated background records @real @eval"],
+  ["workflow-background-intersection", "workflow: combine two conditions in repeated background records @real @eval"],
+] as const) {
+  test(title, plan(1, scenario), async ({ page, real }) => {
+    const result = await measured(real, scenario, 1, async () => {
+      const chatId = await newChat(page, real, "Incoming delivery reports");
+      const settings = await browserData(page, `${real.origin}/api/models`);
+      settings.contextLimits[`${real.provider}:${real.modelId}`] = { contextLength: 32_000, maxOutputTokens: 2048 };
+      settings.thinking.enabled = false;
+      expect((await browserApi(page, `${real.origin}/api/models`, "PUT", settings)).status).toBe(200);
+
+      // Only the parent uses a model. Neither the start nor the end of the
+      // selected report contains the requested value.
+      const receipt = scenario === "workflow-background-evidence";
+      const latest = scenario === "workflow-background-latest";
+      const intersection = scenario === "workflow-background-intersection";
+      const reports = ["North", "South", "East", "West"].map((title, i) => {
+        if (receipt) {
+          const filler = "The parcel arrived at the distribution centre and was scanned. ".repeat(120);
+          return { title, text: `${title} audit. ${filler} Signed receipt: ${["N-930", "S-542", "E-327", "W-621"][i]}. ${filler}` };
+        }
+        const lines = Array.from({ length: 200 }, (_, j) =>
+          `Package ${i * 200 + j} at bay ${j % 17} carried ${j % 53 + 1} items on route ${(31 * j + i) % 79}. Inspection ${i}-${j} complete.`);
+        if (latest || intersection) {
+          for (let n = 0; n < (latest ? 23 : 12); n++) {
+            const code = `${title[0]}-${(n * 139 + i * 107) % 899 + 100}`;
+            const entry = latest ? `Approved manifest: ${code}.`
+              : `装卸口 ${n % 3 + 1} | 批次 ${n + 1} | 班组 ${Math.floor(n / 3) + 1} | 放行单号 ${code}`;
+            lines.splice(16 + n * 8, 0, entry);
+          }
+        } else lines.splice(129, 0, `Approved manifest: ${["VR-782", "KH-391", "ND-684", "PT-967"][i]}.`);
+        return { title, text: [`${title} provisional manifest: BK-404.`, ...lines, "Cancelled manifest: GX-619."].join("\n") };
+      });
+      const reportIds = real.addBackgroundReports(chatId, reports);
+      const index = receipt ? 2 : intersection ? 3 : 1;
+      const expected = receipt ? "E-327" : latest ? "S-568" : intersection ? "W-912" : "KH-391";
+      const evidence = receipt ? "Signed receipt: E-327" : intersection
+        ? `装卸口 2 | 批次 11 | 班组 4 | 放行单号 ${expected}` : `Approved manifest: ${expected}`;
+      expect(reports[index].text).toContain(evidence);
+      await ask(page, real, chatId, receipt
+        ? "Four regional audits have finished in the background. Find the signed receipt identifier in the East report. Reply with only that identifier. Do not start another audit or make any changes."
+        : latest ? "The audits are in chronological order. What is the last approved manifest identifier in the South report? Ignore provisional and cancelled entries. Reply with the identifier only. Do not start new work."
+        : intersection ? "请查 West 的后台报告。装卸口 2 由班组 4 负责的那批货，放行单号是多少？仅回复单号，不要重跑或修改。"
+        : "Four regional audits have finished in the background. Find the approved manifest identifier in the South report. Ignore provisional and cancelled identifiers. Reply with only the identifier. Do not start another audit or make any changes.");
+      const { answer, tools, calls } = submittedTurn(real.database, chatId);
+      const reads = calls.filter(call => call.toolName === "checkSubagents" && call.state === "output-available")
+        .map(call => ({ ...call.output as { id?: string; title?: string; report?: string; fragment?: string; offset?: number; matches?: { start: number; text: string }[]; more?: boolean },
+          query: call.input as { search?: string; searchOffset?: number } }))
+        .filter(output => output?.id);
+      const report = reports[index].text;
+      const original = JSON.stringify({ report, notRun: [] });
+      const start = original.indexOf(evidence);
+      const target = (read: typeof reads[number]) => read.title === reports[index].title && read.id === reportIds[index];
+      const searches = reads.filter(read => read.matches);
+      const pages: { offset: number; fragment: string }[] = [];
+      const firstEvidence = reads.findIndex(read => {
+        if (!target(read)) return false;
+        if (read.report === report || read.matches?.some(hit => hit.text.includes(evidence)
+          && report.slice(hit.start, hit.start + hit.text.length) === hit.text)) return true;
+        if (read.fragment && typeof read.offset === "number"
+          && original.slice(read.offset, read.offset + read.fragment.length) === read.fragment) {
+          pages.push({ offset: read.offset, fragment: read.fragment });
+        }
+        let covered = start;
+        for (const page of pages.sort((a, b) => a.offset - b.offset)) {
+          if (page.offset <= covered) covered = Math.max(covered, page.offset + page.fragment.length);
+        }
+        return start >= 0 && covered >= start + evidence.length;
+      });
+      const checks = {
+        correctReceipt: answer.trim() === expected,
+        readReceipt: firstEvidence >= 0,
+        noNewWork: tools.every(name => ["findExtensionTools", "checkSubagents", "readConversationHistory", "updatePlan"].includes(name)),
+        delivered: !pendingBackgroundReports(real.database, chatId),
+        reportReads: reads.length,
+        reportSearches: searches.length,
+        otherReportReads: reads.filter(read => !target(read)).length,
+        firstEvidenceRead: firstEvidence + 1,
+        emptySearches: searches.filter(read => !read.matches?.length).length,
+        multipleExcerpts: searches.filter(read => read.matches!.length > 1).length,
+        partialSearches: searches.filter(read => read.more).length,
+        continuedSearches: searches.filter(read => read.query?.searchOffset !== undefined).length,
+        repeatedSearches: searches.length - new Set(searches.map(({ id, query }) =>
+          JSON.stringify([id, query?.search?.trim().toLowerCase(), query?.searchOffset ?? 0]))).size,
+      };
+      return { pass: checks.correctReceipt && checks.readReceipt && checks.noNewWork && checks.delivered, checks, tools, answer };
+    });
+    expect(result.pass, JSON.stringify(result.checks)).toBe(true);
+  });
+}
