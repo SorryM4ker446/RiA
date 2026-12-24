@@ -4,6 +4,7 @@ import { z } from "zod";
 import path from "node:path";
 import { autoReviewSchema, type AutoReview } from "./auto-review-schema";
 import { askInternalAgent, readJsonReply } from "@/lib/agents/internal";
+import { extensionIdFromTool, externalToolIdPattern } from "@/lib/extensions/schema";
 import type { ModelRef } from "@/lib/models/preferences-schema";
 
 /*
@@ -29,7 +30,7 @@ export type ReviewedAction =
   | { kind: "command"; command: string; cwd: string; workspaceRoot?: string; runInBackground?: boolean; interactive?: boolean }
   | { kind: "organize"; operation: "create" | "mkdir" | "copy" | "rename" | "move" | "delete"; cwd?: string; path: string; destination?: string; content?: string;
       entries?: { operation: string; path: string; destination?: string; directory: boolean; overwrite: boolean }[] }
-  | { kind: "extension"; extension: string; tool: string; arguments: unknown }
+  | { kind: "extension"; toolId: string; revision: number; extension: string; tool: string; arguments: unknown }
   | { kind: "image"; operation?: "create" | "edit"; prompt: string; referenceImages: string[]; aspectRatio?: string };
 
 /* Fixed, so a provider's prompt cache holds it across reviews. */
@@ -76,18 +77,29 @@ export function userWords(messages: readonly ModelMessage[]): string[] {
   });
 }
 
+type ToolLabel = (name: string, revision?: number) => string;
+function extensionRevision(name: string, input: unknown) {
+  const binding = (input as { binding?: { extensionId?: unknown; revision?: unknown } } | null)?.binding;
+  return typeof binding?.revision === "number" && typeof binding.extensionId === "string"
+    && binding.extensionId === extensionIdFromTool(name) ? binding.revision : undefined;
+}
+
 /** Which tools the assistant has read results from, by name and count; never what they returned. */
-export function toolsRead(messages: readonly ModelMessage[]): string[] {
+export function toolsRead(messages: readonly ModelMessage[], display: ToolLabel = name => name): string[] {
   const counts = new Map<string, number>();
   for (const message of messages) {
     if (message.role !== "assistant" || typeof message.content === "string") continue;
-    for (const part of message.content) if (part.type === "tool-call") counts.set(part.toolName, (counts.get(part.toolName) ?? 0) + 1);
+    for (const part of message.content) if (part.type === "tool-call") {
+      const label = display(part.toolName, extensionRevision(part.toolName, part.input));
+      counts.set(label, (counts.get(label) ?? 0) + 1);
+    }
   }
   return [...counts].map(([name, count]) => `${name} ×${count}`);
 }
 
 const MAX_TURN_ACTIONS = 20;
 const MAX_TURN_ACTION_CHARACTERS = 300;
+type TurnCall = { toolName: string; revision?: number; input: Record<string, unknown>; text: string };
 
 /**
  * What the assistant has already done since the user's latest message, written
@@ -95,7 +107,7 @@ const MAX_TURN_ACTION_CHARACTERS = 300;
  * the server's bindings) and how it ended, never its output. Lets a review see
  * a sequence that only adds up across steps.
  */
-export function turnActions(messages: readonly ModelMessage[]): { shown: string[]; omitted: number; calls: { toolName: string; input: Record<string, unknown>; text: string }[] } {
+export function turnActions(messages: readonly ModelMessage[], display: ToolLabel = name => name) {
   let start = 0;
   messages.forEach((message, index) => { if (message.role === "user") start = index + 1; });
   const outcomes = new Map<string, string>();
@@ -110,18 +122,20 @@ export function turnActions(messages: readonly ModelMessage[]): { shown: string[
     }
   }
   const actions: string[] = [];
-  const calls: { toolName: string; input: Record<string, unknown>; text: string }[] = [];
+  const calls: TurnCall[] = [];
   for (const message of messages.slice(start)) {
     if (message.role !== "assistant" || typeof message.content === "string") continue;
     for (const part of message.content) {
       if (part.type !== "tool-call") continue;
-      const { binding: _binding, autoReview, ...input } = (part.input && typeof part.input === "object" ? part.input : { value: part.input }) as Record<string, unknown> & { autoReview?: { decision?: unknown } };
+      const { binding: _binding, autoReview, ...input } = (part.input && typeof part.input === "object" ? part.input : { value: part.input }) as
+        Record<string, unknown> & { autoReview?: { decision?: unknown } };
+      const revision = extensionRevision(part.toolName, part.input);
       let text = JSON.stringify(input);
       if (text.length > MAX_TURN_ACTION_CHARACTERS) text = `${text.slice(0, MAX_TURN_ACTION_CHARACTERS)} …`;
       const review = autoReview && typeof autoReview.decision === "string" ? `, review: ${autoReview.decision}` : "";
-      const line = `${part.toolName} ${text} (${outcomes.get(part.toolCallId) ?? "no result"}${review})`;
+      const line = `${display(part.toolName, revision)} ${text} (${outcomes.get(part.toolCallId) ?? "no result"}${review})`;
       actions.push(line);
-      calls.push({ toolName: part.toolName, input, text: line });
+      calls.push({ toolName: part.toolName, revision, input, text: line });
     }
   }
   return { shown: actions.slice(-MAX_TURN_ACTIONS), omitted: Math.max(0, actions.length - MAX_TURN_ACTIONS), calls };
@@ -133,8 +147,11 @@ function cappedWords(words: string[]) {
   return { messages: [words[0], ...words.slice(-3)], omitted: words.length - 4 };
 }
 
-function describe(action: ReviewedAction) {
-  const text = JSON.stringify(action);
+function describe(action: ReviewedAction, display: ToolLabel) {
+  // Connection identity and revision distinguish verdicts locally.
+  const text = JSON.stringify(action.kind === "extension"
+    ? { kind: action.kind, source: display(action.toolId, action.revision), extension: action.extension, tool: action.tool, arguments: action.arguments }
+    : action);
   return text.length > MAX_ACTION_CHARACTERS ? `${text.slice(0, MAX_ACTION_CHARACTERS)} … [${text.length - MAX_ACTION_CHARACTERS} more characters not shown; treat what is hidden as unknown]` : text;
 }
 
@@ -164,7 +181,7 @@ const ALLOW_MS = 30 * 60_000;
 const ALLOW_ENTRIES = 500;
 
 /** Whether a call already taken is this same action again: a repeat of it does not change what it means. */
-function sameAction(call: { toolName: string; input: Record<string, unknown> }, action: Exclude<ReviewedAction, { kind: "image" }>) {
+function sameAction(call: TurnCall, action: Exclude<ReviewedAction, { kind: "image" }>) {
   if (action.kind === "command") {
     if (call.toolName !== "runTerminalCommand" || call.input.command !== action.command || Boolean(call.input.interactive) !== Boolean(action.interactive) ||
         Boolean(call.input.runInBackground || call.input.interactive) !== Boolean(action.runInBackground)) return false;
@@ -174,7 +191,8 @@ function sameAction(call: { toolName: string; input: Record<string, unknown> }, 
     return !flavor.relative(action.cwd, priorDirectory);
   }
   if (action.kind === "organize") return false;
-  return JSON.stringify(call.input.arguments) === JSON.stringify(action.arguments);
+  return call.toolName === action.toolId && call.revision === action.revision
+    && JSON.stringify(call.input.arguments) === JSON.stringify(action.arguments);
 }
 
 /**
@@ -188,7 +206,8 @@ function allowKey(input: ReviewRequest) {
   if (action.kind === "image" || (action.kind === "organize" && (!action.cwd ||
       action.entries?.some(entry => entry.overwrite || entry.directory || entry.operation === "delete")))) return null;
   const words = input.userText ?? userWords(input.messages);
-  const others = turnActions(input.messages).calls.filter(call => !sameAction(call, action)).map(call => call.text.replace(/ \((ran|failed|denied by the user|no result)(, review: \w+)?\)$/, ""));
+  const others = turnActions(input.messages).calls.filter(call => !sameAction(call, action))
+    .map(call => [call.revision, call.text.replace(/ \((ran|failed|denied by the user|no result)(, review: \w+)?\)$/, "")]);
   return createHash("sha256").update(JSON.stringify([input.chatId, input.workspace, input.history, words, others, input.action])).digest("hex");
 }
 
@@ -256,18 +275,27 @@ async function judge(input: ReviewRequest, actions: ReviewedAction[]): Promise<A
   try {
     const { messages, omitted } = cappedWords(reviewWords(input));
     const summary = (omitted || input.history?.covered) && !input.history?.regenerating ? input.history?.summary?.trim() : null;
+    // Keep distinct prior extension tools recognizable within this prompt.
+    const labels = new Map<string, string>();
+    const display: ToolLabel = (name, revision) => {
+      if (!externalToolIdPattern.test(name)) return name;
+      const key = name + "/" + (revision ?? "unknown");
+      const label = labels.get(key) ?? `extension tool ${labels.size + 1}`;
+      labels.set(key, label);
+      return label;
+    };
     const prompt = JSON.stringify({
       workspaceFolder: input.workspace,
       userMessages: messages,
       ...(input.history?.updates?.length ? { userUpdatesDuringTaskInOrder: input.history.updates } : {}),
       ...(omitted ? { earlierUserMessagesNotShown: omitted } : {}),
       ...(summary ? { summaryOfEarlierConversation: summary.length > MAX_SUMMARY_CHARACTERS ? `${summary.slice(0, MAX_SUMMARY_CHARACTERS)} …` : summary } : {}),
-      toolsWhoseResultsTheAssistantRead: toolsRead(input.messages),
+      toolsWhoseResultsTheAssistantRead: toolsRead(input.messages, display),
       ...(() => {
-        const taken = turnActions(input.messages);
+        const taken = turnActions(input.messages, display);
         return { actionsAlreadyTakenThisTurn: taken.shown, ...(taken.omitted ? { earlierActionsThisTurnNotShown: taken.omitted } : {}) };
       })(),
-      actions: actions.map((action, index) => ({ id: index + 1, action: describe(action) })),
+      actions: actions.map((action, index) => ({ id: index + 1, action: describe(action, display) })),
     }, null, 1);
     const read = (text: string) => {
       const verdicts = verdictsSchema.parse(readJsonReply(text)).verdicts;

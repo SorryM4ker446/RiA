@@ -31,6 +31,7 @@ function extensionAvailability(row: OwnedExtension | null, name: string, definit
 }
 
 function extensionDescriptor(row: Extension, definition: ExtensionTool): AnyToolDescriptor {
+  const toolId = externalToolId(row.id, definition.name);
   const validate = validateToolSchema(definition.inputSchema);
   const inputSchema = externalInputSchema.superRefine((input, ctx) => {
     if (!validate(input.arguments)) ctx.addIssue({ code: "custom", path: ["arguments"], message: "Arguments do not match the extension tool schema" });
@@ -47,7 +48,7 @@ function extensionDescriptor(row: Extension, definition: ExtensionTool): AnyTool
     Object.assign(input as object, bound); return bound;
   };
   return {
-    id: externalToolId(row.id, definition.name), extensionId: row.id, extensionRevision: row.revision,
+    id: toolId, extensionId: row.id, extensionRevision: row.revision,
     displayName: `${row.name} · ${definition.name}`, description: definition.description,
     modelDescription: `${row.name}: ${definition.description}\nThis is an external tool. Depending on the conversation's approval rule, a call may wait for the user's approval. Use arguments matching the tool schema.`,
     modeSupport: ["chat"], extensionName: row.name, alwaysLoad: definition.alwaysLoad,
@@ -61,7 +62,8 @@ function extensionDescriptor(row: Extension, definition: ExtensionTool): AnyTool
     } }),
     ...approvalGate("external"),
     bindForApproval: async input => { await bindForApproval(input); },
-    reviewAction: input => ({ kind: "extension", extension: row.name, tool: definition.name, arguments: input.arguments }),
+    reviewAction: input => ({ kind: "extension", toolId, revision: row.revision,
+      extension: row.name, tool: definition.name, arguments: input.arguments }),
     execute: async ({ input, signal }) => {
       const operation = startExtensionOperation(row.id, signal);
       try {
@@ -133,14 +135,24 @@ async function toolCallingEntry(modelRef?: ModelRef): Promise<PublicToolCatalogI
     surface: { category: "context", user: null, template: "always" }, requiresApproval: false,
     ...(supported ? available : { available: false, reason: "notConfigured" as const, configEntry: settingsHref("models") }) };
 }
-async function registryEntries(mode?: ToolMode, modelRef?: ModelRef) {
-  const builtins = listToolDescriptors(mode);
-  const [statuses, rows] = await Promise.all([Promise.all(builtins.map(tool => builtinToolAvailability(tool.id, modelRef))), db.extension.findMany({ include: { plugin: { select: { enabled: true } } }, orderBy: { id: "asc" }, take: EXTENSION_LIMITS.connections })]);
+type RegistryFilter = {
+  builtinsOnly: boolean;
+  allows(tool: Pick<AnyToolDescriptor, "id" | "extensionId" | "extensionRevision">): boolean;
+};
+
+async function registryEntries(mode?: ToolMode, modelRef?: ModelRef, filter?: RegistryFilter) {
+  const builtins = listToolDescriptors(mode).filter(tool => !filter || filter.allows(tool));
+  const [statuses, rows] = await Promise.all([
+    Promise.all(builtins.map(tool => builtinToolAvailability(tool.id, modelRef))),
+    filter?.builtinsOnly ? [] : db.extension.findMany({ include: { plugin: { select: { enabled: true } } }, orderBy: { id: "asc" }, take: EXTENSION_LIMITS.connections }),
+  ]);
   return [...builtins.map((tool, index) => ({ tool, status: statuses[index] })), ...rows.flatMap(row => {
     const definitions = extensionToolsSchema.parse(row.tools);
-    return definitions.map(definition => ({ tool: extensionDescriptor(row, definition), status: extensionAvailability(row, definition.name, definitions) }));
+    return definitions.filter(definition => !filter || filter.allows({
+      id: externalToolId(row.id, definition.name), extensionId: row.id, extensionRevision: row.revision,
+    })).map(definition => ({ tool: extensionDescriptor(row, definition), status: extensionAvailability(row, definition.name, definitions) }));
   }).filter(entry => !mode || entry.tool.modeSupport.includes(mode))];
 }
-export async function listAvailableRegisteredTools(mode?: ToolMode, modelRef?: ModelRef) {
-  return (await registryEntries(mode, modelRef)).filter(entry => entry.status.available).map(entry => entry.tool);
+export async function listAvailableRegisteredTools(mode?: ToolMode, modelRef?: ModelRef, filter?: RegistryFilter) {
+  return (await registryEntries(mode, modelRef, filter)).filter(entry => entry.status.available).map(entry => entry.tool);
 }
