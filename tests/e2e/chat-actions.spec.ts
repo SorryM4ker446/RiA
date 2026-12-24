@@ -1,4 +1,6 @@
 import { expect, test, type Page } from "@playwright/test";
+import { readUIMessageStream, type UIMessage, type UIMessageChunk } from "ai";
+import { encodePersistedAssistantToolMessage, getReasoningFromUIMessage, getTextFromUIMessage, stepsOfMessage } from "../../src/lib/ai/ui-message";
 import { controlledChatStream, type StreamWindow } from "../helpers/chat-stream";
 import { useLightTheme } from "../helpers/theme";
 import { tmpdir } from "node:os";
@@ -1394,6 +1396,39 @@ test("an approval keeps the current plan live and only the terminal reply expose
   await expect(file).toBeEnabled();
 });
 
+// A stopped response has no finish reason. The session reads back the saved
+// turn, so history must include the same question, partial text and tool results.
+async function mockToolTurn(page: Page) {
+  const history = [userMessage, assistantMessage];
+  await mockHistory(page, history);
+  await controlledChatStream(page);
+  const events: UIMessageChunk[] = [];
+  return async (chunks: object[], end = false) => {
+    events.push(...chunks as UIMessageChunk[]);
+    if (end && events.some(chunk => chunk.type === "abort")) {
+      const request = await page.evaluate(() => (window as unknown as StreamWindow).approvalStream.requests[0]) as { messages: UIMessage[] };
+      const question = request.messages.at(-1)!;
+      const stream = new ReadableStream<UIMessageChunk>({ start(controller) {
+        for (const event of events) controller.enqueue(event);
+        controller.close();
+      } });
+      let reply: UIMessage | undefined;
+      for await (const message of readUIMessageStream({ stream })) reply = message;
+      if (!reply) throw new Error("Expected a partial tool reply");
+      const tools = reply.parts.flatMap(part => "toolCallId" in part && part.type !== "dynamic-tool" && part.state === "output-available"
+        ? [{ toolCallId: part.toolCallId, toolName: part.type.slice(5), state: part.state, input: part.input, output: part.output }] : []);
+      history.push(
+        { ...userMessage, id: "row-question", clientMessageId: question.id, content: getTextFromUIMessage(question) },
+        { ...assistantMessage, id: "row-stopped", clientMessageId: reply.id, status: "error",
+          content: encodePersistedAssistantToolMessage({ type: "assistant-tool-message", tools,
+            completion: { delivery: "stopped", reason: "stopped-by-user" },
+            text: getTextFromUIMessage(reply), reasoning: getReasoningFromUIMessage(reply), steps: stepsOfMessage(reply.parts) }) },
+      );
+    }
+    await page.evaluate(({ chunks, end }) => (window as unknown as StreamWindow).approvalStream.emit(0, chunks, end), { chunks, end });
+  };
+}
+
 for (const { reduced, interrupted } of [
   { reduced: false, interrupted: false },
   { reduced: true, interrupted: false },
@@ -1401,14 +1436,11 @@ for (const { reduced, interrupted } of [
 ]) test(`tool activity stays bounded and preserves the reading position when the answer ends (reduced=${reduced}, interrupted=${interrupted})`, async ({ page }) => {
   await page.setViewportSize({ width: reduced ? 390 : 1100, height: 800 });
   await page.emulateMedia({ reducedMotion: reduced ? "reduce" : "no-preference" });
-  await mockHistory(page, [userMessage, assistantMessage]);
-  await controlledChatStream(page);
+  const emit = await mockToolTurn(page);
   await page.goto("/chat");
   await page.getByPlaceholder(/输入你的问题/).fill("Prepare the folders");
   await page.getByRole("button", { name: "发送", exact: true }).click();
   await expect.poll(() => page.evaluate(() => (window as unknown as StreamWindow).approvalStream.requests.length)).toBe(1);
-  const emit = (chunks: object[], end = false) => page.evaluate(({ chunks, end }) =>
-    (window as unknown as StreamWindow).approvalStream.emit(0, chunks, end), { chunks, end });
   const row = page.locator('[data-message-id="folders"]');
   const activity = row.locator(".tool-activity");
   const batch = (i: number) => [
@@ -1464,11 +1496,11 @@ for (const { reduced, interrupted } of [
     [{ state: "retrying", attempt: 1, seconds: 30 }, "服务繁忙"],
   ] as const) {
     await emit([{ type: "data-turn-status", transient: true, data }]);
-    await expect(row.locator("article > .reply-pending")).toContainText(label);
+    await expect(row.locator(".markdown-message ~ .reply-pending")).toContainText(label);
     await expect(activity).toHaveCount(0);
   }
   await emit([{ type: "data-turn-status", transient: true, data: { state: "running" } }]);
-  await expect(row.locator("article > .reply-pending")).toHaveCount(0);
+  await expect(row.locator(".reply-pending")).toHaveCount(0);
   const body = await row.locator(".markdown-message").elementHandle();
   await emit(batch(25));
   await expect(activity).toContainText("25/");
@@ -1516,21 +1548,19 @@ for (const { reduced, interrupted } of [
 });
 
 for (const interrupted of [true, false]) test(`a tool-only reply distinguishes interruption from confirmed directory creation (interrupted=${interrupted})`, async ({ page }) => {
-  await mockHistory(page, [userMessage, assistantMessage]);
-  await controlledChatStream(page);
+  const emit = await mockToolTurn(page);
   await page.goto("/chat");
   await page.getByPlaceholder(/输入你的问题/).fill("Create a directory");
   await page.getByRole("button", { name: "发送", exact: true }).click();
   await expect.poll(() => page.evaluate(() => (window as unknown as StreamWindow).approvalStream.requests.length)).toBe(1);
   const row = page.locator('[data-message-id="directory"]');
-  await page.evaluate(() => (window as unknown as StreamWindow).approvalStream.emit(0, [
+  await emit([
     { type: "start", messageId: "directory" },
     { type: "tool-input-available", toolCallId: "create", toolName: "organizeProjectFile", input: { operation: "mkdir", path: "notes" } },
     { type: "tool-output-available", toolCallId: "create", output: { status: "done", items: [{ path: "notes", action: "mkdir", outcome: "written" }] } },
-  ]));
+  ]);
   await expect(row.locator(".tool-activity")).toContainText("已创建 1 个目录");
-  await page.evaluate(abort => (window as unknown as StreamWindow).approvalStream.emit(0,
-    [abort ? { type: "abort" } : { type: "finish", finishReason: "stop" }], true), interrupted);
+  await emit([interrupted ? { type: "abort" } : { type: "finish", finishReason: "stop" }], true);
   await expect(row.locator(".tool-activity")).toHaveCount(0);
   await expect(row).toContainText(interrupted ? "回复已中断" : "已创建 1 个目录");
   await expect(row).not.toContainText(interrupted ? "已创建" : "中断");
@@ -1745,8 +1775,9 @@ for (const width of [1440, 390]) {
     const reasoning = page.locator('.message-reasoning');
     await expect(reasoning).toHaveAttribute('open', '');
     await expect(reasoning).toContainText('Reading step 99');
-    const before = await page.locator('.chat-transcript').evaluate(async panel => {
-      await new Promise(resolve => requestAnimationFrame(() => requestAnimationFrame(resolve)));
+    // The initial pending row still occupies space until its exit completes.
+    await expect(page.locator('.chat-transcript-content > .run-status:not(.compaction-feedback)')).toHaveCount(0);
+    const before = await page.locator('.chat-transcript').evaluate(panel => {
       // Reasoning scrolls inside its own short box while the turn is running.
       const body = panel.querySelector('.message-reasoning > div')!;
       body.scrollTop = (body.scrollHeight - body.clientHeight) / 2;

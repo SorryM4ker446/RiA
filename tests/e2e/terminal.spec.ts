@@ -576,6 +576,7 @@ test("a saved copy read before a call finished does not outlast it in the execut
   const held = new Promise<void>(resolve => { release = resolve; });
   await page.route("**/api/chat", async route => { await held; await route.continue(); });
 
+  await trackChatStreams(page);
   await page.getByRole("button", { name: "批准", exact: true }).click();
   const dialog = await openExecutionDetails(page);
   const call = dialog.locator("details.execution-disclosure[data-call-id]");
@@ -584,8 +585,11 @@ test("a saved copy read before a call finished does not outlast it in the execut
 
   readsAsOver = false;
   release();
+  await waitForChatStream(page);
   await expect(page.getByLabel("终端输出", { exact: true })).toContainText("terminal-ready-你好");
-  await expect(dialog.locator(".run-record-trigger"), "the record ends on what happened, not on the copy").toContainText("已完成");
+  // The command completed, but the turn never read back the file it wrote.
+  await expect(call.locator("summary")).toContainText("执行完成");
+  await expect(dialog.locator(".run-record-trigger")).toContainText("待核实");
   await expect(call, "the settled call folds, as it does when no saved copy was read").not.toHaveAttribute("open");
   await call.locator("summary").click();
   await expect(page.getByText("退出码：0", { exact: true })).toBeVisible();
