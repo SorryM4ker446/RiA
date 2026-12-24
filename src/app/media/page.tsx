@@ -5,7 +5,7 @@ import { useRefreshOnReturn } from "@/lib/use-refresh-on-return";
 import { ChevronRight } from "lucide-react";
 import { PageHeader } from "@/components/layout/page-header";
 import { useRouter } from "next/navigation";
-import { useCallback, useEffect, useRef, useState } from "react";
+import { useCallback, useEffect, useEffectEvent, useRef, useState } from "react";
 import { Skeleton } from "@/components/ui/skeleton";
 import { Button } from "@/components/ui/button";
 import Link from "next/link";
@@ -17,7 +17,7 @@ import { Select, SelectContent, SelectItem, SelectTrigger, SelectValue } from "@
 import { AssetDetailPanel } from "@/features/media/asset-detail";
 import { Sheet, SheetContent, SheetTitle } from "@/components/ui/sheet";
 import { StoragePanel } from "@/features/media/storage-panel";
-import { mediaApi, assetKind, formatBytes, type Asset, type AssetDetail, type Filters, type SourceChat } from "@/features/media/api-client";
+import { mediaApi, MediaRequestError, assetKind, formatBytes, type Asset, type AssetDetail, type Filters, type SourceChat } from "@/features/media/api-client";
 import { lastActiveChatKey } from "@/features/chat/open-conversation";
 import { conversationsApi } from "@/features/conversations/api-client";
 import { t, localizeMessage } from "@/lib/locale";
@@ -30,45 +30,64 @@ export default function MediaPage() {
   const toast = useToast();
   const router = useRouter();
   const [filters, setFilters] = useState(defaults);
-  // The filters the currently displayed rows were fetched with, so a refresh
-  // can tell "same query, re-read it" apart from "different query, start over".
-  // The filters the visible rows were actually loaded with — see the note in
-  // the conversations list; the same distinction applies here.
-  const loadedFilters = useRef(filters);
   const [assets, setAssets] = useState<Asset[]>([]);
   const [cursor, setCursor] = useState<string | null>(null);
-  const [selected, setSelected] = useState<AssetDetail | null>(null);
+  // Keep the detail mounted during the drawer's exit animation.
+  const [detail, setDetail] = useState<{ asset: AssetDetail; revision: number; open: boolean } | null>(null);
+  const selected = detail?.asset;
   const [loading, setLoading] = useState(true);
   // The filters are the query: re-running them is silent, changing them earns a
   // first paint again.
   const awaitingFirstAssetLoad = useAwaitingFirstLoad(loading, JSON.stringify(filters));
   const [busy, setBusy] = useState(false);
-  const [error, setError] = useState("");
-  const [revision, setRevision] = useState(0);
+  const [operationError, setError] = useState("");
+  const [listError, setListError] = useState("");
+  const error = operationError || listError;
+  const [storageRevision, setStorageRevision] = useState(0);
+  const [listRevision, setListRevision] = useState(0);
   const dialog = useRef<HTMLDialogElement>(null);
-  const requests = useRef({ version: 0 });
+  const request = useRef<AbortController | null>(null);
   const locked = useRef(false);
-  // Kept apart from `selected` so the drawer can slide out while still showing what it showed.
-  const [detailOpen, setDetailOpen] = useState(false);
   const load = useCallback(async (next?: string) => {
-    const version = ++requests.current.version;
-    setLoading(true); setError("");
-    // A refresh keeps the rows already on screen and swaps them when the
-    // response lands. Clearing first emptied the grid for the length of the
-    // request, so every refresh flashed: content out, empty state in, content
-    // back. Only a filter change is allowed to blank the list, because those
-    // rows genuinely no longer match.
-    if (!next && !sameFilters(loadedFilters.current, filters)) { setAssets([]); setCursor(null); }
+    request.current?.abort();
+    const controller = new AbortController();
+    request.current = controller;
+    setLoading(true); setListError("");
     try {
-      const result = await mediaApi.list(filters, next);
-      if (version !== requests.current.version) return;
-      loadedFilters.current = filters;
+      const result = await mediaApi.list(filters, next, controller.signal);
+      if (controller.signal.aborted) return;
       setAssets(previous => next ? [...previous, ...result.data.filter(item => !previous.some(asset => asset.id === item.id))] : result.data);
       setCursor(result.pageInfo.nextCursor);
-    } catch (cause) { if (version === requests.current.version) setError(cause instanceof Error ? cause.message : t("media.error.load")); }
-    finally { if (version === requests.current.version) setLoading(false); }
+    } catch (cause) { if (!controller.signal.aborted) setListError(cause instanceof Error ? cause.message : t("media.error.load")); }
+    finally { if (request.current === controller) { request.current = null; setLoading(false); } }
   }, [filters]);
-  useEffect(() => { const current = requests.current; void load(); return () => { current.version++; }; }, [load]);
+  // Cleanup can finish after a filter change. It invalidates the list, leaving
+  // the current view to choose the query and retain any newly opened detail.
+  useEffect(() => {
+    void load();
+    return () => { request.current?.abort(); request.current = null; };
+  }, [load, listRevision]);
+  // A missing card on the first page need not be gone. Check the exact
+  // selection, including a detail request that crossed a cleanup.
+  useEffect(() => {
+    if (!detail?.open || detail.revision === listRevision) return;
+    const controller = new AbortController();
+    void mediaApi.detail(detail.asset.id, controller.signal).then(({ data }) => {
+      if (!controller.signal.aborted) setDetail(current => current === detail ? { asset: data, revision: listRevision, open: true } : current);
+    }).catch(cause => {
+      if (!controller.signal.aborted && cause instanceof MediaRequestError && cause.status === 404) {
+        setDetail(current => current === detail ? { ...current, open: false } : current);
+      }
+    });
+    return () => controller.abort();
+  }, [detail, listRevision]);
+  function closeDetail() { setDetail(current => current && { ...current, open: false }); }
+  function applyFilters(next: Filters) {
+    if (sameFilters(filters, next)) return;
+    request.current?.abort();
+    setLoading(true); setError(""); setListError(""); setCursor(null); setAssets([]);
+    setDetail(null); setFilters(next);
+  }
   async function act(action: () => Promise<void>) {
     if (locked.current) return;
     locked.current = true; setBusy(true); setError("");
@@ -76,8 +95,7 @@ export default function MediaPage() {
     finally { locked.current = false; setBusy(false); }
   }
   async function show(id: string) {
-    setSelected((await mediaApi.detail(id)).data);
-    setDetailOpen(true);
+    setDetail({ asset: (await mediaApi.detail(id)).data, revision: listRevision, open: true });
   }
   function openChat(chat: SourceChat) {
     void act(async () => { if (chat.archived) await conversationsApi.update(chat.id, { archived: false }); localStorage.setItem(lastActiveChatKey(), chat.id); router.push("/chat"); });
@@ -87,8 +105,14 @@ export default function MediaPage() {
     const id = selected.id;
     dialog.current?.close();
     void act(async () => {
-      await mediaApi.delete(id); setDetailOpen(false);
-      await animateRemoval(id, async () => { setRevision(value => value + 1); await load(); });
+      await mediaApi.delete(id);
+      request.current?.abort();
+      closeDetail();
+      await animateRemoval(id, async () => {
+        setAssets(previous => previous.filter(item => item.id !== id));
+        setStorageRevision(value => value + 1);
+        await load();
+      });
       toast(t("media.notice.deleted"));
     });
   }
@@ -102,24 +126,24 @@ export default function MediaPage() {
     });
   }
   // Opened from elsewhere (a picture in a conversation) with the asset to show.
+  const openInitialAsset = useEffectEvent((id: string) => void act(() => show(id)));
   useEffect(() => {
+    // Later selections do not change the address.
     const id = new URLSearchParams(window.location.search).get("asset");
-    if (!id) return;
-    void act(() => show(id));
-    // Only on arrival: the address is not kept in step with what is selected afterwards.
+    if (id) openInitialAsset(id);
   }, []);
   const disabled = busy || loading;
-  const refresh = () => { setSelected(null); setRevision(value => value + 1); void load(); };
+  const refresh = () => { setError(""); setStorageRevision(value => value + 1); void load(); };
   // Read again when the window comes back into view, instead of a refresh button.
-  useRefreshOnReturn(() => load());
+  useRefreshOnReturn(() => { if (!request.current) return load(); });
   return <main className="wide-page mx-auto flex max-w-6xl flex-col gap-7">
     <PageHeader title={t("media.title")} description={t("media.description")} actions={<HelpTip label={t("media.helpLabel")}>{t("media.footnote")}</HelpTip>} />
-    <details className="media-storage"><summary className="settings-disclosure-trigger cursor-pointer text-foreground">{t("media.storageSummary")}<ChevronRight className="ml-auto size-4 text-muted-foreground" aria-hidden="true" /></summary><div className="pb-5 pt-1"><StoragePanel embedded revision={revision} onChanged={() => { setSelected(null); void load(); }} /></div></details>
+    <details className="media-storage"><summary className="settings-disclosure-trigger cursor-pointer text-foreground">{t("media.storageSummary")}<ChevronRight className="ml-auto size-4 text-muted-foreground" aria-hidden="true" /></summary><div className="pb-5 pt-1"><StoragePanel embedded revision={storageRevision} onChanged={() => setListRevision(value => value + 1)} /></div></details>
     <div className="flex flex-wrap items-center gap-2">
       {([{ key: "type", label: t("media.filter.typeLabel"), values: [["all", t("media.filter.all")], ["image", t("media.filter.image")], ["video", t("media.filter.video")]] }, { key: "kind", label: t("media.filter.sourceLabel"), values: [["all", t("media.filter.all")], ["attachment", t("media.filter.attachment")], ["generated-image", t("media.filter.generatedImage")], ["generated-video", t("media.filter.generatedVideo")]] }, { key: "usage", label: t("media.filter.usageLabel"), values: [["all", t("media.filter.all")], ["referenced", t("media.filter.referenced")], ["unused", t("media.filter.unused")]] }] as const).map(filter => <Select
           key={filter.key}
-          disabled={disabled}
-          onValueChange={value => { setSelected(null); setFilters({ ...filters, [filter.key]: value }); }}
+          disabled={busy}
+          onValueChange={value => applyFilters({ ...filters, [filter.key]: value })}
           value={filters[filter.key]}
         >
           {/* The filter's name sits inside its trigger, so three selects read apart without a row of labels above them. */}
@@ -154,15 +178,15 @@ export default function MediaPage() {
       <span>{t(sameFilters(filters, defaults) ? "media.emptyNone" : "media.empty")}</span>
       {sameFilters(filters, defaults)
         ? <Button asChild size="sm" variant="outline"><Link href="/chat">{t("media.createInChat")}</Link></Button>
-        : <Button type="button" size="sm" variant="outline" onClick={() => setFilters(defaults)}>{t("media.filter.reset")}</Button>}
+        : <Button type="button" size="sm" variant="outline" onClick={() => applyFilters(defaults)}>{t("media.filter.reset")}</Button>}
     </div>}
     {cursor && <Button className="self-center" disabled={disabled} variant="ghost" onClick={() => void load(cursor)}>{t("media.loadMore")}</Button>}
-    <Sheet open={detailOpen && Boolean(selected)} onOpenChange={open => { if (!open && !busy && !dialog.current?.open) setDetailOpen(false); }}>
+    <Sheet open={!!detail?.open} onOpenChange={open => { if (!open && !busy && !dialog.current?.open) closeDetail(); }}>
       {/* The native confirmation lives inside the drawer, so the drawer's focus trap leaves it alone; the drawer cancels Escape's default, so the confirmation closes itself on Escape and the drawer stays. */}
       <SheetContent side="right" showClose={false} aria-describedby={undefined} className="media-detail-sheet flex flex-col gap-4 overflow-y-auto p-5 sm:p-6">
         <SheetTitle className="sr-only">{t("asset.detailTitle")}</SheetTitle>
         <Reveal className="-mb-4">{error ? <p role="alert" className="mb-4 rounded-lg bg-destructive/5 p-3 text-sm text-destructive shadow-hairline">{localizeMessage(error)}</p> : null}</Reveal>
-        {selected && <AssetDetailPanel key={selected.id} asset={selected} busy={disabled} close={() => setDetailOpen(false)} openChat={openChat} inspect={id => { void act(() => show(id)); }}
+        {selected && <AssetDetailPanel key={selected.id} asset={selected} busy={disabled} close={closeDetail} openChat={openChat} inspect={id => { void act(() => show(id)); }}
           download={() => { void act(async () => { await mediaApi.download(selected.id); toast(t("media.notice.downloaded")); }); }}
           remove={() => dialog.current?.showModal()} showInFolder={() => showInFolder(selected.id)}
           copyPrompt={text => { void navigator.clipboard.writeText(text).then(() => toast(t("asset.promptCopied")), () => setError(t("media.error.act"))); }} />}

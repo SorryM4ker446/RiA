@@ -8,7 +8,7 @@ import { SelectField, SelectOption } from "@/components/ui/select";
 
 import { ScanText, ChevronRight, FileText, FolderOpen, FolderSync, Info, MoreHorizontal, RotateCw, Trash2, Upload } from "lucide-react";
 import { Spinner } from "@/components/ui/spinner";
-import { useEffect, useRef, useState, type FormEvent } from "react";
+import { useCallback, useEffect, useRef, useState, type FormEvent } from "react";
 
 import { useAwaitingFirstLoad } from "@/lib/use-awaiting-first-load";
 import Link from "next/link";
@@ -67,13 +67,16 @@ export function DocumentLibrary({ mode, importOpen, onImportClose, onShowAll, hi
   const [busy, setBusy] = useState(false);
   const [collection, setCollection] = useState("");
   const [importing, setImporting] = useState(false);
-  const [error, setError] = useState("");
+  const [operationError, setError] = useState("");
+  const [listError, setListError] = useState("");
+  const error = operationError || listError;
   const [searchCollection, setSearchCollection] = useState("");
   const [query, setQuery] = useState("");
   const [results, setResults] = useState<DocumentSource[] | null>(null);
   const [diagnostics, setDiagnostics] = useState<unknown>(null);
   const operation = useRef<AbortController | null>(null);
-  const initialRequest = useRef<AbortController | null>(null);
+  const listRequest = useRef<AbortController | null>(null);
+  const searchRequest = useRef<AbortController | null>(null);
   const [preview, setPreview] = useState<DocumentPreview | null>(null);
   const previewData = useRef<FormData | null>(null);
   // What was chosen to import: from the picker, a folder, or files dropped on the card. One file is previewed; several are imported as a batch.
@@ -85,27 +88,42 @@ export function DocumentLibrary({ mode, importOpen, onImportClose, onShowAll, hi
   // Watches the automatic indexing only while it is running, and stops with this page.
   // Scanned pages being read are watched the same way, so the row counts the pages as they are read.
   const indexingRunning = automaticIndexing.running || documents.some(document => document.ocr && document.ocr.status !== "done" && document.ocr.status !== "failed");
+  // A write or folder sync supersedes any earlier snapshot, including a
+  // pending poll. Never let a timer interrupt a slow read or an active write.
+  const refresh = useCallback(async (parent?: AbortSignal, failureMessage?: string) => {
+    if (parent?.aborted) return;
+    listRequest.current?.abort();
+    const controller = new AbortController();
+    listRequest.current = controller;
+    const signal = parent ? AbortSignal.any([parent, controller.signal]) : controller.signal;
+    try {
+      const { documents: updated, indexing } = await listDocuments(signal);
+      if (signal.aborted) return;
+      setDocuments(updated); setAutomaticIndexing(indexing); setListError("");
+    } catch (failure) {
+      if (!signal.aborted) setListError(failureMessage ?? (failure instanceof Error ? failure.message : t("documents.requestFailed")));
+    } finally {
+      if (listRequest.current === controller) { listRequest.current = null; setLoading(false); }
+    }
+  }, []);
+  const refreshIfIdle = useCallback(() => {
+    if (!listRequest.current && !operation.current) return refresh();
+  }, [refresh]);
   useEffect(() => {
     if (!indexingRunning) return;
-    const timer = setInterval(() => { void listDocuments().then(({ documents: next, indexing }) => { setDocuments(next); setAutomaticIndexing(indexing); }).catch(() => {}); }, 3_000);
+    const timer = setInterval(refreshIfIdle, 3_000);
     return () => clearInterval(timer);
-  }, [indexingRunning]);
-  async function refresh(signal?: AbortSignal) {
-    const { documents: updated, indexing } = await listDocuments(signal);
-    if (!signal?.aborted) { setDocuments(updated); setAutomaticIndexing(indexing); }
-  }
+  }, [indexingRunning, refreshIfIdle]);
   useEffect(() => {
-    const controller = new AbortController();
-    initialRequest.current = controller;
-    listDocuments(controller.signal).then(({ documents: value, indexing }) => { if (!controller.signal.aborted) { setDocuments(value); setAutomaticIndexing(indexing); } }).catch(error => {
-      if (!controller.signal.aborted) setError(error.message);
-    }).finally(() => { if (!controller.signal.aborted) setLoading(false); });
-    return () => { controller.abort(); operation.current?.abort(); operation.current = null; };
-  }, []);
+    void refresh();
+    return () => {
+      listRequest.current?.abort(); listRequest.current = null;
+      operation.current?.abort(); operation.current = null;
+    };
+  }, [refresh]);
 
   async function run(action: (signal: AbortSignal) => Promise<void>) {
     if (operation.current) return;
-    initialRequest.current?.abort(); setLoading(false);
     const controller = new AbortController(); operation.current = controller;
     setBusy(true); setError("");
     try { await action(controller.signal); }
@@ -124,12 +142,20 @@ export function DocumentLibrary({ mode, importOpen, onImportClose, onShowAll, hi
       setImporting(true);
       try {
         const done = await importBatch(items, collection, signal, setBatch, t("documents.requestFailed"));
-        if (signal.aborted) { toast(t("documents.batch.stopped")); return; }
+        if (signal.aborted) {
+          if (operation.current?.signal !== signal) return;
+          toast(t("documents.batch.stopped"));
+          // Each file commits independently. Stopping the batch cannot cancel
+          // the fresh read needed to see those already in the library.
+          clearSearch();
+          await refresh();
+          return;
+        }
         const count = (status: BatchStatus) => done.filter(item => item.status === status).length;
         // A title to read at a glance, the counts below it; a batch with failures is marked.
         toast({ title: t("documents.batch.done"), description: tf("documents.batch.summary", { added: count("added"), updated: count("updated"), unchanged: count("unchanged"), failed: count("failed"), skipped: count("skipped") }), ...(count("failed") ? { tone: "warning" as const } : {}) });
         setResults(null); setDiagnostics(null);
-        try { await refresh(signal); } catch { if (!signal.aborted) setError(t("ui.knowledge.document-library.documentSavedButRefreshingTheList")); }
+        await refresh(signal, t("ui.knowledge.document-library.documentSavedButRefreshingTheList"));
       } finally { setImporting(false); }
     });
   }
@@ -158,15 +184,40 @@ export function DocumentLibrary({ mode, importOpen, onImportClose, onShowAll, hi
       if (signal.aborted) return;
       setPreview(null); previewData.current = null; setResults(null); setDiagnostics(null); setCollection(""); onImportClose();
       toast(result.change === "unchanged" ? t("documents.unchanged") : tf("documents.savedSummary", { added: result.added, retained: result.retained, removed: result.removed }));
-      try { await refresh(signal); } catch { if (!signal.aborted) setError(t("ui.knowledge.document-library.documentSavedButRefreshingTheList")); }
+      await refresh(signal, t("ui.knowledge.document-library.documentSavedButRefreshingTheList"));
     });
+  }
+  function clearSearch() {
+    searchRequest.current?.abort();
+    setResults(null); setDiagnostics(null);
   }
   async function search(event: FormEvent) {
     event.preventDefault();
-    setResults(null); setDiagnostics(null);
     await run(async signal => {
-      const found = await searchDocumentContent(query, searchCollection ? [searchCollection] : [], signal);
-      setResults(found.sources); setDiagnostics(found.diagnostics);
+      clearSearch();
+      const controller = new AbortController();
+      searchRequest.current = controller;
+      try {
+        const found = await searchDocumentContent(query, searchCollection ? [searchCollection] : [], AbortSignal.any([signal, controller.signal]));
+        if (!signal.aborted && !controller.signal.aborted) { setResults(found.sources); setDiagnostics(found.diagnostics); }
+      } catch (failure) {
+        if (!controller.signal.aborted) throw failure;
+      } finally { searchRequest.current = null; }
+    });
+  }
+
+  function removeDocument(id: string) {
+    return run(async signal => {
+      await documentRequest(`/api/documents/${id}`, { method: "DELETE", signal });
+      if (signal.aborted) return;
+      listRequest.current?.abort();
+      clearSearch();
+      await animateRemoval(id, async () => {
+        // Even if the follow-up read fails, the server has confirmed deletion.
+        setDocuments(previous => previous.filter(item => item.id !== id));
+        await refresh(signal);
+      }, { signal });
+      if (!signal.aborted) toast(t("documents.deleted"));
     });
   }
 
@@ -180,14 +231,14 @@ export function DocumentLibrary({ mode, importOpen, onImportClose, onShowAll, hi
         const failure = items.find(item => item.status === "failed");
         if (failure) setError(failure.error ?? t("ui.knowledge.document-library.indexingFailedCompletedBatchesArePreserved"));
         toast(tf("ui.knowledge.document-library.indexingDocumentsCompleteUnfinishedItemsCan", { v0: items.filter(item => item.status === "complete").length, v1: items.length }));
-        try { await refresh(signal); } catch { if (!signal.aborted) setError(t("ui.knowledge.document-library.indexBatchesFinishedButStatusRefresh")); }
+        await refresh(signal, t("ui.knowledge.document-library.indexBatchesFinishedButStatusRefresh"));
         setResults(null); setDiagnostics(null);
       } else if (operation.current?.signal === signal) toast(t("ui.knowledge.document-library.indexingCancelledCompletedBatchesArePreserved"));
     });
   }
 
   // Read again when the window comes back into view, instead of a refresh button.
-  useRefreshOnReturn(() => refresh());
+  useRefreshOnReturn(refreshIfIdle);
 
   // The card opens with the keyboard on its first field, and closing it drops whatever it was holding.
   const importCard = useRef<HTMLDivElement>(null);
@@ -243,12 +294,12 @@ export function DocumentLibrary({ mode, importOpen, onImportClose, onShowAll, hi
     </div> : null}</Reveal>
     <Reveal className="-mt-4">{error ? <Alert variant="destructive" className="mt-4"><AlertTitle>{t("ui.knowledge.document-library.documentOperationIncomplete")}</AlertTitle><AlertDescription><span>{localizeMessage(error)}</span><Button size="sm" variant="ghost" className="ml-2 h-auto px-2 py-0.5 align-baseline" onClick={() => void run(refresh)}>{t("ui.chat.chat-toolbar.retry")}</Button></AlertDescription></Alert> : null}</Reveal>
     {mode === "full" ? <>
-      <KnowledgeFolders collections={[...new Set(documents.map(document => document.collection).filter((value): value is string => Boolean(value)))]} onChanged={() => { void refresh().catch(() => {}); setResults(null); }} />
+      <KnowledgeFolders collections={[...new Set(documents.map(document => document.collection).filter((value): value is string => Boolean(value)))]} onChanged={() => { clearSearch(); void refresh(); }} />
       {/* Searching the content may embed the query, so it runs on Enter rather than as you type. */}
       <form aria-label={t("ui.knowledge.document-library.searchDocumentKnowledge")} onSubmit={event => void search(event)}>
         <FieldGroup className="flex flex-row flex-wrap items-center gap-2">
-          <Field className="w-auto"><FieldLabel className="sr-only" htmlFor="knowledge-document-scope">{t("ui.knowledge.document-library.searchKnowledgeCollections")}</FieldLabel><SelectField id="knowledge-document-scope" aria-label={t("ui.knowledge.document-library.searchKnowledgeCollections")} disabled={busy} value={searchCollection} onValueChange={value => { setSearchCollection(value); setResults(null); }}><SelectOption value="">{t("ui.knowledge.document-library.allCollections")}</SelectOption>{[...new Set([...documents.flatMap(document => document.collection ? [document.collection] : []), ...(searchCollection ? [searchCollection] : [])])].sort().map(name => <SelectOption key={name} value={name}>{name}{documents.some(document => document.collection === name) ? "" : t("ui.knowledge.document-library.noKnowledgeYet")}</SelectOption>)}</SelectField></Field>
-          <Field className="min-w-0 flex-1 basis-48"><FieldLabel htmlFor="knowledge-document-query" className="sr-only">{t("documents.searchLabel")}</FieldLabel><ToolbarSearch id="knowledge-document-query" aria-label={t("documents.searchLabel")} disabled={busy} maxLength={2000} onChange={event => setQuery(event.target.value)} placeholder={t("documents.searchPlaceholder")} required value={query} /></Field>
+          <Field className="w-auto"><FieldLabel className="sr-only" htmlFor="knowledge-document-scope">{t("ui.knowledge.document-library.searchKnowledgeCollections")}</FieldLabel><SelectField id="knowledge-document-scope" aria-label={t("ui.knowledge.document-library.searchKnowledgeCollections")} disabled={busy} value={searchCollection} onValueChange={value => { setSearchCollection(value); clearSearch(); }}><SelectOption value="">{t("ui.knowledge.document-library.allCollections")}</SelectOption>{[...new Set([...documents.flatMap(document => document.collection ? [document.collection] : []), ...(searchCollection ? [searchCollection] : [])])].sort().map(name => <SelectOption key={name} value={name}>{name}{documents.some(document => document.collection === name) ? "" : t("ui.knowledge.document-library.noKnowledgeYet")}</SelectOption>)}</SelectField></Field>
+          <Field className="min-w-0 flex-1 basis-48"><FieldLabel htmlFor="knowledge-document-query" className="sr-only">{t("documents.searchLabel")}</FieldLabel><ToolbarSearch id="knowledge-document-query" aria-label={t("documents.searchLabel")} disabled={busy} maxLength={2000} onChange={event => { setQuery(event.target.value); clearSearch(); }} placeholder={t("documents.searchPlaceholder")} required value={query} /></Field>
         </FieldGroup>
       </form>
       {results?.length === 0 ? <p role="status" className="text-sm leading-6 text-muted-foreground">{t("documents.noMatches")}</p> : null}
@@ -267,10 +318,10 @@ export function DocumentLibrary({ mode, importOpen, onImportClose, onShowAll, hi
           <DropdownMenu modal={false}>
             <DropdownMenuTrigger asChild><Button size="icon-sm" variant="ghost" aria-label={tf("ui.assistants.moreActionsFor", { v0: document.filename })} disabled={busy}><MoreHorizontal aria-hidden="true" /></Button></DropdownMenuTrigger>
             <DropdownMenuContent align="end">
-              {document.ocr?.status === "failed" ? <DropdownMenuItem aria-label={`${t("documents.ocrRetry")} ${document.filename}`} title={document.ocr.error ?? undefined} onSelect={() => void run(async () => { await documentRequest(`/api/documents/${document.id}/ocr`, { method: "POST" }); await refresh(); toast(t("documents.ocrRetrying")); })}><ScanText aria-hidden="true" />{t("documents.ocrRetry")}</DropdownMenuItem> : null}
-              <DropdownMenuItem aria-label={`${t("documents.reindex")} ${document.filename}`} onSelect={() => void run(async () => { await documentRequest(`/api/documents/${document.id}`, { method: "POST" }); await refresh(); setResults(null); toast(t("documents.reindexed")); })}><RotateCw aria-hidden="true" />{t("documents.reindex")}</DropdownMenuItem>
+              {document.ocr?.status === "failed" ? <DropdownMenuItem aria-label={`${t("documents.ocrRetry")} ${document.filename}`} title={document.ocr.error ?? undefined} onSelect={() => void run(async signal => { await documentRequest(`/api/documents/${document.id}/ocr`, { method: "POST", signal }); await refresh(signal); toast(t("documents.ocrRetrying")); })}><ScanText aria-hidden="true" />{t("documents.ocrRetry")}</DropdownMenuItem> : null}
+              <DropdownMenuItem aria-label={`${t("documents.reindex")} ${document.filename}`} onSelect={() => void run(async signal => { await documentRequest(`/api/documents/${document.id}`, { method: "POST", signal }); await refresh(signal); clearSearch(); toast(t("documents.reindexed")); })}><RotateCw aria-hidden="true" />{t("documents.reindex")}</DropdownMenuItem>
               {document.folder ? null : <><DropdownMenuSeparator />
-              <DropdownMenuItem variant="destructive" aria-label={`${t("documents.deleteLabel")} ${document.filename}`} onSelect={async () => { if (await confirm({ title: t("ui.confirm.deleteDocument"), description: `${t("documents.deleteConfirmPrefix")}${document.filename}${t("documents.deleteConfirmSuffix")}`, action: t("ui.confirm.delete"), destructive: true })) void run(async () => { await documentRequest(`/api/documents/${document.id}`, { method: "DELETE" }); await animateRemoval(document.id, refresh); setResults(null); toast(t("documents.deleted")); }); }}><Trash2 aria-hidden="true" />{t("documents.delete")}</DropdownMenuItem></>}
+              <DropdownMenuItem variant="destructive" aria-label={`${t("documents.deleteLabel")} ${document.filename}`} onSelect={async () => { if (await confirm({ title: t("ui.confirm.deleteDocument"), description: `${t("documents.deleteConfirmPrefix")}${document.filename}${t("documents.deleteConfirmSuffix")}`, action: t("ui.confirm.delete"), destructive: true })) void removeDocument(document.id); }}><Trash2 aria-hidden="true" />{t("documents.delete")}</DropdownMenuItem></>}
             </DropdownMenuContent>
           </DropdownMenu>
         </div>

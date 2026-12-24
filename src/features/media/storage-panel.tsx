@@ -4,7 +4,7 @@ import { useRefreshOnReturn } from "@/lib/use-refresh-on-return";
 
 import { getApiErrorMessage } from "@/lib/api-error-message";
 
-import { useCallback, useEffect, useState } from "react";
+import { useCallback, useEffect, useRef, useState } from "react";
 import { Button } from "@/components/ui/button";
 import { formatSize } from "@/features/settings/data-location";
 import { Reveal } from "@/components/ui/reveal";
@@ -20,41 +20,49 @@ export function StoragePanel({ revision = 0, onChanged, embedded = false }: { re
   const confirm = useConfirm();
   const toast = useToast();
   const [stats, setStats] = useState<StorageStats | null>(null);
-  /* A read is always in flight on mount, so `busy` starts true. Starting it
-     false painted the "nothing here yet" line for one frame and then swapped it
-     for the loading line, which read as the numbers flickering into view. */
-  const [busy, setBusy] = useState(true);
-  const [error, setError] = useState("");
+  const read = useRef<AbortController | null>(null);
+  const [reading, setReading] = useState(true);
+  const [cleaning, setCleaning] = useState(false);
+  const busy = reading || cleaning;
+  const [readError, setReadError] = useState("");
+  const [cleanupError, setCleanupError] = useState("");
+  const error = cleanupError || readError;
   const refresh = useCallback(async () => {
-    setBusy(true); setError("");
+    read.current?.abort();
+    const controller = new AbortController();
+    read.current = controller;
+    setReading(true); setReadError("");
     try {
-      const response = await fetch("/api/media", { cache: "no-store" });
+      const response = await fetch("/api/media", { cache: "no-store", signal: controller.signal });
       const payload = await response.json();
+      if (controller.signal.aborted) return;
       if (!response.ok) throw new Error(getApiErrorMessage(payload, t("mediaStorage.loadError")));
       setStats(payload.data);
-    } catch (error) { setError(error instanceof Error ? error.message : t("mediaStorage.readFailed")); }
-    finally { setBusy(false); }
+    } catch (error) { if (!controller.signal.aborted) setReadError(error instanceof Error ? error.message : t("mediaStorage.readFailed")); }
+    finally { if (read.current === controller) { read.current = null; setReading(false); } }
   }, []);
-  useEffect(() => { void refresh(); }, [refresh, revision]);
+  useEffect(() => {
+    if (!cleaning) void refresh();
+    return () => { read.current?.abort(); read.current = null; };
+  }, [refresh, revision, cleaning]);
 
   async function cleanup() {
-    setBusy(true); setError("");
+    setCleaning(true); setCleanupError(""); setReadError("");
     try {
       const response = await workspaceFetch("/api/media/cleanup", { method: "POST" });
       const payload = await response.json();
       if (!response.ok) throw new Error(getApiErrorMessage(payload, t("mediaStorage.cleanupFailed")));
       toast(`${t("mediaStorage.cleaned")} ${payload.data.removedCount} ${t("mediaStorage.freedFiles")} ${formatSize(payload.data.freedBytes)}${payload.data.failedCount ? ` ${payload.data.failedCount} ${t("mediaStorage.failedSuffix")}` : ""}`);
-      await refresh();
-      onChanged?.();
-    } catch (error) { setError(error instanceof Error ? error.message : t("mediaStorage.cleanupFailed")); }
-    finally { setBusy(false); }
+    } catch (error) { setCleanupError(error instanceof Error ? error.message : t("mediaStorage.cleanupFailed")); }
+    // A lost response can follow a committed deletion. Re-read without resending the cleanup.
+    finally { setCleaning(false); onChanged?.(); }
   }
   async function askCleanup() {
     if (await confirm({ title: t("mediaStorage.cleanup"), description: t("mediaStorage.retentionNote"), action: t("mediaStorage.confirmCleanup"), destructive: true })) await cleanup();
   }
 
   const content = <div className="flex flex-col gap-4">
-    <Reveal className="-mt-4">{error ? <p role="alert" className="mt-4 rounded-lg bg-destructive/5 p-3 text-sm text-destructive shadow-hairline"><span>{localizeMessage(error)}</span><Button size="sm" variant="ghost" className="ml-2 h-auto px-2 py-0.5 align-baseline" onClick={() => void refresh()}>{t("ui.chat.chat-toolbar.retry")}</Button></p> : null}</Reveal>
+    <Reveal className="-mt-4">{error ? <p role="alert" className="mt-4 rounded-lg bg-destructive/5 p-3 text-sm text-destructive shadow-hairline"><span>{localizeMessage(error)}</span><Button size="sm" variant="ghost" className="ml-2 h-auto px-2 py-0.5 align-baseline" disabled={busy} onClick={() => { setCleanupError(""); void refresh(); }}>{t("ui.chat.chat-toolbar.retry")}</Button></p> : null}</Reveal>
     {stats ? <dl className="stat-grid">
       <div><dt>{t("mediaStorage.diskUsage")}</dt><dd>{formatSize(stats.totalBytes).split(" ")[0]} <span className="text-xs font-normal text-muted-foreground">{formatSize(stats.totalBytes).split(" ")[1]}</span></dd></div>
       <div><dt>{t("mediaStorage.assetCount")}</dt><dd>{stats.assetCount}</dd></div>
@@ -66,7 +74,7 @@ export function StoragePanel({ revision = 0, onChanged, embedded = false }: { re
       <div className="flex items-center gap-1"><Button size="sm" variant="ghost" disabled={busy || !stats?.reclaimableCount} onClick={() => void askCleanup()}>{t("mediaStorage.cleanup")}</Button></div></div>
   </div>;
   // Read again when the window comes back into view, instead of a refresh button.
-  useRefreshOnReturn(() => refresh());
+  useRefreshOnReturn(() => { if (!read.current) return refresh(); }, !cleaning);
   if (embedded) return content;
   return <section className="surface" aria-label={t("mediaStorage.title")}><div className="flex flex-col gap-1 p-5 pb-0"><h2 className="text-base font-semibold tracking-title">{t("mediaStorage.title")}</h2><p className="text-sm text-muted-foreground">{t("mediaStorage.description")}</p></div><div className="p-5">{content}</div></section>;
 }

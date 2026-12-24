@@ -8,16 +8,20 @@ export type SourceChat = { id: string; title: string; archived: boolean };
 export type AssetDetail = Omit<Asset, "referenceCount"> & { generation: GenerationRecipe | null; sourceChat: SourceChat | null; references: { messageId: string; chat: SourceChat }[]; usedByGenerations: string[]; messageReferenceCount: number; generationReferenceCount: number; regenerationUnavailable: string | null };
 export type Filters = { type: string; kind: string; usage: string };
 
+export class MediaRequestError extends Error {
+  constructor(message: string, readonly status: number) { super(message); }
+}
+
 async function request<T>(url: string, options?: RequestInit): Promise<T> {
   const response = await workspaceFetch(url, { cache: "no-store", ...options });
   const payload: unknown = await response.json().catch(() => null);
-  if (!response.ok || !payload) throw new Error(getApiErrorMessage(payload, t("mediaApi.actFailed")));
+  if (!response.ok || !payload) throw new MediaRequestError(getApiErrorMessage(payload, t("mediaApi.actFailed")), response.status);
   return payload as T;
 }
 const path = (id: string) => `/api/media/${encodeURIComponent(id)}`;
 export const mediaApi = {
-  list(filters: Filters, cursor?: string) { return request<{ data: Asset[]; pageInfo: { nextCursor: string | null } }>(`/api/media/library?${new URLSearchParams({ ...filters, ...(cursor ? { cursor } : {}) })}`); },
-  detail: (id: string) => request<{ data: AssetDetail }>(`${path(id)}/details`),
+  list(filters: Filters, cursor?: string, signal?: AbortSignal) { return request<{ data: Asset[]; pageInfo: { nextCursor: string | null } }>(`/api/media/library?${new URLSearchParams({ ...filters, ...(cursor ? { cursor } : {}) })}`, { signal }); },
+  detail: (id: string, signal?: AbortSignal) => request<{ data: AssetDetail }>(`${path(id)}/details`, { signal }),
   delete: (id: string) => request<{ data: { freedBytes: number } }>(path(id), { method: "DELETE" }),
   locate: (id: string) => request<{ data: { absolutePath: string } }>(`${path(id)}/locate`, { method: "POST" }),
   regenerate: (id: string) => request<{ asset: { assetId: string } }>(`${path(id)}/regenerate`, { method: "POST", headers: { "Content-Type": "application/json" }, body: JSON.stringify({ confirm: true }) }),
