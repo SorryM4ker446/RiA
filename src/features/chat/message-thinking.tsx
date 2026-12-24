@@ -81,8 +81,9 @@ export function useDisclosureMotion() {
  * it by hand holds until the next of those moments. A turn whose provider returned
  * no text says it reasoned, and offers nothing to open.
  */
-export function MessageThinking({ thinking, live, reasoning, answering, toolName }: {
-  thinking: Thinking;
+export function MessageThinking({ thinking, live, reasoning, answering, toolName, receipts }: {
+  thinking: Thinking | null;
+  receipts?: ToolActivityLine[];
   /** The turn is still running, including while it waits for an approval. */
   live: boolean;
   /** Reasoning text is arriving now. */
@@ -95,8 +96,9 @@ export function MessageThinking({ thinking, live, reasoning, answering, toolName
   const disclosure = useRef<HTMLDetailsElement>(null);
   const body = useRef<HTMLDivElement>(null);
   const following = useRef(true);
-  const open = live && !answering;
-  const hidden = thinking.kind === "hidden";
+  const hidden = thinking?.kind === "hidden";
+  const readable = Boolean(thinking && !hidden);
+  const open = live && readable && !answering;
   const elapsed = useElapsed(reasoning);
   const moveDisclosure = useDisclosureMotion();
   const placed = useRef<HTMLDetailsElement | null>(null);
@@ -120,17 +122,17 @@ export function MessageThinking({ thinking, live, reasoning, answering, toolName
   useLayoutEffect(() => {
     const node = body.current;
     if (node && live && following.current) node.scrollTop = node.scrollHeight;
-  }, [thinking.text.length, live]);
+  }, [thinking?.text.length, live]);
 
-  const taken = seconds(thinking.durationMs ?? elapsed);
-  if (hidden) return <p className="message-reasoning-static">
-    {taken ? tf("chat.thinking.hiddenDone", { seconds: taken }) : t("chat.thinking.hiddenDoneShort")}
+  const taken = seconds(reasoning ? elapsed : thinking?.durationMs ?? elapsed);
+  const privateTitle = taken ? tf("chat.thinking.hiddenDone", { seconds: taken }) : t("chat.thinking.hiddenDoneShort");
+  if (hidden && !receipts?.length) return <p className="message-reasoning-static">
+    {privateTitle}
     <span className="message-reasoning-note">{t("chat.thinking.hiddenNote")}</span>
   </p>;
-  const summary = thinking.kind === "summary";
-  const title = reasoning
+  const title = !thinking ? null : hidden ? privateTitle : reasoning
     ? (taken ? tf("chat.thinking.liveTime", { seconds: taken }) : t("chat.messages.reasoningLive"))
-    : summary
+    : thinking.kind === "summary"
       ? (taken ? tf("chat.thinking.summaryDone", { seconds: taken }) : t("chat.thinking.summary"))
       : (taken ? tf("chat.thinking.done", { seconds: taken }) : t("chat.messages.reasoningTitle"));
   return <details ref={disclosure} className="message-reasoning" data-live={live || undefined}>
@@ -142,16 +144,21 @@ export function MessageThinking({ thinking, live, reasoning, answering, toolName
       moveDisclosure(node, opening);
     }}>
       <ChevronRight aria-hidden="true" className="reasoning-chevron" />
-      <span className={reasoning ? "thinking-live" : undefined}>{title}</span>
+      {title ? <span className={reasoning ? "thinking-live" : undefined}>{title}</span> : null}
+      {receipts?.length ? <span className="stage-tool-count">{title ? "· " : ""}{tf("chat.thinking.toolCount", { count: receipts.length })}</span> : null}
     </summary>
     <div ref={body} className="message-reasoning-body" onScroll={event => { const node = event.currentTarget; following.current = node.scrollHeight - node.scrollTop - node.clientHeight < 24; }}>
-      {thinking.segments.map((segment, index) => {
-        const tools = segment.tools.flatMap(id => toolName(id) ?? []);
+      {hidden ? <p className="message-reasoning-note">{t("chat.thinking.hiddenNote")}</p> : null}
+      {thinking?.segments.map((segment, index) => {
+        const tools = receipts ? [] : segment.tools.flatMap(id => toolName(id) ?? []);
         return <div key={index}>
           {segment.text ? <p className="whitespace-pre-wrap">{segment.text}</p> : null}
           {tools.length ? <p className="message-reasoning-step">{tf("chat.thinking.usedTools", { tools: tools.join(t("chat.composer.attachmentSeparator")) })}</p> : null}
         </div>;
       })}
+      {receipts?.length ? <ul className="stage-receipts">
+        {receipts.map(line => <li key={line.id} data-tone={line.tone}>{line.text}</li>)}
+      </ul> : null}
     </div>
   </details>;
 }

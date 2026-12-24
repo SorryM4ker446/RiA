@@ -4,6 +4,7 @@ import { workspaceFetch } from "@/lib/workspace-client";
 import type { ModelMode, UploadableFilePart } from "@/features/chat/page-utils";
 import { isDocumentAttachment } from "@/lib/media/limits";
 import { getApiErrorFix, projectInstructionPath, refusedSubmission, getApiErrorMessage as readApiErrorMessage } from "@/lib/api-error-message";
+import { replyUpdates } from "./steering-display";
 import { usePanelVisibility } from "./use-panel-visibility";
 import { useCallback, useEffect, useEffectEvent, useMemo, useRef, useState, useSyncExternalStore } from "react";
 import { chatApi, createChatTransport, isNotFoundError } from "@/features/chat/api-client";
@@ -110,7 +111,8 @@ export function useChatState() {
   const { session, state, draftRecovery, messages, addToolApprovalResponse: respondToApproval, status, error, clearError } = useActiveSession(confirmedChatId, chatId => transportFor(chatId));
   // Confirm both the conversation and the last submission before starting another turn.
   const { unconfirmed, fullHeldQueue } = state;
-  const isConversationReady = !unconfirmed && !fullHeldQueue && !isLoadingPreferences && restoringChatId === null && !isWorkspaceSaving && !isApprovalSaving && (activeChatId !== null || !isLoadingChats);
+  const replanning = state.startingSend === "replan";
+  const isConversationReady = !replanning && !unconfirmed && !fullHeldQueue && !isLoadingPreferences && restoringChatId === null && !isWorkspaceSaving && !isApprovalSaving && (activeChatId !== null || !isLoadingChats);
   // The session's transport was created when this conversation opened. A decision
   // continues with the model selected when the user gives it.
   const [decision, setDecision] = useState<{ session: ConversationSession; id?: string } | null>(null);
@@ -333,6 +335,7 @@ export function useChatState() {
     const current = session.getSnapshot();
     if (sessionRef.current !== session || session.isDisposed || current.startingSend || current.submitting
       || ("queued" in request ? current.queue[0] !== request.queued : current.draft !== request.draft)) return;
+    if (current.sendingQueuedId || (queued ? queued.held : session.isUnconfirmedUpdate(current.draft))) return;
     if (queued && (reply.live || current.recoveringApprovalId || replyPresentation(session.chat.lastMessage, session.chat.status).live)) return;
     const draft = current.draft;
     setInputNotice(null);
@@ -510,9 +513,18 @@ export function useChatState() {
     if (state.savingEditId) ids.add(state.savingEditId);
     return ids;
   }, [queue, state.submitting, state.savingEditId]);
+  // Typing an answer to a question still answers it. An action needs its
+  // own explicit decision before a follow-up can run.
+  const lastReply = messages.at(-1);
+  // A deletion or replacement can expose an earlier reply in the same session.
+  const steering = state.steering?.ownerMessageId && state.steering.ownerMessageId !== lastReply?.id ? undefined : state.steering;
+  const updates = useMemo(() => replyUpdates(lastReply?.role === "assistant" ? lastReply.metadata : undefined, steering?.records),
+    [lastReply, steering]);
+  const queueForApproval = modelMode === "chat" && !!reply.waitingFor && !pendingQuestion(messages);
   const composer = useComposer({
+    queueForApproval, sendingQueuedId: state.sendingQueuedId,
     session, queue: queue.filter(item => item.held !== "unconfirmed"), activeChatId,
-    answeringThere: Boolean(activeChat?.answering), awaitingApprovalThere: !!activeChat?.awaitingApproval || reply.live, answeringHere: isAnsweringHere,
+    answeringThere: Boolean(activeChat?.answering) && !reply.waitingFor, awaitingApprovalThere: !!activeChat?.awaitingApproval || reply.live, answeringHere: isAnsweringHere,
     isPending, isConversationReady, isHistoryReady: Boolean(confirmedChatId) && isHistoryReady, isDocumentScopeSaving,
     modelMode, choice, selectedModel, selectedModelInfo, appendAttachments, setPageError, onSubmit, onStop,
   });
@@ -639,9 +651,11 @@ export function useChatState() {
   }, [activeChatId, messages, session]);
 
   const replan = async (draft: import("./conversation-session").ComposerDraft, message: (typeof messages)[number]) => {
-    if (sessionRef.current !== session || isPending || !selectedModel || session.chat.lastMessage !== message ||
+    if (sessionRef.current !== session || isPending || !isConversationReady || session.uploading || !selectedModel || session.isUnconfirmedUpdate(draft) || session.chat.lastMessage !== message ||
       session.getSnapshot().draft !== draft || session.getSnapshot().startingSend || session.isDisposed) return;
-    const release = session.holdSendStart();
+    // Unlike an ordinary send, the draft stays in place until the decline succeeds.
+    // Keep it editable on failure or when the user leaves this conversation.
+    const release = session.holdSendStart("replan");
     let declined = false;
     try { declined = await declineApprovals(message.id, true); }
     catch (error) {
@@ -652,11 +666,11 @@ export function useChatState() {
   };
 
   const setInput = useCallback((text: string | ((current: string) => string)) => {
-    if (sessionRef.current !== session) return;
+    if (sessionRef.current !== session || session.getSnapshot().startingSend === "replan") return;
     session.setDraft(current => ({ ...current, text: typeof text === "function" ? text(current.text) : text }));
   }, [session]);
   const insertWorkspaceReference = useCallback((reference: WorkspaceReference, start: number, end: number) => {
-    if (sessionRef.current !== session) return false;
+    if (sessionRef.current !== session || session.getSnapshot().startingSend === "replan") return false;
     const draft = session.getSnapshot().draft;
     const selected = draft.workspaceReferences?.filter(ref => ref.path !== reference.path && draft.text.includes(workspaceReferenceText(ref.path))) ?? [];
     if (selected.length >= workspaceReferenceLimit) {
@@ -704,9 +718,20 @@ export function useChatState() {
   }, [arrivingQuestion, askRecorded, askShown]);
 
   return {
-    steering: state.steering, sendingUpdate: state.sendingUpdate, updateError: state.updateError,
+    queueForApproval, sendingQueuedId: state.sendingQueuedId,
+    queueInsteadOfSend: composer.queueInsteadOfSend,
+    steerQueued: async (target: string, item: (typeof queue)[number]) => {
+      if (sessionRef.current !== session) return;
+      textareaRef.current?.focus({ preventScroll: true });
+      const done = await session.steerQueued(target, item);
+      if (!done && sessionRef.current === session && !session.isDisposed) {
+        const current = session.getSnapshot().queue.find(entry => entry.id === item.id);
+        if (!current?.steeringId) toast(t(current === item ? "chat.queue.unchanged" : "chat.queue.changed"));
+      }
+    },
+    updates, steering, sendingUpdate: state.sendingUpdate, updateError: state.updateError,
     submitting: state.submitting, regenerating: state.regenerating, pendingMessageIds, canStop,
-    declineApprovals, replan,
+    declineApprovals, replan, replanning,
     toggleEphemeral, isEphemeralSaving, isDocumentScopeSaving, assistants, assistantsError, loadAssistants, applyAssistant, canApplyAssistant,
     setWorkspace, isWorkspaceSaving, setApprovalRule, isApprovalSaving, loadChats,
     nextChatsCursor, isLoadingMoreChats, loadMoreChats, olderMessagesCursor: state.olderCursor, isLoadingOlderMessages: state.loadingOlder, loadOlderMessages,

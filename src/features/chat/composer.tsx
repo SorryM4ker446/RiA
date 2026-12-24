@@ -16,17 +16,20 @@ import { Textarea } from "@/components/ui/textarea";
 import { Tooltip, TooltipContent, TooltipProvider, TooltipTrigger } from "@/components/ui/tooltip";
 import { CHAT_ATTACHMENT_TYPES, DOCUMENT_ATTACHMENT_TYPES, IMAGE_MEDIA_TYPES } from "@/lib/media/limits";
 import { cn } from "@/lib/utils/cn";
-import { ArrowUp, FileInput, ListPlus, Paperclip, Square } from "lucide-react";
+import { useToast } from "@/components/ui/toast";
+import { isTextDraft } from "./conversation-session";
+import { canSteerText } from "@/lib/chat/steering";
+import { ArrowUp, CornerUpRight, FileInput, ListPlus, Paperclip, Square } from "lucide-react";
 import { Spinner } from "@/components/ui/spinner";
 import { DocumentToolBar } from "@/features/chat/document-tool-bar";
 import { ComposerChoices, type ChoiceWord } from "@/features/chat/composer-choices";
 import { SKILL_ICON, SlashMenu, toolIcon } from "@/features/chat/slash-menu";
 import { useSlashMenu } from "@/features/chat/use-slash-menu";
 import { useWorkspaceReferenceMenu } from "@/features/chat/use-workspace-reference-menu";
-import { SteeringStatus } from "./steering-status";
+import { SteeringDock } from "./steering-status";
 import { ComposerAttachments, QueuedMessages } from "@/features/chat/composer-parts";
 import { Reveal } from "@/components/ui/reveal";
-import { DOCUMENT_TOOLS, toolLabel } from "@/features/chat/use-tools";
+import { catalogToolName, DOCUMENT_TOOLS, toolLabel } from "@/features/chat/use-tools";
 import type { ChatState } from "@/features/chat/use-chat-state";
 import { ModelMode } from "@/features/chat/page-utils";
 import type { ModelLibraryItem } from "@/lib/models/preferences-schema";
@@ -105,11 +108,12 @@ type Props = Pick<
   | "onModelSelect"
   | "modelLibrary"
   | "messages"
+  | "updates"
   | "setApprovalRule"
   | "isApprovalSaving"
   | "isLoadingChats"
   | "queuedMessages"
-  | "replan" | "steering" | "sendingUpdate" | "updateError"
+  | "replan" | "replanning" | "steering" | "sendingUpdate" | "sendingQueuedId" | "queueForApproval" | "queueInsteadOfSend" | "steerQueued" | "updateError"
   | "queueHeldBy"
   | "canQueue"
   | "queueMessage"
@@ -175,12 +179,12 @@ export function Composer(props: Props) {
 
   return <DraftForm {...props} placeholder={placeholder} isDocumentTool={isDocumentTool}
     before={<>
-      {props.steering?.records.length && (props.isWorking || !(messages.at(-1)?.metadata as {
-        steering?: { id: string }[];
-      } | undefined)?.steering?.some(record => record.id === props.steering?.records[0].id))
-        ? <SteeringStatus records={props.steering.records} /> : null}
+      <SteeringDock key={props.steering?.target ?? props.session.id} records={props.updates}
+        hasReply={messages.at(-1)?.role === "assistant"} toolName={id => catalogToolName(props.tools, id)} />
       {props.updateError ? <p role="alert" className="text-xs text-destructive">{t("chat.steer.refused")}</p> : null}
-      <QueuedMessages queuedMessages={queuedMessages} queueHeldBy={queueHeldBy} editQueued={editQueued} removeQueued={removeQueued} />
+      <QueuedMessages steering={props.canStop && isConversationReady ? props.steering : undefined}
+        sendingQueuedId={props.sendingQueuedId} sendingUpdate={props.sendingUpdate} steerQueued={props.steerQueued}
+        queuedMessages={queuedMessages} queueHeldBy={queueHeldBy} editQueued={editQueued} removeQueued={removeQueued} />
       {modelMode === "chat" && toolCatalogError ? (
         <p className="text-[11px] text-warning">
           {tf("chat.composer.toolCatalogError", { detail: toolCatalogError })}
@@ -339,7 +343,7 @@ export function Composer(props: Props) {
 /** The field, its suggestions and the send action update as the user types.
  * Controls, attachments and queued rows come from the parent and stay put. */
 function DraftForm({
-  session, messages, replan, steering, sendingUpdate, onSubmit, onStop, modelMode, isPending, isWorking, canStop, isConverting, isDocumentScopeSaving,
+  session, messages, replan, replanning, steering, sendingUpdate, sendingQueuedId, queueForApproval, queueInsteadOfSend, selectedModel, onSubmit, onStop, modelMode, isPending, isWorking, canStop, isConverting, isDocumentScopeSaving,
   isConversationReady, tools, skills, choice, chooseTool, toggleSkill, removeLastChoice, removeTool,
   loadToolCatalog, assistants, applyAssistant, canApplyAssistant, setInput, insertWorkspaceReference,
   handleTextareaKeyDown, onTextareaPaste, textareaRef, activeChatId, activeChat, selectedModelInfo,
@@ -350,13 +354,24 @@ function DraftForm({
   const draft = useSyncExternalStore(session.subscribe, readDraft, readDraft);
   const { text: input, attachments } = draft;
   const last = messages.at(-1);
-  const plainUpdate = modelMode === "chat" && isConversationReady && input.trim() && !attachments.length
-    && !draft.workspaceReferences?.length && !choice.tool && !choice.skills.length && !session.uploading && !attachingImageKey;
-  const updateLimit = steering && (steering.records.length >= 8 || input.trim().length > 4000 ||
-    steering.records.reduce((total, item) => total + item.text.length, input.trim().length) > 8000);
-  const awaitingAction = last?.role === "assistant" && !pendingQuestion(messages) &&
-    last.parts.some(part => "state" in part && part.state === "approval-requested") &&
+  const textOnly = modelMode === "chat" && isTextDraft(draft) && !choice.tool && !choice.skills.length;
+  const plainUpdate = textOnly && isConversationReady && !!input.trim() && !session.uploading && !attachingImageKey;
+  const toast = useToast();
+  const unconfirmed = session.isUnconfirmedUpdate(draft);
+  const canUpdate = canStop && steering?.open && !queueForApproval && (!unconfirmed || session.isUnconfirmedUpdate(draft, steering.target));
+  const updateLimit = plainUpdate && steering && !canSteerText(steering.records, input);
+  const canReplan = queueForApproval && last && textOnly && !unconfirmed && selectedModel && !isPending && !isDocumentScopeSaving &&
     !last.parts.some(part => "state" in part && part.state === "approval-responded");
+  const queueable = canQueue(draft);
+  const busy = isWorking || queueInsteadOfSend;
+  const showActions = replanning || queueable || (plainUpdate && (canUpdate || canReplan)) || (sendingUpdate && !sendingQueuedId);
+  function steer() {
+    if (sendingUpdate) return;
+    if (!canUpdate || !plainUpdate) return toast(t("chat.steer.unavailable"));
+    if (updateLimit) return toast(t("chat.steer.limit"));
+    textareaRef.current?.focus({ preventScroll: true });
+    void session.steer(steering.target, draft);
+  }
   const allowedToolIds = activeChat?.assistantConfig?.tools;
   const modelCanCallTools = selectedModelInfo?.supportsTools !== false;
   const isDirectRun = modelMode === "chat" && choice.tool?.surface.user?.run === "direct" && !input.trim();
@@ -365,7 +380,14 @@ function DraftForm({
   // ---- The slash menu: what the word being typed offers, and moving through it.
   const slash = useSlashMenu({
     modelMode, input, setInput, tools, skills, assistants, choice, chooseTool, toggleSkill, applyAssistant, canApplyAssistant, isPending, loadToolCatalog,
-    removeLastChoice, handleTextareaKeyDown: event => handleTextareaKeyDown(event, draft), textareaRef, allowedToolIds, modelCanCallTools, activeTemplateId: activeChat?.assistantConfig?.templateId,
+    removeLastChoice, handleTextareaKeyDown: event => {
+      if (event.key === "Enter" && (event.ctrlKey || event.metaKey) && !event.shiftKey) {
+        event.preventDefault();
+        if (!event.repeat && !event.altKey) steer();
+        return;
+      }
+      handleTextareaKeyDown(event, draft);
+    }, textareaRef, allowedToolIds, modelCanCallTools, activeTemplateId: activeChat?.assistantConfig?.templateId,
   });
   const workspaceMenu = useWorkspaceReferenceMenu({ input, chatId: activeChatId,
     grantId: modelMode === "chat" && !isPending ? activeChat?.workspaceGrantId : null, textarea: textareaRef, insert: insertWorkspaceReference });
@@ -427,7 +449,7 @@ function DraftForm({
       onDragLeave={onComposerDragLeave}
       onDragOver={onComposerDragOver}
       onDrop={onComposerDrop}
-      onSubmit={event => { event.preventDefault(); void onSubmit({ draft }); }}
+      onSubmit={event => { event.preventDefault(); if (busy) queueMessage(draft); else void onSubmit({ draft }); }}
     >
       {before}
       {/* One bordered surface holds the prompt, the controls that shape it, and the
@@ -445,6 +467,7 @@ function DraftForm({
             <DraftTextarea
               key={session.id}
               data-chat-draft
+              readOnly={replanning}
               className="composer-input block h-full min-h-0 w-full resize-none overflow-y-auto rounded-none px-4 py-3 shadow-none focus-visible:ring-0"
               onValue={box => { slash.onChange(box); workspaceMenu.onCaret(box.selectionStart); }}
               onKeyDown={event => { if (!workspaceMenu.onKeyDown(event)) slash.onKeyDown(event); }}
@@ -464,28 +487,38 @@ function DraftForm({
           </div>
         </div>
         {attachmentRow}
-        {plainUpdate && awaitingAction && !isPending && !isDocumentScopeSaving ? (
-          <div className="flex justify-end px-3 pb-2">
-            <Button type="button" size="sm" variant="secondary" onClick={() => void replan(draft, last)}>{t("chat.steer.replan")}</Button>
-          </div>
-        ) : null}
-        {plainUpdate && canStop && steering?.open ? (
-          <div className="flex flex-wrap items-center justify-end gap-2 px-3 pb-2">
-            <span className="text-xs text-muted-foreground">{t(updateLimit ? "chat.steer.limit" : "chat.steer.hint")}</span>
-            <Button type="button" size="sm" variant="secondary" disabled={sendingUpdate || updateLimit}
-              onClick={() => void session.steer(steering.target, draft)}>{t("chat.steer.send")}</Button>
-          </div>
-        ) : null}
-        <div className="flex items-end justify-between gap-2 px-3 pb-3">
+        <div className="flex items-center justify-between gap-2 px-3 pb-3">
           {children}
-          {/* Stopping replaces sending while a turn is running. The label says
-            exactly that: the request to the provider is abandoned, not undone,
-            and anything already produced stays on screen. */}
-          {/* While an answer is coming, what is written now can wait its turn (Enter does the same). */}
-          {isWorking && canQueue(draft) ? (
-            <Button type="button" size="icon" variant="ghost" className="rounded-full" aria-label={t("chat.queue.add")} title={t("chat.queue.add")} onClick={() => queueMessage(draft)}>
-              <ListPlus aria-hidden="true" />
-            </Button>
+          {busy ? (
+            <TooltipProvider delayDuration={250}>
+              <div className="composer-followup" inert={!showActions}>
+                {last && (canReplan || replanning) ? (
+                  <Tooltip><TooltipTrigger asChild>
+                    <Button size="sm" variant="ghost" aria-label={t("chat.steer.replan")}
+                      onClick={() => { textareaRef.current?.focus({ preventScroll: true }); void replan(draft, last); }}
+                      disabled={replanning || !plainUpdate || sendingUpdate}>
+                      {replanning ? <Spinner /> : null}{t("chat.steer.replanShort")}
+                    </Button>
+                  </TooltipTrigger><TooltipContent>{t("chat.steer.replan")}</TooltipContent></Tooltip>
+                ) : canUpdate && textOnly ? (
+                  <Tooltip><TooltipTrigger asChild>
+                    <Button size="sm" variant="ghost" aria-label={t("chat.steer.send")} aria-keyshortcuts="Control+Enter Meta+Enter"
+                      aria-disabled={!!updateLimit} disabled={sendingUpdate || !plainUpdate} onClick={steer}>
+                      {sendingUpdate && !sendingQueuedId ? <Spinner /> : <CornerUpRight aria-hidden="true" />}
+                      {t("chat.steer.short")}
+                    </Button>
+                  </TooltipTrigger><TooltipContent>
+                    {updateLimit ? t("chat.steer.limit") : <>{t("chat.steer.hint")} · {typeof navigator !== "undefined" && /Mac|iPhone|iPad/.test(navigator.platform) ? "⌘" : "Ctrl+"}Enter</>}
+                  </TooltipContent></Tooltip>
+                ) : null}
+                <Tooltip><TooltipTrigger asChild>
+                  <Button size="sm" variant="ghost" aria-label={t("chat.queue.add")} aria-keyshortcuts="Enter"
+                    disabled={!queueable} onClick={() => { textareaRef.current?.focus({ preventScroll: true }); queueMessage(draft); }}>
+                    <ListPlus aria-hidden="true" />{t("chat.queue.short")}
+                  </Button>
+                </TooltipTrigger><TooltipContent>{t("chat.queue.hint")} · Enter</TooltipContent></Tooltip>
+              </div>
+            </TooltipProvider>
           ) : null}
           {isConverting && !canStop ? (
             <Button size="icon" className="rounded-full" disabled aria-label={t("ui.chat.composer.runningTool")}>
@@ -493,7 +526,7 @@ function DraftForm({
             </Button>
           ) : canStop ? (
             <Button
-              aria-label={t("chat.composer.stop")}
+              aria-label={t("chat.composer.stop")} title={t("chat.composer.stopHint") + " · Esc"}
               className="rounded-full"
               size="icon"
               onClick={onStop}
@@ -503,12 +536,12 @@ function DraftForm({
               <Square aria-hidden="true" className="fill-current" />
               <span className="sr-only">{t("chat.composer.stop")}</span>
             </Button>
-          ) : (
+          ) : queueInsteadOfSend ? null : (
             <Button
               size="icon"
               className="rounded-full"
               // A picture being added from the conversation joins this message; sending waits for it.
-              disabled={isPending || !isConversationReady || isDocumentScopeSaving || !canSend || Boolean(attachingImageKey)}
+              disabled={isPending || !!sendingQueuedId || unconfirmed || !isConversationReady || isDocumentScopeSaving || !canSend || Boolean(attachingImageKey)}
               type="submit"
             >
               <ArrowUp aria-hidden="true" strokeWidth={2.25} />

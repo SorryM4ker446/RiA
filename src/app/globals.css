@@ -1164,7 +1164,7 @@ article:focus-within .chat-assistant-actions .message-actions,
 .chat-dock-tray > .reveal, .chat-dock-tray > .chat-dock-notice { transition: grid-template-rows var(--dur-base) var(--ease-out), opacity var(--dur-fast) var(--ease-out), visibility var(--dur-base) var(--ease-out), margin-bottom var(--dur-base) var(--ease-out); }
 .chat-dock-tray > .reveal[data-state="open"], .chat-dock-tray > .chat-dock-notice[data-state="open"], .chat-dock-tray > .chat-error { margin-bottom: 0.5rem; }
 .chat-dock-tray > .reveal[data-state="closed"], .chat-dock-tray > .chat-dock-notice[data-state="closed"] { margin-bottom: 0; }
-.composer-surface { border: 1px solid hsl(var(--input)); border-radius: 18px; background: hsl(var(--card)); box-shadow: 0 4px 24px hsl(var(--shadow) / .05); transition: border-color var(--dur-fast) var(--ease-out), box-shadow var(--dur-base) var(--ease-out); }
+.composer-surface { container-type: inline-size; border: 1px solid hsl(var(--input)); border-radius: 18px; background: hsl(var(--card)); box-shadow: 0 4px 24px hsl(var(--shadow) / .05); transition: border-color var(--dur-fast) var(--ease-out), box-shadow var(--dur-base) var(--ease-out); }
 .composer-surface:focus-within { border-color: hsl(var(--ring) / .6); box-shadow: 0 0 0 3px hsl(var(--ring) / .08), 0 8px 28px hsl(var(--shadow) / .06); }
 .composer-input { scrollbar-gutter: stable; }
 /* Words chosen with the slash menu: the theme's own ink, set apart by weight and a glyph. */
@@ -2159,10 +2159,58 @@ html:not(.dark) :is(.workspace-nav-link[aria-current="page"], .sidebar-chat-row[
 .composer-control > svg:last-child { width: 12px; height: 12px; margin-inline-start: -1px; opacity: .5; transition: opacity var(--dur-fast) var(--ease-out); }
 .composer-control:hover > svg:last-child, .composer-control[data-state="open"] > svg:last-child { opacity: .8; }
 
+/* Keep the stop button and the model picker in place while typing. */
+.composer-followup {
+  display: flex; align-items: center; flex-shrink: 0; padding: 2px; border-radius: 999px;
+  background: hsl(var(--muted) / .7);
+  transition: opacity var(--dur-fast) var(--ease-out), transform var(--dur-fast) var(--ease-out), visibility var(--dur-fast) var(--ease-out);
+}
+.composer-followup[inert] { opacity: 0; transform: translateY(3px); visibility: hidden; }
+.composer-followup button { height: 28px; border-radius: 999px; gap: 5px; padding-inline: 10px; }
+.composer-followup button + button { color: hsl(var(--muted-foreground)); }
+.composer-followup button:hover { background: hsl(var(--card)); color: hsl(var(--foreground)); }
+.composer-followup button[aria-disabled=true] { opacity: .5; }
+.composer-followup button svg, .steering-summary svg { width: 14px; height: 14px; }
+.steering-summary { animation: content-in var(--dur-fast) var(--ease-out); }
+.steering-receipt { animation: content-in var(--dur-base) var(--ease-out); }
+.steering-message { margin-block: 18px; margin-inline-end: -1rem; }
+.reply-stage { display: flow-root; min-width: 0; }
+.reply-stage:empty { display: none; }
+/* The live row owns the result until its exit finishes. Keep the new
+   list out of the disclosure's measured height during that handoff. */
+.message-reasoning:has(+ .tool-activity[data-closing]) .stage-receipts { display: none; }
+.stage-receipts { display: grid; gap: 4px; font-size: 12px; overflow-wrap: anywhere; }
+.stage-receipts li::before { content: "·"; margin-right: 6px; }
+.stage-receipts [data-tone="warning"] { color: hsl(var(--warning)); }
+.stage-receipts [data-tone="error"] { color: hsl(var(--destructive)); }
+@media (prefers-reduced-motion: no-preference) {
+  .stage-tool-count, .reply-stage > .message-reasoning[data-live] { animation: content-in var(--dur-base) var(--ease-out); }
+}
+.steering-message + .reply-stage:empty + .steering-message { margin-block-start: -10px; }
+.steering-message:last-child { margin-block-end: 4px; }
+.steering-exit { height: 28px; min-width: 0; overflow: hidden; pointer-events: none; }
+@keyframes steering-release {
+  from { opacity: 1; height: 28px; margin-bottom: 0; }
+  to { opacity: 0; height: 0; margin-bottom: -8px; transform: translateY(-4px); }
+}
+@media (prefers-reduced-motion: no-preference) {
+  .steering-exit { animation: steering-release var(--dur-base) var(--ease-out) forwards; }
+}
+.steering-receipt[data-state="expired"] { color: hsl(var(--warning)); }
+@container (max-width: 620px) {
+  .composer-followup button { padding-inline: 8px; }
+  .composer-followup button svg:not(.animate-spin) { display: none; }
+  .composer-controls:has(+ .composer-followup) .composer-control { padding-inline: 5px; max-width: 132px; }
+}
+@media (prefers-reduced-motion: reduce) {
+  .composer-followup { transition: none; }
+  .steering-summary, .steering-receipt { animation: none; }
+}
+
 /* Messages written while an answer is coming, waiting their turn above the composer. */
-.composer-queue { display: flex; flex-direction: column; gap: 2px; padding: 0 4px; }
-.composer-queue-item { display: flex; align-items: center; gap: 4px; min-height: 28px; padding: 0 2px 0 10px; border-radius: var(--radius-inner); font-size: 12px; color: hsl(var(--foreground) / .85); background: hsl(var(--muted) / .6); animation: content-in var(--dur-base) var(--ease-out) both; }
-.composer-queue-text { min-width: 0; flex: 1; }
+.composer-queue { max-height: 108px; overflow-y: auto; overscroll-behavior: contain; display: flex; flex-direction: column; gap: 2px; padding: 0 4px; }
+.composer-queue-item { display: flex; align-items: center; gap: 6px; min-height: 32px; padding: 0 6px 0 10px; border-radius: var(--radius-inner); font-size: 12px; color: hsl(var(--foreground) / .85); background: hsl(var(--muted) / .6); animation: content-in var(--dur-base) var(--ease-out) both; }
+.composer-queue-text { margin-inline-start: 4px; min-width: 0; flex: 1; }
 .composer-queue-action { width: 24px; height: 24px; color: hsl(var(--muted-foreground)); }
 .composer-queue-action svg { width: 13px; height: 13px; }
 .composer-queue-hint { padding: 0 10px; font-size: 11px; color: hsl(var(--muted-foreground)); }

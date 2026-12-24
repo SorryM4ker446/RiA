@@ -1,5 +1,6 @@
 "use client";
-import { FileText, PencilLine, X } from "lucide-react";
+import { canSteerQueued } from "./conversation-session";
+import { CornerUpRight, FileText, ListOrdered, PencilLine, X } from "lucide-react";
 import { Spinner } from "@/components/ui/spinner";
 import { t, tf } from "@/lib/locale";
 import { useLocale } from "@/lib/locale/client";
@@ -12,31 +13,43 @@ import { ImageViewer } from "@/components/media/image-viewer";
 import { viewedImage } from "./answer-picture";
 
 /** Written while the answer was still coming: sent in order once the conversation is free. */
-export function QueuedMessages({ queuedMessages, queueHeldBy, editQueued, removeQueued }: Pick<ChatState, "queuedMessages" | "queueHeldBy" | "editQueued" | "removeQueued">) {
+export function QueuedMessages({
+  queuedMessages, queueHeldBy, editQueued, removeQueued, steering, sendingQueuedId, sendingUpdate, steerQueued,
+}: Pick<ChatState, "queuedMessages" | "queueHeldBy" | "editQueued" | "removeQueued" | "steering" | "sendingQueuedId" | "sendingUpdate" | "steerQueued">) {
   useLocale();
   if (!queuedMessages.length) return null;
   return (
     <ol className="composer-queue" aria-label={t("chat.queue.label")}>
-      {queuedMessages.map(item => (
-        <li key={item.id} className="composer-queue-item">
-          <span className="composer-queue-text truncate">{item.text || item.attachments.map(file => file.filename ?? "").join(t("chat.composer.attachmentSeparator"))}</span>
-          <Button
-            type="button" variant="ghost" size="icon-sm" className="composer-queue-action"
-            aria-label={t("chat.queue.edit")} title={t("chat.queue.edit")} onClick={() => editQueued(item.id)}
-          >
-            <PencilLine aria-hidden="true" />
-          </Button>
-          <Button
-            type="button" variant="ghost" size="icon-sm" className="composer-queue-action"
-            aria-label={t("chat.queue.remove")} title={t("chat.queue.remove")} onClick={() => removeQueued(item.id)}
-          >
-            <X aria-hidden="true" />
-          </Button>
-        </li>
-      ))}
-      {queueHeldBy
-        ? <li className="composer-queue-hint composer-queue-held" role="status">{tf(queueHeldBy.key, queueHeldBy.values ?? {})}</li>
-        : <li className="composer-queue-hint">{t("chat.queue.hint")}</li>}
+      {queuedMessages.map(item => {
+        const pending = sendingQueuedId === item.id;
+        const target = steering && canSteerQueued(steering, item) ? steering.target : undefined;
+        const label = item.text || item.attachments.map(file => file.filename ?? "").join(t("chat.composer.attachmentSeparator"));
+        return <li key={item.id}>
+          <div className="composer-queue-item">
+            <span title={t("chat.queue.hint")} className="inline-flex items-center gap-1 text-muted-foreground">
+              <ListOrdered aria-hidden="true" className="size-3.5" />{t("chat.queue.short")}
+            </span>
+            <span className="composer-queue-text truncate" title={label}>{label}</span>
+            {target || pending ? (
+              <Button variant="ghost" size="sm" className="h-7 gap-1 px-2" disabled={sendingUpdate}
+                aria-label={t("chat.steer.queued")} title={t("chat.steer.hint")} onClick={() => target && void steerQueued(target, item)}>
+                {pending ? <Spinner /> : <CornerUpRight aria-hidden="true" />}{t("chat.steer.short")}
+              </Button>
+            ) : null}
+            <Button variant="ghost" size="icon-sm" className="composer-queue-action" disabled={pending}
+              aria-label={t("chat.queue.edit")} title={t("chat.queue.edit")} onClick={() => editQueued(item.id)}>
+              <PencilLine aria-hidden="true" />
+            </Button>
+            <Button variant="ghost" size="icon-sm" className="composer-queue-action" disabled={pending}
+              aria-label={t("chat.queue.remove")} title={t("chat.queue.remove")} onClick={() => removeQueued(item.id)}>
+              <X aria-hidden="true" />
+            </Button>
+          </div>
+          {item.steeringId && !pending ? <p className="composer-queue-hint composer-queue-held" role="status">{t("chat.queue.unconfirmed")}</p> : null}
+        </li>;
+      })}
+      {queueHeldBy && queueHeldBy.key !== "chat.queue.unconfirmed"
+        ? <li className="composer-queue-hint composer-queue-held" role="status">{tf(queueHeldBy.key, queueHeldBy.values ?? {})}</li> : null}
     </ol>
   );
 }

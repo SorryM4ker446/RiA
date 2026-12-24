@@ -5,6 +5,7 @@ import { ReplyPending } from "./message-thinking";
 import { useDayRollover } from "./message-time";
 import { readThinking } from "@/lib/chat/thinking";
 import { MessageNavigator } from "./message-navigator";
+import { storedUpdates } from "./steering-display";
 import { replyResults } from "./reply-presentation";
 import { Button } from "@/components/ui/button";
 import { useAwaitingFirstLoad } from "@/lib/use-awaiting-first-load";
@@ -109,7 +110,7 @@ export function shouldOpenOnLayout({
 
 
 type Props = Pick<ChatState,
-  | "compaction" | "isOrganizing" | "turnNotice" | "isCompacting" | "tools" | "selectedModelInfo" | "modelMode" | "activeChatId"
+  | "updates" | "compaction" | "isOrganizing" | "turnNotice" | "isCompacting" | "tools" | "selectedModelInfo" | "modelMode" | "activeChatId"
   | "isLoadingHistory" | "isOpeningConversation" | "arrivingQuestion" | "messages" | "imageByMessageId" | "videoByMessageId" | "status" | "editingMessageId"
   | "isPending" | "startEditingMessage" | "regenerateMessage" | "requestDeleteMessage" | "setEditingMessageText" | "editingMessageText"
   | "saveEditedMessage" | "cancelEditingMessage" | "attachingImageKey" | "onReuseImageForEditing" | "reuseImageActionLabel"
@@ -117,7 +118,7 @@ type Props = Pick<ChatState,
   | "memoryNoteByMessageId" | "sentMessage" | "submitting" | "regenerating" | "reply" | "pendingMessageIds"
 > & { onShowSources?: (messageId: string) => void };
 export function MessageRenderer({
-  compaction, isOrganizing, turnNotice, isCompacting, tools, selectedModelInfo, onShowSources, modelMode, activeChatId,
+  updates, compaction, isOrganizing, turnNotice, isCompacting, tools, selectedModelInfo, onShowSources, modelMode, activeChatId,
   isLoadingHistory, isOpeningConversation, arrivingQuestion, messages, imageByMessageId, videoByMessageId, status, editingMessageId,
   isPending, startEditingMessage, regenerateMessage, requestDeleteMessage, setEditingMessageText, editingMessageText,
   saveEditedMessage, cancelEditingMessage, attachingImageKey, onReuseImageForEditing, reuseImageActionLabel, olderMessagesCursor,
@@ -363,7 +364,7 @@ export function MessageRenderer({
       ? messageElement(panel, submitting) : null;
     if (submitting && !pendingSend) return;
     const output = latestMessageOutput(messages);
-    if (output) output.counts.push(Number(Boolean(imageByMessageId[output.id] || videoByMessageId[output.id])), visibleChanges, visibleSources);
+    if (output) output.counts.push(Number(Boolean(imageByMessageId[output.id] || videoByMessageId[output.id])), visibleChanges, visibleSources, updates?.filter(record => record.state === "applied").length ?? 0);
     const previous = previousOutput.current;
     previousOutput.current = output;
     const confirmedSend = sentMessage?.chatId === activeChatId && positionedSend.current !== sentMessage.id ? sentMessage.id : null;
@@ -448,7 +449,7 @@ export function MessageRenderer({
         publishUnread();
       }
     }
-  }, [messages, lastReply, visibleChanges, visibleSources, imageByMessageId, videoByMessageId, activeChatId, awaitingFirstHistoryLoad, sentMessage, submitting, cancelScrollMotion, followLayout, publishUnread]);
+  }, [messages, lastReply, updates, visibleChanges, visibleSources, imageByMessageId, videoByMessageId, activeChatId, awaitingFirstHistoryLoad, sentMessage, submitting, cancelScrollMotion, followLayout, publishUnread]);
 
   function jumpToLatest(event: MouseEvent<HTMLButtonElement>) {
     const panel = scrollRef.current;
@@ -575,9 +576,11 @@ export function MessageRenderer({
         const key = showsArriving || message.id === arrivedAs ? ARRIVING_ROW : JSON.stringify([activeChatId, message.id]);
         const note = memoryNoteByMessageId[message.id];
         return <MessageRow key={key} message={message} previousMetadata={shown[index - 1]?.metadata}
+          updates={isLast && message.role === "assistant" ? updates : undefined}
           isLast={isLast} arriving={arriving} reply={isLast && message.role === "assistant" ? reply : undefined}
           latestResults={isLast ? results : undefined} actionsLocked={regenerating || inLiveTurn || pending}
           isPending={pending || ((isLast || message.role === "user") && (isPending || reply.live || showsArriving))}
+          retainsUpdates={isEditing && !hasLaterUserMessage(messages, message.id) && storedUpdates(shown[index + 1]?.metadata)?.some(record => record.state === "applied")}
           isEditing={isEditing} editingText={isEditing ? editingMessageText : ""} resendsEdited={isEditing && hasLaterUserMessage(messages, message.id)}
           copyState={copiedMessageId === message.id ? "copied" : refusedMessageId === message.id ? "refused" : null}
           imageUrl={imageByMessageId[message.id]} videoUrl={videoByMessageId[message.id]}

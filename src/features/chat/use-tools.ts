@@ -1,4 +1,4 @@
-import { t, tf } from "@/lib/locale";
+import { localizeMessage, t, tf } from "@/lib/locale";
 import type { ModelMode, UploadableFilePart } from "@/features/chat/page-utils";
 import { encodePersistedAssistantToolMessage, encodePersistedUserMessage, type PersistedAssistantToolItem } from "@/lib/ai/ui-message";
 import type { MessageInvocation } from "@/lib/chat/invocation-schema";
@@ -19,6 +19,11 @@ export const EMPTY_CHOICE: ComposerChoice = { tool: null, skills: [], document: 
 export const DOCUMENT_TOOLS = new Set(["readDocument", "convertDocument"]);
 
 export const toolLabel = (tool: ToolCatalogItem) => tool.extensionName ? tool.displayName.slice(tool.extensionName.length + 3) || tool.displayName : tool.displayName;
+
+export function catalogToolName(tools: readonly ToolCatalogItem[], id: string) {
+  const tool = tools.find(item => item.id === id);
+  return tool ? (tool.extensionId ? toolLabel(tool) : localizeMessage(tool.displayName)) : null;
+}
 
 export function invocationOf(choice: ComposerChoice, localize: (value: string) => string): MessageInvocation | null {
   if (!choice.tool && !choice.skills.length) return null;
