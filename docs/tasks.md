@@ -113,6 +113,8 @@ The kind of a task cannot be changed after it is created.
 
 When a prompt task finishes, fails, needs approval, is skipped or misses its time, RiA raises a notice in **Settings → Automation & notifications → Reminder center**. Each task has one notice, updated by every run, which opens the task's conversation.
 
+When a task runs again, its previous notice ID can refer to a new result. The home page and reminder center send the quoted `updatedAt` timestamp from the displayed notice in `If-Match` when marking it read or dismissing it. If the version has changed, the service returns HTTP 412 and leaves the newer notice untouched. Older clients can still omit this header.
+
 The desktop app also shows these as system notifications. **Task notifications** in the same section chooses which of the five do for all tasks; all are on until you turn one off, and the choice is kept with the desktop settings. Each task also chooses under **Notifications**: **Every run** (the default), **Important only** (everything but a run that simply finished) or **Off**. A notification is shown only when both allow it. The notice in the reminder center is kept either way. A notice is handed to the desktop once per run, and only while it is unread. It is marked before the notification is requested, so a crash or a refused notification is not retried. The notice stays in the app either way.
 
 Clicking a system notification brings the window forward on the task's conversation; the page moves there itself, so a draft elsewhere is kept. A system notification shows the task's name, which may appear on the lock screen. Windows notification settings, Focus Assist and Do Not Disturb can still hide it.

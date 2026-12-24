@@ -160,6 +160,18 @@ test("a file larger than the single-read limit is refused rather than truncated 
   assert.equal(await refusedBy(async () => resolveWithinGrant({ realPath: root }, "large.md", "read")), "too-large");
 });
 
+test("revoking a folder detaches its scheduled task and invalidates the task list once", async t => {
+  const { onSchedulerChange } = await import("@/lib/conversations/events");
+  const grant = await createGrant({ path: temporaryDirectory("ria-grant-") });
+  const task = await db.scheduledJob.create({ data: { kind: "prompt", title: "folder", timeZone: "UTC", workspaceGrantId: grant.id } });
+  const changes: string[] = [];
+  t.after(onSchedulerChange(source => changes.push(source)));
+  await revokeGrant(grant.id);
+  await revokeGrant(grant.id);
+  assert.deepEqual(changes, ["tasks"]);
+  assert.equal((await db.scheduledJob.findUniqueOrThrow({ where: { id: task.id } })).workspaceGrantId, null);
+});
+
 test("revoking a grant takes effect on the very next operation", async () => {
   const root = temporaryDirectory("ria-grant-");
   const grant = await createGrant({ path: root });

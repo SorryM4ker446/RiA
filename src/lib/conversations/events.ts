@@ -45,6 +45,28 @@ export function onConversationsChanged(listener: Listener): () => void {
   return () => { listeners.delete(listener); };
 }
 
+/** Shared SSE connection, independent invalidations. Publish only after commit. */
+export type SchedulerSource = "tasks" | "notices";
+type SchedulerListener = (source: SchedulerSource) => void;
+const schedulerListeners = ((globalThis as { __riaSchedulerListeners?: Set<SchedulerListener> }).__riaSchedulerListeners ??= new Set<SchedulerListener>());
+
+// The initial list read can finish before the stream subscribes. Only
+// sources changed in this process could have been missed in that gap.
+const touched = ((globalThis as { __riaSchedulerChanges?: Set<SchedulerSource> }).__riaSchedulerChanges ??= new Set<SchedulerSource>());
+export const schedulerChangesSinceStartup = () => [...touched];
+
+export function announceSchedulerChange(source: SchedulerSource) {
+  touched.add(source);
+  for (const listener of schedulerListeners) {
+    try { listener(source); } catch { /* Other windows still receive the event. */ }
+  }
+}
+
+export function onSchedulerChange(listener: SchedulerListener) {
+  schedulerListeners.add(listener);
+  return () => { schedulerListeners.delete(listener); };
+}
+
 /**
  * What a background note-taking run did, said to the open windows so the
  * conversation that asked for it can say so: the model's "I'll remember that"

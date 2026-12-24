@@ -14,7 +14,7 @@ import { runTaskWithReports } from "@/lib/agents/subagent-continuation";
 import { admitBackgroundRun } from "@/lib/models/call-controls";
 import { getModelPreferences } from "@/lib/models/preferences";
 import { interfaceLocale, wordTask } from "@/lib/scheduler/task-wording";
-import { announceConversationsChanged } from "@/lib/conversations/events";
+import { announceConversationsChanged, announceSchedulerChange } from "@/lib/conversations/events";
 
 import { t } from "@/lib/locale";
 /*
@@ -54,7 +54,9 @@ async function runScheduledBackup(): Promise<TaskOutcome> {
     // it nor begin while it runs.
     const created = await createAccountBackup();
     // A successful backup clears the reminder rather than replacing it.
-    await db.appNotice.updateMany({ where: { fingerprint: "backup-reminder" }, data: { readAt: new Date() } }).catch(() => { console.error("scheduler.notice.update_failed"); });
+    const cleared = await db.appNotice.updateMany({ where: { fingerprint: "backup-reminder", readAt: null }, data: { readAt: new Date() } })
+      .catch(() => { console.error("scheduler.notice.update_failed"); });
+    if (cleared && cleared.count) announceSchedulerChange("notices");
     return { status: "succeeded", backupId: created.id };
   } catch (error) {
     // A failure is recorded and the task continues. One that stopped itself on
@@ -81,7 +83,10 @@ async function taskConversation(task: ClaimedTask): Promise<string> {
   const chat = await createChat({ title: task.title, ephemeral: !task.usesMemory });
   // Kept only while the task still has none, so two runs cannot each leave one behind.
   const kept = await db.scheduledJob.updateMany({ where: { id: task.id, chatId: null }, data: { chatId: chat.id } });
-  if (kept.count === 1) return chat.id;
+  if (kept.count === 1) {
+    announceSchedulerChange("tasks");
+    return chat.id;
+  }
   await db.chat.delete({ where: { id: chat.id } }).catch(() => null);
   const winner = await db.scheduledJob.findUnique({ where: { id: task.id }, select: { chatId: true } });
   if (!winner?.chatId) throw new ApiError({ code: "NOT_FOUND", message: t("server.tasks.notFound") });
@@ -138,19 +143,21 @@ async function runPrompt(task: ClaimedTask, signal: AbortSignal): Promise<TaskOu
  * that is no longer in that state, and its notice would stay unread for nothing.
  */
 async function reconcileTaskApproval(jobId: string, chatId: string, lastRunAt?: Date | null): Promise<boolean> {
-  return db.$transaction(async tx => {
-    if (await awaitsApproval(chatId, tx)) return true;
+  const result = await db.$transaction(async tx => {
+    if (await awaitsApproval(chatId, tx)) return { waiting: true };
     // Claiming the next invocation already changed the job to running. Close
     // the previous waits before this invocation can ask for a new approval.
     const history = await tx.scheduledRun.updateMany({ where: { jobId, chatId, status: "waiting_approval" }, data: { status: "approval_closed" } });
     const settled = lastRunAt === undefined ? null : await tx.scheduledJob.updateMany({
       where: { id: jobId, chatId, lastRunAt, lastStatus: "waiting_approval" }, data: { lastStatus: "approval_closed", lastError: null },
     });
-    if (history.count || settled?.count) {
-      await tx.appNotice.updateMany({ where: { fingerprint: `task:${jobId}`, title: "task-needs-approval", readAt: null }, data: { readAt: new Date() } });
-    }
-    return false;
+    if (!history.count && !settled?.count) return { waiting: false };
+    const notices = await tx.appNotice.updateMany({ where: { fingerprint: `task:${jobId}`, title: "task-needs-approval", readAt: null }, data: { readAt: new Date() } });
+    return { waiting: false, changed: true, notices: notices.count };
   });
+  if (result.changed) announceSchedulerChange("tasks");
+  if (result.notices) announceSchedulerChange("notices");
+  return result.waiting;
 }
 
 export async function settleAnsweredApprovals(chatId?: string): Promise<void> {
@@ -267,6 +274,7 @@ function start(claim: () => Promise<ClaimedTask | null>, now: Date): Promise<Sta
       const task = await claim();
       if (!task) { resolve(null); return; }
       announceConversationsChanged();
+      announceSchedulerChange("tasks");
       const finished = execute(task, now);
       resolve({ task, finished });
       await finished;

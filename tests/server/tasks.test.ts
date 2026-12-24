@@ -252,6 +252,22 @@ for (const once of [false, true]) test(`orphan recovery preserves a concurrent $
   assert.equal((await claimDueTask(new Date(later)))?.id, task.id);
 });
 
+for (const removed of [false, true]) test(`recovering a run refreshes history when the job was ${removed ? "removed" : "superseded"}`, async t => {
+  const { onSchedulerChange } = await import("@/lib/conversations/events");
+  const job = await createTask(daily());
+  await makeDue(job.id);
+  const run = await claimDueTask();
+  assert.ok(run);
+  if (removed) await db.scheduledJob.delete({ where: { id: job.id } });
+  else await db.scheduledJob.update({ where: { id: job.id }, data: { lastStatus: "done" } });
+  const changes: string[] = [];
+  t.after(onSchedulerChange(source => changes.push(source)));
+  await releaseInterruptedTasks();
+  await releaseInterruptedTasks();
+  assert.deepEqual(changes, ["tasks"]);
+  assert.equal((await db.scheduledRun.findUniqueOrThrow({ where: { id: run.runId } })).status, "interrupted");
+});
+
 test("a run interrupted by the process going away is released once and not owed again", async () => {
   const repeating = await createTask(daily());
   const once = await createTask(daily({ title: "Once", cron: null, runAt: new Date(Date.now() + HOUR).toISOString() }));

@@ -13,7 +13,7 @@ import { modelInLibrary } from "@/lib/models/preferences";
 import { assertSelectableWorkspace } from "@/lib/local-files/workspace";
 import { approvalRuleSchema, readApprovalRule, type ApprovalRule } from "@/lib/approvals/rules";
 import { readTaskEffort, readTaskNotify, taskEffortSchema, taskNotifySchema, taskNotifies, type TaskEffort, type TaskNotify } from "@/lib/scheduler/task-settings";
-import { announceConversationsChanged } from "@/lib/conversations/events";
+import { announceConversationsChanged, announceSchedulerChange } from "@/lib/conversations/events";
 
 import { t } from "@/lib/locale";
 /*
@@ -247,6 +247,7 @@ export async function createTask(raw: TaskInput, now = new Date()): Promise<Task
     select: taskSelect,
   });
   announceConversationsChanged();
+  announceSchedulerChange("tasks");
   return toView(row);
 }
 
@@ -314,6 +315,7 @@ export async function updateTask(id: string, patch: TaskPatch, now = new Date())
   });
   if (!row) return null;
   announceConversationsChanged();
+  announceSchedulerChange("tasks");
   return toView(row);
 }
 
@@ -321,7 +323,10 @@ export async function deleteTask(id: string): Promise<{ deleted: boolean }> {
   // The conversation is kept: what the task did there is the user's to read or delete.
   const removed = await db.scheduledJob.deleteMany({ where: { id, OR: [{ lastStatus: null }, { lastStatus: { not: "running" } }] } });
   announceConversationsChanged();
-  if (removed.count) return { deleted: true };
+  if (removed.count) {
+    announceSchedulerChange("tasks");
+    return { deleted: true };
+  }
   if (await db.scheduledJob.findUnique({ where: { id }, select: { id: true } })) {
     throw new ApiError({ code: "CONFLICT", message: t("tasks.error.running") });
   }
@@ -452,10 +457,10 @@ export function taskNotice(task: Pick<ClaimedTask, "id" | "kind" | "title" | "no
  */
 export async function completeTask(id: string, outcome: Settlement, now: Date, runId: string, notice?: Parameters<typeof raiseNotice>[0]): Promise<boolean> {
   if (!runId) return false;
-  return db.$transaction(async tx => {
+  const completed = await db.$transaction(async tx => {
     const task = await tx.scheduledJob.findUnique({ where: { id }, select: { cron: true, timeZone: true, nextRunAt: true } });
     const run = await tx.scheduledRun.findUnique({ where: { id: runId }, select: { scheduledFor: true, startedAt: true } });
-    if (!run || !task) return false;
+    if (!run || !task) return null;
     // Times that passed while this run waited or ran have no run of their own; they are counted on this one.
     const missedCount = run.scheduledFor ? countOccurrences(task.cron, task.timeZone, run.scheduledFor, now) : undefined;
     const closed = await tx.scheduledRun.updateMany({ where: { id: runId, jobId: id, status: "running" }, data: {
@@ -463,7 +468,7 @@ export async function completeTask(id: string, outcome: Settlement, now: Date, r
       chatId: outcome.chatId ?? null, backupId: outcome.backupId ?? null, finishedAt: now,
       ...(missedCount === undefined ? {} : { missedCount }),
     } });
-    if (!closed.count) return false;
+    if (!closed.count) return null;
     const settled = await tx.scheduledJob.updateMany({ where: {
       id, lastStatus: "running", lastRunAt: run.startedAt, runs: { none: { status: "running" } },
     }, data: {
@@ -477,6 +482,11 @@ export async function completeTask(id: string, outcome: Settlement, now: Date, r
     if (settled.count && notice) await raiseNotice(notice, tx);
     return !!settled.count;
   });
+  // Even if a newer claim owns the job now, this run's history changed.
+  if (completed === null) return false;
+  announceSchedulerChange("tasks");
+  if (completed && notice) announceSchedulerChange("notices");
+  return completed;
 }
 
 /**
@@ -532,8 +542,9 @@ export async function releaseInterruptedTasks(now = new Date(), jobId?: string):
     const job = run.job;
     try {
       if (!job) {
-        await db.scheduledRun.updateMany({ where: { id: run.id, jobId: null, status: "running" },
+        const closed = await db.scheduledRun.updateMany({ where: { id: run.id, jobId: null, status: "running" },
           data: { status: "interrupted", errorCode: "INTERRUPTED", finishedAt: now } });
+        if (closed.count) announceSchedulerChange("tasks");
         continue;
       }
       const pending = unrecorded.get(run.id);
@@ -555,6 +566,7 @@ export async function releaseInterruptedTasks(now = new Date(), jobId?: string):
   // history. Recheck the missing claim in the write to spare a new invocation.
   const orphaned = await db.scheduledJob.findMany({ where: { id: jobId, lastStatus: "running", runs: { none: { status: "running" } } },
     select: { id: true, lastRunAt: true } });
+  const beforeOrphans = released;
   for (const job of orphaned) {
     // A schedule edit may have committed since the scan. Read the current
     // schedule and settle the interrupted occurrence in one transaction.
@@ -567,6 +579,7 @@ export async function releaseInterruptedTasks(now = new Date(), jobId?: string):
       return result.count;
     });
   }
+  if (released > beforeOrphans) announceSchedulerChange("tasks");
   if (released) announceConversationsChanged();
   if (failure) throw failure;
   return released;

@@ -1,4 +1,5 @@
 import { Prisma } from "@prisma/client";
+import { announceSchedulerChange } from "@/lib/conversations/events";
 import { db } from "@/db";
 import { LocalFileRefused, localGrantLabelSchema } from "@/lib/local-files/limits";
 import { resolveGrant } from "@/lib/local-files/safe-path";
@@ -147,7 +148,9 @@ export async function revokeGrant(id: string): Promise<{ revoked: true }> {
   if (row) forgetFileSnapshot(row.realPath);
   await forgetCheckpointsForGrant(id).catch(() => console.error("checkpoints.remove.failed"));
   await removeTerminalLogsForGrant(id, activeTerminalSessionIds()).catch(() => console.error("terminal.log.remove.failed"));
-  await db.directoryGrant.deleteMany({ where: { OR: [{ id }, { revokedAt: { not: null } }] } });
+  const removed = await db.directoryGrant.deleteMany({ where: { OR: [{ id }, { revokedAt: { not: null } }] } });
+  // Deleting a grant also clears workspaceGrantId on tasks that used it.
+  if (removed.count) announceSchedulerChange("tasks");
   return { revoked: true };
 }
 
