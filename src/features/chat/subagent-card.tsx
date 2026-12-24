@@ -4,6 +4,7 @@ import type { ToolPart } from "./page-utils";
 import { Bot, ChevronRight } from "lucide-react";
 import { useLocale } from "@/lib/locale/client";
 import { t, tf } from "@/lib/locale";
+import { workspaceFetch } from "@/lib/workspace-client";
 import { useConversationStore, type SubagentNotice } from "@/features/chat/conversation-store";
 import { hasSubagentResult, subagentOutcome, subagentView } from "./turn-outcomes";
 import { subagentNoticeText } from "@/lib/chat/subagent-notice";
@@ -71,7 +72,7 @@ export function SubagentsProvider({ chatId, enabled, children }: { chatId: strin
   }), [chatId, onSubagent, views]);
   const stop = useCallback(async (id: string) => {
     if (!chatId) return;
-    await fetch(`/api/conversations/${chatId}/subagents/${id}/stop`, { method: "POST" }).catch(() => null);
+    await workspaceFetch(`/api/conversations/${chatId}/subagents/${id}/stop`, { method: "POST" }).catch(() => null);
   }, [chatId]);
   const value = useMemo(() => ({ views, stop, loadRecords }), [views, stop, loadRecords]);
   return <SubagentsContext.Provider value={value}>{children}</SubagentsContext.Provider>;

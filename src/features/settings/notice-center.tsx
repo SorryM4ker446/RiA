@@ -2,6 +2,7 @@
 import { useLocale } from "@/lib/locale/client";
 
 import { t, formatDateTime } from "@/lib/locale";
+import { workspaceFetch } from "@/lib/workspace-client";
 
 import { useCallback, useEffect, useState } from "react";
 import Link from "next/link";
@@ -56,7 +57,7 @@ export function NoticeCenter({ onCountChange }: { onCountChange?: (unread: numbe
   useEffect(() => { void load(); }, [load]);
 
   async function send(method: "PATCH" | "DELETE" | "POST", path: string, removing?: string) {
-    await fetch(path, { method, headers: { "Content-Type": "application/json" } }).catch(() => 0);
+    await workspaceFetch(path, { method, headers: { "Content-Type": "application/json" } }).catch(() => 0);
     if (removing) await animateRemoval(removing, load);
     else await load();
   }

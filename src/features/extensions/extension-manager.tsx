@@ -2,6 +2,7 @@
 import { useLocale } from "@/lib/locale/client";
 
 import { t, tf, localizeMessage } from "@/lib/locale";
+import { workspaceFetch } from "@/lib/workspace-client";
 
 import Link from "next/link";
 import { useCallback, useEffect, useRef, useState } from "react";
@@ -35,7 +36,7 @@ import { useConfirmDiscard, useFormChanged } from "@/components/ui/discard-guard
 
 type ExtensionData = { items: ExtensionView[]; encryptionAvailable: boolean; localProcessesAllowed: boolean };
 async function request<T>(url: string, signal: AbortSignal, method = "GET", body?: unknown): Promise<T> {
-  const response = await fetch(url, { method, cache: "no-store", signal, ...(body === undefined ? {} : { headers: { "Content-Type": "application/json" }, body: JSON.stringify(body) }) });
+  const response = await workspaceFetch(url, { method, cache: "no-store", signal, ...(body === undefined ? {} : { headers: { "Content-Type": "application/json" }, body: JSON.stringify(body) }) });
   const payload = await response.json();
   if (!response.ok) throw new Error(getApiErrorMessage(payload, t("ui.extensions.extension-manager.extensionOperationFailed")));
   return payload.data;

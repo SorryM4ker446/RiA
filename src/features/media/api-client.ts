@@ -1,5 +1,6 @@
 import { getApiErrorMessage } from "@/lib/api-error-message";
 import { t } from "@/lib/locale";
+import { workspaceFetch } from "@/lib/workspace-client";
 import type { GenerationRecipe } from "@/lib/media/generation-recipe";
 
 export type Asset = { id: string; url: string; mediaType: string; byteSize: number; kind: string; modelId: string | null; description: string | null; createdAt: string; referenceCount: number };
@@ -8,7 +9,7 @@ export type AssetDetail = Omit<Asset, "referenceCount"> & { generation: Generati
 export type Filters = { type: string; kind: string; usage: string };
 
 async function request<T>(url: string, options?: RequestInit): Promise<T> {
-  const response = await fetch(url, { cache: "no-store", ...options });
+  const response = await workspaceFetch(url, { cache: "no-store", ...options });
   const payload: unknown = await response.json().catch(() => null);
   if (!response.ok || !payload) throw new Error(getApiErrorMessage(payload, t("mediaApi.actFailed")));
   return payload as T;

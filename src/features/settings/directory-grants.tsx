@@ -2,6 +2,7 @@
 import { useLocale } from "@/lib/locale/client";
 
 import { t, tf, formatDateTime, localizeMessage } from "@/lib/locale";
+import { workspaceFetch } from "@/lib/workspace-client";
 
 import { useCallback, useEffect, useId, useRef, useState } from "react";
 import { FolderOpen, ShieldOff, Terminal } from "lucide-react";
@@ -109,7 +110,7 @@ export function DirectoryGrantSettings({ embedded = false, onChange }: { embedde
     const previous = defaultRule;
     setDefaultRule(rule);
     try {
-      const response = await fetch("/api/approval-preferences", { method: "PUT", headers: { "Content-Type": "application/json" }, body: JSON.stringify({ defaultRule: rule }) });
+      const response = await workspaceFetch("/api/approval-preferences", { method: "PUT", headers: { "Content-Type": "application/json" }, body: JSON.stringify({ defaultRule: rule }) });
       if (!response.ok) throw new Error(await readError(response));
       toast(tf("approval.defaultSaved", { rule: t(`approval.rule.${rule}`) }));
     } catch (cause) {
@@ -124,7 +125,7 @@ export function DirectoryGrantSettings({ embedded = false, onChange }: { embedde
     const previous = undoStore;
     setUndoStore({ ...undoStore, limitMb: Number(value) });
     try {
-      const response = await fetch("/api/checkpoint-preferences", { method: "PUT", headers: { "Content-Type": "application/json" }, body: JSON.stringify({ limitMb: Number(value) }) });
+      const response = await workspaceFetch("/api/checkpoint-preferences", { method: "PUT", headers: { "Content-Type": "application/json" }, body: JSON.stringify({ limitMb: Number(value) }) });
       if (!response.ok) throw new Error(await readError(response));
       const payload = await response.json();
       setUndoStore(payload.data);
@@ -144,7 +145,7 @@ export function DirectoryGrantSettings({ embedded = false, onChange }: { embedde
     setSaving(true);
     setError(null);
     try {
-      const response = await fetch("/api/directory-grants", {
+      const response = await workspaceFetch("/api/directory-grants", {
         method: "POST",
         headers: { "Content-Type": "application/json" },
         body: JSON.stringify({ path: chosen })
@@ -165,7 +166,7 @@ export function DirectoryGrantSettings({ embedded = false, onChange }: { embedde
     setSaving(true);
     setError(null);
     try {
-      const response = await fetch(`/api/directory-grants/${encodeURIComponent(id)}`, { method: "DELETE" });
+      const response = await workspaceFetch(`/api/directory-grants/${encodeURIComponent(id)}`, { method: "DELETE" });
       if (!response.ok) throw new Error(await readError(response));
       onChange?.();
       // The withdrawn folder folds away before the list reloads without it.

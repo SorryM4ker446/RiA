@@ -11,6 +11,7 @@ import { Reveal } from "@/components/ui/reveal";
 import { useConfirm } from "@/components/ui/confirm-dialog";
 import { useToast } from "@/components/ui/toast";
 import { t, localizeMessage } from "@/lib/locale";
+import { workspaceFetch } from "@/lib/workspace-client";
 
 type StorageStats = { assetCount: number; totalBytes: number; referencedCount: number; unreferencedCount: number; reclaimableCount: number; looseFileCount: number; graceHours: number };
 
@@ -39,7 +40,7 @@ export function StoragePanel({ revision = 0, onChanged, embedded = false }: { re
   async function cleanup() {
     setBusy(true); setError("");
     try {
-      const response = await fetch("/api/media/cleanup", { method: "POST" });
+      const response = await workspaceFetch("/api/media/cleanup", { method: "POST" });
       const payload = await response.json();
       if (!response.ok) throw new Error(getApiErrorMessage(payload, t("mediaStorage.cleanupFailed")));
       toast(`${t("mediaStorage.cleaned")} ${payload.data.removedCount} ${t("mediaStorage.freedFiles")} ${formatSize(payload.data.freedBytes)}${payload.data.failedCount ? ` ${payload.data.failedCount} ${t("mediaStorage.failedSuffix")}` : ""}`);

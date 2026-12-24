@@ -1,6 +1,7 @@
 "use client";
 import { useLocale } from "@/lib/locale/client";
 import { formatDateTime, localizeMessage, t, tf } from "@/lib/locale";
+import { workspaceFetch } from "@/lib/workspace-client";
 import { useEffect, useRef, useState, useSyncExternalStore, type FormEvent } from "react";
 import { useRouter } from "next/navigation";
 import { ArrowUp, Check, ChevronRight, MessageCircle, X } from "lucide-react";
@@ -92,7 +93,7 @@ export default function HomePage() {
   }
   function openNotice(notice: Notice) {
     setNotices(current => current.filter(item => item.id !== notice.id));
-    void fetch(`/api/notices/${notice.id}`, { method: "PATCH" }).catch(() => {});
+    void workspaceFetch(`/api/notices/${notice.id}`, { method: "PATCH" }).catch(() => {});
     if (!notice.href) return;
     if (openConversationFromHref(notice.href)) router.push("/chat"); else router.push(notice.href);
   }

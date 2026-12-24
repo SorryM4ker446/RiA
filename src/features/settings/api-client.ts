@@ -1,7 +1,8 @@
+import { workspaceFetch } from "@/lib/workspace-client";
 import { getApiErrorMessage } from "@/lib/api-error-message";
 import { t } from "@/lib/locale";
 export async function settingsRequest<T>(url: string, options?: RequestInit): Promise<T> {
-  const response = await fetch(url, { cache: "no-store", ...options });
+  const response = await workspaceFetch(url, { cache: "no-store", ...options });
   const body: unknown = await response.json().catch(() => null);
   if (!response.ok) throw new Error(getApiErrorMessage(body, t("settingsApi.actFailed")));
   return body as T;

@@ -2,6 +2,7 @@
 
 import { useEffect, useSyncExternalStore, type ReactNode } from "react";
 import { applyLocale, DEFAULT_LOCALE, getLocale, LOCALE_STORAGE_KEY, normalizeLocale, subscribeLocale, systemLocale, type Locale } from "./index";
+import { workspaceFetch } from "@/lib/workspace-client";
 
 /** Subscribe wherever interface copy is rendered; switching preserves component state. */
 export function useLocale() {
@@ -14,7 +15,7 @@ export function useLocale() {
  * harmless: the interface itself has already switched.
  */
 function saveServiceLocale(locale: Locale) {
-  void fetch("/api/interface-locale", { method: "PUT", headers: { "Content-Type": "application/json" }, body: JSON.stringify({ locale }) }).catch(() => undefined);
+  void workspaceFetch("/api/interface-locale", { method: "PUT", headers: { "Content-Type": "application/json" }, body: JSON.stringify({ locale }) }).catch(() => undefined);
 }
 
 export async function saveLocale(locale: Locale): Promise<void> {

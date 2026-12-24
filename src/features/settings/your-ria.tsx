@@ -12,6 +12,7 @@ import { Textarea } from "@/components/ui/textarea";
 import { useToast } from "@/components/ui/toast";
 import { getApiErrorMessage } from "@/lib/api-error-message";
 import { formatDateTime, localizeMessage, t, tf, type MessageKey } from "@/lib/locale";
+import { workspaceFetch } from "@/lib/workspace-client";
 import { useLocale } from "@/lib/locale/client";
 import { animateRemoval, removalKey } from "@/lib/ui/removal";
 
@@ -87,7 +88,7 @@ export function YourRia() {
 
   const sort = useCallback(async (quietly: boolean) => {
     const read = ++lastRead.current;
-    const response = await fetch(ENDPOINT, { method: "POST" }).catch(() => null);
+    const response = await workspaceFetch(ENDPOINT, { method: "POST" }).catch(() => null);
     if (!response?.ok) { if (!quietly) toast({ title: t("settings.yourRia.memory.organizeFailed"), tone: "error" }); return; }
     const body = await response.json();
     if (read === lastRead.current) setView(body.data);
@@ -122,11 +123,11 @@ export function YourRia() {
   }
 
   const deleteLines = (lines: number[], options: { done: MessageKey; removing: string }) => change(
-    () => fetch(`${ENDPOINT}?revision=${view!.revision}&lines=${lines.join(",")}`, { method: "DELETE" }),
+    () => workspaceFetch(`${ENDPOINT}?revision=${view!.revision}&lines=${lines.join(",")}`, { method: "DELETE" }),
     { ...options, failed: "settings.yourRia.memory.failed" },
   );
   const saveNote = (line: number, text: string) => change(
-    () => fetch(ENDPOINT, { method: "PATCH", headers: { "content-type": "application/json" }, body: JSON.stringify({ revision: view!.revision, line, text }) }),
+    () => workspaceFetch(ENDPOINT, { method: "PATCH", headers: { "content-type": "application/json" }, body: JSON.stringify({ revision: view!.revision, line, text }) }),
     { done: "settings.yourRia.memory.saved", failed: "settings.yourRia.memory.saveFailed" },
   );
   async function deleteTopic(topic: Topic) {
@@ -135,7 +136,7 @@ export function YourRia() {
   }
   async function deleteAll() {
     if (await confirm({ title: t("settings.yourRia.memory.confirmTitle"), description: t("settings.yourRia.memory.confirmDescription"), action: t("settings.yourRia.memory.deleteAll"), destructive: true }))
-      await change(() => fetch(`${ENDPOINT}?revision=${view!.revision}`, { method: "DELETE" }), { done: "settings.yourRia.memory.allDeleted", failed: "settings.yourRia.memory.failed", removing: WHOLE_DOCUMENT });
+      await change(() => workspaceFetch(`${ENDPOINT}?revision=${view!.revision}`, { method: "DELETE" }), { done: "settings.yourRia.memory.allDeleted", failed: "settings.yourRia.memory.failed", removing: WHOLE_DOCUMENT });
   }
 
   const noteCount = (view?.topics ?? []).reduce((total, topic) => total + topic.notes.length, view?.unsorted.length ?? 0);

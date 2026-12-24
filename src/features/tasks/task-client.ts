@@ -1,4 +1,5 @@
 import { formatDateTime, getLocale, t, tf } from "@/lib/locale";
+import { workspaceFetch } from "@/lib/workspace-client";
 import { presetOfCron } from "@/lib/scheduler/cron";
 import type { TaskView } from "@/lib/scheduler/jobs";
 import type { ScheduledRunView } from "@/lib/scheduler/history";
@@ -31,7 +32,7 @@ export type TaskDraft = {
 
 async function request<T>(path: string, init: RequestInit & { fallback: string }): Promise<T> {
   const { fallback, ...options } = init;
-  const response = await fetch(path, { cache: "no-store", ...options });
+  const response = await workspaceFetch(path, { cache: "no-store", ...options });
   const payload = await response.json().catch(() => null);
   if (!response.ok) throw new Error(typeof payload?.error?.message === "string" ? payload.error.message : fallback);
   return payload as T;

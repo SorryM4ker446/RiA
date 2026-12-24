@@ -1,5 +1,6 @@
 import type { TurnNotice } from "@/features/chat/page-utils";
 import { localizeMessage, t, tf } from "@/lib/locale";
+import { workspaceFetch } from "@/lib/workspace-client";
 import type { ModelMode, UploadableFilePart } from "@/features/chat/page-utils";
 import { isDocumentAttachment } from "@/lib/media/limits";
 import { getApiErrorFix, projectInstructionPath, refusedSubmission, getApiErrorMessage as readApiErrorMessage } from "@/lib/api-error-message";
@@ -616,7 +617,7 @@ export function useChatState() {
   const declineApprovals = useCallback(async (messageId: string) => {
     const original = session.chat.messages.find(message => message.id === messageId);
     if (!activeChatId || session.id !== activeChatId || session.isDisposed || !original) return;
-    const response = await fetch(`/api/conversations/${activeChatId}/messages/${encodeURIComponent(messageId)}/decline`, { method: "POST" });
+    const response = await workspaceFetch(`/api/conversations/${activeChatId}/messages/${encodeURIComponent(messageId)}/decline`, { method: "POST" });
     if (!response.ok) throw new Error(readApiErrorMessage(await response.json().catch(() => null), t("chatState.requestFailed")));
     const reason = t("chat.messages.approvalRejectedReason");
     if (session.isDisposed || !session.chat.messages.includes(original)) return;

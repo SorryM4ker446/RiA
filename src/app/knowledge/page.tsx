@@ -3,6 +3,7 @@ import { useLocale } from "@/lib/locale/client";
 import { useRefreshOnReturn } from "@/lib/use-refresh-on-return";
 
 import { formatDateTime, t, tf, localizeMessage } from "@/lib/locale";
+import { workspaceFetch } from "@/lib/workspace-client";
 import { Status } from "@/components/ui/status";
 
 import { SelectField, SelectOption } from "@/components/ui/select";
@@ -133,7 +134,7 @@ function KnowledgeWorkspace() {
       const current = await (await fetch("/api/models", { cache: "no-store" })).json();
       // The server keeps ownership of the library, so the change is sent on top
       // of what it holds rather than overwriting the whole document.
-      const response = await fetch("/api/models", {
+      const response = await workspaceFetch("/api/models", {
         method: "PUT",
         headers: { "Content-Type": "application/json" },
         body: JSON.stringify({ ...current.data, persona }),
@@ -228,7 +229,7 @@ function KnowledgeWorkspace() {
     setIsSaving(true);
     setError(null);
     try {
-      const response = await fetch("/api/knowledge", {
+      const response = await workspaceFetch("/api/knowledge", {
         method: "POST",
         headers: { "Content-Type": "application/json" },
         body: JSON.stringify({
@@ -267,7 +268,7 @@ function KnowledgeWorkspace() {
     const before = entries.find(entry => entry.id === entryId);
     if (body.confirmed !== undefined && body.value === undefined) setEntries(current => current.map(entry => (entry.id === entryId ? { ...entry, confirmed: body.confirmed! } : entry)));
     try {
-      const response = await fetch(`/api/knowledge/${entryId}`, {
+      const response = await workspaceFetch(`/api/knowledge/${entryId}`, {
         method: "PATCH",
         headers: { "Content-Type": "application/json" },
         body: JSON.stringify(body),
@@ -294,7 +295,7 @@ function KnowledgeWorkspace() {
     setIsSaving(true);
     setError(null);
     try {
-      const response = await fetch(`/api/knowledge/${entryId}`, { method: "DELETE" });
+      const response = await workspaceFetch(`/api/knowledge/${entryId}`, { method: "DELETE" });
       const payload = await response.json();
       if (!response.ok) {
         throw new Error(readApiErrorMessage(payload, t("knowledge.error.delete")));

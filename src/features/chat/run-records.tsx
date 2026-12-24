@@ -3,6 +3,7 @@ import { RunningOrbit } from "@/components/ui/running-orbit";
 import { useLocale } from "@/lib/locale/client";
 
 import { t, localizeMessage } from "@/lib/locale";
+import { workspaceFetch } from "@/lib/workspace-client";
 
 import { useCallback, useEffect, useRef, useState } from "react";
 import {
@@ -139,7 +140,7 @@ export function RunRecords({ activeChatId, refreshKey, messages, open, onOpenCha
     setIsStopping(true);
     setError(null);
     try {
-      const response = await fetch(`/api/conversations/${activeChatId}/runs`, {
+      const response = await workspaceFetch(`/api/conversations/${activeChatId}/runs`, {
         method: "POST",
         headers: { "Content-Type": "application/json" },
         body: JSON.stringify({ action: "stop" }),

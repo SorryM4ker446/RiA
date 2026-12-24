@@ -2,6 +2,7 @@
 import { useLocale } from "@/lib/locale/client";
 
 import { t, tf, localizeMessage } from "@/lib/locale";
+import { workspaceFetch } from "@/lib/workspace-client";
 
 import { useEffect, useState } from "react";
 import { Square, Terminal } from "lucide-react";
@@ -35,7 +36,7 @@ function TerminalLine({ id, stdin, refresh }: { id: string; stdin: NonNullable<T
     setSending(true);
     setFailure("");
     try {
-      const response = await fetch(`/api/terminal/sessions/${id}`, {
+      const response = await workspaceFetch(`/api/terminal/sessions/${id}`, {
         method: "PATCH", headers: { "Content-Type": "application/json" },
         body: JSON.stringify({ revision: stdin.revision, line: value }),
       });
@@ -102,7 +103,7 @@ export function TerminalResult({ input, output, active }: { input: unknown; outp
     if (!sessionId) return;
     setStopping(true);
     try {
-      const response = await fetch(`/api/terminal/sessions/${sessionId}`, { method: "POST" });
+      const response = await workspaceFetch(`/api/terminal/sessions/${sessionId}`, { method: "POST" });
       const payload = await response.json();
       if (!response.ok) throw new Error(payload.error?.message ?? t("ui.chat.terminal-result.couldNotStopTerminalCommand"));
       setLive(payload.data);
