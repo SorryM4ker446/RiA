@@ -137,7 +137,7 @@ export function ConversationStoreProvider({ children }: { children: ReactNode })
   const inFlight = useRef(0);
   const visibleIdRef = useRef(activeId ?? selectedId);
   useEffect(() => { visibleIdRef.current = activeId ?? selectedId; }, [activeId, selectedId]);
-  const loadingMore = useRef(false);
+  const loadingMore = useRef<object | null>(null);
   const cursorRef = useRef<string | null>(null);
   const removedListeners = useRef(new Map<RemovedListener, RemovalPhase>());
   const removing = useRef(new Map<string, Promise<void>>());
@@ -163,14 +163,22 @@ export function ConversationStoreProvider({ children }: { children: ReactNode })
   // A change heard while a read is under way is read after it, not dropped.
   const readAgain = useRef(false);
 
+  const invalidatePage = useCallback(() => {
+    loadingMore.current = null;
+    setIsLoadingMore(false);
+  }, []);
+
   const invalidate = useCallback((replace = false) => {
     // A write can invalidate the very read that would enable a conversation
     // opened from search. Keep that read scheduled unless a new one replaces it.
     if (!replace && inFlight.current) readAgain.current = true;
     request.current += 1;
+    // An invalidated page cannot release its own lock in finally. A local
+    // preference write can invalidate it without starting a fresh list read.
+    invalidatePage();
     workspaceExit.current?.abort();
     for (const controller of projectRequests.current.values()) controller.abort();
-  }, []);
+  }, [invalidatePage]);
   const clearProjectRequests = useCallback(() => {
     for (const controller of projectRequests.current.values()) controller.abort();
     projectRequests.current.clear();
@@ -203,8 +211,6 @@ export function ConversationStoreProvider({ children }: { children: ReactNode })
     invalidate(true);
     const id = request.current;
     inFlight.current += 1;
-    loadingMore.current = false;
-    setIsLoadingMore(false);
     try {
       const payload = await chatApi.listConversations();
       const list = payload.data ?? [];
@@ -234,7 +240,9 @@ export function ConversationStoreProvider({ children }: { children: ReactNode })
             readAgain.current = true;
           }
         }
-        // The scoped cursors belong to the old contents, which this reread replaces.
+        // A page started during the refresh still belongs to the old list,
+        // even if the new first page happens to return the same cursor.
+        invalidatePage();
         clearProjectRequests();
         setProjectPages({});
         setChats(list);
@@ -271,29 +279,29 @@ export function ConversationStoreProvider({ children }: { children: ReactNode })
         void reloadRef.current({ include: visibleIdRef.current, background: true });
       }
     }
-  }, [clearProjectRequests, invalidate]);
+  }, [clearProjectRequests, invalidate, invalidatePage]);
   const reloadRef = useRef(reload);
   useEffect(() => { reloadRef.current = reload; }, [reload]);
 
   const loadMore = useCallback(async (): Promise<string | null> => {
     const cursor = cursorRef.current;
     if (!cursor || loadingMore.current || removing.current.size || workspaceExit.current) return null;
-    const id = request.current;
-    loadingMore.current = true;
+    const owner = {};
+    loadingMore.current = owner;
     setIsLoadingMore(true);
     try {
       const page = await chatApi.listConversations(cursor);
-      if (id !== request.current) return null;
+      if (owner !== loadingMore.current) return null;
       setChats(current => [...current, ...page.data.filter(chat => !current.some(item => item.id === chat.id))]);
       cursorRef.current = page.pageInfo?.nextCursor ?? null;
       setNextCursor(cursorRef.current);
       return null;
     } catch (error) {
-      return id === request.current ? (error instanceof Error ? error.message : t("conversationsHook.loadMoreFailed")) : null;
+      return owner === loadingMore.current ? (error instanceof Error ? error.message : t("conversationsHook.loadMoreFailed")) : null;
     } finally {
-      if (id === request.current) { loadingMore.current = false; setIsLoadingMore(false); }
+      if (owner === loadingMore.current) invalidatePage();
     }
-  }, []);
+  }, [invalidatePage]);
 
   const loadProjectPage = useCallback(async (workspaceId: string, cursor?: string): Promise<string | null> => {
     if (projectRequests.current.has(workspaceId) || !workspacesRef.current.some(workspace => workspace.id === workspaceId)) return null;
@@ -338,8 +346,6 @@ export function ConversationStoreProvider({ children }: { children: ReactNode })
     const finished = new Promise<void>(resolve => { finish = resolve; });
     for (const id of targets) removing.current.set(id, finished);
     invalidate();
-    loadingMore.current = false;
-    setIsLoadingMore(false);
     // Revoke writers as soon as the mutation succeeds. List rows can still
     // finish their removal animation before they leave the DOM.
     const notify = (phase: RemovalPhase) => {

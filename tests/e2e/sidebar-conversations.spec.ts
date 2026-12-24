@@ -198,6 +198,84 @@ test("project headers only fold while opening a loaded conversation keeps the si
   } finally { release(); }
 });
 
+test("a preference write releases stale sidebar paging even without a change event", async ({ page }) => {
+  await panels(page);
+  const current = summary("current", "当前会话");
+  await service(page, [current]);
+  await page.route("**/api/conversations", route => route.fulfill({ json: { data: [current], pageInfo: { nextCursor: "older" } } }));
+  let release!: () => void;
+  const held = new Promise<void>(resolve => { release = resolve; });
+  let reads = 0;
+  await page.route("**/api/conversations?cursor=older", async route => {
+    const first = ++reads === 1;
+    if (first) await held;
+    await route.fulfill({ json: { data: [first ? summary("stale", "过期会话") : summary("older", "更早的会话")], pageInfo: { nextCursor: null } } });
+  });
+  await page.goto("/chat");
+  const sidebar = await openRecentConversations(page);
+  const scroller = sidebar.locator(".sidebar-chats-scroll");
+  try {
+    await expect(chatTitle(page)).toHaveText("当前会话");
+    await scroller.press("End");
+    await expect.poll(() => reads).toBe(1);
+    await expect(scroller).toHaveAttribute("aria-busy", "true");
+    const saved = page.waitForResponse(response => response.url().endsWith("/api/conversations/current") && response.request().method() === "PATCH");
+    await page.getByRole("combobox").filter({ hasText: "聊天模式" }).click();
+    await page.getByRole("option", { name: "文生图模式", exact: true }).click();
+    await saved;
+    await expect(scroller).not.toHaveAttribute("aria-busy", "true");
+    await scroller.press("End");
+    await expect(sidebar.getByRole("button", { name: "更早的会话", exact: true })).toBeVisible();
+    const late = page.waitForResponse("**/api/conversations?cursor=older");
+    release();
+    await (await late).finished();
+    await expect(sidebar.getByRole("button", { name: "过期会话", exact: true })).toHaveCount(0);
+    expect(reads).toBe(2);
+  } finally { release(); }
+});
+
+test("a refreshed first page retires paging started while the old list was still visible", async ({ page }) => {
+  await panels(page);
+  const current = summary("current", "当前会话");
+  await service(page, [current]);
+  let releaseList!: () => void, releaseOld!: () => void;
+  const pendingList = new Promise<void>(resolve => { releaseList = resolve; });
+  const pendingOld = new Promise<void>(resolve => { releaseOld = resolve; });
+  let refreshing = false;
+  await page.route("**/api/conversations", async route => {
+    if (refreshing) await pendingList;
+    const data = refreshing ? [current, summary("new", "新会话列表")] : [current];
+    await route.fulfill({ json: { data, pageInfo: { nextCursor: refreshing ? "new-page" : "old-page" } } });
+  });
+  await page.route("**/api/conversations?cursor=old-page", async route => {
+    await pendingOld;
+    await route.fulfill({ json: { data: [summary("stale", "过期会话")], pageInfo: { nextCursor: null } } });
+  });
+  await page.route("**/api/conversations?cursor=new-page", route =>
+    route.fulfill({ json: { data: [summary("older", "更早的会话")], pageInfo: { nextCursor: null } } }));
+  await page.goto("/chat");
+  const sidebar = await openRecentConversations(page);
+  const scroller = sidebar.locator(".sidebar-chats-scroll");
+  try {
+    await expect(chatTitle(page)).toHaveText("当前会话");
+    refreshing = true;
+    const refresh = page.waitForRequest("**/api/conversations");
+    await page.evaluate(() => window.dispatchEvent(new Event("focus")));
+    await refresh;
+    await scroller.press("End");
+    await expect(scroller).toHaveAttribute("aria-busy", "true");
+    releaseList();
+    await expect(sidebar.getByRole("button", { name: "新会话列表", exact: true })).toBeVisible();
+    await expect(scroller).not.toHaveAttribute("aria-busy", "true");
+    const late = page.waitForResponse("**/api/conversations?cursor=old-page");
+    releaseOld();
+    await (await late).finished();
+    await scroller.press("End");
+    await expect(sidebar.getByRole("button", { name: "更早的会话", exact: true })).toBeVisible();
+    await expect(sidebar.getByRole("button", { name: "过期会话", exact: true })).toHaveCount(0);
+  } finally { releaseList(); releaseOld(); }
+});
+
 test("a short sidebar loads older conversations only on downward input and keeps existing rows steady", async ({ page }) => {
   await panels(page);
   await page.emulateMedia({ reducedMotion: "reduce" });
