@@ -1,8 +1,11 @@
 import { Prisma } from "@prisma/client";
 import { db } from "@/db";
 import { embedTextsWithModel } from "@/lib/ai/embedding";
-import { getModelPreferences } from "@/lib/models/preferences";
-import { modelRefKey } from "@/lib/models/preferences-schema";
+import { getModelPreferences, readPreferences } from "@/lib/models/preferences";
+import { modelRefKey, type ModelRef } from "@/lib/models/preferences-schema";
+import { ApiError } from "@/lib/server/api-error";
+import { t } from "@/lib/locale";
+import { entryVector } from "./entry-embedding";
 
 /**
  * Vectors are only comparable within the space that produced them, so a
@@ -24,57 +27,69 @@ export async function currentEmbeddingRef() {
   return preferences.embedding;
 }
 
-export async function staleEmbeddingSummary() {
-  const ref = await currentEmbeddingRef();
-  const rows = await db.memory.findMany({ select: { id: true, embeddingModelId: true, embeddingModelProvider: true } });
-  const stale = rows.filter(row => !row.embeddingModelId
-    || (ref ? row.embeddingModelId !== ref.modelId || row.embeddingModelProvider !== ref.providerId : true));
-  return { total: rows.length, stale: stale.length, embedding: ref ? modelRefKey(ref) : null };
+function staleFor(ref: ModelRef): Prisma.MemoryWhereInput {
+  return { OR: [
+    { embeddingModelId: null },
+    { embeddingModelId: { not: ref.modelId } },
+    { embeddingModelProvider: null },
+    { embeddingModelProvider: { not: ref.providerId } },
+    { embedding: { equals: Prisma.AnyNull } },
+  ] };
 }
+
+export async function staleEmbeddingSummary() {
+  return db.$transaction(async tx => {
+    const ref = (await readPreferences(tx)).embedding;
+    const total = await tx.memory.count();
+    const stale = ref ? await tx.memory.count({ where: staleFor(ref) }) : total;
+    return { total, stale, embedding: ref ? modelRefKey(ref) : null };
+  });
+}
+
+const missingVectors = () => new ApiError({ code: "UPSTREAM_FAILED", message: t("lib.documents.entriesNotEmbedded") });
 
 export async function reindexStaleEmbeddings(): Promise<{ reindexed: number; remaining: number; embedding: string | null; error?: unknown }> {
   const ref = await currentEmbeddingRef();
-  const summary = await staleEmbeddingSummary();
-  if (!ref) return { reindexed: 0, remaining: summary.stale, embedding: null };
-  if (summary.stale === 0) return { reindexed: 0, remaining: 0, embedding: modelRefKey(ref) };
-
-  const targets = await db.memory.findMany({
-    // The stale rows are selected rather than found by filtering a recent
-    // window: an entry older than the most recent MAX_ROWS_PER_RUN rows was
-    // unreachable, so a workspace with more memories than one pass covers could
-    // never finish a rebuild. Reindexed rows stop matching, so each pass moves
-    // on to the next ones, and the pass stays bounded.
-    where: {
-      OR: [
-        { embeddingModelId: null },
-        { embeddingModelId: { not: ref.modelId } },
-        { embeddingModelProvider: null },
-        { embeddingModelProvider: { not: ref.providerId } },
-      ],
-    },
-    orderBy: { updatedAt: "desc" },
-    take: MAX_ROWS_PER_RUN,
-    select: { id: true, key: true, value: true },
-  });
-
+  if (!ref) return { reindexed: 0, remaining: await db.memory.count(), embedding: null };
+  const target = modelRefKey(ref);
+  const stale = staleFor(ref);
   let reindexed = 0;
-  // The first refusal, kept so the run that stops on it can say why.
   let failure: unknown;
-  for (let index = 0; index < targets.length; index += BATCH_SIZE) {
-    const batch = targets.slice(index, index + BATCH_SIZE);
+  for (let index = 0; index < MAX_ROWS_PER_RUN; index += BATCH_SIZE) {
+    // Read only the next batch. Committed vectors no longer match, and
+    // edits or deletions during an earlier request affect the next inputs.
+    const batch = await db.memory.findMany({
+      where: stale, orderBy: [{ updatedAt: "desc" }, { id: "desc" }], take: BATCH_SIZE,
+      select: { id: true, key: true, value: true, embeddingModelId: true, embeddingModelProvider: true },
+    });
+    if (!batch.length) break;
     const { embeddings, modelRef, error } = await embedTextsWithModel(batch.map(row => `${row.key} ${row.value}`));
-    if (error !== undefined && failure === undefined) failure = error;
-    await db.$transaction(batch.map((row, offset) => {
-      const embedding = embeddings[offset];
-      // A failed batch leaves the row without a vector rather than storing one
-      // for a model that did not produce it. Keyword scoring still finds it.
-      if (!embedding || !modelRef) {
-        return db.memory.update({ where: { id: row.id }, data: { embedding: Prisma.DbNull, embeddingModelId: null, embeddingModelProvider: null } });
+    const committed = await db.$transaction(async tx => {
+      const selected = (await readPreferences(tx)).embedding;
+      if (!selected || modelRefKey(selected) !== target) return;
+      if (modelRef && modelRefKey(modelRef) !== target) return { indexed: 0, failed: true };
+      let indexed = 0, failed = false;
+      for (const [offset, row] of batch.entries()) {
+        // Both publication and clearing depend on the original text and
+        // vector metadata. A concurrent successful rebuild also wins.
+        const embedding = modelRef && entryVector(embeddings[offset]);
+        const { count } = await tx.memory.updateMany({
+          where: { ...row, ...stale },
+          data: embedding
+            ? { embedding, embeddingModelId: ref.modelId, embeddingModelProvider: ref.providerId }
+            : { embedding: Prisma.DbNull, embeddingModelId: null, embeddingModelProvider: null },
+        });
+        if (embedding) indexed += count;
+        else if (count) failed = true;
       }
-      reindexed += 1;
-      return db.memory.update({ where: { id: row.id }, data: { embedding, embeddingModelId: modelRef.modelId, embeddingModelProvider: modelRef.providerId } });
-    }));
+      return { indexed, failed };
+    });
+    if (!committed) break;
+    reindexed += committed.indexed;
+    if (committed.failed) { failure = error ?? missingVectors(); break; }
+    if (!committed.indexed || batch.length < BATCH_SIZE) break;
   }
 
-  return { reindexed, remaining: (await staleEmbeddingSummary()).stale, embedding: modelRefKey(ref), ...(failure !== undefined ? { error: failure } : {}) };
+  const { stale: remaining, embedding } = await staleEmbeddingSummary();
+  return { reindexed, remaining, embedding, ...(failure !== undefined && embedding === target ? { error: failure } : {}) };
 }

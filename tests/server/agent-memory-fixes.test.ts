@@ -19,7 +19,7 @@ const { saveKnowledgeEntry } = await import("@/lib/knowledge/entries");
 const { reindexStaleEmbeddings, currentEmbeddingRef } = await import("@/lib/knowledge/entry-reindex");
 const { defaultModelPreferences } = await import("@/lib/models/preferences-schema");
 
-const EMBEDDING_REF = { providerId: "openrouter", modelId: "test-embedding-v1" } as const;
+const EMBEDDING_REF = { providerId: "openrouter", modelId: "offline-smoke-hash-v1" } as const;
 
 const wait = (ms: number) => new Promise((resolve) => setTimeout(resolve, ms));
 
@@ -405,7 +405,7 @@ test("a rebuild reaches a memory older than one pass of rows", async () => {
     assert.equal(result.reindexed, 1, "the stale row is reachable regardless of how many fresher rows exist");
 
     const stored = await db.memory.findUnique({ where: { id: stale.id } });
-    assert.notEqual(stored.embeddingModelId, "previous-model");
+    assert.equal(stored.embeddingModelId, EMBEDDING_REF.modelId);
     assert.ok(Array.isArray(stored.embedding), "the row is embedded again");
   } finally {
     if (smoke === undefined) delete process.env.DESKTOP_SMOKE_TEST;

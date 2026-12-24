@@ -4,7 +4,7 @@ import { indexDocumentEmbeddings, selectedDocumentEmbeddingModel, semanticCovera
 import { reindexDocument } from "@/lib/documents/store";
 import { reindexStaleEmbeddings } from "@/lib/knowledge/entry-reindex";
 import { ApiError, normalizeApiError } from "@/lib/server/api-error";
-import { t } from "@/lib/locale";
+import { modelRefKey, type ModelRef } from "@/lib/models/preferences-schema";
 import { deferMaintenance, runBackgroundDataOperation } from "@/lib/server/data-operations";
 import { describeProviderFailure, providerNameOf } from "@/lib/models/provider-errors";
 
@@ -26,9 +26,7 @@ const work = state.documentIndexing ??= { running: null, again: false, failed: n
 /** Moved or re-imported meanwhile, or built by hand at the same moment: that document's turn, not a failure. */
 const skippable = (error: unknown) => error instanceof ApiError && (error.code === "CONFLICT" || error.code === "NOT_FOUND");
 
-async function indexPending() {
-  const modelRef = await selectedDocumentEmbeddingModel();
-  if (!modelRef) return;
+async function indexPending(modelRef: ModelRef) {
   // Vectors belong to chunks, so an index from an older version is rebuilt first. No model is involved.
   const outdated = await db.knowledgeDocument.findMany({ where: { NOT: { indexVersion: DOCUMENT_INDEX_VERSION } }, select: { id: true } });
   for (const { id } of outdated) {
@@ -48,14 +46,16 @@ async function indexPending() {
       if (!result?.remaining) break;
     }
   }
-  // Entries keep vectors of their own in the same space. A pass that writes none while
-  // some are missing means the provider refused, so the run stops like a document's would.
+  // An edit can supersede the entire batch. Only an actual refusal
+  // should block future library reads from resuming the work.
   for (;;) {
     const current = await selectedDocumentEmbeddingModel();
     if (current?.providerId !== modelRef.providerId || current.modelId !== modelRef.modelId) { work.again = true; return; }
     const entries = await reindexStaleEmbeddings();
+    if (entries.embedding !== modelRefKey(modelRef)) { work.again = true; return; }
     if (!entries.remaining) break;
-    if (!entries.reindexed) throw entries.error !== undefined ? describeProviderFailure(entries.error, providerNameOf(modelRef.providerId)) : new ApiError({ code: "UPSTREAM_FAILED", message: t("lib.documents.entriesNotEmbedded") });
+    if (entries.error !== undefined) throw describeProviderFailure(entries.error, providerNameOf(modelRef.providerId));
+    if (!entries.reindexed) break;
   }
 }
 
@@ -65,16 +65,27 @@ export function scheduleDocumentIndexing() {
   if (work.running) { work.again = true; return; }
   work.running = runBackgroundDataOperation(async () => {
     resetDocumentIndexing();
-    try {
-      do { work.again = false; await indexPending(); } while (work.again);
-    } catch (error) {
-      // A rejected key or a model the provider dropped is a setting to fix, and says which.
-      const described = normalizeApiError(describeProviderFailure(error, providerNameOf((await selectedDocumentEmbeddingModel().catch(() => null))?.providerId)));
-      const fix = (described.details as { fix?: unknown } | undefined)?.fix;
-      work.failed = described.code;
-      work.failure = { message: described.message, ...(fix === "apiKeys" || fix === "models" ? { fix } : {}) };
-      try { console.error("documents.auto-index.failed", work.failed); } catch { /* already harmless */ }
-    }
+    do {
+      work.again = false;
+      let modelRef: ModelRef | null = null;
+      try {
+        modelRef = await selectedDocumentEmbeddingModel();
+        if (modelRef) await indexPending(modelRef);
+      } catch (error) {
+        // A failure belongs to the model that started this pass. A refresh
+        // queued for the same model must still stop on its first refusal.
+        if (modelRef) {
+          const current = await selectedDocumentEmbeddingModel().catch(() => modelRef);
+          if (!current || modelRefKey(current) !== modelRefKey(modelRef)) { work.again = true; continue; }
+        }
+        const described = normalizeApiError(describeProviderFailure(error, providerNameOf(modelRef?.providerId)));
+        const fix = (described.details as { fix?: unknown } | undefined)?.fix;
+        work.failed = described.code;
+        work.failure = { message: described.message, ...(fix === "apiKeys" || fix === "models" ? { fix } : {}) };
+        try { console.error("documents.auto-index.failed", work.failed); } catch { /* already harmless */ }
+        break;
+      }
+    } while (work.again);
   }, { kind: "index" }).catch(error => {
     // A restore in progress refused admission. The next library read resumes.
     if (!(error instanceof ApiError && error.code === "SERVICE_UNAVAILABLE")) console.error("documents.auto-index.failed");
