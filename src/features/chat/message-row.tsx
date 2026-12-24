@@ -11,6 +11,7 @@ import { documentDownload } from "@/lib/document-processor/schema";
 import { EditedFiles } from "./edited-files";
 import { toolActivity } from "./tool-activity";
 import { hasSubagentResult, questionRecords, reportWarning } from "./turn-outcomes";
+import { ReplyPending } from "./message-thinking";
 import { ReplyProcess } from "./reply-process";
 import { replyResults, type ReplyPresentation, type ReplyResults } from "./reply-presentation";
 import { CompactionMarker } from "./compaction-marker";
@@ -498,6 +499,10 @@ export const MessageRow = memo(function MessageRow({
             <div ref={foldBodyRef} className="answer-fold-body">{body}</div>
           </div>
         ) : body}
+        {/* Once the current step has output, a later notice belongs below it.
+            Inserting a row above the text would move the paragraph being read. */}
+        {!isUser && reply && !waitingFor && !interrupted && !warning && stages.at(-1)?.content.length
+          ? <ReplyPending visible={isLive && !!notice} reasoning={alwaysReasons} notice={notice} /> : null}
         <div className="contents" data-chat-copy-ignore>
         {!warning && !skippedTool && (completion?.delivery === "blocked" || completion?.delivery === "incomplete" ||
           (completion?.delivery === "unverified" && completion.reason !== "awaiting-subagents")) ?

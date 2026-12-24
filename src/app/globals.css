@@ -1012,10 +1012,31 @@ body:has(.alert-dialog-content) :is(.dialog-overlay, .dialog-content)[data-state
 .message-reasoning-body { display: flex; flex-direction: column; gap: 8px; max-height: 21rem; margin: 6px 0 2px 6px; padding: 0 10px 0 12px; overflow-y: auto; overscroll-behavior: contain; border-left: 1px solid hsl(var(--border)); font-size: 13px; line-height: 1.6; color: hsl(var(--muted-foreground)); scrollbar-width: thin; }
 .message-reasoning[data-compact] .message-reasoning-body { max-height: 9.6em; }
 .compaction-marker { margin: 8px 0 20px; }
+@media (prefers-reduced-motion: no-preference) {
+  .compaction-marker::details-content, .compaction-marker .reasoning-chevron { transition-duration: var(--dur-base); }
+}
 .message-reasoning-step { margin-top: 6px; font-size: 12px; color: hsl(var(--muted-foreground) / .8); }
 .message-reasoning-static { display: flex; flex-wrap: wrap; align-items: baseline; gap: 2px 8px; min-height: 22px; margin-bottom: 10px; font-size: 13px; color: hsl(var(--muted-foreground)); }
 .message-reasoning-note { font-size: 12px; color: hsl(var(--muted-foreground) / .75); }
-.reply-pending { min-height: 22px; font-size: 13px; line-height: 22px; animation: tool-bar-in var(--dur-base) var(--ease-out); }
+.run-status { line-height: 22px; font-size: 13px; color: hsl(var(--muted-foreground)); }
+.run-label { position: relative; display: block; }
+.run-previous { position: absolute; inset: 0; pointer-events: none; opacity: 0; }
+.run-previous::before { content: attr(data-label); }
+/* The transcript already ends with 24px of padding. A manual operation
+   uses that space without adding a flex item or changing the scroll range. */
+.chat-transcript-content { position: relative; }
+.chat-transcript-content > .compaction-feedback { position: absolute; inset: 100% 0 auto; padding-inline: 16px; }
+.chat-transcript-content > .run-status:not(.compaction-feedback) { padding: 12px 16px; }
+@media (prefers-reduced-motion: no-preference) {
+  .run-status:not([data-closing]) .run-label > :last-child { display: inline-block; animation: content-in var(--dur-fast) var(--ease-out); }
+  .run-status:not([data-closing]) .run-label > .thinking-live { animation: content-in var(--dur-fast) var(--ease-out), thinking-light calc(var(--dur-slow) * 6) var(--ease-in-out) infinite; }
+  .run-previous { animation: run-fade var(--dur-fast) var(--ease-in-out); }
+  .run-status[data-closing] { overflow: clip; pointer-events: none; animation: run-close var(--dur-base) var(--ease-out) forwards; }
+  .chat-transcript-content > .run-status[data-closing]:not(.compaction-feedback) { animation-name: run-close-row; }
+}
+@keyframes run-fade { from { opacity: 1; } to { opacity: 0; } }
+@keyframes run-close { from { height: 22px; } 65% { opacity: 0; } to { height: 0; opacity: 0; } }
+@keyframes run-close-row { from { height: 46px; } 65% { opacity: 0; } to { height: 0; padding-block: 0; margin-bottom: -1.25rem; opacity: 0; } }
 .tool-activity { display: grid; grid-template-rows: 1fr; min-width: 0; }
 .tool-activity > div { position: relative; min-height: 0; min-width: 0; overflow: hidden; }
 .tool-activity > div::before { content: ""; display: block; height: calc(var(--rows) * 24px + 6px); }
@@ -1073,12 +1094,11 @@ body:has(.alert-dialog-content) :is(.dialog-overlay, .dialog-content)[data-state
   65% { opacity: 0; }
   100% { opacity: 0; grid-template-rows: 0fr; }
 }
-.reply-pending:not(article *) { width: 100%; max-width: 42rem; margin-inline: auto; padding: 12px 16px; }
 /* A soft light passing over the words while the model is at work. */
 .thinking-live { color: transparent; background: linear-gradient(100deg, hsl(var(--muted-foreground)) 35%, hsl(var(--foreground)) 50%, hsl(var(--muted-foreground)) 65%) 0 0 / 240% 100%; -webkit-background-clip: text; background-clip: text; animation: thinking-light calc(var(--dur-slow) * 6) var(--ease-in-out) infinite; }
 @keyframes thinking-light { from { background-position: 100% 0; } to { background-position: 0 0; } }
 @media (prefers-reduced-motion: reduce) {
-  .message-reasoning::details-content, .reasoning-chevron, .reply-pending { transition: none; animation: none; }
+  .message-reasoning::details-content, .reasoning-chevron { transition: none; animation: none; }
   .thinking-live { animation: none; color: hsl(var(--muted-foreground)); background: none; }
 }
 .chat-transcript-frame[data-navigation="true"] .chat-transcript { padding-inline: 3rem; }

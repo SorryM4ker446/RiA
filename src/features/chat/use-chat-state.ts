@@ -129,9 +129,9 @@ export function useChatState() {
   sessionRef.current = session;
   const isHistoryReady = state.history === "ready";
   const isLoadingHistory = state.history === "loading";
-  // The service is folding older turns before it can answer: only meaningful until the answer opens.
-  const isOrganizing = state.organizing && status === "submitted";
-  const turnNotice: TurnNotice | null = state.notice;
+  // A model call inside compaction can itself be queued or retrying.
+  const turnNotice: TurnNotice | null = state.notice ?? (state.organizing && (status === "submitted" || status === "streaming")
+    ? { state: "organizing" } : null);
 
   /** Reads a session's history, saying why it could not be read when it is the one on screen. */
   async function readHistoryOf(target: ConversationSession, options: { quiet?: boolean } = {}) {
@@ -208,6 +208,16 @@ export function useChatState() {
   // Uploads, reading history and compacting can block sending independently
   // of a turn. Only an active chat stream can accept a stop request.
   const isWorking = answeringNow || state.regenerating || !!state.recoveringApprovalId || isGeneratingImage || isGeneratingVideo || converting;
+  // Only the visible conversation owns the short-lived result. Running work
+  // stays in the session, so switching back during a request still shows it.
+  const [compactResult, setCompactResult] = useState<{ owner: ConversationSession; status: "compacted" | "nothing" } | null>(null);
+  if (compactResult && (compactResult.owner !== session || isWorking || isCompacting)) setCompactResult(null);
+  useEffect(() => {
+    if (!compactResult) return;
+    const timer = window.setTimeout(() => setCompactResult(current => current === compactResult ? null : current), 2200);
+    return () => window.clearTimeout(timer);
+  }, [compactResult]);
+  const compactionFeedback = isCompacting ? "organizing" as const : compactResult?.status;
   const isPending = isLoadingPreferences || isWorking || !!state.savingEditId || isUploadingAttachments || state.loadingOlder || isConverting;
   const continuationId = state.recoveringApprovalId ?? (decision?.session === session ? decision.id ?? null : null);
   const reply = useMemo(() => replyPresentation(messages.at(-1), status, converting, continuationId),
@@ -338,6 +348,7 @@ export function useChatState() {
     if (current.sendingQueuedId || (queued ? queued.held : session.isUnconfirmedUpdate(current.draft))) return;
     if (queued && (reply.live || current.recoveringApprovalId || replyPresentation(session.chat.lastMessage, session.chat.status).live)) return;
     const draft = current.draft;
+    setCompactResult(null);
     setInputNotice(null);
     const source = session;
     const typed = queued ? queued.text : draft.text;
@@ -367,8 +378,8 @@ export function useChatState() {
         finish = source.holdDirectOperation("compaction");
         const { status: outcome, freedTokens } = await compactContext(focus);
         if (source.isDisposed) return;
-        if (sessionRef.current === source) toast(t(outcome === "compacted" ? "chat.compact.done" : "chat.compact.nothing"));
         if (outcome === "compacted") await source.loadCompaction({ lastMessageId: messages.at(-1)?.id, tokens: freedTokens });
+        if (!source.isDisposed && sessionRef.current === source) setCompactResult({ owner: source, status: outcome });
       } catch (submitError) {
         if (source.isDisposed) return;
         if (source.getSnapshot().draft === cleared) {
@@ -740,7 +751,7 @@ export function useChatState() {
     compaction: state.compaction ?? null,
     freedByCompaction: state.freedByCompaction && state.freedByCompaction.lastMessageId === messages.at(-1)?.id ? state.freedByCompaction.tokens : 0,
     queuedMessages: composer.queuedMessages.filter(item => item.id !== actions.editingQueuedId), queueHeldBy: composer.queueHeldBy, canQueue: composer.canQueue, queueMessage: composer.queueMessage, removeQueued: composer.removeQueued, editQueued: composer.editQueued,
-    isOrganizing, turnNotice, isCompacting, activeChat, isPending, isWorking, isLoadingPreferences, isOpeningConversation, arrivingQuestion: askArriving ? arrivingQuestion : null, isConversationReady, isConverting, modelMode, selectedModel, selectedModelInfo, defaultChatModel, onModeSelect,
+    turnNotice, compactionFeedback, activeChat, isPending, isWorking, isLoadingPreferences, isOpeningConversation, arrivingQuestion: askArriving ? arrivingQuestion : null, isConversationReady, isConverting, modelMode, selectedModel, selectedModelInfo, defaultChatModel, onModeSelect,
     onModelSelect, modelHint, inputNotice, dismissInputNotice: () => setInputNotice(null), isModelMenuOpen, setIsModelMenuOpen, isHistoryReady: historyShown, isLoadingHistory, confirmedChatId, messages, sentMessage, imageByMessageId: state.images, videoByMessageId: state.videos,
     status, editingMessageId: actions.editingMessageId, startEditingMessage: actions.startEditingMessage, regenerateMessage: actions.regenerateMessage, requestDeleteMessage: actions.requestDeleteMessage,
     setEditingMessageText: actions.setEditingMessageText, editingMessageText: actions.editingMessageText, saveEditedMessage: actions.saveEditedMessage, cancelEditingMessage: actions.cancelEditingMessage,

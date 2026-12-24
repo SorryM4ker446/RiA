@@ -487,7 +487,9 @@ function DraftForm({
           </div>
         </div>
         {attachmentRow}
-        <div className="flex items-center justify-between gap-2 px-3 pb-3">
+        {/* Keep the 36px action row and its padding while a queued turn
+            has neither a send nor a stop button. */}
+        <div className="flex min-h-12 items-center justify-between gap-2 px-3 pb-3">
           {children}
           {busy ? (
             <TooltipProvider delayDuration={250}>

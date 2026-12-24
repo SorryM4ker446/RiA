@@ -280,7 +280,7 @@ test("manual compaction completing off screen preserves the selected summary and
   await marker.locator("summary").click();
   await expect(marker).toContainText("Saved B summary");
   await expect(draft(page)).toHaveValue("B follow-up");
-  await expect(page.getByText("前面的对话已经整理好了", { exact: true })).toHaveCount(0);
+  await expect(page.getByText("上下文已压缩", { exact: true })).toHaveCount(0);
 });
 
 test("a late compaction failure cannot restore a tool over newer input on returning", async ({ page }) => {

@@ -61,7 +61,10 @@ export function useDisclosureMotion() {
     const start = from ?? full, end = open ? full : 0;
     node.style.setProperty("--fold-block", `${start}px`);
     node.dataset.folding = open ? "opening" : "closing";
-    const duration = tokenMs("--dur-slow");
+    // A reversal travels only the remaining distance. Keep the slower
+    // full-height timing for long reasoning blocks pinned above an answer.
+    const duration = tokenMs(node.hasAttribute("data-compaction-marker") ? "--dur-base" : "--dur-slow")
+      * Math.min(1, Math.abs(end - start) / Math.max(1, full));
     const began = performance.now();
     const step = (now: number) => {
       const progress = duration ? Math.max(0, Math.min(1, (now - began) / duration)) : 1;
@@ -254,12 +257,44 @@ export function ToolRunning({ lines, live, interrupted, paused }: {
   </div>;
 }
 
-/** Between sending and the first thing the model returns: waiting for a place, a retry, or the model itself. */
-export function ReplyPending({ reasoning, organizing = false, notice = null }: { reasoning: boolean; organizing?: boolean; notice?: TurnNotice | null }) {
+/** Keep only the outgoing label for the duration of its motion. The live
+ * region always contains the current text, including on a fast reversal. */
+function StatusLine({ text, manual = false, pending = true }: { text?: string; manual?: boolean; pending?: boolean }) {
+  const node = useRef<HTMLParagraphElement>(null);
+  const [label, setLabel] = useState<{ current?: string; previous?: string }>({ current: text });
+  if (label.current !== text) setLabel({ current: text, previous: label.current });
+  const closing = !text && !!label.previous;
+  useLayoutEffect(() => {
+    if (!closing) return;
+    const animation = node.current?.getAnimations()[0];
+    let active = true;
+    const clear = () => { if (active) setLabel({}); };
+    if (animation) void animation.finished.then(clear, clear);
+    else clear();
+    return () => { active = false; };
+  }, [closing]);
+  if (!text && !closing) return null;
+  return <p ref={node} className={["run-status", manual && "compaction-feedback", pending && text && "reply-pending"].filter(Boolean).join(" ")}
+    role="status" aria-hidden={closing || undefined} data-closing={closing || undefined} data-chat-copy-ignore>
+    <span key={text} className="run-label">
+      {label.previous && text ? <span aria-hidden="true" className="run-previous" data-label={label.previous} /> : null}
+      <span className={pending ? "thinking-live" : undefined}>{text ?? label.previous}</span>
+    </span>
+  </p>;
+}
+
+export function CompactionFeedback({ status }: { status?: "organizing" | "compacted" | "nothing" }) {
+  useLocale();
+  const text = status === "organizing" ? t("chat.thinking.organizing")
+    : status === "compacted" ? t("chat.compact.done") : status === "nothing" ? t("chat.compact.nothing") : undefined;
+  return <StatusLine text={text} manual pending={status === "organizing"} />;
+}
+
+export function ReplyPending({ reasoning, visible = true, notice = null }: { reasoning: boolean; visible?: boolean; notice?: TurnNotice | null }) {
   useLocale();
   const text = notice?.state === "queued" ? (notice.ahead > 0 ? tf("chat.thinking.queued", { ahead: notice.ahead }) : t("chat.thinking.queuedNext"))
     : notice?.state === "retrying" ? tf("chat.thinking.retrying", { seconds: notice.seconds, attempt: notice.attempt })
     : notice?.state === "reviewing" ? t("chat.thinking.reviewing")
-    : organizing ? t("chat.thinking.organizing") : reasoning ? t("chat.messages.reasoningLive") : t("chat.thinking.replying");
-  return <p className="reply-pending" role="status"><span className="thinking-live">{text}</span></p>;
+    : notice?.state === "organizing" ? t("chat.thinking.organizing") : reasoning ? t("chat.messages.reasoningLive") : t("chat.thinking.replying");
+  return <StatusLine text={visible ? text : undefined} />;
 }

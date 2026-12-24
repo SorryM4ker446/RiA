@@ -18,9 +18,8 @@ function PendingReply({ launches, runId, reasoning, notice, showIdle, showLaunch
   const hasCard = (part: ToolPart) => hasSubagentResult(part, views, runId);
   const pendingLaunch = showLaunch && launches.some(part =>
     (part.state === "input-streaming" || part.state === "input-available") && !hasCard(part));
-  return notice || pendingLaunch || (showIdle && !launches.some(hasCard))
-    ? <ReplyPending reasoning={reasoning} notice={notice} />
-    : null;
+  const visible = !!notice || pendingLaunch || (showIdle && !launches.some(hasCard));
+  return <ReplyPending visible={visible} reasoning={reasoning} notice={notice} />;
 }
 
 /** Each disclosure owns its motion, reading position and timer. Only the
@@ -57,10 +56,10 @@ export function ReplyProcess({ stage, reply, messageId, runId, toolName, notice,
       live={live} reasoning={reasoning} answering={!live || reply?.answering === true} /> : null}
     {progress?.lines.length ? <ToolRunning lines={progress.lines}
       live={running} interrupted={interrupted} paused={!!waitingFor || !!notice} /> : null}
-    {live && !waitingFor
-      ? <PendingReply launches={launches} runId={runId} reasoning={alwaysReasons} notice={notice}
-        showLaunch={!reasoning && !progress?.lines.some(line => line.active)}
-        showIdle={!plan && !reasoning && !hasText && !progress?.lines.length && !hasPicture && (!thinking || thinking.kind === "hidden")} />
+    {current && reply && !waitingFor && !interrupted
+      ? <PendingReply launches={launches} runId={runId} reasoning={alwaysReasons} notice={live && !content.length ? notice : null}
+        showLaunch={live && !notice && !reasoning && !progress?.lines.some(line => line.active)}
+        showIdle={live && !plan && !reasoning && !hasText && !progress?.lines.length && !hasPicture && (!thinking || thinking.kind === "hidden")} />
       : null}
     {launches.map(part => <SubagentCard key={part.toolCallId} part={part} runId={runId} toolName={toolName} />)}
     {live && !hasText && waitingFor ? <p className="reply-waiting" role="status">{t(waitingFor.type === "tool-askUser" ? "chat.messages.waitingForAnswer" : "chat.messages.waitingForApproval")}</p> : null}

@@ -25,9 +25,31 @@ globalThis.fetch = async (input, options) => {
   const request = new Request(input, options);
   const payload = ["GET", "HEAD"].includes(request.method) ? undefined : await request.text();
   if (process.env.RIA_HTTP_FIXTURE === "1" && request.url.endsWith("/chat/completions")
-    && request.method === "POST" && payload?.includes("OFFLINE_STREAM_GATE_")) {
+    && request.method === "POST" && (payload?.includes("OFFLINE_STREAM_GATE_") || payload?.includes("OFFLINE_SUMMARY_GATE_"))) {
     const body = JSON.parse(payload);
     const last = body.messages?.findLast((message: { role: string }) => message.role === "user");
+    // Hold an actual summary request so the desktop can inspect or cancel
+    // the turn while context preparation is still in progress.
+    const summary = !body.stream && /OFFLINE_SUMMARY_GATE_(\w+)/.exec(JSON.stringify(last))?.[1];
+    if (summary) {
+      await new Promise<void>((resolve, reject) => {
+        const abort = () => { cleanup(); reject(request.signal.reason); };
+        const release = (message: unknown) => {
+          if (message === "release:" + summary) { cleanup(); resolve(); }
+        };
+        const cleanup = () => {
+          process.off("message", release);
+          request.signal.removeEventListener("abort", abort);
+        };
+        process.on("message", release);
+        request.signal.addEventListener("abort", abort, { once: true });
+        if (request.signal.aborted) return abort();
+        process.send?.({ type: "provider-call", stream: false, messages: body.messages });
+      });
+      const content = "Saved earlier packing notes.";
+      return Response.json({ id: summary, model: body.model, choices: [{ index: 0, message: { role: "assistant", content }, finish_reason: "stop" }],
+        usage: { prompt_tokens: 10, completion_tokens: 5, total_tokens: 15 } });
+    }
     const gate = body.stream && /OFFLINE_STREAM_GATE_(\w+)/.exec(JSON.stringify(last))?.[1];
     if (gate) {
       process.send?.({ type: "provider-call", stream: true, messages: body.messages, toolCount: body.tools?.length ?? 0 });
@@ -237,6 +259,7 @@ if (process.env.RIA_HTTP_FIXTURE === "1") {
       const systemText = body.messages.filter(message => message.role === "system").map(message => typeof message.content === "string" ? message.content
         : message.content.filter(part => part.type === "text").map(part => part.text).join("\n")).join("\n");
       if (prompt === "木星表面温度" && systemText.startsWith("Answer using the provided knowledge evidence.")) content = "知识库没有该信息，现有证据不足，无法确定木星表面温度。";
+      if (!body.stream && prompt.includes("OFFLINE_SHORT_HANDOFF")) content = "Saved earlier packing notes.";
       if (!body.stream && systemText.startsWith("Choose the number of web search results")) content = JSON.stringify({ maxResults: 14 });
       // A task sub-agent (OFFLINE_SUBAGENT): it tries to save one knowledge entry, then reports.
       if (!body.stream && systemText.startsWith("You are a sub-agent of RiA")) {

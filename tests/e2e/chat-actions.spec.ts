@@ -1213,7 +1213,7 @@ test("loading older messages and manual compaction keep the mounted results of a
       await request;
       await intact(!older);
     } finally { release(); }
-    await expect(page.getByText(older ? "Earlier question" : "前面的内容还不需要整理", { exact: true })).toBeVisible();
+    await expect(page.getByText(older ? "Earlier question" : "暂时无需压缩", { exact: true })).toBeVisible();
     await intact();
   }
 });
