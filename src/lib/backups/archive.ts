@@ -93,7 +93,9 @@ async function readManifestRows(db: Prisma.TransactionClient) {
   if (counts.some(count => count > BACKUP_LIMITS.rows) || counts[4] > 50 || documentsCount > DOCUMENT_LIMITS.documentsPerUser || eventCount > 10_000 || reviewCount > 1000 || Number(volume.bytes) > BACKUP_LIMITS.manifest) throw new ApiError({ code: "PAYLOAD_TOO_LARGE", message: t("lib.backups.workspaceTooLarge") });
   const memoryDocument = await db.memoryDocument.findUnique({ where: { id: "local" } });
   const [chats, memories, documents, assets, preferences, usage, events, activityState, reviews, assistantTemplates] = await Promise.all([
-    db.chat.findMany({ omit: { titleAttempts: true }, include: { tags: true, messages: true } }),
+    db.chat.findMany({ omit: { titleAttempts: true }, include: {
+      tags: true, messages: true, scheduledJobs: { select: { usesMemory: true }, take: 1 },
+    } }),
     db.memory.findMany(),
     // Described here; pages, chunks and vectors go into a block per document below. The vector
     // revision only tells the search index what to reload and is not workspace content.
@@ -105,7 +107,10 @@ async function readManifestRows(db: Prisma.TransactionClient) {
     db.workspaceReview.findMany({ orderBy: [{ createdAt: "desc" }, { id: "desc" }] }),
     db.assistantTemplate.findMany(),
   ]);
-  return { chats, memories, documents, assets, preferences, usage, events, activityState, reviews, assistantTemplates, memoryDocument };
+  // Tasks stay on this machine. Restored conversations need their effective switch.
+  const portableChats = chats.map(({ scheduledJobs: [task], ...chat }) =>
+    task ? { ...chat, ephemeral: !task.usesMemory } : chat);
+  return { chats: portableChats, memories, documents, assets, preferences, usage, events, activityState, reviews, assistantTemplates, memoryDocument };
 }
 
 export async function createAccountBackup(prune = true) {

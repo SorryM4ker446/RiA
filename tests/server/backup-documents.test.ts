@@ -13,6 +13,8 @@ const imports = await import("@/lib/backups/imports");
 const { restoreAccountBackup } = await import("@/lib/backups/restore");
 const { exclusiveDataOperation } = await import("@/lib/server/data-operations");
 const { indexDocument } = await import("@/lib/documents/store");
+const { ASSISTANT_TOOL_MESSAGE_PREFIX } = await import("@/lib/ai/ui-message");
+const { documentSourceUrl } = await import("@/lib/documents/types");
 const { hashDocumentContent } = await import("@/lib/documents/chunks");
 const { documentEmbeddingText } = await import("@/lib/documents/lexical");
 const { encodeDocumentVector, normalizeVector } = await import("@/lib/documents/vectors");
@@ -26,6 +28,7 @@ beforeEach(async (t: TestContext) => {
   t.mock.method(console, "error", () => {});
   for (const file of await files.listBackupFiles()) await files.removeBackupFile(file.id, file.extension);
   await db.knowledgeDocument.deleteMany({});
+  await db.chat.deleteMany({});
   await db.workspacePreference.deleteMany({});
   clearDocumentVectorIndex();
 });
@@ -74,9 +77,17 @@ test("format 2 archives carry each document's chunks and vectors in a block, and
 
 test("an archive written before format 2 still restores its documents, with the keyword index rebuilt from the text", async () => {
   const settings = defaultModelPreferences();
+  const date = new Date().toISOString();
+  const source = { documentId: "legacy-doc", chunkId: "legacy-chunk", anchorChunkId: "legacy-chunk", filename: "旧手册.txt",
+    snippet: "仓库每周四开放。", ordinal: 0, pageNumber: null, contentHash: hashDocumentContent("旧手册") };
+  const outdated = { ...source, contentHash: hashDocumentContent("更早的版本") };
+  const content = ASSISTANT_TOOL_MESSAGE_PREFIX + JSON.stringify({ tools: [], documentSources: [source, outdated],
+    text: `[current](${documentSourceUrl(source)}) [older](${documentSourceUrl(outdated)})` });
   const manifest = {
     format: "ria-account-backup", version: 1, createdAt: new Date().toISOString(),
-    chats: [], memories: [], tasks: [], assets: [], usage: [], preferences: settings,
+    chats: [{ id: "legacy-chat", title: "引用", pinned: false, archived: false, tags: [], lastMessageAt: date, createdAt: date, updatedAt: date,
+      messages: [{ id: "legacy-answer", chatId: "legacy-chat", clientMessageId: null, role: "assistant", content, status: "success", createdAt: date }] }],
+    memories: [], tasks: [], assets: [], usage: [], preferences: settings,
     documents: [{
       id: "legacy-doc", filename: "旧手册.txt", collection: null, format: "txt", byteSize: 20, contentHash: hashDocumentContent("旧手册"),
       pages: [{ pageNumber: null, text: "仓库每周四开放。" }], characterCount: 8, indexVersion: 4,
@@ -96,6 +107,12 @@ test("an archive written before format 2 still restores its documents, with the 
   await exclusiveDataOperation(() => restoreAccountBackup(id));
   const restored = await db.knowledgeDocument.findFirstOrThrow({ include: { chunks: { include: { search: true } } } });
   assert.equal(restored.filename, "旧手册.txt");
+  const answer = JSON.parse((await db.message.findFirstOrThrow()).content.slice(ASSISTANT_TOOL_MESSAGE_PREFIX.length));
+  const ids = { documentId: restored.id, chunkId: restored.chunks[0].id, anchorChunkId: restored.chunks[0].id };
+  const current = { ...source, ...ids, contentHash: restored.contentHash };
+  const older = { ...outdated, ...ids };
+  assert.equal(answer.text, `[current](${documentSourceUrl(current)}) [older](${documentSourceUrl(older)})`);
+  assert.deepEqual(answer.documentSources, [current, older]);
   assert.ok(restored.chunks[0].search?.terms.includes(Buffer.from("仓库").toString("hex")));
   assert.ok((await retrieveDocuments("仓库开放")).sources.some(source => source.snippet.includes("每周四")));
 });

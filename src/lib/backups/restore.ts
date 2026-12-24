@@ -23,14 +23,35 @@ import { isDefaultAssistantId } from "@/lib/assistants/schema";
 import { defaultApprovalRule } from "@/lib/approvals/preferences";
 import { resultConversations } from "@/lib/backups/legacy-topics";
 import { announceConversationsChanged } from "@/lib/conversations/events";
+import { detachTaskConversations } from "@/lib/scheduler/history";
+
+// Saved excerpts point to a question or to the reply carrying an applied
+// update. Tool call IDs, quoted text and older state formats stay intact.
+function restoreSummaryState(stored: string | null | undefined, mapped: (id: string) => string) {
+  if (!stored) return stored;
+  let state: unknown;
+  try { state = JSON.parse(stored); } catch { return stored; }
+  if (!state || typeof state !== "object" || !("userHistory" in state) || !Array.isArray(state.userHistory)) return stored;
+  for (const item of state.userHistory) {
+    if (typeof item?.messageId === "string") item.messageId = mapped(item.messageId);
+  }
+  return JSON.stringify(state);
+}
 
 export async function restoreAccountBackup(id: string, signal?: AbortSignal) {
   const archive = await openBackup(id);
   try {
     const { manifest, offset: start } = await readBackupManifest(archive);
     const ids = new Map<string, string>();
-    const rows = [...manifest.assistantTemplates, ...manifest.chats, ...manifest.chats.flatMap(chat => chat.messages), ...manifest.memories, ...manifest.tasks, ...manifest.documents, ...manifest.documents.flatMap(document => "chunks" in document ? document.chunks : []), ...manifest.usage];
+    const rows = [...manifest.assistantTemplates, ...manifest.chats, ...manifest.memories, ...manifest.tasks, ...manifest.documents, ...manifest.documents.flatMap(document => "chunks" in document ? document.chunks : []), ...manifest.usage];
     for (const row of rows) ids.set(row.id, randomUUID());
+    // History and its summary boundary use (createdAt, id). Keep the ID
+    // ordering for messages with the same timestamp, regardless of archive order.
+    for (const chat of manifest.chats) {
+      const previous = chat.messages.map(message => message.id).sort();
+      const replacements = previous.map(() => randomUUID()).sort();
+      previous.forEach((id, index) => ids.set(id, replacements[index]));
+    }
     // The default templates keep their ids: the templates are replaced as a
     // whole, so they cannot collide, and the id is what marks them as defaults.
     for (const template of manifest.assistantTemplates) if (isDefaultAssistantId(template.id)) ids.set(template.id, template.id);
@@ -46,25 +67,41 @@ export async function restoreAccountBackup(id: string, signal?: AbortSignal) {
     }
     // Each document's block is checked before anything is replaced; it is unpacked one at a time later.
     const documentOffsets: number[] = [];
+    const legacyVersions = new Map<string, { archived: string; restored: string }>();
     for (const document of manifest.documents) {
-      if (!hasDocumentContent(document)) { documentOffsets.push(-1); continue; }
+      if (!hasDocumentContent(document)) {
+        legacyVersions.set(document.id, { archived: document.contentHash, restored: hashDocumentContent(JSON.stringify(document.pages)) });
+        documentOffsets.push(-1);
+        continue;
+      }
       signal?.throwIfAborted();
       await verifyBackupBlock(archive, document.content, offset);
       documentOffsets.push(offset); offset += document.content.byteSize;
     }
     const mapped = (id: string) => ids.get(id) ?? id;
-    const documentLinks = (text: string) => text.replace(/(?<![a-zA-Z0-9:/])\/knowledge\/documents\/([a-zA-Z0-9_-]+)(\?version=[a-f0-9]{64})?(?:#([a-zA-Z0-9_-]+))?/g,
-      (_link, documentId: string, version: string | undefined, chunkId: string | undefined) => `/knowledge/documents/${mapped(documentId)}${version ?? ""}${chunkId ? `#${mapped(chunkId)}` : ""}`);
+    // Migrate citations of the archived revision only. Older citations must
+    // still warn that the document has changed.
+    const documentVersion = (id: string, hash: string) => {
+      const version = legacyVersions.get(id);
+      return version?.archived === hash ? version.restored : hash;
+    };
+    const documentLinks = (text: string) => text.replace(/(?<![a-zA-Z0-9:/])\/knowledge\/documents\/([a-zA-Z0-9_-]+)(?:\?version=([a-f0-9]{64}))?(?:#([a-zA-Z0-9_-]+))?/g,
+      (_link, documentId: string, version: string | undefined, chunkId: string | undefined) => `/knowledge/documents/${mapped(documentId)}${version ? `?version=${documentVersion(documentId, version)}` : ""}${chunkId ? `#${mapped(chunkId)}` : ""}`);
     function transform(value: unknown, field = ""): unknown {
       if (typeof value === "string") {
         if (field === "snippet") return value;
         // A picture made in chat names its file (mediaId) and the pictures it was built on (referenceImages).
-        if (["id", "assistantTemplateId", "templateId", "assetId", "inputAssetId", "chatId", "sourceChatId", "messageId", "documentId", "chunkId", "mediaId", "referenceImages"].includes(field)) return mapped(value);
+        if (["id", "assistantTemplateId", "templateId", "assetId", "inputAssetId", "chatId", "sourceChatId", "messageId", "documentId", "chunkId", "anchorChunkId", "mediaId", "referenceImages"].includes(field)) return mapped(value);
         if (["url", "videoUrl"].includes(field)) return documentLinks(value.replace(/^\/api\/media\/([a-f0-9-]{36})$/, (_match, id) => `/api/media/${mapped(id)}`));
         return documentLinks(value);
       }
       if (Array.isArray(value)) return value.map(child => transform(child, field));
-      if (value && typeof value === "object") return Object.fromEntries(Object.entries(value).filter(([key]) => key !== "relativePath" && key !== "approval").map(([key, child]) => [key, transform(child, key)]));
+      if (value && typeof value === "object") {
+        const documentId = "documentId" in value && typeof value.documentId === "string" ? value.documentId : null;
+        return Object.fromEntries(Object.entries(value).filter(([key]) => key !== "relativePath" && key !== "approval").map(([key, child]) => [
+          key, documentId && key === "contentHash" && typeof child === "string" ? documentVersion(documentId, child) : transform(child, key),
+        ]));
+      }
       return value;
     }
     function content(text: string) {
@@ -91,6 +128,7 @@ export async function restoreAccountBackup(id: string, signal?: AbortSignal) {
       // A restore replaces the workspace: conversations go first so their
       // messages, tags and asset references cascade away with them.
       signal?.throwIfAborted();
+      await detachTaskConversations(tx);
       await tx.chat.deleteMany({});
       await tx.assistantTemplate.deleteMany({});
       await tx.assistantTemplate.createMany({ data: manifest.assistantTemplates.map(template => ({ ...template, id: mapped(template.id) })) });
@@ -115,7 +153,7 @@ export async function restoreAccountBackup(id: string, signal?: AbortSignal) {
         return { ...chat, titleSource: chat.titleSource ?? "named", assistantConfig: chat.assistantConfig ? { ...chat.assistantConfig, templateId: templateIds.get(chat.assistantConfig.templateId) ?? chat.assistantConfig.templateId } : Prisma.DbNull, modelPreferences: chat.modelPreferences ?? Prisma.DbNull, id: mapped(chat.id), historyRevision: chat.historyRevision ?? 0,
           summary: validSummary ? chat.summary : null, summaryRevision: validSummary ? chat.summaryRevision : null,
           summaryModelId: validSummary ? chat.summaryModelId : null,
-          summaryState: validSummary ? chat.summaryState : null,
+          summaryState: validSummary ? restoreSummaryState(chat.summaryState, mapped) : null,
           summaryUpToMessageId: validSummary && chat.summaryUpToMessageId ? mapped(chat.summaryUpToMessageId) : null,
         };
       });
@@ -150,7 +188,7 @@ export async function restoreAccountBackup(id: string, signal?: AbortSignal) {
           // An archive from before format 2: no vectors, and its keyword terms are rebuilt from the text.
           const { chunks: archived, ...fields } = document;
           await tx.knowledgeDocument.create({ data: { ...fields, collection: context.collection, id: documentId,
-            contentHash: hashDocumentContent(JSON.stringify(fields.pages)), characterCount: fields.pages.reduce((sum, page) => sum + page.text.length, 0) } });
+            contentHash: documentVersion(document.id, document.contentHash), characterCount: fields.pages.reduce((sum, page) => sum + page.text.length, 0) } });
           chunks = archived.map(({ terms: _terms, documentId: _document, ...chunk }) => ({ ...chunk, id: mapped(chunk.id), vector: null }));
         }
         const rows = chunks.map(({ vector, ...chunk }) => {
