@@ -136,6 +136,29 @@ test("giving up a pending approval records it as rejected without running it, on
   await assert.rejects(declineToolApprovals(chat.id, "missing", "Rejected by user"), { code: "NOT_FOUND" });
 });
 
+test("legacy decline accepts an empty request stream but never treats invalid input as a blanket decline", async () => {
+  const { POST } = await import("@/app/api/conversations/[id]/messages/[messageId]/decline/route");
+  const { id } = await db.chat.create({ data: { title: "Waiting" } });
+  const content = encodePersistedAssistantToolMessage({
+    type: "assistant-tool-message", text: "", tools: [
+      { toolName: "createTask", toolCallId: "one", state: "approval-requested", input: {}, approval: { id: "current" } },
+    ],
+  });
+  await saveChatMessage({ chatId: id, role: "assistant", content, clientMessageId: "reply" });
+  const decline = (text: string, type?: string) => POST(new NextRequest(`http://localhost/api/conversations/${id}/messages/reply/decline`, {
+    method: "POST", headers: { host: "localhost", cookie: localAccessCookie(), ...(type && { "content-type": type }) },
+    body: new TextEncoder().encode(text),
+  }), { params: Promise.resolve({ id, messageId: "reply" }) });
+  assert.equal((await decline("{}")).status, 415);
+  assert.equal((await decline("null", "application/json")).status, 400);
+  assert.equal((await decline("{", "application/json")).status, 400);
+  assert.equal((await decline(" ".repeat(32 * 1024 + 1), "application/json")).status, 413);
+  assert.equal((await db.message.findFirstOrThrow({ where: { chatId: id } })).content, content);
+  assert.equal((await decline("")).status, 200);
+  const saved = await db.message.findFirstOrThrow({ where: { chatId: id } });
+  assert.equal(decodePersistedAssistantToolMessage(saved.content)?.tools[0].state, "output-denied");
+});
+
 for (const revising of [false, true]) {
   test(`declining only the displayed approvals ${revising ? "stops work when revising" : "leaves unrelated work running"}`, async t => {
     const { POST } = await import("@/app/api/conversations/[id]/messages/[messageId]/decline/route");

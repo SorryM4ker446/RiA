@@ -1,5 +1,5 @@
 import { z } from "zod";
-import { readJsonBody } from "@/lib/server/request-body";
+import { readOptionalJsonBody } from "@/lib/server/request-body";
 import { protectDataOperation } from "@/lib/server/data-operations";
 import { NextRequest } from "next/server";
 import { requireLocalWorkspace } from "@/lib/local/workspace";
@@ -24,7 +24,7 @@ async function POSTHandler(req: NextRequest, context: Params) {
   try {
     await requireLocalWorkspace(req);
     const { id: conversationId, messageId } = await context.params;
-    const expected = req.body ? decision.parse(await readJsonBody(req, 32 * 1024)) : undefined;
+    const expected = decision.optional().parse(await readOptionalJsonBody(req, 32 * 1024));
     const toolCallIds = await declineToolApprovals(conversationId, messageId, t("chat.messages.approvalRejectedReason"), expected);
     // A task waiting on this request is no longer waiting; bookkeeping must not undo the refusal.
     await settleAnsweredApprovals(conversationId).catch(() => console.error("task.approval.settle_failed"));
