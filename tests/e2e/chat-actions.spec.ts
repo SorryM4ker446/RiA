@@ -1,4 +1,5 @@
 import { expect, test, type Page } from "@playwright/test";
+import { controlledChatStream, type StreamWindow } from "../helpers/chat-stream";
 import { useLightTheme } from "../helpers/theme";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
@@ -1142,45 +1143,6 @@ for (const width of [1440, 390]) {
     await list.click({ position: { x: listBox.width / 2, y: 8 } });
     await expect(editor).toHaveCount(0);
     expect(await page.evaluate(() => document.documentElement.scrollWidth <= innerWidth)).toBe(true);
-  });
-}
-
-
-type ControlledChatStream = { requests: unknown[]; emit: (request: number, chunks: object[], finish?: boolean) => void };
-type StreamWindow = Window & { approvalStream: ControlledChatStream };
-
-// Keep the response open between phases, so layout assertions cover waiting
-// for approval and resuming the same answer, rather than just a final snapshot.
-async function controlledChatStream(page: Page) {
-  await page.addInitScript(() => {
-    const originalFetch = window.fetch.bind(window);
-    const encoder = new TextEncoder();
-    const controllers: ReadableStreamDefaultController<Uint8Array>[] = [];
-    const requests: unknown[] = [];
-    (window as unknown as StreamWindow).approvalStream = {
-      requests,
-      emit(index, chunks, finish = false) {
-        for (const chunk of chunks) controllers[index].enqueue(encoder.encode(`data: ${JSON.stringify(chunk)}\n\n`));
-        if (finish) { controllers[index].enqueue(encoder.encode('data: [DONE]\n\n')); controllers[index].close(); }
-      },
-    };
-    window.fetch = async (input, init) => {
-      const url = input instanceof Request ? input.url : String(input);
-      if (new URL(url, location.href).pathname !== '/api/chat') return originalFetch(input, init);
-      const request = JSON.parse(String(init?.body));
-      requests.push(request);
-      return new Response(new ReadableStream<Uint8Array>({ start(controller) {
-        controllers.push(controller);
-        const last = request.messages.at(-1);
-        if (last?.role === "user" && request.trigger !== "regenerate-message") {
-          (window as unknown as StreamWindow).approvalStream.emit(controllers.length - 1, [
-            { type: "data-submission-saved", data: last.id, transient: true },
-          ]);
-        }
-      } }), {
-        headers: { 'content-type': 'text/event-stream', 'x-vercel-ai-ui-message-stream': 'v1' },
-      });
-    };
   });
 }
 

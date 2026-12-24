@@ -1,50 +1,59 @@
-// Run only in Playwright's isolated Electron process. Use the production bridge and handlers.
-const { app, BrowserWindow, ipcMain } = require("electron");
-const { resolve } = require("node:path");
-const { Worker, setEnvironmentData } = require("node:worker_threads");
-const { DesktopChatStorage } = require("../../electron-dist/chat-storage");
+// Playwright owns the standalone service. Only this test process installs
+// measurements or overrides the window size and background throttling.
+const { app } = require("electron");
+const { realpathSync } = require("node:fs");
+const { basename, dirname, join, resolve } = require("node:path");
+const { createChatStorageWorker, DesktopChatStorage } = require("../../electron-dist/chat-storage");
 const { registerIpcHandlers } = require("../../electron-dist/ipc-handlers");
-const { runtime } = require("../../electron-dist/runtime-state");
+const { exitDesktop, registerDesktopShutdown } = require("../../electron-dist/app-shutdown");
+const { applyDesktopPresence, showMainWindow } = require("../../electron-dist/desktop-presence");
+const { createDesktopLogger } = require("../../electron-dist/logger");
+const { createMainWindow } = require("../../electron-dist/main-window");
+const { resolveDesktopPaths } = require("../../electron-dist/paths");
+const { DesktopSettingsStore } = require("../../electron-dist/settings");
+const { runtime, smokeTest, packagedRuntime } = require("../../electron-dist/runtime-state");
 
+const { RIA_CHAT_TEST_ORIGIN: origin, RIA_CHAT_TEST_MODE: mode, RIA_CHAT_TEST_ROOT: root } = process.env;
 const profile = app.getPath("userData");
-if (!process.env.RIA_CHAT_TEST_ORIGIN || !process.argv.includes("--user-data-dir=" + profile)) {
-  throw new Error("Expected a dedicated test profile");
+const cache = join(root, "cache");
+if (smokeTest || packagedRuntime || !["full", "performance"].includes(mode) ||
+    !/^http:\/\/localhost:\d+$/.test(origin) || !process.env.DESKTOP_SESSION_TOKEN ||
+    dirname(root) !== resolve(".desktop-data/test") || !/^http-[a-zA-Z0-9]{6}$/.test(basename(root)) ||
+    realpathSync(root) !== root || realpathSync(join(root, "app.db")) !== join(root, "app.db") ||
+    profile !== join(root, "profile") || app.getPath("sessionData") !== profile ||
+    !process.argv.includes("--user-data-dir=" + profile) ||
+    [profile, cache, join(root, "config")].some(path => realpathSync(path) !== path)) {
+  throw new Error("Expected an isolated desktop test service and profile");
 }
-runtime.nextServer = { origin: process.env.RIA_CHAT_TEST_ORIGIN };
-runtime.settingsStore = { getView: () => ({ locale: "zh-CN" }) };
-const counters = new Int32Array(new SharedArrayBuffer(4096));
-setEnvironmentData("composer-commits", counters);
-require("./chat-commits.cjs");
-runtime.chatStorage = new DesktopChatStorage(resolve(profile, "chat-storage.db"), file =>
-  new Worker(resolve(__dirname, "../../electron-dist/chat-storage-worker.js"), {
-    workerData: file, execArgv: ["--require", resolve(__dirname, "chat-commits.cjs")],
-  }));
-global.chatMetrics = { sync: 0, async: 0 };
-global.measureChat = stall => {
-  runtime.chatStorage.flushEdits();
-  const snapshot = { ...global.chatMetrics, commits: Array.from(counters.slice(2, 2 + counters[1]), us => us / 1000) };
-  global.chatMetrics = { sync: 0, async: 0 };
-  counters[0] = Number(stall);
-  counters[1] = 0;
-  return snapshot;
-};
-ipcMain.on("desktop:chat:storage", () => global.chatMetrics.sync++);
-const handle = ipcMain.handle.bind(ipcMain);
-ipcMain.handle = (channel, handler) => handle(channel, (...args) => {
-  if (channel.startsWith("desktop:chat:")) global.chatMetrics.async++;
-  const response = handler(...args);
-  if (global.crashOnEdit && channel === "desktop:chat:edit") {
-    global.crashOnEdit = false;
-    args[0].sender.forcefullyCrashRenderer();
+app.commandLine.appendSwitch("disk-cache-dir", join(cache, "web"));
+registerDesktopShutdown();
+
+app.whenReady().then(async () => {
+  runtime.desktopPaths = resolveDesktopPaths({
+    isPackaged: false, userDataPath: profile, dataDirectoryOverride: root,
+    compiledDirectory: resolve(__dirname, "../../electron-dist"), cacheDirectory: cache,
+  });
+  runtime.logger = createDesktopLogger(runtime.desktopPaths.logFile);
+  runtime.settingsStore = new DesktopSettingsStore(runtime.desktopPaths.settingsFile, ["zh-CN"]);
+  runtime.dataLocation = { dataRoot: root, cacheDirectory: cache, cacheUnavailable: null };
+  runtime.desktopSessionToken = process.env.DESKTOP_SESSION_TOKEN;
+  runtime.nextServer = { origin, stop: async () => {} };
+  const database = join(dirname(runtime.desktopPaths.settingsFile), "chat-storage.db");
+  if (mode === "performance") {
+    require("./chat-metrics.cjs")(database);
+    app.once("browser-window-created", (_, window) => {
+      window.setSize(1280, 800);
+      window.webContents.setBackgroundThrottling(false);
+    });
+  } else {
+    runtime.chatStorage = new DesktopChatStorage(database, createChatStorageWorker);
   }
-  return response;
-});
-app.whenReady().then(() => {
   registerIpcHandlers();
-  runtime.mainWindow = new BrowserWindow({ width: 1280, height: 800, show: false,
-    webPreferences: { preload: resolve(__dirname, "../../electron-dist/preload.js"),
-      sandbox: true, contextIsolation: true, backgroundThrottling: false } });
-  runtime.mainWindow.showInactive();
-  runtime.mainWindow.loadURL("about:blank");
+  // The performance test installs its routes before entering chat.
+  runtime.mainWindow = await createMainWindow(mode === "full" ? "/chat" : "/api/health", mode === "full");
+  await applyDesktopPresence();
+  app.on("activate", showMainWindow);
+}).catch(error => {
+  console.error(error);
+  exitDesktop(1);
 });
-app.on("will-quit", () => runtime.chatStorage.close());

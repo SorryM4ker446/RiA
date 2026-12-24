@@ -1,9 +1,6 @@
 import { expect, test, type Locator } from "@playwright/test";
-import { _electron } from "playwright";
-import { resolve } from "node:path";
 import { DatabaseSync } from "node:sqlite";
-import { startStandaloneServer } from "../helpers/standalone-server";
-import { setWorkspaceAccessCookie } from "../helpers/workspace-entry";
+import { startDesktopWindow } from "../helpers/desktop-window";
 import { fixtureLibraryItem, modelsRouteFixture } from "../helpers/model-fixture";
 
 type Host = typeof globalThis & { measureChat(stall: boolean): { sync: number; async: number; commits: number[] } };
@@ -13,14 +10,13 @@ function distribution(sample: number[]) {
 }
 
 test("desktop typing, recovery and streamed replies @perf", async ({}, info) => {
-  const server = await startStandaloneServer({ modelFixture: true });
-  const desktop = await _electron.launch({
-    args: [resolve("tests/helpers/chat-window.cjs"), "--user-data-dir=" + info.outputPath("profile")],
-    env: { ...process.env, RIA_CHAT_TEST_ORIGIN: server.origin },
-  });
+  const session = await startDesktopWindow("performance");
   try {
-    const page = await desktop.firstWindow();
-    await setWorkspaceAccessCookie(page, server.origin);
+    const { page, desktop, server } = session;
+    expect(await desktop.evaluate(({ BrowserWindow }) => {
+      const window = BrowserWindow.getAllWindows()[0];
+      return [window.getSize(), window.webContents.getBackgroundThrottling()];
+    })).toEqual([[1280, 800], false]);
     const now = new Date().toISOString();
     const model = "anthropic/claude-opus-4.6";
     let count = 2;
@@ -251,13 +247,13 @@ test("desktop typing, recovery and streamed replies @perf", async ({}, info) => 
       void BrowserWindow.getAllWindows()[0].webContents.insertText("终");
     });
     await crashed;
+    await session.quit();
+    const storage = new DatabaseSync(session.chatDatabase, { readOnly: true });
+    try {
+      const row = storage.prepare("SELECT value FROM chat_storage WHERE key = ?").get("ria.chat.draft.sample");
+      expect(JSON.parse(Buffer.from(row!.value as Uint8Array).toString("utf16le")).text).toBe("1".repeat(40) + "终");
+    } finally { storage.close(); }
   } finally {
-    await desktop.close();
-    await server.close();
+    await session.close();
   }
-  const storage = new DatabaseSync(info.outputPath("profile", "chat-storage.db"), { readOnly: true });
-  try {
-    const row = storage.prepare("SELECT value FROM chat_storage WHERE key = ?").get("ria.chat.draft.sample");
-    expect(JSON.parse(Buffer.from(row!.value as Uint8Array).toString("utf16le")).text).toBe("1".repeat(40) + "终");
-  } finally { storage.close(); }
 });

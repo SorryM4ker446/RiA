@@ -19,12 +19,13 @@ How the tests are organised, how to run them, and the rules that keep them relia
 | `npm run typecheck` | Application code (strict `tsconfig.json`) and tests (`tests/tsconfig.json`, which extends it) | — |
 | `npm run lint` | ESLint over the repository | — |
 
-Three more suites run only on demand, never in an ordinary or CI run:
+The following suites run on demand outside the ordinary test and CI runs.
 
 | Command | What it does |
 | --- | --- |
 | `npm run test:visual` / `test:visual:update` | Compares (or records) screenshots of the main pages, at two widths, in both themes and both languages, against the git-ignored `.visual-baseline/`. Machine-specific: record before an interface change, compare after it. |
-| `npm run test:perf` | Measures switching between long conversations, typing delay and opening the command palette, and prints the numbers with main-thread long tasks. Only a gross regression fails it. |
+| `npm run test:perf` | In Chromium, measures switching between long conversations, typing delay and opening the command palette, and prints the numbers with main-thread long tasks. Only a gross regression fails it. |
+| `npm run test:desktop:window:e2e` | After `npm run desktop:build`, runs the full Electron window scenarios and the chat performance test serially against that build. Use `-- --grep "@desktop"` or `-- --grep "@perf"` to select one mode. |
 | `npm run test:real` | Scenarios against a real model provider; they cost money. See [Real model scenarios](#real-model-scenarios). |
 
 Before accepting a change, run lint, the type check, the server suite, the browser suite and a production build. When the database schema changes, regenerate Prisma first (`npm run db:generate`) and run the desktop suite too. After a dependency change, check a clean install (`npm ci`) from the committed lockfile: a working `node_modules` does not show that the lockfile installs.
@@ -37,7 +38,9 @@ Before accepting a change, run lint, the type check, the server suite, the brows
 
 **Desktop tests** exercise the Electron main process's modules directly and migrate copies of real schemas. The smoke runs drive a real window through `electron/smoke-run.ts`, with Electron's userData, SQLite and media all in an isolated `.desktop-data/test/electron-smoke-*` profile; a failure keeps that profile and its logs. Electron must already be installed: the smoke run never downloads it.
 
-**Ordering.** Builds, browser runs and smoke runs share `.next` and `.desktop-runtime`, so run them one after another, never side by side, and never run `next dev` and `next build` against the same `.next` at once.
+**Window tests** use the production window factory, preload, IPC handlers and quit sequence. Playwright owns a separate offline service and removes its temporary database, cache and Electron profile after the processes exit. Full mode uses the normal startup presentation, Windows caption and background throttling. The performance test starts at 1280 × 800 with the startup animation and background throttling disabled. Only that test instruments IPC and SQLite commits and simulates slow commits and renderer loss. Native input methods and installed upgrades still need separate Windows checks.
+
+**Ordering.** Builds, browser runs, window tests and smoke runs share `.next` and `.desktop-runtime`, so run them one after another, never side by side, and never run `next dev` and `next build` against the same `.next` at once.
 
 ## Continuous integration
 

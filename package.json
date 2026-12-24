@@ -53,6 +53,7 @@
     "workspace:inventory": "node --import ./tests/helpers/register-typescript.ts scripts/inventory-local-data.mjs",
     "test:desktop:caption": "node scripts/verify-caption-click.mjs",
     "test:desktop:window": "npm run test:desktop:caption && npm run test:desktop:smoke",
+    "test:desktop:window:e2e": "playwright test --config playwright.desktop.config.ts",
     "test": "npm run typecheck && npm run lint && npm run db:check && npm run test:server && npm run test:desktop && npm run test:e2e:diagnostics && npm run test:e2e"
   },
   "dependencies": {
