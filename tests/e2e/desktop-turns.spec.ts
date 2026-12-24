@@ -149,7 +149,7 @@ test("desktop shows the outcome of a background report once after leaving chat @
     await expect(page.locator(".subagent-card")).toHaveCount(1);
     await expect(page.locator(".subagent-card")).toContainText("待核实");
     expect(result()).toEqual([{ status: "done", delivered: 1 }]);
-    const [record] = server.readRows("SELECT report FROM subagent_runs WHERE chatId=?", chat.id);
+    const [record] = server.readRows("SELECT id, report FROM subagent_runs WHERE chatId=?", chat.id);
     expect(record.report).toContain("资料明细。".repeat(3000));
     const notices = server.providerCalls.filter(call => call.stream && JSON.stringify(call.messages).includes("[Automatic notice from RiA"));
     expect(notices).toHaveLength(1);
@@ -157,6 +157,15 @@ test("desktop shows the outcome of a background report once after leaving chat @
     expect(notice).toContain("核验结束。");
     expect(notice).toContain("1 not run");
     expect(notice).not.toContain("资料明细。".repeat(1000));
+    // The initial delegation needed a write. Its follow-up gets the report
+    // but no write tools, even when the conversation now grants full access.
+    expect((await browserApi(page, `/api/conversations/${chat.id}`, "PATCH", { approvalRule: "full" })).status).toBe(200);
+    await submitDraft(draft, `OFFLINE_SUBAGENT_RESUME ${record.id} 核实上次保存结果`);
+    const follow = page.getByRole("group", { name: "子代理：核实保存结果", exact: true });
+    await expect(follow).toHaveAttribute("data-status", "done");
+    await follow.locator("summary").click();
+    await expect(follow.getByText("上次没有保存差旅规程。")).toBeVisible();
+    await expect(follow.getByText(`续问自 ${record.id}`, { exact: false })).toBeVisible();
   } finally { await session.close(); }
 });
 
