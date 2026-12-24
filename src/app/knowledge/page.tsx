@@ -9,7 +9,7 @@ import { Status } from "@/components/ui/status";
 import { SelectField, SelectOption } from "@/components/ui/select";
 
 import { getApiErrorMessage as readApiErrorMessage } from "@/lib/api-error-message";
-import { FormEvent, Suspense, useEffect, useRef, useState, type ReactNode } from "react";
+import { FormEvent, useEffect, useRef, useState, type ReactNode } from "react";
 import { useRouter, useSearchParams } from "next/navigation";
 
 import { useAwaitingFirstLoad } from "@/lib/use-awaiting-first-load";
@@ -77,18 +77,14 @@ function markMatch(text: string, query: string): ReactNode {
   return <>{text.slice(0, at)}<mark className="knowledge-match">{text.slice(at, at + query.length)}</mark>{text.slice(at + query.length)}</>;
 }
 
-// The view lives in the address (?view=documents | entries), so it reads the search params, which
-// Next.js renders on the client below the nearest Suspense boundary.
-export default function KnowledgePage() {
-  return <Suspense fallback={null}><KnowledgeWorkspace /></Suspense>;
-}
-
 /**
  * Documents and knowledge entries. The overview shows the latest few of each, one search over both
  * and what needs a decision (entries waiting to be confirmed); "All" opens the full view of one kind,
  * with its filters, search and paging, so the page grows by a level rather than in length.
  */
-function KnowledgeWorkspace() {
+export default function KnowledgePage() {
+  // The root layout awaits connection(), so the initial view is available
+  // during SSR. Hydrate it with the shell before the saved locale is applied.
   useLocale();
   const params = useSearchParams();
   const router = useRouter();
