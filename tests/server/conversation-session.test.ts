@@ -500,6 +500,36 @@ test("only a matching receipt confirms a submission, even if the model fails bef
   assert.deepEqual(session.getSnapshot().queue, []);
 });
 
+for (const committed of [false, true]) test(`a failed edit response preserves the exact edit and rechecks history without resending (committed=${committed})`, async t => {
+  const { open, server } = desktopComposer(t);
+  const session = open();
+  const original = userMessage("Before");
+  const edited = { ...userMessage("After"), id: original.id };
+  const draft = { text: "  After  ", attachments: [] };
+  session.chat.messages = [original];
+  let patches = 0;
+  const refresh = t.mock.method(session, "addNewTurns");
+  t.mock.method(globalThis, "fetch", async (_url: unknown, init: RequestInit) => {
+    if (init.method === "PATCH") {
+      patches++;
+      if (committed) throw new TypeError("Connection lost");
+      return Response.json({ error: { message: "Unavailable" } }, { status: 503 });
+    }
+    return Response.json({ data: [stored(original.id, "user", committed ? "After" : "Before")] });
+  });
+  const saving = session.saveUserEdit(original, edited, "After", draft, { initial: "Before", tailId: original.id });
+  session.setDraft({ text: "Next question", attachments: [] });
+  await assert.rejects(saving, committed ? /Connection lost/ : /Unavailable/);
+  const reopened = open();
+  assert.equal(reopened.getSnapshot().draft.text, "Next question");
+  assert.deepEqual(reopened.getSnapshot().queue.map(item => [item.text, item.held]), [[draft.text, "failed"]]);
+  assert.equal(refresh.mock.callCount(), 1);
+  await refresh.mock.calls[0].result;
+  assert.deepEqual(texts(session), [committed ? "After" : "Before"]);
+  assert.equal(patches, 1);
+  assert.equal(server.requests.length, 0);
+});
+
 test("a refused continuation restores the pending approval without marking its reply interrupted", async () => {
   const content = encodePersistedAssistantToolMessage({
     type: "assistant-tool-message", text: "Review this change", tools: [{
@@ -1232,6 +1262,30 @@ test("queued updates require valid plain text and durable storage before posting
   reopened.hydrate();
   assert.deepEqual(reopened.getSnapshot().queue, rows);
   assert.ok(!session.getSnapshot().sendingUpdate);
+});
+
+test("a receipted stream ending mid-answer without an error reconciles the saved reply exactly once", async () => {
+  const message = userMessage("Question");
+  const transport = service((push, end) => {
+    push({ type: "data-submission-saved", data: message.id, transient: true });
+    push({ type: "start", messageId: "reply" });
+    push({ type: "text-start", id: "t" });
+    push({ type: "text-delta", id: "t", delta: "Partial" });
+    end();
+  });
+  let reads = 0;
+  const session = new ConversationSession("partial-eof", transport.transport, {
+    history: "ready",
+    isSaved: async () => assert.fail("the receipt already confirmed the submission"),
+    readHistory: async () => {
+      reads++;
+      return { data: [stored(message.id, "user", "Question"), stored("reply", "assistant", "Partial followed by the rest")] };
+    },
+  });
+  assert.equal(await session.send(message, {}), "saved");
+  assert.deepEqual(texts(session), ["Question", "Partial followed by the rest"]);
+  assert.equal(reads, 1);
+  assert.equal(transport.requests.length, 1);
 });
 
 test("a replayed submission receipt recovers the existing reply without another send", async () => {

@@ -19,7 +19,9 @@ const json = (body) => Response.json(body);
 
 type EnsureActiveChatId = (title: string, shouldActivate?: () => boolean) => Promise<string>;
 
-function setup(t, kind: "image" | "video", { initialChatId = "A", ensure }: { initialChatId?: string | null; ensure?: EnsureActiveChatId } = {}) {
+function setup(t, kind: "image" | "video", { initialChatId = "A", ensure, loseReceipts }: {
+  initialChatId?: string | null; ensure?: EnsureActiveChatId; loseReceipts?: boolean;
+} = {}) {
   const persisted = [];
   const reloaded = [];
   const initialHistory = deferred();
@@ -60,8 +62,14 @@ function setup(t, kind: "image" | "video", { initialChatId = "A", ensure }: { in
       mediaStarted.resolve(JSON.parse(options.body));
       return await mediaResult.promise;
     }
+    if (loseReceipts && !options.method) {
+      const row = persisted.find(entry => url === "/api/conversations/A/messages/" + entry.clientMessageId);
+      assert.ok(row);
+      return json({ data: row });
+    }
     assert.match(String(url), /^\/api\/conversations\/A\/messages$/);
     persisted.push({ ...JSON.parse(options.body), chatId: "A" });
+    if (loseReceipts) throw new TypeError("Receipt lost");
     return json({ data: {} });
   });
   const options = {
@@ -89,6 +97,15 @@ function setup(t, kind: "image" | "video", { initialChatId = "A", ensure }: { in
 }
 
 for (const kind of ["image", "video"] as const) {
+  test(`${kind} checks committed prompt and result after lost POST receipts without repeating writes`, async t => {
+    const run = setup(t, kind, { loseReceipts: true });
+    run.succeed();
+    await runMediaGeneration(run.options);
+    assert.deepEqual(run.persisted.map(row => [row.role, row.status]), [["user", "success"], ["assistant", "success"]]);
+    assert.equal(run.state.assets[run.persisted[1].clientMessageId], "/api/media/asset-A");
+    assert.deepEqual(run.state.attachments, []);
+  });
+
   test(`${kind} survives a quiet history request that started before generation`, async t => {
     const run = setup(t, kind);
     const stale = run.target.loadHistory({ quiet: true });

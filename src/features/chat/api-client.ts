@@ -1,9 +1,10 @@
 import { workspaceFetch, workspaceHeaders } from "@/lib/workspace-client";
+import { decodePersistedUserMessage } from "@/lib/ai/ui-message";
 import type { ApprovalRule } from "@/lib/approvals/rules";
 import { t } from "@/lib/locale";
 import { getApiErrorMessage } from "@/lib/api-error-message";
 import { attachmentValidationError } from "@/lib/media/limits";
-import type { MediaReference } from "@/lib/media/message-codec";
+import { decodeMediaMessage, type MediaReference } from "@/lib/media/message-codec";
 import { DefaultChatTransport } from "ai";
 import type { ModelRef } from "@/lib/models/preferences-schema";
 import type { AssistantTemplate } from "@/lib/assistants/schema";
@@ -128,6 +129,21 @@ export const chatApi = {
   },
 };
 
+// The service expands file references and normalizes generated media on write.
+function sameDirectContent(content: string, saved: string) {
+  if (content === saved) return true;
+  const user = decodePersistedUserMessage(content);
+  if (user) {
+    const stored = decodePersistedUserMessage(saved);
+    const comparable = (item: NonNullable<typeof user>) => JSON.stringify({
+      ...item, files: item.files.map(({ url, mediaType }) => ({ url, mediaType })),
+    });
+    return !!stored && comparable(user) === comparable(stored);
+  }
+  const media = decodeMediaMessage(content), stored = decodeMediaMessage(saved);
+  return !!media?.assetId && stored?.type === media.type && stored.assetId === media.assetId && stored.text === media.text;
+}
+
 export async function persistConversationMessage(params: {
   chatId: string;
   role: "user" | "assistant" | "system";
@@ -136,7 +152,18 @@ export async function persistConversationMessage(params: {
   status?: MessageStatus;
 }) {
   const { chatId, status = "success", ...message } = params;
-  await requestJson<unknown>(`${conversationPath(chatId)}/messages`, t("chatApi.persistMessageFailed"), jsonBody("POST", { ...message, status }));
+  const fallback = t("chatApi.persistMessageFailed");
+  try {
+    await requestJson<unknown>(`${conversationPath(chatId)}/messages`, fallback, jsonBody("POST", { ...message, status }));
+  } catch (error) {
+    if (error instanceof ApiClientError && error.status >= 400 && error.status < 500) throw error;
+    // Removing a prompt or replacing a result on a lost response would leave
+    // this session out of sync. Check the original ID without replaying a POST.
+    const saved = await requestJson<Data<StoredMessage>>(messagePath(chatId, message.clientMessageId), fallback)
+      .then(result => result.data, () => null);
+    if (saved?.clientMessageId !== message.clientMessageId || saved.role !== message.role || saved.status !== status
+      || typeof saved.content !== "string" || !sameDirectContent(message.content, saved.content)) throw error;
+  }
 }
 
 export async function filesToUploadParts(files: File[]): Promise<UploadableFilePart[]> {

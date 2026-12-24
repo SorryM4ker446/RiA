@@ -1,5 +1,6 @@
 import assert from "node:assert/strict";
 import { test } from "node:test";
+import { encodePersistedUserMessage } from "@/lib/ai/ui-message";
 import { chatApi, createChatTransport, filesToUploadParts, persistConversationMessage } from "@/features/chat/api-client";
 import type { UIMessage } from "ai";
 
@@ -58,6 +59,26 @@ test("media generation and message persistence send private references without e
   assert.deepEqual([calls[0].body.model, calls[1].body.model], [model, model]);
   assert.equal(calls[2].body.status, "success");
   assert.equal(JSON.stringify(calls).includes("base64"), false);
+});
+
+test("direct messages accept normalized attachments after a lost response but reject different saved messages", async t => {
+  const file = { url: "/api/media/asset", mediaType: "image/png" };
+  const message = (text: string, attachment: typeof file) => encodePersistedUserMessage({ type: "user-message", text, files: [attachment] });
+  const input = { chatId: "chat", clientMessageId: "client", role: "user" as const, content: message("Prompt", file), status: "success" as const };
+  const normalized = { ...file, relativePath: "private/asset.png", assetId: "asset" };
+  let saved: Record<string, string> = { ...input, content: message("Prompt", normalized) };
+  const calls = t.mock.method(globalThis, "fetch", async (url, options) => {
+    if (options.method === "POST") throw new TypeError("No response");
+    assert.equal(url, "/api/conversations/chat/messages/client");
+    return Response.json({ data: saved });
+  });
+  await persistConversationMessage(input);
+  for (const change of [{ clientMessageId: "other" }, { role: "assistant" }, { status: "error" },
+    { content: message("Changed", normalized) }, { content: message("Prompt", { ...normalized, url: "/api/media/other" }) }]) {
+    saved = { ...input, ...change };
+    await assert.rejects(persistConversationMessage(input), /No response/);
+  }
+  assert.equal(calls.mock.callCount(), 12);
 });
 
 test("attachment upload rejects invalid files before HTTP and uses multipart for valid files", async (t) => {

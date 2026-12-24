@@ -469,10 +469,10 @@ export class ConversationSession {
       },
       onFinish: ({ messages, message, isAbort, isError, isDisconnect, finishReason }) => {
         let last = messages.at(-1);
-        // A replayed receipt or a stream cut off before the reply can close
-        // without either a finish chunk or an SDK network error.
-        if (this.submission && (isDisconnect || (!isAbort && !isError && finishReason === undefined
-          && last && (last.id === this.submission.id || emptyAssistant(last))))) this.submission.needsCatchUp = true;
+        // A receipt confirms the question only. A stream may close cleanly
+        // before the reply, or halfway through it, without a finish reason.
+        const endedAfterReceipt = this.state.submitting === null && !isAbort && !isError && finishReason === undefined;
+        if (this.submission && (isDisconnect || endedAfterReceipt)) this.submission.needsCatchUp = true;
         this.noteNotice({ state: "running" });
         // A disconnected reader can leave HTTP unresolved. The durable hold
         // survives, but a finished stream must release the submission lock.
@@ -1257,7 +1257,7 @@ export class ConversationSession {
       || this.state.history !== "ready" || this.reconnecting || isAnswering(this.chat)
       || !this.chat.messages.includes(original)) throw new HistoryUnavailableError();
     this.set({ savingEditId: original.id });
-    let conflict = false;
+    let refresh = false;
     try {
       this.chat.messages = this.chat.messages.map(item => item === original ? edited : item);
       const { tailId, initial } = expected;
@@ -1268,18 +1268,18 @@ export class ConversationSession {
       if (!this.disposed && this.chat.messages.includes(edited)) {
         this.chat.messages = this.chat.messages.map(item => item === edited ? original : item);
       }
-      if (!this.disposed && (isConflictError(error) || isNotFoundError(error))) {
-        // The saved branch belongs to the other writer. Retain the exact
-        // edit for review before an inactive session can be evicted.
-        conflict = true;
-        const saved = this.recoverDraftToQueue(crypto.randomUUID(), draft);
-        throw new Error(t(saved ? "chatState.editConflict" : "chatState.storageUnavailable"));
+      if (!this.disposed) {
+        // A lost response can follow a committed edit. Keep the exact input
+        // for review before eviction and reconcile without replaying the PATCH.
+        refresh = true;
+        if (!this.recoverDraftToQueue(crypto.randomUUID(), draft)) throw new Error(t("chatState.storageUnavailable"));
+        if (isConflictError(error) || isNotFoundError(error)) throw new Error(t("chatState.editConflict"));
       }
       throw error;
     } finally {
       this.set({ savingEditId: undefined });
       this.trimIfInactive();
-      if (conflict && !this.disposed) void this.addNewTurns();
+      if (refresh && !this.disposed) void this.addNewTurns();
     }
   }
 
