@@ -90,7 +90,8 @@ export function CommandPalette({ pages }: { pages: PalettePage[] }) {
   const [open, setOpen] = useState(false);
   const [help, setHelp] = useState(false);
   const [query, setQuery] = useState("");
-  const [active, setActive] = useState(0);
+  const [activeId, setActiveId] = useState<string | null>(null);
+  const composing = useRef(false);
   // Rows with the search they answer, so a slower earlier search never shows under a newer query.
   const [conversations, setConversations] = useState<{ search: string; rows: Conversation[] }>({ search: "", rows: [] });
   const [models, setModels] = useState<ModelLibraryItem[]>([]);
@@ -106,13 +107,14 @@ export function CommandPalette({ pages }: { pages: PalettePage[] }) {
 
   const changeOpen = useCallback((value: boolean) => {
     setOpen(value);
-    if (!value) { setQuery(""); setActive(0); setPosition(null); setPinned(false); }
+    if (!value) { setQuery(""); setActiveId(null); setPosition(null); setPinned(false); }
   }, []);
 
   // Closed: open. Open but set aside: take focus back. Open with focus: close.
   const summon = useCallback((toggle = true) => {
     if (panel.current && !panel.current.contains(document.activeElement)) { input.current?.focus(); input.current?.select(); }
     else if (!panel.current) {
+      composing.current = false;
       returnFocus.current = document.activeElement instanceof HTMLElement ? document.activeElement : null;
       leftByClick.current = false;
       changeOpen(true);
@@ -124,6 +126,7 @@ export function CommandPalette({ pages }: { pages: PalettePage[] }) {
 
   useEffect(() => {
     const onKey = (event: KeyboardEvent) => {
+      if (event.isComposing || event.keyCode === 229 || composing.current) return;
       const key = event.key.toLowerCase();
       if (withModifier(event) && !event.shiftKey && key === "k") { event.preventDefault(); summon(); return; }
       if (withModifier(event) && !event.shiftKey && key === "/") { event.preventDefault(); setHelp(value => !value); return; }
@@ -197,7 +200,7 @@ export function CommandPalette({ pages }: { pages: PalettePage[] }) {
   const items = useMemo(() => {
     // A pinned box stays for the next command; a transient one is done.
     const close = (action: () => void) => () => {
-      if (pinned) { setQuery(""); setActive(0); } else changeOpen(false);
+      if (pinned) { setQuery(""); setActiveId(null); } else changeOpen(false);
       action();
     };
     const mod = modifierLabel();
@@ -218,8 +221,19 @@ export function CommandPalette({ pages }: { pages: PalettePage[] }) {
     return [...matching, ...found];
   }, [chat, changeOpen, conversations, models, openSettings, pages, pinned, query, router, search]);
 
-  const current = Math.min(active, Math.max(items.length - 1, 0));
-  useEffect(() => { list.current?.querySelector(`[data-index="${current}"]`)?.scrollIntoView({ block: "nearest" }); }, [current]);
+  // A new query selects its first match once. If a refresh removes that
+  // command, wait for a new selection instead of executing its neighbour.
+  if (open && activeId === null && items.length) setActiveId(items[0].id);
+  const current = items.findIndex(item => item.id === activeId);
+  const groupId = (group: string) => listId + "-group-" + encodeURIComponent(group);
+  const optionId = (item: Item) => `${listId}-${item.id.replace(/[%\s]/g, encodeURIComponent)}`;
+  useEffect(() => { list.current?.querySelector('[aria-selected="true"]')?.scrollIntoView({ block: "nearest" }); }, [current, activeId]);
+
+  function move(step: -1 | 1) {
+    if (!items.length) return;
+    const from = current < 0 && step === -1 ? 0 : current;
+    setActiveId(items[(from + step + items.length) % items.length].id);
+  }
 
   return <>
     <Dialog.Root open={open} onOpenChange={changeOpen} modal={false}>
@@ -245,7 +259,7 @@ export function CommandPalette({ pages }: { pages: PalettePage[] }) {
             if (!leftByClick.current && target?.isConnected && !target.closest(".command-palette")) target.focus();
           }}
           // Escape belongs to whatever has focus; elsewhere it stops a reply.
-          onEscapeKeyDown={event => { if (!panel.current?.contains(document.activeElement)) event.preventDefault(); }}
+          onEscapeKeyDown={event => { if (composing.current || event.isComposing || event.keyCode === 229 || !panel.current?.contains(document.activeElement)) event.preventDefault(); }}
         >
           <Dialog.Title className="sr-only">{t("commands.label")}</Dialog.Title>
           <label className="command-palette-search" onPointerDown={startDrag}>
@@ -253,12 +267,16 @@ export function CommandPalette({ pages }: { pages: PalettePage[] }) {
             <input
               ref={input}
               role="combobox" aria-expanded aria-controls={listId} aria-autocomplete="list" aria-label={t("commands.label")}
-              aria-activedescendant={items.length ? `${listId}-${current}` : undefined}
+              aria-activedescendant={items[current] ? optionId(items[current]) : undefined}
               placeholder={t("commands.placeholder")} value={query} autoFocus
-              onChange={event => { setQuery(event.target.value); setActive(0); }}
+              onCompositionStart={() => { composing.current = true; }}
+              onCompositionEnd={() => { composing.current = false; }}
+              onBlur={() => { composing.current = false; }}
+              onChange={event => { setQuery(event.target.value); setActiveId(null); }}
               onKeyDown={event => {
-                if (event.key === "ArrowDown") { event.preventDefault(); setActive((current + 1) % Math.max(items.length, 1)); }
-                else if (event.key === "ArrowUp") { event.preventDefault(); setActive((current - 1 + items.length) % Math.max(items.length, 1)); }
+                if (composing.current || event.nativeEvent.isComposing || event.keyCode === 229) return;
+                if (event.key === "ArrowDown") { event.preventDefault(); move(1); }
+                else if (event.key === "ArrowUp") { event.preventDefault(); move(-1); }
                 else if (event.key === "Enter" && items[current]) { event.preventDefault(); items[current].run(); }
               }}
             />
@@ -266,10 +284,10 @@ export function CommandPalette({ pages }: { pages: PalettePage[] }) {
             <Dialog.Close className="command-palette-close" aria-label={t("commands.close")} title={t("commands.close")}><X aria-hidden="true" className="size-4" /></Dialog.Close>
           </label>
           <div ref={list} id={listId} role="listbox" aria-label={t("commands.label")} className="command-palette-list">
-            {items.length ? items.map((item, index) => <Fragment key={item.id} group={index === 0 || items[index - 1].group !== item.group ? item.group : null}>
-              <div id={`${listId}-${index}`} role="option" aria-selected={index === current} data-index={index}
+            {items.length ? items.map((item, index) => <Fragment key={item.id} id={groupId(item.group)} group={index === 0 || items[index - 1].group !== item.group ? item.group : null}>
+              <div id={optionId(item)} role="option" aria-describedby={groupId(item.group)} aria-selected={index === current} data-index={index}
                 className={cn("command-palette-item", index === current && "is-active")}
-                onPointerMove={() => { if (index !== current) setActive(index); }}
+                onPointerMove={() => { if (index !== current) setActiveId(item.id); }}
                 onClick={item.run}>
                 <item.icon aria-hidden className="size-4 shrink-0 text-muted-foreground" />
                 <span className="min-w-0 flex-1 truncate">{item.label}</span>
@@ -311,6 +329,6 @@ function conversationSearch(query: string) {
 }
 
 /** A group heading before the first item of each group. */
-function Fragment({ group, children }: { group: string | null; children: React.ReactNode }) {
-  return <>{group ? <div role="presentation" className="command-palette-group">{group}</div> : null}{children}</>;
+function Fragment({ id, group, children }: { id: string; group: string | null; children: React.ReactNode }) {
+  return <>{group ? <div id={id} role="presentation" className="command-palette-group">{group}</div> : null}{children}</>;
 }
