@@ -7,6 +7,8 @@ import { join, resolve } from "node:path";
 import { DatabaseSync } from "node:sqlite";
 import { TEST_ACCESS_TOKEN, openWorkspace } from "./workspace-entry";
 import { browserApi, browserData } from "./browser-api";
+import { getE2ERun } from "./e2e-run";
+import { realBudget } from "./real-budget";
 
 /*
  * Scenarios against a real model provider (`npm run test:real`).
@@ -36,12 +38,11 @@ export type RealModel = {
   restart(): Promise<void>;
   /** Simulates an unavailable vision input path in this scenario's temporary library. */
   disableChatImageInput(): void;
+  /** Seed fixed, finished evidence only in this scenario's temporary service. */
+  addBackgroundReports(chatId: string, reports: { title: string; text: string }[]): string[];
   /** The model's usage in this scenario's service so far. */
   usage(page: Page): Promise<Usage>;
 };
-
-/** Spent by the scenarios of this run so far (they run one at a time, in one worker). */
-const spent = { usd: 0, unknown: 0 };
 
 function settings() {
   const provider = process.env.RIA_REAL_PROVIDER as Provider | undefined;
@@ -123,7 +124,8 @@ async function readUsage(page: Page, origin: string): Promise<Usage> {
 export const test = base.extend<{ real: RealModel }>({
   real: async ({ page }, runTest, info) => {
     const { provider, modelId, imageModelId, key, maxUsd } = settings();
-    test.skip(spent.usd >= maxUsd, `The run has spent $${spent.usd.toFixed(4)}, at or over its $${maxUsd} cap.`);
+    const budget = realBudget((await getE2ERun()).directory, info.config.workers);
+    test.skip(budget.usd >= maxUsd, `The run has spent $${budget.usd.toFixed(4)}, at or over its $${maxUsd} cap.`);
     if (provider === "openrouter") {
       const status = await fetch("https://openrouter.ai/api/v1/key", {
         headers: { Authorization: `Bearer ${key}` }, redirect: "error", signal: AbortSignal.timeout(12_000),
@@ -160,9 +162,23 @@ export const test = base.extend<{ real: RealModel }>({
         preferences.image.model = image;
       }
       expect((await browserApi(page, `${service.origin}/api/models`, "PUT", preferences)).status).toBe(200);
+      budget.begin();
       await runTest({ origin: service.origin, database: service.database, provider, modelId, imageModelId, chatImageInput: registered.body.data.supportsImageInput === true,
         restart: service.restart,
         usage: target => readUsage(target, service.origin),
+        addBackgroundReports(chatId, reports) {
+          const db = new DatabaseSync(service.database, { timeout: 5000 });
+          try {
+            const insert = db.prepare(`INSERT INTO subagent_runs
+              (id, chatId, toolCallId, title, task, background, status, report, finishedAt)
+              VALUES (?, ?, ?, ?, 'Review delivery receipts', 1, 'done', ?, CURRENT_TIMESTAMP)`);
+            return reports.map(({ title, text }, i) => {
+              const id = "sa_" + String(i).padStart(12, "0");
+              insert.run(id, chatId, "review-" + i, title, text);
+              return id;
+            });
+          } finally { db.close(); }
+        },
         disableChatImageInput() {
           const db = new DatabaseSync(service.database, { timeout: 5000 });
           try {
@@ -176,15 +192,13 @@ export const test = base.extend<{ real: RealModel }>({
         },
       });
     } finally {
-      const usage = await readUsage(page, service.origin).catch(() => null);
-      if (usage) {
-        spent.usd += usage.costUsd;
-        spent.unknown += usage.unknownCostRequests;
-        const line = `${usage.requests} calls, ${usage.inputTokens} tokens in / ${usage.outputTokens} out, $${usage.costUsd.toFixed(5)}${usage.unknownCostRequests ? ` (+${usage.unknownCostRequests} calls of unknown cost)` : ""}; run so far $${spent.usd.toFixed(5)}`;
+      try {
+        const usage = await readUsage(page, service.origin);
+        const spent = budget.settle(usage);
+        const line = `${usage.requests} calls, ${usage.inputTokens} tokens in / ${usage.outputTokens} out, $${usage.costUsd.toFixed(5)}${usage.unknownCostRequests ? ` (+${usage.unknownCostRequests} calls of unknown cost)` : ""}; run so far $${spent.usd.toFixed(5)}${spent.unknown ? ` (+${spent.unknown} unknown)` : ""}`;
         console.log(`[${info.title}] ${line}`);
         await info.attach("usage", { body: line, contentType: "text/plain" });
-      }
-      await service.close();
+      } finally { await service.close(); }
     }
   },
 });

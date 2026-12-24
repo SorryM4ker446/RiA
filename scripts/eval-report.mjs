@@ -37,6 +37,44 @@ for (const [index, line] of lines.entries()) {
 }
 if (!attempts.size) { console.error(`No results in ${file}`); process.exit(1); }
 
+function metric(values, mean = false) {
+  const known = values.filter(Number.isFinite);
+  if (!known.length) return "-";
+  const total = known.reduce((sum, value) => sum + value, 0);
+  const result = mean ? (total / known.length).toFixed(1) : String(total);
+  return known.length === values.length ? result : `${result} (${known.length}/${values.length} known)`;
+}
+
+function contextMetrics(started) {
+  // Old traces summed null token counts as zero. Prefer individual requests
+  // whenever available and never add reply snapshots to provider totals.
+  const tokens = field => metric(started.flatMap(row => {
+    const requests = row.trace?.requests;
+    if (!requests) return [row[field]];
+    return requests.length ? requests.map(request => request[field]) : [row.missingUsageLink ? null : 0];
+  }));
+  const summaries = metric(started.map(row => {
+    const requests = row.trace?.requests;
+    if (!requests || (!requests.length && row.missingUsageLink) || requests.some(request => !request.source)) return null;
+    return requests.filter(request => request.source === "summary").length;
+  }));
+  const replies = started.flatMap(row => row.trace?.replies?.length ? row.trace.replies : [null]);
+  // The same call can also appear in the answer or in an approval. Only
+  // execution steps count, including calls made by a delegated agent.
+  const steps = started.map(row => {
+    const runs = row.trace?.runs;
+    if (!runs?.length || runs.some(run => !Array.isArray(run.steps))) return null;
+    return runs.flatMap(run => run.steps).filter(step => step.kind === "tool");
+  });
+  const calls = name => metric(steps.map(items => items?.filter(step => step.toolName === name).length));
+  return [
+    tokens("inputTokens"), tokens("outputTokens"), summaries, metric(replies.map(reply => reply?.compactions)),
+    metric(replies.map(reply => reply?.toolDefinitionTokens), true),
+    calls("findExtensionTools"), calls("readConversationHistory"), calls("readTerminalLog"), calls("checkSubagents"),
+    metric(steps.map(items => items?.filter(step => step.state === "failed").length)),
+  ];
+}
+
 const sessions = Map.groupBy([...attempts.values()], row => row.group?.split("/")[0] ?? "legacy");
 for (const [id, rows] of sessions) {
   const meta = suites.get(id);
@@ -84,4 +122,10 @@ for (const [id, rows] of sessions) {
   }
   const failures = Map.groupBy(rows.filter(row => row.failureType), row => row.failureType);
   if (failures.size) console.log("\nReasons " + [...failures].map(([key, group]) => `${key} ${group.length}`).join(", "));
+  console.log("\nUsage includes linked requests only. Folds count in-turn compactions. Tool definitions are estimated tokens averaged over the last step of each saved reply. A dash indicates missing data.");
+  console.log("\n| Scenario | Input tokens | Output tokens | Summary calls | Folds | Mean tool definitions | Discovery calls | History reads | Log reads | Agent checks | Failed tools |");
+  console.log("| --- | --- | --- | --- | --- | --- | --- | --- | --- | --- | --- |");
+  for (const [name, entries] of scenarios) {
+    console.log("| " + [name, ...contextMetrics(entries.filter(row => row.started))].join(" | ") + " |");
+  }
 }

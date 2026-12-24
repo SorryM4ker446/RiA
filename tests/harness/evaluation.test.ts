@@ -11,9 +11,24 @@ import { measure, submittedTurn, trackSubmission } from "../helpers/eval-attempt
 import { pendingBackgroundReports, readTurn } from "../helpers/eval-trace";
 import { appendEval, attemptId, groupId, plan } from "../helpers/eval-records";
 import EvalReporter from "../helpers/eval-reporter";
+import { realBudget } from "../helpers/real-budget";
 
 const dispose = createTestDatabase();
 const database = resolve(process.env.MEDIA_DIRECTORY!, "../app.db");
+test("real-model spending survives worker replacement and stops on an unsettled scenario", () => {
+  const directory = resolve(database, "..");
+  assert.throws(() => realBudget(directory, 2), /workers=1/);
+  const first = realBudget(directory, 1);
+  assert.equal(first.usd, 0);
+  first.begin();
+  assert.throws(() => realBudget(directory, 1), /did not settle/);
+  first.settle({ costUsd: 0.03, unknownCostRequests: 1 });
+  const replacement = realBudget(directory, 1);
+  assert.equal(replacement.usd, 0.03);
+  replacement.begin();
+  assert.deepEqual(replacement.settle({ costUsd: 0.02, unknownCostRequests: 0 }), { usd: 0.05, unknown: 1 });
+  assert.ok(realBudget(directory, 1).usd >= 0.05);
+});
 const db = new DatabaseSync(database);
 after(() => { db.close(); dispose(); });
 db.exec("INSERT INTO chats(id, title, updatedAt) VALUES ('chat', 'test', 0), ('other', 'test', 0)");
@@ -73,6 +88,8 @@ test("a missing answer cannot borrow another failure or its cost from the same c
   assert.equal(record.requests, 0);
   assert.equal(record.failureType, "application");
   assert.equal(record.missingUsageLink, true);
+  assert.equal(record.inputTokens, null);
+  assert.equal(record.outputTokens, null);
 });
 
 test("the plan survives worker loss, timeouts and thrown work; the report counts each attempt exactly once", async () => {
@@ -122,6 +139,53 @@ test("historical files keep all observed repetitions, unknown costs and raw smal
   assert.match(summary, /Historical results only/);
   assert.match(summary, /1\/2/);
   assert.match(summary, /0\.020000 \(1 incomplete\) \| - \| 100, 101/);
+  assert.match(summary, /\| legacy \|(?: - \|){10}/);
+});
+
+test("context metrics separate linked requests, per-reply estimates and executed tools", async () => {
+  const file = process.env.RIA_EVAL_OUT = resolve(database, "../context.jsonl");
+  const request = db.prepare(`INSERT INTO model_requests
+    (id, requestId, usageId, source, mode, modelId, status, durationMs, costUsd, costSource, inputTokens, outputTokens)
+    VALUES (?, 'request', ?, ?, 'chat', 'model', 'success', 12, 0.01, 'provider', ?, ?)`);
+  const group = "sample/context/0/0";
+  appendEval({ event: "suite", suiteId: "sample" });
+  appendEval({ event: "planned", group, attemptId: attemptId(group, "context", 1), scenario: "context", run: 1 });
+  await measure(database, group, "context", 1, async () => {
+    for (const [id, tokens] of [["first-reply", 100], ["last-reply", 0]] as const) {
+      trackSubmission("chat", id);
+      message.run(id, id, "user", "private-request");
+      run.run(id, "chat", "succeeded", null);
+      const first = id === "first-reply";
+      tool.run(id, id, first ? "findExtensionTools" : "readConversationHistory");
+      message.run(id + "-answer", id + "-answer", "assistant", encodePersistedAssistantToolMessage({
+        type: "assistant-tool-message", text: "private-text", runId: id,
+        tools: [{ toolName: "checkSubagents", toolCallId: "pending", state: "approval-requested" }],
+        contextBudget: {
+          checks: 3, compactions: first ? 2 : 0, degraded: false, estimatedInputTokens: 500, measuredInputTokens: 475,
+          budget: { contextWindow: 32000, capacitySource: "configured", counting: "character-class-estimate" },
+          breakdown: { messages: 50, toolResults: 100, summary: 100, system: 100, tools: tokens, extensionTools: tokens / 2, skills: 0, reference: 0 },
+          ...(first ? { lastFold: { reason: "trigger", coveredTurns: 1, beforeTokens: 700, afterTokens: 500, degraded: false } } : {}),
+        },
+      }));
+      request.run(id, id, "chat", 475, first ? 40 : 0);
+    }
+    db.exec(`INSERT INTO agent_steps(id, runId, position, kind, toolName, parentToolCallId, state)
+      VALUES ('child', 'first-reply', 2, 'tool', 'readTerminalLog', 'parent', 'failed'),
+             ('approval', 'first-reply', 3, 'approval', 'checkSubagents', NULL, 'done')`);
+    request.run("summary", "first-reply", "summary", 300, null);
+    request.run("unrelated", "outside", "summary", 999, 999);
+    return { pass: true, checks: {}, tools: ["findExtensionTools"], answer: "private-text" };
+  });
+  const log = readFileSync(file, "utf8");
+  assert.doesNotMatch(log, /private-/);
+  const record = JSON.parse(log.trim().split("\n").at(-1)!);
+  assert.equal(record.inputTokens, 1250);
+  assert.equal(record.outputTokens, null);
+  assert.equal(record.trace.replies[0].lastFold.beforeTokens, 700);
+  assert.equal(record.trace.replies[0].toolDefinitionTokens, 150);
+  assert.equal(record.trace.replies[1].toolDefinitionTokens, 0);
+  const summary = report(file);
+  assert.match(summary, /\| context \| 1250 \| 40 \(2\/3 known\) \| 1 \| 2 \| 75\.0 \| 1 \| 1 \| 1 \| 0 \| 1 \|/);
 });
 
 test("a late unrelated failure and model call cannot change the submitted answer's score or charge", async () => {

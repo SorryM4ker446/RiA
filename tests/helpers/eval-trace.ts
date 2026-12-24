@@ -97,6 +97,12 @@ export function executionTrace(file: string, before: ReturnType<typeof beginTrac
           completion: reply.completion && { ...reply.completion, reason: reason(reply.completion.reason) },
           unavailable: reply.unavailableTools, budget: budget?.budget, compactions: budget?.compactions,
           degraded: budget?.degraded, overflowRecoveries: budget?.overflowRecoveries,
+          history: budget?.history, lastFold: budget?.lastFold, excerptedToolResults: budget?.excerptedToolResults,
+          // One snapshot per saved reply. The request ledger owns cumulative usage.
+          estimatedInputTokens: budget?.estimatedInputTokens,
+          measuredInputTokens: budget?.measuredInputTokens || undefined,
+          toolDefinitionTokens: budget?.breakdown && budget.breakdown.tools + budget.breakdown.extensionTools,
+          extensionToolTokens: budget?.breakdown?.extensionTools,
           approvals: reply.tools.filter(tool => tool.approval || tool.state === "approval-requested")
             .map(tool => ({ tool: tool.toolName, state: tool.state, approved: tool.approval?.approved })),
         };
@@ -108,13 +114,14 @@ export function executionTrace(file: string, before: ReturnType<typeof beginTrac
     const requests = observed.filter(row => row.usageId != null && stages.has(String(row.usageId)));
     // Calls without a usage link cannot be attributed by time alone.
     const unattributedRequests = observed.filter(row => row.usageId == null).length;
+    const missingUsageLink = replies.some(reply => !reply.runId && !reply.usageId);
+    const totalTokens = (field: "inputTokens" | "outputTokens") => !missingUsageLink && requests.every(row => Number.isFinite(row[field]))
+      ? requests.reduce((sum, row) => sum + Number(row[field]), 0) : null;
     return {
-      trace: { runs, replies, requests }, unattributedRequests,
-      missingUsageLink: replies.some(reply => !reply.runId && !reply.usageId),
+      trace: { runs, replies, requests }, unattributedRequests, missingUsageLink,
       requests: requests.length, unknownCostRequests: requests.filter(row => row.costUsd === null).length,
       costUsd: requests.reduce((sum, row) => sum + Number(row.costUsd), 0),
-      inputTokens: requests.reduce((sum, row) => sum + Number(row.inputTokens), 0),
-      outputTokens: requests.reduce((sum, row) => sum + Number(row.outputTokens), 0),
+      inputTokens: totalTokens("inputTokens"), outputTokens: totalTokens("outputTokens"),
     };
   });
 }
