@@ -3,6 +3,7 @@ import { db } from "@/db";
 import { ApiError } from "@/lib/server/api-error";
 import { t } from "@/lib/locale";
 import { getModelProvider } from "@/lib/models/providers";
+import { mergePreferenceChanges, preferencePatch } from "./preference-edits";
 import {
   DEFAULT_IMAGE_REQUESTS_PER_MINUTE,
   defaultModelPreferences,
@@ -137,6 +138,9 @@ export async function readPreferences(tx: PreferenceTx): Promise<ModelPreference
   if (![1, 2].includes((record.settings as { version?: unknown } | null)?.version as 1 | 2)) {
     throw new ApiError({ code: "CONFIGURATION_ERROR", message: t("lib.models.invalidSettings") });
   }
+  // A plain read may have raced a save or another upgrade. Read the row
+  // again inside the transaction that will publish the upgraded document.
+  if (tx === db) return db.$transaction(inner => readPreferences(inner));
   let upgraded: ModelPreferences;
   try { upgraded = upgradeModelPreferences(record.settings, process.env.EMBEDDING_MODEL_ID?.trim()); }
   catch { throw new ApiError({ code: "CONFIGURATION_ERROR", message: t("lib.models.invalidSettings") }); }
@@ -147,14 +151,21 @@ export async function readPreferences(tx: PreferenceTx): Promise<ModelPreference
 export async function getModelPreferences(): Promise<ModelPreferences> { return readPreferences(db); }
 
 export async function saveModelPreferences(value: unknown) {
-  const parsed = preferencesSchema.parse(value);
+  return (await writeModelPreferences(value, "replace")).data;
+}
+
+export async function writeModelPreferences(value: unknown, mode: "replace" | "patch") {
+  const parsed = mode === "patch" ? preferencePatch.parse(value) : preferencesSchema.parse(value);
   return withModelSettingsLock(() => db.$transaction(async tx => {
     const current = await readPreferences(tx);
+    const edited = "changes" in parsed ? mergePreferenceChanges(current, parsed.changes) : parsed;
+    if (!edited) throw new ApiError({ code: "CONFLICT", message: t("lib.models.settingsConflict"), details: { settingsConflict: true } });
     const library = current.library;
     const legacyCandidates = current.legacyCandidates.filter(candidate => !libraryModel(current, candidate.mode, candidate.ref));
-    const settings = preferencesSchema.parse({ ...parsed, library, legacyCandidates });
+    const settings = preferencesSchema.parse({ ...edited, library, legacyCandidates });
     await persist(tx, settings);
-    return settings;
+    const index = !!settings.embedding && (!current.embedding || modelRefKey(current.embedding) !== modelRefKey(settings.embedding));
+    return { data: settings, index };
   }));
 }
 

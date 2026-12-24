@@ -1417,6 +1417,7 @@ export const enUS = {
   "lib.models.notInLibraryHint": "available list. Add it again or choose another model.",
   "lib.models.notAdded": "This model is not in your model library.",
   "lib.models.removeConflict": "This model is being removed. Try again later.",
+  "lib.models.settingsConflict": "A setting you edited changed elsewhere. Your edits are still here. Copy any values you want to keep, then reopen settings to review the latest values.",
   "lib.models.invalidSettings": "Invalid model settings format. Export a backup and check the data first.",
   "lib.models.addFirstPrefix": "Add a model to your library in Models & usage and set the",
   "lib.models.addFirstSuffix": "default model.",

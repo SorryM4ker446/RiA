@@ -4,7 +4,7 @@ import { createApiErrorResponse } from "@/lib/server/api-error";
 import { readJsonBody } from "@/lib/server/request-body";
 import { enforceRateLimit } from "@/lib/server/rate-limit";
 import { protectDataOperation } from "@/lib/server/data-operations";
-import { getModelPreferences, saveModelPreferences } from "@/lib/models/preferences";
+import { getModelPreferences, writeModelPreferences } from "@/lib/models/preferences";
 import { scheduleDocumentIndexing } from "@/lib/documents/auto-index";
 import { readCachedCatalogs } from "@/lib/models/catalog";
 import { describeProviders, libraryModelFailures, resolveLibraryAvailability } from "@/lib/models/availability";
@@ -29,7 +29,17 @@ export const GET = protectDataOperation(async (req: NextRequest) => {
   } catch (error) { return createApiErrorResponse(error, t("api.models.settingsReadFailed")); }
 });
 
-export const PUT = protectDataOperation(async (req: NextRequest) => {
-  try { await requireLocalWorkspace(req); enforceRateLimit("modelSettings"); const data = await saveModelPreferences(await readJsonBody(req, 128 * 1024)); if (data.embedding) scheduleDocumentIndexing(); return Response.json({ data }, { headers: { "Cache-Control": "no-store" } }); }
-  catch (error) { return createApiErrorResponse(error, t("api.models.settingsSaveFailed")); }
-});
+function write(mode: "replace" | "patch") {
+  return protectDataOperation(async (req: NextRequest) => {
+    try {
+      await requireLocalWorkspace(req);
+      enforceRateLimit("modelSettings");
+      const { data, index } = await writeModelPreferences(await readJsonBody(req, 128 * 1024), mode);
+      if (index) scheduleDocumentIndexing();
+      return Response.json({ data }, { headers: { "Cache-Control": "no-store" } });
+    } catch (error) { return createApiErrorResponse(error, t("api.models.settingsSaveFailed")); }
+  });
+}
+
+export const PUT = write("replace");
+export const PATCH = write("patch");
