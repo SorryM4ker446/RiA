@@ -290,6 +290,16 @@ if (process.env.RIA_HTTP_FIXTURE === "1") {
       }
       if (body.stream) {
         const sinceRequest = body.messages.slice(body.messages.findLastIndex(message => message.role === "user") + 1);
+        // A progress reminder can become the latest user message after a tool result.
+        const emptySearches = body.messages.filter(message => message.role === "tool" && message.tool_call_id?.startsWith("empty-search-")).length;
+        if (prompt.includes("OFFLINE_EMPTY_SEARCHES") || emptySearches) {
+          const query = ["差旅报销期限", "出差报账时限", "费用核销截止日期"][emptySearches];
+          if (query) {
+            const call = { index: 0, id: `empty-search-${emptySearches}`, type: "function", function: { name: "searchKnowledge", arguments: JSON.stringify({ query }) } };
+            return `data: ${JSON.stringify({ ...base, choices: [{ index: 0, delta: { role: "assistant", tool_calls: [call] }, finish_reason: "tool_calls" }] })}\n\ndata: [DONE]\n\n`;
+          }
+          content = "知识库里没有找到报销期限，请提供差旅规程。";
+        }
         if (prompt.includes("OFFLINE_WORKSPACE_FORMATS")) {
           const grantId = /GRANT_ID=([\w-]+)/.exec(prompt)?.[1];
           const results = sinceRequest.filter(message => message.role === "tool");

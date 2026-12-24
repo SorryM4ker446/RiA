@@ -3,7 +3,7 @@ import assert from "node:assert/strict";
 import iconv from "iconv-lite";
 import { decodeProjectText, encodeProjectText } from "@/lib/project-files/text";
 import { readCells, replaceCells } from "@/lib/project-files/notebook";
-import { repetitionAdvice } from "@/lib/chat/repeated-tools";
+import { repetitionAdvice } from "../helpers/tool-progress";
 
 test("ambiguous encodings require a hint, BOM-less edits preserve byte order and legacy text cannot be silently substituted", () => {
   for (const encoding of ["utf-16le", "utf-16be", "gbk", "shift_jis", "windows-1252"] as const) {

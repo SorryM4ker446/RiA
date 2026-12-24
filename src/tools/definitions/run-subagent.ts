@@ -35,8 +35,8 @@ export const runSubagentInput = z.strictObject({
   title: z.string().trim().min(1).max(80).describe("A few words naming the work, shown to the user."),
   task: z.string().trim().min(1).max(50_000).describe("The complete brief or follow-up. Include relevant information from the main conversation."),
   access: z.enum(["read-only", "inherit"]).optional().describe("Defaults to read-only on every call. Inherit retains at most your eligible tools and permissions."),
-  tools: z.array(z.string().trim().min(1).max(200)).max(128).optional().describe("Optional exact tool IDs. [] allows reasoning only. Unavailable tools remain unavailable."),
-  directory: z.string().trim().min(1).optional().describe("Workspace-relative subdirectory for read-only list, search and file reads only. Use the same directory on follow-up."),
+  tools: z.array(z.string().trim().min(1).max(200)).max(128).optional().describe("Omit for the eligible tools, or restrict to bare tool IDs such as readProjectFile without a namespace. [] allows reasoning only."),
+  directory: z.string().trim().min(1).optional().describe("Omit for the workspace root. Otherwise use a relative subdirectory such as docs, never '.'. Only read-only list, search and file reads are available. Keep the same directory on follow-up."),
   background: z.boolean().optional().describe("true to carry on while it works; its report comes to you by itself when it ends."),
 }).refine(input => input.directory === undefined || input.access !== "inherit", "A delegated directory requires read-only access.");
 export type RunSubagentInput = z.infer<typeof runSubagentInput>;

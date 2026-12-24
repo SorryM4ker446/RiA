@@ -128,14 +128,18 @@ export async function startSubagent(params: StartSubagent): Promise<{ id: string
     let result: SubagentOutcome;
     try {
       const { title: _title, background: _background, turnSignal: _turnSignal, ...task } = params;
-      const ran = await runTaskAgent({ ...task, subagentId: id, history, chatId: params.chatId, signal: controller.signal, onStep: tool => {
-        live.currentStep = tool;
-        emit({ chatId: params.chatId, id, toolCallId: live.toolCallId, status: "running", currentStep: tool });
-      } }, delegation);
+      const ran = await runTaskAgent({ ...task, subagentId: id, history, chatId: params.chatId, signal: controller.signal,
+        onToolCount: count => { live.toolCalls = count; },
+        onStep: tool => {
+          live.currentStep = tool;
+          emit({ chatId: params.chatId, id, toolCallId: live.toolCallId, status: "running", currentStep: tool });
+        },
+      }, delegation);
       result = controller.signal.aborted ? { ...ran, status: "stopped" } : ran;
     } catch (error) {
-      result = controller.signal.aborted ? { status: "stopped", report: "", notRun: [], toolCalls: 0 }
-        : { status: "failed", report: "", notRun: [], toolCalls: 0, error: (error instanceof Error ? error.message : String(error)).slice(0, 500) };
+      const toolCalls = live.toolCalls ?? 0;
+      result = controller.signal.aborted ? { status: "stopped", report: "", notRun: [], toolCalls }
+        : { status: "failed", report: "", notRun: [], toolCalls, error: (error instanceof Error ? error.message : String(error)).slice(0, 500) };
     } finally {
       live.settling = true;
       params.turnSignal?.removeEventListener("abort", stopWithTurn);
@@ -151,7 +155,7 @@ export async function startSubagent(params: StartSubagent): Promise<{ id: string
       console.error("subagent.record.update_failed");
       result = { ...result, status: "failed", error: "persistence-error" };
       await db.subagentRun.updateMany({ where: { id, status: "running" }, data: {
-        status: "failed", error: result.error, finishedAt: new Date(), delivered: !params.background,
+        status: "failed", error: result.error, toolCalls: result.toolCalls, finishedAt: new Date(), delivered: !params.background,
       } }).catch(() => console.error("subagent.record.failure_unsaved"));
     }
     // Out of the registry only once the record says how it ended: a record still "running" that the
@@ -229,11 +233,12 @@ async function settleInterrupted(chatId?: string) {
 type Row = Awaited<ReturnType<typeof db.subagentRun.findMany>>[number];
 const notRunOf = (value: unknown): NotRun[] => Array.isArray(value) ? value as NotRun[] : [];
 function view(row: Row): SubagentView {
+  const live = row.status === "running" ? liveSubagents.get(row.id) : undefined;
   return {
     ...(row.previousId ? { previousId: row.previousId } : {}),
     id: row.id, chatId: row.chatId, runId: row.runId, toolCallId: row.toolCallId, title: row.title, background: row.background, status: row.status as SubagentStatus,
-    startedAt: row.startedAt.toISOString(), finishedAt: row.finishedAt?.toISOString() ?? null, currentStep: liveSubagents.get(row.id)?.currentStep ?? null,
-    toolCalls: row.toolCalls, report: row.report, notRun: notRunOf(row.notRun), error: row.error,
+    startedAt: row.startedAt.toISOString(), finishedAt: row.finishedAt?.toISOString() ?? null, currentStep: live?.currentStep ?? null,
+    toolCalls: live?.toolCalls ?? row.toolCalls, report: row.report, notRun: notRunOf(row.notRun), error: row.error,
   };
 }
 

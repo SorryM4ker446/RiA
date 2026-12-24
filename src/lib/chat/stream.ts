@@ -42,7 +42,7 @@ import { completedToolName } from "./tool-outcome";
 import { summarizeWithInternalAgent, type CompactionAllowance } from "./task-summary";
 import { commitTurnFold, keepRestoredContext } from "./summary";
 import { storedSummary } from "./model-context";
-import { repetitionAdvice } from "./repeated-tools";
+import { createModelProgress } from "@/tools/model-progress";
 import type { ContextReport } from "./context-report";
 import { prepareStepImages, stepImageStats } from "./step-images";
 import type { ConversationImageScope } from "@/lib/media/conversation-images";
@@ -420,7 +420,7 @@ async function openChatAnswer(params: ChatAnswer & { onSettled: (result: TurnRes
   const observed: ReturnType<typeof getChatModel> = withModelCallSource(source, () => getChatModel(modelRef, {
     reasoning: input.reasoning,
     yieldTextLimit: () => {
-      interruptedText = !!steering?.pending && !finalAnswerOnly;
+      interruptedText = !!steering?.pending;
       return interruptedText;
     },
     beforeSubmit: async () => {
@@ -579,10 +579,8 @@ async function openChatAnswer(params: ChatAnswer & { onSettled: (result: TurnRes
   // Exclude reports from the branch being replaced, but leave them pending
   // until the replacement actually commits.
   const replacedLaunches = conversation.regenerationSnapshot ? backgroundLaunchIds(conversation.regenerationSnapshot.messages) : [];
-  let finalAnswerOnly = false;
   let completedSteps = 0;
-  const previousSteps: Parameters<typeof repetitionAdvice>[0][number][] = [];
-  const generate = (history: ModelMessage[]) => withModelCallSource(source, () => streamText({
+  const generate = (history: ModelMessage[], progress: ReturnType<typeof createModelProgress>) => withModelCallSource(source, () => streamText({
     model,
     maxRetries: 0,
     system: systemPrompt,
@@ -595,16 +593,9 @@ async function openChatAnswer(params: ChatAnswer & { onSettled: (result: TurnRes
     prepareStep: async ({ messages: stepMessages, stepNumber, steps }) => {
       // The approval reviewer reads the actual conversation before app reminders are appended.
       reviewMessages = stepMessages;
-      const instructions = steering?.snapshot().records.slice(resumedRecords.length) ?? [];
-      const updates: ModelMessage[] = instructions.map(item => ({ role: "user", content: item.text }));
-      if (instructions.length !== fittedInstructions) {
-        fittedInstructions = instructions.length;
-        reviewHistory.updates = [...appliedInstructions(resumedRecords), ...instructions.map(item => item.text)];
-        refreshToolRequest();
-      }
       const projected = await projectStep(stepMessages);
       setStepInstructions(projected);
-      const advice = repetitionAdvice(previousSteps.length ? [...previousSteps, ...steps] : steps);
+      const priorReports = subagentReports.length;
       // Background sub-agents that ended since the last step: their reports join the turn here and stay
       // with every later step of it. A later turn reads them with checkSubagents.
       replayReports = false;
@@ -630,23 +621,29 @@ async function openChatAnswer(params: ChatAnswer & { onSettled: (result: TurnRes
           heldReports.push(...reports.ids);
         }
       }
-      // A reminder about the checklist rides on this step only, after everything else, so the prompt before it stays as it was.
+      // Snapshot after loading images and reports so updates received
+      // during those reads can participate in the same decision.
+      const instructions = steering?.snapshot().records.slice(resumedRecords.length) ?? [];
+      const updates: ModelMessage[] = instructions.map(item => ({ role: "user", content: item.text }));
+      const revised = instructions.length !== fittedInstructions;
+      if (revised) {
+        fittedInstructions = instructions.length;
+        reviewHistory.updates = [...appliedInstructions(resumedRecords), ...instructions.map(item => item.text)];
+        refreshToolRequest();
+      }
       const reminder = tools && "updatePlan" in tools ? planReminder(stepMessages) : null;
       const notes: ModelMessage[] = reminder ? [{ role: "user", content: [{ type: "text", text: reminder }] }] : [];
       if (updates.length) notes.push({ role: "user", content: [{ type: "text", text:
         "[RiA: The user updated this task while it ran. The following messages are in order. Reconsider the plan, pending actions, approvals and delegated work. Check effects already started before proceeding. Do not reuse earlier approvals or repeat completed actions.]" }] });
-      otherNotes = [...notes, ...advice.messages, ...updates];
+      // Fresh evidence or a revised task deserves a new decision even if
+      // the last action under the old instructions completed a cycle.
+      const advice = progress.beforeStep(revised || subagentReports.length !== priorReports ? undefined : steps.at(-1));
+      otherNotes = [...notes, ...advice, ...updates];
       refreshStepNotes();
-      const prepared = await stepContext.prepare(projected, { selectTools: selectTools(updates.length ? [...stepMessages, ...updates] : stepMessages, completedSteps + stepNumber, advice.stop) });
+      const prepared = await stepContext.prepare(projected, { selectTools: selectTools(updates.length ? [...stepMessages, ...updates] : stepMessages, completedSteps + stepNumber, progress.finalAnswerOnly) });
       for (const name of Object.keys(sentTools() ?? {})) offeredTools.add(name);
       thinkingClock.stepStarted();
-      if (advice.stop && tools) {
-        // The provider can ignore toolChoice. Remove executable entries from
-        // this turn's private registry before requesting the final answer.
-        finalAnswerOnly = true;
-        for (const id of Object.keys(tools)) delete tools[id];
-      }
-      return { ...prepared, system: activeSystem + projectPrompt, ...(advice.stop ? { toolChoice: "none" as const } : {}), ...(activeTools ? { activeTools } : {}) };
+      return { ...prepared, system: activeSystem + projectPrompt, ...(progress.finalAnswerOnly ? { toolChoice: "none" as const } : {}), ...(activeTools ? { activeTools } : {}) };
     },
     onStepFinish: ({ text, usage, toolCalls, stepNumber, reasoning, providerMetadata }) => {
       finalText = text;
@@ -682,9 +679,10 @@ async function openChatAnswer(params: ChatAnswer & { onSettled: (result: TurnRes
       endsWhenStopped(signal),
     ],
     ...modelTools?.sdk,
+    tools: progress.tools,
     // An explicit stop condition also replaces the SDK's default one-step cap.
     // Historical bounded runs keep their recorded ceiling; new runs have none.
-    stopWhen: [...(stepCeiling !== null ? [stepCountIs(stepCeiling - completedSteps)] : []), async () => finalAnswerOnly || !(await runStillAllowsStep(runId))],
+    stopWhen: [...(stepCeiling !== null ? [stepCountIs(stepCeiling - completedSteps)] : []), async () => progress.finalAnswerOnly || !(await runStillAllowsStep(runId))],
     onError: ({ error }) => { errorCode ??= readFailure(error).code; },
     onFinish: ({ model }) => {
       console.info("chat.finish", {
@@ -720,7 +718,11 @@ async function openChatAnswer(params: ChatAnswer & { onSettled: (result: TurnRes
       let separateReply = false;
       for (;;) {
         interruptedText = false;
-        const result = generate(history);
+        // Only this SDK stream can lose its executable tools. An update
+        // received during a final answer starts a new stream under normal
+        // authorization and the same remaining run allowance.
+        const progress = createModelProgress(tools && { ...tools });
+        const result = generate(history, progress);
         const stream = result.toUIMessageStream({
           sendStart: completedSteps === 0,
           onError: error => streamError(readFailure(error)),
@@ -736,15 +738,19 @@ async function openChatAnswer(params: ChatAnswer & { onSettled: (result: TurnRes
             separateReply = false;
           } else writer.write(chunk);
         }
-        const canRevise = finish?.finishReason === "stop" || (finish?.finishReason === "length" && interruptedText);
-        if (steering?.pending && canRevise && !errorCode && !signal.aborted && !finalAnswerOnly) {
+        if (steering?.pending && finish && !errorCode && !signal.aborted) {
           const steps = await result.steps;
+          // Some providers request a tool despite the final-only offer.
+          // Only a fully rejected batch can yield to a new instruction here.
+          const last = steps.at(-1);
+          const canRevise = finish.finishReason === "stop" || (finish.finishReason === "length" && interruptedText)
+            || (progress.finalAnswerOnly && finish.finishReason === "tool-calls" && last?.toolCalls.length
+              && last.toolCalls.every(call => call.invalid && !call.providerExecuted));
           completedSteps += steps.length;
-          if (steps.length && (stepCeiling === null || completedSteps < stepCeiling) && await runStillAllowsStep(runId) && !signal.aborted) {
+          if (canRevise && last && (stepCeiling === null || completedSteps < stepCeiling) && await runStillAllowsStep(runId) && !signal.aborted) {
             separateReply ||= !!finalText.trim();
             separateText = separateReply;
-            previousSteps.push(...steps);
-            history = [...history, ...steps.at(-1)!.response.messages];
+            history = [...history, ...last.response.messages];
             continue;
           }
         }

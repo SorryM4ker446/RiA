@@ -248,7 +248,7 @@ const TOOL_CATALOG: Record<string, AnyToolDescriptor> = {
         return { id: view.id, previousId: view.previousId, title: view.title, status: view.status, background: view.background, seconds: seconds(view), currentStep: view.currentStep, toolCalls: view.toolCalls,
           ...(view.status === "running" ? {} : { ...page, error: view.error }) };
       }
-      return { subagents: (await listSubagents(chatId)).map(view => ({ id: view.id, previousId: view.previousId, title: view.title, status: view.status, background: view.background, seconds: seconds(view), currentStep: view.currentStep })) };
+      return { subagents: (await listSubagents(chatId)).map(view => ({ id: view.id, previousId: view.previousId, title: view.title, status: view.status, background: view.background, seconds: seconds(view), currentStep: view.currentStep, toolCalls: view.toolCalls })) };
     },
   },
   // Offered only when extension tools are deferred; each request then gives it the deferred tools of that request.

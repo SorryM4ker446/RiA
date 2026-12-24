@@ -175,6 +175,7 @@ export const locationMessages = {
   "server.subagent.notFound": "这个对话里没有这个子代理。",
   "server.subagent.directoryReadOnly": "指定子目录时只允许只读委派。",
   "server.subagent.toolUnavailable": "本次委派不允许使用该工具。",
+  "server.subagent.noMatchingTools": "所列工具均无法用于本次委派。请使用不带命名空间的准确工具 ID，例如 readProjectFile。仅在无需工具、只做推理时传入 []。",
   "server.subagent.unavailableHistory": "只能续问已完成的子代理。原记录必须具有相同的工作区、子目录、资料范围和运行方式。",
   "server.subagent.alreadyContinued": "该记录已有后续任务。请通过 checkSubagents 查看最新进度，再使用最新完成的编号续问。",
 } as const;

@@ -5,12 +5,13 @@ import { prepareToolDefinitions } from "@/lib/chat/tool-definitions";
 import { getChatModel } from "@/lib/ai/client";
 import { prepareDelegation, taskExecutionGuard, type Delegation, type TaskRequest, type TaskLifetime } from "./task-runtime";
 import { createStepContext } from "@/lib/chat/step-context";
-import { repetitionAdvice } from "@/lib/chat/repeated-tools";
+import { createModelProgress } from "@/tools/model-progress";
 import { summarizeWithInternalAgent } from "@/lib/chat/task-summary";
 import { withModelCallSource } from "@/lib/models/call-context";
 import { contextBudget } from "@/lib/models/context-budget";
 import { contextCalibration } from "@/lib/models/context-calibration";
 import { projectReasoning } from "@/lib/models/reasoning-replay";
+import { t } from "@/lib/locale";
 import { getModelPreferences, modelInLibrary } from "@/lib/models/preferences";
 import { modelRefKey } from "@/lib/models/preferences-schema";
 import { stepToolOffer } from "@/tools/deferred";
@@ -91,6 +92,10 @@ export async function runTaskAgent(params: TaskRequest & TaskLifetime & {
         return { notRun: true, reason: NOT_RUN_REASON };
       } } });
   const { tools } = modelTools.sdk;
+  // The live catalog can shrink after preflight, e.g. when an extension is replaced.
+  if (params.tools?.length && !Object.keys(tools).length) {
+    return { status: "failed", report: "", notRun, toolCalls: 0, error: t("server.subagent.noMatchingTools") };
+  }
   const definitions = await prepareToolDefinitions(tools);
 
   const project = Object.keys(tools).some(id => TERMINAL_FOLDER_TOOLS.has(id))
@@ -108,7 +113,8 @@ export async function runTaskAgent(params: TaskRequest & TaskLifetime & {
   const projectStep = () => prepareStepImages(projectReasoning(currentMessages, activeRef), {
     chatId: params.chatId ?? "", supportsImages: imageInput, inputTokens: context.report.budget.inputTokens, localFileImages, signal: params.signal,
   });
-  let toolCalls = 0, finalAnswerOnly = false;
+  let toolCalls = 0;
+  const progress = createModelProgress(tools);
   try {
     const agentModel: ReturnType<typeof getChatModel> = withModelCallSource("agent", () => getChatModel(params.modelRef, {
       reasoning: preferences.thinking, scheduled, beforeSubmit: checkExecution,
@@ -128,29 +134,26 @@ export async function runTaskAgent(params: TaskRequest & TaskLifetime & {
       ...modelTools.forGeneration(agentModel),
       system, messages, maxRetries: 0, abortSignal: params.signal,
       // No step cap, as for the main turn: it ends when the work is done, or with the turn.
-      stopWhen: () => finalAnswerOnly,
+      stopWhen: () => progress.finalAnswerOnly,
       prepareStep: async ({ messages: stepMessages, steps }) => {
         await checkExecution();
-        const advice = repetitionAdvice(steps);
+        const advice = progress.beforeStep(steps.at(-1));
         currentMessages = stepMessages;
         const projected = await projectStep();
-        if (advice.stop) {
-          finalAnswerOnly = true;
-          for (const id of Object.keys(tools)) delete tools[id];
-        }
         let active: string[] | null = null;
-        context.setStepNotes(advice.messages);
+        context.setStepNotes(advice);
         const { messages: prepared } = await context.prepare(projected, { selectTools: covered => {
-          const offer = stepToolOffer(tools, definitions, stepMessages, covered, advice.stop ? [] : undefined);
+          const offer = stepToolOffer(tools, definitions, stepMessages, covered, progress.finalAnswerOnly ? [] : undefined);
           active = offer.activeTools;
           return offer;
         } });
-        return { messages: prepared, ...(advice.stop ? { toolChoice: "none" as const } : {}),
+        return { messages: prepared, ...(progress.finalAnswerOnly ? { toolChoice: "none" as const } : {}),
           ...(active ? { activeTools: active } : {}) };
       },
       onStepFinish: step => {
         context.observeUsage(step.usage.inputTokens);
         toolCalls += step.toolCalls.length;
+        params.onToolCount?.(toolCalls);
       },
     }));
     params.signal?.throwIfAborted();

@@ -1,0 +1,139 @@
+import type { ModelMessage, ToolSet } from "ai";
+import { ToolProgress, type ToolStep } from "@/lib/agent/tool-progress";
+import type { TerminalCommandUpdate } from "@/lib/terminal/runtime";
+import type { CheckTerminalCommandInput } from "@/tools/terminal";
+
+// A check may return immediately even with a timeout, e.g. when a saved
+// line already matches. Check for real waits, new output and user answers.
+function breaksCycle(call: ToolStep["toolCalls"][number], output: unknown) {
+  if (call.toolName === "askUser") return !!output && typeof output === "object" && "answers" in output
+    && Array.isArray(output.answers) && output.answers.length > 0;
+  if (call.toolName !== "checkTerminalCommand") return false;
+  const input = call.input as CheckTerminalCommandInput | undefined;
+  const result = output as TerminalCommandUpdate | undefined;
+  // These are deltas. Two identical lines can be two distinct events.
+  if (result?.newStdout || result?.newStderr || result?.omittedBytes) return true;
+  if (typeof input?.waitSeconds !== "number" || !(input.waitSeconds > 0) || result?.status !== "running") return false;
+  return input.waitForOutput ? result.outputEvidence?.outcome === "wait-expired" : !result.outputEvidence;
+}
+
+// checkSubagents is an immediate snapshot. Its clock advances even when
+// the reported activity, tool count and result are unchanged.
+function subagentProgress(output: unknown): unknown {
+  if (!output || typeof output !== "object") return output;
+  if ("subagents" in output && Array.isArray(output.subagents)) return { ...output, subagents: output.subagents.map(subagentProgress) };
+  if ("seconds" in output) {
+    const { seconds: _seconds, ...progress } = output;
+    return progress;
+  }
+  return output;
+}
+
+function receiptValue(name: string, value: unknown) {
+  if (name === "checkSubagents") return subagentProgress(value);
+  if (!value || typeof value !== "object") return value;
+  if (name === "searchKnowledge" && "diagnostics" in value && value.diagnostics && typeof value.diagnostics === "object") {
+    const { durationMs: _duration, ...diagnostics } = value.diagnostics as Record<string, unknown>;
+    return { ...value, diagnostics };
+  }
+  if (name === "webSearch") {
+    const { requestId: _request, usage: _usage, ...result } = value as Record<string, unknown>;
+    return result;
+  }
+  return value;
+}
+
+// Only compare across inputs where the receipt identifies the evidence.
+// A different file, a next page, a write or an opaque extension result may
+// represent real work even when its visible text is unchanged.
+function evidence(call: ToolStep["toolCalls"][number], output: unknown) {
+  if (!output || typeof output !== "object") return;
+  const record = output as Record<string, unknown>;
+  const input = call.input as Record<string, unknown> | undefined;
+  if (record.notRun === true || typeof record.skipped === "string") {
+    const { query: _query, ...reason } = record;
+    return reason;
+  }
+  switch (call.toolName) {
+    case "webSearch":
+    case "searchKnowledge": {
+      if (!Array.isArray(record.results)) return;
+      const { query: _query, ...result } = record;
+      return result;
+    }
+    case "searchProjectFiles":
+      if (input?.literal && !input.cursor && record.status === "not-found" && !record.nextCursor) {
+        const { literal: _literal, limit: _limit, ...scope } = input;
+        return [scope, record];
+      }
+      break;
+    case "readConversationHistory":
+      if (input?.query && record.found === false && record.moreMayExist === false) return record;
+      break;
+    case "findExtensionTools":
+      if (input?.query && Array.isArray(record.loaded) && !record.loaded.length && Array.isArray(record.tools) && !record.tools.length) return record;
+      break;
+    case "findExternalProjectFiles":
+      if (record.status === "not-found") return record;
+      break;
+    case "checkSubagents":
+      // Until the report exists a search only returns the live snapshot.
+      if (record.status === "running" && record.id) return record;
+      if (input?.search && !input.searchOffset && record.more === false && Array.isArray(record.matches)) return record;
+      break;
+    case "readTerminalLog": {
+      if (!record.complete || record.nextLine || !Array.isArray(record.lines) || record.lines.length) return;
+      const { search: _search, ...result } = record;
+      return [input?.startLine, input?.startColumn, result];
+    }
+    case "checkTerminalCommand":
+      if (record.status) return [input?.id, record];
+      break;
+  }
+}
+
+function project(call: ToolStep["toolCalls"][number], output: unknown, failed: boolean) {
+  if (failed) {
+    // For invalid calls the SDK stringifies the whole input in tool-error.
+    // Compare the underlying schema issues without losing the exact receipt.
+    if (call.invalid) {
+      let cause = call.error;
+      for (let depth = 0; depth < 4 && cause instanceof Error; depth++) {
+        if ("issues" in cause && Array.isArray(cause.issues) && cause.issues.length) {
+          return { value: output, evidence: { issues: cause.issues } };
+        }
+        cause = cause.cause;
+      }
+    }
+    return { value: output, evidence: output };
+  }
+  if (breaksCycle(call, output)) return;
+  const value = receiptValue(call.toolName, output);
+  return { value, evidence: evidence(call, value) };
+}
+
+const notes = {
+  replan: "Different tool inputs keep returning the same evidence or error. Change approach if this is not advancing the task. Check the source, scope or prerequisites. Continue useful exploration and verification, or explain the blocker.",
+  warn: "The same tool calls and results repeated three times. Change approach or report the blocker instead of repeating these calls.",
+  finish: "The same tool calls and results repeated four times without progress. Finish now with the verified findings and remaining blocker. Do not claim unverified success.",
+};
+
+/** Bind to the private SDK registry of one chat or task agent. */
+export function createModelProgress(tools?: ToolSet) {
+  const progress = new ToolProgress(project);
+  let finalAnswerOnly = false;
+  return {
+    tools,
+    get finalAnswerOnly() { return finalAnswerOnly; },
+    beforeStep(previous?: ToolStep): ModelMessage[] {
+      const decision = progress.observe(previous);
+      if (decision === "finish") {
+        finalAnswerOnly = true;
+        // A provider can ignore toolChoice. Also remove executable entries
+        // before the SDK receives any calls from the final request.
+        if (tools) for (const id of Object.keys(tools)) delete tools[id];
+      }
+      return decision ? [{ role: "user", content: notes[decision] }] : [];
+    },
+  };
+}

@@ -41,7 +41,7 @@ the sub-agent found. A user can also open the run record to read the report.
 | Field | Behavior |
 | --- | --- |
 | `access` | Defaults to `"read-only"` for every invocation, including follow-ups. Workspace edits, knowledge writes, terminal control and extensions require explicit `"inherit"`. |
-| `tools` | An optional list of exact tool IDs. Only eligible tools on the list can run. An empty list allows reasoning from the supplied context alone. |
+| `tools` | An optional list of exact tool IDs without namespace prefixes. Only eligible tools on the list can run. If a nonempty list leaves no usable tools, the delegation fails before the child calls the model. An empty list allows reasoning from the supplied context alone. |
 | `directory` | A workspace-relative subdirectory. Valid only for read-only work. Paths, search results and workspace instructions use that directory as the root. Only directory listing, file search and file reads are eligible. |
 
 For example, this call limits a review to two tools in one folder.
@@ -114,6 +114,11 @@ way) with worked examples of both kinds, in the manner of the checklist tool. A 
 work handed off is understood without saying "sub-agent"; a user asking what sub-agents are
 is answered, not handed a sub-agent. The real-model eval scores both
 (`subagent-by-intent`, `subagent-question-is-not-a-request`).
+
+While a sub-agent runs, both the list and detail views of `checkSubagents`
+include the number of tool calls in completed steps. This count can advance
+even when consecutive steps use the same tool. It includes unsuccessful
+calls, so check the report for the actual outcome.
 
 Every sub-agent has a record in `subagent_runs` (status, report, actions not run, whether
 the model has been given the report), kept by the registry in `src/lib/agents/subagents.ts`.

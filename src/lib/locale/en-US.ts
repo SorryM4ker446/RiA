@@ -3361,6 +3361,7 @@ export const enUS = {
   "server.subagent.notFound": "This conversation has no such sub-agent.",
   "server.subagent.directoryReadOnly": "A delegated directory requires read-only access.",
   "server.subagent.toolUnavailable": "This tool is outside the delegated permissions.",
+  "server.subagent.noMatchingTools": "None of the requested tools are eligible for this delegation. Use exact tool IDs without a namespace, such as readProjectFile. Use [] only for reasoning without tools.",
   "server.subagent.unavailableHistory": "Only completed sub-agents with a matching workspace, directory, document scope and execution mode can be continued.",
   "server.subagent.alreadyContinued": "A follow-up already exists. Use checkSubagents to find the latest completed run before continuing.",
   "ui.chat.subagent.name": "Sub-agent: {title}",

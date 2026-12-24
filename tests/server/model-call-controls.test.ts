@@ -146,6 +146,28 @@ test("unknown pricing and per-call or daily estimates reject before admission; f
   assert.equal((await db.modelRequest.findUniqueOrThrow({ where: { id: first.id } })).costUsd, null);
 });
 
+test("two scheduled agent calls cannot both reserve the last daily allowance", async t => {
+  t.mock.timers.enable({ apis: ["Date"], now: Date.UTC(2026, 5, 10, 12) });
+  const { slotUsage } = await import("@/lib/models/call-slots");
+  const prefs = await getModelPreferences();
+  const rate = { inputPerMillion: 1, outputPerMillion: 10, perRequest: null };
+  await saveModelPreferences({ ...prefs, rates: { [CHAT_MODEL_REF.providerId + ":" + CHAT_MODEL_REF.modelId]: rate } });
+  await limits({ maxConcurrent: 2, backgroundDailyEstimatedUsd: 0.006 });
+  const admit = () => beginModelAttempt({ ...request, source: "agent", background: true });
+  const results = await Promise.allSettled([admit(), admit()]);
+  try {
+    assert.deepEqual(results.map(result => result.status).sort(), ["fulfilled", "rejected"]);
+    const denied = results.find(result => result.status === "rejected");
+    assert.equal(denied?.reason.code, "BACKGROUND_LIMIT");
+    assert.deepEqual(slotUsage(), { inUse: 1, waiting: 0 });
+    assert.equal(await db.modelRequest.count({ where: { source: "agent", status: "pending" } }), 1);
+  } finally {
+    for (const result of results) if (result.status === "fulfilled") await settle(result.value.id, new DOMException("cancelled", "AbortError"));
+  }
+  await assert.rejects(admit(), { code: "BACKGROUND_LIMIT" });
+  assert.deepEqual(slotUsage(), { inUse: 0, waiting: 0 });
+});
+
 test("restart interrupts pending records without replay or a late settlement overwriting them", async () => {
   const first = await beginModelAttempt({ ...request, source: "scheduled" });
   await db.$disconnect();

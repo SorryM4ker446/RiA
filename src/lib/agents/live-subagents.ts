@@ -8,6 +8,8 @@ export type LiveSubagent = {
   controller: AbortController;
   settling?: boolean;
   currentStep: string | null;
+  /** Calls in completed SDK steps, including failed calls. */
+  toolCalls?: number;
 };
 
 // This process owns the controller. A persisted row left by a previous

@@ -23,7 +23,11 @@ export type TaskRequest = DelegationRequest & {
   compactionAllowance?: CompactionAllowance;
 };
 
-export type TaskLifetime = { signal?: AbortSignal; subagentId?: string; onStep?: (tool: string) => void };
+export type TaskLifetime = {
+  signal?: AbortSignal; subagentId?: string;
+  onStep?: (tool: string) => void;
+  onToolCount?: (count: number) => void;
+};
 export type Delegation = Awaited<ReturnType<typeof prepareDelegation>>;
 
 /** Bind once per invocation, before looking up history or publishing a running task. */
@@ -43,6 +47,9 @@ export async function prepareDelegation(request: DelegationRequest & {
     throw new ApiError({ code: "FORBIDDEN", message: t("server.subagent.toolUnavailable") });
   }
   if (directory !== undefined && !selected) throw new ApiError({ code: "FORBIDDEN", message: t("server.workspace.notChosen") });
+  if (request.tools?.length && parent && !parent.hasAction(allows)) {
+    throw new ApiError({ code: "VALIDATION_ERROR", message: t("server.subagent.noMatchingTools") });
+  }
   const directoryScope = selected && directory !== undefined ? await resolveDelegatedDirectory(selected, directory) : undefined;
   const workspace = selected && directoryScope
     ? { ...selected, label: directoryScope.relativePath, path: directoryScope.absolutePath } : selected;

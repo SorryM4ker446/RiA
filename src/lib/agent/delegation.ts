@@ -12,16 +12,27 @@ export type ParentCapabilities = {
   readonly grantId: string | null;
   readonly canReadDirectory: boolean;
   includes(tool: ToolIdentity): boolean;
+  hasAction(allows: (tool: ToolIdentity) => boolean): boolean;
 };
 
 /** Capture the eligible catalog before the harness chooses what fits this step. */
 export function parentCapabilities(grantId: string | null, tools: readonly ToolIdentity[]): ParentCapabilities {
   const snapshot = new Map(tools.map(({ id, extensionId, extensionRevision }) => [id, { extensionId, extensionRevision }]));
   const canReadDirectory = tools.some(tool => !tool.extensionId && directoryReads.has(tool.id));
-  return { grantId, canReadDirectory, includes({ id, extensionId, extensionRevision }) {
-    const entry = snapshot.get(id);
-    return !!entry && entry.extensionId === extensionId && entry.extensionRevision === extensionRevision;
-  } };
+  return {
+    grantId, canReadDirectory,
+    includes({ id, extensionId, extensionRevision }) {
+      const entry = snapshot.get(id);
+      return !!entry && entry.extensionId === extensionId && entry.extensionRevision === extensionRevision;
+    },
+    hasAction(allows) {
+      // Discovery alone has no catalog and is removed when building the child's tools.
+      for (const [id, identity] of snapshot) {
+        if (id !== "findExtensionTools" && allows({ id, ...identity })) return true;
+      }
+      return false;
+    },
+  };
 }
 
 const mainOnly = new Set([

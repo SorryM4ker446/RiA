@@ -5,7 +5,8 @@ import { join } from "node:path";
 import { test } from "node:test";
 import type { LanguageModelV3CallOptions, LanguageModelV3GenerateResult, LanguageModelV3StreamPart } from "@ai-sdk/provider";
 import { NextRequest } from "next/server";
-import { repetitionAdvice } from "@/lib/chat/repeated-tools";
+import { createModelProgress } from "@/tools/model-progress";
+import { repetitionAdvice } from "../helpers/tool-progress";
 import { createTestDatabase } from "../helpers/database";
 import { localAccessCookie } from "../helpers/local-access";
 import { CHAT_MODEL_REF, seedTestModelPreferences } from "../helpers/model-library";
@@ -22,6 +23,82 @@ const log = { name: "readTerminalLog", input: { logId: "a", stream: "stdout" }, 
 const check = (waitSeconds?: number, status = "running", outcome?: string) => ({
   name: "checkTerminalCommand", input: { id: "a", waitSeconds, ...(outcome && { waitForOutput: { text: "ready" } }) },
   output: { status, newStdout: "", ...(outcome && { outputEvidence: { outcome } }) },
+});
+
+function search(query: string, hits: string[] = []): Interaction {
+  return { name: "searchKnowledge", input: { query }, output: {
+    query, results: hits, total: hits.length, diagnostics: { semantic: "ready", durationMs: query.length },
+  } };
+}
+
+test("varying queries with the same evidence prompt a new strategy without exhausting tools", () => {
+  const progress = createModelProgress();
+  for (let i = 1; i <= 12; i++) {
+    const [step] = trace(search("a".repeat(i)), { name: "webSearch", input: { query: String(i) },
+      output: { query: String(i), requestId: String(i), usage: { costUsd: i }, results: [{ url: "same" }] } });
+    const notes = progress.beforeStep(step);
+    assert.equal(notes.length, i % 3 === 0 ? 1 : 0);
+    assert.equal(progress.finalAnswerOnly, false);
+    if (notes.length) assert.match(String(notes[0].content), /Change approach/);
+  }
+  // Timing differences alone must not bypass the exact-call rule either.
+  const exact = trace(search("same"));
+  exact.forEach((step, i) => { step.toolResults[0].output = { query: "same", results: [], diagnostics: { durationMs: i } }; });
+  assert.equal(repetitionAdvice(exact).stop, true);
+});
+
+test("a whole batch must be inconclusive, with stable scope, diagnostics and complete receipts", () => {
+  for (const other of [
+    (i: number) => search(String(i), ["source " + i]),
+    (i: number) => ({ ...search(String(i)), output: { results: [], diagnostics: { corpusChunks: i } } }),
+    (i: number) => ({ name: "searchProjectFiles", input: { literal: String(i) }, output: { directory: String(i), status: "not-found" } }),
+    (i: number) => ({ name: "searchProjectFiles", input: { literal: "heading", includeGlob: i + "/**" }, output: { status: "not-found" } }),
+    (i: number) => ({ name: "searchProjectFiles", input: { cursor: String(i) }, output: { status: "not-found" } }),
+    (i: number) => ({ name: "readProjectFile", input: { path: String(i) }, output: { hash: "same" } }),
+    (i: number) => ({ name: "saveKnowledgeEntry", input: { key: String(i) }, output: { success: true } }),
+    (i: number) => ({ name: "updatePlan", input: { items: [] }, output: { completed: i, total: 4 } }),
+    (i: number) => ({ name: "extension", input: { query: String(i) }, output: { results: [] } }),
+    () => check(1),
+  ]) {
+    const steps = [1, 2, 3].map(i => trace(search(String(i)), other(i))[0]);
+    assert.deepEqual(repetitionAdvice(steps), { messages: [], stop: false });
+  }
+  const mixed = [1, 2, 3].map(i => trace(search(String(i)), {
+    name: "searchProjectFiles", input: { literal: String(i) },
+    output: { grantId: "g", directory: "docs", status: "not-found", matches: [], nextCursor: null },
+  })[0]);
+  assert.equal(repetitionAdvice(mixed).messages.length, 1);
+  mixed[1].toolResults.pop();
+  assert.equal(repetitionAdvice(mixed).messages.length, 0);
+  for (const output of [{ newStdout: "." }, { newStderr: "again" }, { omittedBytes: 32 }]) {
+    assert.deepEqual(repetitionAdvice(trace({ ...check(), output })), { messages: [], stop: false });
+  }
+});
+
+test("alternating searches can stall together, while a loaded tool or a new page breaks the pattern", () => {
+  const steps = [1, 2, 3].flatMap(i => [
+    trace({ name: "readConversationHistory", input: { query: String(i) },
+      output: { found: false, matches: [], moreMayExist: false } })[0],
+    trace({ name: "findExtensionTools", input: { query: String(i) }, output: { loaded: [], tools: [] } })[0],
+  ]);
+  assert.equal(repetitionAdvice(steps.slice(0, 5)).messages.length, 0);
+  assert.equal(repetitionAdvice(steps).messages.length, 1);
+  steps[3].toolResults[0].output = { loaded: ["readWebPage"], tools: [{ name: "readWebPage" }] };
+  assert.equal(repetitionAdvice(steps).messages.length, 0);
+  const pages = [1, 2, 3].map(i => trace({ name: "checkSubagents", input: { id: "report", searchOffset: i, search: "a" },
+    output: { id: "report", more: false, matches: [] } })[0]);
+  assert.equal(repetitionAdvice(pages).messages.length, 0);
+});
+
+test("changing inputs to the same failed call warrants replanning, changed error evidence starts a new window", () => {
+  const steps = [1, 2, 3].map(i => ({
+    toolCalls: [{ toolName: "readProjectFile", input: { path: String(i) }, toolCallId: String(i) }],
+    toolResults: [], content: [{ type: "tool-error", toolCallId: String(i),
+      error: Object.assign(new Error("Access refused"), { code: "FORBIDDEN", details: { grant: "a" } }) }],
+  }));
+  assert.equal(repetitionAdvice(steps).messages.length, 1);
+  steps[2].content[0].error.details.grant = "b";
+  assert.equal(repetitionAdvice(steps).messages.length, 0);
 });
 
 test("report search pages advance independently of repeated reads of the same page", () => {
@@ -57,17 +134,36 @@ test("a user response breaks a cycle while repeated unavailable tools and lookal
   }
 });
 
+test("a shorter repeated suffix cannot hide four complete cycles", () => {
+  const steps = Array.from({ length: 16 }, (_, i) => trace(search(i % 4 ? "details" : "status"))[0]);
+  assert.equal(repetitionAdvice(steps.slice(0, 15)).stop, false);
+  assert.equal(repetitionAdvice(steps).stop, true);
+});
+
+test("changing search terms on an unfinished report is still polling the same snapshot", () => {
+  const steps = ["name", "address", "location"].map((search, seconds) => trace({
+    name: "checkSubagents", input: { id: "a", search }, output: { id: "a", status: "running", seconds, toolCalls: 1 },
+  })[0]);
+  assert.equal(repetitionAdvice(steps).messages.length, 1);
+  assert.equal(repetitionAdvice(steps).stop, false);
+  steps[2].toolResults[0].output = { id: "a", status: "running", seconds: 2, toolCalls: 2 };
+  assert.equal(repetitionAdvice(steps).messages.length, 0);
+});
+
 test("sub-agent polling tracks work and ignores elapsed seconds in both views", () => {
   for (const list of [true, false]) {
     const steps = trace({ name: "checkSubagents", input: list ? {} : { id: "a" }, output: null });
     const views = steps.map((step, seconds) => {
-      const view = { id: "a", status: "running", currentStep: "readProjectFile", seconds };
+      const view = { id: "a", status: "running", currentStep: "readProjectFile", seconds, toolCalls: 1 };
       step.toolResults[0].output = list ? { subagents: [view] } : view;
       return view;
     });
     assert.equal(repetitionAdvice(steps).stop, true);
     assert.equal(views[3].seconds, 3);
     views[3].currentStep = "editProjectFile";
+    assert.equal(repetitionAdvice(steps).messages.length, 0);
+    views[3].currentStep = "readProjectFile";
+    views[3].toolCalls++;
     assert.equal(repetitionAdvice(steps).messages.length, 0);
   }
 });

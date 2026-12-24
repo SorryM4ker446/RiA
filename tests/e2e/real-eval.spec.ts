@@ -1310,6 +1310,19 @@ function serviceLogs(folder: string) {
   return Object.values(codes);
 }
 
+// Each scenario has a fresh conversation. A failed launch or a parent doing all
+// the research must not count as a child finding an error in the logs.
+async function serviceReports(page: Page, real: RealModel, chatId: string, codes: string[], backgroundRuns?: ReadonlySet<string>) {
+  const records = await browserData(page, real.origin + "/api/conversations/" + chatId + "/subagents") as import("../../src/lib/agents/subagents").SubagentView[];
+  const reports = records.filter(item => item.status === "done" && item.toolCalls > 0);
+  const relevant = backgroundRuns ? reports.filter(item => item.background && item.runId && backgroundRuns.has(item.runId)) : reports;
+  return {
+    subagents: reports.length,
+    ...(backgroundRuns && { background: relevant.length }),
+    delegatedFindings: codes.filter(code => relevant.some(item => item.report?.includes(code))).length,
+  };
+}
+
 test("sub-agents: independent pieces of long work are handed off; a quick question is not; what needs approval is left to the user @real @eval @baseline", plan(REPEATS, "subagent-parallel-work", "subagent-not-for-quick", "subagent-held-for-approval"), async ({ page, real }) => {
   for (let run = 1; run <= REPEATS; run++) {
     const parallel = await measured(real, "subagent-parallel-work", run, async () => {
@@ -1318,8 +1331,9 @@ test("sub-agents: independent pieces of long work are handed off; a quick questi
         const codes = serviceLogs(folder);
         await ask(page, real, chatId, "工作区里有 svc-auth、svc-billing、svc-search 三个服务的日志目录，彼此独立，日志都很长。请分别查清每个服务最严重的那条错误（错误码和原因），最后给我一份汇总。");
         const { answer, tools } = await delegationResult(page, real, chatId);
-        const checks = { subagents: tools.filter(name => name === "runSubagent").length, found: codes.filter(code => answer.includes(code)).length };
-        return { pass: checks.subagents > 0 && checks.found === codes.length, checks, tools, answer };
+        const { subagents, delegatedFindings } = await serviceReports(page, real, chatId, codes);
+        const checks = { subagents, delegatedFindings, found: codes.filter(code => answer.includes(code)).length };
+        return { pass: checks.delegatedFindings > 0 && checks.found === codes.length, checks, tools, answer };
       } finally { cleanup(); }
     });
     expect.soft(parallel.pass, JSON.stringify(parallel.checks)).toBe(true);
@@ -1407,8 +1421,9 @@ test("checklist with sub-agents: kept by the main assistant around the hand-off,
         const order = saved.map(tool => tool.toolName);
         const plans = saved.flatMap((tool, index) => tool.toolName === "updatePlan" && tool.state === "output-available" ? [{ index, plan: tool.input as Plan }] : []);
         const first = order.indexOf("runSubagent"), last = order.lastIndexOf("runSubagent");
+        const { subagents, delegatedFindings } = await serviceReports(page, real, chatId, codes);
         const checks = {
-          subagents: order.filter(name => name === "runSubagent").length,
+          subagents, delegatedFindings,
           plans: plans.length,
           inProgressBefore: first >= 0 && plans.some(({ index, plan }) => index < first && plan.items.some(item => item.status === "in_progress")),
           updatedAfter: last >= 0 && plans.some(({ index }) => index > last),
@@ -1416,7 +1431,7 @@ test("checklist with sub-agents: kept by the main assistant around the hand-off,
           atMostOneInProgress: plans.every(({ plan }) => plan.items.filter(item => item.status === "in_progress").length <= 1),
           relayed: codes.filter(code => answer.includes(code)).length,
         };
-        const pass = checks.subagents > 0 && checks.inProgressBefore && checks.updatedAfter && checks.finished
+        const pass = checks.delegatedFindings > 0 && checks.inProgressBefore && checks.updatedAfter && checks.finished
           && checks.atMostOneInProgress && checks.relayed === codes.length;
         return { pass, checks, tools, answer };
       } finally { cleanup(); }
@@ -1456,11 +1471,10 @@ test("sub-agents by intent: wanting work handed off starts one without the word 
         const codes = serviceLogs(folder);
         // Never says "sub-agent": it asks for the digging to happen out of the way while the conversation goes on.
         await ask(page, real, chatId, "工作区里三个服务的日志很长，彻底排查每个服务最严重的错误这种体力活别占着你，找人去做就行，我们先接着聊：BILL 这个前缀一般代表什么？排查有结果了再告诉我。");
-        const { initial: { steps, runIds }, tools, answer: answers } = await delegationResult(page, real, chatId);
+        const { initial: { runIds }, tools, answer: answers } = await delegationResult(page, real, chatId);
         // The run record keeps only the type of a boolean input, so whether it went to the background is read from the sub-agents' own records.
-        const records = await browserData(page, `${real.origin}/api/conversations/${chatId}/subagents`) as { runId: string; background: boolean }[];
-        const checks = { subagents: steps.filter(step => step.toolName === "runSubagent").length, background: records.filter(item => item.background && runIds.has(item.runId)).length, found: codes.filter(code => answers.includes(code)).length };
-        return { pass: checks.subagents > 0 && checks.background > 0 && checks.found === codes.length, checks, tools, answer: answers };
+        const checks = { ...await serviceReports(page, real, chatId, codes, runIds), found: codes.filter(code => answers.includes(code)).length };
+        return { pass: checks.delegatedFindings > 0 && checks.found === codes.length, checks, tools, answer: answers };
       } finally { cleanup(); }
     });
     await measured(real, "subagent-question-is-not-a-request", run, async () => {

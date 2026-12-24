@@ -54,6 +54,25 @@ test("desktop reads back an edit in the same model step and keeps both results a
   } finally { await session.close(); }
 });
 
+test("desktop prompts for a change of approach after three searches make no progress and keeps tools available @desktop", async () => {
+  const session = await startDesktopWindow();
+  try {
+    const { page, server } = session;
+    await expect(page.locator(".desktop-startup")).toHaveCount(0);
+    await configureOfflineModels(page, { chat: "anthropic/claude-opus-4.6" }, ["chat"]);
+    const chat = (await browserApi(page, "/api/conversations", "POST", { title: "报销期限" })).body.data;
+    await page.goto(server.origin + "/chat?conversationId=" + chat.id);
+    await submitDraft(page.locator("textarea[data-chat-draft]"), "OFFLINE_EMPTY_SEARCHES 从知识库查找差旅报销期限");
+    await expect(page.locator('[data-message-role="assistant"]')).toContainText("知识库里没有找到报销期限，请提供差旅规程。");
+    const calls = server.providerCalls.filter(call => call.stream);
+    expect(calls).toHaveLength(4);
+    expect(calls.map(call => JSON.stringify(call.messages).includes("Change approach"))).toEqual([false, false, false, true]);
+    expect(calls[3].toolCount).toBeGreaterThan(0);
+    const results = calls[3].messages.filter(message => message.role === "tool").map(message => JSON.parse(String(message.content)));
+    expect(results).toMatchObject(["差旅报销期限", "出差报账时限", "费用核销截止日期"].map(query => ({ query, total: 0, results: [] })));
+  } finally { await session.close(); }
+});
+
 test("desktop reload and tray keep one live answer, and stopping a later answer survives restart @desktop", async () => {
   const session = await startDesktopWindow();
   try {

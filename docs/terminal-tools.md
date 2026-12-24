@@ -811,8 +811,18 @@ reports and recent activity summaries within about 24,000 characters. Tool
 payloads and approvals do not transfer. Older tasks with no recorded scope
 remain available as reports only.
 
-The main agent and task sub-agents compare successive tool calls and results
-within each turn. When a sequence of one to four steps repeats three times
-without change, RiA prompts the model to change approach. A fourth identical
-cycle requests a final answer with no further tools. Waiting and status checks
-are excluded.
+The main agent and each task sub-agent track progress independently. When a
+sequence of one to four steps repeats three times with the same inputs and
+results, RiA prompts the model to change approach. A fourth identical cycle
+requests a final answer with tools disabled for that stream. An immediate
+status check counts, even if the elapsed time has changed. A real command
+wait, newly printed output or an answer from the user breaks the cycle.
+
+Changing the search terms can still return the same evidence. After three
+cycles of equivalent search results, errors or blocked actions, RiA suggests
+checking the source, scope or prerequisites. The model keeps its tools for
+further investigation. This comparison requires a matching outcome for every
+call in each step. It preserves differences such as a new source, an advancing
+report page or a change to a file. A new task instruction or background
+report starts a fresh comparison. The reminders apply only to the current
+model request.
