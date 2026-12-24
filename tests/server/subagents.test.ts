@@ -553,7 +553,7 @@ test("a report that arrives after the turn has ended wakes the conversation with
 
 });
 
-test("a sub-agent can be stopped from its card, and stopping a turn stops all of the conversation's", async t => {
+test("a sub-agent can be stopped from its card and survives a later turn's stop", async t => {
   continuation.watchSubagentReports();
   script(t, [{ tools: [{ name: "runSubagent", input: { ...background, title: "One" } }, { name: "runSubagent", input: { ...background, title: "Two" } }] }, { text: "Both started." }],
     async (_call, options) => blocked((options as { abortSignal?: AbortSignal }).abortSignal));
@@ -564,7 +564,7 @@ test("a sub-agent can be stopped from its card, and stopping a turn stops all of
   assert.equal(subagents.stopSubagent(chat.id, one.id), true);
   assert.equal((await ended(one.id)).status, "stopped");
   assert.equal((await db.subagentRun.findUniqueOrThrow({ where: { id: two.id } })).status, "running");
-  // A later turn the user stops takes the other one with it.
+  // The other one belongs to an earlier turn and still has its own stop.
   quiet(t);
   let answering = false;
   script(t, [{ text: "never", before: signal => { answering = true; return blocked(signal); } }], () => ({ text: "unused" }));
@@ -572,6 +572,8 @@ test("a sub-agent can be stopped from its card, and stopping a turn stops all of
   await until(async () => answering, "the second turn to start answering");
   liveTurns.stopTurn(chat.id);
   await asking;
+  assert.equal((await db.subagentRun.findUniqueOrThrow({ where: { id: two.id } })).status, "running");
+  assert.equal(subagents.stopSubagent(chat.id, two.id), true);
   assert.equal((await ended(two.id)).status, "stopped");
   // Stopped ones wake nothing.
   await new Promise(resolve => setTimeout(resolve, 200));
@@ -873,8 +875,101 @@ test("a task's run waits for its background sub-agents and the turns their repor
   await new Promise(resolve => setTimeout(resolve, 150));
   assert.equal(settled, false, "not done while the sub-agent runs");
   hold.open();
-  assert.deepEqual(await waiting, { status: "succeeded" });
+  assert.deepEqual(await waiting, { status: "succeeded", delivery: "reported", reason: undefined });
   assert.equal(await db.message.count({ where: { chatId: chat.id, role: "assistant" } }), 2, "the woken turn answered before the run counted as done");
+});
+
+test("stopping an invocation after its reply cancels its child and leaves a manual turn running", async t => {
+  const { startTaskNow, stopTask } = await import("@/lib/scheduler/runner");
+  const chat = await createChat({ title: "Manual turn during background work" });
+  const job = await db.scheduledJob.create({ data: { kind: "prompt", title: "Scheduled", prompt: "Check in the background", timeZone: "UTC", chatId: chat.id } });
+  const seen = script(t, [{ tool: { name: "runSubagent", input: background } }, { text: "Started." }],
+    async (_call, options) => blocked((options as { abortSignal?: AbortSignal }).abortSignal));
+  const started = await startTaskNow(job.id);
+  await until(async () => seen.parent.length === 2 && !liveTurns.isTurnLive(chat.id), "the task's first reply");
+  const gateManual = gate();
+  let manualSignal!: AbortSignal;
+  const manual = liveTurns.holdTurn(chat.id, async signal => {
+    manualSignal = signal;
+    await gateManual.wait();
+    return liveTurns.replaySubmissionReceipt(chat.id, "manual-receipt");
+  }, { source: "chat" });
+  try {
+    assert.equal(stopTask(job.id, started.task.runId), true);
+    assert.equal(stopTask(job.id, started.task.runId), true);
+    const outcome = await started.finished;
+    assert.equal(outcome.error, "ABORTED");
+    assert.equal(manualSignal.aborted, false);
+    assert.equal(liveTurns.isTurnLive(chat.id), true);
+    assert.equal((await subagents.listSubagents(chat.id))[0].status, "stopped");
+    assert.equal(seen.parent.length, 2);
+  } finally { gateManual.open(); await (await manual).text(); }
+});
+
+test("a task's delayed report is delivered once to its own invocation and keeps its billing source", async t => {
+  accountCalls();
+  const { startTaskNow } = await import("@/lib/scheduler/runner");
+  const chat = await createChat({ title: "Delayed task report" });
+  const job = await db.scheduledJob.create({ data: { kind: "prompt", title: "Scheduled", prompt: "Check in the background", timeZone: "UTC", chatId: chat.id } });
+  const hold = gate();
+  const seen = script(t, [{ tool: { name: "runSubagent", input: background } }, { text: "Started." }, { text: "Reviewed the report." }],
+    async () => { await hold.wait(); return { text: "The travel desk handles it." }; });
+  const started = await startTaskNow(job.id);
+  try { await until(async () => seen.parent.length === 2 && !liveTurns.isTurnLive(chat.id), "the task's first reply"); }
+  finally { hold.open(); }
+  const outcome = await started.finished;
+  assert.equal(outcome.status, "succeeded");
+  assert.equal(seen.parent.length, 3);
+  assert.match(seen.parent[2].prompt, /The travel desk handles it/);
+  assert.equal((await userRows(chat.id)).length, 2);
+  assert.equal((await db.subagentRun.findFirstOrThrow({ where: { chatId: chat.id } })).delivered, true);
+  const stages = await db.turnUsage.findMany({ where: { chatId: chat.id } });
+  const rows = await db.modelRequest.findMany({ where: { usageId: { in: stages.map(stage => stage.id) } } });
+  assert.deepEqual(rows.map(row => row.source).sort(), ["agent", "chat", "chat", "chat"]);
+});
+
+test("a manual turn cannot read or claim a task report waiting to be delivered, and cancelling retires its wake", async t => {
+  const { startTaskNow, stopTask } = await import("@/lib/scheduler/runner");
+  const chat = await createChat({ title: "Report ownership" });
+  const job = await db.scheduledJob.create({ data: { kind: "prompt", title: "Scheduled", prompt: "Check in the background", timeZone: "UTC", chatId: chat.id } });
+  const hold = gate();
+  const seen = script(t, [{ tool: { name: "runSubagent", input: background } }, { text: "Started." }],
+    async () => { await hold.wait(); return { text: "Pending report." }; });
+  const started = await startTaskNow(job.id);
+  await until(async () => seen.parent.length === 2 && !liveTurns.isTurnLive(chat.id), "the task's first reply");
+  const child = await db.subagentRun.findFirstOrThrow({ where: { chatId: chat.id } });
+  const reading = await liveTurns.holdTurn(chat.id, async signal => {
+    hold.open();
+    await ended(child.id);
+    assert.equal(await subagents.readSubagent(chat.id, child.id), null);
+    assert.deepEqual((await subagents.pendingSubagentReports(chat.id)).ids, []);
+    await subagents.settleHeldSubagentReports([child.id]);
+    assert.equal((await db.subagentRun.findUniqueOrThrow({ where: { id: child.id } })).delivered, false);
+    assert.equal(stopTask(job.id, started.task.runId), true);
+    assert.equal((await started.finished).error, "ABORTED");
+    assert.equal(signal.aborted, false);
+    return liveTurns.replaySubmissionReceipt(chat.id, "manual-receipt");
+  }, { source: "chat" });
+  await reading.text();
+  assert.equal(await subagents.hasReportToContinue(chat.id), false);
+  assert.equal((await subagents.readSubagent(chat.id, child.id))?.report, "Pending report.");
+  assert.equal(seen.parent.length, 2);
+});
+
+test("a successful task summary cannot erase a failed background check", async t => {
+  const { startTaskNow } = await import("@/lib/scheduler/runner");
+  const chat = await createChat({ title: "Report evidence" });
+  const job = await db.scheduledJob.create({ data: { kind: "prompt", title: "Scheduled", prompt: "Check in the background", timeZone: "UTC", chatId: chat.id } });
+  const hold = gate();
+  const seen = script(t, [{ tool: { name: "runSubagent", input: background } }, { text: "Started." }, { text: "Reported." }],
+    async () => { await hold.wait(); throw new Error("The check failed."); });
+  const started = await startTaskNow(job.id);
+  try { await until(async () => seen.parent.length === 2 && !liveTurns.isTurnLive(chat.id), "the task's first reply"); }
+  finally { hold.open(); }
+  assert.equal((await started.finished).status, "unverified");
+  assert.equal(seen.parent.length, 3);
+  assert.equal((await db.scheduledJob.findUniqueOrThrow({ where: { id: job.id } })).lastStatus, "unverified");
+  assert.equal((await db.appNotice.findFirstOrThrow({ where: { fingerprint: `task:${job.id}` } })).title, "task-unverified");
 });
 
 test("a provider ignoring the final answer request cannot keep invoking the same tool", async t => {

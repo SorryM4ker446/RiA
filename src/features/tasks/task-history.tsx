@@ -9,7 +9,7 @@ import { executionGuidance } from "@/lib/execution-messages";
 import { formatDateTime, t, tf } from "@/lib/locale";
 import { useLocale } from "@/lib/locale/client";
 
-const TONES = { running: "warning", succeeded: "success", failed: "danger", interrupted: "danger", waiting_approval: "warning", skipped: "warning", missed: "warning" } as const;
+const TONES = { approval_closed: "neutral", unverified: "warning", running: "warning", succeeded: "success", failed: "danger", interrupted: "danger", waiting_approval: "warning", skipped: "warning", missed: "warning" } as const;
 const KINDS = ["prompt", "scheduledBackup", "backupReminder"];
 
 function statusLabel(status: string) {

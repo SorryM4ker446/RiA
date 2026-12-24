@@ -21,7 +21,7 @@ const RECENT_PILLS = 3;
 /** Today's tasks shown in the line at the foot of the page before "N more". */
 const TIMELINE_ITEMS = 4;
 const subscribeToBrowser = () => () => {};
-const RAN_LABEL: Record<string, Parameters<typeof t>[0]> = { done: "home.today.ran.done", failed: "home.today.ran.failed", running: "home.today.ran.running", waiting_approval: "home.today.ran.waiting_approval", skipped: "home.today.ran.skipped", missed: "home.today.ran.missed", interrupted: "home.today.ran.interrupted" };
+const RAN_LABEL: Record<string, Parameters<typeof t>[0]> = { approval_closed: "tasks.run.approval_closed", unverified: "tasks.run.unverified", done: "home.today.ran.done", failed: "home.today.ran.failed", running: "home.today.ran.running", waiting_approval: "home.today.ran.waiting_approval", skipped: "home.today.ran.skipped", missed: "home.today.ran.missed", interrupted: "home.today.ran.interrupted" };
 
 function greeting(hour: number) {
   return t(hour < 11 ? "home.today.greeting.morning" : hour < 13 ? "home.today.greeting.noon" : hour < 18 ? "home.today.greeting.afternoon" : "home.today.greeting.evening");

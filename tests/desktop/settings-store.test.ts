@@ -154,7 +154,7 @@ test("a settings card that sends one field does not wipe the fields beside it", 
     // Task notifications are on until turned off, one event at a time.
     assert.deepEqual(report.defaultTaskNotifications, { finished: true, unknown: true });
     assert.equal(report.mutedFinished, false);
-    assert.deepEqual(report.partialSave.taskNotifications, { "task-finished": false, "task-failed": false, "task-needs-approval": true, "task-skipped": true, "task-missed": true });
+    assert.deepEqual(report.partialSave.taskNotifications, { "task-finished": false, "task-unverified": true, "task-failed": false, "task-needs-approval": true, "task-skipped": true, "task-missed": true });
     assert.equal(report.defaultLocale, "zh-CN");
     assert.equal(report.savedLocale, "en-US");
     assert.equal(report.partialSave.locale, "en-US");

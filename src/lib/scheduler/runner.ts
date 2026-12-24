@@ -8,7 +8,9 @@ import { runBackgroundDataOperation } from "@/lib/server/data-operations";
 import { ApiError } from "@/lib/server/api-error";
 import { scheduledErrorCode } from "@/lib/scheduler/history";
 import { createChat } from "@/lib/chat/store";
-import { awaitsApproval, runUnattendedTurn } from "@/lib/chat/unattended";
+import { isTaskTurnSettling } from "@/lib/chat/live-turns";
+import { awaitsApproval } from "@/lib/chat/unattended";
+import { runTaskWithReports } from "@/lib/agents/subagent-continuation";
 import { admitBackgroundRun } from "@/lib/models/call-controls";
 import { getModelPreferences } from "@/lib/models/preferences";
 import { interfaceLocale, wordTask } from "@/lib/scheduler/task-wording";
@@ -87,7 +89,7 @@ async function taskConversation(task: ClaimedTask): Promise<string> {
   return winner.chatId;
 }
 
-const NOTICE_TITLES = { succeeded: "task-finished", failed: "task-failed", waiting_approval: "task-needs-approval", skipped: "task-skipped", missed: "task-missed" } as const;
+const NOTICE_TITLES = { unverified: "task-unverified", succeeded: "task-finished", failed: "task-failed", waiting_approval: "task-needs-approval", skipped: "task-skipped", missed: "task-missed" } as const;
 
 /**
  * What a late run is told, with the request's other reference data: when it
@@ -108,40 +110,40 @@ export function lateRunNote(task: ClaimedTask, now = new Date()): string | null 
  * stands rather than a row for every run. The task's notification choice
  * decides only whether the desktop also puts it on screen.
  */
-async function announce(task: ClaimedTask, status: keyof typeof NOTICE_TITLES, chatId: string | null) {
-  await raiseNotice({
+function taskNotice(task: ClaimedTask, { status, chatId }: TaskOutcome) {
+  if (task.kind !== "prompt" && status !== "missed") return;
+  return {
     kind: "taskRun", title: NOTICE_TITLES[status], detail: task.title,
     href: chatId ? `/chat?conversationId=${chatId}` : "/tasks", fingerprint: `task:${task.id}`,
     announce: taskNotifies(task.notify, NOTICE_TITLES[status]),
-  }).catch(() => { console.error("scheduler.notice.write_failed"); });
+  };
 }
 
 async function runPrompt(task: ClaimedTask, signal: AbortSignal): Promise<TaskOutcome> {
   if (!task.prompt) return { status: "failed", error: "VALIDATION_ERROR" };
   const note = lateRunNote(task);
   const existing = (await db.scheduledJob.findUnique({ where: { id: task.id }, select: { chatId: true } }))?.chatId ?? null;
+  signal.throwIfAborted();
   // An approval still open from the last run is the user's to answer. Sending
   // another message past it would leave that request unanswered in the middle
   // of the conversation, so this run says it is waiting and does nothing else.
-  if (existing && await awaitsApproval(existing)) {
-    await announce(task, "waiting_approval", existing);
+  if (existing && await reconcileTaskApproval(task.id, existing)) {
     return { status: "waiting_approval", chatId: existing };
   }
   // A run that started on its own takes a place in the day's background
   // allowance before anything is sent; one the user started is theirs to pay for.
   const background = task.trigger === "scheduled";
+  signal.throwIfAborted();
   if (background && !(await admitBackgroundRun()).admitted) {
-    await announce(task, "skipped", existing);
     return { status: "skipped", error: "BACKGROUND_LIMIT", ...(existing ? { chatId: existing } : {}) };
   }
+  signal.throwIfAborted();
   const chatId = existing ?? await taskConversation(task);
-  const answered = await runUnattendedTurn({ chatId, text: task.prompt, signal, callSource: background ? "scheduled" : "chat", ...(note ? { requestNote: note } : {}) });
-  // The run is done only once the sub-agents it left in the background have ended and their reports
-  // have been answered; how the last of those turns went is how the run went.
-  const { settleSubagentWork } = await import("@/lib/agents/subagent-continuation");
-  const outcome = answered.status === "succeeded" ? await settleSubagentWork(chatId, signal) ?? answered : answered;
-  await announce(task, outcome.status, chatId);
-  return { status: outcome.status, chatId, ...(outcome.status === "failed" ? { error: outcome.errorCode ?? "INTERNAL_ERROR" } : {}) };
+  const outcome = await runTaskWithReports({ chatId, taskRunId: task.runId, text: task.prompt, signal,
+    callSource: background ? "scheduled" : "chat", ...(note ? { requestNote: note } : {}) });
+  const status = outcome.status === "succeeded" && (outcome.delivery === "blocked" || outcome.delivery === "unverified")
+    ? "unverified" : outcome.status;
+  return { status, chatId, ...(status === "failed" ? { error: outcome.errorCode ?? "INTERNAL_ERROR" } : {}) };
 }
 
 /**
@@ -152,64 +154,115 @@ async function runPrompt(task: ClaimedTask, signal: AbortSignal): Promise<TaskOu
  * left saying "needs approval" after that would be describing a conversation
  * that is no longer in that state, and its notice would stay unread for nothing.
  */
+async function reconcileTaskApproval(jobId: string, chatId: string, lastRunAt?: Date | null): Promise<boolean> {
+  return db.$transaction(async tx => {
+    if (await awaitsApproval(chatId, tx)) return true;
+    // Claiming the next invocation already changed the job to running. Close
+    // the previous waits before this invocation can ask for a new approval.
+    const history = await tx.scheduledRun.updateMany({ where: { jobId, chatId, status: "waiting_approval" }, data: { status: "approval_closed" } });
+    const settled = lastRunAt === undefined ? null : await tx.scheduledJob.updateMany({
+      where: { id: jobId, chatId, lastRunAt, lastStatus: "waiting_approval" }, data: { lastStatus: "approval_closed", lastError: null },
+    });
+    if (history.count || settled?.count) {
+      await tx.appNotice.updateMany({ where: { fingerprint: `task:${jobId}`, title: "task-needs-approval", readAt: null }, data: { readAt: new Date() } });
+    }
+    return false;
+  });
+}
+
 export async function settleAnsweredApprovals(chatId?: string): Promise<void> {
-  const waiting = await db.scheduledJob.findMany({ where: { lastStatus: "waiting_approval", chatId: chatId ?? { not: null } }, select: { id: true, chatId: true } });
+  const waiting = await db.scheduledJob.findMany({ where: {
+    chatId: chatId ?? { not: null },
+    OR: [{ lastStatus: "waiting_approval" }, { runs: { some: { status: "waiting_approval" } } }],
+  }, select: { id: true, chatId: true, lastRunAt: true } });
   for (const task of waiting) {
-    if (task.chatId && await awaitsApproval(task.chatId)) continue;
-    // Guarded on the state read, so a run that has just stopped for a new approval keeps it.
-    const settled = await db.scheduledJob.updateMany({ where: { id: task.id, lastStatus: "waiting_approval" }, data: { lastStatus: "done", lastError: null } });
-    if (settled.count) await db.appNotice.updateMany({ where: { fingerprint: `task:${task.id}`, title: "task-needs-approval", readAt: null }, data: { readAt: new Date() } });
+    if (task.chatId) await reconcileTaskApproval(task.id, task.chatId, task.lastRunAt);
   }
 }
 
+type TaskExecution = { runId: string; controller: AbortController; interruptible: boolean };
 const shared = globalThis as typeof globalThis & {
   schedulerTimer?: ReturnType<typeof setInterval>;
   /** Looks for due tasks again at once, rather than at the next poll. */
   schedulerWake?: () => void;
   /** What stops each task that is running, by task id. */
-  taskRuns?: Map<string, AbortController>;
+  taskRuns?: Map<string, TaskExecution>;
   /** The built-in actions run one after another: two backups at once would be two archives of the same thing. */
-  builtInQueue?: Promise<unknown>;
+  builtInQueue?: Set<() => void>;
 };
-const running = () => shared.taskRuns ??= new Map<string, AbortController>();
+const running = () => shared.taskRuns ??= new Map<string, TaskExecution>();
 
-function queued<T>(work: () => Promise<T>): Promise<T> {
-  const next = (shared.builtInQueue ?? Promise.resolve()).then(work, work);
-  shared.builtInQueue = next.catch(() => undefined);
-  return next;
+/** The first entry owns the built-in operation. Cancellation removes a waiter
+ * immediately. Once an archive or reminder starts it must finish its write. */
+function queued<T>(execution: TaskExecution, work: () => Promise<T>): Promise<T> {
+  const queue = shared.builtInQueue ??= new Set<() => void>();
+  const { signal } = execution.controller;
+  return new Promise<T>((resolve, reject) => {
+    function cancel() {
+      queue.delete(begin);
+      reject(signal.reason);
+    }
+    function begin() {
+      signal.removeEventListener("abort", cancel);
+      execution.interruptible = false;
+      void work().then(resolve, reject).finally(() => {
+        queue.delete(begin);
+        queue.values().next().value?.();
+      });
+    }
+    signal.throwIfAborted();
+    queue.add(begin);
+    if (queue.size === 1) begin();
+    else signal.addEventListener("abort", cancel, { once: true });
+  });
 }
 
 /** Runs a claimed task to its end and records the result. Never throws. */
 async function execute(claimed: ClaimedTask, now: Date): Promise<TaskOutcome> {
   const started = Date.now();
   const controller = new AbortController();
-  running().set(claimed.id, controller);
+  const execution = { controller, runId: claimed.runId, interruptible: true };
+  running().set(claimed.id, execution);
   let task = claimed;
   let outcome: TaskOutcome;
   try {
     // Worded once, in the interface language as it is now: its name for the
     // conversation and the notice, its prompt for the model.
     task = wordTask(claimed, await interfaceLocale());
+    controller.signal.throwIfAborted();
     // A late run of a task set not to catch up does nothing: its time has
     // passed, and it waits for the next one. The user is told it was missed.
     if (task.late && !task.catchUp) {
       const chatId = (await db.scheduledJob.findUnique({ where: { id: task.id }, select: { chatId: true } }))?.chatId ?? null;
-      await announce(task, "missed", chatId);
-      outcome = { status: "missed" };
+      outcome = { status: "missed", ...(chatId ? { chatId } : {}) };
     } else outcome = task.kind === "prompt" ? await runPrompt(task, controller.signal)
-      : task.kind === "scheduledBackup" ? await queued(runScheduledBackup)
-      : task.kind === "backupReminder" ? await queued(() => runBackupReminder(now))
+      : task.kind === "scheduledBackup" ? await queued(execution, runScheduledBackup)
+      : task.kind === "backupReminder" ? await queued(execution, () => runBackupReminder(now))
       // A kind this version does not know is skipped, not guessed at, and is
       // recorded so it is not picked up again on every poll.
       : { status: "failed", error: "UNSUPPORTED_KIND" };
+    if (controller.signal.aborted) outcome = { status: "failed", error: "ABORTED", chatId: outcome.chatId };
   } catch (error) {
     outcome = { status: "failed", error: controller.signal.aborted ? "ABORTED" : scheduledErrorCode(error) };
   } finally {
-    running().delete(task.id);
+    execution.interruptible = false;
   }
-  await completeTask(task.id, outcome, new Date(now.getTime() + Math.max(0, Date.now() - started)), task.runId)
-    .catch(() => { console.error("scheduler.complete.failed"); });
-  announceConversationsChanged();
+  const finishedAt = new Date(now.getTime() + Math.max(0, Date.now() - started));
+  let recorded = false;
+  try {
+    recorded = await completeTask(task.id, outcome, finishedAt, task.runId, taskNotice(task, outcome));
+  } catch {
+    console.error("scheduler.complete.failed");
+    // The invocation may already have performed its work. Close only the
+    // still-open claim as failed, without running the operation again.
+    outcome = { ...outcome, status: "failed", error: "OUTCOME_UNKNOWN" };
+    recorded = await completeTask(task.id, outcome, finishedAt, task.runId, taskNotice(task, outcome))
+      .catch(() => { console.error("scheduler.complete.unrecorded"); return false; });
+  } finally {
+    if (running().get(task.id) === execution) running().delete(task.id);
+    announceConversationsChanged();
+  }
+  if (!recorded) return { status: "failed", error: "OUTCOME_UNKNOWN" };
   return outcome;
 }
 
@@ -260,10 +313,13 @@ export async function startTaskNow(id: string, now = new Date()): Promise<Starte
 }
 
 /** Stops a task that is running. Its run is recorded as stopped; what it had already done stays done. */
-export function stopTask(id: string): boolean {
-  const controller = running().get(id);
-  controller?.abort();
-  return Boolean(controller);
+export function stopTask(id: string, runId: string): boolean | "finishing" {
+  const execution = running().get(id);
+  if (!execution || execution.runId !== runId) return false;
+  if (execution.controller.signal.aborted) return true;
+  if (!execution.interruptible || isTaskTurnSettling(runId)) return "finishing";
+  execution.controller.abort();
+  return true;
 }
 
 /**

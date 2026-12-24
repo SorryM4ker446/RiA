@@ -5,6 +5,7 @@ import { db } from "@/db";
 import { ApiError } from "@/lib/server/api-error";
 import { dataRequestContext } from "@/lib/server/data-operations";
 import { LATE_AFTER_MS, pruneScheduledHistory } from "@/lib/scheduler/history";
+import { raiseNotice } from "@/lib/scheduler/notices";
 import { isTimeZone, nextCronOccurrence, parseCron, parseRunTime } from "@/lib/scheduler/cron";
 import { isWordedTemplate, WORDED_TEMPLATES } from "@/lib/scheduler/task-wording";
 import { modelRefSchema, type ModelRef } from "@/lib/models/preferences-schema";
@@ -123,6 +124,7 @@ export type TaskView = {
   nextRunAt: string | null;
   lastRunAt: string | null;
   lastStatus: string | null;
+  runningRunId?: string;
   lastError: string | null;
   catchUp: boolean;
   /** The model the task's turns use; null follows the default chat model. */
@@ -137,6 +139,7 @@ export type TaskView = {
 };
 
 const taskSelect = {
+  runs: { where: { status: "running" }, select: { id: true }, take: 1 },
   id: true, kind: true, title: true, prompt: true, template: true, enabled: true, cron: true, timeZone: true, chatId: true, catchUp: true,
   nextRunAt: true, lastRunAt: true, lastStatus: true, lastError: true, modelProvider: true, modelId: true, workspaceGrantId: true,
   approvalRule: true, usesMemory: true, notify: true, reasoningEffort: true,
@@ -150,8 +153,9 @@ export function taskModel(row: { modelProvider: string | null; modelId: string |
   return parsed?.success ? parsed.data : null;
 }
 
-function toView({ modelProvider, modelId, ...row }: TaskRow): TaskView {
+function toView({ modelProvider, modelId, runs, ...row }: TaskRow): TaskView {
   return {
+    ...(row.lastStatus === "running" && runs.length ? { runningRunId: runs[0].id } : {}),
     ...row, model: taskModel({ modelProvider, modelId }), nextRunAt: row.nextRunAt?.toISOString() ?? null, lastRunAt: row.lastRunAt?.toISOString() ?? null,
     approvalRule: readApprovalRule(row.approvalRule), notify: readTaskNotify(row.notify), reasoningEffort: readTaskEffort(row.reasoningEffort),
   };
@@ -403,13 +407,13 @@ export type TaskOutcome = {
    * in its conversation. A skipped run did nothing: a limit the user set held it back.
    * A missed run did nothing either: its time had passed and the task waits for its next.
    */
-  status: "succeeded" | "failed" | "waiting_approval" | "skipped" | "missed";
+  status: "succeeded" | "unverified" | "failed" | "waiting_approval" | "skipped" | "missed";
   error?: string;
   chatId?: string;
   backupId?: string;
 };
 
-const LAST_STATUS = { succeeded: "done", failed: "failed", waiting_approval: "waiting_approval", skipped: "skipped", missed: "missed" } as const;
+const LAST_STATUS = { unverified: "unverified", succeeded: "done", failed: "failed", waiting_approval: "waiting_approval", skipped: "skipped", missed: "missed" } as const;
 
 /**
  * Record what happened and what the task now owes.
@@ -418,26 +422,29 @@ const LAST_STATUS = { succeeded: "done", failed: "failed", waiting_approval: "wa
  * one occurrence, so a machine that was asleep for a week runs once and then
  * resumes. A task that runs once is switched off: it has done what it was for.
  */
-export async function completeTask(id: string, outcome: TaskOutcome, now = new Date(), runId?: string): Promise<void> {
-  await db.$transaction(async tx => {
+export async function completeTask(id: string, outcome: TaskOutcome, now: Date, runId: string, notice?: Parameters<typeof raiseNotice>[0]): Promise<boolean> {
+  if (!runId) return false;
+  return db.$transaction(async tx => {
     const task = await tx.scheduledJob.findUnique({ where: { id }, select: { cron: true, timeZone: true, nextRunAt: true } });
-    if (runId) {
-      const run = await tx.scheduledRun.findUnique({ where: { id: runId }, select: { scheduledFor: true } });
-      // Times that passed while this run waited or ran have no run of their own; they are counted on this one.
-      const missedCount = run?.scheduledFor && task ? countOccurrences(task.cron, task.timeZone, run.scheduledFor, now) : undefined;
-      const closed = await tx.scheduledRun.updateMany({ where: { id: runId, status: "running" }, data: {
-        status: outcome.status, errorCode: outcome.error ?? (outcome.status === "failed" ? "INTERNAL_ERROR" : null),
-        chatId: outcome.chatId ?? null, backupId: outcome.backupId ?? null, finishedAt: now,
-        ...(missedCount === undefined ? {} : { missedCount }),
-      } });
-      if (!closed.count) return;
-    }
+    const run = await tx.scheduledRun.findUnique({ where: { id: runId }, select: { scheduledFor: true } });
+    // Times that passed while this run waited or ran have no run of their own; they are counted on this one.
+    const missedCount = run?.scheduledFor && task ? countOccurrences(task.cron, task.timeZone, run.scheduledFor, now) : undefined;
+    const closed = await tx.scheduledRun.updateMany({ where: { id: runId, jobId: id, status: "running" }, data: {
+      status: outcome.status, errorCode: outcome.error ?? (outcome.status === "failed" ? "INTERNAL_ERROR" : null),
+      chatId: outcome.chatId ?? null, backupId: outcome.backupId ?? null, finishedAt: now,
+      ...(missedCount === undefined ? {} : { missedCount }),
+    } });
+    if (!closed.count) return false;
     if (task) await tx.scheduledJob.update({ where: { id }, data: {
       lastStatus: LAST_STATUS[outcome.status],
       lastError: outcome.error?.slice(0, 500) ?? (outcome.status === "failed" ? "INTERNAL_ERROR" : null),
       ...afterRun(task, now),
     } });
     await pruneScheduledHistory(tx, now);
+    // Publish the notice with this result. A later invocation cannot
+    // overtake this one and then have its own notification overwritten.
+    if (notice) await raiseNotice(notice, tx).catch(() => { console.error("scheduler.notice.write_failed"); });
+    return true;
   });
 }
 

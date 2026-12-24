@@ -73,7 +73,7 @@ export async function exportExecutionDiagnostics() {
     retention: HISTORY_LIMITS,
     scheduled: scheduled.map(run => ({ id: token(run.id), jobId: token(run.jobId), requestId: token(run.requestId),
       kind: safe(run.kind, kinds),
-      trigger: safe(run.trigger, ["scheduled", "manual"]), status: safe(run.status, ["running", "succeeded", "failed", "interrupted", "waiting_approval", "skipped", "missed"]),
+      trigger: safe(run.trigger, ["scheduled", "manual"]), status: safe(run.status, ["running", "approval_closed", "unverified", "succeeded", "failed", "interrupted", "waiting_approval", "skipped", "missed"]),
       missedCount: run.missedCount,
       errorCode: safe(run.errorCode, codes), startedAt: run.startedAt, finishedAt: run.finishedAt,
       hasConversation: !!run.chatId, hasBackup: !!run.backupId,

@@ -25,7 +25,7 @@ import { useConversationStore } from "@/features/chat/conversation-store";
 
 const ICONS = { prompt: Sparkles, scheduledBackup: Archive, backupReminder: BellRing } as const;
 const TONES: Record<TaskState, "neutral" | "success" | "warning" | "danger"> = {
-  running: "warning", waiting: "warning", failed: "danger", skipped: "warning", missed: "warning", paused: "neutral", finished: "neutral", scheduled: "success", manual: "neutral",
+  approval_closed: "neutral", unverified: "warning", running: "warning", waiting: "warning", failed: "danger", skipped: "warning", missed: "warning", paused: "neutral", finished: "neutral", scheduled: "success", manual: "neutral",
 };
 
 
@@ -163,6 +163,7 @@ export default function TasksPage() {
           <ul className="item-list" aria-label={t("tasks.listLabel")}>
             {tasks.map(task => {
               const state = taskState(task);
+              const runId = task.runningRunId;
               const Icon = ICONS[task.kind as keyof typeof ICONS] ?? Sparkles;
               const upcoming = task.enabled && state !== "running";
               return (
@@ -188,7 +189,7 @@ export default function TasksPage() {
                     <DropdownMenuContent align="end">
                       <DropdownMenuGroup>
                         {state === "running"
-                          ? <DropdownMenuItem onSelect={() => void act(() => taskApi.stop(task.id), t("tasks.toast.stopping"))}><Square aria-hidden="true" />{t("tasks.action.stop")}</DropdownMenuItem>
+                          ? <DropdownMenuItem disabled={!runId} onSelect={() => { if (runId) void act(() => taskApi.stop(task.id, runId), t("tasks.toast.stopping")); }}><Square aria-hidden="true" />{t("tasks.action.stop")}</DropdownMenuItem>
                           : <DropdownMenuItem onSelect={() => void act(() => taskApi.run(task.id), t("tasks.toast.started"))}><Play aria-hidden="true" />{t("tasks.action.runNow")}</DropdownMenuItem>}
                         {task.chatId ? <DropdownMenuItem asChild><Link href={conversationHref(task.chatId)}><MessageSquareText aria-hidden="true" />{t("tasks.action.openConversation")}</Link></DropdownMenuItem> : null}
                       </DropdownMenuGroup>

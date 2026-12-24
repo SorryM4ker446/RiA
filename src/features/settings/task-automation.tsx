@@ -135,7 +135,7 @@ export function BackgroundTaskRules() {
   );
 }
 
-const EVENTS = ["task-finished", "task-failed", "task-needs-approval", "task-skipped", "task-missed"] as const;
+const EVENTS = ["task-finished", "task-unverified", "task-failed", "task-needs-approval", "task-skipped", "task-missed"] as const;
 
 /** Which task outcomes also appear as a system notification. The notice is kept in the app either way. */
 export function TaskNotificationSettings() {

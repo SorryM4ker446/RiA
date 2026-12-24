@@ -1,4 +1,6 @@
 import assert from "node:assert/strict";
+import fs from "node:fs/promises";
+import { syncBuiltinESMExports } from "node:module";
 import { after, beforeEach, test } from "node:test";
 import type { TestContext } from "node:test";
 import type { LanguageModelV3StreamPart } from "@ai-sdk/provider";
@@ -334,10 +336,13 @@ test("a task can be run now whether or not it is on, and stopped while it runs",
   try {
     const started = await runRoute.POST(req(`/api/tasks/${task.id}/run`, "POST"), context(task.id));
     assert.equal(started.status, 202);
-    assert.equal((await listTasks())[0].lastStatus, "running");
+    const [running] = await listTasks();
+    assert.equal(running.lastStatus, "running");
+    assert.equal(running.runningRunId, (await started.json()).data.runId);
     assert.equal((await runRoute.POST(req(`/api/tasks/${task.id}/run`, "POST"), context(task.id))).status, 409, "it is already running");
     await assert.rejects(deleteTask(task.id), /正在运行/);
-    assert.equal((await stopRoute.POST(req(`/api/tasks/${task.id}/stop`, "POST"), context(task.id))).status, 202);
+    assert.equal((await stopRoute.POST(req(`/api/tasks/${task.id}/stop`, "POST"), context(task.id))).status, 400);
+    assert.equal((await stopRoute.POST(req(`/api/tasks/${task.id}/stop?runId=${running.runningRunId}`, "POST"), context(task.id))).status, 202);
   } finally { release(); }
   for (let attempt = 0; attempt < 300 && (await listTasks())[0].lastStatus === "running"; attempt += 1) await new Promise(resolve => setTimeout(resolve, 10));
   const [row] = await listTasks();
@@ -345,12 +350,79 @@ test("a task can be run now whether or not it is on, and stopped while it runs",
   assert.equal(row.enabled, false, "running it by hand did not switch it on");
   const [record] = await listScheduledRuns(task.id);
   assert.equal(record.trigger, "manual"); assert.equal(record.status, "failed");
-  assert.equal((await stopRoute.POST(req(`/api/tasks/${task.id}/stop`, "POST"), context(task.id))).status, 409);
-  assert.equal(stopTask(task.id), false);
+  assert.equal((await stopRoute.POST(req(`/api/tasks/${task.id}/stop?runId=${record.id}`, "POST"), context(task.id))).status, 409);
+  assert.equal(stopTask(task.id, record.id), false);
   assert.deepEqual(await deleteTask(task.id), { deleted: true });
   assert.equal(await db.chat.count(), 1, "deleting a task keeps its conversation");
   assert.equal((await listScheduledRuns())[0].title, null, "and its runs stay on record");
   await assert.rejects(startTaskNow(task.id), (error: { code?: string }) => error.code === "NOT_FOUND");
+});
+
+test("a delayed stop for a previous invocation cannot cancel the next invocation", async () => {
+  const job = await createTask(prompt());
+  const first = await startTaskNow(job.id);
+  assert.equal((await first.finished).status, "succeeded");
+  const second = await startTaskNow(job.id);
+  const stale = req(`/api/tasks/${job.id}/stop?runId=${first.task.runId}`, "POST");
+  assert.equal((await stopRoute.POST(stale, context(job.id))).status, 409);
+  assert.equal((await second.finished).status, "succeeded");
+  assert.equal((await listTasks())[0].runningRunId, undefined);
+});
+
+test("a queued built-in action can be cancelled without interrupting the active write", { timeout: 5000 }, async t => {
+  const first = await createTask(daily());
+  const next = await createTask(daily({ title: "Later reminder" }));
+  let entered!: () => void, release!: () => void;
+  const started = new Promise<void>(resolve => { entered = resolve; });
+  const gate = new Promise<void>(resolve => { release = resolve; });
+  const original = fs.readdir.bind(fs);
+  let visits = 0;
+  const mock = t.mock.method(fs, "readdir", async (...args: Parameters<typeof fs.readdir>) => {
+    if (String(args[0]).includes("backups")) {
+      visits++;
+      entered();
+      await gate;
+    }
+    return original(...args);
+  });
+  syncBuiltinESMExports();
+  const running = await startTaskNow(first.id);
+  try {
+    await started;
+    assert.equal(stopTask(first.id, running.task.runId), "finishing");
+    const waiting = await startTaskNow(next.id);
+    const queue = (globalThis as { builtInQueue?: Set<unknown> }).builtInQueue!;
+    while (queue.size === 1) {
+      t.signal.throwIfAborted();
+      await new Promise<void>(resolve => setImmediate(resolve));
+    }
+    assert.equal(stopTask(next.id, waiting.task.runId), true);
+    assert.equal((await waiting.finished).error, "ABORTED");
+    assert.equal(queue.size, 1);
+  } finally {
+    release();
+    mock.mock.restore();
+    syncBuiltinESMExports();
+  }
+  assert.equal((await running.finished).status, "succeeded");
+  assert.equal(visits, 1);
+});
+
+test("a rejected completion cannot announce success or replay the prompt", async () => {
+  const job = await createTask(prompt());
+  await db.$executeRawUnsafe(`CREATE TRIGGER "test_refuse_success" BEFORE UPDATE OF "status" ON "scheduled_runs"
+    WHEN NEW.status = 'succeeded' BEGIN SELECT RAISE(ABORT, 'refused'); END`);
+  try {
+    const run = await startTaskNow(job.id);
+    const outcome = await run.finished;
+    assert.equal(outcome.status, "failed");
+    assert.equal(outcome.error, "OUTCOME_UNKNOWN");
+    assert.equal((await listScheduledRuns(job.id))[0].status, "failed");
+    assert.equal((await db.appNotice.findFirstOrThrow({ where: { fingerprint: `task:${job.id}` } })).title, "task-failed");
+    assert.equal(await db.message.count({ where: { role: "user" } }), 1);
+  } finally {
+    await db.$executeRawUnsafe(`DROP TRIGGER IF EXISTS "test_refuse_success"`);
+  }
 });
 
 test("a run due while the user is getting an answer in its conversation waits for that answer, then runs", async () => {
@@ -565,7 +637,10 @@ test("a task stops saying it needs approval once the request is answered in its 
   // Giving the request up in the conversation.
   const declined = await declineRoute.POST(jsonRequest(`/api/conversations/${chatId}/messages/${messageId}/decline`, {}), { params: Promise.resolve({ id: chatId, messageId }) });
   assert.equal(declined.status, 200, await declined.clone().text());
-  assert.equal((await listTasks())[0].lastStatus, "done");
+  assert.equal((await listTasks())[0].lastStatus, "approval_closed");
+  assert.equal((await listScheduledRuns(task.id))[0].status, "approval_closed");
+  const declinedMessage = await db.message.findUniqueOrThrow({ where: { id: pending.id } });
+  assert.equal(decodePersistedAssistantToolMessage(declinedMessage.content)?.completion?.delivery, "blocked");
   assert.ok((await db.appNotice.findFirstOrThrow({ where: { fingerprint: `task:${task.id}` } })).readAt, "its notice is no longer outstanding");
 
   // Moving on with another message settles it too, the next time the list is read.
@@ -576,7 +651,69 @@ test("a task stops saying it needs approval once the request is answered in its 
   assert.equal((await listTasks())[0].lastStatus, "waiting_approval");
   await db.message.create({ data: { chatId, role: "user", content: "Never mind, carry on.", status: "success" } });
   assert.equal((await tasksRoute.GET(req("/api/tasks"))).status, 200);
+  assert.equal((await listTasks())[0].lastStatus, "approval_closed");
+  assert.ok((await listScheduledRuns(task.id)).every(run => run.status === "approval_closed"));
+});
+
+test("a new run settles a superseded approval without closing a new request or its notice", async (t) => {
+  askFirst(t);
+  const task = await createTask(prompt());
+  const first = await startTaskNow(task.id);
+  const { chatId, status } = await first.finished;
+  assert.equal(status, "waiting_approval");
+  assert.ok(chatId);
+  const moveOn = () => db.message.create({ data: { chatId, role: "user", content: "Never mind.", status: "success" } });
+  const history = (id: string) => db.scheduledRun.findUniqueOrThrow({ where: { id } });
+  const notice = () => db.appNotice.findFirstOrThrow({ where: { fingerprint: `task:${task.id}` } });
+
+  // Another invocation sees the same unanswered request and must not close it.
+  const blocked = await startTaskNow(task.id);
+  assert.equal((await blocked.finished).status, "waiting_approval");
+  assert.equal((await history(first.task.runId)).status, "waiting_approval");
+
+  // The user moves on without visiting the tasks page. The next run asks again.
+  await moveOn();
+  await makeDue(task.id);
+  const next = await startDueTask(new Date());
+  assert.ok(next);
+  assert.equal((await next.finished).status, "waiting_approval");
+  assert.equal((await tasksRoute.GET(req("/api/tasks"))).status, 200);
+  assert.equal((await history(first.task.runId)).status, "approval_closed");
+  assert.equal((await history(blocked.task.runId)).status, "approval_closed");
+  assert.equal((await history(next.task.runId)).status, "waiting_approval");
+  assert.equal((await listTasks())[0].lastStatus, "waiting_approval");
+  assert.equal((await notice()).readAt, null);
+
+  // A successful rerun before the next list refresh must also leave accurate history.
+  await moveOn();
+  t.mock.restoreAll();
+  const last = await startTaskNow(task.id);
+  assert.equal((await last.finished).status, "succeeded");
+  assert.equal((await tasksRoute.GET(req("/api/tasks"))).status, 200);
+  assert.equal((await history(next.task.runId)).status, "approval_closed");
+  assert.equal((await history(last.task.runId)).status, "succeeded");
   assert.equal((await listTasks())[0].lastStatus, "done");
+  assert.equal((await notice()).title, "task-finished");
+  assert.equal((await notice()).readAt, null);
+});
+
+test("the tasks page reconciles an older approval after a later invocation was interrupted", async (t) => {
+  askFirst(t);
+  const task = await createTask(prompt());
+  const first = await startTaskNow(task.id);
+  const { chatId } = await first.finished;
+  assert.ok(chatId);
+  await makeDue(task.id);
+  const interrupted = await claimDueTask();
+  assert.ok(interrupted);
+  await releaseInterruptedTasks();
+  await db.message.create({ data: { chatId, role: "user", content: "Never mind.", status: "success" } });
+  assert.equal((await tasksRoute.GET(req("/api/tasks"))).status, 200);
+  const history = await listScheduledRuns(task.id);
+  assert.equal(history.find(run => run.id === first.task.runId)?.status, "approval_closed");
+  assert.equal(history.find(run => run.id === interrupted.runId)?.status, "interrupted");
+  assert.equal((await listTasks())[0].lastStatus, "interrupted");
+  assert.ok((await db.appNotice.findFirstOrThrow({ where: { fingerprint: `task:${task.id}` } })).readAt);
 });
 
 test("a message sent from a page that missed a task's run is answered with that run in view", async (t) => {

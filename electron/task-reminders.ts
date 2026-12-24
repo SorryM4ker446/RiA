@@ -6,6 +6,7 @@ export type TaskNotice = { id: string; title: string; detail: string | null; hre
 type NotificationConstructor = new (options: NotificationConstructorOptions) => Notification;
 
 const TITLES: Record<string, { "zh-CN": string; "en-US": string }> = {
+  "task-unverified": { "zh-CN": "任务结果待核实", "en-US": "Task result needs verification" },
   "task-finished": { "zh-CN": "任务已完成", "en-US": "Task finished" },
   "task-failed": { "zh-CN": "任务运行失败", "en-US": "Task failed" },
   "task-needs-approval": { "zh-CN": "任务在等你批准", "en-US": "A task needs your approval" },

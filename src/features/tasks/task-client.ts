@@ -48,7 +48,7 @@ export const taskApi = {
   update: (id: string, patch: Partial<Omit<TaskDraft, "kind">>) => request<{ data: TaskView }>(path(id), { ...json("PATCH", patch), fallback: t("tasks.saveFailed") }),
   remove: (id: string) => request<unknown>(path(id), { ...json("DELETE"), fallback: t("tasks.deleteFailed") }),
   run: (id: string) => request<unknown>(path(id, "/run"), { ...json("POST"), fallback: t("tasks.runFailed") }),
-  stop: (id: string) => request<unknown>(path(id, "/stop"), { ...json("POST"), fallback: t("tasks.stopFailed") }),
+  stop: (id: string, runId: string) => request<unknown>(path(id, `/stop?runId=${encodeURIComponent(runId)}`), { ...json("POST"), fallback: t("tasks.stopFailed") }),
 };
 
 const WORDED = ["dailyBrief", "weeklySummary"] as const;
@@ -106,11 +106,13 @@ export function describeSchedule(task: Pick<TaskView, "cron" | "nextRunAt" | "ti
   }
 }
 
-export type TaskState = "running" | "waiting" | "failed" | "skipped" | "missed" | "paused" | "finished" | "scheduled" | "manual";
+export type TaskState = "approval_closed" | "unverified" | "running" | "waiting" | "failed" | "skipped" | "missed" | "paused" | "finished" | "scheduled" | "manual";
 
 /** Where a task stands, as one word for its row. What it is doing now comes before how it last went. */
 export function taskState(task: TaskView): TaskState {
   if (task.lastStatus === "running") return "running";
+  if (task.lastStatus === "approval_closed") return "approval_closed";
+  if (task.lastStatus === "unverified") return "unverified";
   if (task.lastStatus === "waiting_approval") return "waiting";
   // A task run only by hand is never due, so it is neither scheduled nor paused.
   if (isManualTask(task)) return task.lastStatus === "failed" || task.lastStatus === "interrupted" ? "failed" : "manual";

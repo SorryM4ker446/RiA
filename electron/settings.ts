@@ -17,7 +17,7 @@ export type DesktopCloseBehaviour = "quit" | "tray";
 export type DesktopWindowBounds = { x: number; y: number; width: number; height: number };
 
 /** The task events the desktop can announce with a system notification, by notice title. */
-export const TASK_NOTICE_EVENTS = ["task-finished", "task-failed", "task-needs-approval", "task-skipped", "task-missed"] as const;
+export const TASK_NOTICE_EVENTS = ["task-finished", "task-unverified", "task-failed", "task-needs-approval", "task-skipped", "task-missed"] as const;
 export type TaskNoticeEvent = (typeof TASK_NOTICE_EVENTS)[number];
 export type TaskNotificationPreferences = Record<TaskNoticeEvent, boolean>;
 

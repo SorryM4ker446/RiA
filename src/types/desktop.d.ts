@@ -14,7 +14,7 @@ type DesktopSettingsView = {
   taskNotifications: Record<DesktopTaskNoticeEvent, boolean>;
 };
 
-type DesktopTaskNoticeEvent = "task-finished" | "task-failed" | "task-needs-approval" | "task-skipped" | "task-missed";
+type DesktopTaskNoticeEvent = "task-unverified" | "task-finished" | "task-failed" | "task-needs-approval" | "task-skipped" | "task-missed";
 
 type DesktopUpdateState = import("../../electron/updater").UpdateState;
 
