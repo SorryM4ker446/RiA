@@ -7,10 +7,12 @@ import { protectDataOperation } from "@/lib/server/data-operations";
 import { ApiError, createApiErrorResponse, normalizeApiError } from "@/lib/server/api-error";
 import { readJsonBody } from "@/lib/server/request-body";
 import { enforceRateLimit } from "@/lib/server/rate-limit";
-import { cancelRun, listRuns } from "@/lib/agent/runs";
+import { cancelRun, currentProcessStart, listRuns } from "@/lib/agent/runs";
+import { isTurnLive, stopTurn } from "@/lib/chat/live-turns";
 import { getChat } from "@/lib/chat/store";
 import { t } from "@/lib/locale";
-const stopSchema = z.strictObject({ action: z.literal("stop"), reason: z.string().trim().max(200).optional() });
+const runIdSchema = z.string().regex(/^[a-zA-Z0-9_-]{1,128}$/);
+const stopSchema = z.strictObject({ action: z.literal("stop"), runId: runIdSchema, reason: z.string().trim().max(200).optional() });
 
 type Params = { params: Promise<{ id: string }> };
 
@@ -21,7 +23,7 @@ async function GETHandler(req: NextRequest, context: Params) {
     if (!await getChat(id)) throw new ApiError({ code: "NOT_FOUND", message: t("server.conversation.notFound") });
     const runId = req.nextUrl.searchParams.get("runId");
     if (runId !== null) {
-      if (!/^[a-zA-Z0-9_-]{1,128}$/.test(runId)) throw new ApiError({ code: "VALIDATION_ERROR", message: t("server.run.invalidId") });
+      if (!runIdSchema.safeParse(runId).success) throw new ApiError({ code: "VALIDATION_ERROR", message: t("server.run.invalidId") });
       const run = await db.agentRun.findFirst({ where: { id: runId, chatId: id }, select: { id: true, startedAt: true } });
       if (!run) throw new ApiError({ code: "NOT_FOUND", message: t("server.run.recordNotFound") });
       return Response.json({ data: await resolveRunMessage(id, run) }, { headers: { "Cache-Control": "private, no-store" } });
@@ -46,10 +48,17 @@ async function POSTHandler(req: NextRequest, context: Params) {
     const { id } = await context.params;
     const parsed = stopSchema.safeParse(await readJsonBody(req, 4 * 1024));
     if (!parsed.success) throw new ApiError({ code: "VALIDATION_ERROR", message: t("server.run.invalidAction"), details: parsed.error.flatten() });
-    const runs = await listRuns(id, 50);
-    const target = runs.find((run) => run.status === "running" || run.status === "waiting_approval");
+    // A stale panel cannot redirect a stop to a newer chat or scheduled turn.
+    const { runId } = parsed.data;
+    const target = await db.agentRun.findFirst({
+      where: { id: runId, chatId: id, status: { in: ["running", "waiting_approval"] }, finishedAt: null,
+        startedAt: { gte: new Date(currentProcessStart()) } },
+      select: { id: true },
+    });
     if (!target) throw new ApiError({ code: "NOT_FOUND", message: t("api.runs.nothingRunning") });
+    if (isTurnLive(id) && !stopTurn(id, { runId })) throw new ApiError({ code: "CONFLICT", message: t("server.conversation.changed") });
     const updated = await cancelRun(target.id, parsed.data.reason ?? t("api.runs.stoppedByUser"));
+    if (updated.status !== "cancelled") throw new ApiError({ code: "CONFLICT", message: t("server.conversation.changed") });
     return Response.json({ data: { ...updated, steps: [] } }, { headers: { "Cache-Control": "no-store" } });
   } catch (error) {
     console.error("/api/conversations/[id]/runs POST error", normalizeApiError(error).code);

@@ -7,7 +7,8 @@ import { t, tf, localizeMessage } from "@/lib/locale";
 import { useLocale } from "@/lib/locale/client";
 import { Button } from "@/components/ui/button";
 import { useSubagentViews } from "./subagent-card";
-import { subagentOutcome, subagentView, type SubagentOutcome } from "./turn-outcomes";
+import { reportWarning, subagentOutcome, subagentView, type SubagentOutcome } from "./turn-outcomes";
+import { toolStepState } from "@/lib/chat/finish-reason";
 import { TerminalResult, terminalStatusLabels } from "./terminal-result";
 import { DiffText } from "./diff-text";
 import { formatToolState, safeJson } from "./page-utils";
@@ -34,7 +35,8 @@ function TerminalOutputMatch({ output }: { output: unknown }) {
 function SubagentResult({ output }: { output: SubagentOutcome }) {
   const { report, notRun } = output;
   return <div className="flex min-w-0 flex-col gap-2">
-    {output.status === "failed" ? <p className="break-words leading-5 text-destructive">{tf("ui.chat.subagent.failed", { error: output.error ?? "" })}</p> : null}
+    {output.status === "failed" ? <p className="break-words leading-5 text-destructive">{tf("ui.chat.subagent.failed", { error: output.error ?? "" })}</p>
+      : output.error ? <p className="break-words leading-5 text-warning">{reportWarning(output.error) ?? output.error}</p> : null}
     {report ? <div className="flex min-w-0 flex-col gap-1">
       <p className="text-[11px] text-muted-foreground">{t("ui.chat.subagent.report")}</p>
       <p className="whitespace-pre-wrap break-words font-normal leading-5">{report}</p>
@@ -56,7 +58,7 @@ export function ExecutionToolCall({ runId, call, isLatest, waiting, onReviewAppr
   const subagent = toolId === "runSubagent";
   const views = useSubagentViews(subagent);
   const launch = part ?? (step?.toolCallId ? { toolCallId: step.toolCallId, state: step.state, output: step.output } : null);
-  const view = subagent && launch ? subagentView(launch, views, runId) : undefined;
+  const view = subagent && launch ? subagentView(launch, views, step?.runId ?? runId) : undefined;
   const result = subagent ? subagentOutcome(part?.state === "output-available" ? part.output : undefined, view) : undefined;
   const batch = toolId === "editProjectFiles";
   const organize = toolId === "organizeProjectFile" || toolId === "organizeExternalProjectFile";
@@ -83,15 +85,16 @@ export function ExecutionToolCall({ runId, call, isLatest, waiting, onReviewAppr
   // A command that ran but did not succeed says how it ended, so a folded call
   // reads "stopped" rather than "finished" (the call itself did return).
   const terminalStatus = terminal && part?.state === "output-available" && part.output && typeof part.output === "object" && "status" in part.output ? String(part.output.status) : "";
+  const outputState = part?.state === "output-available" ? toolStepState(toolId ?? "", part.output) : undefined;
   const state = result?.status === "running" ? t("runs.step.running")
+    : result?.status === "done" && (result.error || result.notRun.length) ? t("tasks.state.unverified")
     : result?.status === "failed" || result?.status === "interrupted" || result?.status === "stopped" || result?.status === "done" ? t(`chat.subagent.${result.status}`)
     : step?.errorCode === "OUTCOME_UNKNOWN" ? t("runs.step.outcomeUnknown")
     : step?.errorCode === "INTERRUPTED" ? t("runs.step.interruptedBeforeExecution")
     : startedInBackground ? t("ui.chat.terminal-result.startedInBackground")
     : ["stopped", "failed", "timed-out"].includes(terminalStatus) ? terminalStatusLabels()[terminalStatus as "stopped" | "failed" | "timed-out"]
-    : part && !stoppedStep
-    ? (part.state === "output-available" && part.output && typeof part.output === "object" && "skipped" in part.output && part.output.skipped
-      ? t("runs.step.skipped") : formatToolState(part.state).label)
+    : outputState && outputState !== "done" ? t(`runs.step.${outputState}`)
+    : part && !stoppedStep ? formatToolState(part.state).label
     : step?.state === "done" ? formatToolState("output-available").label : step ? t(`runs.step.${step.state}`) : "";
   const toolName = part?.type.replace(/^tool-/, "") ?? step?.toolName ?? step?.kind ?? "";
   // What the Auto rule's review decided, when the call went through one.
