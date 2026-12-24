@@ -50,6 +50,7 @@ type KnowledgeEntry = {
 type KnowledgeView = "all" | "confirmed" | "candidates";
 type EntryPage = { q: string; view: KnowledgeView; cursors: Array<string | null>; nextCursor: string | null };
 const firstEntryPage: EntryPage = { q: "", view: "all", cursors: [null], nextCursor: null };
+const firstPageFor = (q: string, view: KnowledgeView): EntryPage => ({ ...firstEntryPage, q, view });
 
 /** The knowledge page is an overview, or the full view of one kind of content. */
 type PageView = "overview" | "documents" | "entries";
@@ -94,26 +95,27 @@ function KnowledgeWorkspace() {
   const requested = params.get("view");
   const view: PageView = requested === "documents" || requested === "entries" ? requested : "overview";
   const requestedFilter: KnowledgeView = view === "entries" && params.get("filter") === "candidates" ? "candidates" : "all";
-  const go = (next: PageView, query: Record<string, string> = {}) =>
-    router.push(next === "overview" ? "/knowledge" : `/knowledge?${new URLSearchParams({ view: next, ...query })}`);
-
   const [entries, setEntries] = useState<KnowledgeEntry[]>([]);
   const [entryPage, setEntryPage] = useState<EntryPage>(firstEntryPage);
   const [pageNeedsRefresh, setPageNeedsRefresh] = useState(false);
   const [search, setSearch] = useState("");
+  // The committed rows may still belong to a previous search while the user types.
+  const intent = useRef<EntryPage | null>(firstEntryPage);
+  const searchTimer = useRef<number | undefined>(undefined);
   const entryRequest = useRef<AbortController | null>(null);
+  const pendingRequest = useRef<AbortController | null>(null);
   const [createOpen, setCreateOpen] = useState(false);
   const mayDiscard = useConfirmDiscard();
-  const [editingId, setEditingId] = useState<string | null>(null);
+  const [editor, setEditor] = useState<{ id: string; original: string; value: string } | null>(null);
+  const editorField = useRef<HTMLTextAreaElement>(null);
   const [importOpen, setImportOpen] = useState(false);
   // How many entries wait to be confirmed: a short page of them is enough to say "some, or many".
   const [pending, setPending] = useState<{ count: number; more: boolean } | null>(null);
   // The overview's one search: entries as you type, document content on request.
-  const [overviewQuery, setOverviewQuery] = useState("");
   const [documentHits, setDocumentHits] = useState<DocumentSource[] | null>(null);
+  const [documentError, setDocumentError] = useState<string | null>(null);
   const [searchingDocuments, setSearchingDocuments] = useState(false);
   const documentSearch = useRef<AbortController | null>(null);
-  const [editingValue, setEditingValue] = useState("");
   const [key, setKey] = useState("");
   const [value, setValue] = useState("");
   const [isLoading, setIsLoading] = useState(true);
@@ -121,8 +123,36 @@ function KnowledgeWorkspace() {
   const [error, setError] = useState<string | null>(null);
   const awaitingFirstEntryLoad = useAwaitingFirstLoad(isLoading, "entries");
 
-  async function loadEntries(target: EntryPage = pageNeedsRefresh ? { ...entryPage, cursors: [null], nextCursor: null } : entryPage) {
+  async function leaveEditor() {
+    if (isSaving) return false;
+    if (editor && editor.value !== editor.original) {
+      const field = editorField.current;
+      if (!(await mayDiscard(true))) {
+        // Let the alert release its focus trap. The same textarea keeps its selection.
+        requestAnimationFrame(() => {
+          if (field && field === editorField.current && !document.querySelector('[role="alertdialog"][data-state="open"]')) field.focus({ preventScroll: true });
+        });
+        return false;
+      }
+    }
+    setEditor(null);
+    return true;
+  }
+
+  async function go(next: PageView, query: Record<string, string> = {}) {
+    if (await leaveEditor()) router.push(next === "overview" ? "/knowledge" : `/knowledge?${new URLSearchParams({ view: next, ...query })}`);
+  }
+
+  function cancelRead() {
+    window.clearTimeout(searchTimer.current);
+    searchTimer.current = undefined;
     entryRequest.current?.abort();
+    entryRequest.current = null;
+  }
+
+  async function loadEntries(target: EntryPage) {
+    cancelRead();
+    intent.current = target;
     const controller = new AbortController();
     entryRequest.current = controller;
     setIsLoading(true);
@@ -142,45 +172,96 @@ function KnowledgeWorkspace() {
       setEntries(Array.isArray(payload.data) ? payload.data : []);
       setEntryPage({ ...target, nextCursor: payload.pageInfo?.nextCursor ?? null });
       setPageNeedsRefresh(false);
-      if (target.q !== entryPage.q || target.view !== entryPage.view || target.cursors.length !== entryPage.cursors.length) {
-        setEditingId(null);
-      }
     } catch (loadError) {
       if (controller.signal.aborted) return;
       setError(loadError instanceof Error ? loadError.message : t("knowledge.error.load"));
     } finally {
       if (!controller.signal.aborted) {
+        entryRequest.current = null;
         setIsLoading(false);
       }
     }
   }
 
   async function loadPending() {
+    pendingRequest.current?.abort();
+    const controller = new AbortController();
+    pendingRequest.current = controller;
     try {
-      const response = await fetch("/api/knowledge?view=candidates&limit=10", { cache: "no-store" });
+      const response = await fetch("/api/knowledge?view=candidates&limit=10", { cache: "no-store", signal: controller.signal });
       const payload = await response.json();
-      if (response.ok) setPending({ count: Array.isArray(payload.data) ? payload.data.length : 0, more: Boolean(payload.pageInfo?.nextCursor) });
+      if (response.ok && !controller.signal.aborted) setPending({ count: Array.isArray(payload.data) ? payload.data.length : 0, more: Boolean(payload.pageInfo?.nextCursor) });
     } catch {
       // Without the count the overview simply does not mention pending entries.
     }
   }
 
   async function searchDocuments() {
-    const query = overviewQuery.trim();
+    const query = search.trim();
     if (!query) return;
     documentSearch.current?.abort();
     const controller = new AbortController();
     documentSearch.current = controller;
     setSearchingDocuments(true);
-    setError(null);
+    setDocumentError(null);
     try {
       const found = await searchDocumentContent(query, [], controller.signal);
       if (!controller.signal.aborted) setDocumentHits(found.sources);
     } catch (searchError) {
-      if (!controller.signal.aborted) setError(searchError instanceof Error ? searchError.message : t("documents.requestFailed"));
+      if (!controller.signal.aborted) setDocumentError(searchError instanceof Error ? searchError.message : t("documents.requestFailed"));
     } finally {
       if (documentSearch.current === controller) { documentSearch.current = null; setSearchingDocuments(false); }
     }
+  }
+
+  async function editEntry(entry: KnowledgeEntry) {
+    if (!(await leaveEditor())) return;
+    // A menu can be open when a queued search or a focus refresh starts.
+    cancelRead();
+    setIsLoading(false);
+    intent.current = entryPage;
+    if (view === "entries") setSearch(entryPage.q);
+    setEditor({ id: entry.id, original: entry.value, value: entry.value });
+  }
+
+  // Keep a pending filter when typing or submitting again. After a failed
+  // filter change the selector still shows the last applied view.
+  function searchView() {
+    if (entryRequest.current || searchTimer.current !== undefined) return intent.current?.view ?? entryPage.view;
+    return entryPage.view;
+  }
+
+  async function changeSearch(value: string) {
+    if (editor && !(await leaveEditor())) return;
+    const filter = searchView();
+    cancelRead();
+    setSearch(value);
+    setError(null);
+    documentSearch.current?.abort();
+    setDocumentHits(null);
+    setDocumentError(null);
+    const q = value.trim();
+    if (entryPage !== firstEntryPage && q === entryPage.q && filter === entryPage.view && !pageNeedsRefresh) {
+      intent.current = entryPage;
+      setIsLoading(false);
+      return;
+    }
+    const target = firstPageFor(q, filter);
+    intent.current = target;
+    setIsLoading(view === "overview");
+    searchTimer.current = window.setTimeout(() => void loadEntries(target), ENTRY_SEARCH_PAUSE_MS);
+  }
+
+  async function changePage(target: EntryPage) {
+    if (await leaveEditor()) await loadEntries(target);
+  }
+
+  function refreshAfterWrite() {
+    if (!intent.current) return;
+    setPageNeedsRefresh(true);
+    void loadPending();
+    const { q, view } = intent.current;
+    return loadEntries(firstPageFor(q, view));
   }
 
   async function onSubmit(event: FormEvent<HTMLFormElement>) {
@@ -211,9 +292,7 @@ function KnowledgeWorkspace() {
 
       setKey("");
       setValue("");
-      setPageNeedsRefresh(true);
-      await loadEntries({ ...entryPage, cursors: [null], nextCursor: null });
-      void loadPending();
+      await refreshAfterWrite();
       setCreateOpen(false);
     } catch (saveError) {
       setError(saveError instanceof Error ? saveError.message : t("knowledge.error.save"));
@@ -229,11 +308,14 @@ function KnowledgeWorkspace() {
    */
   async function updateEntry(entryId: string, body: { value?: string; confirmed?: boolean }) {
     if (isSaving || isLoading) return;
+    if (body.value === undefined && !(await leaveEditor())) return;
     setIsSaving(true);
     setError(null);
     // Accepting a suggestion shows at once; a refused save puts it back.
     const before = entries.find(entry => entry.id === entryId);
-    if (body.confirmed !== undefined && body.value === undefined) setEntries(current => current.map(entry => (entry.id === entryId ? { ...entry, confirmed: body.confirmed! } : entry)));
+    const optimistic = before && body.confirmed !== undefined && body.value === undefined
+      ? { ...before, confirmed: body.confirmed } : undefined;
+    if (optimistic) setEntries(current => current.map(entry => entry === before ? optimistic : entry));
     try {
       const response = await workspaceFetch(`/api/knowledge/${entryId}`, {
         method: "PATCH",
@@ -245,12 +327,10 @@ function KnowledgeWorkspace() {
         throw new Error(readApiErrorMessage(payload, t("knowledge.error.update")));
       }
       setEntries((current) => current.map((entry) => (entry.id === entryId ? payload.data : entry)));
-      setEditingId(null);
-      setPageNeedsRefresh(true);
-      await loadEntries({ ...entryPage, cursors: [null], nextCursor: null });
-      void loadPending();
+      if (body.value !== undefined) setEditor(null);
+      await refreshAfterWrite();
     } catch (updateError) {
-      if (before) setEntries(current => current.map(entry => (entry.id === entryId ? before : entry)));
+      if (before && optimistic) setEntries(current => current.map(entry => entry === optimistic ? before : entry));
       setError(updateError instanceof Error ? updateError.message : t("knowledge.error.update"));
     } finally {
       setIsSaving(false);
@@ -258,7 +338,7 @@ function KnowledgeWorkspace() {
   }
 
   async function deleteEntry(entryId: string) {
-    if (isSaving || isLoading) return;
+    if (isSaving || isLoading || !(await leaveEditor())) return;
     setIsSaving(true);
     setError(null);
     try {
@@ -268,10 +348,7 @@ function KnowledgeWorkspace() {
         throw new Error(readApiErrorMessage(payload, t("knowledge.error.delete")));
       }
       await animateRemoval(entryId, () => setEntries((current) => current.filter((entry) => entry.id !== entryId)));
-      if (editingId === entryId) setEditingId(null);
-      setPageNeedsRefresh(true);
-      await loadEntries({ ...entryPage, cursors: [null], nextCursor: null });
-      void loadPending();
+      await refreshAfterWrite();
     } catch (deleteError) {
       setError(deleteError instanceof Error ? deleteError.message : t("knowledge.error.delete"));
     } finally {
@@ -283,32 +360,32 @@ function KnowledgeWorkspace() {
   // view from the filter it was opened with. Nothing typed in one view carries into another.
   useEffect(() => {
     setSearch("");
-    setOverviewQuery("");
     setDocumentHits(null);
+    setDocumentError(null);
     if (view === "entries") setImportOpen(false);
     void loadEntries({ ...firstEntryPage, view: requestedFilter });
-    return () => entryRequest.current?.abort();
+    return () => {
+      cancelRead();
+      intent.current = null;
+      documentSearch.current?.abort();
+    };
     // eslint-disable-next-line react-hooks/exhaustive-deps -- reload when the view or its filter changes
   }, [view, requestedFilter]);
 
   useEffect(() => {
     void loadPending();
-    return () => documentSearch.current?.abort();
+    return () => pendingRequest.current?.abort();
   }, []);
 
-  // Typing filters entries once it pauses: in the overview's search, and in the entries view's own.
-  const typed = (view === "overview" ? overviewQuery : view === "entries" ? search : "").trim();
-  useEffect(() => {
-    if (view === "documents" || typed === entryPage.q) return;
-    const timer = window.setTimeout(() => void loadEntries({ ...entryPage, q: typed, cursors: [null], nextCursor: null }), ENTRY_SEARCH_PAUSE_MS);
-    return () => window.clearTimeout(timer);
-    // eslint-disable-next-line react-hooks/exhaustive-deps -- follows the typed text only
-  }, [typed, view]);
+  useRefreshOnReturn(() => {
+    if (isSaving || createOpen || editor || !intent.current || entryRequest.current || searchTimer.current !== undefined) return;
+    return Promise.all([loadEntries(intent.current), loadPending()]);
+  });
 
-  // Read again when the window comes back into view, instead of a refresh button.
-  useRefreshOnReturn(() => { void loadEntries(); void loadPending(); });
-
-  const searching = view === "overview" && overviewQuery.trim().length > 0;
+  const searching = view === "overview" && search.trim().length > 0;
+  // The overview combines two searches. Never show actions on rows from
+  // another query alongside the current document results.
+  const matchesSearch = entryPage.q === search.trim();
   const trail = <nav className="page-trail" aria-label={t("knowledge.path")}>
     <span className="page-trail-step"><button type="button" onClick={() => go("overview")}>{t("knowledge.title")}</button></span>
   </nav>;
@@ -321,7 +398,7 @@ function KnowledgeWorkspace() {
     setKey(""); setValue(""); setError(null); setCreateOpen(false);
   }
   const entryCreator = (trigger: ReactNode) => (
-    <Dialog open={createOpen} onOpenChange={open => { if (!open) void closeCreator(); else if (!isSaving) { setCreateOpen(true); setError(null); } }}>
+    <Dialog open={createOpen} onOpenChange={async open => { if (!open) void closeCreator(); else if (await leaveEditor()) { setCreateOpen(true); setError(null); } }}>
       <DialogTrigger asChild>{trigger}</DialogTrigger>
       <DialogContent closeLabel={t("ui.knowledge.closeNewKnowledgeEntry")}>
         <DialogHeader title={t("knowledge.createTitle")} description={t("knowledge.createDescription")} />
@@ -369,19 +446,19 @@ function KnowledgeWorkspace() {
                   <DropdownMenu modal={false}>
                     <DropdownMenuTrigger asChild><Button size="icon-sm" variant="ghost" aria-label={tf("ui.assistants.moreActionsFor", { v0: actionLabel })} disabled={isSaving || isLoading}><MoreHorizontal aria-hidden="true" /></Button></DropdownMenuTrigger>
                     <DropdownMenuContent align="end">
-                      {editingId !== entry.id ? <DropdownMenuItem aria-label={`${t("knowledge.edit")} ${actionLabel}`} onSelect={() => { setEditingId(entry.id); setEditingValue(entry.value); }}><PencilLine aria-hidden="true" />{t("knowledge.edit")}</DropdownMenuItem> : null}
-                      {editingId !== entry.id ? <DropdownMenuSeparator /> : null}
+                      {editor?.id !== entry.id ? <DropdownMenuItem aria-label={`${t("knowledge.edit")} ${actionLabel}`} onSelect={() => void editEntry(entry)}><PencilLine aria-hidden="true" />{t("knowledge.edit")}</DropdownMenuItem> : null}
+                      {editor?.id !== entry.id ? <DropdownMenuSeparator /> : null}
                       <DropdownMenuItem variant="destructive" aria-label={`${t("knowledge.deleteLabel")} ${actionLabel}`} onSelect={() => void deleteEntry(entry.id)}><Trash2 aria-hidden="true" />{t("documents.delete")}</DropdownMenuItem>
                     </DropdownMenuContent>
                   </DropdownMenu>
                 </div>
               </div>
-              {editingId === entry.id ? (
+              {editor?.id === entry.id ? (
                 <div className="surface-enter flex flex-col gap-2">
-                  <Textarea aria-label={t("knowledge.editValueLabel")} onChange={(event) => setEditingValue(event.target.value)} rows={3} value={editingValue} />
+                  <Textarea ref={editorField} disabled={isSaving} aria-label={t("knowledge.editValueLabel")} onChange={event => setEditor({ ...editor, value: event.target.value })} rows={3} value={editor.value} />
                   <div className="flex gap-2">
-                    <Button disabled={isSaving || isLoading} onClick={() => void updateEntry(entry.id, { value: editingValue })} size="sm" type="button">{t("knowledge.saveEdit")}</Button>
-                    <Button disabled={isSaving} onClick={() => setEditingId(null)} size="sm" type="button" variant="ghost">{t("knowledge.cancelEdit")}</Button>
+                    <Button disabled={isSaving || isLoading} onClick={() => void updateEntry(entry.id, { value: editor.value })} size="sm" type="button">{t("knowledge.saveEdit")}</Button>
+                    <Button disabled={isSaving} onClick={() => void leaveEditor()} size="sm" type="button" variant="ghost">{t("knowledge.cancelEdit")}</Button>
                   </div>
                 </div>
               ) : <KnowledgeEntryContent entryKey={entry.key} value={entry.value} toolMemory={toolMemory} />}
@@ -405,28 +482,31 @@ function KnowledgeWorkspace() {
       <Reveal className="-mt-6">{error && !createOpen ? (
         <Alert variant="destructive" className="mt-6">
           <AlertTitle>{t("knowledge.error.title")}</AlertTitle>
-          <AlertDescription><span>{localizeMessage(error)}</span><Button size="sm" variant="ghost" className="ml-2 h-auto px-2 py-0.5 align-baseline" onClick={() => void loadEntries()}>{t("ui.chat.chat-toolbar.retry")}</Button></AlertDescription>
+          <AlertDescription><span>{localizeMessage(error)}</span>{!editor ? <Button size="sm" variant="ghost" className="ml-2 h-auto px-2 py-0.5 align-baseline" onClick={() => void loadEntries(intent.current ?? entryPage)}>{t("ui.chat.chat-toolbar.retry")}</Button> : null}</AlertDescription>
         </Alert>
       ) : null}</Reveal>
 
       {view === "overview" ? (
         <form role="search" className="page-toolbar" onSubmit={event => { event.preventDefault(); void searchDocuments(); }}>
-          <ToolbarSearch id="knowledge-search" aria-label={t("knowledge.overviewSearch.label")} placeholder={t("knowledge.overviewSearch.placeholder")} maxLength={120} value={overviewQuery}
-            onChange={event => { setOverviewQuery(event.target.value); setDocumentHits(null); documentSearch.current?.abort(); }}
-            onKeyDown={event => { if (event.key === "Escape" && overviewQuery) { event.preventDefault(); setOverviewQuery(""); setDocumentHits(null); } }} />
+          <ToolbarSearch id="knowledge-search" aria-label={t("knowledge.overviewSearch.label")} placeholder={t("knowledge.overviewSearch.placeholder")} maxLength={120} value={search}
+            disabled={isSaving && !!editor} onChange={event => void changeSearch(event.target.value)}
+            onKeyDown={event => { if (event.key === "Escape" && search) { event.preventDefault(); void changeSearch(""); } }} />
         </form>
       ) : null}
 
       {searching ? (
         <section aria-label={t("knowledge.overviewSearch.label")} aria-busy={isLoading || searchingDocuments} className="knowledge-search-results">
-          <p className="knowledge-search-group">{tf("knowledge.overviewSearch.entries", { count: `${entries.length}${entryPage.nextCursor ? "+" : ""}` })}</p>
-          {entries.length || isLoading ? entryRows(entries, overviewQuery.trim()) : <p className="text-sm text-muted-foreground">{t("knowledge.overviewSearch.noEntries")}</p>}
+          {matchesSearch ? <>
+            <p className="knowledge-search-group">{tf("knowledge.overviewSearch.entries", { count: `${entries.length}${entryPage.nextCursor ? "+" : ""}` })}</p>
+            {entries.length || isLoading ? entryRows(entries, entryPage.q) : <p className="text-sm text-muted-foreground">{t("knowledge.overviewSearch.noEntries")}</p>}
+          </> : isLoading ? <Spinner /> : null}
           <p className="knowledge-search-group">{t("knowledge.overviewSearch.documents")}</p>
           <button type="button" className="knowledge-search-action" disabled={searchingDocuments} onClick={() => void searchDocuments()}>
             {searchingDocuments ? <Spinner /> : <Search aria-hidden="true" />}
-            <span>{searchingDocuments ? t("knowledge.overviewSearch.searching") : tf("knowledge.overviewSearch.searchDocuments", { query: overviewQuery.trim() })}</span>
+            <span>{searchingDocuments ? t("knowledge.overviewSearch.searching") : tf("knowledge.overviewSearch.searchDocuments", { query: search.trim() })}</span>
             <kbd>{t("knowledge.overviewSearch.enter")}</kbd>
           </button>
+          {documentError ? <Alert variant="destructive"><AlertDescription>{localizeMessage(documentError)}</AlertDescription></Alert> : null}
           {documentHits?.length === 0 ? <p role="status" className="text-sm leading-6 text-muted-foreground">{t("documents.noMatches")}</p> : null}
           <DocumentSources sources={documentHits ?? []} />
         </section>
@@ -445,7 +525,7 @@ function KnowledgeWorkspace() {
               {entryCreator(<Button size="sm" variant="ghost"><Plus data-icon="inline-start" />{t("knowledge.create")}</Button>)}
             </div>
           </header>
-          {entryRows(searching ? [] : entries.slice(0, OVERVIEW_ENTRIES))}
+          {!searching && matchesSearch ? entryRows(entries.slice(0, OVERVIEW_ENTRIES)) : null}
         </section>
       ) : null}
 
@@ -453,14 +533,14 @@ function KnowledgeWorkspace() {
         <section aria-label={t("knowledge.entriesTitle")} aria-busy={isLoading} className="flex min-w-0 flex-col gap-4">
           <form className="flex flex-wrap gap-2" onSubmit={(event) => {
             event.preventDefault();
-            if (!isSaving) void loadEntries({ ...entryPage, q: search.trim(), cursors: [null], nextCursor: null });
+            if (!isSaving) void changePage(firstPageFor(search.trim(), searchView()));
           }}>
             <FieldGroup className="flex flex-row flex-wrap items-center gap-2">
               <Field className="min-w-0 flex-1 basis-40"><FieldLabel className="sr-only" htmlFor="knowledge-entry-search">{t("knowledge.searchLabel")}</FieldLabel><ToolbarSearch id="knowledge-entry-search" aria-label={t("knowledge.searchLabel")} maxLength={120}
-                placeholder={t("knowledge.searchPlaceholder")} value={search} onChange={(event) => setSearch(event.target.value)} /></Field>
+                placeholder={t("knowledge.searchPlaceholder")} value={search} disabled={isSaving && !!editor} onChange={event => void changeSearch(event.target.value)} /></Field>
               <Field className="w-auto"><FieldLabel className="sr-only" htmlFor="knowledge-entry-status">{t("knowledge.viewLabel")}</FieldLabel><SelectField id="knowledge-entry-status" aria-label={t("knowledge.viewLabel")}
                 disabled={isLoading || isSaving} value={entryPage.view} onValueChange={(value) => {
-                  void loadEntries({ ...entryPage, view: value as KnowledgeView, cursors: [null], nextCursor: null });
+                  void changePage(firstPageFor(search.trim(), value as KnowledgeView));
                 }}>
                 <SelectOption value="all">{t("knowledge.view.all")}</SelectOption>
                 <SelectOption value="confirmed">{t("knowledge.view.confirmed")}</SelectOption>
@@ -478,12 +558,12 @@ function KnowledgeWorkspace() {
           ) : null}
           {entryRows(entries, entryPage.q)}
           <nav aria-label={t("knowledge.paginationLabel")} className="flex flex-wrap items-center justify-between gap-2 py-2">
-            <Button size="sm" disabled={isLoading || isSaving || pageNeedsRefresh || entryPage.cursors.length === 1} variant="ghost" onClick={() => {
-              void loadEntries({ ...entryPage, cursors: entryPage.cursors.slice(0, -1), nextCursor: null });
+            <Button size="sm" disabled={isLoading || isSaving || pageNeedsRefresh || !matchesSearch || entryPage.cursors.length === 1} variant="ghost" onClick={() => {
+              void changePage({ ...entryPage, cursors: entryPage.cursors.slice(0, -1), nextCursor: null });
             }}>{t("knowledge.previousPage")}</Button>
             <span className="text-sm text-muted-foreground" aria-live="polite">{t("knowledge.pagePrefix")} {entryPage.cursors.length} {t("knowledge.pageSuffix")}</span>
-            <Button size="sm" disabled={isLoading || isSaving || pageNeedsRefresh || !entryPage.nextCursor} variant="ghost" onClick={() => {
-              void loadEntries({ ...entryPage, cursors: [...entryPage.cursors, entryPage.nextCursor], nextCursor: null });
+            <Button size="sm" disabled={isLoading || isSaving || pageNeedsRefresh || !matchesSearch || !entryPage.nextCursor} variant="ghost" onClick={() => {
+              void changePage({ ...entryPage, cursors: [...entryPage.cursors, entryPage.nextCursor], nextCursor: null });
             }}>{t("knowledge.nextPage")}</Button>
           </nav>
         </section>
