@@ -20,7 +20,9 @@ export function executionEntries(runs: RunView[], messages: UIMessage[]) {
   const entries: Entry[] = [];
   const grouped = new Map<string, Entry>();
   const attached = new Set<string>();
-  for (const run of [...runs].sort((a, b) => (b.startedAt ?? "").localeCompare(a.startedAt ?? ""))) {
+  for (const stage of [...runs].sort((a, b) => (b.startedAt ?? "").localeCompare(a.startedAt ?? ""))) {
+    // Approval continuations share an answer, but each model run owns its call IDs.
+    const run = { ...stage, steps: stage.steps.map(step => ({ ...step, runId: stage.id })) };
     const message = byRun.get(run.id) ?? (run.messageId ? byMessage.get(run.messageId) : undefined);
     const metadata = message?.metadata as { runIds?: string[] } | undefined;
     const requestKey = metadata?.runIds?.[0] ?? run.id;

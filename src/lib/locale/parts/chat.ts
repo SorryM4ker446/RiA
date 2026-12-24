@@ -10,6 +10,12 @@
  * translator can move the surrounding words without losing the pairing.
  */
 export const chatMessages = {
+  "chat.delivery.blocked": "有操作未获批准，相关结果仍待核实。",
+  "chat.delivery.unverified": "部分操作或交付结果仍待核实。",
+  "chat.delivery.incomplete": "回复已中断，内容可能不完整。",
+  "chat.delivery.truncated": "已达到输出上限，报告不完整。",
+  "chat.delivery.filtered": "模型服务过滤了内容，报告不完整。",
+  "chat.delivery.empty": "模型未返回正文。",
   "chat.messages.interruptedTools": "回复已中断，请在执行记录中核对未完成的操作。",
   "chat.messages.artifacts": "图片和下载（{count}）",
   // --- shared across the chat surface -------------------------------------

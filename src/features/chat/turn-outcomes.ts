@@ -1,6 +1,20 @@
 import { askUserInput, readAnswer, type AskUserOutput } from "@/tools/definitions/ask-user";
 import type { ToolPart } from "./page-utils";
 import type { SubagentView } from "./subagent-card";
+import { t } from "@/lib/locale";
+
+export function reportWarning(reason?: string) {
+  switch (reason) {
+    case "output-limit": return t("chat.delivery.truncated");
+    case "content-filter": return t("chat.delivery.filtered");
+    case "empty-report": return t("chat.delivery.empty");
+    case "operation-denied": return t("chat.delivery.blocked");
+    case "awaiting-verification": return t("chat.delivery.unverified");
+    case "persistence-error": return t("lib.chat.saveFailed");
+    case "provider-error":
+    case "unfinished-tools": return t("chat.delivery.incomplete");
+  }
+}
 
 type Call = { toolCallId: string; state: string; output?: unknown };
 export type SubagentOutcome = Pick<SubagentView, "status" | "report" | "error" | "notRun">;

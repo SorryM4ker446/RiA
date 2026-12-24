@@ -209,6 +209,11 @@ export function mapStoredMessagesToUI(messages: StoredMessage[]): {
       }
 
       for (const tool of parsedAssistantToolMessage.tools) {
+        if (tool.dynamic) {
+          parts.push({ type: "dynamic-tool", toolName: tool.toolName, toolCallId: tool.toolCallId,
+            state: "output-error", input: undefined, errorText: t("chatState.toolRunFailed") });
+          continue;
+        }
         parts.push({
           type: `tool-${tool.toolName}` as `tool-${string}`,
           ...(tool.title ? { title: tool.title } : {}),
@@ -224,8 +229,9 @@ export function mapStoredMessagesToUI(messages: StoredMessage[]): {
       return {
         id: uiMessageId,
         role: message.role,
-          ...(parsedAssistantToolMessage.thinking || parsedAssistantToolMessage.steps || parsedAssistantToolMessage.skippedTool || parsedAssistantToolMessage.usageId || parsedAssistantToolMessage.runId || parsedAssistantToolMessage.runIds?.length || parsedAssistantToolMessage.modelLabel || parsedAssistantToolMessage.contextBudget || parsedAssistantToolMessage.documentSources?.length || parsedAssistantToolMessage.unavailableTools?.length || parsedAssistantToolMessage.documentDiagnostics
+          ...(parsedAssistantToolMessage.completion || parsedAssistantToolMessage.thinking || parsedAssistantToolMessage.steps || parsedAssistantToolMessage.skippedTool || parsedAssistantToolMessage.usageId || parsedAssistantToolMessage.runId || parsedAssistantToolMessage.runIds?.length || parsedAssistantToolMessage.modelLabel || parsedAssistantToolMessage.contextBudget || parsedAssistantToolMessage.documentSources?.length || parsedAssistantToolMessage.unavailableTools?.length || parsedAssistantToolMessage.documentDiagnostics
           ? { metadata: {
+              ...(parsedAssistantToolMessage.completion ? { completion: parsedAssistantToolMessage.completion } : {}),
               ...(parsedAssistantToolMessage.runId ? { runId: parsedAssistantToolMessage.runId } : {}),
               ...(parsedAssistantToolMessage.usageId ? { usageId: parsedAssistantToolMessage.usageId } : {}),
               ...(parsedAssistantToolMessage.runIds?.length ? { runIds: parsedAssistantToolMessage.runIds } : {}),

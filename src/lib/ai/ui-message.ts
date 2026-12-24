@@ -35,6 +35,7 @@ export type PersistedUserMessagePayload = {
 export const resumeRunIdSchema = z.string().regex(/^[a-zA-Z0-9_-]{1,128}$/);
 
 export type PersistedAssistantToolItem = {
+  dynamic?: true;
   title?: string;
   toolName: string;
   toolCallId: string;
@@ -45,7 +46,20 @@ export type PersistedAssistantToolItem = {
   approval?: { id: string; approved?: boolean; reason?: string };
 };
 
+/** An unrecognized call is failure evidence only. Its arguments, diagnostic
+ * and any apparent approval must never be replayed as a registered tool. */
+export function dynamicToolFailure({ toolName, toolCallId }: Pick<PersistedAssistantToolItem, "toolName" | "toolCallId">): PersistedAssistantToolItem {
+  return { dynamic: true, toolName, toolCallId, state: "output-error" };
+}
+
+const completionSchema = z.object({
+  delivery: z.enum(["reported", "unverified", "blocked", "incomplete", "waiting_approval", "stopped"]),
+  reason: z.string().max(80).optional(),
+  offeredTools: z.array(z.string().max(128)).max(1024).optional(),
+});
+
 export type PersistedAssistantToolMessagePayload = {
+  completion?: z.infer<typeof completionSchema>;
   type: "assistant-tool-message";
   text: string;
   tools: PersistedAssistantToolItem[];
@@ -258,10 +272,12 @@ export function decodePersistedAssistantToolMessage(
           tool.toolName.length > 0 &&
           typeof tool.toolCallId === "string" &&
           tool.toolCallId.length > 0 &&
+          (tool.dynamic === undefined || (tool.dynamic === true && tool.state === "output-error")) &&
           typeof tool.state === "string" &&
           tool.state.length > 0,
       )
       .map((tool) => {
+        if (tool.dynamic) return dynamicToolFailure(tool);
         const toolName = currentToolId(tool.toolName);
         const output = isTerminalOutputTool(toolName) ? stripLegacyTerminalFields(tool.output) : tool.output;
         return {
@@ -282,12 +298,14 @@ export function decodePersistedAssistantToolMessage(
         };
       });
 
+    const completion = completionSchema.safeParse(parsed.completion);
     const answeredBy = modelRefSchema.safeParse(parsed.answeredBy);
     const report = contextReportSchema.safeParse(parsed.contextBudget);
     if (report.success && answeredBy.success) report.data.modelLabel ??= `${answeredBy.data.providerId}/${answeredBy.data.modelId}`;
     return {
       type: "assistant-tool-message",
       text: parsed.text,
+      ...(completion.success ? { completion: completion.data } : {}),
       ...(parsed.scheduled === true ? { scheduled: true } : {}),
       ...(typeof parsed.usageId === "string" && /^[a-zA-Z0-9_-]{1,128}$/.test(parsed.usageId) ? { usageId: parsed.usageId } : {}),
       ...(typeof parsed.runId === "string" && /^[a-zA-Z0-9_-]{1,128}$/.test(parsed.runId) ? { runId: parsed.runId } : {}),

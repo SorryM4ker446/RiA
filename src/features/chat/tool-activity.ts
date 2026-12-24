@@ -1,3 +1,4 @@
+import { failedOperation, reportedOutcome } from "@/lib/chat/tool-outcome";
 import { getToolName, isToolUIPart, type UIMessage } from "ai";
 import { formatList, t, tf, type Locale } from "@/lib/locale";
 
@@ -13,52 +14,8 @@ const batch = new Set(["editProjectFiles", "organizeProjectFile", "organizeExter
 const fileTools = new Set(["readProjectFile", "readExternalProjectFile", "editProjectFile", "editExternalProjectFile",
   "readProjectDiff", "navigateProjectCode", ...batch]);
 const terminal = new Set(["runTerminalCommand", "checkTerminalCommand", "stopTerminalCommand"]);
-const failures = new Set(["failed", "conflict", "partial", "incomplete", "cancelled", "stopped", "timed-out", "error", "unavailable"]);
 const record = (value: unknown): Record<string, unknown> =>
   value && typeof value === "object" && !Array.isArray(value) ? value as Record<string, unknown> : {};
-
-// These receipts describe the outcome of the operation, not just the SDK's
-// receipt of an output. Interpret completeness where the tool defines it.
-// A cursor on an ordinary paged read, or arbitrary fields inside an extension's
-// result, do not establish that the requested operation was incomplete.
-function reportedOutcome(tool: string, output: Record<string, unknown>): "activity.failed" | "activity.partial" | "activity.scheduled" | undefined {
-  const { status } = output;
-  switch (tool) {
-    case "readProjectDiff":
-      if (status === "git-unavailable" || status === "not-a-repository" || status === "outside-workspace"
-        || status === "git-read-incomplete" || status === "run-unavailable") return "activity.failed";
-      if (status === "ok" && output.complete === false) return "activity.partial";
-      break;
-    case "listProjectDirectory":
-    case "searchProjectFiles":
-    case "findExternalProjectFiles":
-      if (status === "truncated" || status === "incomplete") return "activity.partial";
-      if (status === "unavailable") return "activity.failed";
-      break;
-    case "navigateProjectCode":
-      if (output.partial === true || output.truncated === true) return "activity.partial";
-      break;
-    case "readProjectFile":
-    case "readExternalProjectFile":
-      if (status === "out-of-range") return "activity.failed";
-      if ((output.kind === "local-file-table" && output.complete === false)
-        || (Array.isArray(output.lines) && output.lines.some(line => record(line).truncated === true))) return "activity.partial";
-      break;
-    case "readTerminalLog":
-      if (output.complete === false) return "activity.partial";
-      break;
-    case "readWorkspaceActivity":
-      if (record(output.facts).complete === false) return "activity.partial";
-      break;
-    case "extractMemory":
-      if (status === "scheduled") return "activity.scheduled";
-      break;
-  }
-  // The extension transport wraps its response and explicitly marks bounded
-  // output. Its nested result can contain domain-specific statuses and flags.
-  if (typeof output.extension === "string" && typeof output.tool === "string" && Object.hasOwn(output, "result")
-    && output.truncated === true) return "activity.partial";
-}
 
 function filename(value: unknown) {
   if (typeof value !== "string") return "";
@@ -166,9 +123,9 @@ export function toolActivity(parts: UIMessage["parts"], toolName: (id: string) =
 
     const background = status === "running";
     const terminalStopped = (tool === "stopTerminalCommand" || tool === "checkTerminalCommand") && status === "stopped";
-    const reported = reportedOutcome(tool, output);
-    let failed = part.state === "output-error" || output.success === false || output.ok === false
-      || reported === "activity.failed" || (!reported && !terminalStopped && typeof status === "string" && failures.has(status));
+    const receipt = reportedOutcome(tool, output);
+    const reported = receipt ? `activity.${receipt}` as const : undefined;
+    let failed = part.state === "output-error" || failedOperation(tool, output, receipt);
     let count = 0, mkdir = false, first = "", last = "";
     if (batch.has(tool) && !skipped) {
       const items = Array.isArray(output.items) ? output.items : [];
