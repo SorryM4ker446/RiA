@@ -107,7 +107,6 @@ type ChatAnswer = { unverifiedReports?: boolean; unattendedReport?: boolean; usa
   partialHistory?: PartialHistory;
   /** The messages this request sent, and whether they and the summary leave nothing out. */
   foldHistory?: { messages: UIMessage[]; complete: () => boolean; revision: number; selection: ContextReport["history"] };
-  onModelFold?: () => void;
   /** Whose calls these are: a turn the user is waiting on, or a task that started on its own and is held to the background limits. */
   callSource?: CallSource };
 const LOOKUP_HINT = "Original messages, pictures and tool results stay saved. For an exact quotation or diagnostic line, verify it against the original saved record using readConversationHistory. Copy the source text and punctuation verbatim, keeping exit codes and other metadata outside the quotation unless they were in the line itself. When asked for the current state of an earlier approval, check the saved tool record for its decision. Also consult the original when an earlier constraint is unclear. Use a recorded messageId or toolCallId when available, or search a short literal phrase, identifier or command. For saved picture pixels, use imageIds.";
@@ -121,11 +120,33 @@ const streamError = (error: unknown) => JSON.stringify(apiErrorPayload(normalize
 export async function streamChatResponse(params: Omit<ChatAnswer, "modelMessages"> & ({ modelMessages: ModelMessage[]; settleContext?: undefined } | { modelMessages?: undefined; settleContext: () => Promise<Pick<ChatAnswer, "modelMessages" | "partialHistory">> })): Promise<TurnExecution> {
   let settled: TurnResult | undefined;
   const onSettled = (result: TurnResult) => { settled = result; };
+  // A fold may be what opens the response, or happen between tool steps
+  // or on a provider retry. All use the same transient channel for this turn.
+  let announce: (() => void) | undefined;
+  let connect!: (writer: UIMessageStreamWriter) => void;
+  const connected = new Promise<UIMessageStreamWriter>(resolve => { connect = resolve; });
+  async function organize<T>(work: () => Promise<T>) {
+    announce?.();
+    const writer = await connected;
+    const { signal } = params;
+    signal.throwIfAborted();
+    // End the wait on stop even if the provider is still returning a result.
+    // An end signal alone says nothing about the success of the summary.
+    const end = () => writer.write({ type: "data-context-status", data: { organizing: false }, transient: true });
+    writer.write({ type: "data-context-status", data: { organizing: true }, transient: true });
+    signal.addEventListener("abort", end, { once: true });
+    try { return await work(); }
+    finally {
+      signal.removeEventListener("abort", end);
+      if (!signal.aborted) end();
+    }
+  }
   const respond = (execute: (writer: UIMessageStreamWriter) => Promise<void>) => {
     let resolve!: (result: TurnResult) => void;
     const result = new Promise<TurnResult>(done => { resolve = done; });
     const stream = createUIMessageStream({
       async execute({ writer }) {
+        connect(writer);
         try {
           await execute(writer);
           if (!settled) throw new Error("Missing turn result");
@@ -185,29 +206,23 @@ export async function streamChatResponse(params: Omit<ChatAnswer, "modelMessages
   if (!params.settleContext) {
     // A request that must fold before it can start stops holding the response back,
     // so the reader is told why the answer is taking a while.
-    let announce!: () => void;
     const folding = new Promise<"folding">(resolve => { announce = () => resolve("folding"); });
-    const opening = openChatAnswer({ ...params, onSettled, modelMessages: params.modelMessages, onModelFold: () => announce() });
+    const opening = openChatAnswer({ ...params, onSettled, modelMessages: params.modelMessages, organize });
     const first = await Promise.race([opening, folding]);
+    announce = undefined;
     if (first !== "folding") return respond(writer => relay(first, writer));
     return respond(async writer => {
       const release = retainDataOperation();
-      try {
-        writer.write({ type: "data-context-status", data: { organizing: true }, transient: true });
-        const stream = await opening;
-        writer.write({ type: "data-context-status", data: { organizing: false }, transient: true });
-        await relay(stream, writer);
-      } finally { release(); }
+      try { await relay(await opening, writer); }
+      finally { release(); }
     });
   }
   const { settleContext } = params;
   return respond(async writer => {
     const release = retainDataOperation();
     try {
-      writer.write({ type: "data-context-status", data: { organizing: true }, transient: true });
-      const context = await settleContext();
-      writer.write({ type: "data-context-status", data: { organizing: false }, transient: true });
-      await relay(await openChatAnswer({ ...params, ...context, onSettled }), writer);
+      const context = await organize(settleContext);
+      await relay(await openChatAnswer({ ...params, ...context, onSettled, organize }), writer);
     } finally { release(); }
   });
 }
@@ -239,7 +254,7 @@ function endsWhenStopped(signal: AbortSignal) {
   };
 }
 
-async function openChatAnswer(params: ChatAnswer & { onSettled: (result: TurnResult) => void }) {
+async function openChatAnswer(params: ChatAnswer & { onSettled: (result: TurnResult) => void; organize: (work: () => Promise<string>) => Promise<string> }) {
   const { input, conversation, systemPrompt, toolsEnabled, signal } = params;
   const turn = currentTurn();
   let fittedInstructions = 0;
@@ -342,7 +357,7 @@ async function openChatAnswer(params: ChatAnswer & { onSettled: (result: TurnRes
   let keptSummary = stored?.summary ?? null, summaryModel = "", foldState = stored?.state ?? EMPTY_SUMMARY_STATE;
   let foldWrites: Promise<unknown> = Promise.resolve();
   let restoredSeen: SummaryState["files"] = [];
-  const stepContext = createStepContext({ budget, system: systemPrompt + projectPrompt, signal, calibration, onModelFold: params.onModelFold, projectInstructionsFile: projectFile,
+  const stepContext = createStepContext({ budget, system: systemPrompt + projectPrompt, signal, calibration, projectInstructionsFile: projectFile,
     sizes: { skills: params.skillsPrompt, projectInstructions: projectPrompt },
     handoff: stored ? { state: stored.summary, calls: stored.state.calls, restored: toolsEnabled ? stored.state.restored : undefined } : null,
     partialHistory: params.partialHistory,
@@ -356,7 +371,7 @@ async function openChatAnswer(params: ChatAnswer & { onSettled: (result: TurnRes
       });
       return [recordedFacts(foldState, outcomes, currentProcessStart()), tools?.readConversationHistory ? LOOKUP_HINT : ""].filter(Boolean).join("\n");
     },
-    summarize: async (records, previous, sent) => {
+    summarize: (records, previous, sent) => params.organize(async () => {
       // Replayed updates already travel in history. Only revisions accepted
       // by an earlier model step can explain the evidence being folded now.
       const latest = getLatestUserMessage(messages);
@@ -370,7 +385,7 @@ async function openChatAnswer(params: ChatAnswer & { onSettled: (result: TurnRes
         } } : {}) });
       summaryModel = `${used.providerId}:${used.modelId}`;
       return state;
-    },
+    }),
     ...(toolsEnabled ? {
       restoreWorkspace: async () => tools?.readProjectFile ? (await conversationWorkspace(chat.id))?.id ?? null : null,
       restoreAfterFold: async (inUse: Set<string>, workspaceId: string | null, inputTokens: number) => {

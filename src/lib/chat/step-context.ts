@@ -158,8 +158,6 @@ export function createStepContext(params: {
   onRestored?: (restored: RestoredContextSnapshot) => void;
   /** A returned write must settle before reading the newly covered user statements. */
   onFold?: (fold: { state: string; calls: string[]; coveredTurns: number; evidence: ModelMessage[]; degraded: boolean }) => void | Promise<unknown>;
-  /** Told just before a fold calls the model, which takes a while. */
-  onModelFold?: () => void;
   /** What to put back under a new summary: files and skills out of view, given the files still in view. */
   restoreAfterFold?: (inUse: Set<string>, workspaceId: string | null, inputTokens: number) => Promise<string>;
   /** The active grant the current request can restore files from. */
@@ -594,7 +592,6 @@ export function createStepContext(params: {
         const records = modelHistoryRecords(delta, summaryRecordCharacters(budget.inputTokens));
         let nextState: string;
         let degraded = false;
-        params.onModelFold?.();
         const shortened = (list: ModelMessage[]) => list.flatMap((message): ModelMessage[] => {
           if (typeof message.content === "string") return [];
           const content = message.content.filter(part => (part.type === "tool-call" || part.type === "tool-result") && excerpts.has(part.toolCallId));

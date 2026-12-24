@@ -172,6 +172,40 @@ test("stopping while context is being organized closes the run and the summary s
   assert.match((await db.chat.findUniqueOrThrow({ where: { id: chat.id } })).summary!, /Lisbon/);
 });
 
+test("stopping a waiting turn ends its organizing signal while summary maintenance continues silently", async t => {
+  await capacity(32_000);
+  const { chat, history } = await longChat();
+  const summary = gatedSummary(t), prompts = answers(t);
+  const response = await post({ chatId: chat.id, messages: [...history, latest()] });
+  try {
+    await summary.reached;
+    assert.equal(stopTurn(chat.id), true);
+    const wire = await response.text();
+    assert.deepEqual(wire.match(/"organizing":(true|false)/g), ['"organizing":true', '"organizing":false']);
+    assert.equal(prompts.length, 0);
+  } finally { summary.release(); }
+  await compactionsSettled();
+});
+
+test("stopping a provider recovery closes its organizing signal before a late model result", async t => {
+  const summary = gatedSummary(t);
+  let calls = 0;
+  t.mock.method(languageModel, "doStream", async () => {
+    calls++;
+    throw Object.assign(new Error("maximum context length exceeded"), { statusCode: 400 });
+  });
+  const response = await post({ messages: ["First", "One", "Second", "Two", "Third"].map((text, index) => ({
+    id: `retry-${index}`, role: index % 2 ? "assistant" : "user", parts: [{ type: "text", text }],
+  })) });
+  try {
+    await summary.reached;
+    assert.equal(stopTurn(response.headers.get("x-chat-id")!), true);
+    const wire = await response.text();
+    assert.deepEqual(wire.match(/"organizing":(true|false)/g), ['"organizing":true', '"organizing":false']);
+    assert.equal(calls, 1);
+  } finally { summary.release(); }
+});
+
 const unseenConstraint = "Keep the settlement batch at exactly 37 lines.";
 
 async function summaryWithGap(contextLength = 32_000) {

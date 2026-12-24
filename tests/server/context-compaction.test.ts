@@ -56,6 +56,14 @@ async function capacity(contextLength: number, maxOutputTokens = 2048) {
 }
 function summaryAnswer(text: string) { return { content: [{ type: "text" as const, text }], finishReason: { unified: "stop" as const, raw: "stop" }, usage: { inputTokens: { total: 100, noCache: 100, cacheRead: 0, cacheWrite: 0 }, outputTokens: { total: 80, text: 80, reasoning: 0 } }, warnings: [] }; }
 
+function assertOrganizing(wire: string, folds: number) {
+  const changes = wire.split("\n").filter(line => line.startsWith("data: ") && line.includes('"data-context-status"'))
+    .map(line => JSON.parse(line.slice(6)));
+  assert.deepEqual(changes, Array.from({ length: folds }, () => [true, false]).flat().map(organizing => ({
+    type: "data-context-status", data: { organizing }, transient: true,
+  })));
+}
+
 test("a multi-file code task compacts real terminal failures and passes tests before a reloaded follow-up without replay", { timeout: 30_000 }, async t => {
   const root = realpathSync.native(mkdtempSync(join(tmpdir(), "ria-context-project-"))); roots.push(root);
   writeFileSync(join(root, "math.cjs"), "exports.add = (a, b) => a - b;\n");
@@ -158,6 +166,7 @@ test("a multi-file code task compacts real terminal failures and passes tests be
   assert.equal(run.status, "succeeded", run.stopReason ?? undefined);
   assert.ok(saved.contextBudget && saved.contextBudget.excerptedToolResults! >= 1);
   assert.equal(saved.contextBudget.compactions, 0, "shortening older results to excerpts was enough for this loop");
+  assertOrganizing(wire, 0);
   assert.ok((mapStoredMessagesToUI(rows).uiMessages.at(-1)!.metadata as { contextBudget?: unknown }).contextBudget);
   const outputs = saved.tools.map(tool => tool.output as { exitCode: number; stdout: string; stderr: string });
   assert.notEqual(outputs[1].exitCode, 0); assert.equal(outputs[3].exitCode, 0); assert.match(outputs[3].stdout, /# pass 2/);
@@ -397,7 +406,8 @@ test("a request that uses up its compaction calls keeps labelled excerpts, compl
     } }) };
   });
   const response = await route.POST(request({ chatId: await workspaceChat(grant.id), messages: [ui("allowance-user", "user", "Run the six steps.")] }));
-  assert.equal(response.status, 200); assert.match(await wireText(response), /All steps done/);
+  const wire = await wireText(response);
+  assert.equal(response.status, 200); assert.match(wire, /All steps done/);
   assert.equal(summaries, 1, "no summary call beyond the allowance");
   assert.equal(sawFallback, true, "the continuing request is given labelled fallback evidence");
   assert.match(summaryPrompt, /request being worked on[\s\S]*Run the six steps\./, "a fold during a turn knows what the work is for, though no folded evidence shows it");
@@ -410,6 +420,9 @@ test("a request that uses up its compaction calls keeps labelled excerpts, compl
   assert.equal(saved.contextBudget!.compactionAllowanceExhausted, true);
   assert.equal(saved.contextBudget!.degraded, true);
   assert.ok(saved.contextBudget!.compactions >= 2);
+  assertOrganizing(wire, saved.contextBudget!.compactions);
+  assert.ok(wire.indexOf('"tool-output-available"') < wire.indexOf('"data-context-status"'));
+  assert.ok(wire.lastIndexOf('"data-context-status"') < wire.indexOf('"text-delta"'));
   assert.ok(saved.contextBudget!.estimatedInputTokens <= budget.inputTokens, "the final request also fits the local input budget");
 });
 
@@ -464,7 +477,10 @@ test("a step the provider refuses as over its window is compacted and sent again
     ui("o-5", "user", "Summarize both"),
   ] }));
   assert.equal(response.status, 200);
-  assert.match(await wireText(response), /Recovered answer/);
+  const wire = await wireText(response);
+  assert.match(wire, /Recovered answer/);
+  assertOrganizing(wire, 1);
+  assert.ok(wire.lastIndexOf('"data-context-status"') < wire.indexOf('"text-delta"'));
   assert.equal(calls, 2, "resent exactly once");
   assert.match(prompts[0], /OLDEST-ANSWER-MARKER/);
   assert.doesNotMatch(prompts[1], /OLDEST-ANSWER-MARKER/, "the resent step no longer carries the folded turn");
@@ -474,6 +490,7 @@ test("a step the provider refuses as over its window is compacted and sent again
   assert.equal(run.status, "succeeded");
   const saved = decodePersistedAssistantToolMessage((await db.message.findFirstOrThrow({ where: { chatId: run.chatId!, role: "assistant" } })).content);
   assert.equal(saved?.contextBudget?.overflowRecoveries, 1);
+  assert.doesNotMatch(JSON.stringify(saved), /data-context-status/);
 });
 
 test("a second refusal after recovery is reported instead of retried again", async t => {
@@ -481,7 +498,9 @@ test("a second refusal after recovery is reported instead of retried again", asy
   t.mock.method(languageModel, "doGenerate", async () => summaryAnswer("Earlier work."));
   t.mock.method(languageModel, "doStream", async () => { calls++; throw Object.assign(new Error("maximum context length exceeded"), { statusCode: 400 }); });
   const response = await route.POST(request({ messages: [ui("r-1", "user", "First"), ui("r-2", "assistant", "One"), ui("r-3", "user", "Second"), ui("r-4", "assistant", "Two"), ui("r-5", "user", "Third")] }));
-  await wireText(response);
+  const wire = await wireText(response);
+  assertOrganizing(wire, 1);
+  assert.ok(wire.lastIndexOf('"data-context-status"') < wire.indexOf('"type":"error"'));
   assert.equal(calls, 2);
   assert.equal((await db.agentRun.findFirstOrThrow({ orderBy: { startedAt: "desc" } })).status, "failed");
 });
