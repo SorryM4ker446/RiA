@@ -1,4 +1,5 @@
 "use client";
+import { SteeringStatus } from "./steering-status";
 import { useLocale } from "@/lib/locale/client";
 import { localizeMessage, t, tf } from "@/lib/locale";
 import { MarkdownMessage } from "@/components/chat/markdown-message";
@@ -360,7 +361,10 @@ export const MessageRow = memo(function MessageRow({
   const interrupted = !isLive && !!(message.metadata as { interrupted?: boolean } | undefined)?.interrupted;
   const warning = !isLive && activity && !waitingFor
     ? [interrupted ? t("chat.messages.interruptedTools") : null, activity.warning].filter(Boolean).join(" ") : null;
-  const fallback = !isLive && !warning && !text && !skippedTool && !imageUrl && !videoUrl && !fileParts.length
+  // Declining without resuming ends this reply intentionally. The decision
+  // below explains the outcome when no operation ran.
+  const declined = completion?.delivery === "blocked" && toolParts.length > 0 && toolParts.every(part => part.state === "output-denied");
+  const fallback = !isLive && !declined && !warning && !text && !skippedTool && !imageUrl && !videoUrl && !fileParts.length
     && !artifacts.length && !savedPictures.length && !pieces?.some(piece => piece.kind === "picture" && piece.picture) && activity?.fallback;
   const hasCopyBody = !isEditing && Boolean(text || imageUrl || pieces || savedPictures.length || fileParts.some(file => file.mediaType.startsWith("image/")));
   const [viewing, setViewing] = useState<{ image: ViewedImage; returnTo: () => HTMLElement | null } | null>(null);
@@ -532,6 +536,7 @@ export const MessageRow = memo(function MessageRow({
         {!warning && !skippedTool && (completion?.delivery === "blocked" || completion?.delivery === "incomplete" ||
           (completion?.delivery === "unverified" && completion.reason !== "awaiting-subagents")) ?
           <p className="mt-2 text-xs text-warning">{reportWarning(completion.reason) ?? t(`chat.delivery.${completion.delivery}`)}</p> : null}
+        {!isUser && !isLive ? <SteeringStatus records={(message.metadata as { steering?: import("@/lib/chat/steering").SteeringRecord[] } | undefined)?.steering} /> : null}
         {skippedTool ? <p className="answer-skipped-tool mt-2 text-xs text-muted-foreground">{tf("chat.slash.toolNotCalled", { name: skippedTool })}</p> : null}
         {memoryNote && !isUser && !isLive ? <p className="answer-memory-note mt-2 text-xs text-muted-foreground" data-outcome={memoryNote.outcome}>
           {memoryNote.outcome === "updated" ? tf("chat.memoryNote.updated", { added: memoryNote.added, updated: memoryNote.updated, removed: memoryNote.removed })

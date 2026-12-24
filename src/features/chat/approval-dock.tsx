@@ -39,7 +39,7 @@ export function ApprovalDock({ activeChatId, messages, isPending, addToolApprova
   // Answered or approved, the card folds away instead of vanishing.
   return <Reveal>{!message || message.role !== "assistant" ? null
     : question ? <QuestionCard key={`${message.id}:${question.part.toolCallId}`} {...question} count={pending.length} disabled={isPending} respond={addToolApprovalResponse} />
-    : pending.length ? <ApprovalRequest key={`${message.id}:${pending[0].toolCallId}`} chatId={activeChatId} part={pending[0]} count={pending.length} disabled={isPending} modelCannotContinue={selectedModelInfo?.supportsTools === false} respond={addToolApprovalResponse} decline={() => declineApprovals(message.id)} changeModel={() => setIsModelMenuOpen(true)} onDetails={() => onDetails(message.id)} />
+    : pending.length ? <ApprovalRequest key={`${message.id}:${pending[0].toolCallId}`} chatId={activeChatId} part={pending[0]} count={pending.length} disabled={isPending} modelCannotContinue={selectedModelInfo?.supportsTools === false} respond={addToolApprovalResponse} decline={async () => { await declineApprovals(message.id); }} changeModel={() => setIsModelMenuOpen(true)} onDetails={() => onDetails(message.id)} />
     : null}</Reveal>;
 }
 

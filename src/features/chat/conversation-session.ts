@@ -1,3 +1,5 @@
+import type { SteeringSnapshot } from "@/lib/chat/steering";
+import { workspaceFetch } from "@/lib/workspace-client";
 import { Chat } from "@ai-sdk/react";
 import { chatQueueKey, NEW_CONVERSATION_DRAFT } from "../../../electron/chat-draft-policy";
 import { lastAssistantMessageIsCompleteWithApprovalResponses, type ChatTransport, type UIMessage } from "ai";
@@ -62,6 +64,9 @@ export function createUploadLock(changed: (busy: boolean, imageKey?: string) => 
 }
 
 export type SessionState = {
+  steering?: SteeringSnapshot;
+  sendingUpdate?: boolean;
+  updateError?: boolean;
   /** Composer operations belong to this session, including while its page is hidden. */
   directOperation?: DirectOperation;
   uploading?: boolean;
@@ -364,6 +369,7 @@ export class ConversationSession {
   private turnId: string | null = null;
   private readSequence = 0;
   private opening?: Promise<boolean>;
+  private updateRequest?: { target: string; draft: ComposerDraft; id: string };
 
   constructor(id: string, transport: ChatTransport<UIMessage>, options: { history?: HistoryState; readHistory?: HistorySource; isSaved?: typeof isSubmissionSaved } = {}) {
     this.id = id;
@@ -378,6 +384,9 @@ export class ConversationSession {
       this.requestMessageId = messageId;
       this.turnId = turnId;
       this.readSequence++;
+      // Reattaching the reader does not cancel a POST already in flight.
+      if (turnId) this.updateRequest = undefined;
+      this.set({ steering: undefined, ...(!this.updateRequest && { sendingUpdate: false, updateError: false }) });
     };
     this.chat = new Chat<UIMessage>({
       id,
@@ -410,6 +419,11 @@ export class ConversationSession {
       onData: part => {
         if (part.type === "data-submission-saved" && this.submission && part.data === this.submission.id) this.submission.confirm();
         if (part.type === "data-turn-identity" && typeof part.data === "string") this.turnId = part.data;
+        if (part.type === "data-turn-steering") {
+          const snapshot = part.data as SteeringSnapshot;
+          this.set({ steering: snapshot });
+          if (this.updateRequest?.target === snapshot.target) this.checkUpdateReceipt(snapshot.records);
+        }
         if (part.type === "data-turn-status") this.noteNotice(part.data as TurnNotice | { state: "running" });
         if (part.type === "data-context-status") this.set({ organizing: (part.data as { organizing: boolean }).organizing });
       },
@@ -420,7 +434,8 @@ export class ConversationSession {
         if (this.submission && (isDisconnect || (!isAbort && !isError && finishReason === undefined
           && last && (last.id === this.submission.id || emptyAssistant(last))))) this.submission.needsCatchUp = true;
         this.noteNotice({ state: "running" });
-        this.set({ organizing: false });
+        const snapshot = this.state.steering;
+        this.set({ organizing: false, steering: snapshot && { ...snapshot, open: false } });
         // A stop can arrive while the optimistic approval response is still
         // the last step. Read back the saved decision before allowing any
         // automatic continuation, or the SDK would submit the decision again.
@@ -1104,6 +1119,14 @@ export class ConversationSession {
       this.olderInFlight = false;
     }
     if (next !== current) this.chat.messages = next;
+    // The reply can finish before the reader reconnects, leaving only the
+    // saved record to confirm an update whose POST response was also lost.
+    if (this.updateRequest) for (const message of mapped.uiMessages) {
+      if (message.role !== "assistant") continue;
+      const records = (message.metadata as { steering?: SteeringSnapshot["records"] } | undefined)?.steering;
+      if (records) this.checkUpdateReceipt(records);
+      if (!this.updateRequest) break;
+    }
     const prefixIds = new Set(prefix.map(message => message.id));
     this.set({
       images: { ...Object.fromEntries(Object.entries(this.state.images).filter(([id]) => prefixIds.has(id))), ...mapped.imageMap },
@@ -1387,10 +1410,41 @@ export class ConversationSession {
       .catch(() => { /* The next history read can recover an interrupted reconnect. */ });
   }
 
-  /**
-   * Names the turn being read here, for a stop meant for it alone: the run its answer belongs to, once
-   * the answer has said, and the last message of the request that started it.
-   */
+  private checkUpdateReceipt(records: SteeringSnapshot["records"]) {
+    const request = this.updateRequest;
+    if (request && records.some(record => record.id === request.id && record.text === request.draft.text.trim()))
+      this.acceptUpdate(request);
+  }
+
+  private acceptUpdate(request: NonNullable<ConversationSession["updateRequest"]>) {
+    if (this.disposed || this.updateRequest !== request) return;
+    this.updateRequest = undefined;
+    this.set({ sendingUpdate: false, updateError: false });
+    if (this.state.draft === request.draft) this.setDraft(EMPTY_DRAFT, { typed: false });
+  }
+
+  async steer(target: string, draft: ComposerDraft) {
+    const current = this.state.steering;
+    if (!current?.open || current.target !== target || this.state.draft !== draft || this.state.sendingUpdate
+      || !isAnswering(this.chat) || this.disposed || this.uploading || draft.attachments.length || draft.workspaceReferences?.length || !draft.text.trim()) return;
+    const request = this.updateRequest?.target === target && this.updateRequest.draft === draft
+      ? this.updateRequest : { target, draft, id: crypto.randomUUID() };
+    this.updateRequest = request;
+    this.set({ sendingUpdate: true, updateError: false });
+    try {
+      const response = await workspaceFetch("/api/chat/" + encodeURIComponent(this.id) + "/stream", {
+        method: "POST", headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({ target, id: request.id, text: draft.text }),
+      });
+      if (!response.ok) throw new Error("Update refused");
+      this.acceptUpdate(request);
+    } catch {
+      if (!this.disposed && this.updateRequest === request)
+        this.set({ sendingUpdate: false, updateError: true });
+    }
+  }
+
+  /** Names the turn this reader can stop, including the message that started it. */
   turnBinding() {
     return { turnId: this.turnId, messageId: this.requestMessageId, readSequence: this.readSequence };
   }

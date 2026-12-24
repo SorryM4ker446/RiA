@@ -158,7 +158,11 @@ test("a request waiting for approval offers to change the model or give the requ
   ] } }));
   await page.route("**/api/conversations/*/runs?*", route => route.fulfill({ json: { data: [] } }));
   let declined = 0, continued = 0;
-  await page.route("**/api/conversations/pending/messages/a/decline", route => { declined++; return route.fulfill({ json: { data: { toolCallIds: ["call-1"] } } }); });
+  await page.route("**/api/conversations/pending/messages/a/decline", route => {
+    declined++;
+    expect(route.request().postDataJSON()).toEqual({ approvals: ["approval-1"], revising: false });
+    return route.fulfill({ json: { data: { toolCallIds: ["call-1"] } } });
+  });
   await page.route("**/api/chat", route => { continued++; return route.abort(); });
   await page.goto("/chat");
   await notice(page).getByRole("button", { name: "继续使用" }).click();
@@ -178,6 +182,7 @@ test("a request waiting for approval offers to change the model or give the requ
   await page.getByRole("option", { name: new RegExp(`${TOOL_LESS}(?!-)`) }).click();
   await region.getByRole("button", { name: "放弃请求", exact: true }).click();
   await expect(region).toHaveCount(0);
+  await expect(page.getByText("有操作未获批准，相关结果仍待核实。", { exact: true })).toBeVisible();
   expect(declined).toBe(1);
   expect(continued, "no continuation was sent").toBe(0);
   await expect(page.getByPlaceholder(/输入你的问题/)).toBeEnabled();

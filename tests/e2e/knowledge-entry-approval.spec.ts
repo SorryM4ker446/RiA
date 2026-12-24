@@ -52,3 +52,21 @@ test("a new key is shown as a new entry and adds one", async ({ page, app }) => 
   await waitForChatStream(page);
   await expect.poll(async () => (await entries(page)).map(entry => [entry.key, entry.value])).toContainEqual(["咖啡机", "每周五清洗。"]);
 });
+
+test("a user can reject a pending write and send revised instructions without granting permission", async ({ page, app }) => {
+  const card = await propose(page, app, "保留原件", "不能保存");
+  await page.locator("textarea[data-chat-draft]").fill("不保存，只解释。");
+  await page.getByRole("button", { name: "拒绝待批操作并发送补充" }).click();
+  await waitForChatStream(page);
+  await expect(card).toBeHidden();
+  await expect(page.locator('[data-message-role="user"]').last()).toContainText("不保存，只解释。");
+  const declined = page.locator('[data-message-role="assistant"]').first();
+  await expect(declined).toContainText("有操作未获批准");
+  await expect(declined).not.toContainText("未收到最终答复");
+  expect((await entries(page)).some(entry => entry.key === "保留原件")).toBe(false);
+  await page.reload();
+  await expect(page.locator('[data-message-role="assistant"]')).toHaveCount(2);
+  await expect(declined).toContainText("有操作未获批准");
+  await expect(declined).not.toContainText("未收到最终答复");
+  await expect(card).toBeHidden();
+});

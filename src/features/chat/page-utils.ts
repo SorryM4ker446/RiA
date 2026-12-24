@@ -229,7 +229,7 @@ export function mapStoredMessagesToUI(messages: StoredMessage[]): {
       return {
         id: uiMessageId,
         role: message.role,
-          ...(parsedAssistantToolMessage.completion || parsedAssistantToolMessage.thinking || parsedAssistantToolMessage.steps || parsedAssistantToolMessage.skippedTool || parsedAssistantToolMessage.usageId || parsedAssistantToolMessage.runId || parsedAssistantToolMessage.runIds?.length || parsedAssistantToolMessage.modelLabel || parsedAssistantToolMessage.contextBudget || parsedAssistantToolMessage.documentSources?.length || parsedAssistantToolMessage.unavailableTools?.length || parsedAssistantToolMessage.documentDiagnostics
+          ...(parsedAssistantToolMessage.steering || parsedAssistantToolMessage.completion || parsedAssistantToolMessage.thinking || parsedAssistantToolMessage.steps || parsedAssistantToolMessage.skippedTool || parsedAssistantToolMessage.usageId || parsedAssistantToolMessage.runId || parsedAssistantToolMessage.runIds?.length || parsedAssistantToolMessage.modelLabel || parsedAssistantToolMessage.contextBudget || parsedAssistantToolMessage.documentSources?.length || parsedAssistantToolMessage.unavailableTools?.length || parsedAssistantToolMessage.documentDiagnostics
           ? { metadata: {
               ...(parsedAssistantToolMessage.completion ? { completion: parsedAssistantToolMessage.completion } : {}),
               ...(parsedAssistantToolMessage.runId ? { runId: parsedAssistantToolMessage.runId } : {}),
@@ -240,12 +240,13 @@ export function mapStoredMessagesToUI(messages: StoredMessage[]): {
               ...(parsedAssistantToolMessage.documentDiagnostics ? { documentDiagnostics: parsedAssistantToolMessage.documentDiagnostics } : {}),
               ...(parsedAssistantToolMessage.documentSources?.length ? { documentSources: parsedAssistantToolMessage.documentSources } : {}),
               ...(parsedAssistantToolMessage.unavailableTools?.length ? { unavailableTools: parsedAssistantToolMessage.unavailableTools } : {}),
+              ...(parsedAssistantToolMessage.steering ? { steering: parsedAssistantToolMessage.steering } : {}),
               ...(parsedAssistantToolMessage.skippedTool ? { skippedTool: parsedAssistantToolMessage.skippedTool } : {}),
               ...(parsedAssistantToolMessage.thinking ? { thinking: parsedAssistantToolMessage.thinking } : {}),
               ...(parsedAssistantToolMessage.steps ? { steps: parsedAssistantToolMessage.steps.map(({ reasoningParts: _native, toolReasoning: _toolNative, ...display }) => display) } : {}),
             } }
           : {}),
-        parts: parts.length > 0 ? parts : [{ type: "text", text: t("chat.messages.toolCallFallback") }],
+        parts: parts.length > 0 || parsedAssistantToolMessage.steering?.length ? parts : [{ type: "text", text: t("chat.messages.toolCallFallback") }],
       } satisfies UIMessage;
     }
 

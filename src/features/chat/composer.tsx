@@ -23,6 +23,7 @@ import { ComposerChoices, type ChoiceWord } from "@/features/chat/composer-choic
 import { SKILL_ICON, SlashMenu, toolIcon } from "@/features/chat/slash-menu";
 import { useSlashMenu } from "@/features/chat/use-slash-menu";
 import { useWorkspaceReferenceMenu } from "@/features/chat/use-workspace-reference-menu";
+import { SteeringStatus } from "./steering-status";
 import { ComposerAttachments, QueuedMessages } from "@/features/chat/composer-parts";
 import { Reveal } from "@/components/ui/reveal";
 import { DOCUMENT_TOOLS, toolLabel } from "@/features/chat/use-tools";
@@ -108,6 +109,7 @@ type Props = Pick<
   | "isApprovalSaving"
   | "isLoadingChats"
   | "queuedMessages"
+  | "replan" | "steering" | "sendingUpdate" | "updateError"
   | "queueHeldBy"
   | "canQueue"
   | "queueMessage"
@@ -173,6 +175,11 @@ export function Composer(props: Props) {
 
   return <DraftForm {...props} placeholder={placeholder} isDocumentTool={isDocumentTool}
     before={<>
+      {props.steering?.records.length && (props.isWorking || !(messages.at(-1)?.metadata as {
+        steering?: { id: string }[];
+      } | undefined)?.steering?.some(record => record.id === props.steering?.records[0].id))
+        ? <SteeringStatus records={props.steering.records} /> : null}
+      {props.updateError ? <p role="alert" className="text-xs text-destructive">{t("chat.steer.refused")}</p> : null}
       <QueuedMessages queuedMessages={queuedMessages} queueHeldBy={queueHeldBy} editQueued={editQueued} removeQueued={removeQueued} />
       {modelMode === "chat" && toolCatalogError ? (
         <p className="text-[11px] text-warning">
@@ -332,7 +339,7 @@ export function Composer(props: Props) {
 /** The field, its suggestions and the send action update as the user types.
  * Controls, attachments and queued rows come from the parent and stay put. */
 function DraftForm({
-  session, onSubmit, onStop, modelMode, isPending, isWorking, canStop, isConverting, isDocumentScopeSaving,
+  session, messages, replan, steering, sendingUpdate, onSubmit, onStop, modelMode, isPending, isWorking, canStop, isConverting, isDocumentScopeSaving,
   isConversationReady, tools, skills, choice, chooseTool, toggleSkill, removeLastChoice, removeTool,
   loadToolCatalog, assistants, applyAssistant, canApplyAssistant, setInput, insertWorkspaceReference,
   handleTextareaKeyDown, onTextareaPaste, textareaRef, activeChatId, activeChat, selectedModelInfo,
@@ -342,6 +349,14 @@ function DraftForm({
   const readDraft = () => session.getSnapshot().draft;
   const draft = useSyncExternalStore(session.subscribe, readDraft, readDraft);
   const { text: input, attachments } = draft;
+  const last = messages.at(-1);
+  const plainUpdate = modelMode === "chat" && isConversationReady && input.trim() && !attachments.length
+    && !draft.workspaceReferences?.length && !choice.tool && !choice.skills.length && !session.uploading && !attachingImageKey;
+  const updateLimit = steering && (steering.records.length >= 8 || input.trim().length > 4000 ||
+    steering.records.reduce((total, item) => total + item.text.length, input.trim().length) > 8000);
+  const awaitingAction = last?.role === "assistant" && !pendingQuestion(messages) &&
+    last.parts.some(part => "state" in part && part.state === "approval-requested") &&
+    !last.parts.some(part => "state" in part && part.state === "approval-responded");
   const allowedToolIds = activeChat?.assistantConfig?.tools;
   const modelCanCallTools = selectedModelInfo?.supportsTools !== false;
   const isDirectRun = modelMode === "chat" && choice.tool?.surface.user?.run === "direct" && !input.trim();
@@ -449,6 +464,18 @@ function DraftForm({
           </div>
         </div>
         {attachmentRow}
+        {plainUpdate && awaitingAction && !isPending && !isDocumentScopeSaving ? (
+          <div className="flex justify-end px-3 pb-2">
+            <Button type="button" size="sm" variant="secondary" onClick={() => void replan(draft, last)}>{t("chat.steer.replan")}</Button>
+          </div>
+        ) : null}
+        {plainUpdate && canStop && steering?.open ? (
+          <div className="flex flex-wrap items-center justify-end gap-2 px-3 pb-2">
+            <span className="text-xs text-muted-foreground">{t(updateLimit ? "chat.steer.limit" : "chat.steer.hint")}</span>
+            <Button type="button" size="sm" variant="secondary" disabled={sendingUpdate || updateLimit}
+              onClick={() => void session.steer(steering.target, draft)}>{t("chat.steer.send")}</Button>
+          </div>
+        ) : null}
         <div className="flex items-end justify-between gap-2 px-3 pb-3">
           {children}
           {/* Stopping replaces sending while a turn is running. The label says

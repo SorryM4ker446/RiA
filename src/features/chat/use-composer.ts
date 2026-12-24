@@ -45,7 +45,7 @@ type Options = {
 export function useComposer(options: Options) {
   const { session, queue, activeChatId, isPending, isConversationReady, modelMode, choice, selectedModel, selectedModelInfo } = options;
   const conversationBusy = options.answeringHere || options.answeringThere;
-  const canQueue = (draft: ComposerDraft) => Boolean(activeChatId) && isConversationReady && conversationBusy && modelMode === "chat" && !choice.tool && !choice.skills.length
+  const canQueue = (draft: ComposerDraft) => !session.getSnapshot().sendingUpdate && Boolean(activeChatId) && isConversationReady && conversationBusy && modelMode === "chat" && !choice.tool && !choice.skills.length
     && !session.uploading && (draft.text.trim().length > 0 || draft.attachments.length > 0) && session.getSnapshot().queue.length < MAX_QUEUED;
 
   function queueMessage(draft: ComposerDraft) {

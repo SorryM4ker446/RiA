@@ -125,6 +125,16 @@ Open **Execution records** above the composer to inspect individual operations. 
 
 Background agents keep their own cards after the main reply finishes. Their execution details use the latest available report. Repeated image reads of the same version and duplicate download links share an entry. When there are more than three distinct images and downloads, expand the group to access them.
 
+## Changing a task while it runs
+
+During a chat answer, pressing Enter queues a message for the next turn. To change the work in progress, type a text-only instruction and choose **Update current task**. To end the answer, use **Stop**. Attachments, workspace references, tool choices and skills belong in a separate message.
+
+RiA shows when the service receives the update, when the model receives it as input, and when an unused update expires. The model can revise a text answer in the same turn. A tool proposed before the update can be skipped, and RiA requests cancellation of related sub-agents. Check execution history for operations that already started. An update cannot reverse a file change, command, external request or charge.
+
+When an action is waiting for approval, **Decline pending actions and send update** rejects the pending requests on that reply before sending your new instructions. Review any new approval on its own terms. If sending fails after the refusal, the refusal still stands.
+
+A turn accepts up to eight updates of at most 4,000 characters each, with a combined limit of 8,000. Leaving and reopening the conversation reconnects to its running answer. A stopped or expired update never moves to a later answer. If the service exits before the next model step, check the stored task and repeat any missing instructions before resuming.
+
 ## Unsent drafts
 
 RiA saves the composer for each conversation. A saved draft survives switching pages and restarting the app for up to 14 days after the last edit. A rejected message returns with its full text, including text over the submission limit that must be shortened before sending again. If storage fails while moving a new draft into a conversation, use the retry action before refreshing or closing the window. Unsaved changes held only in memory cannot survive a restart.

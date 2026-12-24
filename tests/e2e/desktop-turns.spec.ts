@@ -104,3 +104,83 @@ test("desktop shows the outcome of a background report once after leaving chat @
     expect(result()).toEqual([{ status: "done", delivered: 1 }]);
   } finally { await session.close(); }
 });
+
+test("desktop reconnects to pending instructions and applies them to the same answer without sending a new draft @desktop", async () => {
+  const session = await startDesktopWindow();
+  try {
+    const { page, server } = session;
+    await expect(page.locator(".desktop-startup")).toHaveCount(0);
+    await configureOfflineModels(page, { chat: "anthropic/claude-opus-4.6" }, ["chat"]);
+    const chat = (await browserApi(page, "/api/conversations", "POST", { title: "补充说明" })).body.data;
+    const url = server.origin + "/chat?conversationId=" + chat.id;
+    await page.goto(url);
+    const draft = page.locator("textarea[data-chat-draft]");
+    await draft.fill("OFFLINE_STREAM_GATE_live");
+    await draft.press("Enter");
+    const answer = page.locator('[data-message-role="assistant"]');
+    await expect(answer).toContainText("liveStart");
+    await draft.fill("保留原件，只处理副本");
+    await expect(page.getByRole("button", { name: "排队发送" })).toBeVisible();
+    await page.getByRole("button", { name: "补充到当前任务" }).click();
+    await expect(draft).toHaveValue("");
+    await expect(page.getByText("已收到，等待下一步")).toBeVisible();
+    await page.reload();
+    await expect(page.getByText("已收到，等待下一步")).toBeVisible();
+    await draft.fill("下一条草稿");
+    server.releaseProvider("live");
+    await expect(answer).toContainText("已采纳到模型输入");
+    await expect(answer).toContainText("保留原件，只处理副本");
+    await expect(draft).toHaveValue("下一条草稿");
+    await page.reload();
+    await expect(answer).toHaveCount(1);
+    await expect(answer).toContainText("已采纳到模型输入");
+    expect(server.readRows("SELECT status FROM agent_runs WHERE chatId=?", chat.id)).toEqual([{ status: "succeeded" }]);
+    const requests = server.providerCalls.filter(call => call.stream);
+    expect(requests).toHaveLength(2);
+    expect(JSON.stringify(requests[1].messages)).toContain("保留原件，只处理副本");
+    expect(JSON.stringify(requests[1].messages)).not.toContain("下一条草稿");
+  } finally { await session.close(); }
+});
+
+test("desktop expires an update on stop and refuses the same request on the next answer @desktop", async () => {
+  const session = await startDesktopWindow();
+  try {
+    const { page, server } = session;
+    await expect(page.locator(".desktop-startup")).toHaveCount(0);
+    await configureOfflineModels(page, { chat: "anthropic/claude-opus-4.6" }, ["chat"]);
+    const chat = (await browserApi(page, "/api/conversations", "POST", { title: "停止与补充" })).body.data;
+    const other = (await browserApi(page, "/api/conversations", "POST", { title: "其他会话" })).body.data;
+    const open = (id: string) => page.goto(server.origin + "/chat?conversationId=" + id);
+    await open(chat.id);
+    const draft = page.locator("textarea[data-chat-draft]");
+    const answer = page.locator('[data-message-role="assistant"]').last();
+    const stop = page.getByRole("button", { name: "停止", exact: true });
+    await draft.fill("OFFLINE_STREAM_GATE_earlier");
+    await draft.press("Enter");
+    await expect(answer).toContainText("earlierStart");
+    await draft.fill("保留旧文件");
+    const sent = page.waitForRequest(request => request.method() === "POST" && request.url().endsWith("/stream"));
+    await page.getByRole("button", { name: "补充到当前任务" }).click();
+    const update = (await sent).postDataJSON();
+    await expect(page.getByText("已收到，等待下一步")).toBeVisible();
+    await open(other.id);
+    await expect(draft).toHaveValue("");
+    await expect(page.getByText("已收到，等待下一步")).toHaveCount(0);
+    await open(chat.id);
+    await expect(page.getByText("已收到，等待下一步")).toBeVisible();
+    await stop.click();
+    await expect(stop).toBeHidden();
+    await page.reload();
+    await expect(answer).toContainText("已过期，未应用");
+    await draft.fill("OFFLINE_STREAM_GATE_later");
+    await draft.press("Enter");
+    await expect(answer).toContainText("laterStart");
+    await expect(draft).toHaveValue("");
+    expect((await browserApi(page, "/api/chat/" + chat.id + "/stream", "POST", update)).status).toBe(409);
+    expect(JSON.stringify(server.providerCalls.filter(call => call.stream).at(-1)?.messages)).not.toContain("保留旧文件");
+    server.releaseProvider("later");
+    await expect(answer).toContainText("laterEnd");
+    await expect(stop).toBeHidden();
+    expect(server.providerCalls.filter(call => call.stream)).toHaveLength(2);
+  } finally { await session.close(); }
+});

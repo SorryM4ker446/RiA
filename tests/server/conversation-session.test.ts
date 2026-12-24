@@ -815,6 +815,83 @@ test("a receipt followed by a network disconnect still catches up with the saved
   assert.deepEqual(texts(session), ["Question", "Finished"]);
 });
 
+async function disconnectedUpdate(t: TestContext, id: string) {
+  const target = crypto.randomUUID();
+  const question = userMessage("Review the plan");
+  const entries = [stored(question.id, "user", "Review the plan")];
+  let disconnect!: () => void, attach!: (stream: ReadableStream<UIMessageChunk>) => void;
+  const replay = new Promise<ReadableStream<UIMessageChunk>>(resolve => { attach = resolve; });
+  let opening!: () => void;
+  const reconnecting = new Promise<void>(resolve => { opening = resolve; });
+  const session = new ConversationSession(id, {
+    async sendMessages() {
+      return new ReadableStream<UIMessageChunk>({ start(controller) {
+        controller.enqueue({ type: "data-submission-saved", data: question.id, transient: true });
+        controller.enqueue({ type: "data-turn-steering", data: { target, open: true, records: [] }, transient: true });
+        disconnect = () => controller.error(new TypeError("Failed to fetch"));
+      } });
+    },
+    async reconnectToStream() { opening(); return replay; },
+  }, { history: "ready", readHistory: async () => ({ data: entries }) });
+  session.hydrate();
+  const ready = new Promise<void>(resolve => {
+    const off = session.subscribe(() => { if (session.getSnapshot().steering?.open) { off(); resolve(); } });
+  });
+  const sending = session.send(question, {});
+  await ready;
+  let finish!: (response: Response) => void;
+  const response = new Promise<Response>(resolve => { finish = resolve; });
+  let update!: { id: string; text: string };
+  t.mock.method(globalThis, "fetch", (_url: unknown, init: RequestInit) => {
+    update = JSON.parse(String(init.body));
+    return response;
+  });
+  session.setDraft({ text: "Keep the originals", attachments: [] });
+  const posting = session.steer(target, session.getSnapshot().draft);
+  assert.ok(session.getSnapshot().sendingUpdate);
+  disconnect();
+  assert.equal(await sending, "saved");
+  const record = { id: update.id, text: update.text, state: "applied" as const, started: [] };
+  return { session, entries, posting, finish, attach, reconnecting, target, record };
+}
+
+for (const edit of [false, true]) {
+  test(`an update confirmed before the reconnect replays its receipt ${edit ? "preserves a new draft" : "clears the original draft"}`, async t => {
+    const { session, posting, finish, attach, reconnecting, target, record } = await disconnectedUpdate(t, "update-reconnect-" + edit);
+    const resume = session.chat.resumeStream();
+    await reconnecting;
+    if (edit) session.setDraft({ text: "Later question", attachments: [] });
+    const data = { target, open: true, records: [record] };
+    finish(Response.json({ data }));
+    await posting;
+    attach(new ReadableStream<UIMessageChunk>({ start(controller) {
+      controller.enqueue({ type: "data-turn-steering", data, transient: true });
+      controller.close();
+    } }));
+    await resume;
+    assert.equal(session.getSnapshot().steering?.records[0].id, record.id);
+    assert.equal(session.getSnapshot().draft.text, edit ? "Later question" : "");
+    assert.equal(session.getSnapshot().sendingUpdate, false);
+  });
+}
+
+test("saved update history confirms a draft when both live receipts were lost", async t => {
+  const { session, entries, posting, finish, record } = await disconnectedUpdate(t, "update-history");
+  finish(new Response(null, { status: 503 }));
+  await posting;
+  assert.ok(session.getSnapshot().updateError);
+  const reply = (id: string) => stored("reply", "assistant", encodePersistedAssistantToolMessage({
+    type: "assistant-tool-message", text: "Report", tools: [], steering: [{ ...record, id }],
+  }));
+  entries.push(reply(crypto.randomUUID()));
+  await session.addNewTurns();
+  assert.equal(session.getSnapshot().draft.text, record.text);
+  entries[1] = reply(record.id);
+  await session.addNewTurns();
+  assert.equal(session.getSnapshot().draft.text, "");
+  assert.equal(session.getSnapshot().updateError, false);
+});
+
 test("a replayed submission receipt recovers the existing reply without another send", async () => {
   const message = userMessage("Question from the previous request");
   const transport = service((push, end) => {

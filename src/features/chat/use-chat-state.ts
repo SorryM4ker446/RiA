@@ -615,18 +615,41 @@ export function useChatState() {
   }
   // A model that cannot call tools cannot carry on from an answer, so this records the
   // rejection without a model call and leaves the conversation free for the next message.
-  const declineApprovals = useCallback(async (messageId: string) => {
-    const original = session.chat.messages.find(message => message.id === messageId);
-    if (!activeChatId || session.id !== activeChatId || session.isDisposed || !original) return;
-    const response = await workspaceFetch(`/api/conversations/${activeChatId}/messages/${encodeURIComponent(messageId)}/decline`, { method: "POST" });
+  const declineApprovals = useCallback(async (messageId: string, revising = false) => {
+    // A later approval round may reuse the same reply ID. Only decline the
+    // requests shown when the user clicked, even if a refresh lands first.
+    const original = messages.at(-1);
+    if (!activeChatId || session.id !== activeChatId || session.isDisposed || !original || original.id !== messageId || original !== session.chat.lastMessage) return false;
+    const approvals = original.parts.flatMap(part => "state" in part && part.state === "approval-requested" && part.approval ? [part.approval.id] : []);
+    if (!approvals.length) return false;
+    const response = await workspaceFetch(`/api/conversations/${activeChatId}/messages/${encodeURIComponent(messageId)}/decline`, {
+      method: "POST", headers: { "Content-Type": "application/json" }, body: JSON.stringify({ approvals, revising }),
+    });
     if (!response.ok) throw new Error(readApiErrorMessage(await response.json().catch(() => null), t("chatState.requestFailed")));
     const reason = t("chat.messages.approvalRejectedReason");
-    if (session.isDisposed || !session.chat.messages.includes(original)) return;
-    session.chat.messages = session.chat.messages.map(message => message !== original ? message : { ...message, parts: message.parts.map(part =>
+    if (session.isDisposed || session.chat.lastMessage !== original) return false;
+    const metadata = original.metadata as { completion?: import("@/lib/chat/finish-reason").Completion } | undefined;
+    session.chat.messages = session.chat.messages.map(message => message !== original ? message : { ...message,
+      metadata: { ...metadata, completion: { ...metadata?.completion, delivery: "blocked", reason: "operation-denied" } },
+      parts: message.parts.map(part =>
       "state" in part && part.state === "approval-requested" && "approval" in part && part.approval
         ? { ...part, state: "output-denied", approval: { ...part.approval, approved: false, reason } } as unknown as typeof part
         : part) });
-  }, [activeChatId, session]);
+    return true;
+  }, [activeChatId, messages, session]);
+
+  const replan = async (draft: import("./conversation-session").ComposerDraft, message: (typeof messages)[number]) => {
+    if (sessionRef.current !== session || isPending || !selectedModel || session.chat.lastMessage !== message ||
+      session.getSnapshot().draft !== draft || session.getSnapshot().startingSend || session.isDisposed) return;
+    const release = session.holdSendStart();
+    let declined = false;
+    try { declined = await declineApprovals(message.id, true); }
+    catch (error) {
+      if (sessionRef.current === session) setPageError(error instanceof Error ? error.message : t("chatState.requestFailed"));
+    } finally { release(); }
+    if (declined && sessionRef.current === session && session.chat.lastMessage?.id === message.id)
+      await onSubmit({ draft });
+  };
 
   const setInput = useCallback((text: string | ((current: string) => string)) => {
     if (sessionRef.current !== session) return;
@@ -681,8 +704,9 @@ export function useChatState() {
   }, [arrivingQuestion, askRecorded, askShown]);
 
   return {
+    steering: state.steering, sendingUpdate: state.sendingUpdate, updateError: state.updateError,
     submitting: state.submitting, regenerating: state.regenerating, pendingMessageIds, canStop,
-    declineApprovals,
+    declineApprovals, replan,
     toggleEphemeral, isEphemeralSaving, isDocumentScopeSaving, assistants, assistantsError, loadAssistants, applyAssistant, canApplyAssistant,
     setWorkspace, isWorkspaceSaving, setApprovalRule, isApprovalSaving, loadChats,
     nextChatsCursor, isLoadingMoreChats, loadMoreChats, olderMessagesCursor: state.olderCursor, isLoadingOlderMessages: state.loadingOlder, loadOlderMessages,
