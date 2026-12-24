@@ -399,6 +399,7 @@ export const pageMessages = {
   "settings.notice.restarting": "正在重启本地 AI 服务……",
   "settings.notice.restarted": "本地 AI 服务已重新启动。",
   "settings.restart": "重启本地服务",
+  "settings.restartDiscardOthers": "重启本地服务会重新加载窗口，其他设置页中未保存的更改将丢失。",
   "settings.notice.welcome": "首次使用请至少配置一个服务商的 API Key：OpenRouter 可用于聊天与图片视频，DeepSeek 可用于聊天。密钥只会以系统加密形式保存在本机。",
   "settings.notice.saving": "设置已加密保存，正在重启本地 AI 服务……",
   "settings.readinessLabel": "配置进度",

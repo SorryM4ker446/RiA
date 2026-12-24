@@ -11,8 +11,9 @@ import { PageHeader } from "@/components/layout/page-header";
 import { Reveal } from "@/components/ui/reveal";
 import { Status } from "@/components/ui/status";
 import { Button } from "@/components/ui/button";
+import { useConfirm } from "@/components/ui/confirm-dialog";
 import { SettingsSection } from "@/features/settings/settings-section";
-import { SettingsLink, useSettingsDirty } from "@/features/settings/settings-context";
+import { SettingsLink, useSettingsContext, useSettingsDirty } from "@/features/settings/settings-context";
 import { Input } from "@/components/ui/input";
 import { Checkbox } from "@/components/ui/checkbox";
 import { Field, FieldContent, FieldDescription, FieldGroup, FieldLabel } from "@/components/ui/field";
@@ -32,6 +33,8 @@ function scrollToPart(id: string) {
 export function ServiceSettings() {
   useLocale();
   const windowDesktop = useDesktopRuntime();
+  const { unsavedSections, saving } = useSettingsContext();
+  const confirm = useConfirm();
   const [settings, setSettings] = useState<DesktopSettingsView | null>(null);
   const [modelState, setModelState] = useState<ModelPreferences | null>(null);
   const [openrouterApiKey, setOpenrouterApiKey] = useState("");
@@ -92,12 +95,19 @@ export function ServiceSettings() {
   const keysChanged = Boolean(openrouterApiKey || deepseekApiKey || clearOpenrouterApiKey || clearDeepseekApiKey)
     || outboundProxyUrl !== loaded.outboundProxyUrl || openrouterSiteName !== loaded.openrouterSiteName || openrouterHttpReferer !== loaded.openrouterHttpReferer
     || webFakeIpDoh !== (settings?.webFakeIpDoh === true);
-  useSettingsDirty(!isSaving && keysChanged);
+  useSettingsDirty(keysChanged, isSaving);
 
   async function onSubmit(event: FormEvent<HTMLFormElement>) {
     event.preventDefault();
     const bridge = window.riaDesktop;
-    if (!bridge || isSaving) return;
+    if (!bridge || !settings || isSaving || saving) return;
+    // Both actions can replace the entire renderer, including hidden forms.
+    if (Array.from(unsavedSections).some(section => section !== "services") && !await confirm({
+      title: t("ui.settingsOverlay.discardTitle"),
+      description: t("settings.restartDiscardOthers"),
+      action: t(!keysChanged && bridge.restartService ? "settings.restart" : "settings.saveAndRestart"),
+      destructive: true,
+    })) return;
 
     setIsSaving(true);
     setError(null);
@@ -201,7 +211,7 @@ export function ServiceSettings() {
                   </details>
                   {!settings?.encryptionAvailable && <Alert variant="destructive"><AlertTitle>{t("settings.encryptionUnavailableTitle")}</AlertTitle><AlertDescription>{t("settings.encryptionUnavailableBody")}</AlertDescription></Alert>}
                   <div className="flex justify-end">
-                    <Button disabled={isSaving || !settings || (keysChanged && !settings.encryptionAvailable)} type="submit" size="sm">
+                    <Button disabled={isSaving || saving || !settings || (keysChanged && !settings.encryptionAvailable)} type="submit" size="sm">
                       {isSaving && <Spinner data-icon="inline-start" aria-hidden="true" />}
                       {t(!keysChanged && windowDesktop && window.riaDesktop?.restartService ? "settings.restart" : "settings.saveAndRestart")}
                     </Button>

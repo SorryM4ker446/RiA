@@ -1239,6 +1239,7 @@ export const enUS = {
   "settings.notice.restarting": "Restarting the local AI service…",
   "settings.notice.restarted": "The local AI service restarted.",
   "settings.restart": "Restart local service",
+  "settings.restartDiscardOthers": "Restarting the local service reloads the window. Unsaved changes in other settings sections will be lost.",
   "settings.notice.welcome": "To get started, configure at least one provider API key. OpenRouter supports chat, images, and video; DeepSeek supports chat. Keys are encrypted by the operating system and stored locally.",
   "settings.notice.saving": "Settings saved with encryption. Restarting the local AI service…",
   "settings.readinessLabel": "Setup progress",
