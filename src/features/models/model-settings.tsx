@@ -20,11 +20,11 @@ import { CatalogResults } from "@/features/models/catalog-results";
 import { ContextSettings } from "@/features/models/context-settings";
 import { RefreshButton } from "@/components/ui/refresh-button";
 import { Select, SelectContent, SelectItem, SelectTrigger, SelectValue } from "@/components/ui/select";
-import { settingsRequest, jsonRequest } from "@/features/settings/api-client";
+import { preferenceChanges, refreshPreferences } from "@/lib/models/preference-edits";
+import { savePreferences, settingsRequest, jsonRequest } from "@/features/settings/api-client";
 import { callLimitRanges, libraryModes, modelModes, modelRefKey, type ModelLibraryItem, type ModelPreferences, type ModelRef, type GenerationMode, type LibraryMode } from "@/lib/models/preferences-schema";
 import type { LibraryAvailability, LibraryModelFailure, ModelAvailability } from "@/lib/models/availability";
 import type { CatalogModel } from "@/lib/models/providers/types";
-import { useConfirm } from "@/components/ui/confirm-dialog";
 import { useSettingsDirty } from "@/features/settings/settings-context";
 import { announceModelPreferencesChanged } from "@/features/models/preference-events";
 import { animateRemoval, removalKey } from "@/lib/ui/removal";
@@ -59,27 +59,6 @@ function callLimitProblems(limits: ModelPreferences["callLimits"]) {
   } catch { problems.add("timeZone"); }
   return problems;
 }
-/** The part of the preferences this section edits and saves; the library is changed one model at a time and saved at once. */
-const preferenceKey = (value: ModelPreferences) => JSON.stringify({ ...value, library: undefined, legacyCandidates: undefined });
-const sameValue = (a: unknown, b: unknown) => JSON.stringify(a) === JSON.stringify(b);
-const isRecord = (value: unknown): value is Record<string, unknown> => typeof value === "object" && value !== null && !Array.isArray(value);
-/**
- * Applies what was edited here since `base` onto `latest`, one field deep. The
- * default chat model and the backup limits are also set from other sections of
- * the settings, so a save from here must not put back the values it loaded.
- */
-function applyEdits(base: ModelPreferences, edited: ModelPreferences, latest: ModelPreferences): ModelPreferences {
-  const before = base as unknown as Record<string, unknown>, now = latest as unknown as Record<string, unknown>;
-  const next: Record<string, unknown> = { ...now };
-  for (const [key, value] of Object.entries(edited)) {
-    if (key === "library" || key === "legacyCandidates" || sameValue(value, before[key])) continue;
-    const original = before[key], current = now[key];
-    next[key] = isRecord(value) && isRecord(original) && isRecord(current)
-      ? { ...current, ...Object.fromEntries(Object.entries(value).filter(([field, fieldValue]) => !sameValue(fieldValue, original[field]))) }
-      : value;
-  }
-  return next as unknown as ModelPreferences;
-}
 const fromSelectValue = (value: string): ModelRef | null => {
   if (value === UNSET) return null;
   const [providerId, ...rest] = value.split(":");
@@ -89,13 +68,10 @@ const fromSelectValue = (value: string): ModelRef | null => {
 /** The model library, the official catalogs, and the defaults and limits every call follows. */
 export function ModelSettings() {
   useLocale();
-  const confirm = useConfirm();
   const toast = useToast();
-  const [settings, setSettings] = useState<ModelPreferences | null>(null);
-  // The preferences as last loaded or saved, to tell an edit in progress from what is stored.
-  const [savedPreferences, setSavedPreferences] = useState<ModelPreferences | null>(null);
-  // Read after a request comes back, when the value this render closed over may be older.
-  const savedRef = useRef<ModelPreferences | null>(null);
+  const [form, setForm] = useState<{ base: ModelPreferences; draft: ModelPreferences } | null>(null);
+  const settings = form?.draft;
+  const setSettings = (draft: ModelPreferences) => setForm(current => current && { ...current, draft });
   const [catalogMode, setCatalogMode] = useState<LibraryMode>("chat");
   // The catalog is browsed one provider at a time. Two entries with the same
   // model id are different models, so mixing them into one list would hide
@@ -113,10 +89,8 @@ export function ModelSettings() {
   const libraryWrites = useRef<Promise<void>>(Promise.resolve());
   const load = useCallback(async () => {
     const preferences = await settingsRequest<{ data: ModelPreferences; availability: LibraryAvailability; providers: ProviderSummary[]; recentFailures: LibraryModelFailure[] }>("/api/models");
-    const base = savedRef.current;
-    setSettings(current => current && base ? applyEdits(base, current, preferences.data) : preferences.data);
-    savedRef.current = preferences.data;
-    setSavedPreferences(preferences.data);
+    setForm(current => current ? refreshPreferences(current.base, current.draft, preferences.data)
+      : { base: preferences.data, draft: preferences.data });
     setAvailability(preferences.availability ?? {});
     setProviders(preferences.providers ?? []);
     setWarnings(preferences.recentFailures.map(item => tf("models.notFoundOn", { modelId: item.modelId, date: formatDateTime(item.failedAt, { month: "short", day: "numeric" }) })));
@@ -148,16 +122,12 @@ export function ModelSettings() {
     // The server may also have made it the default for modes that had none. Both
     // the form and its saved copy take that in, so it does not read as an unsaved edit.
     const ref: ModelRef = { providerId: result.data.providerId, modelId: result.data.modelId };
-    const merge = (current: ModelPreferences | null) => current ? {
+    const merge = (current: ModelPreferences) => ({
       ...current, ...Object.fromEntries(result.defaulted.map(mode => [mode, { ...current[mode], model: ref }])),
       library: [...current.library.filter(model => modelRefKey(model) !== key), result.data],
       legacyCandidates: current.legacyCandidates.filter(candidate => modelRefKey(candidate.ref) !== key),
-    } : current;
-    const base = savedRef.current;
-    const saved = merge(base);
-    setSettings(current => current && base && saved ? applyEdits(base, current, saved) : merge(current));
-    savedRef.current = saved;
-    setSavedPreferences(saved);
+    });
+    setForm(current => current && refreshPreferences(current.base, current.draft, merge(current.base), { defaulted: result.defaulted }));
     announceModelPreferencesChanged();
     toast(result.alreadyAdded ? tf("models.notice.addedBefore", { modelId: item.modelId })
       : result.defaulted.length ? tf("models.notice.addedAsDefault", { modelId: item.modelId }) : tf("models.notice.added", { modelId: item.modelId }));
@@ -180,11 +150,8 @@ export function ModelSettings() {
     }
   }
   /** A removal's result taken in without dropping edits in progress or another change that finished meanwhile. */
-  function takeRemoval(latest: ModelPreferences) {
-    const base = savedRef.current;
-    setSettings(current => current && base ? applyEdits(base, current, latest) : latest);
-    savedRef.current = latest;
-    setSavedPreferences(latest);
+  function takeRemoval(latest: ModelPreferences, { providerId, modelId }: ModelRef) {
+    setForm(current => current && refreshPreferences(current.base, current.draft, latest, { removed: { providerId, modelId } }));
     announceModelPreferencesChanged();
   }
   function changeMode(mode: GenerationMode, field: "model" | "fallback", value: ModelRef | null) { if (settings) setSettings({ ...settings, [mode]: { ...settings[mode], [field]: value } }); }
@@ -200,8 +167,19 @@ export function ModelSettings() {
   }, [settings]);
   const filteredModels = useMemo(() => (activeCatalog?.models ?? []).filter(item => `${item.modelId} ${item.name} ${item.description}`.toLowerCase().includes(query.toLowerCase())), [activeCatalog, query]);
   const added = useMemo(() => new Set(settings?.library.map(item => modelRefKey(item)) ?? []), [settings]);
-  function updateSettings(next: ModelPreferences) { savedRef.current = next; setSettings(next); setSavedPreferences(next); announceModelPreferencesChanged(); }
-  useSettingsDirty(Boolean(settings && savedPreferences && preferenceKey(settings) !== preferenceKey(savedPreferences)));
+  async function save() {
+    if (!form) return;
+    const write = libraryWrites.current.then(async () => {
+      const { data } = await savePreferences(form.base, form.draft);
+      setForm({ base: data, draft: data });
+      announceModelPreferencesChanged();
+      toast(t("models.notice.preferencesSaved"));
+    });
+    libraryWrites.current = write.catch(() => {});
+    await write;
+  }
+  const dirty = !!form && preferenceChanges(form.base, form.draft).length > 0;
+  useSettingsDirty(dirty, busy && dirty);
   const providerName = (providerId: string) => providers.find(provider => provider.providerId === providerId)?.displayName ?? providerId;
   // Written out rather than interpolated: the locale table is typed by key, and
   // a computed string would quietly fall out of that check.
@@ -225,7 +203,7 @@ export function ModelSettings() {
           <DropdownMenu modal={false}>
             <DropdownMenuTrigger asChild><Button size="icon-sm" variant="ghost" className="item-row-action col-end" disabled={busy || pendingModels.has(modelRefKey(item))} aria-busy={pendingModels.has(modelRefKey(item)) || undefined} aria-label={tf("ui.assistants.moreActionsFor", { v0: item.name })}><MoreHorizontal aria-hidden="true" /></Button></DropdownMenuTrigger>
             <DropdownMenuContent align="end">
-              <DropdownMenuItem variant="destructive" onSelect={() => void changeLibrary(modelRefKey(item), async () => { const result = await settingsRequest<{ data: ModelPreferences }>("/api/models/library", jsonRequest("POST", { action: "remove", model: { providerId: item.providerId, modelId: item.modelId } })); await animateRemoval(`model:${modelRefKey(item)}`, () => takeRemoval(result.data)); toast(tf("models.removedFromLibrary", { modelId: item.modelId })); })}><Trash2 aria-hidden="true" />{t("models.remove")}</DropdownMenuItem>
+              <DropdownMenuItem variant="destructive" onSelect={() => void changeLibrary(modelRefKey(item), async () => { const result = await settingsRequest<{ data: ModelPreferences }>("/api/models/library", jsonRequest("POST", { action: "remove", model: { providerId: item.providerId, modelId: item.modelId } })); await animateRemoval(`model:${modelRefKey(item)}`, () => takeRemoval(result.data, item)); toast(tf("models.removedFromLibrary", { modelId: item.modelId })); })}><Trash2 aria-hidden="true" />{t("models.remove")}</DropdownMenuItem>
             </DropdownMenuContent>
           </DropdownMenu></li>)}</ul> : <p className="empty-state models-library-empty">{t("models.libraryEmpty")}</p>}
       </section>
@@ -339,7 +317,7 @@ export function ModelSettings() {
         </fieldset>
         <details className="settings-disclosure"><summary className="settings-disclosure-trigger cursor-pointer text-foreground">{t("models.ratesTitle")}</summary><p className="my-3 text-sm text-muted-foreground">{t("models.ratesDescription")}</p>{rateModels.map(id => <fieldset key={id} className="mb-3 grid gap-2 sm:grid-cols-3"><legend className="break-all font-mono text-xs text-muted-foreground">{id}</legend>{([ ["inputPerMillion", t("models.rateInputLabel")], ["cacheReadPerMillion", t("models.rateCacheReadLabel")], ["cacheWritePerMillion", t("models.rateCacheWriteLabel")], ["outputPerMillion", t("models.rateOutputLabel")], ["perRequest", t("models.rateRequestLabel")] ] as const).map(([key, label]) => <label key={key} className="text-xs">{label}<Input aria-label={`${id} ${label}`} type="number" step="any" min={0} value={settings.rates[id]?.[key] ?? ""} disabled={busy} onChange={event => changeRate(id, key, event.target.value)} /></label>)}</fieldset>)}</details>
         {/* Saving belongs to the settings above it, so it sits in their footer rather than floating after the last field. */}
-        <footer className="flex flex-wrap items-center justify-between gap-3 border-t border-border/55 pt-4"><p role={limitProblems.size ? "status" : undefined} className={limitProblems.size ? "text-xs text-destructive" : "text-xs text-muted-foreground"}>{limitProblems.size ? t("ui.models.fixLimitsBeforeSaving") : t("models.preferencesNote")}</p><Button size="sm" disabled={busy || limitProblems.size > 0} onClick={() => void run(async () => { await libraryWrites.current; const { data: latest } = await settingsRequest<{ data: ModelPreferences }>("/api/models"); const saved = await settingsRequest<{ data: ModelPreferences }>("/api/models", jsonRequest("PUT", savedPreferences ? applyEdits(savedPreferences, settings, latest) : settings)); updateSettings(saved.data); toast(t("models.notice.preferencesSaved")); })}>{t("models.savePreferences")}</Button></footer>
+        <footer className="flex flex-wrap items-center justify-between gap-3 border-t border-border/55 pt-4"><p role={limitProblems.size ? "status" : undefined} className={limitProblems.size ? "text-xs text-destructive" : "text-xs text-muted-foreground"}>{limitProblems.size ? t("ui.models.fixLimitsBeforeSaving") : t("models.preferencesNote")}</p><Button size="sm" disabled={busy || limitProblems.size > 0 || (dirty && pendingModels.size > 0)} onClick={() => void run(save)}>{t("models.savePreferences")}</Button></footer>
       </section>
     </>}
   </>;

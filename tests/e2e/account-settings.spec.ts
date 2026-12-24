@@ -173,6 +173,25 @@ test("saved mode defaults apply to new conversations and model settings survive 
   await expect(page.getByText("Claude Opus Offline", { exact: true })).toBeVisible();
 });
 
+test("removing the saved default keeps its pending replacement editable and saveable", async ({ page, app }) => {
+  await register(page, app.origin);
+  await page.goto(app.origin + "/models");
+  for (const id of ["anthropic/claude-opus-4.6", "google/gemini-3-flash-preview"]) {
+    const row = page.locator("li").filter({ hasText: id });
+    await row.getByRole("button", { name: "添加", exact: true }).click();
+    await expect(row.getByRole("button", { name: "已添加", exact: true })).toBeVisible();
+  }
+  const control = page.getByLabel("聊天默认模型", { exact: true });
+  await chooseOption(control, "Gemini Flash Offline");
+  const original = page.locator("#model-library li").filter({ hasText: "anthropic/claude-opus-4.6" });
+  await chooseRowAction(page, original, "移除");
+  await expect(original).toHaveCount(0);
+  await expect(control).toContainText("Gemini Flash Offline");
+  await page.getByRole("button", { name: "保存模型偏好" }).click();
+  await expect(toasts(page)).toContainText("模型偏好已保存");
+  expect((await browserData(page, "/api/models")).chat.model.modelId).toBe("google/gemini-3-flash-preview");
+});
+
 test("configured chat fallback runs through the real provider adapter and persists usage estimates", { tag: "@integration" }, async ({ page, app }) => {
   await register(page, app.origin); await page.goto(`${app.origin}/models`);
   for (const modelId of ["anthropic/claude-opus-4.6", "google/gemini-3-flash-preview"]) {
@@ -407,17 +426,17 @@ test("a suspended window rejects a late settings write and reloads the restored 
   let send!: () => void;
   const held = new Promise<void>(resolve => { send = resolve; });
   await other.route("**/api/models", async route => {
-    if (route.request().method() === "PUT") await held;
+    if (route.request().method() === "PATCH") await held;
     await route.continue();
   });
-  const write = other.waitForRequest(request => request.url().endsWith("/api/models") && request.method() === "PUT");
+  const write = other.waitForRequest(request => request.url().endsWith("/api/models") && request.method() === "PATCH");
   await other.getByRole("button", { name: "保存保留策略" }).click();
   expect((await write).headers()["x-ria-workspace"]).toBe("original");
   const result = await page.context().request.post(app.origin + "/api/backups/" + backupId, { data: { confirm: true } });
   expect(result.status()).toBe(200);
   const version = (await result.json()).data.safetyBackupId;
   await expect(page.locator("html")).toHaveAttribute("data-workspace-version", version);
-  const rejected = other.waitForResponse(response => response.url().endsWith("/api/models") && response.request().method() === "PUT");
+  const rejected = other.waitForResponse(response => response.url().endsWith("/api/models") && response.request().method() === "PATCH");
   send();
   expect((await rejected).status()).toBe(409);
   await expect(days).toHaveValue("17");

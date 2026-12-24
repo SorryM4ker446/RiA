@@ -41,14 +41,15 @@ import { DataLocationSettings } from "@/features/settings/data-location";
  */
 export function SettingsProvider({ children }: { children: ReactNode }) {
   // Who reported unsaved edits, and in which section.
-  const [unsaved, setUnsaved] = useState<ReadonlyMap<string, SettingsSectionId>>(() => new Map());
-  const markUnsaved = useCallback((id: string, section: SettingsSectionId, value: boolean) => setUnsaved(current => {
-    if (value === current.has(id)) return current;
+  const [unsaved, setUnsaved] = useState<ReadonlyMap<string, { section: SettingsSectionId; saving: boolean }>>(() => new Map());
+  const markUnsaved = useCallback((id: string, section: SettingsSectionId, value: boolean, saving = false) => setUnsaved(current => {
+    if (!value && !current.has(id)) return current;
     const next = new Map(current);
-    if (value) next.set(id, section); else next.delete(id);
+    if (value) next.set(id, { section, saving }); else next.delete(id);
     return next;
   }), []);
-  const unsavedSections = useMemo(() => new Set(unsaved.values()), [unsaved]);
+  const unsavedSections = useMemo(() => new Set(Array.from(unsaved.values(), item => item.section)), [unsaved]);
+  const saving = Array.from(unsaved.values()).some(item => item.saving);
   const pushedRef = useRef(false);
   const [anchor, setAnchor] = useState<string | null>(null);
   const open = useCallback((section?: SettingsSectionId, target?: string) => {
@@ -62,7 +63,7 @@ export function SettingsProvider({ children }: { children: ReactNode }) {
   const clearAnchor = useCallback(() => setAnchor(null), []);
   // A click on the system notification about a new version opens where it can be installed.
   useEffect(() => window.riaDesktop?.updates?.onOpen(() => open("application", "updates")), [open]);
-  const value = useMemo(() => ({ open, unsavedSections, markUnsaved, pushedRef, anchor, clearAnchor }), [open, unsavedSections, markUnsaved, anchor, clearAnchor]);
+  const value = useMemo(() => ({ open, unsavedSections, saving, markUnsaved, pushedRef, anchor, clearAnchor }), [open, unsavedSections, saving, markUnsaved, anchor, clearAnchor]);
   return <SettingsContext.Provider value={value}>
     {children}
     {/* Reading the address suspends while a page is prerendered; only the overlay waits for it. */}
@@ -121,7 +122,7 @@ function SectionContent({ id, active }: { id: SettingsSectionId; active: boolean
 function SettingsOverlay() {
   useLocale();
   const context = useSettingsContext();
-  const { unsavedSections, pushedRef, anchor, clearAnchor } = context;
+  const { unsavedSections, saving, pushedRef, anchor, clearAnchor } = context;
   const confirm = useConfirm();
   const desktop = useDesktopRuntime();
   const router = useRouter();
@@ -154,24 +155,24 @@ function SettingsOverlay() {
   }), [confirm]);
 
   useEffect(() => {
-    if (!held || !shown) return;
+    if (!held || !shown || saving) return;
     let current = true;
-    void confirmDiscard().then(discard => {
+    void (unsavedSections.size ? confirmDiscard() : Promise.resolve(true)).then(discard => {
       if (!current) return;
       if (discard) setHeld(false);
       else { pushedRef.current = true; window.history.pushState(null, "", settingsUrl(shown)); }
     });
     return () => { current = false; };
-  }, [held, shown, confirmDiscard, pushedRef]);
+  }, [held, shown, saving, unsavedSections.size, confirmDiscard, pushedRef]);
 
   const requestClose = useCallback(async () => {
     // A confirmation drawn by the section itself is answered first.
-    if (document.querySelector("dialog[open]")) return;
+    if (saving || document.querySelector("dialog[open]")) return;
     if (unsavedSections.size && !(await confirmDiscard())) return;
     setLeaving(true);
     if (pushedRef.current) { pushedRef.current = false; window.history.back(); }
     else window.history.replaceState(null, "", settingsUrl(null));
-  }, [unsavedSections, confirmDiscard, pushedRef]);
+  }, [saving, unsavedSections, confirmDiscard, pushedRef]);
 
   /**
    * A link inside the settings that leads to another page would drop unsaved
@@ -187,6 +188,7 @@ function SettingsOverlay() {
     if (url.hash && url.pathname === window.location.pathname && url.search === window.location.search) return;
     event.preventDefault();
     event.stopPropagation();
+    if (saving) return;
     void confirmDiscard().then(discard => {
       if (!discard) return;
       setLeaving(true);
@@ -221,6 +223,7 @@ function SettingsOverlay() {
 
 function SettingsWindow({ open, section, kept, desktop, anchor, onAnchorShown, onSelect }: { open: boolean; section: SettingsSectionId; kept: ReadonlySet<SettingsSectionId>; desktop: boolean; anchor: string | null; onAnchorShown: () => void; onSelect: (section: SettingsSectionId) => void }) {
   useLocale();
+  const { saving } = useSettingsContext();
   const root = useRef<HTMLDivElement>(null);
   const groups = NAV_GROUPS();
   const order = groups.flatMap(group => group.items.map(item => item.id));
@@ -268,7 +271,7 @@ function SettingsWindow({ open, section, kept, desktop, anchor, onAnchorShown, o
       </TabsList>
     </aside>
     <Dialog.Close asChild>
-      <Button className="settings-window-close" variant="ghost" size="icon-sm" aria-label={t("ui.settingsOverlay.close")}><X aria-hidden="true" /></Button>
+      <Button className="settings-window-close" variant="ghost" size="icon-sm" disabled={saving} aria-label={t("ui.settingsOverlay.close")}><X aria-hidden="true" /></Button>
     </Dialog.Close>
     {/* Each section scrolls on its own, so one kept in the background is still where it was left. */}
     {mounted.map(id => <TabsContent key={id} value={id} forceMount className="settings-window-panel data-[state=inactive]:hidden">

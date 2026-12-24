@@ -1,13 +1,14 @@
 "use client";
 
-import { createContext, useContext, useEffect, useId, type ComponentProps, type RefObject } from "react";
+import { createContext, useContext, useLayoutEffect, useId, type ComponentProps, type RefObject } from "react";
 import { SETTINGS_PARAM, type SettingsSectionId } from "@/lib/settings/sections";
 
 export type SettingsContextValue = {
   open: (section?: SettingsSectionId, anchor?: string) => void;
   /** The sections holding edits that are not saved yet. */
   unsavedSections: ReadonlySet<SettingsSectionId>;
-  markUnsaved: (id: string, section: SettingsSectionId, unsaved: boolean) => void;
+  saving: boolean;
+  markUnsaved: (id: string, section: SettingsSectionId, unsaved: boolean, saving?: boolean) => void;
   /** Whether opening added a history entry, so closing can go back over it instead of adding another. */
   pushedRef: RefObject<boolean>;
   anchor: string | null;
@@ -36,15 +37,15 @@ export function useOpenSettings() {
  * closing the overlay asks before discarding it. Outside the overlay it does
  * nothing, so a section can also be shown elsewhere.
  */
-export function useSettingsDirty(unsaved: boolean) {
+export function useSettingsDirty(unsaved: boolean, saving = false) {
   const markUnsaved = useContext(SettingsContext)?.markUnsaved;
   const section = useContext(SettingsSectionContext);
   const id = useId();
-  useEffect(() => {
+  useLayoutEffect(() => {
     if (!markUnsaved || !section) return;
-    markUnsaved(id, section, unsaved);
+    markUnsaved(id, section, unsaved || saving, saving);
     return () => markUnsaved(id, section, false);
-  }, [markUnsaved, section, unsaved, id]);
+  }, [markUnsaved, section, unsaved, saving, id]);
 }
 
 /**

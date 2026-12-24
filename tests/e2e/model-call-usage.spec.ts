@@ -26,7 +26,7 @@ test("model limits persist and source filters display real recorded chat calls w
   await expect(page.getByText("1–32 的整数", { exact: true })).toBeVisible();
   // The limits for tasks that run on their own are with the other task rules, not here.
   await expect(page.getByLabel("每日自动运行次数", { exact: true })).toHaveCount(0);
-  const puts: string[] = []; page.on("request", request => { if (new URL(request.url()).pathname === "/api/models" && request.method() === "PUT") puts.push(request.url()); });
+  const writes: string[] = []; page.on("request", request => { if (new URL(request.url()).pathname === "/api/models" && ["PUT", "PATCH"].includes(request.method())) writes.push(request.url()); });
   for (const [label, value, message] of [
     ["每次请求压缩调用上限", "1001", "请输入 1–1,000 之间的整数"],
     [imageQuotaLabel, "0", "请输入 1–1,000 之间的整数"],
@@ -41,11 +41,11 @@ test("model limits persist and source filters display real recorded chat calls w
     await expect(save).toBeDisabled();
     await input.fill(before); await expect(input).not.toHaveAttribute("aria-invalid", "true");
   }
-  await expect(save).toBeEnabled(); expect(puts).toEqual([]);
+  await expect(save).toBeEnabled(); expect(writes).toEqual([]);
   await compaction.fill("1000"); await expect(compaction).not.toHaveAttribute("aria-invalid", "true");
   await imageQuota.fill("18");
   await page.getByLabel("预算时区").fill("America/New_York");
-  const saving = page.waitForResponse(response => new URL(response.url()).pathname === "/api/models" && response.request().method() === "PUT");
+  const saving = page.waitForResponse(response => new URL(response.url()).pathname === "/api/models" && response.request().method() === "PATCH");
   await page.getByRole("button", { name: "保存模型偏好", exact: true }).click();
   const saved = await saving;
   expect(saved.status()).toBe(200);
@@ -108,7 +108,7 @@ test("model context limits persist, fit narrow layouts, and explain oversized re
   await expect(model).toContainText("200,000");
   await model.getByLabel("上下文窗口（tokens）", { exact: true }).fill("32768");
   await model.getByLabel("每次最大输出（tokens）", { exact: true }).fill("2048");
-  const saving = page.waitForResponse(response => new URL(response.url()).pathname === "/api/models" && response.request().method() === "PUT");
+  const saving = page.waitForResponse(response => new URL(response.url()).pathname === "/api/models" && response.request().method() === "PATCH");
   await page.getByRole("button", { name: "保存模型偏好", exact: true }).click();
   expect((await saving).status()).toBe(200);
   await page.reload(); await page.getByText("上下文容量与压缩", { exact: true }).click();

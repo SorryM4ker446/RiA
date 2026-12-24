@@ -113,39 +113,6 @@ function KnowledgeWorkspace() {
   const [documentHits, setDocumentHits] = useState<DocumentSource[] | null>(null);
   const [searchingDocuments, setSearchingDocuments] = useState(false);
   const documentSearch = useRef<AbortController | null>(null);
-  const [persona, setPersona] = useState({ name: "", language: "", answerStyle: "", notes: "" });
-  const [isSavingPersona, setIsSavingPersona] = useState(false);
-
-  async function loadPersona() {
-    try {
-      const response = await fetch("/api/models", { cache: "no-store" });
-      if (!response.ok) return;
-      const payload = await response.json();
-      if (payload?.data?.persona) setPersona(payload.data.persona);
-    } catch {
-      // The card stays editable even when the current values cannot be read.
-    }
-  }
-
-  async function savePersona() {
-    setIsSavingPersona(true);
-    setError(null);
-    try {
-      const current = await (await fetch("/api/models", { cache: "no-store" })).json();
-      // The server keeps ownership of the library, so the change is sent on top
-      // of what it holds rather than overwriting the whole document.
-      const response = await workspaceFetch("/api/models", {
-        method: "PUT",
-        headers: { "Content-Type": "application/json" },
-        body: JSON.stringify({ ...current.data, persona }),
-      });
-      if (!response.ok) throw new Error(readApiErrorMessage(await response.json(), t("knowledge.error.update")));
-    } catch (saveError) {
-      setError(saveError instanceof Error ? saveError.message : t("knowledge.error.update"));
-    } finally {
-      setIsSavingPersona(false);
-    }
-  }
   const [editingValue, setEditingValue] = useState("");
   const [key, setKey] = useState("");
   const [value, setValue] = useState("");
@@ -326,7 +293,6 @@ function KnowledgeWorkspace() {
 
   useEffect(() => {
     void loadPending();
-    void loadPersona();
     return () => documentSearch.current?.abort();
   }, []);
 
