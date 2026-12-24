@@ -2,6 +2,8 @@ import assert from "node:assert/strict";
 import { createHash, randomUUID } from "node:crypto";
 import { after, beforeEach, test } from "node:test";
 import type { UIMessage } from "ai";
+import { NextRequest } from "next/server";
+import { localAccessCookie } from "../helpers/local-access";
 import { createTestDatabase } from "../helpers/database";
 
 const cleanup = createTestDatabase();
@@ -133,3 +135,35 @@ test("giving up a pending approval records it as rejected without running it, on
   await assert.rejects(claimToolApproval(chat.id, approve), { code: "CONFLICT" }, "a given-up request cannot be approved afterwards");
   await assert.rejects(declineToolApprovals(chat.id, "missing", "Rejected by user"), { code: "NOT_FOUND" });
 });
+
+for (const revising of [false, true]) {
+  test(`declining only the displayed approvals ${revising ? "stops work when revising" : "leaves unrelated work running"}`, async t => {
+    const { POST } = await import("@/app/api/conversations/[id]/messages/[messageId]/decline/route");
+    const { liveSubagents } = await import("@/lib/agents/live-subagents");
+    const { id } = await db.chat.create({ data: { title: "Waiting" } });
+    const runId = randomUUID();
+    const content = encodePersistedAssistantToolMessage({
+      type: "assistant-tool-message", runId, text: "Please confirm", completion: { delivery: "waiting_approval" },
+      tools: ["one", "two"].map(toolCallId => ({
+        toolName: "createTask", toolCallId, state: "approval-requested", input: {}, approval: { id: toolCallId + "-new" },
+      })),
+    });
+    await saveChatMessage({ chatId: id, role: "assistant", content, clientMessageId: "reply", updateExisting: true });
+    const child = { id: randomUUID(), chatId: id, runId, toolCallId: "other", background: true, controller: new AbortController(), currentStep: null };
+    liveSubagents.set(child.id, child);
+    t.after(() => { liveSubagents.delete(child.id); });
+    const decline = (approvals?: string[]) => POST(new NextRequest(`http://localhost/api/conversations/${id}/messages/reply/decline`, {
+      method: "POST", headers: { host: "localhost", cookie: localAccessCookie(), "content-type": "application/json" },
+      body: JSON.stringify({ approvals, revising }),
+    }), { params: Promise.resolve({ id, messageId: "reply" }) });
+    assert.equal((await decline()).status, 400);
+    for (const approvals of [["one-old", "two-new"], ["one-new"], ["one-new", "one-new"]])
+      assert.equal((await decline(approvals)).status, 409);
+    assert.equal(child.controller.signal.aborted, false);
+    const result = await decline(["two-new", "one-new"]);
+    assert.equal(result.status, 200, await result.clone().text());
+    assert.equal(child.controller.signal.aborted, revising);
+    const saved = await db.message.findFirstOrThrow({ where: { chatId: id } });
+    assert.deepEqual(decodePersistedAssistantToolMessage(saved.content)?.completion, { delivery: "blocked", reason: "operation-denied" });
+  });
+}

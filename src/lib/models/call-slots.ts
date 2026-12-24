@@ -130,6 +130,7 @@ export function activeAttemptIds() { return new Set(attemptSlots.keys()); }
 
 /** A turn under way, which the calls it makes tell when they wait for a place or retry. */
 export type TurnContext = {
+  steering?: import("@/lib/chat/steering").TurnSteering;
   beginSettlement?: () => void;
   notify: (notice: SlotNotice) => void;
   ended: boolean;

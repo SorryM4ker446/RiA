@@ -1,3 +1,4 @@
+import { TurnSteering } from "./steering";
 import { ApiError, normalizeApiError } from "@/lib/server/api-error";
 import { compactBacklog } from "@/lib/chat/stream-backlog";
 import type { TurnExecution, TurnResult } from "@/lib/chat/finish-reason";
@@ -54,7 +55,8 @@ type LiveTurn = {
   /** Whether the last chunk ended an event, so a notice can go in between without splitting one. */
   atBoundary: boolean;
   /** Notices waiting for the end of an event. */
-  pendingNotices: SlotNotice[];
+  steering?: TurnSteering;
+  pendingNotices: Uint8Array[];
   queued: boolean;
   settling?: boolean;
   done: boolean;
@@ -264,17 +266,17 @@ function wakeAll(turn: LiveTurn) {
 function append(turn: LiveTurn, bytes: Uint8Array) {
   turn.chunks.push(bytes);
   turn.atBoundary = endsEvent(bytes);
-  if (turn.atBoundary) for (const notice of turn.pendingNotices.splice(0)) turn.chunks.push(noticeChunk(notice));
+  if (turn.atBoundary) turn.chunks.push(...turn.pendingNotices.splice(0));
   wakeAll(turn);
 }
 
 /** A notice is transient: the page shows it while it is true, and nothing keeps it. */
 const noticeChunk = (notice: SlotNotice) => sse({ type: "data-turn-status", data: notice, transient: true });
 
-function notify(turn: LiveTurn, notice: SlotNotice) {
+function notify(turn: LiveTurn, notice: Uint8Array) {
   if (turn.done) return;
   if (!turn.atBoundary) { turn.pendingNotices.push(notice); return; }
-  turn.chunks.push(noticeChunk(notice));
+  turn.chunks.push(notice);
   wakeAll(turn);
 }
 
@@ -291,6 +293,7 @@ function notify(turn: LiveTurn, notice: SlotNotice) {
  */
 type StartTurn = (signal: AbortSignal) => Promise<Response | TurnExecution>;
 type HoldOptions = {
+  allowSteering?: boolean | "after-approval";
   waitForResult?: boolean;
   source: TurnSource;
   outer?: AbortSignal;
@@ -328,9 +331,15 @@ export async function holdTurn(chatId: string, start: StartTurn, options: HoldOp
   const context: TurnContext = { ended: false, beginSettlement: () => { turn.settling = true; }, taskRunId: options.taskRunId, notify: notice => {
     if (notice.state === "queued" && !turn.queued) { turn.queued = true; emit({ type: "turn-queued", chatId: turn.chatId, source: options.source }); }
     if (notice.state === "running" && turn.queued) { turn.queued = false; emit({ type: "turn-running", chatId: turn.chatId, source: options.source }); }
-    notify(turn, notice);
+    notify(turn, noticeChunk(notice));
   } };
 
+  if (options.allowSteering && options.source === "chat" && !options.taskRunId) {
+    turn.steering = context.steering = new TurnSteering(data => {
+      if (turn.headers) notify(turn, sse({ type: "data-turn-steering", data, transient: true }));
+    }, options.allowSteering === "after-approval");
+    controller.signal.addEventListener("abort", () => turn.steering?.close(), { once: true });
+  }
   let result: Promise<TurnResult> | undefined;
   const release = () => {
     options.outer?.removeEventListener("abort", stopWithOuter);
@@ -347,10 +356,13 @@ export async function holdTurn(chatId: string, start: StartTurn, options: HoldOp
   const pump = async (response: Response): Promise<TurnResult> => {
     const reader = response.body?.getReader();
     try {
+      let first = true;
       while (reader) {
         const { done, value } = await reader.read();
         if (done) break;
         append(turn, value);
+        if (first && turn.steering) notify(turn, sse({ type: "data-turn-steering", data: turn.steering.snapshot(), transient: true }));
+        first = false;
       }
     } catch {
       console.error("chat.turn.stream_failed");
@@ -397,6 +409,14 @@ export async function holdTurn(chatId: string, start: StartTurn, options: HoldOp
   const finished = runInTurn(context, () => pump(response));
   if (options.waitForResult) return finished;
   return new Response(follow(turn), { status: response.status, headers: turn.headers });
+}
+
+export function steerTurn(chatId: string, input: Parameters<TurnSteering["submit"]>[0]) {
+  const turn = registry.turns.get(chatId);
+  if (!turn?.headers || turn.done || turn.settling || turn.controller.signal.aborted || !turn.steering?.submit(input)) {
+    throw new ApiError({ code: "CONFLICT", message: t("chat.steer.refused") });
+  }
+  return turn.steering.snapshot();
 }
 
 /** Attaches to the turn running in a conversation, from its start; null when none is. */

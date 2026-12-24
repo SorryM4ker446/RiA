@@ -23,6 +23,13 @@ export function stopLiveSubagent(child: LiveSubagent) {
   return true;
 }
 
+/** An approval continuation can share a reply with earlier background work. */
+export function stopReplySubagents(chatId: string, runIds: readonly string[]) {
+  for (const child of liveSubagents.values()) {
+    if (child.chatId === chatId && child.runId && runIds.includes(child.runId)) stopLiveSubagent(child);
+  }
+}
+
 /** The parent remains the budget and history owner after its reply ends.
  * Only a live background child can still execute under that owner. */
 export function canExecuteForRun(run: { id: string; chatId: string | null; status: string }, subagentId?: string, parentToolCallId?: string) {

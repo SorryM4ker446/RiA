@@ -1,3 +1,4 @@
+import { stopReplySubagents } from "@/lib/agents/live-subagents";
 import { defaultApprovalRule } from "@/lib/approvals/preferences";
 import { MessageRole, MessageStatus, type Message, type Prisma } from "@prisma/client";
 import { randomUUID } from "node:crypto";
@@ -356,7 +357,7 @@ export async function claimToolApproval(chatId: string, message: UIMessage, hist
  * cannot call tools and so cannot carry on from either answer. Nothing runs; the calls are
  * recorded as rejected, and the conversation goes on from the next message.
  */
-export async function declineToolApprovals(chatId: string, messageId: string, reason: string) {
+export async function declineToolApprovals(chatId: string, messageId: string, reason: string, decision?: { approvals?: string[]; revising?: boolean }) {
   const existing = await db.message.findFirst({ where: {
     chatId, role: "assistant",
     OR: [{ id: messageId }, { clientMessageId: messageId }],
@@ -364,7 +365,12 @@ export async function declineToolApprovals(chatId: string, messageId: string, re
   const persisted = existing ? decodePersistedAssistantToolMessage(existing.content) : null;
   if (!existing || !persisted) throw new ApiError({ code: "NOT_FOUND", message: t("server.approval.notFound") });
   const pending = persisted.tools.filter(tool => tool.state === "approval-requested" && tool.approval?.id);
-  if (!pending.length) throw new ApiError({ code: "CONFLICT", message: t("server.approval.noLongerPending") });
+  const expected = decision?.approvals;
+  const pendingIds = new Set(pending.map(tool => tool.approval!.id));
+  if (!pending.length || (decision?.revising && !expected) || (expected &&
+    (expected.length !== pending.length || pendingIds.size !== pending.length || expected.some(id => !pendingIds.delete(id))))) {
+    throw new ApiError({ code: "CONFLICT", message: t("server.approval.noLongerPending") });
+  }
   for (const tool of pending) {
     tool.state = "output-denied";
     tool.approval = { ...tool.approval!, approved: false, reason };
@@ -376,6 +382,7 @@ export async function declineToolApprovals(chatId: string, messageId: string, re
     data: { content: encodePersistedAssistantToolMessage(persisted) },
   });
   if (declined.count !== 1) throw new ApiError({ code: "CONFLICT", message: t("server.approval.alreadyProcessed") });
+  if (decision?.revising) stopReplySubagents(chatId, [...(persisted.runIds ?? []), ...(persisted.runId ? [persisted.runId] : [])]);
   return pending.map(tool => tool.toolCallId);
 }
 

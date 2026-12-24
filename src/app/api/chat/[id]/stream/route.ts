@@ -1,7 +1,11 @@
 import { NextRequest } from "next/server";
 import { requireLocalWorkspace } from "@/lib/local/workspace";
-import { attachTurn, stopTurn } from "@/lib/chat/live-turns";
-import { createApiErrorResponse, normalizeApiError } from "@/lib/server/api-error";
+import { steeringRequest } from "@/lib/chat/steering";
+import { protectDataOperation } from "@/lib/server/data-operations";
+import { readJsonBody } from "@/lib/server/request-body";
+import { t } from "@/lib/locale";
+import { attachTurn, stopTurn, steerTurn } from "@/lib/chat/live-turns";
+import { ApiError, createApiErrorResponse, normalizeApiError } from "@/lib/server/api-error";
 
 type Params = { params: Promise<{ id: string }> };
 
@@ -22,6 +26,18 @@ export async function GET(req: NextRequest, context: Params) {
     return createApiErrorResponse(error, "Failed to read the answer");
   }
 }
+
+export const POST = protectDataOperation(async (req: NextRequest, context: Params) => {
+  try {
+    await requireLocalWorkspace(req);
+    const { id } = await context.params;
+    const parsed = steeringRequest.safeParse(await readJsonBody(req, 32 * 1024));
+    if (!parsed.success) throw new ApiError({ code: "VALIDATION_ERROR", message: t("chat.steer.refused") });
+    return Response.json({ data: steerTurn(id, parsed.data) }, { headers: { "Cache-Control": "no-store" } });
+  } catch (error) {
+    return createApiErrorResponse(error, "Failed to update the current answer");
+  }
+});
 
 export async function DELETE(req: NextRequest, context: Params) {
   try {

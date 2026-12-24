@@ -1,3 +1,4 @@
+import { steeringRecords } from "@/lib/chat/steering";
 import { thinkingRecordSchema, type ThinkingRecord } from "@/lib/chat/thinking";
 import { readReasoningReplay, reasoningReplaySchema } from "@/lib/models/reasoning-replay";
 import { messageInvocationSchema, messageNoticeSchema, readMessageInvocation, readMessageNotice, type MessageInvocation, type MessageNotice } from "@/lib/chat/invocation-schema";
@@ -86,6 +87,7 @@ export type PersistedAssistantToolMessagePayload = {
   steps?: PersistedStep[];
   /** Optional tools this turn could not use, recorded for the note below. */
   unavailableTools?: string[];
+  steering?: import("@/lib/chat/steering").SteeringRecord[];
   /** The tool the user chose for this turn, when the model answered without calling it. */
   skippedTool?: string;
   documentSources?: DocumentSource[];
@@ -298,6 +300,7 @@ export function decodePersistedAssistantToolMessage(
         };
       });
 
+    const steering = steeringRecords.safeParse(parsed.steering);
     const completion = completionSchema.safeParse(parsed.completion);
     const answeredBy = modelRefSchema.safeParse(parsed.answeredBy);
     const report = contextReportSchema.safeParse(parsed.contextBudget);
@@ -305,6 +308,7 @@ export function decodePersistedAssistantToolMessage(
     return {
       type: "assistant-tool-message",
       text: parsed.text,
+      ...(steering.success ? { steering: steering.data } : {}),
       ...(completion.success ? { completion: completion.data } : {}),
       ...(parsed.scheduled === true ? { scheduled: true } : {}),
       ...(typeof parsed.usageId === "string" && /^[a-zA-Z0-9_-]{1,128}$/.test(parsed.usageId) ? { usageId: parsed.usageId } : {}),

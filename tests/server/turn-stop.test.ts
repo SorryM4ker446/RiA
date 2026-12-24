@@ -137,3 +137,37 @@ test("stopping an approval continuation before it starts restores the decision w
   assert.equal(submissions, 1);
   assert.ok(session.chat.lastMessage?.parts.some(part => "state" in part && part.state === "approval-requested"));
 });
+
+test("updates expire on stop, cannot follow a reused client id, and cancel only children of the earlier plan", async () => {
+  const { currentTurn } = await import("@/lib/models/call-slots");
+  const { steerTurn } = await import("@/lib/chat/live-turns");
+  const chatId = "steer";
+  const turnId = crypto.randomUUID();
+  let active!: import("@/lib/chat/steering").TurnSteering;
+  const start = () => holdTurn(chatId, async signal => {
+    active = currentTurn()!.steering!;
+    return new Response(new ReadableStream({ start(controller) {
+      controller.enqueue(new TextEncoder().encode("data: {}\n\n"));
+      signal.addEventListener("abort", () => controller.close());
+    } }));
+  }, { source: "chat", turnId, allowSteering: true });
+  const first = await start();
+  const child = active.childSignal;
+  active.startedTool("editProjectFile");
+  const instruction = { id: crypto.randomUUID(), target: active.snapshot().target, text: "Keep originals" };
+  const initial = steerTurn(chatId, instruction);
+  assert.equal(child.aborted, true);
+  assert.deepEqual(initial.records[0].started, ["editProjectFile"]);
+  steerTurn(chatId, { ...instruction, id: crypto.randomUUID(), text: "Keep copies too" });
+  active.applied(1);
+  assert.ok(active.pending, "a second update arrived after preparing the first request");
+  assert.equal(active.childSignal.aborted, false);
+  assert.ok(stopTurn(chatId, { turnId }));
+  assert.match(await first.text(), /"expired"/);
+  assert.deepEqual(active.snapshot().records.map(item => item.state), ["applied", "expired"]);
+  const second = await start();
+  try {
+    assert.throws(() => steerTurn(chatId, instruction), { code: "CONFLICT" });
+    assert.deepEqual(active.snapshot().records, []);
+  } finally { stopTurn(chatId, { turnId }); await second.text(); }
+});
