@@ -534,7 +534,9 @@ test("long tool turns accept follow-ups from both live and reloaded history", as
         controller.enqueue({ type: "reasoning-delta", id: `reasoning-${current}`, delta: "r".repeat(4000) });
         controller.enqueue({ type: "reasoning-end", id: `reasoning-${current}` });
       }
-      if (current <= 40) controller.enqueue({ type: "tool-call", toolCallId: `count-${current}`, toolName: "searchKnowledge", input: JSON.stringify({ query: "count-loop" }) });
+      // Exercise a long history of distinct reads. Repeating one identical
+      // empty search deliberately ends the tool loop after four attempts.
+      if (current <= 40) controller.enqueue({ type: "tool-call", toolCallId: `count-${current}`, toolName: "searchKnowledge", input: JSON.stringify({ query: `chapter ${current}` }) });
       else {
         controller.enqueue({ type: "text-start", id: "answer" });
         controller.enqueue({ type: "text-delta", id: "answer", delta: "Forty steps completed" });

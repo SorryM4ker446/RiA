@@ -261,7 +261,13 @@ test("a rejected preflight keeps background completion and undo notices for the 
   assert.equal((await applyUndo(chatId, [runId]))[0].status, "undone");
   const input = await bindTerminalApproval({ grantId, command: "echo done", runInBackground: true });
   await runTerminalCommand(input, undefined, null, { chatId });
-  await t.waitFor(() => assert.ok(getTerminalSession(input.binding.sessionId).finishedAt));
+  // Await the session itself. A model-side check would consume the very
+  // notice this test needs, and shell startup time depends on runner load.
+  const sessions = (globalThis as { __riaTerminalSessions?: Map<string, { done: Promise<void> }> }).__riaTerminalSessions;
+  const session = sessions?.get(input.binding.sessionId);
+  assert.ok(session);
+  await session.done;
+  assert.ok(getTerminalSession(input.binding.sessionId).finishedAt);
   writeFileSync(join(root, "AGENTS.md"), "a".repeat(LOCAL_FILE_LIMITS.fileBytes + 1));
   const calls = t.mock.method(languageModel, "doStream");
   const refused = await send(chatId, user("retry"));
