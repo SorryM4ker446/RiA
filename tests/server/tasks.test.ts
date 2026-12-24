@@ -73,6 +73,46 @@ test("a cron expression names the next time in the task's own zone", () => {
   assert.equal(iso(nextCronOccurrence("0 9 * * *", "UTC", new Date("2026-11-10T09:00:00Z"))), "2026-11-10T09:00:00.000Z");
 });
 
+async function settleDuringEdit(t: TestContext, once: boolean) {
+  const now = new Date("2030-01-01T09:00:20Z");
+  const due = "2030-01-01T09:00:00.000Z";
+  const schedule = once ? { cron: null, runAt: due } : { cron: "0 9 * * *" };
+  const task = await createTask(daily(schedule), new Date(+now - HOUR));
+  const first = await claimDueTask(now);
+  assert.equal(first?.id, task.id);
+  // Finish the claim after updateTask reads its snapshot and before it writes.
+  const read = db.scheduledJob.findUnique;
+  t.after(() => { db.scheduledJob.findUnique = read; });
+  db.scheduledJob.findUnique = (async args => {
+    db.scheduledJob.findUnique = read;
+    const row = await read.call(db.scheduledJob, args);
+    assert.equal(await completeTask(task.id, { status: "succeeded" }, now, first!.runId), true);
+    return row;
+  }) as typeof read;
+  return { task, now, due, schedule };
+}
+
+for (const once of [false, true]) test(`editing a ${once ? "one-time" : "repeating"} task while it settles never reopens the consumed occurrence`, async t => {
+  const { task, now, due, schedule } = await settleDuringEdit(t, once);
+  const edited = await updateTask(task.id, { title: "Renamed", enabled: true, timeZone: "UTC", ...schedule }, now);
+  assert.equal(edited?.title, "Renamed");
+  assert.equal(edited?.lastStatus, "done");
+  assert.equal(edited?.enabled, !once);
+  assert.equal(edited?.nextRunAt, once ? due : "2030-01-02T09:00:00.000Z");
+  assert.equal(await claimDueTask(new Date(+now + 1_000)), null);
+  assert.equal((await listScheduledRuns(task.id)).length, 1);
+});
+
+test("a stale change to the schedule conflicts without applying any part of the edit", async t => {
+  const { task, now } = await settleDuringEdit(t, false);
+  await assert.rejects(updateTask(task.id, { title: "Renamed", cron: "0 10 * * *" }, now), { code: "CONFLICT" });
+  const [current] = await listTasks();
+  assert.equal(current.title, "Reminder");
+  assert.equal(current.cron, "0 9 * * *");
+  assert.equal(current.nextRunAt, "2030-01-02T09:00:00.000Z");
+  assert.equal(current.lastStatus, "done");
+});
+
 test("a schedule keeps its wall-clock hour across daylight saving, and a skipped hour costs one run", () => {
   // London springs forward on 29 March 2026 and falls back on 25 October.
   assert.equal(iso(nextCronOccurrence("0 9 * * *", "Europe/London", new Date("2026-03-28T12:00:00Z"))), "2026-03-29T08:00:00.000Z");
@@ -425,6 +465,132 @@ test("a rejected completion cannot announce success or replay the prompt", async
   }
 });
 
+test("a poll repairs two rejected settlement writes once, without repeating the scheduled prompt", async () => {
+  const job = await createTask(prompt());
+  await makeDue(job.id);
+  const scheduler = startScheduler();
+  await db.$executeRawUnsafe(`CREATE TRIGGER "test_refuse_result" BEFORE UPDATE OF "status" ON "scheduled_runs"
+    WHEN OLD.status = 'running' BEGIN SELECT RAISE(ABORT, 'refused'); END`);
+  const started = await startDueTask();
+  assert.ok(started);
+  try {
+    assert.deepEqual(await started.finished, { status: "failed", error: "OUTCOME_UNKNOWN" });
+    assert.equal(stopTask(job.id, started.task.runId), false);
+    await scheduler.tick();
+    assert.equal((await listScheduledRuns(job.id))[0].status, "running");
+    assert.equal(await db.appNotice.count(), 0);
+    assert.equal(await db.message.count({ where: { role: "user" } }), 1);
+  } finally {
+    await db.$executeRawUnsafe(`DROP TRIGGER IF EXISTS "test_refuse_result"`);
+  }
+  await Promise.all([scheduler.tick(), startScheduler().tick()]);
+  const [task] = await listTasks();
+  assert.equal(task.lastStatus, "failed");
+  assert.equal(task.lastError, "OUTCOME_UNKNOWN");
+  assert.equal(task.runningRunId, undefined);
+  assert.ok(task.nextRunAt && new Date(task.nextRunAt) > new Date());
+  const runs = await listScheduledRuns(job.id);
+  assert.deepEqual(runs.map(run => [run.id, run.status, run.errorCode, run.chatId]),
+    [[started.task.runId, "failed", "OUTCOME_UNKNOWN", task.chatId]]);
+  assert.deepEqual((await claimNoticesToAnnounce()).map(notice => [notice.title, notice.href]),
+    [["task-failed", `/chat?conversationId=${task.chatId}`]]);
+  await scheduler.tick();
+  assert.equal((await claimNoticesToAnnounce()).length, 0);
+  assert.equal(await db.message.count({ where: { role: "user" } }), 1);
+  const fresh = await startTaskNow(job.id);
+  assert.equal((await fresh.finished).status, "succeeded");
+  assert.equal(await completeTask(job.id, { status: "failed" }, new Date(), started.task.runId), false);
+  assert.equal((await listTasks())[0].lastStatus, "done");
+  assert.equal((await listScheduledRuns(job.id)).length, 2);
+  assert.deepEqual((await claimNoticesToAnnounce()).map(notice => notice.title), ["task-finished"]);
+});
+
+test("opening run history can repair a reminder without raising it a second time", async t => {
+  const job = await createTask(daily());
+  const original = fs.readdir.bind(fs);
+  let visits = 0;
+  const mock = t.mock.method(fs, "readdir", async (...args: Parameters<typeof fs.readdir>) => {
+    if (!String(args[0]).includes("backups")) return original(...args);
+    visits++;
+    return [];
+  });
+  syncBuiltinESMExports();
+  t.after(() => { mock.mock.restore(); syncBuiltinESMExports(); });
+  await db.$executeRawUnsafe(`CREATE TRIGGER "test_refuse_job_completion" BEFORE UPDATE OF "lastStatus" ON "scheduled_jobs"
+    WHEN OLD.lastStatus = 'running' BEGIN SELECT RAISE(ABORT, 'refused'); END`);
+  const started = await startTaskNow(job.id);
+  const history = () => runsRoute.GET(req(`/api/tasks/runs?taskId=${job.id}`));
+  try {
+    assert.equal((await started.finished).error, "OUTCOME_UNKNOWN");
+    const blocked = await history();
+    assert.equal(blocked.status, 503);
+    assert.deepEqual((await blocked.json()).error.details, { taskId: job.id, runId: started.task.runId, errorCode: "OUTCOME_UNKNOWN" });
+    const notice = await db.appNotice.findFirstOrThrow({ where: { kind: "backupReminder" } });
+    await db.appNotice.update({ where: { id: notice.id }, data: { readAt: new Date() } });
+  } finally { await db.$executeRawUnsafe(`DROP TRIGGER IF EXISTS "test_refuse_job_completion"`); }
+  const response = await history();
+  assert.equal(response.status, 200);
+  const { data } = await response.json();
+  assert.equal(data.length, 1);
+  assert.equal(data[0].id, started.task.runId);
+  assert.equal(data[0].errorCode, "OUTCOME_UNKNOWN");
+  assert.equal((await listTasks())[0].lastStatus, "failed");
+  assert.ok((await db.appNotice.findFirstOrThrow({ where: { kind: "backupReminder" } })).readAt);
+  assert.equal(visits, 1);
+});
+
+test("an unavailable task notice rolls back settlement and a manual start reconciles the old run first", async () => {
+  const job = await createTask(prompt());
+  await db.$executeRawUnsafe(`CREATE TRIGGER "test_refuse_task_notice" BEFORE INSERT ON "app_notices"
+    WHEN NEW.kind = 'taskRun' BEGIN SELECT RAISE(ABORT, 'refused'); END`);
+  const first = await startTaskNow(job.id);
+  try {
+    assert.equal((await first.finished).error, "OUTCOME_UNKNOWN");
+    assert.equal((await listTasks())[0].lastStatus, "running");
+    await assert.rejects(startTaskNow(job.id));
+    assert.equal(await db.message.count({ where: { role: "user" } }), 1);
+  } finally {
+    await db.$executeRawUnsafe(`DROP TRIGGER IF EXISTS "test_refuse_task_notice"`);
+  }
+  const next = await startTaskNow(job.id);
+  assert.equal((await next.finished).status, "succeeded");
+  const runs = await listScheduledRuns(job.id);
+  assert.equal(runs.find(run => run.id === first.task.runId)?.errorCode, "OUTCOME_UNKNOWN");
+  assert.equal(runs.find(run => run.id === next.task.runId)?.status, "succeeded");
+  assert.equal(await db.message.count({ where: { role: "user" } }), 2);
+});
+
+test("a later poll releases an interrupted one-off task when startup cleanup failed and spares live work", async () => {
+  const once = await createTask(prompt({ cron: null, runAt: new Date(Date.now() + HOUR).toISOString() }));
+  await makeDue(once.id);
+  const orphan = await claimDueTask();
+  assert.ok(orphan);
+  const live = await createTask(prompt({ enabled: false }));
+  let finish!: () => void;
+  providerState.streamGate = new Promise<void>(resolve => { finish = resolve; });
+  const started = await startTaskNow(live.id);
+  const scheduler = startScheduler();
+  try {
+    await db.$executeRawUnsafe(`CREATE TRIGGER "test_refuse_interruption" BEFORE UPDATE OF "status" ON "scheduled_runs"
+      WHEN NEW.status = 'interrupted' BEGIN SELECT RAISE(ABORT, 'refused'); END`);
+    try {
+      await scheduler.tick();
+      assert.equal((await listScheduledRuns(once.id))[0].status, "running");
+    } finally { await db.$executeRawUnsafe(`DROP TRIGGER IF EXISTS "test_refuse_interruption"`); }
+    await scheduler.tick();
+    const tasks = await listTasks();
+    assert.equal(tasks.find(task => task.id === live.id)?.runningRunId, started.task.runId);
+    assert.equal(tasks.find(task => task.id === once.id)?.enabled, false);
+    assert.deepEqual((await listScheduledRuns(once.id)).map(run => [run.id, run.status]), [[orphan.runId, "interrupted"]]);
+    assert.deepEqual((await claimNoticesToAnnounce()).map(notice => notice.title), ["task-unverified"]);
+  } finally {
+    finish();
+    providerState.streamGate = undefined;
+  }
+  assert.equal((await started.finished).status, "succeeded");
+  assert.equal(await db.message.count({ where: { role: "user" } }), 1);
+});
+
 test("a run due while the user is getting an answer in its conversation waits for that answer, then runs", async () => {
   const { holdTurn, isTurnLive } = await import("@/lib/chat/live-turns");
   const task = await createTask(prompt());
@@ -634,6 +800,10 @@ test("a task stops saying it needs approval once the request is answered in its 
   const chatId = run!.outcome.chatId!;
   const pending = await db.message.findFirstOrThrow({ where: { chatId, role: "assistant" } });
   const messageId = pending.clientMessageId ?? pending.id;
+  // A delayed replan cannot decline a different request on the same reply.
+  const outdated = await declineRoute.POST(jsonRequest(`/api/conversations/${chatId}/messages/${messageId}/decline`, { approvals: ["older-decision"] }), { params: Promise.resolve({ id: chatId, messageId }) });
+  assert.equal(outdated.status, 409);
+  assert.equal((await listScheduledRuns(task.id))[0].status, "waiting_approval");
   // Giving the request up in the conversation.
   const declined = await declineRoute.POST(jsonRequest(`/api/conversations/${chatId}/messages/${messageId}/decline`, {}), { params: Promise.resolve({ id: chatId, messageId }) });
   assert.equal(declined.status, 200, await declined.clone().text());
@@ -713,7 +883,22 @@ test("the tasks page reconciles an older approval after a later invocation was i
   assert.equal(history.find(run => run.id === first.task.runId)?.status, "approval_closed");
   assert.equal(history.find(run => run.id === interrupted.runId)?.status, "interrupted");
   assert.equal((await listTasks())[0].lastStatus, "interrupted");
-  assert.ok((await db.appNotice.findFirstOrThrow({ where: { fingerprint: `task:${task.id}` } })).readAt);
+  const notice = await db.appNotice.findFirstOrThrow({ where: { fingerprint: `task:${task.id}` } });
+  assert.equal(notice.title, "task-unverified");
+  assert.equal(notice.readAt, null, "settling an earlier approval does not dismiss the interruption");
+});
+
+test("a poll closes a superseded approval without opening the tasks page or starting another run", async (t) => {
+  askFirst(t);
+  const task = await createTask(prompt({ enabled: false }));
+  const first = await startTaskNow(task.id);
+  const { chatId } = await first.finished;
+  assert.ok(chatId);
+  await db.message.create({ data: { chatId, role: "user", content: "Never mind.", status: "success" } });
+  await startScheduler().tick();
+  assert.equal((await listTasks())[0].lastStatus, "approval_closed");
+  assert.deepEqual((await listScheduledRuns(task.id)).map(run => run.status), ["approval_closed"]);
+  assert.equal((await claimNoticesToAnnounce()).length, 0);
 });
 
 test("a message sent from a page that missed a task's run is answered with that run in view", async (t) => {

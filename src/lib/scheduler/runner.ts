@@ -2,11 +2,11 @@ import { db } from "@/db";
 import { settingsHref } from "@/lib/settings/sections";
 import { createAccountBackup } from "@/lib/backups/archive";
 import { isArchiveExtension, listBackupFiles } from "@/lib/backups/files";
-import { claimDueTask, claimTaskNow, completeTask, releaseInterruptedTasks, TASK_LIMITS, type ClaimedTask, type TaskOutcome } from "@/lib/scheduler/jobs";
+import { claimDueTask, claimTaskNow, completeTask, noteUnrecordedRun, releaseInterruptedTasks, taskNotice, TASK_LIMITS, withTaskOwnership, type ClaimedTask, type TaskOutcome } from "@/lib/scheduler/jobs";
 import { raiseNotice } from "@/lib/scheduler/notices";
 import { runBackgroundDataOperation } from "@/lib/server/data-operations";
 import { ApiError } from "@/lib/server/api-error";
-import { scheduledErrorCode } from "@/lib/scheduler/history";
+import { pruneScheduledHistory, scheduledErrorCode } from "@/lib/scheduler/history";
 import { createChat } from "@/lib/chat/store";
 import { isTaskTurnSettling } from "@/lib/chat/live-turns";
 import { awaitsApproval } from "@/lib/chat/unattended";
@@ -14,7 +14,6 @@ import { runTaskWithReports } from "@/lib/agents/subagent-continuation";
 import { admitBackgroundRun } from "@/lib/models/call-controls";
 import { getModelPreferences } from "@/lib/models/preferences";
 import { interfaceLocale, wordTask } from "@/lib/scheduler/task-wording";
-import { taskNotifies } from "@/lib/scheduler/task-settings";
 import { announceConversationsChanged } from "@/lib/conversations/events";
 
 import { t } from "@/lib/locale";
@@ -89,8 +88,6 @@ async function taskConversation(task: ClaimedTask): Promise<string> {
   return winner.chatId;
 }
 
-const NOTICE_TITLES = { unverified: "task-unverified", succeeded: "task-finished", failed: "task-failed", waiting_approval: "task-needs-approval", skipped: "task-skipped", missed: "task-missed" } as const;
-
 /**
  * What a late run is told, with the request's other reference data: when it
  * was due, how late it is, and how many later times passed. A brief written
@@ -103,20 +100,6 @@ export function lateRunNote(task: ClaimedTask, now = new Date()): string | null 
   const minutes = Math.round((now.getTime() - task.scheduledFor.getTime()) / 60_000);
   const missed = task.missedBefore ? ` ${task.missedBefore} later scheduled time(s) of this task also passed; they will not run separately, so this run stands in for them.` : "";
   return `Scheduled task run: this run was due at ${due} (${task.timeZone}) and is starting about ${minutes} minutes late, because RiA was not running or the task could not start at the time.${missed}`;
-}
-
-/**
- * One notice per task, raised again each run, so the list shows where each task
- * stands rather than a row for every run. The task's notification choice
- * decides only whether the desktop also puts it on screen.
- */
-function taskNotice(task: ClaimedTask, { status, chatId }: TaskOutcome) {
-  if (task.kind !== "prompt" && status !== "missed") return;
-  return {
-    kind: "taskRun", title: NOTICE_TITLES[status], detail: task.title,
-    href: chatId ? `/chat?conversationId=${chatId}` : "/tasks", fingerprint: `task:${task.id}`,
-    announce: taskNotifies(task.notify, NOTICE_TITLES[status]),
-  };
 }
 
 async function runPrompt(task: ClaimedTask, signal: AbortSignal): Promise<TaskOutcome> {
@@ -257,7 +240,11 @@ async function execute(claimed: ClaimedTask, now: Date): Promise<TaskOutcome> {
     // still-open claim as failed, without running the operation again.
     outcome = { ...outcome, status: "failed", error: "OUTCOME_UNKNOWN" };
     recorded = await completeTask(task.id, outcome, finishedAt, task.runId, taskNotice(task, outcome))
-      .catch(() => { console.error("scheduler.complete.unrecorded"); return false; });
+      .catch(() => {
+        console.error("scheduler.complete.unrecorded");
+        noteUnrecordedRun(task.runId, task.id, outcome.backupId);
+        return false;
+      });
   } finally {
     if (running().get(task.id) === execution) running().delete(task.id);
     announceConversationsChanged();
@@ -276,14 +263,14 @@ type Started = { task: ClaimedTask; finished: Promise<TaskOutcome> };
  */
 function start(claim: () => Promise<ClaimedTask | null>, now: Date): Promise<Started | null> {
   return new Promise((resolve, reject) => {
-    runBackgroundDataOperation(async () => {
+    runBackgroundDataOperation(() => withTaskOwnership(async () => {
       const task = await claim();
       if (!task) { resolve(null); return; }
       announceConversationsChanged();
       const finished = execute(task, now);
       resolve({ task, finished });
       await finished;
-    }, { kind: "scheduler" }).catch(reject);
+    }), { kind: "scheduler" }).catch(reject);
   });
 }
 
@@ -309,7 +296,10 @@ export async function runDueTask(now = new Date()): Promise<{ task: ClaimedTask;
 
 /** Starts a task now because the user asked: its calls go first, as the person's do. */
 export async function startTaskNow(id: string, now = new Date()): Promise<Started> {
-  return (await start(() => claimTaskNow(id, now), now))!;
+  return (await start(async () => {
+    await releaseInterruptedTasks(now, id);
+    return claimTaskNow(id, now);
+  }, now))!;
 }
 
 /** Stops a task that is running. Its run is recorded as stopped; what it had already done stays done. */
@@ -333,6 +323,7 @@ export function stopTask(id: string, runId: string): boolean | "finishing" {
  */
 export function startScheduler(options: { now?: () => Date } = {}) {
   const readNow = options.now ?? (() => new Date());
+  let pruneOnStart = true;
   let looking = false;
   // A wake that arrives mid-look is not lost: the look goes round once more.
   let again = false;
@@ -344,6 +335,18 @@ export function startScheduler(options: { now?: () => Date } = {}) {
       try {
         do {
           again = false;
+          // Recheck on every poll, even with no work due. A failed startup
+          // write or an approval answered without opening Tasks can recover.
+          await runBackgroundDataOperation(async () => {
+            await releaseInterruptedTasks(readNow()).catch(() => console.error("scheduler.recovery.failed"));
+            await settleAnsweredApprovals().catch(() => console.error("task.approval.settle_failed"));
+            if (pruneOnStart) {
+              try {
+                await db.$transaction(tx => pruneScheduledHistory(tx, readNow()));
+                pruneOnStart = false;
+              } catch { console.error("scheduler.history.prune_failed"); }
+            }
+          }, { kind: "scheduler" });
           while (await startDueTask(readNow()));
         } while (again);
       } catch {
@@ -361,13 +364,7 @@ export function startScheduler(options: { now?: () => Date } = {}) {
       // cleared by the next evaluation of this module while the first timer is
       // still running, and the next start would add a second one.
       if (shared.schedulerTimer) return;
-      // The release runs before the first look, never alongside it: a claim
-      // committed in between would be marked interrupted by the very launch
-      // that had just made it. The first look is immediate, because a task due
-      // at launch should not wait a minute for the next poll.
-      void runBackgroundDataOperation(() => releaseInterruptedTasks(readNow()))
-        .catch(() => 0)
-        .then(() => this.tick());
+      void this.tick();
       timer = setInterval(() => void this.tick(), TASK_LIMITS.pollIntervalMs);
       shared.schedulerTimer = timer;
       shared.schedulerWake = () => void this.tick();

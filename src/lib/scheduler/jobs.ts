@@ -7,12 +7,12 @@ import { dataRequestContext } from "@/lib/server/data-operations";
 import { LATE_AFTER_MS, pruneScheduledHistory } from "@/lib/scheduler/history";
 import { raiseNotice } from "@/lib/scheduler/notices";
 import { isTimeZone, nextCronOccurrence, parseCron, parseRunTime } from "@/lib/scheduler/cron";
-import { isWordedTemplate, WORDED_TEMPLATES } from "@/lib/scheduler/task-wording";
+import { interfaceLocale, isWordedTemplate, wordTask, WORDED_TEMPLATES } from "@/lib/scheduler/task-wording";
 import { modelRefSchema, type ModelRef } from "@/lib/models/preferences-schema";
 import { modelInLibrary } from "@/lib/models/preferences";
 import { assertSelectableWorkspace } from "@/lib/local-files/workspace";
 import { approvalRuleSchema, readApprovalRule, type ApprovalRule } from "@/lib/approvals/rules";
-import { readTaskEffort, readTaskNotify, taskEffortSchema, taskNotifySchema, type TaskEffort, type TaskNotify } from "@/lib/scheduler/task-settings";
+import { readTaskEffort, readTaskNotify, taskEffortSchema, taskNotifySchema, taskNotifies, type TaskEffort, type TaskNotify } from "@/lib/scheduler/task-settings";
 import { announceConversationsChanged } from "@/lib/conversations/events";
 
 import { t } from "@/lib/locale";
@@ -281,22 +281,38 @@ export async function updateTask(id: string, patch: TaskPatch, now = new Date())
     throw invalid("Choose a new time before switching this task on");
   }
   const settings = await turnSettings(existing.kind, patch);
-  // Memory switched back on reads nothing said while it was off, as in any conversation.
-  if (patch.usesMemory === true && !existing.usesMemory && existing.chatId) {
-    await db.chat.updateMany({ where: { id: existing.chatId }, data: { memoryResumedAt: now } });
-  }
-  const row = await db.scheduledJob.update({
-    where: { id },
-    data: {
-      ...(patch.title === undefined ? {} : { title: patch.title }),
-      ...(patch.prompt === undefined ? {} : { prompt: patch.prompt }),
-      ...(patch.enabled === undefined ? {} : { enabled: patch.enabled }),
-      ...(patch.catchUp === undefined ? {} : { catchUp: patch.catchUp }),
-      ...settings,
-      cron, timeZone, nextRunAt,
-    },
-    select: taskSelect,
+  // A full form may echo the schedule while settlement advances the next
+  // occurrence or disables a one-time task. Only persist actual changes.
+  const toggled = patch.enabled !== undefined && patch.enabled !== existing.enabled;
+  const rescheduled = movedInTime || cron !== existing.cron || timeZone !== existing.timeZone;
+  const row = await db.$transaction(async tx => {
+    const changed = await tx.scheduledJob.updateMany({
+      where: {
+        id,
+        // A deliberate schedule edit was validated against this exact schedule.
+        ...(rescheduled || toggled ? {
+          cron: existing.cron, timeZone: existing.timeZone, nextRunAt: existing.nextRunAt, enabled: existing.enabled,
+        } : {}),
+      },
+      data: {
+        ...(patch.title === undefined ? {} : { title: patch.title }),
+        ...(patch.prompt === undefined ? {} : { prompt: patch.prompt }),
+        ...(toggled ? { enabled: patch.enabled } : {}),
+        ...(patch.catchUp === undefined ? {} : { catchUp: patch.catchUp }),
+        ...settings,
+        ...(rescheduled ? { cron, timeZone, nextRunAt } : {}),
+      },
+    });
+    const current = await tx.scheduledJob.findUnique({ where: { id }, select: taskSelect });
+    if (!current) return null;
+    if (!changed.count && (rescheduled || toggled)) throw new ApiError({ code: "CONFLICT", message: t("tasks.saveFailed") });
+    // Memory switched back on reads nothing said while it was off, as in any conversation.
+    if (patch.usesMemory === true && !existing.usesMemory && current.chatId) {
+      await tx.chat.updateMany({ where: { id: current.chatId }, data: { memoryResumedAt: now } });
+    }
+    return current;
   });
+  if (!row) return null;
   announceConversationsChanged();
   return toView(row);
 }
@@ -413,7 +429,19 @@ export type TaskOutcome = {
   backupId?: string;
 };
 
-const LAST_STATUS = { unverified: "unverified", succeeded: "done", failed: "failed", waiting_approval: "waiting_approval", skipped: "skipped", missed: "missed" } as const;
+type Settlement = TaskOutcome | { status: "interrupted"; error: "INTERRUPTED"; chatId?: string; backupId?: undefined };
+const LAST_STATUS = { interrupted: "interrupted", unverified: "unverified", succeeded: "done", failed: "failed", waiting_approval: "waiting_approval", skipped: "skipped", missed: "missed" } as const;
+const NOTICE_TITLES = { interrupted: "task-unverified", unverified: "task-unverified", succeeded: "task-finished", failed: "task-failed", waiting_approval: "task-needs-approval", skipped: "task-skipped", missed: "task-missed" } as const;
+
+/** The notice is replaced only by the invocation that settles the job. */
+export function taskNotice(task: Pick<ClaimedTask, "id" | "kind" | "title" | "notify">, { status, chatId }: Settlement) {
+  if (task.kind !== "prompt" && status !== "missed") return;
+  return {
+    kind: "taskRun", title: NOTICE_TITLES[status], detail: task.title,
+    href: chatId ? `/chat?conversationId=${chatId}` : "/tasks", fingerprint: `task:${task.id}`,
+    announce: taskNotifies(task.notify, NOTICE_TITLES[status]),
+  };
+}
 
 /**
  * Record what happened and what the task now owes.
@@ -422,20 +450,23 @@ const LAST_STATUS = { unverified: "unverified", succeeded: "done", failed: "fail
  * one occurrence, so a machine that was asleep for a week runs once and then
  * resumes. A task that runs once is switched off: it has done what it was for.
  */
-export async function completeTask(id: string, outcome: TaskOutcome, now: Date, runId: string, notice?: Parameters<typeof raiseNotice>[0]): Promise<boolean> {
+export async function completeTask(id: string, outcome: Settlement, now: Date, runId: string, notice?: Parameters<typeof raiseNotice>[0]): Promise<boolean> {
   if (!runId) return false;
   return db.$transaction(async tx => {
     const task = await tx.scheduledJob.findUnique({ where: { id }, select: { cron: true, timeZone: true, nextRunAt: true } });
-    const run = await tx.scheduledRun.findUnique({ where: { id: runId }, select: { scheduledFor: true } });
+    const run = await tx.scheduledRun.findUnique({ where: { id: runId }, select: { scheduledFor: true, startedAt: true } });
+    if (!run || !task) return false;
     // Times that passed while this run waited or ran have no run of their own; they are counted on this one.
-    const missedCount = run?.scheduledFor && task ? countOccurrences(task.cron, task.timeZone, run.scheduledFor, now) : undefined;
+    const missedCount = run.scheduledFor ? countOccurrences(task.cron, task.timeZone, run.scheduledFor, now) : undefined;
     const closed = await tx.scheduledRun.updateMany({ where: { id: runId, jobId: id, status: "running" }, data: {
       status: outcome.status, errorCode: outcome.error ?? (outcome.status === "failed" ? "INTERNAL_ERROR" : null),
       chatId: outcome.chatId ?? null, backupId: outcome.backupId ?? null, finishedAt: now,
       ...(missedCount === undefined ? {} : { missedCount }),
     } });
     if (!closed.count) return false;
-    if (task) await tx.scheduledJob.update({ where: { id }, data: {
+    const settled = await tx.scheduledJob.updateMany({ where: {
+      id, lastStatus: "running", lastRunAt: run.startedAt, runs: { none: { status: "running" } },
+    }, data: {
       lastStatus: LAST_STATUS[outcome.status],
       lastError: outcome.error?.slice(0, 500) ?? (outcome.status === "failed" ? "INTERNAL_ERROR" : null),
       ...afterRun(task, now),
@@ -443,8 +474,8 @@ export async function completeTask(id: string, outcome: TaskOutcome, now: Date, 
     await pruneScheduledHistory(tx, now);
     // Publish the notice with this result. A later invocation cannot
     // overtake this one and then have its own notification overwritten.
-    if (notice) await raiseNotice(notice, tx).catch(() => { console.error("scheduler.notice.write_failed"); });
-    return true;
+    if (settled.count && notice) await raiseNotice(notice, tx);
+    return !!settled.count;
   });
 }
 
@@ -464,23 +495,72 @@ function afterRun(task: { cron: string | null; timeZone: string; nextRunAt: Date
   return next ? { nextRunAt: next } : { enabled: false };
 }
 
-/**
- * Release tasks a process left in flight.
- *
- * A run interrupted by the process going away is not owed again: it is marked
- * so the next poll does not wait for a claim that will never come, and the
- * schedule resumes from the current time. Only the rows this call released are
- * re-anchored, in the same transaction, so a failure part-way cannot leave the
- * rest holding their old next run.
- */
-export async function releaseInterruptedTasks(now = new Date()): Promise<number> {
-  return db.$transaction(async tx => {
-    await tx.scheduledRun.updateMany({ where: { status: "running" }, data: { status: "interrupted", errorCode: "INTERRUPTED", finishedAt: now } });
-    await pruneScheduledHistory(tx, now);
-    const running = await tx.scheduledJob.findMany({ where: { lastStatus: "running" }, select: { id: true, cron: true, timeZone: true, nextRunAt: true } });
-    for (const task of running) {
-      await tx.scheduledJob.update({ where: { id: task.id }, data: { lastStatus: "interrupted", lastError: "INTERRUPTED", ...afterRun(task, now) } });
+// The request owns its claim even between the transaction committing and the
+// runner installing its stop controller. A concurrent sweep must skip both.
+const service = globalThis as typeof globalThis & {
+  schedulerOwners?: Set<string>;
+  unrecordedRuns?: Map<string, { jobId: string; backupId?: string }>;
+};
+const owners = service.schedulerOwners ??= new Set<string>();
+const unrecorded = service.unrecordedRuns ??= new Map<string, { jobId: string; backupId?: string }>();
+
+export async function withTaskOwnership(work: () => Promise<void>) {
+  const requestId = dataRequestContext()!.requestId;
+  owners.add(requestId);
+  try { await work(); }
+  finally { owners.delete(requestId); }
+}
+
+export function noteUnrecordedRun(runId: string, jobId: string, backupId?: string) {
+  unrecorded.set(runId, { jobId, backupId });
+}
+
+/** Reconcile a failed write or a previous process's claim by its original ID.
+ * No prompt, reminder or backup is dispatched by recovery. */
+export async function releaseInterruptedTasks(now = new Date(), jobId?: string): Promise<number> {
+  const before = [...unrecorded].filter(([, pending]) => !jobId || pending.jobId === jobId);
+  const runs = await db.scheduledRun.findMany({ where: { status: "running", jobId }, select: {
+    id: true, requestId: true, job: { select: { id: true, chatId: true, kind: true, title: true, template: true, prompt: true, notify: true } },
+  } });
+  // A commit can be acknowledged late, or a restore can remove the record.
+  // Only forget entries already present when this scan began.
+  for (const [id] of before) if (!runs.some(run => run.id === id)) unrecorded.delete(id);
+  let released = 0;
+  let failure: ApiError | undefined;
+  for (const run of runs) {
+    if (owners.has(run.requestId)) continue;
+    const job = run.job;
+    try {
+      if (!job) {
+        await db.scheduledRun.updateMany({ where: { id: run.id, jobId: null, status: "running" },
+          data: { status: "interrupted", errorCode: "INTERRUPTED", finishedAt: now } });
+        continue;
+      }
+      const pending = unrecorded.get(run.id);
+      const chatId = job.chatId ?? undefined;
+      const outcome: Settlement = pending
+        ? { status: "failed", error: "OUTCOME_UNKNOWN", chatId, backupId: pending.backupId }
+        : { status: "interrupted", error: "INTERRUPTED", chatId };
+      const task = { ...wordTask(job, await interfaceLocale()), notify: readTaskNotify(job.notify) };
+      if (await completeTask(job.id, outcome, now, run.id, taskNotice(task, outcome))) released++;
+      unrecorded.delete(run.id);
+    } catch {
+      // A bad row must not strand unrelated tasks. The next scan reads
+      // durable claims again, including any whose transaction rolled back.
+      failure ??= new ApiError({ code: "SERVICE_UNAVAILABLE", message: t("tasks.run.unverified"),
+        details: { taskId: job?.id, runId: run.id, errorCode: "OUTCOME_UNKNOWN" } });
     }
-    return running.length;
-  });
+  }
+  // An older workspace can contain a running task with no corresponding
+  // history. Recheck the missing claim in the write to spare a new invocation.
+  const orphaned = await db.scheduledJob.findMany({ where: { id: jobId, lastStatus: "running", runs: { none: { status: "running" } } },
+    select: { id: true, cron: true, timeZone: true, nextRunAt: true, lastRunAt: true } });
+  for (const job of orphaned) {
+    const result = await db.scheduledJob.updateMany({ where: { id: job.id, lastStatus: "running", lastRunAt: job.lastRunAt, runs: { none: { status: "running" } } },
+      data: { lastStatus: "interrupted", lastError: "INTERRUPTED", ...afterRun(job, now) } });
+    released += result.count;
+  }
+  if (released) announceConversationsChanged();
+  if (failure) throw failure;
+  return released;
 }

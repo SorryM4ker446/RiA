@@ -4,13 +4,14 @@ import { requireLocalWorkspace } from "@/lib/local/workspace";
 import { ApiError, createApiErrorResponse } from "@/lib/server/api-error";
 import { enforceRateLimit } from "@/lib/server/rate-limit";
 import { readJsonBody } from "@/lib/server/request-body";
-import { createTask, listTasks, taskInputSchema } from "@/lib/scheduler/jobs";
+import { createTask, listTasks, releaseInterruptedTasks, taskInputSchema } from "@/lib/scheduler/jobs";
 import { settleAnsweredApprovals } from "@/lib/scheduler/runner";
 
 import { t } from "@/lib/locale";
 export const GET = protectDataOperation(async (req: NextRequest) => {
   try {
     await requireLocalWorkspace(req);
+    await releaseInterruptedTasks();
     // An approval answered some other way — a new message past it — is caught here.
     await settleAnsweredApprovals().catch(() => console.error("task.approval.settle_failed"));
     // Whether tasks run by themselves here: only the desktop service keeps a poller.
