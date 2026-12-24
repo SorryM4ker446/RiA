@@ -1,3 +1,4 @@
+import { identifierSchema } from "@/lib/server/identifier";
 import { randomUUID } from "node:crypto";
 import { wrapLanguageModel, wrapEmbeddingModel, type LanguageModel, type EmbeddingModel } from "ai";
 import { t } from "@/lib/locale";
@@ -27,6 +28,8 @@ type StreamParams = Parameters<Model["doStream"]>[0];
 type Prompt = StreamParams["prompt"];
 
 export type ObserveOptions = {
+  /** Let the chat loop re-plan a truncated text reply before automatically continuing it. */
+  yieldTextLimit?: () => boolean;
   /** An agent can inherit a scheduled turn’s spending limits while keeping its own usage source. */
   scheduled?: boolean;
   /** Recheck request-specific access immediately before sending each attempt. */
@@ -66,7 +69,9 @@ function distinguishToolCalls(used: Set<string>) {
   const callId = (id: string) => {
     const existing = responseIds.get(id);
     if (existing) return existing;
-    let stable = id;
+    // Keep one local identity for the streamed input, approval and result,
+    // even if the provider's identifier cannot be submitted on a later turn.
+    let stable = identifierSchema.safeParse(id).success ? id : `call_${randomUUID()}`;
     while (used.has(stable)) stable = `call_${randomUUID()}`;
     used.add(stable);
     responseIds.set(id, stable);
@@ -333,7 +338,7 @@ export function observeLanguageModel(model: Model, ref: ModelRef, alternate: (re
           noteAnswered(selected);
           // A continuation is a call of its own through this same wrapper:
           // admitted, recorded, retried and context-checked like any other.
-          return { ...result, stream: continueTruncated(observed, base, next => stream({ params: next, continuing: selected })) };
+          return { ...result, stream: continueTruncated(observed, base, next => stream({ params: next, continuing: selected }), options.yieldTextLimit) };
         } catch (error) {
           try { await reader?.cancel(); } catch { /* Preserve the original provider failure. */ }
           reader?.releaseLock();

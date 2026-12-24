@@ -8,7 +8,8 @@ import { externalToolIdPattern, externalInputSchema } from "@/lib/extensions/sch
 import { resumeRunIdSchema } from "@/lib/ai/ui-message";
 
 import { t } from "@/lib/locale";
-export const identifierSchema = z.string().min(1).max(200).regex(/^[a-zA-Z0-9_-]+$/);
+import { identifierSchema } from "./identifier";
+export { identifierSchema };
 // A client names a model by provider as well as id. Validating the pair here
 // only fixes the shape; membership of "我的模型" is checked server-side before
 // any call, so a request cannot talk this application into a model the user did
