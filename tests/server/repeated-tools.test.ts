@@ -157,7 +157,7 @@ test("chat can wait for a silent command and both agents stop repeated log reads
   assert.equal(await db.agentStep.count({ where: { toolName: missing.toolName, state: "failed", errorCode: "NOT_FOUND" } }), 4);
   const executed: string[] = [];
   await runTaskAgent({ task, chatId, modelRef: CHAT_MODEL_REF, parentToolCallId: "parent", userText: [task],
-    toolIds: ["runTerminalCommand"], onStep: id => executed.push(id) });
+    access: "inherit", toolIds: ["runTerminalCommand"], onStep: id => executed.push(id) });
   assert.equal(sub.length, 5);
   assert.equal(executed.filter(id => id === read.toolName).length, 4);
   assert.equal(executed.filter(id => id === missing.toolName).length, 4);

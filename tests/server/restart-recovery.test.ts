@@ -164,6 +164,19 @@ test("a shortened path or a command cut off at a space still matches the unresol
   assert.equal(await matchesUnconfirmedOperation(evidence?.history, "runTerminalCommand", { grantId, command }), true);
 });
 
+test("restart evidence identifies each delegated directory even when a long query fills the input excerpt", async () => {
+  const { chatId, runId, grantId } = await workspace();
+  for (const [index, directory] of ["alpha", "beta"].entries()) {
+    await db.agentStep.create({ data: { runId, position: index + 1, kind: "tool", state: "done",
+      parentToolCallId: `parent-${index}`, toolName: "searchProjectFiles",
+      input: { grantId, literal: "q".repeat(200), delegatedDirectory: directory }, output: { path: "notes.txt" } } });
+  }
+  const evidence = await readRestartEvidence(chatId, undefined, grantId, [], { runId, visibleHistory: [] });
+  const [, first, second] = evidence!.text.split(/\n(?=Step \d+ )/);
+  assert.match(first, /Step 1 .*Delegated directory: "alpha".*notes\.txt/s);
+  assert.match(second, /Step 2 .*Delegated directory: "beta".*notes\.txt/s);
+});
+
 test("delegation under full access still requires a fresh decision before repeating an unknown command", async t => {
   const { root, chatId, runId, grantId } = await workspace();
   const { createChatToolSet } = await import("@/tools/execution");
@@ -185,7 +198,7 @@ test("delegation under full access still requires a fresh decision before repeat
       usage: { inputTokens: { total: 10, noCache: 10, cacheRead: 0, cacheWrite: 0 }, outputTokens: { total: 5, text: 5, reasoning: 0 } },
     };
   });
-  const outcome = await tools.runSubagent.execute!({ task: "Check the receipt", title: "Check" }, { toolCallId: "call0", messages: [] }) as { status: string; notRun: unknown[] };
+  const outcome = await tools.runSubagent.execute!({ task: "Check the receipt", title: "Check", access: "inherit" }, { toolCallId: "call0", messages: [] }) as { status: string; notRun: unknown[] };
   assert.equal(calls, 2);
   assert.equal(outcome.status, "done");
   assert.equal(existsSync(join(root, "duplicate.txt")), false);

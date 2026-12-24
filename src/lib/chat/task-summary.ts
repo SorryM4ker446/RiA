@@ -60,7 +60,6 @@ export type ConversationForSummary = {
   system: string;
   messages: ModelMessage[];
   tools?: ToolSet;
-  beforeSubmit?: () => Promise<void>;
   /** Full results of calls the messages show only as excerpts. */
   whole?: string[];
 };
@@ -71,7 +70,7 @@ const definitionsOnly = (tools: ToolSet): ToolSet => Object.fromEntries(Object.e
   return [name, definition];
 })) as ToolSet;
 
-async function summarizeConversation(params: { modelRef: ModelRef; conversation: ConversationForSummary; signal?: AbortSignal; allowance?: CompactionAllowance }) {
+async function summarizeConversation(params: Pick<RecordSummary, "signal" | "allowance" | "beforeSubmit"> & { modelRef: ModelRef; conversation: ConversationForSummary }) {
   const preferences = await getModelPreferences();
   const model = await modelInLibrary("chat", params.modelRef);
   if (!model) throw new Error("Summary model is unavailable");
@@ -97,7 +96,7 @@ async function summarizeConversation(params: { modelRef: ModelRef; conversation:
   }
   const timeoutMs = Math.max(60_000, Math.ceil(capacity.outputTokens / 2048) * 60_000);
   const result = await withModelCallSource("summary", () => generateText({
-    model: getChatModel(params.modelRef, { reasoning: preferences.thinking, readsCachedPrefix: true, beforeSubmit: params.conversation.beforeSubmit }),
+    model: getChatModel(params.modelRef, { reasoning: preferences.thinking, readsCachedPrefix: true, beforeSubmit: params.beforeSubmit }),
     system, messages: [...messages, { role: "user", content: prompt }],
     ...(tools ? { tools: definitionsOnly(tools), toolChoice: "none" as const } : {}),
     maxRetries: 0,
@@ -130,7 +129,7 @@ export async function summarizeWithInternalAgent(params: Omit<Parameters<typeof 
   }
   const chosen = await internalAgentModel(main);
   if (conversation && modelRefKey(chosen) === modelRefKey(main)) {
-    try { return { state: await summarizeConversation({ modelRef: main, conversation, signal: params.signal, allowance: params.allowance }), modelRef: main }; }
+    try { return { state: await summarizeConversation({ modelRef: main, conversation, signal: params.signal, allowance: params.allowance, beforeSubmit: params.beforeSubmit }), modelRef: main }; }
     catch (error) {
       params.signal?.throwIfAborted();
       if (params.allowance?.exhausted) throw error;
@@ -142,6 +141,8 @@ export async function summarizeWithInternalAgent(params: Omit<Parameters<typeof 
 }
 
 type RecordSummary = { records: string[]; previous?: string; signal?: AbortSignal; allowance?: CompactionAllowance; focus?: string;
+  /** Each attempt, including a fallback or later batch, must still be authorized. */
+  beforeSubmit?: () => Promise<void>;
   /** During a turn, what the user asked for: it stays in the conversation, so no evidence shows it. */
   request?: string };
 
@@ -205,15 +206,15 @@ async function summarizeBeforeDownshift(params: RecordSummary & { main: ModelRef
   signal?.throwIfAborted();
   allowance.remaining--;
   return generateRecordState({ modelRef: previousModel, preferences, system, prompt, signal, outputTokens, maxOutputTokens: outputTokens,
-    stateTokens: next.stateTokens, stateScale: currentScale });
+    beforeSubmit: params.beforeSubmit, stateTokens: next.stateTokens, stateScale: currentScale });
 }
 
-async function generateRecordState(params: { modelRef: ModelRef; preferences: ModelPreferences; system: string; prompt: string; signal?: AbortSignal; outputTokens: number; maxOutputTokens?: number; stateTokens: number; stateScale: number }) {
+async function generateRecordState(params: Pick<RecordSummary, "beforeSubmit"> & { modelRef: ModelRef; preferences: ModelPreferences; system: string; prompt: string; signal?: AbortSignal; outputTokens: number; maxOutputTokens?: number; stateTokens: number; stateScale: number }) {
   const { signal, system, prompt, outputTokens, maxOutputTokens } = params;
   // Sixty seconds per 2,048 output tokens, the ratio the fixed bound used.
   const timeout = AbortSignal.timeout(Math.max(60_000, Math.ceil(outputTokens / 2048) * 60_000));
   const result = await withModelCallSource("summary", () => generateText({
-    model: getChatModel(params.modelRef, { reasoning: params.preferences.thinking, ...(maxOutputTokens === undefined ? {} : { singleAttempt: true }) }),
+    model: getChatModel(params.modelRef, { reasoning: params.preferences.thinking, beforeSubmit: params.beforeSubmit, ...(maxOutputTokens === undefined ? {} : { singleAttempt: true }) }),
     system, prompt, maxOutputTokens, maxRetries: 0,
     abortSignal: signal ? AbortSignal.any([signal, timeout]) : timeout,
   }));
@@ -271,7 +272,7 @@ export async function summarizeTaskState(params: RecordSummary & { modelRef: Mod
       params.allowance.remaining--;
     }
     state = await generateRecordState({ modelRef: params.modelRef, preferences, system: instructions, prompt, signal: params.signal,
-      outputTokens: capacity.outputTokens, stateTokens: capacity.stateTokens, stateScale: scale });
+      beforeSubmit: params.beforeSubmit, outputTokens: capacity.outputTokens, stateTokens: capacity.stateTokens, stateScale: scale });
   }
   return state;
 }

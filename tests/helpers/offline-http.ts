@@ -243,6 +243,9 @@ if (process.env.RIA_HTTP_FIXTURE === "1") {
         if (prompt.includes("核实之前的保存结果")) {
           const previous = JSON.stringify(body.messages);
           if (!previous.includes("查看差旅资料，并把报销期限") || !previous.includes("需要你批准，没有执行")) throw new Error("Missing previous brief or report");
+          if (body.tools?.some(tool => ["saveKnowledgeEntry", "editProjectFile", "runTerminalCommand", "stopTerminalCommand"].includes(tool.function?.name ?? ""))) {
+            throw new Error("A follow-up without explicit access inherited write tools");
+          }
           return JSON.stringify({ id: "offline-completion", model: body.model, usage: { prompt_tokens: 10, completion_tokens: 10, total_tokens: 20 }, choices: [{ index: 0, message: { role: "assistant", content: "上次没有保存差旅规程。" }, finish_reason: "stop" }] });
         }
         if (!body.messages.some(message => message.role === "tool")) {
@@ -566,7 +569,7 @@ if (process.env.RIA_HTTP_FIXTURE === "1") {
           if (!body.tools?.some(tool => tool.function?.name === "runSubagent")) throw new Error("runSubagent was not offered to the fixture model");
           const previousId = prompt.match(/OFFLINE_SUBAGENT_RESUME (sa_[a-f0-9]+)/)?.[1];
           const args = previousId ? { previousId, title: "核实保存结果", task: "核实之前的保存结果。" }
-            : { title: "整理差旅资料", task: "查看差旅资料，并把报销期限保存为知识条目“差旅规程”。" + (prompt.includes("附上长报告") ? "附上长报告。" : ""), ...(prompt.includes("OFFLINE_SUBAGENT_BG") ? { background: true } : {}) };
+            : { title: "整理差旅资料", task: "查看差旅资料，并把报销期限保存为知识条目“差旅规程”。" + (prompt.includes("附上长报告") ? "附上长报告。" : ""), access: "inherit", ...(prompt.includes("OFFLINE_SUBAGENT_BG") ? { background: true } : {}) };
           return `data: ${JSON.stringify({ ...base, choices: [{ index: 0, delta: { role: "assistant", tool_calls: [{ index: 0, id: "subagent-call", type: "function", function: { name: "runSubagent", arguments: JSON.stringify(args) } }] }, finish_reason: "tool_calls" }] })}\n\ndata: [DONE]\n\n`;
         }
         if (prompt.includes("OFFLINE_SUBAGENT")) content = prompt.includes("OFFLINE_SUBAGENT_BG") ? "离线回答：已经交给后台子代理，报告回来后再告诉你。" : "离线回答：子代理已经交回报告。";

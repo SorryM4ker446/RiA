@@ -1,17 +1,22 @@
 import { createHash } from "node:crypto";
 import type { ModelMessage } from "ai";
 import { db } from "@/db";
-import { conversationWorkspace } from "@/lib/local-files/workspace";
+import { prepareDelegation, type TaskRequest } from "./task-runtime";
 import { t } from "@/lib/locale";
 import { ApiError } from "@/lib/server/api-error";
 
-export async function subagentScope(params: { chatId: string; documentCollections?: string[]; unattended?: boolean }) {
-  const grantId = (await conversationWorkspace(params.chatId))?.id ?? null;
+export async function subagentScope(params: Pick<TaskRequest, "documentCollections" | "unattended" | "directory" | "access" | "tools" | "parentCapabilities"> & { chatId: string }) {
+  const delegation = await prepareDelegation(params);
+  const grantId = delegation.workspace?.id ?? null;
+  const directory = delegation.directoryScope;
+  // Preserve old whole-workspace digests. A follow-up gets fresh tool rights,
+  // but must never import reports from another directory or its predecessor.
   const scopeHash = createHash("sha256").update(JSON.stringify({
     grantId, collections: params.documentCollections ? [...new Set(params.documentCollections)].sort() : null,
     unattended: !!params.unattended,
+    directory: directory && [directory.relativePath, directory.identity, directory.grantRevision],
   })).digest("hex");
-  return { scopeHash, grantId };
+  return { scopeHash, delegation };
 }
 
 // Reconstruct the history from the original records. Never persist another copy

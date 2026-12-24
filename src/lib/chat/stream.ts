@@ -305,7 +305,7 @@ async function openChatAnswer(params: ChatAnswer & { onSettled: (result: TurnRes
   };
   refreshToolRequest();
   const modelTools = toolsEnabled ? await createModelTools({ onStepRecordFailure: () => { unverified = true; },
-    signal, steering, claimedCalls, restartHistory: params.restartEvidence?.history,
+    signal, steering, claimedCalls, parentGrantId: params.projectGrantId ?? null, restartHistory: params.restartEvidence?.history,
     budget, modelRef, chatId: chat.id, runId, toolIds: input.assistant?.tools, usesMemory: params.usesMemory !== false, documentCollections: conversationCollections(input.conversationPolicy ?? chat), unattended, scheduled, compactionAllowance: params.compactionAllowance,
     reviewHistory,
     activeModel: () => activeRef, reviewMessages: () => reviewMessages, reviewUserText, deferImageOutput: true, imageScope, approvedExternalFileCalls, localFileImages }) : undefined;
@@ -364,8 +364,9 @@ async function openChatAnswer(params: ChatAnswer & { onSettled: (result: TurnRes
       const updates = revisions.map(text => ({ role: "user" as const, content: "[User update during this task]\n" + text }));
       const goal = [latest?.notice ? undefined : latest?.text, ...updates.map(item => item.content)].filter(Boolean).join("\n");
       const { state, modelRef: used } = await summarizeWithInternalAgent({ main: activeRef, records, previous, signal, allowance: params.compactionAllowance, request: goal,
+        beforeSubmit: stepContext.authorizeRestoredContext,
         ...(sent && !stepImageStats(sent.messages).count && params.foldHistory?.complete() !== false ? { conversation: {
-          system: activeSystem, tools: sentTools(), beforeSubmit: stepContext.authorizeRestoredContext, ...sent, messages: [...sent.messages, ...updates],
+          system: activeSystem, tools: sentTools(), ...sent, messages: [...sent.messages, ...updates],
         } } : {}) });
       summaryModel = `${used.providerId}:${used.modelId}`;
       return state;

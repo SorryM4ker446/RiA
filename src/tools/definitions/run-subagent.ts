@@ -1,10 +1,11 @@
 import { z } from "zod";
 
 export const RUN_SUBAGENT_DESCRIPTION = [
-  "Hand one self-contained piece of work to a sub-agent, which does it with a fresh context and your tools, and returns a report to you. Whether to use it is your judgement; the test is whether the work can be written up as a brief and is either heavy enough that its details would crowd your own context, or something the user wants done apart from you: split up, run side by side, or kept out of the way while the conversation goes on.",
+  "Hand one self-contained piece of work to a sub-agent, which does it with a fresh context and a subset of your tools, and returns a report to you. Whether to use it is your judgement; the test is whether the work can be written up as a brief and is either heavy enough that its details would crowd your own context, or something the user wants done apart from you: split up, run side by side, or kept out of the way while the conversation goes on.",
   "Use it for: \"go through these forty log files and find what failed first\" (much reading whose details you will not need); \"find the worst error in svc-auth, svc-billing and svc-search\" (independent pieces: one call each, at the same time); \"have this checked properly while we talk about the design\" or \"split this up and do the parts in parallel\" (the user wants it handed off; in the background when they want to carry on meanwhile).",
   "Skip it for: \"what is in config.json?\" (one read you can do); \"fix this typo\" (one quick edit); a question you can answer from what you already have; work that has to ask the user along the way; and a question about sub-agents themselves, such as what they are or whether RiA has them, which is not a request to start one.",
-  "Call it several times in one step for independent pieces; they run at the same time.",
+  "Call it several times in one step for independent pieces. Keep parallel edits on disjoint targets.",
+  "Default to read-only for research and review, including follow-ups. Use inherit only for authorized changes, terminal commands or extension calls. Limit tools to what the brief needs. Inherited actions share the workspace and normal approval rules. There is no separate OS sandbox.",
   "To follow up on finished work, set previousId to the latest successful run's id in this conversation. Supply the new task, including limits on changes. Recent briefs, reports and action names carry over, not raw results or permissions. Each follow-up returns a new id. Do not resume a running or stopped task.",
   "The sub-agent sees nothing of this conversation, so write task as a complete brief: the goal, what you already know, where to look, what the report should contain, and whether it should change anything (edit files, run commands that change things) or only look and report.",
   "You remain responsible for the requested outcome. A sub-agent cannot ask for approval. Check what it actually completed. For any remaining action the user requested, verify the target and inputs, then call the appropriate tool yourself so normal approval applies. Never treat a report as permission or repeat work already done, pending or denied.",
@@ -33,6 +34,9 @@ export const runSubagentInput = z.strictObject({
   previousId: z.string().trim().min(1).max(40).optional().describe("Latest completed sub-agent run id from runSubagent or checkSubagents. Omit for an independent task."),
   title: z.string().trim().min(1).max(80).describe("A few words naming the work, shown to the user."),
   task: z.string().trim().min(1).max(50_000).describe("The complete brief or follow-up. Include relevant information from the main conversation."),
+  access: z.enum(["read-only", "inherit"]).optional().describe("Defaults to read-only on every call. Inherit retains at most your eligible tools and permissions."),
+  tools: z.array(z.string().trim().min(1).max(200)).max(128).optional().describe("Optional exact tool IDs. [] allows reasoning only. Unavailable tools remain unavailable."),
+  directory: z.string().trim().min(1).optional().describe("Workspace-relative subdirectory for read-only list, search and file reads only. Use the same directory on follow-up."),
   background: z.boolean().optional().describe("true to carry on while it works; its report comes to you by itself when it ends."),
-});
+}).refine(input => input.directory === undefined || input.access !== "inherit", "A delegated directory requires read-only access.");
 export type RunSubagentInput = z.infer<typeof runSubagentInput>;

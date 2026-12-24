@@ -389,13 +389,16 @@ async function describeStep(step: Step, history: RestartHistory, signal?: AbortS
   const terminal = isTerminalOutputTool(name);
   const changes = ["editProjectFiles", "organizeProjectFile", "organizeExternalProjectFile"].includes(name)
     ? projectChangeItemsSchema.safeParse(output?.items).data : undefined;
-  const request = excerpt(input, 220);
+  // Keep the base visible even when a long search query fills the excerpt.
+  const directory = step.parentToolCallId && typeof input?.delegatedDirectory === "string" ? input.delegatedDirectory : undefined;
+  const request = excerpt(directory ? { ...input, delegatedDirectory: undefined } : input, 220);
   const result = changes
     ? historyTextExcerpt(JSON.stringify({ status: output?.status, runId: history.runId,
       items: changes.map(({ outcome, path }) => ({ outcome, path })) }), 800)
     : excerpt(terminal ? stripLegacyTerminalFields(step.output) : step.output, 400);
   const log = terminal ? terminalLogReferenceSchema.safeParse(output?.log).data : undefined;
-  const pieces = [label, request && `Input excerpt: ${request}`, result && `Recorded result excerpt: ${result}`,
+  const pieces = [label, directory && `Delegated directory: ${historyTextExcerpt(JSON.stringify(directory), 200)}.`,
+    request && `Input excerpt: ${request}`, result && `Recorded result excerpt: ${result}`,
     log && `Saved terminal log: ${historyTextExcerpt(JSON.stringify(log), 400)}`];
   if (step.errorCode === "INTERRUPTED") pieces.push("No action or approval is implied. Apply the current approval rule.");
   else if (EXTERNAL_FILE_TOOLS.has(name)) pieces.push("Request a fresh read to verify the external file before editing.");

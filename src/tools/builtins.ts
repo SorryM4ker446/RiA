@@ -207,7 +207,7 @@ const TOOL_CATALOG: Record<string, AnyToolDescriptor> = {
     // Only the model calls it: a person who wants work handed off says so, and the model decides how to split it.
     surface: { category: "agents", user: null, template: "selectable" },
     inputSchema: runSubagentInput,
-    execute: async ({ input, chatId, runId, modelRef, toolIds, documentCollections, signal, toolCallId, userText, reviewHistory, restartHistory, unattended, scheduled, compactionAllowance }) => {
+    execute: async ({ input, chatId, runId, modelRef, toolIds, parentCapabilities, documentCollections, signal, toolCallId, userText, reviewHistory, restartHistory, unattended, scheduled, compactionAllowance }) => {
       if (!modelRef) throw new ApiError({ code: "CONFIGURATION_ERROR", message: t("server.subagent.noModel") });
       if (!chatId) throw new ApiError({ code: "VALIDATION_ERROR", message: t("server.subagent.noConversation") });
       // Loaded here: the sub-agent builds a tool set of its own, from the registry that lists this tool.
@@ -215,7 +215,7 @@ const TOOL_CATALOG: Record<string, AnyToolDescriptor> = {
       const { watchSubagentReports } = await import("@/lib/agents/subagent-continuation");
       watchSubagentReports();
       const background = input.background === true;
-      const started = await startSubagent({ task: input.task, title: input.title, previousId: input.previousId, background, chatId, runId, modelRef, toolIds, documentCollections, unattended, scheduled, compactionAllowance,
+      const started = await startSubagent({ ...input, parentCapabilities, background, chatId, runId, modelRef, toolIds, documentCollections, unattended, scheduled, compactionAllowance,
         turnSignal: signal, parentToolCallId: toolCallId ?? `subagent-${Date.now()}`, userText: userText ?? [], reviewHistory, restartHistory });
       if (background) return { id: started.id, title: input.title, background: true, status: "running" as const,
         note: "Running in the background. Its report reaches you by itself when it ends; do not wait or poll for it." };

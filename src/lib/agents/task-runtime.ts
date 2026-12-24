@@ -1,0 +1,78 @@
+import { delegatedTools, type DelegationRequest, type ParentCapabilities } from "@/lib/agent/delegation";
+import { checkRunAllowance } from "@/lib/agent/runs";
+import { ToolSchedule } from "@/lib/agent/tool-schedule";
+import type { ReviewHistory } from "@/lib/approvals/auto-review";
+import type { RestartHistory } from "@/lib/chat/restart-evidence";
+import type { CompactionAllowance } from "@/lib/chat/task-summary";
+import { resolveDelegatedDirectory, verifyDelegatedDirectory } from "@/lib/local-files/delegated-directory";
+import { readProjectInstructions } from "@/lib/local-files/project-instructions";
+import { conversationWorkspace } from "@/lib/local-files/workspace";
+import { t } from "@/lib/locale";
+import type { ModelRef } from "@/lib/models/preferences-schema";
+import { ApiError } from "@/lib/server/api-error";
+import { projectAccess } from "@/tools/file-access";
+
+export type TaskRequest = DelegationRequest & {
+  task: string; runId?: string | null; modelRef: ModelRef; toolIds?: string[]; documentCollections?: string[];
+  parentToolCallId: string; userText: readonly string[];
+  parentCapabilities?: ParentCapabilities;
+  reviewHistory?: ReviewHistory;
+  restartHistory?: RestartHistory;
+  unattended?: boolean;
+  scheduled?: boolean;
+  compactionAllowance?: CompactionAllowance;
+};
+
+export type TaskLifetime = { signal?: AbortSignal; subagentId?: string; onStep?: (tool: string) => void };
+export type Delegation = Awaited<ReturnType<typeof prepareDelegation>>;
+
+/** Bind once per invocation, before looking up history or publishing a running task. */
+export async function prepareDelegation(request: DelegationRequest & {
+  chatId?: string | null; parentCapabilities?: ParentCapabilities;
+}) {
+  const { chatId, parentCapabilities: parent, directory, access = "read-only" } = request;
+  const allows = delegatedTools(request, parent);
+  const selected = await conversationWorkspace(chatId);
+  const grantId = selected?.id ?? null;
+  const changed = () => new ApiError({ code: "FORBIDDEN", message: t("server.workspace.notCurrent") });
+  if (parent && parent.grantId !== grantId) throw changed();
+  if (directory !== undefined && access !== "read-only") {
+    throw new ApiError({ code: "VALIDATION_ERROR", message: t("server.subagent.directoryReadOnly") });
+  }
+  if (directory !== undefined && parent && !parent.canReadDirectory) {
+    throw new ApiError({ code: "FORBIDDEN", message: t("server.subagent.toolUnavailable") });
+  }
+  if (directory !== undefined && !selected) throw new ApiError({ code: "FORBIDDEN", message: t("server.workspace.notChosen") });
+  const directoryScope = selected && directory !== undefined ? await resolveDelegatedDirectory(selected, directory) : undefined;
+  const workspace = selected && directoryScope
+    ? { ...selected, label: directoryScope.relativePath, path: directoryScope.absolutePath } : selected;
+  async function verifyWorkspace() {
+    const current = await conversationWorkspace(chatId);
+    if (current?.id !== selected?.id || current?.path !== selected?.path) throw changed();
+    if (directoryScope) await verifyDelegatedDirectory(directoryScope);
+  }
+  async function readInstructions(signal?: AbortSignal) {
+    if (!workspace) return null;
+    // Join earlier workspace writes only for the instruction read. Never hold
+    // a file reservation while waiting for the model or its tool calls.
+    const schedule = new ToolSchedule();
+    const read = schedule.plan(undefined, projectAccess(workspace.path, false, ["AGENTS.md"]));
+    return schedule.run(read, signal, async () => {
+      await verifyWorkspace();
+      return readProjectInstructions(workspace);
+    }, () => true);
+  }
+  return { access, allows, workspace, directoryScope, verifyWorkspace, readInstructions };
+}
+
+export function taskExecutionGuard(delegation: Delegation, { signal, runId, subagentId }: TaskLifetime & { runId?: string | null }) {
+  return async () => {
+    signal?.throwIfAborted();
+    if (runId) {
+      const allowance = await checkRunAllowance(runId, subagentId);
+      if (!allowance.allowed) throw new Error(`Sub-agent execution stopped: ${allowance.reason}`);
+    }
+    await delegation.verifyWorkspace();
+    signal?.throwIfAborted();
+  };
+}

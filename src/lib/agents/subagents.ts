@@ -6,6 +6,7 @@ import { runTaskAgent, type NotRun } from "@/lib/agents/task";
 import { currentTurn } from "@/lib/models/call-slots";
 import { liveSubagents, stopLiveSubagent, type LiveSubagent } from "./live-subagents";
 import { subagentHistory, subagentScope } from "./subagent-history";
+import type { TaskRequest, Delegation } from "./task-runtime";
 import { ApiError } from "@/lib/server/api-error";
 import { t } from "@/lib/locale";
 import { receiptCount, reportNotice, reportPreview, type ReportPreview } from "./report-context";
@@ -69,7 +70,7 @@ function emit(event: SubagentEvent) {
 const newId = () => `sa_${randomBytes(6).toString("hex")}`;
 const json = (value: unknown) => value === undefined ? Prisma.DbNull : (value as Prisma.InputJsonValue);
 
-export type StartSubagent = Omit<Parameters<typeof runTaskAgent>[0], "subagentId" | "signal" | "onStep" | "chatId" | "history" | "expectedGrantId"> & {
+export type StartSubagent = TaskRequest & {
   previousId?: string;
   chatId: string; title: string; background: boolean;
   /** An explicit stop applies only to children of the turn that received it. */
@@ -98,10 +99,10 @@ export async function startSubagent(params: StartSubagent): Promise<{ id: string
   if (params.turnSignal?.aborted) stopWithTurn();
   else params.turnSignal?.addEventListener("abort", stopWithTurn, { once: true });
   let history: Awaited<ReturnType<typeof subagentHistory>> | undefined;
-  let grantId: string | null;
+  let delegation: Delegation;
   try {
     const scope = await subagentScope(params);
-    grantId = scope.grantId;
+    delegation = scope.delegation;
     if (params.previousId) {
       await settleInterrupted(params.chatId);
       history = await subagentHistory(params.chatId, params.previousId, scope.scopeHash, visibleToTurn);
@@ -127,10 +128,10 @@ export async function startSubagent(params: StartSubagent): Promise<{ id: string
     let result: SubagentOutcome;
     try {
       const { title: _title, background: _background, turnSignal: _turnSignal, ...task } = params;
-      const ran = await runTaskAgent({ ...task, subagentId: id, history, expectedGrantId: grantId, chatId: params.chatId, signal: controller.signal, onStep: tool => {
+      const ran = await runTaskAgent({ ...task, subagentId: id, history, chatId: params.chatId, signal: controller.signal, onStep: tool => {
         live.currentStep = tool;
         emit({ chatId: params.chatId, id, toolCallId: live.toolCallId, status: "running", currentStep: tool });
-      } });
+      } }, delegation);
       result = controller.signal.aborted ? { ...ran, status: "stopped" } : ran;
     } catch (error) {
       result = controller.signal.aborted ? { status: "stopped", report: "", notRun: [], toolCalls: 0 }

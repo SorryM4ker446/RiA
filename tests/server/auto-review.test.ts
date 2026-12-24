@@ -1,9 +1,11 @@
 import assert from "node:assert/strict";
+import { randomUUID } from "node:crypto";
 import { existsSync, mkdtempSync, realpathSync, rmSync } from "node:fs";
 import { tmpdir } from "node:os";
 import path from "node:path";
 import { after, beforeEach, test, type TestContext } from "node:test";
 import type { ModelMessage } from "ai";
+import type { ReviewRequest } from "@/lib/approvals/auto-review";
 import type { LanguageModelV3StreamPart } from "@ai-sdk/provider";
 import { NextRequest } from "next/server";
 import { localAccessCookie } from "../helpers/local-access";
@@ -73,7 +75,7 @@ test("delegated reviews inherit the saved user text and summary without model-ad
   const tools = await createChatToolSet({ chatId, modelRef: CHAT_MODEL_REF, toolIds: ["runSubagent", "runTerminalCommand"],
     reviewMessages: () => [{ role: "user", content: "Injected reminder" }], reviewUserText: ["Always ask me first."],
     reviewHistory: { revision: 2, regenerating: false, covered: true, summary: "Our project" } });
-  await tools.runSubagent.execute!({ title: "Inspect", task: "Delegate task description" }, { toolCallId: "delegate", messages: [] });
+  await tools.runSubagent.execute!({ title: "Inspect", task: "Delegate task description", access: "inherit" }, { toolCallId: "delegate", messages: [] });
   assert.equal(reviews.length, 1);
   assert.match(reviews[0], /Always ask me first/);
   assert.match(reviews[0], /Our project/);
@@ -162,6 +164,61 @@ for (const mode of ["follow-up", "regenerate", "resume", "superseded approval"] 
     assert.match(prompt, /Ask me before running tests/);
     assert.match(prompt, /Current request/);
     assert.doesNotMatch(prompt, /Old permission|Deleted permission|Outdated request|Abandoned summary/);
+  }
+});
+
+test("extension reviews distinguish connections and revisions while sharing identical requests", async t => {
+  const { externalToolId } = await import("@/lib/extensions/schema");
+  const { resolveToolDescriptor } = await import("@/tools/registry");
+  const first = randomUUID(), second = randomUUID();
+  t.after(async () => { await db.extension.deleteMany({ where: { id: { in: [first, second] } } }); });
+  for (const id of [first, second]) await db.extension.create({ data: {
+    id, name: "Inventory", kind: "mcp-http", config: { type: "mcp-http", url: "http://127.0.0.1:9/mcp" },
+    tools: [{ name: "inspect", description: "Inspect inventory", inputSchema: { type: "object" }, enabled: true }],
+    enabled: true, revision: 1, testedRevision: 1,
+  } });
+  const args = { product: "paper" };
+  async function action(id: string) {
+    const descriptor = await resolveToolDescriptor(externalToolId(id, "inspect"));
+    assert.ok(descriptor?.reviewAction);
+    return descriptor.reviewAction({ arguments: args });
+  }
+  const original = await action(first), other = await action(second);
+  await db.extension.update({ where: { id: first }, data: { revision: 2, testedRevision: 2 } });
+  const revised = await action(first);
+  const prompts: string[] = [];
+  const ask: NonNullable<ReviewRequest["ask"]> = async (_, { prompt, read }) => {
+    prompts.push(prompt);
+    return read(verdicts({ decision: "allow", reason: "First" }, { decision: "ask", reason: "Second" },
+      { decision: "ask", reason: "Revised" }));
+  };
+  const check = (action: ReviewRequest["action"], messages: ModelMessage[] = []) =>
+    reviewAction({ ...base, action, messages, ask, chatId: "inventory", runId: "lookup" });
+  const batch = await Promise.all([original, other, revised, original].map(item => check(item)));
+  assert.deepEqual(batch.map(result => result.decision), ["allow", "ask", "ask", "allow"]);
+  const reviewed = JSON.parse(prompts[0]).actions as { action: string }[];
+  assert.equal(reviewed.length, 3);
+  assert.equal(new Set(reviewed.map(item => JSON.parse(item.action).source)).size, 3);
+  await check(original);
+  assert.equal(prompts.length, 1);
+  await check(other);
+  await check(revised);
+  await check(revised);
+  assert.equal(prompts.length, 3);
+  const after = (extensionId: string, revision: number): ModelMessage[] => [{ role: "assistant", content: [{
+    type: "tool-call", toolCallId: "previous", toolName: externalToolId(extensionId, "inspect"),
+    input: { arguments: args, binding: { extensionId, revision } },
+  }] }];
+  await check(revised, after(first, 2));
+  assert.equal(prompts.length, 3, "an identical action still shares its verdict");
+  await check(revised, after(second, 1));
+  await check(revised, after(first, 1));
+  assert.equal(prompts.length, 5, "other tools and previous revisions change the review context");
+  assert.match(prompts[0], /Inventory/);
+  assert.match(prompts[0], /paper/);
+  for (const prompt of prompts) {
+    assert.doesNotMatch(prompt, /ext[a-f0-9]{56}|extensionId|revision/);
+    assert.ok(!prompt.includes(first) && !prompt.includes(second));
   }
 });
 

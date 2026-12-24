@@ -56,7 +56,7 @@ async function fixture(t: TestContext, maxCostUsd?: number) {
     };
   });
   const child = await withUsageStage({ id: runId, chatId }, () => startSubagent({
-    chatId, runId, parentToolCallId: "delegate", title: "Check", task: "Calculate", background: true, userText: ["Calculate"], modelRef: CHAT_MODEL_REF,
+    chatId, runId, parentToolCallId: "delegate", title: "Check", task: "Calculate", background: true, access: "inherit", userText: ["Calculate"], modelRef: CHAT_MODEL_REF,
   }));
   await Promise.race([entered.promise, child.outcome.then(result => { throw new Error(JSON.stringify(result)); })]);
   t.after(async () => { resume.release(); await child.outcome; });

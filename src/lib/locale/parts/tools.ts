@@ -64,7 +64,7 @@ export const toolsMessages = {
   "tools.readConversationHistory.description": "查找这段对话里被摘要或缩短的原始内容。",
   "tools.createTask.displayName": "创建任务",
   "tools.runSubagent.displayName": "交给子代理",
-  "tools.runSubagent.description": "把一项需要很多步骤或大量阅读的工作交给子代理：它用全新的上下文和对话的工具去做，做完交回一份报告。需要你批准的操作它不会执行，会写在报告里。它也可以在后台运行，对话照常进行。",
+  "tools.runSubagent.description": "子代理在独立上下文中工作，默认只读，可限制工具或指定只读子目录。显式继承权限时仍遵守对话的审批规则，需要你批准的操作会交回主助手处理。支持后台运行。",
   "tools.generateImage.displayName": "生成图片",
   "tools.generateImage.description": "按对话内容写好完整的画面描述，用默认的生图模型画出来，图片显示在对话里，可以接着修改。每次生成都会产生费用：你在这一轮里明确要它画时直接生成，否则先问你；完全访问下不再询问。",
   "tools.checkSubagents.displayName": "查看子代理",

@@ -2,7 +2,8 @@ import assert from "node:assert/strict";
 import { after, beforeEach, test, type TestContext } from "node:test";
 import type { LanguageModelV3GenerateResult, LanguageModelV3Prompt, LanguageModelV3StreamPart } from "@ai-sdk/provider";
 import type { UIMessage } from "ai";
-import { mkdtemp, readFile, realpath, rm, writeFile } from "node:fs/promises";
+import { randomUUID } from "node:crypto";
+import { mkdir, mkdtemp, readFile, realpath, rm, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { basename, dirname, join } from "node:path";
 import sharp from "sharp";
@@ -91,6 +92,183 @@ async function subagentOutputs(chatId: string) {
   return rows.flatMap(row => decodePersistedAssistantToolMessage(row.content)?.tools ?? []).filter(tool => tool.toolName === "runSubagent").map(tool => tool.output as { title: string; status: string; report: string; notRun: Array<{ tool: string }>; toolCalls: number });
 }
 
+async function reviewWorkspace(t: TestContext) {
+  const { createGrant, revokeGrant } = await import("@/lib/local-files/grants");
+  const root = await realpath(await mkdtemp(join(tmpdir(), "ria-review-")));
+  const grant = await createGrant({ path: root });
+  t.after(async () => {
+    await revokeGrant(grant.id);
+    if (dirname(root) !== await realpath(tmpdir()) || !basename(root).startsWith("ria-review-")) throw new Error("Unexpected test directory");
+    await rm(root, { recursive: true, force: true });
+  });
+  const { id: chatId } = await db.chat.create({ data: { title: "Review", workspaceGrantId: grant.id, approvalRule: "full" } });
+  return { chatId, root, grantId: grant.id };
+}
+
+test("a stale parent turn cannot start a child in a newly selected workspace", async t => {
+  const { chatId } = await reviewWorkspace(t);
+  const { grantId } = await reviewWorkspace(t);
+  const seen = script(t, [{
+    before: async () => { await db.chat.update({ where: { id: chatId }, data: { workspaceGrantId: grantId } }); },
+    tool: { name: "runSubagent", input: { title: "Read", task: "Inspect the project.", background: true } },
+  }], () => ({ text: "Unexpected child" }));
+  await ask(chatId, "Review the project.");
+  assert.ok(seen.parent[0].tools.includes("runSubagent"));
+  assert.equal(seen.subagent.length, 0);
+  assert.equal(await db.subagentRun.count({ where: { chatId } }), 0);
+});
+
+async function reviewExtension(t: TestContext) {
+  const { DEFERRAL_COUNT } = await import("@/tools/deferred");
+  const id = randomUUID();
+  await db.extension.create({ data: { id, name: "Review service", kind: "mcp-http", enabled: true, revision: 1, testedRevision: 1,
+    config: { type: "mcp-http", url: "http://127.0.0.1:9/mcp" },
+    tools: Array.from({ length: DEFERRAL_COUNT + 1 }, (_, i) => ({ name: `inspect_${i}`, description: "Inspect a record.",
+      inputSchema: { type: "object", properties: {} }, enabled: true, alwaysLoad: i === 0 })) } });
+  t.after(async () => { await db.extension.delete({ where: { id } }); });
+  return id;
+}
+
+test("inherit only delegates extensions eligible at the parent's revision", async t => {
+  const { chatId } = await reviewWorkspace(t);
+  const { externalToolId, externalToolIdPattern } = await import("@/lib/extensions/schema");
+  const unchanged = await reviewExtension(t), changed = await reviewExtension(t);
+  const pinned = externalToolId(unchanged, "inspect_0"), deferred = externalToolId(unchanged, "inspect_1");
+  const names = [deferred, externalToolId(changed, "inspect_1")];
+  const seen = script(t, [{
+    before: async () => {
+      await db.extension.update({ where: { id: changed }, data: { revision: 2, testedRevision: 2 } });
+      names.push(externalToolId(await reviewExtension(t), "inspect_1"));
+    },
+    tool: { name: "runSubagent", input: { title: "Inspect", task: "Check the service.", access: "inherit" } },
+  }], call => call === 0 ? { tool: { name: "findExtensionTools", input: { names } } } : { text: "Checked." });
+  await ask(chatId, "Check the service.");
+  assert.ok(seen.parent[0].tools.includes(externalToolId(changed, "inspect_0")));
+  assert.ok(seen.subagent[0].tools.includes("findExtensionTools"));
+  assert.deepEqual(seen.subagent[0].tools.filter(id => externalToolIdPattern.test(id)), [pinned]);
+  assert.deepEqual(seen.subagent[1].tools.filter(id => externalToolIdPattern.test(id)).sort(), [pinned, deferred].sort());
+});
+
+test("an assistant without workspace reads cannot inspect directory availability through delegation", async t => {
+  const { createChatToolSet } = await import("@/tools/execution");
+  const { chatId, root } = await reviewWorkspace(t);
+  await mkdir(join(root, "existing"));
+  const tools = await createChatToolSet({ chatId, modelRef: CHAT_MODEL_REF, toolIds: ["runSubagent"] });
+  for (const directory of ["existing", "missing"]) {
+    await assert.rejects(async () => tools.runSubagent.execute!({ title: "Inspect", task: "Look for notes.", directory },
+      { toolCallId: directory, messages: [] }), { code: "FORBIDDEN" });
+  }
+  assert.equal(await db.subagentRun.count({ where: { chatId } }), 0);
+});
+
+test("switching workspaces while a child is generating prevents review of an inherited extension", async t => {
+  const { chatId } = await reviewWorkspace(t);
+  const { grantId } = await reviewWorkspace(t);
+  const { externalToolId } = await import("@/lib/extensions/schema");
+  const toolName = externalToolId(await reviewExtension(t), "inspect_0");
+  await db.chat.update({ where: { id: chatId }, data: { approvalRule: "auto" } });
+  const offers: string[][] = [];
+  t.mock.method(languageModel, "doGenerate", async (options: { tools?: Array<{ name: string }> }) => {
+    offers.push((options.tools ?? []).map(tool => tool.name));
+    if (offers.length > 1) throw new Error("Unexpected review after a switch");
+    await db.chat.update({ where: { id: chatId }, data: { workspaceGrantId: grantId } });
+    return { content: [{ type: "tool-call", toolCallId: "inspect", toolName, input: JSON.stringify({ arguments: {} }) }],
+      finishReason: { unified: "tool-calls", raw: undefined }, usage, warnings: [] };
+  });
+  const result = await runTaskAgent({ chatId, task: "Inspect the service.", parentToolCallId: "inspect-parent",
+    modelRef: CHAT_MODEL_REF, userText: ["Check the service."], access: "inherit", tools: [toolName] });
+  assert.equal(result.status, "failed");
+  assert.deepEqual(offers, [[toolName]]);
+});
+
+test("default delegation admits workspace reads but rejects hidden calls and extension discovery under full access", async t => {
+  const { chatId, root, grantId } = await reviewWorkspace(t);
+  const { contentHash } = await import("@/lib/project-files/text");
+  const { externalToolId } = await import("@/lib/extensions/schema");
+  const id = await reviewExtension(t);
+  const pinned = externalToolId(id, "inspect_0"), deferred = externalToolId(id, "inspect_1");
+  const file = { grantId, path: "notes.txt" }, original = "review-source-418";
+  await writeFile(join(root, file.path), original);
+  const seen = script(t, [{ tool: { name: "runSubagent", input: { title: "Check", task: "Review notes.txt." } } }], call => {
+    if (!call) return { tools: [
+      { name: "readProjectFile", input: file },
+      { name: "findExtensionTools", input: { names: [deferred, "editProjectFile", "runTerminalCommand"] } },
+    ] };
+    // Simulate a provider returning calls for tools absent from its offer.
+    if (call === 1) return { tools: [
+      { name: "editProjectFile", input: { ...file, expectedHash: contentHash(Buffer.from(original)), edits: [{ oldText: original, newText: "changed" }] } },
+      { name: "saveKnowledgeEntry", input: { key: "Unexpected save", value: "This was only a review." } },
+      { name: "runTerminalCommand", input: { grantId, command: "echo unexpected" } },
+    ] };
+    return { text: "Review finished." };
+  });
+  await ask(chatId, "Review notes.txt in a sub-agent.");
+  const parent = seen.parent[0].tools;
+  assert.ok(parent.includes(pinned) && parent.includes("findExtensionTools") && !parent.includes(deferred));
+  assert.ok(parent.includes("editProjectFile") && parent.includes("runTerminalCommand"));
+  assert.ok(seen.subagent[0].tools.includes("readProjectFile"));
+  assert.match(seen.subagent[1].prompt, /review-source-418/);
+  assert.equal(seen.subagent.length, 3);
+  for (const { tools } of seen.subagent) {
+    for (const forbidden of [pinned, deferred, "editProjectFile", "editProjectFiles", "organizeProjectFile", "saveKnowledgeEntry",
+      "runTerminalCommand", "checkTerminalCommand", "stopTerminalCommand", "readTerminalLog"]) assert.ok(!tools.includes(forbidden), forbidden);
+  }
+  const steps = await db.agentStep.findMany({ where: { run: { chatId }, parentToolCallId: "parent-1-0" } });
+  assert.ok(steps.some(step => step.toolName === "readProjectFile" && step.state === "done"));
+  assert.ok(!steps.some(step => ["editProjectFile", "saveKnowledgeEntry", "runTerminalCommand"].includes(step.toolName ?? "")));
+  assert.equal(await readFile(join(root, file.path), "utf8"), original);
+  assert.equal(await db.memory.count({ where: { key: "Unexpected save" } }), 0);
+});
+
+test("the requested tool list narrows the template exactly, including an empty list", async t => {
+  const { chatId } = await reviewWorkspace(t);
+  const task = "Review the available evidence.";
+  const seen = script(t, [
+    { tool: { name: "runSubagent", input: { title: "Inspect", task, tools: ["readProjectFile"] } } },
+    { tool: { name: "runSubagent", input: { title: "Compare", task, access: "inherit", tools: [] } } },
+  ], () => ({ text: "Checked." }));
+  await ask(chatId, task);
+  const result = await runTaskAgent({ chatId, task, modelRef: CHAT_MODEL_REF, userText: [task], parentToolCallId: "review",
+    toolIds: ["readProjectFile"], access: "inherit", tools: ["readProjectFile", "editProjectFile", "runTerminalCommand"] });
+  assert.equal(result.status, "done", result.error);
+  assert.deepEqual(seen.subagent.map(call => call.tools), [["readProjectFile"], [], ["readProjectFile"]]);
+});
+
+test("a directory-scoped delegation reads relative to its directory and cannot replay its history in another scope", async t => {
+  const { chatId, root, grantId } = await reviewWorkspace(t);
+  for (const directory of ["alpha", "beta"]) await mkdir(join(root, directory));
+  await writeFile(join(root, "AGENTS.md"), "root-instructions-639");
+  await writeFile(join(root, "alpha", "AGENTS.md"), "alpha-instructions-720");
+  await writeFile(join(root, "notes.txt"), "root-only-137");
+  await writeFile(join(root, "alpha", "notes.txt"), "inside-alpha-842");
+  await writeFile(join(root, "beta", "notes.txt"), "inside-beta-561");
+  const seen = script(t, [{ tool: { name: "runSubagent", input: { title: "Inspect", task: "Read notes.txt.", directory: "alpha" } } }],
+    call => !call ? { tool: { name: "readProjectFile", input: { grantId, path: "notes.txt" } } } : { text: "The first reading is complete." });
+  await ask(chatId, "Read the notes in alpha only.");
+  const [first] = await subagents.listSubagents(chatId);
+  assert.equal(first.status, "done");
+  assert.match(seen.parent[0].prompt, /root-instructions-639/);
+  assert.match(seen.subagent[0].prompt, /alpha-instructions-720/);
+  assert.deepEqual([...seen.subagent[0].tools].sort(), ["listProjectDirectory", "readProjectFile", "searchProjectFiles"]);
+  assert.match(seen.subagent[1].prompt, /inside-alpha-842/);
+  assert.doesNotMatch(seen.subagent[1].prompt, /root-only-137|inside-beta-561/);
+  assert.ok(first.runId);
+  const step = await db.agentStep.findFirstOrThrow({ where: { runId: first.runId, parentToolCallId: first.toolCallId,
+    toolName: "readProjectFile", state: "done" } });
+  const input = step.input as { delegatedDirectory?: string; path?: string };
+  assert.equal(input.delegatedDirectory, "alpha");
+  assert.equal(input.path, "notes.txt");
+  const follow = { chatId, task: "Summarize the previous reading.", previousId: first.id, title: "Verify",
+    parentToolCallId: "follow", modelRef: CHAT_MODEL_REF, documentCollections: [], userText: [], background: false };
+  await assert.rejects(subagents.startSubagent({ ...follow, directory: "beta" }), { code: "CONFLICT" });
+  await assert.rejects(subagents.startSubagent(follow), { code: "CONFLICT" });
+  assert.equal(seen.subagent.length, 2);
+  const same = await subagents.startSubagent({ ...follow, directory: "alpha" });
+  assert.equal((await same.outcome).status, "done");
+  assert.match(seen.subagent[2].prompt, /The first reading is complete/);
+  for (const { prompt } of seen.subagent) assert.doesNotMatch(prompt, /root-instructions-639/);
+});
+
 test("a task agent loads specialized tools without exposing excluded tools", async t => {
   const preferences = await seedTestModelPreferences(db);
   preferences.contextLimits[`${CHAT_MODEL_REF.providerId}:${CHAT_MODEL_REF.modelId}`] = { contextLength: 32_000, maxOutputTokens: 2048 };
@@ -104,7 +282,7 @@ test("a task agent loads specialized tools without exposing excluded tools", asy
     ? { tool: { name: "findExtensionTools", input: { names: ["navigateProjectCode", "readExternalProjectFile"] } } }
     : { text: "Ready." });
   const task = "Look up the code navigation tool.";
-  const result = await runTaskAgent({ task, chatId, modelRef: CHAT_MODEL_REF, parentToolCallId: "discovery", userText: [task] });
+  const result = await runTaskAgent({ task, chatId, modelRef: CHAT_MODEL_REF, parentToolCallId: "discovery", userText: [task], access: "inherit" });
   assert.equal(result.status, "done");
   assert.ok(seen.subagent[0].tools.includes("findExtensionTools"), JSON.stringify(seen.subagent[0].tools));
   assert.ok(!seen.subagent[0].tools.includes("navigateProjectCode"));
@@ -137,6 +315,33 @@ test("a task agent refuses to send old workspace instructions after a switch dur
   assert.equal(result.status, "failed");
   assert.equal(seen.subagent.length, 1);
   assert.match(seen.subagent[0].prompt, /Initial workspace instructions/);
+});
+
+test("a child cannot resend history to a fallback summarizer after losing its workspace", async t => {
+  const { chatId } = await reviewWorkspace(t);
+  // Mocked usage from earlier turns must not change whether this window folds.
+  await db.modelContextCalibration.deleteMany({});
+  const settings = await getModelPreferences();
+  settings.auxiliary = { providerId: "openrouter", modelId: "google/gemini-3-flash-preview" };
+  settings.contextLimits[`openrouter:${CHAT_MODEL_REF.modelId}`] = { contextLength: 16_000, maxOutputTokens: 2048 };
+  await saveModelPreferences(settings);
+  accountCalls();
+  const prompts: string[] = [];
+  t.mock.method(languageModel, "doGenerate", async options => {
+    prompts.push(JSON.stringify(options.prompt));
+    await db.chat.update({ where: { id: chatId }, data: { workspaceGrantId: null } });
+    // An incomplete answer moves compaction to the fallback without a transport retry.
+    return { content: [{ type: "text", text: "Incomplete" }], finishReason: { unified: "length", raw: "length" }, usage, warnings: [] };
+  });
+  const history = Array.from({ length: 8 }, (_, i) => [
+    { role: "user" as const, content: `Check ${i}` },
+    { role: "assistant" as const, content: `Result ${i}: ` + "1".repeat(2500) },
+  ]).flat();
+  const result = await runTaskAgent({ task: "Continue review", chatId, modelRef: CHAT_MODEL_REF, parentToolCallId: "compact",
+    userText: ["Review"], history, toolIds: ["readProjectFile"] });
+  assert.equal(result.status, "failed");
+  assert.match(prompts[0], /Write a handoff/);
+  assert.equal(prompts.length, 1);
 });
 
 test("a task agent refits its history for a smaller fallback and uses it for the handoff", async t => {
@@ -225,7 +430,7 @@ for (const [scenario, title] of [
       });
       const task = "Change Draft to Final in notes.txt and check the result.";
       const result = await runTaskAgent({ task, chatId, modelRef: CHAT_MODEL_REF, parentToolCallId: "revise",
-        userText: [task], toolIds: ["editProjectFile", "readProjectFile", "runTerminalCommand"] });
+        userText: [task], toolIds: ["editProjectFile", "readProjectFile", "runTerminalCommand"], access: "inherit" });
       assert.equal(result.status, "done", result.error);
       assert.equal(result.notRun.length, held ? 1 : 0);
       function output(step: number, toolCallId: string) {
@@ -284,7 +489,7 @@ test("sub-agents see the authorized first frame with a vision model, but never r
 const brief = { title: "Check the policy", task: "Find the travel policy and save it as a knowledge entry named Travel policy." };
 
 test("a sub-agent gets the conversation's tools without questions, scheduling, the checklist, memory, history or more sub-agents, and reports back", async t => {
-  const seen = script(t, [{ tool: { name: "runSubagent", input: brief } }, { text: "Here is what it found." }], () => ({ text: "The policy says hotels are booked through the travel desk." }));
+  const seen = script(t, [{ tool: { name: "runSubagent", input: { ...brief, access: "inherit" } } }, { text: "Here is what it found." }], () => ({ text: "The policy says hotels are booked through the travel desk." }));
   const chat = await createChat({ title: "Sub-agent tools" });
   await ask(chat.id, "Look into the travel policy for me.");
   assert.ok(seen.parent[0].tools.includes("runSubagent"));
@@ -301,7 +506,7 @@ test("an action the approval rule would ask about is not run and is reported; un
   accountCalls();
   const steps: Step[] = [{ tool: { name: "saveKnowledgeEntry", input: { key: "Travel policy", value: "Hotels are booked through the travel desk." } } }, { text: "Saved what I could." }];
   for (const [rule, saved] of [["ask", false], ["full", true]] as const) {
-    script(t, [{ tool: { name: "runSubagent", input: brief } }, { text: "Done." }], call => steps[call] ?? { text: "Saved what I could." });
+    script(t, [{ tool: { name: "runSubagent", input: { ...brief, access: "inherit" } } }, { text: "Done." }], call => steps[call] ?? { text: "Saved what I could." });
     const chat = await createChat({ title: `Sub-agent ${rule}` });
     await db.chat.update({ where: { id: chat.id }, data: { approvalRule: rule } });
     await db.memory.deleteMany({});
@@ -400,7 +605,7 @@ test("a sub-agent's command in a turn someone can stop has no unattended time li
       return { text: "Ran it." };
     });
     const chat = await db.chat.create({ data: { title: "Sub-agent command", workspaceGrantId: grant.id, approvalRule: "full" } });
-    const result = await runTaskAgent({ task: "Run the check.", chatId: chat.id, modelRef: CHAT_MODEL_REF, parentToolCallId: `parent-${unattended}`, userText: ["Run the check."], unattended });
+    const result = await runTaskAgent({ task: "Run the check.", chatId: chat.id, modelRef: CHAT_MODEL_REF, parentToolCallId: `parent-${unattended}`, userText: ["Run the check."], unattended, access: "inherit" });
     assert.equal(result.status, "done");
     assert.deepEqual(result.notRun, [], "full access runs the command");
     t.mock.restoreAll();
@@ -431,7 +636,7 @@ test("a sub-agent's summaries draw on the turn's compaction allowance", async t 
   const allowance = createCompactionAllowance(2);
   // The delegated workload uses the terminal. Leave room for its actual steps
   // in the small window by offering the relevant template tools.
-  const folded = await runTaskAgent({ task: "Check the output six times.", chatId: chat.id, modelRef: CHAT_MODEL_REF, parentToolCallId: "parent-fold", userText: ["Check it."], toolIds: ["runTerminalCommand"], compactionAllowance: allowance });
+  const folded = await runTaskAgent({ task: "Check the output six times.", chatId: chat.id, modelRef: CHAT_MODEL_REF, parentToolCallId: "parent-fold", userText: ["Check it."], toolIds: ["runTerminalCommand"], compactionAllowance: allowance, access: "inherit" });
   assert.ok(folded.status === "done" || /压缩|compact/i.test(folded.error ?? ""), folded.error);
   assert.ok(allowance.remaining < 2, `the sub-agent's folds were counted against the turn (${allowance.remaining} left)`);
 });
@@ -485,14 +690,14 @@ test("a follow-up sees this agent's earlier briefs, reports and activity, but ne
   const chat = await createChat({ title: "Follow-up" });
   await db.chat.update({ where: { id: chat.id }, data: { approvalRule: "full" } });
   const write = (value: string) => ({ tool: { name: "saveKnowledgeEntry", input: { key: "Travel policy", value } } });
-  script(t, [{ tool: { name: "runSubagent", input: brief } }], n => n ? { text: "The travel desk books the hotel." } : write("Original details only in the tool call"));
+  script(t, [{ tool: { name: "runSubagent", input: { ...brief, access: "inherit" } } }], n => n ? { text: "The travel desk books the hotel." } : write("Original details only in the tool call"));
   await ask(chat.id, "Look into the policy. Parent-only wording.");
   const [original] = await subagents.listSubagents(chat.id);
   assert.equal(original.status, "done");
   await db.chat.update({ where: { id: chat.id }, data: { approvalRule: "ask" } });
   quiet(t);
   const next = { previousId: original.id, title: "Verify", task: "Check the exceptions and update." };
-  const seen = script(t, [{ tool: { name: "runSubagent", input: next } }], n => n ? { text: "No exceptions found." } : write("Unapproved revision"));
+  const seen = script(t, [{ tool: { name: "runSubagent", input: { ...next, access: "inherit" } } }], n => n ? { text: "No exceptions found." } : write("Unapproved revision"));
   await ask(chat.id, "Follow up on the earlier task.");
   const [first, second] = await subagents.listSubagents(chat.id);
   assert.equal(second.previousId, original.id);
@@ -506,6 +711,7 @@ test("a follow-up sees this agent's earlier briefs, reports and activity, but ne
   const third = script(t, [{ tool: { name: "runSubagent", input: { ...next, task: "Summarize both earlier findings.", previousId: second.id } } }], () => ({ text: "Summary." }));
   await ask(chat.id, "Ask for a summary.");
   assert.match(third.subagent[0].prompt, /travel desk books the hotel.*No exceptions found.*Summarize both earlier findings/);
+  assert.ok(!third.subagent[0].tools.includes("saveKnowledgeEntry"), "a follow-up does not inherit the previous delegation's write access");
   assert.doesNotMatch(third.subagent[0].prompt, /Unapproved revision/);
 });
 
