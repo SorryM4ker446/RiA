@@ -1,5 +1,7 @@
 import { db } from "@/db";
-import { CHECKPOINT_LIMITS, listBlobs, removeBlob, storeLimit } from "./store";
+import { ApiError } from "@/lib/server/api-error";
+import { runBackgroundDataOperation } from "@/lib/server/data-operations";
+import { CHECKPOINT_LIMITS, listBlobs, pruneUnpinned, removeBlob, storeLimit } from "./store";
 
 /*
  * Keeps the checkpoint store within its limit (the user's, else 2 GiB): rows
@@ -8,7 +10,7 @@ import { CHECKPOINT_LIMITS, listBlobs, removeBlob, storeLimit } from "./store";
  * Runs at start-up and shortly after new checkpoints, one pass at a time.
  */
 
-/** Content written this recently may still be waiting for its checkpoint row. */
+/** Avoid immediately removing recently unused versions. Active publications are pinned independently. */
 const GRACE_MS = 10 * 60_000;
 const DELAY_MS = 60_000;
 
@@ -24,45 +26,57 @@ export function pruneCheckpointsSoon() {
 
 export function pruneCheckpoints(now = Date.now()): Promise<void> {
   const current = state();
-  current.running ??= prune(now).finally(() => { current.running = undefined; });
+  current.running ??= runBackgroundDataOperation(() => prune(now), { kind: "checkpoints" }).catch(error => {
+    if (!(error instanceof ApiError && error.code === "SERVICE_UNAVAILABLE")) throw error;
+  }).finally(() => { current.running = undefined; });
   return current.running;
+}
+
+async function references(hashes?: string[]) {
+  const matching = hashes ? { in: hashes } : { not: null };
+  // Retain referenced legacy content through the usual retention window too.
+  const neededAt = new Map<string, number>();
+  // Content git gives back needs no copy.
+  const rows = await db.fileCheckpoint.findMany({ where: { undoneAt: null, restorable: true, beforeHash: matching, beforeGitOid: null }, select: { beforeHash: true, createdAt: true } });
+  for (const row of rows) neededAt.set(row.beforeHash!, Math.max(neededAt.get(row.beforeHash!) ?? 0, row.createdAt.getTime()));
+  const endpoints = await db.fileCheckpoint.findMany({ where: { source: { in: ["edit", "external-edit"] }, kind: "modified",
+    undoneAt: null, restorable: true, afterHash: matching, beforeBytes: { lte: CHECKPOINT_LIMITS.hunkBytes },
+    afterBytes: { lte: CHECKPOINT_LIMITS.hunkBytes } }, select: { afterHash: true, createdAt: true } });
+  for (const row of endpoints) neededAt.set(row.afterHash!, Math.max(neededAt.get(row.afterHash!) ?? 0, row.createdAt.getTime()));
+  // An undone change keeps what the undo replaced, so it can be redone.
+  const undone = await db.fileCheckpoint.findMany({ where: { undoneAt: { not: null }, afterHash: matching }, select: { afterHash: true, undoneAt: true } });
+  for (const row of undone) neededAt.set(row.afterHash!, Math.max(neededAt.get(row.afterHash!) ?? 0, row.undoneAt!.getTime()));
+  return neededAt;
 }
 
 async function prune(now: number) {
   await db.fileCheckpoint.deleteMany({ where: { createdAt: { lt: new Date(now - CHECKPOINT_LIMITS.retentionMs) } } });
-  // Retain referenced legacy content through the usual retention window too.
-  const neededAt = new Map<string, number>();
-  // Content git gives back needs no copy.
-  const rows = await db.fileCheckpoint.findMany({ where: { undoneAt: null, restorable: true, beforeHash: { not: null }, beforeGitOid: null }, select: { beforeHash: true, createdAt: true } });
-  for (const row of rows) neededAt.set(row.beforeHash!, Math.max(neededAt.get(row.beforeHash!) ?? 0, row.createdAt.getTime()));
-  const endpoints = await db.fileCheckpoint.findMany({ where: { source: { in: ["edit", "external-edit"] }, kind: "modified",
-    undoneAt: null, restorable: true, afterHash: { not: null }, beforeBytes: { lte: CHECKPOINT_LIMITS.hunkBytes },
-    afterBytes: { lte: CHECKPOINT_LIMITS.hunkBytes } }, select: { afterHash: true, createdAt: true } });
-  for (const row of endpoints) neededAt.set(row.afterHash!, Math.max(neededAt.get(row.afterHash!) ?? 0, row.createdAt.getTime()));
-  // An undone change keeps what the undo replaced, so it can be redone.
-  const undone = await db.fileCheckpoint.findMany({ where: { undoneAt: { not: null }, afterHash: { not: null } }, select: { afterHash: true, undoneAt: true } });
-  for (const row of undone) neededAt.set(row.afterHash!, Math.max(neededAt.get(row.afterHash!) ?? 0, row.undoneAt!.getTime()));
-  const kept: { hash: string; bytes: number; needed: number; referenced: boolean }[] = [];
-  for (const blob of await listBlobs()) {
-    const needed = neededAt.get(blob.hash);
-    if (needed === undefined && blob.modified < now - GRACE_MS) await removeBlob(blob.hash);
-    else kept.push({ ...blob, needed: needed ?? now, referenced: needed !== undefined });
-  }
+  const neededAt = await references();
+  const blobs = await listBlobs(true);
   const limit = await storeLimit();
-  let total = kept.reduce((sum, blob) => sum + blob.bytes, 0);
-  const dropped = new Set<string>();
-  if (total > limit) {
-    for (const blob of kept.sort((a, b) => Number(a.referenced) - Number(b.referenced) || a.needed - b.needed)) {
-      if (total <= limit) break;
-      await removeBlob(blob.hash);
-      dropped.add(blob.hash);
-      total -= blob.bytes;
-    }
-  }
-  if (!dropped.size) return;
-  const hashes = [...dropped];
-  for (let index = 0; index < hashes.length; index += 500) {
-    await db.fileCheckpoint.updateMany({ where: { beforeHash: { in: hashes.slice(index, index + 500) }, beforeGitOid: null, restorable: true }, data: { restorable: false, reason: "expired" } });
+  let total = blobs.reduce((sum, blob) => sum + blob.bytes, 0);
+  // listBlobs is oldest first. Always consider orphans before evicting referenced content.
+  const candidates = blobs.sort((a, b) => (neededAt.get(a.hash) ?? -1) - (neededAt.get(b.hash) ?? -1));
+  const orphan = (blob: typeof blobs[number]) => !neededAt.has(blob.hash) && blob.modified < now - GRACE_MS;
+  for (let index = 0; index < candidates.length; index += 250) {
+    if (total <= limit && !orphan(candidates[index])) break;
+    const batch = candidates.slice(index, index + 250);
+    await pruneUnpinned(batch.map(blob => blob.hash), async hashes => {
+      const current = await references(hashes);
+      const available = new Set(hashes);
+      const drop: string[] = [];
+      for (const blob of batch) {
+        if (total <= limit && !orphan(blob)) break;
+        if (!available.has(blob.hash) || current.get(blob.hash) !== neededAt.get(blob.hash)) continue;
+        drop.push(blob.hash);
+        total -= blob.bytes;
+      }
+      if (!drop.length) return;
+      // Mark expiry first. A failed DB write must never leave a live row pointing at discarded content.
+      await db.fileCheckpoint.updateMany({ where: { beforeHash: { in: drop }, beforeGitOid: null, restorable: true },
+        data: { restorable: false, reason: "expired" } });
+      for (const hash of drop) await removeBlob(hash);
+    });
   }
 }
 

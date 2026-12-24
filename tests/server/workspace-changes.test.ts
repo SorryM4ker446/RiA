@@ -1,5 +1,7 @@
 import assert from "node:assert/strict";
 import { execFileSync } from "node:child_process";
+import fs from "node:fs/promises";
+import { syncBuiltinESMExports } from "node:module";
 import { mkdir, mkdtemp, readFile, realpath, rename, rm, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import path from "node:path";
@@ -17,6 +19,8 @@ const { contentHash } = await import("@/lib/project-files/text");
 const { applyUndo, applyRedo, previewUndo } = await import("@/lib/checkpoints/undo");
 const { createChatToolSet } = await import("@/tools/execution");
 const { readFileRecoveryMetadata } = await import("@/lib/checkpoints/file-metadata");
+const { withFileWriteLock, withFileWriteLocks } = await import("@/lib/local-files/file-writes");
+const { readScopedProjectInstructions } = await import("@/lib/local-files/project-instructions");
 type Result = import("@/lib/project-files/changes").ProjectChangeResult;
 
 const roots: string[] = [];
@@ -325,6 +329,166 @@ test("managed file operations check collisions and keep bytes for undo and redo"
   assert.deepEqual(redo.map(item => item.status), ["redone", "redone"]);
   assert.deepEqual(await readFile(ws.file("整理/moved.bin")), Buffer.from([0, 42, 255]));
   assert.equal(await readFile(ws.file("taken.bin"), "utf8"), "existing");
+});
+
+test("organizing a nested instruction file accounts for its own changes at both endpoints", async () => {
+  const ws = await fixture();
+  const folder = "project/sub";
+  const rules = folder + "/AGENTS.md";
+  await mkdir(ws.file(folder), { recursive: true });
+  await writeFile(ws.file("project/AGENTS.md"), "Parent instructions");
+  await writeFile(ws.file(folder + "/notes.md"), "First version");
+  await writeFile(ws.file(folder + "/new.md"), "Second version");
+  const apply = async (operation: string, path: string, destination?: string, overwrite = false) => {
+    const instructionsVersion = (await readScopedProjectInstructions(ws.grant, folder))!.instructionsVersion;
+    const input = await bindOrganize({ grantId: ws.grant.id, operation, path, destination, instructionsVersion, overwrite });
+    const result = await applyOrganize(input, ws);
+    assert.equal(result.status, "done", JSON.stringify(result.items));
+  };
+  await apply("copy", folder + "/notes.md", rules);
+  assert.equal(await readFile(ws.file(rules), "utf8"), "First version");
+  await apply("move", folder + "/new.md", rules, true);
+  assert.equal(await readFile(ws.file(rules), "utf8"), "Second version");
+  await assert.rejects(readFile(ws.file(folder + "/new.md")), { code: "ENOENT" });
+  await apply("rename", rules, folder + "/saved.md");
+  assert.equal(await readFile(ws.file(folder + "/saved.md"), "utf8"), "Second version");
+  await assert.rejects(readFile(ws.file(rules)), { code: "ENOENT" });
+  await apply("rename", folder + "/saved.md", rules);
+  await apply("delete", rules);
+  await assert.rejects(readFile(ws.file(rules)), { code: "ENOENT" });
+});
+
+test("removing a nested instruction file still detects a parent instruction change during publication", async () => {
+  const ws = await fixture();
+  const parent = ws.file("project/AGENTS.md");
+  const source = ws.file("project/sub/AGENTS.md");
+  await mkdir(ws.file("project/sub"), { recursive: true });
+  await writeFile(parent, "Original parent");
+  await writeFile(source, "Original child");
+  const instructionsVersion = (await readScopedProjectInstructions(ws.grant, "project/sub"))!.instructionsVersion;
+  const input = await bindOrganize({ grantId: ws.grant.id, operation: "delete", path: "project/sub/AGENTS.md", instructionsVersion });
+  const move = fs.rename;
+  try {
+    fs.rename = async (from, to) => {
+      await move(from, to);
+      if (from === source) await writeFile(parent, "Changed parent");
+    };
+    syncBuiltinESMExports();
+    const result = await applyOrganize(input, ws);
+    assert.equal(result.status, "partial");
+    assert.equal(await readFile(source, "utf8"), "Original child");
+    assert.equal(await readFile(parent, "utf8"), "Changed parent");
+    assert.deepEqual(await previewUndo(ws.chatId, [ws.runId]), []);
+  } finally {
+    fs.rename = move;
+    syncBuiltinESMExports();
+  }
+});
+
+test("a reverse move from another chat waits for both endpoints and refuses a stale replacement", async () => {
+  const ws = await fixture();
+  const grantId = ws.grant.id;
+  const chat = await db.chat.create({ data: { title: "Second conversation", workspaceGrantId: grantId } });
+  const run = await db.agentRun.create({ data: { chatId: chat.id, goal: "Reverse move" } });
+  const other = { chatId: chat.id, runId: run.id, recordProgress: async () => {} };
+  const bytes = Buffer.from([0, 5, 255]);
+  const source = ws.file("a.bin"), target = ws.file("b.bin");
+  await writeFile(source, bytes);
+  const metadata = await readFileRecoveryMetadata(source);
+  const bound = await bindOrganize({ grantId, operation: "move", path: "a.bin", destination: "b.bin" });
+  let reverse: Promise<PromiseSettledResult<Result>[]> | undefined;
+  let observation: Promise<boolean> | undefined;
+  const result = await applyOrganize(bound, { ...ws, recordProgress: async output => {
+    if (reverse || (output as Result).items[0].outcome !== "written") return;
+    const back = await bindOrganize({ grantId, operation: "move", path: "b.bin", destination: "a.bin", overwrite: true });
+    observation = withFileWriteLock(target, async () => fs.access(source).then(() => true, () => false));
+    reverse = Promise.allSettled([applyOrganize(back, other)]);
+    await withFileWriteLock(ws.file("independent.txt"), () => writeFile(ws.file("independent.txt"), "ok"));
+  } });
+  assert.equal(result.status, "done");
+  assert.equal(await observation, false, "a competing writer sees the completed move");
+  assert.ok(reverse);
+  const [outcome] = await reverse;
+  if (outcome.status === "fulfilled") assert.equal(outcome.value.status, "partial");
+  else assert.equal(outcome.reason.code, "CONFLICT");
+  assert.equal(await db.fileCheckpoint.count({ where: { chatId: chat.id } }), 0);
+  await assert.rejects(readFile(source), { code: "ENOENT" });
+  assert.deepEqual(await readFile(target), bytes);
+  assert.deepEqual(await readFileRecoveryMetadata(target), metadata);
+});
+
+test("cancelling a queued move never starts it or releases the previous writer's path", async () => {
+  const ws = await fixture();
+  const a = ws.file("a"), b = ws.file("b");
+  let release!: () => void;
+  const done = new Promise<void>(resolve => { release = resolve; });
+  const owner = withFileWriteLock(a, () => done);
+  let ran = false;
+  const controller = new AbortController();
+  const waiting = withFileWriteLocks([b, a, b], async () => { ran = true; }, controller.signal);
+  controller.abort();
+  let acquired = false;
+  const next = withFileWriteLock(a, async () => { acquired = true; });
+  try {
+    await assert.rejects(waiting, { name: "AbortError" });
+    await withFileWriteLock(b, () => writeFile(b, "free"));
+    assert.equal(acquired, false);
+  } finally { release(); }
+  await Promise.all([owner, next]);
+  assert.equal(acquired, true);
+  assert.equal(ran, false);
+  await withFileWriteLocks([a, b], () => writeFile(b, "released"));
+});
+
+test("cancelling after the first copy preserves the source and a reversible destination checkpoint", async () => {
+  const ws = await fixture();
+  const source = ws.file("source"), target = ws.file("destination");
+  const bytes = Buffer.from([11, 0, 255, 31]);
+  await writeFile(source, bytes);
+  const metadata = await readFileRecoveryMetadata(source);
+  const controller = new AbortController();
+  const approved = await bindOrganize({ grantId: ws.grant.id, operation: "move", path: "source", destination: "destination" });
+  const result = await applyOrganize(approved, { ...ws, recordProgress: async output => {
+    if ((output as Result).items[0].outcome === "written") controller.abort();
+  } }, controller.signal);
+  assert.equal(result.status, "cancelled");
+  assert.deepEqual(result.items.map(item => item.outcome), ["written", "not-run"]);
+  assert.deepEqual(await readFile(source), bytes);
+  assert.deepEqual(await readFile(target), bytes);
+  assert.deepEqual((await applyUndo(ws.chatId, [ws.runId])).map(item => [item.path, item.status]), [["destination", "undone"]]);
+  await assert.rejects(readFile(target), { code: "ENOENT" });
+  assert.deepEqual(await readFile(source), bytes);
+  assert.deepEqual(await readFileRecoveryMetadata(source), metadata);
+});
+
+test("a move restores the source when another program replaces the destination during removal", async () => {
+  const ws = await fixture();
+  const bytes = Buffer.from([0, 18, 76, 255]);
+  const source = ws.file("from.bin"), target = ws.file("to.bin");
+  await writeFile(source, bytes);
+  const metadata = await readFileRecoveryMetadata(source);
+  const bound = await bindOrganize({ grantId: ws.grant.id, operation: "move", path: "from.bin", destination: "to.bin" });
+  const move = fs.rename;
+  try {
+    fs.rename = async (from, to) => {
+      await move(from, to);
+      if (from === source) {
+        await move(target, ws.file("other.bin"));
+        await writeFile(target, "external");
+      }
+    };
+    syncBuiltinESMExports();
+    const result = await applyOrganize(bound, ws);
+    assert.equal(result.status, "partial");
+    assert.deepEqual(result.items.map(item => item.outcome), ["written", "needs-check"]);
+    assert.deepEqual(await readFile(source), bytes);
+    assert.deepEqual(await readFileRecoveryMetadata(source), metadata);
+    assert.equal(await readFile(target, "utf8"), "external");
+    assert.deepEqual((await previewUndo(ws.chatId, [ws.runId])).map(item => item.path), ["to.bin"]);
+  } finally {
+    fs.rename = move;
+    syncBuiltinESMExports();
+  }
 });
 
 test("moving a file checks the destination parent and preserves a later save of the source", async () => {

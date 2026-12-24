@@ -8,7 +8,7 @@ import { commitFile } from "@/lib/checkpoints/commit";
 import { matchesFileRecoveryMetadata, readFileRecoveryMetadata, type FileRecoveryMetadata } from "@/lib/checkpoints/file-metadata";
 import { prepareEditCheckpoint } from "@/lib/checkpoints/record";
 import { sha256 } from "@/lib/checkpoints/store";
-import { withFileWriteLock } from "@/lib/local-files/file-writes";
+import { withFileWriteLocks } from "@/lib/local-files/file-writes";
 import { readScopedProjectInstructions } from "@/lib/local-files/project-instructions";
 import { isSameOrInside, projectRelativeName } from "@/lib/local-files/safe-path";
 import { t } from "@/lib/locale";
@@ -54,17 +54,22 @@ type ChangedFile = TerminalFileChange & { grantId: string; cwd: string; external
 const changed = () => new ApiError({ code: "CONFLICT", message: t("server.projectChange.targetChanged") });
 const metadataUnavailable = () => new ApiError({ code: "FORBIDDEN", message: t("server.projectChange.metadataUnavailable") });
 
-async function checkRules(workspace: Workspace, entry: Entry, version?: string, signal?: AbortSignal) {
+type Rules = { path: string; hash: string }[];
+async function checkRules(workspace: Workspace, entry: Entry, version?: string, signal?: AbortSignal, approved?: Rules | null) {
   if (!workspace || !isSameOrInside(entry.absolute, workspace.path)) {
     if (version !== undefined) throw changed();
-    return false;
+    return null;
   }
   const directory = path.posix.dirname(projectRelativeName(workspace.path, entry.absolute));
   const scoped = await readScopedProjectInstructions({ id: workspace.id, realPath: workspace.path }, directory, signal);
-  if (scoped?.instructionsVersion !== version) {
+  // A published or removed AGENTS.md changes its own scope. Its bytes and
+  // identity are checked separately. Other rules must still match approval.
+  const others = (scoped?.files ?? []).filter(file => filePathKey(path.join(workspace.path, file.path)) !== filePathKey(entry.absolute))
+    .map(({ path, hash }) => ({ path, hash }));
+  if (approved ? !isDeepStrictEqual(others, approved) : scoped?.instructionsVersion !== version) {
     throw new ApiError({ code: "CONFLICT", message: t("server.projectBrowse.instructionsChanged"), details: { directory } });
   }
-  return true;
+  return others;
 }
 
 // Resolve the two endpoints independently. No source content or metadata
@@ -78,8 +83,9 @@ async function plan(input: Input, chatId: string, signal?: AbortSignal) {
   if (input.operation === "rename" && source.parent !== destination?.parent) {
     throw new ApiError({ code: "VALIDATION_ERROR", message: t("server.projectChange.renameDirectory") });
   }
-  const sourceWorkspace = await checkRules(workspace, source, input.instructionsVersion, signal);
-  const destinationWorkspace = !!destination && await checkRules(workspace, destination, input.destinationInstructionsVersion, signal);
+  const sourceRules = await checkRules(workspace, source, input.instructionsVersion, signal);
+  const destinationRules = destination && await checkRules(workspace, destination, input.destinationInstructionsVersion, signal);
+  const sourceWorkspace = !!sourceRules, destinationWorkspace = !!destinationRules;
   if (sourceWorkspace && (!destination || destinationWorkspace)) {
     throw new ApiError({ code: "VALIDATION_ERROR", message: t("server.externalFile.useWorkspace") });
   }
@@ -101,7 +107,7 @@ async function plan(input: Input, chatId: string, signal?: AbortSignal) {
     requestHash: sha256(Buffer.from(JSON.stringify([chatId, { ...input, binding: undefined, autoReview: undefined }, context.workspaceId, context.workspaceRevision]))),
   };
   if (input.binding && !isDeepStrictEqual(binding, input.binding)) throw changed();
-  return { source, destination, workspace, binding };
+  return { source, destination, workspace, binding, sourceRules, destinationRules };
 }
 
 export async function prepareExternalOrganizeApproval(raw: unknown, chatId: string) {
@@ -112,7 +118,7 @@ export async function prepareExternalOrganizeApproval(raw: unknown, chatId: stri
 export async function applyExternalOrganize(raw: Input, owner: Owner, signal?: AbortSignal) {
   const input = externalOrganizeInput.parse(raw);
   if (!input.binding || !owner.chatId || !owner.runId || !owner.recordProgress) throw changed();
-  const { source, destination, workspace, binding } = await plan(input, owner.chatId, signal);
+  const { source, destination, workspace, binding, sourceRules, destinationRules } = await plan(input, owner.chatId, signal);
   const moving = input.operation === "rename" || input.operation === "move";
   const moveId = moving ? randomUUID() : undefined;
   const create = input.operation === "create";
@@ -128,7 +134,8 @@ export async function applyExternalOrganize(raw: Input, owner: Owner, signal?: A
     const file = await externalFileEntry(entry.absolute, version === null);
     if (file.parent !== entry.parent || file.identity !== version || file.absolute !== entry.absolute) throw changed();
     const rules = entry === source ? input.instructionsVersion : input.destinationInstructionsVersion;
-    const inside = await checkRules(current, entry, rules, signal);
+    const approved = entry === source ? sourceRules : destinationRules;
+    const inside = !!await checkRules(current, entry, rules, signal, version !== entry.identity ? approved : undefined);
     if (inside !== scoped(entry) || (inside && (current?.id !== binding.workspaceId || current?.revision !== binding.workspaceRevision))) throw changed();
   };
 
@@ -188,13 +195,13 @@ export async function applyExternalOrganize(raw: Input, owner: Owner, signal?: A
         copiedVersion = result.status === "done" ? result.publishedVersion : undefined;
         await verifyCopy(entry, copiedVersion);
         const after = metadata ?? await readFileRecoveryMetadata(entry.absolute).catch(() => { throw metadataUnavailable(); });
-        const saved = await checkpoint(entry, null, after);
+        using saved = await checkpoint(entry, null, after);
         return await saved.record(copiedVersion) === "tracked";
       });
       return [{ ...ref(entry), kind: "created", before: null, after: stats }];
     } });
     const remove = { path: source.absolute, action: "remove" as const, apply: async (): Promise<ChangedFile[]> => {
-      const saved = await checkpoint(source, metadata!, null);
+      using saved = await checkpoint(source, metadata!, null);
       if (saved.snapshotFailure) throw new ApiError({ code: "SERVICE_UNAVAILABLE", message: t("server.projectChange.snapshotRequired") });
       const result = await commitFile(source.absolute, hash, null, { signal, fileVersion: source.identity!, respectReadOnly: true,
         expectedMetadata: metadata, verifyBeforeClaim: async () => {
@@ -203,6 +210,7 @@ export async function applyExternalOrganize(raw: Input, owner: Owner, signal?: A
         },
       });
       await finish(source, result, async () => {
+        await verify(source, null);
         if (destination) await verifyCopy(destination, copiedVersion);
         return await saved.record(undefined, source.identity!) === "tracked";
       });
@@ -213,7 +221,5 @@ export async function applyExternalOrganize(raw: Input, owner: Owner, signal?: A
     ], owner, signal);
   }
 
-  // Lock in the same order for A → B and B → A, including across volumes.
-  const paths = [source.absolute, ...(destination ? [destination.absolute] : [])].sort((a, b) => filePathKey(a) < filePathKey(b) ? -1 : 1);
-  return withFileWriteLock(paths[0], () => paths[1] ? withFileWriteLock(paths[1], execute) : execute());
+  return withFileWriteLocks(destination ? [source.absolute, destination.absolute] : [source.absolute], execute, signal);
 }

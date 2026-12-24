@@ -37,24 +37,55 @@ export const sha256 = (bytes: Uint8Array) => createHash("sha256").update(bytes).
 const exists = (file: string) => stat(file).then(() => true, () => false);
 const compress = promisify(gzip), decompress = promisify(gunzip);
 
-/*
- * What the store holds now, counted once from disk and kept up to date by
- * writes and removals.
- */
-type State = { used: number | null; counting: Promise<number> | null; limit: number | null };
-const state = (): State => ((globalThis as { __riaCheckpointStore?: State }).__riaCheckpointStore ??= { used: null, counting: null, limit: null });
+type State = { counting?: Promise<number>; limit?: number;
+  pins: Map<string, number>; deleting: Map<string, Promise<void>>; writing: Map<string, Promise<string>> };
+const state = (): State => ((globalThis as { __riaCheckpointStore?: State }).__riaCheckpointStore ??= {
+  pins: new Map(), deleting: new Map(), writing: new Map(),
+});
+
+/** Share content across paths until all publishers have recorded or abandoned their changes. */
+export async function pinBlobs(values: (string | null | undefined)[]) {
+  const { pins, deleting } = state();
+  const hashes = new Set(values.filter((value): value is string => !!value));
+  for (const hash of hashes) pins.set(hash, (pins.get(hash) ?? 0) + 1);
+  // A prune that already claimed a hash finishes before a publisher checks for reuse.
+  await Promise.all([...hashes].map(hash => deleting.get(hash)));
+  return { [Symbol.dispose]() {
+    for (const hash of hashes) {
+      const remaining = pins.get(hash)! - 1;
+      if (remaining) pins.set(hash, remaining);
+      else pins.delete(hash);
+    }
+    hashes.clear();
+  } };
+}
+
+/** Only the single prune pass may reserve unpinned content for rechecking and removal. */
+export async function pruneUnpinned(hashes: string[], work: (available: string[]) => Promise<void>) {
+  const { pins, deleting } = state();
+  const available = hashes.filter(hash => !pins.has(hash));
+  if (!available.length) return;
+  let release!: () => void;
+  const done = new Promise<void>(resolve => { release = resolve; });
+  for (const hash of available) deleting.set(hash, done);
+  try { await work(available); }
+  finally {
+    for (const hash of available) deleting.delete(hash);
+    release();
+  }
+}
 
 export async function storeUsage(): Promise<number> {
   const current = state();
-  if (current.used !== null) return current.used;
-  current.counting ??= listBlobs().then(blobs => (current.used = blobs.reduce((sum, blob) => sum + blob.bytes, 0)));
+  // Invalidate on mutation. A scan racing a publication must not overwrite a newer count.
+  current.counting ??= listBlobs().then(blobs => blobs.reduce((sum, blob) => sum + blob.bytes, 0));
   return current.counting;
 }
 
 /** The limit the user chose, or the default. */
 export async function storeLimit(): Promise<number> {
   const current = state();
-  if (current.limit !== null) return current.limit;
+  if (current.limit !== undefined) return current.limit;
   const row = await db.checkpointPreference.findUnique({ where: { id: "local" }, select: { limitMb: true } }).catch(() => null);
   return (current.limit = row ? row.limitMb * 1024 * 1024 : CHECKPOINT_LIMITS.totalBytes);
 }
@@ -70,7 +101,20 @@ export async function saveStoreLimit(limitMb: number) {
  */
 export async function putBlob(bytes: Uint8Array, known?: string): Promise<string> {
   const hash = known ?? sha256(bytes);
-  if (await hasBlob(hash)) return hash;
+  using _pin = await pinBlobs([hash]);
+  const { writing } = state();
+  const pending = writing.get(hash);
+  if (pending) return pending;
+  const write = publishBlob(bytes, hash);
+  writing.set(hash, write);
+  try { return await write; } finally { writing.delete(hash); }
+}
+
+async function publishBlob(bytes: Uint8Array, hash: string) {
+  if (await hasBlob(hash)) {
+    if (!await readBlob(hash)) throw new Error("Invalid checkpoint content");
+    return hash;
+  }
   // Compressed only when a sample shows it pays: media and archives are stored as they are.
   const sample = bytes.subarray(0, 64 * 1024);
   const worthwhile = sample.byteLength > 512 && (await compress(sample)).byteLength < sample.byteLength * 0.9;
@@ -83,12 +127,11 @@ export async function putBlob(bytes: Uint8Array, known?: string): Promise<string
     await writeFile(temporary, compressed ? stored : bytes, { flag: "wx" });
     await rename(temporary, target).catch(async error => {
       // Another writer kept the same content first: the same bytes are already there.
-      if (await exists(target)) return;
+      if (await readBlob(hash)) return;
       throw error;
     });
+    state().counting = undefined;
   } finally { await rm(temporary, { force: true }).catch(() => {}); }
-  const current = state();
-  if (current.used !== null) current.used += (compressed ? stored : bytes).byteLength;
   return hash;
 }
 
@@ -105,7 +148,7 @@ export async function readBlob(hash: string): Promise<Buffer | null> {
 }
 
 /** Every kept blob, oldest first by when it was last written, with its size on disk. */
-export async function listBlobs(): Promise<{ hash: string; bytes: number; modified: number }[]> {
+export async function listBlobs(cleanup = false): Promise<{ hash: string; bytes: number; modified: number }[]> {
   const found: { hash: string; bytes: number; modified: number }[] = [];
   const shards = await readdir(blobRoot()).catch(() => [] as string[]);
   for (const shard of shards) {
@@ -113,7 +156,9 @@ export async function listBlobs(): Promise<{ hash: string; bytes: number; modifi
       const hash = name.endsWith(".gz") ? name.slice(0, -3) : name;
       if (!isHash(hash)) {
         // A temporary file left by a process that stopped mid-write.
-        if (name.endsWith(".tmp")) await rm(join(blobRoot(), shard, name), { force: true }).catch(() => {});
+        if (cleanup && name.endsWith(".tmp") && !state().pins.has(name.split(".")[0])) {
+          await rm(join(blobRoot(), shard, name), { force: true }).catch(() => {});
+        }
         continue;
       }
       const info = await stat(join(blobRoot(), shard, name)).catch(() => null);
@@ -127,10 +172,7 @@ export async function removeBlob(hash: string) {
   if (!isHash(hash)) return;
   for (const compressed of [true, false]) {
     const file = blobPath(hash, compressed);
-    const info = await stat(file).catch(() => null);
-    if (!info) continue;
-    await rm(file, { force: true }).catch(() => {});
-    const current = state();
-    if (current.used !== null) current.used = Math.max(0, current.used - info.size);
+    await rm(file, { force: true });
+    state().counting = undefined;
   }
 }

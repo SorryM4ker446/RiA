@@ -20,6 +20,7 @@ const { contentHash } = await import("@/lib/project-files/text");
 const { editApprovedExternalFile, externalEditInput, externalReadInput, prepareExternalFileApproval, readApprovedExternalFile } = await import("@/lib/project-files/external");
 const { applyRedo, applyUndo, editHunks, previewRedo, previewUndo, takeUndoContext, undoStates } = await import("@/lib/checkpoints/undo");
 const { pruneCheckpoints } = await import("@/lib/checkpoints/prune");
+const { prepareEditCheckpoint } = await import("@/lib/checkpoints/record");
 const { commitFile } = await import("@/lib/checkpoints/commit");
 const { readFileRecoveryMetadata } = await import("@/lib/checkpoints/file-metadata");
 const { readWindowsFileMetadata } = await import("@/lib/local-files/windows-file-security");
@@ -122,6 +123,27 @@ test("hunk undo remains available after redo even if pruning discarded the origi
   assert.equal((await applyRedo(f.chatId, f.target.runIds))[0].status, "redone");
   assert.equal((await f.preview()).hunks?.length, 2);
   assert.equal(await hasBlob(original), true);
+});
+
+test("a partial undo reports an expired redo endpoint even when another path retains the first version", async () => {
+  const f = await hunkFixture();
+  const { pinBlobs, saveStoreLimit } = await import("@/lib/checkpoints/store");
+  assert.equal((await f.apply((await f.preview()).version!, [0])).status, "applied");
+  const partial = readFileSync(f.file);
+  try {
+    using _otherWriter = await pinBlobs([sha256(Buffer.from(f.before))]);
+    await saveStoreLimit(0);
+    await pruneCheckpoints();
+  } finally { await saveStoreLimit(2048); }
+  assert.deepEqual(await readBlob(sha256(Buffer.from(f.before))), Buffer.from(f.before));
+  assert.equal(await hasBlob(sha256(Buffer.from(f.after))), false);
+  for (const state of [undoStates, previewUndo, applyUndo]) {
+    const [result] = await state(f.chatId, f.target.runIds);
+    assert.equal(result.status, "not-kept");
+    assert.equal(result.reason, "expired");
+    assert.ok(!result.selectableHunks);
+  }
+  assert.deepEqual(readFileSync(f.file), partial);
 });
 
 test("hunk undo protects adjacent manual changes, omits overlapping edits and rejects changed previews", async () => {
@@ -633,6 +655,150 @@ test("a terminal snapshot that reaches its content budget reports partial observ
   const changes = compareFileSnapshots(before, after);
   assert.equal(changes.complete, false);
   assert.deepEqual(changes.files.map(entry => [entry.path, entry.kind]), [["large.txt", "modified"], ["new.txt", "created"]]);
+});
+
+test("pruning cannot discard reused content between preparation and publication across paths", async () => {
+  const where = await workspace();
+  const before = Buffer.from("old bytes\r\n".repeat(1024)), after = Buffer.from("recorded bytes\r\n");
+  for (const bytes of [before, after]) await putBlob(bytes);
+  const first = await prepareEditCheckpoint(where, { path: "first.txt", before, after });
+  const second = await prepareEditCheckpoint({ ...where, chatId: "missing" }, { path: "second.txt", before, after });
+  assert.equal(await second.record(), "record-failed");
+  const file = path.join(where.root, "first.txt");
+  writeFileSync(file, after);
+  const metadata = await readFileRecoveryMetadata(file);
+  await pruneCheckpoints(Date.now() + 15 * 60_000);
+  assert.equal(await first.record(), "tracked");
+  assert.equal((await applyUndo(where.chatId, [where.runId]))[0].status, "undone");
+  assert.deepEqual(readFileSync(file), before);
+  assert.deepEqual(await readFileRecoveryMetadata(file), metadata);
+  assert.equal((await applyRedo(where.chatId, [where.runId]))[0].status, "redone");
+  assert.deepEqual(readFileSync(file), after);
+  assert.deepEqual(await readFileRecoveryMetadata(file), metadata);
+});
+
+test("enumeration leaves a temporary snapshot intact until publication", async () => {
+  const bytes = Buffer.from("active snapshot");
+  const { listBlobs } = await import("@/lib/checkpoints/store");
+  const rename = fs.rename;
+  let observed = false;
+  try {
+    fs.rename = async (from, to) => {
+      if (String(from).endsWith(".tmp")) {
+        observed = true;
+        await listBlobs();
+        await pruneCheckpoints(Date.now() + 15 * 60_000);
+      }
+      return rename(from, to);
+    };
+    syncBuiltinESMExports();
+    assert.deepEqual(await readBlob(await putBlob(bytes)), bytes);
+    assert.ok(observed);
+  } finally {
+    fs.rename = rename;
+    syncBuiltinESMExports();
+  }
+});
+
+test("pruning rechecks references published while the cache was being scanned", async () => {
+  const where = await workspace();
+  const before = Buffer.from("recorded during enumeration");
+  const prepared = await prepareEditCheckpoint(where, { path: "removed.txt", before, after: null });
+  const readdir = fs.readdir;
+  let recorded = false;
+  try {
+    fs.readdir = (async (...args: Parameters<typeof readdir>) => {
+      if (!recorded && args[0] === path.join(checkpointRoot(), "blobs")) {
+        recorded = true;
+        assert.equal(await prepared.record(), "tracked");
+      }
+      return readdir(...args);
+    }) as typeof readdir;
+    syncBuiltinESMExports();
+    await pruneCheckpoints(Date.now() + 15 * 60_000);
+    assert.equal(recorded, true);
+  } finally {
+    fs.readdir = readdir;
+    syncBuiltinESMExports();
+  }
+  assert.equal((await applyUndo(where.chatId, [where.runId]))[0].status, "undone");
+  assert.deepEqual(readFileSync(path.join(where.root, "removed.txt")), before);
+});
+
+test("a publisher arriving after deletion starts keeps a fresh copy before recording", async () => {
+  const where = await workspace();
+  const before = Buffer.from("publish after prune claims the file");
+  const hash = await putBlob(before);
+  const target = path.join(checkpointRoot(), "blobs", hash.slice(0, 2), hash);
+  const remove = fs.rm;
+  let pending: ReturnType<typeof prepareEditCheckpoint> | undefined;
+  try {
+    fs.rm = async (name, options) => {
+      if (name === target) pending = prepareEditCheckpoint(where, { path: "removed.txt", before, after: null });
+      return remove(name, options);
+    };
+    syncBuiltinESMExports();
+    await pruneCheckpoints(Date.now() + 15 * 60_000);
+    assert.ok(pending);
+    assert.equal(await (await pending).record(), "tracked");
+  } finally {
+    fs.rm = remove;
+    syncBuiltinESMExports();
+  }
+  assert.equal((await applyUndo(where.chatId, [where.runId]))[0].status, "undone");
+  assert.deepEqual(readFileSync(path.join(where.root, "removed.txt")), before);
+});
+
+test("capacity eviction skips pending writes and undo or redo publication, then expires released versions", async () => {
+  const where = await workspace();
+  const { saveStoreLimit } = await import("@/lib/checkpoints/store");
+  const file = path.join(where.root, "quota.bin");
+  const before = Buffer.from([0, 250, 19]), after = Buffer.from([8, 90, 33]);
+  writeFileSync(file, after);
+  const metadata = await readFileRecoveryMetadata(file);
+  const prepared = await prepareEditCheckpoint(where, { path: "quota.bin", before, after });
+  const rename = fs.rename;
+  let pruned = 0;
+  try {
+    await saveStoreLimit(0);
+    await pruneCheckpoints();
+    assert.deepEqual(await readBlob(sha256(before)), before);
+    assert.deepEqual(await readBlob(sha256(after)), after);
+    assert.equal(await prepared.record(), "tracked");
+    fs.rename = async (from, to) => {
+      await rename(from, to);
+      if (from === file) { await pruneCheckpoints(); pruned++; }
+    };
+    syncBuiltinESMExports();
+    assert.equal((await applyUndo(where.chatId, [where.runId]))[0].status, "undone");
+    assert.deepEqual(readFileSync(file), before);
+    assert.deepEqual(await readFileRecoveryMetadata(file), metadata);
+    assert.equal((await applyRedo(where.chatId, [where.runId]))[0].status, "redone");
+    assert.deepEqual(readFileSync(file), after);
+    assert.deepEqual(await readFileRecoveryMetadata(file), metadata);
+    assert.equal(pruned, 2);
+    await pruneCheckpoints();
+    assert.equal(await hasBlob(sha256(before)), false);
+    assert.equal((await previewUndo(where.chatId, [where.runId]))[0].status, "not-kept");
+  } finally {
+    fs.rename = rename;
+    syncBuiltinESMExports();
+    await saveStoreLimit(2048);
+  }
+});
+
+test("an abandoned write and a failed recording both release their reservations", async () => {
+  const where = await workspace();
+  const before = Buffer.from("abandoned write"), after = Buffer.from("abandoned endpoint");
+  {
+    using prepared = await prepareEditCheckpoint(where, { path: "cancelled.txt", before, after });
+    assert.equal(prepared.snapshotFailure, null);
+  }
+  const failed = await prepareEditCheckpoint({ ...where, chatId: "missing" }, { path: "failed.txt", before, after });
+  assert.equal(await failed.record(), "record-failed");
+  await pruneCheckpoints(Date.now() + 15 * 60_000);
+  assert.equal(await hasBlob(sha256(before)), false);
+  assert.equal(await hasBlob(sha256(after)), false);
 });
 
 test("pruning drops expired rows and content nothing needs, and revoking a folder drops its checkpoints", async () => {

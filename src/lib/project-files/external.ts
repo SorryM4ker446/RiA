@@ -176,7 +176,7 @@ export async function editApprovedExternalFile(input: EditInput, owner: { chatId
     const plan = await editPlan(input, owner.chatId, target, signal);
     if (!plan.before || plan.afterHash !== input.binding?.afterHash || plan.diff !== input.binding.diff) throw onChanged();
     const grantId = externalFileId(target.absolute);
-    const recorded = await prepareEditCheckpoint({ ...owner, grantId, root: target.root, source: "external-edit" },
+    using recorded = await prepareEditCheckpoint({ ...owner, grantId, root: target.root, source: "external-edit" },
       { path: target.name, before: plan.before, after: plan.after });
     const values = { path: target.absolute };
     if (recorded.snapshotFailure) throw new ApiError({ code: "SERVICE_UNAVAILABLE", message: tf("server.editRecovery.externalSnapshotUnavailable", values),
@@ -213,5 +213,5 @@ export async function editApprovedExternalFile(input: EditInput, owner: { chatId
       hash: plan.afterHash, added: plan.added, removed: plan.removed, recovery,
       fileChanges: { complete: true, files: [{ path: target.name, kind: "modified" as const, before: plan.beforeStats,
         after: { bytes: plan.after.byteLength, lines: plan.afterLines } }] } };
-  });
+  }, signal);
 }

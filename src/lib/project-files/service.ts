@@ -403,7 +403,7 @@ export async function applyProjectEdit(input: EditProjectFileInput, signal?: Abo
       throw staleEdit(binding);
     }
     signal?.throwIfAborted();
-    const recorded = owner?.chatId
+    using recorded = owner?.chatId
       ? await prepareEditCheckpoint({ chatId: owner.chatId, runId: owner.runId, grantId: grant.id, root: grant.realPath }, { path: plan.target.relativePath, before: plan.before, after: plan.after })
       : null;
     const requireRecovery = owner?.requireRecovery || input.format || input.cells || input.encoding;
@@ -447,6 +447,6 @@ export async function applyProjectEdit(input: EditProjectFileInput, signal?: Abo
       fileChanges: { complete: true, files: [{ path: plan.target.relativePath, kind: plan.created ? "created" as const : "modified" as const,
         before: plan.beforeStats, after: { bytes: plan.after.byteLength, lines: plan.afterLines } }] },
     };
-  });
+  }, signal);
 }
 export type ProjectEditResult = Awaited<ReturnType<typeof applyProjectEdit>>;

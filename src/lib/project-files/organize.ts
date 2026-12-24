@@ -7,7 +7,7 @@ import { commitFile } from "@/lib/checkpoints/commit";
 import { matchesFileRecoveryMetadata, readFileRecoveryMetadata, type FileRecoveryMetadata } from "@/lib/checkpoints/file-metadata";
 import { prepareEditCheckpoint } from "@/lib/checkpoints/record";
 import { sha256 } from "@/lib/checkpoints/store";
-import { withFileWriteLock } from "@/lib/local-files/file-writes";
+import { withFileWriteLocks } from "@/lib/local-files/file-writes";
 import { LOCAL_FILE_LIMITS, LocalFileRefused } from "@/lib/local-files/limits";
 import { readScopedProjectInstructions } from "@/lib/local-files/project-instructions";
 import { projectRelativeName, resolveProjectDirectory, resolveProjectFile } from "@/lib/local-files/safe-path";
@@ -74,12 +74,20 @@ async function target(grant: Grant, name: string, create: boolean, overwrite = f
   return { ...file, parent: await identity(path.dirname(file.absolutePath)) };
 }
 
-async function rules(grant: Grant, name: string, expected: string | null, signal?: AbortSignal) {
+type RuleFiles = { path: string; hash: string }[];
+
+async function rules(grant: Grant, name: string, expected: string | null, signal?: AbortSignal,
+  changes?: { approved: RuleFiles; paths: Set<string> }) {
   const directory = path.posix.dirname(name);
   const scoped = await readScopedProjectInstructions(grant, directory, signal);
+  const files = scoped?.files.map(({ path, hash }) => ({ path, hash })) ?? [];
   if ((scoped?.instructionsVersion ?? null) !== expected) {
-    throw new ApiError({ code: "CONFLICT", message: t("server.projectBrowse.instructionsChanged"), details: { directory } });
+    const otherRules = (files: RuleFiles) => files.filter(file => !changes?.paths.has(key(file.path)));
+    if (!changes || !isDeepStrictEqual(otherRules(files), otherRules(changes.approved))) {
+      throw new ApiError({ code: "CONFLICT", message: t("server.projectBrowse.instructionsChanged"), details: { directory } });
+    }
   }
+  return files;
 }
 
 async function sourceMetadata(absolutePath: string, deleting: boolean) {
@@ -95,6 +103,7 @@ const key = (name: string) => process.platform === "win32" ? name.toLowerCase() 
 type Entry = z.infer<typeof entrySchema>;
 type Target = Awaited<ReturnType<typeof target>>;
 type Prepared = { source: Target; destination: Target | null; binding: Entry; bytes: Buffer | null;
+  sourceRules: RuleFiles; destinationRules: RuleFiles;
   metadata: FileRecoveryMetadata | null; before: Buffer | null; beforeMetadata: FileRecoveryMetadata | null };
 
 async function sourceDirectory(grant: Grant, name: string): Promise<Target> {
@@ -133,8 +142,8 @@ async function plan(input: Input, signal?: AbortSignal) {
     }
     const instructions = request.instructionsVersion ?? null;
     const destinationInstructions = request.destinationInstructionsVersion ?? (destination?.parent === source.parent ? instructions : null);
-    await rules(grant, name, instructions, signal);
-    if (destination && !depth) await rules(grant, destination.relativePath, destinationInstructions, signal);
+    const sourceRules = await rules(grant, name, instructions, signal);
+    const destinationRules = destination && !depth ? await rules(grant, destination.relativePath, destinationInstructions, signal) : [];
     total += source.byteSize + (destination?.byteSize ?? 0);
     if (total > 32 * 1024 * 1024) throw tooLarge();
     const metadata = make || directory ? null : await sourceMetadata(source.absolutePath, request.operation !== "copy");
@@ -148,7 +157,7 @@ async function plan(input: Input, signal?: AbortSignal) {
       ...(before && beforeMetadata ? { replaces: { version: destination!.expectedIdentity!, hash: sha256(before),
         metadataVersion: metadataVersion(beforeMetadata), bytes: before.byteLength } } : {}),
       instructions, destinationInstructions };
-    entries.push({ source, destination, binding, bytes, metadata, before, beforeMetadata });
+    entries.push({ source, destination, binding, bytes, metadata, before, beforeMetadata, sourceRules, destinationRules });
     if (!directory) return;
     const children: { name: string; isDirectory: boolean }[] = [];
     if ((await sourceDirectory(grant, name)).expectedIdentity !== source.expectedIdentity) throw changed();
@@ -206,32 +215,33 @@ export async function applyOrganize(input: Input, owner: ChangeOwner, signal?: A
     if (current.realPath !== grant.realPath || current.updatedAt.toISOString() !== manifest.revision) throw changed();
     signal?.throwIfAborted();
   };
-  const verifyEntry = async (entry: Target, instructions: string | null, claimed = false) => {
+  const verifyEntry = async (entry: Target, instructions: string | null, claimed = false,
+    changes?: { approved: RuleFiles; paths: Set<string> }) => {
     await verifyGrant();
     const creating = claimed || !entry.expectedIdentity;
     const current = entry.isDirectory && !creating
       ? await sourceDirectory(grant, entry.relativePath) : await target(grant, entry.relativePath, creating);
     if (current.absolutePath !== entry.absolutePath || current.parent !== parentId(entry) ||
         (!claimed && current.expectedIdentity !== entry.expectedIdentity)) throw changed();
-    await rules(grant, entry.relativePath, instructions, signal);
+    await rules(grant, entry.relativePath, instructions, signal, changes);
     signal?.throwIfAborted();
   };
   const scope = { grantId: grant.id, cwd: grant.realPath };
   const steps: Parameters<typeof runProjectChanges>[1] = [];
   const removals: typeof steps = [], emptyFolders: typeof steps = [];
-  for (const { source, destination, bytes, metadata, before, beforeMetadata, binding } of entries) {
+  for (const { source, destination, bytes, metadata, before, beforeMetadata, binding, sourceRules, destinationRules } of entries) {
     if (binding.directory || binding.operation === "mkdir") {
       const entry = destination ?? source;
       if (destination || binding.operation === "mkdir") steps.push({ path: entry.relativePath, action: "mkdir",
-        apply: () => withFileWriteLock(entry.absolutePath, async () => {
+        apply: async () => {
           if (destination) await verifyEntry(source, binding.instructions);
           await verifyEntry(entry, destination ? binding.destinationInstructions : binding.instructions);
           await mkdir(entry.absolutePath);
           folders.set(entry.relativePath, await identity(entry.absolutePath));
           return [];
-        }) });
+        } });
       if (binding.directory && binding.operation !== "copy") emptyFolders.unshift({ path: source.relativePath, action: "rmdir",
-        apply: () => withFileWriteLock(source.absolutePath, async () => {
+        apply: async () => {
           if (destination) {
             await rules(grant, destination.relativePath, binding.destinationInstructions, signal);
             if ((await sourceDirectory(grant, destination.relativePath)).expectedIdentity !== folders.get(destination.relativePath)) throw changed();
@@ -240,33 +250,60 @@ export async function applyOrganize(input: Input, owner: ChangeOwner, signal?: A
           // Non-recursive by design. A new file must stop cleanup.
           await rmdir(source.absolutePath);
           return [];
-        }) });
+        } });
       continue;
     }
     const stats = { bytes: binding.bytes };
     const fileBytes = bytes!, hash = binding.contentHash!, fileMetadata = metadata!;
+    // Moving a nested AGENTS.md changes the rules for either endpoint.
+    // Check the claimed or published path separately and keep all other rules bound.
+    const changedRules = new Set<string>();
+    const markChanged = (entry: Target) => {
+      if (key(path.posix.basename(entry.relativePath)) === key("AGENTS.md")) changedRules.add(key(entry.relativePath));
+    };
+    const verifyFile = (entry: Target, claimed = false, version?: string) => {
+      const original = entry === source;
+      const approved = original ? sourceRules : destinationRules;
+      return verifyEntry(version ? { ...entry, expectedIdentity: version } : entry,
+        original ? binding.instructions : binding.destinationInstructions, claimed,
+        changedRules.size ? { approved, paths: changedRules } : undefined);
+    };
     let copiedVersion: string | undefined;
     const checkpoint = (entry: Target, before: Buffer | null, after: Buffer | null, saved: { before: FileRecoveryMetadata | null; after: FileRecoveryMetadata | null }) => prepareEditCheckpoint(
       { chatId: owner.chatId!, runId: owner.runId, grantId: grant.id, root: grant.realPath, source: "organize" },
       { path: entry.relativePath, before, after, metadata: saved });
-    const finish = async (name: string, result: Awaited<ReturnType<typeof commitFile>>, saved: Awaited<ReturnType<typeof checkpoint>>) => {
+    const finish = async (name: string, result: Awaited<ReturnType<typeof commitFile>>, saved: Awaited<ReturnType<typeof checkpoint>>,
+      verify: (version?: string) => Promise<void>) => {
       if (result.status !== "done") throw publishEditConflict({ path: name, readTool: "readProjectFile" }, result);
-      if (await saved.record() !== "tracked") {
-        const restored = await result.revert().catch(() => false);
-        throw new ApiError({ code: "SERVICE_UNAVAILABLE", message: t(restored ? "server.projectChange.restored" : "server.projectChange.unverified") });
+      try {
+        await verify(result.publishedVersion);
+        signal?.throwIfAborted();
+        if (await saved.record() !== "tracked") throw new ApiError({ code: "SERVICE_UNAVAILABLE", message: t("server.projectChange.restored") });
+      } catch (error) {
+        if (!await result.revert().catch(() => false)) throw new ApiError({ code: "CONFLICT", message: t("server.projectChange.unverified") });
+        throw error;
       }
       await result.finish();
       return result.publishedVersion;
     };
     // Overwriting preserves the existing destination's permissions.
     const publishedMetadata = beforeMetadata ?? fileMetadata;
-    if (destination) steps.push({ path: destination.relativePath, action: "write", apply: () => withFileWriteLock(destination.absolutePath, async () => {
-      const saved = await checkpoint(destination, before, fileBytes, { before: beforeMetadata, after: publishedMetadata });
+    const verifyCopy = async (version?: string) => {
+      if (!destination) return;
+      if (!version) throw changed();
+      await verifyFile(destination, false, version);
+      if (!await matchesFileRecoveryMetadata(destination.absolutePath, publishedMetadata) ||
+          sha256(await readBoundVersion(destination.absolutePath, version, signal, changed)) !== hash) throw changed();
+    };
+    if (destination) steps.push({ path: destination.relativePath, action: "write", apply: async () => {
+      using saved = await checkpoint(destination, before, fileBytes, { before: beforeMetadata, after: publishedMetadata });
       if (saved.snapshotFailure) throw new ApiError({ code: "SERVICE_UNAVAILABLE", message: t("server.projectChange.snapshotRequired") });
       const verify = async (claimed = false) => {
-        await verifyEntry(source, binding.instructions);
-        await verifyEntry(destination, binding.destinationInstructions, claimed);
-        if (!await matchesFileRecoveryMetadata(source.absolutePath, fileMetadata)) throw changed();
+        if (claimed) markChanged(destination);
+        await verifyFile(source);
+        await verifyFile(destination, claimed);
+        if (!await matchesFileRecoveryMetadata(source.absolutePath, fileMetadata) ||
+            sha256(await readBoundVersion(source.absolutePath, source.expectedIdentity!, signal, changed)) !== hash) throw changed();
       };
       await verify();
       const result = await commitFile(destination.absolutePath, binding.replaces?.hash ?? null, { hash, metadata: publishedMetadata,
@@ -276,29 +313,28 @@ export async function applyOrganize(input: Input, owner: ChangeOwner, signal?: A
           return true;
         } }, { signal, fileVersion: destination.expectedIdentity, respectReadOnly: true,
         expectedMetadata: beforeMetadata ?? undefined, verifyBeforeClaim: verify, verifyBeforePublish: () => verify(true) });
-      copiedVersion = await finish(destination.relativePath, result, saved);
+      copiedVersion = await finish(destination.relativePath, result, saved, verifyCopy);
       return [{ path: destination.relativePath, kind: before ? "modified" as const : "created" as const,
         before: before ? { bytes: before.length } : null, after: stats }];
-    }) });
-    if (binding.operation !== "copy") removals.push({ path: source.relativePath, action: "remove", apply: () => withFileWriteLock(source.absolutePath, async () => {
-      const saved = await checkpoint(source, fileBytes, null, { before: fileMetadata, after: null });
+    } });
+    if (binding.operation !== "copy") removals.push({ path: source.relativePath, action: "remove", apply: async () => {
+      using saved = await checkpoint(source, fileBytes, null, { before: fileMetadata, after: null });
       if (saved.snapshotFailure) throw new ApiError({ code: "SERVICE_UNAVAILABLE", message: t("server.projectChange.snapshotRequired") });
       const result = await commitFile(source.absolutePath, hash, null, { signal, fileVersion: source.expectedIdentity, respectReadOnly: true,
         expectedMetadata: fileMetadata,
         verifyBeforeClaim: async () => {
-          await verifyEntry(source, binding.instructions);
-          if (destination) {
-            await rules(grant, destination.relativePath, binding.destinationInstructions, signal);
-            const copied = await target(grant, destination.relativePath, false);
-            if (!copiedVersion || copied.parent !== parentId(destination) || copied.expectedIdentity !== copiedVersion ||
-                !await matchesFileRecoveryMetadata(copied.absolutePath, publishedMetadata) ||
-                sha256(await readBoundVersion(copied.absolutePath, copiedVersion, signal, changed)) !== hash) throw changed();
-          }
+          await verifyFile(source);
+          await verifyCopy(copiedVersion);
         },
       });
-      await finish(source.relativePath, result, saved);
+      await finish(source.relativePath, result, saved, async () => {
+        markChanged(source);
+        await verifyFile(source, true);
+        await verifyCopy(copiedVersion);
+      });
       return [{ path: source.relativePath, kind: "deleted" as const, before: stats, after: null }];
-    }) });
+    } });
   }
-  return runProjectChanges(scope, [...steps, ...removals, ...emptyFolders], owner, signal);
+  const paths = entries.flatMap(({ source, destination }) => destination ? [source.absolutePath, destination.absolutePath] : [source.absolutePath]);
+  return withFileWriteLocks(paths, () => runProjectChanges(scope, [...steps, ...removals, ...emptyFolders], owner, signal), signal);
 }

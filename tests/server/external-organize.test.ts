@@ -1,5 +1,7 @@
 import assert from "node:assert/strict";
 import { execFileSync } from "node:child_process";
+import fs from "node:fs/promises";
+import { syncBuiltinESMExports } from "node:module";
 import { chmod, link, lstat, mkdir, mkdtemp, readFile, realpath, rename, rm, symlink, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import path from "node:path";
@@ -193,6 +195,68 @@ test("crossing the workspace boundary binds the selected grant and the relevant 
   await assert.rejects(apply(outbound, f.owner));
   await assert.rejects(readFile(f.destination), { code: "ENOENT" });
 });
+
+test("an external move can publish and remove nested workspace instructions", async t => {
+  const f = await fixture(t);
+  const root = path.join(f.root, "project"), nested = path.join(root, "team/child");
+  await mkdir(nested, { recursive: true });
+  await writeFile(path.join(root, "team/AGENTS.md"), "Parent instructions");
+  const id = await f.choose(root);
+  assert.ok(id);
+  const instructions = path.join(nested, "AGENTS.md");
+  const version = async () => (await readScopedProjectInstructions({ id, realPath: root }, "team/child"))!.instructionsVersion;
+  await writeFile(f.file, "Child instructions");
+  const inbound = await prepare({ ...f.move, destination: instructions, destinationInstructionsVersion: await version() }, f.chatId);
+  assert.equal((await apply(inbound, f.owner)).status, "done");
+  assert.equal(await readFile(instructions, "utf8"), "Child instructions");
+  const outbound = await prepare({ ...f.move, path: instructions, instructionsVersion: await version() }, f.chatId);
+  assert.equal((await apply(outbound, f.owner)).status, "done");
+  assert.equal(await readFile(f.destination, "utf8"), "Child instructions");
+  await assert.rejects(readFile(instructions), { code: "ENOENT" });
+});
+
+for (const conflict of ["source replaced", "parent rules changed"]) {
+  test(`an external move reports a conflict after claiming the original when ${conflict}`, async t => {
+    const f = await fixture(t);
+    const root = path.join(f.root, "project"), nested = path.join(root, "team/child");
+    await mkdir(nested, { recursive: true });
+    const instructions = path.join(nested, "AGENTS.md"), parent = path.join(root, "team/AGENTS.md");
+    await writeFile(parent, "Parent instructions");
+    await writeFile(instructions, "Child instructions");
+    const id = await f.choose(root);
+    assert.ok(id);
+    const instructionsVersion = (await readScopedProjectInstructions({ id, realPath: root }, "team/child"))!.instructionsVersion;
+    const pending = await prepare({ ...f.move, path: instructions, instructionsVersion }, f.chatId);
+    const move = fs.rename;
+    let retained = "";
+    try {
+      fs.rename = async (from, to) => {
+        await move(from, to);
+        if (from !== instructions) return;
+        retained = String(to);
+        if (conflict === "source replaced") await writeFile(instructions, "Replacement", { flag: "wx" });
+        else await writeFile(parent, "Changed parent");
+      };
+      syncBuiltinESMExports();
+      const result = await apply(pending, f.owner);
+      assert.ok(retained);
+      assert.equal(result.status, "partial");
+      assert.deepEqual(result.items.map(item => item.outcome), ["written", "needs-check"]);
+      assert.deepEqual((await f.checkpoints()).map(row => row.kind), ["created"]);
+      assert.equal(await readFile(f.destination, "utf8"), "Child instructions");
+      if (conflict === "source replaced") {
+        assert.equal(await readFile(instructions, "utf8"), "Replacement");
+        assert.equal(await readFile(retained, "utf8"), "Child instructions");
+      } else {
+        assert.equal(await readFile(parent, "utf8"), "Changed parent");
+        assert.equal(await readFile(instructions, "utf8"), "Child instructions");
+      }
+    } finally {
+      fs.rename = move;
+      syncBuiltinESMExports();
+    }
+  });
+}
 
 test("a failed deletion checkpoint restores the original and only leaves the approved copy to undo", async t => {
   const f = await fixture(t);
