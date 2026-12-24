@@ -258,3 +258,43 @@ test("the size that defers follows the model's context window, up to the bound t
   const small = toolLoadingOf(await createChatToolSet({ modelRef: CHAT_MODEL_REF }));
   assert.ok(small?.deferred.has(few.toolId("op_0")), "past a tenth of a 16K window");
 });
+
+test("discovery and repeated offers reuse the bound schema while each request validates its own tools", async () => {
+  const { contextBudget } = await import("@/lib/models/context-budget");
+  const { prepareToolDefinitions } = await import("@/lib/chat/tool-definitions");
+  const { asSchema } = await import("ai");
+  const budget = contextBudget({ contextLength: 32_000 });
+  const registry = await createChatToolSet({ budget });
+  const first = await prepareToolDefinitions(registry);
+  const next = await prepareToolDefinitions(registry);
+  assert.deepEqual(first, next);
+  for (const [i, def] of first.entries()) {
+    const current = next[i];
+    if (def.type === "function" && current.type === "function") assert.equal(def.inputSchema, current.inputSchema);
+  }
+  const schema = asSchema(registry.checkSubagents.inputSchema);
+  assert.equal((await schema.validate!({ offset: 10 }))?.success, false);
+  assert.equal((await schema.validate!({ id: "review", offset: -1 }))?.success, false);
+  assert.equal((await schema.validate!({ id: "review", offset: 10 }))?.success, true);
+  for (const input of [{ search: "subject" }, { id: "review", search: " " },
+    { id: "review", search: "x".repeat(121) }, { id: "review", search: "subject", offset: 0 },
+    { id: "review", searchOffset: 1 }, { search: "test", searchOffset: 1 },
+    { id: "review", search: "test", searchOffset: -1 }, { id: "review", search: "test", searchOffset: 1.5 },
+    { id: "review", search: "test", searchOffset: 12, offset: 0 }]) {
+    assert.equal((await schema.validate!(input))?.success, false);
+  }
+  assert.equal((await schema.validate!({ id: "review", search: "subject" }))?.success, true);
+  assert.equal((await schema.validate!({ id: "review", search: "subject", searchOffset: 123 }))?.success, true);
+  const restricted = await createChatToolSet({ budget, toolIds: ["readProjectFile"] });
+  assert.equal(restricted.checkSubagents, undefined);
+  const { stepToolOffer } = await import("@/tools/deferred");
+  for (const override of [[], ["readProjectFile"]]) {
+    const offer = stepToolOffer(registry, first, [], new Set(), override, "checkSubagents");
+    assert.deepEqual(offer.activeTools, override);
+    assert.ok(!offer.tools?.some(tool => tool.name === "checkSubagents"));
+  }
+  const allowed = stepToolOffer(restricted, await prepareToolDefinitions(restricted), [], new Set(), undefined, "checkSubagents");
+  assert.ok(!allowed.tools?.some(tool => tool.name === "checkSubagents"));
+  const another = await createChatToolSet({ budget });
+  assert.notEqual(another.checkSubagents.inputSchema, schema);
+});

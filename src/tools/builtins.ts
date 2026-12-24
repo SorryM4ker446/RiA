@@ -234,8 +234,12 @@ const TOOL_CATALOG: Record<string, AnyToolDescriptor> = {
       if (input.id) {
         const view = await readSubagent(chatId, input.id);
         if (!view) throw new ApiError({ code: "NOT_FOUND", message: t("server.subagent.notFound") });
+        const { reportPage, searchReport } = await import("@/lib/agents/report-context");
+        const page = view.status === "running" ? (input.offset === undefined && input.searchOffset === undefined ? {} : null)
+          : input.search ? searchReport(view, input.search, input.searchOffset) : reportPage(view, input.offset);
+        if (!page) throw new ApiError({ code: "VALIDATION_ERROR", message: t("server.tools.invalidInput") });
         return { id: view.id, previousId: view.previousId, title: view.title, status: view.status, background: view.background, seconds: seconds(view), currentStep: view.currentStep, toolCalls: view.toolCalls,
-          ...(view.status === "running" ? {} : { report: view.report, notRun: view.notRun, error: view.error }) };
+          ...(view.status === "running" ? {} : { ...page, error: view.error }) };
       }
       return { subagents: (await listSubagents(chatId)).map(view => ({ id: view.id, previousId: view.previousId, title: view.title, status: view.status, background: view.background, seconds: seconds(view), currentStep: view.currentStep })) };
     },

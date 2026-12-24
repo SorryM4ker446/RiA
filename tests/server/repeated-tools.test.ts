@@ -24,6 +24,16 @@ const check = (waitSeconds?: number, status = "running", outcome?: string) => ({
   output: { status, newStdout: "", ...(outcome && { outputEvidence: { outcome } }) },
 });
 
+test("report search pages advance independently of repeated reads of the same page", () => {
+  const read = (searchOffset: number) => ({
+    name: "checkSubagents", input: { id: "review", search: "warning", searchOffset },
+    output: { status: "done", matches: [{ text: "warning" }], more: true },
+  });
+  const pages = [32, 81, 130, 257].map((offset, index) => trace(read(offset))[index]);
+  assert.deepEqual(repetitionAdvice(pages), { stop: false, messages: [] });
+  assert.equal(repetitionAdvice(trace(read(32))).stop, true);
+});
+
 test("only an outstanding bounded terminal wait interrupts a repeated check, even with parallel log reads", () => {
   for (const waiting of [check(5), check(5, "running", "wait-expired")]) {
     assert.deepEqual(repetitionAdvice(trace(waiting, log)), { stop: false, messages: [] });

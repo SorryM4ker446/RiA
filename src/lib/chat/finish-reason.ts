@@ -95,7 +95,8 @@ export function deliveryEvidence(operations: Operation[], unverified = false, re
   for (const { toolName, input, state, output } of operations) {
     const value = record(output);
     if (value.skipped === "user-instruction-changed") continue;
-    if (state === "output-denied" || value.notRun === true || (Array.isArray(value.notRun) && value.notRun.length)) {
+    if (state === "output-denied" || value.notRun === true || (Array.isArray(value.notRun) && value.notRun.length)
+      || (toolName === "checkSubagents" && typeof value.notRunCount === "number" && value.notRunCount > 0)) {
       return { delivery: "blocked", reason: "operation-denied" };
     }
     const key = operationKey(toolName, input);
@@ -127,7 +128,8 @@ export function deliveryEvidence(operations: Operation[], unverified = false, re
       plan = typeof value.total === "number" && value.completed === value.total;
       continue;
     }
-    if (value.status === "running" || toolName === "findExtensionTools" || (toolName === "checkSubagents" && !value.id)) continue;
+    if (value.status === "running" || toolName === "findExtensionTools"
+      || (toolName === "checkSubagents" && (!value.id || (Array.isArray(value.matches) && !value.matches.length)))) continue;
     const fileKey = (path: string) => JSON.stringify([value.grantId ?? record(input).grantId, path]);
     if (terminal) {
       const changes = record(value.fileChanges);
