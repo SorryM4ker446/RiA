@@ -28,6 +28,25 @@ function results(messages: ModelMessage[]) {
   return { calls, sent };
 }
 
+test("only identical report passages with no pending work can point to earlier evidence", async () => {
+  function search(id: string, start: number, pending = 0): ModelMessage[] {
+    const value = { id: "review", status: "done", notRunCount: pending, more: true, nextSearchOffset: start + 900,
+      matches: [{ start, matchStart: start, text: "Finding " + "details ".repeat(80) }] };
+    return [
+      { role: "assistant", content: [{ type: "tool-call", toolName: "checkSubagents", toolCallId: id,
+        input: { id: "review", search: "Finding", searchOffset: start } }] },
+      { role: "tool", content: [{ type: "tool-result", toolName: "checkSubagents", toolCallId: id, output: { type: "json", value } }] },
+    ];
+  }
+  const conversation: ModelMessage[] = [{ role: "user", content: "Review the findings" }, ...search("first", 0),
+    ...search("second", 900), ...search("again", 0), ...search("held", 0, 1), ...search("still-held", 0, 1)];
+  const { sent } = results((await manager().prepare(conversation)).messages);
+  const same = JSON.parse(sent.get("again")!);
+  assert.deepEqual([same.unchanged, same.id, same.toolCallId, same.more, same.nextSearchOffset], [true, "review", "first", true, 900]);
+  for (const id of ["first", "second", "held", "still-held"]) assert.match(sent.get(id)!, /Finding details/);
+  assert.match(sent.get("still-held")!, /"notRunCount":1/);
+});
+
 test("the same lines of the same file version read three times reach the model once; the later calls keep a result that points at it", async () => {
   const conversation: ModelMessage[] = [{ role: "user", content: "look at big.ts" }, ...read("read-1"), ...read("read-2"), ...read("read-3")];
   const once = manager();
