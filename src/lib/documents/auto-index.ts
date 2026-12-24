@@ -5,7 +5,7 @@ import { reindexDocument } from "@/lib/documents/store";
 import { reindexStaleEmbeddings } from "@/lib/knowledge/entry-reindex";
 import { ApiError, normalizeApiError } from "@/lib/server/api-error";
 import { t } from "@/lib/locale";
-import { runBackgroundDataOperation } from "@/lib/server/data-operations";
+import { deferMaintenance, runBackgroundDataOperation } from "@/lib/server/data-operations";
 import { describeProviderFailure, providerNameOf } from "@/lib/models/provider-errors";
 
 /**
@@ -32,7 +32,7 @@ async function indexPending() {
   // Vectors belong to chunks, so an index from an older version is rebuilt first. No model is involved.
   const outdated = await db.knowledgeDocument.findMany({ where: { NOT: { indexVersion: DOCUMENT_INDEX_VERSION } }, select: { id: true } });
   for (const { id } of outdated) {
-    await runBackgroundDataOperation(() => reindexDocument(id)).catch(error => { if (!skippable(error)) throw error; });
+    await reindexDocument(id).catch(error => { if (!skippable(error)) throw error; });
   }
   const documents = await db.knowledgeDocument.findMany({ select: { id: true, contentHash: true, _count: { select: { chunks: true } } } });
   const { counts } = await semanticCoverage(documents.map(document => document.id));
@@ -41,7 +41,7 @@ async function indexPending() {
     for (;;) {
       const current = await selectedDocumentEmbeddingModel();
       if (current?.providerId !== modelRef.providerId || current.modelId !== modelRef.modelId) { work.again = true; return; }
-      const result = await runBackgroundDataOperation(() => indexDocumentEmbeddings(document.id, document.contentHash, modelRef)).catch(error => {
+      const result = await indexDocumentEmbeddings(document.id, document.contentHash, modelRef).catch(error => {
         if (skippable(error)) return null;
         throw error;
       });
@@ -53,7 +53,7 @@ async function indexPending() {
   for (;;) {
     const current = await selectedDocumentEmbeddingModel();
     if (current?.providerId !== modelRef.providerId || current.modelId !== modelRef.modelId) { work.again = true; return; }
-    const entries = await runBackgroundDataOperation(() => reindexStaleEmbeddings());
+    const entries = await reindexStaleEmbeddings();
     if (!entries.remaining) break;
     if (!entries.reindexed) throw entries.error !== undefined ? describeProviderFailure(entries.error, providerNameOf(modelRef.providerId)) : new ApiError({ code: "UPSTREAM_FAILED", message: t("lib.documents.entriesNotEmbedded") });
   }
@@ -61,10 +61,10 @@ async function indexPending() {
 
 /** Starts the work if it is not running; a request during a run gets one more pass, for what it brought. */
 export function scheduleDocumentIndexing() {
+  if (deferMaintenance(scheduleDocumentIndexing)) return;
   if (work.running) { work.again = true; return; }
-  work.failed = null;
-  work.failure = null;
-  work.running = (async () => {
+  work.running = runBackgroundDataOperation(async () => {
+    resetDocumentIndexing();
     try {
       do { work.again = false; await indexPending(); } while (work.again);
     } catch (error) {
@@ -74,8 +74,17 @@ export function scheduleDocumentIndexing() {
       work.failed = described.code;
       work.failure = { message: described.message, ...(fix === "apiKeys" || fix === "models" ? { fix } : {}) };
       try { console.error("documents.auto-index.failed", work.failed); } catch { /* already harmless */ }
-    } finally { work.running = null; }
-  })();
+    }
+  }, { kind: "index" }).catch(error => {
+    // A restore in progress refused admission. The next library read resumes.
+    if (!(error instanceof ApiError && error.code === "SERVICE_UNAVAILABLE")) console.error("documents.auto-index.failed");
+  }).finally(() => { work.running = null; });
+}
+
+export function resetDocumentIndexing() {
+  work.failed = null;
+  work.failure = null;
+  work.again = false;
 }
 
 /** Opening the library picks up what a restart left, but does not keep retrying a failure. */

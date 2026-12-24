@@ -1,6 +1,12 @@
 import { parseDocumentForImport } from "@/lib/documents/parser";
 import { reusableOcrText, sourceDigest, withOcrText } from "@/lib/documents/ocr/runner";
 import type { DocumentFormat, DocumentPage } from "@/lib/documents/types";
+import { hashDocumentContent } from "./chunks";
+
+/** A textless page alone cannot identify the scan that was previewed. */
+export function importPreviewHash({ pages, pending, sourceHash }: Awaited<ReturnType<typeof readImportedPages>>) {
+  return hashDocumentContent(JSON.stringify(pending.length ? { pages, sourceHash } : pages));
+}
 
 /**
  * A file's pages as the knowledge base saves them, shared by the import preview

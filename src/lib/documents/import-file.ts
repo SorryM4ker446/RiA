@@ -1,6 +1,6 @@
-import { readImportedPages } from "@/lib/documents/import-pages";
-import { hashDocumentContent } from "@/lib/documents/chunks";
-import { clearDocumentOcr, queueDocumentOcr } from "@/lib/documents/ocr/runner";
+import { importPreviewHash, readImportedPages } from "@/lib/documents/import-pages";
+import { scheduleDocumentOcr } from "@/lib/documents/ocr/runner";
+import { withStagedOcr } from "@/lib/documents/ocr/sources";
 import { indexDocument } from "@/lib/documents/store";
 import type { DocumentFormat } from "@/lib/documents/types";
 import type { DocumentRevision } from "@/lib/documents/upload";
@@ -18,12 +18,16 @@ export async function saveImportedDocument(input: {
   filename: string; collection?: string | null; format: DocumentFormat; bytes: Uint8Array;
   signal?: AbortSignal; previewHash?: string; base?: DocumentRevision | null;
 }) {
-  const { pages, pending, sourceHash } = await readImportedPages(input.bytes, input.format, input.signal);
+  const imported = await readImportedPages(input.bytes, input.format, input.signal);
+  const { pages, pending, sourceHash } = imported;
   if (input.signal?.aborted) throw new ApiError({ code: "VALIDATION_ERROR", message: t("api.documents.importCancelled") });
-  if (input.previewHash && input.previewHash !== hashDocumentContent(JSON.stringify(pages))) throw new ApiError({ code: "CONFLICT", message: t("errors.fileDiffersFromThePreviewPreviewAgain") });
-  const data = await indexDocument({ filename: input.filename, collection: input.collection, format: input.format, byteSize: input.bytes.length, pages }, undefined, input.base, { textPending: pending.length > 0 });
-  // Scanned pages are read in the background; a document saved with all its text needs none.
-  if (pending.length && sourceHash) await queueDocumentOcr({ documentId: data.document.id, contentHash: data.document.contentHash, sourceHash, pages: pending, bytes: input.bytes });
-  else await clearDocumentOcr(data.document.id);
+  if (input.previewHash && input.previewHash !== importPreviewHash(imported)) throw new ApiError({ code: "CONFLICT", message: t("errors.fileDiffersFromThePreviewPreviewAgain") });
+  const document = { filename: input.filename, collection: input.collection, format: input.format, byteSize: input.bytes.length, pages };
+  if (!pending.length || !sourceHash) return indexDocument(document, undefined, input.base, { importOcr: null });
+  const data = await withStagedOcr(input.bytes, sourceHash, pending, job => {
+    if (input.signal?.aborted) throw new ApiError({ code: "VALIDATION_ERROR", message: t("api.documents.importCancelled") });
+    return indexDocument(document, undefined, input.base, { importOcr: job });
+  });
+  scheduleDocumentOcr();
   return data;
 }
