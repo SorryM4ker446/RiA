@@ -1,8 +1,9 @@
+import { appliedInstructions, type SteeringRecord } from "./steering";
 import { deliveryNote } from "./finish-reason";
 import { buildChatContext, withSteps } from "@/lib/chat/context";
 import { historyPart } from "./history-validation";
 import { historicalToolText } from "./tool-history";
-import { decodePersistedAssistantToolMessage } from "@/lib/ai/ui-message";
+import { decodePersistedAssistantToolMessage, getLatestUserMessage } from "@/lib/ai/ui-message";
 import { withoutReasoningReplay } from "@/lib/models/reasoning-replay";
 import { terminalInputSchema } from "@/lib/terminal/schema";
 import { checkTerminalCommandInputSchema, stopTerminalCommandInputSchema, terminalModelOutput } from "@/tools/terminal";
@@ -101,7 +102,9 @@ const fromOn = (row: StoredPosition) => ({ OR: [{ createdAt: { gt: row.createdAt
  * the new message too, so the model answers the conversation as it is rather
  * than as the page last saw it.
  */
-async function storedConversation(chatId: string | undefined, messages: UIMessage[], options: { fillNewer: boolean; approvalResume: boolean; recovered: ReadonlySet<string>; regenerationFrom?: StoredPosition }): Promise<{ messages: UIMessage[]; anchor: string[] }> {
+async function storedConversation(chatId: string | undefined, messages: UIMessage[], options: { fillNewer: boolean; approvalResume: boolean; recovered: ReadonlySet<string>; regenerationFrom?: StoredPosition }): Promise<{
+  messages: UIMessage[]; anchor: string[]; originalUser?: ReturnType<typeof getLatestUserMessage>; resumedRecords?: SteeringRecord[];
+}> {
   const restore = (message: UIMessage, content?: string) => {
     if (message.role !== "assistant") return message;
     // UI history carries decisions and display text. Only stored data can supply native replay blocks.
@@ -179,7 +182,29 @@ async function storedConversation(chatId: string | undefined, messages: UIMessag
   });
   const toUI = (rows: typeof older) => mapStoredMessagesToUI(rows).uiMessages.filter(message => !sent.has(message.id)).map(fromStore);
   const newer = toUI(filledNewer);
-  return { messages: [...toUI(older), ...(newer.length ? [...restored.slice(0, -1), ...newer, restored.at(-1)!] : restored)], anchor };
+  const history = [...toUI(older), ...(newer.length ? [...restored.slice(0, -1), ...newer, restored.at(-1)!] : restored)];
+  // Run history needs the original request separately from the updates
+  // attached to it for model replay.
+  const originalUser = options.approvalResume ? getLatestUserMessage(history) : undefined;
+  const resumedRecords = approvalRow ? decodePersistedAssistantToolMessage(approvalRow.content)?.steering : undefined;
+  // Keep the original turn boundary and approval tool/result pairs intact.
+  // Only persisted instructions may extend the user's words on replay.
+  for (let i = 1; i < history.length; i++) {
+    const user = history[i - 1];
+    const row = history[i].role === "assistant" && storedAssistant.get(history[i].id);
+    if (!row || user.role !== "user") continue;
+    const records = approvalRow && i === history.length - 1 ? resumedRecords : decodePersistedAssistantToolMessage(row)?.steering;
+    history[i - 1] = withUserUpdates(user, records);
+  }
+  return { messages: history, anchor, originalUser, resumedRecords };
+}
+
+function withUserUpdates(user: UIMessage, records?: SteeringRecord[]) {
+  const updates = appliedInstructions(records);
+  if (!updates.length) return user;
+  return { ...user, parts: [...user.parts, ...updates.map(text => ({
+    type: "text" as const, text: "\n[User update during this task]\n" + text,
+  }))] };
 }
 
 /** The last message the current summary covers; a summary of an earlier history covers nothing. */
@@ -341,6 +366,12 @@ export async function prepareModelContext(input: ChatRequest, signal?: AbortSign
     fillNewer: newUserTurn, approvalResume: input.isApprovalResume,
     regenerationFrom: input.regenerationSnapshot?.from,
   });
+  const replaced = input.regenerationSnapshot?.messages[1];
+  if (replaced?.role === "assistant" && !input.body.expectedEdit) {
+    const index = stored.messages.length - 1;
+    stored.resumedRecords = decodePersistedAssistantToolMessage(replaced.content)?.steering;
+    stored.messages[index] = withUserUpdates(stored.messages[index], stored.resumedRecords);
+  }
   const { anchor } = stored;
   const messages = await withGeneratedImageIds(input.requestedChatId, stored.messages);
   const effectiveMessages = model?.supportsImageInput
@@ -384,7 +415,8 @@ export async function prepareModelContext(input: ChatRequest, signal?: AbortSign
   });
 
   // Preserve the same branch before adding references, request notes or excerpts.
-  return { context, modelMessages, historyAttachments, historyMessages: stored.messages };
+  return { context, modelMessages, historyAttachments, historyMessages: stored.messages,
+    originalUser: stored.originalUser, resumedRecords: stored.resumedRecords };
 }
 /**
  * The user's stated preferences, rendered as instructions.

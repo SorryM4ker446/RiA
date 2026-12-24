@@ -65,6 +65,8 @@ export async function runTaskAgent(params: {
   task: string; chatId?: string | null; runId?: string | null; modelRef: ModelRef; toolIds?: string[]; documentCollections?: string[];
   signal?: AbortSignal; subagentId?: string; parentToolCallId: string; userText: readonly string[];
   reviewHistory?: ReviewHistory;
+  /** Delegated calls need the same checks for repeated effects as the main turn. */
+  restartHistory?: import("@/lib/chat/restart-evidence").RestartHistory;
   /** The turn runs with nobody watching (a scheduled task); a turn someone can stop is not. */
   unattended?: boolean;
   /** A user answering an approval is present, but the automatic task still owns the cost. */
@@ -88,7 +90,7 @@ export async function runTaskAgent(params: {
   const offered = await createChatToolSet({ onStepRecordFailure: () => { missingReceipt = true; },
     budget, modelRef: params.modelRef, chatId: params.chatId, runId: params.runId, toolIds: params.toolIds, usesMemory: false,
     documentCollections: params.documentCollections, unattended: params.unattended ?? false, scheduled, localFileImages, activeModel: () => activeRef,
-    reviewHistory: params.reviewHistory, reviewUserText: params.userText,
+    reviewHistory: params.reviewHistory, reviewUserText: params.userText, restartHistory: params.restartHistory,
     subagent: { id: params.subagentId, parentToolCallId: params.parentToolCallId, userText: params.userText } });
   // A call the rule would ask about is answered "not run" instead of waiting for an approval nobody can give.
   const tools: ToolSet = Object.fromEntries(Object.entries(offered).map(([id, tool]) => {

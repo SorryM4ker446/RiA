@@ -423,3 +423,180 @@ test("a template allowing the terminal describes its file tools truthfully and a
   assert.match(await wireText(resumed), /Renamed\./);
   assert.equal(readFileSync(join(root, "README.md"), "utf8"), "# New title\n");
 });
+
+for (const approvalRule of ["full", "ask"] as const) test(`updated instructions suppress concurrent stale edits before execution or approval under ${approvalRule}`, async t => {
+  const { POST: update } = await import("@/app/api/chat/[id]/stream/route");
+  const root = realpathSync.native(mkdtempSync(join(tmpdir(), "ria-edit-chat-"))); roots.push(root);
+  const paths = ["one.txt", "two.txt"];
+  for (const path of paths) writeFileSync(join(root, path), "old");
+  const grant = await createGrant({ path: root });
+  const { id } = await db.chat.create({ data: { title: "Preserve originals", workspaceGrantId: grant.id, approvalRule } });
+  const prompts: string[] = [];
+  let release!: () => void;
+  const gate = new Promise<void>(resolve => { release = resolve; });
+  let started!: () => void;
+  const entered = new Promise<void>(resolve => { started = resolve; });
+  t.mock.method(languageModel, "doStream", async options => {
+    prompts.push(JSON.stringify(options.prompt));
+    const first = prompts.length === 1;
+    return { stream: new ReadableStream<LanguageModelV3StreamPart>({ async start(controller) {
+      controller.enqueue({ type: "stream-start", warnings: [] });
+      if (first) {
+        started();
+        await gate;
+        for (const path of paths) controller.enqueue({ type: "tool-call", toolCallId: "edit-" + path.split(".")[0], toolName: "editProjectFile",
+          input: JSON.stringify({ grantId: grant.id, path, expectedHash: contentHash(readFileSync(join(root, path))), edits: [{ oldText: "old", newText: "new" }] }) });
+      } else {
+        controller.enqueue({ type: "text-start", id: "answer" });
+        controller.enqueue({ type: "text-delta", id: "answer", delta: "Keeping both." });
+        controller.enqueue({ type: "text-end", id: "answer" });
+      }
+      controller.enqueue({ type: "finish", finishReason: { unified: first ? "tool-calls" : "stop", raw: undefined }, usage });
+      controller.close();
+    } }) };
+  });
+  const user = ui("original", "Replace old with new");
+  const response = await route.POST(request({ chatId: id, messages: [user] }));
+  assert.equal(response.status, 200);
+  const reader = response.clone().body!.getReader();
+  let target = "";
+  while (!target) {
+    const item = await reader.read();
+    assert.ok(!item.done);
+    target = /"target":"([^"]+)"/.exec(new TextDecoder().decode(item.value))?.[1] ?? "";
+  }
+  void reader.cancel();
+  await entered;
+  const instruction = { id: crypto.randomUUID(), target, text: "保留原件" };
+  const post = (body: unknown, chatId = id) => update(request(body), { params: Promise.resolve({ id: chatId }) });
+  try {
+    assert.equal((await post({ ...instruction, role: "system" })).status, 400);
+    assert.equal((await post(instruction, "other")).status, 409);
+    assert.equal((await post(instruction)).status, 200);
+    assert.equal((await post(instruction)).status, 200);
+    assert.equal((await post({ ...instruction, text: "changed" })).status, 409);
+  } finally { release(); }
+  const wire = await wireText(response);
+  assert.match(wire, /Keeping both/);
+  assert.doesNotMatch(wire, /tool-approval-request/);
+  assert.equal(prompts.length, 2);
+  assert.equal(prompts[1].split(instruction.text).length - 1, 1);
+  assert.match(prompts[1], /user-instruction-changed/);
+  for (const path of paths) assert.equal(readFileSync(join(root, path), "utf8"), "old");
+  const reply = await db.message.findFirstOrThrow({ where: { chatId: id, role: "assistant" } });
+  const saved = decodePersistedAssistantToolMessage(reply.content)!;
+  assert.deepEqual(saved.steering?.map(record => record.state), ["applied"]);
+  assert.equal((await post(instruction)).status, 409);
+  await wireText(await route.POST(request({ chatId: id, messages: [user], storedHistory: true, trigger: "regenerate-message", messageId: reply.id })));
+  assert.match(prompts[2], /保留原件/);
+  await wireText(await route.POST(request({ chatId: id, messages: [ui("follow-up", "What changed?")], storedHistory: true })));
+  assert.match(prompts[3], /保留原件/);
+});
+
+test("an update takes precedence over automatically continuing a truncated answer", async t => {
+  const { currentTurn } = await import("@/lib/models/call-slots");
+  const { observeLanguageModel } = await import("@/lib/models/observe-language");
+  const { CONTINUE_INSTRUCTION } = await import("@/lib/models/continuation");
+  providerState.chatFactory = (ref, options) => observeLanguageModel(languageModel, ref, () => languageModel, options);
+  const { id: chatId } = await db.chat.create({ data: { title: "Revise instead of continuing" } });
+  const prompts: string[] = [];
+  t.mock.method(languageModel, "doStream", async options => {
+    prompts.push(JSON.stringify(options.prompt));
+    const first = prompts.length === 1;
+    if (first) {
+      const state = currentTurn()!.steering!;
+      assert.ok(state.submit({ target: state.snapshot().target, id: crypto.randomUUID(), text: "只给一句话" }));
+    }
+    return { stream: new ReadableStream<LanguageModelV3StreamPart>({ start(controller) {
+      controller.enqueue({ type: "stream-start", warnings: [] });
+      controller.enqueue({ type: "text-start", id: "answer" });
+      controller.enqueue({ type: "text-delta", id: "answer", delta: first ? "Initial draft" : "Short version." });
+      controller.enqueue({ type: "text-end", id: "answer" });
+      controller.enqueue({ type: "finish", finishReason: { unified: first ? "length" : "stop", raw: undefined }, usage });
+      controller.close();
+    } }) };
+  });
+  const wire = await wireText(await route.POST(request({ chatId, messages: [ui("draft", "Write a report")] })));
+  assert.equal(prompts.length, 2);
+  assert.ok(!prompts[1].includes(CONTINUE_INSTRUCTION));
+  assert.match(prompts[1], /Initial draft/);
+  assert.equal(prompts[1].split("只给一句话").length - 1, 1);
+  assert.match(wire, /"state":"applied"/);
+  assert.match(wire, /Short version/);
+});
+
+test("an update after approval keeps the first write and requires a fresh decision on the revised target", async t => {
+  const { currentTurn } = await import("@/lib/models/call-slots");
+  const { observeLanguageModel } = await import("@/lib/models/observe-language");
+  providerState.chatFactory = (ref, options) => observeLanguageModel(languageModel, ref, () => languageModel, options);
+  const root = realpathSync.native(mkdtempSync(join(tmpdir(), "ria-edit-chat-"))); roots.push(root);
+  const names = ["changed.txt", "original.txt", "copy.txt"];
+  const update = "保留原件，改副本。" + "文件说明".repeat(130) + "不要覆盖原件。";
+  for (const name of names) writeFileSync(join(root, name), "before\n");
+  const grant = await createGrant({ path: root });
+  const { id: chatId } = await db.chat.create({ data: { title: "Updated plan", workspaceGrantId: grant.id, approvalRule: "ask" } });
+  const prompts: string[] = [];
+  t.mock.method(languageModel, "doStream", async options => {
+    const path = names[prompts.length];
+    prompts.push(JSON.stringify(options.prompt));
+    if (path === "original.txt") {
+      const state = currentTurn()!.steering!;
+      assert.ok(state.submit({ target: state.snapshot().target, id: crypto.randomUUID(), text: update }));
+    } else if (prompts.length === 4) {
+      const state = currentTurn()!.steering!;
+      const run = await db.agentRun.findFirstOrThrow({ where: { chatId, status: "running" } });
+      assert.equal(run.goal, "Change the files\n[User update] " + update);
+      assert.ok(state.submit({ target: state.snapshot().target, id: crypto.randomUUID(), text: "只报告结果" }));
+    }
+    return { stream: new ReadableStream<LanguageModelV3StreamPart>({ start(controller) {
+      controller.enqueue({ type: "stream-start", warnings: [] });
+      if (path) controller.enqueue({ type: "tool-call", toolCallId: path, toolName: "editProjectFile",
+        input: JSON.stringify({ grantId: grant.id, path, expectedHash: contentHash(Buffer.from("before\n")), content: "after\n" }) });
+      else {
+        controller.enqueue({ type: "text-start", id: "answer" });
+        controller.enqueue({ type: "text-delta", id: "answer", delta: "Done." });
+        controller.enqueue({ type: "text-end", id: "answer" });
+      }
+      controller.enqueue({ type: "finish", finishReason: { unified: path ? "tool-calls" : "stop", raw: undefined }, usage });
+      controller.close();
+    } }) };
+  });
+  const user = ui("edit", "Change the files");
+  const submit = (decision?: unknown) => route.POST(request({ chatId, storedHistory: true, messages: decision ? [user, decision] : [user] }));
+  await wireText(await submit());
+  const row = await db.message.findFirstOrThrow({ where: { chatId, role: "assistant" } });
+  const saved = async () => decodePersistedAssistantToolMessage((await db.message.findUniqueOrThrow({ where: { id: row.id } })).content)!;
+  const approve = (tool: NonNullable<Awaited<ReturnType<typeof saved>>>["tools"][number]) => submit({
+    role: "assistant", id: row.clientMessageId ?? row.id, parts: [{ type: "tool-editProjectFile", toolCallId: tool.toolCallId,
+      state: "approval-responded", input: tool.input, approval: { id: tool.approval!.id, approved: true } }],
+  });
+  const first = (await saved()).tools[0];
+  assert.equal(first.state, "approval-requested");
+  assert.match(first.toolCallId, /^call_/);
+  const resumed = await approve(first);
+  const result = await wireText(resumed);
+  assert.equal(resumed.status, 200, result);
+  assert.match(result, /"state":"applied"/);
+  const current = await saved();
+  assert.deepEqual(current.tools.map(tool => tool.state), ["output-available", "output-available", "approval-requested"]);
+  assert.equal((current.tools[1].output as { skipped: string }).skipped, "user-instruction-changed");
+  assert.deepEqual(current.steering?.map(item => [item.state, item.started]), [["applied", ["editProjectFile"]]]);
+  assert.match(prompts[2], /保留原件，改副本/);
+  const contents = () => names.map(path => readFileSync(join(root, path), "utf8").trim());
+  assert.deepEqual(contents(), ["after", "before", "before"]);
+  const revised = current.tools[2];
+  assert.notEqual(revised.approval?.id, first.approval?.id);
+  assert.equal((await approve({ ...revised, approval: first.approval })).status, 409);
+  assert.deepEqual(contents(), ["after", "before", "before"]);
+  await wireText(await approve(revised));
+  assert.match(prompts[3], /保留原件，改副本/);
+  assert.deepEqual(contents(), ["after", "before", "after"]);
+  assert.equal(prompts[4].split(update).length - 1, 1);
+  assert.equal(prompts[4].split("只报告结果").length - 1, 1);
+  const final = await saved();
+  assert.deepEqual(final.steering?.slice(0, 1), current.steering);
+  assert.equal(final.steering?.[1].state, "applied");
+  assert.ok(final.runId);
+  const run = await db.agentRun.findFirstOrThrow({ where: { id: final.runId, chatId, status: "succeeded" } });
+  assert.equal(run.goal, "Change the files\n[User update] " + update + "\n[User update] 只报告结果");
+});

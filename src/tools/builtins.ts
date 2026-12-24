@@ -201,7 +201,7 @@ const TOOL_CATALOG: Record<string, AnyToolDescriptor> = {
     // Only the model calls it: a person who wants work handed off says so, and the model decides how to split it.
     surface: { category: "agents", user: null, template: "selectable" },
     inputSchema: runSubagentInput,
-    execute: async ({ input, chatId, runId, modelRef, toolIds, documentCollections, signal, toolCallId, userText, reviewHistory, unattended, scheduled, compactionAllowance }) => {
+    execute: async ({ input, chatId, runId, modelRef, toolIds, documentCollections, signal, toolCallId, userText, reviewHistory, restartHistory, unattended, scheduled, compactionAllowance }) => {
       if (!modelRef) throw new ApiError({ code: "CONFIGURATION_ERROR", message: t("server.subagent.noModel") });
       if (!chatId) throw new ApiError({ code: "VALIDATION_ERROR", message: t("server.subagent.noConversation") });
       // Loaded here: the sub-agent builds a tool set of its own, from the registry that lists this tool.
@@ -210,7 +210,7 @@ const TOOL_CATALOG: Record<string, AnyToolDescriptor> = {
       watchSubagentReports();
       const background = input.background === true;
       const started = await startSubagent({ task: input.task, title: input.title, previousId: input.previousId, background, chatId, runId, modelRef, toolIds, documentCollections, unattended, scheduled, compactionAllowance,
-        turnSignal: signal, parentToolCallId: toolCallId ?? `subagent-${Date.now()}`, userText: userText ?? [], reviewHistory });
+        turnSignal: signal, parentToolCallId: toolCallId ?? `subagent-${Date.now()}`, userText: userText ?? [], reviewHistory, restartHistory });
       if (background) return { id: started.id, title: input.title, background: true, status: "running" as const,
         note: "Running in the background. Its report reaches you by itself when it ends; do not wait or poll for it." };
       const outcome = await started.outcome;
@@ -266,11 +266,13 @@ const TOOL_CATALOG: Record<string, AnyToolDescriptor> = {
       query: z.string().trim().min(1).max(500).optional().describe("Text to find, ignoring case."),
       toolCallId: z.string().min(1).max(200).optional().describe("Read this tool call's input and result."),
       messageId: z.string().min(1).max(200).optional().describe("Read this message's text and image references."),
-      offset: z.number().int().min(0).optional().describe("Where to continue a long record."),
+      restartRunId: z.string().regex(/^[a-zA-Z0-9_-]{1,128}$/).optional().describe("Page through execution evidence only for the run named in this turn's restart context."),
+      offset: z.number().int().min(0).optional().describe("Continue at the returned nextOffset, in records for restartRunId or characters for text."),
       imageIds: z.array(z.string().regex(ASSET_ID_PATTERN)).min(1).max(MEDIA_LIMITS.historyAttachmentCount).optional().describe("Return the actual pixels of these saved images, in this order."),
-    }).refine(input => [input.query, input.toolCallId, input.messageId, input.imageIds].filter(Boolean).length === 1 && (!input.imageIds || input.offset === undefined), "Provide exactly one of query, toolCallId, messageId or imageIds. Offset is only for text."),
-    execute: async ({ input, chatId, imageScope }) => {
+    }).refine(input => [input.query, input.toolCallId, input.messageId, input.imageIds, input.restartRunId].filter(Boolean).length === 1 && (!input.imageIds || input.offset === undefined), "Provide exactly one of query, toolCallId, messageId, restartRunId or imageIds. Images have no offset."),
+    execute: async ({ input, chatId, imageScope, restartHistory, signal }) => {
       // Loaded here because it reaches the chat message modules, which the tool list must stay free of.
+      if (input.restartRunId) return (await import("@/lib/chat/restart-evidence")).selectRestartPage(chatId, restartHistory, input.restartRunId, input.offset, signal);
       if (input.imageIds && chatId) return (await import("@/lib/media/conversation-images")).readConversationImages(chatId, input.imageIds, imageScope);
       const { lookupConversationHistory } = await import("@/lib/chat/history-lookup");
       return lookupConversationHistory(chatId, input, imageScope?.through);

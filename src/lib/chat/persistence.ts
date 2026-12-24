@@ -136,7 +136,7 @@ export async function claimChatApproval(chatId: string, input: ChatRequest) {
     throw error;
   }
 }
-export async function persistChatResponse(params: { completion?: import("./finish-reason").Completion; usageId?: string; skippedTool?: string; thinking?: Pick<ThinkingRecord, "kind" | "durationMs"> | null; input: ChatRequest; conversation: ChatPersistence; responseMessage: UIMessage; isAborted: boolean; generationFailed: boolean; unavailableTools?: string[]; runId?: string | null; contextReport?: unknown; scheduled?: boolean; heldReports?: string[]; answeredBy?: ChatRequest["modelRef"] }) {
+export async function persistChatResponse(params: { steering?: import("./steering").SteeringRecord[]; completion?: import("./finish-reason").Completion; usageId?: string; skippedTool?: string; thinking?: Pick<ThinkingRecord, "kind" | "durationMs"> | null; input: ChatRequest; conversation: ChatPersistence; responseMessage: UIMessage; isAborted: boolean; generationFailed: boolean; unavailableTools?: string[]; runId?: string | null; contextReport?: unknown; scheduled?: boolean; heldReports?: string[]; answeredBy?: ChatRequest["modelRef"] }) {
   const { input, conversation, responseMessage, isAborted, generationFailed } = params;
   const { latestUserMessage, modelRef } = input;
   const { unavailableTools = [] } = params;
@@ -159,13 +159,13 @@ export async function persistChatResponse(params: { completion?: import("./finis
     const reasoning = getReasoningFromUIMessage(responseMessage);
     // The run itself records an interruption. A start/step marker alone would
     // otherwise turn into an invented tool reply when the conversation reloads.
-    if ((isAborted || generationFailed) && !assistantText && !reasoning && !toolItems.length) return;
+    if ((isAborted || generationFailed) && !assistantText && !reasoning && !toolItems.length && !params.steering?.length) return;
     const steps = stepsOfMessage(responseMessage.parts);
     // Supplied directly because a stream that ends in an error emits no finish
     // metadata, and those are the turns whose context accounting matters most.
     const contextReport = contextReportSchema.safeParse(params.contextReport ?? (responseMessage.metadata as { contextBudget?: unknown } | undefined)?.contextBudget);
     const content =
-      params.runId || toolItems.length > 0 || reasoning || steps || params.thinking || ((contextReport.success || params.answeredBy) && assistantText)
+      params.steering?.length || params.runId || toolItems.length > 0 || reasoning || steps || params.thinking || ((contextReport.success || params.answeredBy) && assistantText)
         ? encodePersistedAssistantToolMessage({
           type: "assistant-tool-message",
           text: assistantText,
@@ -184,6 +184,7 @@ export async function persistChatResponse(params: { completion?: import("./finis
           modelLabel: `${input.modelRef.providerId}/${input.modelRef.modelId}`,
           ...(!isAborted && !generationFailed && params.answeredBy ? { answeredBy: params.answeredBy } : {}),
           ...(unavailableTools.length ? { unavailableTools } : {}),
+          ...(params.steering?.length ? { steering: params.steering } : {}),
           ...(params.skippedTool ? { skippedTool: params.skippedTool } : {}),
           tools: toolItems,
         })

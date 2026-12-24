@@ -51,6 +51,7 @@ async function POSTHandler(req: NextRequest) {
       return answerChatRequest(input, signal);
     }, {
       source: "chat",
+      allowSteering: submission.isApprovalResume ? "after-approval" : !submission.latestUserMessage?.notice && submission.body.trigger !== "regenerate-message",
       settle: async (chatId, outcome) => {
         if (namesConversation && modelRef && (outcome === "succeeded" || outcome === "waiting_approval")) {
           void nameConversation(chatId, modelRef);

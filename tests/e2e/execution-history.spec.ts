@@ -5,6 +5,7 @@ import { DatabaseSync } from "node:sqlite";
 import { startStandaloneServer } from "../helpers/standalone-server";
 import { openWorkspace, TEST_ACCESS_TOKEN } from "../helpers/workspace-entry";
 import { browserApi, browserData } from "../helpers/browser-api";
+import { trackChatStreams, waitForChatStream } from "../helpers/chat-stream";
 import { configureOfflineModels } from "../helpers/model-fixture";
 import type { RunView } from "../../src/lib/agent/runs";
 import { decodePersistedAssistantToolMessage } from "../../src/lib/ai/ui-message";
@@ -162,19 +163,33 @@ test(`a restarted service lets the user finish verification ${crossTurn ? "after
     const resume = history.getByRole("button", { name: "继续这次执行", exact: true });
     await expect(resume).toHaveAccessibleDescription("接续时会先核对结果未知的操作，再完成剩余步骤。");
     await resume.click();
-    await expect(page.getByText("Verified REG-63 against the registration ledger.", { exact: true })).toBeVisible();
   } else {
     expect(await send("continue-registration", `OFFLINE_REGISTRATION_CONTINUE GRANT_ID=${grantId} Check the existing registration and finish verification.`)).toBe(200);
+    await page.goto(`${app.origin}/chat?conversationId=${chatId}`);
   }
+  // A successful read cannot authorize repeating the exact command
+  // whose exit is unknown, even when this conversation normally permits it.
+  const approve = page.getByRole("button", { name: "批准", exact: true });
+  await expect(approve).toBeEnabled();
+  await expect(page.getByLabel("PowerShell 命令", { exact: true })).toContainText("registration.cjs verify");
+  expect(existsSync(receipt)).toBe(false);
+  expect(readFileSync(ledger, "utf8")).toBe("REG-63\n");
+  await expect.poll(async () => (await runs())[0].stopReason).toBe("awaiting-approval");
+  const [checked] = await runs();
+  expect(checked).toMatchObject({ stopReason: "awaiting-approval", steps: [
+    expect.objectContaining({ toolName: "readProjectFile", state: "done", input: expect.objectContaining({ path: "ledger.txt" }) }),
+  ] });
+  await trackChatStreams(page);
+  await approve.click();
+  await waitForChatStream(page);
+  await expect(page.getByText("Verified REG-63 against the registration ledger.", { exact: true })).toBeVisible();
   const saved = await browserData(page, `${conversation}/messages`) as { role: string; content: string }[];
   const reply = saved.filter(message => message.role === "assistant").at(-1);
   expect(reply && decodePersistedAssistantToolMessage(reply.content)?.text).toContain("Verified REG-63 against the registration ledger.");
   const records = await runs();
   const [completed] = records;
   const paused = records.find(run => run.id === inProgress.id)!;
-  expect(completed).toMatchObject({ status: "succeeded", steps: [
-    expect.objectContaining({ toolName: "readProjectFile", state: "done", input: expect.objectContaining({ path: "ledger.txt" }) }), verification("done"),
-  ] });
+  expect(completed).toMatchObject({ status: "succeeded", steps: [verification("done")] });
   expect(paused).toMatchObject({ id: inProgress.id, status: "paused", stopReason: "interrupted-by-restart", steps: [write, verification("cancelled")] });
   expect(paused.steps[0]).toEqual(inProgress.steps[0]);
   expect(paused.steps[1].errorCode).toBe("OUTCOME_UNKNOWN");
@@ -211,7 +226,7 @@ test(`a restarted service lets the user finish verification ${crossTurn ? "after
   await info.attach("restart-evidence", { contentType: "application/json", body: JSON.stringify({
     providerSawOriginalWriteResult: providerInput.includes("Registered REG-63"),
     preservedSteps: paused.steps.map(step => step.state),
-    resumedSteps: completed.steps.map(step => step.toolName),
+    resumedSteps: [...checked.steps, ...completed.steps].map(step => step.toolName),
   }) });
 });
 }

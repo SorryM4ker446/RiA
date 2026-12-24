@@ -1631,3 +1631,90 @@ test("the model is told to use its judgment on tools unless the user said not to
   assert.match(prompt, /says in this conversation not to use a tool/);
   assert.doesNotMatch(buildSystemPrompt(false), /the user does not have to ask/i);
 });
+
+test("an instruction during compaction reaches the fallback once and is recorded in the run goal", async t => {
+  await capacity(32_000);
+  const { chat, history } = await longChat();
+  const { steerTurn } = await import("@/lib/chat/live-turns");
+  const { providerState } = await import("../helpers/model-provider");
+  const { MockLanguageModelV3 } = await import("ai/test");
+  const { observeLanguageModel } = await import("@/lib/models/observe-language");
+  const { skipRetryWaits } = await import("../helpers/retry-waits");
+  skipRetryWaits(t);
+  const settings = await getModelPreferences();
+  settings.chat.fallback = OTHER_MODEL;
+  await db.workspacePreference.update({ where: { id: "local" }, data: { settings } });
+  const unavailable = new MockLanguageModelV3({ doStream: async () => { throw Object.assign(new Error("unavailable"), { statusCode: 503 }); } });
+  providerState.chatFactory = (ref, options) => options?.onSwitch
+    ? observeLanguageModel(unavailable, ref, () => languageModel, options) : languageModel;
+  t.after(() => { providerState.chatFactory = undefined; });
+  const summary = gatedSummary(t), prompts = answers(t);
+  const response = await post({ chatId: chat.id, messages: [...history, latest()] });
+  const reader = response.body!.getReader();
+  try {
+    assert.match(await firstChunk(reader), /"organizing":true/);
+    await summary.reached;
+    const target = /"target":"([^"]+)"/.exec(await firstChunk(reader))?.[1];
+    assert.ok(target);
+    steerTurn(chat.id, { id: crypto.randomUUID(), target, text: "保留所有原件" });
+    assert.equal(prompts.length, 0);
+  } finally { summary.release(); }
+  const text = await readAll(reader);
+  assert.match(text, /"state":"applied"/);
+  assert.equal(prompts.length, 1);
+  assert.equal(prompts[0].split("保留所有原件").length - 1, 1);
+  assert.match(prompts[0], /Lisbon/);
+  const run = await db.agentRun.findFirstOrThrow({ where: { chatId: chat.id } });
+  assert.match(run.goal, /保留所有原件/);
+  assert.ok(unavailable.doStreamCalls.length, "the primary model was tried");
+});
+
+for (const reason of ["provider failure", "stop during admission", "goal write failure"] as const) {
+  test(`task updates respect model admission and recovery storage on ${reason}`, async t => {
+    const { currentTurn } = await import("@/lib/models/call-slots");
+    const { providerState } = await import("../helpers/model-provider");
+    const { observeLanguageModel } = await import("@/lib/models/observe-language");
+    providerState.chatFactory = (ref, options) => observeLanguageModel(languageModel, ref, () => languageModel, options);
+    const chat = await db.chat.create({ data: { title: "Update timing" } });
+    const update = "Keep the original files.";
+    const original = languageModel.doStream.bind(languageModel);
+    const prompts: string[] = [];
+    let cancelled = false;
+    if (reason === "goal write failure") {
+      await db.$executeRawUnsafe(`CREATE TRIGGER refuse_goal BEFORE UPDATE OF goal ON agent_runs BEGIN SELECT RAISE(ABORT, 'refused'); END`);
+      t.after(async () => { await db.$executeRawUnsafe("DROP TRIGGER IF EXISTS refuse_goal"); });
+    }
+    t.mock.method(languageModel, "doStream", async options => {
+      prompts.push(JSON.stringify(options.prompt));
+      if (prompts.length === 1) {
+        const steering = currentTurn()!.steering!;
+        steering.submit({ id: randomUUID(), target: steering.snapshot().target, text: update });
+        return original(options);
+      }
+      if (reason === "provider failure") throw Object.assign(new Error("Provider refused the updated request"), { statusCode: 400 });
+      if (reason === "stop during admission") stopTurn(chat.id);
+      return { stream: new ReadableStream<LanguageModelV3StreamPart>({
+        start(controller) {
+          controller.enqueue({ type: "stream-start", warnings: [] });
+          controller.enqueue({ type: "tool-call", toolName: "updatePlan", toolCallId: "stale", input: JSON.stringify({ items: [{ content: "stale", status: "pending" }] }) });
+          controller.enqueue({ type: "finish", finishReason: { unified: "tool-calls", raw: undefined }, usage: summaryAnswer("").usage });
+          controller.close();
+        },
+        cancel() { cancelled = true; },
+      }) };
+    });
+    const wire = await wireText(await post({ chatId: chat.id, messages: [latest()] }));
+    assert.equal(prompts.length, 2);
+    assert.ok(prompts[1].includes(update));
+    const run = await db.agentRun.findFirstOrThrow({ where: { chatId: chat.id }, include: { steps: true } });
+    assert.equal(run.goal, "What next?");
+    assert.equal(run.steps.length, 0);
+    assert.equal(run.status, reason === "stop during admission" ? "cancelled" : "failed");
+    assert.equal(await db.modelRequest.count({ where: { usageId: run.id, status: "pending" } }), 0);
+    const reply = await db.message.findFirstOrThrow({ where: { chatId: chat.id, role: "assistant" } });
+    const state = reason === "goal write failure" ? "applied" : "expired";
+    assert.ok(wire.includes(`"state":"${state}"`));
+    assert.equal(decodePersistedAssistantToolMessage(reply.content)?.steering?.[0].state, state);
+    if (reason !== "provider failure") assert.equal(cancelled, true);
+  });
+}
