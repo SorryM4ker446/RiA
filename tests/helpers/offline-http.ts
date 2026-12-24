@@ -510,7 +510,16 @@ if (process.env.RIA_HTTP_FIXTURE === "1") {
           const args = editResults.length
             ? { grantId, path: "README.md", expectedHash: hash, edits: [{ oldText: "# 旧标题", newText: "# 新标题" }] }
             : { grantId, path: "README.md" };
-          return `data: ${JSON.stringify({ ...base, choices: [{ index: 0, delta: { role: "assistant", tool_calls: [{ index: 0, id: `project-edit-call-${editResults.length}`, type: "function", function: { name, arguments: JSON.stringify(args) } }] }, finish_reason: "tool_calls" }] })}\n\ndata: [DONE]\n\n`;
+          const calls = [{ index: 0, id: `project-edit-call-${editResults.length}`, type: "function", function: { name, arguments: JSON.stringify(args) } }];
+          if (name === "editProjectFile" && prompt.includes("OFFLINE_PROJECT_EDIT_VERIFY")) {
+            calls.push({ index: 1, id: "project-read-back", type: "function",
+              function: { name: "readProjectFile", arguments: JSON.stringify({ grantId, path: "README.md" }) } });
+          }
+          return `data: ${JSON.stringify({ ...base, choices: [{ index: 0, delta: { role: "assistant", tool_calls: calls }, finish_reason: "tool_calls" }] })}\n\ndata: [DONE]\n\n`;
+        }
+        if (prompt.includes("OFFLINE_PROJECT_EDIT_VERIFY")) {
+          const read = editResults.find(message => message.tool_call_id === "project-read-back");
+          content = "回读结果：" + (JSON.parse(read?.content ?? "null")?.lines?.[0]?.text ?? "未读到标题");
         }
         // OFFLINE_SUBAGENT: one piece of work handed to a sub-agent, then an answer from its report.
         // OFFLINE_SUBAGENT_BG hands it off in the background: the answer comes at once, and the report wakes a turn later.

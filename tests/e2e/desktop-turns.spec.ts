@@ -1,8 +1,58 @@
+import { mkdirSync, readFileSync, writeFileSync } from "node:fs";
+import { join } from "node:path";
+import { expect, test, type Locator } from "@playwright/test";
+import { decodePersistedAssistantToolMessage } from "../../src/lib/ai/ui-message";
 import { MAX_CONTINUATIONS } from "../../src/lib/models/continuation";
-import { expect, test } from "@playwright/test";
 import { browserApi } from "../helpers/browser-api";
 import { startDesktopWindow } from "../helpers/desktop-window";
 import { configureOfflineModels } from "../helpers/model-fixture";
+
+async function submitDraft(draft: Locator, text: string) {
+  await draft.fill(text);
+  // Draft editing is available while the conversation is still loading.
+  await expect(draft.page().getByRole("button", { name: "发送", exact: true })).toBeEnabled();
+  await draft.press("Enter");
+}
+
+test("desktop reads back an edit in the same model step and keeps both results after restart @desktop", async () => {
+  const session = await startDesktopWindow();
+  try {
+    const { page, server } = session;
+    const folder = join(server.root, "project");
+    mkdirSync(folder);
+    const file = join(folder, "README.md");
+    writeFileSync(file, "# 旧标题\n\n正文保持不变。\n");
+    await expect(page.locator(".desktop-startup")).toHaveCount(0);
+    await configureOfflineModels(page, { chat: "anthropic/claude-opus-4.6" }, ["chat"]);
+    const grant = (await browserApi(page, "/api/directory-grants", "POST", { path: folder })).body.data;
+    const chat = (await browserApi(page, "/api/conversations", "POST", { title: "回读标题" })).body.data;
+    expect((await browserApi(page, `/api/conversations/${chat.id}`, "PATCH", { workspaceGrantId: grant.id, approvalRule: "acceptEdits" })).status).toBe(200);
+    const url = server.origin + "/chat?conversationId=" + chat.id;
+    await page.goto(url);
+    const draft = page.locator("textarea[data-chat-draft]");
+    await submitDraft(draft, `OFFLINE_PROJECT_EDIT_VERIFY GRANT_ID=${grant.id}`);
+    const answer = () => session.page.locator('[data-message-role="assistant"]');
+    await expect(answer()).toContainText("回读结果：# 新标题");
+    await expect.poll(() => server.readRows("SELECT status FROM agent_runs WHERE chatId=?", chat.id)).toEqual([{ status: "succeeded" }]);
+
+    await session.restart();
+    await session.page.goto(url);
+    await expect(answer()).toContainText("回读结果：# 新标题");
+    expect(readFileSync(file, "utf8")).toBe("# 新标题\n\n正文保持不变。\n");
+    const rows = server.readRows("SELECT content FROM messages WHERE chatId=? AND role='assistant'", chat.id);
+    expect(rows).toHaveLength(1);
+    const saved = decodePersistedAssistantToolMessage(String(rows[0].content))!;
+    expect(saved.steps?.map(step => step.calls).filter(ids => ids.length)).toEqual([
+      ["project-edit-call-0"], ["project-edit-call-1", "project-read-back"],
+    ]);
+    expect(saved.tools).toMatchObject([
+      { toolCallId: "project-edit-call-0", toolName: "readProjectFile", output: { lines: expect.arrayContaining([{ line: 1, text: "# 旧标题" }]) } },
+      { toolCallId: "project-edit-call-1", toolName: "editProjectFile", state: "output-available", output: { path: "README.md" } },
+      { toolCallId: "project-read-back", toolName: "readProjectFile", output: { lines: expect.arrayContaining([{ line: 1, text: "# 新标题" }]) } },
+    ]);
+    expect(server.providerCalls.filter(call => call.stream)).toHaveLength(3);
+  } finally { await session.close(); }
+});
 
 test("desktop reload and tray keep one live answer, and stopping a later answer survives restart @desktop", async () => {
   const session = await startDesktopWindow();
@@ -19,8 +69,7 @@ test("desktop reload and tray keep one live answer, and stopping a later answer 
     const draft = page.locator("textarea[data-chat-draft]");
     const stop = page.getByRole("button", { name: "停止", exact: true });
     const send = async (prefix: string) => {
-      await draft.fill("OFFLINE_STREAM_GATE_" + prefix);
-      await draft.press("Enter");
+      await submitDraft(draft, "OFFLINE_STREAM_GATE_" + prefix);
       await expect(page.locator('[data-message-role="assistant"]').last()).toContainText(prefix + "Start");
       await expect(stop).toBeVisible();
     };
@@ -61,8 +110,7 @@ test("desktop keeps a truncated reply and its warning across reload without star
     const chat = (await browserApi(page, "/api/conversations", "POST", { title: "部分报告" })).body.data;
     await page.goto(server.origin + "/chat?conversationId=" + chat.id);
     const draft = page.locator("textarea[data-chat-draft]");
-    await draft.fill("OFFLINE_OUTPUT_LIMIT");
-    await draft.press("Enter");
+    await submitDraft(draft, "OFFLINE_OUTPUT_LIMIT");
     const answer = page.locator('[data-message-role="assistant"]');
     const verify = async () => {
       await expect(answer).toHaveCount(1);
@@ -91,8 +139,7 @@ test("desktop shows the outcome of a background report once after leaving chat @
     const url = server.origin + "/chat?conversationId=" + chat.id;
     await page.goto(url);
     const draft = page.locator("textarea[data-chat-draft]");
-    await draft.fill("OFFLINE_SUBAGENT_BG 整理差旅资料，附上长报告");
-    await draft.press("Enter");
+    await submitDraft(draft, "OFFLINE_SUBAGENT_BG 整理差旅资料，附上长报告");
     await expect.poll(() => server.readRows("SELECT id FROM subagent_runs WHERE chatId=?", chat.id).length).toBe(1);
     await page.goto(server.origin + "/tasks");
     const result = () => server.readRows("SELECT status, delivered FROM subagent_runs WHERE chatId=?", chat.id);
@@ -123,8 +170,7 @@ test("desktop reconnects to pending instructions and applies them to the same an
     const url = server.origin + "/chat?conversationId=" + chat.id;
     await page.goto(url);
     const draft = page.locator("textarea[data-chat-draft]");
-    await draft.fill("OFFLINE_STREAM_GATE_live");
-    await draft.press("Enter");
+    await submitDraft(draft, "OFFLINE_STREAM_GATE_live");
     const answer = page.locator('[data-message-role="assistant"]');
     await expect(answer).toContainText("liveStart");
     const surface = page.locator(".composer-surface");
@@ -234,8 +280,7 @@ test("desktop expires an update on stop and refuses the same request on the next
     const draft = page.locator("textarea[data-chat-draft]");
     const answer = page.locator('[data-message-role="assistant"]').last();
     const stop = page.getByRole("button", { name: "停止", exact: true });
-    await draft.fill("OFFLINE_STREAM_GATE_earlier");
-    await draft.press("Enter");
+    await submitDraft(draft, "OFFLINE_STREAM_GATE_earlier");
     await expect(answer).toContainText("earlierStart");
     await draft.fill("保留旧文件");
     const sent = page.waitForRequest(request => request.method() === "POST" && request.url().endsWith("/stream"));
@@ -252,8 +297,7 @@ test("desktop expires an update on stop and refuses the same request on the next
     await page.reload();
     await expect(answer).toContainText("未生效");
     await expect(answer.locator("[data-steering-id]")).toHaveCount(0);
-    await draft.fill("OFFLINE_STREAM_GATE_later");
-    await draft.press("Enter");
+    await submitDraft(draft, "OFFLINE_STREAM_GATE_later");
     await expect(answer).toContainText("laterStart");
     await expect(draft).toHaveValue("");
     expect((await browserApi(page, "/api/chat/" + chat.id + "/stream", "POST", update)).status).toBe(409);
