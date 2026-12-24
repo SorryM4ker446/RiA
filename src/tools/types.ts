@@ -25,6 +25,8 @@ type ToolExecutionContext<Input> = {
   localFileImages?: LocalFileImages;
   localImageId?: string;
   runId?: string | null;
+  /** The live child executing the step. The parent run still owns its cost and history. */
+  subagentId?: string;
   documentCollections?: string[];
   usesMemory?: boolean;
   /** The turn belongs to a run nobody is watching (a scheduled task), so nobody can stop what a tool starts. */

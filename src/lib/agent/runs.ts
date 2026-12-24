@@ -1,4 +1,5 @@
 import { db } from "@/db";
+import { canExecuteForRun, liveSubagents, stopLiveSubagent } from "@/lib/agents/live-subagents";
 import { decodePersistedAssistantToolMessage } from "@/lib/ai/ui-message";
 import { resolveRunMessage } from "./run-messages";
 import { stopTerminalCommandsForRun } from "@/lib/terminal/runtime";
@@ -57,14 +58,14 @@ export async function startRun(params: { chatId: string | null; goal: string; bu
  * Whether another step may start. A refused step is a recorded decision, not an
  * error: the answer continues with what it already has.
  */
-export async function checkRunAllowance(runId: string): Promise<{ allowed: boolean; reason: string | null }> {
-  return readRunAllowance(db, runId);
+export async function checkRunAllowance(runId: string, subagentId?: string): Promise<{ allowed: boolean; reason: string | null }> {
+  return readRunAllowance(db, runId, subagentId);
 }
 
-async function readRunAllowance(client: Prisma.TransactionClient, runId: string): Promise<{ allowed: boolean; reason: string | null }> {
+async function readRunAllowance(client: Prisma.TransactionClient, runId: string, subagentId?: string, parentToolCallId?: string): Promise<{ allowed: boolean; reason: string | null }> {
   const run = await client.agentRun.findUnique({ where: { id: runId } });
   if (!run) return { allowed: false, reason: "run-missing" };
-  if (run.status === "cancelled" || run.status === "paused") return { allowed: false, reason: `run-${run.status}` };
+  if (!canExecuteForRun(run, subagentId, parentToolCallId)) return { allowed: false, reason: `run-${run.status}` };
   if (run.deadlineMs !== null && Date.now() - run.startedAt.getTime() > run.deadlineMs) {
     await client.agentRun.updateMany({ where: { id: runId, finishedAt: null }, data: { status: "failed", stopReason: "deadline-exceeded", finishedAt: new Date() } });
     return { allowed: false, reason: "deadline-exceeded" };
@@ -76,9 +77,9 @@ async function readRunAllowance(client: Prisma.TransactionClient, runId: string)
 }
 
 /** Reserve budget and a unique position before any tool side effect. */
-export async function reserveRunStep(params: { runId: string; toolName: string; toolCallId?: string; parentToolCallId?: string; input?: unknown }) {
+export async function reserveRunStep(params: { runId: string; toolName: string; toolCallId?: string; parentToolCallId?: string; subagentId?: string; input?: unknown }) {
   return db.$transaction(async tx => {
-    const allowance = await readRunAllowance(tx, params.runId);
+    const allowance = await readRunAllowance(tx, params.runId, params.subagentId, params.parentToolCallId);
     if (!allowance.allowed) return { step: null, reason: allowance.reason };
     const latest = await tx.agentStep.aggregate({ where: { runId: params.runId }, _max: { position: true } });
     const step = await tx.agentStep.create({ data: {
@@ -142,6 +143,20 @@ export async function updateStep(stepId: string, data: { state?: StepState; outp
   });
 }
 
+/** The operation may have taken effect. If its receipt cannot be saved,
+ * close only a still-open step and tell the caller to withhold verification.
+ * Never repeat the operation or replace a concurrent cancellation. */
+export async function finishToolStep(id: string, data: { state: StepState; output?: unknown; errorCode?: string | null }) {
+  try {
+    return (await updateStep(id, { ...data, finished: true })).count === 1;
+  } catch {
+    console.error("agent.step.receipt_failed");
+    await updateStep(id, { state: data.state === "skipped" ? "skipped" : "failed",
+      errorCode: UNKNOWN_STEP_OUTCOME, finished: true }).catch(() => console.error("agent.step.close_failed"));
+    return false;
+  }
+}
+
 /**
  * Closes a run, and only the first close counts.
  *
@@ -183,15 +198,28 @@ export async function runStillAllowsStep(runId: string | null): Promise<boolean>
 
 /** Stops a run and marks its unfinished steps, so nothing appears to be in flight. */
 export async function cancelRun(runId: string, reason: string) {
+  const cancelled = await db.$transaction(async tx => {
+    const finishedAt = new Date();
+    const open = { in: ["running", "waiting_approval"] };
+    const updated = await tx.agentRun.updateMany({
+      where: { id: runId, status: open, finishedAt: null },
+      data: { status: "cancelled", stopReason: reason, finishedAt },
+    });
+    if (updated.count) await tx.agentStep.updateMany({
+      where: { runId, state: open, finishedAt: null },
+      data: { state: "cancelled", finishedAt },
+    });
+    return updated.count;
+  });
+  if (cancelled) {
+    for (const child of liveSubagents.values()) {
+      if (child.runId === runId) stopLiveSubagent(child);
+    }
+    stopTerminalCommandsForRun(runId);
+  }
   const run = await db.agentRun.findUnique({ where: { id: runId } });
   if (!run) throw new ApiError({ code: "NOT_FOUND", message: t("server.run.notFound") });
-  if (run.status !== "running" && run.status !== "waiting_approval") return run;
-  await db.agentStep.updateMany({
-    where: { runId, state: { in: ["running", "waiting_approval"] } },
-    data: { state: "cancelled", finishedAt: new Date() },
-  });
-  stopTerminalCommandsForRun(runId);
-  return finishRun(runId, "cancelled", reason);
+  return run;
 }
 
 export type RunView = {
@@ -241,7 +269,12 @@ export async function reconcileInterruptedRuns(chatId?: string) {
   const startedAt = currentProcessStart();
   const open = { in: ["running", "waiting_approval"] };
   const orphans = await db.agentRun.findMany({
-    where: { chatId, status: open, startedAt: { lt: new Date(startedAt) } },
+    // A background child may still have had a tool in flight after the parent
+    // was settled. Reconcile the step without reopening or changing that reply.
+    where: { chatId, startedAt: { lt: new Date(startedAt) }, OR: [
+      { status: open },
+      { steps: { some: { parentToolCallId: { not: null }, state: open } } },
+    ] },
     select: { id: true },
   });
   if (orphans.length === 0) return 0;
@@ -268,7 +301,7 @@ export async function reconcileInterruptedRuns(chatId?: string) {
 export async function listRuns(chatId: string, limit = 20): Promise<RunView[]> {
   // Cheap and self-healing: a stale "running" row is corrected the first time
   // anyone looks at the records after a restart.
-  await reconcileInterruptedRuns().catch(() => 0);
+  await reconcileInterruptedRuns(chatId).catch(() => 0);
   const processStart = new Date(currentProcessStart());
   const runs = await db.agentRun.findMany({
     where: { chatId },

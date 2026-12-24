@@ -122,7 +122,20 @@ export async function listChatMessagePage(chatId: string, options: PageOptions) 
   return { ...page, data };
 }
 
+type CompletedRun = { id: string; reason?: string };
+
+/** A stale answer must roll back with its message and report receipts.
+ * The same statement also fits the batch used for large approval scripts. */
+function commitAnswerRun(client: Prisma.TransactionClient, chatId: string, run: CompletedRun) {
+  return client.agentRun.update({
+    where: { id: run.id, chatId, finishedAt: null, status: "running" },
+    data: { status: "succeeded", finishedAt: new Date(), stopReason: run.reason ?? null },
+    select: { id: true },
+  });
+}
+
 export async function saveChatMessage(params: {
+  completedRun?: CompletedRun;
   chatId: string;
   role: MessageRole;
   submittedAt?: Date;
@@ -165,6 +178,7 @@ export async function saveChatMessage(params: {
     const rewrite = normalizedClientMessageId ? rewriteStatements(db, chatId, normalizedClientMessageId) : [];
     const saved = (await db.$transaction([
       ...rewrite,
+      ...(params.completedRun ? [commitAnswerRun(db, chatId, params.completedRun)] : []),
       db.mediaAsset.updateMany({ where: { references: { some: { message } } }, data: { lastUsedAt: new Date() } }),
       db.messageMedia.deleteMany({ where: { message } }),
       normalizedClientMessageId
@@ -196,6 +210,7 @@ export async function saveChatMessage(params: {
     const message = await writeMessage(tx);
     if (params.requireMatchingSubmission) assertSameSubmission(message, message.content === prepared.content, clientMessageId);
     if (message.content === prepared.content) await replaceMessageMedia(tx, message.id, prepared);
+    if (params.completedRun) await commitAnswerRun(tx, chatId, params.completedRun);
     await alongside?.(tx);
     await tx.chat.update({ where: { id: chatId }, data: { lastMessageAt: new Date() } });
     return message;
@@ -311,6 +326,11 @@ export async function claimToolApproval(chatId: string, message: UIMessage, hist
     stored.state = "approval-responded";
     stored.approval = part.approval;
   }
+  if (!persisted.tools.some(tool => tool.state === "approval-requested")) {
+    const denied = persisted.tools.some(tool => tool.approval?.approved === false);
+    persisted.completion = { ...persisted.completion, delivery: denied ? "blocked" : "unverified",
+      reason: denied ? "operation-denied" : "awaiting-verification" };
+  }
   // Preflight can outlive the history it checked. Rewrites change the revision,
   // while an append only advances the tail. Require both in the claim itself.
   const claimed = await db.message.updateMany({
@@ -349,6 +369,7 @@ export async function declineToolApprovals(chatId: string, messageId: string, re
     tool.state = "output-denied";
     tool.approval = { ...tool.approval!, approved: false, reason };
   }
+  persisted.completion = { ...persisted.completion, delivery: "blocked", reason: "operation-denied" };
   // Guarded on the content read, so a decision made at the same moment elsewhere wins once.
   const declined = await db.message.updateMany({
     where: { id: existing.id, content: existing.content },
@@ -378,6 +399,7 @@ export async function releaseUnclaimedToolApproval(chatId: string, message: UIMe
     if (!tool.approval || typeof tool.approval.approved !== "boolean") return;
     tool.state = "approval-requested";
   }
+  persisted.completion = { ...persisted.completion, delivery: "waiting_approval", reason: "awaiting-approval" };
   await db.message.updateMany({
     where: { id: existing.id, content: existing.content },
     data: { content: encodePersistedAssistantToolMessage(persisted) },
@@ -412,6 +434,7 @@ export async function retireLaunches(tx: Prisma.TransactionClient, chatId: strin
 }
 
 export async function saveRegeneratedResponse(params: {
+  completedRun?: CompletedRun;
   snapshot: Awaited<ReturnType<typeof getRegenerationSnapshot>>;
   userMessageId: string;
   content: string;
@@ -451,6 +474,7 @@ export async function saveRegeneratedResponse(params: {
       clientMessageId: params.clientMessageId,
     } });
     if (prepared.assetIds.length) await replaceMessageMedia(tx, message.id, prepared);
+    if (params.completedRun) await commitAnswerRun(tx, snapshot.chatId, params.completedRun);
     await params.alongside?.(tx);
     await tx.chat.update({ where: { id: snapshot.chatId }, data: { lastMessageAt: new Date() } });
     return message;

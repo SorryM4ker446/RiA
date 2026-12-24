@@ -1,6 +1,6 @@
 import { ApiError, normalizeApiError } from "@/lib/server/api-error";
 import { compactBacklog } from "@/lib/chat/stream-backlog";
-import { completedChatFinish } from "@/lib/chat/finish-reason";
+import type { TurnExecution, TurnResult } from "@/lib/chat/finish-reason";
 import { runInTurn, type TurnContext, type SlotNotice } from "@/lib/models/call-slots";
 import { createUIMessageStream, createUIMessageStreamResponse } from "ai";
 
@@ -31,7 +31,7 @@ import { t } from "@/lib/locale";
  */
 
 export type TurnSource = "chat" | "task";
-export type TurnOutcome = "succeeded" | "failed" | "waiting_approval" | "stopped";
+export type TurnOutcome = TurnResult["outcome"];
 export type TurnEvent =
   | { type: "turn-started"; chatId: string; source: TurnSource; queued: boolean }
   | { type: "turn-queued"; chatId: string; source: TurnSource }
@@ -40,6 +40,7 @@ export type TurnEvent =
 
 type LiveTurn = {
   id: string;
+  taskRunId?: string;
   readonly chatId: string;
   source: TurnSource;
   /** The last message of the request that started it (the user's message, or the answer an approval resumes). */
@@ -55,6 +56,7 @@ type LiveTurn = {
   /** Notices waiting for the end of an event. */
   pendingNotices: SlotNotice[];
   queued: boolean;
+  settling?: boolean;
   done: boolean;
   finished: Set<() => void>;
   /** Readers waiting for the next chunk, or for the end. */
@@ -65,8 +67,7 @@ type Registry = {
   turns: Map<string, LiveTurn>;
   deleting?: Set<string>;
   listeners: Set<(event: TurnEvent) => void>;
-  stopListeners?: Set<(chatId: string) => void>;
-  incoming?: Map<string, { count: number; readers: Set<() => void> }>;
+  incoming?: Map<string, { count: number; readers: Set<() => void>; stoppedFor?: Set<string>; chatId?: string }>;
 };
 // Kept on the process, so a reloaded module in development still finds the turns already running.
 const registry: Registry = ((globalThis as { __riaLiveTurns?: Registry }).__riaLiveTurns ??= { turns: new Map(), listeners: new Set() });
@@ -86,17 +87,6 @@ export function onTurnEvent(listener: (event: TurnEvent) => void): () => void {
   return () => { registry.listeners.delete(listener); };
 }
 
-/**
- * Hears each stop the user asks for, as it is asked: before the turn ends, and
- * also for one stopped while it is still starting, which never reports an end.
- * Work the turn started outside itself (background sub-agents) stops with it.
- */
-export function onTurnStopRequested(listener: (chatId: string) => void): () => void {
-  const listeners = registry.stopListeners ??= new Set();
-  listeners.add(listener);
-  return () => { listeners.delete(listener); };
-}
-
 /** Includes the interval before a plain answer has acquired a model slot. */
 export function liveUsageId(chatId: string) {
   const turn = registry.turns.get(chatId);
@@ -107,6 +97,10 @@ export function liveUsageId(chatId: string) {
 export function isTurnLive(chatId: string): boolean {
   const turn = registry.turns.get(chatId);
   return Boolean(turn && !turn.done);
+}
+
+export function isTaskTurnSettling(taskRunId: string): boolean {
+  return [...registry.turns.values()].some(turn => turn.taskRunId === taskRunId && turn.settling);
 }
 
 /** Reserve every target together before the first database await. A turn
@@ -155,9 +149,9 @@ export function waitForUnstartedTurnRelease(chatId: string, signal?: AbortSignal
 
 /** Cover parsing before holdTurn registers the request. The header is a
  * rendezvous hint only. The validated body still determines the write. */
-function trackIncoming(key: string) {
+function trackIncoming(key: string, chatId?: string) {
   const incoming: NonNullable<Registry["incoming"]> = registry.incoming ??= new Map();
-  const entry = incoming.get(key) ?? { count: 0, readers: new Set<() => void>() };
+  const entry = incoming.get(key) ?? { count: 0, readers: new Set<() => void>(), chatId };
   entry.count++;
   incoming.set(key, entry);
   return () => {
@@ -172,9 +166,9 @@ export function trackIncomingSubmission(key: string | null) {
   return trackIncoming(key);
 }
 
-export function trackIncomingTurn(id: string | null) {
+export function trackIncomingTurn(id: string | null, chatId?: string | null) {
   if (!id || !/^[a-f0-9-]{36}$/.test(id)) return;
-  return trackIncoming(`turn/${id}`);
+  return trackIncoming(`turn/${id}`, chatId ?? undefined);
 }
 
 /** The reader may disconnect before history replacement commits. Wait only
@@ -224,48 +218,6 @@ function waitForSignal(listeners: Set<() => void>, signal?: AbortSignal) {
     listeners.add(end);
     if (signal?.aborted) abort(); else signal?.addEventListener("abort", abort, { once: true });
   });
-}
-
-/** Reads what a turn's stream says about how it went, one server-sent event at a time. */
-export function createTurnOutcomeReader() {
-  const decoder = new TextDecoder();
-  let pending = "", errorCode: string | null = null, finishReason: unknown, asked = false, aborted = false;
-  const read = (event: string) => {
-    for (const line of event.split("\n")) {
-      if (!line.startsWith("data:")) continue;
-      let chunk: { type?: unknown; errorText?: unknown; finishReason?: unknown };
-      try { chunk = JSON.parse(line.slice(5)); } catch { continue; }
-      if (chunk.type === "error") errorCode ??= errorCodeOf(chunk.errorText);
-      else if (chunk.type === "tool-approval-request") asked = true;
-      else if (chunk.type === "abort") aborted = true;
-      else if (chunk.type === "finish") finishReason = chunk.finishReason;
-    }
-  };
-  return {
-    push(bytes: Uint8Array) {
-      pending += decoder.decode(bytes, { stream: true });
-      const events = pending.split("\n\n");
-      pending = events.pop() ?? "";
-      events.forEach(read);
-    },
-    finish(stopped: boolean): { outcome: TurnOutcome; errorCode?: string } {
-      read(pending + decoder.decode());
-      pending = "";
-      if (aborted || stopped) return { outcome: "stopped" };
-      if (errorCode) return { outcome: "failed", errorCode };
-      // A tool can request approval before a provider runs out of output.
-      if (asked) return { outcome: "waiting_approval" };
-      if (!completedChatFinish(finishReason)) return { outcome: "failed", errorCode: "UPSTREAM_FAILED" };
-      return { outcome: "succeeded" };
-    },
-  };
-}
-
-function errorCodeOf(errorText: unknown): string {
-  try {
-    const code = (JSON.parse(String(errorText)) as { error?: { code?: unknown } }).error?.code;
-    return typeof code === "string" ? code : "INTERNAL_ERROR";
-  } catch { return "INTERNAL_ERROR"; }
 }
 
 /** A reader of the turn from its first chunk, following it to its end. Leaving early leaves the turn running. */
@@ -337,31 +289,49 @@ function notify(turn: LiveTurn, notice: SlotNotice) {
  * made (see call-slots); while one waits, the turn's stream says it is queued
  * and the conversation reads as queued, and the answer goes on once it runs.
  */
-export async function holdTurn(chatId: string, start: (signal: AbortSignal) => Promise<Response>, options: {
+type StartTurn = (signal: AbortSignal) => Promise<Response | TurnExecution>;
+type HoldOptions = {
+  waitForResult?: boolean;
   source: TurnSource;
   outer?: AbortSignal;
+  taskRunId?: string;
   /** Runs when the turn has ended and before anyone is told, so what they read then includes it. */
   settle?: (chatId: string, outcome: TurnOutcome) => Promise<void>;
   /** The last message of the request starting it, by which a stop can name this turn. */
   requestMessageId?: string | null;
   turnId?: string;
-}): Promise<Response> {
+};
+
+/** A stop during parsing or preflight has no published turn to follow. */
+function cancelledBeforeStart(chatId: string, options: HoldOptions): Response | TurnResult {
+  if (options.waitForResult) return { outcome: "stopped" };
+  return createUIMessageStreamResponse({
+    stream: createUIMessageStream({ execute: ({ writer }) => writer.write({ type: "abort" }) }),
+    headers: { "x-chat-id": chatId, "Cache-Control": "no-store" },
+  });
+}
+
+export function holdTurn(chatId: string, start: StartTurn, options: HoldOptions & { waitForResult: true }): Promise<TurnResult>;
+export function holdTurn(chatId: string, start: StartTurn, options: HoldOptions & { waitForResult?: false }): Promise<Response>;
+export async function holdTurn(chatId: string, start: StartTurn, options: HoldOptions): Promise<Response | TurnResult> {
+  if (options.outer?.aborted || (options.turnId && registry.incoming?.get(`turn/${options.turnId}`)?.stoppedFor?.has(chatId))) {
+    return cancelledBeforeStart(chatId, options);
+  }
   if (registry.deleting?.has(chatId)) throw new ApiError({ code: "CONFLICT", message: t("server.conversation.changed") });
   if (isTurnLive(chatId)) throw new ApiError({ code: "CONFLICT", message: t("server.conversation.stillAnswering") });
   const controller = new AbortController();
-  const turn: LiveTurn = { id: options.turnId ?? crypto.randomUUID(), chatId, source: options.source, requestMessageId: options.requestMessageId ?? null, controller, headers: null, chunks: [], atBoundary: true, pendingNotices: [], queued: false, done: false, waiting: new Set(), finished: new Set() };
+  const turn: LiveTurn = { id: options.turnId ?? crypto.randomUUID(), chatId, source: options.source, taskRunId: options.taskRunId, requestMessageId: options.requestMessageId ?? null, controller, headers: null, chunks: [], atBoundary: true, pendingNotices: [], queued: false, done: false, waiting: new Set(), finished: new Set() };
   registry.turns.set(chatId, turn);
-  const stopWithOuter = () => controller.abort(options.outer?.reason);
-  if (options.outer?.aborted) stopWithOuter();
+  const stopWithOuter = () => { if (!turn.settling) controller.abort(options.outer?.reason); };
   options.outer?.addEventListener("abort", stopWithOuter, { once: true });
   // Its calls tell it when they wait for a place, and when none waits any more.
-  const context: TurnContext = { ended: false, notify: notice => {
+  const context: TurnContext = { ended: false, beginSettlement: () => { turn.settling = true; }, taskRunId: options.taskRunId, notify: notice => {
     if (notice.state === "queued" && !turn.queued) { turn.queued = true; emit({ type: "turn-queued", chatId: turn.chatId, source: options.source }); }
     if (notice.state === "running" && turn.queued) { turn.queued = false; emit({ type: "turn-running", chatId: turn.chatId, source: options.source }); }
     notify(turn, notice);
   } };
 
-  const outcome = createTurnOutcomeReader();
+  let result: Promise<TurnResult> | undefined;
   const release = () => {
     options.outer?.removeEventListener("abort", stopWithOuter);
     context.ended = true;
@@ -372,37 +342,37 @@ export async function holdTurn(chatId: string, start: (signal: AbortSignal) => P
     turn.submissionReaders?.forEach(end => end());
     for (const end of turn.finished) end();
   };
-  /** Ends the turn: records how it went and tells everyone. */
-  const finish = async (result: { outcome: TurnOutcome; errorCode?: string }) => {
-    release();
-    await options.settle?.(turn.chatId, result.outcome).catch(() => console.error("chat.turn.settle_failed"));
-    emit({ type: "turn-finished", chatId: turn.chatId, source: options.source, ...result });
-  };
-  /** Reads the answer's response to its end, keeping all it says. */
-  const pump = async (response: Response) => {
-    const body = response.body;
+  // This is the only consumer of the wire format. It retains progress for
+  // subscribers. Only the executor can say whether the answer was saved.
+  const pump = async (response: Response): Promise<TurnResult> => {
+    const reader = response.body?.getReader();
     try {
-      if (!body) return;
-      const reader = body.getReader();
-      try {
-        for (;;) {
-          const { done, value } = await reader.read();
-          if (done) break;
-          append(turn, value);
-          outcome.push(value);
-        }
-      } finally { reader.releaseLock(); }
+      while (reader) {
+        const { done, value } = await reader.read();
+        if (done) break;
+        append(turn, value);
+      }
     } catch {
-      // The stream ended badly; what it said up to here is all there is. Its own
-      // error handling has already recorded the turn's failure.
-    } finally {
-      await finish(body ? outcome.finish(controller.signal.aborted) : { outcome: "failed", errorCode: "INTERNAL_ERROR" });
-    }
+      console.error("chat.turn.stream_failed");
+    } finally { reader?.releaseLock(); }
+    const settled: TurnResult = result ? await result.catch(error => ({
+      outcome: "failed" as const, errorCode: normalizeApiError(error).code,
+    })) : controller.signal.aborted ? { outcome: "stopped" } : { outcome: "failed", errorCode: "INTERNAL_ERROR" };
+    // Unread state is advisory. A failed notification cannot undo an answer.
+    await options.settle?.(turn.chatId, settled.outcome).catch(() => console.error("chat.turn.settle_failed"));
+    release();
+    emit({ type: "turn-finished", chatId: turn.chatId, source: options.source, outcome: settled.outcome,
+      ...(settled.errorCode ? { errorCode: settled.errorCode } : {}) });
+    return settled;
   };
 
   let response: Response;
   try {
-    response = await runInTurn(context, () => start(controller.signal));
+    const execution = await runInTurn(context, () => start(controller.signal));
+    if ("response" in execution) {
+      response = execution.response;
+      result = execution.result;
+    } else response = execution;
     // The reservation is authoritative, including on a first send. A late
     // header must never replace another turn or bypass a pending deletion.
     const responseId = response.headers.get("x-chat-id");
@@ -414,15 +384,18 @@ export async function holdTurn(chatId: string, start: (signal: AbortSignal) => P
   } catch (error) {
     // It could not start: it leaves without a trace, and the caller hears why.
     release();
+    if (controller.signal.aborted && error === controller.signal.reason) return cancelledBeforeStart(chatId, options);
     throw error;
   }
   if (replayedSubmissions.has(response)) {
     release();
+    if (options.waitForResult) return { outcome: "failed", errorCode: "CONFLICT" };
     return response;
   }
   turn.headers = new Headers(response.headers);
   emit({ type: "turn-started", chatId: turn.chatId, source: options.source, queued: turn.queued });
-  runInTurn(context, () => { void pump(response); });
+  const finished = runInTurn(context, () => pump(response));
+  if (options.waitForResult) return finished;
   return new Response(follow(turn), { status: response.status, headers: turn.headers });
 }
 
@@ -444,16 +417,18 @@ export type TurnBinding = { turnId?: string | null; runId?: string | null; messa
  */
 export function stopTurn(chatId: string, binding?: TurnBinding): boolean {
   const turn = registry.turns.get(chatId);
-  if (!turn || turn.done) return false;
-  if (binding?.turnId && turn.id !== binding.turnId) return false;
+  if (binding?.turnId && turn?.id !== binding.turnId) {
+    const incoming = registry.incoming?.get(`turn/${binding.turnId}`);
+    if (!incoming || (incoming.chatId && incoming.chatId !== chatId)) return false;
+    (incoming.stoppedFor ??= new Set()).add(chatId);
+    return true;
+  }
+  if (!turn || turn.done || turn.settling) return false;
   if (binding && !binding.turnId && (binding.runId || binding.messageId)) {
     const named = (!!binding.messageId && turn.requestMessageId === binding.messageId)
       || (!!binding.runId && turn.headers?.get("x-chat-run-id") === binding.runId);
     if (!named) return false;
   }
   turn.controller.abort(new DOMException("Stopped", "AbortError"));
-  for (const listener of registry.stopListeners ?? []) {
-    try { listener(chatId); } catch { /* One listener failing does not keep the others from hearing it. */ }
-  }
   return true;
 }

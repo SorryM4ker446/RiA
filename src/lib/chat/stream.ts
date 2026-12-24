@@ -1,3 +1,4 @@
+import { currentTurn } from "@/lib/models/call-slots";
 import { withModelCallSource, type CallSource } from "@/lib/models/call-context";
 import { getChatModel } from "@/lib/ai/client";
 import { getModelProvider } from "@/lib/models/providers";
@@ -12,7 +13,7 @@ import { createUIMessageStream, createUIMessageStreamResponse, generateId, smoot
 import { prepareToolDefinitions } from "./tool-definitions";
 import { convertToLanguageModelPrompt, standardizePrompt } from "ai/internal";
 import { isContextOverflow } from "@/lib/models/context-overflow";
-import { claimChatApproval, persistChatResponse, type ChatPersistence } from "@/lib/chat/persistence";
+import { getToolItemsFromResponseMessage, claimChatApproval, persistChatResponse, type ChatPersistence } from "@/lib/chat/persistence";
 import { backgroundLaunchIds } from "./store";
 import type { ChatRequest } from "@/lib/chat/request";
 import { retainDataOperation } from "@/lib/server/data-operations";
@@ -55,7 +56,7 @@ import { pendingSubagentReports } from "@/lib/agents/subagents";
 import { stepToolOffer } from "@/tools/deferred";
 import { createTurnFailureReader } from "./tool-failure";
 import { projectReasoning } from "@/lib/models/reasoning-replay";
-import { completedChatFinish } from "./finish-reason";
+import { classifyAnswer, type TurnResult, type TurnExecution } from "./finish-reason";
 /** OpenRouter passes along reasoning it cannot show as encrypted details. */
 function hasEncryptedReasoning(metadata: unknown) {
   const details = (metadata as { openrouter?: { reasoning_details?: unknown } } | undefined)?.openrouter?.reasoning_details;
@@ -63,7 +64,7 @@ function hasEncryptedReasoning(metadata: unknown) {
 }
 
 /** Whether the answer ends asking the user to decide something first (an approval or a question). */
-const awaitsDecision = (message: UIMessage) => message.parts.some(part => "state" in part && part.state === "approval-requested");
+const awaitsDecision = (message: UIMessage) => message.parts.some(part => part.type.startsWith("tool-") && "state" in part && part.state === "approval-requested");
 
 /** The SDK streams the parsed call before needsApproval binds its references and adds the verdict. */
 function showReviewedCalls() {
@@ -91,7 +92,7 @@ function showReviewedCalls() {
   });
 }
 
-type ChatAnswer = { unattendedReport?: boolean; usageId?: string; projectGrantId?: string; input: ChatRequest; conversation: ChatPersistence; systemPrompt: string; modelMessages: ModelMessage[]; toolsEnabled: boolean; signal: AbortSignal; unavailableTools?: string[]; runId?: string | null; usesMemory?: boolean; compactionAllowance?: CompactionAllowance; chosenTool?: string | null;
+type ChatAnswer = { unverifiedReports?: boolean; unattendedReport?: boolean; usageId?: string; projectGrantId?: string; input: ChatRequest; conversation: ChatPersistence; systemPrompt: string; modelMessages: ModelMessage[]; toolsEnabled: boolean; signal: AbortSignal; unavailableTools?: string[]; runId?: string | null; usesMemory?: boolean; compactionAllowance?: CompactionAllowance; chosenTool?: string | null;
   /** The part of the system prompt listing skills, which the usage view counts separately. */
   skillsPrompt?: string;
   projectInstructions: ProjectInstructions;
@@ -112,16 +113,40 @@ const streamError = (error: unknown) => JSON.stringify(apiErrorPayload(normalize
  * tells the reader context is being organized, then the answer opens once it is
  * ready, so anything that refuses the answer from then on reads as a stream error.
  */
-export async function streamChatResponse(params: Omit<ChatAnswer, "modelMessages"> & ({ modelMessages: ModelMessage[]; settleContext?: undefined } | { modelMessages?: undefined; settleContext: () => Promise<Pick<ChatAnswer, "modelMessages" | "partialHistory">> })) {
-  const respond = (execute: (writer: UIMessageStreamWriter) => Promise<void>) => createUIMessageStreamResponse({
-    stream: createUIMessageStream({ execute: ({ writer }) => execute(writer), onError: streamError }),
-    headers: {
-      "x-chat-id": params.conversation.chat.id,
-      "x-model-id": params.input.modelRef.modelId,
-      ...(params.runId ? { "x-chat-run-id": params.runId } : params.usageId ? { "x-chat-usage-id": params.usageId } : {}),
-      "Cache-Control": "no-store",
-    },
-  });
+export async function streamChatResponse(params: Omit<ChatAnswer, "modelMessages"> & ({ modelMessages: ModelMessage[]; settleContext?: undefined } | { modelMessages?: undefined; settleContext: () => Promise<Pick<ChatAnswer, "modelMessages" | "partialHistory">> })): Promise<TurnExecution> {
+  let settled: TurnResult | undefined;
+  const onSettled = (result: TurnResult) => { settled = result; };
+  const respond = (execute: (writer: UIMessageStreamWriter) => Promise<void>) => {
+    let resolve!: (result: TurnResult) => void;
+    const result = new Promise<TurnResult>(done => { resolve = done; });
+    const stream = createUIMessageStream({
+      async execute({ writer }) {
+        try {
+          await execute(writer);
+          if (!settled) throw new Error("Missing turn result");
+          resolve(settled);
+        } catch (error) {
+          const stopped = params.signal.aborted && !settled;
+          const failure: TurnResult = stopped ? { outcome: "stopped" } : { outcome: "failed", errorCode: normalizeApiError(error).code };
+          if (!settled && params.runId) {
+            await finishRun(params.runId, stopped ? "cancelled" : "failed", stopped ? "stopped-by-user" : failure.errorCode === "CONTEXT_LIMIT" ? "context-limit" : "stream-error")
+              .catch(() => console.error("chat.run.close_failed"));
+          }
+          resolve(settled ?? failure);
+          throw error;
+        }
+      },
+      onError: streamError,
+    });
+    return { result, response: createUIMessageStreamResponse({ stream,
+      headers: {
+        "x-chat-id": params.conversation.chat.id,
+        "x-model-id": params.input.modelRef.modelId,
+        ...(params.runId ? { "x-chat-run-id": params.runId } : params.usageId ? { "x-chat-usage-id": params.usageId } : {}),
+        "Cache-Control": "no-store",
+      },
+    }) };
+  };
   const relay = async (stream: ReadableStream<UIMessageChunk>, writer: UIMessageStreamWriter) => {
     // The SDK continues consuming after the HTTP reader disconnects. Hold
     // the restore gate until that consumer and message persistence finish.
@@ -133,7 +158,21 @@ export async function streamChatResponse(params: Omit<ChatAnswer, "modelMessages
       if (latestUserMessage?.id && !isApprovalResume && body.trigger !== "regenerate-message") {
         writer.write({ type: "data-submission-saved", data: latestUserMessage.id, transient: true });
       }
-      for (;;) { const item = await reader.read(); if (item.done) break; writer.write(item.value); }
+      // The SDK emits finish before calling onFinish. Hold just that chunk
+      // until the message and run have been saved.
+      let finish: Extract<UIMessageChunk, { type: "finish" }> | undefined;
+      for (;;) {
+        const item = await reader.read();
+        if (item.done) break;
+        if (item.value.type === "finish") finish = item.value;
+        else writer.write(item.value);
+      }
+      if (settled?.completion?.reason === "empty-report") {
+        writer.write({ type: "error", errorText: streamError(new ApiError({ code: "UPSTREAM_FAILED", message: t("chat.delivery.empty") })) });
+      } else if (finish && settled) {
+        const metadata = { ...finish.messageMetadata as object, completion: settled.completion };
+        writer.write({ ...finish, messageMetadata: metadata });
+      }
     }
     finally { reader.releaseLock(); release(); }
   };
@@ -142,7 +181,7 @@ export async function streamChatResponse(params: Omit<ChatAnswer, "modelMessages
     // so the reader is told why the answer is taking a while.
     let announce!: () => void;
     const folding = new Promise<"folding">(resolve => { announce = () => resolve("folding"); });
-    const opening = openChatAnswer({ ...params, modelMessages: params.modelMessages, onModelFold: () => announce() });
+    const opening = openChatAnswer({ ...params, onSettled, modelMessages: params.modelMessages, onModelFold: () => announce() });
     const first = await Promise.race([opening, folding]);
     if (first !== "folding") return respond(writer => relay(first, writer));
     return respond(async writer => {
@@ -160,12 +199,9 @@ export async function streamChatResponse(params: Omit<ChatAnswer, "modelMessages
     const release = retainDataOperation();
     try {
       writer.write({ type: "data-context-status", data: { organizing: true }, transient: true });
-      const settled = await settleContext().catch(async (error: unknown) => {
-        if (params.runId) await finishRun(params.runId, "cancelled", "stopped-by-user").catch(() => null);
-        throw error;
-      });
+      const context = await settleContext();
       writer.write({ type: "data-context-status", data: { organizing: false }, transient: true });
-      await relay(await openChatAnswer({ ...params, ...settled }), writer);
+      await relay(await openChatAnswer({ ...params, ...context, onSettled }), writer);
     } finally { release(); }
   });
 }
@@ -197,16 +233,19 @@ function endsWhenStopped(signal: AbortSignal) {
   };
 }
 
-async function openChatAnswer(params: ChatAnswer) {
+async function openChatAnswer(params: ChatAnswer & { onSettled: (result: TurnResult) => void }) {
   const { input, conversation, systemPrompt, toolsEnabled, signal } = params;
+  const turn = currentTurn();
   const { modelRef, body } = input;
   const messages = params.historyMessages ?? input.messages;
   const { chat } = conversation;
   if (toolsEnabled && input.model?.supportsTools !== true) {
     throw new ApiError({ code: "VALIDATION_ERROR", message: `${t("lib.models.chatPrefix")} ${modelRef.modelId} ${t("lib.models.chatNoTools")}` });
   }
-  let generationFailed = false;
-  let contextLimitFailed = false;
+  let errorCode: string | undefined;
+  let finalText = "";
+  let unverified = !!params.unverifiedReports;
+  const offeredTools = new Set<string>();
   let skippedTool: string | undefined;
   // An approval resume continues the same turn, so its reasoning time adds up.
   const earlierThinking = input.isApprovalResume ? thinkingRecordSchema.safeParse((messages.at(-1)?.metadata as { thinking?: unknown } | undefined)?.thinking) : null;
@@ -214,18 +253,10 @@ async function openChatAnswer(params: ChatAnswer) {
   const runId = params.runId ?? null;
   let runIds = [...new Set([...(conversation.previousRunIds ?? []), ...(runId ? [runId] : [])])];
   const stepCeiling = await runStepCeiling(runId);
-  /**
-   * A bookkeeping failure must not be the reason an answer fails.
-   *
-   * Closing follows message persistence, so a terminal run status never races
-   * ahead of its saved details. The UI stream finish also fires on cancellation
-   * when the generator's finish callback is skipped.
-   */
-  let runClosed = false;
-  const closeRun = async (status: "succeeded" | "failed" | "cancelled", reason?: string) => {
-    if (!runId || runClosed) return;
-    runClosed = true;
-    await finishRun(runId, status, reason).catch(() => null);
+  const closeRun = async (status: "failed" | "cancelled", reason?: string) => {
+    if (!runId) return;
+    const saved = await finishRun(runId, status, reason);
+    if (saved?.status !== status) throw new ApiError({ code: "CONFLICT", message: t("lib.chat.saveFailed") });
   };
 
   const preferences = await getModelPreferences();
@@ -250,7 +281,8 @@ async function openChatAnswer(params: ChatAnswer) {
   let imageInput = input.model?.supportsImageInput === true;
   const localFileImages = createLocalFileImages(() => imageInput);
   const budget = contextBudget(input.model, preferences.contextLimits[modelRefKey(modelRef)]);
-  const tools = toolsEnabled ? await createChatToolSet({ budget, modelRef, chatId: chat.id, runId, toolIds: input.assistant?.tools, usesMemory: params.usesMemory !== false, documentCollections: conversationCollections(input.conversationPolicy ?? chat), unattended, scheduled, compactionAllowance: params.compactionAllowance,
+  const tools = toolsEnabled ? await createChatToolSet({ onStepRecordFailure: () => { unverified = true; },
+    budget, modelRef, chatId: chat.id, runId, toolIds: input.assistant?.tools, usesMemory: params.usesMemory !== false, documentCollections: conversationCollections(input.conversationPolicy ?? chat), unattended, scheduled, compactionAllowance: params.compactionAllowance,
     reviewHistory: { revision: params.foldHistory?.revision ?? chat.historyRevision, requestId: input.latestUserMessage?.id,
       regenerating: !!conversation.regenerationSnapshot, summary: conversation.regenerationSnapshot ? null : stored?.summary,
       covered: !!stored?.coveredIds.length },
@@ -434,8 +466,6 @@ async function openChatAnswer(params: ChatAnswer) {
             (details as { projectLimit?: string })?.projectLimit ? { canChatOnly: true } : {}) };
       }
     }
-    await closeRun(signal.aborted ? "cancelled" : "failed",
-      error instanceof ApiError && error.code === "CONTEXT_LIMIT" ? "context-limit" : "preflight-error");
     throw error;
   }
   /**
@@ -474,7 +504,8 @@ async function openChatAnswer(params: ChatAnswer) {
           const result = part.output.value as { id?: string; background?: boolean; status?: string } | null;
           if (result?.id && result.background && result.status !== "running") heldReports.push(result.id);
         }
-        const reports = await pendingSubagentReports(chat.id, [...heldReports, ...replacedLaunches]).catch(() => ({ ids: [] as string[], text: "", titles: [] }));
+        const reports = await pendingSubagentReports(chat.id, [...heldReports, ...replacedLaunches]).catch(() => ({ ids: [] as string[], text: "", titles: [], unverified: true }));
+        unverified ||= reports.unverified;
         if (reports.text) { subagentReports.push(reports.text); heldReports.push(...reports.ids); }
       }
       // A reminder about the checklist rides on this step only, after everything else, so the prompt before it stays as it was.
@@ -482,6 +513,7 @@ async function openChatAnswer(params: ChatAnswer) {
       const notes = [...subagentReports, ...(reminder ? [reminder] : [])].map(text => ({ role: "user" as const, content: [{ type: "text" as const, text }] }));
       stepContext.setStepNotes([...notes, ...advice.messages]);
       const prepared = await stepContext.prepare(projected, { selectTools: selectTools(stepMessages, stepNumber, advice.stop) });
+      for (const name of Object.keys(sentTools() ?? {})) offeredTools.add(name);
       thinkingClock.stepStarted();
       if (advice.stop && tools) {
         // The provider can ignore toolChoice. Remove executable entries from
@@ -491,7 +523,8 @@ async function openChatAnswer(params: ChatAnswer) {
       }
       return { ...prepared, system: activeSystem + projectPrompt, ...(advice.stop ? { toolChoice: "none" as const } : {}), ...(activeTools ? { activeTools } : {}) };
     },
-    onStepFinish: ({ usage, toolCalls, stepNumber, reasoning, providerMetadata }) => {
+    onStepFinish: ({ text, usage, toolCalls, stepNumber, reasoning, providerMetadata }) => {
+      finalText = text;
       stepContext.observeUsage(usage.inputTokens);
       thinkingClock.stepFinished({ reasoning, hiddenReasoning: (usage.outputTokenDetails?.reasoningTokens ?? 0) > 0 || hasEncryptedReasoning(providerMetadata) });
       if (stepNumber === 0 && params.chosenTool && !toolCalls.some(call => call.toolName === params.chosenTool)) skippedTool = params.chosenTool;
@@ -518,7 +551,7 @@ async function openChatAnswer(params: ChatAnswer) {
     // An explicit stop condition also replaces the SDK's default one-step cap.
     // Historical bounded runs keep their recorded ceiling; new runs have none.
     stopWhen: [...(stepCeiling !== null ? [stepCountIs(stepCeiling)] : []), async () => finalAnswerOnly || !(await runStillAllowsStep(runId))],
-    onError: ({ error }) => { generationFailed = true; contextLimitFailed = error instanceof ApiError && error.code === "CONTEXT_LIMIT"; },
+    onError: ({ error }) => { errorCode ??= readFailure(error).code; },
     onFinish: ({ model }) => {
       console.info("chat.finish", {
         chatId: chat.id,
@@ -543,36 +576,30 @@ async function openChatAnswer(params: ChatAnswer) {
     messageMetadata: ({ part }) => part.type === "start" ? { ...answeredAt(), ...usageLink, runId: params.runId ?? undefined, runIds, modelLabel: `${input.modelRef.providerId}/${input.modelRef.modelId}` }
       : part.type === "finish" ? { ...answeredAt(), ...usageLink, runId: params.runId ?? undefined, runIds, modelLabel: `${input.modelRef.providerId}/${input.modelRef.modelId}`, contextBudget: contextReport(), ...(skippedTool ? { skippedTool } : {}), ...(thinkingClock.report() ? { thinking: thinkingClock.report() } : {}) } : undefined,
     onFinish: async ({ responseMessage, isAborted, finishReason }) => {
-      // Use the same finish chunk the reader receives to classify the saved reply.
+      turn?.beginSettlement?.();
       const aborted = isAborted || signal.aborted;
-      const failed = generationFailed || !completedChatFinish(finishReason);
-      const waiting = awaitsDecision(responseMessage);
-      let persistenceFailed = false;
+      const result = classifyAnswer({ stopped: aborted, errorCode, waiting: awaitsDecision(responseMessage), finishReason,
+        text: finalText, received: heldReports, operations: getToolItemsFromResponseMessage(responseMessage), unverified: unverified || !!skippedTool });
+      if (result.completion && offeredTools.size) result.completion.offeredTools = [...offeredTools];
+      const success = result.outcome === "succeeded";
+      const failed = result.outcome === "failed";
       try {
         await persistChatResponse({
           input, conversation, responseMessage, isAborted: aborted, generationFailed: failed, skippedTool, thinking: thinkingClock.report(),
-          answeredBy: !waiting && finishReason === "stop" ? activeRef : undefined,
-          unavailableTools: params.unavailableTools, scheduled,
-          runId: params.runId, ...usageLink,
-          contextReport: contextReport(),
-          heldReports: !failed && !aborted && !waiting ? heldReports : [],
+          answeredBy: success ? activeRef : undefined, completion: result.completion,
+          unavailableTools: params.unavailableTools, scheduled, runId: params.runId, ...usageLink,
+          contextReport: contextReport(), heldReports: success ? heldReports : [],
         });
+        if (aborted || failed) await closeRun(aborted ? "cancelled" : "failed", result.completion?.reason);
       } catch (error) {
-        persistenceFailed = true;
+        params.onSettled({ outcome: "failed", errorCode: normalizeApiError(error).code });
+        await closeRun("failed", "persistence-error").catch(() => console.error("chat.run.close_failed"));
         throw error;
-      } finally {
-        // A planning cache: failing to update it must not affect the turn.
-        await recordContextCalibration(activeRef, stepContext.observedRatio()).catch(() => console.error("chat.calibration.record.failed"));
-        if (isAborted || signal.aborted) await closeRun("cancelled", "stopped-by-user");
-        else if (persistenceFailed) await closeRun("failed", "persistence-error");
-        else if (contextLimitFailed) await closeRun("failed", "context-limit");
-        else if (failed) await closeRun("failed", finishReason === "length" ? "output-limit"
-          : finishReason === "content-filter" ? "content-filter" : "provider-error");
-        else await closeRun("succeeded");
       }
+      params.onSettled(result);
+      await recordContextCalibration(activeRef, stepContext.observedRatio()).catch(() => console.error("chat.calibration.record.failed"));
       await foldWrites;
-      // Runs after the answer is saved, and nothing here waits for it.
-      if (!failed && !waiting && !isAborted && !signal.aborted && !persistenceFailed && (body.mode ?? "chat") === "chat") {
+      if (success && (body.mode ?? "chat") === "chat") {
         void compactAfterTurn({ chatId: chat.id, modelRef, answerId: responseMessage.id });
       }
     },

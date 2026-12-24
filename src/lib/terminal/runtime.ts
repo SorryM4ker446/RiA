@@ -6,6 +6,7 @@ import path from "node:path";
 import { StringDecoder } from "node:string_decoder";
 import { stripVTControlCharacters } from "node:util";
 import { db } from "@/db";
+import { canExecuteForRun } from "@/lib/agents/live-subagents";
 import { resolveGrant, resolveProjectDirectory } from "@/lib/local-files/safe-path";
 import { readScopedProjectInstructions } from "@/lib/local-files/project-instructions";
 import { requireConversationWorkspace } from "@/lib/local-files/workspace";
@@ -311,7 +312,7 @@ export function terminalEnvironment(environment: NodeJS.ProcessEnv = process.env
  * scheduled task): a command that names no time of its own is stopped after
  * TERMINAL_UNATTENDED_TIMEOUT_SECONDS there, since no one can stop it by hand.
  */
-export async function runTerminalCommand(raw: TerminalInput, signal?: AbortSignal, runId?: string | null, options: { unattended?: boolean; chatId?: string | null; verifyWorkspaceTarget?: () => Promise<void> } = {}): Promise<TerminalSessionView> {
+export async function runTerminalCommand(raw: TerminalInput, signal?: AbortSignal, runId?: string | null, options: { unattended?: boolean; chatId?: string | null; subagentId?: string; verifyWorkspaceTarget?: () => Promise<void> } = {}): Promise<TerminalSessionView> {
   const input = terminalInputSchema.parse(raw);
   const binding = input.binding;
   if (!binding || binding.grantId !== input.grantId) throw refuse(t("server.terminal.notConfirmed"));
@@ -371,7 +372,7 @@ export async function runTerminalCommand(raw: TerminalInput, signal?: AbortSigna
     const { grant } = await resolveCommandDirectory(input, signal);
     if (grant.realPath !== binding.cwd) view.workspaceRoot = grant.realPath;
     const run = runId ? await db.agentRun.findUnique({ where: { id: runId } }) : null;
-    if (runId && (!run || !["running", "waiting_approval"].includes(run.status))) stopping = "stopped";
+    if (runId && (!run || !canExecuteForRun(run, options.subagentId))) stopping = "stopped";
     if (signal?.aborted || stopping) return await finishBeforeLaunch();
     const beforeFiles = await captureFileSnapshot(grant.realPath);
     if (signal?.aborted || stopping) return await finishBeforeLaunch();

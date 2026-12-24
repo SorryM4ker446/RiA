@@ -1,8 +1,9 @@
+import { deliveryEvidence, reportFailure } from "@/lib/chat/finish-reason";
 import { generateText, type ModelMessage, type ToolSet } from "ai";
 import { convertToLanguageModelPrompt, standardizePrompt } from "ai/internal";
 import { prepareToolDefinitions } from "@/lib/chat/tool-definitions";
 import { getChatModel } from "@/lib/ai/client";
-import { reserveRunStep, updateStep } from "@/lib/agent/runs";
+import { checkRunAllowance, finishToolStep, reserveRunStep } from "@/lib/agent/runs";
 import { createStepContext } from "@/lib/chat/step-context";
 import { repetitionAdvice } from "@/lib/chat/repeated-tools";
 import { summarizeWithInternalAgent, type CompactionAllowance } from "@/lib/chat/task-summary";
@@ -62,7 +63,7 @@ function instructions(now: Date, continuation: boolean) {
 /** Runs one task sub-agent to its report. Throws only when the turn is stopped. */
 export async function runTaskAgent(params: {
   task: string; chatId?: string | null; runId?: string | null; modelRef: ModelRef; toolIds?: string[]; documentCollections?: string[];
-  signal?: AbortSignal; parentToolCallId: string; userText: readonly string[];
+  signal?: AbortSignal; subagentId?: string; parentToolCallId: string; userText: readonly string[];
   reviewHistory?: ReviewHistory;
   /** The turn runs with nobody watching (a scheduled task); a turn someone can stop is not. */
   unattended?: boolean;
@@ -83,10 +84,12 @@ export async function runTaskAgent(params: {
   let activeRef = params.modelRef, imageInput = model.supportsImageInput;
   const localFileImages = createLocalFileImages(() => imageInput);
   const budget = contextBudget(model, preferences.contextLimits[modelRefKey(params.modelRef)]);
-  const offered = await createChatToolSet({ budget, modelRef: params.modelRef, chatId: params.chatId, runId: params.runId, toolIds: params.toolIds, usesMemory: false,
+  let missingReceipt = false;
+  const offered = await createChatToolSet({ onStepRecordFailure: () => { missingReceipt = true; },
+    budget, modelRef: params.modelRef, chatId: params.chatId, runId: params.runId, toolIds: params.toolIds, usesMemory: false,
     documentCollections: params.documentCollections, unattended: params.unattended ?? false, scheduled, localFileImages, activeModel: () => activeRef,
     reviewHistory: params.reviewHistory, reviewUserText: params.userText,
-    subagent: { parentToolCallId: params.parentToolCallId, userText: params.userText } });
+    subagent: { id: params.subagentId, parentToolCallId: params.parentToolCallId, userText: params.userText } });
   // A call the rule would ask about is answered "not run" instead of waiting for an approval nobody can give.
   const tools: ToolSet = Object.fromEntries(Object.entries(offered).map(([id, tool]) => {
     const gate = tool.needsApproval;
@@ -99,8 +102,8 @@ export async function runTaskAgent(params: {
       if (!asks) return run(input, options);
       notRun.push({ tool: String(tool.title ?? id), input, reason: NOT_RUN_REASON });
       if (params.runId) {
-        const reserved = await reserveRunStep({ runId: params.runId, toolName: id, toolCallId: options?.toolCallId, parentToolCallId: params.parentToolCallId, input: summarizeForRecord(input) }).catch(() => null);
-        if (reserved?.step) await updateStep(reserved.step.id, { state: "skipped", output: { notRun: true }, finished: true }).catch(() => null);
+        const reserved = await reserveRunStep({ runId: params.runId, subagentId: params.subagentId, toolName: id, toolCallId: options?.toolCallId, parentToolCallId: params.parentToolCallId, input: summarizeForRecord(input) }).catch(() => null);
+        if (reserved?.step) await finishToolStep(reserved.step.id, { state: "skipped", output: { notRun: true } });
       }
       return { notRun: true, reason: NOT_RUN_REASON };
     } }];
@@ -113,7 +116,12 @@ export async function runTaskAgent(params: {
     return { status: "failed", report: "", notRun, toolCalls: 0, error: "The workspace changed before the sub-agent started." };
   }
   const workspace = Object.keys(offered).some(id => TERMINAL_FOLDER_TOOLS.has(id)) ? selected : null;
-  const checkWorkspace = async () => {
+  const checkExecution = async () => {
+    params.signal?.throwIfAborted();
+    if (params.runId) {
+      const allowance = await checkRunAllowance(params.runId, params.subagentId);
+      if (!allowance.allowed) throw new Error(`Sub-agent execution stopped: ${allowance.reason}`);
+    }
     if (selected) await requireConversationWorkspace(params.chatId, selected.id);
     else if (params.expectedGrantId === null && await conversationWorkspace(params.chatId)) throw new Error("The workspace changed while the sub-agent was running.");
   };
@@ -134,9 +142,9 @@ export async function runTaskAgent(params: {
   let toolCalls = 0, finalAnswerOnly = false;
   try {
     const agentModel: ReturnType<typeof getChatModel> = withModelCallSource("agent", () => getChatModel(params.modelRef, {
-      reasoning: preferences.thinking, scheduled, beforeSubmit: checkWorkspace,
+      reasoning: preferences.thinking, scheduled, beforeSubmit: checkExecution,
       onSwitch: async ref => {
-        await checkWorkspace();
+        await checkExecution();
         activeRef = ref;
         const next = await modelInLibrary("chat", ref);
         imageInput = next?.supportsImageInput === true;
@@ -153,7 +161,7 @@ export async function runTaskAgent(params: {
       // No step cap, as for the main turn: it ends when the work is done, or with the turn.
       stopWhen: () => finalAnswerOnly,
       prepareStep: async ({ messages: stepMessages, steps }) => {
-        await checkWorkspace();
+        await checkExecution();
         const advice = repetitionAdvice(steps);
         currentMessages = stepMessages;
         const projected = await projectStep();
@@ -176,7 +184,16 @@ export async function runTaskAgent(params: {
         toolCalls += step.toolCalls.length;
       },
     }));
-    return { status: "done", report: result.text.trim() || "The sub-agent ended without writing a report.", notRun, toolCalls };
+    params.signal?.throwIfAborted();
+    const report = result.text.trim();
+    const failure = reportFailure(result.finishReason, report);
+    if (failure) return { status: "failed", report, notRun, toolCalls, error: failure };
+    const evidence = deliveryEvidence(result.steps.flatMap(step => step.content.flatMap(part =>
+      part.type === "tool-result" || part.type === "tool-error" ? [{
+        toolName: part.toolName, input: part.input, state: part.type === "tool-result" ? "output-available" : "output-error",
+        output: part.type === "tool-result" ? part.output : undefined,
+      }] : [])), missingReceipt);
+    return { status: "done", report, notRun, toolCalls, ...(evidence.reason ? { error: evidence.reason } : {}) };
   } catch (error) {
     params.signal?.throwIfAborted();
     return { status: "failed", report: "", notRun, toolCalls, error: (error instanceof Error ? error.message : String(error)).slice(0, 500) };

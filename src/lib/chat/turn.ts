@@ -4,7 +4,7 @@ import { memoryForRequest, readMemoryDocument } from "@/lib/memory/document";
 import { prepareChatPersistence } from "@/lib/chat/persistence";
 import type { ChatRequest } from "@/lib/chat/request";
 import { streamChatResponse } from "@/lib/chat/stream";
-import { startRun } from "@/lib/agent/runs";
+import { finishRun, startRun } from "@/lib/agent/runs";
 import type { ModelRef } from "@/lib/models/preferences-schema";
 import { getModelPreferences } from "@/lib/models/preferences";
 import { contextBudget } from "@/lib/models/context-budget";
@@ -39,13 +39,10 @@ import { getLatestUserMessage } from "@/lib/ai/ui-message";
  * One turn of a conversation: the request is saved, the model answers with its
  * tools, and the answer is saved as it ends. The response streams the answer.
  *
- * Nothing here depends on who is asking. The page calls it for a message the
- * user sent; a task calls it for the prompt it was given, and reads the stream
- * to its end itself. `signal` is whatever stops the turn: the page going away,
- * or the task being stopped.
+ * The runtime consumes the result independently of the page's subscription.
  */
 /** deliverSubagents: background sub-agent reports the new message carries, given to the conversation only if it is saved. */
-export async function answerChatRequest(input: ChatRequest, signal: AbortSignal, options: { unattendedReport?: boolean; callSource?: CallSource; requestNote?: string; deliverSubagents?: string[] } = {}): Promise<Response> {
+export async function answerChatRequest(input: ChatRequest, signal: AbortSignal, options: { unverifiedReports?: boolean; unattendedReport?: boolean; callSource?: CallSource; requestNote?: string; deliverSubagents?: string[] } = {}) {
   const { body, modelRef } = input;
   // Checked against the provider the chosen model actually belongs to. Naming
   // OpenRouter here refused every DeepSeek-only install before it could say so,
@@ -93,6 +90,7 @@ export async function answerChatRequest(input: ChatRequest, signal: AbortSignal,
   const deferSubmission = !input.isApprovalResume && !latestUserMessage?.notice && !latestUserMessage?.resumeRunId &&
     body.trigger !== "regenerate-message" && (!options.callSource || options.callSource === "chat") &&
     !!(body.chatOnly || projectInstructions || latestUserMessage?.workspaceReferences?.length);
+  signal.throwIfAborted();
   const conversation = await prepareChatPersistence(input, { deferApproval: true, deferSubmission, deliverSubagents: options.deliverSubagents });
   const unavailableStatuses = body.chatOnly ? [] : await unavailableChatTools(input.assistant?.tools, canUseTools, modelRef);
   const unavailableTools = unavailableStatuses.map(tool => tool.id);
@@ -190,13 +188,14 @@ export async function answerChatRequest(input: ChatRequest, signal: AbortSignal,
 
   // A run exists only for a turn that can actually use tools. Creating one
   // for a plain answer would fill the record with empty runs that did nothing.
+  signal.throwIfAborted();
   const run = toolsEnabled
     ? await startRun({ chatId: conversation.chat.id, goal: latestUserMessage?.text ?? t("chat.run.goalFromConversation") })
     : null;
 
   const stage = { id: run?.id ?? randomUUID(), chatId: conversation.chat.id };
   return withUsageStage(stage, async () => streamChatResponse({
-    usageId: stage.id, unattendedReport: options.unattendedReport,
+    usageId: stage.id, unverifiedReports: options.unverifiedReports, unattendedReport: options.unattendedReport,
     input, conversation, systemPrompt, skillsPrompt, projectInstructions, restartEvidence, toolsEnabled, signal: signal, chosenTool: invocation?.toolId ?? null,
     historyAttachments, historyMessages, projectGrantId: selectedWorkspace?.id,
     ...(awaitsSummary ? {
@@ -217,7 +216,12 @@ export async function answerChatRequest(input: ChatRequest, signal: AbortSignal,
     unavailableTools,
     compactionAllowance,
     callSource: options.callSource,
-  }));
+  })).catch(async error => {
+    // Opening may fail before the stream executor takes ownership.
+    if (run) await finishRun(run.id, signal.aborted ? "cancelled" : "failed",
+      signal.aborted ? "stopped-by-user" : error instanceof ApiError && error.code === "CONTEXT_LIMIT" ? "context-limit" : "preflight-error").catch(() => console.error("chat.run.close_failed"));
+    throw error;
+  });
 }
 
 /** Stops waiting when the request does; the work it was waiting on carries on. */

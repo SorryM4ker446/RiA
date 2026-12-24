@@ -8,7 +8,7 @@ import { DocumentDownload } from "@/features/document-processor/document-downloa
 import { documentDownload } from "@/lib/document-processor/schema";
 import { EditedFiles } from "./edited-files";
 import { toolActivity } from "./tool-activity";
-import { hasSubagentResult, questionRecords } from "./turn-outcomes";
+import { hasSubagentResult, questionRecords, reportWarning } from "./turn-outcomes";
 import { TaskPlan } from "./task-plan";
 import { replyResults, type ReplyPresentation, type ReplyResults } from "./reply-presentation";
 import { Reveal } from "@/components/ui/reveal";
@@ -356,6 +356,7 @@ export const MessageRow = memo(function MessageRow({
   const hasPictureProgress = pieces?.some(piece => piece.kind === "picture" && (piece.picture || piece.state === "input-available"));
   const activity = !isUser && (toolParts.length || message.parts.some(part => part.type === "dynamic-tool"))
     ? toolActivity(message.parts, toolName, { imagePreview: Boolean(pieces), locale }) : null;
+  const completion = !isLive && !isUser ? (message.metadata as { completion?: import("@/lib/chat/finish-reason").Completion } | undefined)?.completion : undefined;
   const interrupted = !isLive && !!(message.metadata as { interrupted?: boolean } | undefined)?.interrupted;
   const warning = !isLive && activity && !waitingFor
     ? [interrupted ? t("chat.messages.interruptedTools") : null, activity.warning].filter(Boolean).join(" ") : null;
@@ -528,6 +529,9 @@ export const MessageRow = memo(function MessageRow({
             </div>
           ) : <MarkdownMessage text={text} streaming={isLastAssistantStreaming} />) : null}
         <div className="contents" data-chat-copy-ignore>
+        {!warning && !skippedTool && (completion?.delivery === "blocked" || completion?.delivery === "incomplete" ||
+          (completion?.delivery === "unverified" && completion.reason !== "awaiting-subagents")) ?
+          <p className="mt-2 text-xs text-warning">{reportWarning(completion.reason) ?? t(`chat.delivery.${completion.delivery}`)}</p> : null}
         {skippedTool ? <p className="answer-skipped-tool mt-2 text-xs text-muted-foreground">{tf("chat.slash.toolNotCalled", { name: skippedTool })}</p> : null}
         {memoryNote && !isUser && !isLive ? <p className="answer-memory-note mt-2 text-xs text-muted-foreground" data-outcome={memoryNote.outcome}>
           {memoryNote.outcome === "updated" ? tf("chat.memoryNote.updated", { added: memoryNote.added, updated: memoryNote.updated, removed: memoryNote.removed })

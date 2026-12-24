@@ -25,7 +25,7 @@ const { db } = await import("@/db");
 
 const { saveChatMessage } = await import("@/lib/chat/store");
 const { readChatRequest } = await import("@/lib/chat/request");
-const { prepareChatPersistence, persistChatResponse } = await import("@/lib/chat/persistence");
+const { getToolItemsFromResponseMessage, prepareChatPersistence, persistChatResponse } = await import("@/lib/chat/persistence");
 const chat = await import("@/app/api/chat/route");
 const { stopTurn, isTurnLive, onTurnEvent } = await import("@/lib/chat/live-turns");
 const { ConversationSession } = await import("@/features/chat/conversation-session");
@@ -134,6 +134,23 @@ test("replaying a completed submission does not open another turn or generate an
     assert.equal(await db.message.count({ where: { chatId, role: "user" } }), 1);
     assert.equal(await db.message.count({ where: { chatId, role: "assistant" } }), 1);
   } finally { unsubscribe(); }
+});
+
+test("a follow-up retains the partial reply and its saved disposition without trusting client metadata", async t => {
+  const { id: chatId } = await db.chat.create({ data: { title: "Partial answer" } });
+  await saveChatMessage({ chatId, role: "user", clientMessageId: "first", content: "Request" });
+  await saveChatMessage({ chatId, role: "assistant", clientMessageId: "partial", status: "error",
+    content: encodePersistedAssistantToolMessage({ type: "assistant-tool-message", text: "First finding", tools: [],
+      completion: { delivery: "incomplete", reason: "output-limit" } }) });
+  const received = t.mock.method(languageModel, "doStream");
+  const response = await chat.POST(request({ chatId, storedHistory: true, messages: [
+    { ...ui("partial", "assistant", "Completed"), metadata: { completion: { delivery: "reported" } } },
+    ui("next", "user", "Continue"),
+  ] }));
+  assert.match(await wireText(response), /Generated answer/);
+  const prompt = JSON.stringify(received.mock.calls[0].arguments[0].prompt);
+  assert.match(prompt, /First finding/);
+  assert.match(prompt, /this response was incomplete/);
 });
 
 test("an app follow-up uses saved history even if another window still shows a replaced answer", async t => {
@@ -329,6 +346,63 @@ test("a saved workspace reference keeps the typed path and replays after its gra
   assert.match(receipt, /"type":"data-submission-saved","data":"workspace-reference"/);
   assert.doesNotMatch(receipt, /"type":"text-delta"/);
   assert.equal(stream.mock.calls.length, 1);
+});
+
+test("an unknown tool failure keeps a later answer unverified across reload and follow-up", async t => {
+  const { id: chatId } = await db.chat.create({ data: { title: "Unknown operation" } });
+  const user = ui("first", "user", "Check the result");
+  let calls = 0;
+  const stream = t.mock.method(languageModel, "doStream", async () => ({
+    stream: new ReadableStream<LanguageModelV3StreamPart>({ start(controller) {
+      controller.enqueue({ type: "stream-start", warnings: [] });
+      const first = ++calls === 1;
+      if (first) {
+        controller.enqueue({ type: "tool-call", toolCallId: "unknown-call", toolName: "missingOperation", input: '{"argument":"discard-this-input"}' });
+      } else {
+        controller.enqueue({ type: "text-start", id: "answer" });
+        controller.enqueue({ type: "text-delta", id: "answer", delta: "Reported result" });
+        controller.enqueue({ type: "text-end", id: "answer" });
+      }
+      controller.enqueue({ type: "finish", finishReason: { unified: first ? "tool-calls" : "stop", raw: undefined },
+        usage: { inputTokens: { total: 1, noCache: 1, cacheRead: 0, cacheWrite: 0 }, outputTokens: { total: 1, text: 1, reasoning: 0 } } });
+      controller.close();
+    } }),
+  }));
+  assert.match(await wireText(await chat.POST(request({ chatId, messages: [user] }))), /Reported result/);
+  const row = await db.message.findFirstOrThrow({ where: { chatId, role: "assistant" } });
+  const saved = decodePersistedAssistantToolMessage(row.content);
+  assert.equal(saved?.completion?.delivery, "unverified");
+  assert.doesNotMatch(row.content, /discard-this-input/);
+  assert.deepEqual(saved?.tools, [{ dynamic: true, toolName: "missingOperation", toolCallId: "unknown-call", state: "output-error" }]);
+  const restored = mapStoredMessagesToUI([row]).uiMessages[0];
+  assert.ok(restored.parts.some(part => part.type === "dynamic-tool" && part.state === "output-error" && part.errorText));
+  assert.deepEqual(getToolItemsFromResponseMessage(restored), saved?.tools);
+  const next = await chat.POST(request({ chatId, messages: [user, restored, ui("next", "user", "Continue")] }));
+  assert.match(await wireText(next), /Reported result/);
+  const prompt = JSON.stringify(stream.mock.calls.at(-1)!.arguments[0].prompt);
+  assert.match(prompt, /missingOperation/);
+  assert.match(prompt, /unverified/);
+  assert.doesNotMatch(prompt, /discard-this-input/);
+});
+
+test("dynamic calls cannot create or claim approvals even when named like registered tools", async () => {
+  const { claimToolApproval } = await import("@/lib/chat/store");
+  const { id: chatId } = await db.chat.create({ data: { title: "Unknown operation" } });
+  const call = { toolName: "createTask", input: { title: "Untrusted" }, approval: { id: "confirm" } };
+  const failed = { ...call, toolCallId: "failed", state: "output-error" as const, errorText: "Untrusted", approval: { id: "confirm", approved: true as const } };
+  const pending = { ...call, toolCallId: "pending", state: "approval-requested" as const };
+  const expected = [{ dynamic: true, toolName: call.toolName, toolCallId: failed.toolCallId, state: failed.state }];
+  assert.deepEqual(getToolItemsFromResponseMessage({ id: "reply", role: "assistant", parts: [
+    { ...failed, type: "dynamic-tool" }, { ...pending, type: "dynamic-tool" },
+  ] }), expected);
+  const row = await saveChatMessage({ chatId, role: "assistant", clientMessageId: "reply",
+    content: encodePersistedAssistantToolMessage({ type: "assistant-tool-message", text: "", tools: [
+      { ...failed, dynamic: true }, { ...pending, dynamic: true },
+    ] }) });
+  assert.deepEqual(decodePersistedAssistantToolMessage(row.content)?.tools, expected);
+  await assert.rejects(claimToolApproval(chatId, { id: "reply", role: "assistant", parts: [
+    { type: "tool-createTask", state: "approval-responded", toolCallId: pending.toolCallId, input: call.input, approval: { id: "confirm", approved: true } },
+  ] }), { code: "CONFLICT" });
 });
 
 for (const reason of ["stop", "length", "content-filter", "other"] as const) {

@@ -1,0 +1,35 @@
+export type LiveSubagent = {
+  id: string;
+  chatId: string;
+  runId?: string | null;
+  taskRunId?: string;
+  toolCallId: string;
+  background: boolean;
+  controller: AbortController;
+  settling?: boolean;
+  currentStep: string | null;
+};
+
+// This process owns the controller. A persisted row left by a previous
+// process cannot authorize a new step, even if it still says "running".
+const state = globalThis as typeof globalThis & { __riaLiveSubagents?: Map<string, LiveSubagent> };
+export const liveSubagents = state.__riaLiveSubagents ??= new Map<string, LiveSubagent>();
+
+/** During persistence, readers still need the live record, but a stop can
+ * no longer change the result already handed to the database. */
+export function stopLiveSubagent(child: LiveSubagent) {
+  if (child.settling || child.controller.signal.aborted) return false;
+  child.controller.abort(new DOMException("Stopped", "AbortError"));
+  return true;
+}
+
+/** The parent remains the budget and history owner after its reply ends.
+ * Only a live background child can still execute under that owner. */
+export function canExecuteForRun(run: { id: string; chatId: string | null; status: string }, subagentId?: string, parentToolCallId?: string) {
+  const open = run.status === "running" || run.status === "waiting_approval";
+  if (!subagentId) return open;
+  const child = liveSubagents.get(subagentId);
+  return !!child && child.runId === run.id && child.chatId === run.chatId
+    && (parentToolCallId === undefined || child.toolCallId === parentToolCallId)
+    && !child.settling && !child.controller.signal.aborted && (open || (run.status === "succeeded" && child.background));
+}

@@ -1,5 +1,6 @@
 import type { UIMessage } from "ai";
 import { historicalText } from "@/lib/chat/context";
+import { deliveryNote } from "./finish-reason";
 import { decodePersistedUserMessage, decodePersistedAssistantToolMessage, type PersistedAssistantToolItem } from "@/lib/ai/ui-message";
 import { decodeMediaMessage } from "@/lib/media/message-codec";
 import { db } from "@/db";
@@ -211,7 +212,7 @@ function summaryText(message: { id: string; role: string; content: string }, fol
     const added = assistant.tools.filter(tool => !folded.delete(tool.toolCallId));
     toolCalls.push(...added);
     return historicalText({ id: message.id, role: "assistant", parts: [
-      { type: "text", text: assistant.text },
+      { type: "text", text: [deliveryNote(assistant.completion), assistant.text].filter(Boolean).join("\n") },
       ...added.map(tool => ({ type: `tool-${tool.toolName}`, toolCallId: tool.toolCallId, state: tool.state,
         input: tool.input, output: tool.output, errorText: tool.errorText, approval: tool.approval,
       })),

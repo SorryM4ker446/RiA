@@ -1,3 +1,4 @@
+import { deliveryNote } from "./finish-reason";
 import { buildChatContext, withSteps } from "@/lib/chat/context";
 import { historyPart } from "./history-validation";
 import { historicalToolText } from "./tool-history";
@@ -108,8 +109,11 @@ async function storedConversation(chatId: string | undefined, messages: UIMessag
       ? { ...part, providerMetadata: withoutReasoningReplay(part.providerMetadata) }
       : "callProviderMetadata" in part && part.callProviderMetadata
         ? { ...part, callProviderMetadata: withoutReasoningReplay(part.callProviderMetadata) } : part);
-    const steps = content ? decodePersistedAssistantToolMessage(content)?.steps : undefined;
-    return withSteps({ ...message, parts }, steps);
+    const saved = content ? decodePersistedAssistantToolMessage(content) : null;
+    const restored = withSteps({ ...message, parts }, saved?.steps);
+    const note = deliveryNote(saved?.completion);
+    if (!note || options.approvalResume && message.id === messages.at(-1)?.id) return restored;
+    return { ...restored, parts: [...restored.parts, { type: "text" as const, text: "\n" + note }] };
   };
   if (!chatId) return { messages: messages.map(message => restore(message)), anchor: [] };
   const covered = options.regenerationFrom ? null : await coveredMessage(chatId);

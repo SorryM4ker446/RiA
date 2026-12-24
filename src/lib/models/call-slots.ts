@@ -130,12 +130,16 @@ export function activeAttemptIds() { return new Set(attemptSlots.keys()); }
 
 /** A turn under way, which the calls it makes tell when they wait for a place or retry. */
 export type TurnContext = {
+  beginSettlement?: () => void;
   notify: (notice: SlotNotice) => void;
   ended: boolean;
+  /** The specific scheduled invocation, including a task started manually. */
+  taskRunId?: string;
   /** Calls of this turn waiting for a place now; the turn reads as queued while there are any. */
   waiting?: number;
 };
-const turns = new AsyncLocalStorage<TurnContext>();
+const shared = globalThis as typeof globalThis & { modelTurnContext?: AsyncLocalStorage<TurnContext> };
+const turns = shared.modelTurnContext ??= new AsyncLocalStorage<TurnContext>();
 
 /** Runs `work` as part of a turn, so the calls it makes, now or later in its course, tell that turn. */
 export function runInTurn<T>(turn: TurnContext, work: () => T): T { return turns.run(turn, work); }

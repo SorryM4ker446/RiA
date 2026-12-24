@@ -5,6 +5,7 @@ import { db } from "@/db";
 import { deliverSubagentReports, settleHeldSubagentReports } from "@/lib/agents/subagents";
 import { t } from "@/lib/locale";
 import {
+  dynamicToolFailure,
   encodePersistedAssistantToolMessage,
   encodePersistedUserMessage,
   getReasoningFromUIMessage,
@@ -19,20 +20,14 @@ import { contextReportSchema } from "./context-report";
 import { markSubmissionSaved } from "./live-turns";
 import { keepRequestContext } from "./model-context";
 
-function getToolItemsFromResponseMessage(message: UIMessage): PersistedAssistantToolItem[] {
+export function getToolItemsFromResponseMessage(message: UIMessage): PersistedAssistantToolItem[] {
   const parts = Array.isArray(message.parts) ? message.parts : [];
 
-  return parts
-    .filter(
-      (part): part is UIMessage["parts"][number] & { type: `tool-${string}`; toolCallId: string; state: string } =>
-        typeof part.type === "string" &&
-        part.type.startsWith("tool-") &&
-        "toolCallId" in part &&
-        typeof part.toolCallId === "string" &&
-        "state" in part &&
-        typeof part.state === "string",
-    )
-    .map((part) => ({
+  return parts.flatMap<PersistedAssistantToolItem>((part) => {
+    if (!("toolCallId" in part) || typeof part.toolCallId !== "string" || typeof part.state !== "string") return [];
+    if (part.type === "dynamic-tool") return part.state === "output-error" ? [dynamicToolFailure(part)] : [];
+    if (!part.type.startsWith("tool-")) return [];
+    return [{
       toolName: part.type.replace(/^tool-/, ""),
       ...("title" in part && typeof part.title === "string" ? { title: part.title } : {}),
       toolCallId: part.toolCallId,
@@ -42,7 +37,8 @@ function getToolItemsFromResponseMessage(message: UIMessage): PersistedAssistant
       ...("output" in part && part.output !== undefined ? { output: part.output } : {}),
       ...("errorText" in part && typeof part.errorText === "string" ? { errorText: part.errorText } : {}),
       ...("approval" in part && part.approval ? { approval: part.approval } : {}),
-    }));
+    }];
+  });
 }
 /**
  * deliverSubagents: background sub-agent reports the new message carries (a
@@ -140,7 +136,7 @@ export async function claimChatApproval(chatId: string, input: ChatRequest) {
     throw error;
   }
 }
-export async function persistChatResponse(params: { usageId?: string; skippedTool?: string; thinking?: Pick<ThinkingRecord, "kind" | "durationMs"> | null; input: ChatRequest; conversation: ChatPersistence; responseMessage: UIMessage; isAborted: boolean; generationFailed: boolean; unavailableTools?: string[]; runId?: string | null; contextReport?: unknown; scheduled?: boolean; heldReports?: string[]; answeredBy?: ChatRequest["modelRef"] }) {
+export async function persistChatResponse(params: { completion?: import("./finish-reason").Completion; usageId?: string; skippedTool?: string; thinking?: Pick<ThinkingRecord, "kind" | "durationMs"> | null; input: ChatRequest; conversation: ChatPersistence; responseMessage: UIMessage; isAborted: boolean; generationFailed: boolean; unavailableTools?: string[]; runId?: string | null; contextReport?: unknown; scheduled?: boolean; heldReports?: string[]; answeredBy?: ChatRequest["modelRef"] }) {
   const { input, conversation, responseMessage, isAborted, generationFailed } = params;
   const { latestUserMessage, modelRef } = input;
   const { unavailableTools = [] } = params;
@@ -151,9 +147,9 @@ export async function persistChatResponse(params: { usageId?: string; skippedToo
     // Approval continuations can emit a result without repeating the SDK tool
     // title. Preserve the label from the call whose decision is being resumed.
     for (const item of toolItems) {
-      if (item.title) continue;
+      if (item.dynamic || item.title) continue;
       for (const message of input.body.messages) {
-        const original = message.parts.find(part => "toolCallId" in part && part.toolCallId === item.toolCallId && "title" in part && typeof part.title === "string");
+        const original = message.parts.find(part => part.type === `tool-${item.toolName}` && "toolCallId" in part && part.toolCallId === item.toolCallId && "title" in part && typeof part.title === "string");
         if (original && "title" in original && typeof original.title === "string") item.title = original.title;
       }
     }
@@ -173,6 +169,7 @@ export async function persistChatResponse(params: { usageId?: string; skippedToo
         ? encodePersistedAssistantToolMessage({
           type: "assistant-tool-message",
           text: assistantText,
+          ...(params.completion ? { completion: params.completion } : {}),
           ...(params.scheduled && toolItems.some(tool => tool.state === "approval-requested") ? { scheduled: true } : {}),
           ...(reasoning ? { reasoning } : {}),
           ...(params.thinking ? { thinking: { ...params.thinking, ...(reasoning ? { marks: thinkingMarks(responseMessage.parts) } : {}) } } : {}),
@@ -194,6 +191,8 @@ export async function persistChatResponse(params: { usageId?: string; skippedToo
 
     if (!content.trim()) return;
 
+    const completedRun = params.runId && params.completion && !isAborted && !generationFailed
+      ? { id: params.runId, reason: params.completion.reason } : undefined;
     const reports = params.heldReports ?? [];
     const alongside = reports.length || conversation.regenerationRequestContext ? async (client: Prisma.TransactionClient) => {
       if (reports.length) await settleHeldSubagentReports(reports, client);
@@ -202,6 +201,7 @@ export async function persistChatResponse(params: { usageId?: string; skippedToo
     if (regenerationSnapshot && latestUserMessage?.id) {
       if (isAborted || generationFailed) return;
       await saveRegeneratedResponse({
+        completedRun,
         snapshot: regenerationSnapshot,
         userMessageId: latestUserMessage.id,
         content,
@@ -210,6 +210,7 @@ export async function persistChatResponse(params: { usageId?: string; skippedToo
       });
     } else {
       await saveChatMessage({
+        completedRun,
         chatId: chat.id,
         role: "assistant",
         content,
@@ -219,14 +220,6 @@ export async function persistChatResponse(params: { usageId?: string; skippedToo
         alongside,
       });
     }
-
-    await db.chat.update({
-      where: { id: chat.id },
-      data: {
-        lastMessageAt: new Date(),
-        updatedAt: new Date(),
-      },
-    });
   } catch (persistError) {
     const code = persistError instanceof Error && "code" in persistError && typeof persistError.code === "string" && /^P\d{4}$/.test(persistError.code)
       ? persistError.code : normalizeApiError(persistError).code;

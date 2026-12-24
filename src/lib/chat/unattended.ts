@@ -4,7 +4,8 @@ import { decodePersistedAssistantToolMessage } from "@/lib/ai/ui-message";
 import { storedFromSummary } from "@/lib/chat/model-context";
 import { parseChatRequest } from "@/lib/chat/request";
 import { answerChatRequest } from "@/lib/chat/turn";
-import { createTurnOutcomeReader, holdTurn, isTurnLive, waitForTurnEnd, type TurnSource } from "@/lib/chat/live-turns";
+import type { Completion, TurnResult } from "./finish-reason";
+import { holdTurn, isTurnLive, waitForTurnEnd, type TurnSource } from "@/lib/chat/live-turns";
 import { ReportsAlreadyDelivered } from "@/lib/agents/subagents";
 import type { MessageNotice } from "@/lib/chat/invocation-schema";
 import { markTurnAnswered } from "@/lib/conversations/mutations";
@@ -16,9 +17,8 @@ import type { CallSource } from "@/lib/models/call-context";
  *
  * The same turn the page starts, begun from here instead: the text is added to
  * the conversation as the user's message, the model answers with the tools and
- * permissions that conversation has, and the answer is saved. The only
- * difference is the reader. With no page to show the stream to, it is read to
- * its end here, and what it said about how the turn went is the result.
+ * permissions that conversation has, and the answer is saved. The caller
+ * awaits the executor's result even when nobody subscribes to the stream.
  *
  * The service holds the turn like any other, so the conversation opened while
  * it runs shows the answer as it is written.
@@ -33,6 +33,8 @@ import type { CallSource } from "@/lib/models/call-context";
 
 export type UnattendedOutcome = {
   status: "succeeded" | "failed" | "waiting_approval";
+  reason?: string;
+  delivery?: Completion["delivery"];
   errorCode?: string;
   reportSelectionChanged?: true;
 };
@@ -43,33 +45,18 @@ class ApprovalPending extends Error {}
 const SENT_MESSAGES = 100;
 
 /** Whether the conversation's latest answer is still waiting for the user to approve a tool call. */
-export async function awaitsApproval(chatId: string): Promise<boolean> {
-  const latest = await db.message.findFirst({ where: { chatId }, orderBy: [{ createdAt: "desc" }, { id: "desc" }], select: { role: true, content: true } });
+export async function awaitsApproval(chatId: string, client: Pick<typeof db, "message"> = db): Promise<boolean> {
+  const latest = await client.message.findFirst({ where: { chatId }, orderBy: [{ createdAt: "desc" }, { id: "desc" }], select: { role: true, content: true } });
   if (latest?.role !== "assistant") return false;
   return decodePersistedAssistantToolMessage(latest.content)?.tools.some(tool => tool.state === "approval-requested") ?? false;
-}
-
-/** Reads the answer's stream to its end and reports how the turn went. */
-async function readOutcome(response: Response, signal: AbortSignal): Promise<UnattendedOutcome> {
-  if (!response.body) return { status: "failed", errorCode: "INTERNAL_ERROR" };
-  const result = createTurnOutcomeReader();
-  const reader = response.body.getReader();
-  try {
-    for (;;) {
-      const { done, value } = await reader.read();
-      if (done) break;
-      result.push(value);
-    }
-  } finally { reader.releaseLock(); }
-  const { outcome, errorCode } = result.finish(signal.aborted);
-  if (outcome === "stopped") return { status: "failed", errorCode: "ABORTED" };
-  return { status: outcome, ...(errorCode ? { errorCode } : {}) };
 }
 
 export async function runUnattendedTurn(params: {
   chatId: string; text: string; signal: AbortSignal; callSource?: CallSource; requestNote?: string;
   /** Who the turn is for: a task (the default), or the conversation itself, woken by an automatic notice. */
   source?: TurnSource;
+  taskRunId?: string;
+  unverifiedReports?: boolean;
   /** The message is an automatic notice, not something the user said; the conversation shows it as one. */
   notice?: MessageNotice;
   /** Background sub-agent reports the message carries; they count as given only once it is saved. */
@@ -77,6 +64,7 @@ export async function runUnattendedTurn(params: {
 }): Promise<UnattendedOutcome> {
   try {
     for (;;) {
+      params.signal.throwIfAborted();
       // Someone is getting an answer here: the run waits for that turn to end
       // rather than being refused, and then reads the conversation as it is.
       if (isTurnLive(params.chatId)) {
@@ -84,9 +72,10 @@ export async function runUnattendedTurn(params: {
         // Another turn may have begun as that one ended.
         if (isTurnLive(params.chatId)) continue;
       }
-      let response: Response;
+      params.signal.throwIfAborted();
+      let result: TurnResult;
       try {
-        response = await holdTurn(params.chatId, async signal => {
+        result = await holdTurn(params.chatId, async signal => {
           // Read only after acquiring the turn. Another window may have
           // finished and left an approval pending between the wait and here.
           if (await awaitsApproval(params.chatId)) throw new ApprovalPending();
@@ -96,15 +85,18 @@ export async function runUnattendedTurn(params: {
             trigger: "submit-message",
             messages: [...messages.slice(-(SENT_MESSAGES - 1)), { id: generateId(), role: "user", parts: [{ type: "text", text: params.text }], ...(params.notice ? { metadata: { notice: params.notice } } : {}) }],
           });
-          return answerChatRequest(input, signal, { unattendedReport: params.source === "task" && !!params.deliverSubagents, callSource: params.callSource, requestNote: params.requestNote, deliverSubagents: params.deliverSubagents });
-        }, { source: params.source ?? "task", outer: params.signal, settle: markTurnAnswered });
+          signal.throwIfAborted();
+          return answerChatRequest(input, signal, { unverifiedReports: params.unverifiedReports, unattendedReport: params.source === "task" && !!params.deliverSubagents, callSource: params.callSource, requestNote: params.requestNote, deliverSubagents: params.deliverSubagents });
+        }, { waitForResult: true, taskRunId: params.taskRunId, source: params.source ?? "task", outer: params.signal, settle: markTurnAnswered });
       } catch (error) {
         if (error instanceof ApprovalPending) return { status: "waiting_approval" };
         // Another turn began between the wait and the start: wait for that one too.
         if (error instanceof ApiError && error.code === "CONFLICT" && isTurnLive(params.chatId)) continue;
         throw error;
       }
-      return await readOutcome(response, params.signal);
+      const { outcome, errorCode, completion } = result;
+      if (outcome === "stopped") return { status: "failed", errorCode: "ABORTED" };
+      return { status: outcome, ...(errorCode ? { errorCode } : {}), ...(completion ? { delivery: completion.delivery, reason: completion.reason } : {}) };
     }
   } catch (error) {
     if (params.signal.aborted) return { status: "failed", errorCode: "ABORTED" };

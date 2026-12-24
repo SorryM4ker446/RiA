@@ -1,10 +1,11 @@
+import { toolStepState } from "@/lib/chat/finish-reason";
 import type { CompactionAllowance } from "@/lib/chat/task-summary";
 import { approvalFor } from "@/lib/approvals/rules";
 import { FIND_TOOLS_ID, findToolsDescription, planBuiltins, planToolLoading, rememberToolLoading } from "./deferred";
 import { findExtensionTools, type FindExtensionToolsInput } from "./definitions/find-extension-tools";
 import { ToolRunError } from "@/lib/chat/tool-failure";
 import { ApiError } from "@/lib/server/api-error";
-import { reserveRunStep, updateStep, type StepState } from "@/lib/agent/runs";
+import { finishToolStep, reserveRunStep, updateStep, type StepState } from "@/lib/agent/runs";
 import { logToolExecution } from "@/lib/server/tool-log";
 import { LOCAL_WORKSPACE_ID } from "@/lib/local/workspace";
 import { isTerminalOutputTool } from "@/lib/terminal/model-output";
@@ -29,7 +30,7 @@ import { autoReviewSchema } from "@/lib/approvals/auto-review-schema";
 import { currentTurn } from "@/lib/models/call-slots";
 import { t } from "@/lib/locale";
 
-type ExecutionOptions = { modelRef?: ModelRef; chatId?: string | null; runId?: string | null; toolCallId?: string; parentToolCallId?: string; toolIds?: string[]; compactionAllowance?: CompactionAllowance; usesMemory?: boolean; documentCollections?: string[]; signal?: AbortSignal; trigger: ToolTriggerType; resultBudgetUsed?: Map<string, number>; unattended?: boolean; scheduled?: boolean; userText?: readonly string[]; reviewHistory?: ReviewHistory; approvalReason?: string; imageScope?: ConversationImageScope; localFileImages?: LocalFileImages; preflightRefusal?: ToolApprovalRefusal };
+type ExecutionOptions = { onStepRecordFailure?: () => void; modelRef?: ModelRef; chatId?: string | null; runId?: string | null; toolCallId?: string; parentToolCallId?: string; subagentId?: string; toolIds?: string[]; compactionAllowance?: CompactionAllowance; usesMemory?: boolean; documentCollections?: string[]; signal?: AbortSignal; trigger: ToolTriggerType; resultBudgetUsed?: Map<string, number>; unattended?: boolean; scheduled?: boolean; userText?: readonly string[]; reviewHistory?: ReviewHistory; approvalReason?: string; imageScope?: ConversationImageScope; localFileImages?: LocalFileImages; preflightRefusal?: ToolApprovalRefusal };
 
 function skipReasonForRunRefusal(reason: string): ToolSkipReason {
   if (reason === "run-budget-unreadable") return "run-budget-unreadable";
@@ -136,32 +137,18 @@ export async function executeRegisteredTool(tool: AnyToolDescriptor, input: unkn
   // start another step. The refusal is returned as a result so the model
   // can finish with what it has instead of retrying into a wall.
   const reservation = runId
-    ? await reserveRunStep({ runId, toolName: tool.id, toolCallId: options.toolCallId, parentToolCallId: options.parentToolCallId, input: inputRecord })
+    ? await reserveRunStep({ runId, toolName: tool.id, toolCallId: options.toolCallId, parentToolCallId: options.parentToolCallId, subagentId: options.subagentId, input: inputRecord })
         .catch(() => ({ step: null, reason: "run-budget-unreadable" }))
     : null;
   if (reservation && !reservation.step) return { output: skippedResult(tool, input, reservation.reason ?? "run-stopped"), input };
   const step = reservation?.step ?? null;
-  /**
-   * Closes the recorded step, exactly once, on every exit from this
-   * wrapper.
-   *
-   * `checkRunAllowance` counts steps by row, so a step left in "running"
-   * would spend budget forever and would appear in the run record as work
-   * that never ended. Several exits below — the per-turn result budget, a
-   * tool that is not configured, a tool that became unavailable
-   * mid-execution — return a normal tool output *without* having executed
-   * the tool, so they settle as "skipped": the step was recorded, but
-   * nothing ran. Only the real execution path reports "done", and a thrown
-   * error reports "failed". The flag keeps a later exit from overwriting a
-   * state the wrapper already committed, and the write is swallowed
-   * because failed bookkeeping must not turn a successful tool result into
-   * a failed turn.
-   */
+  // Every exit settles once. If the write fails, preserve the actual tool
+  // output for the model and mark delivery unverified without re-executing.
   let stepSettled = false;
   const settleStep = async (data: { state: StepState; output?: unknown; errorCode?: string | null }) => {
     if (!step || stepSettled) return;
     stepSettled = true;
-    await updateStep(step.id, { ...data, finished: true }).catch(() => undefined);
+    if (!await finishToolStep(step.id, data)) options.onStepRecordFailure?.();
   };
   try {
     if (options.preflightRefusal) {
@@ -319,6 +306,7 @@ export async function executeRegisteredTool(tool: AnyToolDescriptor, input: unkn
 
     let output: Awaited<ReturnType<typeof tool.execute>>;
     try {
+      signal?.throwIfAborted();
       output = await tool.execute({
         workspaceId,
         input: preparedParsedInput.data,
@@ -335,7 +323,7 @@ export async function executeRegisteredTool(tool: AnyToolDescriptor, input: unkn
         imageScope: options.imageScope,
         localFileImages: options.localFileImages,
         localImageId: step ? `local-${step.id}` : undefined,
-        runId: options.runId,
+        runId: options.runId, subagentId: options.subagentId,
         documentCollections: options.documentCollections,
         usesMemory: options.usesMemory,
         unattended: options.unattended,
@@ -385,8 +373,7 @@ export async function executeRegisteredTool(tool: AnyToolDescriptor, input: unkn
     });
     // The step carries the same facts as the log, plus the artifact when
     // the step produced one, so the record and the log cannot disagree.
-    const skipped = output && typeof output === "object" && "skipped" in output && typeof output.skipped === "string";
-    await settleStep({ state: skipped ? "skipped" : "done", output: summarizeToolResult(tool.id, output) });
+    await settleStep({ state: toolStepState(tool.id, output), output: summarizeToolResult(tool.id, output) });
 
     return { output, input: preparedParsedInput.data };
   } catch (error) {
@@ -430,13 +417,14 @@ async function knownContextWindow(modelRef?: ModelRef) {
 }
 
 export async function createChatToolSet(options?: { budget?: ContextBudget; modelRef?: ModelRef; chatId?: string | null; toolIds?: string[]; runId?: string | null; usesMemory?: boolean; documentCollections?: string[]; unattended?: boolean; scheduled?: boolean; compactionAllowance?: CompactionAllowance;
+  onStepRecordFailure?: () => void;
   activeModel?: () => ModelRef; reviewMessages?: () => ModelMessage[] | undefined; reviewUserText?: readonly string[]; deferImageOutput?: boolean;
   reviewHistory?: ReviewHistory;
   approvedImageCalls?: ReadonlySet<string>;
   approvedExternalFileCalls?: Set<string>;
   imageScope?: ConversationImageScope;
   localFileImages?: LocalFileImages;
-  subagent?: { parentToolCallId: string; userText: readonly string[] } }): Promise<ToolSet> {
+  subagent?: { id?: string; parentToolCallId: string; userText: readonly string[] } }): Promise<ToolSet> {
   const resultBudgetUsed = new Map<string, number>();
   const preflightRefusals = new WeakMap<object, ToolApprovalRefusal>();
   const approvedImageCalls = new Set(options?.approvedImageCalls);
@@ -559,7 +547,7 @@ export async function createChatToolSet(options?: { budget?: ContextBudget; mode
       const userText = tool.id === EXTERNAL_FILE_DISCOVERY || tool.id === "generateImage" ? options?.reviewUserText?.slice(-1)
         : tool.id === "runSubagent" && options?.reviewUserText ? options.reviewUserText
         : ownWords(options?.reviewMessages?.() ?? callOptions?.messages ?? []);
-      try { return (await executeRegisteredTool(tool, input, { ...options, trigger: "auto", signal: callOptions?.abortSignal, toolCallId: callOptions?.toolCallId, parentToolCallId: options?.subagent?.parentToolCallId, resultBudgetUsed, userText, preflightRefusal: preflightRefusals.get(input as object),
+      try { return (await executeRegisteredTool(tool, input, { ...options, trigger: "auto", signal: callOptions?.abortSignal, toolCallId: callOptions?.toolCallId, parentToolCallId: options?.subagent?.parentToolCallId, subagentId: options?.subagent?.id, resultBudgetUsed, userText, preflightRefusal: preflightRefusals.get(input as object),
         approvalReason: tool.requiresApproval ? approvalReasonFor(callOptions?.messages ?? [], callOptions?.toolCallId) : undefined })).output; }
       catch (error) {
         if (error instanceof ApiError || (error as Error | null)?.name === "AbortError") throw error;
