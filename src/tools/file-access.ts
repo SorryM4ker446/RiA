@@ -3,7 +3,8 @@ import type { ToolAccess } from "@/lib/agent/tool-schedule";
 import { filePathKey } from "@/lib/project-files/external-target";
 import { projectRelativeName, resolveProjectFile } from "@/lib/local-files/safe-path";
 import { requireConversationWorkspace } from "@/lib/local-files/workspace";
-import { terminalGrant } from "@/lib/terminal/runtime";
+import type { DelegatedDirectory } from "@/lib/local-files/delegated-directory";
+import { projectGrant } from "@/lib/project-files/service";
 
 function fileAccess(write: boolean, files: string[]): ToolAccess {
   // A directory instruction change affects operations on its descendants.
@@ -27,12 +28,12 @@ export function projectAccess(root: string | undefined, write: boolean, names: s
   }
 }
 
-export function projectReadAccess(input: { grantId: string; path: string }, root?: string, chatId?: string | null): ToolAccess {
+export function projectReadAccess(input: { grantId: string; path: string }, root?: string, chatId?: string | null, directoryScope?: DelegatedDirectory): ToolAccess {
   if (!root || !input.grantId) return projectAccess(root, false);
   const paths = [filePathKey(root)];
   return { write: false, paths, async resolvePaths() {
     await requireConversationWorkspace(chatId, input.grantId);
-    const grant = await terminalGrant(input.grantId);
+    const grant = await projectGrant(input.grantId, directoryScope);
     if (grant.realPath !== root) return paths;
     // Resolve metadata only. A preceding call may still be creating the
     // leaf. Unresolved targets keep the directory scope until execution.

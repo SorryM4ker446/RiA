@@ -1,16 +1,17 @@
 import { wrapLanguageModel, type LanguageModel, type ModelMessage, type ToolCallRepairFunction, type ToolSet } from "ai";
 import { ToolSchedule, type ToolAccess } from "@/lib/agent/tool-schedule";
+import type { DelegatedDirectory } from "@/lib/local-files/delegated-directory";
 import type { AnyToolDescriptor } from "./types";
 
 type Call = { messages?: ModelMessage[]; toolCallId?: string };
 
 /** The SDK may ask for approval long before dispatch. Carry only the
  * position and declared effects forward, never an authorization decision. */
-export function createModelSchedule(offered: AnyToolDescriptor[], workspace?: string, chatId?: string | null) {
+export function createModelSchedule(offered: AnyToolDescriptor[], workspace?: string, chatId?: string | null, directoryScope?: DelegatedDirectory) {
   const schedule = new ToolSchedule();
   const planned = new WeakMap<object, ReturnType<ToolSchedule["plan"]>>();
   const access = (tool: AnyToolDescriptor, input: unknown): ToolAccess =>
-    typeof tool.access === "function" ? tool.access(input, workspace, chatId) : tool.access ?? "exclusive";
+    typeof tool.access === "function" ? tool.access(input, workspace, chatId, directoryScope) : tool.access ?? "exclusive";
 
   function prepare(tool: AnyToolDescriptor, input: unknown, call?: Call) {
     const operation = schedule.plan(call?.messages, access(tool, input), call?.toolCallId);

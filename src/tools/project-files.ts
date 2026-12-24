@@ -20,7 +20,8 @@ export const listProjectDirectoryTool: ToolDescriptor<z.infer<typeof listProject
   modeSupport: ["chat"],
   surface: { category: "workspace", user: null, template: { follows: "readProjectFile" } },
   inputSchema: listProjectDirectoryInput,
-  execute: ({ input, signal, verifyWorkspaceTarget }) => listProjectDirectory(input, { signal, verifyWorkspace: verifyWorkspaceTarget }),
+  execute: ({ input, signal, verifyWorkspaceTarget, directoryScope }) =>
+    listProjectDirectory(input, { signal, verifyWorkspace: verifyWorkspaceTarget, directoryScope }),
 };
 
 export const searchProjectFilesTool: ToolDescriptor<z.infer<typeof searchProjectFilesInput>, Awaited<ReturnType<typeof searchProjectFiles>>> = {
@@ -32,7 +33,8 @@ export const searchProjectFilesTool: ToolDescriptor<z.infer<typeof searchProject
   modeSupport: ["chat"],
   surface: { category: "workspace", user: null, template: { follows: "readProjectFile" } },
   inputSchema: searchProjectFilesInput,
-  execute: ({ input, chatId, signal, verifyWorkspaceTarget }) => searchProjectFiles(input, { chatId, signal, verifyWorkspace: verifyWorkspaceTarget }),
+  execute: ({ input, chatId, signal, verifyWorkspaceTarget, directoryScope }) =>
+    searchProjectFiles(input, { chatId, signal, verifyWorkspace: verifyWorkspaceTarget, directoryScope }),
 };
 
 export const navigateProjectCodeTool: ToolDescriptor<z.infer<typeof navigateProjectCodeInput>, Awaited<ReturnType<typeof navigateProjectCode>>> = {
@@ -56,8 +58,8 @@ export const readProjectFileTool: ToolDescriptor<z.infer<typeof readProjectFileT
   modeSupport: ["chat"],
   surface: { category: "workspace", user: null, template: "selectable" },
   inputSchema: readProjectFileToolInput,
-  execute: ({ input, signal, localFileImages, localImageId, verifyWorkspaceTarget }) => readProjectFileForChat(input,
-    localFileImages, verifyWorkspaceTarget, signal, localImageId),
+  execute: ({ input, signal, localFileImages, localImageId, verifyWorkspaceTarget, directoryScope }) => readProjectFileForChat(input,
+    localFileImages, verifyWorkspaceTarget, signal, localImageId, directoryScope),
 };
 
 // The model never supplies a binding; the server computes it from the file.

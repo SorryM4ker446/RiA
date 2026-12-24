@@ -2,6 +2,7 @@ import { randomUUID } from "node:crypto";
 import { opendir } from "node:fs/promises";
 import path from "node:path";
 import { LOCAL_FILE_LIMITS, LocalFileRefused } from "@/lib/local-files/limits";
+import type { DelegatedDirectory } from "@/lib/local-files/delegated-directory";
 import { isSensitiveProjectPath, resolveProjectDirectory, resolveProjectFile } from "@/lib/local-files/safe-path";
 import { t } from "@/lib/locale";
 import { ApiError } from "@/lib/server/api-error";
@@ -97,7 +98,7 @@ export class ProjectSearch {
   private skipped = 0;
 
   constructor(readonly grant: Grant, readonly root: Directory, readonly owner: string | null,
-    private readonly query: SearchQuery) {
+    private readonly query: SearchQuery, readonly directoryScope?: DelegatedDirectory) {
     this.include = pathFilter(query.includeGlob);
     this.exclude = pathFilter(query.excludeGlob);
     this.extensions = new Set(query.extensions?.map(extension => extension.replace(/^\./, "").toLowerCase()));
@@ -324,9 +325,11 @@ export function saveSearch(search: ProjectSearch) {
   return cursor;
 }
 
-export function resumeSearch(cursor: string, grant: Grant, owner: string | null) {
+export function resumeSearch(cursor: string, grant: Grant, owner: string | null, directoryScope?: DelegatedDirectory) {
   const entry = cursors.get(cursor);
-  if (!entry || entry.search.grant.id !== grant.id || entry.search.owner !== owner) throw changed();
+  // The parent and its children share a chat and grant. Only the delegation
+  // that started the walk can continue it or consume its cursor.
+  if (!entry || entry.search.grant.id !== grant.id || entry.search.owner !== owner || entry.search.directoryScope !== directoryScope) throw changed();
   const { search, expiresAt } = entry;
   if (performance.now() >= expiresAt || search.grant.realPath !== grant.realPath || search.grant.updatedAt.getTime() !== grant.updatedAt.getTime()) {
     release(cursor);
