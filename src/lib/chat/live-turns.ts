@@ -46,6 +46,7 @@ type LiveTurn = {
   source: TurnSource;
   /** The last message of the request that started it (the user's message, or the answer an approval resumes). */
   requestMessageId: string | null;
+  replaceAfter?: string;
   submissionSaved?: boolean;
   submissionReaders?: Set<() => void>;
   controller: AbortController;
@@ -232,6 +233,7 @@ function follow(turn: LiveTurn, identify = false): ReadableStream<Uint8Array> {
     // and then each piece as it comes.
     start(controller) {
       if (identify && turn.headers?.has("x-vercel-ai-ui-message-stream")) {
+        if (turn.replaceAfter) controller.enqueue(sse({ type: "data-turn-replacement", data: turn.replaceAfter, transient: true }));
         controller.enqueue(sse({ type: "data-turn-identity", data: turn.id, transient: true }));
       }
       if (turn.chunks.length > 1) {
@@ -302,6 +304,7 @@ type HoldOptions = {
   settle?: (chatId: string, outcome: TurnOutcome) => Promise<void>;
   /** The last message of the request starting it, by which a stop can name this turn. */
   requestMessageId?: string | null;
+  replaceAfter?: string;
   turnId?: string;
 };
 
@@ -323,7 +326,7 @@ export async function holdTurn(chatId: string, start: StartTurn, options: HoldOp
   if (registry.deleting?.has(chatId)) throw new ApiError({ code: "CONFLICT", message: t("server.conversation.changed") });
   if (isTurnLive(chatId)) throw new ApiError({ code: "CONFLICT", message: t("server.conversation.stillAnswering") });
   const controller = new AbortController();
-  const turn: LiveTurn = { id: options.turnId ?? crypto.randomUUID(), chatId, source: options.source, taskRunId: options.taskRunId, requestMessageId: options.requestMessageId ?? null, controller, headers: null, chunks: [], atBoundary: true, pendingNotices: [], queued: false, done: false, waiting: new Set(), finished: new Set() };
+  const turn: LiveTurn = { id: options.turnId ?? crypto.randomUUID(), chatId, source: options.source, taskRunId: options.taskRunId, requestMessageId: options.requestMessageId ?? null, replaceAfter: options.replaceAfter, controller, headers: null, chunks: [], atBoundary: true, pendingNotices: [], queued: false, done: false, waiting: new Set(), finished: new Set() };
   registry.turns.set(chatId, turn);
   const stopWithOuter = () => { if (!turn.settling) controller.abort(options.outer?.reason); };
   options.outer?.addEventListener("abort", stopWithOuter, { once: true });

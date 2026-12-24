@@ -59,6 +59,8 @@ async function POSTHandler(req: NextRequest) {
         await markTurnAnswered(chatId, outcome);
       },
       requestMessageId: submission.body.messages.at(-1)?.id ?? null,
+      replaceAfter: submission.body.trigger === "regenerate-message" && submission.body.storedHistory && !submission.isApprovalResume
+        ? submission.latestUserMessage?.id : undefined,
       turnId: requestTurnId && /^[a-f0-9-]{36}$/.test(requestTurnId) ? requestTurnId : undefined,
     });
     finishParsing?.();

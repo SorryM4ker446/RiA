@@ -1,4 +1,5 @@
 import { t } from "@/lib/locale";
+import { steeringRequest } from "@/lib/chat/steering";
 import { DRAFT_MAX_AGE_MS as MAX_AGE_MS, NEW_CONVERSATION_DRAFT, isStoredAttachment } from "../../../electron/chat-draft-policy";
 import type { UploadableFilePart } from "@/features/chat/page-utils";
 import { workspaceReferencesSchema, type WorkspaceReference } from "@/lib/project-files/reference-schema";
@@ -25,6 +26,7 @@ export type ChatDraft = {
   workspaceReferences?: WorkspaceReference[];
   updatedAt: number;
   queueTransfer?: string;
+  pendingUpdate?: { target: string; id: string };
 };
 
 const DRAFT_KEY_PREFIX = "ria.chat.draft.";
@@ -56,7 +58,7 @@ export function draftChanges(snapshot: DraftSnapshot, value: string | null): Cha
 export function draftValue(draft: Omit<ChatDraft, "updatedAt">) {
   if (!draft.text && draft.attachments.length === 0) return null;
   // Even a server rejection for excessive length must return the full editable input.
-  return JSON.stringify({ text: draft.text, queueTransfer: draft.queueTransfer, attachments: draft.attachments,
+  return JSON.stringify({ text: draft.text, queueTransfer: draft.queueTransfer, pendingUpdate: draft.pendingUpdate, attachments: draft.attachments,
     workspaceReferences: draft.workspaceReferences, updatedAt: Date.now() } satisfies ChatDraft);
 }
 
@@ -71,11 +73,16 @@ function decodeDraft(raw: string | null): { draft: ChatDraft | null; damaged: bo
     const updatedAt = parsed.updatedAt;
     if (typeof updatedAt !== "number" || !Number.isFinite(updatedAt)) return { draft: null, damaged: true };
     const references = workspaceReferencesSchema.safeParse(parsed.workspaceReferences);
+    const pending = parsed.pendingUpdate;
+    const pendingUpdate = pending && steeringRequest.safeParse({ target: pending.target, id: pending.id, text }).success
+      ? { target: pending.target, id: pending.id } : undefined;
     const damaged = typeof parsed.text !== "string" || !Array.isArray(parsed.attachments)
+      || (pending !== undefined && !pendingUpdate)
       || attachments.length !== parsed.attachments.length || (parsed.workspaceReferences !== undefined && !references.success);
     if ((!text && !attachments.length) || Date.now() - updatedAt > MAX_AGE_MS) return { draft: null, damaged };
     return { damaged, draft: { text, attachments, updatedAt,
       ...(typeof parsed.queueTransfer === "string" ? { queueTransfer: parsed.queueTransfer } : {}),
+      ...(pendingUpdate && { pendingUpdate }),
       workspaceReferences: references.data } };
   } catch { return { draft: null, damaged: true }; }
 }
@@ -105,9 +112,11 @@ export function readChatDraft(chatId: string | null, observed?: (version: Stored
   } catch { return null; }
 }
 
-export function writeChatDraft(chatId: string | null, draft: Omit<ChatDraft, "updatedAt">) {
+export function writeChatDraft(chatId: string | null, draft: Omit<ChatDraft, "updatedAt">, observed?: (version: StoredVersion) => void) {
   const value = draftValue(draft);
-  return mutateChatStorage(storage => draftChanges(draftSnapshot(storage, chatId), value));
+  const saved = mutateChatStorage(storage => draftChanges(draftSnapshot(storage, chatId), value));
+  if (saved) observed?.({ current: value });
+  return saved;
 }
 
 /** A transfer holds the exact persisted source until the destination is durable. */

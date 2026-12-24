@@ -1,4 +1,4 @@
-import type { SteeringSnapshot } from "@/lib/chat/steering";
+import { canSteerText, steeringRequest, type SteeringSnapshot } from "@/lib/chat/steering";
 import { workspaceFetch } from "@/lib/workspace-client";
 import { Chat } from "@ai-sdk/react";
 import { chatQueueKey, NEW_CONVERSATION_DRAFT } from "../../../electron/chat-draft-policy";
@@ -11,7 +11,7 @@ import { completedChatFinish } from "@/lib/chat/finish-reason";
 import { t } from "@/lib/locale";
 import { chatStorage, ComposerEdits, mutateChatStorage, type ChatStorage, type ChatStorageChange, type StoredVersion } from "./chat-storage";
 import { holdSubmissionLock, withSubmissionLock } from "./submission-lock";
-import { workspaceReferencesSchema, type WorkspaceReference } from "@/lib/project-files/reference-schema";
+import { workspaceReferenceText, workspaceReferencesSchema, type WorkspaceReference } from "@/lib/project-files/reference-schema";
 
 /*
  * One conversation as this window holds it.
@@ -34,9 +34,20 @@ import { workspaceReferencesSchema, type WorkspaceReference } from "@/lib/projec
 export const DRAFT_CHAT = NEW_CONVERSATION_DRAFT;
 
 /** A message written while its conversation was answering, waiting to be sent. */
-export type QueuedMessage = ComposerDraft & { id: string; held?: "failed" | "unconfirmed"; recoverTo?: "queue"; queueTransfer?: string };
+export type QueuedMessage = ComposerDraft & {
+  id: string; held?: "failed" | "unconfirmed"; recoverTo?: "queue"; queueTransfer?: string;
+  steeringTarget?: string; steeringId?: string;
+};
 /** What the message box holds. */
 export type ComposerDraft = { text: string; attachments: UploadableFilePart[]; workspaceReferences?: WorkspaceReference[] };
+/** As with a regular send, a deleted @ token no longer carries a reference. */
+export function isTextDraft(draft: ComposerDraft) {
+  return !draft.attachments.length && !draft.workspaceReferences?.some(ref => draft.text.includes(workspaceReferenceText(ref.path)));
+}
+export function canSteerQueued(snapshot: SteeringSnapshot, item: QueuedMessage) {
+  return snapshot.open && !item.queueTransfer && isTextDraft(item) && canSteerText(snapshot.records, item.text) &&
+    (!item.held || (item.held === "failed" && item.steeringTarget === snapshot.target && !!item.steeringId));
+}
 type SendResult = "saved" | "unconfirmed" | "refused" | "conflict" | "superseded" | "storage-error";
 type SendHooks = {
   shouldStart?: () => boolean;
@@ -64,8 +75,9 @@ export function createUploadLock(changed: (busy: boolean, imageKey?: string) => 
 }
 
 export type SessionState = {
-  steering?: SteeringSnapshot;
+  steering?: SteeringSnapshot & { ownerMessageId?: string };
   sendingUpdate?: boolean;
+  sendingQueuedId?: string;
   updateError?: boolean;
   /** Composer operations belong to this session, including while its page is hidden. */
   directOperation?: DirectOperation;
@@ -84,8 +96,8 @@ export type SessionState = {
   organizing: boolean;
   draft: ComposerDraft;
   queue: QueuedMessage[];
-  /** Creating a conversation, reading history or waiting for the submission lock. */
-  startingSend?: boolean;
+  /** A revision still owns the visible draft while its pending actions are declined. */
+  startingSend?: boolean | "replan";
   /** The SDK already appended this message, but the service has not confirmed it. */
   submitting: string | null;
   /** The optimistic replacement cannot serve as another edit's rollback value. */
@@ -139,6 +151,8 @@ function validQueueEntry(item: QueuedMessage) {
   return typeof item?.id === "string" && typeof item.text === "string" && Array.isArray(item.attachments)
     && item.attachments.every(isUploadablePart)
     && (item.workspaceReferences === undefined || workspaceReferencesSchema.safeParse(item.workspaceReferences).success)
+    && ((item.steeringTarget === undefined && item.steeringId === undefined) || (item.held === "failed" &&
+      steeringRequest.safeParse({ target: item.steeringTarget, id: item.steeringId, text: item.text }).success))
     && (item.held === undefined || item.held === "failed" || item.held === "unconfirmed");
 }
 
@@ -251,8 +265,10 @@ function writeQueue(chatId: string, previous: QueuedMessage[], queue: QueuedMess
         return !removedVersions.has(queueVersion(item)) && !(receipt && sameDraft(receipt, item));
       });
       const additionIds = new Set(additions.map(item => item.id));
-      const kept = retained.filter(item => !additionIds.has(item?.id));
-      const updated = changed ? [...additions.filter(item => item.held === "failed"), ...kept,
+      // Reserving an update must not reorder the other messages on reload.
+      const reserved = new Map(additions.filter(item => item.steeringId && retained.some(old => old?.id === item.id)).map(item => [item.id, item]));
+      const kept = retained.filter(item => !additionIds.has(item?.id) || reserved.has(item?.id)).map(item => reserved.get(item?.id) ?? item);
+      const updated = changed ? [...additions.filter(item => item.held === "failed" && !reserved.has(item.id)), ...kept,
         ...additions.filter(item => item.held !== "failed")] : retained;
       // A reservation may belong to a different conversation. In that case
       // keep the destination verbatim, even if its queue is unreadable.
@@ -292,7 +308,7 @@ export class HistoryUnavailableError extends Error {
 export const isAnswering = (chat: Chat<UIMessage>) => chat.status === "submitted" || chat.status === "streaming";
 
 function emptyAssistant(message: UIMessage) {
-  return message.role === "assistant" && message.parts.every(part =>
+  return message.role === "assistant" && !(message.metadata as { steering?: unknown[] } | undefined)?.steering?.length && message.parts.every(part =>
     part.type === "step-start" || ((part.type === "text" || part.type === "reasoning") && !part.text.trim()));
 }
 
@@ -336,6 +352,7 @@ export class ConversationSession {
   private olderRequest = 0;
   private unsettledRegeneration?: string;
   private regenerationRead?: AbortController;
+  private replacedOnReconnect?: UIMessage[];
   private olderInFlight = false;
   private noticeTimer: ReturnType<typeof setTimeout> | undefined;
   private hydrated = false;
@@ -370,6 +387,7 @@ export class ConversationSession {
   private readSequence = 0;
   private opening?: Promise<boolean>;
   private updateRequest?: { target: string; draft: ComposerDraft; id: string };
+  private queuedPost?: { item: QueuedMessage; resolve: (accepted: boolean) => void };
 
   constructor(id: string, transport: ChatTransport<UIMessage>, options: { history?: HistoryState; readHistory?: HistorySource; isSaved?: typeof isSubmissionSaved } = {}) {
     this.id = id;
@@ -385,8 +403,7 @@ export class ConversationSession {
       this.turnId = turnId;
       this.readSequence++;
       // Reattaching the reader does not cancel a POST already in flight.
-      if (turnId) this.updateRequest = undefined;
-      this.set({ steering: undefined, ...(!this.updateRequest && { sendingUpdate: false, updateError: false }) });
+      this.set({ steering: undefined, ...(!this.updateRequest && { sendingUpdate: !!this.state.sendingQueuedId, updateError: false }) });
     };
     this.chat = new Chat<UIMessage>({
       id,
@@ -413,7 +430,27 @@ export class ConversationSession {
             if (this.opening === opening) this.opening = undefined;
           }
         },
-        reconnectToStream: request => { reading(null, null); return transport.reconnectToStream(request); },
+        reconnectToStream: async request => {
+          reading(null, null);
+          const stream = await transport.reconnectToStream(request);
+          if (!stream || this.chat.lastMessage?.role !== "assistant") return stream;
+          // The SDK snapshots the last assistant *before* consuming the first
+          // event. A replacement must start at the question, while an approval
+          // continues the stored answer. Peek only at the reconnect preamble.
+          const [probe, replay] = stream.tee();
+          const reader = probe.getReader();
+          const { value } = await reader.read();
+          void reader.cancel();
+          if (value?.type === "data-turn-replacement" && !this.disposed) {
+            const previous = this.chat.messages;
+            const index = previous.findIndex(message => message.role === "user" && message.id === value.data);
+            if (index < 0) { await replay.cancel(); return null; }
+            this.replacedOnReconnect = previous;
+            this.set({ regenerating: true });
+            this.chat.messages = previous.slice(0, index + 1);
+          }
+          return replay;
+        },
       },
       sendAutomaticallyWhen: options => !this.state.recoveringApprovalId && lastAssistantMessageIsCompleteWithApprovalResponses(options),
       onData: part => {
@@ -422,20 +459,40 @@ export class ConversationSession {
         if (part.type === "data-turn-steering") {
           const snapshot = part.data as SteeringSnapshot;
           this.set({ steering: snapshot });
-          if (this.updateRequest?.target === snapshot.target) this.checkUpdateReceipt(snapshot.records);
+          this.checkUpdateReceipt(snapshot.records, snapshot.target);
+          if (!snapshot.open && this.updateRequest?.target === snapshot.target) this.unconfirmedUpdate(this.updateRequest);
+          if (!snapshot.open && this.queuedPost?.item.steeringTarget === snapshot.target)
+            this.finishQueuedUpdate(this.queuedPost.item, false);
         }
         if (part.type === "data-turn-status") this.noteNotice(part.data as TurnNotice | { state: "running" });
         if (part.type === "data-context-status") this.set({ organizing: (part.data as { organizing: boolean }).organizing });
       },
       onFinish: ({ messages, message, isAbort, isError, isDisconnect, finishReason }) => {
-        const last = messages.at(-1);
+        let last = messages.at(-1);
         // A replayed receipt or a stream cut off before the reply can close
         // without either a finish chunk or an SDK network error.
         if (this.submission && (isDisconnect || (!isAbort && !isError && finishReason === undefined
           && last && (last.id === this.submission.id || emptyAssistant(last))))) this.submission.needsCatchUp = true;
         this.noteNotice({ state: "running" });
+        // A disconnected reader can leave HTTP unresolved. The durable hold
+        // survives, but a finished stream must release the submission lock.
+        if (this.updateRequest || this.state.queue.some(item => item.steeringId)) {
+          const records = (last?.metadata as { steering?: SteeringSnapshot["records"] } | undefined)?.steering;
+          if (records) this.checkUpdateReceipt(records);
+          if (this.updateRequest) this.unconfirmedUpdate(this.updateRequest);
+          if (this.queuedPost) this.finishQueuedUpdate(this.queuedPost.item, false);
+        }
         const snapshot = this.state.steering;
-        this.set({ organizing: false, steering: snapshot && { ...snapshot, open: false } });
+        // An error or stop can close the reader without finish metadata.
+        // Keep settled updates on their own answer when another turn starts.
+        if (snapshot?.records.length && !snapshot.open && last?.role === "assistant" && last.id === message.id) {
+          const metadata = last.metadata as { steering?: SteeringSnapshot["records"] } | undefined;
+          if (!metadata?.steering || metadata.steering.length < snapshot.records.length) {
+            last = { ...last, metadata: { ...metadata, steering: snapshot.records } };
+            this.chat.messages = [...messages.slice(0, -1), last];
+          }
+        }
+        this.set({ organizing: false, steering: snapshot && { ...snapshot, open: false, ownerMessageId: last?.id ?? message.id } });
         // A stop can arrive while the optimistic approval response is still
         // the last step. Read back the saved decision before allowing any
         // automatic continuation, or the SDK would submit the decision again.
@@ -498,7 +555,7 @@ export class ConversationSession {
     const queue = hasQueue ? this.state.queue : Array.isArray(storedQueue) ? storedQueue.filter(validQueueEntry) : [];
     if (!hasQueue && storedQueue !== undefined && (!Array.isArray(storedQueue) || storedQueue.length !== queue.length)) onDamage();
     // Something written before this ran (a draft moved in) is newer than what was stored.
-    const draft = this.hasDraft ? this.state.draft : stored ? { text: stored.text, attachments: stored.attachments, workspaceReferences: stored.workspaceReferences } : EMPTY_DRAFT;
+    const draft = this.hasDraft ? this.state.draft : this.restoredDraft(stored);
     const pending = this.id === DRAFT_CHAT ? [] : readSubmissions(this.id, onDamage).filter(item =>
       !queue.some(entry => entry.id === item.id && entry.held === "unconfirmed"));
     for (const item of pending) this.persistedQueue.set(item, queueVersion(item));
@@ -506,11 +563,21 @@ export class ConversationSession {
     const transferred = stored?.queueTransfer && queue.find(entry =>
       entry.held === "failed" && entry.queueTransfer === stored.queueTransfer && sameDraft(entry, stored));
     this.set({ draft: transferred && !this.hasDraft ? EMPTY_DRAFT : draft, damagedQueue,
+      ...(this.isUnconfirmedUpdate(draft) && !this.state.sendingUpdate && { updateError: true }),
       queue: [...pending, ...queue.filter(entry => !pending.some(item => item.id === entry.id))] });
     if (transferred && !this.hasDraft) this.finishQueueEdit(transferred, draft);
+    if (this.state.steering) this.checkUpdateReceipt(this.state.steering.records, this.state.steering.target);
   }
 
   private get storageId() { return this.id === DRAFT_CHAT ? null : this.id; }
+
+  /** Recreate the receipt only from the exact stored draft. Keep it out of
+   * the editable fields, so a later edit cannot inherit the old identity. */
+  private restoredDraft(stored: ReturnType<typeof readChatDraft>): ComposerDraft {
+    const draft = stored ? { text: stored.text, attachments: stored.attachments, workspaceReferences: stored.workspaceReferences } : EMPTY_DRAFT;
+    this.updateRequest = stored?.pendingUpdate ? { ...stored.pendingUpdate, draft } : undefined;
+    return draft;
+  }
 
   // --- the message box ------------------------------------------------------------------------
 
@@ -620,8 +687,7 @@ export class ConversationSession {
     this.unsavedDraftBase = undefined;
     this.typedHere = false;
     this.restoredId = undefined;
-    this.set({ draft: stored ? { text: stored.text, attachments: stored.attachments, workspaceReferences: stored.workspaceReferences } : EMPTY_DRAFT,
-      draftStorageError: false });
+    this.set({ draft: this.restoredDraft(stored), updateError: !!stored?.pendingUpdate, draftStorageError: false });
     // The version just read may belong to another window. It is available
     // for explicit recovery only, never for an automatic conversation move.
     return false;
@@ -633,6 +699,7 @@ export class ConversationSession {
     const previous = this.state.draft;
     const draft = typeof change === "function" ? change(previous) : change;
     if (draft.text === previous.text && draft.attachments === previous.attachments && draft.workspaceReferences === previous.workspaceReferences) return;
+    if (!this.state.sendingUpdate) this.updateRequest = undefined;
     if (options.typed !== false) this.typedHere = true;
     this.restoredId = options.restoredId;
     if (options.persist === false) {
@@ -640,10 +707,10 @@ export class ConversationSession {
       this.conflictDraft = undefined;
       this.unsavedDraftBase = undefined;
       this.draftVersion = { current: options.storedValue ?? null };
-      this.set({ draft, draftStorageError: false });
+      this.set({ draft, draftStorageError: false, updateError: false });
       return;
     }
-    this.set({ draft });
+    this.set({ draft, updateError: false });
     if (typeof window !== "undefined" && window.riaDesktop?.chatStorage?.edit) {
       if (this.conflictDraft) {
         this.saveConflictDraft(this.conflictDraft);
@@ -663,7 +730,7 @@ export class ConversationSession {
       return;
     }
     const saved = draft.text || draft.attachments.length
-      ? writeChatDraft(this.storageId, draft)
+      ? writeChatDraft(this.storageId, draft, version => { this.draftVersion = version; })
       : releaseStoredChatDraft(this.storageId, this.unsavedDraftBase ?? previous)?.();
     if (saved) this.unsavedDraftBase = undefined;
     else this.unsavedDraftBase ??= previous;
@@ -711,7 +778,7 @@ export class ConversationSession {
   }
 
   takeDraftForSubmission() {
-    if (this.disposed || this.uploading || this.state.startingSend) throw new HistoryUnavailableError();
+    if (this.disposed || this.uploading || this.state.startingSend || this.isUnconfirmedUpdate(this.state.draft)) throw new HistoryUnavailableError();
     const original = this.draftRelease();
     if (!this.hasDraft || !window.riaDesktop?.chatStorage?.edit) return { draft: this.takeDraft({ persist: false }), release: original };
     // Creation and the submission lock can outlive this window. Reserve the
@@ -759,6 +826,7 @@ export class ConversationSession {
   /** Keep both conversations' text when moving an explicitly typed new draft. */
   moveDraftTo(target: ConversationSession, explicit = false) {
     if (this.disposed || !this.hasDraft || this === target || target.disposed) return false;
+    if (this.isUnconfirmedUpdate(this.state.draft) || target.isUnconfirmedUpdate(target.state.draft)) return false;
     this.flushEdits();
     target.flushEdits();
     const draft = this.state.draft;
@@ -778,6 +846,7 @@ export class ConversationSession {
       if (!ownsSource && !explicit) return false;
       snapshot = draftSnapshot(storage, target.storageId);
       const existing = snapshotDraft(snapshot);
+      if (existing?.pendingUpdate || saved?.pendingUpdate) return false;
       const otherDrafts = [existing, target.hasDraft ? target.state.draft : null].filter((item): item is ComposerDraft => item !== null && !sameDraft(item, draft));
       if (otherDrafts.length && ((!this.typedHere && !explicit) || !storage.atomic)) return false;
       replaced = otherDrafts.filter((item, index) => !otherDrafts.slice(0, index).some(other => sameDraft(other, item)))
@@ -809,7 +878,7 @@ export class ConversationSession {
     if (!committed) {
       storedValue = null;
       const shared = readChatDraft(this.storageId, version => { storedValue = version.current; });
-      if (shared && !sameDraft(shared, draft)) return false;
+      if (shared && (shared.pendingUpdate || !sameDraft(shared, draft))) return false;
     }
     this.setDraft(draft, { typed: false, restoredId, persist: false, storedValue });
     return true;
@@ -866,7 +935,7 @@ export class ConversationSession {
   }
 
   queueDraft() {
-    if (this.uploading) return false;
+    if (this.uploading || this.isUnconfirmedUpdate(this.state.draft)) return false;
     const draft = this.state.draft;
     const release = this.draftRelease();
     const queued = { ...draft, id: crypto.randomUUID(), text: draft.text.trim(), attachments: [...draft.attachments] };
@@ -902,7 +971,7 @@ export class ConversationSession {
     if (stored) { this.setDraft(draft, { persist: false, storedValue }); return true; }
     const shared = readChatDraft(this.storageId, version => { this.draftVersion = version; });
     if (!shared || (item.queueTransfer && item.queueTransfer === shared.queueTransfer)) return false;
-    this.set({ draft: { text: shared.text, attachments: shared.attachments, workspaceReferences: shared.workspaceReferences } });
+    this.set({ draft: this.restoredDraft(shared), updateError: !!shared.pendingUpdate });
     return true;
   }
 
@@ -954,7 +1023,7 @@ export class ConversationSession {
       const intoDraft = this.setQueue(queue => queue.filter(item => item.id !== id), storage => {
         const snapshot = draftSnapshot(storage, this.storageId);
         const existing = snapshotDraft(snapshot);
-        if (existing && !sameDraft(existing, draft)) return null;
+        if (existing && (existing.pendingUpdate || !sameDraft(existing, draft))) return null;
         const changes = draftChanges(snapshot, value);
         return [...changes, ...(source?.changes(storage).filter(change => !changes.some(other => other.key === change.key)) ?? [])];
       }, pending);
@@ -969,7 +1038,7 @@ export class ConversationSession {
     if (!queued && !pending) {
       let storedValue: string | null = null;
       const shared = readChatDraft(this.storageId, version => { storedValue = version.current; });
-      if (!this.hasDraft && (!shared || sameDraft(shared, draft))) {
+      if (!this.hasDraft && (!shared || (!shared.pendingUpdate && sameDraft(shared, draft)))) {
         this.setDraft(draft, { typed: false, restoredId: id, persist: false, storedValue });
         return true;
       }
@@ -1059,6 +1128,7 @@ export class ConversationSession {
         if (index < 0) throw new HistoryUnavailableError();
         const suffix = mapped.uiMessages.slice(index);
         this.chat.messages = [...this.chat.messages.slice(0, -1), ...suffix];
+        this.checkSavedUpdates(suffix);
         const images = { ...this.state.images }, videos = { ...this.state.videos };
         for (const { id } of suffix) {
           if (mapped.imageMap[id]) images[id] = mapped.imageMap[id]; else delete images[id];
@@ -1093,13 +1163,26 @@ export class ConversationSession {
       if (!currentPage()) return {};
       const mapped = mapStoredMessagesToUI((page.data ?? []) as Parameters<typeof mapStoredMessagesToUI>[0]);
       const current = this.chat.messages;
-      this.chat.messages = [...mapped.uiMessages.filter(message => !current.some(item => item.id === message.id)), ...current];
+      const olderRows = mapped.uiMessages.filter(message => !current.some(item => item.id === message.id));
+      this.chat.messages = [...olderRows, ...current];
+      this.checkSavedUpdates(olderRows);
       this.set({ images: { ...mapped.imageMap, ...this.state.images }, videos: { ...mapped.videoMap, ...this.state.videos }, olderCursor: page.pageInfo?.nextCursor ?? null });
       return {};
     } catch (error) {
       return currentPage() ? { error } : {};
     } finally {
       if (currentPage()) { this.olderInFlight = false; this.set({ loadingOlder: false }); }
+    }
+  }
+
+  // The reply can finish before the reader reconnects. Any newly loaded
+  // history page can carry the only receipt for a lost POST response.
+  private checkSavedUpdates(messages: UIMessage[]) {
+    if (!this.updateRequest && !this.state.queue.some(item => item.steeringId)) return;
+    for (const message of messages) {
+      if (message.role !== "assistant") continue;
+      const records = (message.metadata as { steering?: SteeringSnapshot["records"] } | undefined)?.steering;
+      if (records) this.checkUpdateReceipt(records);
     }
   }
 
@@ -1119,14 +1202,7 @@ export class ConversationSession {
       this.olderInFlight = false;
     }
     if (next !== current) this.chat.messages = next;
-    // The reply can finish before the reader reconnects, leaving only the
-    // saved record to confirm an update whose POST response was also lost.
-    if (this.updateRequest) for (const message of mapped.uiMessages) {
-      if (message.role !== "assistant") continue;
-      const records = (message.metadata as { steering?: SteeringSnapshot["records"] } | undefined)?.steering;
-      if (records) this.checkUpdateReceipt(records);
-      if (!this.updateRequest) break;
-    }
+    this.checkSavedUpdates(mapped.uiMessages);
     const prefixIds = new Set(prefix.map(message => message.id));
     this.set({
       images: { ...Object.fromEntries(Object.entries(this.state.images).filter(([id]) => prefixIds.has(id))), ...mapped.imageMap },
@@ -1222,26 +1298,30 @@ export class ConversationSession {
       await this.chat.regenerate(options);
     } finally {
       if (!this.disposed) {
-        this.unsettledRegeneration = this.readSequence !== reading ? this.turnId ?? undefined : undefined;
-        const controller = new AbortController();
-        this.regenerationRead = controller;
-        try {
-          const payload = await this.readHistory(this.id, undefined, this.unsettledRegeneration, controller.signal);
-          if (!this.disposed) {
-            this.applyRecentHistory(payload, previous);
-            this.unsettledRegeneration = undefined;
-          }
-        } catch (error) {
-          if (!this.disposed) {
-            this.chat.messages = previous;
-            this.set({ history: "error" });
-          }
-          throw error;
-        } finally {
-          if (this.regenerationRead === controller) this.regenerationRead = undefined;
-          if (!this.disposed) this.set({ regenerating: false });
-        }
+        await this.reconcileRegeneration(previous, this.readSequence !== reading ? this.turnId : null);
       }
+    }
+  }
+
+  private async reconcileRegeneration(previous: UIMessage[], turnId: string | null) {
+    this.unsettledRegeneration = turnId ?? undefined;
+    const controller = new AbortController();
+    this.regenerationRead = controller;
+    try {
+      const payload = await this.readHistory(this.id, undefined, this.unsettledRegeneration, controller.signal);
+      if (!this.disposed) {
+        this.applyRecentHistory(payload, previous);
+        this.unsettledRegeneration = undefined;
+      }
+    } catch (error) {
+      if (!this.disposed) {
+        this.chat.messages = previous;
+        this.set({ history: "error" });
+      }
+      throw error;
+    } finally {
+      if (this.regenerationRead === controller) this.regenerationRead = undefined;
+      if (!this.disposed) this.set({ regenerating: false });
     }
   }
 
@@ -1273,9 +1353,9 @@ export class ConversationSession {
   // --- sending and following ------------------------------------------------------------------
 
   /** The wait belongs to the sending session, even when its view is gone. */
-  holdSendStart() {
+  holdSendStart(mode: true | "replan" = true) {
     if (this.disposed || this.state.startingSend || this.state.directOperation) throw new HistoryUnavailableError();
-    this.set({ startingSend: true });
+    this.set({ startingSend: mode });
     return () => {
       this.set({ startingSend: false });
       this.trimIfInactive();
@@ -1404,43 +1484,145 @@ export class ConversationSession {
       })
       .finally(() => {
         this.reconnecting = false;
+        const previous = this.replacedOnReconnect;
+        this.replacedOnReconnect = undefined;
+        if (previous && !this.disposed) {
+          // Reconciliation restores the saved branch and marks history
+          // unavailable on failure, just as for a local regeneration.
+          return this.reconcileRegeneration(previous, this.turnId).catch(() => undefined);
+        }
         // The turn can finish during the reconnect, before this window could read it.
         return this.addNewTurns();
       })
       .catch(() => { /* The next history read can recover an interrupted reconnect. */ });
   }
 
-  private checkUpdateReceipt(records: SteeringSnapshot["records"]) {
+  private checkUpdateReceipt(records: SteeringSnapshot["records"], target?: string) {
     const request = this.updateRequest;
-    if (request && records.some(record => record.id === request.id && record.text === request.draft.text.trim()))
+    if (request && (!target || request.target === target) && records.some(record => record.id === request.id && record.text === request.draft.text.trim()))
       this.acceptUpdate(request);
+    for (const item of this.state.queue) {
+      if (item.held === "failed" && item.steeringId && (!target || item.steeringTarget === target)
+        && records.some(record => record.id === item.steeringId && record.text === item.text.trim()))
+        this.finishQueuedUpdate(item, true);
+    }
   }
 
   private acceptUpdate(request: NonNullable<ConversationSession["updateRequest"]>) {
-    if (this.disposed || this.updateRequest !== request) return;
+    if (this.disposed || this.updateRequest?.id !== request.id || this.updateRequest.target !== request.target) return;
     this.updateRequest = undefined;
-    this.set({ sendingUpdate: false, updateError: false });
-    if (this.state.draft === request.draft) this.setDraft(EMPTY_DRAFT, { typed: false });
+    this.set({ sendingUpdate: !!this.state.sendingQueuedId, updateError: false });
+    if (this.state.draft === request.draft) {
+      // Text equality alone cannot distinguish a later edit in another
+      // window. Retire only the stored version that carried this request.
+      const release = releaseStoredChatDraft(this.storageId, request.draft, this.draftVersion);
+      const failed = release && !release();
+      this.setDraft(EMPTY_DRAFT, { typed: false, persist: false });
+      if (failed) this.set({ draftStorageError: true });
+    }
+  }
+
+  isUnconfirmedUpdate(draft: ComposerDraft, target?: string) {
+    return this.updateRequest?.draft === draft && (!target || this.updateRequest.target === target);
+  }
+
+  private unconfirmedUpdate(request: NonNullable<ConversationSession["updateRequest"]>) {
+    if (this.disposed || this.updateRequest !== request) return;
+    if (this.state.draft !== request.draft) this.updateRequest = undefined;
+    this.set({ sendingUpdate: !!this.state.sendingQueuedId, updateError: !!this.updateRequest });
+  }
+
+  private acceptsUpdate(target: string, draft: ComposerDraft) {
+    const current = this.state.steering;
+    return !this.disposed && isAnswering(this.chat) && current?.open && current.target === target
+      && isTextDraft(draft) && canSteerText(current.records, draft.text);
   }
 
   async steer(target: string, draft: ComposerDraft) {
-    const current = this.state.steering;
-    if (!current?.open || current.target !== target || this.state.draft !== draft || this.state.sendingUpdate
-      || !isAnswering(this.chat) || this.disposed || this.uploading || draft.attachments.length || draft.workspaceReferences?.length || !draft.text.trim()) return;
-    const request = this.updateRequest?.target === target && this.updateRequest.draft === draft
-      ? this.updateRequest : { target, draft, id: crypto.randomUUID() };
+    if (this.state.draft !== draft || this.state.sendingUpdate || this.uploading || !this.acceptsUpdate(target, draft)) return;
+    const retry = this.updateRequest?.draft === draft ? this.updateRequest : undefined;
+    if (retry && retry.target !== target) return;
+    const request = { target, draft, id: retry?.id ?? crypto.randomUUID() };
+    this.draftEdits.flush();
+    // Attach the request to the existing draft before posting. A refresh
+    // can then reconcile it even if neither network receipt reached us.
+    const value = draftValue({ ...draft, pendingUpdate: { target, id: request.id } });
+    if (this.conflictDraft || !mutateChatStorage(storage => {
+      const current = draftSnapshot(storage, this.storageId);
+      if (current.current !== this.draftVersion.current || current.legacy !== (this.draftVersion.legacy ?? null)) return null;
+      return draftChanges(current, value);
+    })) {
+      this.set({ draftStorageError: this.conflictDraft ? "conflict" : true, updateError: !!retry });
+      return;
+    }
+    this.draftVersion = { current: value };
+    this.unsavedDraftBase = undefined;
     this.updateRequest = request;
-    this.set({ sendingUpdate: true, updateError: false });
+    this.set({ sendingUpdate: true, updateError: false, draftStorageError: false });
+    if (await this.postUpdate(target, request.id, draft.text)) this.acceptUpdate(request);
+    else this.unconfirmedUpdate(request);
+  }
+
+  private async postUpdate(target: string, id: string, text: string) {
     try {
       const response = await workspaceFetch("/api/chat/" + encodeURIComponent(this.id) + "/stream", {
         method: "POST", headers: { "Content-Type": "application/json" },
-        body: JSON.stringify({ target, id: request.id, text: draft.text }),
+        body: JSON.stringify({ target, id, text }),
       });
-      if (!response.ok) throw new Error("Update refused");
-      this.acceptUpdate(request);
-    } catch {
-      if (!this.disposed && this.updateRequest === request)
-        this.set({ sendingUpdate: false, updateError: true });
+      return response.ok;
+    } catch { return false; }
+  }
+
+  private finishQueuedUpdate(item: QueuedMessage, accepted: boolean) {
+    // Another reader may already have retired this version. Queue removals
+    // match the stored version and keep a replacement made in that window.
+    const removed = accepted && this.state.queue.includes(item)
+      && this.setQueue(queue => queue.filter(entry => entry !== item));
+    if (this.queuedPost?.item === item) {
+      this.queuedPost.resolve(removed);
+      this.queuedPost = undefined;
+    }
+  }
+
+  async steerQueued(target: string, item: QueuedMessage): Promise<boolean> {
+    const snapshot = this.state.steering;
+    if (this.state.sendingUpdate || this.disposed || !isAnswering(this.chat) || !snapshot || snapshot.target !== target
+      || !this.state.queue.includes(item) || !validQueueEntry(item) || !canSteerQueued(snapshot, item)) return false;
+    const held = { ...item, held: "failed" as const, steeringTarget: target, steeringId: item.steeringId ?? crypto.randomUUID() };
+    if (!validQueueEntry(held)) return false;
+    this.set({ sendingUpdate: true, sendingQueuedId: item.id });
+    try {
+      return await withSubmissionLock(this.id, item.id, () => {
+        if (this.disposed || !this.state.queue.includes(item)) return false;
+        if (this.queuedElsewhereWasChanged(item)) {
+          this.set({ queue: this.state.queue.filter(entry => entry !== item) });
+          return false;
+        }
+        // Reserve the exact durable version before contacting the service.
+        // Even a turn that closed while waiting for the lock must not turn
+        // this explicit update into an automatic send on the next turn.
+        const reserve = (queue: QueuedMessage[]) => queue.map(entry => entry === item ? held : entry);
+        // A failed reservation leaves the original queue intact on disk and
+        // in the window. No update was posted.
+        if (!this.setQueue(reserve, undefined, item)) return false;
+        if (!this.acceptsUpdate(target, held) || !this.state.queue.includes(held)) return false;
+        // Either channel can confirm the update. A delayed HTTP response must
+        // neither retain the lock nor settle a later attempt.
+        const receipt = new Promise<boolean>(resolve => { this.queuedPost = { item: held, resolve }; });
+        void this.postUpdate(target, held.steeringId, held.text).then(accepted => {
+          if (this.disposed) return;
+          if (!accepted) {
+            if (this.queuedPost?.item === held) this.finishQueuedUpdate(held, false);
+            return;
+          }
+          const matching = this.state.queue.find(entry => entry.id === held.id && entry.steeringId === held.steeringId &&
+            entry.steeringTarget === held.steeringTarget && sameDraft(entry, held));
+          if (matching) this.finishQueuedUpdate(matching, true);
+        });
+        return receipt;
+      });
+    } finally {
+      if (!this.disposed) this.set({ sendingUpdate: false, sendingQueuedId: undefined });
     }
   }
 
@@ -1471,6 +1653,7 @@ export class ConversationSession {
     // The evicted reader must never write its older queue back over it.
     this.leaveComposer();
     this.disposed = true;
+    if (this.queuedPost) this.finishQueuedUpdate(this.queuedPost.item, false);
     this.regenerationRead?.abort();
     this.historyRequest++;
     clearTimeout(this.noticeTimer);
