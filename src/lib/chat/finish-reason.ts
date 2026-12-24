@@ -89,6 +89,7 @@ export function deliveryEvidence(operations: Operation[], unverified = false, re
   const pending = new Set<string>();
   const finishedCommands = new Set<string>();
   const agents = new Set<string>();
+  const finishedAgents = new Set<string>();
   const files = new Set<string>();
   let plan: boolean | undefined;
   let evidence = received.length > 0;
@@ -103,18 +104,18 @@ export function deliveryEvidence(operations: Operation[], unverified = false, re
     const terminal = toolName === "runTerminalCommand" || toolName === "checkTerminalCommand";
     const agent = toolName === "runSubagent" || toolName === "checkSubagents";
     const id = typeof value.id === "string" ? value.id : key;
-    if (terminal || toolName === "stopTerminalCommand") {
-      // Concurrent checks can finish out of order. A final process result wins.
-      if (value.status === "running" && finishedCommands.has(id)) continue;
-      if (["completed", "failed", "timed-out", "stopped"].includes(String(value.status))) {
-        finishedCommands.add(id);
-        pending.delete(id);
+    if (terminal || agent || toolName === "stopTerminalCommand") {
+      // Concurrent checks can finish out of order. A stale running
+      // observation must not replace a final result, including a failure.
+      const active = agent ? agents : pending;
+      const finished = agent ? finishedAgents : finishedCommands;
+      if (value.status === "running") {
+        if (finished.has(id)) continue;
+        active.add(id);
+      } else if (["done", "completed", "failed", "timed-out", "stopped", "interrupted"].includes(String(value.status))) {
+        finished.add(id);
+        active.delete(id);
       }
-    }
-    if (terminal || agent) {
-      const active = terminal ? pending : agents;
-      if (value.status === "running") active.add(id);
-      else active.delete(id);
     }
     const receipt = reportedOutcome(toolName, value);
     if (state !== "output-available" || toolStepState(toolName, output) !== "done"

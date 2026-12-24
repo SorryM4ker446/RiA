@@ -85,6 +85,17 @@ test("delivery follows tool receipts without treating a page cursor or extension
   assert.equal(deliveryEvidence([running, done, call("checkTerminalCommand", { id: "other", status: "running" })]).delivery, "unverified");
 });
 
+test("a late running check cannot reopen a finished agent or erase its failed result", () => {
+  const check = (status: string, id = "child") => ({
+    toolName: "checkSubagents", input: { id }, state: "output-available", output: { id, status, background: true },
+  });
+  assert.equal(deliveryEvidence([check("done"), check("running")]).delivery, "reported");
+  assert.equal(deliveryEvidence([check("done"), check("running", "other")]).reason, "awaiting-subagents");
+  for (const status of ["failed", "stopped", "interrupted"]) {
+    assert.equal(deliveryEvidence([check(status), check("running")], false, ["child"]).delivery, "unverified");
+  }
+});
+
 for (const [scenario, status, reason, notice] of [
   ["blank", "failed", "empty-report", "task-failed"],
   ["length", "failed", "output-limit", "task-failed"],
