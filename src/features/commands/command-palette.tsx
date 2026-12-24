@@ -1,6 +1,6 @@
 "use client";
 
-import { useCallback, useEffect, useId, useMemo, useRef, useState, type ComponentType, type PointerEvent as ReactPointerEvent } from "react";
+import { useCallback, useEffect, useId, useLayoutEffect, useMemo, useRef, useState, type ComponentType, type PointerEvent as ReactPointerEvent } from "react";
 import { usePathname, useRouter } from "next/navigation";
 import * as Dialog from "@radix-ui/react-dialog";
 import { CornerDownLeft, Cpu, GripHorizontal, Keyboard, MessageSquarePlus, MessagesSquare, PanelRight, Pin, Search, Settings2, TextCursorInput, X } from "lucide-react";
@@ -140,13 +140,24 @@ export function CommandPalette({ pages }: { pages: PalettePage[] }) {
     return () => { window.removeEventListener("keydown", onKey); window.removeEventListener(OPEN_EVENT, onOpen); };
   }, [chat, summon]);
 
-  // A moved box stays whole inside a window that shrinks.
-  useEffect(() => {
-    if (!position) return;
-    const keep = () => setPosition(old => old && panel.current ? clampToWindow(old.left, old.top, panel.current.offsetWidth, panel.current.offsetHeight) : old);
+  // The panel itself can grow when results arrive, even in a stationary window.
+  const moved = position !== null;
+  useLayoutEffect(() => {
+    const node = panel.current;
+    if (!moved || !node) return;
+    const keep = () => {
+      const { width, height } = node.getBoundingClientRect();
+      setPosition(old => {
+        if (!old) return old;
+        const next = clampToWindow(old.left, old.top, width, height);
+        return next.left === old.left && next.top === old.top ? old : next;
+      });
+    };
+    const observer = new ResizeObserver(keep);
+    observer.observe(node);
     window.addEventListener("resize", keep);
-    return () => window.removeEventListener("resize", keep);
-  }, [position]);
+    return () => { observer.disconnect(); window.removeEventListener("resize", keep); };
+  }, [moved]);
 
   function startDrag(event: ReactPointerEvent<HTMLElement>) {
     const node = panel.current;
@@ -161,7 +172,7 @@ export function CommandPalette({ pages }: { pages: PalettePage[] }) {
     const move = (next: PointerEvent) => {
       // Carrying it aside says it should stay there.
       setPinned(true);
-      setPosition(clampToWindow(box.left + next.clientX - from.x, box.top + next.clientY - from.y, box.width, box.height));
+      setPosition(clampToWindow(box.left + next.clientX - from.x, box.top + next.clientY - from.y, node.offsetWidth, node.offsetHeight));
     };
     const end = () => {
       handle.removeEventListener("pointermove", move);
