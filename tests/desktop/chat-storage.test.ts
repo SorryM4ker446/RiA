@@ -310,3 +310,29 @@ test("legacy launch origins are limited to recorded service readiness and visite
     origins: ["http://127.0.0.1:40100", "http://127.0.0.1:40000", "http://127.0.0.1:39999"], complete: true,
   });
 });
+
+test("restore separates edit chains, retry records and submission transfers across versions", async t => {
+  const { store } = fixture(t);
+  const prefix = "d482ae48-e08f-47b6-b03d-4213e65f3321/";
+  const pending = SUBMISSIONS + "pending";
+  store.setItem(DRAFT, "original");
+  store.setItem(QUEUE, JSON.stringify({ unrelated: [] }));
+  store.setItem(pending, "before");
+  const first = store.edit(1, { kind: "draft", ticket: "a", chatId: ":new", expected: "original", value: "late" });
+  const conflict = store.edit(1, { kind: "draft", ticket: "b", after: "a", prefix, chatId: ":new", expected: "late", value: "wrong" });
+  assert.equal((await first).status, "saved");
+  assert.equal((await conflict).status, "conflict");
+  assert.equal(store.getItem(DRAFT), "late");
+  assert.equal(store.getItem(prefix + DRAFT), null);
+  const retry = { id: "pending", text: "retry", attachments: [], held: "failed" };
+  const next = await store.edit(1, { kind: "retry", ticket: "c", prefix, chatId: "chat-1", expected: null, value: JSON.stringify(retry) });
+  assert.equal(next.status, "saved");
+  assert.deepEqual(JSON.parse(store.getItem(prefix + QUEUE)), { "chat-1": [retry] });
+  assert.deepEqual(JSON.parse(store.getItem(QUEUE)), { unrelated: [] });
+  assert.deepEqual(store.keys(prefix + SUBMISSIONS), []);
+  assert.equal(store.compareAndSet([{ key: prefix + pending, value: "after", expected: null }]), true);
+  assert.deepEqual(store.keys(prefix + SUBMISSIONS), [prefix + pending]);
+  assert.equal(store.getItem(pending), "before");
+  assert.throws(() => store.getItem(prefix + prefix + QUEUE));
+  assert.throws(() => store.edit(1, { kind: "draft", prefix: "../", ticket: "d", chatId: ":new", expected: null, value: "bad" }));
+});

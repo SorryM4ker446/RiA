@@ -337,3 +337,37 @@ test("restoring a summary without a valid history revision discards compression 
   assert.equal(restored.summary, null); assert.equal(restored.summaryUpToMessageId, null); assert.equal(restored.summaryRevision, null);
   assert.ok(restored.messages.some(message => message.content === "before the backup"));
 });
+
+test("a reconnect during replacement only advertises the version available after release", async () => {
+  const { GET } = await import("@/app/api/conversations/events/route");
+  const { recordWorkspaceVersion, workspaceVersion } = await import("@/lib/server/workspace-version");
+  const version = crypto.randomUUID();
+  const reader = await exclusiveDataOperation(async () => {
+    const response = await GET(new NextRequest("http://localhost/api/conversations/events", { headers: { cookie } }));
+    assert.equal(response.status, 200);
+    const reader = response.body!.getReader();
+    assert.equal(await workspaceVersion(), "original");
+    await db.$transaction(tx => recordWorkspaceVersion(tx, version));
+    return reader;
+  });
+  try {
+    const event = new TextDecoder().decode((await reader.read()).value);
+    assert.match(event, /^event: ready/);
+    assert.ok(event.includes(version), event);
+  } finally { await reader.cancel(); }
+});
+
+test("a restored workspace can import immediately despite a previous unfinished upload", async () => {
+  const backup = await archive.createAccountBackup();
+  const staged = await beginRoute.beginBackupImport(64);
+  let next;
+  try {
+    await exclusiveDataOperation(() => restoreAccountBackup(backup.id));
+    next = await beginRoute.beginBackupImport(64);
+    assert.notEqual(next.id, staged.id);
+    await assert.rejects(beginRoute.cancelBackupImport(staged.id), { code: "NOT_FOUND" });
+    assert.ok(!(await files.listBackupFiles()).some(file => file.id === staged.id));
+  } finally {
+    await beginRoute.cancelBackupImport((next ?? staged).id);
+  }
+});

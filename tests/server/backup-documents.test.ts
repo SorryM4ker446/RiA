@@ -1,6 +1,7 @@
 import assert from "node:assert/strict";
 import { createHash } from "node:crypto";
-import { writeFile } from "node:fs/promises";
+import { syncBuiltinESMExports } from "node:module";
+import fs, { writeFile } from "node:fs/promises";
 import { after, beforeEach, test, type TestContext } from "node:test";
 import { createTestDatabase } from "../helpers/database";
 
@@ -8,6 +9,7 @@ const cleanup = createTestDatabase();
 const { db } = await import("@/db");
 const archive = await import("@/lib/backups/archive");
 const files = await import("@/lib/backups/files");
+const imports = await import("@/lib/backups/imports");
 const { restoreAccountBackup } = await import("@/lib/backups/restore");
 const { exclusiveDataOperation } = await import("@/lib/server/data-operations");
 const { indexDocument } = await import("@/lib/documents/store");
@@ -82,17 +84,94 @@ test("an archive written before format 2 still restores its documents, with the 
       chunks: [{ id: "legacy-chunk", documentId: "legacy-doc", chunkKey: "k:0", ordinal: 0, pageNumber: null, text: "仓库每周四开放。", heading: null, tokenCount: 3, terms: [{ chunkId: "legacy-chunk", term: "仓库", frequency: 1 }] }],
     }],
   };
-  const json = Buffer.from(JSON.stringify(manifest));
-  const header = Buffer.alloc(44);
-  Buffer.from("RIAB0001").copy(header); header.writeUInt32BE(json.length, 8); createHash("sha256").update(json).digest().copy(header, 12);
-  const id = crypto.randomUUID();
-  await writeFile(await files.backupFile(id), Buffer.concat([header, json]));
+  const inconsistent = structuredClone(manifest);
+  inconsistent.documents[0].chunks[0].text = "旧内容";
+  const mixed = await upload(archiveBytes(inconsistent));
+  try {
+    await assert.rejects(exclusiveDataOperation(() => imports.completeBackupImport(mixed)), { code: "VALIDATION_ERROR" });
+  } finally { await imports.cancelBackupImport(mixed); }
+  const id = await upload(archiveBytes(manifest));
+  assert.equal((await exclusiveDataOperation(() => imports.completeBackupImport(id))).counts.documents, 1);
 
   await exclusiveDataOperation(() => restoreAccountBackup(id));
   const restored = await db.knowledgeDocument.findFirstOrThrow({ include: { chunks: { include: { search: true } } } });
   assert.equal(restored.filename, "旧手册.txt");
   assert.ok(restored.chunks[0].search?.terms.includes(Buffer.from("仓库").toString("hex")));
   assert.ok((await retrieveDocuments("仓库开放")).sources.some(source => source.snippet.includes("每周四")));
+});
+
+function archiveBytes(manifest: unknown, blocks: Buffer[] = []) {
+  const json = Buffer.from(JSON.stringify(manifest));
+  const header = Buffer.alloc(44);
+  Buffer.from("RIAB0001").copy(header);
+  header.writeUInt32BE(json.length, 8);
+  createHash("sha256").update(json).digest().copy(header, 12);
+  return Buffer.concat([header, json, ...blocks]);
+}
+
+async function upload(bytes: Buffer) {
+  const { id } = await imports.beginBackupImport(bytes.length);
+  await imports.appendBackupImport(id, 0, new Request("http://localhost/api/backups/import/" + id, {
+    method: "PUT", headers: { "content-type": "application/octet-stream" }, body: new Uint8Array(bytes),
+  }));
+  return id;
+}
+
+for (const damage of ["checksum", "document metadata", "repeated chunk IDs"]) {
+  test(`import rejects a damaged second document before publishing the archive (${damage})`, async () => {
+    for (const filename of ["first.txt", "second.txt"]) {
+      await indexDocument({ filename, format: "txt", byteSize: 6, pages: [{ pageNumber: null, text: "sample" }] });
+    }
+    const original = await archive.createAccountBackup(false);
+    let bytes: Buffer = await fs.readFile(await files.backupFile(original.id));
+    if (damage === "checksum") bytes[bytes.length - 3] ^= 0xff;
+    else if (damage === "repeated chunk IDs") {
+      const start = 44 + bytes.readUInt32BE(8);
+      const manifest = JSON.parse(bytes.subarray(44, start).toString("utf8"));
+      const first = manifest.documents[0].content;
+      manifest.documents[1].content = first;
+      const block = bytes.subarray(start, start + first.byteSize);
+      bytes = archiveBytes(manifest, [block, block]);
+    } else {
+      const json = bytes.subarray(44, 44 + bytes.readUInt32BE(8));
+      const at = json.lastIndexOf('"characterCount":6');
+      assert.ok(at > json.indexOf('"characterCount":6'));
+      json.write('"characterCount":7', at);
+      createHash("sha256").update(json).digest().copy(bytes, 12);
+    }
+    const id = await upload(bytes);
+    try {
+      await assert.rejects(exclusiveDataOperation(() => imports.completeBackupImport(id)), { code: "VALIDATION_ERROR" });
+      assert.deepEqual((await files.listBackupFiles()).filter(file => file.id === id).map(file => file.extension), ["upload"]);
+    } finally { await imports.cancelBackupImport(id); }
+    assert.deepEqual((await files.listBackupFiles()).map(file => file.id), [original.id]);
+  });
+}
+
+test("cancelling a document import during verification leaves the upload unpublished and retryable", async t => {
+  await indexDocument({ filename: "cancel.txt", format: "txt", byteSize: 4, pages: [{ pageNumber: null, text: "keep" }] });
+  const original = await archive.createAccountBackup(false);
+  const bytes = await fs.readFile(await files.backupFile(original.id));
+  const id = await upload(bytes);
+  const controller = new AbortController();
+  const open = fs.open;
+  const hook = t.mock.method(fs, "open", async (...args: Parameters<typeof open>) => {
+    const handle = await open(...args);
+    const read = handle.read.bind(handle);
+    t.mock.method(handle, "read", async (...input: Parameters<typeof read>) => {
+      const result = await read(...input);
+      if (Number(input[3]) > 44) controller.abort();
+      return result;
+    });
+    return handle;
+  });
+  syncBuiltinESMExports();
+  try {
+    await assert.rejects(exclusiveDataOperation(() => imports.completeBackupImport(id, controller.signal)), { name: "AbortError" });
+  } finally { hook.mock.restore(); syncBuiltinESMExports(); }
+  assert.deepEqual((await files.listBackupFiles()).filter(file => file.id === id).map(file => file.extension), ["upload"]);
+  assert.equal((await exclusiveDataOperation(() => imports.completeBackupImport(id))).counts.documents, 1);
+  assert.deepEqual(await fs.readFile(await files.backupFile(id)), bytes);
 });
 
 test("a damaged document block is refused before the workspace is touched", async () => {
@@ -106,4 +185,116 @@ test("a damaged document block is refused before the workspace is touched", asyn
   await indexDocument({ filename: "live.txt", format: "txt", byteSize: 4, pages: [{ pageNumber: null, text: "现在的资料" }] });
   await assert.rejects(exclusiveDataOperation(() => restoreAccountBackup(backup.id)));
   assert.deepEqual((await db.knowledgeDocument.findMany({ orderBy: { filename: "asc" } })).map(row => row.filename), ["keep.txt", "live.txt"]);
+});
+
+for (const change of ["replace", "remove", "index"] as const) {
+  test(`a shared backup refuses document drift before packing a block (${change})`, async t => {
+    const source = { filename: "policy.txt", format: "txt" as const, byteSize: 8, pages: [{ pageNumber: null, text: "previous" }] };
+    const { document } = await indexDocument(source);
+    const previous = await archive.createAccountBackup(false);
+    // The archive opens staging space after the manifest read, before the
+    // first block. Run a real independent write exactly at that boundary.
+    const mkdir = fs.mkdir;
+    let changed = false;
+    const gate = t.mock.method(fs, "mkdir", async (...args: Parameters<typeof mkdir>) => {
+      if (!changed) {
+        changed = true;
+        if (change === "remove") await db.knowledgeDocument.delete({ where: { id: document.id } });
+        else if (change === "replace") await indexDocument({ ...source, pages: [{ pageNumber: null, text: "different version of the same policy" }] });
+        else await db.documentChunk.updateMany({ where: { documentId: document.id }, data: { vector: encodeDocumentVector([1, 0]) } });
+      }
+      return mkdir(...args);
+    });
+    syncBuiltinESMExports();
+    try {
+      const { runBackgroundDataOperation } = await import("@/lib/server/data-operations");
+      await assert.rejects(runBackgroundDataOperation(() => archive.createAccountBackup()), { code: "CONFLICT" });
+      assert.ok(changed);
+    } finally { gate.mock.restore(); syncBuiltinESMExports(); }
+    assert.deepEqual((await files.listBackupFiles()).map(file => file.id), [previous.id]);
+    await exclusiveDataOperation(() => restoreAccountBackup(previous.id));
+    const row = await db.knowledgeDocument.findFirstOrThrow({ include: { chunks: true } });
+    assert.deepEqual(row.pages, source.pages);
+    assert.equal(row.characterCount, 8);
+    assert.equal(row.contentHash, hashDocumentContent(JSON.stringify(source.pages)));
+    assert.equal(row.chunks[0].text, "previous");
+  });
+}
+
+test("a valid archive checksum cannot conceal mixed document metadata", async () => {
+  await indexDocument({ filename: "wrong.txt", format: "txt", byteSize: 6, pages: [{ pageNumber: null, text: "before" }] });
+  const backup = await archive.createAccountBackup(false);
+  const path = await files.backupFile(backup.id);
+  const bytes = await fs.readFile(path);
+  const json = bytes.subarray(44, 44 + bytes.readUInt32BE(8));
+  const wrong = Buffer.from(json.toString().replace('"characterCount":6', '"characterCount":7'));
+  assert.ok(!json.equals(wrong));
+  wrong.copy(json);
+  createHash("sha256").update(json).digest().copy(bytes, 12);
+  await writeFile(path, bytes);
+  const before = await db.knowledgeDocument.findFirstOrThrow();
+  const { workspaceVersion } = await import("@/lib/server/workspace-version");
+  const version = await workspaceVersion();
+  await assert.rejects(exclusiveDataOperation(() => restoreAccountBackup(backup.id)), /文档正文/);
+  assert.deepEqual(await db.knowledgeDocument.findFirstOrThrow(), before);
+  assert.equal(await workspaceVersion(), version);
+});
+
+test("the second chunk page and its citations survive a portable restore", async () => {
+  const pages = Array.from({ length: 720 }, (_, i) => ({ pageNumber: i + 1, text: ("PAGE_" + i + " " + "a".repeat(2700)) }));
+  const { document } = await indexDocument({ filename: "many.pdf", format: "pdf", pages, byteSize: 500 });
+  const last = await db.documentChunk.findFirstOrThrow({ where: { documentId: document.id }, orderBy: { ordinal: "desc" } });
+  assert.ok(last.ordinal >= 2000);
+  const backup = await archive.createAccountBackup(false);
+  await db.knowledgeDocument.deleteMany();
+  await exclusiveDataOperation(() => restoreAccountBackup(backup.id));
+  const restored = await db.documentChunk.findUniqueOrThrow({ where: { id: last.id }, include: { document: true } });
+  assert.equal(restored.text, last.text);
+  assert.deepEqual(restored.document.pages, pages);
+  assert.equal(restored.document.contentHash, document.contentHash);
+});
+
+test("abort during document replacement rolls back all rows and the workspace version", async t => {
+  const { workspaceVersion } = await import("@/lib/server/workspace-version");
+  const source = { filename: "cancel.txt", format: "txt" as const, byteSize: 5, pages: [{ pageNumber: null, text: "first" }] };
+  await indexDocument(source);
+  const backup = await archive.createAccountBackup(false);
+  await indexDocument({ ...source, pages: [{ pageNumber: null, text: "second" }] });
+  const snapshot = () => db.knowledgeDocument.findFirstOrThrow({ include: { chunks: true } });
+  const before = await snapshot();
+  const version = await workspaceVersion();
+  const controller = new AbortController();
+  // The second read of the same block is the unpack inside the transaction,
+  // after deletion of the live rows. Never interrupt the safety backup.
+  const original = fs.open;
+  const file = await files.backupFile(backup.id);
+  const hook = t.mock.method(fs, "open", async (...args: Parameters<typeof original>) => {
+    const handle = await original(...args);
+    if (args[0] === file) {
+      const read = handle.read.bind(handle);
+      let blocks = 0;
+      t.mock.method(handle, "read", async (...input: Parameters<typeof read>) => {
+        const result = await read(...input);
+        if (Number(input[3]) > 44 && ++blocks === 2) controller.abort();
+        return result;
+      });
+    }
+    return handle;
+  });
+  syncBuiltinESMExports();
+  try {
+    await assert.rejects(exclusiveDataOperation(() => restoreAccountBackup(backup.id, controller.signal)), { name: "AbortError" });
+  } finally { hook.mock.restore(); syncBuiltinESMExports(); }
+  assert.equal(await workspaceVersion(), version);
+  assert.deepEqual(await snapshot(), before);
+  const result = await exclusiveDataOperation(() => restoreAccountBackup(backup.id));
+  assert.equal(await workspaceVersion(), result.safetyBackupId);
+  assert.deepEqual((await snapshot()).pages, source.pages);
+});
+
+test("the same chunk count cannot disguise a stale search index", async () => {
+  const { document } = await indexDocument({ filename: "stale.txt", format: "txt", byteSize: 6, pages: [{ pageNumber: null, text: "before" }] });
+  await db.documentChunk.updateMany({ where: { documentId: document.id }, data: { text: "different content" } });
+  await assert.rejects(archive.createAccountBackup(false), /文档正文/);
+  assert.deepEqual(await files.listBackupFiles(), []);
 });

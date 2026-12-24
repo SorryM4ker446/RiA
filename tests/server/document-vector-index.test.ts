@@ -116,7 +116,7 @@ test("vectors are stored at unit length as little-endian Float32", () => {
 
 test("a backup holds documents up to the import size limit, not the old 8 MiB", async () => {
   await db.knowledgeDocument.create({ data: {
-    filename: "large-scan.pdf", format: "pdf", byteSize: 20 * 1024 * 1024, contentHash: hashDocumentContent("large"), pages: [{ pageNumber: 1, text: "扫描件" }], characterCount: 3, indexVersion: 4,
+    filename: "large-scan.pdf", format: "pdf", byteSize: 20 * 1024 * 1024, contentHash: hashDocumentContent(JSON.stringify([{ pageNumber: 1, text: "扫描件" }])), pages: [{ pageNumber: 1, text: "扫描件" }], characterCount: 3, indexVersion: 4,
     chunks: { create: [{ chunkKey: "large:0", ordinal: 0, pageNumber: 1, text: "扫描件" }] },
   } });
   const backup = await exclusiveDataOperation(() => createAccountBackup(false));

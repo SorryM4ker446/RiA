@@ -1,3 +1,5 @@
+import { connection } from "next/server";
+import { availableWorkspaceVersion } from "@/lib/server/data-operations";
 import type { Metadata, Viewport } from "next";
 import { Geist, Geist_Mono } from "next/font/google";
 import { AppShell } from "@/components/layout/app-shell";
@@ -39,11 +41,13 @@ export const viewport: Viewport = {
   ],
 };
 
-export default function RootLayout({
+export default async function RootLayout({
   children,
 }: Readonly<{ children: React.ReactNode }>) {
+  await connection();
+  const version = await availableWorkspaceVersion();
   return (
-    <html lang="zh-CN" className={DEFAULT_THEME} suppressHydrationWarning>
+    <html data-workspace-version={version} lang="zh-CN" className={DEFAULT_THEME} suppressHydrationWarning>
       <head>
         <script dangerouslySetInnerHTML={{ __html: `document.documentElement.dataset.desktopRuntime=String(Boolean(window.riaDesktop));try{var theme=localStorage.getItem(${JSON.stringify(THEME_STORAGE_KEY)})||${JSON.stringify(DEFAULT_THEME)};var dark=theme!=='light';document.documentElement.classList.toggle('dark',dark);document.documentElement.style.colorScheme=dark?'dark':'light'}catch{};try{var panels=JSON.parse(localStorage.getItem(${JSON.stringify(PANEL_VISIBILITY_STORAGE_KEY)})||localStorage.getItem(${JSON.stringify(LEGACY_PANEL_VISIBILITY_STORAGE_KEY)})||'null')||{};document.documentElement.dataset.conversationsOpen=String(panels.conversations!==false);document.documentElement.dataset.tasksOpen=String(panels.tasks!==false)}catch{};try{var rail=null;try{rail=JSON.parse(localStorage.getItem(${JSON.stringify(RAIL_STORAGE_KEY)})||'null')}catch{};if(rail&&typeof rail.width==='number'&&isFinite(rail.width))document.documentElement.style.setProperty('--rail-width',Math.round(Math.min(${RAIL_BOUNDS.max},Math.max(${RAIL_BOUNDS.min},rail.width)))+'px');document.documentElement.dataset.railCollapsed=String(!!(rail&&rail.collapsed===true))}catch{}` }} />
       </head>

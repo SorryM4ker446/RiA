@@ -1,7 +1,7 @@
 import { openRecentConversations } from "../helpers/conversations";
 import { test as base, expect, type Page } from "@playwright/test";
 import { expectTemplate } from "../helpers/chat-header";
-import { openWorkspace } from "../helpers/workspace-entry";
+import { openWorkspace, setWorkspaceAccessCookie } from "../helpers/workspace-entry";
 import { chooseRowAction } from "../helpers/row-menu";
 import { toasts } from "../helpers/toast";
 import { randomUUID } from "node:crypto";
@@ -46,6 +46,39 @@ test("workspace backup downloads and confirmed restore preserve media and busine
   await app.restart(); await openBackups(page, app.origin); expect((await browserData(page, `/api/backups/${backup.id}`)).counts.assets).toBe(1);
   await page.screenshot({ path: info.outputPath("workspace-backups.png"), fullPage: true });
   expect(app.providerCalls).toHaveLength(1);
+});
+
+test("a late restore preview cannot open over a different settings section", { tag: "@integration" }, async ({ page, app }) => {
+  await register(page, app.origin);
+  await openBackups(page, app.origin);
+  await page.getByRole("button", { name: "创建备份", exact: true }).click();
+  const row = page.getByRole("article");
+  await expect(row).toHaveCount(1);
+  const days = page.getByLabel("保留天数", { exact: true });
+  await days.fill("16");
+  let preview!: () => void;
+  const previewPromise = new Promise<void>(resolve => { preview = resolve; });
+  let started!: () => void;
+  const startedPromise = new Promise<void>(resolve => { started = resolve; });
+  await page.route("**/api/backups/*", async route => {
+    const response = await route.fetch();
+    started();
+    await previewPromise;
+    await route.fulfill({ response });
+  }, { times: 1 });
+  await chooseRowAction(page, row, "恢复");
+  await startedPromise;
+  await settingsDialog(page).getByRole("tab", { name: "应用偏好" }).click();
+  preview();
+  await expect(page.locator(".settings-window-panel[data-state=inactive] button").filter({ hasText: "创建备份" })).toBeEnabled();
+  await expect(page.locator("dialog[open]")).toHaveCount(0);
+  await settingsDialog(page).getByRole("tab", { name: "备份与恢复" }).click();
+  await expect(days).toHaveValue("16");
+  await chooseRowAction(page, row, "恢复");
+  await expect(page.getByRole("button", { name: "确认恢复", exact: true })).toBeDisabled();
+  await page.getByRole("button", { name: "取消操作" }).click();
+  await page.getByRole("button", { name: "取消", exact: true }).click();
+  await closeSettings(page);
 });
 
 test("portable backup import uploads bounded chunks and restores the workspace", { tag: "@integration" }, async ({ page, app }, info) => {
@@ -350,4 +383,53 @@ test("the catalog holds its full height while it is read, then eases down to fit
   await page.getByLabel("搜索模型目录", { exact: true }).fill("nothing-matches-this");
   await expect(frame).toHaveAttribute("data-state", "empty");
   await expect(frame).toContainText("没有匹配的模型");
+});
+
+test("a suspended window rejects a late settings write and reloads the restored version on reconnect", { tag: "@integration" }, async ({ page, app }) => {
+  // Prepare the backup before opening either window. Their startup reads
+  // legitimately block an exclusive backup while they are in progress.
+  await setWorkspaceAccessCookie(page, app.origin);
+  const backup = await page.context().request.post(app.origin + "/api/backups");
+  expect(backup.status()).toBe(201);
+  const backupId = (await backup.json()).data.id;
+  await register(page, app.origin);
+  const other = await page.context().newPage();
+  let reconnect!: () => void;
+  const disconnected = new Promise<void>(resolve => { reconnect = resolve; });
+  await other.route("**/api/conversations/events", async route => {
+    await disconnected;
+    await route.continue();
+  }, { times: 1 });
+  await other.goto(app.origin + "/chat?settings=backups");
+  const days = other.getByLabel("保留天数", { exact: true });
+  await expect(days).toBeEnabled();
+  await days.fill("17");
+  let send!: () => void;
+  const held = new Promise<void>(resolve => { send = resolve; });
+  await other.route("**/api/models", async route => {
+    if (route.request().method() === "PUT") await held;
+    await route.continue();
+  });
+  const write = other.waitForRequest(request => request.url().endsWith("/api/models") && request.method() === "PUT");
+  await other.getByRole("button", { name: "保存保留策略" }).click();
+  expect((await write).headers()["x-ria-workspace"]).toBe("original");
+  const result = await page.context().request.post(app.origin + "/api/backups/" + backupId, { data: { confirm: true } });
+  expect(result.status()).toBe(200);
+  const version = (await result.json()).data.safetyBackupId;
+  await expect(page.locator("html")).toHaveAttribute("data-workspace-version", version);
+  const rejected = other.waitForResponse(response => response.url().endsWith("/api/models") && response.request().method() === "PUT");
+  send();
+  expect((await rejected).status()).toBe(409);
+  await expect(days).toHaveValue("17");
+  // A reconnecting document must only clean its own version's local state.
+  const key = version + "/chat:last-active-id";
+  const current = (await browserApi(page, "/api/conversations", "POST", { title: "新工作区" })).body.data.id;
+  await page.goto(app.origin + "/chat?conversationId=" + current);
+  await expect.poll(() => page.evaluate(key => localStorage.getItem(key), key)).toBe(current);
+  reconnect();
+  await expect(other.locator("html")).toHaveAttribute("data-workspace-version", version);
+  await expect(days).toHaveValue("30");
+  expect(await other.evaluate(key => localStorage.getItem(key), key)).toBe(current);
+  expect((await browserData(page, "/api/models")).backupRetentionDays).toBe(30);
+  await other.close();
 });

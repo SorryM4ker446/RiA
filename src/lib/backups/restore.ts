@@ -1,10 +1,13 @@
+import { discardStagedImport } from "@/lib/backups/imports";
+import { resetDocumentIndexing } from "@/lib/documents/auto-index";
+import { recordWorkspaceVersion } from "@/lib/server/workspace-version";
+import { clearDocumentVectorIndex } from "@/lib/documents/vector-index";
 import { randomUUID } from "node:crypto";
 import { Prisma } from "@prisma/client";
 import { db } from "@/db";
 import { pruneTerminalLogs } from "@/lib/terminal/logs";
-import { activeTerminalSessionIds } from "@/lib/terminal/runtime";
+import { activeTerminalSessionIds, forgetTerminalSessions } from "@/lib/terminal/runtime";
 import { t } from "@/lib/locale";
-import { ApiError } from "@/lib/server/api-error";
 import { stageMediaFile } from "@/lib/media/storage";
 import { ASSISTANT_TOOL_MESSAGE_PREFIX } from "@/lib/ai/ui-message";
 import { openBackup } from "@/lib/backups/files";
@@ -21,7 +24,7 @@ import { defaultApprovalRule } from "@/lib/approvals/preferences";
 import { resultConversations } from "@/lib/backups/legacy-topics";
 import { announceConversationsChanged } from "@/lib/conversations/events";
 
-export async function restoreAccountBackup(id: string) {
+export async function restoreAccountBackup(id: string, signal?: AbortSignal) {
   const archive = await openBackup(id);
   try {
     const { manifest, offset: start } = await readBackupManifest(archive);
@@ -37,6 +40,7 @@ export async function restoreAccountBackup(id: string) {
     // Validate every file before changing business rows. New immutable files do
     // not replace existing paths, so a rollback leaves the live data usable.
     for (const asset of manifest.assets) {
+      signal?.throwIfAborted();
       const file = await stageMediaFile({ bytes: await readBackupAsset(archive, asset, offset), kind: asset.kind, mediaType: asset.mediaType });
       ids.set(asset.id, file.id); staged.push(file); offset += asset.byteSize;
     }
@@ -44,6 +48,7 @@ export async function restoreAccountBackup(id: string) {
     const documentOffsets: number[] = [];
     for (const document of manifest.documents) {
       if (!hasDocumentContent(document)) { documentOffsets.push(-1); continue; }
+      signal?.throwIfAborted();
       await verifyBackupBlock(archive, document.content, offset);
       documentOffsets.push(offset); offset += document.content.byteSize;
     }
@@ -78,12 +83,14 @@ export async function restoreAccountBackup(id: string) {
     // comes back as a conversation of its own.
     const results = resultConversations(manifest.topics, manifest.artifacts, await defaultApprovalRule(), documentLinks);
     const { safety, paused } = await withModelSettingsLock(async () => {
+      signal?.throwIfAborted();
       const safety = await createAccountBackup(false);
       // A restore replaces the whole workspace while nothing else may change it, and a large
       // knowledge base takes minutes to write back, so it is given that long.
       const paused = await db.$transaction(async tx => {
       // A restore replaces the workspace: conversations go first so their
       // messages, tags and asset references cascade away with them.
+      signal?.throwIfAborted();
       await tx.chat.deleteMany({});
       await tx.assistantTemplate.deleteMany({});
       await tx.assistantTemplate.createMany({ data: manifest.assistantTemplates.map(template => ({ ...template, id: mapped(template.id) })) });
@@ -130,20 +137,20 @@ export async function restoreAccountBackup(id: string) {
       for (let i = 0; i < manifest.memories.length; i += 250) await tx.memory.createMany({ data: manifest.memories.slice(i, i + 250).map(memory => ({ ...memory, id: mapped(memory.id), embedding: memory.embedding ?? Prisma.DbNull, embeddingModelId: memory.embeddingModelId ?? null, embeddingModelProvider: memory.embeddingModelProvider ?? null, source: memory.source ?? "manual", confirmed: memory.confirmed ?? true, lastUsedAt: memory.lastUsedAt ?? null })) });
       // To-dos from an older archive are not brought back: the workspace no longer has them.
       for (const [index, document] of manifest.documents.entries()) {
+        signal?.throwIfAborted();
         const documentId = mapped(document.id);
         const context = { filename: document.filename, collection: document.collection ?? null };
         let chunks: Array<{ id: string; chunkKey: string; ordinal: number; pageNumber?: number | null; text: string; heading?: string | null; tokenCount: number; vector: { providerId: string; modelId: string; contextHash: string; bytes: Uint8Array } | null }>;
         if (hasDocumentContent(document)) {
-          let content: Awaited<ReturnType<typeof unpackDocumentContent>>;
-          try { content = await unpackDocumentContent(await readBackupAsset(archive, document.content, documentOffsets[index])); }
-          catch { throw new ApiError({ code: "VALIDATION_ERROR", message: t("lib.backups.invalidArchive") }); }
+          const content = await unpackDocumentContent(await readBackupAsset(archive, document.content, documentOffsets[index]), document, signal);
           const { content: _content, chunkCount: _count, ...fields } = document;
           await tx.knowledgeDocument.create({ data: { ...fields, collection: context.collection, id: documentId, pages: content.pages } });
           chunks = content.chunks.map(({ vector, ...chunk }) => ({ ...chunk, vector: vector ? { ...vector, bytes: content.vectors.subarray(vector.offset, vector.offset + vector.length) } : null }));
         } else {
           // An archive from before format 2: no vectors, and its keyword terms are rebuilt from the text.
           const { chunks: archived, ...fields } = document;
-          await tx.knowledgeDocument.create({ data: { ...fields, collection: context.collection, id: documentId } });
+          await tx.knowledgeDocument.create({ data: { ...fields, collection: context.collection, id: documentId,
+            contentHash: hashDocumentContent(JSON.stringify(fields.pages)), characterCount: fields.pages.reduce((sum, page) => sum + page.text.length, 0) } });
           chunks = archived.map(({ terms: _terms, documentId: _document, ...chunk }) => ({ ...chunk, id: mapped(chunk.id), vector: null }));
         }
         const rows = chunks.map(({ vector, ...chunk }) => {
@@ -165,6 +172,7 @@ export async function restoreAccountBackup(id: string) {
         modelError: review.modelStatus === "pending" ? "INTERRUPTED" : review.modelError,
         facts: { ...review.facts, sources: review.facts.sources.map(event => ({ ...event, entityId: mapped(event.entityId) })) },
       })) });
+      await recordWorkspaceVersion(tx, safety.id);
       await tx.workspacePreference.upsert({ where: { id: PREFERENCE_ROW_ID }, create: { id: PREFERENCE_ROW_ID, settings: restoredPreferences as Prisma.InputJsonValue }, update: { settings: restoredPreferences as Prisma.InputJsonValue } });
       /*
        * Schedules and the folders the user granted are permissions on a
@@ -188,9 +196,17 @@ export async function restoreAccountBackup(id: string) {
       // not leave its previous external capabilities active for restored chats.
       await tx.extension.updateMany({ data: { enabled: false, revision: { increment: 1 }, testedRevision: null, testId: null } });
       await tx.pluginPackage.updateMany({ data: { enabled: false, revision: { increment: 1 } } });
+      signal?.throwIfAborted();
       return { pausedSchedules: pausedSchedules.count, revokedDirectoryGrants: revokedGrants.count };
       }, { timeout: 30 * 60_000 });
       return { safety, paused };
+    });
+    forgetTerminalSessions();
+    resetDocumentIndexing();
+    clearDocumentVectorIndex();
+    const discarded = await discardStagedImport().then(() => true, () => {
+      console.error("backup.restore.staging.cleanup.failed");
+      return false;
     });
     const cleanup = await pruneAccountBackupsSafely(safety.id);
     // Restored runs replace the previous ones; their terminal logs go with them.
@@ -199,9 +215,9 @@ export async function restoreAccountBackup(id: string) {
     return {
       safetyBackupId: safety.id,
       restored: true,
-      cleanupFailed: !!cleanup.failed,
+      cleanupFailed: !discarded || !!cleanup.failed,
       pausedSchedules: paused.pausedSchedules,
       revokedDirectoryGrants: paused.revokedDirectoryGrants
     };
-  } finally { await archive.close(); }
+  } finally { await archive.close().catch(() => console.error("backup.restore.close.failed")); }
 }

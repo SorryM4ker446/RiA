@@ -129,7 +129,7 @@ async function persist(tx: PreferenceTx, settings: ModelPreferences) {
   });
 }
 
-async function readPreferences(tx: PreferenceTx): Promise<ModelPreferences> {
+export async function readPreferences(tx: PreferenceTx): Promise<ModelPreferences> {
   const record = await tx.workspacePreference.findUnique({ where: { id: PREFERENCE_ROW_ID } });
   if (!record) return defaultModelPreferences();
   const parsed = preferencesSchema.safeParse(record.settings);

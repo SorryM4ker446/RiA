@@ -1,3 +1,4 @@
+import { storagePrefix } from "@/lib/workspace-client";
 import type { ComposerEdit, EditReceipt } from "../../../electron/chat-storage";
 
 /** A checked write can update several composer records together in the desktop store. */
@@ -26,7 +27,7 @@ export class ComposerEdits {
     const ticket = crypto.randomUUID();
     this.pending = { ticket, value, settle };
     this.versions.set(ticket, value);
-    const edit = { kind, chatId, ticket, value, after: previous?.ticket,
+    const edit = { kind, chatId, ticket, prefix: storagePrefix(), value, after: previous?.ticket,
       expected: previous ? previous.value : version.current, legacy: previous ? null : version.legacy };
     try {
       void desktop.edit(edit).then(
@@ -106,7 +107,7 @@ function checkedBrowserWrite(storage: Pick<Storage, "getItem" | "setItem" | "rem
 }
 
 /** Desktop chat data follows the workspace even when its HTTP origin changes. */
-export function chatStorage(): ChatStorage {
+function rawStorage(): ChatStorage {
   const desktop = window.riaDesktop?.chatStorage;
   if (desktop) {
     migrateLegacyStorage(desktop);
@@ -124,11 +125,45 @@ export function chatStorage(): ChatStorage {
       const keys: string[] = [];
       for (let index = 0; index < storage.length; index++) {
         const key = storage.key(index);
-        if (key?.startsWith(prefix)) keys.push(key);
+        if (!key) continue;
+        const name = key.replace(/^[a-f0-9-]{36}\//, "");
+        if (prefix === ":recovery" ? legacyKey.test(name) || name === "ria.chat.damaged-queue" : key.startsWith(prefix)) keys.push(key);
       }
       return keys;
     },
   };
+}
+
+export function chatStorage(): ChatStorage {
+  const storage = rawStorage();
+  const prefix = storagePrefix();
+  if (!prefix) return storage;
+  return {
+    atomic: storage.atomic,
+    getItem: key => storage.getItem(prefix + key),
+    setItem: (key, value) => storage.setItem(prefix + key, value),
+    removeItem: key => storage.removeItem(prefix + key),
+    compareAndSet: changes => storage.compareAndSet(changes.map(change => ({ ...change, key: prefix + change.key }))),
+    keys: key => storage.keys(prefix + key).map(name => name.slice(prefix.length)),
+  };
+}
+
+// Recovery is read only until the user explicitly clears the exact records
+// inspected. Never resolve old attachment references into a restored chat.
+export function previousComposerRecords() {
+  const prefix = storagePrefix();
+  if (!prefix) return [];
+  const storage = rawStorage();
+  return storage.keys(":recovery").filter(key => !key.startsWith(prefix)).flatMap(key => {
+    const expected = storage.getItem(key);
+    return expected === null ? [] : [{ key, expected, value: null }];
+  });
+}
+
+export function discardPreviousRecords(records: ChatStorageChange[]) {
+  const prefix = storagePrefix();
+  return !!prefix && records.every(record => !record.key.startsWith(prefix) && record.value === null)
+    && rawStorage().compareAndSet(records);
 }
 
 /** Recompute a change after another window changed one of its inputs. */

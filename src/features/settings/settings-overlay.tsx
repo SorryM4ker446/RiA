@@ -95,7 +95,7 @@ export function settingsSections(): { id: SettingsSectionId; label: string }[] {
   return NAV_GROUPS().flatMap(group => group.items.map(({ id, label }) => ({ id, label })));
 }
 
-function SectionContent({ id }: { id: SettingsSectionId }) {
+function SectionContent({ id, active }: { id: SettingsSectionId; active: boolean }) {
   useLocale();
   switch (id) {
     case "ria": return <YourRia />;
@@ -106,7 +106,7 @@ function SectionContent({ id }: { id: SettingsSectionId }) {
     case "models": return <ModelSettings />;
     case "usage": return <UsageSettings />;
     case "extensions": return <ExtensionManager />;
-    case "backups": return <BackupSettings />;
+    case "backups": return <BackupSettings active={active} />;
     case "storage": return <>
       <PageHeader level={2} title={t("ui.settingsOverlay.storage")} description={t("storage.description")} />
       <DataLocationSettings />
@@ -213,13 +213,13 @@ function SettingsOverlay() {
         onPointerDownOutside={event => { if ((event.target as Element | null)?.closest(".toast-stack, .settings-scrim-bar")) event.preventDefault(); }}
         onClickCapture={guardLink}
       >
-        {shown ? <SettingsWindow section={shown} kept={unsavedSections} desktop={desktop} anchor={anchor} onAnchorShown={clearAnchor} onSelect={select} /> : null}
+        {shown ? <SettingsWindow open={section !== null} section={shown} kept={unsavedSections} desktop={desktop} anchor={anchor} onAnchorShown={clearAnchor} onSelect={select} /> : null}
       </Dialog.Content>
     </Dialog.Portal>
   </Dialog.Root>;
 }
 
-function SettingsWindow({ section, kept, desktop, anchor, onAnchorShown, onSelect }: { section: SettingsSectionId; kept: ReadonlySet<SettingsSectionId>; desktop: boolean; anchor: string | null; onAnchorShown: () => void; onSelect: (section: SettingsSectionId) => void }) {
+function SettingsWindow({ open, section, kept, desktop, anchor, onAnchorShown, onSelect }: { open: boolean; section: SettingsSectionId; kept: ReadonlySet<SettingsSectionId>; desktop: boolean; anchor: string | null; onAnchorShown: () => void; onSelect: (section: SettingsSectionId) => void }) {
   useLocale();
   const root = useRef<HTMLDivElement>(null);
   const groups = NAV_GROUPS();
@@ -272,7 +272,7 @@ function SettingsWindow({ section, kept, desktop, anchor, onAnchorShown, onSelec
     </Dialog.Close>
     {/* Each section scrolls on its own, so one kept in the background is still where it was left. */}
     {mounted.map(id => <TabsContent key={id} value={id} forceMount className="settings-window-panel data-[state=inactive]:hidden">
-      <SettingsSectionContext.Provider value={id}><div className="settings-window-page" data-direction={id === section ? arrival.direction : undefined}><SectionContent id={id} /></div></SettingsSectionContext.Provider>
+      <SettingsSectionContext.Provider value={id}><div className="settings-window-page" data-direction={id === section ? arrival.direction : undefined}><SectionContent id={id} active={open && id === section} /></div></SettingsSectionContext.Provider>
     </TabsContent>)}
   </Tabs>;
 }

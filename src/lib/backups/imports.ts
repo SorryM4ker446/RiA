@@ -1,9 +1,11 @@
+import { DOCUMENT_LIMITS } from "@/lib/documents/types";
 import { randomUUID } from "node:crypto";
 import { open, rename } from "node:fs/promises";
 import { t } from "@/lib/locale";
 import { ApiError } from "@/lib/server/api-error";
 import { readLimitedBody } from "@/lib/server/request-body";
-import { BACKUP_LIMITS } from "@/lib/backups/schema";
+import { BACKUP_LIMITS, hasDocumentContent } from "@/lib/backups/schema";
+import { unpackDocumentContent } from "@/lib/backups/documents";
 import { backupFile, listBackupFiles, openBackup, removeBackupFile } from "@/lib/backups/files";
 import { inspectAccountBackup, readBackupAsset, readBackupManifest } from "@/lib/backups/archive";
 import { validateMediaBytes } from "@/lib/media/storage";
@@ -60,17 +62,48 @@ export async function appendBackupImport(id: string, offset: number, request: Re
   upload.offset += bytes.length;
   return { offset: upload.offset };
 }
-export async function completeBackupImport(id: string) {
+export async function completeBackupImport(id: string, signal?: AbortSignal) {
+  signal?.throwIfAborted();
   const upload = pending(id);
   if (upload.offset !== upload.size) throw new ApiError({ code: "CONFLICT", message: t("lib.backups.incompleteUpload") });
   const file = await openBackup(id, "upload");
   try {
     const { manifest, offset: start } = await readBackupManifest(file); let offset = start;
-    for (const asset of manifest.assets) { validateMediaBytes(await readBackupAsset(file, asset, offset), asset.mediaType, asset.kind === "attachment" ? 8 * 1024 * 1024 : asset.kind === "generated-image" ? 20 * 1024 * 1024 : 100 * 1024 * 1024); offset += asset.byteSize; }
+    for (const asset of manifest.assets) {
+      signal?.throwIfAborted();
+      validateMediaBytes(await readBackupAsset(file, asset, offset), asset.mediaType, asset.kind === "attachment" ? 8 * 1024 * 1024 : asset.kind === "generated-image" ? 20 * 1024 * 1024 : 100 * 1024 * 1024);
+      offset += asset.byteSize;
+    }
+    // Only publish a completed archive after every document block has been validated.
+    const ids = new Set<string>();
+    for (const document of manifest.documents) {
+      if (!hasDocumentContent(document)) continue;
+      signal?.throwIfAborted();
+      const { chunks } = await unpackDocumentContent(await readBackupAsset(file, document.content, offset), document, signal);
+      // Chunk IDs are preserved for citations and unique across the entire library.
+      for (const chunk of chunks) {
+        if (ids.size >= DOCUMENT_LIMITS.libraryChunks || ids.has(chunk.id)) {
+          throw new ApiError({ code: "VALIDATION_ERROR", message: t("lib.backups.inconsistentDocument") });
+        }
+        ids.add(chunk.id);
+      }
+      offset += document.content.byteSize;
+    }
   } finally { await file.close(); }
-  await rename(await backupFile(id, "upload"), await backupFile(id)); uploads.delete(UPLOAD_KEY);
+  const from = await backupFile(id, "upload"), to = await backupFile(id);
+  signal?.throwIfAborted();
+  await rename(from, to); uploads.delete(UPLOAD_KEY);
   return inspectAccountBackup(id);
 }
 export async function cancelBackupImport(id: string) {
   pending(id); await removeBackupFile(id, "upload"); uploads.delete(UPLOAD_KEY);
+}
+
+// The former window can no longer finish or cancel an upload. Release
+// its slot even if the next import must retry staged file cleanup.
+export async function discardStagedImport() {
+  const upload = uploads.get(UPLOAD_KEY);
+  if (!upload) return;
+  uploads.delete(UPLOAD_KEY);
+  await removeBackupFile(upload.id, "upload");
 }

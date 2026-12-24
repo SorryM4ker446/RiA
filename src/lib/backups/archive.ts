@@ -5,12 +5,12 @@ import { db } from "@/db";
 import { Prisma } from "@prisma/client";
 import { t } from "@/lib/locale";
 import { ApiError } from "@/lib/server/api-error";
-import { getModelPreferences } from "@/lib/models/preferences";
+import { getModelPreferences, readPreferences } from "@/lib/models/preferences";
 import { upgradeModelPreferences } from "@/lib/models/preferences-schema";
 import { openMediaAsset } from "@/lib/media/storage";
 import { decodeMediaMessage } from "@/lib/media/message-codec";
 import { BACKUP_FORMAT, BACKUP_LIMITS, backupManifestSchema, hasDocumentContent, type BackupManifest } from "@/lib/backups/schema";
-import { contentDigest, packDocumentContent } from "@/lib/backups/documents";
+import { contentDigest, matchesDocumentIndex, packDocumentContent } from "@/lib/backups/documents";
 import { DOCUMENT_LIMITS } from "@/lib/documents/types";
 import { isFinishedResult } from "@/lib/backups/legacy-topics";
 import { backupFile, isArchiveExtension, listBackupFiles, openBackup, removeBackupFile } from "@/lib/backups/files";
@@ -39,6 +39,11 @@ export async function readBackupManifest(handle: FileHandle) {
     manifest = backupManifestSchema.parse(JSON.parse(new TextDecoder("utf-8", { fatal: true }).decode(json)));
   }
   catch { throw invalid(); }
+  // Legacy documents carry their index in the manifest. Old page hashes
+  // used a different representation, but known chunkers can be verified.
+  for (const document of manifest.documents) {
+    if (!hasDocumentContent(document) && !matchesDocumentIndex(document.indexVersion, document)) throw invalid();
+  }
   const end = 44 + length + manifest.assets.reduce((sum, asset) => sum + asset.byteSize, 0)
     + manifest.documents.reduce((sum, document) => sum + (hasDocumentContent(document) ? document.content.byteSize : 0), 0);
   if (end > BACKUP_LIMITS.bytes || (await handle.stat()).size !== end) throw invalid();
@@ -72,7 +77,9 @@ function portableContent(content: string) {
   catch { return content; }
 }
 
-export async function createAccountBackup(prune = true) {
+// Capture all relational links together. File I/O and compression never occupy
+// the SQLite transaction. Each later block must still match this revision.
+async function readManifestRows(db: Prisma.TransactionClient) {
   const counts = await Promise.all([db.chat.count(), db.message.count(), db.memory.count(), db.mediaAsset.count(), db.assistantTemplate.count()]);
   const [documentsCount, eventCount, reviewCount] = await Promise.all([db.knowledgeDocument.count(), db.workspaceEvent.count(), db.workspaceReview.count()]);
   const [volume] = await db.$queryRaw<{ bytes: number | bigint }[]>(Prisma.sql`SELECT
@@ -90,14 +97,20 @@ export async function createAccountBackup(prune = true) {
     db.memory.findMany(),
     // Described here; pages, chunks and vectors go into a block per document below. The vector
     // revision only tells the search index what to reload and is not workspace content.
-    db.knowledgeDocument.findMany({ omit: { vectorRevision: true, pages: true }, include: { _count: { select: { chunks: true } } }, orderBy: { id: "asc" } }),
+    db.knowledgeDocument.findMany({ omit: { pages: true }, include: { _count: { select: { chunks: true } } }, orderBy: { id: "asc" } }),
     db.mediaAsset.findMany({ where: { deletedAt: null }, include: { references: true, inputs: true } }),
-    getModelPreferences(), db.modelRequest.findMany({ omit: { usageId: true }, orderBy: [{ createdAt: "desc" }, { id: "desc" }], take: 5000 }),
+    readPreferences(db), db.modelRequest.findMany({ omit: { usageId: true }, orderBy: [{ createdAt: "desc" }, { id: "desc" }], take: 5000 }),
     db.workspaceEvent.findMany({ orderBy: [{ occurredAt: "asc" }, { id: "asc" }] }),
     db.workspaceActivityState.findUnique({ where: { id: "local" } }),
     db.workspaceReview.findMany({ orderBy: [{ createdAt: "desc" }, { id: "desc" }] }),
     db.assistantTemplate.findMany(),
   ]);
+  return { chats, memories, documents, assets, preferences, usage, events, activityState, reviews, assistantTemplates, memoryDocument };
+}
+
+export async function createAccountBackup(prune = true) {
+  const { chats, memories, documents, assets, preferences, usage, events, activityState, reviews, assistantTemplates, memoryDocument } =
+    await db.$transaction(readManifestRows, { timeout: 30_000 });
   if (chats.some(chat => chat.messages.some(message => { const media = decodeMediaMessage(message.content); return media?.type === "video-result" && !media.assetId; }))) throw new ApiError({ code: "CONFLICT", message: t("lib.backups.legacyVideos") });
   if (assets.reduce((sum, asset) => sum + asset.byteSize, 0) > BACKUP_LIMITS.bytes) throw new ApiError({ code: "PAYLOAD_TOO_LARGE", message: t("lib.backups.overSizeLimit") });
   const media = [];
@@ -106,7 +119,9 @@ export async function createAccountBackup(prune = true) {
     try {
       // The file's hash travels as sha256 below; a restore keeps it as the asset's content hash.
       const { relativePath: _path, deletedAt: _deleted, contentHash: _hash, ...fields } = asset;
-      media.push({ ...fields, sha256: await copyAndHash(file) });
+      const sha256 = await copyAndHash(file);
+      if (_hash && _hash !== sha256) throw invalid();
+      media.push({ ...fields, sha256 });
     } finally { await file.close(); }
   }
   const activityCoverage = activityState ? { recordingStartedAt: activityState.recordingStartedAt, completeSince: activityState.completeSince } : null;
@@ -117,13 +132,13 @@ export async function createAccountBackup(prune = true) {
   let createdAt = "", bytes = 0;
   try {
     for (const document of documents) {
-      const bytes = await packDocumentContent(document.id);
+      const bytes = await packDocumentContent(document);
       const path = `${temporary}.document-${blocks.length}`;
       const handle = await open(path, "wx", 0o600);
-      try { await handle.writeFile(bytes); await handle.sync(); } finally { await handle.close(); }
       blocks.push({ path, byteSize: bytes.byteLength, sha256: contentDigest(bytes) });
+      try { await handle.writeFile(bytes); await handle.sync(); } finally { await handle.close(); }
     }
-    const archivedDocuments = documents.map(({ _count, ...document }, index) => ({ ...document, chunkCount: _count.chunks, content: { byteSize: blocks[index].byteSize, sha256: blocks[index].sha256 } }));
+    const archivedDocuments = documents.map(({ _count, vectorRevision: _revision, ...document }, index) => ({ ...document, chunkCount: _count.chunks, content: { byteSize: blocks[index].byteSize, sha256: blocks[index].sha256 } }));
     const manifest = backupManifestSchema.parse(JSON.parse(JSON.stringify({ format: BACKUP_FORMAT, version: 2, createdAt: new Date().toISOString(), chats: chats.map(({ workspaceGrantId: _workspace, modelPreferences, ...chat }) => ({ ...chat, ...(modelPreferences ? { modelPreferences } : {}), messages: chat.messages.map(message => ({ ...message, content: portableContent(message.content) })) })), memories, tasks: [], documents: archivedDocuments, assets: media, preferences, usage, events, activityCoverage, reviews, assistantTemplates, memoryDocument })));
     // The schema fills in the fields only older archives hold; a new archive leaves them out.
     const { topics: _topics, artifacts: _results, ...written } = manifest;

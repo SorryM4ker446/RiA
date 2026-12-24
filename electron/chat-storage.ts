@@ -9,6 +9,7 @@ const QUEUE_KEY = "ria.chat.queue";
 const DRAFT_KEY = /^(?:ria|private-ai)\.chat\.draft\.(?:[A-Za-z0-9_-]{1,200}|:new)$/;
 const SUBMISSION_KEY = /^ria\.chat\.submission\.[A-Za-z0-9_-]{1,200}\/[A-Za-z0-9_-]{1,200}$/;
 const SUBMISSION_PREFIX = /^ria\.chat\.submission\.[A-Za-z0-9_-]{1,200}\/$/;
+const VERSION = /^[a-f0-9]{8}-[a-f0-9]{4}-[a-f0-9]{4}-[a-f0-9]{4}-[a-f0-9]{12}\//;
 const STORAGE_BYTES = 5 * 1024 * 1024;
 
 export type ChatStorageChange = { key: string; expected: string | null; value: string | null };
@@ -17,6 +18,7 @@ export type ChatStorageOperation = "getItem" | "setItem" | "removeItem" | "keys"
 export type ChatStorageReply<T> = { ok: true; value: T } | { ok: false };
 export type ComposerEdit = {
   kind: "draft" | "retry";
+  prefix?: string;
   chatId: string;
   expected: string | null;
   legacy?: string | null;
@@ -50,7 +52,9 @@ export function isLegacyChatStorageKey(key: unknown): key is string {
 }
 
 export function isChatStorageKey(key: unknown): key is string {
-  return isLegacyChatStorageKey(key) || key === "ria.chat.damaged-queue";
+  if (typeof key !== "string") return false;
+  const local = key.replace(VERSION, "");
+  return isLegacyChatStorageKey(local) || local === "ria.chat.damaged-queue";
 }
 
 function assertKey(key: unknown): asserts key is string {
@@ -121,6 +125,7 @@ export class DesktopChatStorage {
   edit(owner: number, input: unknown): Promise<EditReceipt> {
     const next = input as ComposerEdit;
     if (!next || (next.kind !== "draft" && next.kind !== "retry")
+      || (next.prefix !== undefined && (typeof next.prefix !== "string" || next.prefix.replace(VERSION, "") !== ""))
       || typeof next.chatId !== "string" || !/^(?:[A-Za-z0-9_-]{1,200}|:new)$/.test(next.chatId)
       || typeof next.ticket !== "string" || !/^[A-Za-z0-9_-]{1,64}$/.test(next.ticket)
       || (next.after !== undefined && (typeof next.after !== "string" || !/^[A-Za-z0-9_-]{1,64}$/.test(next.after)))) {
@@ -128,7 +133,7 @@ export class DesktopChatStorage {
     }
     const previous = this.queue.at(-1);
     if (previous && previous.owner === owner && next.after === previous.edit.ticket
-      && next.kind === previous.edit.kind && next.chatId === previous.edit.chatId
+      && next.prefix === previous.edit.prefix && next.kind === previous.edit.kind && next.chatId === previous.edit.chatId
       && next.expected === previous.edit.value && next.legacy == null) {
       previous.edit.value = next.value;
       previous.edit.ticket = next.ticket;
@@ -244,10 +249,10 @@ export class DesktopChatStorage {
     return this.receipts.get(`${owner}:${ticket}`) ?? { status: "failed" };
   }
 
-  applyEdit({ kind, chatId, expected, legacy, value }: ComposerEdit) {
+  applyEdit({ kind, chatId, expected, legacy, value, prefix = "" }: ComposerEdit) {
     if (kind === "draft") return this.compareAndSet([
-      { key: "ria.chat.draft." + chatId, expected, value },
-      { key: "private-ai.chat.draft." + chatId, expected: legacy ?? null, value: null },
+      { key: prefix + "ria.chat.draft." + chatId, expected, value },
+      { key: prefix + "private-ai.chat.draft." + chatId, expected: legacy ?? null, value: null },
     ]);
     assertValue(expected);
     assertValue(value);
@@ -257,9 +262,9 @@ export class DesktopChatStorage {
     const item = JSON.parse(value ?? expected ?? "null");
     if (!validQueuedItem(item) || item.held !== "failed") throw new Error("Invalid failed edit.");
     return this.transaction(database => {
-      const raw = this.getItem(QUEUE_KEY);
+      const raw = this.getItem(prefix + QUEUE_KEY);
       const queues = queueObject(raw) as Record<string, unknown[]>;
-      if (chatId !== NEW_CONVERSATION_DRAFT && this.getItem(`ria.chat.submission.${chatId}/${item.id}`) !== null) return false;
+      if (chatId !== NEW_CONVERSATION_DRAFT && this.getItem(prefix + `ria.chat.submission.${chatId}/${item.id}`) !== null) return false;
       const key = chatQueueKey(chatId, queues);
       const items = Object.hasOwn(queues, key) ? queues[key] : [];
       if (!Array.isArray(items)) return false;
@@ -275,7 +280,7 @@ export class DesktopChatStorage {
           if (!items.length) delete queues[key];
         } else items[index] = item;
       }
-      this.writeChanges(database, [{ key: QUEUE_KEY, expected: raw, value: JSON.stringify(queues) }]);
+      this.writeChanges(database, [{ key: prefix + QUEUE_KEY, expected: raw, value: JSON.stringify(queues) }]);
       return true;
     });
   }
@@ -344,7 +349,11 @@ export class DesktopChatStorage {
   }
 
   keys(prefix: unknown) {
-    if (typeof prefix !== "string" || !SUBMISSION_PREFIX.test(prefix)) throw new Error("Invalid desktop submission prefix.");
+    if (prefix === ":recovery") {
+      return this.db().prepare("SELECT key FROM chat_storage ORDER BY rowid").all()
+        .map(row => row.key as string).filter(isChatStorageKey);
+    }
+    if (typeof prefix !== "string" || !SUBMISSION_PREFIX.test(prefix.replace(VERSION, ""))) throw new Error("Invalid desktop submission prefix.");
     return this.db().prepare("SELECT key FROM chat_storage WHERE key GLOB ? ORDER BY rowid").all(`${prefix}*`)
       .map(row => row.key as string);
   }

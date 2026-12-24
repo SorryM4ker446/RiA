@@ -6,7 +6,7 @@ import { formatDateTime, formatRelativeTime, t, tf, localizeMessage } from "@/li
 
 import { PageHeader } from "@/components/layout/page-header";
 import { ListHead } from "@/components/layout/page-toolbar";
-import { useCallback, useEffect, useRef, useState } from "react";
+import { useCallback, useEffect, useLayoutEffect, useRef, useState } from "react";
 import { Archive, Download, MoreHorizontal, Plus, RotateCcw, Trash2, Upload } from "lucide-react";
 import { Spinner } from "@/components/ui/spinner";
 import { Button } from "@/components/ui/button";
@@ -19,14 +19,15 @@ import { animateRemoval, removalKey } from "@/lib/ui/removal";
 import { settingsRequest, jsonRequest, downloadBackup } from "@/features/settings/api-client";
 import { formatBytes } from "@/features/media/api-client";
 import type { ModelPreferences } from "@/lib/models/preferences-schema";
-import { CHAT_PREFS_STORAGE_PREFIX, LAST_ACTIVE_CHAT_STORAGE_KEY } from "@/features/chat/types";
+import { reloadRestoredWorkspace } from "@/features/chat/workspace-restore";
+import { PreviousDrafts } from "./previous-drafts";
 import { useSettingsDirty } from "@/features/settings/settings-context";
 import { BACKUP_MAX_BYTES } from "@/lib/backups/limits";
 type Backup = { id: string; createdAt: string; bytes: number };
 type ModelSummary = { providerId: string; modelId: string; name: string };
 type Detail = Backup & { counts: { assistantTemplates?: number; results?: number; chats: number; messages: number; tasks: number; memories: number; documents: number; assets: number; usage: number }; models?: { restored: ModelSummary[]; removed: ModelSummary[] } };
 /** Workspace snapshots: create, import, download, restore, and how many to keep. */
-export function BackupSettings() {
+export function BackupSettings({ active = true }: { active?: boolean }) {
   useLocale();
   const toast = useToast();
   const [backups, setBackups] = useState<Backup[]>([]);
@@ -42,9 +43,9 @@ export function BackupSettings() {
     setBackups(list.data); setDays(settings.data.backupRetentionDays); setCount(settings.data.backupMaxCount); setSaved({ days: settings.data.backupRetentionDays, count: settings.data.backupMaxCount });
   }, []);
   useEffect(() => { void refresh().catch(cause => setError(cause instanceof Error ? cause.message : t("backups.error.load"))).finally(() => setBusy(false)); return () => uploadController.current?.abort(); }, [refresh]);
-  async function run(operation: () => Promise<void>) {
+  async function run(operation: () => Promise<void>, current = () => true) {
     if (lock.current) return; lock.current = true; setBusy(true); setError("");
-    try { await operation(); } catch (cause) { setError(cause instanceof Error ? cause.message : t("backups.error.act")); }
+    try { await operation(); } catch (cause) { if (current()) setError(cause instanceof Error ? cause.message : t("backups.error.act")); }
     finally { lock.current = false; setBusy(false); setPending(null); }
   }
   async function importFile(file: File) {
@@ -64,17 +65,34 @@ export function BackupSettings() {
       throw controller.signal.aborted ? new Error(t("backups.error.importCancelled")) : cause;
     } finally { uploadController.current = null; setProgress(null); }
   }
+  const preview = useRef<AbortSignal | null>(null);
+  useLayoutEffect(() => {
+    const modal = dialog.current;
+    const controller = new AbortController();
+    preview.current = controller.signal;
+    return () => { controller.abort(); modal?.close(); };
+  }, [active]);
   function openConfirmation(backup: Backup, operation: "restore" | "delete") {
-    void run(async () => { setSelected(operation === "delete" ? { ...backup, counts: { chats: 0, messages: 0, tasks: 0, memories: 0, documents: 0, assets: 0, usage: 0 } } : (await settingsRequest<{ data: Detail }>(`/api/backups/${backup.id}`)).data); setAction(operation); setConfirmation(""); dialog.current?.showModal(); });
+    if (!active || lock.current) return;
+    const signal = preview.current;
+    if (!signal || signal.aborted) return;
+    void run(async () => {
+      const detail = operation === "delete"
+        ? { ...backup, counts: { chats: 0, messages: 0, tasks: 0, memories: 0, documents: 0, assets: 0, usage: 0 } }
+        : (await settingsRequest<{ data: Detail }>(`/api/backups/${backup.id}`, { signal })).data;
+      if (signal.aborted) return;
+      setSelected(detail);
+      setAction(operation);
+      setConfirmation("");
+      dialog.current?.showModal();
+    }, () => !signal.aborted);
   }
   function confirm() {
     if (!selected) return; const id = selected.id; dialog.current?.close();
     void run(async () => {
       if (action === "restore") {
         const result = await settingsRequest<{ data: { safetyBackupId: string; cleanupFailed: boolean } }>(`/api/backups/${id}`, jsonRequest("POST", { confirm: true }));
-        for (const key of Object.keys(localStorage)) if (key.startsWith(CHAT_PREFS_STORAGE_PREFIX) || key === LAST_ACTIVE_CHAT_STORAGE_KEY) localStorage.removeItem(key);
-        toast(`${t("backups.restoreNoticeBefore")} ${result.data.safetyBackupId}${t("backups.restoreNoticeAfter")}${result.data.cleanupFailed ? t("backups.restoreNoticeCleanupFailed") : ""}`);
-        setSelected(null); await refresh();
+        reloadRestoredWorkspace(result.data.safetyBackupId, result.data.cleanupFailed);
       } else {
         await settingsRequest(`/api/backups/${id}`, { method: "DELETE" });
         setSelected(null);
@@ -89,7 +107,9 @@ export function BackupSettings() {
   useSettingsDirty(days !== saved.days || count !== saved.count);
   const saveRetention = () => void run(async () => { const settings = await settingsRequest<{ data: ModelPreferences }>("/api/models"); await settingsRequest("/api/models", jsonRequest("PUT", { ...settings.data, backupRetentionDays: days, backupMaxCount: count })); setSaved({ days, count }); toast(t("backups.notice.retentionSaved")); });
   // Read again when the window comes back into view, instead of a refresh button.
-  useRefreshOnReturn(() => refresh());
+  useRefreshOnReturn(() => {
+    if (active && !lock.current && days === saved.days && count === saved.count) return refresh();
+  });
   return <>
     <PageHeader level={2} title={t("backups.title")} description={t("backups.description")} actions={<><Button size="sm" disabled={busy} onClick={create}>{pending === "create" ? <Spinner data-icon="inline-start" /> : <Plus data-icon="inline-start" />}{t("backups.create")}</Button></>} />
     <Reveal className="-mt-7">{error ? <p role="alert" className="mt-7 rounded-lg bg-destructive/5 p-3 text-sm text-destructive shadow-hairline"><span>{localizeMessage(error)}</span><Button size="sm" variant="ghost" className="ml-2 h-auto px-2 py-0.5 align-baseline" onClick={() => void reload()}>{t("ui.chat.chat-toolbar.retry")}</Button></p> : null}</Reveal>
@@ -100,6 +120,7 @@ export function BackupSettings() {
         <Button asChild size="sm" variant="ghost" className={cn("cursor-pointer focus-within:ring-2 focus-within:ring-ring", busy && "pointer-events-none opacity-45")}><label aria-disabled={busy || undefined}><Upload data-icon="inline-start" />{t("backups.importButton")}<input type="file" className="sr-only" accept=".riab,.paib" aria-label={t("backups.importLabel")} disabled={busy} onChange={event => { const file = event.target.files?.[0]; event.target.value = ""; if (file) void run(() => importFile(file)); }} /></label></Button></div>
       {backups.length ? <div className="item-list" style={{ "--cols": "20px minmax(0, 1fr) 5rem 2rem", "--cols-narrow": "minmax(0, 1fr) 5rem 2rem" } as React.CSSProperties}><ListHead><span className="col-optional" /><span>{t("ui.columns.created")}</span><span className="col-end">{t("ui.columns.size")}</span><span /></ListHead>{backups.map(backup => <BackupRow key={backup.id} backup={backup} busy={busy} onDownload={() => void run(async () => { await settingsRequest(`/api/backups/${backup.id}`); downloadBackup(backup.id); })} onRestore={() => openConfirmation(backup, "restore")} onDelete={() => openConfirmation(backup, "delete")} />)}</div> : <p className="empty-state">{t("backups.empty")}</p>}
     </section>
+    <PreviousDrafts />
     <section className="flex flex-col gap-2" aria-label={t("backups.retentionLabel")}>
       <div className="flex flex-col gap-1"><h2 className="text-sm font-medium">{t("backups.retentionTitle")}</h2><p className="max-w-2xl text-xs leading-5 text-muted-foreground">{t("backups.retentionDescription")}</p></div>
       <div className="setting-rows">
