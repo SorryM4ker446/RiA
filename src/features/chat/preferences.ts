@@ -1,3 +1,4 @@
+import { storagePrefix } from "@/lib/workspace-client";
 import { ModelMode } from "@/features/chat/page-utils";
 import { t } from "@/lib/locale";
 import { LEGACY_PANEL_VISIBILITY_STORAGE_KEY, PANEL_VISIBILITY_STORAGE_KEY, readRenamedStorageItem } from "@/lib/ui-preferences";
@@ -34,7 +35,7 @@ export function getDefaultChatPreferences(): ChatScopedPreferences {
   return { modelMode: "chat", selectedChatModel: null, selectedImageModel: null, selectedVideoModel: null };
 }
 
-export function getChatPrefsStorageKey(chatId: string): string { return `${CHAT_PREFS_STORAGE_PREFIX}${chatId}`; }
+export function getChatPrefsStorageKey(chatId: string): string { return `${storagePrefix()}${CHAT_PREFS_STORAGE_PREFIX}${chatId}`; }
 
 /**
  * A stored selection is a provider plus a model id. Entries written before that

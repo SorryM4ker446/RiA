@@ -8,8 +8,7 @@ import { useCallback, useEffect, useLayoutEffect, useRef, useState } from "react
 import { chatApi } from "@/features/chat/api-client";
 import { loadAccountChatDefaults } from "@/features/chat/preferences";
 import type { ChatScopedPreferences } from "@/features/chat/types";
-import { LAST_ACTIVE_CHAT_STORAGE_KEY } from "@/features/chat/types";
-import { takeRequestedConversation } from "@/features/chat/open-conversation";
+import { lastActiveChatKey, takeRequestedConversation } from "@/features/chat/open-conversation";
 import type { AssistantTemplate } from "@/lib/assistants/schema";
 import { useConversationStore } from "@/features/chat/conversation-store";
 import { waitingChatCommand } from "@/features/commands/chat-commands";
@@ -77,7 +76,7 @@ export function useConversations({ activeChatId, setActiveChatId, preferences, a
    * for it: this page, the sidebar or a refresh.
    */
   async function loadChats({ silent = false, include }: { silent?: boolean; include?: string } = {}) {
-    const preferredId = include ?? activeIdRef.current ?? window.localStorage.getItem(LAST_ACTIVE_CHAT_STORAGE_KEY);
+    const preferredId = include ?? activeIdRef.current ?? window.localStorage.getItem(lastActiveChatKey());
     const outcome = await store.reload({ include: preferredId });
     if (outcome.status !== "failed" || (preferredId && activeIdRef.current && activeIdRef.current !== preferredId)) return;
     if (!silent) setPageError(outcome.message);
@@ -100,10 +99,10 @@ export function useConversations({ activeChatId, setActiveChatId, preferences, a
       setActiveChatId(null);
     }
     if (!activeIdRef.current && !startingFreshRef.current) {
-      const lastActiveId = window.localStorage.getItem(LAST_ACTIVE_CHAT_STORAGE_KEY);
+      const lastActiveId = window.localStorage.getItem(lastActiveChatKey());
       const preferred = lastActiveId ? list.find((chat) => chat.id === lastActiveId)?.id : null;
       const nextActiveId = preferred ?? list[0]?.id ?? null;
-      if (!nextActiveId && lastActiveId) window.localStorage.removeItem(LAST_ACTIVE_CHAT_STORAGE_KEY);
+      if (!nextActiveId && lastActiveId) window.localStorage.removeItem(lastActiveChatKey());
       setActiveChatId((current) => current ?? nextActiveId);
     }
     settleRestoring();
@@ -121,7 +120,7 @@ export function useConversations({ activeChatId, setActiveChatId, preferences, a
     activeIdRef.current = nextActiveId;
     setActiveChatId(nextActiveId);
     if (!nextActiveId) {
-      window.localStorage.removeItem(LAST_ACTIVE_CHAT_STORAGE_KEY);
+      window.localStorage.removeItem(lastActiveChatKey());
       resetConversation();
     }
     // eslint-disable-next-line react-hooks/exhaustive-deps
@@ -244,8 +243,8 @@ export function useConversations({ activeChatId, setActiveChatId, preferences, a
   useEffect(() => {
     // An address that names a conversation (a task, a notice) opens that one.
     const requested = takeRequestedConversation();
-    if (requested) window.localStorage.setItem(LAST_ACTIVE_CHAT_STORAGE_KEY, requested);
-    const remembered = window.localStorage.getItem(LAST_ACTIVE_CHAT_STORAGE_KEY);
+    if (requested) window.localStorage.setItem(lastActiveChatKey(), requested);
+    const remembered = window.localStorage.getItem(lastActiveChatKey());
     const waiting = requested ? null : waitingChatCommand();
     startingFreshRef.current = waiting?.type === "ask" || waiting?.type === "new-conversation";
     // The sidebar lives across routes. Opening one of its loaded rows can use
@@ -271,7 +270,7 @@ export function useConversations({ activeChatId, setActiveChatId, preferences, a
   useEffect(() => {
     // Initial null means history has not loaded yet; preserve the saved selection.
     if (!activeChatId) return;
-    window.localStorage.setItem(LAST_ACTIVE_CHAT_STORAGE_KEY, activeChatId);
+    window.localStorage.setItem(lastActiveChatKey(), activeChatId);
   }, [activeChatId]);
   /**
    * Flipping the memory switch applies from the next message, and the list is

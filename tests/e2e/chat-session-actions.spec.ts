@@ -1,3 +1,4 @@
+import { createHash } from "node:crypto";
 import { expect, test, type Page } from "@playwright/test";
 import { fixtureLibraryItem, modelsRouteFixture } from "../helpers/model-fixture";
 import { testPng } from "../helpers/model-provider";
@@ -310,6 +311,31 @@ for (const archived of [true, false]) test(`a refresh revokes the selected conve
   await expect(page.getByText("Question session-1", { exact: true })).toBeVisible();
   await expect(draft).toHaveValue("");
   if (archived) expect(await page.evaluate(() => JSON.parse(localStorage.getItem("ria.chat.draft.session-0")!).text)).toBe("Private draft");
+});
+
+test("an open editor keeps its original question and tail when a refresh replaces the branch", async ({ page }) => {
+  await open(page);
+  const row = page.locator('[data-message-id="user-session-0"]');
+  await row.hover();
+  await row.getByRole("button", { name: "编辑消息" }).click();
+  await row.locator("textarea").fill("My draft");
+  await page.route("**/api/conversations/session-0/messages", route => route.fulfill({ json: { data: [
+    { id: "row-session-0", clientMessageId: "user-session-0", role: "user", content: "New question", createdAt: now },
+    { id: "new-reply", role: "assistant", content: "New answer", createdAt: now },
+  ] } }));
+  await page.evaluate(() => window.dispatchEvent(new Event("focus")));
+  await expect(page.getByText("New answer", { exact: true })).toBeVisible();
+  await expect(row.locator("textarea")).toHaveValue("My draft");
+  const url = "**/api/conversations/session-0/messages/user-session-0";
+  await page.route(url, route => route.fulfill({ status: 409, json: { error: { message: "Edit refused" } } }));
+  const request = page.waitForRequest(url);
+  await row.getByRole("button", { name: "保存", exact: true }).click();
+  expect((await request).postDataJSON()).toMatchObject({
+    content: "My draft", expectedTailId: "user-session-0",
+    expectedTextHash: createHash("sha256").update("Question session-0").digest("hex"),
+  });
+  await expect(row).toContainText("New question");
+  await expect(page.locator(".composer-queue-text")).toHaveText("My draft");
 });
 
 test("a pending edit cannot be edited again or used by another send until it settles", async ({ page }) => {

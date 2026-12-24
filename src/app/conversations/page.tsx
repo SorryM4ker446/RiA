@@ -18,7 +18,7 @@ import { HelpTip } from "@/components/ui/help-tip";
 import { useToast } from "@/components/ui/toast";
 import { Select, SelectContent, SelectItem, SelectSeparator, SelectTrigger, SelectValue } from "@/components/ui/select";
 import { Field, FieldGroup, FieldLabel } from "@/components/ui/field";
-import { LAST_ACTIVE_CHAT_STORAGE_KEY } from "@/features/chat/types";
+import { lastActiveChatKey } from "@/features/chat/open-conversation";
 import { ConversationRow } from "@/features/conversations/conversation-row";
 import { conversationsApi, type Conversation, type Filters, type WorkspaceFilter } from "@/features/conversations/api-client";
 import { workspacePathDetails } from "@/features/chat/workspace-labels";
@@ -146,7 +146,7 @@ export default function ConversationsPage() {
   function open(chat: Conversation) {
     void act(async () => {
       if (chat.archived) await conversationsApi.update(chat.id, { archived: false });
-      window.localStorage.setItem(LAST_ACTIVE_CHAT_STORAGE_KEY, chat.id);
+      window.localStorage.setItem(lastActiveChatKey(), chat.id);
       router.push("/chat");
     });
   }

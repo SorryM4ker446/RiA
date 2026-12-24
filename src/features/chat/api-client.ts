@@ -1,3 +1,4 @@
+import { workspaceFetch, workspaceHeaders } from "@/lib/workspace-client";
 import type { ApprovalRule } from "@/lib/approvals/rules";
 import { t } from "@/lib/locale";
 import { getApiErrorMessage } from "@/lib/api-error-message";
@@ -23,7 +24,7 @@ export const isNotFoundError = (error: unknown) => error instanceof ApiClientErr
 export const isConflictError = (error: unknown) => error instanceof ApiClientError && error.status === 409;
 
 async function requestJson<T>(url: string, fallback: string, options?: RequestInit): Promise<T> {
-  const response = await fetch(url, { cache: "no-store", ...options });
+  const response = await workspaceFetch(url, { cache: "no-store", ...options });
   const payload: unknown = await response.json().catch(() => null);
   if (!response.ok || payload === null) throw new ApiClientError(response.status, getApiErrorMessage(payload, fallback));
   return payload as T;
@@ -85,8 +86,13 @@ export const chatApi = {
   deleteConversation: (id: string) => requestJson<unknown>(conversationPath(id), t("chatApi.deleteConversationFailed"), { method: "DELETE" }),
   listMessages: (id: string, cursor?: string, turnId?: string, signal?: AbortSignal) => requestJson<Page<StoredMessage>>(withCursor(`${conversationPath(id)}/messages`, cursor), t("chatApi.listMessagesFailed"),
     { ...(turnId ? { headers: { "x-ria-wait-turn-id": turnId } } : {}), signal }),
-  editMessage: (chatId: string, messageId: string, content: string, expectedTailId: string) =>
-    requestJson<{ historyRevision: number }>(messagePath(chatId, messageId), t("chatApi.saveEditFailed"), jsonBody("PATCH", { content, expectedTailId })),
+  async editMessage(chatId: string, messageId: string, content: string, expectedTailId: string, originalText: string) {
+    // Sending a second full question could exceed the JSON request limit.
+    const digest = await crypto.subtle.digest("SHA-256", new TextEncoder().encode(originalText));
+    const expectedTextHash = Array.from(new Uint8Array(digest), byte => byte.toString(16).padStart(2, "0")).join("");
+    return requestJson<{ historyRevision: number }>(messagePath(chatId, messageId), t("chatApi.saveEditFailed"),
+      jsonBody("PATCH", { content, expectedTailId, expectedTextHash }));
+  },
   deleteMessage: (chatId: string, messageId: string) => requestJson<unknown>(messagePath(chatId, messageId), t("chatApi.deleteMessageFailed"), { method: "DELETE" }),
   listDocuments: (signal: AbortSignal) => requestJson<Data<Array<{ id: string; filename: string; collection: string | null }>>>("/api/documents", t("ui.chat.api-client.couldNotLoadKnowledgeDocuments"), { signal }),
   listTools: () => requestJson<Data<ToolCatalogItem[]> & { skills?: SkillCatalogItem[] }>("/api/tools?mode=chat", t("chatApi.listToolsFailed")),
@@ -146,6 +152,7 @@ export async function filesToUploadParts(files: File[]): Promise<UploadableFileP
 export function createChatTransport(activeChatId: string | null, preferences: Pick<ChatScopedPreferences, "selectedChatModel" | "modelMode">) {
   return new DefaultChatTransport({
     api: "/api/chat",
+    headers: () => workspaceHeaders(),
     body: {
       ...(activeChatId ? { chatId: activeChatId } : {}),
       ...(preferences.selectedChatModel ? { model: preferences.selectedChatModel } : {}),

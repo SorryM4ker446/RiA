@@ -1,7 +1,7 @@
 import { Chat } from "@ai-sdk/react";
 import { chatQueueKey, NEW_CONVERSATION_DRAFT } from "../../../electron/chat-draft-policy";
 import { lastAssistantMessageIsCompleteWithApprovalResponses, type ChatTransport, type UIMessage } from "ai";
-import { chatApi, isConflictError, isSubmissionSaved } from "@/features/chat/api-client";
+import { chatApi, isConflictError, isNotFoundError, isSubmissionSaved } from "@/features/chat/api-client";
 import { isApprovalRetained, refusedSubmission } from "@/lib/api-error-message";
 import { draftChanges, draftSnapshot, draftValue, isUploadablePart, readChatDraft, releaseStoredChatDraft, snapshotDraft, writeChatDraft, type DraftRelease } from "@/features/chat/draft";
 import { mapStoredMessagesToUI, type TurnNotice, type UploadableFilePart } from "@/features/chat/page-utils";
@@ -1144,7 +1144,7 @@ export class ConversationSession {
     return savedRunId;
   }
 
-  async saveUserEdit(original: UIMessage, edited: UIMessage, content: string, draft: ComposerDraft) {
+  async saveUserEdit(original: UIMessage, edited: UIMessage, content: string, draft: ComposerDraft, expected: { initial: string; tailId: string }) {
     if (this.disposed || this.state.directOperation || this.state.startingSend || this.state.savingEditId || this.state.regenerating || this.state.submitting
       || this.state.history !== "ready" || this.reconnecting || isAnswering(this.chat)
       || !this.chat.messages.includes(original)) throw new HistoryUnavailableError();
@@ -1152,15 +1152,15 @@ export class ConversationSession {
     let conflict = false;
     try {
       this.chat.messages = this.chat.messages.map(item => item === original ? edited : item);
-      const tailId = this.chat.lastMessage!.id;
-      const { historyRevision } = await chatApi.editMessage(this.id, original.id, content, tailId);
+      const { tailId, initial } = expected;
+      const { historyRevision } = await chatApi.editMessage(this.id, original.id, content, tailId, initial);
       // Older services can save an edit without issuing a revision.
       return Number.isSafeInteger(historyRevision) ? { historyRevision, tailId } : undefined;
     } catch (error) {
       if (!this.disposed && this.chat.messages.includes(edited)) {
         this.chat.messages = this.chat.messages.map(item => item === edited ? original : item);
       }
-      if (!this.disposed && isConflictError(error)) {
+      if (!this.disposed && (isConflictError(error) || isNotFoundError(error))) {
         // The saved branch belongs to the other writer. Retain the exact
         // edit for review before an inactive session can be evicted.
         conflict = true;

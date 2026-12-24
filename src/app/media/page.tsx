@@ -18,7 +18,7 @@ import { AssetDetailPanel } from "@/features/media/asset-detail";
 import { Sheet, SheetContent, SheetTitle } from "@/components/ui/sheet";
 import { StoragePanel } from "@/features/media/storage-panel";
 import { mediaApi, assetKind, formatBytes, type Asset, type AssetDetail, type Filters, type SourceChat } from "@/features/media/api-client";
-import { LAST_ACTIVE_CHAT_STORAGE_KEY } from "@/features/chat/types";
+import { lastActiveChatKey } from "@/features/chat/open-conversation";
 import { conversationsApi } from "@/features/conversations/api-client";
 import { t, localizeMessage } from "@/lib/locale";
 import { animateRemoval, removalKey } from "@/lib/ui/removal";
@@ -80,7 +80,7 @@ export default function MediaPage() {
     setDetailOpen(true);
   }
   function openChat(chat: SourceChat) {
-    void act(async () => { if (chat.archived) await conversationsApi.update(chat.id, { archived: false }); localStorage.setItem(LAST_ACTIVE_CHAT_STORAGE_KEY, chat.id); router.push("/chat"); });
+    void act(async () => { if (chat.archived) await conversationsApi.update(chat.id, { archived: false }); localStorage.setItem(lastActiveChatKey(), chat.id); router.push("/chat"); });
   }
   function confirm() {
     if (!selected) return;

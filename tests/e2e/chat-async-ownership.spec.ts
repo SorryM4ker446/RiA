@@ -102,9 +102,10 @@ test("a removal during creation prevents the first submission and returns the dr
   await expect(page.locator(".sidebar-chat-open")).toHaveCount(0);
 });
 
-test("reconnecting during an offscreen upload checks a missed archive before writing", async ({ page }) => {
+for (const reconnect of [false, true]) test(`an offscreen upload checks a missed archive before writing (${reconnect ? "reconnect" : "first connection"})`, async ({ page }) => {
   const notice = await controlNotices(page);
   await open(page);
+  if (reconnect) await notice("ready");
   const { gate, release } = deferred();
   await page.route("**/api/media/upload", async route => {
     await gate;
@@ -118,7 +119,7 @@ test("reconnecting during an offscreen upload checks a missed archive before wri
     await picker(page).setInputFiles({ name: "late.png", mimeType: "image/png", buffer: testPng });
     await started;
     await switchTo(page, "B");
-    await notice("error");
+    if (reconnect) await notice("error");
     await notice("ready");
   } finally { release(); }
   await (await checked).finished();

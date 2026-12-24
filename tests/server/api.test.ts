@@ -1,5 +1,5 @@
 import assert from "node:assert/strict";
-import { randomUUID } from "node:crypto";
+import { createHash, randomUUID } from "node:crypto";
 import { after, beforeEach, test } from "node:test";
 import type { TestContext } from "node:test";
 import type { LanguageModelV3TextPart } from "@ai-sdk/provider";
@@ -17,7 +17,7 @@ const { db } = await import("@/db");
 const { saveKnowledgeEntry } = await import("@/lib/knowledge/entries");
 const { getRegenerationSnapshot, saveRegeneratedResponse, saveChatMessage } = await import("@/lib/chat/store");
 const { ApiError } = await import("@/lib/server/api-error");
-const { encodePersistedAssistantToolMessage, decodePersistedAssistantToolMessage } = await import("@/lib/ai/ui-message");
+const { encodePersistedAssistantToolMessage, decodePersistedAssistantToolMessage, encodePersistedUserMessage } = await import("@/lib/ai/ui-message");
 const { executeRegisteredTool, getToolDescriptor } = await import("@/tools/catalog");
 const chat = await import("@/app/api/chat/route");
 const tools = await import("@/app/api/tools/run/route");
@@ -224,6 +224,8 @@ test("edit preconditions require an update and regeneration of that stored quest
   const { id: chatId } = await seedConversation();
   const empty = await messageRoute.PATCH(request("/api/messages", "PATCH", { expectedTailId: "a1" }, cookie), context(chatId, "u1"));
   assert.equal(empty.status, 400);
+  const noTail = await messageRoute.PATCH(request("/api/messages", "PATCH", { content: "Rejected", expectedTextHash: "a".repeat(64) }, cookie), context(chatId, "u1"));
+  assert.equal(noTail.status, 400);
   for (const invalid of [{ storedHistory: false }, { messageId: "a1" }, { trigger: "submit-message" }]) {
     const response = await chat.POST(request("/api/chat", "POST", {
       chatId, storedHistory: true, trigger: "regenerate-message", messageId: "u1", expectedEdit: { historyRevision: 0, tailId: "a1" },
@@ -239,6 +241,31 @@ test("editing an outdated last question preserves the later turn and history rev
   for (const tail of ["a1", "u2"]) assert.equal((await editLastQuestion(id, "Stale", tail)).status, 409);
   assert.equal((await db.chat.findUniqueOrThrow({ where: { id } })).historyRevision, historyRevision);
   assert.equal((await db.message.findFirstOrThrow({ where: { chatId: id, clientMessageId: "u1" } })).content, "Original question");
+});
+
+test("two editors of the same last question cannot overwrite one another while the tail ID stays the same", async () => {
+  const { id } = await seedConversation();
+  const digest = (text: string) => createHash("sha256").update(text).digest("hex");
+  const patch = (content: string, original: string) => messageRoute.PATCH(request("/api/messages", "PATCH", {
+    content, expectedTailId: "a1", expectedTextHash: digest(original),
+  }, cookie), context(id, "u1"));
+  const encoded = encodePersistedUserMessage({ type: "user-message", text: "  已编辑 🐦  ", files: [] });
+  const saved = await patch(encoded, "Original question");
+  assert.equal(saved.status, 200);
+  const { historyRevision } = await saved.json();
+  const stale = await patch("Old editor", "Original question");
+  assert.equal(stale.status, 409);
+  assert.equal((await db.chat.findUniqueOrThrow({ where: { id } })).historyRevision, historyRevision);
+  assert.equal((await db.message.findFirstOrThrow({ where: { chatId: id, clientMessageId: "u1" } })).content, encoded);
+  assert.equal((await patch("Updated after refresh", "已编辑 🐦")).status, 200);
+  // A text-only edit cannot drop an attachment added to the same question.
+  const attached = encodePersistedUserMessage({ type: "user-message", text: "Updated after refresh", files: [
+    { mediaType: "image/png", url: "data:image/png;base64,AAAA" },
+  ] });
+  const where = { chatId_clientMessageId: { chatId: id, clientMessageId: "u1" } };
+  await db.message.update({ where, data: { content: attached } });
+  assert.equal((await patch("Drop the file", "Updated after refresh")).status, 409);
+  assert.equal((await db.message.findUniqueOrThrow({ where })).content, attached);
 });
 
 for (const change of ["question", "reply", "edit", "none"]) {

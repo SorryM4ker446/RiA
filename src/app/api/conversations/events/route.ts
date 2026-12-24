@@ -1,3 +1,5 @@
+import { availableWorkspaceVersion } from "@/lib/server/data-operations";
+import { onWorkspaceRestored } from "@/lib/server/workspace-version";
 import { NextRequest } from "next/server";
 import { requireLocalWorkspace } from "@/lib/local/workspace";
 import { liveTurnIds, onTurnEvent, type TurnEvent } from "@/lib/chat/live-turns";
@@ -56,6 +58,7 @@ export async function GET(req: NextRequest) {
         // Named for a notification; a conversation deleted meanwhile has no name to give.
         send("turn", { ...event, title: await titleOf(event) });
       };
+      const offRestore = onWorkspaceRestored(result => send("restored", result));
       const offTurn = onTurnEvent(event => { void onTurn(event); });
       const offChanged = onConversationsChanged((readIds, removedIds, archivedAt) => send("changed", { readIds, removedIds, archivedAt }));
       const offMemory = onMemoryWrite(event => send("memory", event));
@@ -67,11 +70,14 @@ export async function GET(req: NextRequest) {
       close = () => {
         if (!open) return;
         open = false;
-        offTurn(); offChanged(); offMemory(); offSubagent(); clearInterval(keepalive);
+        req.signal.removeEventListener("abort", close);
+        offRestore(); offTurn(); offChanged(); offMemory(); offSubagent(); clearInterval(keepalive);
         try { controller.close(); } catch { /* Already closed by the reader. */ }
       };
-      req.signal.addEventListener("abort", () => close(), { once: true });
-      send("ready", { answering: liveTurnIds() });
+      if (req.signal.aborted) { close(); return; }
+      req.signal.addEventListener("abort", close, { once: true });
+      // Subscribe first so a restore committed during the read cannot be missed.
+      void availableWorkspaceVersion(req.signal).then(version => send("ready", { answering: liveTurnIds(), version }), close);
     },
     cancel() { close(); },
   });

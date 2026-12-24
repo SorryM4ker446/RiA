@@ -1,10 +1,12 @@
 "use client";
 
 import { createContext, useCallback, useContext, useEffect, useMemo, useRef, useState, type Dispatch, type ReactNode, type SetStateAction } from "react";
+import { reloadRestoredWorkspace, takeRestoreNotice } from "./workspace-restore";
+import { useToast } from "@/components/ui/toast";
 import { chatApi, type ConversationWorkspace } from "@/features/chat/api-client";
 import { sidebarWorkspaces } from "@/features/chat/workspace-labels";
 import type { ChatSummary } from "@/features/chat/page-utils";
-import { LAST_ACTIVE_CHAT_STORAGE_KEY } from "@/features/chat/types";
+import { lastActiveChatKey } from "@/features/chat/open-conversation";
 import { t } from "@/lib/locale";
 import { animateRemoval } from "@/lib/ui/removal";
 import { useRefreshOnReturn } from "@/lib/use-refresh-on-return";
@@ -107,6 +109,11 @@ type Store = {
 const ConversationStoreContext = createContext<Store | null>(null);
 
 export function ConversationStoreProvider({ children }: { children: ReactNode }) {
+  const toast = useToast();
+  useEffect(() => {
+    const notice = takeRestoreNotice();
+    if (notice) toast(`${t("backups.restoreNoticeBefore")} ${notice.version}${t("backups.restoreNoticeAfter")}${notice.cleanupFailed ? t("backups.restoreNoticeCleanupFailed") : ""}`);
+  }, [toast]);
   const [chats, setChats] = useState<ChatSummary[]>([]);
   const [workspaces, setWorkspaces] = useState<ConversationWorkspace[]>([]);
   const workspacesRef = useRef(workspaces);
@@ -141,7 +148,9 @@ export function ConversationStoreProvider({ children }: { children: ReactNode })
   const memoryListeners = useRef(new Set<(notice: MemoryNotice) => void>());
   const subagentListeners = useRef(new Set<(notice: SubagentNotice) => void>());
   const changedListeners = useRef(new Set<() => void>());
-  const connection = useRef<object | null>({});
+  // Only writes started and completed on the same ready stream can rely on
+  // hearing every removal. The initial connection has no such guarantee.
+  const connection = useRef<object | null>(null);
   const checkAfterDisconnect = useCallback(() => {
     const initial = connection.current;
     return async (id: string) => {
@@ -344,8 +353,8 @@ export function ConversationStoreProvider({ children }: { children: ReactNode })
       }
     };
     try {
-      const remembered = window.localStorage.getItem(LAST_ACTIVE_CHAT_STORAGE_KEY);
-      if (remembered && targets.includes(remembered)) window.localStorage.removeItem(LAST_ACTIVE_CHAT_STORAGE_KEY);
+      const remembered = window.localStorage.getItem(lastActiveChatKey());
+      if (remembered && targets.includes(remembered)) window.localStorage.removeItem(lastActiveChatKey());
       notify("confirmed");
       await animateRemoval(targets, () => {
         setChats(current => current.filter(chat => !targets.includes(chat.id)));
@@ -402,7 +411,7 @@ export function ConversationStoreProvider({ children }: { children: ReactNode })
   // into view. A page below that reads the list on mount (chat) has already
   // asked by the time this runs; only a page that does not leaves the first read to the store.
   useEffect(() => {
-    const remembered = window.localStorage.getItem(LAST_ACTIVE_CHAT_STORAGE_KEY);
+    const remembered = window.localStorage.getItem(lastActiveChatKey());
     if (remembered) setSelectedId(current => current ?? remembered);
     if (request.current === 0) void reload({ include: remembered, background: true });
   }, [reload]);
@@ -423,20 +432,25 @@ export function ConversationStoreProvider({ children }: { children: ReactNode })
       }, COALESCE_MS);
     };
     // The first connection's `ready` comes while the page's own first read is under way.
-    let connected = false;
+    let refreshOnReady = false;
     const tellChanged = () => {
       for (const listener of changedListeners.current) {
         try { listener(); } catch { /* One listener failing does not keep the others from hearing it. */ }
       }
     };
-    source.addEventListener("error", () => { connection.current = null; });
-    source.addEventListener("ready", () => {
-      if (connected || !connection.current) {
-        connection.current = {};
+    source.addEventListener("error", () => { connection.current = null; refreshOnReady = true; });
+    source.addEventListener("restored", event => {
+      const result = JSON.parse(event.data);
+      reloadRestoredWorkspace(result.safetyBackupId, result.cleanupFailed);
+    });
+    source.addEventListener("ready", event => {
+      if (event.data) reloadRestoredWorkspace(JSON.parse(event.data).version);
+      connection.current = {};
+      if (refreshOnReady) {
         readSoon();
         tellChanged();
       }
-      connected = true;
+      refreshOnReady = true;
     });
     source.addEventListener("changed", event => {
       let readIds: unknown;
@@ -487,7 +501,7 @@ export function ConversationStoreProvider({ children }: { children: ReactNode })
         try { listener(notice); } catch { /* One listener failing does not keep the others from hearing it. */ }
       }
     });
-    return () => { window.clearTimeout(timer); source.close(); };
+    return () => { connection.current = null; window.clearTimeout(timer); source.close(); };
   }, [applyRemoval]);
 
   const value = useMemo<Store>(() => ({

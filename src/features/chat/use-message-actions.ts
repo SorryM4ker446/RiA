@@ -35,7 +35,7 @@ export function useMessageActions(options: Options) {
   const { session, activeChatId, messages, reply, isPending, isDocumentScopeSaving, setPageError } = options;
   // Only opening/closing an editor changes the transcript. Its field owns
   // keystrokes, and save reads the exact value at the time of the action.
-  const [editor, setEditor] = useState<{ session: ConversationSession; messageId: string; initial: string; queueId?: string } | null>(null);
+  const [editor, setEditor] = useState<{ session: ConversationSession; messageId: string; initial: string; tailId: string; queueId?: string } | null>(null);
   const editingText = useRef("");
   const editRevision = useRef(0);
   const submittingEdit = useRef<number | null>(null);
@@ -69,7 +69,7 @@ export function useMessageActions(options: Options) {
     if (isPending || reply.live || !canChange(message)) return;
     editRevision.current++;
     editingText.current = readText(message);
-    setEditor({ session, messageId: message.id, initial: editingText.current });
+    setEditor({ session, messageId: message.id, initial: editingText.current, tailId: session.chat.lastMessage!.id });
   }
   function cancelEditingMessage() {
     // A conflict receipt delivered by flush must not re-create a cancelled edit.
@@ -84,7 +84,7 @@ export function useMessageActions(options: Options) {
   function setEditingMessageText(text: string) {
     const revision = ++editRevision.current;
     editingText.current = text;
-    if (!editingQueuedId) return;
+    if (!editor || !editingQueuedId) return;
     const item = session.getSnapshot().queue.find(entry => entry.id === editingQueuedId && entry.held === "failed");
     const original = messages.find(message => message.id === editingMessageId);
     if (!item || !original) return;
@@ -93,14 +93,14 @@ export function useMessageActions(options: Options) {
       if (revision !== editRevision.current || activeSession.current !== session) return;
       if (queueId) {
         editRevision.current++;
-        setEditor({ session, messageId: original.id, initial: text, queueId });
+        setEditor({ ...editor, initial: text, queueId });
       }
       setPageError(t(queueId ? "chatState.editConflict" : "chatState.storageUnavailable"));
     });
   }
 
   async function saveEditedMessage(message: UIMessage) {
-    if (isPending || isDocumentScopeSaving || reply.live || !canChange(message) || message.id !== editingMessageId) return;
+    if (!editor || isPending || isDocumentScopeSaving || reply.live || !canChange(message) || message.id !== editingMessageId) return;
     const nextText = editingText.current.trim();
     if (!nextText || !activeChatId) return;
     // Later turns were answered from the message as it was, so rewriting it would
@@ -118,7 +118,7 @@ export function useMessageActions(options: Options) {
       const invocation = readMessageInvocation(message.metadata);
       const content = invocation || workspaceReferences?.length
         ? encodePersistedUserMessage({ type: "user-message", text: nextText, files: [], invocation: invocation ?? undefined, workspaceReferences }) : nextText;
-      expectedEdit = await session.saveUserEdit(message, edited, content, { text: editingText.current, attachments: [], workspaceReferences });
+      expectedEdit = await session.saveUserEdit(message, edited, content, { text: editingText.current, attachments: [], workspaceReferences }, editor);
     } catch (editError) {
       if (activeSession.current === session) setPageError(editError instanceof Error ? editError.message : t("chatApi.saveEditFailed"));
       return;
@@ -131,6 +131,7 @@ export function useMessageActions(options: Options) {
 
   /** The original and everything after it stay as they are. A failure reopens the edit. */
   async function resendEditedMessage(message: UIMessage, text: string, chatId: string) {
+    if (!editor) return;
     if (!options.selectedModel) { options.setSentWithoutModel(true); return; }
     // Waiting for the submission lock can outlive this edit.
     const revision = editRevision.current;
@@ -150,7 +151,7 @@ export function useMessageActions(options: Options) {
     const draft = { text: editingText.current, attachments: [], workspaceReferences };
     const restore = (queueId = id) => {
       if (activeSession.current !== session || editRevision.current !== revision) return;
-      setEditor({ session, messageId: message.id, initial: draft.text, queueId });
+      setEditor({ ...editor, initial: draft.text, queueId });
     };
     const preserveConflict = () => {
       // Another window owns the original identity now. Keep this edit separate

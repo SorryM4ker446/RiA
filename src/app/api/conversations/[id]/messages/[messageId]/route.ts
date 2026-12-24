@@ -1,4 +1,5 @@
 import { protectDataOperation } from "@/lib/server/data-operations";
+import { createHash } from "node:crypto";
 import { NextRequest } from "next/server";
 import { z } from "zod";
 import { db } from "@/db";
@@ -6,6 +7,7 @@ import { currentWorkspaceId, requireLocalWorkspace } from "@/lib/local/workspace
 import { ApiError, createApiErrorResponse, normalizeApiError } from "@/lib/server/api-error";
 import { readJsonBody } from "@/lib/server/request-body";
 import { identifierSchema } from "@/lib/server/request-schemas";
+import { decodePersistedUserMessage } from "@/lib/ai/ui-message";
 import { migrateMessageMedia, prepareMessageMedia, replaceMessageMedia } from "@/lib/media/messages";
 
 import { invalidateChatSummary, retireLaunches } from "@/lib/chat/store";
@@ -16,7 +18,9 @@ const updateMessageSchema = z.strictObject({
   content: z.string().min(1).max(1_000_000).optional(),
   status: z.enum(["pending", "success", "error"]).optional(),
   expectedTailId: identifierSchema.optional(),
-}).refine((body) => body.content !== undefined || body.status !== undefined, "At least one field is required");
+  expectedTextHash: z.string().regex(/^[a-f0-9]{64}$/).optional(),
+}).refine((body) => body.content !== undefined || body.status !== undefined, "At least one field is required")
+  .refine(body => !body.expectedTextHash || (body.content && body.expectedTailId), "Checking the original question requires an edit and a tail ID");
 
 type Params = {
   params: Promise<{ id: string; messageId: string }>;
@@ -74,13 +78,22 @@ async function PATCHHandler(req: NextRequest, context: Params) {
       await invalidateChatSummary(tx, conversationId);
       // The composer edits the last question in place. A later turn means
       // this edit must be submitted separately to preserve its context.
-      const { expectedTailId } = parsed.data;
+      const { expectedTailId, expectedTextHash } = parsed.data;
       if (expectedTailId) {
         const orderBy = [{ createdAt: "desc" }, { id: "desc" }] as const;
         const tail = await tx.message.findFirst({ where: { chatId: conversationId }, orderBy: [...orderBy], select: { id: true, clientMessageId: true } });
-        const lastUser = await tx.message.findFirst({ where: { chatId: conversationId, role: "user" }, orderBy: [...orderBy], select: { id: true } });
-        if (lastUser?.id !== existing.id || (tail?.clientMessageId?.trim() || tail?.id) !== expectedTailId) {
+        const lastUser = await tx.message.findFirst({ where: { chatId: conversationId, role: "user" }, orderBy: [...orderBy], select: { id: true, content: true } });
+        if (lastUser?.id !== existing.id || lastUser.content !== existing.content || (tail?.clientMessageId?.trim() || tail?.id) !== expectedTailId) {
           throw new ApiError({ code: "CONFLICT", message: t("server.conversation.changed") });
+        }
+        // An in-place edit keeps both IDs. Compare what the editor opened,
+        // including for questions stored with invocation or file metadata.
+        if (expectedTextHash) {
+          const question = decodePersistedUserMessage(lastUser.content);
+          const text = (question?.text ?? lastUser.content).trim();
+          if (question?.files.length || createHash("sha256").update(text).digest("hex") !== expectedTextHash) {
+            throw new ApiError({ code: "CONFLICT", message: t("server.conversation.changed") });
+          }
         }
       }
       const message = await tx.message.update({

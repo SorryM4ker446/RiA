@@ -224,6 +224,7 @@ export function useMediaGeneration({ session, beginDirect, checkAfterDisconnect,
   async function onReuseImageForEditing(params: { imageUrl: string; key: string; filenameBase: string }) {
     if (!isConversationReady || session.isDisposed || visible.current !== session) return;
     if (session.uploading) { setPageError(t("ui.chat.use-media-generation.attachmentsAreProcessingWaitBeforeAdding")); return; }
+    const check = checkAfterDisconnect();
     const stored = assetIdFromUrl(params.imageUrl) !== null;
     const isOriginView = () => !session.isDisposed && visible.current === session && modeRef.current === modelMode;
     // A stored picture is not uploaded again: only its type is read, which takes a moment. That is the
@@ -234,6 +235,8 @@ export function useMediaGeneration({ session, beginDirect, checkAfterDisconnect,
     try {
       const blob = stored ? null : await chatApi.readImage(params.imageUrl);
       const mediaType = blob ? (blob.type.startsWith("image/") ? blob.type : "image/png") : await chatApi.readStoredImageType(params.imageUrl);
+      if (!isOriginView()) return;
+      if (session.id !== DRAFT_CHAT) await check(session.id);
       if (!isOriginView()) return;
       const extension = mediaType.includes("jpeg") ? "jpg" : mediaType.includes("webp") ? "webp" : mediaType.includes("gif") ? "gif" : "png";
       const filename = `${params.filenameBase}.${extension}`;

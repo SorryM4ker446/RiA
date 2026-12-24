@@ -13,6 +13,7 @@ test("chat API client preserves actionable API errors and handles non-JSON failu
 test("chat transport bounds loaded history while retaining the active turn and regeneration metadata", async (t) => {
   let sent;
   t.mock.method(globalThis, "fetch", async (_url, options) => {
+    assert.equal(new Headers(options.headers).get("X-RiA-Workspace"), "original");
     sent = JSON.parse(options.body);
     return new Response("data: [DONE]\n\n", { headers: { "Content-Type": "text/event-stream" } });
   });
@@ -62,7 +63,9 @@ test("media generation and message persistence send private references without e
 test("attachment upload rejects invalid files before HTTP and uses multipart for valid files", async (t) => {
   const calls = t.mock.method(globalThis, "fetch", async (_url, options) => {
     assert.ok(options.body instanceof FormData);
-    assert.equal(options.headers, undefined);
+    const headers = new Headers(options.headers);
+    assert.equal(headers.get("X-RiA-Workspace"), "original");
+    assert.equal(headers.has("Content-Type"), false, "the browser must supply the multipart boundary");
     assert.equal(options.body.getAll("files").length, 1);
     return Response.json({ data: [{ url: "/api/media/asset-id", mediaType: "image/png", filename: "image.png" }] });
   });
