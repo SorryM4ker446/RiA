@@ -90,7 +90,10 @@ test("stopping the answer leaves a background command running; its own stop ends
   controller.abort();
   await new Promise(resolve => setTimeout(resolve, 300));
   assert.equal(getTerminalSession(input.binding.sessionId).status, "running");
+  const { exclusiveDataOperation } = await import("@/lib/server/data-operations");
+  await assert.rejects(exclusiveDataOperation(async () => {}), /终端命令/);
   const stopped = await stopTerminalCommand(input.binding.sessionId, "chat-b");
+  await exclusiveDataOperation(async () => {});
   assert.equal(stopped.status, "stopped");
   await revokeGrant(grant.id);
 });

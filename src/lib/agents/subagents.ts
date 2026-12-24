@@ -1,3 +1,4 @@
+import { retainDataOperation } from "@/lib/server/data-operations";
 import { randomBytes } from "node:crypto";
 import { Prisma } from "@prisma/client";
 import { db } from "@/db";
@@ -96,6 +97,7 @@ export async function startSubagent(params: StartSubagent): Promise<{ id: string
   const controller = new AbortController();
   const live: Live = { id, chatId: params.chatId, toolCallId: params.parentToolCallId, background: params.background, controller, currentStep: null };
   // In the registry before the record exists, so nothing reads the record as one this process is not running.
+  const release = retainDataOperation("subagent");
   registry.live.set(id, live);
   const stopWithTurn = () => controller.abort(params.turnSignal?.reason);
   if (params.turnSignal?.aborted) stopWithTurn();
@@ -114,6 +116,7 @@ export async function startSubagent(params: StartSubagent): Promise<{ id: string
       scheduled: params.scheduled ?? params.unattended ?? false,
       chatId: params.chatId, runId: params.runId ?? null, toolCallId: params.parentToolCallId, title: params.title, task: params.task, background: params.background } });
   } catch (error) {
+    release();
     registry.live.delete(id);
     params.turnSignal?.removeEventListener("abort", stopWithTurn);
     if (params.previousId && error instanceof Prisma.PrismaClientKnownRequestError && error.code === "P2002") {
@@ -152,7 +155,7 @@ export async function startSubagent(params: StartSubagent): Promise<{ id: string
       try { listener(params.chatId, result, params.background); } catch { /* One listener failing does not keep the others from hearing it. */ }
     }
     return result;
-  })();
+  })().finally(release);
   return { id, outcome };
 }
 

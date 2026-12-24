@@ -1,3 +1,4 @@
+import { retainDataOperation } from "@/lib/server/data-operations";
 import { spawn, type ChildProcess } from "node:child_process";
 import { randomUUID } from "node:crypto";
 import { stat } from "node:fs/promises";
@@ -146,6 +147,12 @@ export function stopTerminalSession(id: string) {
   sessions().get(id)!.stop();
   return getTerminalSession(id);
 }
+/** A successful exclusive restore invalidates the old conversation and grant IDs. */
+export function forgetTerminalSessions() {
+  sessions().clear();
+  notices().clear();
+}
+
 /** Commands still running, whose logs are being written. */
 export const activeTerminalSessionIds = () => [...sessions().values()].filter(session => !session.view.finishedAt).map(session => session.view.id);
 export function stopTerminalCommandsForGrant(grantId: string) {
@@ -355,6 +362,7 @@ export async function runTerminalCommand(raw: TerminalInput, signal?: AbortSigna
   };
   const openLog = (stdout: string, stderr: string) => openTerminalLog({ id: view.id, grantId: input.grantId, runId, cwd: binding.cwd,
     stdout, stderr, active: activeTerminalSessionIds(), onProgress: notifyProgress });
+  const release = retainDataOperation("terminal");
   sessions().set(view.id, session);
   const abort = () => stop();
   signal?.addEventListener("abort", abort, { once: true });
@@ -464,13 +472,16 @@ export async function runTerminalCommand(raw: TerminalInput, signal?: AbortSigna
     child.stdout!.on("data", data => append("stdout", stdout.write(data)));
     child.stderr!.on("data", data => append("stderr", stderr.write(data)));
     const exitCode = await new Promise<number | null>((resolve, reject) => {
-      child!.once("error", reject);
-      child!.once("close", code => resolve(code));
+      // On a launch or pipe failure the process may still be writing. Only
+      // close establishes that the child and its stdio have both finished.
+      let failure: Error | undefined;
+      child!.once("error", error => { failure = error; });
+      child!.once("close", code => failure ? reject(failure) : resolve(code));
       const pipe = child!.stdin!;
       pipe.on("error", error => {
         // Programs may close their input and continue to produce output.
         if (input.interactive) closeInput();
-        else if (!stopping) { stop(); reject(error); }
+        else if (!stopping) { failure = error; stop(); }
       });
       if (!input.interactive) {
         pipe.end(input.command, "utf8");
@@ -533,7 +544,7 @@ export async function runTerminalCommand(raw: TerminalInput, signal?: AbortSigna
       await recordBackgroundCommandResult(view).catch(() => console.error("terminal.background.result.save.failed"));
     }
   } };
-  const finished = execute();
+  const finished = execute().finally(release);
   session.done = finished.then(() => undefined, () => undefined);
   if (!background) return finished;
   // A command that fails or ends before it is under way reports that, as a foreground one would.
@@ -542,7 +553,7 @@ export async function runTerminalCommand(raw: TerminalInput, signal?: AbortSigna
   // Handed back as running, so its end is told to the model on its next turn,
   // unless it checks the command before then.
   void session.done.then(() => {
-    if (!session.chatId || session.noticeTaken) return;
+    if (sessions().get(view.id) !== session || !session.chatId || session.noticeTaken) return;
     const list = [...(notices().get(session.chatId) ?? []), { id: view.id, command: view.command, cwd: view.cwd, status: view.status, exitCode: view.exitCode, startedAt: view.startedAt, finishedAt: view.finishedAt, modelOutputOmitted: session.modelOutputOmitted || Boolean(view.log) || view.truncated }];
     notices().set(session.chatId, list.slice(-MAX_NOTICES_PER_CHAT));
   });

@@ -1,3 +1,4 @@
+import { retainDataOperation } from "@/lib/server/data-operations";
 import { db } from "@/db";
 import { askInternalAgent, readJsonReply } from "@/lib/agents/internal";
 import { decodePersistedAssistantToolMessage, decodePersistedUserMessage } from "@/lib/ai/ui-message";
@@ -86,6 +87,9 @@ export async function nameConversation(chatId: string, main: ModelRef): Promise<
     active.pending = main;
     return null;
   }
+  let release;
+  try { release = retainDataOperation("title"); }
+  catch { return null; }
   const attempt: { pending?: ModelRef } = {};
   naming().set(chatId, attempt);
   try {
@@ -126,5 +130,6 @@ export async function nameConversation(chatId: string, main: ModelRef): Promise<
   } finally {
     naming().delete(chatId);
     if (attempt.pending) void nameConversation(chatId, attempt.pending);
+    release();
   }
 }

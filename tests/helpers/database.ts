@@ -25,6 +25,8 @@ export function createTestDatabase() {
     sqlite.close();
   }
   process.env.DATABASE_URL = `file:${databaseFile.replaceAll("\\", "/")}`;
+  // Never let an inherited desktop path redirect snapshot or OCR cleanup.
+  delete process.env.RIA_CACHE_DIRECTORY;
   process.env.MEDIA_DIRECTORY = join(root, "media");
   process.env.LEGACY_VIDEO_DIRECTORY = join(root, "legacy-videos");
   process.env.APP_RUNTIME = "test";

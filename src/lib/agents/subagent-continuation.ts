@@ -1,3 +1,4 @@
+import { retainDataOperation } from "@/lib/server/data-operations";
 import { db } from "@/db";
 import { isTurnLive, onTurnEvent, stopTurn, waitForUnstartedTurnRelease } from "@/lib/chat/live-turns";
 import { awaitsApproval, runUnattendedTurn, type UnattendedOutcome } from "@/lib/chat/unattended";
@@ -75,6 +76,10 @@ async function wakeIfDue(chatId: string): Promise<void> {
   // The live turn takes the reports at its next step or wakes them when it ends.
   const reservation = waitForUnstartedTurnRelease(chatId);
   if (!reservation && isTurnLive(chatId)) return;
+  // Claim the handoff synchronously, before the parent task can release.
+  let release;
+  try { release = retainDataOperation("reports"); }
+  catch { wakeWaiters(chatId); return; }
   state.waking.add(chatId);
   let reportsChanged = false;
   try {
@@ -108,6 +113,7 @@ async function wakeIfDue(chatId: string): Promise<void> {
     // Wait for a fresh event when approval blocks the wake or the write failed.
     if (recheck || reportsChanged) void wakeIfDue(chatId);
     else wakeWaiters(chatId);
+    release();
   }
 }
 

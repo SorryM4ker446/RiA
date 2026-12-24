@@ -230,7 +230,7 @@ function start(claim: () => Promise<ClaimedTask | null>, now: Date): Promise<Sta
       const finished = execute(task, now);
       resolve({ task, finished });
       await finished;
-    }).catch(reject);
+    }, { kind: "scheduler" }).catch(reject);
   });
 }
 

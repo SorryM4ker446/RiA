@@ -537,7 +537,9 @@ test("a report that arrives after the turn has ended wakes the conversation with
   const seen = script(t, [{ tool: { name: "runSubagent", input: background } }, { text: "Started it; I will tell you." }, { text: "Here is what it found." }], async () => { await hold.wait(); return { text: "Hotels go through the travel desk." }; });
   const chat = await createChat({ title: "Woken" });
   await ask(chat.id, "Look into it in the background.");
-  hold.open();
+  const { exclusiveDataOperation } = await import("@/lib/server/data-operations");
+  try { await assert.rejects(exclusiveDataOperation(async () => {}), /子代理/); }
+  finally { hold.open(); }
   const notice = await until(async () => {
     const rows = await db.message.findMany({ where: { chatId: chat.id, role: "user" }, orderBy: { createdAt: "asc" } });
     return rows.length === 2 ? rows[1] : null;

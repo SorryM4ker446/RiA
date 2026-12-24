@@ -154,6 +154,8 @@ export const serverMessages = {
   "lib.media.referenceSize": "生成参考图的总大小不能超过 20 MiB。",
 
   // --- backups -------------------------------------------------------------
+  "lib.backups.documentChanged": "备份期间文档或索引已更改。未发布本次备份，请稍后重新备份。",
+  "lib.backups.inconsistentDocument": "文档正文、版本或分块数量不一致。请核对原文档并重新备份，或选择其他备份恢复。",
   "lib.backups.invalidArchive": "备份格式、长度或校验值无效。",
   "lib.backups.workspaceTooLarge": "账户数据超出便携备份上限，请使用离线目录备份。",
   "lib.backups.legacyVideos": "存在尚未迁移的旧视频。请先打开对应会话完成媒体迁移，或停机备份数据库、媒体及旧视频目录。",
@@ -438,6 +440,15 @@ export const serverMessages = {
   "lib.server.backupRestoreBusy": "正在备份或恢复数据，请稍后重试。",
   "lib.server.dataOperationFailed": "本地数据操作失败。",
   "lib.server.operationsBusy": "仍有请求正在执行，请停止生成并等待其他操作完成后重试。",
+  "lib.server.busy.title": "会话命名",
+  "lib.server.busy.terminal": "终端命令",
+  "lib.server.busy.subagent": "子代理",
+  "lib.server.busy.reports": "子代理报告",
+  "lib.server.busy.index": "知识索引",
+  "lib.server.busy.folders": "文件夹同步",
+  "lib.server.busy.ocr": "扫描件识别",
+  "lib.server.busy.checkpoints": "检查点清理",
+  "lib.server.busy.scheduler": "自动任务",
   "lib.server.localAccessMissing": "本地访问凭证缺失或无效，请从本机打开应用重新获取。",
   "lib.server.rateLimited": "请求过于频繁，请稍后重试。",
 } as const;
