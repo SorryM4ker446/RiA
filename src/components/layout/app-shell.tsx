@@ -121,6 +121,7 @@ function SidebarBody({ pathname, action }: { pathname: string; action: React.Rea
         <button
           type="button"
           aria-haspopup="dialog"
+          data-settings-trigger=""
           className="workspace-nav-link"
           onClick={() => openSettings()}
         >

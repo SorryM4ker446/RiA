@@ -85,6 +85,27 @@ test("the fixed path is read as a folder, a linked folder, or data that cannot b
   } finally { space.remove(); }
 });
 
+test("a move cannot overwrite a change made during validation or commit after quit", async () => {
+  const space = workspace();
+  try {
+    seedData(space.dataRoot);
+    const state = emptyState({ lowSpaceHintAt: new Date().toISOString() });
+    const reservation = {
+      acquire: async () => { writeDataLocationState(space.dataRoot, state); },
+      assertCurrent() {},
+    };
+    assert.equal(await codeOf(requestDataMove({
+      ...options, dataRoot: space.dataRoot, target: join(space.root, "other"), reservation,
+    })), "busy");
+    assert.deepEqual(readDataLocationState(space.dataRoot), state);
+    const denied = { acquire: async () => {}, assertCurrent() { throw new DataLocationError("busy", "quitting"); } };
+    assert.equal(await codeOf(requestCacheMove({
+      ...options, dataRoot: space.dataRoot, target: join(space.root, "cache"), reservation: denied,
+    })), "busy");
+    assert.deepEqual(readDataLocationState(space.dataRoot), state);
+  } finally { space.remove(); }
+});
+
 test("a data folder copied by hand is recognised by its database", () => {
   const space = workspace();
   try {

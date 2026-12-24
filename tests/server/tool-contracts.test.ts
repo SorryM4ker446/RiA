@@ -39,6 +39,28 @@ beforeEach(async (t: TestContext) => {
 after(async () => { await db.$disconnect(); cleanup(); });
 
 const options = {} as never;
+test("approving unrelated creations is independent while a second replacement of the same entry waits", async () => {
+  const { id } = await db.chat.create({ data: { title: "Organize", approvalRule: "ask" } });
+  const tools = await createChatToolSet({ chatId: id, toolIds: ["saveKnowledgeEntry", "createTask"] });
+  const messages: never[] = [];
+  const needs = async (name: string, input: object, toolCallId: string) => {
+    const decision = tools[name].needsApproval;
+    assert.equal(typeof decision, "function");
+    return typeof decision === "function" && await decision(input, { messages, toolCallId });
+  };
+  const entry = (key: string) => ({ key, value: "Review changes" });
+  assert.ok(await needs("saveKnowledgeEntry", entry("one"), "save1"));
+  assert.ok(await needs("saveKnowledgeEntry", entry("two"), "save2"));
+  const replacement = entry("one");
+  assert.equal(await needs("saveKnowledgeEntry", replacement, "save3"), false);
+  const result = await tools.saveKnowledgeEntry.execute!(replacement, { messages, toolCallId: "save3" });
+  assert.equal((result as { skipped: string }).skipped, "dependency-unmet");
+  assert.equal(await db.memory.count(), 0);
+  const task = { prompt: "Check for updates.", cron: "0 9 * * *", timeZone: "UTC" };
+  assert.ok(await needs("createTask", { ...task, title: "First" }, "task1"));
+  assert.ok(await needs("createTask", { ...task, title: "Second" }, "task2"));
+});
+
 test("with memory off the model cannot extract notes, while saving to the knowledge base still works", async () => {
   const tools = await createChatToolSet({ usesMemory: false, toolIds: ["saveKnowledgeEntry"] });
   assert.ok(tools.saveKnowledgeEntry);

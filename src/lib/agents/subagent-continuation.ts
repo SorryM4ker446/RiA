@@ -1,7 +1,8 @@
+import { retainDataOperation } from "@/lib/server/data-operations";
 import { db } from "@/db";
-import { isTurnLive, onTurnEvent, stopTurn, waitForUnstartedTurnRelease } from "@/lib/chat/live-turns";
+import { isTurnLive, onTurnEvent, waitForUnstartedTurnRelease } from "@/lib/chat/live-turns";
 import { awaitsApproval, runUnattendedTurn, type UnattendedOutcome } from "@/lib/chat/unattended";
-import { hasReportToContinue, hasRunningBackgroundSubagents, onSubagentFinished, pendingSubagentReports, stopChatSubagents, undeliveredSubagentReports } from "@/lib/agents/subagents";
+import { hasReportToContinue, hasRunningBackgroundSubagents, onSubagentFinished, pendingSubagentReports, releaseTaskReports, stopTaskSubagents, undeliveredSubagentReports, waitForTaskSubagents, type PendingReports } from "@/lib/agents/subagents";
 
 /*
  * What happens to a background sub-agent's report once the turn that started it
@@ -75,29 +76,28 @@ async function wakeIfDue(chatId: string): Promise<void> {
   // The live turn takes the reports at its next step or wakes them when it ends.
   const reservation = waitForUnstartedTurnRelease(chatId);
   if (!reservation && isTurnLive(chatId)) return;
+  // Claim the handoff synchronously, before the parent task can release.
+  let release;
+  try { release = retainDataOperation("reports"); }
+  catch { wakeWaiters(chatId); return; }
   state.waking.add(chatId);
   let reportsChanged = false;
   try {
     if (reservation && (!(await reservation) || isTurnLive(chatId))) return;
     if (await awaitsApproval(chatId) || !(await hasReportToContinue(chatId))) return;
-    const reports = await pendingSubagentReports(chatId);
+    const reports = await pendingSubagentReports(chatId, [], null);
     if (!reports.text) return;
     // A task can also be started by hand. Its report is still unattended,
     // but the launch determines which spending limits apply.
     const task = await db.scheduledJob.findFirst({ where: { chatId }, select: { id: true } });
     // The reports count as given only once the notice carrying them is saved, in the same write.
-    const outcome = await runUnattendedTurn({
-      chatId, text: reports.text, signal: new AbortController().signal, source: task ? "task" : "chat",
-      callSource: (reports.scheduled ?? !!task) ? "scheduled" : "chat",
-      notice: { kind: "subagents", titles: reports.titles.slice(0, 50).map(title => title.slice(0, 80)) },
-      deliverSubagents: reports.ids,
-    });
+    const outcome = await answerReports(chatId, reports, !!task, new AbortController().signal);
     if (outcome.reportSelectionChanged) {
       // An edit or another reader consumed part of the batch. The rejected
       // notice saved nothing. Select the remaining reports from storage again.
       reportsChanged = true;
     } else {
-      state.lastOutcome.set(chatId, outcome);
+      if (state.waiters.has(chatId)) state.lastOutcome.set(chatId, outcome);
       reportsChanged = outcome.status === "succeeded" && await undeliveredSubagentReports(reports.ids) < reports.ids.length;
     }
   } catch {
@@ -108,22 +108,67 @@ async function wakeIfDue(chatId: string): Promise<void> {
     // Wait for a fresh event when approval blocks the wake or the write failed.
     if (recheck || reportsChanged) void wakeIfDue(chatId);
     else wakeWaiters(chatId);
+    release();
   }
 }
 
-/**
- * Waits until a conversation's background sub-agents have all ended and the
- * turns woken for their reports have run, for a task that counts as done only
- * then. Gives back how the last of those turns went, or null when none ran.
- * Stopping the task stops them.
- */
+function answerReports(chatId: string, reports: PendingReports, task: boolean, signal: AbortSignal, taskRunId?: string) {
+  return runUnattendedTurn({
+    chatId, text: reports.text, signal, taskRunId, source: task ? "task" : "chat",
+    callSource: (reports.scheduled ?? task) ? "scheduled" : "chat",
+    notice: { kind: "subagents", titles: reports.titles.slice(0, 50).map(title => title.slice(0, 80)) },
+    deliverSubagents: reports.ids, unverifiedReports: reports.unverified,
+  });
+}
+
+/** A task owns its original prompt and every report turn spawned by it.
+ * A manual turn in the same chat can delay acquiring a turn for a report,
+ * but cannot supply its result or receive the task's cancellation. */
+export async function runTaskWithReports(params: Parameters<typeof runUnattendedTurn>[0] & { taskRunId: string }): Promise<UnattendedOutcome> {
+  const { taskRunId, chatId, signal } = params;
+  const stop = () => stopTaskSubagents(taskRunId);
+  signal.addEventListener("abort", stop, { once: true });
+  let outcome: UnattendedOutcome | undefined;
+  try {
+    outcome = await runUnattendedTurn(params);
+    while (outcome.status === "succeeded" && await waitForTaskSubagents(taskRunId)) {
+      if (signal.aborted) return { status: "failed", errorCode: "ABORTED" };
+      const reports = await pendingSubagentReports(chatId, [], taskRunId);
+      if (!reports.ids.length) break;
+      // A new report can resolve a pending child. Other failed checks or
+      // denied actions from earlier turns still need independent evidence.
+      if (outcome.delivery === "blocked" || (outcome.delivery === "unverified" && outcome.reason !== "awaiting-subagents")) {
+        reports.unverified = true;
+      }
+      const answered = await answerReports(chatId, reports, true, signal, taskRunId);
+      if (answered.reportSelectionChanged) continue;
+      outcome = answered;
+      if (outcome.status === "succeeded" && await undeliveredSubagentReports(reports.ids)) {
+        outcome = { status: "failed", errorCode: "INTERNAL_ERROR" };
+      }
+    }
+    return outcome;
+  } catch (error) {
+    outcome = undefined;
+    throw error;
+  } finally {
+    if (signal.aborted || !outcome || outcome.status === "failed") {
+      stop();
+      await waitForTaskSubagents(taskRunId);
+    }
+    signal.removeEventListener("abort", stop);
+    await releaseTaskReports(taskRunId, signal.aborted || outcome?.errorCode === "ABORTED");
+  }
+}
+
+/** Observe ordinary chat wake-ups. Cancelling this wait cannot stop a turn. */
 export async function settleSubagentWork(chatId: string, signal: AbortSignal): Promise<UnattendedOutcome | null> {
   watchSubagentReports();
   state.lastOutcome.delete(chatId);
   // A report left waiting is woken for once here; one a wake could not take stays for the next request.
   let woke = false;
   for (;;) {
-    if (signal.aborted) { stopChatSubagents(chatId); stopTurn(chatId); return { status: "failed", errorCode: "ABORTED" }; }
+    if (signal.aborted) return { status: "failed", errorCode: "ABORTED" };
     const working = hasRunningBackgroundSubagents(chatId) || state.waking.has(chatId) || isTurnLive(chatId);
     const due = !working && await hasReportToContinue(chatId) && !(await awaitsApproval(chatId));
     if (!working && (!due || woke)) break;

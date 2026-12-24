@@ -1,6 +1,7 @@
 import { chmod, open, stat, writeFile } from "node:fs/promises";
 import { posix } from "node:path";
 import { readScopedProjectInstructions } from "@/lib/local-files/project-instructions";
+import { verifyDelegatedDirectory, type DelegatedDirectory } from "@/lib/local-files/delegated-directory";
 import { z } from "zod";
 import { withFileWriteLock } from "@/lib/local-files/file-writes";
 import { LOCAL_FILE_LIMITS, LocalFileRefused } from "@/lib/local-files/limits";
@@ -92,7 +93,11 @@ const refuse = (message: string) => new ApiError({ code: "CONFLICT", message });
 const invalid = (message: string) => new ApiError({ code: "VALIDATION_ERROR", message });
 
 /** File tools are a way of using terminal access, so they require exactly that. */
-async function projectGrant(grantId: string) {
+export async function projectGrant(grantId: string, directoryScope?: DelegatedDirectory) {
+  if (directoryScope) {
+    if (directoryScope.grantId !== grantId) throw new ApiError({ code: "FORBIDDEN", message: t("server.workspace.notCurrent") });
+    return verifyDelegatedDirectory(directoryScope);
+  }
   return terminalGrant(grantId);
 }
 
@@ -129,19 +134,20 @@ export async function projectFileModifiedAt(input: { grantId: string; path: stri
   return (await stat(target.absolutePath)).mtimeMs;
 }
 
-export async function readProjectFile(input: ReadProjectFileInput & TextColumns, signal?: AbortSignal, verifyWorkspace?: () => Promise<void>) {
-  const grant = await projectGrant(input.grantId);
+export async function readProjectFile(input: ReadProjectFileInput & TextColumns, signal?: AbortSignal, verifyWorkspace?: () => Promise<void>,
+  directoryScope?: DelegatedDirectory) {
+  const grant = await projectGrant(input.grantId, directoryScope);
   const target = await resolveProjectFile(grant, input.path, "read");
   const instructions = await readScopedProjectInstructions(grant, posix.dirname(target.relativePath), signal);
   const output = await readProjectText(target, input, signal);
   await verifyWorkspace?.();
-  await recheckProjectGrant(grant);
+  await recheckProjectGrant(grant, directoryScope);
   signal?.throwIfAborted();
   return { grantId: grant.id, ...output, ...(instructions ? { instructions } : {}) };
 }
 
-export async function recheckProjectGrant(grant: Awaited<ReturnType<typeof terminalGrant>>) {
-  const current = await terminalGrant(grant.id);
+export async function recheckProjectGrant(grant: Awaited<ReturnType<typeof terminalGrant>>, directoryScope?: DelegatedDirectory) {
+  const current = await projectGrant(grant.id, directoryScope);
   if (current.realPath !== grant.realPath || current.updatedAt.getTime() !== grant.updatedAt.getTime()) throw refuse(t("server.terminal.folderChanged"));
 }
 
@@ -159,18 +165,18 @@ export const readProjectFileToolInput = readProjectFileInputSchema.extend({ ...d
 });
 
 export async function readProjectFileForChat(input: z.infer<typeof readProjectFileToolInput>, images?: LocalFileImages,
-  verifyWorkspace?: () => Promise<void>, signal?: AbortSignal, imageId?: string) {
+  verifyWorkspace?: () => Promise<void>, signal?: AbortSignal, imageId?: string, directoryScope?: DelegatedDirectory) {
   const formatFor = (name: string) => input.svgView && isSvgPath(name) ? "svg" as const : localFileContentKind(name);
   const format = formatFor(input.path);
   const structured = tableFormat(input.path, input.table !== undefined);
   if (input.table && !structured) throw invalid(t("server.localContent.invalidTableRange"));
   checkDocumentRead(format, input);
-  if (!format && !structured) return readProjectFile(input, signal, verifyWorkspace);
+  if (!format && !structured) return readProjectFile(input, signal, verifyWorkspace, directoryScope);
   if (input.notebook || input.encoding || input.startColumn !== undefined || input.expectedHash !== undefined) throw invalid(t("server.localContent.invalidRange"));
-  const grant = await projectGrant(input.grantId);
+  const grant = await projectGrant(input.grantId, directoryScope);
   const resolve = async () => {
     await verifyWorkspace?.();
-    const currentGrant = await projectGrant(input.grantId);
+    const currentGrant = await projectGrant(input.grantId, directoryScope);
     if (currentGrant.realPath !== grant.realPath || currentGrant.updatedAt.getTime() !== grant.updatedAt.getTime()) {
       throw refuse(t("server.externalFile.changed"));
     }
@@ -403,7 +409,7 @@ export async function applyProjectEdit(input: EditProjectFileInput, signal?: Abo
       throw staleEdit(binding);
     }
     signal?.throwIfAborted();
-    const recorded = owner?.chatId
+    using recorded = owner?.chatId
       ? await prepareEditCheckpoint({ chatId: owner.chatId, runId: owner.runId, grantId: grant.id, root: grant.realPath }, { path: plan.target.relativePath, before: plan.before, after: plan.after })
       : null;
     const requireRecovery = owner?.requireRecovery || input.format || input.cells || input.encoding;
@@ -447,6 +453,6 @@ export async function applyProjectEdit(input: EditProjectFileInput, signal?: Abo
       fileChanges: { complete: true, files: [{ path: plan.target.relativePath, kind: plan.created ? "created" as const : "modified" as const,
         before: plan.beforeStats, after: { bytes: plan.after.byteLength, lines: plan.afterLines } }] },
     };
-  });
+  }, signal);
 }
 export type ProjectEditResult = Awaited<ReturnType<typeof applyProjectEdit>>;

@@ -1,6 +1,6 @@
 "use client";
 
-import { useEffect, useRef, useState, type MouseEvent, type ReactNode } from "react";
+import { useEffect, useLayoutEffect, useRef, useState, type MouseEvent, type PointerEvent as ReactPointerEvent, type ReactNode } from "react";
 import { PanelLeft } from "lucide-react";
 import { Button } from "@/components/ui/button";
 import { t } from "@/lib/locale";
@@ -11,8 +11,6 @@ import { readRail, setRail, useRailLayout } from "./rail-layout";
 const OPEN_DELAY = 80;
 /** Time to cross from the button into the sidebar, or to come back, before it closes. */
 const CLOSE_DELAY = 220;
-/** The docked rail's own widening; the overlay holds still on top until it is done. */
-const PIN_MS = 260;
 /** How far past the sidebar's edge the pointer may stray before it counts as gone. */
 const EDGE_SLACK = 12;
 
@@ -26,8 +24,13 @@ type Peek = "closed" | "open" | "closing" | "pinning";
 
 /** A button that hands over to another moves keyboard focus there, once it exists. */
 function focusAfterRender(selector: string, event: MouseEvent<HTMLButtonElement>) {
-  if (document.activeElement !== event.currentTarget) return;
-  requestAnimationFrame(() => document.querySelector<HTMLElement>(selector)?.focus());
+  const source = event.currentTarget;
+  if (document.activeElement !== source) return;
+  requestAnimationFrame(() => {
+    if (document.activeElement === source || document.activeElement === document.body) {
+      document.querySelector<HTMLElement>(selector)?.focus({ preventScroll: true });
+    }
+  });
 }
 
 /** The docked sidebar's own button, at the right of its header: folds it away. */
@@ -61,6 +64,8 @@ export function RailControls({ renderBody }: { renderBody: (action: ReactNode) =
   useLocale();
   const { folded } = useRailLayout();
   const [peek, setPeek] = useState<Peek>("closed");
+  const overlay = useRef<HTMLDivElement>(null);
+  const pointer = useRef({ x: 0, y: 0 });
   const timer = useRef(0);
   // Dismissed with Escape: the pointer may still rest where it opened it, so it
   // does not open again until the pointer has left and come back.
@@ -74,7 +79,8 @@ export function RailControls({ renderBody }: { renderBody: (action: ReactNode) =
     timer.current = window.setTimeout(() => setPeek(next), delay);
   };
   // The corner button only opens it; once open, the pointer's position decides (below).
-  const enter = () => {
+  const enter = (event: ReactPointerEvent<HTMLButtonElement>) => {
+    pointer.current = { x: event.clientX, y: event.clientY };
     if (!folded || shown || dismissed.current) return;
     if (state === "closing") { window.clearTimeout(timer.current); setPeek("open"); }
     else later("open", OPEN_DELAY);
@@ -87,18 +93,27 @@ export function RailControls({ renderBody }: { renderBody: (action: ReactNode) =
   const pin = (event: MouseEvent<HTMLButtonElement>) => {
     window.clearTimeout(timer.current);
     setRail({ width: readRail().width, folded: false });
-    if (shown) {
-      setPeek("pinning");
-      timer.current = window.setTimeout(() => setPeek("closed"), PIN_MS);
-    } else setPeek("closed");
+    setPeek(shown ? "pinning" : "closed");
     focusAfterRender(".workspace-rail-docked .rail-header-button", event);
   };
 
   useEffect(() => () => window.clearTimeout(timer.current), []);
+  // Reduced motion has no animationend. Watch only the movement that
+  // owns the handoff, and drop a superseded close if the user returned.
+  useLayoutEffect(() => {
+    if (state !== "closing" && state !== "pinning") return;
+    let active = true;
+    const animations = state === "pinning"
+      ? document.querySelector(".workspace-rail-docked")?.getAnimations().filter(animation => animation instanceof CSSTransition && animation.transitionProperty === "width")
+      : overlay.current?.getAnimations().filter(animation => animation instanceof CSSAnimation && animation.animationName === "rail-peek-out");
+    void Promise.allSettled((animations ?? []).map(animation => animation.finished)).then(() => {
+      if (active) setPeek(current => current === state ? "closed" : current);
+    });
+    return () => { active = false; };
+  }, [state]);
   // While it is shown over the page: inside its area (with a little slack past
   // its edge) it stays; outside it, or out of the window, it goes after a short
-  // grace, cancelled by coming back. The pin and close timers share `timer`, so
-  // ending this watch leaves whatever is pending alone.
+  // grace, cancelled by coming back.
   const hovering = peek === "open" && folded;
   useEffect(() => {
     if (!hovering) return;
@@ -114,7 +129,10 @@ export function RailControls({ renderBody }: { renderBody: (action: ReactNode) =
       leaving = false;
       window.clearTimeout(timer.current);
     };
-    const onMove = (event: PointerEvent) => { if (event.clientX > readRail().width + EDGE_SLACK) go(); else stay(); };
+    const onMove = (event: PointerEvent) => {
+      pointer.current = { x: event.clientX, y: event.clientY };
+      if (event.clientX > readRail().width + EDGE_SLACK) go(); else stay();
+    };
     const onOut = (event: PointerEvent) => { if (!event.relatedTarget) go(); };
     window.addEventListener("pointermove", onMove);
     document.addEventListener("pointerout", onOut);
@@ -124,11 +142,22 @@ export function RailControls({ renderBody }: { renderBody: (action: ReactNode) =
     };
   }, [hovering]);
   useEffect(() => {
-    if (!shown) return;
-    const onKey = (event: KeyboardEvent) => { if (event.key === "Escape") { window.clearTimeout(timer.current); dismissed.current = true; setPeek("closing"); } };
+    if (!hovering) return;
+    const onKey = (event: KeyboardEvent) => {
+      if (event.key !== "Escape" || event.defaultPrevented || event.isComposing) return;
+      window.clearTimeout(timer.current);
+      // Only suppress the synthetic re-entry caused by uncovering the
+      // button under a stationary pointer. Else the next hover is genuine.
+      const toggle = document.querySelector<HTMLButtonElement>(".rail-toggle");
+      const box = toggle?.getBoundingClientRect();
+      const { x, y } = pointer.current;
+      dismissed.current = !!box && x >= box.left && x < box.right && y >= box.top && y < box.bottom;
+      if (overlay.current?.contains(document.activeElement)) toggle?.focus({ preventScroll: true });
+      setPeek("closing");
+    };
     window.addEventListener("keydown", onKey);
     return () => window.removeEventListener("keydown", onKey);
-  }, [shown]);
+  }, [hovering]);
 
   return (
     <>
@@ -144,8 +173,14 @@ export function RailControls({ renderBody }: { renderBody: (action: ReactNode) =
       </Button>
       {state === "closed" ? null : (
         <div
-          className="rail-peek" data-state={state}
-          onAnimationEnd={event => { if (state === "closing" && event.target === event.currentTarget) setPeek("closed"); }}
+          ref={overlay} className="rail-peek" data-state={state}
+          inert={state !== "open"}
+          onClick={event => {
+            if ((event.target as Element).closest("[data-settings-trigger]")) {
+              window.clearTimeout(timer.current);
+              setPeek("closing");
+            }
+          }}
         >
           <div className="workspace-rail-inner h-full">
             {renderBody(

@@ -2,6 +2,7 @@
 import { useLocale } from "@/lib/locale/client";
 
 import { t, tf, localizeMessage } from "@/lib/locale";
+import { workspaceFetch } from "@/lib/workspace-client";
 
 import { useEffect, useRef, useState, type FormEvent } from "react";
 import { useRouter } from "next/navigation";
@@ -20,7 +21,8 @@ import { assistantConfigSchema, type AssistantConfig, type AssistantTemplate } f
 import { DEFAULT_ASSISTANTS } from "@/lib/assistants/defaults";
 import type { ModelLibraryItem } from "@/lib/models/preferences-schema";
 import { chatApi } from "@/features/chat/api-client";
-import { LAST_ACTIVE_CHAT_STORAGE_KEY, type ToolCatalogItem } from "@/features/chat/types";
+import type { ToolCatalogItem } from "@/features/chat/types";
+import { lastActiveChatKey } from "@/features/chat/open-conversation";
 import { animateRemoval, removalKey } from "@/lib/ui/removal";
 import { useConfirm } from "@/components/ui/confirm-dialog";
 import { useConfirmDiscard } from "@/components/ui/discard-guard";
@@ -28,7 +30,7 @@ import { useConfirmDiscard } from "@/components/ui/discard-guard";
 const initialConfig: AssistantConfig = { name: "", description: "", instructions: "", model: null, tools: [], collections: [], usesMemory: true };
 
 async function request<T>(path: string, options?: RequestInit): Promise<T> {
-  const response = await fetch(path, { cache: "no-store", ...options });
+  const response = await workspaceFetch(path, { cache: "no-store", ...options });
   const payload = await response.json();
   if (!response.ok) throw new Error(getApiErrorMessage(payload, t("ui.assistants.templateOperationFailed")));
   return payload as T;
@@ -132,7 +134,7 @@ export default function AssistantsPage() {
             <p className="line-clamp-1 text-sm text-muted-foreground">{(template.builtin ? localizeMessage(template.config.description) : template.config.description) || t("ui.assistants.customWorkflow")}</p>
             <p className="truncate text-xs text-muted-foreground">{template.config.tools.length} {t("ui.assistants.tools")}{template.config.usesMemory ? t("ui.assistants.memoryEnabled") : t("ui.assistants.memoryDisabled")} · {template.config.collections.length ? tf("ui.assistants.knowledgeCollections", { v0: template.config.collections.length }) : t("ui.assistants.allKnowledgeCollections")}{!template.builtin ? ` · v${template.revision}` : ""}</p>
           </div>
-          <Button size="sm" variant="ghost" aria-label={t("ui.assistants.newConversationFromTemplate")} disabled={busy || loading} onClick={() => void run(async () => { const created = await chatApi.createConversation(template.config.name, template.id); window.localStorage.setItem(LAST_ACTIVE_CHAT_STORAGE_KEY, created.data.id); router.push("/chat"); })}><MessageSquarePlus data-icon="inline-start" />{t("ui.assistants.newConversation")}</Button>
+          <Button size="sm" variant="ghost" aria-label={t("ui.assistants.newConversationFromTemplate")} disabled={busy || loading} onClick={() => void run(async () => { const created = await chatApi.createConversation(template.config.name, template.id); window.localStorage.setItem(lastActiveChatKey(), created.data.id); router.push("/chat"); })}><MessageSquarePlus data-icon="inline-start" />{t("ui.assistants.newConversation")}</Button>
           <DropdownMenu modal={false}>
             <DropdownMenuTrigger asChild><Button size="icon-sm" variant="ghost" aria-label={tf("ui.assistants.moreActionsFor", { v0: template.config.name })} disabled={busy} onPointerDown={event => { editorTrigger.current = event.currentTarget; }} onKeyDown={event => { editorTrigger.current = event.currentTarget; }}><MoreHorizontal aria-hidden="true" /></Button></DropdownMenuTrigger>
             <DropdownMenuContent align="end" onCloseAutoFocus={event => { if (editorOpen) event.preventDefault(); }}>

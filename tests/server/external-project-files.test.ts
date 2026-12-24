@@ -3,6 +3,7 @@ import { link, mkdir, mkdtemp, readFile, realpath, rename, rm, writeFile } from 
 import { tmpdir } from "node:os";
 import path from "node:path";
 import { after, test, type TestContext } from "node:test";
+import { asSchema } from "ai";
 import { createTestDatabase } from "../helpers/database";
 
 const cleanup = createTestDatabase();
@@ -51,6 +52,26 @@ async function fixture(t: TestContext, initial = "\uFEFF记录\r\n状态：待�
   };
   return { root, file, initial, chatId, owner, choose, read, readForEdit };
 }
+
+test("an external read binds after a same-step edit while an earlier proof remains stale", async t => {
+  const { createChatToolSet } = await import("@/tools/catalog");
+  const f = await fixture(t);
+  await db.chat.update({ where: { id: f.chatId }, data: { approvalRule: "full" } });
+  const tools = await createChatToolSet({ chatId: f.chatId, runId: f.owner.runId });
+  const call = { messages: [], toolCallId: "publish" };
+  const edit = await prepareExternalFileApproval(editTool, await f.readForEdit(), f.chatId);
+  const old = await f.read();
+  const gate = tools[editTool].needsApproval;
+  assert.equal(typeof gate === "function" && await gate(edit, call), false);
+  const write = tools[editTool].execute!(edit, call);
+  const schema = asSchema(tools[readTool].inputSchema);
+  const [result, fresh] = await Promise.all([write, schema.validate!({ path: f.file, reason: "Verify change" })]);
+  assert.ok(result);
+  assert.ok(fresh.success);
+  const output = await tools[readTool].execute!(fresh.value, { ...call, toolCallId: "inspect" }) as { lines: { text: string }[] };
+  assert.equal(output.lines[1].text, "状态：已完成");
+  assert.equal((await schema.validate!(old)).success, false);
+});
 
 test("external formatting and contextual edits require their own approved read proof and reject substitutions", async t => {
   for (const format of [true, false]) {

@@ -1,14 +1,15 @@
 import assert from "node:assert/strict";
-import { mkdirSync, mkdtempSync, renameSync, rmSync, symlinkSync, utimesSync, writeFileSync } from "node:fs";
+import { mkdirSync, mkdtempSync, readFileSync, renameSync, rmSync, symlinkSync, utimesSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { basename, dirname, join } from "node:path";
-import { after, beforeEach, test, type TestContext } from "node:test";
+import { after, beforeEach, test } from "node:test";
 import { NextRequest } from "next/server";
 import { createTestDatabase } from "../helpers/database";
 import { localAccessCookie } from "../helpers/local-access";
-import { textPdf } from "../helpers/document-fixtures";
+import { scannedPdf, textPdf } from "../helpers/document-fixtures";
 
 const cleanup = createTestDatabase();
+delete process.env.RIA_CACHE_DIRECTORY;
 const { db } = await import("@/db");
 const collection = await import("@/app/api/knowledge-folders/route");
 const detail = await import("@/app/api/knowledge-folders/[id]/route");
@@ -16,17 +17,17 @@ const syncRoute = await import("@/app/api/knowledge-folders/[id]/sync/route");
 const documents = await import("@/app/api/documents/route");
 const documentDetail = await import("@/app/api/documents/[id]/route");
 const folders = await import("@/lib/documents/folders/sync");
-const { documentOcrSettled } = await import("@/lib/documents/ocr/runner");
+const { documentOcrSettled, ocrSourcePath, retryDocumentOcr } = await import("@/lib/documents/ocr/runner");
 const { documentIndexingSettled } = await import("@/lib/documents/auto-index");
 const { searchDocuments } = await import("@/lib/documents/retrieval");
 const roots: string[] = [];
 after(async () => { folders.stopKnowledgeFolderWatching(); await folders.knowledgeFolderSyncSettled(); for (const root of roots) rmSync(root, { recursive: true, force: true }); await db.$disconnect(); cleanup(); });
 
 let cookie: string;
-beforeEach(async (t: TestContext) => {
-  t.mock.method(console, "error", () => {});
+beforeEach(async t => {
+  if ("mock" in t) t.mock.method(console, "error", () => {});
   cookie = localAccessCookie();
-  globalThis.__riaRateLimitStore?.clear();
+  (globalThis as { __riaRateLimitStore?: Map<string, unknown> }).__riaRateLimitStore?.clear();
   folders.stopKnowledgeFolderWatching();
   await folders.knowledgeFolderSyncSettled(); await documentOcrSettled(); await documentIndexingSettled();
   await db.knowledgeFolder.deleteMany({}); await db.knowledgeDocument.deleteMany({});
@@ -93,6 +94,56 @@ test("a changed file is imported again, an unchanged one is not read, and a remo
   assert.equal((await db.knowledgeDocument.findFirstOrThrow()).updatedAt.getTime(), stamp);
 });
 
+test("a synced scan with an unavailable cache keeps the last searchable version until Sync now succeeds", async () => {
+  const path = folder({ "policy.pdf": textPdf() });
+  const { id } = await folders.addKnowledgeFolder({ path });
+  await folders.knowledgeFolderSyncSettled();
+  const previous = await db.knowledgeDocument.findFirstOrThrow({ include: { chunks: true } });
+  const scan = await scannedPdf([["Warehouse deliveries are due on Thursdays."]]);
+  const file = join(path, "policy.pdf");
+  writeFileSync(file, scan);
+  process.env.RIA_CACHE_DIRECTORY = file;
+  try { await synced(id); }
+  finally { delete process.env.RIA_CACHE_DIRECTORY; }
+  assert.equal((await view(id)).failed, 1);
+  assert.deepEqual(await db.knowledgeDocument.findFirstOrThrow({ include: { chunks: true } }), previous);
+  assert.equal((await db.knowledgeFolderFile.findFirstOrThrow()).documentId, previous.id);
+  assert.ok((await searchDocuments("Aurora support hours")).some(row => row.documentId === previous.id));
+  await synced(id, true);
+  await documentOcrSettled();
+  assert.equal((await view(id)).failed, 0);
+  assert.ok((await searchDocuments("Warehouse deliveries Thursdays")).some(row => row.documentId === previous.id));
+  assert.deepEqual(readFileSync(file), scan);
+});
+
+test("Sync now restores a lost OCR copy from an unchanged synced file", async () => {
+  const scan = await scannedPdf([["Warehouse deliveries are due on Thursdays."]]);
+  const path = folder({ "policy.pdf": scan, "ordinary.txt": "Already synced." });
+  const cache = folder({ "ocr/languages": "block reader initialization" }, "Cache");
+  process.env.RIA_CACHE_DIRECTORY = cache;
+  try {
+    const { id } = await folders.addKnowledgeFolder({ path });
+    await folders.knowledgeFolderSyncSettled();
+    await documentOcrSettled();
+    const job = await db.documentOcr.findFirstOrThrow();
+    assert.equal(job.status, "failed");
+    const ordinary = await db.knowledgeFolderFile.findFirstOrThrow({ where: { relativePath: "ordinary.txt" } });
+    rmSync(join(cache, "ocr", "languages"));
+    rmSync(ocrSourcePath(job));
+    await retryDocumentOcr(job.documentId);
+    await documentOcrSettled();
+    assert.match((await db.documentOcr.findFirstOrThrow()).error ?? "", /重新导入这个文件|import the file again/);
+    await synced(id);
+    assert.equal((await db.documentOcr.findFirstOrThrow()).status, "failed");
+    await synced(id, true);
+    await documentOcrSettled();
+    assert.equal((await db.documentOcr.findFirstOrThrow()).status, "done");
+    assert.ok((await searchDocuments("Warehouse deliveries Thursdays")).some(row => row.documentId === job.documentId));
+    assert.deepEqual(await db.knowledgeFolderFile.findUnique({ where: { id: ordinary.id } }), ordinary);
+    assert.deepEqual(readFileSync(join(path, "policy.pdf")), scan);
+  } finally { delete process.env.RIA_CACHE_DIRECTORY; }
+});
+
 test("a folder that cannot be found keeps its documents and says so, and syncs again once it is back", async () => {
   const path = folder({ "travel.md": "Hotels are booked through the travel desk." });
   const { id } = await folders.addKnowledgeFolder({ path });
@@ -142,6 +193,24 @@ test("a file that cannot be read is reported, keeps the last good version, is no
   rmSync(join(path, "broken.pdf"));
   await synced(id);
   assert.equal(await db.knowledgeDocument.count({ where: { id: row.documentId! } }), 0);
+});
+
+test("a delayed Sync now still retries unchanged failures after a normal scan is queued", async t => {
+  const { id } = await folders.addKnowledgeFolder({ path: folder({ "note.txt": "Ready to read." }) });
+  await folders.knowledgeFolderSyncSettled();
+  await documentIndexingSettled();
+  await db.knowledgeFolderFile.updateMany({ where: { folderId: id }, data: { status: "failed" } });
+  const { exclusiveDataOperation } = await import("@/lib/server/data-operations");
+  t.mock.timers.enable({ apis: ["setTimeout"] });
+  await exclusiveDataOperation(async () => {
+    await synced(id, true);
+    await synced(id);
+    assert.equal((await view(id)).failed, 1);
+  });
+  t.mock.timers.tick(30_000);
+  t.mock.timers.reset();
+  await folders.knowledgeFolderSyncSettled();
+  assert.equal((await view(id)).failed, 0);
 });
 
 test("removing a folder keeps its documents or deletes them, as asked", async () => {

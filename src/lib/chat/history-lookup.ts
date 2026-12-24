@@ -3,16 +3,30 @@ import { db } from "@/db";
 import { ApiError } from "@/lib/server/api-error";
 import { messageImages, throughMessage, type ConversationImageScope } from "@/lib/media/conversation-images";
 import { decodeMediaMessage } from "@/lib/media/message-codec";
+import { appliedInstructions } from "./steering";
 
 const PAGE_CHARACTERS = 20_000, SNIPPET_CHARACTERS = 200, MAX_MATCHES = 10;
 
-type Entry = { messageId: string; role: string; text: string; tools: { toolCallId: string; toolName: string; record: string }[] };
+type Entry = {
+  messageId: string;
+  role: string;
+  text: string;
+  appliedUserUpdates: string[];
+  tools: { toolCallId: string; toolName: string; record: string }[];
+};
 
 function entryOf(row: { id: string; role: string; content: string }): Entry {
   const assistant = decodePersistedAssistantToolMessage(row.content);
-  if (assistant) return { messageId: row.id, role: row.role, text: assistant.text, tools: assistant.tools.map(tool => ({ toolCallId: tool.toolCallId, toolName: tool.toolName,
-    record: JSON.stringify({ state: tool.state, approved: tool.approval?.approved, input: tool.input, output: tool.output, errorText: tool.errorText }) })) };
-  return { messageId: row.id, role: row.role, text: decodePersistedUserMessage(row.content)?.text ?? decodeMediaMessage(row.content)?.text ?? row.content, tools: [] };
+  if (assistant) return {
+    messageId: row.id, role: row.role, text: assistant.text,
+    appliedUserUpdates: row.role === "assistant" ? appliedInstructions(assistant.steering) : [],
+    tools: assistant.tools.map(tool => ({
+      toolCallId: tool.toolCallId, toolName: tool.toolName,
+      record: JSON.stringify({ state: tool.state, approved: tool.approval?.approved, input: tool.input, output: tool.output, errorText: tool.errorText }),
+    })),
+  };
+  const text = decodePersistedUserMessage(row.content)?.text ?? decodeMediaMessage(row.content)?.text ?? row.content;
+  return { messageId: row.id, role: row.role, text, appliedUserUpdates: [], tools: [] };
 }
 
 const page = (text: string, offset: number) => ({ text: text.slice(offset, offset + PAGE_CHARACTERS), totalCharacters: text.length, nextOffset: offset + PAGE_CHARACTERS < text.length ? offset + PAGE_CHARACTERS : null });
@@ -32,7 +46,11 @@ export async function lookupConversationHistory(chatId: string | null | undefine
     if (!row) return { found: false as const };
     const entry = entryOf(row);
     const images = messageImages(row.id, row.content);
-    return { found: true as const, messageId: entry.messageId, role: entry.role, toolCallIds: entry.tools.map(tool => tool.toolCallId), ...(images.length ? { images } : {}), ...page(entry.text, offset) };
+    // The updates belong to the user and are stored on the reply. Return
+    // them once, separately from the assistant text and its offsets.
+    return { found: true as const, messageId: entry.messageId, role: entry.role, toolCallIds: entry.tools.map(tool => tool.toolCallId),
+      ...(offset === 0 && entry.appliedUserUpdates.length ? { appliedUserUpdates: entry.appliedUserUpdates } : {}),
+      ...(images.length ? { images } : {}), ...page(entry.text, offset) };
   }
   if (input.toolCallId) {
     for (const row of rows) {
@@ -43,15 +61,22 @@ export async function lookupConversationHistory(chatId: string | null | undefine
     return { found: false as const };
   }
   const query = (input.query ?? "").toLowerCase();
-  const matches: { messageId: string; role: string; toolCallId?: string; toolName?: string; snippet: string; images?: ReturnType<typeof messageImages> }[] = [];
+  const encodedQuery = JSON.stringify(query).slice(1, -1);
+  const matches: { messageId: string; role: string; appliedUserUpdate?: number; toolCallId?: string; toolName?: string; snippet: string; images?: ReturnType<typeof messageImages> }[] = [];
   for (const row of rows) {
     if (matches.length >= MAX_MATCHES) break;
-    if (!row.content.toLowerCase().includes(query)) continue;
+    const stored = row.content.toLowerCase();
+    if (!stored.includes(query) && (encodedQuery === query || !stored.includes(encodedQuery))) continue;
     const entry = entryOf(row);
     const inText = entry.text.toLowerCase().indexOf(query);
     const images = messageImages(row.id, row.content);
     const namedImages = images.filter(image => image.name?.toLowerCase().includes(query) || image.mediaId.toLowerCase().includes(query));
     if (inText >= 0 || namedImages.length) matches.push({ messageId: entry.messageId, role: entry.role, snippet: inText >= 0 ? snippet(entry.text, inText, query.length) : namedImages.map(image => image.name ?? image.mediaId).join(", "), ...(images.length ? { images: inText >= 0 ? images : namedImages } : {}) });
+    for (const [index, text] of entry.appliedUserUpdates.entries()) {
+      if (matches.length >= MAX_MATCHES) break;
+      const at = text.toLowerCase().indexOf(query);
+      if (at >= 0) matches.push({ messageId: entry.messageId, role: "user", appliedUserUpdate: index + 1, snippet: snippet(text, at, query.length) });
+    }
     for (const tool of entry.tools) {
       if (matches.length >= MAX_MATCHES) break;
       const inRecord = tool.record.toLowerCase().indexOf(query);

@@ -1,3 +1,4 @@
+import { announceWorkspaceRestored } from "@/lib/server/workspace-version";
 import { NextRequest } from "next/server";
 import { Readable } from "node:stream";
 import { z } from "zod";
@@ -5,7 +6,7 @@ import { requireLocalWorkspace } from "@/lib/local/workspace";
 import { ApiError, createApiErrorResponse } from "@/lib/server/api-error";
 import { readJsonBody } from "@/lib/server/request-body";
 import { enforceRateLimit } from "@/lib/server/rate-limit";
-import { exclusiveDataOperation, protectDataOperation } from "@/lib/server/data-operations";
+import { exclusiveWorkspaceRequest, protectDataOperation } from "@/lib/server/data-operations";
 import { inspectAccountBackup } from "@/lib/backups/archive";
 import { archiveExtension, openBackup, removeBackupFile } from "@/lib/backups/files";
 import { restoreAccountBackup } from "@/lib/backups/restore";
@@ -30,14 +31,20 @@ export async function POST(req: NextRequest, context: Context) {
     await requireLocalWorkspace(req);
     enforceRateLimit("backups");
     z.strictObject({ confirm: z.literal(true) }).parse(await readJsonBody(req, 16 * 1024));
-    return Response.json({ data: await exclusiveDataOperation(() => context.params.then(({ id }) => restoreAccountBackup(id))) }, { headers: { "Cache-Control": "no-store" } });
+    const data = await exclusiveWorkspaceRequest(req, async () => {
+      return restoreAccountBackup((await context.params).id, req.signal);
+    });
+    announceWorkspaceRestored(data);
+    return Response.json({ data }, { headers: { "Cache-Control": "no-store" } });
   } catch (error) { return createApiErrorResponse(error, t("api.backups.restoreFailed")); }
 }
 export async function DELETE(req: NextRequest, context: Context) {
   try {
     await requireLocalWorkspace(req);
     enforceRateLimit("backups");
-    await exclusiveDataOperation(() => context.params.then(({ id }) => removeBackupFile(id)));
+    await exclusiveWorkspaceRequest(req, async () => {
+      await removeBackupFile((await context.params).id);
+    });
     return Response.json({ data: { deleted: true } });
   } catch (error) { return createApiErrorResponse(error, t("api.backups.deleteFailed")); }
 }

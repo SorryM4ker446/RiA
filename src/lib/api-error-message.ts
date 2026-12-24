@@ -18,7 +18,10 @@ export function getApiErrorMessage(payload: unknown, fallback = t("lib.error.fal
   if ("code" in error && error.code === "RATE_LIMITED" && "details" in error && error.details && typeof error.details === "object" && "retryAfterSeconds" in error.details && typeof error.details.retryAfterSeconds === "number") {
     return `${message} ${t("lib.error.retryAfterOpen")}${Math.max(1, Math.ceil(error.details.retryAfterSeconds))}${t("lib.error.retryAfterClose")}`;
   }
-  if ("code" in error && error.code === "CONFLICT" && !isApprovalRetained(payload)) return `${message}${t("lib.error.conflictHint")}`;
+  if ("code" in error && error.code === "CONFLICT" && !isApprovalRetained(payload)) {
+    if ("details" in error && (error.details as { settingsConflict?: boolean } | null)?.settingsConflict) return message;
+    return `${message}${t("lib.error.conflictHint")}`;
+  }
   return message;
 }
 

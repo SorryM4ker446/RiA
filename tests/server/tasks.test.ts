@@ -1,4 +1,6 @@
 import assert from "node:assert/strict";
+import fs from "node:fs/promises";
+import { syncBuiltinESMExports } from "node:module";
 import { after, beforeEach, test } from "node:test";
 import type { TestContext } from "node:test";
 import type { LanguageModelV3StreamPart } from "@ai-sdk/provider";
@@ -13,7 +15,7 @@ const cleanup = createTestDatabase();
 process.env.RIA_TEST_PROVIDER = "1";
 const { db } = await import("@/db");
 const { nextCronOccurrence, parseCron, parseRunTime, presetOfCron, cronOfPreset } = await import("@/lib/scheduler/cron");
-const { createTask, updateTask, deleteTask, listTasks, claimDueTask, completeTask, releaseInterruptedTasks } = await import("@/lib/scheduler/jobs");
+const { createTask, updateTask, deleteTask, listTasks, claimDueTask, completeTask, releaseInterruptedTasks, TASK_LIMITS } = await import("@/lib/scheduler/jobs");
 const { runDueTask, startDueTask, startTaskNow, stopTask, startScheduler } = await import("@/lib/scheduler/runner");
 const { claimNoticesToAnnounce } = await import("@/lib/scheduler/notices");
 const { listScheduledRuns } = await import("@/lib/scheduler/history");
@@ -23,6 +25,15 @@ const runRoute = await import("@/app/api/tasks/[id]/run/route");
 const stopRoute = await import("@/app/api/tasks/[id]/stop/route");
 const runsRoute = await import("@/app/api/tasks/runs/route");
 const notificationsRoute = await import("@/app/api/tasks/notifications/route");
+
+const { getModelPreferences, saveModelPreferences } = await import("@/lib/models/preferences");
+const chatRoute = await import("@/app/api/chat/route");
+const tasksRoute = await import("@/app/api/tasks/route");
+const declineRoute = await import("@/app/api/conversations/[id]/messages/[messageId]/decline/route");
+const conversationRoute = await import("@/app/api/conversations/[id]/route");
+const localeRoute = await import("@/app/api/interface-locale/route");
+const { zhCN } = await import("@/lib/locale/zh-CN");
+const { enUS } = await import("@/lib/locale/en-US");
 
 const HOUR = 3_600_000;
 let cookie: string;
@@ -54,6 +65,14 @@ const prompt = (overrides: Record<string, unknown> = {}) => ({ kind: "prompt" as
 const makeDue = (id: string) => db.scheduledJob.update({ where: { id }, data: { nextRunAt: new Date(Date.now() - HOUR) } });
 const iso = (value: Date | null) => value?.toISOString();
 
+test("concurrent task creation cannot take the last available slot twice", async () => {
+  await db.scheduledJob.createMany({ data: Array.from({ length: TASK_LIMITS.tasks - 1 }, () => daily()) });
+  const results = await Promise.allSettled([createTask(daily()), createTask(daily())]);
+  assert.equal(results.filter(result => result.status === "fulfilled").length, 1);
+  assert.equal(results.find(result => result.status === "rejected")?.reason.code, "VALIDATION_ERROR");
+  assert.equal(await db.scheduledJob.count(), TASK_LIMITS.tasks);
+});
+
 // --- when a task runs ---------------------------------------------------------
 
 test("a cron expression names the next time in the task's own zone", () => {
@@ -69,6 +88,46 @@ test("a cron expression names the next time in the task's own zone", () => {
   assert.equal(iso(nextCronOccurrence("0 9 13 * 1", "UTC", from)), "2026-11-13T09:00:00.000Z");
   // An occurrence exactly at `from` counts; the caller asks from one millisecond later to move on.
   assert.equal(iso(nextCronOccurrence("0 9 * * *", "UTC", new Date("2026-11-10T09:00:00Z"))), "2026-11-10T09:00:00.000Z");
+});
+
+async function settleDuringEdit(t: TestContext, once: boolean) {
+  const now = new Date("2030-01-01T09:00:20Z");
+  const due = "2030-01-01T09:00:00.000Z";
+  const schedule = once ? { cron: null, runAt: due } : { cron: "0 9 * * *" };
+  const task = await createTask(daily(schedule), new Date(+now - HOUR));
+  const first = await claimDueTask(now);
+  assert.equal(first?.id, task.id);
+  // Finish the claim after updateTask reads its snapshot and before it writes.
+  const read = db.scheduledJob.findUnique;
+  t.after(() => { db.scheduledJob.findUnique = read; });
+  db.scheduledJob.findUnique = (async args => {
+    db.scheduledJob.findUnique = read;
+    const row = await read.call(db.scheduledJob, args);
+    assert.equal(await completeTask(task.id, { status: "succeeded" }, now, first!.runId), true);
+    return row;
+  }) as typeof read;
+  return { task, now, due, schedule };
+}
+
+for (const once of [false, true]) test(`editing a ${once ? "one-time" : "repeating"} task while it settles never reopens the consumed occurrence`, async t => {
+  const { task, now, due, schedule } = await settleDuringEdit(t, once);
+  const edited = await updateTask(task.id, { title: "Renamed", enabled: true, timeZone: "UTC", ...schedule }, now);
+  assert.equal(edited?.title, "Renamed");
+  assert.equal(edited?.lastStatus, "done");
+  assert.equal(edited?.enabled, !once);
+  assert.equal(edited?.nextRunAt, once ? due : "2030-01-02T09:00:00.000Z");
+  assert.equal(await claimDueTask(new Date(+now + 1_000)), null);
+  assert.equal((await listScheduledRuns(task.id)).length, 1);
+});
+
+test("a stale change to the schedule conflicts without applying any part of the edit", async t => {
+  const { task, now } = await settleDuringEdit(t, false);
+  await assert.rejects(updateTask(task.id, { title: "Renamed", cron: "0 10 * * *" }, now), { code: "CONFLICT" });
+  const [current] = await listTasks();
+  assert.equal(current.title, "Reminder");
+  assert.equal(current.cron, "0 9 * * *");
+  assert.equal(current.nextRunAt, "2030-01-02T09:00:00.000Z");
+  assert.equal(current.lastStatus, "done");
 });
 
 test("a schedule keeps its wall-clock hour across daylight saving, and a skipped hour costs one run", () => {
@@ -183,6 +242,47 @@ test("a kind this version does not know is skipped rather than guessed at", asyn
   const run = await runDueTask(new Date());
   assert.deepEqual(run?.outcome, { status: "failed", error: "UNSUPPORTED_KIND" });
   assert.equal(await runDueTask(new Date()), null, "and it is not picked up again on the next poll");
+});
+
+for (const once of [false, true]) test(`orphan recovery preserves a concurrent ${once ? "one-time" : "repeating"} schedule edit`, async t => {
+  const now = new Date("2030-01-01T09:00:20Z");
+  const later = "2030-01-01T10:00:00.000Z";
+  const task = await createTask(daily(once ? { cron: null, runAt: "2030-01-01T09:00:00.000Z" } : {}), new Date(+now - HOUR));
+  await db.scheduledJob.update({ where: { id: task.id }, data: { lastStatus: "running", lastRunAt: now } });
+  // Commit a new schedule after recovery identifies a task with no run history.
+  const scan = db.scheduledJob.findMany;
+  t.after(() => { db.scheduledJob.findMany = scan; });
+  db.scheduledJob.findMany = (async args => {
+    db.scheduledJob.findMany = scan;
+    const rows = await scan.call(db.scheduledJob, args);
+    const edited = await updateTask(task.id, once ? { runAt: later } : { cron: "0 10 * * *" }, now);
+    assert.equal(edited?.nextRunAt, later);
+    return rows;
+  }) as typeof scan;
+  assert.equal(await releaseInterruptedTasks(now), 1);
+  const [current] = await listTasks();
+  assert.equal(current.lastStatus, "interrupted");
+  assert.equal(current.enabled, true);
+  assert.equal(current.nextRunAt, later);
+  assert.equal(await releaseInterruptedTasks(now), 0);
+  assert.equal(await claimDueTask(now), null);
+  assert.equal((await claimDueTask(new Date(later)))?.id, task.id);
+});
+
+for (const removed of [false, true]) test(`recovering a run refreshes history when the job was ${removed ? "removed" : "superseded"}`, async t => {
+  const { onSchedulerChange } = await import("@/lib/conversations/events");
+  const job = await createTask(daily());
+  await makeDue(job.id);
+  const run = await claimDueTask();
+  assert.ok(run);
+  if (removed) await db.scheduledJob.delete({ where: { id: job.id } });
+  else await db.scheduledJob.update({ where: { id: job.id }, data: { lastStatus: "done" } });
+  const changes: string[] = [];
+  t.after(onSchedulerChange(source => changes.push(source)));
+  await releaseInterruptedTasks();
+  await releaseInterruptedTasks();
+  assert.deepEqual(changes, ["tasks"]);
+  assert.equal((await db.scheduledRun.findUniqueOrThrow({ where: { id: run.runId } })).status, "interrupted");
 });
 
 test("a run interrupted by the process going away is released once and not owed again", async () => {
@@ -334,10 +434,13 @@ test("a task can be run now whether or not it is on, and stopped while it runs",
   try {
     const started = await runRoute.POST(req(`/api/tasks/${task.id}/run`, "POST"), context(task.id));
     assert.equal(started.status, 202);
-    assert.equal((await listTasks())[0].lastStatus, "running");
+    const [running] = await listTasks();
+    assert.equal(running.lastStatus, "running");
+    assert.equal(running.runningRunId, (await started.json()).data.runId);
     assert.equal((await runRoute.POST(req(`/api/tasks/${task.id}/run`, "POST"), context(task.id))).status, 409, "it is already running");
     await assert.rejects(deleteTask(task.id), /正在运行/);
-    assert.equal((await stopRoute.POST(req(`/api/tasks/${task.id}/stop`, "POST"), context(task.id))).status, 202);
+    assert.equal((await stopRoute.POST(req(`/api/tasks/${task.id}/stop`, "POST"), context(task.id))).status, 400);
+    assert.equal((await stopRoute.POST(req(`/api/tasks/${task.id}/stop?runId=${running.runningRunId}`, "POST"), context(task.id))).status, 202);
   } finally { release(); }
   for (let attempt = 0; attempt < 300 && (await listTasks())[0].lastStatus === "running"; attempt += 1) await new Promise(resolve => setTimeout(resolve, 10));
   const [row] = await listTasks();
@@ -345,12 +448,205 @@ test("a task can be run now whether or not it is on, and stopped while it runs",
   assert.equal(row.enabled, false, "running it by hand did not switch it on");
   const [record] = await listScheduledRuns(task.id);
   assert.equal(record.trigger, "manual"); assert.equal(record.status, "failed");
-  assert.equal((await stopRoute.POST(req(`/api/tasks/${task.id}/stop`, "POST"), context(task.id))).status, 409);
-  assert.equal(stopTask(task.id), false);
+  assert.equal((await stopRoute.POST(req(`/api/tasks/${task.id}/stop?runId=${record.id}`, "POST"), context(task.id))).status, 409);
+  assert.equal(stopTask(task.id, record.id), false);
   assert.deepEqual(await deleteTask(task.id), { deleted: true });
   assert.equal(await db.chat.count(), 1, "deleting a task keeps its conversation");
   assert.equal((await listScheduledRuns())[0].title, null, "and its runs stay on record");
   await assert.rejects(startTaskNow(task.id), (error: { code?: string }) => error.code === "NOT_FOUND");
+});
+
+test("a delayed stop for a previous invocation cannot cancel the next invocation", async () => {
+  const job = await createTask(prompt());
+  const first = await startTaskNow(job.id);
+  assert.equal((await first.finished).status, "succeeded");
+  const second = await startTaskNow(job.id);
+  const stale = req(`/api/tasks/${job.id}/stop?runId=${first.task.runId}`, "POST");
+  assert.equal((await stopRoute.POST(stale, context(job.id))).status, 409);
+  assert.equal((await second.finished).status, "succeeded");
+  assert.equal((await listTasks())[0].runningRunId, undefined);
+});
+
+test("a queued built-in action can be cancelled without interrupting the active write", { timeout: 5000 }, async t => {
+  const first = await createTask(daily());
+  const next = await createTask(daily({ title: "Later reminder" }));
+  let entered!: () => void, release!: () => void;
+  const started = new Promise<void>(resolve => { entered = resolve; });
+  const gate = new Promise<void>(resolve => { release = resolve; });
+  const original = fs.readdir.bind(fs);
+  let visits = 0;
+  const mock = t.mock.method(fs, "readdir", async (...args: Parameters<typeof fs.readdir>) => {
+    if (String(args[0]).includes("backups")) {
+      visits++;
+      entered();
+      await gate;
+    }
+    return original(...args);
+  });
+  syncBuiltinESMExports();
+  const running = await startTaskNow(first.id);
+  try {
+    await started;
+    assert.equal(stopTask(first.id, running.task.runId), "finishing");
+    const waiting = await startTaskNow(next.id);
+    const queue = (globalThis as { builtInQueue?: Set<unknown> }).builtInQueue!;
+    while (queue.size === 1) {
+      t.signal.throwIfAborted();
+      await new Promise<void>(resolve => setImmediate(resolve));
+    }
+    assert.equal(stopTask(next.id, waiting.task.runId), true);
+    assert.equal((await waiting.finished).error, "ABORTED");
+    assert.equal(queue.size, 1);
+  } finally {
+    release();
+    mock.mock.restore();
+    syncBuiltinESMExports();
+  }
+  assert.equal((await running.finished).status, "succeeded");
+  assert.equal(visits, 1);
+});
+
+test("a rejected completion cannot announce success or replay the prompt", async () => {
+  const job = await createTask(prompt());
+  await db.$executeRawUnsafe(`CREATE TRIGGER "test_refuse_success" BEFORE UPDATE OF "status" ON "scheduled_runs"
+    WHEN NEW.status = 'succeeded' BEGIN SELECT RAISE(ABORT, 'refused'); END`);
+  try {
+    const run = await startTaskNow(job.id);
+    const outcome = await run.finished;
+    assert.equal(outcome.status, "failed");
+    assert.equal(outcome.error, "OUTCOME_UNKNOWN");
+    assert.equal((await listScheduledRuns(job.id))[0].status, "failed");
+    assert.equal((await db.appNotice.findFirstOrThrow({ where: { fingerprint: `task:${job.id}` } })).title, "task-failed");
+    assert.equal(await db.message.count({ where: { role: "user" } }), 1);
+  } finally {
+    await db.$executeRawUnsafe(`DROP TRIGGER IF EXISTS "test_refuse_success"`);
+  }
+});
+
+test("a poll repairs two rejected settlement writes once, without repeating the scheduled prompt", async () => {
+  const job = await createTask(prompt());
+  await makeDue(job.id);
+  const scheduler = startScheduler();
+  await db.$executeRawUnsafe(`CREATE TRIGGER "test_refuse_result" BEFORE UPDATE OF "status" ON "scheduled_runs"
+    WHEN OLD.status = 'running' BEGIN SELECT RAISE(ABORT, 'refused'); END`);
+  const started = await startDueTask();
+  assert.ok(started);
+  try {
+    assert.deepEqual(await started.finished, { status: "failed", error: "OUTCOME_UNKNOWN" });
+    assert.equal(stopTask(job.id, started.task.runId), false);
+    await scheduler.tick();
+    assert.equal((await listScheduledRuns(job.id))[0].status, "running");
+    assert.equal(await db.appNotice.count(), 0);
+    assert.equal(await db.message.count({ where: { role: "user" } }), 1);
+  } finally {
+    await db.$executeRawUnsafe(`DROP TRIGGER IF EXISTS "test_refuse_result"`);
+  }
+  await Promise.all([scheduler.tick(), startScheduler().tick()]);
+  const [task] = await listTasks();
+  assert.equal(task.lastStatus, "failed");
+  assert.equal(task.lastError, "OUTCOME_UNKNOWN");
+  assert.equal(task.runningRunId, undefined);
+  assert.ok(task.nextRunAt && new Date(task.nextRunAt) > new Date());
+  const runs = await listScheduledRuns(job.id);
+  assert.deepEqual(runs.map(run => [run.id, run.status, run.errorCode, run.chatId]),
+    [[started.task.runId, "failed", "OUTCOME_UNKNOWN", task.chatId]]);
+  assert.deepEqual((await claimNoticesToAnnounce()).map(notice => [notice.title, notice.href]),
+    [["task-failed", `/chat?conversationId=${task.chatId}`]]);
+  await scheduler.tick();
+  assert.equal((await claimNoticesToAnnounce()).length, 0);
+  assert.equal(await db.message.count({ where: { role: "user" } }), 1);
+  const fresh = await startTaskNow(job.id);
+  assert.equal((await fresh.finished).status, "succeeded");
+  assert.equal(await completeTask(job.id, { status: "failed" }, new Date(), started.task.runId), false);
+  assert.equal((await listTasks())[0].lastStatus, "done");
+  assert.equal((await listScheduledRuns(job.id)).length, 2);
+  assert.deepEqual((await claimNoticesToAnnounce()).map(notice => notice.title), ["task-finished"]);
+});
+
+test("opening run history can repair a reminder without raising it a second time", async t => {
+  const job = await createTask(daily());
+  const original = fs.readdir.bind(fs);
+  let visits = 0;
+  const mock = t.mock.method(fs, "readdir", async (...args: Parameters<typeof fs.readdir>) => {
+    if (!String(args[0]).includes("backups")) return original(...args);
+    visits++;
+    return [];
+  });
+  syncBuiltinESMExports();
+  t.after(() => { mock.mock.restore(); syncBuiltinESMExports(); });
+  await db.$executeRawUnsafe(`CREATE TRIGGER "test_refuse_job_completion" BEFORE UPDATE OF "lastStatus" ON "scheduled_jobs"
+    WHEN OLD.lastStatus = 'running' BEGIN SELECT RAISE(ABORT, 'refused'); END`);
+  const started = await startTaskNow(job.id);
+  const history = () => runsRoute.GET(req(`/api/tasks/runs?taskId=${job.id}`));
+  try {
+    assert.equal((await started.finished).error, "OUTCOME_UNKNOWN");
+    const blocked = await history();
+    assert.equal(blocked.status, 503);
+    assert.deepEqual((await blocked.json()).error.details, { taskId: job.id, runId: started.task.runId, errorCode: "OUTCOME_UNKNOWN" });
+    const notice = await db.appNotice.findFirstOrThrow({ where: { kind: "backupReminder" } });
+    await db.appNotice.update({ where: { id: notice.id }, data: { readAt: new Date() } });
+  } finally { await db.$executeRawUnsafe(`DROP TRIGGER IF EXISTS "test_refuse_job_completion"`); }
+  const response = await history();
+  assert.equal(response.status, 200);
+  const { data } = await response.json();
+  assert.equal(data.length, 1);
+  assert.equal(data[0].id, started.task.runId);
+  assert.equal(data[0].errorCode, "OUTCOME_UNKNOWN");
+  assert.equal((await listTasks())[0].lastStatus, "failed");
+  assert.ok((await db.appNotice.findFirstOrThrow({ where: { kind: "backupReminder" } })).readAt);
+  assert.equal(visits, 1);
+});
+
+test("an unavailable task notice rolls back settlement and a manual start reconciles the old run first", async () => {
+  const job = await createTask(prompt());
+  await db.$executeRawUnsafe(`CREATE TRIGGER "test_refuse_task_notice" BEFORE INSERT ON "app_notices"
+    WHEN NEW.kind = 'taskRun' BEGIN SELECT RAISE(ABORT, 'refused'); END`);
+  const first = await startTaskNow(job.id);
+  try {
+    assert.equal((await first.finished).error, "OUTCOME_UNKNOWN");
+    assert.equal((await listTasks())[0].lastStatus, "running");
+    await assert.rejects(startTaskNow(job.id));
+    assert.equal(await db.message.count({ where: { role: "user" } }), 1);
+  } finally {
+    await db.$executeRawUnsafe(`DROP TRIGGER IF EXISTS "test_refuse_task_notice"`);
+  }
+  const next = await startTaskNow(job.id);
+  assert.equal((await next.finished).status, "succeeded");
+  const runs = await listScheduledRuns(job.id);
+  assert.equal(runs.find(run => run.id === first.task.runId)?.errorCode, "OUTCOME_UNKNOWN");
+  assert.equal(runs.find(run => run.id === next.task.runId)?.status, "succeeded");
+  assert.equal(await db.message.count({ where: { role: "user" } }), 2);
+});
+
+test("a later poll releases an interrupted one-off task when startup cleanup failed and spares live work", async () => {
+  const once = await createTask(prompt({ cron: null, runAt: new Date(Date.now() + HOUR).toISOString() }));
+  await makeDue(once.id);
+  const orphan = await claimDueTask();
+  assert.ok(orphan);
+  const live = await createTask(prompt({ enabled: false }));
+  let finish!: () => void;
+  providerState.streamGate = new Promise<void>(resolve => { finish = resolve; });
+  const started = await startTaskNow(live.id);
+  const scheduler = startScheduler();
+  try {
+    await db.$executeRawUnsafe(`CREATE TRIGGER "test_refuse_interruption" BEFORE UPDATE OF "status" ON "scheduled_runs"
+      WHEN NEW.status = 'interrupted' BEGIN SELECT RAISE(ABORT, 'refused'); END`);
+    try {
+      await scheduler.tick();
+      assert.equal((await listScheduledRuns(once.id))[0].status, "running");
+    } finally { await db.$executeRawUnsafe(`DROP TRIGGER IF EXISTS "test_refuse_interruption"`); }
+    await scheduler.tick();
+    const tasks = await listTasks();
+    assert.equal(tasks.find(task => task.id === live.id)?.runningRunId, started.task.runId);
+    assert.equal(tasks.find(task => task.id === once.id)?.enabled, false);
+    assert.deepEqual((await listScheduledRuns(once.id)).map(run => [run.id, run.status]), [[orphan.runId, "interrupted"]]);
+    assert.deepEqual((await claimNoticesToAnnounce()).map(notice => notice.title), ["task-unverified"]);
+  } finally {
+    finish();
+    providerState.streamGate = undefined;
+  }
+  assert.equal((await started.finished).status, "succeeded");
+  assert.equal(await db.message.count({ where: { role: "user" } }), 1);
 });
 
 test("a run due while the user is getting an answer in its conversation waits for that answer, then runs", async () => {
@@ -431,7 +727,6 @@ test("running a one-off task by hand before its time leaves that time still to c
 
 // --- background limits ---------------------------------------------------------
 
-const { getModelPreferences, saveModelPreferences } = await import("@/lib/models/preferences");
 async function callLimits(patch: Record<string, number>) {
   const preferences = await getModelPreferences();
   await saveModelPreferences({ ...preferences, callLimits: { ...preferences.callLimits, ...patch } });
@@ -535,14 +830,7 @@ test("a run waiting for the user's answer does not hold up other due tasks meanw
 
 // --- answered approvals, stale pages, missed times, wording ---------------------
 
-const chatRoute = await import("@/app/api/chat/route");
-const tasksRoute = await import("@/app/api/tasks/route");
-const declineRoute = await import("@/app/api/conversations/[id]/messages/[messageId]/decline/route");
-const conversationRoute = await import("@/app/api/conversations/[id]/route");
-const localeRoute = await import("@/app/api/interface-locale/route");
 const putJson = (path: string, body: unknown) => new NextRequest(`http://localhost${path}`, { method: "PUT", headers: { host: "localhost", cookie, "content-type": "application/json" }, body: JSON.stringify(body) });
-const { zhCN } = await import("@/lib/locale/zh-CN");
-const { enUS } = await import("@/lib/locale/en-US");
 const jsonRequest = (path: string, body: unknown) => new NextRequest(`http://localhost${path}`, { method: "POST", headers: { host: "localhost", cookie, "content-type": "application/json" }, body: JSON.stringify(body) });
 function askFirst(t: TestContext) {
   t.mock.method(languageModel, "doStream", async () => ({ stream: new ReadableStream<LanguageModelV3StreamPart>({ start(controller) {
@@ -553,6 +841,66 @@ function askFirst(t: TestContext) {
   } }) }));
 }
 
+test("a task keeps its conversation between turn completion and settlement", async () => {
+  const { deleteConversations } = await import("@/lib/conversations/mutations");
+  const task = await createTask(prompt());
+  const { chatId } = await (await startTaskNow(task.id)).finished;
+  assert.ok(chatId);
+  await makeDue(task.id);
+  const run = await claimDueTask();
+  assert.equal(run?.id, task.id);
+  await assert.rejects(deleteConversations([chatId]), { code: "CONFLICT" });
+  assert.equal(await completeTask(task.id, { status: "succeeded", chatId }, new Date(), run!.runId), true);
+  assert.equal(await deleteConversations([chatId]), 1);
+  assert.equal((await listTasks())[0].lastStatus, "done");
+  const notice = await db.appNotice.findFirstOrThrow({ where: { fingerprint: `task:${task.id}` } });
+  assert.equal(notice.readAt, null);
+  assert.equal(notice.href, "/tasks");
+});
+
+test("deleting a task conversation closes its outstanding approvals and retires the notice link", async t => {
+  const { deleteConversations } = await import("@/lib/conversations/mutations");
+  const { onSchedulerChange } = await import("@/lib/conversations/events");
+  askFirst(t);
+  const task = await createTask(prompt());
+  const { chatId, status } = await (await startTaskNow(task.id)).finished;
+  assert.equal(status, "waiting_approval");
+  assert.ok(chatId);
+  const changes: string[] = [];
+  t.after(onSchedulerChange(source => changes.push(source)));
+  await assert.rejects(deleteConversations([chatId, "missing"]));
+  assert.deepEqual(changes, []);
+  assert.equal((await listTasks())[0].lastStatus, "waiting_approval");
+  assert.equal(await deleteConversations([chatId]), 1);
+  assert.deepEqual(changes.sort(), ["notices", "tasks"]);
+  const [job] = await listTasks();
+  assert.equal(job.chatId, null);
+  assert.equal(job.lastStatus, "approval_closed");
+  assert.equal((await listScheduledRuns(task.id))[0].status, "approval_closed");
+  const notice = await db.appNotice.findFirstOrThrow({ where: { fingerprint: `task:${task.id}` } });
+  assert.ok(notice.readAt);
+  assert.equal(notice.href, "/tasks");
+  assert.deepEqual(await claimNoticesToAnnounce(), []);
+});
+
+test("answering a request after deleting its task settles the retained run and notice", async t => {
+  askFirst(t);
+  const task = await createTask(prompt());
+  const { chatId, status } = await (await startTaskNow(task.id)).finished;
+  assert.equal(status, "waiting_approval");
+  assert.ok(chatId);
+  const pending = await db.message.findFirstOrThrow({ where: { chatId, role: "assistant" } });
+  const messageId = pending.clientMessageId ?? pending.id;
+  await deleteTask(task.id);
+  assert.equal((await listScheduledRuns())[0].status, "waiting_approval");
+  const notice = () => db.appNotice.findFirstOrThrow({ where: { fingerprint: `task:${task.id}` } });
+  assert.equal((await notice()).readAt, null);
+  const declined = await declineRoute.POST(jsonRequest(`/api/conversations/${chatId}/messages/${messageId}/decline`, {}), { params: Promise.resolve({ id: chatId, messageId }) });
+  assert.equal(declined.status, 200);
+  assert.equal((await listScheduledRuns())[0].status, "approval_closed");
+  assert.ok((await notice()).readAt);
+});
+
 test("a task stops saying it needs approval once the request is answered in its conversation", async (t) => {
   askFirst(t);
   const task = await createTask(prompt());
@@ -562,10 +910,17 @@ test("a task stops saying it needs approval once the request is answered in its 
   const chatId = run!.outcome.chatId!;
   const pending = await db.message.findFirstOrThrow({ where: { chatId, role: "assistant" } });
   const messageId = pending.clientMessageId ?? pending.id;
+  // A delayed replan cannot decline a different request on the same reply.
+  const outdated = await declineRoute.POST(jsonRequest(`/api/conversations/${chatId}/messages/${messageId}/decline`, { approvals: ["older-decision"] }), { params: Promise.resolve({ id: chatId, messageId }) });
+  assert.equal(outdated.status, 409);
+  assert.equal((await listScheduledRuns(task.id))[0].status, "waiting_approval");
   // Giving the request up in the conversation.
   const declined = await declineRoute.POST(jsonRequest(`/api/conversations/${chatId}/messages/${messageId}/decline`, {}), { params: Promise.resolve({ id: chatId, messageId }) });
   assert.equal(declined.status, 200, await declined.clone().text());
-  assert.equal((await listTasks())[0].lastStatus, "done");
+  assert.equal((await listTasks())[0].lastStatus, "approval_closed");
+  assert.equal((await listScheduledRuns(task.id))[0].status, "approval_closed");
+  const declinedMessage = await db.message.findUniqueOrThrow({ where: { id: pending.id } });
+  assert.equal(decodePersistedAssistantToolMessage(declinedMessage.content)?.completion?.delivery, "blocked");
   assert.ok((await db.appNotice.findFirstOrThrow({ where: { fingerprint: `task:${task.id}` } })).readAt, "its notice is no longer outstanding");
 
   // Moving on with another message settles it too, the next time the list is read.
@@ -576,7 +931,84 @@ test("a task stops saying it needs approval once the request is answered in its 
   assert.equal((await listTasks())[0].lastStatus, "waiting_approval");
   await db.message.create({ data: { chatId, role: "user", content: "Never mind, carry on.", status: "success" } });
   assert.equal((await tasksRoute.GET(req("/api/tasks"))).status, 200);
+  assert.equal((await listTasks())[0].lastStatus, "approval_closed");
+  assert.ok((await listScheduledRuns(task.id)).every(run => run.status === "approval_closed"));
+});
+
+test("a new run settles a superseded approval without closing a new request or its notice", async (t) => {
+  askFirst(t);
+  const task = await createTask(prompt());
+  const first = await startTaskNow(task.id);
+  const { chatId, status } = await first.finished;
+  assert.equal(status, "waiting_approval");
+  assert.ok(chatId);
+  const moveOn = () => db.message.create({ data: { chatId, role: "user", content: "Never mind.", status: "success" } });
+  const history = (id: string) => db.scheduledRun.findUniqueOrThrow({ where: { id } });
+  const notice = () => db.appNotice.findFirstOrThrow({ where: { fingerprint: `task:${task.id}` } });
+
+  // Another invocation sees the same unanswered request and must not close it.
+  const blocked = await startTaskNow(task.id);
+  assert.equal((await blocked.finished).status, "waiting_approval");
+  assert.equal((await history(first.task.runId)).status, "waiting_approval");
+
+  // The user moves on without visiting the tasks page. The next run asks again.
+  await moveOn();
+  await makeDue(task.id);
+  const next = await startDueTask(new Date());
+  assert.ok(next);
+  assert.equal((await next.finished).status, "waiting_approval");
+  assert.equal((await tasksRoute.GET(req("/api/tasks"))).status, 200);
+  assert.equal((await history(first.task.runId)).status, "approval_closed");
+  assert.equal((await history(blocked.task.runId)).status, "approval_closed");
+  assert.equal((await history(next.task.runId)).status, "waiting_approval");
+  assert.equal((await listTasks())[0].lastStatus, "waiting_approval");
+  assert.equal((await notice()).readAt, null);
+
+  // A successful rerun before the next list refresh must also leave accurate history.
+  await moveOn();
+  t.mock.restoreAll();
+  const last = await startTaskNow(task.id);
+  assert.equal((await last.finished).status, "succeeded");
+  assert.equal((await tasksRoute.GET(req("/api/tasks"))).status, 200);
+  assert.equal((await history(next.task.runId)).status, "approval_closed");
+  assert.equal((await history(last.task.runId)).status, "succeeded");
   assert.equal((await listTasks())[0].lastStatus, "done");
+  assert.equal((await notice()).title, "task-finished");
+  assert.equal((await notice()).readAt, null);
+});
+
+test("the tasks page reconciles an older approval after a later invocation was interrupted", async (t) => {
+  askFirst(t);
+  const task = await createTask(prompt());
+  const first = await startTaskNow(task.id);
+  const { chatId } = await first.finished;
+  assert.ok(chatId);
+  await makeDue(task.id);
+  const interrupted = await claimDueTask();
+  assert.ok(interrupted);
+  await releaseInterruptedTasks();
+  await db.message.create({ data: { chatId, role: "user", content: "Never mind.", status: "success" } });
+  assert.equal((await tasksRoute.GET(req("/api/tasks"))).status, 200);
+  const history = await listScheduledRuns(task.id);
+  assert.equal(history.find(run => run.id === first.task.runId)?.status, "approval_closed");
+  assert.equal(history.find(run => run.id === interrupted.runId)?.status, "interrupted");
+  assert.equal((await listTasks())[0].lastStatus, "interrupted");
+  const notice = await db.appNotice.findFirstOrThrow({ where: { fingerprint: `task:${task.id}` } });
+  assert.equal(notice.title, "task-unverified");
+  assert.equal(notice.readAt, null, "settling an earlier approval does not dismiss the interruption");
+});
+
+test("a poll closes a superseded approval without opening the tasks page or starting another run", async (t) => {
+  askFirst(t);
+  const task = await createTask(prompt({ enabled: false }));
+  const first = await startTaskNow(task.id);
+  const { chatId } = await first.finished;
+  assert.ok(chatId);
+  await db.message.create({ data: { chatId, role: "user", content: "Never mind.", status: "success" } });
+  await startScheduler().tick();
+  assert.equal((await listTasks())[0].lastStatus, "approval_closed");
+  assert.deepEqual((await listScheduledRuns(task.id)).map(run => run.status), ["approval_closed"]);
+  assert.equal((await claimNoticesToAnnounce()).length, 0);
 });
 
 test("a message sent from a page that missed a task's run is answered with that run in view", async (t) => {
@@ -787,7 +1219,6 @@ test("a task's model must be one added for chat, and a built-in action takes no 
 test("a task's conversation works in the task's folder and takes no assistant template", async () => {
   const { conversationWorkspace } = await import("@/lib/local-files/workspace");
   const { updateConversation } = await import("@/lib/conversations/mutations");
-  const conversationRoute = await import("@/app/api/conversations/[id]/route");
   const grant = await db.directoryGrant.create({ data: { label: "Notes", path: "fixture/notes", realPath: "fixture/task-folder" } });
   try {
     const task = await createTask(prompt({ workspaceGrantId: grant.id }));
@@ -858,6 +1289,18 @@ test("a task's memory switch is what its conversation uses, and turning it on re
   await updateTask(task.id, { usesMemory: true });
   assert.equal((await request()).conversationPolicy?.ephemeral, false);
   assert.ok((await db.chat.findUniqueOrThrow({ where: { id: chatId } })).memoryResumedAt!.getTime() >= before - 1000);
+});
+
+test("deleting a task keeps its latest memory choice even if the conversation started with the opposite setting", async () => {
+  for (const usesMemory of [true, false]) {
+    const task = await createTask(prompt({ usesMemory }));
+    const chatId = (await (await startTaskNow(task.id)).finished).chatId!;
+    await updateTask(task.id, { usesMemory: !usesMemory });
+    await deleteTask(task.id);
+    const chat = await db.chat.findUniqueOrThrow({ where: { id: chatId } });
+    assert.equal(chat.ephemeral, usesMemory);
+    if (!usesMemory) assert.ok(chat.memoryResumedAt);
+  }
 });
 
 test("a task's effort decides how hard its turns reason, and without one the app's setting stands", async () => {

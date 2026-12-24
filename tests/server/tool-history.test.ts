@@ -3,6 +3,8 @@ import { test } from "node:test";
 import { convertToModelMessages, type UIMessage } from "ai";
 import { historicalToolText, historyTextExcerpt, TOOL_HISTORY_CHARACTERS } from "@/lib/chat/tool-history";
 import { buildChatContext, historicalText } from "@/lib/chat/context";
+import { modelHistoryRecords } from "@/lib/chat/step-context";
+import { EMPTY_SUMMARY_STATE, foldIntoState, readSummaryState, recordedFacts, toolCallsIn } from "@/lib/chat/compaction-state";
 
 function terminal(overrides: Record<string, unknown> = {}): UIMessage["parts"][number] {
   return { type: "tool-runTerminalCommand", toolCallId: "compiler-call", state: "output-available",
@@ -51,6 +53,62 @@ test("empty, stopped and failed historical calls never invent successful executi
   assert.match(failed, /"state":"output-error"/);
   const empty = historicalToolText(terminal({ output: undefined, input: undefined, state: "input-available" }));
   assert.doesNotMatch(empty, /exitCode|completed|failed/);
+});
+
+test("folded command receipts distinguish skipped and held actions from executed commands", () => {
+  const detail = "private-detail".repeat(1000);
+  for (const [output, expected] of [
+    [{ skipped: "dependency-unmet", message: detail }, { skipped: "dependency-unmet" }],
+    [{ skipped: "approval-rule-changed", message: detail }, { skipped: "approval-rule-changed" }],
+    [{ skipped: "user-instruction-changed", message: detail }, { skipped: "user-instruction-changed" }],
+    [{ skipped: "budget" }, { skipped: "budget" }],
+    [{ skipped: detail }, { skipped: true }],
+    [{ notRun: true, reason: detail }, { notRun: true, reason: "approval-required" }],
+  ] as const) {
+    const [folded] = modelHistoryRecords([
+      { role: "assistant", content: [{ type: "tool-call", toolName: "runTerminalCommand", toolCallId: "compiler-call", input: { command: "build" } }] },
+      { role: "tool", content: [{ type: "tool-result", toolName: "runTerminalCommand", toolCallId: "compiler-call", output: { type: "json", value: output } }] },
+    ], 1600);
+    for (const text of [folded, historicalToolText(terminal({ output }), 500)]) {
+      const receipt = JSON.parse(text.split("\n")[1]);
+      for (const [key, value] of Object.entries(expected)) assert.equal(receipt[key], value);
+      assert.doesNotMatch(text, /private-detail|exitCode|"status":"completed"/);
+    }
+  }
+  const log = historicalToolText({ type: "dynamic-tool", toolName: "readTerminalLog", state: "output-available",
+    toolCallId: "log", input: {}, output: { skipped: "runStopped" } });
+  assert.match(log, /"skipped":"runStopped"/);
+});
+
+test("fixed records retain skipped actions without trusting a free-form reason or restoring unexecuted inputs", () => {
+  const skipped = { skipped: "dependency-unmet", message: "private-detail" };
+  const command = toolCallsIn([
+    { role: "assistant", content: [{ type: "tool-call", toolCallId: "verify", toolName: "runTerminalCommand", input: { command: "private-command" } }] },
+    { role: "tool", content: [{ type: "tool-result", toolCallId: "verify", toolName: "runTerminalCommand", output: { type: "json", value: skipped } }] },
+  ]);
+  const original = { grantId: "g", path: "notes.txt", hash: "original" };
+  const state = foldIntoState({ ...EMPTY_SUMMARY_STATE, files: [original] }, { toolCalls: [
+    ...command,
+    { toolName: "editProjectFile", input: { grantId: "g", path: "notes.txt" }, output: { notRun: true, reason: "private-reason" } },
+    { toolName: "readProjectFile", input: { grantId: "g", path: "private-path" }, output: skipped },
+    { toolName: "readPluginSkill", input: { packageId: "private-skill" }, output: skipped },
+    { toolName: "editProjectFiles", input: {}, output: { skipped: "approval-rule-changed" } },
+    { toolName: "organizeProjectFile", toolCallId: "id\nprivate-id", input: { operation: "move", path: "private-path" },
+      output: { skipped: "private-code", status: "completed" } },
+    { toolName: "private-tool", output: skipped },
+    { toolName: "updatePlan", input: { items: [{ content: "Check", status: "pending" }] } },
+    { toolName: "updatePlan", input: { items: [{ content: "Check", status: "completed" }] }, output: skipped },
+  ] });
+  const facts = recordedFacts(readSummaryState(JSON.stringify(state)));
+  assert.match(facts, /runTerminalCommand.*not run.*dependency-unmet.*toolCallId=verify/);
+  assert.match(facts, /editProjectFile.*not run.*approval-required/);
+  assert.match(facts, /editProjectFiles.*not run.*approval-rule-changed/);
+  assert.match(facts, /organizeProjectFile.*not run/);
+  assert.doesNotMatch(facts, /no result recorded|outcome unknown|completed/);
+  assert.doesNotMatch(JSON.stringify(state), /private-/);
+  assert.deepEqual(state.files, [original]);
+  assert.deepEqual(state.skills, []);
+  assert.deepEqual(state.plan, [{ content: "Check", status: "pending" }]);
 });
 
 test("generic and dynamic tool records prioritize output and errors over large input", () => {

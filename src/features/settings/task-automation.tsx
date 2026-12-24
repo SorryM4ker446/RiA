@@ -8,8 +8,8 @@ import { Field, FieldDescription, FieldError, FieldLabel } from "@/components/ui
 import { Input } from "@/components/ui/input";
 import { Reveal } from "@/components/ui/reveal";
 import { useToast } from "@/components/ui/toast";
-import { jsonRequest, settingsRequest } from "@/features/settings/api-client";
-import { SettingsLink } from "@/features/settings/settings-context";
+import { savePreferences, settingsRequest } from "@/features/settings/api-client";
+import { SettingsLink, useSettingsDirty } from "@/features/settings/settings-context";
 import { Gauge, BellRing } from "lucide-react";
 import { SettingsHelp, SettingsSection } from "@/features/settings/settings-section";
 import { localizeMessage, t, tf } from "@/lib/locale";
@@ -70,16 +70,14 @@ export function BackgroundTaskRules() {
 
   const problems = draft ? invalidFields(draft) : new Set<BackgroundField>();
   const dirty = Boolean(draft && saved && BACKGROUND_FIELDS.some(field => draft[field] !== saved[field]));
+  useSettingsDirty(dirty, busy);
 
   async function save() {
-    if (!draft || problems.size) return;
+    if (!draft || !saved || busy || problems.size) return;
     setBusy(true);
     setError(null);
     try {
-      // Read the latest first and change only these three, so a model choice or
-      // another limit saved meanwhile on the Models section is kept.
-      const { data: latest } = await settingsRequest<{ data: ModelPreferences }>("/api/models");
-      const { data } = await settingsRequest<{ data: ModelPreferences }>("/api/models", jsonRequest("PUT", { ...latest, callLimits: { ...latest.callLimits, ...draft } }));
+      const { data } = await savePreferences({ callLimits: saved }, { callLimits: draft });
       setSaved(pick(data.callLimits));
       setDraft(pick(data.callLimits));
       toast(t("tasks.rules.saved"));
@@ -135,7 +133,7 @@ export function BackgroundTaskRules() {
   );
 }
 
-const EVENTS = ["task-finished", "task-failed", "task-needs-approval", "task-skipped", "task-missed"] as const;
+const EVENTS = ["task-finished", "task-unverified", "task-failed", "task-needs-approval", "task-skipped", "task-missed"] as const;
 
 /** Which task outcomes also appear as a system notification. The notice is kept in the app either way. */
 export function TaskNotificationSettings() {

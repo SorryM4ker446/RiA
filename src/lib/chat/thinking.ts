@@ -1,5 +1,6 @@
 import { z } from "zod";
 import type { UIMessage } from "ai";
+import { completedToolName } from "./tool-outcome";
 
 /**
  * What a turn's reasoning is. `full` is the provider's reasoning text, `summary`
@@ -13,6 +14,8 @@ export type ThinkingKind = (typeof thinkingKinds)[number];
 const markSchema = z.object({ at: z.number().int().nonnegative(), tools: z.array(z.string().max(100)).max(64) });
 export const thinkingRecordSchema = z.object({
   kind: z.enum(thinkingKinds),
+  // Absent on an undivided turn. Null means only earlier sections reasoned.
+  tailKind: z.enum(thinkingKinds).nullable().optional(),
   durationMs: z.number().int().nonnegative().optional(),
   marks: z.array(markSchema).max(256).optional(),
 });
@@ -37,12 +40,8 @@ export function thinkingMarks(parts: UIMessage["parts"]): NonNullable<ThinkingRe
   let text = "";
   for (const part of parts) {
     if (part.type === "reasoning" && typeof part.text === "string") { text += part.text; continue; }
-    const tool = part.type === "dynamic-tool" ? (part as { toolName?: string }).toolName : part.type.startsWith("tool-") ? part.type.slice(5) : null;
-    // Preparation and approval are shown by the activity line or the dock.
-    // Neither establishes that a tool actually ran.
-    if (!tool || !("state" in part) || part.state !== "output-available" || part.preliminary) continue;
-    const skipped = (part.output as { skipped?: unknown } | null)?.skipped;
-    if (typeof skipped === "string" || skipped === true) continue;
+    const tool = completedToolName(part);
+    if (!tool) continue;
     const at = text.trimStart().length;
     const last = marks.at(-1);
     if (last?.at === at) { if (!last.tools.includes(tool)) last.tools.push(tool); }
@@ -76,28 +75,38 @@ export function readThinking(message: UIMessage) {
  * request goes out and ends with its last reasoning text; with no readable text
  * it ends where the output begins. A step that did not reason adds nothing.
  */
-export function createThinkingClock(now: () => number = Date.now, earlier?: Pick<ThinkingRecord, "kind" | "durationMs">) {
+export function createThinkingClock(now: () => number = Date.now, earlier?: Pick<ThinkingRecord, "kind" | "durationMs" | "tailKind">) {
   let total = earlier?.durationMs ?? 0, kind: ThinkingKind | null = earlier?.kind ?? null;
+  let tailKind = earlier?.tailKind;
   let started: number | null = null, lastReasoning: number | null = null, firstOutput: number | null = null;
   return {
     stepStarted() { started = now(); lastReasoning = null; firstOutput = null; },
     reasoning() { lastReasoning = now(); },
     output() { firstOutput ??= now(); },
+    /** The UI may already be waiting on a long tool. Sample at the
+     * last visible delta, the same endpoint used by stepFinished. */
+    elapsedMs() {
+      return Math.round(total + (started !== null && lastReasoning !== null ? Math.max(0, lastReasoning - started) : 0));
+    },
     stepFinished(step: { reasoning: readonly ReasoningLike[]; hiddenReasoning: boolean }) {
       if (started === null) return;
       const shown = reasoningKindOf(step.reasoning.map(part => ({ ...part, type: "reasoning" })));
       if (shown) {
         total += Math.max(0, (lastReasoning ?? now()) - started);
         kind = kind === "full" || shown === "full" ? "full" : "summary";
+        if (tailKind !== undefined) tailKind = tailKind === "full" || shown === "full" ? "full" : "summary";
       } else if (step.hiddenReasoning) {
         total += Math.max(0, (firstOutput ?? now()) - started);
         kind ??= "hidden";
+        if (tailKind === null) tailKind = "hidden";
       }
       started = null;
     },
+    /** An admitted update separates disclosures without resetting the turn's clock. */
+    startSection() { tailKind = null; },
     /** Null when nothing was reasoned, so a plain answer records nothing about it. */
-    report(): Pick<ThinkingRecord, "kind" | "durationMs"> | null {
-      return kind ? { kind, durationMs: Math.round(total) } : null;
+    report() {
+      return kind ? { kind, durationMs: Math.round(total), ...(tailKind !== undefined ? { tailKind } : {}) } : null;
     },
   };
 }

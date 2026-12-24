@@ -31,7 +31,8 @@ function addUsage(first: LanguageModelV3Usage, next: LanguageModelV3Usage): Lang
  * is never continued: its input would be cut mid-argument and cannot be resumed,
  * so it keeps its `length` finish and is reported as incomplete.
  */
-export function continueTruncated(stream: ReadableStream<Part>, params: LanguageModelV3CallOptions, next: Continue): ReadableStream<Part> {
+export function continueTruncated(stream: ReadableStream<Part>, params: LanguageModelV3CallOptions, next: Continue,
+  yieldTextLimit?: () => boolean): ReadableStream<Part> {
   let reader = stream.getReader();
   let text = "", textId: string | null = null, heldEnd: Extract<Part, { type: "text-end" }> | null = null;
   let sawTool = false, splicing = false, first: Extract<Part, { type: "finish" }> | null = null;
@@ -41,7 +42,7 @@ export function continueTruncated(stream: ReadableStream<Part>, params: Language
   const suffix = `-continued-${continuationDepth(params.prompt) + 1}`;
   const flush = (controller: ReadableStreamDefaultController<Part>) => { if (heldEnd) { controller.enqueue(heldEnd); heldEnd = null; } };
   const continuable = (part: Extract<Part, { type: "finish" }>) => part.finishReason.unified === "length" && !sawTool && text.length > 0
-    && continuationDepth(params.prompt) < MAX_CONTINUATIONS && !params.abortSignal?.aborted;
+    && !params.abortSignal?.aborted && !yieldTextLimit?.() && continuationDepth(params.prompt) < MAX_CONTINUATIONS;
   return new ReadableStream<Part>({
     async pull(controller) {
       for (;;) {

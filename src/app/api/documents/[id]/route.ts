@@ -4,7 +4,6 @@ import { db } from "@/db";
 import { requireLocalWorkspace } from "@/lib/local/workspace";
 import { deleteDocument, editDocument, getDocument, reindexDocument } from "@/lib/documents/store";
 import { scheduleDocumentIndexing } from "@/lib/documents/auto-index";
-import { clearDocumentOcr } from "@/lib/documents/ocr/runner";
 import { DOCUMENT_LIMITS, documentEditSchema, documentIdSchema } from "@/lib/documents/types";
 import { ApiError, createApiErrorResponse } from "@/lib/server/api-error";
 import { enforceRateLimit } from "@/lib/server/rate-limit";
@@ -47,7 +46,6 @@ async function DELETEHandler(req: NextRequest, context: Context) {
     const owner = await db.knowledgeFolderFile.findFirst({ where: { documentId: id }, select: { folder: { select: { label: true } } } });
     if (owner) throw new ApiError({ code: "CONFLICT", message: tf("server.knowledgeFolders.documentOwned", { folder: owner.folder.label }) });
     await deleteDocument(id);
-    await clearDocumentOcr(id);
     return Response.json({ data: { id } }, { headers: { "Cache-Control": "no-store" } });
   } catch (error) { return createApiErrorResponse(error, t("api.documents.deleteFailed")); }
 }

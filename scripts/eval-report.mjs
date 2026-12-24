@@ -1,36 +1,131 @@
-// Turns the JSON lines written by tests/e2e/real-eval.spec.ts into a table:
-// per scenario, how many runs passed, how often each check held, and what the
-// scenario cost. Compare two files by running it on each.
-//
-//   node scripts/eval-report.mjs [.desktop-data/eval/latest.jsonl]
+// node scripts/eval-report.mjs [.desktop-data/eval/latest.jsonl]
 import { readFileSync } from "node:fs";
 
 const file = process.argv[2] ?? ".desktop-data/eval/latest.jsonl";
-const rows = readFileSync(file, "utf8").split("\n").filter(Boolean).map(line => JSON.parse(line));
-if (!rows.length) { console.error(`No results in ${file}`); process.exit(1); }
-
-const scenarios = new Map();
-for (const row of rows) {
-  const entry = scenarios.get(row.scenario) ?? { runs: 0, passed: 0, costUsd: 0, requests: 0, checks: new Map() };
-  entry.runs++; if (row.pass) entry.passed++;
-  entry.costUsd += row.costUsd; entry.requests += row.requests;
-  for (const [name, value] of Object.entries(row.checks)) {
-    const check = entry.checks.get(name) ?? { true: 0, values: [] };
-    if (value === true) check.true++;
-    if (typeof value === "number") check.values.push(value);
-    entry.checks.set(name, check);
+const lines = readFileSync(file, "utf8").trimEnd().split("\n");
+const attempts = new Map();
+const ended = new Map();
+const suites = new Map();
+for (const [index, line] of lines.entries()) {
+  if (!line.trim()) continue;
+  let row;
+  try {
+    row = JSON.parse(line);
+  } catch {
+    if (index !== lines.length - 1) throw new Error(`Invalid JSON on line ${index + 1}`);
+    console.warn("Incomplete final JSON line. Open attempts remain in the denominator.");
+    break;
   }
-  scenarios.set(row.scenario, entry);
+  if (row.event === "suite") { suites.set(row.suiteId, row); continue; }
+  if (row.event === "test-end") { ended.set(row.group, row.status); continue; }
+  if (!row.event && row.scenario && typeof row.pass === "boolean") {
+    // Old files cannot identify crashes, so report their observed rows separately.
+    attempts.set(`legacy-${index}`, { ...row, started: true, status: row.pass ? "passed" : "failed" });
+    continue;
+  }
+  if (!row.attemptId || !row.scenario || !row.group || !["planned", "started", "finished"].includes(row.event)
+    || row.event === "finished" && !["passed", "failed", "timedOut", "interrupted"].includes(row.status)) {
+    throw new Error(`Unexpected evaluation record on line ${index + 1}`);
+  }
+  const previous = attempts.get(row.attemptId);
+  if (previous && (previous.scenario !== row.scenario || previous.group !== row.group || previous.status ||
+    row.event === "planned" || (previous.started && row.event === "started"))) {
+    throw new Error(`Conflicting attempt records on line ${index + 1}`);
+  }
+  attempts.set(row.attemptId, { ...previous, ...row, started: row.event !== "planned",
+    planned: previous?.planned || row.event === "planned" });
+}
+if (!attempts.size) { console.error(`No results in ${file}`); process.exit(1); }
+
+function metric(values, mean = false) {
+  const known = values.filter(Number.isFinite);
+  if (!known.length) return "-";
+  const total = known.reduce((sum, value) => sum + value, 0);
+  const result = mean ? (total / known.length).toFixed(1) : String(total);
+  return known.length === values.length ? result : `${result} (${known.length}/${values.length} known)`;
 }
 
-const describe = (entry, name, check) => typeof [...entry.checks.get(name).values][0] === "number"
-  ? `${name} avg ${(check.values.reduce((a, b) => a + b, 0) / check.values.length).toFixed(1)} / max ${Math.max(...check.values)}`
-  : `${name} ${check.true}/${entry.runs}`;
-console.log(`| Scenario | Passed | Checks | Calls | Cost (USD) |\n| --- | --- | --- | --- | --- |`);
-let total = 0;
-for (const [name, entry] of scenarios) {
-  total += entry.costUsd;
-  const checks = [...entry.checks].map(([check, value]) => describe(entry, check, value)).join("; ");
-  console.log(`| ${name} | ${entry.passed}/${entry.runs} | ${checks} | ${entry.requests} | ${entry.costUsd.toFixed(4)} |`);
+function contextMetrics(started) {
+  // Old traces summed null token counts as zero. Prefer individual requests
+  // whenever available and never add reply snapshots to provider totals.
+  const tokens = field => metric(started.flatMap(row => {
+    const requests = row.trace?.requests;
+    if (!requests) return [row[field]];
+    return requests.length ? requests.map(request => request[field]) : [row.missingUsageLink ? null : 0];
+  }));
+  const summaries = metric(started.map(row => {
+    const requests = row.trace?.requests;
+    if (!requests || (!requests.length && row.missingUsageLink) || requests.some(request => !request.source)) return null;
+    return requests.filter(request => request.source === "summary").length;
+  }));
+  const replies = started.flatMap(row => row.trace?.replies?.length ? row.trace.replies : [null]);
+  // The same call can also appear in the answer or in an approval. Only
+  // execution steps count, including calls made by a delegated agent.
+  const steps = started.map(row => {
+    const runs = row.trace?.runs;
+    if (!runs?.length || runs.some(run => !Array.isArray(run.steps))) return null;
+    return runs.flatMap(run => run.steps).filter(step => step.kind === "tool");
+  });
+  const calls = name => metric(steps.map(items => items?.filter(step => step.toolName === name).length));
+  return [
+    tokens("inputTokens"), tokens("outputTokens"), summaries, metric(replies.map(reply => reply?.compactions)),
+    metric(replies.map(reply => reply?.toolDefinitionTokens), true),
+    calls("findExtensionTools"), calls("readConversationHistory"), calls("readTerminalLog"), calls("checkSubagents"),
+    metric(steps.map(items => items?.filter(step => step.state === "failed").length)),
+  ];
 }
-console.log(`\nTotal ${rows.length} runs, $${total.toFixed(4)}.`);
+
+const sessions = Map.groupBy([...attempts.values()], row => row.group?.split("/")[0] ?? "legacy");
+for (const [id, rows] of sessions) {
+  const meta = suites.get(id);
+  console.log(`\n## ${id}${meta ? ` · ${meta.provider}/${meta.model} · ${meta.revision ?? "unknown revision"}${meta.dirty ? " (dirty)" : ""}` : ""}`);
+  if (id === "legacy") console.log("Historical results only. Planned and missing attempts are unknown.");
+  else if (!meta || rows.some(row => !row.planned)) console.warn("Plan missing or incomplete. Unstarted attempts may be absent.");
+  for (const row of rows) {
+    const status = ended.get(row.group);
+    if (!row.started) {
+      row.status = "unstarted";
+      row.failureType = status === "skipped" ? "skipped" : status === "failed" ? "setup-or-prior-failure" : "not-run";
+    } else if (!row.status) {
+      row.status = ["interrupted", "timedOut"].includes(status) ? status : "unsettled";
+    }
+  }
+  console.log("| Scenario | Planned | Started | Passed/started | Failed | Timeout | Interrupted | Unsettled | Unstarted | Checks | Calls | Known USD | USD/success | Latency ms |");
+  console.log("| --- | --- | --- | --- | --- | --- | --- | --- | --- | --- | --- | --- | --- | --- |");
+  const scenarios = Map.groupBy(rows, row => row.scenario);
+  scenarios.set("Total", rows);
+  for (const [name, entries] of scenarios) {
+    const started = entries.filter(row => row.started);
+    const count = status => entries.filter(row => row.status === status).length;
+    const checks = new Map();
+    if (name !== "Total") for (const entry of started) {
+      for (const [key, value] of Object.entries(entry.checks ?? {})) {
+        if (typeof value !== "boolean" && typeof value !== "number") continue;
+        if (!checks.has(key)) checks.set(key, []);
+        checks.get(key).push(value);
+      }
+    }
+    const detail = [...checks].map(([key, values]) => typeof values[0] === "boolean"
+      ? `${key} ${values.filter(Boolean).length}/${values.length}`
+      : `${key} avg ${(values.reduce((a, b) => a + b, 0) / values.length).toFixed(1)} / max ${Math.max(...values)}`);
+    const elapsed = started.map(row => row.elapsedMs).filter(Number.isFinite).sort((a, b) => a - b);
+    const quantile = fraction => elapsed[Math.ceil(fraction * elapsed.length) - 1];
+    const latency = elapsed.length >= 20 ? `P50 ${quantile(0.5)}, P95 ${quantile(0.95)}` : elapsed.join(", ");
+    const passed = count("passed");
+    const known = started.reduce((sum, row) => sum + (row.costUsd ?? 0), 0);
+    const unknown = started.filter(row => !Number.isFinite(row.costUsd) || row.unknownCostRequests > 0 || row.unattributedRequests > 0 || row.missingUsageLink).length;
+    const calls = started.reduce((sum, row) => sum + (row.requests ?? 0), 0);
+    console.log("| " + [name, !meta ? "?" : entries.filter(row => row.planned).length, started.length, `${passed}/${started.length}`,
+      count("failed"), count("timedOut"), count("interrupted"), count("unsettled"), count("unstarted"),
+      detail.join("; "), calls, known.toFixed(6) + (unknown ? ` (${unknown} incomplete)` : ""),
+      passed && !unknown ? (known / passed).toFixed(6) : "-", latency].join(" | ") + " |");
+  }
+  const failures = Map.groupBy(rows.filter(row => row.failureType), row => row.failureType);
+  if (failures.size) console.log("\nReasons " + [...failures].map(([key, group]) => `${key} ${group.length}`).join(", "));
+  console.log("\nUsage includes linked requests only. Folds count in-turn compactions. Tool definitions are estimated tokens averaged over the last step of each saved reply. A dash indicates missing data.");
+  console.log("\n| Scenario | Input tokens | Output tokens | Summary calls | Folds | Mean tool definitions | Discovery calls | History reads | Log reads | Agent checks | Failed tools |");
+  console.log("| --- | --- | --- | --- | --- | --- | --- | --- | --- | --- | --- |");
+  for (const [name, entries] of scenarios) {
+    console.log("| " + [name, ...contextMetrics(entries.filter(row => row.started))].join(" | ") + " |");
+  }
+}

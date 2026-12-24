@@ -3,6 +3,7 @@ import { RunningOrbit } from "@/components/ui/running-orbit";
 import { useLocale } from "@/lib/locale/client";
 
 import { t, localizeMessage } from "@/lib/locale";
+import { workspaceFetch } from "@/lib/workspace-client";
 
 import { useCallback, useEffect, useRef, useState } from "react";
 import {
@@ -71,9 +72,10 @@ export function RunRecords({ activeChatId, refreshKey, messages, open, onOpenCha
    * poll below: a panel whose button and spinner disagree about the same run is
    * worse than either being briefly wrong.
    */
-  const hasActiveRun = runs.some(
+  const activeRun = runs.find(
     (run) => run.status === "running" || run.status === "waiting_approval",
   );
+  const hasActiveRun = Boolean(activeRun);
   // A turn waiting for an approval or an answer: the one in-progress state the user has to act on.
   const waitingRun = runs.some(run => run.status === "waiting_approval");
 
@@ -135,19 +137,21 @@ export function RunRecords({ activeChatId, refreshKey, messages, open, onOpenCha
   }, [hasActiveRun, load]);
 
   async function stop() {
-    if (!activeChatId) return;
+    if (!activeChatId || !activeRun || isStopping) return;
     setIsStopping(true);
     setError(null);
     try {
-      const response = await fetch(`/api/conversations/${activeChatId}/runs`, {
+      const response = await workspaceFetch(`/api/conversations/${activeChatId}/runs`, {
         method: "POST",
         headers: { "Content-Type": "application/json" },
-        body: JSON.stringify({ action: "stop" }),
+        body: JSON.stringify({ action: "stop", runId: activeRun.id }),
       });
       const payload = await response.json();
       if (!response.ok)
         throw new Error(getApiErrorMessage(payload, t("runs.error.stop")));
-      setExpanded(null);
+      if (payload.data?.id !== activeRun.id || payload.data.status !== "cancelled")
+        throw new Error(t("runs.error.stop"));
+      if (selectedRunId === activeRun.id) setExpanded(current => current === expanded ? null : current);
       await load();
     } catch (stopError) {
       setError(
@@ -235,7 +239,12 @@ export function RunRecords({ activeChatId, refreshKey, messages, open, onOpenCha
               const { run, goal } = entry;
               const isExpanded = expanded === entry.key;
               const message = isExpanded ? detailMessage : entry.message;
-              const status = message?.parts.some(part => isToolPart(part) && part.state === "approval-requested") ? "waiting_approval" : run?.status;
+              const completion = (message?.metadata as { completion?: import("@/lib/chat/finish-reason").Completion } | undefined)?.completion;
+              const unverified = completion?.delivery === "blocked" || completion?.delivery === "unverified"
+                || run?.stopReason === "operation-denied" || run?.stopReason === "awaiting-verification" || run?.stopReason === "awaiting-subagents";
+              const waiting = message ? message.parts.some(part => isToolPart(part) && part.state === "approval-requested")
+                : run?.stopReason === "awaiting-approval";
+              const status = waiting ? "waiting_approval" : run?.status;
               return (
               <li className="run-record-entry min-w-0 text-xs" key={entry.key}>
                 <button
@@ -246,16 +255,16 @@ export function RunRecords({ activeChatId, refreshKey, messages, open, onOpenCha
                   type="button"
                 >
                   <ChevronRight aria-hidden="true" className={cn("size-3.5 shrink-0 text-muted-foreground transition-transform duration-[--dur-base]", isExpanded && "rotate-90")} />
-                  {status ? <StatusIcon status={status} /> : <History aria-hidden="true" className="size-3.5 shrink-0 text-muted-foreground" />}
+                  {unverified ? <AlertCircle aria-hidden="true" className="size-3.5 shrink-0 text-warning" /> : status ? <StatusIcon status={status} /> : <History aria-hidden="true" className="size-3.5 shrink-0 text-muted-foreground" />}
                   <span className="min-w-0 flex-1 truncate leading-5">{goal.replace(/\s+/g, " ")}</span>
-                  <span className="shrink-0 text-[11px] text-muted-foreground">{status ? t(`chat.run.status.${status}`) : t("ui.chat.run-records.details")}</span>
+                  <span className="shrink-0 text-[11px] text-muted-foreground">{unverified ? t("tasks.state.unverified") : status ? t(`chat.run.status.${status}`) : t("ui.chat.run-records.details")}</span>
                 </button>
                 <div className="run-detail" data-state={isExpanded ? "open" : "closed"} inert={!isExpanded} aria-hidden={!isExpanded}>
                   <div className="min-h-0 overflow-hidden">
                     <div className="flex min-w-0 flex-col gap-3 px-3 pb-3 pt-2">
                       {goal.length > 80 || goal.includes("\n") ? <p className="whitespace-pre-wrap break-words leading-5 text-muted-foreground" data-testid="run-full-goal">{goal}</p> : null}
                       {run?.stopReason === "interrupted-by-restart" ? <p className="text-warning">{t("chat.run.serviceRestarted")}</p>
-                        : run?.stopReason ? <p className="text-warning">{`${t("chat.run.stopReason")}: ${run.stopReason}`}</p> : null}
+                        : run?.stopReason && !unverified && run.stopReason !== "awaiting-approval" ? <p className="text-warning">{`${t("chat.run.stopReason")}: ${run.stopReason}`}</p> : null}
                       {(run?.status === "failed" || run?.status === "paused") && !entry.resumeRunId
                         ? <p className="text-muted-foreground">{executionGuidance(run.stopReason)}</p> : null}
                       {isExpanded && entry.resumeRunId ? (

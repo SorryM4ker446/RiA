@@ -48,20 +48,33 @@ export function answerPieces(message: Pick<UIMessage, "parts" | "metadata">): An
     if (part) pieces.push({ kind: "picture", callId, picture: pictureOf(part), state: part.state ?? "" });
   };
   const steps = (message.metadata as { steps?: { text?: string; calls: string[] }[] } | undefined)?.steps;
-  if (parts.some(part => part.type === "step-start")) {
-    for (const part of parts) {
+  const firstLiveStep = parts.findIndex(part => part.type === "step-start");
+  // A reloaded approval appends live steps after the flattened saved
+  // message. Restore the saved prefix before walking those new steps.
+  const saved = firstLiveStep < 0 ? parts : parts.slice(0, firstLiveStep);
+  const savedCalls = new Set(saved.map(part => part.toolCallId).filter(id => id && calls.has(id)));
+  const restorePrefix = Array.isArray(steps) && steps.some(step => step.calls.some(id => savedCalls.has(id)));
+  if (restorePrefix) {
+    for (const step of steps) { addText(step.text); for (const id of step.calls) addCall(id); }
+  } else if (firstLiveStep < 0) return null;
+  if (firstLiveStep >= 0) {
+    for (const part of restorePrefix ? parts.slice(firstLiveStep) : parts) {
       if (part.type === "text") addText((part as { text?: string }).text);
       else if (part.toolCallId && calls.has(part.toolCallId)) addCall(part.toolCallId);
     }
-  } else if (Array.isArray(steps) && steps.some(step => step.calls.some(id => calls.has(id)))) {
-    // A step writes before it calls; what follows a call is the next step's.
-    for (const step of steps) { addText(step.text); for (const id of step.calls) addCall(id); }
-  } else return null;
+  }
   // Every picture call has its place, whatever the record said.
   for (const id of calls.keys()) if (!pieces.some(piece => piece.kind === "picture" && piece.callId === id)) addCall(id);
-  // Whitespace at the edges of the answer is not text of its own.
-  const first = pieces[0], last = pieces.at(-1);
-  if (first?.kind === "text") first.text = first.text.trimStart();
-  if (last?.kind === "text") last.text = last.text.trimEnd();
-  return pieces.filter(piece => piece.kind !== "text" || piece.text.trim());
+  // Offsets count the concatenated reply after trimming its outer
+  // whitespace. A leading picture does not make later indentation count.
+  const text = pieces.filter(piece => piece.kind === "text");
+  for (const piece of text) {
+    piece.text = piece.text.trimStart();
+    if (piece.text) break;
+  }
+  for (const piece of text.reverse()) {
+    piece.text = piece.text.trimEnd();
+    if (piece.text) break;
+  }
+  return pieces.filter(piece => piece.kind !== "text" || piece.text.length);
 }

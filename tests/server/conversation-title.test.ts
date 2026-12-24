@@ -76,12 +76,15 @@ test("a name the user gives while a title is being written is kept", async t => 
   const id = await conversation([["user", "整理第三季度销售数据"]]);
   const naming = nameConversation(id, CHAT_MODEL_REF);
   await entered;
+  const { exclusiveDataOperation } = await import("@/lib/server/data-operations");
+  await assert.rejects(exclusiveDataOperation(async () => {}), /会话命名/);
   const renamed = await conversationRoute.PATCH(new NextRequest(`http://localhost/api/conversations/${id}`, {
     method: "PATCH", headers: { host: "localhost", cookie: localAccessCookie(), "content-type": "application/json" }, body: JSON.stringify({ title: "我的季度报告" }),
   }), { params: Promise.resolve({ id }) });
   assert.equal(renamed.status, 200);
   release("{\"title\": \"模型的标题\"}");
   assert.equal(await naming, null);
+  await exclusiveDataOperation(async () => {});
   assert.deepEqual(await titleOf(id), { title: "我的季度报告", titleSource: "manual" });
 });
 

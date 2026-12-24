@@ -7,7 +7,10 @@ export async function register() {
     await pruneTerminalLogs().catch(() => console.error("terminal.log.prune.failed"));
     // Undo checkpoints past their retention or the store's size go; so does content nothing needs.
     const { pruneCheckpoints } = await import("@/lib/checkpoints/prune");
-    void pruneCheckpoints().catch(() => console.error("checkpoints.prune.failed"));
+    const pruning = pruneCheckpoints().catch(() => console.error("checkpoints.prune.failed"));
+    // Isolated services can receive an exclusive backup as their first request.
+    // Finish startup maintenance before advertising readiness to the test harness.
+    if (process.env.APP_RUNTIME === "test") await pruning;
     const { startBackupMaintenance } = await import("@/lib/backups/maintenance");
     startBackupMaintenance();
     // Started here rather than from a route: a schedule the user switched on has

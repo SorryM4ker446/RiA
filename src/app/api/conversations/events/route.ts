@@ -1,7 +1,9 @@
+import { availableWorkspaceVersion } from "@/lib/server/data-operations";
+import { onWorkspaceRestored } from "@/lib/server/workspace-version";
 import { NextRequest } from "next/server";
 import { requireLocalWorkspace } from "@/lib/local/workspace";
 import { liveTurnIds, onTurnEvent, type TurnEvent } from "@/lib/chat/live-turns";
-import { onConversationsChanged, onMemoryWrite } from "@/lib/conversations/events";
+import { onConversationsChanged, onMemoryWrite, onSchedulerChange, schedulerChangesSinceStartup } from "@/lib/conversations/events";
 import { onSubagentEvent } from "@/lib/agents/subagents";
 import { createApiErrorResponse, normalizeApiError } from "@/lib/server/api-error";
 import { db } from "@/db";
@@ -29,6 +31,7 @@ const KEEPALIVE_MS = 25_000;
  *              outcome?, title? }); a finished one names its conversation, for
  *              a notification about it.
  *   changed  — read the list again, or refresh the named read receipts.
+ *   scheduler — read the affected list (tasks or notices).
  *   subagent — a sub-agent started, began a step or ended ({ chatId, id,
  *              toolCallId, status, currentStep }); its card reads it.
  *
@@ -56,9 +59,12 @@ export async function GET(req: NextRequest) {
         // Named for a notification; a conversation deleted meanwhile has no name to give.
         send("turn", { ...event, title: await titleOf(event) });
       };
+      const offRestore = onWorkspaceRestored(result => send("restored", result));
       const offTurn = onTurnEvent(event => { void onTurn(event); });
-      const offChanged = onConversationsChanged(readIds => send("changed", readIds ? { readIds } : {}));
+      const offChanged = onConversationsChanged((readIds, removedIds, archivedAt) => send("changed", { readIds, removedIds, archivedAt }));
       const offMemory = onMemoryWrite(event => send("memory", event));
+      const scheduler = schedulerChangesSinceStartup();
+      const offScheduler = onSchedulerChange(source => send("scheduler", source));
       const offSubagent = onSubagentEvent(event => send("subagent", event));
       const keepalive = setInterval(() => {
         if (!open) return;
@@ -67,11 +73,14 @@ export async function GET(req: NextRequest) {
       close = () => {
         if (!open) return;
         open = false;
-        offTurn(); offChanged(); offMemory(); offSubagent(); clearInterval(keepalive);
+        req.signal.removeEventListener("abort", close);
+        offRestore(); offTurn(); offChanged(); offMemory(); offScheduler(); offSubagent(); clearInterval(keepalive);
         try { controller.close(); } catch { /* Already closed by the reader. */ }
       };
-      req.signal.addEventListener("abort", () => close(), { once: true });
-      send("ready", { answering: liveTurnIds() });
+      if (req.signal.aborted) { close(); return; }
+      req.signal.addEventListener("abort", close, { once: true });
+      // Subscribe first so a restore committed during the read cannot be missed.
+      void availableWorkspaceVersion(req.signal).then(version => send("ready", { answering: liveTurnIds(), version, scheduler }), close);
     },
     cancel() { close(); },
   });

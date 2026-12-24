@@ -1,3 +1,5 @@
+import { useCallback, useRef } from "react";
+
 /**
  * A menu or a list of options shrinks away for a moment when it closes, and only then hands focus back to its
  * trigger. If focus has gone somewhere by that time (another menu, a dialog one of its items opened, the field
@@ -17,4 +19,42 @@ export function keepMovedFocus(handler?: (event: Event) => void) {
     handler?.(event);
     if (!event.defaultPrevented && focusHasMovedOn()) event.preventDefault();
   };
+}
+
+const closingLayer = ":is([role=dialog], [role=alertdialog])[data-state=closed]";
+
+/** Controlled dialogs often have no Radix Trigger. Capture the opener when
+ * the scrim mounts, before a form field's React autoFocus can replace it. */
+export function useDialogFocus(onCloseAutoFocus?: (event: Event) => void) {
+  const origin = useRef<{ scrim: HTMLElement; target: HTMLElement | null; parent: HTMLElement | null } | null>(null);
+  const capture = useCallback((scrim: HTMLElement | null, from?: HTMLElement | null) => {
+    if (!scrim || origin.current?.scrim === scrim) return;
+    const active = from ?? document.activeElement;
+    const target = active instanceof HTMLElement && active !== document.body ? active : null;
+    const trigger = target?.closest('[role="menu"]')?.getAttribute("aria-labelledby");
+    const opener = (trigger && document.getElementById(trigger)) || target;
+    origin.current = { scrim, target: opener, parent: opener?.closest<HTMLElement>('[role="dialog"]') ?? null };
+  }, []);
+
+  function restore(event: Event, alternative?: () => HTMLElement | null) {
+    const saved = origin.current;
+    // The old focus scope can finish tearing down after a quick reopen.
+    if (saved?.scrim.isConnected && saved.scrim.dataset.state === "open") { event.preventDefault(); return; }
+    origin.current = null;
+    if (focusHasMovedOn() && !document.activeElement?.closest(closingLayer)) { event.preventDefault(); return; }
+    if (!saved?.target && !alternative) return;
+    event.preventDefault();
+    // Discarding an edit can close both layers together. Only the outer
+    // layer should return focus to the page in that case.
+    if (saved?.parent && (!saved.parent.isConnected || saved.parent.closest(closingLayer))) return;
+    const target = saved?.target;
+    if (target?.isConnected && !target.closest("[inert], [hidden], :disabled") && target.getClientRects().length) {
+      target.focus({ preventScroll: true });
+      if (document.activeElement === target) return;
+    }
+    const fallback = saved?.parent ?? alternative?.() ?? document.querySelector<HTMLElement>(".rail-toggle[tabindex='0']")
+      ?? document.querySelector<HTMLElement>(".workspace-navigation [aria-current=page]");
+    fallback?.focus({ preventScroll: true });
+  }
+  return { capture: onCloseAutoFocus ? undefined : capture, restore: onCloseAutoFocus ?? restore };
 }

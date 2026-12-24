@@ -1,5 +1,6 @@
 import { getApiErrorMessage } from "@/lib/api-error-message";
 import { t } from "@/lib/locale";
+import { workspaceFetch } from "@/lib/workspace-client";
 import type { ChatSummary } from "@/features/chat/page-utils";
 
 export type Conversation = ChatSummary & { pinned: boolean; archived: boolean; tags: string[] };
@@ -8,7 +9,7 @@ export type Filters = { q: string; tag: string; state: "active" | "archived" | "
 export type ConversationPage = { data: Conversation[]; pageInfo: { nextCursor: string | null } };
 
 async function request<T>(url: string, options?: RequestInit): Promise<T> {
-  const response = await fetch(url, { cache: "no-store", ...options });
+  const response = await workspaceFetch(url, { cache: "no-store", ...options });
   const payload: unknown = await response.json().catch(() => null);
   if (!response.ok || !payload) throw new Error(getApiErrorMessage(payload, t("conversationsApi.actFailed")));
   return payload as T;

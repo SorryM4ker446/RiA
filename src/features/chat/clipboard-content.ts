@@ -105,12 +105,25 @@ export async function copyChatImage(image: HTMLImageElement) {
   return true;
 }
 
+function decodeClipboardImage(encoded: string) {
+  // Electron supports direct decoding. Older browsers can fill a single
+  // allocation without building an array of characters for every byte.
+  const bytes = Uint8Array as typeof Uint8Array & { fromBase64?(input: string): Uint8Array<ArrayBuffer> };
+  if (bytes.fromBase64) return bytes.fromBase64(encoded);
+  const binary = atob(encoded);
+  const decoded = new Uint8Array(binary.length);
+  for (let i = 0; i < binary.length; i++) decoded[i] = binary.charCodeAt(i);
+  return decoded;
+}
+
 /** Extract embedded images only. Pasting HTML never downloads or inserts markup. */
 export function embeddedClipboardImages(html: string): { files: File[] } | { error: MessageKey } {
   if (!html) return { files: [] };
   if (html.length > Math.ceil(MEDIA_LIMITS.totalAttachmentBytes * 4 / 3) + 1024 * 1024) {
     return /data:image\/(?:png|jpeg|webp|gif);base64,/i.test(html) ? { error: "lib.media.totalAttachmentSize" } : { files: [] };
   }
+  // Skip DOM construction for formatted prose. HTML also treats <image> as <img>.
+  if (!/<(?:img|image)\b/i.test(html)) return { files: [] };
   const template = document.createElement("template");
   template.innerHTML = html;
   const files: File[] = [];
@@ -121,7 +134,7 @@ export function embeddedClipboardImages(html: string): { files: File[] } | { err
     const [, type, extension, encoded] = value;
     if (encoded.length > Math.ceil(MEDIA_LIMITS.attachmentBytes / 3) * 4) return { error: "lib.media.attachmentSize" };
     let bytes: Uint8Array<ArrayBuffer>;
-    try { bytes = Uint8Array.from(atob(encoded), char => char.charCodeAt(0)); } catch { continue; }
+    try { bytes = decodeClipboardImage(encoded); } catch { continue; }
     totalBytes += bytes.byteLength;
     if (files.length === MEDIA_LIMITS.attachmentCount) return { error: "lib.media.tooManyAttachments" };
     if (bytes.byteLength > MEDIA_LIMITS.attachmentBytes) return { error: "lib.media.attachmentSize" };

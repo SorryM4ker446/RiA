@@ -65,6 +65,22 @@ after(async () => {
   cleanup();
 });
 
+test("portable restore keeps task conversations' effective memory settings when their task links are dropped", async () => {
+  for (const usesMemory of [true, false]) {
+    await db.chat.create({ data: {
+      title: String(usesMemory), ephemeral: usesMemory,
+      scheduledJobs: { create: { kind: "prompt", timeZone: "UTC", usesMemory } },
+    } });
+  }
+  const backup = await exclusiveDataOperation(() => archive.createAccountBackup());
+  await exclusiveDataOperation(() => restoreAccountBackup(backup.id));
+  for (const usesMemory of [true, false]) {
+    const chat = await db.chat.findFirstOrThrow({ where: { title: String(usesMemory) }, include: { scheduledJobs: true } });
+    assert.equal(chat.scheduledJobs.length, 0);
+    assert.equal(chat.ephemeral, !usesMemory);
+  }
+});
+
 test("portable restore interrupts pending model calls and retains local daily allowances", async () => {
   await seed();
   await db.modelRequest.create({ data: { requestId: "pending-request", mode: "chat", source: "summary", modelId: "fixture", status: "pending", durationMs: 0, costSource: "unknown", estimatedUsd: 0.01 } });
@@ -154,6 +170,40 @@ test("a conversation with no summary does not gain a coverage pointer", async ()
   assert.equal(restored.summaryUpToMessageId, null);
 });
 
+test("restored summary excerpts resolve to the original question and applied update in conversation order", async () => {
+  const { encodePersistedAssistantToolMessage } = await import("@/lib/ai/ui-message");
+  const { readSummaryState } = await import("@/lib/chat/compaction-state");
+  const { lookupConversationHistory } = await import("@/lib/chat/history-lookup");
+  const createdAt = new Date(1000);
+  const question = "Draft the release notes.", change = "Keep only user-facing changes.";
+  const reply = encodePersistedAssistantToolMessage({
+    type: "assistant-tool-message", text: "Done.", tools: [],
+    steering: [{ id: crypto.randomUUID(), state: "applied", text: change, started: [] }],
+  });
+  const history = [{ messageId: "m0", text: question }, { messageId: "m1", appliedUserUpdate: 1, text: change }];
+  const contents = [question, reply, ...Array.from({ length: 8 }, (_, i) => `Later message ${i}`)];
+  await db.chat.create({ data: {
+    title: "Revisions", summary: "Drafted.", summaryRevision: 0, summaryUpToMessageId: "m1",
+    summaryState: JSON.stringify({ userHistory: history, calls: ["m0"] }),
+    messages: { create: contents.map((content, index) => ({
+      id: `m${index}`, createdAt, role: index % 2 ? "assistant" as const : "user" as const, content,
+    })).reverse() },
+  } });
+  const backup = await exclusiveDataOperation(() => archive.createAccountBackup());
+  await exclusiveDataOperation(() => restoreAccountBackup(backup.id));
+  const restored = await db.chat.findFirstOrThrow({ include: { messages: { orderBy: [{ createdAt: "asc" }, { id: "asc" }] } } });
+  const state = readSummaryState(restored.summaryState);
+  assert.ok(state.userHistory);
+  assert.deepEqual(state.calls, ["m0"], "tool call IDs are independent of message IDs");
+  const [first, update] = state.userHistory;
+  const request = await lookupConversationHistory(restored.id, { messageId: first.messageId });
+  assert.ok("text" in request && request.text === question);
+  const response = await lookupConversationHistory(restored.id, { messageId: update.messageId });
+  assert.ok("appliedUserUpdates" in response && response.appliedUserUpdates?.[update.appliedUserUpdate! - 1] === change);
+  assert.equal(update.messageId, restored.summaryUpToMessageId);
+  assert.deepEqual(restored.messages.map(row => row.content), contents);
+});
+
 // --- pausing is part of the restore, not a step after it ---------------------
 
 test("a restore that cannot pause its schedules leaves the live workspace alone", async () => {
@@ -182,7 +232,9 @@ test("a restore that cannot pause its schedules leaves the live workspace alone"
 });
 
 test("a completed restore pauses schedules and grants in the same commit and reports the counts", async () => {
-  await seed();
+  const { chat } = await seed();
+  const waiting = await db.scheduledJob.create({ data: { kind: "prompt", enabled: false, timeZone: "UTC",
+    chatId: chat.id, lastStatus: "waiting_approval" } });
   const backup = await exclusiveDataOperation(() => archive.createAccountBackup());
   await db.scheduledJob.create({ data: { kind: "scheduledBackup", enabled: true, timeZone: "UTC", cron: "0 9 * * *", nextRunAt: new Date(Date.now() + HOUR) } });
   await db.scheduledJob.create({ data: { kind: "backupReminder", enabled: false, timeZone: "UTC", cron: "0 9 * * *", nextRunAt: new Date(Date.now() + HOUR) } });
@@ -192,6 +244,8 @@ test("a completed restore pauses schedules and grants in the same commit and rep
   assert.equal(result.restored, true);
   assert.equal(result.pausedSchedules, 1, "only the schedule that was running is reported as paused");
   assert.equal(result.revokedDirectoryGrants, 1);
+  assert.deepEqual(await db.scheduledJob.findUniqueOrThrow({ where: { id: waiting.id }, select: { lastStatus: true, chatId: true } }),
+    { lastStatus: "approval_closed", chatId: null });
   assert.equal((await db.scheduledJob.findFirstOrThrow({ where: { kind: "scheduledBackup" } })).enabled, false);
   assert.equal((await db.scheduledJob.findFirstOrThrow({ where: { kind: "backupReminder" } })).enabled, false, "an already-off schedule stays off");
   assert.equal(await db.directoryGrant.count({ where: { id: grant.id } }), 0, "a withdrawn grant is removed, not kept");
@@ -336,4 +390,38 @@ test("restoring a summary without a valid history revision discards compression 
   const restored = await db.chat.findFirstOrThrow({ include: { messages: true } });
   assert.equal(restored.summary, null); assert.equal(restored.summaryUpToMessageId, null); assert.equal(restored.summaryRevision, null);
   assert.ok(restored.messages.some(message => message.content === "before the backup"));
+});
+
+test("a reconnect during replacement only advertises the version available after release", async () => {
+  const { GET } = await import("@/app/api/conversations/events/route");
+  const { recordWorkspaceVersion, workspaceVersion } = await import("@/lib/server/workspace-version");
+  const version = crypto.randomUUID();
+  const reader = await exclusiveDataOperation(async () => {
+    const response = await GET(new NextRequest("http://localhost/api/conversations/events", { headers: { cookie } }));
+    assert.equal(response.status, 200);
+    const reader = response.body!.getReader();
+    assert.equal(await workspaceVersion(), "original");
+    await db.$transaction(tx => recordWorkspaceVersion(tx, version));
+    return reader;
+  });
+  try {
+    const event = new TextDecoder().decode((await reader.read()).value);
+    assert.match(event, /^event: ready/);
+    assert.ok(event.includes(version), event);
+  } finally { await reader.cancel(); }
+});
+
+test("a restored workspace can import immediately despite a previous unfinished upload", async () => {
+  const backup = await archive.createAccountBackup();
+  const staged = await beginRoute.beginBackupImport(64);
+  let next;
+  try {
+    await exclusiveDataOperation(() => restoreAccountBackup(backup.id));
+    next = await beginRoute.beginBackupImport(64);
+    assert.notEqual(next.id, staged.id);
+    await assert.rejects(beginRoute.cancelBackupImport(staged.id), { code: "NOT_FOUND" });
+    assert.ok(!(await files.listBackupFiles()).some(file => file.id === staged.id));
+  } finally {
+    await beginRoute.cancelBackupImport((next ?? staged).id);
+  }
 });

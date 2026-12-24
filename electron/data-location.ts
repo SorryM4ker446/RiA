@@ -1,3 +1,4 @@
+import { isDeepStrictEqual } from "node:util";
 import { createHash, randomUUID } from "node:crypto";
 import {
   createReadStream, createWriteStream, existsSync, lstatSync, mkdirSync, readFileSync, readdirSync, readlinkSync, renameSync,
@@ -56,7 +57,7 @@ const PROGRESS_INTERVAL_MS = 200;
 export type DataLocationErrorCode =
   | "not-absolute" | "network-path" | "same-location" | "nested" | "not-directory" | "not-empty" | "not-ria-data"
   | "not-writable" | "cannot-link" | "insufficient-space" | "link-inside-data" | "verification-failed" | "in-use"
-  | "database-check-failed" | "state-unreadable" | "state-newer" | "move-pending" | "update-in-progress" | "cancelled"
+  | "database-check-failed" | "state-unreadable" | "state-newer" | "move-pending" | "busy" | "update-in-progress" | "cancelled"
   | "unrecoverable" | "not-a-copy" | "in-current-use";
 
 export class DataLocationError extends Error {
@@ -575,8 +576,17 @@ export function assertUpdateSettled(phase: string | null) {
   if (phase && UPDATE_BUSY.has(phase)) throw new DataLocationError("update-in-progress", "Finish or cancel the update first");
 }
 
+type MoveReservation = { acquire(): Promise<void>; assertCurrent(): void };
+function commitMove(root: string, state: DataLocationState, change: Partial<DataLocationState>, reservation?: MoveReservation) {
+  reservation?.assertCurrent();
+  const latest = readDataLocationState(root);
+  if (latest.pending || latest.pendingCache) throw new DataLocationError("move-pending", "A move is already pending");
+  if (!isDeepStrictEqual(latest, state)) throw new DataLocationError("busy", "The data location changed while checking the move");
+  writeDataLocationState(root, { ...latest, ...change });
+}
+
 /** Records a move to run at the next start. The caller restarts the application. */
-export async function requestDataMove(input: { dataRoot: string; target: string } & Pick<MoveOptions, "databaseFileName" | "freeSpace" | "now">): Promise<PendingMove> {
+export async function requestDataMove(input: { dataRoot: string; target: string; reservation?: MoveReservation } & Pick<MoveOptions, "databaseFileName" | "freeSpace" | "now">): Promise<PendingMove> {
   const state = readDataLocationState(input.dataRoot);
   if (state.pending || state.pendingCache) throw new DataLocationError("move-pending", "A move is already waiting for the next start");
   const checked = await validateMoveTarget(input);
@@ -584,7 +594,8 @@ export async function requestDataMove(input: { dataRoot: string; target: string 
     id: randomUUID(), target: checked.target, mode: checked.mode, requestedAt: (input.now?.() ?? new Date()).toISOString(),
     phase: "requested", createdTarget: false,
   };
-  writeDataLocationState(input.dataRoot, { ...state, pending });
+  await input.reservation?.acquire();
+  commitMove(input.dataRoot, state, { pending }, input.reservation);
   return pending;
 }
 
@@ -900,12 +911,13 @@ export async function validateCacheTarget(input: { dataRoot: string; target: str
   return { target, requiredBytes, availableBytes, cacheBytes: bytes };
 }
 
-export async function requestCacheMove(input: { dataRoot: string; target: string | null; freeSpace?: MoveOptions["freeSpace"]; now?: () => Date }): Promise<PendingCacheMove> {
+export async function requestCacheMove(input: { dataRoot: string; target: string | null; reservation?: MoveReservation; freeSpace?: MoveOptions["freeSpace"]; now?: () => Date }): Promise<PendingCacheMove> {
   const state = readDataLocationState(input.dataRoot);
   if (state.pending || state.pendingCache) throw new DataLocationError("move-pending", "A move is already waiting for the next start");
   const checked = await validateCacheTarget(input);
   const pendingCache: PendingCacheMove = { id: randomUUID(), target: checked.target, requestedAt: (input.now?.() ?? new Date()).toISOString() };
-  writeDataLocationState(input.dataRoot, { ...state, pendingCache });
+  await input.reservation?.acquire();
+  commitMove(input.dataRoot, state, { pendingCache }, input.reservation);
   return pendingCache;
 }
 

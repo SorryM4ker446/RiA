@@ -101,7 +101,7 @@ test("desktop language uses device settings instead of origin storage and saves 
 
 test("English is applied to primary pages and built-in metadata", async ({ page, app }) => {
   const errors: string[] = [];
-  page.on("pageerror", error => errors.push(error.message));
+  page.on("pageerror", error => errors.push(`${page.url()}: ${error.message}`));
   await openWorkspace(page, app.origin);
   // A document, so the knowledge page offers its retrieval checks.
   expect(await page.evaluate(async () => {
@@ -110,7 +110,7 @@ test("English is applied to primary pages and built-in metadata", async ({ page,
   })).toBe(201);
   await page.goto(`${app.origin}/settings`);
   await chooseEnglish(page);
-  for (const route of ["/", "/assistants", "/tasks", "/conversations", "/knowledge", "/knowledge?view=documents", "/models", "/media", "/backups", "/storage", "/extensions"]) {
+  for (const route of ["/", "/assistants", "/tasks", "/conversations", "/knowledge", "/knowledge?view=documents", "/knowledge?view=entries", "/models", "/media", "/backups", "/storage", "/extensions"]) {
     await page.goto(`${app.origin}${route}`);
     await expect(page.locator("html")).toHaveAttribute("lang", "en-US");
     // Settings open as an overlay over the home page; their copy is checked there instead of the page's.

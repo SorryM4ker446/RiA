@@ -1,5 +1,6 @@
 "use client";
 
+import { storagePrefix } from "@/lib/workspace-client";
 import { useEffect, useRef } from "react";
 
 /**
@@ -18,11 +19,23 @@ export type ChatCommand =
   | { type: "ask"; text: string };
 
 const EVENT = "ria:chat-command";
-const PENDING = "ria:pending-chat-command";
+const PENDING_CHAT_COMMAND = "ria:pending-chat-command";
+const pendingKey = () => storagePrefix() + PENDING_CHAT_COMMAND;
+
+// A Home question can still be waiting for navigation when a restore
+// replaces this document. Keep it available to copy while this tab lives.
+export function previousChatCommands() {
+  const current = pendingKey();
+  return Object.keys(sessionStorage).flatMap(key => {
+    if (key === current || key.replace(/^[a-f0-9-]{36}\//, "") !== PENDING_CHAT_COMMAND) return [];
+    const expected = sessionStorage.getItem(key);
+    return expected === null ? [] : [{ key, expected, value: null, session: true as const }];
+  });
+}
 
 export function sendChatCommand(command: ChatCommand, { onChatPage, navigate }: { onChatPage: boolean; navigate: (href: string) => void }) {
   if (onChatPage) { window.dispatchEvent(new CustomEvent<ChatCommand>(EVENT, { detail: command })); return; }
-  try { sessionStorage.setItem(PENDING, JSON.stringify(command)); } catch { /* The command is lost; the page still opens. */ }
+  try { sessionStorage.setItem(pendingKey(), JSON.stringify(command)); } catch { /* The command is lost; the page still opens. */ }
   navigate("/chat");
 }
 
@@ -34,7 +47,7 @@ export function sendChatCommand(command: ChatCommand, { onChatPage, navigate }: 
 export function waitingChatCommand(): ChatCommand | null {
   if (typeof window === "undefined") return null;
   try {
-    const pending = sessionStorage.getItem(PENDING);
+    const pending = sessionStorage.getItem(pendingKey());
     return pending ? JSON.parse(pending) as ChatCommand : null;
   } catch { return null; }
 }
@@ -51,7 +64,7 @@ export function useChatCommands(run: (command: ChatCommand) => void, ready: bool
   useEffect(() => {
     if (!ready) return;
     let pending: string | null = null;
-    try { pending = sessionStorage.getItem(PENDING); sessionStorage.removeItem(PENDING); } catch { return; }
+    try { pending = sessionStorage.getItem(pendingKey()); sessionStorage.removeItem(pendingKey()); } catch { return; }
     if (!pending) return;
     try { handler.current(JSON.parse(pending) as ChatCommand); } catch { /* A malformed leftover is dropped. */ }
   }, [ready]);

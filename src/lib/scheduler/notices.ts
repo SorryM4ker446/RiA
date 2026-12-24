@@ -1,5 +1,6 @@
 import type { Prisma } from "@prisma/client";
 import { db } from "@/db";
+import { announceSchedulerChange } from "@/lib/conversations/events";
 
 /*
  * What the app wants the user to know, kept in the app.
@@ -21,6 +22,7 @@ export type AppNoticeView = {
   detail: string | null;
   href: string | null;
   createdAt: string;
+  updatedAt: string;
   readAt: string | null;
 };
 
@@ -31,6 +33,7 @@ const noticeSelect = {
   detail: true,
   href: true,
   createdAt: true,
+  updatedAt: true,
   readAt: true
 } as const;
 
@@ -56,9 +59,10 @@ function toView(row: {
   detail: string | null;
   href: string | null;
   createdAt: Date;
+  updatedAt: Date;
   readAt: Date | null;
 }): AppNoticeView {
-  return { ...row, createdAt: row.createdAt.toISOString(), readAt: row.readAt?.toISOString() ?? null };
+  return { ...row, updatedAt: row.updatedAt.toISOString(), createdAt: row.createdAt.toISOString(), readAt: row.readAt?.toISOString() ?? null };
 }
 
 /**
@@ -79,6 +83,10 @@ export async function raiseNotice(input: {
 }, transaction?: Prisma.TransactionClient): Promise<AppNoticeView> {
   const notifiedAt = input.announce === false ? new Date() : null;
   const write = async (tx: Prisma.TransactionClient) => {
+    // A repeated reminder keeps its ID. Give each occurrence a distinct
+    // version even when two runs finish in the same millisecond.
+    const previous = await tx.appNotice.findUnique({ where: { fingerprint: input.fingerprint }, select: { updatedAt: true } });
+    const occurredAt = new Date(Math.max(Date.now(), (previous?.updatedAt.getTime() ?? 0) + 1));
     const raised = await tx.appNotice.upsert({
       where: { fingerprint: input.fingerprint },
       create: {
@@ -90,6 +98,9 @@ export async function raiseNotice(input: {
         notifiedAt,
       },
       update: {
+        // Display and retain the latest occurrence, even for a very old task.
+        createdAt: occurredAt,
+        updatedAt: occurredAt,
         title: input.title.slice(0, 200),
         detail: (input.detail ?? null)?.slice(0, 2000) ?? null,
         href: input.href ?? null,
@@ -114,6 +125,8 @@ export async function raiseNotice(input: {
     return raised;
   };
   const row = transaction ? await write(transaction) : await db.$transaction(write);
+  // A task completion publishes its own notice after its outer transaction commits.
+  if (!transaction) announceSchedulerChange("notices");
   return toView(row);
 }
 
@@ -150,26 +163,30 @@ export async function claimNoticesToAnnounce(now = new Date()): Promise<AppNotic
       where: { kind: { in: ANNOUNCED_KINDS }, readAt: null, notifiedAt: null },
       orderBy: [{ createdAt: "asc" }, { id: "asc" }], take: 10, select: noticeSelect,
     });
-    await tx.appNotice.updateMany({ where: { id: { in: rows.map(row => row.id) }, notifiedAt: null }, data: { notifiedAt: now } });
+    // Handing an item to the OS does not change the occurrence the user saw.
+    for (const { id, updatedAt } of rows) {
+      await tx.appNotice.update({ where: { id }, data: { notifiedAt: now, updatedAt } });
+    }
     return rows.map(toView);
   });
 }
 
-export async function markNoticeRead(id: string): Promise<{ read: boolean }> {
-  const existing = await db.appNotice.findUnique({ where: { id }, select: { id: true } });
-  if (!existing) return { read: true };
-  await db.appNotice.updateMany({ where: { id, readAt: null }, data: { readAt: new Date() } });
+export async function markNoticeRead(id: string, updatedAt?: Date) {
+  const result = await db.appNotice.updateMany({ where: { id, updatedAt, readAt: null }, data: { readAt: new Date() } });
+  if (result.count) announceSchedulerChange("notices");
+  if (updatedAt && !result.count) return null;
   return { read: true };
 }
 
 export async function markAllNoticesRead(): Promise<{ read: number }> {
   const result = await db.appNotice.updateMany({ where: { readAt: null }, data: { readAt: new Date() } });
+  if (result.count) announceSchedulerChange("notices");
   return { read: result.count };
 }
 
-export async function deleteNotice(id: string): Promise<{ deleted: boolean }> {
-  const existing = await db.appNotice.findUnique({ where: { id }, select: { id: true } });
-  if (!existing) return { deleted: false };
-  await db.appNotice.delete({ where: { id } });
-  return { deleted: true };
+export async function deleteNotice(id: string, updatedAt?: Date) {
+  const result = await db.appNotice.deleteMany({ where: { id, updatedAt } });
+  if (result.count) announceSchedulerChange("notices");
+  if (updatedAt && !result.count) return null;
+  return { deleted: result.count > 0 };
 }

@@ -47,13 +47,13 @@ foreach ($shard in 1..4) {
 }
 ```
 
-For browser validation, use the production-build harness, two workers per shard and zero retries. CI runs three
-independent browser shards with `fail-fast: false`; the validation gate requires
-every shard to pass. Each shard builds its own runtime and uploads a uniquely
-named diagnostic artifact on failure. This reduces the longest job without
-sharing mutable databases, build directories or browser state between runners.
-Do not reuse a local development server or run another build/desktop smoke
-concurrently in the same checkout:
+For browser validation, use the production-build harness, two workers per shard
+and zero retries. CI runs five independent browser shards with `fail-fast: false`.
+The validation gate requires every shard to pass. Each shard builds its own
+runtime and uploads a uniquely named diagnostic artifact on failure. Runners
+have separate databases, build directories and browser state. For a local run,
+stop the development server and avoid concurrent builds or desktop smoke tests
+in the same checkout.
 
 ```powershell
 npx --yes npm@11.19.1 exec -- playwright install chromium
@@ -61,12 +61,14 @@ npx --yes npm@11.19.1 run test:e2e:diagnostics
 npx --yes npm@11.19.1 run test:e2e
 ```
 
-The full local command covers the same cases without sharding. To match a CI
-shard, append `-- --shard=1/3` (or `2/3`, `3/3`). To check shard coverage without
-building, use `npm run test:e2e -- --list --shard=1/3` for each shard and compare
-their union with the unsharded list. The shards must have no missing or duplicate
-test cases. Hosted wall-clock improvements still require a new Actions run;
-parallel shards use additional runners and repeat installation/build overhead.
+The full local command covers the same cases without sharding. To reproduce
+the first CI shard, run `npm run test:e2e -- --shard=1/5`. The workflow
+gets the total shard count from the browser matrix. Keep the shard
+numbers consecutive starting at 1. After resizing the matrix, compare
+`npm run test:e2e -- --list --reporter=list` with the combined test names from
+each shard using the same flags plus `--shard=1/5` through `--shard=5/5`.
+Every test must appear exactly once. Check elapsed times on Actions because
+test files vary in cost and every runner repeats installation and build steps.
 
 The browser harness creates a separate database/media directory for each run.
 It explicitly sets its runtime environment; the server tests use isolated

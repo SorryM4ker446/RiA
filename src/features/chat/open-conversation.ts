@@ -1,4 +1,6 @@
-import { LAST_ACTIVE_CHAT_STORAGE_KEY } from "@/features/chat/types";
+import { storagePrefix } from "@/lib/workspace-client";
+
+export function lastActiveChatKey() { return storagePrefix() + "chat:last-active-id"; }
 
 /*
  * Opening one particular conversation from elsewhere: a task's row, a notice,
@@ -36,7 +38,7 @@ export const conversationHref = (id: string) => `/chat?${CONVERSATION_PARAM}=${e
 export function openConversationFromHref(href: string | null | undefined): boolean {
   const id = conversationIdOf(href);
   if (!id) return false;
-  try { window.localStorage.setItem(LAST_ACTIVE_CHAT_STORAGE_KEY, id); } catch { /* The event below still switches an open chat. */ }
+  try { window.localStorage.setItem(lastActiveChatKey(), id); } catch { /* The event below still switches an open chat. */ }
   window.dispatchEvent(new CustomEvent<string>(OPEN_CONVERSATION_EVENT, { detail: id }));
   return true;
 }

@@ -7,7 +7,7 @@ import { z } from "zod";
 import { db } from "@/db";
 import { decodePersistedAssistantToolMessage } from "@/lib/ai/ui-message";
 import { commitFile } from "@/lib/checkpoints/commit";
-import { putBlob, readBlob, sha256 } from "@/lib/checkpoints/store";
+import { pinBlobs, putBlob, readBlob, sha256 } from "@/lib/checkpoints/store";
 import { withFileWriteLock } from "@/lib/local-files/file-writes";
 import { LocalFileRefused } from "@/lib/local-files/limits";
 import { projectRelativeName, resolveProjectDirectory, resolveProjectFile } from "@/lib/local-files/safe-path";
@@ -167,6 +167,7 @@ export async function recoverTerminalFile(chatId: string, input: Input, signal?:
       const transition = input.action === "undo" ? undo : input.action === "redo" ? redo : undefined;
 
       async function publish(next: Buffer | null, validate: () => Promise<void>): Promise<TerminalRecoveryResult> {
+        using _content = await pinBlobs([hash, transition?.digest]);
         // Retain the inverse before every transition. Pruning only protects the
         // direction that is currently available.
         if (bytes && hash) {
@@ -271,7 +272,7 @@ export async function recoverTerminalFile(chatId: string, input: Input, signal?:
         if (check.status !== "ok" || check.version !== baseline.version || !check.bytes.equals(baseline.bytes)) throw new StalePreview();
       });
     };
-    return await (preview ? work() : withFileWriteLock(absolutePath, work));
+    return await (preview ? work() : withFileWriteLock(absolutePath, work, signal));
   } catch (error) {
     signal?.throwIfAborted();
     if (error instanceof StalePreview) return stale;

@@ -89,6 +89,25 @@ for (const listStatus of [200, 503]) {
       if (listStatus === 200) {
         await expect(card).toHaveAttribute("data-status", "running");
         await expect(progress).toHaveCount(0);
+        const stop = card.getByRole("button", { name: `停止子代理「${launch.title}」` });
+        const endpoint = `${listUrl}/${launch.id}/stop`;
+        for (const failure of ["offline", "http", "declined"]) {
+          await page.route(endpoint, route => failure === "offline" ? route.abort() : route.fulfill({
+            status: failure === "http" ? 503 : 200, json: { data: { stopped: false } },
+          }), { times: 1 });
+          const refreshed = page.waitForResponse(listUrl);
+          await stop.click();
+          await refreshed;
+          await expect(card.getByRole("alert")).toContainText("停止失败");
+          await expect(stop).toBeEnabled();
+        }
+        // A completion racing the stop should replace the warning without another event.
+        await page.route(endpoint, route => route.fulfill({ json: { data: { stopped: false } } }), { times: 1 });
+        await page.route(listUrl, route => route.fulfill({ json: { data: [{ ...launch, status: "done", finishedAt: new Date().toISOString() }] } }), { times: 1 });
+        await stop.click();
+        await expect(card).toHaveAttribute("data-status", "done");
+        await expect(card.getByRole("alert")).toHaveCount(0);
+        await expect(stop).toHaveCount(0);
       } else {
         await expect(progress).toBeVisible();
         await expect(card).toHaveCount(0);
@@ -122,7 +141,8 @@ test("work handed to a sub-agent shows its report, what it did not run, and its 
   const card = page.getByRole("group", { name: "子代理：整理差旅资料", exact: true });
   await expect(card).toBeVisible();
   await expect(card).toHaveAttribute("data-status", "done");
-  await expect(card).toContainText("已完成");
+  await expect(card).toContainText("待核实");
+  await expect(card).not.toContainText("已完成");
   await expect(card).not.toContainText("后台");
   await card.locator("summary").click();
   await expect(card).toContainText("已查看差旅资料");
@@ -135,6 +155,7 @@ test("work handed to a sub-agent shows its report, what it did not run, and its 
   const dialog = await openExecutionDetails(page);
   const entry = dialog.locator("details").filter({ has: page.locator("summary").filter({ hasText: "子代理：整理差旅资料" }) }).first();
   await expect(entry).toBeVisible();
+  await expect(entry.locator(":scope > summary")).toContainText("待核实");
   if (await entry.getAttribute("open") === null) await entry.locator(":scope > summary").click();
   await expect(entry.getByText("已查看差旅资料。保存“差旅规程”这条知识条目需要你批准，没有执行。")).toBeVisible();
   await expect(entry.getByText("需要你批准、没有执行的操作（1）")).toBeVisible();

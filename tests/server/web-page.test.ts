@@ -311,6 +311,21 @@ test("a page Readability cannot handle still gives its text", () => {
   assert.match(page.content, /Just one line\./);
 });
 
+test("the reader recognizes an address supplied by an applied update only", async () => {
+  const { TurnSteering } = await import("@/lib/chat/steering");
+  const read = async (applied: boolean) => {
+    const steering = new TurnSteering(() => {});
+    const url = origin + "/article";
+    steering.submit({ target: steering.snapshot().target, id: crypto.randomUUID(), text: "Read " + url });
+    if (applied) steering.applied(1);
+    else steering.close();
+    const tools = await createChatToolSet({ toolIds: ["readWebPage"], steering });
+    return tools.readWebPage.execute!({ url }, { toolCallId: crypto.randomUUID(), messages: [] });
+  };
+  assert.match(JSON.stringify(await read(true)), /Released on Wednesday/);
+  await assert.rejects(read(false), /private network/);
+});
+
 test("the model is offered the reader with what it may read", async () => {
   const tools = await createChatToolSet({ toolIds: ["readWebPage"] });
   assert.ok(tools.readWebPage);

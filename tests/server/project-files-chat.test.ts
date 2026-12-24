@@ -3,7 +3,7 @@ import { mkdtempSync, readFileSync, realpathSync, rmSync, writeFileSync } from "
 import { tmpdir } from "node:os";
 import { basename, dirname, join } from "node:path";
 import { after, beforeEach, test, type TestContext } from "node:test";
-import type { LanguageModelV3StreamPart } from "@ai-sdk/provider";
+import type { LanguageModelV3Prompt, LanguageModelV3StreamPart } from "@ai-sdk/provider";
 import type { UIMessage } from "ai";
 import { NextRequest } from "next/server";
 import sharp from "sharp";
@@ -228,6 +228,122 @@ test("a model reads, fails an inexact edit, sees why, corrects it and the file c
   assert.deepEqual(summary.files.map(file => [file.path, file.kind]), [["math.ts", "modified"]]);
 });
 
+for (const [outcome, title] of [
+  ["committed", "a read and a terminal check in the same model step both observe the committed edit"],
+  ["conflict", "a conflicting edit prevents the same model step from reading or testing the uncommitted change"],
+  ["mixed", "a command cannot obtain a resumable approval while its automatic prerequisite is failing"],
+  ["invalid", "a rejected edit input prevents a same-step command from verifying unchanged files"],
+  ["pending", "a read following an edit in the same model step is skipped while the edit awaits approval"],
+] as const) test(title, { timeout: 30_000 }, async t => {
+  const { getToolDescriptor } = await import("@/tools/catalog");
+  const root = realpathSync.native(mkdtempSync(join(tmpdir(), "ria-edit-chat-"))); roots.push(root);
+  const path = "state.txt", file = join(root, path);
+  writeFileSync(file, "pending");
+  const grant = await createGrant({ path: root });
+  const approvalRule = outcome === "pending" ? "ask" : outcome === "mixed" ? "acceptEdits" : "full";
+  const { id: chatId } = await db.chat.create({ data: { title: "Verify change", workspaceGrantId: grant.id, approvalRule } });
+  const target = { grantId: grant.id, path };
+  const command = process.platform === "win32" ? "Get-Content -LiteralPath 'state.txt'" : "cat state.txt";
+  const calls = [
+    { toolCallId: "publish", toolName: "editProjectFile", input: { ...target, expectedHash: contentHash(readFileSync(file)), edits: [{ oldText: outcome === "invalid" ? "missing" : "pending", newText: "published" }] } },
+    { toolCallId: "inspect", toolName: "readProjectFile", input: target },
+    { toolCallId: "verify", toolName: "runTerminalCommand", input: { grantId: grant.id, command } },
+  ];
+  // Pause after the edit has been bound to the original bytes, before it can publish them.
+  let started!: () => void, release!: () => void;
+  const entered = new Promise<void>(resolve => { started = resolve; });
+  const gate = new Promise<void>(resolve => { release = resolve; });
+  const events: string[] = [];
+  for (const { toolName } of calls) {
+    const descriptor = getToolDescriptor(toolName)!;
+    const execute = descriptor.execute;
+    t.mock.method(descriptor, "execute", async context => {
+      events.push(`start:${context.toolCallId}`);
+      if (toolName === "editProjectFile") { started(); await gate; }
+      const result = await execute(context);
+      events.push(`done:${context.toolCallId}`);
+      return result;
+    });
+  }
+  const prompts: LanguageModelV3Prompt[] = [];
+  t.mock.method(languageModel, "doStream", async options => {
+    prompts.push(options.prompt);
+    const first = prompts.length === 1;
+    return { stream: new ReadableStream<LanguageModelV3StreamPart>({ start(controller) {
+      controller.enqueue({ type: "stream-start", warnings: [] });
+      if (first) {
+        for (const call of calls) controller.enqueue({ type: "tool-call", ...call, input: JSON.stringify(call.input) });
+      } else {
+        controller.enqueue({ type: "text-start", id: "answer" });
+        controller.enqueue({ type: "text-delta", id: "answer", delta: "Results received." });
+        controller.enqueue({ type: "text-end", id: "answer" });
+      }
+      controller.enqueue({ type: "finish", finishReason: { unified: first ? "tool-calls" : "stop", raw: undefined }, usage });
+      controller.close();
+    } }) };
+  });
+  const response = await route.POST(request({ chatId, messages: [ui("publish-user", "Publish state.txt, then read it and check it in the terminal.")] }));
+  assert.equal(response.status, 200);
+  if (outcome === "conflict" || outcome === "mixed" || outcome === "committed") {
+    // Keep the edit blocked until the server has received all three calls.
+    const reader = response.clone().body!.pipeThrough(new TextDecoderStream()).getReader();
+    try {
+      let stream = "";
+      while (!stream.includes('"toolCallId":"verify"')) {
+        const item = await reader.read();
+        assert.ok(!item.done, "the terminal call never arrived");
+        stream += item.value;
+      }
+      await entered;
+      if (outcome !== "committed") writeFileSync(file, "external");
+    } finally { release(); void reader.cancel(); }
+  } else release();
+  const wire = await wireText(response);
+  const row = await db.message.findFirstOrThrow({ where: { chatId, role: "assistant" } });
+  const saved = decodePersistedAssistantToolMessage(row.content)!;
+  const identities = calls.map(call => [call.toolCallId, call.toolName]);
+  assert.deepEqual(saved.steps?.[0].calls, calls.map(call => call.toolCallId));
+  assert.deepEqual(saved.tools.map(tool => [tool.toolCallId, tool.toolName]), identities);
+  if (outcome === "pending") {
+    assert.equal(prompts.length, 1);
+    assert.deepEqual(events, []);
+    assert.equal(saved.tools[0].state, "approval-requested");
+    assert.equal((saved.tools[1].output as { skipped: string }).skipped, "dependency-unmet");
+    assert.equal((saved.tools[2].output as { skipped: string }).skipped, "dependency-unmet");
+    assert.equal(readFileSync(file, "utf8"), "pending");
+    return;
+  }
+  assert.match(wire, /Results received/);
+  assert.equal(prompts.length, 2);
+  const results = prompts[1].flatMap(message => message.role === "tool" ? message.content : []).filter(part => part.type === "tool-result");
+  assert.deepEqual(results.map(result => [result.toolCallId, result.toolName]), identities);
+  if (outcome === "conflict" || outcome === "mixed" || outcome === "invalid") {
+    assert.equal(readFileSync(file, "utf8"), outcome === "invalid" ? "pending" : "external");
+    assert.deepEqual(events, outcome === "invalid" ? [] : ["start:publish"]);
+    assert.equal(saved.tools[0].state, "output-error");
+    for (const index of [1, 2]) {
+      assert.equal((saved.tools[index].output as { skipped: string }).skipped, "dependency-unmet");
+      assert.match(JSON.stringify(results[index].output), /dependency-unmet/);
+    }
+  } else {
+    assert.equal(readFileSync(file, "utf8"), "published");
+    assert.deepEqual(events, ["start:publish", "done:publish", "start:inspect", "done:inspect", "start:verify", "done:verify"]);
+    const hash = contentHash(readFileSync(file));
+    assert.equal((saved.tools[0].output as { hash: string }).hash, hash);
+    assert.deepEqual((saved.tools[1].output as { lines: unknown[] }).lines, [{ line: 1, text: "published" }]);
+    const terminal = saved.tools[2].output as { exitCode: number; stdout: string };
+    assert.equal(terminal.exitCode, 0);
+    assert.equal(terminal.stdout.trim(), "published");
+    const [edit, read, check] = results.map(({ output }) => {
+      assert.equal(output.type, "json");
+      return output.value as Record<string, unknown>;
+    });
+    assert.equal(edit.hash, hash);
+    assert.deepEqual(read.lines, [{ line: 1, text: "published" }]);
+    assert.equal(check.stdout, terminal.stdout);
+  }
+});
+
 test("under the ask rule the edit waits with its diff and nothing is written until approved", { timeout: 30_000 }, async t => {
   const root = realpathSync.native(mkdtempSync(join(tmpdir(), "ria-edit-chat-"))); roots.push(root);
   writeFileSync(join(root, "README.md"), "# Old title\n");
@@ -422,4 +538,281 @@ test("a template allowing the terminal describes its file tools truthfully and a
   assert.equal(resumed.status, 200, "the template that offered the edit also allows approving it");
   assert.match(await wireText(resumed), /Renamed\./);
   assert.equal(readFileSync(join(root, "README.md"), "utf8"), "# New title\n");
+});
+
+for (const approvalRule of ["full", "ask"] as const) test(`updated instructions suppress concurrent stale edits before execution or approval under ${approvalRule}`, async t => {
+  const { POST: update } = await import("@/app/api/chat/[id]/stream/route");
+  const root = realpathSync.native(mkdtempSync(join(tmpdir(), "ria-edit-chat-"))); roots.push(root);
+  const paths = ["one.txt", "two.txt"];
+  for (const path of paths) writeFileSync(join(root, path), "old");
+  const grant = await createGrant({ path: root });
+  const { id } = await db.chat.create({ data: { title: "Preserve originals", workspaceGrantId: grant.id, approvalRule } });
+  const prompts: string[] = [];
+  let release!: () => void;
+  const gate = new Promise<void>(resolve => { release = resolve; });
+  let started!: () => void;
+  const entered = new Promise<void>(resolve => { started = resolve; });
+  t.mock.method(languageModel, "doStream", async options => {
+    prompts.push(JSON.stringify(options.prompt));
+    const first = prompts.length === 1;
+    return { stream: new ReadableStream<LanguageModelV3StreamPart>({ async start(controller) {
+      controller.enqueue({ type: "stream-start", warnings: [] });
+      if (first) {
+        started();
+        await gate;
+        for (const path of paths) controller.enqueue({ type: "tool-call", toolCallId: "edit-" + path.split(".")[0], toolName: "editProjectFile",
+          input: JSON.stringify({ grantId: grant.id, path, expectedHash: contentHash(readFileSync(join(root, path))), edits: [{ oldText: "old", newText: "new" }] }) });
+      } else {
+        controller.enqueue({ type: "text-start", id: "answer" });
+        controller.enqueue({ type: "text-delta", id: "answer", delta: "Keeping both." });
+        controller.enqueue({ type: "text-end", id: "answer" });
+      }
+      controller.enqueue({ type: "finish", finishReason: { unified: first ? "tool-calls" : "stop", raw: undefined }, usage });
+      controller.close();
+    } }) };
+  });
+  const user = ui("original", "Replace old with new");
+  const response = await route.POST(request({ chatId: id, messages: [user] }));
+  assert.equal(response.status, 200);
+  const reader = response.clone().body!.getReader();
+  let target = "";
+  while (!target) {
+    const item = await reader.read();
+    assert.ok(!item.done);
+    target = /"target":"([^"]+)"/.exec(new TextDecoder().decode(item.value))?.[1] ?? "";
+  }
+  void reader.cancel();
+  await entered;
+  const instruction = { id: crypto.randomUUID(), target, text: "保留原件" };
+  const post = (body: unknown, chatId = id) => update(request(body), { params: Promise.resolve({ id: chatId }) });
+  try {
+    assert.equal((await post({ ...instruction, role: "system" })).status, 400);
+    assert.equal((await post(instruction, "other")).status, 409);
+    assert.equal((await post(instruction)).status, 200);
+    assert.equal((await post(instruction)).status, 200);
+    assert.equal((await post({ ...instruction, text: "changed" })).status, 409);
+  } finally { release(); }
+  const wire = await wireText(response);
+  assert.match(wire, /Keeping both/);
+  assert.doesNotMatch(wire, /tool-approval-request/);
+  assert.equal(prompts.length, 2);
+  assert.equal(prompts[1].split(instruction.text).length - 1, 1);
+  assert.match(prompts[1], /user-instruction-changed/);
+  for (const path of paths) assert.equal(readFileSync(join(root, path), "utf8"), "old");
+  const reply = await db.message.findFirstOrThrow({ where: { chatId: id, role: "assistant" } });
+  const saved = decodePersistedAssistantToolMessage(reply.content)!;
+  assert.deepEqual(saved.steering?.map(record => record.state), ["applied"]);
+  assert.equal(saved.steering?.[0].textOffset, 0);
+  assert.equal(saved.steering?.[0].toolCount, paths.length);
+  assert.equal(saved.steering?.[0].reasoningOffset, 0);
+  assert.equal((await post(instruction)).status, 409);
+  await wireText(await route.POST(request({ chatId: id, messages: [user], storedHistory: true, trigger: "regenerate-message", messageId: reply.id })));
+  assert.match(prompts[2], /保留原件/);
+  await wireText(await route.POST(request({ chatId: id, messages: [ui("follow-up", "What changed?")], storedHistory: true })));
+  assert.match(prompts[3], /保留原件/);
+});
+
+test("an update takes precedence over automatically continuing a truncated answer", async t => {
+  const { currentTurn } = await import("@/lib/models/call-slots");
+  const { observeLanguageModel } = await import("@/lib/models/observe-language");
+  const { CONTINUE_INSTRUCTION } = await import("@/lib/models/continuation");
+  providerState.chatFactory = (ref, options) => observeLanguageModel(languageModel, ref, () => languageModel, options);
+  const { id: chatId } = await db.chat.create({ data: { title: "Revise instead of continuing" } });
+  const prompts: string[] = [];
+  t.mock.method(languageModel, "doStream", async options => {
+    prompts.push(JSON.stringify(options.prompt));
+    const first = prompts.length === 1;
+    if (first) {
+      const state = currentTurn()!.steering!;
+      assert.ok(state.submit({ target: state.snapshot().target, id: crypto.randomUUID(), text: "只给一句话" }));
+    }
+    return { stream: new ReadableStream<LanguageModelV3StreamPart>({ start(controller) {
+      controller.enqueue({ type: "stream-start", warnings: [] });
+      if (first) {
+        controller.enqueue({ type: "reasoning-start", id: "plan" });
+        controller.enqueue({ type: "reasoning-delta", id: "plan", delta: "Original plan." });
+        controller.enqueue({ type: "reasoning-end", id: "plan" });
+      }
+      controller.enqueue({ type: "text-start", id: "answer" });
+      controller.enqueue({ type: "text-delta", id: "answer", delta: first ? "Initial draft" : "Short version." });
+      controller.enqueue({ type: "text-end", id: "answer" });
+      controller.enqueue({ type: "finish", finishReason: { unified: first ? "length" : "stop", raw: undefined }, usage });
+      controller.close();
+    } }) };
+  });
+  const wire = await wireText(await route.POST(request({ chatId, messages: [ui("draft", "Write a report")] })));
+  assert.equal(prompts.length, 2);
+  assert.ok(!prompts[1].includes(CONTINUE_INSTRUCTION));
+  assert.match(prompts[1], /Initial draft/);
+  assert.equal(prompts[1].split("只给一句话").length - 1, 1);
+  assert.match(wire, /"state":"applied"/);
+  assert.match(wire, /Short version/);
+  const reply = await db.message.findFirstOrThrow({ where: { chatId, role: "assistant" } });
+  const saved = decodePersistedAssistantToolMessage(reply.content)!;
+  const offset = saved.steering?.[0].textOffset;
+  const sample = wire.match(/"reasoningElapsedMs":(\d+)/);
+  assert.ok(sample, "reasoning time arrives before the final response");
+  assert.equal(Number(sample[1]), saved.steering?.[0].thinkingMs);
+  assert.equal(saved.steering?.[0].reasoningOffset, "Original plan.".length);
+  assert.equal(saved.steering?.[0].thinkingKind, "full");
+  assert.equal(saved.thinking?.tailKind, null);
+  assert.equal(offset, "Initial draft".length);
+  assert.equal(saved.text.slice(0, offset), "Initial draft");
+  assert.equal(saved.text.slice(offset).trim(), "Short version.");
+
+  const { PATCH } = await import("@/app/api/conversations/[id]/messages/[messageId]/route");
+  const patched = await PATCH(new NextRequest("http://localhost/api/messages", {
+    method: "PATCH", headers: { cookie: localAccessCookie(), "content-type": "application/json" },
+    body: JSON.stringify({ content: "Write a short report", expectedTailId: reply.clientMessageId ?? reply.id }),
+  }), { params: Promise.resolve({ id: chatId, messageId: "draft" }) });
+  assert.equal(patched.status, 200);
+  const { historyRevision } = await db.chat.findUniqueOrThrow({ where: { id: chatId } });
+  const regenerated = await route.POST(request({ chatId, storedHistory: true, trigger: "regenerate-message", messageId: "draft",
+    messages: [ui("draft", "Write a short report")], expectedEdit: { historyRevision, tailId: reply.clientMessageId ?? reply.id } }));
+  assert.equal(regenerated.status, 200);
+  await wireText(regenerated);
+  assert.equal(prompts[2].split("只给一句话").length - 1, 1);
+  const updated = await db.message.findFirstOrThrow({ where: { chatId, role: "assistant" } });
+  const inherited = decodePersistedAssistantToolMessage(updated.content)?.steering?.[0];
+  assert.equal(inherited?.textOffset, 0);
+  assert.equal(inherited?.toolCount, 0);
+  assert.equal(inherited?.reasoningOffset, 0);
+  assert.equal(inherited?.thinkingMs, undefined);
+  assert.equal(inherited?.thinkingKind, undefined);
+});
+
+test("an update after approval keeps the first write and requires a fresh decision on the revised target", async t => {
+  const { currentTurn } = await import("@/lib/models/call-slots");
+  const { observeLanguageModel } = await import("@/lib/models/observe-language");
+  providerState.chatFactory = (ref, options) => observeLanguageModel(languageModel, ref, () => languageModel, options);
+  const root = realpathSync.native(mkdtempSync(join(tmpdir(), "ria-edit-chat-"))); roots.push(root);
+  const names = ["changed.txt", "original.txt", "copy.txt"];
+  const update = "保留原件，改副本。" + "文件说明".repeat(130) + "不要覆盖原件。";
+  for (const name of names) writeFileSync(join(root, name), "before\n");
+  const grant = await createGrant({ path: root });
+  const { id: chatId } = await db.chat.create({ data: { title: "Updated plan", workspaceGrantId: grant.id, approvalRule: "ask" } });
+  const prompts: string[] = [];
+  t.mock.method(languageModel, "doStream", async options => {
+    const path = names[prompts.length];
+    prompts.push(JSON.stringify(options.prompt));
+    if (path === "original.txt") {
+      const state = currentTurn()!.steering!;
+      assert.ok(state.submit({ target: state.snapshot().target, id: crypto.randomUUID(), text: update }));
+    } else if (prompts.length === 4) {
+      const state = currentTurn()!.steering!;
+      const run = await db.agentRun.findFirstOrThrow({ where: { chatId, status: "running" } });
+      assert.equal(run.goal, "Change the files\n[User update] " + update);
+      assert.ok(state.submit({ target: state.snapshot().target, id: crypto.randomUUID(), text: "只报告结果" }));
+    }
+    return { stream: new ReadableStream<LanguageModelV3StreamPart>({ start(controller) {
+      controller.enqueue({ type: "stream-start", warnings: [] });
+      if (path) {
+        controller.enqueue({ type: "reasoning-start", id: "file" });
+        controller.enqueue({ type: "reasoning-delta", id: "file", delta: "  " + path + " 📝\n" });
+        controller.enqueue({ type: "reasoning-end", id: "file" });
+      }
+      if (path === "changed.txt" || path === "original.txt") {
+        controller.enqueue({ type: "text-start", id: "intro" });
+        controller.enqueue({ type: "text-delta", id: "intro", delta: path === "changed.txt" ? "Before.\n\n" : "After." });
+        controller.enqueue({ type: "text-end", id: "intro" });
+      }
+      if (path === "original.txt") controller.enqueue({ type: "tool-call", toolCallId: "stale-read", toolName: "readProjectFile",
+        input: JSON.stringify({ grantId: grant.id, path }) });
+      if (path) controller.enqueue({ type: "tool-call", toolCallId: path, toolName: "editProjectFile",
+        input: JSON.stringify({ grantId: grant.id, path, expectedHash: contentHash(Buffer.from("before\n")), content: "after\n" }) });
+      else {
+        controller.enqueue({ type: "text-start", id: "answer" });
+        controller.enqueue({ type: "text-delta", id: "answer", delta: "Done." });
+        controller.enqueue({ type: "text-end", id: "answer" });
+      }
+      controller.enqueue({ type: "finish", finishReason: { unified: path ? "tool-calls" : "stop", raw: undefined }, usage });
+      controller.close();
+    } }) };
+  });
+  const user = ui("edit", "Change the files");
+  const submit = (decision?: unknown) => route.POST(request({ chatId, storedHistory: true, messages: decision ? [user, decision] : [user] }));
+  await wireText(await submit());
+  const row = await db.message.findFirstOrThrow({ where: { chatId, role: "assistant" } });
+  const saved = async () => decodePersistedAssistantToolMessage((await db.message.findUniqueOrThrow({ where: { id: row.id } })).content)!;
+  const approve = (tool: NonNullable<Awaited<ReturnType<typeof saved>>>["tools"][number]) => submit({
+    role: "assistant", id: row.clientMessageId ?? row.id, parts: [{ type: "tool-editProjectFile", toolCallId: tool.toolCallId,
+      state: "approval-responded", input: tool.input, approval: { id: tool.approval!.id, approved: true } }],
+  });
+  const first = (await saved()).tools[0];
+  assert.equal(first.state, "approval-requested");
+  assert.match(first.toolCallId, /^call_/);
+  const resumed = await approve(first);
+  const result = await wireText(resumed);
+  assert.equal(resumed.status, 200, result);
+  assert.match(result, /"state":"applied"/);
+  const current = await saved();
+  assert.deepEqual(current.tools.map(tool => tool.state), ["output-available", "output-available", "output-available", "approval-requested"]);
+  assert.equal((current.tools[2].output as { skipped: string }).skipped, "user-instruction-changed");
+  assert.equal((current.tools[1].output as { skipped: string }).skipped, "user-instruction-changed");
+  assert.equal(current.text.slice(0, current.steering?.[0].textOffset), "Before.\n\nAfter.");
+  const beforeUpdate = "changed.txt 📝\n  original.txt 📝\n";
+  assert.equal(current.steering?.[0].toolCount, 3);
+  assert.equal(current.steering?.[0].reasoningOffset, beforeUpdate.length);
+  assert.equal(current.steering?.[0].thinkingKind, "full");
+  assert.equal(current.thinking?.tailKind, "full");
+  assert.equal(current.reasoning?.slice(0, current.steering?.[0].reasoningOffset), beforeUpdate);
+  assert.deepEqual(current.steering?.map(item => [item.state, item.started]), [["applied", ["editProjectFile"]]]);
+  assert.match(prompts[2], /保留原件，改副本/);
+  const contents = () => names.map(path => readFileSync(join(root, path), "utf8").trim());
+  assert.deepEqual(contents(), ["after", "before", "before"]);
+  const revised = current.tools[3];
+  assert.notEqual(revised.approval?.id, first.approval?.id);
+  assert.equal((await approve({ ...revised, approval: first.approval })).status, 409);
+  assert.deepEqual(contents(), ["after", "before", "before"]);
+  await wireText(await approve(revised));
+  assert.match(prompts[3], /保留原件，改副本/);
+  assert.deepEqual(contents(), ["after", "before", "after"]);
+  assert.equal(prompts[4].split(update).length - 1, 1);
+  assert.equal(prompts[4].split("只报告结果").length - 1, 1);
+  const final = await saved();
+  assert.deepEqual(final.steering?.slice(0, 1), current.steering);
+  assert.equal(final.steering?.[1].state, "applied");
+  assert.equal(final.steering?.[1].toolCount, 4);
+  assert.deepEqual(final.steering?.[1].started, ["editProjectFile"], "a skipped read was never started");
+  assert.equal(final.steering?.[1].reasoningOffset, (beforeUpdate + "  copy.txt 📝\n").length);
+  assert.equal(final.steering?.[1].thinkingKind, "full");
+  assert.equal(final.steering?.[1].thinkingMs, final.thinking?.durationMs);
+  assert.equal(final.thinking?.tailKind, null);
+  assert.ok(final.runId);
+  const run = await db.agentRun.findFirstOrThrow({ where: { id: final.runId, chatId, status: "succeeded" } });
+  assert.equal(run.goal, "Change the files\n[User update] " + update + "\n[User update] 只报告结果");
+});
+
+test("file discovery uses the original request and all applied instructions in the current turn", async t => {
+  const { currentTurn } = await import("@/lib/models/call-slots");
+  const { observeLanguageModel } = await import("@/lib/models/observe-language");
+  providerState.chatFactory = (ref, options) => observeLanguageModel(languageModel, ref, () => languageModel, options);
+  const root = realpathSync.native(mkdtempSync(join(tmpdir(), "ria-edit-chat-"))); roots.push(root);
+  writeFileSync(join(root, "report.txt"), "test");
+  const { id: chatId } = await db.chat.create({ data: { title: "Find report", approvalRule: "full" } });
+  let step = 0;
+  t.mock.method(languageModel, "doStream", async () => {
+    const current = step++;
+    if (current === 0) {
+      const state = currentTurn()!.steering!;
+      for (const text of ["Only in " + root, "List the result without reading the file."])
+        assert.ok(state.submit({ target: state.snapshot().target, id: crypto.randomUUID(), text }));
+    }
+    return { stream: new ReadableStream<LanguageModelV3StreamPart>({ start(controller) {
+      controller.enqueue({ type: "stream-start", warnings: [] });
+      if (current === 1) controller.enqueue({ type: "tool-call", toolCallId: "find", toolName: "findExternalProjectFiles",
+        input: JSON.stringify({ name: "report.txt", directory: root }) });
+      else {
+        controller.enqueue({ type: "text-start", id: "answer" });
+        controller.enqueue({ type: "text-delta", id: "answer", delta: current ? "Done." : "Looking." });
+        controller.enqueue({ type: "text-end", id: "answer" });
+      }
+      controller.enqueue({ type: "finish", finishReason: { unified: current === 1 ? "tool-calls" : "stop", raw: undefined }, usage });
+      controller.close();
+    } }) };
+  });
+  const wire = await wireText(await route.POST(request({ chatId, messages: [ui("find", "Locate report.txt")] })));
+  const reply = await db.message.findFirstOrThrow({ where: { chatId, role: "assistant" } });
+  const saved = decodePersistedAssistantToolMessage(reply.content)!;
+  assert.equal((saved.tools[0]?.output as { status?: string })?.status, "found", wire);
 });

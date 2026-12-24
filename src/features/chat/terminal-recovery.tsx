@@ -8,6 +8,7 @@ import { Button } from "@/components/ui/button";
 import { Checkbox } from "@/components/ui/checkbox";
 import { Spinner } from "@/components/ui/spinner";
 import { formatDateTime, t, tf } from "@/lib/locale";
+import { workspaceFetch } from "@/lib/workspace-client";
 import { useLocale } from "@/lib/locale/client";
 import type { RestoreHunk } from "@/lib/project-files/restore-hunks";
 import type { TerminalRecoveryResult } from "@/lib/project-files/terminal-recovery";
@@ -85,7 +86,7 @@ export function FileRecovery({ chatId, runIds, grantId, path, disabled, onApplie
       const body = edits ? { grantId, path, runIds, ...(action === "preview" ? { action: "hunk-preview" } :
         { action: reapply ? "hunk-redo" : "hunk-undo", ids: picked, version: result?.version }) }
         : { action, grantId, path, runIds, ...selection };
-      const response = await fetch(`/api/conversations/${encodeURIComponent(chatId)}/${edits ? "undo" : "terminal-recovery"}`, {
+      const response = await workspaceFetch(`/api/conversations/${encodeURIComponent(chatId)}/${edits ? "undo" : "terminal-recovery"}`, {
         method: "POST", headers: { "Content-Type": "application/json" }, signal: controller.signal,
         body: JSON.stringify(body),
       });

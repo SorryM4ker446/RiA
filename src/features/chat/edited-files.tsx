@@ -1,4 +1,5 @@
 "use client";
+import { workspaceFetch } from "@/lib/workspace-client";
 import { useLocale } from "@/lib/locale/client";
 
 import { t, tf, localizeMessage } from "@/lib/locale";
@@ -16,7 +17,7 @@ import { Reveal } from "@/components/ui/reveal";
 import { useToast } from "@/components/ui/toast";
 import { Card, CardContent, CardDescription, CardHeader, CardTitle } from "@/components/ui/card";
 import { cn } from "@/lib/utils/cn";
-import { collectEditedFiles, type EditedFile } from "@/lib/terminal/file-change-summary";
+import type { collectEditedFiles, EditedFile } from "@/lib/terminal/file-change-summary";
 import type { UndoItem } from "@/lib/checkpoints/undo";
 import { FileRecovery } from "./terminal-recovery";
 
@@ -55,7 +56,7 @@ function blockedLine(item: UndoItem): string | null {
 }
 
 async function requestUndo(chatId: string, runIds: string[], action: UndoRequest, files?: FileRef[]): Promise<UndoItem[]> {
-  const response = await fetch(`/api/conversations/${encodeURIComponent(chatId)}/undo`, { method: "POST", headers: { "Content-Type": "application/json" }, body: JSON.stringify({ runIds, action, ...(files ? { files } : {}) }) });
+  const response = await workspaceFetch(`/api/conversations/${encodeURIComponent(chatId)}/undo`, { method: "POST", headers: { "Content-Type": "application/json" }, body: JSON.stringify({ runIds, action, ...(files ? { files } : {}) }) });
   const payload = await response.json().catch(() => null);
   if (!response.ok) throw new Error(payload?.error?.message ?? t("ui.chat.edited-files.undoFailed"));
   return payload.data.files as UndoItem[];
@@ -81,7 +82,7 @@ function UndoDialog({ open, items, loading, onCancel, onConfirm }: {
     setPicked(next);
   };
   const count = ready.filter(item => chosen.has(refKey(item))).length;
-  return <AlertDialog open={open} onOpenChange={next => { if (!next) { setPicked(null); onCancel(); } }}>
+  return <AlertDialog open={open} onOpenChange={next => { if (!next) onCancel(); }}>
     <AlertDialogContent className="edited-files-dialog">
       <AlertDialogHeader>
         <AlertDialogTitle>{t("ui.chat.edited-files.undoTitle")}</AlertDialogTitle>
@@ -93,7 +94,7 @@ function UndoDialog({ open, items, loading, onCancel, onConfirm }: {
           const canPick = !loading && item.status === "ready";
           const blocked = loading ? null : blockedLine(item);
           return <li key={refKey(item)} className="edited-files-choice" data-blocked={blocked ? "" : undefined}>
-            <Checkbox id={id} disabled={!canPick} checked={canPick && chosen.has(refKey(item))} onCheckedChange={value => toggle(item, value === true)} aria-label={item.path} />
+            <Checkbox id={id} disabled={!open || !canPick} checked={canPick && chosen.has(refKey(item))} onCheckedChange={value => toggle(item, value === true)} aria-label={item.path} />
             <label htmlFor={canPick ? id : undefined} className="flex min-w-0 flex-1 flex-col">
               <span className="truncate text-[13px] font-medium text-foreground">{item.path}</span>
               {item.file?.external ? <span className="break-all text-xs text-muted-foreground">{item.file.cwd}</span> : null}
@@ -110,7 +111,7 @@ function UndoDialog({ open, items, loading, onCancel, onConfirm }: {
         <span className="text-xs text-muted-foreground">{loading ? null : t("ui.chat.edited-files.undoReversible")}</span>
         <div className="flex gap-2">
           <AlertDialogCancel>{t("ui.confirm.cancel")}</AlertDialogCancel>
-          <Button size="sm" disabled={loading || count === 0} onClick={() => { const files = ready.filter(item => chosen.has(refKey(item))).map(({ grantId, path }) => ({ grantId, path })); setPicked(null); onConfirm(files); }}>
+          <Button size="sm" disabled={!open || loading || count === 0} onClick={() => { const files = ready.filter(item => chosen.has(refKey(item))).map(({ grantId, path }) => ({ grantId, path })); onConfirm(files); }}>
             {loading ? <Spinner data-icon="inline-start" /> : <Undo2 data-icon="inline-start" />}
             {loading ? t("ui.chat.edited-files.undoChecking") : tf("ui.chat.edited-files.undoCount", { count })}
           </Button>
@@ -120,9 +121,9 @@ function UndoDialog({ open, items, loading, onCancel, onConfirm }: {
   </AlertDialog>;
 }
 
-export function EditedFiles({ parts, chatId = null, runIds = [], fromRecords = false }: { parts: readonly unknown[]; chatId?: string | null; runIds?: string[]; fromRecords?: boolean }) {
+export function EditedFiles({ changes, chatId = null, runIds = [], fromRecords = false }: { changes?: ReturnType<typeof collectEditedFiles>; chatId?: string | null; runIds?: string[]; fromRecords?: boolean }) {
   useLocale();
-  const { files: messageFiles, complete } = collectEditedFiles(parts);
+  const { files: messageFiles, complete } = changes ?? { files: [], complete: true };
   const toast = useToast();
   const [expanded, setExpanded] = useState(false);
   const [opening, setOpening] = useState<string | null>(null);
@@ -133,7 +134,13 @@ export function EditedFiles({ parts, chatId = null, runIds = [], fromRecords = f
   // Files with an undo or redo under way, and a per-file note left by the last attempt.
   const [working, setWorking] = useState<Set<string>>(new Set());
   const [notes, setNotes] = useState<Map<string, string>>(new Map());
-  const [dialog, setDialog] = useState<{ items: UndoItem[]; loading: boolean } | null>(null);
+  const preview = useRef(0);
+  const [dialog, setDialog] = useState<{ id: number; items: UndoItem[]; loading: boolean; open: boolean } | null>(null);
+  function closePreview() {
+    preview.current++;
+    // Preserve rows and checkmarks through Radix's exit animation.
+    setDialog(current => current && { ...current, open: false });
+  }
   const cardRef = useRef<HTMLDivElement>(null);
   const runKey = runIds.join(",");
   const canUndo = !!chatId && runIds.length > 0 && (fromRecords || messageFiles.length > 0);
@@ -185,7 +192,7 @@ export function EditedFiles({ parts, chatId = null, runIds = [], fromRecords = f
     setOpening(refKey(file));
     setError(null);
     try {
-      const response = await fetch("/api/terminal/files/resolve", { method: "POST", headers: { "Content-Type": "application/json" }, body: JSON.stringify({ grantId: file.grantId, path: file.path }) });
+      const response = await workspaceFetch("/api/terminal/files/resolve", { method: "POST", headers: { "Content-Type": "application/json" }, body: JSON.stringify({ grantId: file.grantId, path: file.path }) });
       const payload = await response.json();
       if (!response.ok) throw new Error(payload.error?.message ?? t("ui.chat.edited-files.couldNotOpenFile"));
       if (!(await bridge.openFile(payload.data.absolutePath)).opened) throw new Error(t("ui.chat.edited-files.theSystemCouldNotOpenThis"));
@@ -236,11 +243,13 @@ export function EditedFiles({ parts, chatId = null, runIds = [], fromRecords = f
   async function chooseAndUndo() {
     if (!chatId) return;
     const listed = undoable.length ? undoable : [...(states?.values() ?? [])].filter(item => !item.undone);
-    setDialog({ items: listed, loading: true });
+    const id = ++preview.current;
+    setDialog({ id, items: listed, loading: true, open: true });
     setError(null);
     try {
       const items = await requestUndo(chatId, runIds, "preview");
-      setDialog(current => current && { items, loading: false });
+      if (id !== preview.current) return;
+      setDialog({ id, items, loading: false, open: true });
       // What the check found stays on the rows too, after the dialog closes.
       setNotes(current => {
         const next = new Map(current);
@@ -248,7 +257,8 @@ export function EditedFiles({ parts, chatId = null, runIds = [], fromRecords = f
         return next;
       });
     } catch (cause) {
-      setDialog(null);
+      if (id !== preview.current) return;
+      closePreview();
       setError(cause instanceof Error ? cause.message : t("ui.chat.edited-files.undoFailed"));
     }
   }
@@ -298,13 +308,13 @@ export function EditedFiles({ parts, chatId = null, runIds = [], fromRecords = f
             {state?.selectableHunks && chatId && runIds.length ? <FileRecovery edits
               key={`edits:${chatId}:${runKey}`} chatId={chatId} runIds={runIds} grantId={file.grantId} path={file.path}
               displayPath={file.external ? `${parent}${separator}${filename}` : file.path}
-              disabled={busy || !!dialog} onApplied={async () => {
+              disabled={busy || dialog?.open === true} onApplied={async () => {
                 setNotes(current => { const next = new Map(current); next.delete(refKey(file)); return next; });
                 await refresh();
               }} /> : null}
             {file.observed && !file.external && chatId && runIds.length ? <FileRecovery
               key={`${chatId}:${runKey}`} chatId={chatId} runIds={runIds} grantId={file.grantId} path={file.path}
-              disabled={busy || !!dialog} onApplied={refresh} /> : null}
+              disabled={busy || dialog?.open === true} onApplied={refresh} /> : null}
             {canUndo && (!file.observed || state) ? <DropdownMenu modal={false}>
               <DropdownMenuTrigger asChild><Button type="button" size="icon-sm" variant="ghost" className="edited-files-more shrink-0 text-muted-foreground" disabled={rowBusy || !states} aria-label={tf("ui.chat.edited-files.fileActions", { path: file.path })}><MoreHorizontal aria-hidden="true" /></Button></DropdownMenuTrigger>
               <DropdownMenuContent align="end" className="max-w-72"><DropdownMenuGroup>
@@ -317,11 +327,11 @@ export function EditedFiles({ parts, chatId = null, runIds = [], fromRecords = f
   };
   const observed = files.some(file => file.observed);
   const title = t(observed ? "ui.chat.edited-files.observedFiles" : "ui.chat.edited-files.recentlyEditedFiles");
-  return <div ref={cardRef} className="mt-5"><Card className="edited-files" role="region" aria-label={title}>
+  return <div ref={cardRef} className="answer-edits mt-5"><Card className="edited-files" role="region" aria-label={title}>
     <CardHeader className="gap-0 px-3 pb-1 pt-3">
       <CardTitle className="flex min-h-7 items-center gap-2 text-[13px] font-medium"><Files aria-hidden="true" className="size-4 text-muted-foreground" />{title}<Badge variant="secondary">{files.length}</Badge>
         {undoneCount ? <span className="text-xs font-normal text-muted-foreground">{tf("ui.chat.edited-files.undoneCount", { count: undoneCount })}</span> : null}
-        {headerAction ? <Button type="button" variant="ghost" size="sm" className="ml-auto h-7 text-xs font-normal text-muted-foreground" disabled={busy || !!dialog} onClick={headerAction.act}>
+        {headerAction ? <Button type="button" variant="ghost" size="sm" className="ml-auto h-7 text-xs font-normal text-muted-foreground" disabled={busy || dialog?.open === true} onClick={headerAction.act}>
           {busy ? <Spinner data-icon="inline-start" /> : <headerAction.icon data-icon="inline-start" />}{headerAction.label}
         </Button> : null}
       </CardTitle>
@@ -341,7 +351,11 @@ export function EditedFiles({ parts, chatId = null, runIds = [], fromRecords = f
       {!complete || !canOpen ? <p className="px-2 py-1 text-xs text-muted-foreground">{!complete ? t("ui.chat.edited-files.statsIncomplete") : t("ui.chat.edited-files.openFilesInTheDesktopApp")}</p> : null}
       <Reveal>{error ? <Alert variant="destructive"><AlertDescription>{localizeMessage(error)}</AlertDescription></Alert> : null}</Reveal>
     </CardContent>
-    {canUndo ? <UndoDialog open={!!dialog} items={dialog?.items ?? []} loading={dialog?.loading ?? false}
-      onCancel={() => setDialog(null)} onConfirm={files => { setDialog(null); void run("undo", files); }} /> : null}
+    {canUndo && dialog ? <UndoDialog key={dialog.id} open={dialog.open} items={dialog.items} loading={dialog.loading}
+      onCancel={closePreview} onConfirm={files => {
+        if (dialog.id !== preview.current) return;
+        closePreview();
+        void run("undo", files);
+      }} /> : null}
   </Card></div>;
 }

@@ -3,12 +3,12 @@ import path from "node:path";
 import { z } from "zod";
 import { LOCAL_FILE_LIMITS } from "@/lib/local-files/limits";
 import { isSensitiveProjectPath, resolveProjectDirectory } from "@/lib/local-files/safe-path";
-import { terminalGrant } from "@/lib/terminal/runtime";
+import type { DelegatedDirectory } from "@/lib/local-files/delegated-directory";
 import { ApiError } from "@/lib/server/api-error";
 import { t } from "@/lib/locale";
 import { readScopedProjectInstructions } from "@/lib/local-files/project-instructions";
 import { ProjectSearch, resumeSearch, saveSearch } from "./search";
-import { projectGrantId, projectPath, recheckProjectGrant } from "./service";
+import { projectGrant, projectGrantId, projectPath, recheckProjectGrant } from "./service";
 
 const scope = { grantId: projectGrantId, directory: projectPath.default(".") };
 const scanLimit = LOCAL_FILE_LIMITS.filesPerWalk;
@@ -42,7 +42,7 @@ export const searchProjectFilesInput = z.strictObject({
 }, "Supply file filters or text (required for regex), or continue with a cursor and no filters.");
 
 export type SearchQuery = z.infer<typeof searchProjectFilesInput>;
-type WorkspaceCheck = { signal?: AbortSignal; verifyWorkspace?: () => Promise<void> };
+type WorkspaceCheck = { signal?: AbortSignal; verifyWorkspace?: () => Promise<void>; directoryScope?: DelegatedDirectory };
 type ProjectDirectory = Awaited<ReturnType<typeof resolveProjectDirectory>>;
 
 async function verifyDirectory(grant: { realPath: string }, directory: ProjectDirectory) {
@@ -51,10 +51,10 @@ async function verifyDirectory(grant: { realPath: string }, directory: ProjectDi
 }
 
 export async function listProjectDirectory(input: z.infer<typeof listProjectDirectoryInput>, {
-  signal, verifyWorkspace, acceptEntry,
+  signal, verifyWorkspace, acceptEntry, directoryScope,
 }: WorkspaceCheck & { acceptEntry?: (name: string, kind: "file" | "directory" | "link") => boolean } = {}) {
   signal?.throwIfAborted();
-  const grant = await terminalGrant(input.grantId);
+  const grant = await projectGrant(input.grantId, directoryScope);
   const directory = await resolveProjectDirectory(grant, input.directory);
   const instructions = await readScopedProjectInstructions(grant, directory.relativePath, signal);
   if (input.expectedVersion && input.expectedVersion !== directory.version) throw changed();
@@ -75,7 +75,7 @@ export async function listProjectDirectory(input: z.infer<typeof listProjectDire
   } finally { await dir.close().catch(error => { if (error.code !== "ERR_DIR_CLOSED") throw error; }); }
   await verifyDirectory(grant, directory);
   await verifyWorkspace?.();
-  await recheckProjectGrant(grant);
+  await recheckProjectGrant(grant, directoryScope);
   signal?.throwIfAborted();
   entries.sort((a, b) => a.name < b.name ? -1 : a.name > b.name ? 1 : 0);
   const end = input.offset + input.limit;
@@ -87,17 +87,17 @@ export async function listProjectDirectory(input: z.infer<typeof listProjectDire
 export async function searchProjectFiles(input: SearchQuery, options: WorkspaceCheck & {
   chatId?: string | null; paginate?: boolean;
 } = {}) {
-  const { signal, verifyWorkspace, chatId = null, paginate = true } = options;
+  const { signal, verifyWorkspace, chatId = null, paginate = true, directoryScope } = options;
   signal?.throwIfAborted();
-  const grant = await terminalGrant(input.grantId);
+  const grant = await projectGrant(input.grantId, directoryScope);
   await verifyWorkspace?.();
   const checkAccess = async () => {
     await verifyWorkspace?.();
-    await recheckProjectGrant(grant);
+    await recheckProjectGrant(grant, directoryScope);
     signal?.throwIfAborted();
   };
-  const search = input.cursor ? resumeSearch(input.cursor, grant, chatId)
-    : new ProjectSearch(grant, await resolveProjectDirectory(grant, input.directory), chatId, input);
+  const search = input.cursor ? resumeSearch(input.cursor, grant, chatId, directoryScope)
+    : new ProjectSearch(grant, await resolveProjectDirectory(grant, input.directory), chatId, input, directoryScope);
   let nextCursor: string | null = null;
   try {
     const { relativePath } = search.root;

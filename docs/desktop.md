@@ -63,7 +63,9 @@ The main process chooses an available loopback port, applies SQLite migrations, 
 
 The development terminal stays attached while Electron runs. Next.js startup and request output goes to `.desktop-data/dev/logs/desktop.log`, so a quiet terminal after TypeScript compilation does not by itself indicate a stall. The launcher must allow Electron's window to show on Windows; only background services and intentionally hidden smoke tests use hidden process startup.
 
-When restarting the local service, Electron first leaves the old page, then reloads Settings after the service is ready. The temporary blank page prevents the old development hot-reload connection from aborting navigation during restart; cookies and persisted data are retained.
+Saving a changed service configuration requests a restart. With no changes, **Restart local service** is available separately. The main process coordinates this operation with data moves and update installation. If there is active work, let it finish or stop it before trying again.
+
+Electron detaches the old page, waits for the previous server process to exit, and starts a replacement. Cookies and persisted data are retained. If the settings page fails to load, the app tries to open chat. Reminder polling and conversation notifications follow the new service independently of page navigation. If quitting fails to stop the server, Electron keeps track of it and offers a retry.
 
 Desktop logs rotate at 2 MiB per file, retaining the active file plus three archives (`desktop.log.1` through `.3`), up to 8 MiB total. Next stdout/stderr goes through the same parent-process writer and redaction rules instead of a file descriptor that bypasses rotation. Complete output lines are buffered across chunks for redaction; lines over 16 Ki characters are omitted, and entries larger than a file are replaced with an omission marker. Oversized logs from older versions are capped when rotated. Rotation/write failures do not stop the app; diagnostics may be lost when the log directory is unwritable. Do not use these bounded diagnostic files as durable audit logs.
 

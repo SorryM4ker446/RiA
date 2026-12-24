@@ -20,12 +20,12 @@ import { NextRequest } from "next/server";
 async function POSTHandler(req: NextRequest) {
   let finishParsing = trackIncomingSubmission(req.headers.get("x-ria-submission"));
   const requestTurnId = req.headers.get("x-ria-turn-id");
-  let finishTurnParsing = trackIncomingTurn(requestTurnId);
+  let finishTurnParsing = trackIncomingTurn(requestTurnId, req.headers.get("x-ria-turn-chat-id"));
   try {
     await requireLocalWorkspace(req);
     enforceRateLimit("chat");
     const submission = await readChatSubmission(req);
-    const chatId = submission.requestedChatId ?? crypto.randomUUID();
+    const chatId = submission.targetChatId;
     const replay = async () => {
       const saved = await savedSubmission(submission);
       return saved ? replaySubmissionReceipt(saved.chatId, saved.messageId, submission.body.model?.modelId) : null;
@@ -44,11 +44,14 @@ async function POSTHandler(req: NextRequest) {
     const response = holdTurn(chatId, async signal => {
       const receipt = await replay();
       if (receipt) return receipt;
+      signal.throwIfAborted();
       const input = await resolveChatRequest(submission);
+      signal.throwIfAborted();
       modelRef = input.modelRef;
       return answerChatRequest(input, signal);
     }, {
       source: "chat",
+      allowSteering: submission.isApprovalResume ? "after-approval" : !submission.latestUserMessage?.notice && submission.body.trigger !== "regenerate-message",
       settle: async (chatId, outcome) => {
         if (namesConversation && modelRef && (outcome === "succeeded" || outcome === "waiting_approval")) {
           void nameConversation(chatId, modelRef);
@@ -56,6 +59,8 @@ async function POSTHandler(req: NextRequest) {
         await markTurnAnswered(chatId, outcome);
       },
       requestMessageId: submission.body.messages.at(-1)?.id ?? null,
+      replaceAfter: submission.body.trigger === "regenerate-message" && submission.body.storedHistory && !submission.isApprovalResume
+        ? submission.latestUserMessage?.id : undefined,
       turnId: requestTurnId && /^[a-f0-9-]{36}$/.test(requestTurnId) ? requestTurnId : undefined,
     });
     finishParsing?.();

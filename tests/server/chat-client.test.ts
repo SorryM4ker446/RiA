@@ -1,5 +1,6 @@
 import assert from "node:assert/strict";
 import { test } from "node:test";
+import { encodePersistedUserMessage } from "@/lib/ai/ui-message";
 import { chatApi, createChatTransport, filesToUploadParts, persistConversationMessage } from "@/features/chat/api-client";
 import type { UIMessage } from "ai";
 
@@ -13,6 +14,7 @@ test("chat API client preserves actionable API errors and handles non-JSON failu
 test("chat transport bounds loaded history while retaining the active turn and regeneration metadata", async (t) => {
   let sent;
   t.mock.method(globalThis, "fetch", async (_url, options) => {
+    assert.equal(new Headers(options.headers).get("X-RiA-Workspace"), "original");
     sent = JSON.parse(options.body);
     return new Response("data: [DONE]\n\n", { headers: { "Content-Type": "text/event-stream" } });
   });
@@ -59,10 +61,32 @@ test("media generation and message persistence send private references without e
   assert.equal(JSON.stringify(calls).includes("base64"), false);
 });
 
+test("direct messages accept normalized attachments after a lost response but reject different saved messages", async t => {
+  const file = { url: "/api/media/asset", mediaType: "image/png" };
+  const message = (text: string, attachment: typeof file) => encodePersistedUserMessage({ type: "user-message", text, files: [attachment] });
+  const input = { chatId: "chat", clientMessageId: "client", role: "user" as const, content: message("Prompt", file), status: "success" as const };
+  const normalized = { ...file, relativePath: "private/asset.png", assetId: "asset" };
+  let saved: Record<string, string> = { ...input, content: message("Prompt", normalized) };
+  const calls = t.mock.method(globalThis, "fetch", async (url, options) => {
+    if (options.method === "POST") throw new TypeError("No response");
+    assert.equal(url, "/api/conversations/chat/messages/client");
+    return Response.json({ data: saved });
+  });
+  await persistConversationMessage(input);
+  for (const change of [{ clientMessageId: "other" }, { role: "assistant" }, { status: "error" },
+    { content: message("Changed", normalized) }, { content: message("Prompt", { ...normalized, url: "/api/media/other" }) }]) {
+    saved = { ...input, ...change };
+    await assert.rejects(persistConversationMessage(input), /No response/);
+  }
+  assert.equal(calls.mock.callCount(), 12);
+});
+
 test("attachment upload rejects invalid files before HTTP and uses multipart for valid files", async (t) => {
   const calls = t.mock.method(globalThis, "fetch", async (_url, options) => {
     assert.ok(options.body instanceof FormData);
-    assert.equal(options.headers, undefined);
+    const headers = new Headers(options.headers);
+    assert.equal(headers.get("X-RiA-Workspace"), "original");
+    assert.equal(headers.has("Content-Type"), false, "the browser must supply the multipart boundary");
     assert.equal(options.body.getAll("files").length, 1);
     return Response.json({ data: [{ url: "/api/media/asset-id", mediaType: "image/png", filename: "image.png" }] });
   });

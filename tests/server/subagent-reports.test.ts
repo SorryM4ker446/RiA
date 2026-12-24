@@ -1,0 +1,310 @@
+import assert from "node:assert/strict";
+import { after, beforeEach, test, type TestContext } from "node:test";
+import type { LanguageModelV3GenerateResult } from "@ai-sdk/provider";
+import type { SubagentOutcome } from "@/lib/agents/subagents";
+import { createTestDatabase } from "../helpers/database";
+import { CHAT_MODEL_REF, seedTestModelPreferences } from "../helpers/model-library";
+import { languageModel, resetProviderState } from "../helpers/model-provider";
+
+const cleanup = createTestDatabase();
+process.env.RIA_TEST_PROVIDER = "1";
+const { db } = await import("@/db");
+const { startRun } = await import("@/lib/agent/runs");
+const { createChatToolSet } = await import("@/tools/execution");
+const { onSubagentEvent, onSubagentFinished, readSubagent, startSubagent, stopSubagent, formatReports } = await import("@/lib/agents/subagents");
+
+beforeEach(async (t: TestContext) => {
+  t.mock.method(console, "info", () => {});
+  process.env.APP_RUNTIME = "test";
+  process.env.OPENROUTER_API_KEY = "offline-fixture-placeholder";
+  resetProviderState();
+  await seedTestModelPreferences(db);
+});
+after(async () => { await db.$disconnect(); cleanup(); });
+
+test("a task cannot claim a manual background report through a follow-up before delivery", async () => {
+  const { runInTurn } = await import("@/lib/models/call-slots");
+  const { settleHeldSubagentReports } = await import("@/lib/agents/subagents");
+  const { id: chatId } = await db.chat.create({ data: { title: "Background" } });
+  const params = { chatId, title: "Review", task: "Check", background: true,
+    modelRef: CHAT_MODEL_REF, parentToolCallId: "delegate", userText: [] };
+  const child = await startSubagent(params);
+  assert.equal((await child.outcome).status, "done");
+  const resume = () => runInTurn({ ended: false, notify() {}, taskRunId: "another-task" }, () =>
+    startSubagent({ ...params, previousId: child.id, background: false, parentToolCallId: "follow" }));
+  await assert.rejects(resume(), { code: "CONFLICT" });
+  const tools = await createChatToolSet({ chatId, modelRef: CHAT_MODEL_REF });
+  await assert.rejects(async () => runInTurn({ ended: false, notify() {}, taskRunId: "another-task" }, async () =>
+    tools.checkSubagents.execute!({ id: child.id, search: "result" }, { toolCallId: "search", messages: [] })), { code: "NOT_FOUND" });
+  await settleHeldSubagentReports([child.id]);
+  assert.equal((await (await resume()).outcome).status, "done");
+});
+
+test("a cancelled task keeps its report isolated when retirement fails", async t => {
+  t.mock.method(console, "error", () => {});
+  const { runInTurn } = await import("@/lib/models/call-slots");
+  const { releaseTaskReports, hasReportToContinue, pendingSubagentReports } = await import("@/lib/agents/subagents");
+  const { id: chatId } = await db.chat.create({ data: { title: "Cancelled report" } });
+  const taskRunId = "retiring-task";
+  const child = await runInTurn({ ended: false, notify() {}, taskRunId }, () =>
+    startSubagent({ chatId, title: "Review", task: "Check", background: true,
+      modelRef: CHAT_MODEL_REF, parentToolCallId: "delegate", userText: [] }));
+  assert.equal((await child.outcome).status, "done");
+  await db.$executeRawUnsafe("CREATE TRIGGER reject_retirement BEFORE UPDATE OF delivered ON subagent_runs BEGIN SELECT RAISE(ABORT, 'failure'); END");
+  try {
+    await assert.rejects(releaseTaskReports(taskRunId, true));
+    assert.equal(await hasReportToContinue(chatId), false);
+    assert.deepEqual((await pendingSubagentReports(chatId)).ids, []);
+  } finally { await db.$executeRawUnsafe("DROP TRIGGER reject_retirement"); }
+  assert.deepEqual((await pendingSubagentReports(chatId)).ids, []);
+  assert.equal((await db.subagentRun.findUniqueOrThrow({ where: { id: child.id } })).delivered, true);
+});
+
+test("a stop delivered during report persistence cannot claim it cancelled the child", async t => {
+  const { id: chatId } = await db.chat.create({ data: { title: "Settling" } });
+  const update = db.subagentRun.update;
+  const stops: boolean[] = [];
+  // Inject the stop at the exact handoff to the real database write.
+  db.subagentRun.update = args => {
+    stops.push(stopSubagent(chatId, args.where.id!));
+    return update(args);
+  };
+  t.after(() => { db.subagentRun.update = update; });
+  const child = await startSubagent({ chatId, title: "Review", task: "Check", background: false,
+    modelRef: CHAT_MODEL_REF, parentToolCallId: "delegate", userText: [] });
+  assert.equal((await child.outcome).status, "done");
+  assert.deepEqual(stops, [false]);
+  assert.equal((await readSubagent(chatId, child.id))?.status, "done");
+});
+
+for (const [reason, text, error] of [
+  ["length", "The first part", "output-limit"],
+  ["content-filter", "Visible excerpt", "content-filter"],
+  ["stop", " \n ", "empty-report"],
+  ["stop", "All checks passed", undefined],
+  ["stop", "Storage refused this report", "persistence-error"],
+] as const) {
+  test(`sub-agent report, event, execution step and stored outcome agree on ${error ?? "a complete report"}`, async t => {
+    if (error === "persistence-error") {
+      t.mock.method(console, "error", () => {});
+      await db.$executeRawUnsafe("CREATE TRIGGER reject_report BEFORE UPDATE OF report ON subagent_runs BEGIN SELECT RAISE(ABORT, 'Synthetic report refusal'); END");
+      t.after(async () => { await db.$executeRawUnsafe("DROP TRIGGER reject_report"); });
+    }
+    let calls = 0;
+    t.mock.method(languageModel, "doGenerate", async (): Promise<LanguageModelV3GenerateResult> => {
+      calls++;
+      return {
+        content: [{ type: "text", text }], finishReason: { unified: reason, raw: undefined }, warnings: [],
+        usage: { inputTokens: { total: 10, noCache: 10, cacheRead: 0, cacheWrite: 0 }, outputTokens: { total: 5, text: 5, reasoning: 0 } },
+      };
+    });
+    const { id: chatId } = await db.chat.create({ data: { title: "Report" } });
+    const { id: runId } = await startRun({ chatId, goal: "Check" });
+    const events: string[] = [];
+    const finished: SubagentOutcome[] = [];
+    t.after(onSubagentEvent(event => { if (event.chatId === chatId) events.push(event.status); }));
+    t.after(onSubagentFinished((id, result) => { if (id === chatId) finished.push(result); }));
+    const tools = await createChatToolSet({ runId, chatId, modelRef: CHAT_MODEL_REF });
+    const brief = { title: "Review", task: "Check", background: false };
+    const outcome = await tools.runSubagent.execute!(brief, { toolCallId: "delegate", messages: [] }) as SubagentOutcome & { id: string };
+    const status = error ? "failed" : "done";
+    assert.deepEqual(events, ["running", status]);
+    assert.deepEqual([outcome.status, outcome.error, outcome.report], [status, error, text.trim()]);
+    assert.deepEqual(finished.map(result => [result.status, result.error, result.report]), [[status, error, outcome.report]]);
+    const view = await readSubagent(chatId, outcome.id);
+    assert.ok(view?.finishedAt);
+    assert.deepEqual([view.status, view.error, view.report], [status, error ?? null, error === "persistence-error" ? null : text.trim() || null]);
+    const steps = await db.agentStep.findMany({ where: { runId } });
+    assert.deepEqual(steps.map(step => [step.toolName, step.state]), [["runSubagent", status]]);
+    if (error) {
+      assert.ok(formatReports([view]).includes(error));
+      await assert.rejects(startSubagent({ ...brief, previousId: view.id, chatId, runId, modelRef: CHAT_MODEL_REF, parentToolCallId: "follow", userText: [] }),
+        { code: "CONFLICT" });
+    }
+    assert.equal(calls, 1);
+  });
+}
+
+test("background receipts share one allowance and preserve blocked actions for exact, scoped readback", async () => {
+  const { contextBudget, estimateTextTokens } = await import("@/lib/models/context-budget");
+  const { createStepContext } = await import("@/lib/chat/step-context");
+  const { pendingSubagentReports } = await import("@/lib/agents/subagents");
+  const { reportNotice } = await import("@/lib/agents/report-context");
+  const { deliveryEvidence, toolStepState } = await import("@/lib/chat/finish-reason");
+  const { id: chatId } = await db.chat.create({ data: { title: "Review" } });
+  const { id: other } = await db.chat.create({ data: { title: "Separate" } });
+  const notRun = [{ tool: "Edit", input: { content: "私有🙂".repeat(3400) }, reason: "Approval required" }];
+  const report = "First\n" + "Review evidence. ".repeat(1000) + "\nLast";
+  const rows = Array.from({ length: 4 }, (_, i) => ({
+    chatId, id: "sa_" + String(i).padStart(12, "0"), toolCallId: "call-" + i, task: "Check", title: "Review " + i,
+    background: true, status: i === 2 ? "failed" : "done", error: i === 2 ? "interrupted" : null, report,
+    notRun: i ? [] : notRun, finishedAt: new Date(1 + i),
+  }));
+  await db.subagentRun.createMany({ data: rows.slice(0, 2) });
+  const first = await pendingSubagentReports(chatId);
+  assert.ok(first.unverified);
+  await db.subagentRun.createMany({ data: rows.slice(2) });
+  const later = await pendingSubagentReports(chatId, first.ids);
+  const all = await pendingSubagentReports(chatId);
+  assert.deepEqual([...first.ids, ...later.ids], all.ids);
+  for (const contextLength of [10_000, 32_000, 128_000, undefined]) {
+    const budget = contextBudget({ contextLength });
+    const active = reportNotice([...first.previews, ...later.previews], 0, budget.inputTokens);
+    assert.equal(active, reportNotice(all.previews, 0, budget.inputTokens));
+    assert.ok(estimateTextTokens(active) <= Math.min(4096, budget.inputTokens / 8));
+    for (const text of [active, all.text]) {
+      assert.match(text, /1 not run/);
+      assert.match(text, /failed/);
+      assert.match(text, /checkSubagents/);
+      assert.doesNotMatch(text, /私有/);
+      for (const { id } of rows) assert.equal(text.split(id).length, 2);
+      const context = createStepContext({ budget, system: "You are RiA.", summarize: async () => assert.fail("no fold needed") });
+      context.setStepNotes([{ role: "user", content: text }]);
+      await context.prepare([{ role: "user", content: "Summarize their results." }]);
+    }
+  }
+  const tools = await createChatToolSet({ chatId, modelRef: CHAT_MODEL_REF });
+  const id = rows[0].id;
+  const read = (offset?: number) => tools.checkSubagents.execute!({ id, offset }, { toolCallId: "read-" + offset, messages: [] }) as Promise<{
+    offset: number; nextOffset?: number; fragment: string; notRunCount: number }>;
+  let offset: number | undefined, json = "";
+  do {
+    const page = await read(offset);
+    assert.equal(page.offset, json.length);
+    assert.ok(page.fragment.length && !/[\uD800-\uDFFF]/u.test(page.fragment));
+    assert.ok(estimateTextTokens(JSON.stringify(page.fragment)) <= 1600);
+    assert.equal(page.notRunCount, 1);
+    assert.equal(toolStepState("checkSubagents", page), "done");
+    assert.equal(deliveryEvidence([{ toolName: "checkSubagents", input: { id, offset }, state: "output-available", output: page }]).delivery, "blocked");
+    json += page.fragment;
+    offset = page.nextOffset;
+  } while (offset !== undefined);
+  assert.deepEqual(JSON.parse(json), { report, notRun });
+  assert.deepEqual((await pendingSubagentReports(chatId)).ids, all.ids);
+  await assert.rejects(read(json.length), { code: "VALIDATION_ERROR" });
+  await assert.rejects(read(json.indexOf("🙂") + 1), { code: "VALIDATION_ERROR" });
+  const elsewhere = await createChatToolSet({ chatId: other, modelRef: CHAT_MODEL_REF });
+  await assert.rejects(async () => elsewhere.checkSubagents.execute!({ id, offset: 0 }, { toolCallId: "read", messages: [] }), { code: "NOT_FOUND" });
+  await assert.rejects(async () => elsewhere.checkSubagents.execute!({ id, search: "Review" }, { toolCallId: "search", messages: [] }), { code: "NOT_FOUND" });
+  const miss = await tools.checkSubagents.execute!({ id, search: "私有" }, { toolCallId: "search", messages: [] });
+  assert.deepEqual(miss.matches, []);
+  const find = async (searchOffset?: number) => tools.checkSubagents.execute!({ id, search: "review", searchOffset },
+    { toolCallId: "find-" + searchOffset, messages: [] });
+  const firstHits = await find();
+  assert.ok(firstHits.nextSearchOffset > 0);
+  const secondHits = await find(firstHits.nextSearchOffset);
+  assert.equal(secondHits.matches[0].matchStart, firstHits.nextSearchOffset);
+  assert.equal(secondHits.notRunCount, 1);
+  assert.doesNotMatch(JSON.stringify(secondHits), /私有/);
+  await assert.rejects(find(report.length), { code: "VALIDATION_ERROR" });
+  assert.equal(miss.notRunCount, 1);
+  assert.doesNotMatch(JSON.stringify(miss), /私有/);
+  assert.equal(deliveryEvidence([{ toolName: "checkSubagents", input: { id, search: "私有" }, state: "output-available", output: miss }]).delivery, "blocked");
+  assert.deepEqual((await pendingSubagentReports(chatId)).ids, all.ids);
+});
+
+test("report searches return bounded literal excerpts with original positions, separate from the complete JSON cursor", async () => {
+  const { searchReport, prepareReportNotice, reportPreview } = await import("@/lib/agents/report-context");
+  const { estimateTextTokens } = await import("@/lib/models/context-budget");
+  const report = ("🙂".repeat(111) + "İ [a.*] 编号\n" + "文".repeat(155)).repeat(50);
+  const view = { id: "sa_reports", title: "Records", report, notRun: [], status: "done" as const, error: null };
+  const hits = searchReport(view, "[A.*] 编号");
+  assert.ok(hits && hits.matches.length > 0);
+  assert.equal(hits.more, true);
+  assert.ok(estimateTextTokens(JSON.stringify(hits.matches)) <= 1200);
+  for (const match of hits.matches) {
+    assert.equal(report.slice(match.start, match.start + match.text.length), match.text);
+    assert.ok(match.text.includes("[a.*] 编号"));
+    assert.doesNotMatch(match.text, /[\uD800-\uDFFF]/u);
+  }
+  assert.deepEqual(searchReport(view, "[axxx]")?.matches, []);
+  assert.equal(searchReport(view, "[A.*] 编号", 1), null);
+  const preview = reportPreview(view);
+  const long = prepareReportNotice([preview], 0, 24000, 400);
+  assert.equal(long.offerLookup, true);
+  assert.ok(estimateTextTokens(long.text) + 400 <= 3000);
+  assert.equal(prepareReportNotice([preview], 0, 7000, 400).offerLookup, false);
+  assert.equal(prepareReportNotice([reportPreview({ ...view, report: "Done." })], 0, 24000, 400).offerLookup, false);
+});
+
+
+test("overlapping report hits retain the evidence following each literal", async () => {
+  const { searchReport } = await import("@/lib/agents/report-context");
+  const view = { id: "r", title: "Notes", report: "key" + " ".repeat(117) + "key:VALUE", notRun: [], status: "done" as const, error: null };
+  const found = searchReport(view, "key");
+  assert.deepEqual(found?.matches, [{ start: 0, matchStart: 0, text: view.report }]);
+  const overlap = { ...view, report: "ababa" + "-".repeat(119) + "!" };
+  assert.ok(searchReport(overlap, "aba")?.matches[0].text.endsWith("!"));
+});
+
+test("dense prose still has a readable passage and a forward cursor in a small history excerpt", async () => {
+  const { searchReport } = await import("@/lib/agents/report-context");
+  const { historicalToolText, shownExcerptCharacters } = await import("@/lib/chat/tool-history");
+  const report = ("key" + "a".repeat(97)).repeat(30);
+  const view = { id: "r", title: "Notes", report, notRun: [], status: "done" as const, error: null };
+  const page = searchReport(view, "key");
+  assert.ok(page);
+  const stored = historicalToolText({ type: "dynamic-tool", toolName: "checkSubagents", state: "output-available",
+    input: { id: view.id, search: "key" }, output: { id: view.id, ...page }, toolCallId: "read" }, shownExcerptCharacters(8000));
+  const shown = JSON.parse(stored.split("\n").at(-1)!);
+  assert.ok(shown.matches.length && shown.nextSearchOffset > 0);
+  assert.equal(shown.nextSearchOffset, page.matches[shown.matches.length].matchStart);
+  const next = searchReport(view, "key", shown.nextSearchOffset);
+  assert.equal(next?.matches[0].matchStart, shown.nextSearchOffset);
+});
+
+test("report searches exhaust distant hits in order without skipping records or splitting Unicode", async () => {
+  const { searchReport } = await import("@/lib/agents/report-context");
+  const { estimateTextTokens } = await import("@/lib/models/context-budget");
+  const lines = Array.from({ length: 95 }, (_, i) => `🙂 ${i} | [${i % 2 ? "t" : "T"}] | 文件 ${i}.txt`);
+  const report = lines.join("\r\n" + "在庫🙂".repeat(90) + "\n");
+  const view = { id: "r", title: "Notes", report, notRun: [], status: "done" as const, error: null };
+  let offset = 0;
+  const seen = [];
+  do {
+    const page = searchReport(view, "[t]", offset);
+    assert.ok(page && page.matches.length);
+    if (offset) assert.equal(page.matches[0].matchStart, offset);
+    else assert.ok(page.matches.length > 3, "short matching lines share the same token allowance");
+    assert.ok(estimateTextTokens(JSON.stringify(page.matches)) <= 1200);
+    for (const hit of page.matches) {
+      assert.equal(hit.text, report.slice(hit.start, hit.start + hit.text.length));
+      assert.equal(report.slice(hit.matchStart, hit.matchStart + 3).toLowerCase(), "[t]");
+      assert.doesNotMatch(hit.text, /[\uD800-\uDFFF]/u);
+      assert.ok(hit.text.includes(lines[seen.length]));
+      seen.push(hit.matchStart);
+    }
+    assert.equal(page.more, page.nextSearchOffset !== undefined);
+    if (!page.more) break;
+    assert.ok(page.nextSearchOffset && page.nextSearchOffset > offset);
+    offset = page.nextSearchOffset;
+  } while (true);
+  assert.deepEqual(seen, Array.from(report.matchAll(/\[t\]/gi), hit => hit.index));
+});
+
+test("an oversized list leaves every unannounced background receipt pending for a later turn", async () => {
+  const { estimateTextTokens } = await import("@/lib/models/context-budget");
+  const { pendingSubagentReports, settleHeldSubagentReports } = await import("@/lib/agents/subagents");
+  const { id: chatId } = await db.chat.create({ data: { title: "Many reports" } });
+  const ids = Array.from({ length: 80 }, (_, i) => "sa_" + String(i + 100).padStart(12, "0"));
+  await db.subagentRun.createMany({ data: ids.map(id => ({
+    scheduled: id === ids.at(-1),
+    id, chatId, toolCallId: id, background: true, task: "Review", title: "Review", status: "done", report: "Checked",
+    notRun: [{ tool: "Write", reason: "Permission required" }], finishedAt: new Date(123),
+  })) });
+  const received: string[] = [];
+  while (received.length < ids.length) {
+    const batch = await pendingSubagentReports(chatId);
+    assert.equal(batch.scheduled, true, "a scheduled report outside the visible batch still constrains the turn");
+    assert.ok(batch.ids.length && batch.ids.length < ids.length);
+    assert.ok(estimateTextTokens(batch.text) <= 1024);
+    assert.deepEqual(batch.text.match(/sa_\d+/g), batch.ids);
+    assert.ok(batch.unverified);
+    const next = await pendingSubagentReports(chatId, batch.ids, null, batch.previews);
+    assert.equal(next.ids.length, 0);
+    await settleHeldSubagentReports(batch.ids);
+    received.push(...batch.ids);
+  }
+  assert.deepEqual(received, ids);
+  assert.deepEqual((await pendingSubagentReports(chatId)).ids, []);
+});

@@ -1,3 +1,4 @@
+import { checkWorkspaceVersion } from "@/lib/server/workspace-version";
 import type { NextRequest } from "next/server";
 import { assertRequestSecurity } from "@/lib/server/request-security";
 import { readEmptyBody } from "@/lib/server/request-body";
@@ -32,6 +33,7 @@ const WORKSPACE: LocalWorkspace = { id: LOCAL_WORKSPACE_ID };
  */
 export async function requireLocalWorkspace(req: NextRequest): Promise<LocalWorkspace> {
   assertRequestSecurity(req);
+  if (req.headers.has("X-RiA-Workspace")) await checkWorkspaceVersion(req);
   if (req.method === "DELETE") await readEmptyBody(req);
   identifyDataOperation(WORKSPACE.id);
   return WORKSPACE;

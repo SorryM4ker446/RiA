@@ -2,6 +2,7 @@ import { test as base, expect, type Page } from "@playwright/test";
 import { openWorkspace } from "../helpers/workspace-entry";
 import { browserApi } from "../helpers/browser-api";
 import { startStandaloneServer } from "../helpers/standalone-server";
+import { watchLayout, expectSteady } from "../helpers/layout-watch";
 import { chooseTemplate } from "../helpers/chat-header";
 import { configureOfflineModels } from "../helpers/model-fixture";
 import { tmpdir } from "node:os";
@@ -302,6 +303,7 @@ test("an automatic title stays readable when the generating badge disappears and
   await expect(title).toHaveText("你好");
   expect(await readable()).toBe(true);
   await page.getByPlaceholder(/输入你的问题/).fill("OFFLINE_SLOW_PROVIDER OFFLINE_TITLE 整理销售数据");
+  const layout = await watchLayout(page, { bar: ".workspace-topbar", input: ".chat-dock form" });
   await page.getByRole("button", { name: "发送", exact: true }).click();
   await expect(generating).toBeVisible();
   expect(await readable()).toBe(true);
@@ -309,6 +311,9 @@ test("an automatic title stays readable when the generating badge disappears and
   expect(await readable()).toBe(true);
   await expect(title).toHaveText("离线标题·整理销售数据");
   expect(await readable()).toBe(true);
+  const record = await layout.read();
+  expectSteady(record, "bar");
+  expectSteady(record, "input");
 });
 
 test("a long conversation title keeps room to be read in a narrow window, can be read in full, and leaves the row to move the window", async ({ page, app }) => {

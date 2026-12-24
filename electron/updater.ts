@@ -1,3 +1,4 @@
+import { DesktopBusy, type DesktopHandoff } from "./desktop-handoff";
 import { spawn } from "node:child_process";
 import { createHash, createPublicKey, randomUUID, verify } from "node:crypto";
 import { createReadStream, existsSync, readFileSync, renameSync } from "node:fs";
@@ -17,7 +18,7 @@ type UpdateArtifact = { filename: string; bytes: number; sha256: string };
 export type UpdateManifest = UpdateArtifact & { product: "RiA"; version: string; platform: "win32"; arch: "x64"; setup?: UpdateArtifact };
 
 export type UpdatePhase = "idle" | "checking" | "current" | "available" | "downloading" | "ready" | "installing";
-export type UpdateFailure = "network" | "verification" | "install" | "space" | "location";
+export type UpdateFailure = "network" | "verification" | "install" | "space" | "location" | "busy";
 /** A volume without room for the update, in bytes. */
 export type SpaceShortfall = { volume: string; required: number; available: number };
 /** What became of the update the previous run handed to Windows Installer. */
@@ -434,6 +435,7 @@ export class UpdateService {
     installerUrl?: (manifest: UpdateManifest) => string;
     /** True while something else owns the next start-up (a data folder move); no download or install begins then. */
     blocked?: () => boolean;
+    reserveInstall?: () => DesktopHandoff;
   }) {
     this.state = {
       supported: options.supported, phase: "idle", currentVersion: options.currentVersion, availableVersion: null,
@@ -521,7 +523,11 @@ export class UpdateService {
 
   private async downloadUpdate(installAfterDownload: boolean): Promise<UpdateState> {
     const manifest = this.manifest;
-    if (this.state.phase !== "available" || !manifest || this.options.blocked?.()) return this.getState();
+    if (this.state.phase !== "available" || !manifest) return this.getState();
+    if (this.options.blocked?.()) {
+      this.update({ failure: "busy" });
+      return this.getState();
+    }
     const controller = new AbortController();
     this.download = controller;
     const artifact = manifest.setup ?? manifest;
@@ -538,7 +544,8 @@ export class UpdateService {
       const location = await this.options.checkLocation(controller.signal);
       if (this.download !== controller) return this.getState();
       if (location.reason !== "ok" || this.options.blocked?.()) {
-        this.update({ phase: "available", ...(location.reason !== "ok" && { failure: "location", locationIssue: location.reason }) });
+        this.update(location.reason !== "ok" ? { phase: "available", failure: "location", locationIssue: location.reason }
+          : { phase: "available", failure: "busy" });
         return this.getState();
       }
       await this.ensureSpace(manifest, false);
@@ -619,32 +626,57 @@ export class UpdateService {
    * user-writable folder since the download. Resolves once the installer step is
    * running; the caller then quits so it can proceed.
    */
+  installation: Promise<UpdateState> | null = null;
+
   async install(): Promise<UpdateState> {
+    if (this.installation) return this.getState();
+    this.installation = this.installOnce();
+    try { return await this.installation; }
+    finally { this.installation = null; }
+  }
+
+  private async installOnce(): Promise<UpdateState> {
     const manifest = this.manifest, installer = this.installer;
-    if (this.state.phase !== "ready" || !manifest || !installer || this.options.blocked?.()) return this.getState();
+    if (this.state.phase !== "ready" || !manifest || !installer) return this.getState();
+    if (this.options.blocked?.()) {
+      this.update({ failure: "busy" });
+      return this.getState();
+    }
+    let reservation: DesktopHandoff | undefined;
+    try { reservation = this.options.reserveInstall?.(); }
+    catch { this.update({ phase: "ready", failure: "busy" }); return this.getState(); }
     this.update({ phase: "installing", failure: null });
+    let handedOff = false;
+    let pending = false;
     try {
       const artifact = manifest.setup ?? manifest;
       await this.ensureSpace(manifest, true);
       const location = await this.options.checkLocation();
       if (location.reason !== "ok" || this.options.blocked?.()) {
-        this.update({ phase: "ready", ...(location.reason !== "ok" && { failure: "location", locationIssue: location.reason }) });
+        this.update(location.reason !== "ok" ? { phase: "ready", failure: "location", locationIssue: location.reason }
+          : { phase: "ready", failure: "busy" });
         return this.getState();
       }
       const digest = await fileDigest(installer);
       if (digest.bytes !== artifact.bytes || digest.sha256 !== artifact.sha256) throw new VerificationError("The downloaded installer changed after it was verified.");
       if (this.options.blocked?.()) {
-        this.update({ phase: "ready" });
+        this.update({ phase: "ready", failure: "busy" });
         return this.getState();
       }
+      await reservation?.acquire();
+      reservation?.assertCurrent();
       await rm(join(this.options.directory, RESULT_FILE), { force: true });
+      reservation?.assertCurrent();
+      pending = true;
       await writeFile(join(this.options.directory, PENDING_FILE), JSON.stringify({ version: manifest.version, startedAt: new Date().toISOString() }));
+      reservation?.assertCurrent();
       await this.options.launch({ installer, installLog: join(this.options.directory, INSTALL_LOG), resultFile: join(this.options.directory, RESULT_FILE) }, location.directory);
+      handedOff = true;
       this.options.logger.info("Update handed to Windows Installer", { version: manifest.version, installer, installLog: join(this.options.directory, INSTALL_LOG) });
     } catch (error) {
       if (error instanceof SpaceError) this.options.logger.warn("Update installation needs more free space", error.shortfall);
       else this.options.logger.error("Could not start the update installer", error instanceof Error ? error.message : error);
-      await rm(join(this.options.directory, PENDING_FILE), { force: true }).catch(() => {});
+      if (pending) await rm(join(this.options.directory, PENDING_FILE), { force: true }).catch(() => {});
       const tampered = error instanceof VerificationError;
       if (tampered) {
         await rm(installer, { force: true }).catch(() => {});
@@ -652,7 +684,9 @@ export class UpdateService {
       }
       // Too little space keeps the verified download, so freeing some and retrying needs no new download.
       if (error instanceof SpaceError) this.update({ phase: "ready", received: 0, failure: "space", shortfall: error.shortfall });
-      else this.update({ phase: tampered ? "available" : "ready", received: 0, failure: tampered ? "verification" : "install" });
+      else this.update({ phase: tampered ? "available" : "ready", received: 0, failure: tampered ? "verification" : error instanceof DesktopBusy ? "busy" : "install" });
+    } finally {
+      if (!handedOff) reservation?.release();
     }
     return this.getState();
   }

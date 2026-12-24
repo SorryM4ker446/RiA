@@ -11,8 +11,9 @@ import { PageHeader } from "@/components/layout/page-header";
 import { Reveal } from "@/components/ui/reveal";
 import { Status } from "@/components/ui/status";
 import { Button } from "@/components/ui/button";
+import { useConfirm } from "@/components/ui/confirm-dialog";
 import { SettingsSection } from "@/features/settings/settings-section";
-import { SettingsLink, useSettingsDirty } from "@/features/settings/settings-context";
+import { SettingsLink, useSettingsContext, useSettingsDirty } from "@/features/settings/settings-context";
 import { Input } from "@/components/ui/input";
 import { Checkbox } from "@/components/ui/checkbox";
 import { Field, FieldContent, FieldDescription, FieldGroup, FieldLabel } from "@/components/ui/field";
@@ -32,6 +33,8 @@ function scrollToPart(id: string) {
 export function ServiceSettings() {
   useLocale();
   const windowDesktop = useDesktopRuntime();
+  const { unsavedSections, saving } = useSettingsContext();
+  const confirm = useConfirm();
   const [settings, setSettings] = useState<DesktopSettingsView | null>(null);
   const [modelState, setModelState] = useState<ModelPreferences | null>(null);
   const [openrouterApiKey, setOpenrouterApiKey] = useState("");
@@ -71,9 +74,11 @@ export function ServiceSettings() {
         // address as soon as it is read, so reopening settings later is quiet.
         const url = new URL(window.location.href);
         if (url.searchParams.get("saved") === "1") setNotice(t("settings.notice.saved"));
+        else if (url.searchParams.get("restarted") === "1") setNotice(t("settings.notice.restarted"));
         else if (url.searchParams.get("welcome") === "1") setNotice(t("settings.notice.welcome"));
-        if (url.searchParams.has("saved") || url.searchParams.has("welcome")) {
+        if (url.searchParams.has("saved") || url.searchParams.has("restarted") || url.searchParams.has("welcome")) {
           url.searchParams.delete("saved");
+          url.searchParams.delete("restarted");
           url.searchParams.delete("welcome");
           window.history.replaceState(null, "", `${url.pathname}${url.search}${url.hash}`);
         }
@@ -90,20 +95,32 @@ export function ServiceSettings() {
   const keysChanged = Boolean(openrouterApiKey || deepseekApiKey || clearOpenrouterApiKey || clearDeepseekApiKey)
     || outboundProxyUrl !== loaded.outboundProxyUrl || openrouterSiteName !== loaded.openrouterSiteName || openrouterHttpReferer !== loaded.openrouterHttpReferer
     || webFakeIpDoh !== (settings?.webFakeIpDoh === true);
-  useSettingsDirty(!isSaving && keysChanged);
+  useSettingsDirty(keysChanged, isSaving);
 
   async function onSubmit(event: FormEvent<HTMLFormElement>) {
     event.preventDefault();
     const bridge = window.riaDesktop;
-    if (!bridge) return;
+    if (!bridge || !settings || isSaving || saving) return;
+    // Both actions can replace the entire renderer, including hidden forms.
+    if (Array.from(unsavedSections).some(section => section !== "services") && !await confirm({
+      title: t("ui.settingsOverlay.discardTitle"),
+      description: t("settings.restartDiscardOthers"),
+      action: t(!keysChanged && bridge.restartService ? "settings.restart" : "settings.saveAndRestart"),
+      destructive: true,
+    })) return;
 
     setIsSaving(true);
     setError(null);
     setNotice(null);
     try {
+      if (!keysChanged && bridge.restartService) {
+        await bridge.restartService();
+        setNotice(t("settings.notice.restarting"));
+        return;
+      }
       const result = await bridge.saveSettings({
-        openrouterApiKey,
-        deepseekApiKey,
+        openrouterApiKey: clearOpenrouterApiKey ? "" : openrouterApiKey,
+        deepseekApiKey: clearDeepseekApiKey ? "" : deepseekApiKey,
         clearOpenrouterApiKey,
         clearDeepseekApiKey,
         outboundProxyUrl,
@@ -116,9 +133,14 @@ export function ServiceSettings() {
       setDeepseekApiKey("");
       setClearOpenrouterApiKey(false);
       setClearDeepseekApiKey(false);
-      setNotice(t("settings.notice.saving"));
+      setOutboundProxyUrl(result.settings.outboundProxyUrl);
+      setWebFakeIpDoh(result.settings.webFakeIpDoh === true);
+      setOpenrouterSiteName(result.settings.openrouterSiteName);
+      setOpenrouterHttpReferer(result.settings.openrouterHttpReferer);
+      setNotice(t(result.restarting ? "settings.notice.saving" : "settings.notice.unchanged"));
+      setIsSaving(result.restarting);
     } catch (saveError) {
-      setError(saveError instanceof Error ? saveError.message : t("settings.error.save"));
+      setError(saveError instanceof Error ? saveError.message.replace(/^Error invoking remote method '[^']+': (?:Error: )?/, "") : t("settings.error.save"));
       setIsSaving(false);
     }
   }
@@ -157,7 +179,8 @@ export function ServiceSettings() {
           )}
           <SettingsSection id="service-keys" icon={KeyRound} title={t("settings.serviceTitle")} description={t("ui.settings.configureModelServiceKeysKeysAre")}>
               {windowDesktop && isLoading && !settings ? <p className="flex items-center gap-2 text-sm text-muted-foreground"><Spinner aria-hidden="true" className="size-4" />{t("settings.loading")}</p> : (
-                <form className="flex flex-col gap-5" onSubmit={onSubmit}>
+                <form onSubmit={onSubmit}>
+                <fieldset className="flex min-w-0 flex-col gap-5" disabled={isSaving}>
                   <FieldGroup className="settings-fields gap-0">
                     {[
                       { id: "openrouter-key", label: "OpenRouter API Key", value: openrouterApiKey, onChange: setOpenrouterApiKey, configured: settings?.hasOpenrouterApiKey, clear: clearOpenrouterApiKey, onClear: setClearOpenrouterApiKey, clearLabel: t("settings.clearOpenrouter"), placeholder: "sk-or-v1-…", hint: t("ui.settings.chatImageAndVideoGeneration") },
@@ -187,7 +210,13 @@ export function ServiceSettings() {
                     </FieldGroup>
                   </details>
                   {!settings?.encryptionAvailable && <Alert variant="destructive"><AlertTitle>{t("settings.encryptionUnavailableTitle")}</AlertTitle><AlertDescription>{t("settings.encryptionUnavailableBody")}</AlertDescription></Alert>}
-                  <div className="flex justify-end"><Button disabled={isSaving || !settings?.encryptionAvailable} type="submit" size="sm">{isSaving && <Spinner data-icon="inline-start" aria-hidden="true" />}{t("settings.saveAndRestart")}</Button></div>
+                  <div className="flex justify-end">
+                    <Button disabled={isSaving || saving || !settings || (keysChanged && !settings.encryptionAvailable)} type="submit" size="sm">
+                      {isSaving && <Spinner data-icon="inline-start" aria-hidden="true" />}
+                      {t(!keysChanged && windowDesktop && window.riaDesktop?.restartService ? "settings.restart" : "settings.saveAndRestart")}
+                    </Button>
+                  </div>
+                </fieldset>
                 </form>
               )}
           </SettingsSection>

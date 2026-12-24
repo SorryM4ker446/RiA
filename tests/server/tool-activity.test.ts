@@ -1,7 +1,7 @@
 import assert from "node:assert/strict";
 import { test } from "node:test";
 import type { UIMessage } from "ai";
-import { toolActivity } from "@/features/chat/tool-activity";
+import { stageReceipts, toolActivity } from "@/features/chat/tool-activity";
 
 type Part = UIMessage["parts"][number];
 const label = (tool: string) => tool;
@@ -189,4 +189,19 @@ test("stopping a background command clears its pending state and preserves sibli
   assert.equal(toolActivity([background, stopped, checked], label).warning, null);
   assert.match(toolActivity([background, stopped], label).lines.at(-1)!.text, /已停止/);
   assert.equal(toolActivity([background, failed, stopped], label).warning, "runTerminalCommand · 未完成");
+});
+
+test("a closed stage keeps individual tool outcomes and excludes pending or duplicate calls", () => {
+  const skipped = result("readProjectFile", "s", { skipped: "revised" }, { path: "calendar.md" });
+  const receipts = stageReceipts([
+    skipped, skipped, progress("pending"),
+    { type: "dynamic-tool", toolName: "other", toolCallId: "failed", state: "output-error", input: {}, errorText: "private" },
+    result("runTerminalCommand", "shell", { status: "running" }, { command: "private" }),
+    ...Array.from({ length: 6 }, (_, i) => mkdir("one", String(i))),
+  ], label, {});
+  assert.equal(receipts.length, 9);
+  assert.match(receipts[0].text, /calendar\.md.*已跳过/);
+  assert.equal(receipts[1].tone, "error");
+  assert.match(receipts[2].text, /后台运行中/);
+  assert.doesNotMatch(JSON.stringify(receipts), /private|pending/);
 });

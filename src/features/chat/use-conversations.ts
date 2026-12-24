@@ -4,12 +4,11 @@ import { t } from "@/lib/locale";
 import { placeholderTitle } from "@/lib/ai/ui-message";
 import { ChatSummary } from "@/features/chat/page-utils";
 import type { Dispatch, SetStateAction } from "react";
-import { useCallback, useEffect, useRef, useState } from "react";
+import { useCallback, useEffect, useLayoutEffect, useRef, useState } from "react";
 import { chatApi } from "@/features/chat/api-client";
 import { loadAccountChatDefaults } from "@/features/chat/preferences";
 import type { ChatScopedPreferences } from "@/features/chat/types";
-import { LAST_ACTIVE_CHAT_STORAGE_KEY } from "@/features/chat/types";
-import { takeRequestedConversation } from "@/features/chat/open-conversation";
+import { lastActiveChatKey, takeRequestedConversation } from "@/features/chat/open-conversation";
 import type { AssistantTemplate } from "@/lib/assistants/schema";
 import { useConversationStore } from "@/features/chat/conversation-store";
 import { waitingChatCommand } from "@/features/commands/chat-commands";
@@ -30,10 +29,9 @@ export function useConversations({ activeChatId, setActiveChatId, preferences, a
   const { chats, setChats, isLoading: isLoadingChats, nextCursor: nextChatsCursor, isLoadingMore: isLoadingMoreChats } = store;
   const [creation, setCreation] = useState<{ workspaceGrantId?: string } | null>(null);
   const isCreatingChat = creation !== null;
-  // The conversation "New chat" is creating, until it is active. A message sent meanwhile
-  // belongs to it: creating another would leave two, and the switch to the first would
-  // drop the message as sent from a conversation the user had left.
-  const creatingChatRef = useRef<Promise<string | null> | null>(null);
+  // Only an unbound composer can join a pending creation. A named conversation
+  // already owns its model, history, workspace references and queued messages.
+  const creatingChatRef = useRef<{ origin: string | null; result: Promise<string>; selected: boolean } | null>(null);
   const [isEphemeralSaving, setIsEphemeralSaving] = useState(false);
   const [isDocumentScopeSaving, setIsDocumentScopeSaving] = useState(false);
   const [isWorkspaceSaving, setIsWorkspaceSaving] = useState(false);
@@ -57,7 +55,13 @@ export function useConversations({ activeChatId, setActiveChatId, preferences, a
   // place: reopening the last one first is what showed its messages for a moment before the new one.
   const startingFreshRef = useRef(false);
   const activeIdRef = useRef(activeChatId);
-  useEffect(() => { activeIdRef.current = activeChatId; }, [activeChatId]);
+  useLayoutEffect(() => {
+    activeIdRef.current = activeChatId;
+    return () => {
+      const creating = creatingChatRef.current;
+      if (creating && creating.origin === activeChatId) creating.selected = false;
+    };
+  }, [activeChatId]);
   // The sidebar marks the conversation this page has open.
   const { setActiveId: publishActive, setCreating: publishCreating, onRemoved, readVersion } = store;
   useEffect(() => { publishActive(activeChatId); }, [activeChatId, publishActive]);
@@ -72,12 +76,12 @@ export function useConversations({ activeChatId, setActiveChatId, preferences, a
    * for it: this page, the sidebar or a refresh.
    */
   async function loadChats({ silent = false, include }: { silent?: boolean; include?: string } = {}) {
-    const preferredId = include ?? activeIdRef.current ?? window.localStorage.getItem(LAST_ACTIVE_CHAT_STORAGE_KEY);
+    const preferredId = include ?? activeIdRef.current ?? window.localStorage.getItem(lastActiveChatKey());
     const outcome = await store.reload({ include: preferredId });
-    if (outcome.status !== "failed") return;
+    if (outcome.status !== "failed" || (preferredId && activeIdRef.current && activeIdRef.current !== preferredId)) return;
     if (!silent) setPageError(outcome.message);
-    // A list that could not be read cannot disprove the remembered conversation,
-    // and holding it back would leave chat unusable.
+    // Allow reading and drafting. Sending still needs the conversation's
+    // own model and mode, which can be loaded on retry or window focus.
     settleRestoring();
   }
 
@@ -95,10 +99,10 @@ export function useConversations({ activeChatId, setActiveChatId, preferences, a
       setActiveChatId(null);
     }
     if (!activeIdRef.current && !startingFreshRef.current) {
-      const lastActiveId = window.localStorage.getItem(LAST_ACTIVE_CHAT_STORAGE_KEY);
+      const lastActiveId = window.localStorage.getItem(lastActiveChatKey());
       const preferred = lastActiveId ? list.find((chat) => chat.id === lastActiveId)?.id : null;
       const nextActiveId = preferred ?? list[0]?.id ?? null;
-      if (!nextActiveId && lastActiveId) window.localStorage.removeItem(LAST_ACTIVE_CHAT_STORAGE_KEY);
+      if (!nextActiveId && lastActiveId) window.localStorage.removeItem(lastActiveChatKey());
       setActiveChatId((current) => current ?? nextActiveId);
     }
     settleRestoring();
@@ -110,33 +114,62 @@ export function useConversations({ activeChatId, setActiveChatId, preferences, a
   // the one open here, the next one opens, or none.
   useEffect(() => onRemoved((id, remaining, removed) => {
     if (activeIdRef.current !== id) return;
+    if (creatingChatRef.current) creatingChatRef.current.selected = false;
     const next = remaining.find(chat => (chat.workspaceGrantId ?? null) === (removed?.workspaceGrantId ?? null)) ?? remaining[0];
     const nextActiveId = next?.id ?? null;
     activeIdRef.current = nextActiveId;
     setActiveChatId(nextActiveId);
     if (!nextActiveId) {
-      window.localStorage.removeItem(LAST_ACTIVE_CHAT_STORAGE_KEY);
+      window.localStorage.removeItem(lastActiveChatKey());
       resetConversation();
     }
     // eslint-disable-next-line react-hooks/exhaustive-deps
-  }), [onRemoved]);
+  }, "confirmed"), [onRemoved]);
+
+  async function switchActiveChat(nextChatId: string) {
+    // Invalidate selection before a pending POST can resolve, even if React
+    // has not committed the switch yet.
+    if (creatingChatRef.current) creatingChatRef.current.selected = false;
+    startingFreshRef.current = false;
+    if (nextChatId === activeIdRef.current) return;
+    if (restoringRef.current) settleRestoring();
+    activeIdRef.current = nextChatId;
+    setActiveChatId(nextChatId);
+    // Palette results and notifications may refer to an older page. A loaded
+    // sidebar row already carries the preferences needed to open it.
+    if (!chats.some(chat => chat.id === nextChatId)) await loadChats({ include: nextChatId });
+  }
 
   async function loadMoreChats() {
     const failure = await store.loadMore();
     if (failure) setPageError(failure);
   }
 
+  async function createConversation(...args: Parameters<typeof chatApi.createConversation>) {
+    // The new id is not known to this window until the response arrives.
+    // Observe removals during that request, before a session exists to revoke.
+    const removed = new Set<string>();
+    const off = onRemoved(id => { removed.add(id); }, "confirmed");
+    const check = store.checkAfterDisconnect();
+    try {
+      const { data: chat } = await chatApi.createConversation(...args);
+      await check(chat.id);
+      if (removed.has(chat.id)) throw new Error(t("chatState.sendContextLost"));
+      setChats(previous => [chat, ...previous.filter(item => item.id !== chat.id)]);
+      return chat;
+    } finally { off(); }
+  }
+
   /** Creates and opens a conversation; resolves to its id, or null when it could not be created. */
   async function createNewChat(workspaceGrantId?: string): Promise<string | null> {
     // A second click while one is being created asks for the same conversation.
-    if (creatingChatRef.current) return null;
+    if (isCreatingChat || creatingChatRef.current) return null;
     setCreation({ workspaceGrantId });
     setPageError(null);
     const creation = (async () => {
       const defaults = await loadAccountChatDefaults();
-      const payload = await chatApi.createConversation(undefined, undefined, defaults.preferences, workspaceGrantId);
-      const chat = payload.data;
-      setChats(previous => [chat, ...previous.filter(item => item.id !== chat.id)]);
+      const chat = await createConversation(undefined, undefined, defaults.preferences, workspaceGrantId);
+      if (!creatingChatRef.current?.selected) return chat.id;
       applyChatPreferences(defaults.preferences);
 
       startingFreshRef.current = false;
@@ -144,13 +177,16 @@ export function useConversations({ activeChatId, setActiveChatId, preferences, a
       resetConversation();
       return chat.id;
     })();
-    creatingChatRef.current = creation.catch(() => null);
+    creatingChatRef.current = { origin: activeChatId, result: creation, selected: true };
     try {
       const id = await creation;
+      // Once created, the visible conversation owns subsequent sends, even
+      // if refreshing the sidebar is slow or the reader has switched back.
+      creatingChatRef.current = null;
       await loadChats();
       return id;
     } catch (createError) {
-      setPageError(createError instanceof Error ? createError.message : t("chatApi.createConversationFailed"));
+      if (creatingChatRef.current?.selected) setPageError(createError instanceof Error ? createError.message : t("chatApi.createConversationFailed"));
       // Nothing new to open after all: the next read of the list chooses a conversation as usual.
       if (startingFreshRef.current) { startingFreshRef.current = false; void loadChats({ silent: true }); }
       return null;
@@ -161,9 +197,8 @@ export function useConversations({ activeChatId, setActiveChatId, preferences, a
   }
 
   async function performDeleteChat(chatId: string) {
-    await chatApi.deleteConversation(chatId);
     // Removing it from the list is what opens another, here and wherever else it is open.
-    await store.remove(chatId);
+    await store.remove(chatId, () => chatApi.deleteConversation(chatId));
   }
 
   /**
@@ -171,38 +206,45 @@ export function useConversations({ activeChatId, setActiveChatId, preferences, a
    * hears a conversation made here before it opens, so what goes with it can be
    * made ready first.
    */
-  async function ensureActiveChatId(titleSeed: string, shouldActivate?: () => boolean, onCreated?: (chatId: string) => void): Promise<string> {
+  async function ensureActiveChatId(titleSeed: string, shouldActivate?: () => boolean, onCreated?: (chatId: string) => void, templateId?: string): Promise<string> {
+    if (activeChatId) return activeChatId;
+    const creating = creatingChatRef.current;
+    if (creating?.selected && creating.origin === null) {
+      const chatId = await creating.result;
+      onCreated?.(chatId);
+      return chatId;
+    }
     // Shortened the way the service shortens every placeholder title (36 characters, marked as cut). Cut here at
     // 40 with no mark, it differed from the title the service makes from the same words.
     const normalizedSeed = placeholderTitle(titleSeed);
-
-    // Sent while "New chat" is still creating its conversation: the message goes there.
-    const creating = creatingChatRef.current ? await creatingChatRef.current : null;
-    if (creating) return creating;
-
-    if (activeChatId) return activeChatId;
-
-    const { data: chat } = await chatApi.createConversation(normalizedSeed || "New Chat", undefined, {
+    const result = createConversation(templateId ? undefined : normalizedSeed || "New Chat", templateId, {
       modelMode,
       selectedChatModel,
       selectedImageModel,
       selectedVideoModel,
-    });
-    const chatId = chat.id;
-    setChats(previous => [chat, ...previous.filter(item => item.id !== chatId)]);
-    onCreated?.(chatId);
-    if (!shouldActivate) {
-      setActiveChatId(chatId);
-    } else if (shouldActivate()) {
-      setActiveChatId((current) => current === activeChatId ? chatId : current);
+    }).then(chat => chat.id);
+    const request = { origin: null, result, selected: true };
+    creatingChatRef.current = request;
+    setCreation({});
+    try {
+      const chatId = await result;
+      onCreated?.(chatId);
+      if (request.selected && (!shouldActivate || shouldActivate())) {
+        setActiveChatId(current => current ?? chatId);
+      }
+      return chatId;
+    } finally {
+      if (creatingChatRef.current === request) {
+        creatingChatRef.current = null;
+        setCreation(null);
+      }
     }
-    return chatId;
   }
   useEffect(() => {
     // An address that names a conversation (a task, a notice) opens that one.
     const requested = takeRequestedConversation();
-    if (requested) window.localStorage.setItem(LAST_ACTIVE_CHAT_STORAGE_KEY, requested);
-    const remembered = window.localStorage.getItem(LAST_ACTIVE_CHAT_STORAGE_KEY);
+    if (requested) window.localStorage.setItem(lastActiveChatKey(), requested);
+    const remembered = window.localStorage.getItem(lastActiveChatKey());
     const waiting = requested ? null : waitingChatCommand();
     startingFreshRef.current = waiting?.type === "ask" || waiting?.type === "new-conversation";
     // The sidebar lives across routes. Opening one of its loaded rows can use
@@ -228,7 +270,7 @@ export function useConversations({ activeChatId, setActiveChatId, preferences, a
   useEffect(() => {
     // Initial null means history has not loaded yet; preserve the saved selection.
     if (!activeChatId) return;
-    window.localStorage.setItem(LAST_ACTIVE_CHAT_STORAGE_KEY, activeChatId);
+    window.localStorage.setItem(lastActiveChatKey(), activeChatId);
   }, [activeChatId]);
   /**
    * Flipping the memory switch applies from the next message, and the list is
@@ -272,10 +314,14 @@ export function useConversations({ activeChatId, setActiveChatId, preferences, a
     setIsApprovalSaving(true);
     setPageError(null);
     let failure: string | null = null;
+    let target = activeChatId;
     try {
       const task = activeChatId ? chats.find(item => item.id === activeChatId)?.task : null;
       if (task) await taskApi.update(task.id, { approvalRule: rule });
-      else await chatApi.setApprovalRule(activeChatId ?? await ensureActiveChatId(t("chatState.defaultChatTitle")), rule);
+      else {
+        target ??= await ensureActiveChatId(t("chatState.defaultChatTitle"));
+        await chatApi.setApprovalRule(target, rule);
+      }
       return true;
     } catch (cause) {
       failure = cause instanceof Error ? cause.message : t("approval.saveFailed");
@@ -284,7 +330,7 @@ export function useConversations({ activeChatId, setActiveChatId, preferences, a
       await loadChats({ silent: true });
       approvalSavingRef.current = false;
       setIsApprovalSaving(false);
-      if (failure !== null) setPageError(failure);
+      if (failure !== null && activeIdRef.current === target) setPageError(failure);
     }
   }
 
@@ -300,6 +346,7 @@ export function useConversations({ activeChatId, setActiveChatId, preferences, a
     setIsWorkspaceSaving(true);
     setPageError(null);
     let failure: string | null = null;
+    let target = activeChatId;
     try {
       // A task's conversation works in the task's folder, so the choice is saved on the task.
       const task = activeChatId ? chats.find(item => item.id === activeChatId)?.task : null;
@@ -307,10 +354,10 @@ export function useConversations({ activeChatId, setActiveChatId, preferences, a
         await taskApi.update(task.id, { workspaceGrantId: grantId });
         return true;
       }
-      const chatId = activeChatId ?? await ensureActiveChatId(t("chatState.defaultChatTitle"));
-      const payload = await chatApi.setWorkspace(chatId, grantId);
+      target ??= await ensureActiveChatId(t("chatState.defaultChatTitle"));
+      const payload = await chatApi.setWorkspace(target, grantId);
       invalidateChatReads();
-      setChats(previous => previous.map(item => item.id === chatId ? payload.data : item));
+      setChats(previous => previous.map(item => item.id === target ? payload.data : item));
       return true;
     } catch (workspaceError) {
       failure = workspaceError instanceof Error ? workspaceError.message : t("ui.chat.workspace.failed");
@@ -320,7 +367,7 @@ export function useConversations({ activeChatId, setActiveChatId, preferences, a
       workspaceSavingRef.current = false;
       setIsWorkspaceSaving(false);
       // As with the scope: a failure is said once another choice will be taken.
-      if (failure !== null) setPageError(failure);
+      if (failure !== null && activeIdRef.current === target) setPageError(failure);
     }
   }
 
@@ -339,11 +386,11 @@ export function useConversations({ activeChatId, setActiveChatId, preferences, a
         setChats(previous => previous.map(item => item.id === activeChat.id ? payload.data : item));
       } else if (templateId !== null) {
         // Choosing a template on the draft starts a conversation named after it.
-        const created = (await chatApi.createConversation(undefined, templateId, { modelMode, selectedChatModel, selectedImageModel, selectedVideoModel })).data;
-        setChats(previous => [created, ...previous.filter(item => item.id !== created.id)]);
-        setActiveChatId(created.id);
+        await ensureActiveChatId("", undefined, undefined, templateId);
       }
-    } catch (error) { setPageError(error instanceof Error ? error.message : t("ui.chat.api-client.couldNotApplyAssistantTemplate")); }
+    } catch (error) {
+      if (activeIdRef.current === activeChatId) setPageError(error instanceof Error ? error.message : t("ui.chat.api-client.couldNotApplyAssistantTemplate"));
+    }
     finally { scopeSavingRef.current = false; setIsDocumentScopeSaving(false); }
   }
 
@@ -352,7 +399,7 @@ export function useConversations({ activeChatId, setActiveChatId, preferences, a
     toggleEphemeral, isEphemeralSaving, isDocumentScopeSaving,
     setWorkspace, isWorkspaceSaving, setApprovalRule, isApprovalSaving, restoringChatId, isRestoringChat: (chatId: string) => restoringRef.current === chatId,
     chats, activeChat, isLoadingChats, isCreatingChat,
-    loadChats, createNewChat, performDeleteChat, ensureActiveChatId,
+    loadChats, createNewChat, performDeleteChat, ensureActiveChatId, switchActiveChat,
     nextChatsCursor, isLoadingMoreChats, loadMoreChats,
   };
 }

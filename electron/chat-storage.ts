@@ -1,25 +1,60 @@
 import { closeSync, openSync } from "node:fs";
 import { DatabaseSync } from "node:sqlite";
 import { createHash } from "node:crypto";
-import { DRAFT_MAX_AGE_MS, isStoredAttachment } from "./chat-draft-policy";
+import { join } from "node:path";
+import { Worker } from "node:worker_threads";
+import { DRAFT_MAX_AGE_MS, NEW_CONVERSATION_DRAFT, chatQueueKey, isStoredAttachment } from "./chat-draft-policy";
 
 const QUEUE_KEY = "ria.chat.queue";
 const DRAFT_KEY = /^(?:ria|private-ai)\.chat\.draft\.(?:[A-Za-z0-9_-]{1,200}|:new)$/;
 const SUBMISSION_KEY = /^ria\.chat\.submission\.[A-Za-z0-9_-]{1,200}\/[A-Za-z0-9_-]{1,200}$/;
 const SUBMISSION_PREFIX = /^ria\.chat\.submission\.[A-Za-z0-9_-]{1,200}\/$/;
+const VERSION = /^[a-f0-9]{8}-[a-f0-9]{4}-[a-f0-9]{4}-[a-f0-9]{4}-[a-f0-9]{12}\//;
 const STORAGE_BYTES = 5 * 1024 * 1024;
 
 export type ChatStorageChange = { key: string; expected: string | null; value: string | null };
 export type LegacyChatStorageEntry = { key: string; value: string };
-export type ChatStorageOperation = "getItem" | "setItem" | "removeItem" | "keys" | "compareAndSet" | "importLegacy";
+export type ChatStorageOperation = "getItem" | "setItem" | "removeItem" | "keys" | "compareAndSet" | "importLegacy" | "flushEdits";
 export type ChatStorageReply<T> = { ok: true; value: T } | { ok: false };
+export type ComposerEdit = {
+  kind: "draft" | "retry";
+  prefix?: string;
+  chatId: string;
+  expected: string | null;
+  legacy?: string | null;
+  value: string | null;
+  ticket: string;
+  after?: string;
+};
+export type EditReceipt = { status: "saved" | "failed" | "conflict"; saved?: string };
+
+type PendingEdit = {
+  owner: number;
+  edit: ComposerEdit;
+  resolve: (receipt: EditReceipt) => void;
+  result: Promise<EditReceipt>;
+};
+
+export const editSignal = { waiting: 0, saved: 1, conflict: 2, failed: 3 } as const;
+export type EditWork = { edit?: ComposerEdit; signal: Int32Array };
+export function createChatStorageWorker(file: string) {
+  return new Worker(join(__dirname, "chat-storage-worker.js"), { workerData: file });
+}
+
+const workerDeadlineMs = 5_000;
+function completed(signal: Int32Array, deadline: number) {
+  const remaining = Math.max(0, deadline - performance.now());
+  return Atomics.wait(signal, 0, editSignal.waiting, remaining) !== "timed-out";
+}
 
 export function isLegacyChatStorageKey(key: unknown): key is string {
   return typeof key === "string" && (key === QUEUE_KEY || DRAFT_KEY.test(key) || SUBMISSION_KEY.test(key));
 }
 
 export function isChatStorageKey(key: unknown): key is string {
-  return isLegacyChatStorageKey(key) || key === "ria.chat.damaged-queue";
+  if (typeof key !== "string") return false;
+  const local = key.replace(VERSION, "");
+  return isLegacyChatStorageKey(local) || local === "ria.chat.damaged-queue";
 }
 
 function assertKey(key: unknown): asserts key is string {
@@ -74,10 +109,184 @@ function draftContent(raw: string): { text: string; attachments: unknown[]; work
 /** Preserves composer state across desktop launches, which use different web origins. */
 export class DesktopChatStorage {
   private database: DatabaseSync | undefined;
+  private readonly queue: PendingEdit[] = [];
+  private scheduled?: NodeJS.Immediate;
+  private worker?: Worker;
+  private running?: { pending: PendingEdit; signal: Int32Array; timeout: NodeJS.Timeout };
+  private stopping?: Worker;
+  // Only opaque tickets are kept. A sender waiting for a synchronous transfer
+  // can observe a COMMIT before the corresponding Promise reaches its page.
+  private readonly receipts = new Map<string, EditReceipt>();
 
-  constructor(private readonly file: string) {}
+  constructor(private readonly file: string, private readonly spawn?: typeof createChatStorageWorker) {}
+
+  /** Accept edits immediately, even if the page disappears before the reply.
+   * Only an uninterrupted chain from the same window can share a COMMIT. */
+  edit(owner: number, input: unknown): Promise<EditReceipt> {
+    const next = input as ComposerEdit;
+    if (!next || (next.kind !== "draft" && next.kind !== "retry")
+      || (next.prefix !== undefined && (typeof next.prefix !== "string" || next.prefix.replace(VERSION, "") !== ""))
+      || typeof next.chatId !== "string" || !/^(?:[A-Za-z0-9_-]{1,200}|:new)$/.test(next.chatId)
+      || typeof next.ticket !== "string" || !/^[A-Za-z0-9_-]{1,64}$/.test(next.ticket)
+      || (next.after !== undefined && (typeof next.after !== "string" || !/^[A-Za-z0-9_-]{1,64}$/.test(next.after)))) {
+      throw new Error("Invalid desktop edit.");
+    }
+    const previous = this.queue.at(-1);
+    if (previous && previous.owner === owner && next.after === previous.edit.ticket
+      && next.prefix === previous.edit.prefix && next.kind === previous.edit.kind && next.chatId === previous.edit.chatId
+      && next.expected === previous.edit.value && next.legacy == null) {
+      previous.edit.value = next.value;
+      previous.edit.ticket = next.ticket;
+      return previous.result;
+    }
+    if (this.stopping || this.queue.length >= 16) return Promise.resolve({ status: "failed" });
+    let resolve!: PendingEdit["resolve"];
+    const result = new Promise<EditReceipt>(settle => { resolve = settle; });
+    this.queue.push({ owner, edit: { ...next }, resolve, result });
+    if (this.spawn) this.dispatch();
+    else this.scheduled ??= setImmediate(() => this.flushEdits());
+    return result;
+  }
+
+  private settle({ owner, edit, resolve }: PendingEdit, signal: number) {
+    const before = edit.after ? this.receipts.get(`${owner}:${edit.after}`) : undefined;
+    const receipt: EditReceipt = signal === editSignal.saved ? { status: "saved", saved: edit.ticket }
+      : { status: signal === editSignal.conflict ? "conflict" : "failed", saved: before?.saved };
+    this.receipts.set(`${owner}:${edit.ticket}`, receipt);
+    if (this.receipts.size > 128) this.receipts.delete(this.receipts.keys().next().value!);
+    resolve(receipt);
+  }
+
+  private startWorker() {
+    const worker = this.spawn!(this.file);
+    worker.on("message", (ticket: unknown) => {
+      if (worker !== this.worker || !this.running || ticket !== this.running.pending.edit.ticket) return;
+      if (this.finishRunning()) this.dispatch();
+    });
+    worker.once("error", () => this.stopFailedWorker(worker));
+    worker.once("exit", () => {
+      if (worker === this.worker) this.stopFailedWorker(worker);
+      if (worker === this.stopping) this.stopping = undefined;
+    });
+    this.worker = worker;
+    return worker;
+  }
+
+  private finishRunning() {
+    const task = this.running;
+    if (!task) return false;
+    const result = Atomics.load(task.signal, 0);
+    if (result === editSignal.waiting) return false;
+    this.running = undefined;
+    clearTimeout(task.timeout);
+    this.settle(task.pending, result);
+    return true;
+  }
+
+  /** A timed-out write might still be inside SQLite. Refuse all access until
+   * its thread exits, so a late COMMIT cannot follow a newer operation. */
+  private stopFailedWorker(worker: Worker) {
+    if (worker !== this.worker) return;
+    this.worker = undefined;
+    this.stopping = worker;
+    if (!this.finishRunning() && this.running) {
+      clearTimeout(this.running.timeout);
+      this.settle(this.running.pending, editSignal.failed);
+      this.running = undefined;
+    }
+    for (const pending of this.queue.splice(0)) this.settle(pending, editSignal.failed);
+    void worker.terminate();
+  }
+
+  private dispatch() {
+    while (this.queue.length && !this.running) {
+      const pending = this.queue.shift()!;
+      const { edit, owner } = pending;
+      const before = edit.after ? this.receipts.get(`${owner}:${edit.after}`) : undefined;
+      // A failed clear, in particular, cannot authorize a later write based
+      // on the assumption that the record is now empty.
+      if (edit.after && before?.status !== "saved") {
+        this.settle(pending, before?.status === "conflict" ? editSignal.conflict : editSignal.failed);
+        continue;
+      }
+      try {
+        if (!this.spawn) {
+          this.settle(pending, this.applyEdit(edit) ? editSignal.saved : editSignal.conflict);
+          continue;
+        }
+        assertValue(edit.expected);
+        assertValue(edit.value);
+        assertValue(edit.legacy ?? null);
+        const worker = this.worker ?? this.startWorker();
+        const signal = new Int32Array(new SharedArrayBuffer(4));
+        worker.postMessage({ edit, signal } satisfies EditWork);
+        const timeout = setTimeout(() => {
+          // A busy main loop may have delayed only the notification.
+          if (this.finishRunning()) this.dispatch();
+          else this.stopFailedWorker(worker);
+        }, workerDeadlineMs);
+        this.running = { pending, signal, timeout };
+      } catch {
+        this.settle(pending, editSignal.failed);
+      }
+    }
+  }
+
+  flushEdits(owner?: number, ticket?: string): EditReceipt {
+    clearImmediate(this.scheduled);
+    this.scheduled = undefined;
+    const deadline = performance.now() + workerDeadlineMs;
+    this.dispatch();
+    while (this.running) {
+      if (!completed(this.running.signal, deadline)) {
+        this.stopFailedWorker(this.worker!);
+        break;
+      }
+      this.finishRunning();
+      this.dispatch();
+    }
+    if (this.stopping) throw new Error("Desktop chat storage is unavailable.");
+    return this.receipts.get(`${owner}:${ticket}`) ?? { status: "failed" };
+  }
+
+  applyEdit({ kind, chatId, expected, legacy, value, prefix = "" }: ComposerEdit) {
+    if (kind === "draft") return this.compareAndSet([
+      { key: prefix + "ria.chat.draft." + chatId, expected, value },
+      { key: prefix + "private-ai.chat.draft." + chatId, expected: legacy ?? null, value: null },
+    ]);
+    assertValue(expected);
+    assertValue(value);
+    // A local draft that lost a version race is held separately. Clearing
+    // that composer may retire only its own exact held version.
+    if (value === null && expected === null) return true;
+    const item = JSON.parse(value ?? expected ?? "null");
+    if (!validQueuedItem(item) || item.held !== "failed") throw new Error("Invalid failed edit.");
+    return this.transaction(database => {
+      const raw = this.getItem(prefix + QUEUE_KEY);
+      const queues = queueObject(raw) as Record<string, unknown[]>;
+      if (chatId !== NEW_CONVERSATION_DRAFT && this.getItem(prefix + `ria.chat.submission.${chatId}/${item.id}`) !== null) return false;
+      const key = chatQueueKey(chatId, queues);
+      const items = Object.hasOwn(queues, key) ? queues[key] : [];
+      if (!Array.isArray(items)) return false;
+      const index = items.findIndex(existing => (existing as { id?: string } | null)?.id === item.id);
+      if (expected === null) {
+        if (index >= 0 || chatId === "__proto__") return false;
+        queues[key] = [item, ...items];
+      } else {
+        const existing = items[index];
+        if (!validQueuedItem(existing) || existing.held !== "failed" || JSON.stringify(existing) !== expected) return false;
+        if (value === null) {
+          items.splice(index, 1);
+          if (!items.length) delete queues[key];
+        } else items[index] = item;
+      }
+      this.writeChanges(database, [{ key: prefix + QUEUE_KEY, expected: raw, value: JSON.stringify(queues) }]);
+      return true;
+    });
+  }
 
   private db() {
+    if (this.running || this.scheduled || this.stopping) this.flushEdits();
     if (this.database) return this.database;
     // Create a private empty file on first use without truncating existing data.
     closeSync(openSync(this.file, "a", 0o600));
@@ -140,7 +349,11 @@ export class DesktopChatStorage {
   }
 
   keys(prefix: unknown) {
-    if (typeof prefix !== "string" || !SUBMISSION_PREFIX.test(prefix)) throw new Error("Invalid desktop submission prefix.");
+    if (prefix === ":recovery") {
+      return this.db().prepare("SELECT key FROM chat_storage ORDER BY rowid").all()
+        .map(row => row.key as string).filter(isChatStorageKey);
+    }
+    if (typeof prefix !== "string" || !SUBMISSION_PREFIX.test(prefix.replace(VERSION, ""))) throw new Error("Invalid desktop submission prefix.");
     return this.db().prepare("SELECT key FROM chat_storage WHERE key GLOB ? ORDER BY rowid").all(`${prefix}*`)
       .map(row => row.key as string);
   }
@@ -227,13 +440,16 @@ export class DesktopChatStorage {
       let queue: Map<string, unknown> | undefined;
       let queueChanged = false;
       let complete = true;
-      const append = (chatId: string, item: QueuedItem) => {
+      const append = (key: string, item: QueuedItem) => {
         if (!queue) {
           nativeQueue = this.getItem(QUEUE_KEY);
           queue = new Map(Object.entries(queueObject(nativeQueue)));
         }
         // Preserve malformed native records in place. Only the destination
         // list or a conflicting identity can block this particular import.
+        // The old "draft" bucket and the new unbound key name the same queue.
+        const chatId = (key === "draft" || key === NEW_CONVERSATION_DRAFT)
+          ? (queue.has(NEW_CONVERSATION_DRAFT) ? NEW_CONVERSATION_DRAFT : "draft") : key;
         const items = queue.has(chatId) ? queue.get(chatId) : [];
         if (!Array.isArray(items)) return false;
         const match = items.find(existing => existing?.id === item.id);
@@ -245,7 +461,7 @@ export class DesktopChatStorage {
       };
       if (key === QUEUE_KEY) {
         for (const [chatId, items] of Object.entries(queueObject(value))) {
-          if (!/^[A-Za-z0-9_-]{1,200}$/.test(chatId) || !Array.isArray(items)) { complete = false; continue; }
+          if (!/^(?:[A-Za-z0-9_-]{1,200}|:new|:draft)$/.test(chatId) || !Array.isArray(items)) { complete = false; continue; }
           for (const item of items) {
             if (!validQueuedItem(item)) { complete = false; continue; }
             const record = `queue:${fingerprint(JSON.stringify([chatId, item.id]))}`;
@@ -285,7 +501,7 @@ export class DesktopChatStorage {
             const chatId = key.slice(key.lastIndexOf(".") + 1);
             // A distinct older draft is still the user's unsent message.
             // Keep it editable in that conversation (or the new-chat queue).
-            if (!append(chatId === ":new" ? "draft" : chatId,
+            if (!append(chatQueueKey(chatId, {}),
               { ...draft, id: `legacy-${fingerprint(JSON.stringify([origin, record]))}`, held: "failed" })) return false;
           }
         }
@@ -306,7 +522,21 @@ export class DesktopChatStorage {
   }
 
   close() {
-    this.database?.close();
-    this.database = undefined;
+    try {
+      this.flushEdits();
+      if (this.worker) {
+        const signal = new Int32Array(new SharedArrayBuffer(4));
+        this.worker.postMessage({ signal } satisfies EditWork);
+        if (!completed(signal, performance.now() + workerDeadlineMs) || Atomics.load(signal, 0) !== editSignal.saved) {
+          this.stopFailedWorker(this.worker);
+          throw new Error("Desktop edit worker did not close its database.");
+        }
+        this.worker = undefined;
+      }
+    } finally {
+      this.receipts.clear();
+      this.database?.close();
+      this.database = undefined;
+    }
   }
 }

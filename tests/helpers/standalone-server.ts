@@ -17,6 +17,7 @@ export async function startStandaloneServer(options: { modelFixture?: boolean; m
   mkdirSync(parent, { recursive: true });
   const root = mkdtempSync(join(parent, "http-"));
   const database = join(root, "app.db");
+  const cacheDirectory = options.desktopScheduler ? join(root, "cache") : root;
   const logFile = join(root, "server.log");
   const logger = createDesktopLogger(logFile, { maxBytes: 256 * 1024, backupCount: 1 });
   const listener = createServer();
@@ -43,7 +44,9 @@ export async function startStandaloneServer(options: { modelFixture?: boolean; m
     RIA_HTTP_FIXTURE: options.modelFixture ? "1" : "0",
     RIA_FIXTURE_CONTEXT_LENGTH: String(options.modelContextLength ?? 200_000),
     RIA_EXTENSION_FIXTURE_ORIGIN: options.extensionFixtureOrigin ?? "",
-    ...(options.externalDesktop ? { RIA_USER_DESKTOP: options.externalDesktop } : {}),
+    RIA_CACHE_DIRECTORY: cacheDirectory, DESKTOP_SMOKE_TEST: "0",
+    RIA_USER_DESKTOP: options.externalDesktop ?? join(root, "Desktop"),
+    RIA_USER_DOCUMENTS: join(root, "Documents"), RIA_USER_DOWNLOADS: join(root, "Downloads"),
     RIA_EXTENSION_KEY: randomBytes(32).toString("base64"),
   };
   let server: ChildProcess | undefined;
@@ -105,7 +108,8 @@ export async function startStandaloneServer(options: { modelFixture?: boolean; m
     throw error;
   }
   return {
-    origin, providerCalls, close,
+    origin, root, cacheDirectory, providerCalls, close,
+    releaseProvider(gate: string) { server!.send("release:" + gate); },
     async restart(prepare?: () => void) { await stop(); prepare?.(); await start(); },
     readRows(sql: string, ...parameters: Array<string | number>) {
       const sqlite = new DatabaseSync(database, { readOnly: true });

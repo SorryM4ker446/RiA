@@ -15,7 +15,11 @@ export const POST = protectDataOperation(async (req: NextRequest, context: { par
     await readEmptyBody(req);
     const identifier = identifierSchema.safeParse((await context.params).id);
     if (!identifier.success) throw new ApiError({ code: "VALIDATION_ERROR", message: t("server.request.invalidId") });
-    if (!stopTask(identifier.data)) throw new ApiError({ code: "CONFLICT", message: t("tasks.error.notRunning") });
+    const run = identifierSchema.safeParse(req.nextUrl.searchParams.get("runId"));
+    if (!run.success) throw new ApiError({ code: "VALIDATION_ERROR", message: t("server.request.invalidId") });
+    const result = stopTask(identifier.data, run.data);
+    if (result === "finishing") throw new ApiError({ code: "CONFLICT", message: t("tasks.error.finishing") });
+    if (!result) throw new ApiError({ code: "CONFLICT", message: t("tasks.error.notRunning") });
     return Response.json({ data: { stopping: true } }, { status: 202, headers: { "Cache-Control": "no-store" } });
   } catch (error) {
     return createApiErrorResponse(error, "Failed to stop task");

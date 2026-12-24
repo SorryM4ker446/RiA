@@ -1,18 +1,20 @@
 "use client";
 import { useLocale } from "@/lib/locale/client";
 import { t } from "@/lib/locale";
-import { ReplyPending } from "./message-thinking";
+import { CompactionFeedback, ReplyPending } from "./message-thinking";
 import { useDayRollover } from "./message-time";
 import { readThinking } from "@/lib/chat/thinking";
 import { MessageNavigator } from "./message-navigator";
-import { collectEditedFiles } from "@/lib/terminal/file-change-summary";
+import { storedUpdates } from "./steering-display";
+import { replyResults } from "./reply-presentation";
 import { Button } from "@/components/ui/button";
 import { useAwaitingFirstLoad } from "@/lib/use-awaiting-first-load";
-import { getFileParts, hasLaterUserMessage, isToolPart, readText } from "@/features/chat/page-utils";
+import { getFileParts, hasLaterUserMessage, readText } from "@/features/chat/page-utils";
 import { writeToClipboard } from "@/lib/clipboard";
 import { ArrowDown } from "lucide-react";
-import { useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState, type MouseEvent } from "react";
+import { Fragment, useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState, type MouseEvent } from "react";
 import type { ChatState } from "@/features/chat/use-chat-state";
+import { DRAFT_CHAT } from "./conversation-session";
 import type { UIMessage } from "ai";
 import { MessageRow, TranscriptSkeleton, type RowActions } from "./message-row";
 
@@ -24,7 +26,7 @@ const ARRIVING_ROW = "arriving-question";
 // stays mounted until the new one arrives. A constant key left the first-load
 // gate permanently satisfied and the stale messages rendered under the new
 // chat's header, which the previous `isLoadingHistory` skeleton had masked.
-const DRAFT_HISTORY_QUERY = "draft";
+const DRAFT_HISTORY_QUERY = DRAFT_CHAT;
 
 function messageElement(panel: HTMLElement, id: string) {
   return panel.querySelector<HTMLElement>(`[data-message-id="${CSS.escape(id)}"]`);
@@ -35,6 +37,29 @@ function isBelowViewport(panel: HTMLElement, message: HTMLElement) {
 }
 
 const scrollPosition = (panel: HTMLElement) => ({ top: panel.scrollTop, end: panel.scrollHeight - panel.clientHeight });
+
+/** A visible summary stays put when opened. If another summary replaces it,
+ * keep the first message underneath in the same place instead. */
+function visibleMessageAnchor(panel: HTMLElement, content: HTMLElement) {
+  const rows = content.children;
+  const top = panel.getBoundingClientRect().top;
+  let start = 0, end = rows.length;
+  while (start < end) {
+    const middle = (start + end) >>> 1;
+    if (rows[middle].getBoundingClientRect().bottom <= top) start = middle + 1;
+    else end = middle;
+  }
+  for (; start < rows.length; start++) {
+    const row = rows[start];
+    if (!(row instanceof HTMLElement) || !row.matches("[data-message-id], [data-compaction-marker]")) continue;
+    const next = row.hasAttribute("data-compaction-marker") ? row.nextElementSibling : null;
+    return {
+      row, offset: row.offsetTop,
+      fallback: next instanceof HTMLElement && next.hasAttribute("data-message-id") ? { row: next, offset: next.offsetTop } : null,
+    };
+  }
+  return null;
+}
 
 type ScrollMotion = { kind: "send"; top: number } | { kind: "latest"; frame: number };
 
@@ -108,19 +133,19 @@ export function shouldOpenOnLayout({
 
 
 type Props = Pick<ChatState,
-  | "compaction" | "isOrganizing" | "turnNotice" | "isCompacting" | "tools" | "selectedModelInfo" | "modelMode" | "activeChatId"
+  | "updates" | "compaction" | "turnNotice" | "isWorking" | "compactionFeedback" | "tools" | "selectedModelInfo" | "modelMode" | "activeChatId"
   | "isLoadingHistory" | "isOpeningConversation" | "arrivingQuestion" | "messages" | "imageByMessageId" | "videoByMessageId" | "status" | "editingMessageId"
   | "isPending" | "startEditingMessage" | "regenerateMessage" | "requestDeleteMessage" | "setEditingMessageText" | "editingMessageText"
   | "saveEditedMessage" | "cancelEditingMessage" | "attachingImageKey" | "onReuseImageForEditing" | "reuseImageActionLabel"
   | "addToolApprovalResponse" | "olderMessagesCursor" | "isLoadingOlderMessages" | "loadOlderMessages" | "selectedChatModel"
-  | "memoryNoteByMessageId" | "sentMessage" | "submitting"
+  | "memoryNoteByMessageId" | "sentMessage" | "submitting" | "regenerating" | "reply" | "pendingMessageIds"
 > & { onShowSources?: (messageId: string) => void };
 export function MessageRenderer({
-  compaction, isOrganizing, turnNotice, isCompacting, tools, selectedModelInfo, onShowSources, modelMode, activeChatId,
+  updates, compaction, turnNotice, isWorking, compactionFeedback, tools, selectedModelInfo, onShowSources, modelMode, activeChatId,
   isLoadingHistory, isOpeningConversation, arrivingQuestion, messages, imageByMessageId, videoByMessageId, status, editingMessageId,
   isPending, startEditingMessage, regenerateMessage, requestDeleteMessage, setEditingMessageText, editingMessageText,
   saveEditedMessage, cancelEditingMessage, attachingImageKey, onReuseImageForEditing, reuseImageActionLabel, olderMessagesCursor,
-  isLoadingOlderMessages, loadOlderMessages, memoryNoteByMessageId, sentMessage, submitting,
+  isLoadingOlderMessages, loadOlderMessages, memoryNoteByMessageId, sentMessage, submitting, regenerating, reply, pendingMessageIds,
 }: Props) {
   useLocale();
   // Opening counts as loading: before it is known which conversation is open, or
@@ -140,14 +165,33 @@ export function MessageRenderer({
   const positionedSend = useRef<string | null>(null);
   const scrollMotion = useRef<ScrollMotion | null>(null);
   const previousOutput = useRef<{ id: string; counts: number[] } | null>(null);
-  const olderAnchorRef = useRef<{ height: number; top: number } | null>(null);
-  useLayoutEffect(() => {
-    const anchor = olderAnchorRef.current;
-    const panel = scrollRef.current;
-    if (!anchor || !panel || isLoadingOlderMessages) return;
-    panel.scrollTop = anchor.top + panel.scrollHeight - anchor.height;
-    olderAnchorRef.current = null;
-  }, [messages.length, isLoadingOlderMessages]);
+  const readingAnchor = useRef<ReturnType<typeof visibleMessageAnchor>>(null);
+  const rememberReading = useCallback((panel: HTMLElement) => {
+    const content = contentRef.current;
+    readingAnchor.current = content && !followingRef.current && !scrollMotion.current
+      ? visibleMessageAnchor(panel, content) : null;
+  }, []);
+  const preserveReading = useCallback((panel: HTMLElement) => {
+    let anchor = readingAnchor.current;
+    if (!anchor || followingRef.current || scrollMotion.current) return;
+    if (anchor.row.parentElement !== contentRef.current) {
+      if (!anchor.fallback || anchor.fallback.row.parentElement !== contentRef.current) { rememberReading(panel); return; }
+      anchor = { ...anchor.fallback, fallback: null };
+    } else if (anchor.fallback) {
+      // A disclosure may have grown or shrunk without a scroll event.
+      const row = anchor.fallback.row;
+      anchor = { ...anchor, fallback: { row, offset: row.offsetTop } };
+    }
+    // Only the layout above this row counts. Apply that difference to the
+    // reader's current position, including any movement during the request.
+    const offset = anchor.row.offsetTop;
+    if (offset !== anchor.offset) {
+      panel.scrollTop += offset - anchor.offset;
+      anchor = { ...anchor, offset };
+      lastScrollRef.current = scrollPosition(panel);
+    }
+    readingAnchor.current = anchor;
+  }, [rememberReading]);
   /*
    * Following the conversation is only right while the reader is already at the
    * bottom. Yanking the viewport down mid-scroll would throw away the place they
@@ -230,17 +274,18 @@ export function MessageRenderer({
 
   const followLayout = useCallback(() => {
     const panel = scrollRef.current;
-    if (!panel || submitting || !followingRef.current || waitForSendOutput.current || olderAnchorRef.current || scrollMotion.current) return;
+    if (!panel || submitting || !followingRef.current || waitForSendOutput.current || scrollMotion.current) return;
     // A user scroll may already have moved before its queued scroll event runs.
     const position = scrollPosition(panel);
     const previous = lastScrollRef.current;
-    if (position.end === previous.end && position.top < previous.top - 1 && position.end - position.top > 2) {
+    if (position.top < previous.top - 1 && position.end - position.top > 2) {
       followingRef.current = false;
+      rememberReading(panel);
       return;
     }
     panel.scrollTo({ top: panel.scrollHeight, behavior: "instant" });
     lastScrollRef.current = scrollPosition(panel);
-  }, [submitting]);
+  }, [submitting, rememberReading]);
 
   useLayoutEffect(() => {
     const panel = scrollRef.current;
@@ -254,10 +299,11 @@ export function MessageRenderer({
         if (gap <= 2 && !wheelUp.current) {
           followingRef.current = true;
           waitForSendOutput.current = false;
-        } else if (position.end === previous.end && position.top < previous.top - 1) followingRef.current = false;
+        } else if (position.top < previous.top - 1) followingRef.current = false;
       }
       if (gap > 2) wheelUp.current = false;
       lastScrollRef.current = position;
+      rememberReading(panel);
       clearVisibleUnread(panel);
     };
     const onScrollEnd = () => {
@@ -267,11 +313,13 @@ export function MessageRenderer({
       scrollMotion.current = null;
       // Only a send that actually lands at the end can resume following.
       followingRef.current = panel.scrollHeight - panel.clientHeight - panel.scrollTop <= 2;
+      rememberReading(panel);
     };
     const interruptScroll = () => {
       if (!scrollMotion.current) return;
       cancelScrollMotion();
       followingRef.current = false;
+      rememberReading(panel);
       clearVisibleUnread(panel);
       publishUnread();
     };
@@ -296,6 +344,7 @@ export function MessageRenderer({
     panel.addEventListener("pointerdown", interruptScroll);
     panel.addEventListener("keydown", interruptWithKey);
     return () => {
+      readingAnchor.current = null;
       cancelScrollMotion();
       panel.removeEventListener("scroll", onScroll);
       panel.removeEventListener("scrollend", onScrollEnd);
@@ -306,7 +355,14 @@ export function MessageRenderer({
       panel.removeEventListener("pointerdown", interruptScroll);
       panel.removeEventListener("keydown", interruptWithKey);
     };
-  }, [activeChatId, cancelScrollMotion, clearVisibleUnread, publishUnread]);
+  }, [activeChatId, cancelScrollMotion, clearVisibleUnread, publishUnread, rememberReading]);
+
+  // A moved summary can displace the reader without changing total height.
+  const firstMessageId = messages[0]?.id;
+  useLayoutEffect(() => {
+    const panel = scrollRef.current;
+    if (panel && !awaitingFirstHistoryLoad) preserveReading(panel);
+  }, [activeChatId, awaitingFirstHistoryLoad, firstMessageId, olderMessagesCursor, compaction, preserveReading]);
 
   useLayoutEffect(() => {
     const panel = scrollRef.current, content = contentRef.current;
@@ -315,18 +371,39 @@ export function MessageRenderer({
     // layout without changing any message text. Keep the existing scroll intent.
     const observer = new ResizeObserver(() => {
       if (openedChatIdRef.current !== activeChatId) return;
+      preserveReading(panel);
       followLayout();
       clearVisibleUnread(panel);
     });
     observer.observe(panel);
     observer.observe(content);
     return () => observer.disconnect();
-  }, [activeChatId, clearVisibleUnread, followLayout]);
+  }, [activeChatId, clearVisibleUnread, followLayout, preserveReading]);
 
   const lastReply = messages.at(-1);
-  const completedChanges = !isPending && lastReply?.role === "assistant" && !lastReply.parts.some(part => isToolPart(part) && part.state === "approval-requested")
-    ? collectEditedFiles(lastReply.parts) : null;
-  const visibleChanges = completedChanges ? completedChanges.files.length + Number(!completedChanges.complete) : 0;
+  // A short response can arrive complete in one render. Mark the actual
+  // mounted row when we saw its prompt submitted or the reply itself live.
+  // Reopening a transcript starts with fresh rows, without replaying entry.
+  const pendingPrompt = useRef<{ chatId: string | null; id: string } | null>(null);
+  const answerId = lastReply?.role === "assistant" ? lastReply.id : null;
+  const promptId = answerId ? messages.at(-2)?.id : lastReply?.id;
+  useLayoutEffect(() => {
+    const pending = pendingPrompt.current;
+    pendingPrompt.current = null;
+    if (awaitingFirstHistoryLoad) return;
+    if (!answerId) {
+      if (reply.live && promptId) pendingPrompt.current = { chatId: activeChatId, id: promptId };
+      return;
+    }
+    if (!reply.live && !(pending?.chatId === activeChatId && pending.id === promptId)) return;
+    const panel = scrollRef.current;
+    const row = panel && messageElement(panel, answerId);
+    row?.setAttribute("data-streamed", "");
+  }, [activeChatId, answerId, promptId, reply.live, awaitingFirstHistoryLoad]);
+  const results = useMemo(() => !reply.live && lastReply?.role === "assistant" ? replyResults(lastReply) : undefined,
+    [lastReply, reply.live]);
+  const visibleChanges = results ? results.changes.files.length + Number(!results.changes.complete) : 0;
+  const visibleSources = results && onShowSources ? results.web.length + results.documents.length : 0;
   useLayoutEffect(() => {
     // Follow the reader's scroll intent. Growing text changes scrollHeight
     // even when they have stayed at the end of the conversation.
@@ -342,7 +419,7 @@ export function MessageRenderer({
       ? messageElement(panel, submitting) : null;
     if (submitting && !pendingSend) return;
     const output = latestMessageOutput(messages);
-    if (output) output.counts.push(Number(Boolean(imageByMessageId[output.id] || videoByMessageId[output.id])), visibleChanges);
+    if (output) output.counts.push(Number(Boolean(imageByMessageId[output.id] || videoByMessageId[output.id])), visibleChanges, visibleSources, updates?.filter(record => record.state === "applied").length ?? 0);
     const previous = previousOutput.current;
     previousOutput.current = output;
     const confirmedSend = sentMessage?.chatId === activeChatId && positionedSend.current !== sentMessage.id ? sentMessage.id : null;
@@ -427,7 +504,7 @@ export function MessageRenderer({
         publishUnread();
       }
     }
-  }, [messages, lastReply, visibleChanges, imageByMessageId, videoByMessageId, activeChatId, awaitingFirstHistoryLoad, sentMessage, submitting, cancelScrollMotion, followLayout, publishUnread]);
+  }, [messages, lastReply, updates, visibleChanges, visibleSources, imageByMessageId, videoByMessageId, activeChatId, awaitingFirstHistoryLoad, sentMessage, submitting, cancelScrollMotion, followLayout, publishUnread]);
 
   function jumpToLatest(event: MouseEvent<HTMLButtonElement>) {
     const panel = scrollRef.current;
@@ -484,7 +561,7 @@ export function MessageRenderer({
 
   function loadEarlier() {
     const panel = scrollRef.current;
-    if (panel) olderAnchorRef.current = { height: panel.scrollHeight, top: panel.scrollTop };
+    if (panel) rememberReading(panel);
     void loadOlderMessages();
   }
 
@@ -506,9 +583,6 @@ export function MessageRenderer({
 
   const showNavigation = !awaitingFirstHistoryLoad && messages.length > 1 && messages.some(message => message.role === "user");
 
-  // The latest message sent: while its turn is live it is the one arriving.
-  let lastUserIndex = -1;
-  for (let index = messages.length - 1; index >= 0; index--) if (messages[index].role === "user") { lastUserIndex = index; break; }
   return (<div className="chat-transcript-frame relative flex min-h-0 flex-1" data-navigation={showNavigation}>
   <div ref={scrollRef} className="chat-transcript relative min-h-0 flex-1 overflow-y-auto overflow-x-hidden overscroll-contain px-4 py-6 sm:px-7" data-testid="message-list" tabIndex={-1}
     onClick={event => {
@@ -550,23 +624,31 @@ export function MessageRenderer({
       {shown.map((message, index) => {
         const isLast = index === shown.length - 1;
         // The message just sent arrives with motion; history that is loaded appears at once.
-        const arriving = showsArriving || ((status === "submitted" || status === "streaming") && message.role === "user" && index === lastUserIndex);
+        const inLiveTurn = showsArriving || (reply.live && (isLast || (message.role === "user" && index === shown.length - 2 && lastReply?.role === "assistant")));
+        const pending = pendingMessageIds.has(message.id);
+        const arriving = showsArriving || (inLiveTurn && message.role === "user" && (isLast || sentMessage?.id === message.id));
         const isEditing = editingMessageId === message.id;
-        const key = showsArriving || message.id === arrivedAs ? ARRIVING_ROW : message.id;
-        return <MessageRow key={key} message={message} previousMetadata={shown[index - 1]?.metadata}
-          isLast={isLast} arriving={arriving} status={isLast ? shownStatus : null} isPending={isPending || showsArriving}
+        const key = showsArriving || message.id === arrivedAs ? ARRIVING_ROW : JSON.stringify([activeChatId, message.id]);
+        const note = memoryNoteByMessageId[message.id];
+        return <Fragment key={key}><MessageRow message={message} previousMetadata={shown[index - 1]?.metadata}
+          updates={isLast && message.role === "assistant" ? updates : undefined}
+          isLast={isLast} arriving={arriving} reply={isLast && message.role === "assistant" ? reply : undefined}
+          latestResults={isLast ? results : undefined} actionsLocked={regenerating || inLiveTurn || pending}
+          isPending={pending || ((isLast || message.role === "user") && (isPending || reply.live || showsArriving))}
+          retainsUpdates={isEditing && !hasLaterUserMessage(messages, message.id) && storedUpdates(shown[index + 1]?.metadata)?.some(record => record.state === "applied")}
           isEditing={isEditing} editingText={isEditing ? editingMessageText : ""} resendsEdited={isEditing && hasLaterUserMessage(messages, message.id)}
           copyState={copiedMessageId === message.id ? "copied" : refusedMessageId === message.id ? "refused" : null}
           imageUrl={imageByMessageId[message.id]} videoUrl={videoByMessageId[message.id]}
           attachingImageKey={attachingImageKey} reuseImageActionLabel={reuseImageActionLabel} canAttachImage={modelMode === "chat" && Boolean(selectedModelInfo?.supportsImageInput)}
-          tools={tools} alwaysReasons={alwaysReasons} notice={isLast ? turnNotice : null} canShowSources={!!onShowSources} memoryNote={memoryNoteByMessageId[message.id]}
+          tools={tools} alwaysReasons={alwaysReasons} notice={isLast ? turnNotice : null} canShowSources={!!onShowSources} memoryNote={note?.chatId === activeChatId ? note : undefined}
           compactionSummary={compaction?.coveredIds.includes(message.id) ? compaction.summary : null}
-          chatId={activeChatId} day={day} actions={rowActions} />;
+          chatId={activeChatId} day={day} actions={rowActions} />
+          {message.role === "user" && (isLast || (index === shown.length - 2 && lastReply?.role === "assistant")) && modelMode === "chat" ?
+            <ReplyPending visible={isLast && shownStatus === "submitted"} reasoning={alwaysReasons} notice={turnNotice} /> : null}
+        </Fragment>;
       })}
-      {isCompacting || (shownStatus === "submitted" && modelMode === "chat" && shown.at(-1)?.role === "user")
-        ? <ReplyPending reasoning={alwaysReasons} organizing={isCompacting || isOrganizing} notice={turnNotice} />
-        : null}
     </>)}
+    {!isWorking && <CompactionFeedback key={activeChatId} status={compactionFeedback} />}
   </div>
   </div>
   {/* Floats at the bottom centre of the transcript frame, right above the composer, without shifting scroll geometry. */}
@@ -585,7 +667,7 @@ export function MessageRenderer({
       </Button>
     </div>
   ) : null}
-  {showNavigation && <MessageNavigator key={activeChatId ?? "draft"} messages={messages} scrollRef={scrollRef} onNavigate={jumpToMessage}
+  {showNavigation && <MessageNavigator key={activeChatId ?? DRAFT_CHAT} messages={messages} scrollRef={scrollRef} onNavigate={jumpToMessage}
     hasOlder={!!olderMessagesCursor} loadingOlder={isLoadingOlderMessages} disabled={isPending} onLoadOlder={loadEarlier} />}
   </div>);
 }

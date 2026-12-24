@@ -432,6 +432,7 @@ function streamResponse(options: {
   let usage: LanguageModelV3Usage | undefined;
   let finishReason: LanguageModelV3FinishReason | null = null;
   const toolCalls = new Map<number, { id: string; name: string; input: string; started: boolean }>();
+  const toolIds = new Set<string>();
 
   /**
    * Turns one provider chunk into stream parts. Returns how many it produced.
@@ -475,7 +476,11 @@ function streamResponse(options: {
     for (const call of delta?.tool_calls ?? []) {
       let pending = toolCalls.get(call.index);
       if (!pending) {
-        const id = call.id && toolId.safeParse(call.id).success ? call.id : `call-${call.index}`;
+        // Only this adapter still has the provider index. Assign distinct
+        // ids here so interleaved argument deltas cannot mix in the preview.
+        let id = call.id && toolId.safeParse(call.id).success ? call.id : `call-${call.index}`;
+        while (toolIds.has(id)) id = `call_${crypto.randomUUID()}`;
+        toolIds.add(id);
         pending = { id, name: "", input: "", started: false };
         toolCalls.set(call.index, pending);
       }

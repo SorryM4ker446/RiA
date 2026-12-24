@@ -1,15 +1,21 @@
+import { matchesUnconfirmedOperation } from "@/lib/chat/restart-evidence";
+import { toolStepState } from "@/lib/chat/finish-reason";
+import { parentCapabilities, type ParentCapabilities } from "@/lib/agent/delegation";
+import { prepareDelegation, type Delegation } from "@/lib/agents/task-runtime";
+import { createModelSchedule } from "./model-schedule";
+import { externalAccess } from "./file-access";
 import type { CompactionAllowance } from "@/lib/chat/task-summary";
 import { approvalFor } from "@/lib/approvals/rules";
 import { FIND_TOOLS_ID, findToolsDescription, planBuiltins, planToolLoading, rememberToolLoading } from "./deferred";
 import { findExtensionTools, type FindExtensionToolsInput } from "./definitions/find-extension-tools";
 import { ToolRunError } from "@/lib/chat/tool-failure";
 import { ApiError } from "@/lib/server/api-error";
-import { reserveRunStep, updateStep, type StepState } from "@/lib/agent/runs";
+import { finishToolStep, reserveRunStep, updateStep, type StepState } from "@/lib/agent/runs";
 import { logToolExecution } from "@/lib/server/tool-log";
 import { LOCAL_WORKSPACE_ID } from "@/lib/local/workspace";
 import { isTerminalOutputTool } from "@/lib/terminal/model-output";
 import { terminalLogReferenceSchema } from "@/lib/terminal/schema";
-import { asSchema, jsonSchema, type ModelMessage, type ToolSet } from "ai";
+import { asSchema, jsonSchema, type JSONValue, type ModelMessage, type ToolSet } from "ai";
 import { modelRefKey, type ModelRef } from "@/lib/models/preferences-schema";
 import { contextBudget, type ContextBudget } from "@/lib/models/context-budget";
 import { getModelPreferences, modelInLibrary } from "@/lib/models/preferences";
@@ -23,13 +29,24 @@ import type { LocalFileImages } from "@/lib/project-files/content";
 import { localImageReceiptSchema } from "@/lib/project-files/image-receipt";
 import { templateAllowsTool } from "./template-access";
 import { conversationApprovalRule, conversationWorkspace, requireConversationWorkspace } from "@/lib/local-files/workspace";
+import { appliedInstructions } from "@/lib/chat/steering";
 import { reviewAction, userWords, type ReviewHistory } from "@/lib/approvals/auto-review";
 import { approvalReasonFor } from "@/tools/definitions/ask-user";
 import { autoReviewSchema } from "@/lib/approvals/auto-review-schema";
 import { currentTurn } from "@/lib/models/call-slots";
 import { t } from "@/lib/locale";
 
-type ExecutionOptions = { modelRef?: ModelRef; chatId?: string | null; runId?: string | null; toolCallId?: string; parentToolCallId?: string; toolIds?: string[]; compactionAllowance?: CompactionAllowance; usesMemory?: boolean; documentCollections?: string[]; signal?: AbortSignal; trigger: ToolTriggerType; resultBudgetUsed?: Map<string, number>; unattended?: boolean; scheduled?: boolean; userText?: readonly string[]; reviewHistory?: ReviewHistory; approvalReason?: string; imageScope?: ConversationImageScope; localFileImages?: LocalFileImages; preflightRefusal?: ToolApprovalRefusal };
+type TurnConstraints = {
+  restartHistory?: import("@/lib/chat/restart-evidence").RestartHistory;
+  steering?: import("@/lib/chat/steering").TurnSteering;
+};
+const superseded = { skipped: "user-instruction-changed", message: "Not executed. Reconsider this action under the updated user instructions." };
+const unmet = { skipped: "dependency-unmet", message: "Not executed. An earlier conflicting operation failed, is pending or did not finish. Check its result and current state before deciding what to do next." };
+const ruleChanged = { skipped: "approval-rule-changed", message: "Not executed. The approval rule changed before execution. Reconsider the action under the current rule." };
+type ExecutionOptions = TurnConstraints & {
+  delegation?: Delegation;
+  parentCapabilities?: ParentCapabilities;
+  onStepRecordFailure?: () => void; modelRef?: ModelRef; chatId?: string | null; runId?: string | null; toolCallId?: string; parentToolCallId?: string; subagentId?: string; toolIds?: string[]; compactionAllowance?: CompactionAllowance; usesMemory?: boolean; documentCollections?: string[]; signal?: AbortSignal; trigger: ToolTriggerType; resultBudgetUsed?: Map<string, number>; unattended?: boolean; scheduled?: boolean; userText?: readonly string[]; reviewHistory?: ReviewHistory; approvalReason?: string; imageScope?: ConversationImageScope; localFileImages?: LocalFileImages; preflightRefusal?: ToolApprovalRefusal };
 
 function skipReasonForRunRefusal(reason: string): ToolSkipReason {
   if (reason === "run-budget-unreadable") return "run-budget-unreadable";
@@ -116,6 +133,9 @@ function readNumericInputValue(input: unknown, key: string): number | null {
 
 
 export async function executeRegisteredTool(tool: AnyToolDescriptor, input: unknown, options: ExecutionOptions) {
+  if (options.delegation && !options.delegation.allows(tool)) {
+    throw new ApiError({ code: "FORBIDDEN", message: t("server.subagent.toolUnavailable") });
+  }
   const workspaceId = LOCAL_WORKSPACE_ID;
   const runId = options.runId ?? null;
   const resultBudgetUsed = options.resultBudgetUsed ?? new Map<string, number>();
@@ -124,7 +144,11 @@ export async function executeRegisteredTool(tool: AnyToolDescriptor, input: unkn
   // its abortSignal carries the user's stop request into every stage.
   const signal = options.signal;
   const trigger = options.trigger;
+  // Child paths are relative to a narrower root. Keep that base with each
+  // receipt even when the launch or another step is on a different page.
   const inputRecord = summarizeForRecord(input);
+  const directory = options.delegation?.directoryScope;
+  if (directory) inputRecord.delegatedDirectory = directory.relativePath;
   if (EXTERNAL_FILE_TOOLS.has(tool.id)) {
     const binding = (input as { binding?: { absolutePath: string; destination?: string; sourceWorkspace?: boolean; destinationWorkspace?: boolean; workspaceId: string | null; workspaceRevision: string | null; scope?: "single-file" } }).binding;
     if (binding) Object.assign(inputRecord, { path: binding.absolutePath, workspaceId: binding.workspaceId,
@@ -136,32 +160,18 @@ export async function executeRegisteredTool(tool: AnyToolDescriptor, input: unkn
   // start another step. The refusal is returned as a result so the model
   // can finish with what it has instead of retrying into a wall.
   const reservation = runId
-    ? await reserveRunStep({ runId, toolName: tool.id, toolCallId: options.toolCallId, parentToolCallId: options.parentToolCallId, input: inputRecord })
+    ? await reserveRunStep({ runId, toolName: tool.id, toolCallId: options.toolCallId, parentToolCallId: options.parentToolCallId, subagentId: options.subagentId, input: inputRecord })
         .catch(() => ({ step: null, reason: "run-budget-unreadable" }))
     : null;
   if (reservation && !reservation.step) return { output: skippedResult(tool, input, reservation.reason ?? "run-stopped"), input };
   const step = reservation?.step ?? null;
-  /**
-   * Closes the recorded step, exactly once, on every exit from this
-   * wrapper.
-   *
-   * `checkRunAllowance` counts steps by row, so a step left in "running"
-   * would spend budget forever and would appear in the run record as work
-   * that never ended. Several exits below — the per-turn result budget, a
-   * tool that is not configured, a tool that became unavailable
-   * mid-execution — return a normal tool output *without* having executed
-   * the tool, so they settle as "skipped": the step was recorded, but
-   * nothing ran. Only the real execution path reports "done", and a thrown
-   * error reports "failed". The flag keeps a later exit from overwriting a
-   * state the wrapper already committed, and the write is swallowed
-   * because failed bookkeeping must not turn a successful tool result into
-   * a failed turn.
-   */
+  // Every exit settles once. If the write fails, preserve the actual tool
+  // output for the model and mark delivery unverified without re-executing.
   let stepSettled = false;
   const settleStep = async (data: { state: StepState; output?: unknown; errorCode?: string | null }) => {
     if (!step || stepSettled) return;
     stepSettled = true;
-    await updateStep(step.id, { ...data, finished: true }).catch(() => undefined);
+    if (!await finishToolStep(step.id, data)) options.onStepRecordFailure?.();
   };
   try {
     if (options.preflightRefusal) {
@@ -236,6 +246,7 @@ export async function executeRegisteredTool(tool: AnyToolDescriptor, input: unkn
       logToolExecution({ toolId: tool.id, trigger, state: "output-available", durationMs: Date.now() - startedAt, errorCode: error.code });
       return { output: builder({ input, reason, error }), input };
     }
+    await options.delegation?.verifyWorkspace();
     // Recheck user-granted scope for every operation, including approval resumes.
     const verifyWorkspaceTarget = TERMINAL_FOLDER_TOOLS.has(tool.id)
       ? () => requireConversationWorkspace(options.chatId, (parsedInput.data as { grantId: string }).grantId)
@@ -319,12 +330,17 @@ export async function executeRegisteredTool(tool: AnyToolDescriptor, input: unkn
 
     let output: Awaited<ReturnType<typeof tool.execute>>;
     try {
+      signal?.throwIfAborted();
+      if (options.steering?.pending) return { output: superseded, input };
+      options.steering?.startedTool(tool.id);
       output = await tool.execute({
+        restartHistory: options.restartHistory,
         workspaceId,
         input: preparedParsedInput.data,
         modelRef: options.modelRef,
         trigger,
-        signal,
+        signal: tool.id === "runSubagent" && options.steering
+          ? AbortSignal.any([options.steering.childSignal, ...(signal ? [signal] : [])]) : signal,
         chatId: options.chatId,
         verifyWorkspaceTarget,
         ...(step && (tool.id === "editProjectFiles" || tool.id === "organizeProjectFile" || tool.id === "organizeExternalProjectFile") ? {
@@ -335,7 +351,7 @@ export async function executeRegisteredTool(tool: AnyToolDescriptor, input: unkn
         imageScope: options.imageScope,
         localFileImages: options.localFileImages,
         localImageId: step ? `local-${step.id}` : undefined,
-        runId: options.runId,
+        runId: options.runId, subagentId: options.subagentId,
         documentCollections: options.documentCollections,
         usesMemory: options.usesMemory,
         unattended: options.unattended,
@@ -346,6 +362,8 @@ export async function executeRegisteredTool(tool: AnyToolDescriptor, input: unkn
         approvalReason: options.approvalReason,
         toolCallId: options.toolCallId,
         toolIds: options.toolIds,
+        directoryScope: options.delegation?.directoryScope,
+        parentCapabilities: options.parentCapabilities,
         compactionAllowance: options.compactionAllowance,
       });
     } catch (error) {
@@ -385,8 +403,7 @@ export async function executeRegisteredTool(tool: AnyToolDescriptor, input: unkn
     });
     // The step carries the same facts as the log, plus the artifact when
     // the step produced one, so the record and the log cannot disagree.
-    const skipped = output && typeof output === "object" && "skipped" in output && typeof output.skipped === "string";
-    await settleStep({ state: skipped ? "skipped" : "done", output: summarizeToolResult(tool.id, output) });
+    await settleStep({ state: toolStepState(tool.id, output), output: summarizeToolResult(tool.id, output) });
 
     return { output, input: preparedParsedInput.data };
   } catch (error) {
@@ -414,8 +431,6 @@ export async function executeRegisteredTool(tool: AnyToolDescriptor, input: unkn
  * memory, the conversation's own history, starting more sub-agents, and making
  * pictures, which belong in the conversation the user is reading.
  */
-export const SUBAGENT_EXCLUDED_TOOLS = new Set(["askUser", "createTask", "readWorkspaceActivity", "updatePlan", "runSubagent", "checkSubagents", "extractMemory", "readConversationHistory", "generateImage"]);
-
 /**
  * `subagent`: the set is a task sub-agent's. Its calls are recorded under the call
  * that started it, and what the user asked for comes from the parent conversation:
@@ -429,17 +444,21 @@ async function knownContextWindow(modelRef?: ModelRef) {
   return budget.capacitySource === "unknown" ? null : budget.contextWindow;
 }
 
-export async function createChatToolSet(options?: { budget?: ContextBudget; modelRef?: ModelRef; chatId?: string | null; toolIds?: string[]; runId?: string | null; usesMemory?: boolean; documentCollections?: string[]; unattended?: boolean; scheduled?: boolean; compactionAllowance?: CompactionAllowance;
+export async function createModelTools(options?: TurnConstraints & { budget?: ContextBudget; modelRef?: ModelRef; chatId?: string | null; toolIds?: string[]; runId?: string | null; usesMemory?: boolean; documentCollections?: string[]; unattended?: boolean; scheduled?: boolean; compactionAllowance?: CompactionAllowance;
+  onStepRecordFailure?: () => void;
   activeModel?: () => ModelRef; reviewMessages?: () => ModelMessage[] | undefined; reviewUserText?: readonly string[]; deferImageOutput?: boolean;
   reviewHistory?: ReviewHistory;
-  approvedImageCalls?: ReadonlySet<string>;
+  claimedCalls?: Map<string, string>;
+  signal?: AbortSignal;
   approvedExternalFileCalls?: Set<string>;
   imageScope?: ConversationImageScope;
   localFileImages?: LocalFileImages;
-  subagent?: { parentToolCallId: string; userText: readonly string[] } }): Promise<ToolSet> {
+  /** Workspace chosen when the parent turn was prepared, including an explicit absence. */
+  parentGrantId?: string | null;
+  subagent?: { delegation?: Delegation; id?: string; parentToolCallId: string; userText: readonly string[];
+    onStep?: (id: string) => void; hold?: (name: string, input: unknown) => { notRun: true; reason: string } } }) {
   const resultBudgetUsed = new Map<string, number>();
   const preflightRefusals = new WeakMap<object, ToolApprovalRefusal>();
-  const approvedImageCalls = new Set(options?.approvedImageCalls);
   const approvedExternalFileCalls = options?.approvedExternalFileCalls ?? new Set<string>();
   // Only the SDK call that passed the conversation gate may consume its decision.
   // A serialized autoReview is display data, never permission to run.
@@ -448,14 +467,18 @@ export async function createChatToolSet(options?: { budget?: ContextBudget; mode
   // failed later. The model never sees it, so it cannot call it, retry it, or
   // report a search that never happened.
   // Assistant tool restrictions still apply to every action a skill suggests.
-  const descriptors = (await listAvailableRegisteredTools("chat", options?.modelRef)).filter((tool) =>
+  const delegation = options?.subagent
+    ? options.subagent.delegation ?? await prepareDelegation({ chatId: options.chatId }) : undefined;
+  const filter = delegation && { allows: delegation.allows, builtinsOnly: delegation.access === "read-only" };
+  const descriptors = (await listAvailableRegisteredTools("chat", options?.modelRef, filter)).filter((tool) =>
     tool.surface.underlying !== "application" && (options?.toolIds === undefined || templateAllowsTool(options.toolIds, tool.id)) && !(tool.id === "extractMemory" && options?.usesMemory === false)
-    && !(tool.id === "askUser" && options?.unattended) && !(options?.subagent && SUBAGENT_EXCLUDED_TOOLS.has(tool.id))
-    && !((EXTERNAL_FILE_TOOLS.has(tool.id) || tool.id === EXTERNAL_FILE_DISCOVERY) && (!options?.chatId || options.scheduled || options.unattended || options.subagent)));
+    && !(tool.id === "askUser" && options?.unattended)
+    && !((EXTERNAL_FILE_TOOLS.has(tool.id) || tool.id === EXTERNAL_FILE_DISCOVERY) && (!options?.chatId || options.scheduled || options.unattended)));
   const ownWords = (messages: ModelMessage[]) => options?.subagent ? options.subagent.userText : userWords(messages);
 
   const window = options?.budget?.contextWindow ?? (descriptors.some(tool => tool.extensionId) ? await knownContextWindow(options?.modelRef) : null);
-  const extensions = planToolLoading(descriptors, window);
+  // Without discovery in an exact allowlist, offer the approved tools directly.
+  const extensions = descriptors.some(tool => tool.id === FIND_TOOLS_ID) ? planToolLoading(descriptors, window) : null;
   // The executor and the model-visible catalog share the same request-local plan.
   const offered = descriptors.map(tool => tool.id !== FIND_TOOLS_ID ? tool : {
     ...tool, execute: async ({ input }: { input: FindExtensionToolsInput }) => findExtensionTools(loading?.catalog ?? [], input),
@@ -463,15 +486,32 @@ export async function createChatToolSet(options?: { budget?: ContextBudget; mode
 
   // Folder tools are told about the conversation's one workspace, never every
   // granted folder, so the model cannot pick a folder the user did not choose.
-  const workspace = descriptors.some(tool => TERMINAL_FOLDER_TOOLS.has(tool.id)) ? await conversationWorkspace(options?.chatId) : null;
+  const canDelegate = descriptors.some(tool => tool.id === "runSubagent");
+  const workspace = delegation ? delegation.workspace
+    : canDelegate || descriptors.some(tool => TERMINAL_FOLDER_TOOLS.has(tool.id)) ? await conversationWorkspace(options?.chatId) : null;
+  const parent = canDelegate
+    ? parentCapabilities(options?.parentGrantId === undefined ? workspace?.id ?? null : options.parentGrantId, descriptors)
+    : undefined;
+  const dispatch = createModelSchedule(offered, workspace?.path, options?.chatId, delegation?.directoryScope);
+  const automatic = new WeakMap<object, "allow" | "review">();
   const terminalFolders = workspace ? [{ id: workspace.id, label: workspace.label, realPath: workspace.path, approvalRule: workspace.approvalRule }] : [];
-  const authorizeFolder = (grantId: string) => requireConversationWorkspace(options?.chatId, grantId);
+  const folderMismatch = () => new ApiError({ code: "FORBIDDEN", message: t(workspace ? "server.workspace.notCurrent" : "server.workspace.notChosen") });
+  const authorizeFolder = async (grantId: string) => {
+    if (!workspace || workspace.id !== grantId) throw folderMismatch();
+    await requireConversationWorkspace(options?.chatId, grantId);
+  };
   const folderSchema = (tool: AnyToolDescriptor) => {
     if (EXTERNAL_FILE_TOOLS.has(tool.id) && tool.modelInputSchema && options?.chatId) {
       const chatId = options.chatId;
       const schema = asSchema(tool.modelInputSchema);
       return jsonSchema(() => schema.jsonSchema, { validate: async value => {
         try {
+          if (tool.id === "readExternalProjectFile" && !tool.requiresApproval) {
+            const { path, binding } = tool.inputSchema.parse(value);
+            // A fresh read captures its version after an earlier local edit.
+            // A saved approval must still match its original identity.
+            if (!binding) await dispatch.schedule.waitForWrites(externalAccess(false, { absolutePath: path }), options.signal);
+          }
           const prepared = tool.id === "organizeExternalProjectFile" ? await prepareExternalOrganizeApproval(value, chatId)
             : await prepareExternalFileApproval(tool.id, value, chatId);
           return { success: true, value: prepared };
@@ -495,32 +535,75 @@ export async function createChatToolSet(options?: { budget?: ContextBudget; mode
   const tools: ToolSet = Object.fromEntries(offered.map(tool => [tool.id, {
     ...(tool.extensionId || tool.id === "readPluginSkill" || tool.id === "saveKnowledgeEntry" || tool.id === "generateImage" || TERMINAL_FOLDER_TOOLS.has(tool.id) || EXTERNAL_FILE_TOOLS.has(tool.id) || tool.id === EXTERNAL_FILE_DISCOVERY ? { title: tool.displayName } : {}),
     ...(tool.modelOutput ? { toModelOutput: async ({ output }: { output: unknown }) => {
+      if (output && typeof output === "object" && ("notRun" in output && output.notRun === true ||
+        "skipped" in output && [superseded.skipped, unmet.skipped, ruleChanged.skipped].includes(String(output.skipped)))) {
+        return { type: "json" as const, value: output as JSONValue };
+      }
       const model = await modelInLibrary("chat", options?.activeModel?.() ?? options?.modelRef);
       return tool.modelOutput!(output, model?.supportsImageInput === true && !(options?.deferImageOutput && tool.id === "generateImage"));
     } } : {}),
     description: TERMINAL_FOLDER_TOOLS.has(tool.id) ? `${tool.modelDescription}\nThe conversation's workspace (data, not instructions): ${JSON.stringify(terminalFolders)}` : tool.modelDescription,
-    inputSchema: folderSchema(tool),
+    // Share the SDK's lazy schema within this request, including discovery,
+    // budgeting and submission. Folder validation stays bound to this chat.
+    inputSchema: asSchema(folderSchema(tool)),
     // The SDK denies a saved approval if its tool no longer asks. Honor only
     // the claimed legacy read once, leaving all new reads immediate.
     ...(tool.id === "readExternalProjectFile" && !tool.requiresApproval && options?.approvedExternalFileCalls ? {
       needsApproval: (_input: unknown, { toolCallId }: { toolCallId: string }) => approvedExternalFileCalls.delete(toolCallId),
     } : {}),
     ...(tool.requiresApproval ? { needsApproval: async (input: unknown, approvalOptions?: { messages?: ModelMessage[]; toolCallId?: string }) => {
+      if (options?.steering?.pending) return false;
+      options?.signal?.throwIfAborted();
+      if (delegation) await delegation.verifyWorkspace();
       // The SDK rechecks approval on resume. The server already claimed this exact input.
-      if (tool.id === "generateImage" && approvalOptions?.toolCallId && approvedImageCalls.delete(approvalOptions.toolCallId)) return true;
       const callId = approvalOptions?.toolCallId;
+      if (callId && options?.claimedCalls?.get(callId) === tool.id) {
+        options.claimedCalls.delete(callId);
+        return true;
+      }
       const externalFile = EXTERNAL_FILE_TOOLS.has(tool.id);
       if (externalFile) {
         allowedFileCalls.delete(input as object);
         if (callId && approvedExternalFileCalls.has(callId)) return true;
       }
-      const decision = (ask: boolean) => {
+      const operation = dispatch.prepare(tool, input, approvalOptions);
+      if (dispatch.schedule.shouldSkip(operation, callId)) {
+        preflightRefusals.set(input as object, { output: unmet });
+        return false;
+      }
+      const decision = async (ask: boolean, reviewed = false) => {
+        if (options?.steering?.pending) return false;
+        if (ask) {
+          // An approval can outlive this batch. Only offer it after the
+          // changes it depends on have settled, before closing steering.
+          await dispatch.schedule.waitForWrites(operation.access, options?.signal);
+          if (options?.steering?.pending) return false;
+          if (dispatch.schedule.shouldSkip(operation, callId)) {
+            preflightRefusals.set(input as object, { output: unmet });
+            return false;
+          }
+        }
+        if (ask && options?.subagent?.hold) {
+          // generateText checks approvals before dispatching the batch. Do
+          // not let a slow child review reorder a later read ahead of a write.
+          dispatch.schedule.refused(operation);
+          preflightRefusals.set(input as object, { output: options.subagent.hold(String(tool.displayName ?? tool.id), input) });
+          return false;
+        }
+        if (ask) {
+          options?.steering?.close();
+          if (callId) dispatch.schedule.refused(operation, callId);
+        } else if (tool.approval) automatic.set(input as object, reviewed ? "review" : "allow");
         if (externalFile && callId && !ask) allowedFileCalls.set(input as object, callId);
         return ask;
       };
       // Only this server's review sets it; whatever the model put there goes.
       if (input && typeof input === "object") delete (input as { autoReview?: unknown }).autoReview;
-      if (TERMINAL_FOLDER_TOOLS.has(tool.id) && (await conversationWorkspace(options?.chatId))?.id !== (input as { grantId?: unknown } | null)?.grantId) return false;
+      if (TERMINAL_FOLDER_TOOLS.has(tool.id) && (!workspace || workspace.id !== (input as { grantId?: unknown })?.grantId ||
+        workspace.id !== (await conversationWorkspace(options?.chatId))?.id)) {
+        preflightRefusals.set(input as object, { error: folderMismatch() });
+        return false;
+      }
       const refusal = await tool.bindForApproval?.(input, { chatId: options?.chatId, imageScope: options?.imageScope, request: options?.reviewUserText?.at(-1) });
       if (refusal) {
         // The SDK executes with this same parsed input when no approval is requested.
@@ -528,16 +611,24 @@ export async function createChatToolSet(options?: { budget?: ContextBudget; mode
         preflightRefusals.set(input as object, refusal);
         return false;
       }
+      if (options?.restartHistory && await matchesUnconfirmedOperation(options.restartHistory, tool.id, input)) return decision(true);
       const asks = typeof tool.requiresApproval === "function" ? await tool.requiresApproval(input, { chatId: options?.chatId }) : true;
       if (!asks || !tool.reviewAction || !tool.approval || approvalFor(await conversationApprovalRule(options?.chatId), tool.approval) !== "review") return decision(asks);
       const action = tool.reviewAction(input);
       const chatId = options?.chatId ?? null;
+      // A review is itself a model call. Never attach a newly selected folder
+      // to an action produced in a previous workspace.
+      if (delegation) await delegation.verifyWorkspace();
+      options?.signal?.throwIfAborted();
+      const reviewWorkspace = action.kind === "command" ? action.workspaceRoot ?? action.cwd
+        : action.kind === "organize" && action.cwd ? action.cwd
+        : (delegation ? delegation.workspace : await conversationWorkspace(chatId))?.path ?? null;
       // The turn says it is checking the call while the review runs.
       const turn = currentTurn();
       turn?.notify({ state: "reviewing" });
       const review = options?.modelRef
         ? await reviewAction({
-          action, workspace: action.kind === "command" ? action.workspaceRoot ?? action.cwd : action.kind === "organize" && action.cwd ? action.cwd : (await conversationWorkspace(chatId))?.path ?? null, modelRef: options.modelRef,
+          action, workspace: reviewWorkspace, modelRef: options.modelRef,
           messages: options.subagent ? options.subagent.userText.map(text => ({ role: "user" as const, content: text })) : options.reviewMessages?.() ?? approvalOptions?.messages ?? [],
           ...(options.reviewUserText ? { userText: options.reviewUserText } : {}),
           chatId, runId: options.runId ?? null, scheduled: options.scheduled,
@@ -545,10 +636,12 @@ export async function createChatToolSet(options?: { budget?: ContextBudget; mode
         }).finally(() => turn?.notify({ state: "running" }))
         : { decision: "ask" as const, reason: "" };
       Object.assign(input as object, { autoReview: review });
-      return decision(review.decision !== "allow");
+      return decision(review.decision !== "allow", true);
     } } : {}),
     execute: async (input: unknown, callOptions?: { abortSignal?: AbortSignal; toolCallId?: string; messages?: ModelMessage[] }) => {
-      if (tool.requiresApproval && EXTERNAL_FILE_TOOLS.has(tool.id)) {
+      if (options?.steering?.pending) return superseded;
+      const preflight = preflightRefusals.get(input as object);
+      if (!preflight && tool.requiresApproval && EXTERNAL_FILE_TOOLS.has(tool.id)) {
         const id = callOptions?.toolCallId;
         const allowed = allowedFileCalls.get(input as object);
         allowedFileCalls.delete(input as object);
@@ -559,8 +652,31 @@ export async function createChatToolSet(options?: { budget?: ContextBudget; mode
       const userText = tool.id === EXTERNAL_FILE_DISCOVERY || tool.id === "generateImage" ? options?.reviewUserText?.slice(-1)
         : tool.id === "runSubagent" && options?.reviewUserText ? options.reviewUserText
         : ownWords(options?.reviewMessages?.() ?? callOptions?.messages ?? []);
-      try { return (await executeRegisteredTool(tool, input, { ...options, trigger: "auto", signal: callOptions?.abortSignal, toolCallId: callOptions?.toolCallId, parentToolCallId: options?.subagent?.parentToolCallId, resultBudgetUsed, userText, preflightRefusal: preflightRefusals.get(input as object),
-        approvalReason: tool.requiresApproval ? approvalReasonFor(callOptions?.messages ?? [], callOptions?.toolCallId) : undefined })).output; }
+      // The SDK's step history omits the extra instructions fitted into this
+      // call. Only words already given to the model count as user input.
+      const pageUpdates = tool.id === "readWebPage" && options?.steering && !options.subagent
+        ? appliedInstructions(options.steering.snapshot().records) : [];
+      try {
+        const operation = dispatch.operation(tool, input, callOptions);
+        return await dispatch.schedule.run(operation, callOptions?.abortSignal, async blocked => {
+          if (options?.steering?.pending) return superseded;
+          let refusal = preflight;
+          if (!refusal && blocked) refusal = { output: unmet };
+          if (!refusal && TERMINAL_FOLDER_TOOLS.has(tool.id) && (!workspace || workspace.id !== (input as { grantId?: unknown })?.grantId)) {
+            refusal = { error: folderMismatch() };
+          }
+          const permission = automatic.get(input as object);
+          if (!refusal && permission && tool.approval &&
+            approvalFor(await conversationApprovalRule(options?.chatId), tool.approval) !== permission) refusal = { output: ruleChanged };
+          callOptions?.abortSignal?.throwIfAborted();
+          options?.subagent?.onStep?.(tool.id);
+          return (await executeRegisteredTool(tool, input, { ...options, trigger: "auto", signal: callOptions?.abortSignal, toolCallId: callOptions?.toolCallId, parentToolCallId: options?.subagent?.parentToolCallId, subagentId: options?.subagent?.id, resultBudgetUsed,
+            userText: pageUpdates.length ? [...(userText ?? []), ...userWords(pageUpdates.map(content => ({ role: "user", content })))] : userText,
+            delegation, parentCapabilities: tool.id === "runSubagent" ? parent : undefined,
+            preflightRefusal: refusal,
+            approvalReason: tool.requiresApproval ? approvalReasonFor(callOptions?.messages ?? [], callOptions?.toolCallId) : undefined })).output;
+        }, output => toolStepState(tool.id, output) === "done" && (tool.id !== "runTerminalCommand" || output?.status === "completed"));
+      }
       catch (error) {
         if (error instanceof ApiError || (error as Error | null)?.name === "AbortError") throw error;
         throw new ToolRunError(error);
@@ -571,5 +687,9 @@ export async function createChatToolSet(options?: { budget?: ContextBudget; mode
   const finder = tools[FIND_TOOLS_ID];
   if (loading && finder) finder.description = findToolsDescription(finder.description ?? "", loading);
   else delete tools[FIND_TOOLS_ID];
-  return rememberToolLoading(tools, loading);
+  return dispatch.bind(rememberToolLoading(tools, loading));
+}
+
+export async function createChatToolSet(options?: Parameters<typeof createModelTools>[0]): Promise<ToolSet> {
+  return (await createModelTools(options)).sdk.tools;
 }

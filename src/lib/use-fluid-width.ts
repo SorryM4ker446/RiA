@@ -47,19 +47,25 @@ export function useFluidWidth(ref: RefObject<HTMLElement | null>, enabled = true
       node!.style.width = "";
       node!.style.transition = "";
       const natural = node!.getBoundingClientRect().width;
-      shownText = node!.textContent?.trim() ?? "";
+      const nextText = node!.textContent?.trim() ?? "";
+      const changed = nextText !== shownText;
+      shownText = nextText;
       animating = false;
-      if (Math.abs(natural - target) >= 0.5 && !reduced()) animate(target, natural);
+      if (changed && Math.abs(natural - target) >= 0.5 && !reduced()) animate(target, natural);
       else shown = natural;
     }
 
     const observer = new ResizeObserver(() => {
       if (animating) return;
       const next = node.getBoundingClientRect().width;
-      const firstText = !shownText;
-      shownText = node.textContent?.trim() ?? "";
+      const nextText = node.textContent?.trim() ?? "";
+      // A toolbar can change the available width while keeping the label.
+      // Restoring the old constrained width would briefly unwrap the toolbar
+      // and clamp the transcript's scroll position before it wraps again.
+      const changed = Boolean(shownText && nextText !== shownText);
+      shownText = nextText;
       // A change nobody can see, such as a label filled in while hidden, takes effect at once.
-      if (Math.abs(next - shown) < 0.5 || shown === 0 || next === 0 || firstText || reduced() || !node.checkVisibility({ visibilityProperty: true })) { shown = next; return; }
+      if (Math.abs(next - shown) < 0.5 || shown === 0 || next === 0 || !changed || reduced() || !node.checkVisibility({ visibilityProperty: true })) { shown = next; return; }
       animate(shown, next);
     });
     const onEnd = (event: TransitionEvent) => { if (event.target === node && event.propertyName === "width") settle(); };

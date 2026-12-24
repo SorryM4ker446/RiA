@@ -142,7 +142,7 @@ test("a live log finds a readiness marker on an unfinished line across flushed c
   } finally { await writer.close(false); }
 });
 
-test("a completed terminal step keeps its exit code and readable log when its answer was interrupted", async () => {
+test("a failed terminal step keeps its exit code and readable log when its answer was interrupted", async () => {
   const grant = await folder();
   const chat = await db.chat.create({ data: { title: "Interrupted terminal turn", workspaceGrantId: grant.id, approvalRule: "full" } });
   const run = await startRun({ chatId: chat.id, goal: "Run the diagnostic once" });
@@ -152,7 +152,7 @@ test("a completed terminal step keeps its exit code and readable log when its an
   assert.equal(output.exitCode, 7);
   assert.ok(output.log?.complete);
   const step = await db.agentStep.findFirstOrThrow({ where: { runId: run.id, toolCallId: "diagnostic" } });
-  assert.equal(step.state, "done");
+  assert.equal(step.state, "failed");
   assert.deepEqual(step.output && typeof step.output === "object" && !Array.isArray(step.output) && step.output.log, output.log);
 
   await db.agentRun.update({ where: { id: run.id }, data: { status: "paused", stopReason: RESTART_INTERRUPTION } });

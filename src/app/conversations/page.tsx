@@ -18,7 +18,7 @@ import { HelpTip } from "@/components/ui/help-tip";
 import { useToast } from "@/components/ui/toast";
 import { Select, SelectContent, SelectItem, SelectSeparator, SelectTrigger, SelectValue } from "@/components/ui/select";
 import { Field, FieldGroup, FieldLabel } from "@/components/ui/field";
-import { LAST_ACTIVE_CHAT_STORAGE_KEY } from "@/features/chat/types";
+import { lastActiveChatKey } from "@/features/chat/open-conversation";
 import { ConversationRow } from "@/features/conversations/conversation-row";
 import { conversationsApi, type Conversation, type Filters, type WorkspaceFilter } from "@/features/conversations/api-client";
 import { workspacePathDetails } from "@/features/chat/workspace-labels";
@@ -131,16 +131,13 @@ export default function ConversationsPage() {
     catch (cause) { setError(cause instanceof Error ? cause.message : t("conversations.error.act")); return false; }
     finally { mutating.current = false; setBusy(false); }
   }
-  function forgetActive(ids: string[]) {
-    const active = window.localStorage.getItem(LAST_ACTIVE_CHAT_STORAGE_KEY);
-    if (active && ids.includes(active)) window.localStorage.removeItem(LAST_ACTIVE_CHAT_STORAGE_KEY);
-  }
   async function update(chat: Conversation, value: { pinned?: boolean; archived?: boolean; tags?: string[] }) {
     // A pin shows at once, and is put back if the save is refused (the error stays on screen).
     if (value.pinned !== undefined) setChats(previous => previous.map(item => item.id === chat.id ? { ...item, pinned: value.pinned! } : item));
     const saved = await act(async () => {
-      await conversationsApi.update(chat.id, value);
-      if (value.archived) forgetActive([chat.id]);
+      const save = () => conversationsApi.update(chat.id, value);
+      if (value.archived) await remove(chat.id, save);
+      else await save();
       toast(t("conversations.notice.updated")); await load();
     });
     if (!saved && value.pinned !== undefined) setChats(previous => previous.map(item => item.id === chat.id ? { ...item, pinned: chat.pinned } : item));
@@ -149,7 +146,7 @@ export default function ConversationsPage() {
   function open(chat: Conversation) {
     void act(async () => {
       if (chat.archived) await conversationsApi.update(chat.id, { archived: false });
-      window.localStorage.setItem(LAST_ACTIVE_CHAT_STORAGE_KEY, chat.id);
+      window.localStorage.setItem(lastActiveChatKey(), chat.id);
       router.push("/chat");
     });
   }
@@ -166,9 +163,7 @@ export default function ConversationsPage() {
     const ids = [...selected];
     dialog.current?.close();
     void act(async () => {
-      const result = await conversationsApi.delete(ids);
-      forgetActive(ids);
-      await remove(ids);
+      const result = await remove(ids, () => conversationsApi.delete(ids));
       await load();
       toast(`${t("conversations.notice.deletedBefore")} ${result.data.deletedCount} ${t("conversations.notice.deletedAfter")}`);
       focusAfterDelete.current = true;

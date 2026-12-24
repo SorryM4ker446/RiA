@@ -182,8 +182,9 @@ export function activeToolIds(tools: ToolSet, messages: ModelMessage[], covered?
 
 /** Keep the SDK selection and both budget totals tied to the same surviving discoveries. */
 export function stepToolOffer(registry: ToolSet, definitions: Awaited<ReturnType<typeof prepareToolDefinitions>>,
-  messages: ModelMessage[], covered: ReadonlySet<string>, override?: string[]) {
+  messages: ModelMessage[], covered: ReadonlySet<string>, override?: string[], include?: string) {
   const activeTools = override ?? activeToolIds(registry, messages, covered);
+  if (!override && activeTools && include && Object.hasOwn(registry, include) && !activeTools.includes(include)) activeTools.push(include);
   const sent = activeTools ? definitions.filter(tool => activeTools.includes(tool.name)) : definitions;
   const extensions = sent.filter(tool => externalToolIdPattern.test(tool.name));
   return { activeTools, tools: sent.length ? sent : undefined, extensionTools: extensions.length ? extensions : undefined };

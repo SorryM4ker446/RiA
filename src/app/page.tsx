@@ -1,7 +1,8 @@
 "use client";
 import { useLocale } from "@/lib/locale/client";
 import { formatDateTime, localizeMessage, t, tf } from "@/lib/locale";
-import { useEffect, useRef, useState, useSyncExternalStore, type FormEvent } from "react";
+import { workspaceFetch } from "@/lib/workspace-client";
+import { useCallback, useEffect, useRef, useState, type FormEvent } from "react";
 import { useRouter } from "next/navigation";
 import { ArrowUp, Check, ChevronRight, MessageCircle, X } from "lucide-react";
 import { Button } from "@/components/ui/button";
@@ -11,16 +12,18 @@ import { conversationHref, openConversationFromHref } from "@/features/chat/open
 import { sendChatCommand } from "@/features/commands/chat-commands";
 import { useOpenSettings } from "@/features/settings/settings-context";
 import { taskTitle, type TaskView } from "@/features/tasks/task-client";
+import { onModelPreferencesChanged } from "@/features/models/preference-events";
 import { useRefreshOnReturn } from "@/lib/use-refresh-on-return";
 
-type Notice = { id: string; kind: string; title: string; detail: string | null; href: string | null; createdAt: string; readAt: string | null };
+type Notice = { id: string; kind: string; title: string; detail: string | null; href: string | null; createdAt: string; updatedAt: string; readAt: string | null };
 
 /** Recent conversations offered under the question box. */
 const RECENT_PILLS = 3;
 /** Today's tasks shown in the line at the foot of the page before "N more". */
 const TIMELINE_ITEMS = 4;
-const subscribeToBrowser = () => () => {};
-const RAN_LABEL: Record<string, Parameters<typeof t>[0]> = { done: "home.today.ran.done", failed: "home.today.ran.failed", running: "home.today.ran.running", waiting_approval: "home.today.ran.waiting_approval", skipped: "home.today.ran.skipped", missed: "home.today.ran.missed", interrupted: "home.today.ran.interrupted" };
+type Source = "model" | "tasks" | "notices";
+const DAY_MS = 86_400_000;
+const RAN_LABEL: Record<string, Parameters<typeof t>[0]> = { approval_closed: "tasks.run.approval_closed", unverified: "tasks.run.unverified", done: "home.today.ran.done", failed: "home.today.ran.failed", running: "home.today.ran.running", waiting_approval: "home.today.ran.waiting_approval", skipped: "home.today.ran.skipped", missed: "home.today.ran.missed", interrupted: "home.today.ran.interrupted" };
 
 function greeting(hour: number) {
   return t(hour < 11 ? "home.today.greeting.morning" : hour < 13 ? "home.today.greeting.noon" : hour < 18 ? "home.today.greeting.afternoon" : "home.today.greeting.evening");
@@ -42,44 +45,72 @@ export default function HomePage() {
   const router = useRouter();
   const store = useConversationStore();
   const openSettings = useOpenSettings();
-  // Prerendered HTML can outlive its build date and time zone.
-  const hasBrowserTime = useSyncExternalStore(subscribeToBrowser, () => true, () => false);
-  const [openedAt] = useState(() => new Date());
-  const now = hasBrowserTime ? openedAt : null;
+  // Keep the prerendered page independent of build time and the server's time zone.
+  const [now, setNow] = useState<Date | null>(null);
   const [question, setQuestion] = useState("");
   const [hasModel, setHasModel] = useState<boolean | null>(null);
   const [tasks, setTasks] = useState<TaskView[]>([]);
   const [notices, setNotices] = useState<Notice[]>([]);
-  const request = useRef<AbortController | null>(null);
+  const requests = useRef<Partial<Record<Source, AbortController>>>({});
 
-  async function load() {
-    request.current?.abort();
+  const refresh = useCallback(async (source: Source) => {
+    const pending = requests.current;
+    pending[source]?.abort();
     const controller = new AbortController();
-    request.current = controller;
-    const read = async <T,>(url: string, pick: (payload: { data: unknown }) => T): Promise<T | null> => {
-      try {
-        const response = await fetch(url, { cache: "no-store", signal: controller.signal });
-        return response.ok ? pick(await response.json()) : null;
-      } catch { return null; }
-    };
-    const [models, taskList, noticeList] = await Promise.all([
-      read("/api/models", payload => Boolean((payload.data as { chat?: { model?: unknown } })?.chat?.model)),
-      read("/api/tasks", payload => (payload.data as TaskView[]) ?? []),
-      read("/api/notices", payload => ((payload.data as { notices?: Notice[] })?.notices ?? []).filter(notice => !notice.readAt)),
-    ]);
-    if (controller.signal.aborted) return;
-    if (models !== null) setHasModel(models);
-    if (taskList) setTasks(taskList);
-    if (noticeList) setNotices(noticeList);
-  }
+    pending[source] = controller;
+    const url = source === "model" ? "/api/models?view=chat-default" : "/api/" + source;
+    try {
+      const response = await fetch(url, { cache: "no-store", signal: controller.signal });
+      if (!response.ok) return;
+      const { data } = await response.json();
+      if (controller.signal.aborted) return;
+      if (source === "model") setHasModel(data.hasModel);
+      else if (source === "tasks") {
+        setTasks(data);
+        setNow(new Date());
+      } else setNotices(data.notices.filter((notice: Notice) => !notice.readAt));
+    } catch {
+      // Keep the last successful value. Focus and reconnect refresh each source.
+    } finally {
+      if (pending[source] === controller) delete pending[source];
+    }
+  }, []);
+  const refreshAll = useCallback(() => {
+    setNow(new Date());
+    return Promise.all([refresh("model"), refresh("tasks"), refresh("notices")]);
+  }, [refresh]);
+  const { onChanged } = store;
   useEffect(() => {
-    void load();
-    // A run starting or ending, a task changed elsewhere: the service says so, and the page reads again.
-    const stop = store.onChanged(() => void load());
-    return () => { stop(); request.current?.abort(); };
-    // eslint-disable-next-line react-hooks/exhaustive-deps -- subscribe once
-  }, [store.onChanged]);
-  useRefreshOnReturn(() => load());
+    const pending = requests.current;
+    const stopModels = onModelPreferencesChanged(() => void refresh("model"));
+    const stopChanges = onChanged(source => {
+      if (source === "reconnect") void refreshAll();
+      else void refresh(source);
+    });
+    void refreshAll();
+    return () => {
+      stopModels();
+      stopChanges();
+      for (const request of Object.values(pending)) request.abort();
+    };
+  }, [onChanged, refresh, refreshAll]);
+  useRefreshOnReturn(refreshAll);
+
+  // Refresh local labels at the next greeting, midnight or failure expiry.
+  // Derive midnight in local time so shortened and extended days work too.
+  useEffect(() => {
+    if (!now) return;
+    const next = new Date(now);
+    next.setHours([11, 13, 18, 24].find(hour => hour > now.getHours())!, 0, 0, 0);
+    let at = next.getTime();
+    for (const task of tasks) {
+      if (task.lastStatus !== "failed" || !task.lastRunAt) continue;
+      const expires = Date.parse(task.lastRunAt) + DAY_MS;
+      if (expires > now.getTime()) at = Math.min(at, expires);
+    }
+    const timer = window.setTimeout(() => setNow(new Date()), Math.max(0, at - Date.now()));
+    return () => window.clearTimeout(timer);
+  }, [now, tasks]);
 
   const openChat = (id: string) => { openConversationFromHref(conversationHref(id)); router.push("/chat"); };
   const openTask = (task: TaskView) => task.chatId ? openChat(task.chatId) : router.push("/tasks");
@@ -91,8 +122,11 @@ export default function HomePage() {
     sendChatCommand({ type: "ask", text }, { onChatPage: false, navigate: href => router.push(href) });
   }
   function openNotice(notice: Notice) {
-    setNotices(current => current.filter(item => item.id !== notice.id));
-    void fetch(`/api/notices/${notice.id}`, { method: "PATCH" }).catch(() => {});
+    // Keep unread items on failure. A later refresh may have raised the same
+    // notice again, so only acknowledge the row that was actually opened.
+    void workspaceFetch(`/api/notices/${notice.id}`, { method: "PATCH", headers: notice.updatedAt ? { "If-Match": JSON.stringify(notice.updatedAt) } : undefined }).then(response => {
+      if (response.ok) setNotices(current => current.filter(item => item.id !== notice.id || item.updatedAt !== notice.updatedAt));
+    }).catch(() => { /* A reconnect reconciles an uncertain write. */ });
     if (!notice.href) return;
     if (openConversationFromHref(notice.href)) router.push("/chat"); else router.push(notice.href);
   }
@@ -102,7 +136,7 @@ export default function HomePage() {
   const recent = states.filter(item => item.state !== "approval")
     .sort((a, b) => Number(Boolean(b.state)) - Number(Boolean(a.state)) || Date.parse(b.chat.lastMessageAt) - Date.parse(a.chat.lastMessageAt))
     .slice(0, RECENT_PILLS);
-  const failedTasks = now ? tasks.filter(task => task.lastStatus === "failed" && task.lastRunAt && now.getTime() - Date.parse(task.lastRunAt) < 86_400_000) : [];
+  const failedTasks = now ? tasks.filter(task => task.lastStatus === "failed" && task.lastRunAt && now.getTime() - Date.parse(task.lastRunAt) < DAY_MS) : [];
   const waiting = approvals.length + failedTasks.length + notices.length;
   const ranToday = now ? tasks.filter(task => sameDay(task.lastRunAt, now) && !(task.enabled && sameDay(task.nextRunAt, now))) : [];
   const dueToday = now ? tasks.filter(task => task.enabled && sameDay(task.nextRunAt, now)) : [];

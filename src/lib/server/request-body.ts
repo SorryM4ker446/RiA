@@ -54,12 +54,18 @@ export async function readJsonBody(request: Request, limit: number | null = MEDI
   return parseJsonBytes(await readLimitedBody(request, limit));
 }
 
-export async function readEmptyBody(request: Request) {
-  // Next.js can provide an empty stream for a bodyless HTTP POST/DELETE.
-  const bytes = await readLimitedBody(request, 16 * 1024);
+/** Next.js can provide an empty stream for a bodyless HTTP POST/DELETE.
+ * Only zero bytes mean absent. A JSON null still goes through the caller's schema. */
+export async function readOptionalJsonBody(request: Request, limit: number): Promise<unknown> {
+  const bytes = await readLimitedBody(request, limit);
   if (!bytes.length) return;
   assertJsonContentType(request);
-  const body = parseJsonBytes(bytes);
+  return parseJsonBytes(bytes);
+}
+
+export async function readEmptyBody(request: Request) {
+  const body = await readOptionalJsonBody(request, 16 * 1024);
+  if (body === undefined) return;
   if (!body || typeof body !== "object" || Array.isArray(body) || Object.keys(body).length) {
     throw new ApiError({ code: "VALIDATION_ERROR", message: t("server.request.noFieldsAccepted") });
   }

@@ -14,6 +14,7 @@ import { CHAT_MODEL_REF, IMAGE_MODEL_REF, VIDEO_MODEL_REF, seedTestModelPreferen
 const cleanup=createTestDatabase(); process.env.RIA_TEST_PROVIDER="1";
 const {db}=await import("@/db");
 const {getModelPreferences,saveModelPreferences,removeModel,withModelLease}=await import("@/lib/models/preferences");
+const { preferenceChanges, refreshPreferences } = await import("@/lib/models/preference-edits");
 const {preferredModel}=await import("@/lib/models/preferences");
 const {defaultModelPreferences,providerIds,upgradeModelPreferences}=await import("@/lib/models/preferences-schema");
 const {listModelProviders,getModelProvider}=await import("@/lib/models/providers");
@@ -62,6 +63,197 @@ test("model preferences persist in the workspace and reject unavailable models, 
   await payload(await models.PUT(req("/api/models","PUT",{...settings,library:[...settings.library,{...settings.library[0],modelId:"smuggled/model"}]})));
   assert.deepEqual((await getModelPreferences()).library,settings.library);
 });
+const patchPreferences = (changes: unknown[]) => models.PATCH(req("/api/models", "PATCH", { changes }));
+
+test("home reads only the chat default flag without querying catalogs or usage", async t => {
+  const url = "/api/models?view=chat-default";
+  await payload(await models.GET(req(url, "GET", undefined, "")), 401);
+  // Prisma delegates expose their methods through a proxy, without own descriptors.
+  const { findUnique } = db.modelCatalogSnapshot;
+  const { groupBy } = db.modelRequest;
+  const catalogs = t.mock.fn(findUnique);
+  const failures = t.mock.fn(groupBy);
+  t.after(() => {
+    db.modelCatalogSnapshot.findUnique = findUnique;
+    db.modelRequest.groupBy = groupBy;
+  });
+  db.modelCatalogSnapshot.findUnique = catalogs;
+  db.modelRequest.groupBy = failures;
+  const response = await models.GET(req(url));
+  assert.match(response.headers.get("cache-control") ?? "", /no-store/);
+  assert.deepEqual(await payload(response), { data: { hasModel: true } });
+  await db.workspacePreference.deleteMany({});
+  assert.deepEqual(await payload(await models.GET(req(url))), { data: { hasModel: false } });
+  assert.equal(catalogs.mock.callCount(), 0);
+  assert.equal(failures.mock.callCount(), 0);
+  await payload(await models.GET(req("/api/models")));
+  assert.ok(catalogs.mock.callCount() > 0);
+  assert.ok(failures.mock.callCount() > 0);
+});
+
+test("independent edits merge from one snapshot, conflicting edits fail as a unit and retries are idempotent", async () => {
+  const base = await getModelPreferences();
+  const days = preferenceChanges(base, { backupRetentionDays: 45 });
+  const budget = preferenceChanges(base, { callLimits: { backgroundDailyCalls: 12 } });
+  const responses = await Promise.all([patchPreferences(days), patchPreferences(budget)]);
+  assert.deepEqual(responses.map(response => response.status), [200, 200]);
+  await payload(await patchPreferences(days));
+  await payload(await patchPreferences(preferenceChanges(base, { backupMaxCount: 8, backupRetentionDays: 60 })), 409);
+  const merged = await getModelPreferences();
+  assert.deepEqual(merged, { ...base, backupRetentionDays: 45, callLimits: { ...base.callLimits, backgroundDailyCalls: 12 } });
+
+  const rivals = await Promise.all([5, 7].map(backupMaxCount => patchPreferences(preferenceChanges(base, { backupMaxCount }))));
+  assert.deepEqual(rivals.map(response => response.status).sort(), [200, 409]);
+  assert.equal((await getModelPreferences()).backupMaxCount, rivals[0].ok ? 5 : 7);
+});
+
+test("a library refresh keeps the original conflict check except for this window's own defaults", async () => {
+  const base = defaultModelPreferences();
+  const draft = { ...base, chat: { model: ref("chosen"), fallback: null }, backupRetentionDays: 44 };
+  const latest = { ...base, chat: { model: ref("auto"), fallback: null }, backupRetentionDays: 60 };
+  const external = refreshPreferences(base, draft, latest);
+  assert.deepEqual(preferenceChanges(external.base, external.draft), preferenceChanges(base, draft));
+  const local = refreshPreferences(base, draft, latest, { defaulted: ["chat"] });
+  assert.deepEqual(local.base.chat.model, ref("auto"));
+  assert.deepEqual(local.draft.chat.model, ref("chosen"));
+  assert.equal(local.base.backupRetentionDays, base.backupRetentionDays);
+  const removed = refreshPreferences(local.base, local.draft, base, { removed: ref("auto") });
+  assert.equal(removed.base.chat.model, null);
+  assert.deepEqual(removed.draft.chat.model, ref("chosen"));
+});
+
+test("rate and context edits to one provider-qualified model preserve each other's fields", async () => {
+  const key = "openrouter:vendor/model-1.5:free";
+  const base = await getModelPreferences();
+  const first = preferenceChanges(base, {
+    rates: { [key]: { inputPerMillion: 2, outputPerMillion: null, perRequest: null } },
+    contextLimits: { [key]: { contextLength: 8192, maxOutputTokens: null } },
+  });
+  const second = preferenceChanges(base, {
+    rates: { [key]: { inputPerMillion: null, outputPerMillion: 6, perRequest: null } },
+    contextLimits: { [key]: { contextLength: null, maxOutputTokens: 1024 } },
+  });
+  await payload(await patchPreferences(first));
+  await payload(await patchPreferences(second));
+  const merged = await getModelPreferences();
+  assert.deepEqual(merged.rates[key], { inputPerMillion: 2, outputPerMillion: 6, perRequest: null });
+  assert.deepEqual(merged.contextLimits[key], { contextLength: 8192, maxOutputTokens: 1024 });
+  const clear = preferenceChanges(merged, { rates: { [key]: { ...merged.rates[key], inputPerMillion: null } } });
+  assert.deepEqual((await payload(await patchPreferences(clear))).data.rates[key], { ...merged.rates[key], inputPerMillion: null });
+});
+
+test("clearing already absent rate and context fields does not consume map capacity", async () => {
+  const base = await getModelPreferences();
+  for (let i = 0; i < 100; i++) {
+    base.rates["openrouter:" + i] = { inputPerMillion: 1, outputPerMillion: 2, perRequest: null };
+    base.contextLimits["openrouter:" + i] = { contextLength: 8192, maxOutputTokens: null };
+  }
+  await saveModelPreferences(base);
+  const { data } = await payload(await patchPreferences([
+    { path: ["rates", "openrouter:removed", "inputPerMillion"], before: 1, after: null },
+    { path: ["contextLimits", "openrouter:removed", "contextLength"], before: 8192, after: null },
+    { path: ["backupRetentionDays"], before: base.backupRetentionDays, after: 45 },
+  ]));
+  assert.deepEqual(data.rates, base.rates);
+  assert.deepEqual(data.contextLimits, base.contextLimits);
+  assert.equal(data.backupRetentionDays, 45);
+});
+
+test("a library larger than the write limit stays on the server through additions, removals and stale edits", async () => {
+  const base = await getModelPreferences();
+  base.library.push(...Array.from({ length: 80 }, (_, i) => ({
+    ...base.library[0], modelId: "large/" + i, description: "x".repeat(1800),
+  })));
+  await db.workspacePreference.update({ where: { id: "local" }, data: { settings: base } });
+  await payload(await models.PUT(req("/api/models", "PUT", base)), 413);
+  const changes = preferenceChanges(base, { ...base, backupRetentionDays: 42 });
+  assert.deepEqual(changes, [{ path: ["backupRetentionDays"], before: base.backupRetentionDays, after: 42 }]);
+  await addCatalogModel("new/chat", ["chat"]);
+  await removeModel(CHAT_MODEL_REF);
+  const { data } = await payload(await patchPreferences(changes));
+  assert.equal(data.backupRetentionDays, 42);
+  assert.equal(data.chat.model, null);
+  assert.ok(data.library.some(item => item.modelId === "new/chat"));
+  assert.ok(!data.library.some(item => item.modelId === CHAT_MODEL_REF.modelId));
+  await payload(await patchPreferences(preferenceChanges(base, { chat: { ...base.chat, model: ref("new/chat") } })), 409);
+  await payload(await patchPreferences([{ path: ["chat", "model"], before: null, after: CHAT_MODEL_REF }]), 400);
+  assert.deepEqual(await getModelPreferences(), data);
+});
+
+test("preference patches respect local access, workspace replacement, size and the editable field set", async () => {
+  const base = await getModelPreferences();
+  const change = { path: ["backupMaxCount"], before: base.backupMaxCount, after: 5 };
+  const body = { changes: [change] };
+  await payload(await models.PATCH(req("/api/models", "PATCH", body, "")), 401);
+  await payload(await models.PATCH(req("/api/models", "PATCH", body, cookie, { origin: "https://outside.invalid" })), 403);
+  await payload(await models.PATCH(req("/api/models", "PATCH", body, cookie, { "X-RiA-Workspace": randomUUID() })), 409);
+  await payload(await patchPreferences([{ ...change, after: "x".repeat(128 * 1024) }]), 413);
+  for (const path of [["version"], ["library"], ["legacyCandidates"], ["chat", "model", "modelId"],
+    ["rates", "constructor", "perRequest"], ["callLimits", "unlisted"]]) {
+    await payload(await patchPreferences([change, { path, before: null, after: 1 }]), 400);
+  }
+  await payload(await patchPreferences([change, change]), 400);
+  await payload(await patchPreferences([change, { path: ["chat", "fallback"], before: null, after: base.chat.model }]), 400);
+  await payload(await patchPreferences([change, { path: ["callLimits", "maxConcurrent"], before: base.callLimits.maxConcurrent, after: 0 }]), 400);
+  assert.deepEqual(await getModelPreferences(), base);
+});
+
+test("only selecting a new embedding model starts indexing, including when a settings write is retried", async () => {
+  const { documentIndexingSettled } = await import("@/lib/documents/auto-index");
+  const embed = ref("example/embedding");
+  await addCatalogModel(embed.modelId, ["embedding"]);
+  await db.memory.create({ data: { key: "Initial", value: "First text", score: 0.5 } });
+  const selection = preferenceChanges(await getModelPreferences(), { embedding: embed });
+  await payload(await patchPreferences(selection));
+  await documentIndexingSettled();
+  assert.deepEqual(providerState.embeddingCalls, [["Initial First text"]]);
+  await db.memory.create({ data: { key: "Pending", value: "Second text", score: 0.5 } });
+  await payload(await patchPreferences(selection));
+  await documentIndexingSettled();
+  const base = await getModelPreferences();
+  await payload(await patchPreferences(preferenceChanges(base, { backupMaxCount: 5 })));
+  await documentIndexingSettled();
+  const current = await getModelPreferences();
+  await payload(await models.PUT(req("/api/models", "PUT", { ...current, defaultMode: "video" })));
+  await documentIndexingSettled();
+  assert.equal((await staleEmbeddingSummary()).stale, 1);
+  assert.equal(providerState.embeddingCalls.length, 1);
+  await addCatalogModel("example/replacement", ["embedding"]);
+  await payload(await models.PUT(req("/api/models", "PUT", { ...await getModelPreferences(), embedding: ref("example/replacement") })));
+  await documentIndexingSettled();
+  assert.equal((await staleEmbeddingSummary()).stale, 0);
+  assert.deepEqual(providerState.embeddingCalls.slice(1).flat().sort(), ["Initial First text", "Pending Second text"]);
+});
+
+test("a preference edit during a legacy upgrade preserves the migrated candidates and the saved change", async t => {
+  const id = "m".repeat(200);
+  const rate = { inputPerMillion: 1, outputPerMillion: 3, perRequest: null };
+  const legacy = {
+    version: 1, defaultMode: "chat", rates: { [id]: rate }, backupRetentionDays: 30, backupMaxCount: 10,
+    chat: { modelId: "old/chat", fallbackId: null }, image: { modelId: "old/image", fallbackId: null }, video: { modelId: "old/video", fallbackId: null },
+  };
+  await db.workspacePreference.update({ where: { id: "local" }, data: { settings: legacy } });
+  // Hold the old read until a writer has both migrated the row and saved the edit.
+  const read = db.workspacePreference.findUnique;
+  t.after(() => { db.workspacePreference.findUnique = read; });
+  db.workspacePreference.findUnique = (async args => {
+    db.workspacePreference.findUnique = read;
+    const snapshot = await read.call(db.workspacePreference, args);
+    await payload(await patchPreferences([{ path: ["backupRetentionDays"], before: 30, after: 42 }]));
+    return snapshot;
+  }) as typeof read;
+  const data = await getModelPreferences();
+  assert.equal(data.version, 3);
+  assert.equal(data.chat.model, null);
+  assert.deepEqual(data.legacyCandidates[0], { mode: "chat", ref: ref("old/chat") });
+  assert.equal(data.backupRetentionDays, 42);
+  assert.deepEqual(await getModelPreferences(), data);
+  const key = "openrouter:" + id;
+  assert.deepEqual(data.rates[key], rate);
+  await payload(await patchPreferences(preferenceChanges(data, { rates: { [key]: { ...rate, perRequest: 2 } } })));
+  assert.equal((await getModelPreferences()).rates[key].perRequest, 2);
+});
+
 test("existing preferences default to 12 image requests and the API validates updates", async () => {
   const settings = await getModelPreferences();
   const { imageRequestsPerMinute, ...legacyLimits } = settings.callLimits;
@@ -497,6 +689,7 @@ test("model APIs enforce the local access credential, Origin, quotas and removed
   await recordModelAttempt({ mode:"chat",modelId:"removed/model",modelProvider:"openrouter",started:Date.now(),error:Object.assign(new Error("Private prompt"),{statusCode:404})});
   const report=await payload(await usageRoute.GET(req("/api/usage")));assert.equal(report.data.recent[0].errorCode,"MODEL_UNAVAILABLE");assert.equal(JSON.stringify(report).includes("Private prompt"),false);
   for(let i=0;i<20;i++)await models.PUT(req("/api/models","PUT",defaultModelPreferences()));assert.equal((await models.PUT(req("/api/models","PUT",defaultModelPreferences()))).status,429);
+  assert.equal((await patchPreferences([{ path: ["backupMaxCount"], before: 10, after: 5 }])).status, 429);
   assert.equal((await usageRoute.GET(req("/api/usage","GET",undefined,""))).status,401);
 });
 test("library availability separates unconfigured, unchecked, unreachable and delisted models",async()=>{

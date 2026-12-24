@@ -10,6 +10,7 @@ import {
   compareVersions, diskFullVolume, installationRoot, installLauncher, launchInstaller, reconcileUpdateDirectory, removeEmptyVersionFolders, updateSpaceNeeds, UpdateService, verifyManifest, volumeOf,
   updateInstallInProgress, type UpdateManifest, type UpdateState,
 } from "../../electron/updater";
+import { DesktopBusy, type DesktopHandoff } from "../../electron/desktop-handoff";
 import type { DesktopLogger } from "../../electron/logger";
 import { probeUpdateLocation } from "../../electron/update-location";
 
@@ -50,7 +51,7 @@ function streamed(bytes: Buffer, gate?: Promise<void>): Response {
   }));
 }
 
-function service(directory: string, options: { checkLocation?: ConstructorParameters<typeof UpdateService>[0]["checkLocation"]; manifest?: unknown; installer?: () => Response; launch?: () => Promise<void>; status?: number; freeSpace?: (path: string) => Promise<number>; logger?: DesktopLogger; blocked?: () => boolean } = {}) {
+function service(directory: string, options: { checkLocation?: ConstructorParameters<typeof UpdateService>[0]["checkLocation"]; manifest?: unknown; installer?: () => Response; launch?: () => Promise<void>; status?: number; freeSpace?: (path: string) => Promise<number>; logger?: DesktopLogger; blocked?: () => boolean; reserveInstall?: () => DesktopHandoff } = {}) {
   const requests: string[] = [];
   const launched: unknown[] = [];
   const states: UpdateState[] = [];
@@ -71,7 +72,7 @@ function service(directory: string, options: { checkLocation?: ConstructorParame
     },
     launch: async plan => { launched.push(plan); await options.launch?.(); },
     onChange: state => states.push(state),
-    blocked: options.blocked,
+    blocked: options.blocked, reserveInstall: options.reserveInstall,
   });
   return { updates, requests, launched, states };
 }
@@ -252,6 +253,7 @@ test("no download or install starts while a data folder move owns the next start
     assert.equal((await blocked.updates.startDownload()).phase, "ready");
     moving = true;
     assert.equal((await blocked.updates.install()).phase, "ready");
+    assert.equal(blocked.updates.getState().failure, "busy");
     assert.equal(blocked.launched.length, 0, "the installer is not started");
   } finally {
     folder.remove();
@@ -736,3 +738,26 @@ async function testInstallerHandoff(format: "msi" | "exe", exitCode = 1603) {
     folder.remove();
   }
 }
+
+test("an active workspace defers installation without a pending marker and preserves the verified download", async () => {
+  const folder = temporary("ria-install-reservation-");
+  let busy = true, releases = 0;
+  try {
+    const run = service(folder.root, { reserveInstall: () => ({
+      kind: "update", assertCurrent() {}, release() { releases++; },
+      async acquire() { if (busy) throw new DesktopBusy(); },
+    }) });
+    await run.updates.check();
+    const deferred = await run.updates.apply();
+    assert.equal(deferred.phase, "ready");
+    assert.equal(deferred.failure, "busy");
+    assert.equal(run.launched.length, 0);
+    assert.equal(releases, 1);
+    assert.equal(updateInstallInProgress(folder.root), false);
+    busy = false;
+    assert.equal((await run.updates.apply()).phase, "installing");
+    assert.equal(run.launched.length, 1);
+    assert.equal(releases, 1);
+    assert.equal(run.requests.length, 2, "retry reused the verified installer");
+  } finally { folder.remove(); }
+});

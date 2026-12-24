@@ -2,6 +2,7 @@
 import { useLocale } from "@/lib/locale/client";
 
 import { t, tf, localizeMessage } from "@/lib/locale";
+import { workspaceFetch } from "@/lib/workspace-client";
 
 import { useEffect, useRef, useState, type FormEvent } from "react";
 import { Plus, Trash2 } from "lucide-react";
@@ -66,7 +67,7 @@ export function ExtensionEditor({ row, draft, open, returnFocus, encryptionAvail
       if (filled.some(item => !item.key.trim() || !item.value)) throw new Error(t("ui.extensions.extension-editor.enterBothCredentialNameAndValue"));
       if (new Set(filled.map(item => item.key.trim().toLowerCase())).size !== filled.length) throw new Error(t("ui.extensions.extension-editor.credentialNamesMustBeUnique"));
       const controller = new AbortController(); pending.current = controller; setBusy(true);
-      const response = await fetch(row ? `/api/extensions/${row.id}` : "/api/extensions", { method: row ? "PUT" : "POST", headers: { "Content-Type": "application/json" }, body: JSON.stringify({ name, config, ...(row ? { revision: row.revision } : {}), ...(filled.length ? { credentials: Object.fromEntries(filled.map(item => [item.key.trim(), item.value])) } : {}), clearCredentials }), signal: controller.signal });
+      const response = await workspaceFetch(row ? `/api/extensions/${row.id}` : "/api/extensions", { method: row ? "PUT" : "POST", headers: { "Content-Type": "application/json" }, body: JSON.stringify({ name, config, ...(row ? { revision: row.revision } : {}), ...(filled.length ? { credentials: Object.fromEntries(filled.map(item => [item.key.trim(), item.value])) } : {}), clearCredentials }), signal: controller.signal });
       const payload = await response.json();
       if (!response.ok) throw new Error(getApiErrorMessage(payload, t("ui.extensions.extension-editor.couldNotSaveExtension")));
       onSaved(payload.data);

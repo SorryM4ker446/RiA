@@ -1,16 +1,20 @@
-import { type ClipboardEvent, type DragEvent, type FormEvent, type KeyboardEvent, useEffect, useRef, useState } from "react";
+import { type ClipboardEvent, type DragEvent, type KeyboardEvent, useEffect, useRef, useState } from "react";
 import type { MessageKey } from "@/lib/locale/zh-CN";
 import type { ModelLibraryItem, ModelRef } from "@/lib/models/preferences-schema";
 import type { ModelMode, UploadableFilePart } from "@/features/chat/page-utils";
 import type { ComposerChoice } from "@/features/chat/use-tools";
 import { MAX_QUEUED, type ComposerDraft, type ConversationSession, type QueuedMessage } from "@/features/chat/conversation-session";
+import { useToast } from "@/components/ui/toast";
 import { embeddedClipboardImages } from "./clipboard-content";
 import { t, tf } from "@/lib/locale";
 
+export type ComposerSubmission = { draft: ComposerDraft; chatOnly?: boolean } | { queued: QueuedMessage };
+
 type Options = {
   session: ConversationSession;
-  draft: ComposerDraft;
   queue: QueuedMessage[];
+  queueForApproval: boolean;
+  sendingQueuedId?: string;
   activeChatId: string | null;
   /** The service's word on the open conversation. */
   answeringThere: boolean;
@@ -21,14 +25,13 @@ type Options = {
   isConversationReady: boolean;
   isHistoryReady: boolean;
   isDocumentScopeSaving: boolean;
-  isUploadingAttachments: boolean;
   modelMode: ModelMode;
   choice: ComposerChoice;
   selectedModel: ModelRef | null;
   selectedModelInfo: ModelLibraryItem | undefined;
   appendAttachments: (files: File[]) => void | Promise<void>;
   setPageError: (message: string) => void;
-  onSubmit: (event?: FormEvent<HTMLFormElement>, queued?: QueuedMessage) => Promise<void>;
+  onSubmit: (request: ComposerSubmission) => Promise<void>;
   onStop: () => void;
 };
 
@@ -43,18 +46,21 @@ type Options = {
  * its already-uploaded attachments; a tool or skill choice is not queued.
  */
 export function useComposer(options: Options) {
-  const { session, draft, queue, activeChatId, isPending, isConversationReady, modelMode, choice, selectedModel, selectedModelInfo } = options;
-  const conversationBusy = options.answeringHere || options.answeringThere;
-  const canQueue = Boolean(activeChatId) && isConversationReady && conversationBusy && modelMode === "chat" && !choice.tool && !choice.skills.length
-    && !options.isUploadingAttachments && (draft.text.trim().length > 0 || draft.attachments.length > 0) && session.getSnapshot().queue.length < MAX_QUEUED;
+  const { session, queue, activeChatId, isPending, isConversationReady, modelMode, choice, selectedModel, selectedModelInfo } = options;
+  const toast = useToast();
+  const queueInsteadOfSend = modelMode === "chat" && (options.answeringHere || options.answeringThere || options.queueForApproval);
+  const canQueue = (draft: ComposerDraft) => session.getSnapshot().startingSend !== "replan" && !session.getSnapshot().sendingUpdate
+    && !session.isUnconfirmedUpdate(draft) && Boolean(activeChatId) && isConversationReady && queueInsteadOfSend && !choice.tool && !choice.skills.length
+    && !session.uploading && (draft.text.trim().length > 0 || draft.attachments.length > 0) && session.getSnapshot().queue.length < MAX_QUEUED;
 
-  function queueMessage() {
-    if (!canQueue || session.getSnapshot().draft !== draft) return;
+  function queueMessage(draft: ComposerDraft) {
+    if (!canQueue(draft) || session.getSnapshot().draft !== draft) return;
     if (!session.queueDraft()) options.setPageError(t("chatState.storageUnavailable"));
   }
   function removeQueued(id: string) { if (!session.setQueue(current => current.filter(item => item.id !== id))) options.setPageError(t("chatState.storageUnavailable")); }
   /** Back into the message box to change, out of the queue. Only into an empty box, so nothing typed is lost. */
   function editQueued(id: string) {
+    if (session.hasDraft || session.uploading) { toast(t("chat.queue.occupied")); return; }
     void session.editQueued(id).then(saved => { if (!saved) options.setPageError(t("chatState.storageUnavailable")); });
   }
 
@@ -62,6 +68,7 @@ export function useComposer(options: Options) {
   // changed or removed, and the queue says why instead of seeming stuck.
   const nextQueued = queue[0];
   const queueHeldBy: { key: MessageKey; values?: Record<string, string> } | null = !nextQueued || modelMode !== "chat" ? null
+    : nextQueued.steeringId ? { key: "chat.queue.unconfirmed" }
     : nextQueued.held === "failed" ? { key: "chat.queue.heldFailed" }
     : !selectedModel ? { key: "chat.queue.heldNoModel" }
     : nextQueued.attachments.some((part: UploadableFilePart) => part.mediaType.startsWith("image/")) && !selectedModelInfo?.supportsImageInput
@@ -73,9 +80,9 @@ export function useComposer(options: Options) {
   const sendNext = useRef(options.onSubmit);
   useEffect(() => { sendNext.current = options.onSubmit; });
   useEffect(() => {
-    if (!activeChatId || !nextQueued || queueHeld || isPending || options.isDocumentScopeSaving || options.answeringThere || options.awaitingApprovalThere || !isConversationReady || !options.isHistoryReady || modelMode !== "chat") return;
-    void sendNext.current(undefined, nextQueued);
-  }, [activeChatId, nextQueued, queueHeld, isPending, options.isDocumentScopeSaving, options.answeringThere, options.awaitingApprovalThere, isConversationReady, options.isHistoryReady, modelMode]);
+    if (!activeChatId || !nextQueued || queueHeld || options.sendingQueuedId || options.queueForApproval || isPending || options.isDocumentScopeSaving || options.answeringThere || options.awaitingApprovalThere || !isConversationReady || !options.isHistoryReady || modelMode !== "chat") return;
+    void sendNext.current({ queued: nextQueued });
+  }, [activeChatId, nextQueued, queueHeld, options.sendingQueuedId, options.queueForApproval, isPending, options.isDocumentScopeSaving, options.answeringThere, options.awaitingApprovalThere, isConversationReady, options.isHistoryReady, modelMode]);
 
   /**
    * Dropping a file on the composer attaches it the same way choosing it does.
@@ -122,7 +129,8 @@ export function useComposer(options: Options) {
     if (embedded.files.length) void options.appendAttachments(embedded.files);
   }
 
-  function handleTextareaKeyDown(event: KeyboardEvent<HTMLTextAreaElement>) {
+  function handleTextareaKeyDown(event: KeyboardEvent<HTMLTextAreaElement>, draft: ComposerDraft) {
+    if (event.nativeEvent.isComposing) return;
     // Escape in the message box stops a running answer; with Shift it is the
     // "focus the message box" shortcut, which is already satisfied here.
     if (event.key === "Escape" && !event.shiftKey && isPending) {
@@ -130,17 +138,18 @@ export function useComposer(options: Options) {
       options.onStop();
       return;
     }
-    if (event.key === "Enter" && !event.shiftKey && !event.nativeEvent.isComposing) {
+    if (event.key === "Enter" && !event.shiftKey) {
       event.preventDefault();
-      if (canQueue) { queueMessage(); return; }
-      if (isPending || !isConversationReady) return;
+      if (event.repeat) return;
+      if (canQueue(draft)) { queueMessage(draft); return; }
+      if (queueInsteadOfSend || isPending || !isConversationReady) return;
       if (!draft.text.trim() && !draft.attachments.length && !choice.document) return;
-      void options.onSubmit(event as unknown as FormEvent<HTMLFormElement>);
+      void options.onSubmit({ draft });
     }
   }
 
   return {
-    queuedMessages: queue, queueHeldBy, canQueue, queueMessage, removeQueued, editQueued,
+    queuedMessages: queue, queueHeldBy, queueInsteadOfSend, canQueue, queueMessage, removeQueued, editQueued,
     isDraggingFiles, onComposerDragOver, onComposerDragLeave, onComposerDrop, onTextareaPaste, handleTextareaKeyDown,
   };
 }

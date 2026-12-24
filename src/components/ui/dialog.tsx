@@ -7,6 +7,7 @@ import { cn } from "@/lib/utils/cn";
 import { Button } from "@/components/ui/button";
 import { t } from "@/lib/locale";
 import { useLocale } from "@/lib/locale/client";
+import { useDialogFocus } from "./focus-return";
 
 /*
  * A centred dialog for a form that is filled in and saved or cancelled: it
@@ -24,10 +25,11 @@ export function DialogContent({ className, children, closeLabel, ...props }: Rea
   closeLabel?: string;
 }) {
   useLocale();
+  const { capture, restore } = useDialogFocus(props.onCloseAutoFocus);
   return (
     <DialogPrimitive.Portal>
-      <DialogPrimitive.Overlay className="dialog-overlay" />
-      <DialogPrimitive.Content className={cn("dialog-content", className)} {...props}>
+      <DialogPrimitive.Overlay ref={capture} className="dialog-overlay" />
+      <DialogPrimitive.Content className={cn("dialog-content", className)} {...props} onCloseAutoFocus={restore}>
         {children}
         <DialogPrimitive.Close asChild>
           <Button className="absolute right-3 top-3" variant="ghost" size="icon-sm" aria-label={closeLabel ?? t("window.close")}>

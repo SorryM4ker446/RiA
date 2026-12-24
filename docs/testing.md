@@ -19,12 +19,13 @@ How the tests are organised, how to run them, and the rules that keep them relia
 | `npm run typecheck` | Application code (strict `tsconfig.json`) and tests (`tests/tsconfig.json`, which extends it) | — |
 | `npm run lint` | ESLint over the repository | — |
 
-Three more suites run only on demand, never in an ordinary or CI run:
+The following suites run on demand outside the ordinary test and CI runs.
 
 | Command | What it does |
 | --- | --- |
 | `npm run test:visual` / `test:visual:update` | Compares (or records) screenshots of the main pages, at two widths, in both themes and both languages, against the git-ignored `.visual-baseline/`. Machine-specific: record before an interface change, compare after it. |
-| `npm run test:perf` | Measures switching between long conversations, typing delay and opening the command palette, and prints the numbers with main-thread long tasks. Only a gross regression fails it. |
+| `npm run test:perf` | In Chromium, measures switching between long conversations, typing delay and opening the command palette, and prints the numbers with main-thread long tasks. Only a gross regression fails it. |
+| `npm run test:desktop:window:e2e` | After `npm run desktop:build`, runs the full Electron window scenarios and the chat performance test serially against that build. Use `-- --grep "@desktop"` or `-- --grep "@perf"` to select one mode. |
 | `npm run test:real` | Scenarios against a real model provider; they cost money. See [Real model scenarios](#real-model-scenarios). |
 
 Before accepting a change, run lint, the type check, the server suite, the browser suite and a production build. When the database schema changes, regenerate Prisma first (`npm run db:generate`) and run the desktop suite too. After a dependency change, check a clean install (`npm ci`) from the committed lockfile: a working `node_modules` does not show that the lockfile installs.
@@ -37,11 +38,13 @@ Before accepting a change, run lint, the type check, the server suite, the brows
 
 **Desktop tests** exercise the Electron main process's modules directly and migrate copies of real schemas. The smoke runs drive a real window through `electron/smoke-run.ts`, with Electron's userData, SQLite and media all in an isolated `.desktop-data/test/electron-smoke-*` profile; a failure keeps that profile and its logs. Electron must already be installed: the smoke run never downloads it.
 
-**Ordering.** Builds, browser runs and smoke runs share `.next` and `.desktop-runtime`, so run them one after another, never side by side, and never run `next dev` and `next build` against the same `.next` at once.
+**Window tests** use the production window factory, preload, IPC handlers and quit sequence. Playwright owns a separate offline service and removes its temporary database, cache and Electron profile after the processes exit. Full mode uses the normal startup presentation, Windows caption and background throttling. The performance test starts at 1280 × 800 with the startup animation and background throttling disabled. Only that test instruments IPC and SQLite commits and simulates slow commits and renderer loss. Native input methods and installed upgrades still need separate Windows checks.
+
+**Ordering.** Builds, browser runs, window tests and smoke runs share `.next` and `.desktop-runtime`, so run them one after another, never side by side, and never run `next dev` and `next build` against the same `.next` at once.
 
 ## Continuous integration
 
-CI runs static and database checks, four server-test shards, three browser shards, and desktop packaging and smoke tests as separate jobs. A server shard is reproduced locally with:
+CI runs static and database checks, four server-test shards, five browser shards, and desktop packaging and smoke tests as separate jobs. A server shard is reproduced locally with:
 
 ```bash
 node --import ./tests/helpers/register-typescript.ts --test --test-concurrency=2 --test-shard=1/4 tests/server/*.test.ts
@@ -85,19 +88,42 @@ Run shards 1 to 4 for the whole server suite. Browser jobs use two workers, no r
 npm run test:real -- --provider deepseek --model deepseek-flash --max-usd 0.05
 ```
 
-Each scenario starts its own service with a temporary database, the key in that service's environment only, and the model added to its library and chosen for chat (`tests/helpers/real-model.ts`). What a scenario spent is read from the application's usage records, printed and attached to the report; once the run passes `--max-usd` (default $0.05), the remaining scenarios are skipped. Timings are printed, not judged. `real-conversations.spec.ts` switches between four conversations answering at once, then reloads and stops an answer mid-way and asks a follow-up.
+Each scenario starts its own service with a temporary database and the selected chat model (`tests/helpers/real-model.ts`). Use one worker. The runner collects the application's reported usage after each test and keeps the total in the run's temporary directory across worker replacements. Once known charges reach `--max-usd` (default $0.05), it skips the remaining tests. A test can include multiple attempts and exceed this threshold. Calls of unknown cost are counted separately. Use a provider limit for a hard cap. If a worker exits without settling a started test, the next worker stops before making more calls.
 
-`real-eval.spec.ts` (`@eval`) is a scored baseline of how the model behaves in RiA, run a few times per scenario (`RIA_EVAL_REPEATS`, default 3) because one answer says little about a model's habits: a question about an imported document is searched and cited while general knowledge is not; a lasting fact about the user is noted while small talk is not; a request for a file that is not there is reported rather than retried over and over; a long command is run in the background and its output read back. Each run is judged on observable facts (the tools in the execution record, the text of the saved answer), never on another model's opinion, and is written as one JSON line to `RIA_EVAL_OUT` (default `.desktop-data/eval/latest.jsonl`). `node scripts/eval-report.mjs <file>` turns the lines into a table of passes, checks, calls and cost; compare the tables of two runs before and after a change to prompts, tools or models.
+`real-conversations.spec.ts` checks message identities and saved replies across four simultaneous conversations, reload, stop and follow-up. `real-steering.spec.ts` holds a local extension's response while the user revises the request. It checks that the same turn uses the revised instruction, calls the extension once and restores the correct answer on reload. In delegation scenarios the evaluator waits for background reports and includes the resulting parent replies before removing the workspace.
+
+`real-eval.spec.ts` (`@eval`) scores observable results against fixed scenarios. Set `RIA_EVAL_REPEATS` (default 3) for repeated scenarios. Longer restart and verification cases run once. The configured Playwright reporter records the selected plan before workers start. Each attempt appends a start and a result to `RIA_EVAL_OUT` (default `.desktop-data/eval/latest.jsonl`). Preserve that reporter when collecting results.
+
+For a repeatable comparison, select `@baseline` in `real-eval.spec.ts`. With `RIA_EVAL_REPEATS=1`, the 12 tests register 15 scored attempts. They cover conversation, code repair and navigation, cited handoffs, corrections, unattended work, restart, repeated compaction, tool discovery and delegation. The background evidence case seeds finished reports in the temporary database. It measures the parent finding a detail in the middle of a report. It excludes generating the reports and running the children. Use the same checkout configuration, model, provider, context settings, inputs and repeat count on both sides. Record the revision and preserve separate result files for each run.
+
+To compare report retrieval, run `tests/e2e/real-eval.spec.ts -g "inside a long background report|long background ledgers|repeated background records" --repeat-each=2` with the same real-model options on each build. The cases cover a single detail, distracting identifiers, chronological order and matching two conditions. Each checks the exact answer, original evidence from the selected report, delivery and absence of new work. Compare total input across all model requests and the largest individual request. Keep failures in the totals and report provider charges separately because prompt caching can vary.
+
+`reportReads` counts successful reads by ID, including searches. `firstEvidenceRead` gives the first read that supplied the required passage, or zero if none did. It does not prove the model checked every candidate. `multipleExcerpts` counts searches with several passages. Nearby hits can share a passage. Inspect empty searches, other reports, repeat queries and continuation counts separately. Search continuation uses `nextSearchOffset` with the same ID and literal. Full JSON pages use a separate `nextOffset`.
+
+Check the provider's remaining quota first. Run the ordinary conversation alone to measure one sample before expanding. The spending threshold is checked between tests and carried across replacement workers in the same run. A single test can exceed the threshold through multiple calls or attempts. Stop on the first failure and check actual provider billing for unknown usage.
+
+```powershell
+$modelId = Read-Host "OpenRouter model ID"
+$env:RIA_EVAL_REPEATS = "1"
+$env:RIA_EVAL_OUT = ".desktop-data/eval/sample.jsonl"
+npm run test:real -- --provider openrouter --model $modelId --max-usd 0.05 --max-failures=1 tests/e2e/real-eval.spec.ts -g "workflow: answer a general knowledge"
+# After checking the sample, select the full comparison.
+$env:RIA_EVAL_OUT = ".desktop-data/eval/baseline.jsonl"
+npm run test:real -- --provider openrouter --model $modelId --max-usd 0.05 --max-failures=1 tests/e2e/real-eval.spec.ts -g "@baseline"
+node scripts/eval-report.mjs $env:RIA_EVAL_OUT
+```
+
+The usage table shows provider input and output totals from linked requests, linked summary calls, folds within turns, discovery calls, reads of earlier evidence, agent checks and failed tools. A fold may use several calls. Independent background summaries may lack a usage link. Tool definition size is an estimate averaged across the last step of each saved reply. It includes extension definitions once and never adds to billed tokens. Missing measurements appear as a dash or a count of available samples.
+
+Run `node scripts/eval-report.mjs <file>` to compare suites. Each table shows the planned count and the actual starts. The pass denominator includes failures, timeouts, interruptions and attempts that never settled. Unstarted cases remain visible separately, including skips and setup failures. Historical one-line results have an unknown planned count. Individual checks count the values actually measured. Small samples show raw elapsed milliseconds. P50 and P95 appear at 20 measured durations. Cost per success divides the cost of all attempts by passes and is omitted if any cost is unknown.
+
+The evaluator matches each submitted message to its saved reply and linked runs in the isolated SQLite database. A restart scenario checks the interrupted execution and its continuation explicitly. The trace retains execution status, offered tools when available, steps, approvals, model calls, context limits and compaction counts. Calls without a usage link are counted separately and excluded from the attributed totals. Their presence marks cost comparisons as incomplete. The JSONL omits answer text, tool inputs and outputs, reasoning and free-form error text. Model and application failures with identifiable causes are separated from environment problems, unmet acceptance checks and unclassified exceptions.
 
 ```bash
 npm run test:real -- --provider openrouter --model deepseek/deepseek-v4.1-flash --max-usd 0.20 tests/e2e/real-eval.spec.ts
 ```
 
-The `workflow:` scenarios score a handoff written from local documents, exact
-conversation evidence recovered after two explicit compactions, and verification
-resumed after stopping a turn with a completed write. The JSON lines include
-elapsed time, provider token counts, known costs, unknown-cost attempts and the
-number of scripted user interventions. These scenarios use isolated fixtures.
+The `workflow:` scenarios cover cited handoffs, code and spreadsheet verification, long context, restart recovery, corrected file organization instructions and a manually triggered unattended task. Where the fixture provides independent evidence, checks count false completion claims, missed constraints, duplicate operations, successful recovery and scripted user interventions. Keep the same model, budget, repeat count and scenario filter when comparing changes.
 
 ```bash
 npm run test:real -- --provider openrouter --model google/gemini-3.1-flash-lite --max-usd 0.15 tests/e2e/real-eval.spec.ts --grep "workflow:"

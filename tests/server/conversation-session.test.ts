@@ -1,5 +1,8 @@
 import assert from "node:assert/strict";
-import { test } from "node:test";
+import { test, type TestContext } from "node:test";
+import { join } from "node:path";
+import { DesktopChatStorage, type ComposerEdit } from "../../electron/chat-storage";
+import { createTempDirectory } from "../helpers/temp-directory";
 import type { ChatTransport, UIMessage, UIMessageChunk } from "ai";
 
 // The browser's storage, as the session keeps drafts and queues in it.
@@ -52,6 +55,307 @@ const userMessage = (text: string): UIMessage => ({ id: crypto.randomUUID(), rol
 const stored = (id: string, role: "user" | "assistant", content: string) => ({ id, clientMessageId: null, role, content, status: "success" as const });
 const settle = () => new Promise(resolve => setTimeout(resolve, 0));
 const texts = (session: Session) => session.chat.messages.map(message => message.parts.map(part => part.type === "text" ? part.text : "").join(""));
+
+/** The real database and edit ordering, with IPC calls counted at the bridge. */
+function desktopComposer(t: TestContext) {
+  const { root, remove } = createTempDirectory("ria-composer-");
+  const file = join(root, "chat-storage.db");
+  const store = new DesktopChatStorage(file);
+  const previous = window;
+  const calls = { sync: 0, edits: 0 };
+  const native = {
+    getItem(key: string) { calls.sync++; return store.getItem(key); },
+    keys(prefix: string) { calls.sync++; return store.keys(prefix); },
+    compareAndSet(input: unknown) { calls.sync++; return store.compareAndSet(input); },
+    edit(input: ComposerEdit) { calls.edits++; return store.edit(1, input); },
+    flushEdits(ticket: string) { calls.sync++; return store.flushEdits(1, ticket); },
+  };
+  (globalThis as { window?: unknown }).window = { riaDesktop: { chatStorage: native } };
+  const server = service(answer("Delivered"));
+  const open = (id = "editor") => {
+    const session = new ConversationSession(id, server.transport, { history: "ready" });
+    session.hydrate();
+    return session;
+  };
+  t.after(() => { (globalThis as { window?: unknown }).window = previous; store.close(); remove(); });
+  return { store, calls, open, file, server };
+}
+
+test("desktop input, attachment changes and clearing hand off immediately and survive closing before a reply", async t => {
+  const { open, store, calls, file } = desktopComposer(t);
+  const previous = JSON.stringify({ text: "legacy", updatedAt: Date.now(), attachments: [] });
+  store.setItem("private-ai.chat.draft.editor", previous);
+  const session = open();
+  assert.equal(session.getSnapshot().draft.text, "legacy");
+  const writes = t.mock.method(store, "compareAndSet");
+  const before = calls.sync;
+  for (const text of ["输入", "", "new"]) session.setDraft({ text, attachments: [] });
+  session.setDraft(draft => ({ ...draft, attachments: [{ type: "file", mediaType: "image/png", url: "/image" }] }));
+  assert.equal(session.getSnapshot().draft.text, "new");
+  assert.equal(calls.sync, before);
+  assert.equal(calls.edits, 4);
+  store.close();
+  assert.equal(writes.mock.callCount(), 1);
+  const reopened = new DesktopChatStorage(file);
+  try {
+    assert.equal(JSON.parse(reopened.getItem("ria.chat.draft.editor")!).attachments[0].url, "/image");
+    assert.equal(reopened.getItem("private-ai.chat.draft.editor"), null);
+  } finally { reopened.close(); }
+  await settle();
+  assert.equal(session.getSnapshot().draftStorageError, undefined);
+});
+
+test("an unacknowledged edit is retired atomically and typing before submission replaces only its own source", async t => {
+  const { open, store } = desktopComposer(t);
+  const session = open();
+  session.setDraft({ text: "outgoing", attachments: [] });
+  const { draft, release } = session.takeDraftForSubmission();
+  session.setDraft({ text: "next", attachments: [] });
+  const key = "ria.chat.draft.editor";
+  session.flushEdits();
+  const duringLock = open().getSnapshot();
+  assert.equal(duringLock.draft.text, "next");
+  assert.deepEqual(duringLock.queue.map(item => [item.text, item.held]), [["outgoing", "failed"]]);
+  const message = userMessage(draft.text);
+  assert.equal(await session.send(message, {}, { draft, sourceDraft: release, onStarted: () => {
+    assert.equal(open().getSnapshot().draft.text, "next");
+    assert.equal(open().getSnapshot().queue[0].id, message.id);
+    release?.();
+  } }), "saved");
+  session.setDraft({ text: "next edited", attachments: [] });
+  assert.ok(session.queueDraft());
+  await settle();
+  assert.equal(store.getItem(key), null);
+  assert.deepEqual(open().getSnapshot().queue.map(item => item.text), ["next edited"]);
+});
+
+test("a conflicting draft survives creation or lock wait, and reservation failure leaves the field intact", t => {
+  const { open, store } = desktopComposer(t);
+  const local = open(), remote = open();
+  remote.setDraft({ text: "winner", attachments: [] });
+  remote.flushEdits();
+  local.setDraft({ text: "local", attachments: [] });
+  local.flushEdits();
+  const unavailable = t.mock.method(store, "compareAndSet", () => false);
+  assert.throws(() => local.takeDraftForSubmission());
+  assert.equal(local.getSnapshot().draft.text, "local");
+  unavailable.mock.restore();
+  local.takeDraftForSubmission();
+  const restart = open().getSnapshot();
+  assert.equal(restart.draft.text, "winner");
+  assert.deepEqual(restart.queue.map(item => [item.held, item.text]), [["failed", "local"]]);
+  local.setDraft({ text: "second", attachments: [] });
+  local.flushEdits();
+  assert.deepEqual(open().getSnapshot().queue.map(item => item.text), ["second", "local"]);
+  local.setDraft({ text: "second edited", attachments: [] });
+  local.flushEdits();
+  assert.deepEqual(open().getSnapshot().queue.map(item => item.text), ["second edited", "local"]);
+  const peer = open();
+  const discarded = peer.getSnapshot().queue[0].id;
+  assert.ok(peer.discardFailedEdit(discarded));
+  local.setDraft({ text: "more", attachments: [] });
+  local.flushEdits();
+  assert.deepEqual(open().getSnapshot().queue.map(item => item.text), ["more", "local"]);
+  assert.notEqual(open().getSnapshot().queue[0].id, discarded);
+  local.setDraft({ text: "", attachments: [] });
+  local.flushEdits();
+  assert.equal(local.getSnapshot().draftStorageError, false);
+  assert.deepEqual(open().getSnapshot().queue.map(item => item.text), ["local"]);
+  assert.equal(open().getSnapshot().draft.text, "winner");
+});
+
+test("a new-chat conflict cannot automatically transfer the other window's text", t => {
+  const { open } = desktopComposer(t);
+  const a = open(DRAFT_CHAT), b = open(DRAFT_CHAT);
+  b.setDraft({ text: "external", attachments: [] });
+  b.flushEdits();
+  a.setDraft({ text: "here", attachments: [] });
+  const destination = open();
+  if (a.leaveComposer()) a.moveDraftTo(destination);
+  assert.equal(destination.hasDraft, false);
+  const restored = open(DRAFT_CHAT).getSnapshot();
+  assert.equal(restored.draft.text, "external");
+  assert.deepEqual(restored.queue.map(item => item.text), ["here"]);
+});
+
+test("a stale clear never licenses a later write and a conflicting draft is kept separately on leave", async t => {
+  const { open, store } = desktopComposer(t);
+  const owner = open();
+  owner.setDraft({ text: "original", attachments: [] });
+  owner.flushEdits();
+  const other = open();
+  other.setDraft({ text: "external", attachments: [] });
+  other.flushEdits();
+  owner.setDraft({ text: "", attachments: [] });
+  store.flushEdits();
+  owner.setDraft({ text: "local", attachments: [] });
+  owner.flushEdits();
+  assert.equal(owner.getSnapshot().draftStorageError, "conflict");
+  assert.equal(owner.getSnapshot().draft.text, "local");
+  owner.leaveComposer();
+  await settle();
+  const reopened = open().getSnapshot();
+  assert.equal(reopened.draft.text, "external");
+  assert.deepEqual(reopened.queue.map(item => [item.text, item.held]), [["local", "failed"]]);
+  assert.equal(owner.getSnapshot().draft.text, "external");
+  owner.setDraft({ text: "editing the refreshed version", attachments: [] });
+  owner.flushEdits();
+  assert.equal(open().getSnapshot().draft.text, "editing the refreshed version");
+});
+
+for (const separate of [false, true]) test(`leaving retries a failed clear of only this window's version (separate=${separate})`, t => {
+  const { open, store } = desktopComposer(t);
+  const owner = open();
+  if (separate) {
+    const peer = open();
+    peer.setDraft({ text: "external", attachments: [] });
+    peer.flushEdits();
+  }
+  owner.setDraft({ text: "", attachments: [{ type: "file", mediaType: "image/png", url: "/last" }] });
+  owner.flushEdits();
+  const unavailable = t.mock.method(store, "applyEdit", () => { throw new Error("temporarily unavailable"); });
+  owner.setDraft({ text: "", attachments: [] });
+  owner.flushEdits();
+  assert.equal(owner.getSnapshot().draftStorageError, true);
+  unavailable.mock.restore();
+  const blocked = t.mock.method(store, "compareAndSet", () => { throw new Error("temporarily unavailable"); });
+  assert.equal(owner.leaveComposer(), false);
+  assert.equal(owner.hasDraft, false);
+  assert.equal(owner.getSnapshot().draftStorageError, true);
+  blocked.mock.restore();
+  owner.leaveComposer();
+  assert.equal(owner.getSnapshot().draftStorageError, false);
+  const reopened = open().getSnapshot();
+  assert.deepEqual(reopened.draft.attachments, []);
+  assert.equal(reopened.draft.text, separate ? "external" : "");
+  assert.deepEqual(reopened.queue, []);
+});
+
+for (const separate of [false, true]) test(`a clear that failed before leaving never deletes a newer version (separate=${separate})`, t => {
+  const { open, store } = desktopComposer(t);
+  const owner = open();
+  if (separate) {
+    const writer = open();
+    writer.setDraft({ text: "winner", attachments: [] });
+    writer.flushEdits();
+  }
+  owner.setDraft({ text: "first", attachments: [] });
+  owner.flushEdits();
+  const peer = open();
+  const unavailable = t.mock.method(store, "applyEdit", () => { throw new Error("temporarily unavailable"); });
+  owner.setDraft({ text: "", attachments: [] });
+  owner.flushEdits();
+  unavailable.mock.restore();
+  if (separate) {
+    const copy = peer.getSnapshot().queue[0];
+    peer.updateFailedEdit(copy, { ...copy, text: "external" }, () => assert.fail());
+  } else peer.setDraft({ text: "external", attachments: [] });
+  peer.flushEdits();
+  assert.equal(owner.leaveComposer(), false);
+  const reopened = open().getSnapshot();
+  assert.equal(reopened.draft.text, separate ? "winner" : "external");
+  assert.deepEqual(reopened.queue.map(item => item.text), separate ? ["external"] : []);
+});
+
+test("a failed desktop batch keeps the last committed predecessor and ignores delayed acknowledgements", async t => {
+  const { open, store } = desktopComposer(t);
+  const session = open();
+  session.setDraft({ text: "saved", attachments: [] });
+  store.flushEdits();
+  session.setDraft({ text: "x".repeat(2621441), attachments: [] });
+  session.flushEdits();
+  assert.equal(session.getSnapshot().draftStorageError, true);
+  assert.equal(open().getSnapshot().draft.text, "saved");
+  session.setDraft({ text: "shorter", attachments: [] });
+  session.flushEdits();
+  await settle();
+  assert.equal(session.getSnapshot().draftStorageError, false);
+  assert.equal(open().getSnapshot().draft.text, "shorter");
+});
+
+test("editing a refused send never rewrites another window's version or loses an unrelated queue", async t => {
+  const { open, calls, server } = desktopComposer(t);
+  const session = open();
+  const draft = { text: "first", attachments: [] };
+  assert.ok(session.recoverDraftToQueue("rejected", draft));
+  const other = open();
+  assert.ok(open("other").setQueue(() => [{ ...draft, id: "unrelated" }]));
+  const before = calls.sync;
+  const edit = (owner: Session, text: string, failed: (copyId?: string) => void = () => assert.fail()) => {
+    const item = owner.getSnapshot().queue[0];
+    owner.updateFailedEdit(item, { ...item, text }, failed);
+  };
+  edit(session, "second");
+  edit(session, "third");
+  assert.equal(calls.sync, before);
+  session.flushEdits();
+  let conflict: string | undefined;
+  edit(other, "foreign edit", id => { conflict = id; });
+  other.leaveComposer();
+  assert.ok(conflict);
+  assert.deepEqual(open().getSnapshot().queue.map(item => [item.id, item.text]), [[conflict, "foreign edit"], ["rejected", "third"]]);
+  assert.ok(other.discardFailedEdit(conflict));
+  assert.equal(open("other").getSnapshot().queue[0].id, "unrelated");
+  const queued = session.getSnapshot().queue[0];
+  assert.equal(await session.send(userMessage(queued.text), {}, { queued, shouldStart: () => false }), "superseded");
+  assert.equal(server.requests.length, 0);
+  edit(session, "before cancel");
+  assert.ok(session.setQueue(() => []));
+  await settle();
+  assert.deepEqual(open().getSnapshot().queue, []);
+});
+
+test("leaving a refused edit after a temporary storage failure persists the latest version", t => {
+  const { open, store } = desktopComposer(t);
+  const session = open();
+  assert.ok(session.recoverDraftToQueue("rejected", { text: "first", attachments: [] }));
+  const original = session.getSnapshot().queue[0];
+  const failure = t.mock.method(store, "applyEdit", () => { throw new Error("temporarily unavailable"); });
+  const report = t.mock.fn();
+  session.updateFailedEdit(original, { ...original, text: "last" }, report);
+  session.flushEdits();
+  assert.equal(report.mock.callCount(), 1);
+  failure.mock.restore();
+  session.leaveComposer();
+  assert.deepEqual(open().getSnapshot().queue.map(item => item.text), ["last"]);
+});
+
+test("discarding an edit before its conflict receipt never re-creates it or removes the winner", t => {
+  const { open } = desktopComposer(t);
+  const a = open();
+  assert.ok(a.recoverDraftToQueue("rejected", { text: "first", attachments: [] }));
+  const b = open();
+  for (const [session, text] of [[b, "winner"], [a, "discard"]] as const) {
+    const original = session.getSnapshot().queue[0];
+    session.updateFailedEdit(original, { ...original, text }, () => assert.fail());
+    if (session === b) b.flushEdits();
+  }
+  assert.ok(a.discardFailedEdit("rejected"));
+  assert.deepEqual(open().getSnapshot().queue.map(item => item.text), ["winner"]);
+});
+
+test("uploads keep their session across eviction, but removal revokes late writes", () => {
+  const server = service(answer("unused"));
+  const ids = Array.from({ length: 10 }, (_, i) => "upload-owner-" + i);
+  const visit = (id: string) => {
+    const { session } = sessionFor(id, () => new ConversationSession(id, server.transport));
+    openSession(id);
+    return session;
+  };
+  try {
+    const origin = visit(ids[0]);
+    const release = origin.holdUpload();
+    ids.slice(1).forEach(visit);
+    assert.equal(visit(ids[0]), origin);
+    origin.setDraft({ text: "latest", attachments: [] });
+    release();
+    forgetSession(ids[0]);
+    const reopened = visit(ids[0]);
+    reopened.setDraft({ text: "new owner", attachments: [] });
+    origin.setDraft({ text: "late", attachments: [] });
+    assert.equal(JSON.parse(storage.get("ria.chat.draft." + origin.id)!).text, "new owner");
+  } finally { ids.forEach(forgetSession); openSession(null); }
+});
 
 test("a sent message leaves the message box, and a refused one comes back unless something new was written", async () => {
   const ok = service(answer("Hello"));
@@ -196,6 +500,36 @@ test("only a matching receipt confirms a submission, even if the model fails bef
   assert.deepEqual(session.getSnapshot().queue, []);
 });
 
+for (const committed of [false, true]) test(`a failed edit response preserves the exact edit and rechecks history without resending (committed=${committed})`, async t => {
+  const { open, server } = desktopComposer(t);
+  const session = open();
+  const original = userMessage("Before");
+  const edited = { ...userMessage("After"), id: original.id };
+  const draft = { text: "  After  ", attachments: [] };
+  session.chat.messages = [original];
+  let patches = 0;
+  const refresh = t.mock.method(session, "addNewTurns");
+  t.mock.method(globalThis, "fetch", async (_url: unknown, init: RequestInit) => {
+    if (init.method === "PATCH") {
+      patches++;
+      if (committed) throw new TypeError("Connection lost");
+      return Response.json({ error: { message: "Unavailable" } }, { status: 503 });
+    }
+    return Response.json({ data: [stored(original.id, "user", committed ? "After" : "Before")] });
+  });
+  const saving = session.saveUserEdit(original, edited, "After", draft, { initial: "Before", tailId: original.id });
+  session.setDraft({ text: "Next question", attachments: [] });
+  await assert.rejects(saving, committed ? /Connection lost/ : /Unavailable/);
+  const reopened = open();
+  assert.equal(reopened.getSnapshot().draft.text, "Next question");
+  assert.deepEqual(reopened.getSnapshot().queue.map(item => [item.text, item.held]), [[draft.text, "failed"]]);
+  assert.equal(refresh.mock.callCount(), 1);
+  await refresh.mock.calls[0].result;
+  assert.deepEqual(texts(session), [committed ? "After" : "Before"]);
+  assert.equal(patches, 1);
+  assert.equal(server.requests.length, 0);
+});
+
 test("a refused continuation restores the pending approval without marking its reply interrupted", async () => {
   const content = encodePersistedAssistantToolMessage({
     type: "assistant-tool-message", text: "Review this change", tools: [{
@@ -203,16 +537,27 @@ test("a refused continuation restores the pending approval without marking its r
     }],
   });
   let reads = 0;
+  let release!: () => void;
+  const gate = new Promise<void>(resolve => { release = resolve; });
   const session = new ConversationSession("retained", {
     ...service(answer("unused")).transport,
     async sendMessages() { throw new Error(JSON.stringify({ error: { code: "CONFLICT", details: { approvalRetained: true } } })); },
   }, { readHistory: async () => {
     reads++;
+    if (reads === 2) await gate;
     return { data: [stored("ask", "user", "Edit"), stored("answer", "assistant", content)] };
   } });
   await session.loadHistory();
   await session.chat.addToolApprovalResponse({ id: "review", approved: true });
   await settle();
+  assert.equal(session.getSnapshot().recoveringApprovalId, session.chat.lastMessage?.id);
+  await session.addNewTurns();
+  session.follow(true);
+  await settle();
+  assert.equal(reads, 2);
+  release();
+  await settle();
+  assert.equal(session.getSnapshot().recoveringApprovalId, undefined);
   assert.equal(reads, 2);
   assert.equal(session.chat.status, "error");
   assert.equal((session.chat.lastMessage?.metadata as { interrupted?: boolean } | undefined)?.interrupted, undefined);
@@ -500,6 +845,449 @@ test("a receipt followed by a network disconnect still catches up with the saved
   assert.deepEqual(texts(session), ["Question", "Finished"]);
 });
 
+async function disconnectedUpdate(t: TestContext, id: string) {
+  const target = crypto.randomUUID();
+  const question = userMessage("Review the plan");
+  const entries = [stored(question.id, "user", "Review the plan")];
+  let disconnect!: () => void, attach!: (stream: ReadableStream<UIMessageChunk>) => void;
+  let noteNext!: () => void;
+  const nextStarted = new Promise<void>(resolve => { noteNext = resolve; });
+  const replay = new Promise<ReadableStream<UIMessageChunk>>(resolve => { attach = resolve; });
+  let opening!: () => void;
+  const reconnecting = new Promise<void>(resolve => { opening = resolve; });
+  const session = new ConversationSession(id, {
+    async sendMessages({ messages }) {
+      return new ReadableStream<UIMessageChunk>({ start(controller) {
+        if (messages.at(-1)?.id !== question.id) {
+          disconnect = () => controller.close();
+          noteNext();
+          return;
+        }
+        controller.enqueue({ type: "data-submission-saved", data: question.id, transient: true });
+        controller.enqueue({ type: "data-turn-steering", data: { target, open: true, records: [] }, transient: true });
+        disconnect = () => controller.error(new TypeError("Failed to fetch"));
+      } });
+    },
+    async reconnectToStream() { opening(); return replay; },
+  }, { history: "ready", readHistory: async () => ({ data: entries }) });
+  session.hydrate();
+  const ready = new Promise<void>(resolve => {
+    const off = session.subscribe(() => { if (session.getSnapshot().steering?.open) { off(); resolve(); } });
+  });
+  const sending = session.send(question, {});
+  await ready;
+  let finish!: (response: Response) => void;
+  const response = new Promise<Response>(resolve => { finish = resolve; });
+  let update!: { id: string; text: string };
+  t.mock.method(globalThis, "fetch", (_url: unknown, init: RequestInit) => {
+    update = JSON.parse(String(init.body));
+    return response;
+  });
+  session.setDraft({ text: "Keep the originals", attachments: [] });
+  const posting = session.steer(target, session.getSnapshot().draft);
+  assert.ok(session.getSnapshot().sendingUpdate);
+  disconnect();
+  assert.equal(await sending, "saved");
+  const record = { id: update.id, text: update.text, state: "applied" as const, started: [] };
+  return { session, entries, posting, finish, attach, reconnecting, target, record, nextStarted, disconnect: () => disconnect() };
+}
+
+for (const edit of [false, true]) {
+  test(`an update confirmed before the reconnect replays its receipt ${edit ? "preserves a new draft" : "clears the original draft"}`, async t => {
+    const { session, posting, finish, attach, reconnecting, target, record } = await disconnectedUpdate(t, "update-reconnect-" + edit);
+    const resume = session.chat.resumeStream();
+    await reconnecting;
+    if (edit) session.setDraft({ text: "Later question", attachments: [] });
+    const data = { target, open: true, records: [record] };
+    finish(Response.json({ data }));
+    await posting;
+    attach(new ReadableStream<UIMessageChunk>({ start(controller) {
+      controller.enqueue({ type: "data-turn-steering", data, transient: true });
+      controller.close();
+    } }));
+    await resume;
+    assert.equal(session.getSnapshot().steering?.records[0].id, record.id);
+    assert.equal(session.getSnapshot().draft.text, edit ? "Later question" : "");
+    assert.equal(session.getSnapshot().sendingUpdate, false);
+  });
+}
+
+test("saved update history confirms a draft when both live receipts were lost", async t => {
+  const { session, entries, posting, finish, record } = await disconnectedUpdate(t, "update-history");
+  finish(new Response(null, { status: 503 }));
+  await posting;
+  assert.ok(session.getSnapshot().updateError);
+  const reply = (id: string) => stored("reply", "assistant", encodePersistedAssistantToolMessage({
+    type: "assistant-tool-message", text: "Report", tools: [], steering: [{ ...record, id }],
+  }));
+  entries.push(reply(crypto.randomUUID()));
+  await session.addNewTurns();
+  assert.equal(session.getSnapshot().draft.text, record.text);
+  entries[1] = reply(record.id);
+  await session.addNewTurns();
+  assert.equal(session.getSnapshot().draft.text, "");
+  assert.equal(session.getSnapshot().updateError, false);
+});
+
+async function liveQueue(t: TestContext, id: string, target = crypto.randomUUID()) {
+  let emit!: (chunk: UIMessageChunk) => void, finish!: () => void;
+  const { transport } = service((push, end) => { emit = push; finish = end; });
+  const session = new ConversationSession(id, transport, { history: "ready" });
+  session.hydrate();
+  let sending = session.chat.sendMessage(userMessage("Review the plan"));
+  const publish = async (records: { id: string; text: string }[] = []) => {
+    const data = { target, open: true, records: records.map(item => ({ ...item, state: "received", started: [] })) };
+    const received = new Promise<void>(resolve => {
+      const off = session.subscribe(() => { if (session.getSnapshot().steering === data) { off(); resolve(); } });
+    });
+    emit({ type: "data-turn-steering", data, transient: true });
+    await received;
+  };
+  const end = () => { finish(); return sending; };
+  const reconnect = async () => {
+    let opened!: () => void;
+    const ready = new Promise<void>(resolve => { opened = resolve; });
+    transport.reconnectToStream = async () => new ReadableStream<UIMessageChunk>({ start(controller) {
+      emit = chunk => controller.enqueue(chunk);
+      finish = () => controller.close();
+      opened();
+    } });
+    sending = session.chat.resumeStream();
+    await ready;
+    await publish();
+  };
+  t.after(async () => { if (session.getSnapshot().steering?.open) await end(); });
+  await publish();
+  return { session, publish, target, end, reconnect };
+}
+
+test("a disconnected direct update is held across refresh and retired by its replayed receipt", async t => {
+  const { session, target, finish, posting, record } = await disconnectedUpdate(t, "direct-update-refresh");
+  assert.equal(session.getSnapshot().sendingUpdate, false);
+  assert.ok(session.isUnconfirmedUpdate(session.getSnapshot().draft));
+  assert.equal(session.queueDraft(), false);
+  assert.throws(() => session.takeDraftForSubmission(), HistoryUnavailableError);
+  session.dispose();
+  const { session: reopened, publish } = await liveQueue(t, session.id, target);
+  assert.equal(reopened.getSnapshot().draft.text, record.text);
+  assert.ok(reopened.isUnconfirmedUpdate(reopened.getSnapshot().draft));
+  assert.ok(reopened.getSnapshot().updateError);
+  await publish([{ ...record, id: crypto.randomUUID() }]);
+  assert.equal(reopened.getSnapshot().draft.text, record.text);
+  await publish([record]);
+  assert.equal(reopened.getSnapshot().draft.text, "");
+  assert.equal(reopened.getSnapshot().updateError, false);
+  finish(new Response(null, { status: 503 }));
+  await posting;
+  const again = new ConversationSession(session.id, service(answer("unused")).transport);
+  again.hydrate();
+  assert.equal(again.getSnapshot().draft.text, "");
+});
+
+test("a direct update keeps its identity after another turn starts and only clears its own draft", async t => {
+  const { session, finish, posting, nextStarted, disconnect } = await disconnectedUpdate(t, "direct-update-next");
+  const other = new ConversationSession(session.id, service(answer("unused")).transport);
+  other.hydrate();
+  const text = other.getSnapshot().draft.text;
+  other.setDraft({ text: "Different draft", attachments: [] });
+  other.setDraft({ text, attachments: [] });
+  const next = session.chat.sendMessage({ text: "Queued question" });
+  await nextStarted;
+  finish(new Response());
+  await posting;
+  assert.equal(session.getSnapshot().draft.text, "");
+  const fresh = new ConversationSession(session.id, service(answer("unused")).transport);
+  fresh.hydrate();
+  assert.equal(fresh.getSnapshot().draft.text, text);
+  assert.equal(fresh.isUnconfirmedUpdate(fresh.getSnapshot().draft), false);
+  disconnect();
+  await next;
+});
+
+test("desktop direct updates retry the original request after restart and ignore changed drafts", async t => {
+  const { open } = desktopComposer(t);
+  const { session, target } = await liveQueue(t, "desktop-direct-retry");
+  session.setDraft({ text: "Keep originals", attachments: [] });
+  const sent: { id: string; target: string; text: string }[] = [];
+  t.mock.method(globalThis, "fetch", async (_url: unknown, init: RequestInit) => {
+    sent.push(JSON.parse(String(init.body)));
+    return new Response(null, { status: 503 });
+  });
+  await session.steer(target, session.getSnapshot().draft);
+  const next = await liveQueue(t, session.id);
+  await next.session.steer(next.target, next.session.getSnapshot().draft);
+  assert.equal(sent.length, 1);
+  const retry = await liveQueue(t, session.id, target);
+  await retry.session.steer(target, retry.session.getSnapshot().draft);
+  assert.deepEqual(sent, [sent[0], sent[0]]);
+  retry.session.setDraft({ text: "Later", attachments: [] });
+  retry.session.setDraft({ text: sent[0].text, attachments: [] });
+  await retry.publish(sent);
+  assert.equal(retry.session.getSnapshot().draft.text, sent[0].text);
+  assert.ok(!retry.session.getSnapshot().updateError);
+  const restored = open(session.id);
+  assert.equal(restored.getSnapshot().draft.text, sent[0].text);
+  assert.equal(restored.isUnconfirmedUpdate(restored.getSnapshot().draft), false);
+});
+
+test("direct updates do not post if their draft receipt cannot be persisted", async t => {
+  const { session, target } = await liveQueue(t, "direct-update-storage");
+  session.setDraft({ text: "Keep originals", attachments: [] });
+  const fetch = t.mock.method(globalThis, "fetch", async () => new Response());
+  beforeStorageWrite = key => { if (key.startsWith("ria.chat.draft.")) throw new Error("storage unavailable"); };
+  try { await session.steer(target, session.getSnapshot().draft); }
+  finally { beforeStorageWrite = undefined; }
+  assert.equal(fetch.mock.callCount(), 0);
+  assert.equal(session.getSnapshot().draft.text, "Keep originals");
+  assert.equal(session.getSnapshot().draftStorageError, true);
+  assert.equal(session.getSnapshot().updateError, false);
+  assert.equal(session.isUnconfirmedUpdate(session.getSnapshot().draft), false);
+});
+
+test("a queued update is held on disk before posting and a stream receipt removes only that entry", async t => {
+  const { open } = desktopComposer(t);
+  const { session, target, publish } = await liveQueue(t, "queued-steering");
+  const first = { id: "first", text: "Later", attachments: [] };
+  const second = { id: "second", text: "Keep originals", attachments: [] };
+  assert.ok(session.setQueue(() => [first, second]));
+  session.setDraft({ text: "Independent draft", attachments: [] });
+  const draft = session.getSnapshot().draft;
+  let complete!: (response: Response) => void;
+  const response = new Promise<Response>(resolve => { complete = resolve; });
+  let posted!: (data: { id: string; text: string; target: string }) => void;
+  const request = new Promise<Parameters<typeof posted>[0]>(resolve => { posted = resolve; });
+  const fetch = t.mock.method(globalThis, "fetch", (_url: unknown, init: RequestInit) => {
+    posted(JSON.parse(String(init.body)));
+    return response;
+  });
+  const posting = session.steerQueued(target, second);
+  assert.equal(session.getSnapshot().sendingQueuedId, second.id);
+  assert.equal(await session.steerQueued(target, first), false);
+  await session.steer(target, draft);
+  const data = await request;
+  assert.equal(fetch.mock.callCount(), 1);
+  assert.equal(data.target, target);
+  assert.equal(data.text, second.text);
+  const held = { ...second, held: "failed", steeringTarget: target, steeringId: data.id };
+  assert.deepEqual(open(session.id).getSnapshot().queue, [first, held]);
+  await publish([data]);
+  assert.equal(await posting, true, "the stream receipt releases the submission lock before HTTP returns");
+  assert.deepEqual(session.getSnapshot().queue, [first]);
+  assert.deepEqual(open(session.id).getSnapshot().queue, [first]);
+  assert.equal(session.getSnapshot().sendingUpdate, false);
+  assert.equal(session.getSnapshot().sendingQueuedId, undefined);
+  complete(new Response(null, { status: 503 }));
+  await response;
+  assert.equal(session.getSnapshot().draft, draft);
+  assert.ok(!session.getSnapshot().updateError);
+});
+
+test("ending the turn releases an unconfirmed queued update and a late response respects subsequent edits", async t => {
+  const { session, target, end } = await liveQueue(t, "queued-steering-disconnected");
+  const item = { id: "one", text: "Keep originals", attachments: [] };
+  assert.ok(session.setQueue(() => [item]));
+  let posted!: () => void, complete!: (response: Response) => void;
+  const request = new Promise<void>(resolve => { posted = resolve; });
+  const response = new Promise<Response>(resolve => { complete = resolve; });
+  t.mock.method(globalThis, "fetch", () => { posted(); return response; });
+  const posting = session.steerQueued(target, item);
+  await request;
+  await end();
+  assert.equal(session.getSnapshot().sendingQueuedId, undefined);
+  assert.equal(await posting, false);
+  assert.equal(session.getSnapshot().queue[0].held, "failed");
+  assert.ok(await session.editQueued(item.id));
+  assert.equal(session.getSnapshot().draft.text, item.text);
+  complete(new Response());
+  await response;
+  assert.equal(session.getSnapshot().draft.text, item.text);
+  assert.deepEqual(session.getSnapshot().queue, []);
+});
+
+test("a late confirmation settles a retried queued update with the same request identity", async t => {
+  const { session, target, end, reconnect } = await liveQueue(t, "queued-steering-late-receipt");
+  const item = { id: "first", text: "Keep originals", attachments: [] };
+  assert.ok(session.setQueue(() => [item]));
+  const attempts: { id: string; finish: (response: Response) => void }[] = [];
+  const signals: (() => void)[] = [];
+  const firstPosted = new Promise<void>(resolve => { signals.push(resolve); });
+  const retryPosted = new Promise<void>(resolve => { signals.push(resolve); });
+  t.mock.method(globalThis, "fetch", (_url: unknown, init: RequestInit) => new Promise<Response>(finish => {
+    attempts.push({ id: JSON.parse(String(init.body)).id, finish });
+    signals.shift()?.();
+  }));
+  const original = session.steerQueued(target, item);
+  await firstPosted;
+  await end();
+  assert.equal(await original, false);
+  await reconnect();
+  const retry = session.steerQueued(target, session.getSnapshot().queue[0]);
+  await retryPosted;
+  assert.equal(attempts.length, 2);
+  assert.equal(attempts[0].id, attempts[1].id);
+  attempts[0].finish(new Response());
+  attempts[1].finish(new Response(null, { status: 503 }));
+  assert.equal(await retry, true);
+  assert.deepEqual(session.getSnapshot().queue, []);
+  await end();
+});
+
+test("an unconfirmed queued update survives reload and retries only with its original target and id", async t => {
+  const { session, target } = await liveQueue(t, "queued-steering-retry");
+  const item = { id: "first", text: "Keep originals", attachments: [] };
+  assert.ok(session.setQueue(() => [item]));
+  const sent: { target: string; id: string; text: string }[] = [];
+  t.mock.method(globalThis, "fetch", async (_url: unknown, init: RequestInit) => {
+    sent.push(JSON.parse(String(init.body)));
+    if (sent.length === 1) throw new TypeError("disconnected");
+    return Response.json({ data: {} });
+  });
+  assert.equal(await session.steerQueued(target, item), false);
+  assert.ok(!session.getSnapshot().updateError);
+  const other = await liveQueue(t, session.id);
+  const [held] = other.session.getSnapshot().queue;
+  assert.equal(held.held, "failed");
+  assert.equal(await other.session.steerQueued(other.target, held), false);
+  const reopened = await liveQueue(t, session.id, target);
+  assert.equal(await reopened.session.steerQueued(target, reopened.session.getSnapshot().queue[0]), true);
+  assert.deepEqual(sent, [sent[0], sent[0]]);
+  assert.deepEqual(reopened.session.getSnapshot().queue, []);
+  assert.equal(await session.steerQueued(target, session.getSnapshot().queue[0]), false);
+  assert.equal(sent.length, 2);
+});
+
+test("history and replay retire exactly the queued update saved before a restart", async t => {
+  const { session, target } = await liveQueue(t, "queued-steering-history");
+  const rows = ["first", "second"].map(id => ({ id, text: "Keep originals", attachments: [] }));
+  assert.ok(session.setQueue(() => rows));
+  t.mock.method(globalThis, "fetch", async () => new Response(null, { status: 503 }));
+  for (const item of rows) assert.equal(await session.steerQueued(target, item), false);
+  const reopened = await liveQueue(t, session.id, target);
+  const [one, two] = reopened.session.getSnapshot().queue;
+  await reopened.publish([{ id: one.steeringId!, text: "Different instruction" }]);
+  assert.equal(reopened.session.getSnapshot().queue.length, 2);
+  await reopened.publish([{ id: one.steeringId!, text: one.text }]);
+  assert.deepEqual(reopened.session.getSnapshot().queue, [two]);
+  const reply = stored("reply", "assistant", encodePersistedAssistantToolMessage({
+    type: "assistant-tool-message", text: "Report", tools: [],
+    steering: [{ id: two.steeringId!, text: two.text, state: "applied", started: [] }],
+  }));
+  const restored = new ConversationSession(session.id, service(answer("unused")).transport, {
+    readHistory: async (_id, cursor) => cursor ? { data: [reply] }
+      : { data: [stored("later", "user", "Next task")], pageInfo: { nextCursor: "before-later" } },
+  });
+  restored.hydrate();
+  assert.deepEqual(restored.getSnapshot().queue, [two]);
+  await restored.loadHistory();
+  assert.deepEqual(restored.getSnapshot().queue, [two]);
+  await restored.loadOlder();
+  assert.deepEqual(restored.getSnapshot().queue, []);
+});
+
+test("a queued update confirmed by a second reader clears both copies without deleting later messages", async t => {
+  const { session, target } = await liveQueue(t, "queued-steering-readers");
+  const item = { id: "first", text: "Keep originals", attachments: [] };
+  assert.ok(session.setQueue(() => [item]));
+  let arrived!: () => void, finish!: (response: Response) => void;
+  const posted = new Promise<void>(resolve => { arrived = resolve; });
+  t.mock.method(globalThis, "fetch", () => new Promise<Response>(resolve => { finish = resolve; arrived(); }));
+  const posting = session.steerQueued(target, item);
+  await posted;
+  const other = await liveQueue(t, session.id, target);
+  const [held] = other.session.getSnapshot().queue;
+  await other.publish([{ id: held.steeringId!, text: held.text }]);
+  const later = { id: "later", text: item.text, attachments: [] };
+  assert.ok(other.session.setQueue(queue => [...queue, later]));
+  finish(Response.json({ data: {} }));
+  assert.equal(await posting, true);
+  assert.deepEqual(session.getSnapshot().queue, []);
+  const fresh = new ConversationSession(session.id, service(answer("unused")).transport);
+  fresh.hydrate();
+  assert.deepEqual(fresh.getSnapshot().queue, [later]);
+});
+
+test("a queued update rechecks ownership and the live turn after waiting for a submission lock", async t => {
+  const { holdSubmissionLock } = await import("@/features/chat/submission-lock");
+  const { session, target, end } = await liveQueue(t, "queued-steering-locked");
+  const rows = ["removed", "late"].map(id => ({ id, text: id, attachments: [] }));
+  assert.ok(session.setQueue(() => rows));
+  const fetch = t.mock.method(globalThis, "fetch", async () => new Response());
+  const other = new ConversationSession(session.id, service(answer("unused")).transport);
+  other.hydrate();
+  const unlock = await holdSubmissionLock(session.id, rows[0].id);
+  const removed = session.steerQueued(target, rows[0]);
+  assert.ok(other.setQueue(queue => queue.slice(1)));
+  unlock();
+  assert.equal(await removed, false);
+  const release = await holdSubmissionLock(session.id, rows[1].id);
+  const late = session.steerQueued(target, rows[1]);
+  await end();
+  release();
+  assert.equal(await late, false);
+  assert.equal(fetch.mock.callCount(), 0);
+  assert.equal(session.getSnapshot().queue[0].held, "failed");
+  assert.ok(await session.editQueued(rows[1].id));
+  assert.equal(session.getSnapshot().draft.text, "late");
+});
+
+test("only workspace references still present in the message prevent steering", async t => {
+  const { session, target } = await liveQueue(t, "queued-steering-references");
+  const workspaceReferences = [{ path: "one.txt", kind: "file" as const, grantId: "grant", revision: new Date().toISOString() }];
+  const item = { id: "one", text: 'Review @"one.txt"', workspaceReferences, attachments: [] };
+  const plain = { ...item, id: "two", text: "Keep originals" };
+  assert.ok(session.setQueue(() => [item, plain]));
+  const fetch = t.mock.method(globalThis, "fetch", async () => new Response());
+  assert.equal(await session.steerQueued(target, item), false);
+  assert.equal(await session.steerQueued(target, plain), true);
+  assert.equal(fetch.mock.callCount(), 1);
+  assert.deepEqual(session.getSnapshot().queue, [item]);
+});
+
+test("queued updates require valid plain text and durable storage before posting", async t => {
+  const { session, target } = await liveQueue(t, "queued-steering-storage");
+  const rows = ["  ", "a".repeat(4001), "With image", "Plain"].map((text, i) => ({
+    id: String(i), text, attachments: i === 2 ? [{ type: "file" as const, mediaType: "image/png", url: "/image" }] : [],
+  }));
+  assert.ok(session.setQueue(() => rows));
+  const fetch = t.mock.method(globalThis, "fetch", async () => new Response());
+  for (const item of rows.slice(0, 3)) assert.equal(await session.steerQueued(target, item), false);
+  session.setDraft({ text: rows[1].text, attachments: [] });
+  await session.steer(target, session.getSnapshot().draft);
+  beforeStorageWrite = key => { if (key === "ria.chat.queue") throw new Error("storage unavailable"); };
+  try { assert.equal(await session.steerQueued(target, rows[3]), false); }
+  finally { beforeStorageWrite = undefined; }
+  assert.equal(fetch.mock.callCount(), 0);
+  assert.deepEqual(session.getSnapshot().queue, rows);
+  const reopened = new ConversationSession(session.id, service(answer("unused")).transport);
+  reopened.hydrate();
+  assert.deepEqual(reopened.getSnapshot().queue, rows);
+  assert.ok(!session.getSnapshot().sendingUpdate);
+});
+
+test("a receipted stream ending mid-answer without an error reconciles the saved reply exactly once", async () => {
+  const message = userMessage("Question");
+  const transport = service((push, end) => {
+    push({ type: "data-submission-saved", data: message.id, transient: true });
+    push({ type: "start", messageId: "reply" });
+    push({ type: "text-start", id: "t" });
+    push({ type: "text-delta", id: "t", delta: "Partial" });
+    end();
+  });
+  let reads = 0;
+  const session = new ConversationSession("partial-eof", transport.transport, {
+    history: "ready",
+    isSaved: async () => assert.fail("the receipt already confirmed the submission"),
+    readHistory: async () => {
+      reads++;
+      return { data: [stored(message.id, "user", "Question"), stored("reply", "assistant", "Partial followed by the rest")] };
+    },
+  });
+  assert.equal(await session.send(message, {}), "saved");
+  assert.deepEqual(texts(session), ["Question", "Partial followed by the rest"]);
+  assert.equal(reads, 1);
+  assert.equal(transport.requests.length, 1);
+});
+
 test("a replayed submission receipt recovers the existing reply without another send", async () => {
   const message = userMessage("Question from the previous request");
   const transport = service((push, end) => {
@@ -611,6 +1399,36 @@ test("only the latest history read lands, and a quiet one redraws only what chan
   assert.equal(texts(session).at(-1), "Typed meanwhile");
 });
 
+test("a late quiet read preserves the newer transcript's generated assets and pagination cursor", async () => {
+  const recent = stored("recent", "user", "Question");
+  const earlier = stored("earlier", "user", "Earlier");
+  let release!: () => void, reads = 0;
+  const gate = new Promise<void>(resolve => { release = resolve; });
+  const session = new ConversationSession("quiet-media", service(answer("unused")).transport, {
+    async readHistory(_id, cursor) {
+      if (cursor) return { data: [earlier], pageInfo: { nextCursor: "before-earlier" } };
+      if (reads++) await gate;
+      return { data: [recent], pageInfo: { nextCursor: "before-recent" } };
+    },
+  });
+  await session.loadHistory();
+  await session.loadOlder();
+  const stale = session.loadHistory({ quiet: true });
+  assert.equal(session.getSnapshot().olderCursor, "before-earlier");
+  const finish = session.holdDirectOperation("image");
+  session.chat.messages = [...session.chat.messages, { id: "image", role: "assistant", parts: [] }, { id: "video", role: "assistant", parts: [] }];
+  session.setAsset("image", "image", "/api/media/new-image");
+  session.setAsset("video", "video", "/api/media/new-video");
+  finish();
+  release();
+  assert.deepEqual(await stale, {});
+  const state = session.getSnapshot();
+  assert.deepEqual(session.chat.messages.map(row => row.id), ["earlier", "recent", "image", "video"]);
+  assert.deepEqual(state.images, { image: "/api/media/new-image" });
+  assert.deepEqual(state.videos, { video: "/api/media/new-video" });
+  assert.equal(state.olderCursor, "before-earlier");
+});
+
 test("keepUnchanged gives back the list shown when nothing differs, and keeps unchanged messages", () => {
   const message = (id: string, text: string): UIMessage => ({ id, role: "user", parts: [{ type: "text", text }] });
   const shown = [message("a", "one"), message("b", "two")];
@@ -707,6 +1525,35 @@ test("reconnecting names a saved run so its live copy is not appended to its sav
   assert.deepEqual(texts(session), ["Question", "Report"]);
 });
 
+test("a reconnected replacement starts cleanly and restores the saved answer on cancellation", async () => {
+  const question = stored("question", "user", "Question");
+  const old = stored("old", "assistant", "Original");
+  let close!: () => void;
+  const replay = service((push, end) => {
+    close = end;
+    push({ type: "data-turn-replacement", data: question.id, transient: true });
+    push({ type: "data-turn-identity", data: "replacement-turn", transient: true });
+    push({ type: "start", messageId: "replacement" });
+    push({ type: "text-start", id: "t" });
+    push({ type: "text-delta", id: "t", delta: "New" });
+  });
+  const session = new ConversationSession("regenerating", {
+    ...replay.transport,
+    async reconnectToStream() {
+      return replay.transport.sendMessages({ chatId: "regenerating", messageId: question.id, messages: [], abortSignal: undefined, trigger: "submit-message" });
+    },
+  }, { readHistory: async () => ({ data: [question, old] }) });
+  await session.loadHistory();
+  session.follow(true);
+  await settle();
+  assert.equal(session.getSnapshot().regenerating, true);
+  assert.deepEqual(texts(session), ["Question", "New"]);
+  close();
+  await settle();
+  assert.equal(session.getSnapshot().regenerating, false);
+  assert.deepEqual(texts(session), ["Question", "Original"]);
+});
+
 test("sessions are kept for going back to: answers read in the background up to a bound, others as last seen", async () => {
   const endless = () => service(push => { push({ type: "start", messageId: "m" }); push({ type: "text-start", id: "t" }); push({ type: "text-delta", id: "t", delta: "…" }); });
   const answering: Session[] = [];
@@ -755,7 +1602,9 @@ function heldService() {
   return { transport, turns };
 }
 
-test("a stop names the turn it was pressed for, and a late one leaves the next turn reading", async () => {
+test("a stop names the turn it was pressed for, and a late one leaves the next turn reading", async t => {
+  const { chatApi } = await import("@/features/chat/api-client");
+  const stop = t.mock.method(chatApi, "stopTurn", async () => true);
   const held = heldService();
   const session = new ConversationSession("bound-stop", held.transport, { history: "ready" });
   const question = userMessage("First");
@@ -779,11 +1628,36 @@ test("a stop names the turn it was pressed for, and a late one leaves the next t
   const second = session.send(again, {});
   await settle();
   assert.notEqual(session.turnBinding().turnId, pressed.turnId);
-  assert.equal(session.stopReading(pressed), false, "the stop meant for the first turn");
+  assert.equal(await session.requestStop(pressed), false, "the stop meant for the first turn");
+  assert.equal(stop.mock.callCount(), 0);
   assert.equal(held.turns[1].aborted(), false);
-  assert.equal(session.stopReading(session.turnBinding()), true);
+  assert.equal(await session.requestStop(session.turnBinding()), true);
+  assert.deepEqual(stop.mock.calls.map(call => call.arguments), [["bound-stop", session.turnBinding()]]);
+  held.turns[1].push({ type: "abort" });
+  held.turns[1].end();
   await second;
-  assert.equal(held.turns[1].aborted(), true);
+  assert.equal(session.chat.status, "ready");
+});
+
+test("external turns completed during a direct operation reconcile once after its placeholder settles", async () => {
+  let reads = 0;
+  const session = new ConversationSession("busy", service(answer("unused")).transport, {
+    history: "ready",
+    readHistory: async () => {
+      reads++;
+      return { data: [stored("prompt", "user", "Scheduled"), stored("reply", "assistant", "Finished elsewhere")] };
+    },
+  });
+  const release = session.holdDirectOperation("compaction");
+  await session.addNewTurns();
+  await session.addNewTurns();
+  assert.equal(reads, 0);
+  release();
+  await settle();
+  assert.equal(reads, 1);
+  assert.deepEqual(texts(session), ["Scheduled", "Finished elsewhere"]);
+  session.holdDirectOperation("compaction")();
+  assert.equal(reads, 1);
 });
 
 test("new turns from elsewhere fill an empty conversation, update a message shown here, and never overwrite what happened meanwhile", async () => {
@@ -1080,6 +1954,62 @@ test("an editable recovered new-conversation message survives opening the draft 
     assert.deepEqual(reopened.getSnapshot().queue, []);
     assert.equal(reopened.getSnapshot().draft.text, recovered.text);
   } finally { store.restore(); }
+});
+
+test("the conversation waiting for a submission lock keeps its identity while another sends", async () => {
+  const { holdSubmissionLock } = await import("@/features/chat/submission-lock");
+  const message = userMessage("Only for the original");
+  const a = service(answer("Original reply")), b = service(answer("Other reply"));
+  const first = sessionFor("waiting-owner", () => new ConversationSession("waiting-owner", a.transport, { history: "ready" })).session;
+  const other = new ConversationSession("other-owner", b.transport, { history: "ready" });
+  const release = await holdSubmissionLock(first.id, message.id);
+  const pending = first.send(message, {});
+  try {
+    await settle();
+    assert.equal(first.getSnapshot().startingSend, true);
+    await assert.rejects(first.send(userMessage("Double submit"), {}), HistoryUnavailableError);
+    assert.equal(await other.send(userMessage("Other question"), {}), "saved");
+    for (let i = 0; i < 8; i++) {
+      const id = "while-waiting-" + i;
+      sessionFor(id, () => new ConversationSession(id, b.transport));
+      openSession(id);
+    }
+    assert.equal(first.isDisposed, false);
+    assert.equal(first.getSnapshot().startingSend, true);
+    assert.deepEqual(a.requests, []);
+  } finally { release(); }
+  assert.equal(await pending, "saved");
+  assert.equal(first.getSnapshot().startingSend, false);
+  assert.deepEqual(a.requests, [[{ ...message, metadata: undefined }]]);
+  assert.equal(b.requests.length, 1);
+  for (let i = 0; i < 8; i++) forgetSession("while-waiting-" + i);
+  forgetSession(first.id);
+  openSession(null);
+});
+
+test("an archived session cannot submit, resume reading or recover into the reopened draft", async () => {
+  const id = "archived-draft";
+  const server = service(answer("Unexpected"));
+  const original = new ConversationSession(id, server.transport, { history: "ready" });
+  original.setDraft({ text: "Keep this", attachments: [] });
+  original.dispose();
+  const reopened = new ConversationSession(id, server.transport, { history: "ready" });
+  reopened.hydrate();
+  assert.equal(reopened.getSnapshot().draft.text, "Keep this");
+  reopened.setDraft({ text: "Edited after reopening", attachments: [] });
+  const late = { text: "Earlier input", attachments: [] };
+  assert.throws(() => original.takeDraftForSubmission(), HistoryUnavailableError);
+  await assert.rejects(original.send(userMessage("Late"), {}), HistoryUnavailableError);
+  assert.equal(original.recoverDraft("late", late), false);
+  assert.equal(original.recoverDraftToQueue("late", late), false);
+  original.follow(true);
+  await settle();
+  assert.equal(server.reconnects(), 0);
+  assert.deepEqual(server.requests, []);
+  const after = new ConversationSession(id, server.transport);
+  after.hydrate();
+  assert.equal(after.getSnapshot().draft.text, "Edited after reopening");
+  assert.deepEqual(after.getSnapshot().queue, []);
 });
 
 test("a send waiting for its submission lock rechecks whether the session is answering", async () => {
@@ -1422,6 +2352,30 @@ for (const replace of [false, true]) test(`discarding an unfinished queue edit r
   assert.equal(reopened.getSnapshot().draft.text, replace ? "replacement" : "");
 });
 
+test("a desktop draft can transfer directly to a receipt alongside a damaged queue", async t => {
+  const { open, store } = desktopComposer(t);
+  const broken = JSON.stringify({ malformed: { id: "bad", text: "preserve" } });
+  store.setItem("ria.chat.queue", broken);
+  const session = open("malformed");
+  session.setDraft({ text: "send", attachments: [] });
+  const { draft, release } = session.takeDraftForSubmission();
+  assert.equal(JSON.parse(store.getItem("ria.chat.draft.malformed")!).text, "send");
+  assert.equal(await session.send(userMessage(draft.text), {}, { draft, sourceDraft: release }), "saved");
+  assert.equal(store.getItem("ria.chat.queue"), broken);
+  assert.equal(store.getItem("ria.chat.draft.malformed"), null);
+});
+
+test("retiring a new-chat reservation preserves the destination's unreadable queue", async t => {
+  const { open, store } = desktopComposer(t);
+  const broken = JSON.stringify({ malformed: { id: "bad", text: "preserve" } });
+  store.setItem("ria.chat.queue", broken);
+  const source = open(DRAFT_CHAT), target = open("malformed");
+  source.setDraft({ text: "send", attachments: [] });
+  const { draft, release } = source.takeDraftForSubmission();
+  assert.equal(await target.send(userMessage(draft.text), {}, { draft, sourceDraft: release }), "saved");
+  assert.equal(store.getItem("ria.chat.queue"), broken);
+});
+
 test("an unreadable conversation queue is not overwritten when another message is queued", async () => {
   const broken = { id: "bad", text: "preserve" };
   const store = atomicComposerStore(new Map([["ria.chat.queue", JSON.stringify({ malformed: broken })]]));
@@ -1440,4 +2394,88 @@ test("an unreadable conversation queue is not overwritten when another message i
     assert.equal(await session.send(userMessage(draft.text), {}, { draft, sourceDraft: release }), "saved");
     assert.deepEqual(JSON.parse(store.entries.get("ria.chat.queue")!).malformed, broken);
   } finally { store.restore(); }
+});
+
+test("a conversation named draft can submit without claiming the legacy new-chat queue", async t => {
+  const { open, store, server } = desktopComposer(t);
+  const legacy = { id: "recovery", text: "Unbound", attachments: [], held: "failed" as const };
+  store.setItem("ria.chat.queue", JSON.stringify({ draft: [legacy] }));
+  const source = open(DRAFT_CHAT);
+  const named = sessionFor("draft", () => open("draft")).session;
+  t.after(() => forgetSession("draft"));
+  assert.equal(sessionFor("draft", () => open("draft")).session, named);
+  assert.deepEqual(named.getSnapshot().queue, []);
+  assert.deepEqual(source.getSnapshot().queue, [legacy]);
+  source.setDraft({ text: "New input", attachments: [] });
+  named.setDraft({ text: "Named input", attachments: [] });
+  const { draft, release } = named.takeDraftForSubmission();
+  const reserved = open("draft").getSnapshot();
+  assert.equal(reserved.draft.text, "");
+  assert.deepEqual(reserved.queue.map(item => item.text), ["Named input"]);
+  const message = userMessage(draft.text);
+  assert.equal(await named.send(message, {}, { draft, sourceDraft: release, onStarted: () => {
+    assert.ok(store.getItem("ria.chat.submission.draft/" + message.id));
+    assert.deepEqual(open("draft").getSnapshot().queue.map(item => item.id), [message.id]);
+    assert.deepEqual(open(DRAFT_CHAT).getSnapshot().queue, [legacy]);
+  } }), "saved");
+  assert.equal(server.requests.length, 1);
+  assert.equal(store.getItem("ria.chat.submission.draft/" + message.id), null);
+  assert.deepEqual(open("draft").getSnapshot().queue, []);
+  assert.equal(open(DRAFT_CHAT).getSnapshot().draft.text, "New input");
+  source.setDraft({ text: "", attachments: [] });
+  source.flushEdits();
+  assert.equal(await source.editQueued(legacy.id), true);
+  assert.equal(open(DRAFT_CHAT).getSnapshot().draft.text, legacy.text);
+  assert.equal(open("draft").hasDraft, false);
+});
+
+test("desktop retry edits and imported draft conflicts stay with their own composer", t => {
+  const { open, store } = desktopComposer(t);
+  const source = open(DRAFT_CHAT), named = open("draft");
+  for (const session of [source, named]) {
+    session.setDraft({ text: "Current " + session.id, attachments: [] });
+    session.flushEdits();
+    assert.ok(session.recoverDraftToQueue("same", { text: "Before " + session.id, attachments: [] }));
+  }
+  const draft = (text: string) => JSON.stringify({ text, attachments: [], updatedAt: Date.now() });
+  assert.ok(store.importLegacy("legacy", [
+    { key: "ria.chat.draft.:new", value: draft("Earlier unbound") },
+    { key: "ria.chat.draft.draft", value: draft("Earlier named") },
+  ]));
+  for (const session of [source, named]) {
+    const item = session.getSnapshot().queue[0];
+    session.updateFailedEdit(item, { ...item, text: "After " + session.id }, () => assert.fail("unexpected edit conflict"));
+    session.flushEdits();
+    assert.deepEqual(open(session.id).getSnapshot().queue.map(entry => entry.text),
+      ["After " + session.id, session === source ? "Earlier unbound" : "Earlier named"]);
+  }
+  assert.ok(named.discardFailedEdit("same"));
+  assert.deepEqual(open(named.id).getSnapshot().queue.map(entry => entry.text), ["Earlier named"]);
+  assert.deepEqual(open(source.id).getSnapshot().queue.map(entry => entry.text), ["After " + source.id, "Earlier unbound"]);
+});
+
+test("a new-chat reservation transfers atomically into a real conversation named draft", async t => {
+  const { open, store, server } = desktopComposer(t);
+  const source = open(DRAFT_CHAT), named = open("draft");
+  named.setDraft({ text: "Keep queued", attachments: [] });
+  assert.ok(named.queueDraft());
+  source.setDraft({ text: "First question", attachments: [] });
+  const { draft, release } = source.takeDraftForSubmission();
+  const message = userMessage(draft.text);
+  const pending = "ria.chat.submission.draft/" + message.id;
+  const before = store.getItem("ria.chat.queue");
+  const failed = t.mock.method(store, "compareAndSet", () => false);
+  try {
+    await assert.rejects(named.send(message, {}, { draft, sourceDraft: release }));
+  } finally { failed.mock.restore(); }
+  assert.equal(store.getItem("ria.chat.queue"), before);
+  assert.equal(store.getItem(pending), null);
+  assert.equal(server.requests.length, 0);
+  assert.deepEqual(open(DRAFT_CHAT).getSnapshot().queue.map(item => item.text), [draft.text]);
+  const writes = t.mock.method(store, "compareAndSet");
+  assert.equal(await named.send(message, {}, { draft, sourceDraft: release }), "saved");
+  const changes = writes.mock.calls[0].arguments[0] as { key: string }[];
+  assert.deepEqual(changes.map(change => change.key).sort(), ["ria.chat.queue", pending]);
+  assert.deepEqual(open(DRAFT_CHAT).getSnapshot().queue, []);
+  assert.deepEqual(open("draft").getSnapshot().queue.map(item => item.text), ["Keep queued"]);
 });

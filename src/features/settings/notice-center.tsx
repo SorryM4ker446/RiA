@@ -2,6 +2,7 @@
 import { useLocale } from "@/lib/locale/client";
 
 import { t, formatDateTime } from "@/lib/locale";
+import { workspaceFetch } from "@/lib/workspace-client";
 
 import { useCallback, useEffect, useState } from "react";
 import Link from "next/link";
@@ -21,6 +22,7 @@ type Notice = {
   detail: string | null;
   href: string | null;
   createdAt: string;
+  updatedAt: string;
   readAt: string | null;
 };
 
@@ -55,9 +57,11 @@ export function NoticeCenter({ onCountChange }: { onCountChange?: (unread: numbe
 
   useEffect(() => { void load(); }, [load]);
 
-  async function send(method: "PATCH" | "DELETE" | "POST", path: string, removing?: string) {
-    await fetch(path, { method, headers: { "Content-Type": "application/json" } }).catch(() => 0);
-    if (removing) await animateRemoval(removing, load);
+  async function send(method: "PATCH" | "DELETE" | "POST", notice?: Notice) {
+    const path = notice ? `/api/notices/${encodeURIComponent(notice.id)}` : "/api/notices";
+    const headers = notice?.updatedAt ? { "If-Match": JSON.stringify(notice.updatedAt) } : undefined;
+    const response = await workspaceFetch(path, { method, headers }).catch(() => null);
+    if (method === "DELETE" && notice && response?.ok) await animateRemoval(notice.id, load);
     else await load();
   }
 
@@ -96,7 +100,7 @@ export function NoticeCenter({ onCountChange }: { onCountChange?: (unread: numbe
                       <SettingsLink
                         className="text-xs underline underline-offset-2"
                         section={settingsSectionForHref(notice.href)!.section ?? undefined}
-                        onClick={() => void send("PATCH", `/api/notices/${encodeURIComponent(notice.id)}`)}
+                        onClick={() => void send("PATCH", notice)}
                       >
                         {t("notices.open")}
                       </SettingsLink>
@@ -107,7 +111,7 @@ export function NoticeCenter({ onCountChange }: { onCountChange?: (unread: numbe
                         onClick={() => {
                           // Chat may already be the page behind the settings; it switches to the conversation named.
                           openConversationFromHref(notice.href);
-                          void send("PATCH", `/api/notices/${encodeURIComponent(notice.id)}`);
+                          void send("PATCH", notice);
                         }}
                       >
                         {t("notices.open")}
@@ -115,7 +119,7 @@ export function NoticeCenter({ onCountChange }: { onCountChange?: (unread: numbe
                     ) : null}
                     <Button
                       aria-label={t("notices.dismiss")}
-                      onClick={() => void send("DELETE", `/api/notices/${encodeURIComponent(notice.id)}`, notice.id)}
+                      onClick={() => void send("DELETE", notice)}
                       size="icon"
                       type="button"
                       variant="ghost"
@@ -127,7 +131,7 @@ export function NoticeCenter({ onCountChange }: { onCountChange?: (unread: numbe
               ))}
             </ul>
             {unread.length > 0 ? (
-              <Button onClick={() => void send("POST", "/api/notices")} size="sm" type="button" variant="ghost">
+              <Button onClick={() => void send("POST")} size="sm" type="button" variant="ghost">
                 <CheckCheck aria-hidden="true" className="mr-1.5 h-3.5 w-3.5" />
                 {t("notices.markAllRead")}
               </Button>

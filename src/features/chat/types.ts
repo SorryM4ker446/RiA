@@ -36,7 +36,6 @@ export type SearchSourceItem = {
 };
 
 export const CHAT_PREFS_STORAGE_PREFIX = "chat:prefs:";
-export const LAST_ACTIVE_CHAT_STORAGE_KEY = "chat:last-active-id";
 /** The model picker's choice, in a task's conversation, to follow the default chat model. */
 export const TASK_DEFAULT_MODEL = "__task_default_model";
 export const COLLAPSED_TASK_LIMIT = 3;

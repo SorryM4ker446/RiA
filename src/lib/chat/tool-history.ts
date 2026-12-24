@@ -51,7 +51,8 @@ const SUMMARY_RECORD_FLOOR = 6_000;
  * How much of a finished tool result stays when the model is shown an excerpt: more on a
  * larger window, which has room, while still freeing most of a long result.
  */
-export const shownExcerptCharacters = (inputTokens: number) => Math.min(24_000, Math.max(1_600, Math.floor(inputTokens / 16)));
+export const MIN_EXCERPT_CHARACTERS = 1_600;
+export const shownExcerptCharacters = (inputTokens: number) => Math.min(24_000, Math.max(MIN_EXCERPT_CHARACTERS, Math.floor(inputTokens / 16)));
 /** How much of a tool result a summary sees: more when its model has room, and always the data itself. */
 export const summaryRecordCharacters = (inputTokens: number) => Math.min(24_000, Math.max(SUMMARY_RECORD_FLOOR, Math.floor(inputTokens / 8)));
 
@@ -132,6 +133,22 @@ function fileChangesText(value: unknown): string {
   ].join("\n");
 }
 
+// The SDK returns a skipped call as output-available. Excerpts and fixed
+// records share only known reason codes, never arbitrary output messages.
+const skipReasons = new Set([
+  "dependency-unmet", "approval-rule-changed", "user-instruction-changed",
+  "budget", "runStopped", "run-budget-unreadable",
+]);
+
+export function unexecutedReceipt(output: unknown) {
+  const result = record(output);
+  if (!result) return;
+  if (result.notRun === true) return { notRun: true, reason: "approval-required" };
+  const { skipped } = result;
+  if (typeof skipped === "string") return { skipped: skipReasons.has(skipped) ? skipped : true };
+  if (skipped === true || result.status === "skipped") return { skipped: true };
+}
+
 /** Historical evidence only; active calls and persisted messages are untouched. */
 export function historicalToolText(part: UIMessage["parts"][number], limit = TOOL_HISTORY_CHARACTERS): string {
   const tool = part.type === "dynamic-tool" ? (typeof part.toolName === "string" ? part.toolName : part.type) : part.type.slice(5);
@@ -141,6 +158,7 @@ export function historicalToolText(part: UIMessage["parts"][number], limit = TOO
   const logPage = tool === "readTerminalLog";
   const metadata = {
     tool: historyTextExcerpt(tool, 160), state: "state" in part ? part.state : undefined,
+    ...(terminal || logPage ? unexecutedReceipt(output) : undefined),
     approved: "approval" in part ? part.approval?.approved : undefined,
     toolCallId: "toolCallId" in part && typeof part.toolCallId === "string" ? historyTextExcerpt(part.toolCallId, 128) : undefined,
     ...(terminal && result ? {
@@ -175,6 +193,38 @@ export function historicalToolText(part: UIMessage["parts"][number], limit = TOO
     text += prefix + historyTextExcerpt(describe(value, scale > 1), available);
   }
   add("error", "errorText" in part ? part.errorText : undefined, 400);
+  if (tool === "checkSubagents" && typeof result?.id === "string" && Array.isArray(result.matches)) {
+    // Disjoint matches are not a page. Keep whole passages with their original
+    // positions, and distinguish omitted evidence from a search with no hits.
+    const { id, status, notRunCount, error } = result;
+    const search = record("input" in part ? part.input : undefined)?.search;
+    const matches = result.matches.slice();
+    for (;;) {
+      // A passage can start before its first hit. Resume at the first
+      // omitted hit, never past it. Legacy records may lack this anchor.
+      const omitted = matches.length < result.matches.length;
+      const nextSearchOffset = omitted ? record(result.matches[matches.length])?.matchStart : result.nextSearchOffset;
+      const summary = JSON.stringify({ id, status, notRunCount, error: !!error, search,
+        more: !!result.more || omitted, nextSearchOffset, matches });
+      if (text.length + 1 + summary.length <= limit) return text + "\n" + summary;
+      if (!matches.length) return historyTextExcerpt(text, limit);
+      matches.pop();
+    }
+  }
+  if (tool === "checkSubagents" && result && typeof result.id === "string"
+    && typeof result.fragment === "string" && typeof result.offset === "number" && typeof result.totalCharacters === "number") {
+    // A page is a contiguous piece of JSON. Joining its head and tail or
+    // keeping the old cursor would silently skip evidence on the next read.
+    const { id, status, offset, totalCharacters, notRunCount, error } = result;
+    let length = Math.min(result.fragment.length, Math.floor(limit / 2));
+    while (length > 0) {
+      if (/[\uD800-\uDBFF]/.test(result.fragment.charAt(length - 1))) length--;
+      const page = JSON.stringify({ id, status, offset, totalCharacters, notRunCount, error: !!error,
+        nextOffset: offset + length < totalCharacters ? offset + length : undefined, fragment: result.fragment.slice(0, length) });
+      if (text.length + 1 + page.length <= limit) return text + "\n" + page;
+      length = Math.floor(length / 2);
+    }
+  }
   if (terminal && result) {
     const stdout = result.stdout ?? result.newStdout, stderr = result.stderr ?? result.newStderr;
     for (const line of terminalDiagnostics({ stdout, stderr })) add("candidate line", line, 140, 80);

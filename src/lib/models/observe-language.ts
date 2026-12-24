@@ -1,4 +1,6 @@
+import { identifierSchema } from "@/lib/server/identifier";
 import { randomUUID } from "node:crypto";
+import type { LanguageModelV3Content } from "@ai-sdk/provider";
 import { wrapLanguageModel, wrapEmbeddingModel, type LanguageModel, type EmbeddingModel } from "ai";
 import { t } from "@/lib/locale";
 import { dataRequestContext } from "@/lib/server/data-operations";
@@ -27,6 +29,8 @@ type StreamParams = Parameters<Model["doStream"]>[0];
 type Prompt = StreamParams["prompt"];
 
 export type ObserveOptions = {
+  /** Let the chat loop re-plan a truncated text reply before automatically continuing it. */
+  yieldTextLimit?: () => boolean;
   /** An agent can inherit a scheduled turn’s spending limits while keeping its own usage source. */
   scheduled?: boolean;
   /** Recheck request-specific access immediately before sending each attempt. */
@@ -62,26 +66,49 @@ function reserveToolIds(prompt: Prompt, used: Set<string>) {
 }
 
 function distinguishToolCalls(used: Set<string>) {
-  const responseIds = new Map<string, string>();
-  const callId = (id: string) => {
-    const existing = responseIds.get(id);
-    if (existing) return existing;
-    let stable = id;
+  type Call = { stable: string; toolName?: string; ended?: boolean; called: boolean; resolved: boolean };
+  const responseIds = new Map<string, Call[]>();
+  const start = (id: string, toolName?: string): Call => {
+    let stable = identifierSchema.safeParse(id).success ? id : `call_${randomUUID()}`;
     while (used.has(stable)) stable = `call_${randomUUID()}`;
     used.add(stable);
-    responseIds.set(id, stable);
-    return stable;
+    const calls = responseIds.get(id) ?? [];
+    const call = { stable, toolName, called: false, resolved: false };
+    calls.push(call);
+    responseIds.set(id, calls);
+    return call;
   };
-  return (part: Part): Part => {
+  return <T extends Part | LanguageModelV3Content>(part: T): T => {
     switch (part.type) {
       case "tool-input-start":
+        return { ...part, id: start(part.id, part.toolName).stable };
       case "tool-input-delta":
-      case "tool-input-end":
-        return { ...part, id: callId(part.id) };
-      case "tool-call":
+        return { ...part, id: (responseIds.get(part.id)?.at(-1) ?? start(part.id)).stable };
+      case "tool-input-end": {
+        const call = responseIds.get(part.id)?.find(item => !item.ended) ?? start(part.id);
+        call.ended = true;
+        return { ...part, id: call.stable };
+      }
+      case "tool-call": {
+        // An adapter may emit every input before its batch of calls. If it
+        // reuses an id, match by name and then in emission order.
+        const calls = responseIds.get(part.toolCallId);
+        const call = calls?.find(item => !item.called && item.toolName === part.toolName)
+          // A streamed preview may have only the first fragment of the name.
+          ?? calls?.find(item => !item.called)
+          ?? start(part.toolCallId, part.toolName);
+        call.called = true;
+        call.toolName = part.toolName;
+        return { ...part, toolCallId: call.stable };
+      }
       case "tool-result":
-      case "tool-approval-request":
-        return { ...part, toolCallId: callId(part.toolCallId) };
+      case "tool-approval-request": {
+        const calls = responseIds.get(part.toolCallId);
+        const call = calls?.find(item => item.called && !item.resolved && (part.type === "tool-approval-request" || item.toolName === part.toolName))
+          ?? calls?.at(-1) ?? start(part.toolCallId);
+        if (part.type !== "tool-result" || !part.preliminary) call.resolved = true;
+        return { ...part, toolCallId: call.stable };
+      }
       default:
         return part;
     }
@@ -210,7 +237,9 @@ export function observeLanguageModel(model: Model, ref: ModelRef, alternate: (re
           });
           if (admission) await recordModelAttempt({ attemptId: admission.id, requestId: context?.requestId, mode: "chat", modelId: selected.modelId, modelProvider: selected.providerId, started, usage: result.usage, metadata: result.providerMetadata, fallback: isFallback, rate: admission.rate });
           noteAnswered(selected);
-          return { ...result, content: result.content.map(part => part.type === "tool-call" ? sanitizeTerminalToolCall(part) : part) };
+          reserveToolIds(selectedParams.prompt, usedToolIds);
+          const distinguish = distinguishToolCalls(usedToolIds);
+          return { ...result, content: result.content.map(part => distinguish(part.type === "tool-call" ? sanitizeTerminalToolCall(part) : part)) };
         } catch (error) {
           if (admission) await recordModelAttempt({ attemptId: admission.id, requestId: context?.requestId, mode: "chat", modelId: selected.modelId, modelProvider: selected.providerId, started, error, fallback: isFallback });
           // The fallback, when there is one left to try, takes over quickly; the last model is waited for.
@@ -333,7 +362,7 @@ export function observeLanguageModel(model: Model, ref: ModelRef, alternate: (re
           noteAnswered(selected);
           // A continuation is a call of its own through this same wrapper:
           // admitted, recorded, retried and context-checked like any other.
-          return { ...result, stream: continueTruncated(observed, base, next => stream({ params: next, continuing: selected })) };
+          return { ...result, stream: continueTruncated(observed, base, next => stream({ params: next, continuing: selected }), options.yieldTextLimit) };
         } catch (error) {
           try { await reader?.cancel(); } catch { /* Preserve the original provider failure. */ }
           reader?.releaseLock();

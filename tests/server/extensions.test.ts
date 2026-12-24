@@ -91,8 +91,13 @@ test("HTTP and MCP tools require bound approval and reject malformed parameters 
     const { row, service } = await fixture(t, type);
     const enabled = await enable(row), id = enabled.tools[0].id;
     const tool = (await createChatToolSet())[id];
-    await assert.rejects(() => tool.execute!({ arguments: { text: "unapproved" } }, toolOptions), /确认/);
-    await assert.rejects(() => tool.execute!({ arguments: { wrong: true } }, toolOptions), /Invalid/);
+    // The SDK shares one messages array within a step. After a refusal, a
+    // dependent extension call is skipped. A fresh step validates its own input.
+    const attempt = { toolCallId: "unapproved", messages: [] };
+    await assert.rejects(() => tool.execute!({ arguments: { text: "unapproved" } }, attempt), /确认/);
+    const skipped = await tool.execute!({ arguments: { text: "dependent" } }, { ...attempt, toolCallId: "dependent" });
+    assert.equal((skipped as { skipped: string }).skipped, "dependency-unmet");
+    await assert.rejects(() => tool.execute!({ arguments: { wrong: true } }, { toolCallId: "malformed", messages: [] }), /Invalid/);
     assert.equal(service.state.calls.length, 0);
     const input = { arguments: { text: "approved" } };
     assert.equal(await approve(tool, input), true);

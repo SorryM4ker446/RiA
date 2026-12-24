@@ -178,6 +178,39 @@ test("same tool names with different call identities never overwrite a saved sum
   assert.equal(calls.find(call => call.part)?.step, undefined);
 });
 
+test("a child reusing the launch call ID keeps its own tool, including across approval continuations", async () => {
+  const { chat } = await legacyRequest();
+  const [run] = await listRuns(chat.id);
+  const stage = (id: string) => ({
+    ...run, id, messageId: "shared-answer",
+    steps: [
+      { ...run.steps[0], id: `parent-${id}`, toolName: "runSubagent", toolCallId: "call0", output: { id: `sa_${id}` } },
+      { ...run.steps[0], id: `child-${id}`, toolName: "readProjectFile", toolCallId: "call0", parentToolCallId: "call0" },
+    ],
+  });
+  const message = mapStoredMessagesToUI([{ id: "shared-answer", clientMessageId: null, role: "assistant", content: encodePersistedAssistantToolMessage({
+    type: "assistant-tool-message", text: "", runId: "second", runIds: ["first", "second"],
+    tools: [{ toolName: "runSubagent", toolCallId: "call0", state: "output-available", output: { id: "sa_second", status: "done" } }],
+  }) }]).uiMessages[0];
+  const single = executionCalls(stage("second"), message);
+  assert.equal(single.length, 1);
+  assert.equal(single[0].part?.type, "tool-runSubagent");
+  assert.equal(single[0].children?.[0].step?.toolName, "readProjectFile");
+  assert.equal(single[0].children?.[0].part, undefined);
+  const [entry] = executionEntries([stage("second"), stage("first")], [message]);
+  const calls = executionCalls(entry.run, entry.message);
+  assert.equal(calls.length, 2);
+  assert.equal(new Set(calls.map(call => call.key)).size, 2);
+  for (const id of ["first", "second"]) {
+    const call = calls.find(item => item.step?.id === `parent-${id}`);
+    assert.ok(call);
+    assert.equal(call.step?.runId, id);
+    assert.equal(call.part?.type, id === "second" ? "tool-runSubagent" : undefined);
+    assert.deepEqual(call.children?.map(child => child.step?.id), [`child-${id}`]);
+    assert.equal(call.children?.[0].part, undefined);
+  }
+});
+
 async function preparedStream() {
   const input = await readChatRequest(request("/api/chat", "POST", { model: CHAT_MODEL_REF, messages: [{ id: "save-user", role: "user", parts: [{ type: "text", text: "Hello" }] }] }));
   const conversation = await prepareChatPersistence(input);
@@ -199,7 +232,7 @@ test("runs remain active while saving full details and close after those details
     return original.apply(db, args);
   }) as typeof db.$transaction;
   try {
-    const response = await fixture.start();
+    const { response, result } = await fixture.start();
     const consuming = response.text();
     try {
       await saving;
@@ -208,6 +241,7 @@ test("runs remain active while saving full details and close after those details
       assert.equal(await db.message.count({ where: { chatId: fixture.chatId, role: "assistant" } }), 0);
     } finally { release(); }
     await consuming;
+    assert.equal((await result).outcome, "succeeded");
     const [run] = await listRuns(fixture.chatId);
     assert.equal(run.status, "succeeded");
     assert.ok(run.messageId);
@@ -219,8 +253,9 @@ test("failed message persistence closes the run instead of leaving it running", 
   const original = db.$transaction;
   db.$transaction = (async () => { throw new Error("synthetic-save-failure"); }) as typeof db.$transaction;
   try {
-    const response = await fixture.start();
-    await response.text();
+    const { response, result } = await fixture.start();
+    assert.doesNotMatch(await response.text(), /"type":"finish"/);
+    assert.equal((await result).outcome, "failed");
     const run = await db.agentRun.findUniqueOrThrow({ where: { id: fixture.runId } });
     assert.equal(run.status, "failed");
     assert.equal(run.stopReason, "persistence-error");

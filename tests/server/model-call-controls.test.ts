@@ -1,6 +1,7 @@
 import assert from "node:assert/strict";
 import { after, beforeEach, test, type TestContext } from "node:test";
 import { MockLanguageModelV3 } from "ai/test";
+import type { LanguageModelV3StreamPart } from "@ai-sdk/provider";
 import { generateText } from "ai";
 import { phonePhoto } from "../helpers/photo-fixture";
 import { createTestDatabase } from "../helpers/database";
@@ -144,6 +145,28 @@ test("unknown pricing and per-call or daily estimates reject before admission; f
   await settle(first.id, new Error("failed"));
   await assert.rejects(beginModelAttempt({ ...request, source: "scheduled" }), /本地日期/);
   assert.equal((await db.modelRequest.findUniqueOrThrow({ where: { id: first.id } })).costUsd, null);
+});
+
+test("two scheduled agent calls cannot both reserve the last daily allowance", async t => {
+  t.mock.timers.enable({ apis: ["Date"], now: Date.UTC(2026, 5, 10, 12) });
+  const { slotUsage } = await import("@/lib/models/call-slots");
+  const prefs = await getModelPreferences();
+  const rate = { inputPerMillion: 1, outputPerMillion: 10, perRequest: null };
+  await saveModelPreferences({ ...prefs, rates: { [CHAT_MODEL_REF.providerId + ":" + CHAT_MODEL_REF.modelId]: rate } });
+  await limits({ maxConcurrent: 2, backgroundDailyEstimatedUsd: 0.006 });
+  const admit = () => beginModelAttempt({ ...request, source: "agent", background: true });
+  const results = await Promise.allSettled([admit(), admit()]);
+  try {
+    assert.deepEqual(results.map(result => result.status).sort(), ["fulfilled", "rejected"]);
+    const denied = results.find(result => result.status === "rejected");
+    assert.equal(denied?.reason.code, "BACKGROUND_LIMIT");
+    assert.deepEqual(slotUsage(), { inUse: 1, waiting: 0 });
+    assert.equal(await db.modelRequest.count({ where: { source: "agent", status: "pending" } }), 1);
+  } finally {
+    for (const result of results) if (result.status === "fulfilled") await settle(result.value.id, new DOMException("cancelled", "AbortError"));
+  }
+  await assert.rejects(admit(), { code: "BACKGROUND_LIMIT" });
+  assert.deepEqual(slotUsage(), { inUse: 0, waiting: 0 });
 });
 
 test("restart interrupts pending records without replay or a late settlement overwriting them", async () => {
@@ -326,6 +349,72 @@ const usage = (input: number, output: number) => ({ inputTokens: { total: input,
 function streamOf(parts: unknown[]) { return { stream: new ReadableStream({ start(controller) { for (const part of parts) controller.enqueue(part); controller.close(); } }) }; }
 const userPrompt = [{ role: "user" as const, content: [{ type: "text" as const, text: "Write the whole solution" }] }];
 type SeenPart = { type: string; id?: string; delta?: string; finishReason?: { unified: string }; usage?: ReturnType<typeof usage> };
+
+test("streamed and generated calls keep distinct identities when the provider reuses or omits a valid id", async () => {
+  const ids = ["known", "same", "same", "provider:0"];
+  const content = ids.flatMap(toolCallId => [
+    { type: "tool-call" as const, toolCallId, toolName: "lookup", input: "{}", providerExecuted: true },
+    { type: "tool-result" as const, toolCallId, toolName: "lookup", result: "done" },
+  ]);
+  const finish = { finishReason: { unified: "tool-calls" as const, raw: undefined }, usage: usage(12, 20) };
+  const provider = new MockLanguageModelV3({
+    doGenerate: async () => ({ content, ...finish, warnings: [] }),
+    doStream: async () => streamOf([...content.flatMap<LanguageModelV3StreamPart>(part => part.type === "tool-call" ? [
+      { type: "tool-input-start", toolName: part.toolName, id: part.toolCallId },
+      { type: "tool-input-end", id: part.toolCallId }, part,
+    ] : [part]), { type: "finish", ...finish }]),
+  });
+  const prompt = [...userPrompt, { role: "assistant" as const,
+    content: [{ type: "tool-call" as const, toolName: "lookup", toolCallId: "known", input: {} }] }];
+  const model = observeLanguageModel(provider, CHAT_MODEL_REF, () => provider);
+  const generated = (await model.doGenerate({ prompt })).content;
+  const streamed: LanguageModelV3StreamPart[] = [];
+  for await (const part of (await model.doStream({ prompt })).stream) streamed.push(part);
+  const seen = new Set(["known"]);
+  for (const parts of [generated, streamed]) {
+    const calls = parts.flatMap(part => part.type === "tool-call" ? [part.toolCallId] : []);
+    assert.equal(calls.length, ids.length);
+    assert.deepEqual(parts.flatMap(part => part.type === "tool-result" ? [part.toolCallId] : []), calls);
+    if (parts === streamed) assert.deepEqual(streamed.flatMap(part => part.type === "tool-input-start" ? [part.id] : []), calls);
+    for (const id of calls) {
+      assert.match(id, /^[a-zA-Z0-9_-]{1,200}$/);
+      assert.ok(!seen.has(id), id);
+      seen.add(id);
+    }
+  }
+});
+
+test("batched inputs and asynchronous provider results retain their own call identities", async () => {
+  const calls = ["lookup", "read", "lookup"].map(toolName => ({
+    type: "tool-call" as const, toolCallId: "reused", toolName, input: "{}", providerExecuted: true,
+  }));
+  const results = [1, 0, 0, 2].map((index, i) => ({
+    type: "tool-result" as const, toolCallId: "reused", toolName: calls[index].toolName,
+    result: "done", preliminary: i === 1,
+  }));
+  const finish = { finishReason: { unified: "tool-calls" as const, raw: undefined }, usage: usage(12, 20) };
+  const provider = new MockLanguageModelV3({
+    doGenerate: async () => ({ content: [...calls, ...results], ...finish, warnings: [] }),
+    doStream: async () => streamOf([
+      ...calls.map(call => ({ type: "tool-input-start", toolName: call.toolName.slice(0, 2), id: call.toolCallId })),
+      ...calls.map(call => ({ type: "tool-input-end", id: call.toolCallId })),
+      ...calls, ...results, { type: "finish", ...finish },
+    ]),
+  });
+  const model = observeLanguageModel(provider, CHAT_MODEL_REF, () => provider);
+  const generated = (await model.doGenerate({ prompt: userPrompt })).content;
+  const streamed: LanguageModelV3StreamPart[] = [];
+  for await (const part of (await model.doStream({ prompt: userPrompt })).stream) streamed.push(part);
+  for (const parts of [generated, streamed]) {
+    const ids = parts.flatMap(part => part.type === "tool-call" ? [part.toolCallId] : []);
+    assert.equal(new Set(ids).size, calls.length);
+    assert.deepEqual(parts.flatMap(part => part.type === "tool-result" ? [part.toolCallId] : []), [ids[1], ids[0], ids[0], ids[2]]);
+    if (parts === streamed) {
+      assert.deepEqual(streamed.flatMap(part => part.type === "tool-input-start" ? [part.id] : []), ids);
+      assert.deepEqual(streamed.flatMap(part => part.type === "tool-input-end" ? [part.id] : []), ids);
+    }
+  }
+});
 
 test("a text answer cut off by the output limit is continued into the same text part", async () => {
   const { CONTINUE_INSTRUCTION } = await import("@/lib/models/continuation");

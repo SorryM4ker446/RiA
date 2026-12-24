@@ -37,6 +37,11 @@ function directlyNamedDirectory(message: string, directory: string) {
 }
 
 /** Resolve names from the current user's request. This walks directory entries, never file contents. */
+export function discoveryRoots(input: z.infer<typeof externalDiscoveryInput>, named: readonly typeof places[number][] = places) {
+  return input.directory ? [input.directory] : (input.location ? [input.location] : named.length ? named : places).map(place =>
+    process.env[`RIA_USER_${place.toUpperCase()}`] || path.join(homedir(), place[0].toUpperCase() + place.slice(1)));
+}
+
 export async function findExternalProjectFiles(input: z.infer<typeof externalDiscoveryInput>, chatId: string | null | undefined,
   userText: string, signal?: AbortSignal) {
   if (!chatId) throw new ApiError({ code: "FORBIDDEN", message: t("server.workspace.notChosen") });
@@ -49,8 +54,7 @@ export async function findExternalProjectFiles(input: z.infer<typeof externalDis
   if ((input.location && !named.includes(input.location)) || (input.directory && (input.location || !directlyNamedDirectory(userText, input.directory)))) {
     throw new ApiError({ code: "VALIDATION_ERROR", message: t("server.externalFile.discoveryScope") });
   }
-  const requestedRoots = input.directory ? [input.directory] : (input.location ? [input.location] : named.length ? named : places).map(place =>
-    process.env[`RIA_USER_${place.toUpperCase()}`] || path.join(homedir(), place[0].toUpperCase() + place.slice(1)));
+  const requestedRoots = discoveryRoots(input, named);
   const queue: { root: string; folder: string; depth: number }[] = [];
   const seen = new Set<string>();
   for (const supplied of requestedRoots) {

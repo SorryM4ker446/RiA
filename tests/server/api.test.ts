@@ -1,5 +1,5 @@
 import assert from "node:assert/strict";
-import { randomUUID } from "node:crypto";
+import { createHash, randomUUID } from "node:crypto";
 import { after, beforeEach, test } from "node:test";
 import type { TestContext } from "node:test";
 import type { LanguageModelV3TextPart } from "@ai-sdk/provider";
@@ -17,7 +17,7 @@ const { db } = await import("@/db");
 const { saveKnowledgeEntry } = await import("@/lib/knowledge/entries");
 const { getRegenerationSnapshot, saveRegeneratedResponse, saveChatMessage } = await import("@/lib/chat/store");
 const { ApiError } = await import("@/lib/server/api-error");
-const { encodePersistedAssistantToolMessage, decodePersistedAssistantToolMessage } = await import("@/lib/ai/ui-message");
+const { encodePersistedAssistantToolMessage, decodePersistedAssistantToolMessage, encodePersistedUserMessage } = await import("@/lib/ai/ui-message");
 const { executeRegisteredTool, getToolDescriptor } = await import("@/tools/catalog");
 const chat = await import("@/app/api/chat/route");
 const tools = await import("@/app/api/tools/run/route");
@@ -215,6 +215,92 @@ test("regeneration rejects concurrent edits without deleting any messages", asyn
   await assert.rejects(saveRegeneratedResponse({ snapshot, userMessageId: "u1", clientMessageId: "replacement", content: "Replacement" }), (error: any) => error.code === "CONFLICT");
   assert.equal(await db.message.count({ where: { chatId: owned.id } }), 3);
 });
+
+async function editLastQuestion(chatId: string, content = "Edited question", expectedTailId = "a1") {
+  return messageRoute.PATCH(request("/api/messages", "PATCH", { content, expectedTailId }, cookie), context(chatId, "u1"));
+}
+
+test("edit preconditions require an update and regeneration of that stored question", async () => {
+  const { id: chatId } = await seedConversation();
+  const empty = await messageRoute.PATCH(request("/api/messages", "PATCH", { expectedTailId: "a1" }, cookie), context(chatId, "u1"));
+  assert.equal(empty.status, 400);
+  const noTail = await messageRoute.PATCH(request("/api/messages", "PATCH", { content: "Rejected", expectedTextHash: "a".repeat(64) }, cookie), context(chatId, "u1"));
+  assert.equal(noTail.status, 400);
+  for (const invalid of [{ storedHistory: false }, { messageId: "a1" }, { trigger: "submit-message" }]) {
+    const response = await chat.POST(request("/api/chat", "POST", {
+      chatId, storedHistory: true, trigger: "regenerate-message", messageId: "u1", expectedEdit: { historyRevision: 0, tailId: "a1" },
+      messages: [uiMessage("u1", "user", "Original question")], ...invalid,
+    }, cookie));
+    assert.equal(response.status, 400);
+  }
+});
+
+test("editing an outdated last question preserves the later turn and history revision", async () => {
+  const { id, historyRevision } = await seedConversation();
+  await saveChatMessage({ chatId: id, role: "user", content: "Later question", clientMessageId: "u2" });
+  for (const tail of ["a1", "u2"]) assert.equal((await editLastQuestion(id, "Stale", tail)).status, 409);
+  assert.equal((await db.chat.findUniqueOrThrow({ where: { id } })).historyRevision, historyRevision);
+  assert.equal((await db.message.findFirstOrThrow({ where: { chatId: id, clientMessageId: "u1" } })).content, "Original question");
+});
+
+test("two editors of the same last question cannot overwrite one another while the tail ID stays the same", async () => {
+  const { id } = await seedConversation();
+  const digest = (text: string) => createHash("sha256").update(text).digest("hex");
+  const patch = (content: string, original: string) => messageRoute.PATCH(request("/api/messages", "PATCH", {
+    content, expectedTailId: "a1", expectedTextHash: digest(original),
+  }, cookie), context(id, "u1"));
+  const encoded = encodePersistedUserMessage({ type: "user-message", text: "  已编辑 🐦  ", files: [] });
+  const saved = await patch(encoded, "Original question");
+  assert.equal(saved.status, 200);
+  const { historyRevision } = await saved.json();
+  const stale = await patch("Old editor", "Original question");
+  assert.equal(stale.status, 409);
+  assert.equal((await db.chat.findUniqueOrThrow({ where: { id } })).historyRevision, historyRevision);
+  assert.equal((await db.message.findFirstOrThrow({ where: { chatId: id, clientMessageId: "u1" } })).content, encoded);
+  assert.equal((await patch("Updated after refresh", "已编辑 🐦")).status, 200);
+  // A text-only edit cannot drop an attachment added to the same question.
+  const attached = encodePersistedUserMessage({ type: "user-message", text: "Updated after refresh", files: [
+    { mediaType: "image/png", url: "data:image/png;base64,AAAA" },
+  ] });
+  const where = { chatId_clientMessageId: { chatId: id, clientMessageId: "u1" } };
+  await db.message.update({ where, data: { content: attached } });
+  assert.equal((await patch("Drop the file", "Updated after refresh")).status, 409);
+  assert.equal((await db.message.findUniqueOrThrow({ where })).content, attached);
+});
+
+for (const change of ["question", "reply", "edit", "none"]) {
+  test(`regenerating immediately after an edit checks the saved version and tail (intervening change: ${change})`, async (t) => {
+    process.env.OPENROUTER_API_KEY = "test-provider-placeholder";
+    const { id: chatId } = await seedConversation();
+    const saved = await editLastQuestion(chatId);
+    assert.equal(saved.status, 200);
+    const { historyRevision } = await saved.json();
+    assert.equal(historyRevision, 1);
+    if (change === "question") await saveChatMessage({ chatId, role: "user", content: "Later question", clientMessageId: "u2" });
+    if (change === "reply") await saveChatMessage({ chatId, role: "assistant", content: "Later reply", clientMessageId: "a2" });
+    if (change === "edit") assert.equal((await editLastQuestion(chatId, "Newer edit")).status, 200);
+    const rows = () => db.message.findMany({ where: { chatId }, orderBy: [{ createdAt: "asc" }, { id: "asc" }] });
+    const before = await rows();
+    const model = t.mock.method(languageModel, "doStream");
+    const requestBody = { chatId, storedHistory: true, trigger: "regenerate-message", messages: [uiMessage("u1", "user", "Edited question")] };
+    const response = await chat.POST(request("/api/chat", "POST", {
+      ...requestBody, messageId: "u1", expectedEdit: { historyRevision, tailId: "a1" },
+    }, cookie));
+    await response.text();
+    if (change !== "none") {
+      assert.equal(response.status, 409);
+      assert.equal(model.mock.callCount(), 0);
+      assert.deepEqual(await rows(), before);
+      if (change !== "question") return;
+      // A deliberate branch replacement still accepts an earlier assistant.
+      const explicit = await chat.POST(request("/api/chat", "POST", { ...requestBody, messageId: "a1" }, cookie));
+      assert.equal(explicit.status, 200);
+      await explicit.text();
+    } else assert.equal(response.status, 200);
+    assert.equal(model.mock.callCount(), 1);
+    assert.deepEqual((await rows()).map(row => decodePersistedAssistantToolMessage(row.content)?.text ?? row.content), ["Edited question", "Generated answer"]);
+  });
+}
 
 for (const approved of [true, false]) {
   test(`tool approval ${approved ? "acceptance" : "denial"} survives persistence and cannot be replayed`, async () => {

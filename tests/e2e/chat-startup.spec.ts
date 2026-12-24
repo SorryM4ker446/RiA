@@ -145,6 +145,7 @@ for (const occupied of [false, true]) {
     const chat = { id: "home-question", title: "Home question", lastMessageAt: "2026-09-28T00:00:00Z", messageCount: 0 };
     let created = 0;
     const sent: Array<{ chatId: string; messages: { parts: { text: string }[] }[] }> = [];
+    await page.route("**/api/models?view=chat-default", route => route.fulfill({ json: { data: { hasModel: true } } }));
     await page.route("**/api/models", route => route.fulfill({ json: modelSettings }));
     await page.route("**/api/conversations", route => {
       if (route.request().method() === "POST") {
@@ -565,4 +566,47 @@ test("Escape stops a running turn", async ({ page }) => {
   release();
   await expect(page.getByRole("button", { name: "发送", exact: true })).toBeVisible();
   await expect(page.getByRole("button", { name: "输入的问题" })).toHaveCount(0);
+});
+
+test("a conversation with id draft reads its history and sends only its own input", async ({ page }) => {
+  const chat = { id: "draft", title: "Named conversation", lastMessageAt: "2026-09-28T00:00:00Z", messageCount: 1 };
+  const held = { id: "legacy", text: "Unbound failed message", attachments: [], held: "failed" };
+  const sent: Array<{ id: string; chatId: string; messages: { parts: { text: string }[] }[] }> = [];
+  await page.addInitScript(item => {
+    localStorage.setItem("chat:last-active-id", "draft");
+    localStorage.setItem("ria.chat.draft.draft", JSON.stringify({ text: "Named input", attachments: [], updatedAt: Date.now() }));
+    localStorage.setItem("ria.chat.queue", JSON.stringify({ draft: [item] }));
+  }, held);
+  await page.route("**/api/models", route => route.fulfill({ json: modelSettings }));
+  await page.route("**/api/conversations", route => route.request().method() === "GET"
+    ? route.fulfill({ json: { data: [chat] } }) : route.abort());
+  await page.route("**/api/conversations/draft/messages", route => route.fulfill({ json: { data: [
+    { id: "history", role: "user", content: "Earlier question", status: "success", createdAt: chat.lastMessageAt },
+  ] } }));
+  await page.route("**/api/tasks**", route => route.fulfill({ json: { data: [] } }));
+  await page.route("**/api/tools?*", route => route.fulfill({ json: { data: [] } }));
+  await page.route("**/api/chat", route => {
+    const body = route.request().postDataJSON();
+    sent.push(body);
+    return route.fulfill({ contentType: "text/event-stream", headers: { "x-vercel-ai-ui-message-stream": "v1" }, body: [
+      { type: "data-submission-saved", data: body.messages.at(-1).id, transient: true },
+      { type: "start", messageId: "reply" },
+      { type: "text-start", id: "text" },
+      { type: "text-delta", id: "text", delta: "Named reply" },
+      { type: "text-end", id: "text" },
+      { type: "finish", finishReason: "stop" },
+    ].map(chunk => `data: ${JSON.stringify(chunk)}\n\n`).join("") + "data: [DONE]\n\n" });
+  });
+  await page.goto("/chat");
+  await expect(page.getByTestId("message-list").getByText("Earlier question", { exact: true })).toBeVisible();
+  await expect(page.locator("textarea[data-chat-draft]")).toHaveValue("Named input");
+  await expect(page.getByRole("button", { name: "恢复草稿到当前会话" })).toBeDisabled();
+  expect(sent).toHaveLength(0);
+  await page.getByRole("button", { name: "发送", exact: true }).click();
+  await expect(page.getByText("Named reply", { exact: true })).toBeVisible();
+  await expect(page.getByRole("button", { name: "恢复草稿到当前会话" })).toBeEnabled();
+  expect(sent).toHaveLength(1);
+  expect(sent[0]).toMatchObject({ id: chat.id, chatId: chat.id });
+  expect(sent[0].messages.map(message => message.parts[0].text)).toEqual(["Earlier question", "Named input"]);
+  expect(await page.evaluate(() => JSON.parse(localStorage.getItem("ria.chat.queue")!).draft)).toEqual([held]);
 });

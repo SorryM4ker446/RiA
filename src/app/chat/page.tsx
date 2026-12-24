@@ -1,7 +1,7 @@
 "use client";
 import { useLocale } from "@/lib/locale/client";
 
-import { useRef, useState } from "react";
+import { useRef, useState, useSyncExternalStore } from "react";
 import { useToastClearance } from "@/components/ui/toast";
 import { Alert, AlertDescription, AlertTitle } from "@/components/ui/alert";
 import { Button } from "@/components/ui/button";
@@ -16,7 +16,8 @@ import { RunRecords } from "@/features/chat/run-records";
 import { ApprovalDock } from "@/features/chat/approval-dock";
 import { DirectoryPermissions } from "@/features/chat/directory-permissions";
 import { ComposerNotice } from "@/features/chat/composer-notice";
-import { useChatState } from "@/features/chat/use-chat-state";
+import { useChatState, type ChatState } from "@/features/chat/use-chat-state";
+import { DRAFT_CHAT } from "@/features/chat/conversation-session";
 import { useChatCommands } from "@/features/commands/chat-commands";
 import { TriangleAlert } from "lucide-react";
 import { ToolLessModelNotice } from "@/features/chat/tool-less-model-notice";
@@ -24,6 +25,14 @@ import { localizeMessage, t } from "@/lib/locale";
 import { PlanStrip } from "@/features/chat/task-plan";
 import { useOpenSettings } from "@/features/settings/settings-context";
 import { looksLikeQuestion } from "@/features/chat/image-mode-question";
+
+function InputGuidance({ chat }: { chat: ChatState }) {
+  const { session, modelMode } = chat;
+  const imageQuestion = useSyncExternalStore(session.subscribe,
+    () => modelMode === "image" && looksLikeQuestion(session.getSnapshot().draft.text), () => false);
+  return <ComposerNotice modelHint={chat.modelHint} notice={chat.inputNotice} imageQuestion={imageQuestion} dimmed={chat.isModelMenuOpen}
+    onChooseModel={() => chat.setIsModelMenuOpen(true)} onDismiss={chat.dismissInputNotice} onSwitchToChat={() => chat.onModeSelect("chat")} />;
+}
 
 export default function ChatPage() {
   useLocale();
@@ -70,11 +79,10 @@ export default function ChatPage() {
             {/* Bottom dock: independently scrollable transient cards above a stationary context/records strip and pinned composer. */}
             <div ref={dock} className="chat-dock flex shrink-0 flex-col px-4 pb-5 pt-2 sm:px-7">
               <div className="chat-dock-tray">
-                {chat.isHistoryReady ? <PlanStrip messages={chat.messages} isPending={chat.isPending} /> : null}
+                {chat.isHistoryReady ? <PlanStrip messages={chat.messages} reply={chat.reply} /> : null}
                 {chat.isHistoryReady ? <ApprovalDock key={chat.activeChatId} {...chat} onDetails={showExecutionDetails} /> : null}
 
-                <ComposerNotice modelHint={chat.modelHint} notice={chat.inputNotice} imageQuestion={chat.modelMode === "image" && looksLikeQuestion(chat.input)} dimmed={chat.isModelMenuOpen}
-                  onChooseModel={() => chat.setIsModelMenuOpen(true)} onDismiss={chat.dismissInputNotice} onSwitchToChat={() => chat.onModeSelect("chat")} />
+                <InputGuidance chat={chat} />
 
                 {chat.draftRecovery ? (
                   <Alert variant={chat.draftRecovery.failed ? "destructive" : "default"} className="mx-auto w-full max-w-[42rem]">
@@ -109,9 +117,11 @@ export default function ChatPage() {
                           {t(errorFix === "apiKeys" ? "chatPage.openApiKeys" : "chatPage.openModels")}
                         </Button>
                       ) : null}
-                      <Button size="sm" type="button" variant="outline" onClick={() => { setPageError(null); clearError(); clearPreferencesError(); }}>
+                      {chat.retryConversation ? (
+                        <Button size="sm" type="button" onClick={chat.retryConversation}>{t("chatState.reloadConversation")}</Button>
+                      ) : <Button size="sm" type="button" variant="outline" onClick={() => { setPageError(null); clearError(); clearPreferencesError(); }}>
                         {t("chatPage.dismissError")}
-                      </Button>
+                      </Button>}
                     </div>
                   </Alert>
                 ) : null}
@@ -129,7 +139,7 @@ export default function ChatPage() {
                   /> : null}
                   {/* Records belong to a conversation known to exist, not one still being restored. */}
                   <RunRecords
-                    key={chat.confirmedChatId ?? "draft"}
+                    key={chat.confirmedChatId ?? DRAFT_CHAT}
                     messages={chat.isHistoryReady ? chat.messages : []}
                     open={!!chat.activeChatId && executionPanel?.chatId === chat.activeChatId}
                     focusedMessageId={executionPanel?.chatId === chat.activeChatId ? executionPanel.messageId : undefined}

@@ -1,7 +1,7 @@
 {
   "name": "ria",
   "productName": "RiA",
-  "version": "0.1.27",
+  "version": "0.1.28",
   "packageManager": "npm@11.19.1",
   "description": "A local-first AI agent for Windows",
   "author": "RiA",
@@ -53,6 +53,7 @@
     "workspace:inventory": "node --import ./tests/helpers/register-typescript.ts scripts/inventory-local-data.mjs",
     "test:desktop:caption": "node scripts/verify-caption-click.mjs",
     "test:desktop:window": "npm run test:desktop:caption && npm run test:desktop:smoke",
+    "test:desktop:window:e2e": "playwright test --config playwright.desktop.config.ts",
     "test": "npm run typecheck && npm run lint && npm run db:check && npm run test:server && npm run test:desktop && npm run test:e2e:diagnostics && npm run test:e2e"
   },
   "dependencies": {

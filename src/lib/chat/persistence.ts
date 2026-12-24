@@ -1,10 +1,12 @@
 import { thinkingMarks, type ThinkingRecord } from "./thinking";
+import type { SteeringRecord } from "./steering";
 import { placeholderTitle, stepsOfMessage } from "@/lib/ai/ui-message";
 import type { Prisma } from "@prisma/client";
 import { db } from "@/db";
 import { deliverSubagentReports, settleHeldSubagentReports } from "@/lib/agents/subagents";
 import { t } from "@/lib/locale";
 import {
+  dynamicToolFailure,
   encodePersistedAssistantToolMessage,
   encodePersistedUserMessage,
   getReasoningFromUIMessage,
@@ -18,56 +20,15 @@ import type { ChatRequest, ChatSubmission } from "@/lib/chat/request";
 import { contextReportSchema } from "./context-report";
 import { markSubmissionSaved } from "./live-turns";
 import { keepRequestContext } from "./model-context";
-async function getOrCreateChat(params: {
-  requestedChatId?: string;
-  fallbackTitle: string;
-}) {
-  const { requestedChatId, fallbackTitle } = params;
 
-  if (requestedChatId) {
-    const existing = await getChat(requestedChatId);
-
-    if (existing) {
-      return existing;
-    }
-
-    const alreadyExists = await db.chat.findUnique({
-      where: { id: requestedChatId },
-      select: { id: true },
-    });
-
-    if (alreadyExists) {
-      throw new ApiError({ code: "NOT_FOUND", message: t("server.conversation.notFound") });
-    }
-
-    // Made from the first message: a placeholder a model-written title may replace.
-    return createChat({
-      chatId: requestedChatId,
-      title: fallbackTitle,
-      titleSource: "auto",
-    });
-  }
-
-  return createChat({
-    title: fallbackTitle,
-    titleSource: "auto",
-  });
-}
-
-function getToolItemsFromResponseMessage(message: UIMessage): PersistedAssistantToolItem[] {
+export function getToolItemsFromResponseMessage(message: UIMessage): PersistedAssistantToolItem[] {
   const parts = Array.isArray(message.parts) ? message.parts : [];
 
-  return parts
-    .filter(
-      (part): part is UIMessage["parts"][number] & { type: `tool-${string}`; toolCallId: string; state: string } =>
-        typeof part.type === "string" &&
-        part.type.startsWith("tool-") &&
-        "toolCallId" in part &&
-        typeof part.toolCallId === "string" &&
-        "state" in part &&
-        typeof part.state === "string",
-    )
-    .map((part) => ({
+  return parts.flatMap<PersistedAssistantToolItem>((part) => {
+    if (!("toolCallId" in part) || typeof part.toolCallId !== "string" || typeof part.state !== "string") return [];
+    if (part.type === "dynamic-tool") return part.state === "output-error" ? [dynamicToolFailure(part)] : [];
+    if (!part.type.startsWith("tool-")) return [];
+    return [{
       toolName: part.type.replace(/^tool-/, ""),
       ...("title" in part && typeof part.title === "string" ? { title: part.title } : {}),
       toolCallId: part.toolCallId,
@@ -77,8 +38,22 @@ function getToolItemsFromResponseMessage(message: UIMessage): PersistedAssistant
       ...("output" in part && part.output !== undefined ? { output: part.output } : {}),
       ...("errorText" in part && typeof part.errorText === "string" ? { errorText: part.errorText } : {}),
       ...("approval" in part && part.approval ? { approval: part.approval } : {}),
-    }));
+    }];
+  });
 }
+
+/** Only failed dynamic calls are persisted. An omitted call must not move a
+ * later, saved tool into an earlier section when the message is restored. */
+export function storedSteering(records: SteeringRecord[], parts: UIMessage["parts"], tools: PersistedAssistantToolItem[]) {
+  const calls = parts.flatMap(part => "toolCallId" in part && (part.type.startsWith("tool-") || part.type === "dynamic-tool") ? [part.toolCallId] : []);
+  if (calls.length === tools.length) return records;
+  const saved = new Set(tools.map(tool => tool.toolCallId));
+  const counts = [0];
+  for (const id of calls) counts.push(counts[counts.length - 1] + Number(saved.has(id)));
+  return records.map(record => record.toolCount === undefined ? record
+    : { ...record, toolCount: counts[Math.min(record.toolCount, calls.length)] });
+}
+
 /**
  * deliverSubagents: background sub-agent reports the new message carries (a
  * woken turn's notice). They count as given only if the message is saved, in
@@ -88,11 +63,12 @@ function getToolItemsFromResponseMessage(message: UIMessage): PersistedAssistant
 export async function prepareChatPersistence(input: ChatRequest, options: { deferApproval?: boolean; deferSubmission?: boolean; deliverSubagents?: string[] } = {}) {
   const { body, messages, latestUserMessage, isApprovalResume, requestedChatId } = input;
   const titleSeed = latestUserMessage?.text || "New Chat";
-  const chat = input.regenerationSnapshot ? await getChat(input.regenerationSnapshot.chatId) : await getOrCreateChat({
-    requestedChatId,
-    fallbackTitle: placeholderTitle(titleSeed),
-  });
-  if (!chat) throw new ApiError({ code: "NOT_FOUND", message: t("server.chat.regenerateMissing") });
+  // Recheck after preflight. A missing target must never acquire a fresh
+  // conversation's default workspace, memory or approval policy.
+  const existingId = input.regenerationSnapshot?.chatId ?? requestedChatId;
+  const chat = existingId ? await getChat(existingId)
+    : await createChat({ chatId: input.targetChatId, title: placeholderTitle(titleSeed), titleSource: "auto" });
+  if (!chat) throw new ApiError({ code: "NOT_FOUND", message: t(input.regenerationSnapshot ? "server.chat.regenerateMissing" : "server.conversation.notFound") });
 
   let previousRunIds: string[] = [];
   const scheduledApproval = isApprovalResume && await approvalIsScheduled(chat.id, messages.at(-1)!.id);
@@ -174,7 +150,7 @@ export async function claimChatApproval(chatId: string, input: ChatRequest) {
     throw error;
   }
 }
-export async function persistChatResponse(params: { usageId?: string; skippedTool?: string; thinking?: Pick<ThinkingRecord, "kind" | "durationMs"> | null; input: ChatRequest; conversation: ChatPersistence; responseMessage: UIMessage; isAborted: boolean; generationFailed: boolean; unavailableTools?: string[]; runId?: string | null; contextReport?: unknown; scheduled?: boolean; heldReports?: string[]; answeredBy?: ChatRequest["modelRef"] }) {
+export async function persistChatResponse(params: { steering?: SteeringRecord[]; completion?: import("./finish-reason").Completion; usageId?: string; skippedTool?: string; thinking?: Pick<ThinkingRecord, "kind" | "durationMs" | "tailKind"> | null; input: ChatRequest; conversation: ChatPersistence; responseMessage: UIMessage; isAborted: boolean; generationFailed: boolean; unavailableTools?: string[]; runId?: string | null; contextReport?: unknown; scheduled?: boolean; heldReports?: string[]; answeredBy?: ChatRequest["modelRef"] }) {
   const { input, conversation, responseMessage, isAborted, generationFailed } = params;
   const { latestUserMessage, modelRef } = input;
   const { unavailableTools = [] } = params;
@@ -185,9 +161,9 @@ export async function persistChatResponse(params: { usageId?: string; skippedToo
     // Approval continuations can emit a result without repeating the SDK tool
     // title. Preserve the label from the call whose decision is being resumed.
     for (const item of toolItems) {
-      if (item.title) continue;
+      if (item.dynamic || item.title) continue;
       for (const message of input.body.messages) {
-        const original = message.parts.find(part => "toolCallId" in part && part.toolCallId === item.toolCallId && "title" in part && typeof part.title === "string");
+        const original = message.parts.find(part => part.type === `tool-${item.toolName}` && "toolCallId" in part && part.toolCallId === item.toolCallId && "title" in part && typeof part.title === "string");
         if (original && "title" in original && typeof original.title === "string") item.title = original.title;
       }
     }
@@ -197,16 +173,17 @@ export async function persistChatResponse(params: { usageId?: string; skippedToo
     const reasoning = getReasoningFromUIMessage(responseMessage);
     // The run itself records an interruption. A start/step marker alone would
     // otherwise turn into an invented tool reply when the conversation reloads.
-    if ((isAborted || generationFailed) && !assistantText && !reasoning && !toolItems.length) return;
+    if ((isAborted || generationFailed) && !assistantText && !reasoning && !toolItems.length && !params.steering?.length) return;
     const steps = stepsOfMessage(responseMessage.parts);
     // Supplied directly because a stream that ends in an error emits no finish
     // metadata, and those are the turns whose context accounting matters most.
     const contextReport = contextReportSchema.safeParse(params.contextReport ?? (responseMessage.metadata as { contextBudget?: unknown } | undefined)?.contextBudget);
     const content =
-      params.runId || toolItems.length > 0 || reasoning || steps || params.thinking || ((contextReport.success || params.answeredBy) && assistantText)
+      params.steering?.length || params.runId || toolItems.length > 0 || reasoning || steps || params.thinking || ((contextReport.success || params.answeredBy) && assistantText)
         ? encodePersistedAssistantToolMessage({
           type: "assistant-tool-message",
           text: assistantText,
+          ...(params.completion ? { completion: params.completion } : {}),
           ...(params.scheduled && toolItems.some(tool => tool.state === "approval-requested") ? { scheduled: true } : {}),
           ...(reasoning ? { reasoning } : {}),
           ...(params.thinking ? { thinking: { ...params.thinking, ...(reasoning ? { marks: thinkingMarks(responseMessage.parts) } : {}) } } : {}),
@@ -221,6 +198,7 @@ export async function persistChatResponse(params: { usageId?: string; skippedToo
           modelLabel: `${input.modelRef.providerId}/${input.modelRef.modelId}`,
           ...(!isAborted && !generationFailed && params.answeredBy ? { answeredBy: params.answeredBy } : {}),
           ...(unavailableTools.length ? { unavailableTools } : {}),
+          ...(params.steering?.length ? { steering: storedSteering(params.steering, responseMessage.parts, toolItems) } : {}),
           ...(params.skippedTool ? { skippedTool: params.skippedTool } : {}),
           tools: toolItems,
         })
@@ -228,6 +206,8 @@ export async function persistChatResponse(params: { usageId?: string; skippedToo
 
     if (!content.trim()) return;
 
+    const completedRun = params.runId && params.completion && !isAborted && !generationFailed
+      ? { id: params.runId, reason: params.completion.reason } : undefined;
     const reports = params.heldReports ?? [];
     const alongside = reports.length || conversation.regenerationRequestContext ? async (client: Prisma.TransactionClient) => {
       if (reports.length) await settleHeldSubagentReports(reports, client);
@@ -236,6 +216,7 @@ export async function persistChatResponse(params: { usageId?: string; skippedToo
     if (regenerationSnapshot && latestUserMessage?.id) {
       if (isAborted || generationFailed) return;
       await saveRegeneratedResponse({
+        completedRun,
         snapshot: regenerationSnapshot,
         userMessageId: latestUserMessage.id,
         content,
@@ -244,6 +225,7 @@ export async function persistChatResponse(params: { usageId?: string; skippedToo
       });
     } else {
       await saveChatMessage({
+        completedRun,
         chatId: chat.id,
         role: "assistant",
         content,
@@ -253,14 +235,6 @@ export async function persistChatResponse(params: { usageId?: string; skippedToo
         alongside,
       });
     }
-
-    await db.chat.update({
-      where: { id: chat.id },
-      data: {
-        lastMessageAt: new Date(),
-        updatedAt: new Date(),
-      },
-    });
   } catch (persistError) {
     const code = persistError instanceof Error && "code" in persistError && typeof persistError.code === "string" && /^P\d{4}$/.test(persistError.code)
       ? persistError.code : normalizeApiError(persistError).code;

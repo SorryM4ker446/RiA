@@ -1,6 +1,7 @@
 import { createHash } from "node:crypto";
 import type { Prisma } from "@prisma/client";
 import { db } from "@/db";
+import { t } from "@/lib/locale";
 import { ApiError } from "@/lib/server/api-error";
 import { interfaceLocale, wordTask } from "@/lib/scheduler/task-wording";
 
@@ -30,6 +31,29 @@ export function scheduledErrorCode(error: unknown): string {
   if (error instanceof Error && error.name === "TimeoutError") return "TIMEOUT";
   if (error instanceof Error && error.name === "AbortError") return "ABORTED";
   return "INTERNAL_ERROR";
+}
+
+/** Once the foreign keys are cleared, the scheduler can no longer find the
+ * approval or distinguish its notice from a later run of the same task. */
+export async function detachTaskConversations(tx: Prisma.TransactionClient, ids?: string[]) {
+  const chatId = ids ? { in: ids } : { not: null };
+  const href = ids ? { in: ids.map(id => `/chat?conversationId=${id}`) } : { startsWith: "/chat?conversationId=" };
+  const tasks = await tx.scheduledJob.findMany({ where: { chatId }, select: { lastStatus: true } });
+  if (tasks.length) {
+    // Cover the gap between a live turn ending and its task recording the result.
+    // A workspace restore already excludes all active runs.
+    if (ids && tasks.some(task => task.lastStatus === "running")) {
+      throw new ApiError({ code: "CONFLICT", message: t("server.conversation.stillAnswering") });
+    }
+    await tx.scheduledJob.updateMany({ where: { chatId, lastStatus: "waiting_approval" },
+      data: { lastStatus: "approval_closed", lastError: null } });
+  }
+  const history = await tx.scheduledRun.updateMany({ where: { chatId, status: "waiting_approval" },
+    data: { status: "approval_closed" } });
+  const notices = { kind: "taskRun", href };
+  await tx.appNotice.updateMany({ where: { ...notices, title: "task-needs-approval", readAt: null }, data: { readAt: new Date() } });
+  const redirected = await tx.appNotice.updateMany({ where: notices, data: { href: "/tasks" } });
+  return { tasks: !!(tasks.length || history.count), notices: !!redirected.count };
 }
 
 export async function pruneScheduledHistory(tx: Prisma.TransactionClient, now: Date) {
@@ -73,7 +97,7 @@ export async function exportExecutionDiagnostics() {
     retention: HISTORY_LIMITS,
     scheduled: scheduled.map(run => ({ id: token(run.id), jobId: token(run.jobId), requestId: token(run.requestId),
       kind: safe(run.kind, kinds),
-      trigger: safe(run.trigger, ["scheduled", "manual"]), status: safe(run.status, ["running", "succeeded", "failed", "interrupted", "waiting_approval", "skipped", "missed"]),
+      trigger: safe(run.trigger, ["scheduled", "manual"]), status: safe(run.status, ["running", "approval_closed", "unverified", "succeeded", "failed", "interrupted", "waiting_approval", "skipped", "missed"]),
       missedCount: run.missedCount,
       errorCode: safe(run.errorCode, codes), startedAt: run.startedAt, finishedAt: run.finishedAt,
       hasConversation: !!run.chatId, hasBackup: !!run.backupId,

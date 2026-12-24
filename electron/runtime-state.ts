@@ -8,6 +8,7 @@ import { readFileSync } from "node:fs";
 import { join } from "node:path";
 import type { createWindowTransitions } from "./window-transitions";
 import type { createStartupPresentation } from "./startup-presentation";
+import type { DesktopHandoff } from "./desktop-handoff";
 import type { RunningNextServer } from "./next-server";
 import type { DesktopPaths } from "./paths";
 import type { DesktopLogger } from "./logger";
@@ -18,7 +19,7 @@ import type { ConversationAlerts } from "./conversation-alerts";
 import type { UpdateService } from "./updater";
 
 export const PRODUCT_NAME = "RiA";
-export const DESKTOP_COOKIE_NAME = "desktop_session";
+export { DESKTOP_COOKIE_NAME } from "./desktop-handoff";
 const forcePackagedRuntime = process.env.DESKTOP_FORCE_PACKAGED === "1";
 export const packagedRuntime = app.isPackaged || forcePackagedRuntime;
 export const smokeTest = process.env.DESKTOP_SMOKE_TEST === "1";
@@ -34,7 +35,12 @@ export const smokeReminders: TaskNotice[] = [];
 /** What the main process holds while it runs, shared by its parts. */
 export const runtime: {
   mainWindow: BrowserWindow | null;
+  /** Only a ready service may be used by the window and pollers. */
   nextServer: RunningNextServer | null;
+  /** An unready or retiring child is still ours until its exit is confirmed. */
+  pendingServer: RunningNextServer | null;
+  desktopHandoffToken: string;
+  handoff: DesktopHandoff | null;
   desktopPaths: DesktopPaths | null;
   logger: DesktopLogger | null;
   settingsStore: DesktopSettingsStore | null;
@@ -84,6 +90,7 @@ export const runtime: {
    */
   activeAccelerator: string;
 } = {
+  pendingServer: null, desktopHandoffToken: "", handoff: null,
   mainWindow: null, nextServer: null, desktopPaths: null, logger: null, settingsStore: null, chatStorage: null,
   desktopSessionToken: "", serverPort: 0, isQuitting: false, restartInProgress: null, restartAbort: null, dataLocation: null,
   reminderPoller: null, conversationAlerts: null, tray: null, closeBehaviour: "quit",

@@ -364,3 +364,34 @@ test("adding a picture to the next question grows the message box smoothly: the 
   await expect(input).toHaveValue("这张图里");
   await expect(reuse).toBeEnabled();
 });
+
+test("reusing a stored image checks for a missed archive while loading its type", async ({ page, app }) => {
+  const chatId = await open(page, app);
+  // Leave the new page without a ready notification until after the HEAD request starts.
+  let connect!: () => void;
+  const blocked = new Promise<void>(resolve => { connect = resolve; });
+  await page.route("**/api/conversations/events", async route => { await blocked; await route.continue(); });
+  await page.reload();
+  await page.getByRole("combobox").filter({ hasText: "聊天模式" }).click();
+  await page.getByRole("option", { name: "文生图模式", exact: true }).click();
+  await page.getByPlaceholder(/描述你想生成的图片/).fill("Draw a red tree");
+  await page.getByRole("button", { name: "发送", exact: true }).click();
+  const reuse = page.getByRole("button", { name: "继续编辑", exact: true });
+  await expect(reuse).toBeVisible();
+  let finish!: () => void;
+  const head = new Promise<void>(resolve => { finish = resolve; });
+  await page.route("**/api/media/*", async route => {
+    if (route.request().method() === "HEAD") await head;
+    await route.continue();
+  });
+  const requested = page.waitForRequest(req => req.method() === "HEAD" && req.url().includes("/api/media/"));
+  try {
+    await reuse.click();
+    await requested;
+    const changed = await browserApi(page, "/api/conversations/" + chatId, "PATCH", { archived: true });
+    expect(changed.status).toBe(200);
+  } finally { finish(); connect(); }
+  await expect(reuse).toBeEnabled();
+  await expect(page.getByRole("list", { name: "已添加的附件" })).toHaveCount(0);
+  await expect(page.getByText("会话已切换或历史加载失败，请重新加载会话后再发送。")).toBeVisible();
+});

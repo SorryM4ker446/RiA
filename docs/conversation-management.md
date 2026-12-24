@@ -125,6 +125,24 @@ Open **Execution records** above the composer to inspect individual operations. 
 
 Background agents keep their own cards after the main reply finishes. Their execution details use the latest available report. Repeated image reads of the same version and duplicate download links share an entry. When there are more than three distinct images and downloads, expand the group to access them.
 
+## Changing a task while it runs
+
+While RiA answers, **Enter** queues a new message for the next turn. Choose **Steer** or press **Ctrl+Enter** (**⌘+Enter** on macOS) to give the running task a text-only instruction. **Shift+Enter** adds a line. **Esc** in the composer stops the answer when no menu is open. Attachments, workspace references, tool choices and skills belong in a separate message.
+
+You can also choose **Steer** on a queued text message. This leaves your current draft and the order of the other messages intact. RiA pauses automatic sending for the selected message before contacting the service. If confirmation is missing, check the turn's updates before editing or removing the message. Retrying on the same task uses the original request ID.
+
+While an update is waiting, open the line above the composer to review pending instructions. Once the model receives an instruction, that line clears and the instruction appears on the right, between the earlier output and the continuation. It belongs to the same answer. Copying the answer excludes these instructions. Expired updates stay marked as unused. Older replies without recorded positions show applied instructions together at the beginning.
+
+When RiA starts working from your update, the previous reasoning folds above it. Open that section to review the reasoning the model shared and the outcomes of its tool calls. New activity appears below your update. Instructions included in the same model request appear together. Each section shows its own reasoning time when available. Hidden reasoning has no text to expand. Detailed results remain in the execution history.
+
+Regenerating an answer, including after editing its question, keeps the applied instructions at the beginning of the replacement answer. If confirmation is lost, RiA keeps the draft and its request ID. Check the reply, retry the same update while the original task is running, or edit the draft to send it as a new message.
+
+The model can revise a text answer in the same turn. A tool proposed before the update can be skipped, and RiA requests cancellation of related sub-agents. Check execution history for operations that already started. An update cannot reverse a file change, command, external request or charge.
+
+When an action is waiting for approval, **Enter** queues a follow-up and leaves the decision open. The steering shortcut cannot decline an action. Choosing **Decline & steer** rejects the pending requests on that reply before sending your new instructions. Review any new approval on its own terms. If sending fails after the refusal, the refusal still stands.
+
+A turn accepts up to eight updates of at most 4,000 characters each, with a combined limit of 8,000. Leaving and reopening the conversation reconnects to its running answer. A stopped or expired update never moves to a later answer. If the service exits before the next model step, check the stored task and repeat any missing instructions before resuming.
+
 ## Unsent drafts
 
 RiA saves the composer for each conversation. A saved draft survives switching pages and restarting the app for up to 14 days after the last edit. A rejected message returns with its full text, including text over the submission limit that must be shortened before sending again. If storage fails while moving a new draft into a conversation, use the retry action before refreshing or closing the window. Unsaved changes held only in memory cannot survive a restart.

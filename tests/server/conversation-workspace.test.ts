@@ -223,6 +223,78 @@ test("workspace search exposes path filters and regular expressions to the model
   assert.equal(rest.nextCursor, null);
 });
 
+test("a grouped move covers every source and destination across nested grants and external file names", async () => {
+  const { ToolSchedule } = await import("@/lib/agent/tool-schedule");
+  const { externalAccess, projectAccess } = await import("@/tools/file-access");
+  const { organizeProjectFileTool } = await import("@/tools/workspace-changes");
+  const grant = await folder();
+  const access = organizeProjectFileTool.access;
+  assert.ok(typeof access === "function");
+  const move = access({
+    grantId: grant.id, operation: "move", path: "one.txt", destination: "archive/one.txt",
+    additional: [{ operation: "move", path: "two.txt", destination: "archive/two.txt" }],
+  }, grant.path);
+  const schedule = new ToolSchedule(), batch = {};
+  schedule.refused(schedule.plan(batch, move));
+  const nested = path.join(grant.path, "archive");
+  for (const name of ["one.txt", "two.txt"]) {
+    assert.ok(schedule.shouldSkip(schedule.plan(batch, projectAccess(grant.path, false, [path.join(grant.path, name)]))));
+    assert.ok(schedule.shouldSkip(schedule.plan(batch, projectAccess(nested, false, [win ? name.toUpperCase() : name]))));
+    assert.ok(schedule.shouldSkip(schedule.plan(batch, externalAccess(false, { absolutePath: path.join(nested, name) }))));
+  }
+  assert.ok(!schedule.shouldSkip(schedule.plan(batch, projectAccess(nested, false, ["other.txt"]))));
+  schedule.refused(schedule.plan(batch, externalAccess(true, { absolutePath: path.join(nested, "AGENTS.md") })));
+  assert.ok(schedule.shouldSkip(schedule.plan(batch, projectAccess(nested, true, ["other.txt"]))));
+});
+
+test("a preflight decision cannot run under a changed rule even if the execution queue is empty", async () => {
+  const grant = await folder();
+  const chat = await db.chat.create({ data: { title: "Late decision", workspaceGrantId: grant.id, approvalRule: "full" } });
+  const { runTerminalCommand: command } = await createChatToolSet({ chatId: chat.id, toolIds: ["runTerminalCommand"] });
+  const input = await bindTerminalApproval({ grantId: grant.id, command: echo });
+  const call = { messages: [], toolCallId: "check" };
+  assert.equal(await (command.needsApproval as Approval)(input, call as never), false);
+  await db.chat.update({ where: { id: chat.id }, data: { approvalRule: "ask" } });
+  const result = await command.execute!(input, call) as { skipped: string };
+  assert.equal(result.skipped, "approval-rule-changed");
+});
+
+for (const change of ["approval", "instructions", "cancel"] as const) {
+  test(`a queued workspace call rechecks ${change} before starting`, async () => {
+    const { ToolSchedule } = await import("@/lib/agent/tool-schedule");
+    const { projectAccess } = await import("@/tools/file-access");
+    const { TurnSteering } = await import("@/lib/chat/steering");
+    const grant = await folder();
+    const chat = await db.chat.create({ data: { title: "Queued command", workspaceGrantId: grant.id, approvalRule: "full" } });
+    const steering = new TurnSteering(() => {});
+    const { runTerminalCommand: command } = await createChatToolSet({ chatId: chat.id, toolIds: ["runTerminalCommand"], steering });
+    const input = await bindTerminalApproval({ grantId: grant.id, command: echo });
+    const controller = new AbortController();
+    const call = { messages: [], toolCallId: "check", abortSignal: controller.signal };
+    assert.equal(await (command.needsApproval as Approval)(input, call as never), false);
+    const parent = new ToolSchedule();
+    let release!: () => void;
+    const gate = new Promise<void>(resolve => { release = resolve; });
+    const active = parent.run(parent.plan({}, projectAccess(grant.path, true, ["notes.txt"])), undefined, () => gate, () => true);
+    const result = command.execute!(input, call) as Promise<unknown>;
+    try {
+      if (change === "cancel") {
+        controller.abort();
+        await assert.rejects(result, { name: "AbortError" });
+      } else if (change === "approval") {
+        await db.chat.update({ where: { id: chat.id }, data: { approvalRule: "ask" } });
+      } else {
+        assert.ok(steering.submit({ target: steering.snapshot().target, id: crypto.randomUUID(), text: "Only read the notes." }));
+      }
+    } finally {
+      release();
+      await active;
+    }
+    if (change !== "cancel") assert.equal((await result as { skipped: string }).skipped,
+      change === "approval" ? "approval-rule-changed" : "user-instruction-changed");
+  });
+}
+
 test("folder tools see only the conversation's workspace and refuse other folders, including after a switch", async () => {
   const chosen = await folder(), other = await folder();
   const chat = await db.chat.create({ data: { title: "Scoped tools", workspaceGrantId: chosen.id } });
@@ -248,6 +320,9 @@ test("folder tools see only the conversation's workspace and refuse other folder
   // An approval given before the user switched workspaces cannot run in the old folder.
   const approved = await bindTerminalApproval({ grantId: chosen.id, command: echo });
   await db.chat.update({ where: { id: chat.id }, data: { workspaceGrantId: other.id } });
+  const changed = await bindTerminalApproval({ grantId: other.id, command: echo });
+  assert.equal(await needsApproval(changed, {} as never), false);
+  await assert.rejects(tools.runTerminalCommand.execute!(changed, {} as never), /不是当前会话的工作区/);
   await assert.rejects(tools.runTerminalCommand.execute!(approved, {} as never), /不是当前会话的工作区/);
   await assert.rejects(tools.listProjectDirectory.execute!({ grantId: chosen.id }, {} as never), /不是当前会话的工作区/);
   await assert.rejects(tools.navigateProjectCode.execute!(navigation, {} as never), /不是当前会话的工作区/);
@@ -282,4 +357,48 @@ test("the model is told the current workspace with each request, and that a swit
     assert.match(context, /folder operations or commands/i);
   }
   assert.match(TERMINAL_INSTRUCTIONS.join(" "), /conversation's workspace/);
+});
+
+test("workspace reads through a directory link respect pending edits under either name and leave siblings available", async () => {
+  const { contentHash } = await import("@/lib/project-files/text");
+  const { createModelTools } = await import("@/tools/execution");
+  const grant = await folder();
+  const directory = path.join(grant.realPath, "src");
+  mkdirSync(directory);
+  symlinkSync(directory, path.join(grant.realPath, "alias"), win ? "junction" : "dir");
+  writeFileSync(path.join(directory, "state.txt"), "pending");
+  writeFileSync(path.join(directory, "other.txt"), "independent");
+  const { id: chatId } = await db.chat.create({ data: { title: "Linked files", workspaceGrantId: grant.id, approvalRule: "ask" } });
+  const { sdk: { tools, experimental_repairToolCall } } = await createModelTools({ chatId, toolIds: ["readProjectFile", "editProjectFile"] });
+  const validate = async (tool: string, input: object) => {
+    const parsed = await asSchema(tools[tool].inputSchema).validate!({ grantId: grant.id, ...input });
+    assert.ok(parsed.success);
+    return parsed.value;
+  };
+  for (const [tool, from, to] of [
+    ["editProjectFile", "src", "alias"],
+    ["editProjectFile", "alias", "src"],
+    ["editProjectFiles", "alias", "src"],
+  ]) {
+    const batch = { messages: [] };
+    const change = { path: from + "/state.txt", expectedHash: contentHash(Buffer.from("pending")), content: "published" };
+    const edit = await validate(tool, tool === "editProjectFile" ? change : { changes: [change, { path: "extra.txt", content: "added" }] });
+    assert.equal(await (tools[tool].needsApproval as Approval)(edit, { ...batch, toolCallId: "edit" } as never), true);
+    const read = async (name: string) => {
+      const input = await validate("readProjectFile", { path: name });
+      assert.deepEqual(input, readProjectFileToolInput.parse({ grantId: grant.id, path: name }));
+      return tools.readProjectFile.execute!(input, { ...batch, toolCallId: name }) as Promise<{ skipped?: string; lines?: { text: string }[] }>;
+    };
+    assert.equal((await read(to + "/state.txt")).skipped, "dependency-unmet");
+    assert.equal((await read(to + "/other.txt")).lines?.[0].text, "independent");
+  }
+
+  const messages: never[] = [];
+  const invalid = { grantId: grant.id, path: "alias/state.txt", expectedHash: contentHash(Buffer.from("stale")), content: "published" };
+  await experimental_repairToolCall({ messages, toolCall: {
+    type: "tool-call", toolCallId: "stale", toolName: "editProjectFile", input: JSON.stringify(invalid),
+  } } as never);
+  const input = await validate("readProjectFile", { path: "src/state.txt" });
+  const read = await tools.readProjectFile.execute!(input, { messages, toolCallId: "verify" }) as { skipped?: string };
+  assert.equal(read.skipped, "dependency-unmet");
 });

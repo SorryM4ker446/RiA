@@ -3,15 +3,15 @@ import { createResumeRecovery } from "./resume-recovery";
 import { randomBytes } from "node:crypto";
 import { readFileSync } from "node:fs";
 import { dirname, join } from "node:path";
-import { app, BrowserWindow, dialog, net, Notification, powerMonitor, globalShortcut } from "electron";
+import { app, dialog, net, Notification, powerMonitor } from "electron";
 import { createDesktopLogger } from "./logger";
 import { runDesktopMigrations } from "./migrations";
 import { runWorkspaceUpgrade } from "./desktop-workspace-upgrade";
 import { findAvailablePort } from "./next-server";
 import { resolveDataRoot, resolveDesktopPaths } from "./paths";
-import { dataMoveRequested, removeLegacyWebCache, settleDataLocation, webCacheForThisRun, writeNotes } from "./desktop-data-location";
+import { removeLegacyWebCache, settleDataLocation, webCacheForThisRun, writeNotes } from "./desktop-data-location";
 import { DesktopSettingsStore } from "./settings";
-import { DesktopChatStorage } from "./chat-storage";
+import { createChatStorageWorker, DesktopChatStorage } from "./chat-storage";
 import { importLegacyChatStorage } from "./legacy-chat-storage";
 import { probeUpdateLocation } from "./update-location";
 import { installationRoot, reconcileUpdateDirectory, removeEmptyVersionFolders, updateInstallInProgress, UpdateService } from "./updater";
@@ -19,10 +19,11 @@ import { DEVELOPMENT_APP_USER_MODEL_ID, INSTALLED_APP_USER_MODEL_ID } from "./ap
 import { UPDATE_SIGNING_PUBLIC_KEY } from "./update-signing-key";
 import { createTaskNotificationDelivery, TaskReminderPoller, type TaskNotice } from "./task-reminders";
 import { ConversationAlerts, createConversationNotificationDelivery } from "./conversation-alerts";
-import { runtime, PRODUCT_NAME, DESKTOP_COOKIE_NAME, packagedRuntime, smokeTest, applicationVersion, smokeReminders, startupPresentations, windowTransitions } from "./runtime-state";
-import { beginDesktopShutdown } from "./desktop-shutdown";
+import { runtime, PRODUCT_NAME, DESKTOP_COOKIE_NAME, packagedRuntime, smokeTest, applicationVersion, smokeReminders } from "./runtime-state";
+import { registerDesktopShutdown } from "./app-shutdown";
 import { focusMainWindow, notificationIcon, openFromNotice, applyDesktopPresence, registerGlobalHotkey } from "./desktop-presence";
-import { launchNextServer, restartLocalService, setDesktopCookie } from "./local-service";
+import { reserveDesktopHandoff } from "./desktop-handoff";
+import { startLocalService, restartLocalService, setDesktopCookie } from "./local-service";
 import { broadcastUpdateState, launchUpdateInstaller, scheduleUpdateChecks, updatesSupported } from "./desktop-updates";
 import { registerIpcHandlers } from "./ipc-handlers";
 import { createMainWindow } from "./main-window";
@@ -58,12 +59,6 @@ const updateDirectory = join(app.getPath("temp"), `${PRODUCT_NAME}-updates`);
 const singleInstanceLock = !(updatesSupported && updateInstallInProgress(updateDirectory)) && app.requestSingleInstanceLock();
 if (!singleInstanceLock) {
   app.quit();
-}
-
-function exitDesktop(code: number) {
-  try { runtime.chatStorage?.close(); }
-  catch { runtime.logger?.warn("Unable to close desktop chat storage"); }
-  app.exit(code);
 }
 
 async function bootstrap() {
@@ -118,7 +113,7 @@ async function bootstrap() {
     logger: runtime.logger,
   });
   runtime.settingsStore = new DesktopSettingsStore(runtime.desktopPaths.settingsFile);
-  runtime.chatStorage = new DesktopChatStorage(join(dirname(runtime.desktopPaths.settingsFile), "chat-storage.db"));
+  runtime.chatStorage = new DesktopChatStorage(join(dirname(runtime.desktopPaths.settingsFile), "chat-storage.db"), createChatStorageWorker);
   await importLegacyChatStorage({ store: runtime.chatStorage, logFile: runtime.desktopPaths.logFile, logger: runtime.logger, quitting: () => runtime.isQuitting });
   if (runtime.isQuitting) return;
   if (smokeTest) {
@@ -146,7 +141,8 @@ async function bootstrap() {
   }
   runtime.desktopSessionToken = randomBytes(32).toString("hex");
   runtime.serverPort = await findAvailablePort();
-  runtime.nextServer = await launchNextServer();
+  await startLocalService();
+  if (runtime.isQuitting || !runtime.nextServer) return;
   /*
    * Release acceptance has to update a test machine to a build that is not
    * published yet, so a folder served over HTTP can stand in for the release.
@@ -168,7 +164,9 @@ async function bootstrap() {
     checkLocation: signal => probeUpdateLocation(join(process.resourcesPath, "RiA.UpdateProbe.exe"), installationRoot(process.execPath), runtime.logger!, signal),
     launch: launchUpdateInstaller,
     onChange: broadcastUpdateState,
-    blocked: dataMoveRequested,
+    blocked: () => runtime.isQuitting || !!runtime.restartInProgress
+      || (!!runtime.handoff && runtime.handoff.kind !== "update"),
+    reserveInstall: () => reserveDesktopHandoff(runtime, "update"),
     previousInstall: updatesSupported
       ? await reconcileUpdateDirectory({ directory: updateDirectory, currentVersion: applicationVersion, logsDirectory: runtime.desktopPaths.logsDirectory, logger: runtime.logger })
       : null,
@@ -220,7 +218,7 @@ async function bootstrap() {
   }
   const recoverAfterResume = createResumeRecovery({
     current: () => runtime.nextServer,
-    quitting: () => runtime.isQuitting || runtime.restartInProgress !== null,
+    quitting: () => runtime.isQuitting || runtime.restartInProgress !== null || runtime.handoff !== null,
     healthy: async service => {
       try { return (await fetch(`${service.origin}/api/health`, { signal: AbortSignal.timeout(5000), redirect: "error" })).ok; }
       catch { return false; }
@@ -244,11 +242,7 @@ async function bootstrap() {
 
   if (smokeTest) {
     await runSmokeAssertion();
-    runtime.isQuitting = true;
-    await runtime.reminderPoller.stop();
-    await runtime.conversationAlerts?.stop();
-    await runtime.nextServer.stop();
-    exitDesktop(0);
+    shutdownDesktop(0);
   }
 }
 
@@ -291,20 +285,7 @@ app.on("window-all-closed", () => {
   app.quit();
 });
 
-app.on("before-quit", (event) => {
-  // Keep Electron from destroying a still-visible window or bypassing service
-  // cleanup on a repeated Quit. The handler below completes the exit.
-  event.preventDefault();
-  const shutdown = beginDesktopShutdown(runtime, () => {
-    if (process.platform !== "win32") return;
-    for (const window of BrowserWindow.getAllWindows()) {
-      startupPresentations.get(window)?.dispose();
-      windowTransitions.get(window)?.dispose();
-      if (window.isVisible() || window.isMinimized()) window.hide();
-    }
-  }, () => globalShortcut.unregisterAll());
-  void shutdown?.catch(error => runtime.logger?.error("Desktop shutdown failed", error)).finally(() => exitDesktop(0));
-});
+const shutdownDesktop = registerDesktopShutdown();
 
 if (singleInstanceLock) {
   void bootstrap().catch((error) => {
@@ -312,7 +293,6 @@ if (singleInstanceLock) {
     const message = error instanceof Error ? error.message : String(error);
     runtime.logger?.error("Desktop application failed to start", error);
     if (!smokeTest) dialog.showErrorBox(`${PRODUCT_NAME} failed to start`, `${message}\n\nSee the desktop log for details.`);
-    runtime.isQuitting = true;
-    void (async () => { await runtime.reminderPoller?.stop(); await runtime.conversationAlerts?.stop(); await runtime.nextServer?.stop(); })().finally(() => exitDesktop(1));
+    shutdownDesktop(1);
   });
 }

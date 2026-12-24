@@ -1,0 +1,127 @@
+import { DatabaseSync } from "node:sqlite";
+import { decodePersistedAssistantToolMessage } from "../../src/lib/ai/ui-message";
+
+export type Step = { toolName: string | null; state: string; input?: unknown; output?: unknown; errorCode?: string };
+export type Run = { id: string; status: string; steps: Step[]; stopReason?: string };
+
+const reasons = new Set([
+  "output-limit", "content-filter", "empty-report", "provider-error", "persistence-error", "awaiting-approval",
+  "awaiting-verification", "awaiting-subagents", "operation-denied", "unfinished-tools", "stopped-by-user", "interrupted-by-restart",
+  "context-limit", "deadline-exceeded", "step-budget", "failure-budget", "cost-budget",
+]);
+const reason = (value: unknown) => value ? (reasons.has(String(value)) ? String(value) : "other") : null;
+
+function read<T>(file: string, inspect: (database: DatabaseSync) => T) {
+  const database = new DatabaseSync(file, { readOnly: true, timeout: 5000 });
+  try {
+    database.exec("BEGIN");
+    return inspect(database);
+  } finally { database.close(); }
+}
+
+export type Submission = { chatId: string; id: string; runId?: string; usageId?: string };
+
+export function pendingBackgroundReports(file: string, chatId: string) {
+  return read(file, db => Boolean(db.prepare(`SELECT 1 FROM subagent_runs WHERE chatId = ? AND background
+    AND (status = 'running' OR (status IN ('done','failed') AND NOT delivered)) LIMIT 1`).get(chatId)));
+}
+
+// A later report can wake another turn before the evaluator reads the record.
+function savedReply(db: DatabaseSync, { chatId, id }: Submission) {
+  const row = db.prepare(`SELECT role, content, status FROM messages WHERE chatId = ? AND rowid > (
+    SELECT rowid FROM messages WHERE chatId = ? AND role = 'user' AND clientMessageId = ?
+  ) AND role IN ('user','assistant') ORDER BY rowid LIMIT 1`).get(chatId, chatId, id);
+  if (row?.role !== "assistant") return;
+  const savedContent = String(row.content);
+  const reply = decodePersistedAssistantToolMessage(savedContent);
+  const runIds = new Set([...(reply?.runIds ?? []), ...(reply?.runId ? [reply.runId] : [])]);
+  return { savedContent, reply, runIds, status: row.status };
+}
+
+export function readTurn(file: string, chatId: string, submittedId: string) {
+  return read(file, db => {
+    const row = savedReply(db, { chatId, id: submittedId });
+    if (!row) throw new Error("No saved answer for the evaluation request");
+    const { savedContent, reply, runIds } = row;
+    const calls = reply?.tools ?? [];
+    const steps: Step[] = [];
+    for (const id of runIds) {
+      if (!db.prepare("SELECT 1 FROM agent_runs WHERE chatId = ? AND id = ?").get(chatId, id)) {
+        throw new Error("Saved answer links a missing execution");
+      }
+      for (const step of db.prepare(`SELECT toolName, state, input, output, errorCode FROM agent_steps
+        WHERE runId = ? AND toolName IS NOT NULL ORDER BY position`).all(id)) {
+        steps.push({ toolName: String(step.toolName), state: String(step.state), errorCode: step.errorCode as string,
+          input: JSON.parse(String(step.input)), output: JSON.parse(String(step.output)) });
+      }
+    }
+    const pending = calls.filter(call => call.state === "approval-requested").map(call => call.toolName);
+    return { answer: reply?.text ?? savedContent, calls, steps, savedContent, runIds,
+      tools: [...steps.map(step => step.toolName!), ...pending] };
+  });
+}
+
+// Insert boundaries exclude previous attempts. A missing reply still needs an
+// explicit execution identity, since other tasks can run in the same chat.
+export function beginTrace(file: string) {
+  return read(file, db => db.prepare(`SELECT
+    COALESCE((SELECT max(rowid) FROM agent_runs), 0) AS run,
+    COALESCE((SELECT max(rowid) FROM model_requests), 0) AS request`).get()!);
+}
+
+export function executionTrace(file: string, before: ReturnType<typeof beginTrace>, submissions: Submission[]) {
+  return read(file, db => {
+    const records = submissions.map(item => savedReply(db, item));
+    const linked = submissions.flatMap(({ chatId, runId }, index) => {
+      const ids = records[index]?.runIds ?? (runId ? [runId] : []);
+      return [...ids].map(id => ({ chatId, id }));
+    });
+    const runs = db.prepare(`SELECT id, status, stopReason, maxSteps, maxFailures, deadlineMs, maxCostUsd
+      FROM agent_runs WHERE rowid > ? AND (chatId, id) IN (
+        SELECT json_extract(value, '$.chatId'), json_extract(value, '$.id') FROM json_each(?)
+      ) ORDER BY rowid`).all(before.run, JSON.stringify(linked)).map(run => ({
+        ...run, id: String(run.id), status: String(run.status),
+        // Reasons may also be arbitrary text supplied to a stop request.
+        stopReason: reason(run.stopReason),
+        steps: db.prepare(`SELECT position, kind, toolName, state, parentToolCallId IS NOT NULL AS delegated, errorCode
+          FROM agent_steps WHERE runId = ? ORDER BY position`).all(run.id),
+        agents: db.prepare(`SELECT background, status, delivered, toolCalls FROM subagent_runs WHERE runId = ? ORDER BY rowid`).all(run.id),
+      }));
+    const replies = records.map((row, index) => {
+        const reply = row?.reply;
+        if (!reply) return { status: row?.status ?? "missing", runId: submissions[index].runId, usageId: submissions[index].usageId };
+        const budget = reply.contextBudget;
+        return {
+          runId: reply.runId, usageId: reply.usageId, status: row.status,
+          model: reply.modelLabel, answeredBy: reply.answeredBy,
+          completion: reply.completion && { ...reply.completion, reason: reason(reply.completion.reason) },
+          unavailable: reply.unavailableTools, budget: budget?.budget, compactions: budget?.compactions,
+          degraded: budget?.degraded, overflowRecoveries: budget?.overflowRecoveries,
+          history: budget?.history, lastFold: budget?.lastFold, excerptedToolResults: budget?.excerptedToolResults,
+          // One snapshot per saved reply. The request ledger owns cumulative usage.
+          estimatedInputTokens: budget?.estimatedInputTokens,
+          measuredInputTokens: budget?.measuredInputTokens || undefined,
+          toolDefinitionTokens: budget?.breakdown && budget.breakdown.tools + budget.breakdown.extensionTools,
+          extensionToolTokens: budget?.breakdown?.extensionTools,
+          approvals: reply.tools.filter(tool => tool.approval || tool.state === "approval-requested")
+            .map(tool => ({ tool: tool.toolName, state: tool.state, approved: tool.approval?.approved })),
+        };
+      });
+    const stages = new Set([...runs.map(run => run.id), ...replies.map(reply => reply.usageId)].filter(Boolean));
+    const observed = db.prepare(`SELECT usageId, modelProvider, modelId, source, status, fallback, errorCode, costSource,
+      inputTokens, outputTokens, durationMs, costUsd FROM model_requests WHERE rowid > ? ORDER BY rowid`)
+      .all(before.request);
+    const requests = observed.filter(row => row.usageId != null && stages.has(String(row.usageId)));
+    // Calls without a usage link cannot be attributed by time alone.
+    const unattributedRequests = observed.filter(row => row.usageId == null).length;
+    const missingUsageLink = replies.some(reply => !reply.runId && !reply.usageId);
+    const totalTokens = (field: "inputTokens" | "outputTokens") => !missingUsageLink && requests.every(row => Number.isFinite(row[field]))
+      ? requests.reduce((sum, row) => sum + Number(row[field]), 0) : null;
+    return {
+      trace: { runs, replies, requests }, unattributedRequests, missingUsageLink,
+      requests: requests.length, unknownCostRequests: requests.filter(row => row.costUsd === null).length,
+      costUsd: requests.reduce((sum, row) => sum + Number(row.costUsd), 0),
+      inputTokens: totalTokens("inputTokens"), outputTokens: totalTokens("outputTokens"),
+    };
+  });
+}

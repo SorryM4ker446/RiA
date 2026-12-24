@@ -1,0 +1,162 @@
+import assert from "node:assert/strict";
+import { after, beforeEach, test, type TestContext } from "node:test";
+import type { LanguageModelV3StreamPart } from "@ai-sdk/provider";
+import { createTestDatabase } from "../helpers/database";
+import { languageModel, resetProviderState } from "../helpers/model-provider";
+import { seedTestModelPreferences } from "../helpers/model-library";
+import { deliveryEvidence, toolStepState } from "@/lib/chat/finish-reason";
+
+const cleanup = createTestDatabase();
+process.env.RIA_TEST_PROVIDER = "1";
+const { db } = await import("@/db");
+const { createTask } = await import("@/lib/scheduler/jobs");
+const { startTaskNow } = await import("@/lib/scheduler/runner");
+const { onTurnEvent } = await import("@/lib/chat/live-turns");
+const { decodePersistedAssistantToolMessage } = await import("@/lib/ai/ui-message");
+const { mapStoredMessagesToUI } = await import("@/features/chat/page-utils");
+
+beforeEach(async (t: TestContext) => {
+  for (const method of ["error", "info", "warn"] as const) t.mock.method(console, method, () => {});
+  process.env.APP_RUNTIME = "test";
+  process.env.OPENROUTER_API_KEY = "offline-fixture-placeholder";
+  resetProviderState();
+  await seedTestModelPreferences(db);
+});
+after(async () => { await db.$disconnect(); cleanup(); });
+
+test("a corrected operation resolves only its own gap and a process exit cannot verify an artifact", () => {
+  const cmd = (command: string, output: unknown) => ({ toolName: "runTerminalCommand", state: "output-available", input: { command }, output });
+  const error = cmd("test", { status: "failed", exitCode: 1 });
+  const ok = { status: "completed", exitCode: 0 };
+  assert.equal(deliveryEvidence([error, cmd("lint", ok)]).delivery, "unverified");
+  assert.equal(deliveryEvidence([error, cmd("test", ok)]).delivery, "reported");
+  const bound = (sessionId: string, revision: string) => ({ command: "test", binding: { sessionId, revision, cwd: "project" }, autoReview: { id: sessionId } });
+  const retry = { ...cmd("test", ok), input: bound("new", "v1") };
+  assert.equal(deliveryEvidence([{ ...error, input: bound("old", "v1") }, retry]).delivery, "reported");
+  assert.equal(deliveryEvidence([{ ...error, input: bound("old", "v0") }, retry]).delivery, "unverified");
+  for (const toolName of ["editProjectFiles", "organizeProjectFile", "organizeExternalProjectFile"]) {
+    assert.equal(toolStepState(toolName, { status: "partial" }), "failed");
+    assert.equal(toolStepState(toolName, { status: "cancelled" }), "cancelled");
+    assert.equal(deliveryEvidence([{ toolName, state: "output-available", output: { status: "partial" } }]).delivery, "unverified");
+  }
+  const produced = cmd("generate", { ...ok, fileChanges: { files: [{ path: "a.txt" }], complete: true } });
+  assert.equal(deliveryEvidence([produced]).delivery, "unverified");
+  const read = (path: string) => ({ toolName: "readProjectFile", state: "output-available", output: { path, status: "ok", lines: [{ line: 1, text: "report" }] } });
+  for (const status of ["empty", "out-of-range", "ok"]) {
+    const blank = { ...read("a.txt"), output: { path: "a.txt", status, lines: [] } };
+    assert.equal(deliveryEvidence([produced, blank]).delivery, "unverified");
+  }
+  assert.equal(deliveryEvidence([produced, { ...read("a.txt"), input: { grantId: "other" } }]).delivery, "unverified");
+  assert.equal(deliveryEvidence([produced, read("b.txt")]).delivery, "unverified");
+  assert.equal(deliveryEvidence([produced, read("a.txt")]).delivery, "reported");
+  assert.equal(deliveryEvidence([{ ...error, state: "output-denied" }, cmd("test", ok)]).delivery, "blocked");
+  assert.equal(toolStepState("runTerminalCommand", { status: "stopped" }), "cancelled");
+  assert.equal(toolStepState("runTerminalCommand", { status: "timed-out" }), "failed");
+  assert.equal(toolStepState("checkTerminalCommand", { status: "failed" }), "done");
+  const child = { toolName: "runSubagent", state: "output-available", output: { id: "child", status: "running" } };
+  assert.equal(deliveryEvidence([child], false, ["other"]).reason, "awaiting-subagents");
+  assert.equal(deliveryEvidence([child], false, ["child"]).delivery, "reported");
+  assert.equal(deliveryEvidence([child], true, ["child"]).delivery, "unverified");
+});
+
+test("delivery follows tool receipts without treating a page cursor or extension data as a failure", () => {
+  const call = (toolName: string, output: unknown) => ({ toolName, output, state: "output-available" });
+  for (const op of [
+    call("readProjectDiff", { status: "git-read-incomplete" }),
+    call("searchProjectFiles", { status: "incomplete" }),
+    call("readTerminalLog", { complete: false }),
+    call("readProjectFile", { status: "out-of-range", lines: [] }),
+  ]) assert.equal(deliveryEvidence([op]).delivery, "unverified");
+  assert.equal(deliveryEvidence([
+    call("searchProjectFiles", { status: "ok", nextOffset: 3 }),
+    call("extension", { extension: "test", tool: "query", result: { status: "failed" } }),
+  ]).delivery, "reported");
+  assert.equal(toolStepState("readProjectDiff", { status: "git-unavailable" }), "failed");
+  for (const status of ["scheduled", "skipped"]) {
+    assert.equal(deliveryEvidence([call("extractMemory", { status }), call("updatePlan", { completed: 1, total: 1 })]).delivery, "unverified");
+  }
+  assert.equal(toolStepState("extractMemory", { status: "skipped" }), "skipped");
+  const running = call("runTerminalCommand", { id: "build", status: "running" });
+  const stale = call("checkTerminalCommand", running.output);
+  const done = call("checkTerminalCommand", { id: "build", status: "completed" });
+  const stopped = call("stopTerminalCommand", { id: "build", status: "stopped" });
+  assert.equal(deliveryEvidence([running, done, stale]).delivery, "reported");
+  assert.equal(deliveryEvidence([running, stopped, call("checkTerminalCommand", stopped.output)]).delivery, "reported");
+  assert.equal(deliveryEvidence([running, done, call("checkTerminalCommand", { id: "other", status: "running" })]).delivery, "unverified");
+});
+
+test("a late running check cannot reopen a finished agent or erase its failed result", () => {
+  const check = (status: string, id = "child") => ({
+    toolName: "checkSubagents", input: { id }, state: "output-available", output: { id, status, background: true },
+  });
+  assert.equal(deliveryEvidence([check("done"), check("running")]).delivery, "reported");
+  assert.equal(deliveryEvidence([check("done"), check("running", "other")]).reason, "awaiting-subagents");
+  for (const status of ["failed", "stopped", "interrupted"]) {
+    assert.equal(deliveryEvidence([check(status), check("running")], false, ["child"]).delivery, "unverified");
+  }
+});
+
+for (const [scenario, status, reason, notice] of [
+  ["blank", "failed", "empty-report", "task-failed"],
+  ["length", "failed", "output-limit", "task-failed"],
+  ["step-write", "unverified", "awaiting-verification", "task-unverified"],
+  ["plan", "unverified", "awaiting-verification", "task-unverified"],
+  ["save", "failed", "persistence-error", "task-failed"],
+  ["normal", "succeeded", null, "task-finished"],
+] as const) {
+  test(`a scheduled answer and its stored run, notifications and delivery agree for ${scenario}`, async t => {
+    const task = await createTask({ kind: "prompt", prompt: "Review the work", title: scenario, timeZone: "UTC", enabled: true, cron: "0 9 * * *" });
+    const outcomes: string[] = [];
+    t.after(onTurnEvent(event => { if (event.type === "turn-finished") outcomes.push(event.outcome); }));
+    if (scenario === "save") {
+      await db.$executeRawUnsafe("CREATE TRIGGER refuse_success BEFORE UPDATE ON agent_runs WHEN NEW.status='succeeded' BEGIN SELECT RAISE(ABORT, 'synthetic failure'); END");
+      t.after(async () => { await db.$executeRawUnsafe("DROP TRIGGER refuse_success"); });
+    }
+    if (scenario === "step-write") {
+      await db.$executeRawUnsafe("CREATE TRIGGER refuse_receipt BEFORE UPDATE OF output ON agent_steps BEGIN SELECT RAISE(ABORT, 'synthetic failure'); END");
+      t.after(async () => { await db.$executeRawUnsafe("DROP TRIGGER refuse_receipt"); });
+    }
+    const usesTool = scenario === "plan" || scenario === "step-write";
+    let calls = 0;
+    t.mock.method(languageModel, "doStream", async () => ({ stream: new ReadableStream<LanguageModelV3StreamPart>({ start(controller) {
+      const plan = ++calls === 1 && usesTool;
+      controller.enqueue({ type: "stream-start", warnings: [] });
+      if (plan) controller.enqueue({ type: "tool-call", toolCallId: "checklist", toolName: scenario === "step-write" ? "checkSubagents" : "updatePlan",
+        input: JSON.stringify(scenario === "step-write" ? {} : { items: [{ content: "Verify deliverable", status: "completed" }] }) });
+      else {
+        controller.enqueue({ type: "text-start", id: "reply" });
+        controller.enqueue({ type: "text-delta", id: "reply", delta: scenario === "blank" ? "  " : "Report" });
+        controller.enqueue({ type: "text-end", id: "reply" });
+      }
+      controller.enqueue({ type: "finish", finishReason: { unified: plan ? "tool-calls" : scenario === "length" ? "length" : "stop", raw: undefined },
+        usage: { inputTokens: { total: 1, noCache: 1, cacheRead: 0, cacheWrite: 0 }, outputTokens: { total: 1, text: 1, reasoning: 0 } } });
+      controller.close();
+    } }) }));
+    const started = await startTaskNow(task.id);
+    const outcome = await started.finished;
+    assert.equal(outcome.status, status);
+    assert.deepEqual(outcomes, [status === "failed" ? "failed" : "succeeded"]);
+    assert.equal(calls, usesTool ? 2 : 1);
+    const { chatId } = await db.scheduledRun.findUniqueOrThrow({ where: { id: started.task.runId, status } });
+    assert.ok(chatId);
+    const run = await db.agentRun.findFirstOrThrow({ where: { chatId } });
+    if (scenario === "step-write") {
+      const steps = await db.agentStep.findMany({ where: { runId: run.id } });
+      assert.deepEqual(steps.map(step => [step.toolName, step.state, step.errorCode]), [["checkSubagents", "failed", "OUTCOME_UNKNOWN"]]);
+      assert.ok(steps[0].finishedAt);
+    }
+    assert.equal(run.stopReason, reason);
+    assert.equal(run.status, status === "failed" ? "failed" : "succeeded");
+    assert.equal((await db.appNotice.findFirstOrThrow({ where: { fingerprint: "task:" + task.id } })).title, notice);
+    const messages = await db.message.findMany({ where: { chatId, role: "assistant" } });
+    if (scenario === "save" || scenario === "blank") return assert.equal(messages.length, 0);
+    assert.equal(messages.length, 1);
+    const saved = decodePersistedAssistantToolMessage(messages[0].content)!;
+    assert.equal(saved.completion?.reason ?? null, reason);
+    assert.equal(saved.completion?.delivery, scenario === "length" ? "incomplete" : usesTool ? "unverified" : "reported");
+    assert.ok(saved.completion?.offeredTools?.includes("updatePlan"));
+    assert.equal(saved.text, "Report");
+    const message = mapStoredMessagesToUI(messages).uiMessages[0];
+    assert.deepEqual((message.metadata as { completion: unknown }).completion, saved.completion);
+  });
+}

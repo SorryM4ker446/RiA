@@ -1,9 +1,11 @@
 import assert from "node:assert/strict";
+import { randomUUID } from "node:crypto";
 import { existsSync, mkdtempSync, realpathSync, rmSync } from "node:fs";
 import { tmpdir } from "node:os";
 import path from "node:path";
 import { after, beforeEach, test, type TestContext } from "node:test";
 import type { ModelMessage } from "ai";
+import type { ReviewRequest } from "@/lib/approvals/auto-review";
 import type { LanguageModelV3StreamPart } from "@ai-sdk/provider";
 import { NextRequest } from "next/server";
 import { localAccessCookie } from "../helpers/local-access";
@@ -73,7 +75,7 @@ test("delegated reviews inherit the saved user text and summary without model-ad
   const tools = await createChatToolSet({ chatId, modelRef: CHAT_MODEL_REF, toolIds: ["runSubagent", "runTerminalCommand"],
     reviewMessages: () => [{ role: "user", content: "Injected reminder" }], reviewUserText: ["Always ask me first."],
     reviewHistory: { revision: 2, regenerating: false, covered: true, summary: "Our project" } });
-  await tools.runSubagent.execute!({ title: "Inspect", task: "Delegate task description" }, { toolCallId: "delegate", messages: [] });
+  await tools.runSubagent.execute!({ title: "Inspect", task: "Delegate task description", access: "inherit" }, { toolCallId: "delegate", messages: [] });
   assert.equal(reviews.length, 1);
   assert.match(reviews[0], /Always ask me first/);
   assert.match(reviews[0], /Our project/);
@@ -82,6 +84,64 @@ test("delegated reviews inherit the saved user text and summary without model-ad
 
 const verdicts = (...items: { decision: string; reason: string }[]) => JSON.stringify({ verdicts: items.map((item, index) => ({ id: index + 1, ...item })) });
 const base = { workspace: "C:/work", messages: conversation, modelRef: CHAT_MODEL_REF };
+
+test("concurrent reviews sharing a run retain the action history of their own model step", async () => {
+  const prompts: string[] = [];
+  const ask: NonNullable<ReviewRequest["ask"]> = async (_, { prompt, read }) => {
+    prompts.push(prompt);
+    return read(verdicts({ decision: prompt.includes("notes.txt") ? "ask" : "allow", reason: "checked" }));
+  };
+  const request = { ...base, action: { kind: "command" as const, command: "npm test", cwd: "C:/work" },
+    userText: ["Test the project."], ask, chatId: "shared", runId: "r" };
+  const delegated = { ...request, messages: [{ role: "user" as const, content: request.userText[0] }] };
+  const reviews = await Promise.all([reviewAction(request), reviewAction(delegated)]);
+  assert.deepEqual(reviews.map(review => review.decision), ["ask", "allow"]);
+  assert.equal(prompts.length, 2);
+  assert.equal((await reviewAction(request)).decision, "ask");
+  assert.equal((await reviewAction(delegated)).decision, "allow");
+  assert.equal(prompts.length, 3, "only the delegated request has a reusable allow");
+});
+
+test("review history distinguishes skipped operations from execution without quoting tool output", () => {
+  for (const value of [{ skipped: "dependency-unmet" }, { skipped: "approval-rule-changed" },
+    { skipped: "user-instruction-changed" }, { skipped: "budget" }, { notRun: true }, { status: "skipped" }]) {
+    const messages: ModelMessage[] = [...conversation.slice(0, 2),
+      { role: "tool", content: [{ type: "tool-result", toolCallId: "c1", toolName: "readProjectFile",
+        output: { type: "json", value: { ...value, message: "arbitrary tool output" } } }] }];
+    const [line] = turnActions(messages).shown;
+    assert.match(line, /not executed/);
+    assert.doesNotMatch(line, /arbitrary tool output/);
+    assert.deepEqual(toolsRead(messages), []);
+  }
+});
+
+test("a cached allow cannot replace a review after a denied repeat or a change in earlier tool evidence", async () => {
+  const prompts: string[] = [];
+  const ask: NonNullable<ReviewRequest["ask"]> = async (_, { prompt, read }) => {
+    prompts.push(prompt);
+    return read(verdicts({ decision: prompts.length === 1 ? "allow" : "ask", reason: "checked" }));
+  };
+  const action = { kind: "command" as const, command: "npm test", cwd: "C:/work" };
+  const request = { ...base, action, ask, chatId: "repeats", runId: "same", userText: ["Test the project."] };
+  const original: ModelMessage[] = [{ role: "user", content: request.userText[0] }];
+  const review = (messages: ModelMessage[]) => reviewAction({ ...request, messages });
+  assert.equal((await review(original)).decision, "allow");
+  assert.equal((await review([...conversation, ...original])).decision, "ask");
+  const repeated: ModelMessage = { role: "assistant", content: [
+    { type: "tool-call", toolCallId: "repeat", toolName: "runTerminalCommand", input: { command: action.command } },
+  ] };
+  const result = (output: import("ai").ToolResultPart["output"]): ModelMessage => ({ role: "tool", content: [
+    { type: "tool-result", toolCallId: "repeat", toolName: "runTerminalCommand", output },
+  ] });
+  assert.equal((await review([...original, repeated, result({ type: "execution-denied" })])).decision, "ask");
+  for (const value of [{ status: "failed" }, { status: "timed-out" }, { status: "completed", exitCode: 1 }]) {
+    const prior = [...original, repeated, result({ type: "json", value })];
+    assert.equal((await review(prior)).decision, "ask");
+    assert.match(turnActions(prior).shown[0], /\(failed\)$/);
+  }
+  assert.equal((await review([...original, repeated, result({ type: "json", value: { status: "completed" } })])).decision, "allow");
+  assert.equal(prompts.length, 6);
+});
 
 test("a changed middle instruction, history revision or summary invalidates an allow for the same command", async t => {
   const calls = t.mock.method(languageModel, "doGenerate", async () => reply(verdicts({ decision: "allow", reason: "ok" })));
@@ -162,6 +222,61 @@ for (const mode of ["follow-up", "regenerate", "resume", "superseded approval"] 
     assert.match(prompt, /Ask me before running tests/);
     assert.match(prompt, /Current request/);
     assert.doesNotMatch(prompt, /Old permission|Deleted permission|Outdated request|Abandoned summary/);
+  }
+});
+
+test("extension reviews distinguish connections and revisions while sharing identical requests", async t => {
+  const { externalToolId } = await import("@/lib/extensions/schema");
+  const { resolveToolDescriptor } = await import("@/tools/registry");
+  const first = randomUUID(), second = randomUUID();
+  t.after(async () => { await db.extension.deleteMany({ where: { id: { in: [first, second] } } }); });
+  for (const id of [first, second]) await db.extension.create({ data: {
+    id, name: "Inventory", kind: "mcp-http", config: { type: "mcp-http", url: "http://127.0.0.1:9/mcp" },
+    tools: [{ name: "inspect", description: "Inspect inventory", inputSchema: { type: "object" }, enabled: true }],
+    enabled: true, revision: 1, testedRevision: 1,
+  } });
+  const args = { product: "paper" };
+  async function action(id: string) {
+    const descriptor = await resolveToolDescriptor(externalToolId(id, "inspect"));
+    assert.ok(descriptor?.reviewAction);
+    return descriptor.reviewAction({ arguments: args });
+  }
+  const original = await action(first), other = await action(second);
+  await db.extension.update({ where: { id: first }, data: { revision: 2, testedRevision: 2 } });
+  const revised = await action(first);
+  const prompts: string[] = [];
+  const ask: NonNullable<ReviewRequest["ask"]> = async (_, { prompt, read }) => {
+    prompts.push(prompt);
+    return read(verdicts({ decision: "allow", reason: "First" }, { decision: "ask", reason: "Second" },
+      { decision: "ask", reason: "Revised" }));
+  };
+  const check = (action: ReviewRequest["action"], messages: ModelMessage[] = []) =>
+    reviewAction({ ...base, action, messages, ask, chatId: "inventory", runId: "lookup" });
+  const batch = await Promise.all([original, other, revised, original].map(item => check(item)));
+  assert.deepEqual(batch.map(result => result.decision), ["allow", "ask", "ask", "allow"]);
+  const reviewed = JSON.parse(prompts[0]).actions as { action: string }[];
+  assert.equal(reviewed.length, 3);
+  assert.equal(new Set(reviewed.map(item => JSON.parse(item.action).source)).size, 3);
+  await check(original);
+  assert.equal(prompts.length, 1);
+  await check(other);
+  await check(revised);
+  await check(revised);
+  assert.equal(prompts.length, 3);
+  const after = (extensionId: string, revision: number): ModelMessage[] => [{ role: "assistant", content: [{
+    type: "tool-call", toolCallId: "previous", toolName: externalToolId(extensionId, "inspect"),
+    input: { arguments: args, binding: { extensionId, revision } },
+  }] }];
+  await check(revised, after(first, 2));
+  assert.equal(prompts.length, 3, "an identical action still shares its verdict");
+  await check(revised, after(second, 1));
+  await check(revised, after(first, 1));
+  assert.equal(prompts.length, 5, "other tools and previous revisions change the review context");
+  assert.match(prompts[0], /Inventory/);
+  assert.match(prompts[0], /paper/);
+  for (const prompt of prompts) {
+    assert.doesNotMatch(prompt, /ext[a-f0-9]{56}|extensionId|revision/);
+    assert.ok(!prompt.includes(first) && !prompt.includes(second));
   }
 });
 

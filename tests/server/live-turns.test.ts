@@ -1,7 +1,8 @@
+import { classifyAnswer, type TurnResult } from "@/lib/chat/finish-reason";
 import assert from "node:assert/strict";
 import { test } from "node:test";
 
-const { attachTurn, createTurnOutcomeReader, holdTurn, isTurnLive, isTurnQueued, onTurnEvent, stopTurn, trackIncomingTurn, waitForTurnEnd, waitForTurnSettlement } = await import("@/lib/chat/live-turns");
+const { attachTurn, holdTurn, isTurnLive, isTurnQueued, onTurnEvent, stopTurn, trackIncomingTurn, waitForTurnEnd, waitForTurnSettlement } = await import("@/lib/chat/live-turns");
 const { setSlotCapacity, slotForCall, slotUsage } = await import("@/lib/models/call-slots");
 let capacity = 8;
 setSlotCapacity(async () => capacity);
@@ -10,18 +11,20 @@ const encoder = new TextEncoder();
 const sse = (chunk: object) => encoder.encode(`data: ${JSON.stringify(chunk)}\n\n`);
 
 /** A turn whose chunks are released by the test, ending when told or when its signal stops it. */
-function scriptedTurn(headers: Record<string, string> = {}) {
+function scriptedTurn(headers: Record<string, string> = {}, outcome: TurnResult = { outcome: "succeeded" }) {
   let push!: (chunk: object) => void, end!: () => void, signal!: AbortSignal;
   const start = async (given: AbortSignal) => {
     signal = given;
+    let settle!: (result: TurnResult) => void;
+    const result = new Promise<TurnResult>(resolve => { settle = resolve; });
     const body = new ReadableStream<Uint8Array>({
       start(controller) {
         push = chunk => controller.enqueue(sse(chunk));
-        end = () => controller.close();
-        given.addEventListener("abort", () => { controller.enqueue(sse({ type: "abort" })); controller.close(); }, { once: true });
+        end = () => { settle(outcome); controller.close(); };
+        given.addEventListener("abort", () => { controller.enqueue(sse({ type: "abort" })); settle({ outcome: "stopped" }); controller.close(); }, { once: true });
       },
     });
-    return new Response(body, { headers: { "content-type": "text/event-stream", ...headers } });
+    return { response: new Response(body, { headers: { "content-type": "text/event-stream", ...headers } }), result };
   };
   return { start, push: (chunk: object) => push(chunk), end: () => end(), signal: () => signal };
 }
@@ -123,13 +126,13 @@ test("the request that started a task's turn ending stops it; a turn that asks o
   await reading;
   assert.equal(stopped.signal().aborted, true);
 
-  const asking = scriptedTurn();
+  const asking = scriptedTurn({}, { outcome: "waiting_approval" });
   const asked = readAll(await holdTurn("asking", asking.start, { source: "chat" }));
   asking.push({ type: "tool-approval-request", approvalId: "x", toolCallId: "y" });
   asking.end();
   await asked;
 
-  const failing = scriptedTurn();
+  const failing = scriptedTurn({}, { outcome: "failed", errorCode: "RATE_LIMITED" });
   const failed = readAll(await holdTurn("failing", failing.start, { source: "chat" }));
   failing.push({ type: "error", errorText: JSON.stringify({ error: { code: "RATE_LIMITED" } }) });
   failing.end();
@@ -145,31 +148,45 @@ test("the request that started a task's turn ending stops it; a turn that asks o
 });
 
 test("turn completion requires a successful finish or an actionable approval", () => {
-  const approval = { type: "tool-approval-request", approvalId: "review", toolCallId: "write" };
-  const finish = { type: "finish", finishReason: "length" };
-  const outcome = (...chunks: object[]) => {
-    const reader = createTurnOutcomeReader();
-    for (const chunk of chunks) reader.push(new TextEncoder().encode(`data: ${JSON.stringify(chunk)}\n\n`));
-    return reader.finish(false);
-  };
-  assert.deepEqual(outcome({ type: "text-delta", id: "reply", delta: "Partial reply" }), { outcome: "failed", errorCode: "UPSTREAM_FAILED" });
-  assert.deepEqual(outcome({ type: "finish" }), { outcome: "failed", errorCode: "UPSTREAM_FAILED" });
-  assert.deepEqual(outcome(finish), { outcome: "failed", errorCode: "UPSTREAM_FAILED" });
-  assert.deepEqual(outcome({ type: "finish", finishReason: "stop" }), { outcome: "succeeded" });
-  assert.deepEqual(outcome(approval, finish), { outcome: "waiting_approval" });
-  assert.deepEqual(outcome(approval, { type: "abort" }), { outcome: "stopped" });
-  assert.deepEqual(outcome(approval, { type: "error", errorText: '{"error":{"code":"INTERNAL_ERROR"}}' }),
-    { outcome: "failed", errorCode: "INTERNAL_ERROR" });
+  const base = { stopped: false, waiting: false, finishReason: "stop", text: "Answer", operations: [] };
+  for (const reason of [undefined, "other", "length", "content-filter", "tool-calls"]) {
+    const result = classifyAnswer({ ...base, finishReason: reason });
+    assert.equal(result.outcome, "failed");
+    assert.equal(result.errorCode, "UPSTREAM_FAILED");
+  }
+  assert.equal(classifyAnswer(base).outcome, "succeeded");
+  assert.equal(classifyAnswer({ ...base, text: "   " }).completion?.reason, "empty-report");
+  const approval = { ...base, waiting: true, finishReason: "length" };
+  assert.equal(classifyAnswer(approval).outcome, "waiting_approval");
+  assert.equal(classifyAnswer({ ...approval, stopped: true }).outcome, "stopped");
+  const failed = classifyAnswer({ ...approval, errorCode: "INTERNAL_ERROR" });
+  assert.equal(failed.outcome, "failed");
+  assert.equal(failed.errorCode, "INTERNAL_ERROR");
 });
 
-test("a turn that cannot start leaves nothing behind, and one in a new conversation is known by the id it was given", async () => {
+test("a final-looking chunk cannot settle a turn ahead of its actual failed write", async () => {
+  const turn = scriptedTurn({}, { outcome: "failed", errorCode: "INTERNAL_ERROR" });
+  const result = holdTurn("saving", turn.start, { source: "task", waitForResult: true });
+  turn.push({ type: "finish", finishReason: "stop" });
+  await settle();
+  assert.ok(isTurnLive("saving"));
+  turn.end();
+  assert.deepEqual(await result, { outcome: "failed", errorCode: "INTERNAL_ERROR" });
+  assert.equal(isTurnLive("saving"), false);
+});
+
+test("a failed start releases its reservation and a response cannot displace another conversation", async () => {
   await assert.rejects(holdTurn("broken", async () => { throw new Error("no model"); }, { source: "chat" }));
   assert.equal(isTurnLive("broken"), false);
 
   const turn = scriptedTurn({ "x-chat-id": "made" });
-  const reading = readAll(await holdTurn("placeholder", turn.start, { source: "chat" }));
+  const reading = readAll(await holdTurn("made", turn.start, { source: "chat" }));
+  const other = scriptedTurn({ "x-chat-id": "made" });
+  await assert.rejects(holdTurn("other", other.start, { source: "chat" }), { code: "CONFLICT" });
+  assert.equal(other.signal().aborted, true);
+  assert.equal(isTurnLive("other"), false);
   assert.equal(isTurnLive("made"), true);
-  assert.equal(isTurnLive("placeholder"), false);
+  assert.equal(turn.signal().aborted, false);
   turn.end();
   await reading;
 });

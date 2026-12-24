@@ -14,7 +14,7 @@ type DesktopSettingsView = {
   taskNotifications: Record<DesktopTaskNoticeEvent, boolean>;
 };
 
-type DesktopTaskNoticeEvent = "task-finished" | "task-failed" | "task-needs-approval" | "task-skipped" | "task-missed";
+type DesktopTaskNoticeEvent = "task-unverified" | "task-finished" | "task-failed" | "task-needs-approval" | "task-skipped" | "task-missed";
 
 type DesktopUpdateState = import("../../electron/updater").UpdateState;
 
@@ -84,6 +84,8 @@ interface Window {
     };
     getRuntimeInfo: () => Promise<DesktopRuntimeInfo>;
     chatStorage?: {
+      edit: (edit: import("../../electron/chat-storage").ComposerEdit) => Promise<import("../../electron/chat-storage").EditReceipt>;
+      flushEdits: (ticket: string) => import("../../electron/chat-storage").EditReceipt;
       getItem: (key: string) => string | null;
       setItem: (key: string, value: string) => void;
       removeItem: (key: string) => void;
@@ -94,6 +96,7 @@ interface Window {
     pasteIntoChat?: () => Promise<boolean>;
     openLogsFolder: () => Promise<{ opened: boolean }>;
     getSettings: () => Promise<DesktopSettingsView>;
+    restartService?: () => Promise<void>;
     saveSettings: (
       input: DesktopSettingsInput,
     ) => Promise<{ settings: DesktopSettingsView; restarting: boolean }>;

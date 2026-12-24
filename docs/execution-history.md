@@ -66,30 +66,51 @@ unknown outcome and may already have changed state. Older interruption records
 without that distinction are treated as unknown. Approval requests already
 saved in a conversation remain available through the usual approval flow.
 
-The first follow-up in the same conversation can use recent saved steps and
-result excerpts in its first model request. To return to that task after other
-messages, open **Execution records**, expand the original entry, and select
-**Continue this execution**. It sends a new chat message linked to that run ID.
+The first follow-up in the same conversation can use the interrupted run's
+saved evidence even when no assistant reply was saved. RiA checks the whole
+run for unresolved operations, including background work that outlived the
+answer. Each request shows up to eight records within the available context
+budget, with uncertain outcomes first. When tools are available, the model
+can use `readConversationHistory` with the supplied `restartRunId` and
+`offset` to read another page from that run. Each page replaces the previous
+one for the current turn. Saved tool results keep only a page receipt.
+
+To return to that task after other messages, open **Execution records**,
+expand the original entry, and select **Continue this execution**. It sends
+a new chat message linked to that run ID.
 RiA checks that the record belongs to the conversation and that its workspace
-evidence is still authorized. Results already available in the selected run's
-reply are reused. The model receives the recovered evidence for the request
-without adding it to persistent summaries.
+evidence is still authorized. Paging repeats the authorization check. A
+changed or revoked grant cannot be used to retrieve old workspace results.
+When file reads are allowed, RiA compares available workspace file versions
+with recorded changes. A prior single-file approval grants no new access.
+RiA reuses results already available in the selected run's reply. The model
+receives the recovered evidence for the request without adding it to
+persistent summaries.
 
 Background terminal commands keep their own launch and final-result records
 under the run that started them. The final result stores the terminal status,
 exit code, bounded output and any full-log reference. It may be saved after the
 chat run has finished. After a restart, a launch without a final result is
-presented as an unknown outcome. The model checks current state before
-repeating an uncertain action. Commands remain stopped after restart and
-new actions follow the current approval rule.
+presented as an unknown outcome. A missing exit receipt cannot establish
+whether a process changed a file or completed an external operation.
+RiA asks the model to verify the current state and external receipts before
+proceeding. A possible repeat of an unresolved operation that supports
+approval, such as running the same command again, requires a fresh decision
+even when the conversation normally allows that action automatically.
+Matching uses shortened records and cannot identify every equivalent operation.
+
+If a request fails during preparation, notices about completed background
+commands and user undo or redo actions remain available for the next turn.
 
 ## Task runs
 
-Every run of a [task](tasks.md) is recorded: when it started and finished, whether it was scheduled or started by hand, its status (`running`, `succeeded`, `failed`, `interrupted` or `waiting_approval`), a fixed failure category, and the conversation or backup it produced. **Tasks → Run history** shows the latest 50. A run keeps its task's current name, and keeps its record after the task is deleted. A deleted conversation clears the run's link to it; backup cleanup may remove an older archive, so its entry opens the backup list.
+Each run records its start and finish times, trigger, [status](tasks.md#api), failure category and any conversation or backup it produced. **Tasks → Run history** shows the latest 50. A run shows its task's current name and stays in the history after task deletion. Removing the conversation clears its link and closes any outstanding approval. Backup entries open the backup list because cleanup may have removed an older archive.
 
 Tasks run automatically only inside the desktop service. A browser development server says so on the task page. While a restore holds the workspace, polling defers without claiming a run. A restore switches every task off.
 
 A claim and its run record are committed together, and the claim changes the very field it matched on, so one task cannot be running twice. Different tasks can run at the same time. Completion closes the run and moves the task's next run strictly past the completion time. At desktop service startup, runs still marked running become interrupted and are not replayed.
+
+If the service cannot save a completion, it tries to close the original run with an unknown outcome. While writes remain unavailable, task queries can return HTTP 503 with the affected task and run IDs. Once storage recovers, RiA reconciles the same record without repeating the action. If the service restarted in the meantime, the remaining open claim is marked interrupted. Verify any external effects before starting another run.
 
 ## Recovery
 
@@ -125,9 +146,10 @@ All endpoints require the normal local credential, Host and Origin checks and re
 
 | Endpoint | Behavior |
 | --- | --- |
+| `POST /api/chat/:id/stream` | Send a text update with the live stream's server-issued `target`, a unique request `id` and `text`. The same ID and text are idempotent on the active target. An expired or mismatched target returns 409. |
 | `GET /api/tasks/runs` | Latest 50 runs, optionally for one task with `?taskId=`, and the retention constants |
 | `POST /api/tasks/:id/run` | Starts a run now; 202 once started, 409 while one is in progress |
-| `POST /api/tasks/:id/stop` | Stops the run in progress; 409 when there is none |
+| `POST /api/tasks/:id/stop?runId=...` | Requests cancellation of the specified run. Returns 409 if it is no longer active or already finishing. |
 | `GET /api/diagnostics` | Download bounded sanitized JSON diagnostics |
 
 Activity reviews are now read by the model through `readWorkspaceActivity` inside an ordinary prompt task, so their outcome is the run's own. See [factual workspace reviews](workspace-reviews.md).

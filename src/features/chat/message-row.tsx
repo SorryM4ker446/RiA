@@ -1,25 +1,24 @@
 "use client";
+import { replyStages, storedUpdates, type ReplyStage } from "./steering-display";
+import { AppliedUpdate, SteeringStatus } from "./steering-status";
 import { useLocale } from "@/lib/locale/client";
-import { localizeMessage, t, tf } from "@/lib/locale";
+import { t, tf } from "@/lib/locale";
 import { MarkdownMessage } from "@/components/chat/markdown-message";
 import { AnswerSources } from "@/features/chat/answer-sources";
 import { DocumentAttachment } from "@/components/chat/document-attachment";
 import { DocumentDownload } from "@/features/document-processor/document-download";
 import { documentDownload } from "@/lib/document-processor/schema";
-import { collectEditedFiles } from "@/lib/terminal/file-change-summary";
 import { EditedFiles } from "./edited-files";
 import { toolActivity } from "./tool-activity";
-import { hasSubagentResult, questionRecords } from "./turn-outcomes";
-import { TaskPlan, shownPlan } from "./task-plan";
-import { Reveal } from "@/components/ui/reveal";
-import { QuestionRecords } from "./question-card";
-import { MessageThinking, ReplyPending, ToolRunning } from "./message-thinking";
+import { hasSubagentResult, questionRecords, reportWarning } from "./turn-outcomes";
+import { ReplyPending } from "./message-thinking";
+import { ReplyProcess } from "./reply-process";
+import { replyResults, type ReplyPresentation, type ReplyResults } from "./reply-presentation";
 import { CompactionMarker } from "./compaction-marker";
 import { formatMessageTime, fullMessageTime, readMessageTime } from "./message-time";
-import { readThinking } from "@/lib/chat/thinking";
 import { readMessageNotice } from "@/lib/chat/invocation-schema";
-import { SubagentCard, SubagentNoticeLine, useSubagentViews } from "@/features/chat/subagent-card";
-import { toolLabel } from "./use-tools";
+import { SubagentNoticeLine, useSubagentViews } from "@/features/chat/subagent-card";
+import { catalogToolName } from "./use-tools";
 import { MessageChoices } from "./composer-choices";
 import { readMessageInvocation } from "@/lib/chat/invocation-schema";
 import { isDocumentAttachment } from "@/lib/media/limits";
@@ -36,7 +35,7 @@ import { getFileParts, getMessageRoleLabel, isToolPart, readText } from "@/featu
 import { cn } from "@/lib/utils/cn";
 import { AlertCircle, Check, Copy, ImagePlus, PencilLine, RefreshCw, Trash2 } from "lucide-react";
 import { Spinner } from "@/components/ui/spinner";
-import { memo, useCallback, useEffect, useLayoutEffect, useRef, useState, type KeyboardEvent as ReactKeyboardEvent, type RefObject } from "react";
+import { Fragment, memo, useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState, type KeyboardEvent as ReactKeyboardEvent, type RefObject } from "react";
 import type { ChatState } from "@/features/chat/use-chat-state";
 import type { UIMessage } from "ai";
 import { removalKey } from "@/lib/ui/removal";
@@ -120,16 +119,6 @@ function useAnswerFold(collapsible: boolean, bodyRef: RefObject<HTMLDivElement |
 }
 const ANSWER_FOLD_PX = 448;
 
-/** Whether the answer has begun since the latest reasoning; a later tool step may reason again. */
-function answerStarted(message: UIMessage) {
-  for (let index = message.parts.length - 1; index >= 0; index--) {
-    const part = message.parts[index];
-    if (part.type === "text" && part.text.trim()) return true;
-    if (part.type === "reasoning") return false;
-  }
-  return false;
-}
-
 /** How long a history load may take before its placeholder is shown at all. */
 const SKELETON_DELAY_MS = 200;
 
@@ -202,20 +191,8 @@ function ToolArtifacts({ items }: { items: React.ReactNode[] }) {
 
 function ToolFallback({ parts, runId, text }: { parts: ToolPart[]; runId?: string; text: string }) {
   const views = useSubagentViews();
-  if (parts.some(part => hasSubagentResult(part, views, runId)) || questionRecords(parts).length || collectEditedFiles(parts).files.length) return null;
+  if (parts.some(part => hasSubagentResult(part, views, runId)) || questionRecords(parts).length) return null;
   return <p className="text-sm text-muted-foreground" data-chat-copy-ignore>{text}</p>;
-}
-
-function PendingReply({ launches, runId, reasoning, notice, showIdle, showLaunch }: {
-  launches: ToolPart[]; runId?: string; reasoning: boolean; notice: TurnNotice | null; showIdle: boolean; showLaunch: boolean;
-}) {
-  const views = useSubagentViews();
-  const hasCard = (part: ToolPart) => hasSubagentResult(part, views, runId);
-  const pendingLaunch = showLaunch && launches.some(part =>
-    (part.state === "input-streaming" || part.state === "input-available") && !hasCard(part));
-  return notice || pendingLaunch || (showIdle && !launches.some(hasCard))
-    ? <ReplyPending reasoning={reasoning} notice={notice} />
-    : null;
 }
 
 /** What a row does when acted on; read when used, as the chat's handlers are new on every render. */
@@ -234,12 +211,16 @@ type MessageRowProps = {
   isLast: boolean;
   /** The message just sent, while its turn is live: it arrives with motion. */
   arriving?: boolean;
-  /** The chat status, for the last message only: no other row changes with it. */
-  status: ChatState["status"] | null;
+  /** Only the latest assistant row owns the presentation of the current reply. */
+  reply?: ReplyPresentation;
+  updates?: ChatState["updates"];
+  latestResults?: ReplyResults;
+  actionsLocked: boolean;
   isPending: boolean;
   isEditing: boolean;
   editingText: string;
   resendsEdited: boolean;
+  retainsUpdates?: boolean;
   copyState: "copied" | "refused" | null;
   imageUrl: string | undefined;
   videoUrl: string | undefined;
@@ -261,86 +242,122 @@ type MessageRowProps = {
   actions: RefObject<RowActions | null>;
 };
 
+/** Native editing owns the caret and any IME candidate. Only the save control
+ * needs to render when the text crosses the empty/non-empty boundary. */
+function MessageEditor({ message, editingText, actions, resendsEdited, retainsUpdates, isPending }: Pick<MessageRowProps,
+  "message" | "editingText" | "actions" | "resendsEdited" | "retainsUpdates" | "isPending">) {
+  const textarea = useRef<HTMLTextAreaElement>(null);
+  const composing = useRef(false);
+  const committed = useRef(editingText);
+  const [empty, setEmpty] = useState(!editingText.trim());
+  const resize = (input: HTMLTextAreaElement) => {
+    input.style.height = "auto";
+    input.style.height = `${Math.min(256, Math.max(68, input.scrollHeight))}px`;
+  };
+  useLayoutEffect(() => {
+    const input = textarea.current!;
+    resize(input);
+    input.focus({ preventScroll: true });
+    input.setSelectionRange(input.value.length, input.value.length);
+  }, []);
+  const change = (input: HTMLTextAreaElement) => {
+    resize(input);
+    if (composing.current || committed.current === input.value) return;
+    committed.current = input.value;
+    setEmpty(!input.value.trim());
+    actions.current?.setEditingMessageText(input.value);
+  };
+  const save = () => {
+    if (!composing.current && !isPending && committed.current.trim()) void actions.current?.saveEditedMessage(message);
+  };
+  const onKeyDown = (event: ReactKeyboardEvent<HTMLTextAreaElement>) => {
+    if (composing.current || event.nativeEvent.isComposing || event.keyCode === 229) return;
+    if (event.key === "Escape") {
+      event.preventDefault();
+      actions.current?.cancelEditingMessage();
+    } else if (event.key === "Enter" && (event.ctrlKey || event.metaKey)) {
+      event.preventDefault();
+      save();
+    }
+  };
+  return <div className="chat-user-editor-body">
+    <Textarea ref={textarea}
+      className="chat-user-editor-input block min-h-[68px] w-full resize-none border-0 bg-transparent px-3.5 pb-2 pt-3 text-sm leading-6 shadow-none focus-visible:ring-0"
+      defaultValue={editingText}
+      onChange={event => change(event.currentTarget)}
+      onCompositionStart={() => { composing.current = true; }}
+      onCompositionEnd={event => { composing.current = false; change(event.currentTarget); }}
+      onKeyDown={onKeyDown}
+      rows={2}
+    />
+    {retainsUpdates ? <p className="px-3.5 text-xs text-muted-foreground">{t("chat.steer.editNote")}</p> : null}
+    <div className="chat-user-editor-foot">
+      <Button onClick={() => actions.current?.cancelEditingMessage()} size="sm" type="button" variant="ghost">
+        {t("chat.common.cancel")}
+      </Button>
+      <Button disabled={isPending || empty} onClick={save} size="sm" type="button">
+        {resendsEdited ? t("chat.messages.resendEdited") : t("chat.common.save")}
+      </Button>
+    </div>
+  </div>;
+}
+
 /**
  * One message of the transcript. A streamed reply re-renders the transcript on every
  * delta; only a row whose message or place in the conversation changed does any work,
  * so a long, tool-heavy conversation streams at the cost of an empty one.
  */
 export const MessageRow = memo(function MessageRow({
-  message, previousMetadata, isLast, arriving = false, status, isPending, isEditing, editingText, resendsEdited, copyState, imageUrl, videoUrl,
+  message, previousMetadata, isLast, arriving = false, reply, updates, latestResults, actionsLocked, isPending, isEditing, editingText, resendsEdited, retainsUpdates, copyState, imageUrl, videoUrl,
   attachingImageKey, reuseImageActionLabel, canAttachImage, tools, alwaysReasons, notice = null, canShowSources, compactionSummary, actions, memoryNote, chatId,
 }: MessageRowProps) {
   const locale = useLocale();
   const toolName = (id: string) => {
     // The checklist and questions show as themselves, not as tools the answer used.
     if (id === "updatePlan" || id === "askUser") return null;
-    const tool = tools.find(item => item.id === id);
-    return tool ? (tool.extensionId ? toolLabel(tool) : localizeMessage(tool.displayName)) : null;
+    return catalogToolName(tools, id);
   };
-  const pendingHere = isLast && isPending;
+  const isLive = Boolean(reply?.live);
+  const results = useMemo(() => latestResults ?? (!isLive && message.role === "assistant" ? replyResults(message) : undefined),
+    [latestResults, isLive, message]);
   const isUser = message.role === "user";
   const text = readText(message);
   const fileParts = getFileParts(message);
   const toolParts = message.parts.filter(isToolPart);
-  const thinking = isUser ? null : readThinking(message);
   const invocation = isUser ? readMessageInvocation(message.metadata) : null;
-  const skippedTool = !isUser && !pendingHere && typeof (message.metadata as { skippedTool?: unknown } | undefined)?.skippedTool === "string"
+  const skippedTool = !isUser && !isLive && typeof (message.metadata as { skippedTool?: unknown } | undefined)?.skippedTool === "string"
     ? readMessageInvocation(previousMetadata)?.tool?.label ?? null : null;
-  const isLastAssistantStreaming = status === "streaming" && message.role === "assistant";
-  const isLive = !isUser && isLast && (status === "streaming" || status === "submitted" || toolParts.some(part => part.state === "approval-requested"));
-  const waitingFor = toolParts.find(part => part.state === "approval-requested");
-  const plan = isUser ? null : shownPlan(message, isLive);
-  const isReasoning = isLastAssistantStreaming && message.parts.some(part => part.type === "reasoning" && part.state === "streaming");
+  const isLastAssistantStreaming = reply?.streaming === true;
+  const waitingFor = reply?.waitingFor;
   const isEditable = isUser && fileParts.length === 0 && !isEditing && !isPending;
   const isRegenerable = message.role === "assistant" && isLast;
   // An answer still being written has no time to state yet.
   const savedAt = isLive || isEditing ? null : readMessageTime(message.metadata);
   // An answer that made pictures shows them where they were made, between the text written before and after.
   const pieces = isUser ? null : answerPieces(message);
+  const records = isUser ? undefined : updates ?? storedUpdates(message.metadata);
+  const expired = records?.filter(record => record.state === "expired");
   const savedPictures = !isUser && !pieces ? generatedPictures(toolParts) : [];
   const artifacts = toolArtifacts(toolParts, chatId);
-  const launches = toolParts.filter(part => part.type === "tool-runSubagent");
+  const stages = replyStages(message, text, pieces, records);
   const { runId, runIds } = readRuns(message.metadata);
-  const hasPictureProgress = pieces?.some(piece => piece.kind === "picture" && (piece.picture || piece.state === "input-available"));
+  const activityOptions = { imagePreview: Boolean(pieces), locale };
   const activity = !isUser && (toolParts.length || message.parts.some(part => part.type === "dynamic-tool"))
-    ? toolActivity(message.parts, toolName, { imagePreview: Boolean(pieces), locale }) : null;
+    ? toolActivity(message.parts, toolName, activityOptions) : null;
+  const completion = !isLive && !isUser ? (message.metadata as { completion?: import("@/lib/chat/finish-reason").Completion } | undefined)?.completion : undefined;
   const interrupted = !isLive && !!(message.metadata as { interrupted?: boolean } | undefined)?.interrupted;
   const warning = !isLive && activity && !waitingFor
     ? [interrupted ? t("chat.messages.interruptedTools") : null, activity.warning].filter(Boolean).join(" ") : null;
-  const fallback = !isLive && !warning && !text && !skippedTool && !imageUrl && !videoUrl && !fileParts.length
+  // Declining without resuming ends this reply intentionally. The decision
+  // below explains the outcome when no operation ran.
+  const declined = completion?.delivery === "blocked" && toolParts.length > 0 && toolParts.every(part => part.state === "output-denied");
+  const fallback = !isLive && !declined && !warning && !text && !skippedTool && !imageUrl && !videoUrl && !fileParts.length
     && !artifacts.length && !savedPictures.length && !pieces?.some(piece => piece.kind === "picture" && piece.picture) && activity?.fallback;
   const hasCopyBody = !isEditing && Boolean(text || imageUrl || pieces || savedPictures.length || fileParts.some(file => file.mediaType.startsWith("image/")));
   const [viewing, setViewing] = useState<{ image: ViewedImage; returnTo: () => HTMLElement | null } | null>(null);
   const openPicture = (image: ViewedImage, returnTo: () => HTMLElement | null) => setViewing({ image, returnTo });
-  const editTextareaRef = useRef<HTMLTextAreaElement>(null);
   const foldBodyRef = useRef<HTMLDivElement>(null);
   const fold = useAnswerFold(!isUser && !isLast, foldBodyRef);
-
-  // Place caret at the end when entering edit mode and auto-fit the textarea height to its content.
-  useLayoutEffect(() => {
-    const input = editTextareaRef.current;
-    if (!isEditing || !input) return;
-    input.style.height = "auto";
-    input.style.height = `${Math.min(256, Math.max(68, input.scrollHeight))}px`;
-  }, [isEditing, editingText]);
-  useEffect(() => {
-    const input = editTextareaRef.current;
-    if (!isEditing || !input) return;
-    input.focus({ preventScroll: true });
-    const end = input.value.length;
-    input.setSelectionRange(end, end);
-  }, [isEditing]);
-
-  const onEditKeyDown = (event: ReactKeyboardEvent<HTMLTextAreaElement>) => {
-    if (event.nativeEvent.isComposing) return;
-    if (event.key === "Escape") {
-      event.preventDefault();
-      actions.current?.cancelEditingMessage();
-    } else if (event.key === "Enter" && (event.ctrlKey || event.metaKey) && editingText.trim()) {
-      event.preventDefault();
-      void actions.current?.saveEditedMessage(message);
-    }
-  };
   const reuseButton = (imageUrl: string, key: string, filenameBase: string) => {
     const label = reuseImageActionLabel ?? (canAttachImage && assetIdFromUrl(imageUrl) ? t("chat.contextMenu.attachImage") : null);
     if (!label) return null;
@@ -360,6 +377,29 @@ export const MessageRow = memo(function MessageRow({
       </Button>
     );
   };
+
+  const processFor = (stage: ReplyStage) => <ReplyProcess stage={stage} reply={reply}
+    messageId={message.id} runId={runId} toolName={toolName} notice={notice} alwaysReasons={alwaysReasons}
+    interrupted={interrupted || Boolean(warning)} imagePreview={Boolean(pieces)}
+    activity={stages.length === 1 ? activity : undefined} />;
+  const body = isEditing || (!stages[0].content.length && stages.length === 1) ? null : stages.map(stage => {
+    const { update, content } = stage;
+    return <Fragment key={update?.id ?? "start"}>
+      {update ? <>
+        <AppliedUpdate record={update} arriving={isLastAssistantStreaming} toolName={toolName} />
+        <div className="reply-stage" data-chat-copy-ignore>{processFor(stage)}</div>
+      </> : null}
+      {content.map((piece, index) => {
+        if (piece.kind === "text") return <MarkdownMessage key={"text-" + index} text={piece.text}
+          streaming={isLastAssistantStreaming && stage.current && index === content.length - 1} />;
+        if (!piece.picture && piece.state !== "input-streaming" && piece.state !== "input-available") return null;
+        const picture = piece.picture;
+        return <ChatPicture key={"picture-" + piece.callId} url={picture?.url ?? null} alt={t("chat.messages.generatedImage")} testId="generated-picture" open={openPicture}>
+          {picture ? reuseButton(picture.url, message.id + "-" + piece.callId, "generated-" + picture.mediaId) : null}
+        </ChatPicture>;
+      })}
+    </Fragment>;
+  });
 
   // RiA's own notice that background sub-agents ended: a line between the turns, not the user's message.
   const ownNotice = isUser ? readMessageNotice(message.metadata) : null;
@@ -419,7 +459,7 @@ export const MessageRow = memo(function MessageRow({
                   <PencilLine aria-hidden="true" className="h-3.5 w-3.5" />
                 </Button>
               ) : null}
-              <Button
+              {!actionsLocked ? <Button
                 aria-label={t("chat.messages.delete")}
                 title={t("chat.messages.delete")}
                 onClick={() => actions.current?.requestDeleteMessage(message)}
@@ -428,7 +468,7 @@ export const MessageRow = memo(function MessageRow({
                 variant="ghost"
               >
                 <Trash2 aria-hidden="true" className="h-3.5 w-3.5" />
-              </Button>
+              </Button> : null}
             </div>
           </header>
           )
@@ -448,87 +488,34 @@ export const MessageRow = memo(function MessageRow({
           </header>
         )}
 
-        {isEditing ? (
-          <div className="chat-user-editor-body">
-            <Textarea
-              ref={editTextareaRef}
-              className="chat-user-editor-input block min-h-[68px] w-full resize-none border-0 bg-transparent px-3.5 pb-2 pt-3 text-sm leading-6 shadow-none focus-visible:ring-0"
-              onChange={(event) => actions.current?.setEditingMessageText(event.target.value)}
-              onKeyDown={onEditKeyDown}
-              rows={2}
-              value={editingText}
-            />
-            <div className="chat-user-editor-foot">
-              <Button onClick={() => actions.current?.cancelEditingMessage()} size="sm" type="button" variant="ghost">
-                {t("chat.common.cancel")}
-              </Button>
-              <Button disabled={!editingText.trim()} onClick={() => void actions.current?.saveEditedMessage(message)} size="sm" type="button">
-                {resendsEdited ? t("chat.messages.resendEdited") : t("chat.common.save")}
-              </Button>
-            </div>
-          </div>
-        ) : null}
-        {thinking ? <MessageThinking thinking={thinking} toolName={toolName}
-          live={isLive}
-          reasoning={isReasoning}
-          answering={answerStarted(message)} /> : null}
-        {/* With a checklist on show, the plain "replying" line says nothing it does not; a queue, retry or review still shows. */}
-        {activity?.lines.length ? <ToolRunning key={message.id} lines={activity.lines}
-          live={isLive && !activity.answered}
-          interrupted={interrupted || Boolean(warning)} paused={!!waitingFor || !!notice} /> : null}
-        {isLive && !waitingFor
-          ? <PendingReply launches={launches} runId={runId} reasoning={alwaysReasons} notice={notice}
-            showLaunch={!isReasoning && !activity?.lines.some(line => line.active)}
-            showIdle={!plan && !isReasoning && !text && !activity?.lines.length && !hasPictureProgress && (!thinking || thinking.kind === "hidden")} />
-          : null}
-        {!isUser ? launches.map(part => <SubagentCard key={`subagent-${part.toolCallId}`} part={part} runId={runId} toolName={toolName} />) : null}
-        {isLive && !text && waitingFor ? <p className="reply-waiting" role="status">{t(waitingFor.type === "tool-askUser" ? "chat.messages.waitingForAnswer" : "chat.messages.waitingForApproval")}</p> : null}
+        {isEditing ? <MessageEditor message={message} editingText={editingText} actions={actions}
+          resendsEdited={resendsEdited} retainsUpdates={retainsUpdates} isPending={isPending} /> : null}
+        {!isUser ? processFor(stages[0]) : null}
         {isUser && !isEditing && invocation ? <MessageChoices invocation={invocation} /> : null}
-        {/* Leaves with a fold, not a jump, once the final answer starts. */}
-        <Reveal>{plan ? <TaskPlan messageId={message.id} items={plan} /> : null}</Reveal>
-        {!isUser ? <QuestionRecords parts={toolParts} /> : null}
         <div className={hasCopyBody ? undefined : "contents"} data-chat-copy-body={hasCopyBody || undefined} tabIndex={hasCopyBody ? 0 : undefined}
           role={hasCopyBody ? "group" : undefined} aria-label={hasCopyBody ? t("chat.contextMenu.messageBody") : undefined}>
-        {!isEditing && pieces ? (fold.foldable ? (
+        {body && fold.foldable ? (
           <div className="answer-fold" data-folded={!fold.expanded || undefined} data-overflows={fold.overflows || undefined}>
-            <div ref={foldBodyRef} className="answer-fold-body">{pieces.map((piece, index) => {
-              if (piece.kind === "text") {
-                const after = pieces.slice(0, index).reverse().find(item => item.kind === "picture");
-                return <MarkdownMessage key={`text-after-${after?.kind === "picture" ? after.callId : "start"}`} text={piece.text} streaming={isLastAssistantStreaming && index === pieces.length - 1} />;
-              }
-              if (!piece.picture && piece.state !== "input-streaming" && piece.state !== "input-available") return null;
-              const picture = piece.picture;
-              return <ChatPicture key={`picture-${piece.callId}`} url={picture?.url ?? null} alt={t("chat.messages.generatedImage")} testId="generated-picture" open={openPicture}>
-                {picture ? reuseButton(picture.url, `${message.id}-${picture.callId}`, `generated-${picture.mediaId}`) : null}
-              </ChatPicture>;
-            })}</div>
+            <div ref={foldBodyRef} className="answer-fold-body">{body}</div>
           </div>
-        ) : pieces.map((piece, index) => {
-          if (piece.kind === "text") {
-            const after = pieces.slice(0, index).reverse().find(item => item.kind === "picture");
-            return <MarkdownMessage key={`text-after-${after?.kind === "picture" ? after.callId : "start"}`} text={piece.text} streaming={isLastAssistantStreaming && index === pieces.length - 1} />;
-          }
-          // A call that failed or was refused made nothing to show; the answer says so.
-          if (!piece.picture && piece.state !== "input-streaming" && piece.state !== "input-available") return null;
-          const picture = piece.picture;
-          return <ChatPicture key={`picture-${piece.callId}`} url={picture?.url ?? null} alt={t("chat.messages.generatedImage")} testId="generated-picture" open={openPicture}>
-            {picture ? reuseButton(picture.url, `${message.id}-${picture.callId}`, `generated-${picture.mediaId}`) : null}
-          </ChatPicture>;
-        }))
-          : !isEditing && text ? (fold.foldable ? (
-            <div className="answer-fold" data-folded={!fold.expanded || undefined} data-overflows={fold.overflows || undefined}>
-              <div ref={foldBodyRef} className="answer-fold-body"><MarkdownMessage text={text} streaming={isLastAssistantStreaming} /></div>
-            </div>
-          ) : <MarkdownMessage text={text} streaming={isLastAssistantStreaming} />) : null}
+        ) : body}
+        {/* Once the current step has output, a later notice belongs below it.
+            Inserting a row above the text would move the paragraph being read. */}
+        {!isUser && reply && !waitingFor && !interrupted && !warning && stages.at(-1)?.content.length
+          ? <ReplyPending visible={isLive && !!notice} reasoning={alwaysReasons} notice={notice} /> : null}
         <div className="contents" data-chat-copy-ignore>
-        {skippedTool ? <p className="mt-2 text-xs text-muted-foreground">{tf("chat.slash.toolNotCalled", { name: skippedTool })}</p> : null}
-        {memoryNote && !isUser && !pendingHere ? <p className="answer-memory-note mt-2 text-xs text-muted-foreground" data-outcome={memoryNote.outcome}>
+        {!warning && !skippedTool && (completion?.delivery === "blocked" || completion?.delivery === "incomplete" ||
+          (completion?.delivery === "unverified" && completion.reason !== "awaiting-subagents")) ?
+          <p className="mt-2 text-xs text-warning">{reportWarning(completion.reason) ?? t(`chat.delivery.${completion.delivery}`)}</p> : null}
+        {expired?.length ? <SteeringStatus records={expired} toolName={toolName} /> : null}
+        {skippedTool ? <p className="answer-skipped-tool mt-2 text-xs text-muted-foreground">{tf("chat.slash.toolNotCalled", { name: skippedTool })}</p> : null}
+        {memoryNote && !isUser && !isLive ? <p className="answer-memory-note mt-2 text-xs text-muted-foreground" data-outcome={memoryNote.outcome}>
           {memoryNote.outcome === "updated" ? tf("chat.memoryNote.updated", { added: memoryNote.added, updated: memoryNote.updated, removed: memoryNote.removed })
             : memoryNote.outcome === "full" ? tf("chat.memoryNote.full", { dropped: memoryNote.dropped })
             : t(memoryNote.outcome === "unchanged" ? "chat.memoryNote.unchanged" : "chat.memoryNote.failed")}
           {memoryNote.outcome === "full" ? <> · <SettingsLink section="ria" className="underline-offset-4 hover:underline">{t("chat.memoryNote.manage")}</SettingsLink></> : null}
         </p> : null}
-        {!isUser && !isLastAssistantStreaming && canShowSources ? <AnswerSources message={message} onShowAll={() => actions.current?.onShowSources?.(message.id)} /> : null}
+        {results && canShowSources ? <AnswerSources results={results} onShowAll={() => actions.current?.onShowSources?.(message.id)} /> : null}
         {artifacts.length ? <ToolArtifacts items={artifacts} /> : null}
         </div>
         {savedPictures.map(picture => (
@@ -590,8 +577,9 @@ export const MessageRow = memo(function MessageRow({
         })}
         </div>
         {warning ? <p role="status" className="mt-2 text-xs text-warning" data-chat-copy-ignore>{warning}</p> : null}
-        {fallback ? <ToolFallback parts={toolParts} runId={runId} text={fallback} /> : null}
-        {!isUser && !pendingHere && !toolParts.some(part => part.state === "approval-requested") ? <EditedFiles parts={toolParts} chatId={chatId} runIds={runIds} /> : null}
+        {fallback && !results?.changes.files.length ? <ToolFallback parts={toolParts} runId={runId} text={fallback} /> : null}
+        {results && (results.changes.files.length > 0 || !results.changes.complete)
+          ? <EditedFiles changes={results.changes} chatId={chatId} runIds={runIds} /> : null}
         {!isUser ? (
           <footer className="chat-assistant-actions mt-2 flex flex-wrap items-center gap-1" data-has-fold={fold.overflows || undefined} data-chat-copy-ignore>
             {fold.overflows ? (
@@ -601,7 +589,7 @@ export const MessageRow = memo(function MessageRow({
             ) : null}
             <div
               className="message-actions flex items-center gap-0.5"
-              data-persistent={isLast && !isLive && !isPending ? "true" : undefined}
+              data-persistent={isLast && !isLive ? "true" : undefined}
             >
               {text ? (
                 <Button
@@ -621,8 +609,9 @@ export const MessageRow = memo(function MessageRow({
                   )}
                 </Button>
               ) : null}
-              {isRegenerable && !isPending ? (
+              {isRegenerable && !actionsLocked ? (
                 <Button
+                  disabled={isPending}
                   aria-label={t("chat.messages.regenerate")}
                   title={t("chat.messages.regenerate")}
                   onClick={() => void actions.current?.regenerateMessage(message.id)}
@@ -633,7 +622,7 @@ export const MessageRow = memo(function MessageRow({
                   <RefreshCw aria-hidden="true" className="h-3.5 w-3.5" />
                 </Button>
               ) : null}
-              <Button
+              {!actionsLocked ? <Button
                 aria-label={t("chat.messages.delete")}
                 title={t("chat.messages.delete")}
                 onClick={() => actions.current?.requestDeleteMessage(message)}
@@ -642,7 +631,7 @@ export const MessageRow = memo(function MessageRow({
                 variant="ghost"
               >
                 <Trash2 aria-hidden="true" className="h-3.5 w-3.5" />
-              </Button>
+              </Button> : null}
               {savedAt ? (
                 <time
                   className="message-time ml-1.5 whitespace-nowrap font-mono text-[11px] font-medium tracking-wider tabular-nums text-muted-foreground"

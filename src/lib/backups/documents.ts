@@ -2,6 +2,10 @@ import { createHash } from "node:crypto";
 import { promisify } from "node:util";
 import { gunzip, gzip } from "node:zlib";
 import { z } from "zod";
+import type { KnowledgeDocument, Prisma } from "@prisma/client";
+import { buildDocumentChunks, DOCUMENT_INDEX_VERSION, hashDocumentContent } from "@/lib/documents/chunks";
+import { t } from "@/lib/locale";
+import { ApiError } from "@/lib/server/api-error";
 import { db } from "@/db";
 import { DOCUMENT_LIMITS, documentPagesSchema } from "@/lib/documents/types";
 import { providerIdSchema } from "@/lib/models/preferences-schema";
@@ -33,14 +37,48 @@ const chunkSchema = z.strictObject({
 const payloadSchema = z.strictObject({ pages: documentPagesSchema, chunks: z.array(chunkSchema).max(DOCUMENT_LIMITS.chunks) });
 export type DocumentContent = z.infer<typeof payloadSchema> & { vectors: Buffer };
 
-/** Reads one document's pages, chunks and vectors, a page of chunks at a time, and packs them. */
-export async function packDocumentContent(documentId: string): Promise<Buffer> {
-  const { pages } = await db.knowledgeDocument.findUniqueOrThrow({ where: { id: documentId }, select: { pages: true } });
+type Snapshot = Omit<KnowledgeDocument, "pages"> & { _count: { chunks: number } };
+type Description = { indexVersion: number; contentHash: string; characterCount: number; chunkCount: number };
+
+type IndexedPages = {
+  pages: DocumentContent["pages"];
+  chunks: Pick<DocumentContent["chunks"][number], "ordinal" | "text" | "pageNumber" | "heading">[];
+};
+
+export function matchesDocumentIndex(indexVersion: number, content: IndexedPages) {
+  // An archive made by an earlier writer can have old pages and
+  // equally many new chunks. Compare the actual searchable content when
+  // we know the originating chunker. Older formats used different keys.
+  if (indexVersion !== DOCUMENT_INDEX_VERSION) return true;
+  const chunks = buildDocumentChunks(content.pages, { allowEmpty: true });
+  const byOrdinal = new Map(content.chunks.map(chunk => [chunk.ordinal, chunk]));
+  return chunks.length === content.chunks.length && chunks.every(chunk => {
+    const archived = byOrdinal.get(chunk.ordinal);
+    return archived && archived.text === chunk.text && archived.pageNumber === chunk.pageNumber && archived.heading === chunk.heading;
+  });
+}
+
+function checkDocumentContent(document: Description, content: IndexedPages) {
+  if (document.chunkCount !== content.chunks.length || !matchesDocumentIndex(document.indexVersion, content)
+    || document.characterCount !== content.pages.reduce((sum, page) => sum + page.text.length, 0)
+    || document.contentHash !== hashDocumentContent(JSON.stringify(content.pages))) {
+    throw new ApiError({ code: "VALIDATION_ERROR", message: t("lib.backups.inconsistentDocument") });
+  }
+}
+
+async function readBlock(tx: Prisma.TransactionClient, snapshot: Snapshot) {
+  const { _count: _counts, ...version } = snapshot;
+  const documentId = version.id;
+  // vectorRevision covers chunk and vector changes, including changes that
+  // leave the page hash and number of chunks untouched.
+  const row = await tx.knowledgeDocument.findFirst({ where: version, select: { pages: true } });
+  if (!row) throw new ApiError({ code: "CONFLICT", message: t("lib.backups.documentChanged") });
+  const pages = documentPagesSchema.parse(row.pages);
   const chunks: z.infer<typeof chunkSchema>[] = [];
   const vectors: Buffer[] = [];
   let offset = 0;
   for (let after: string | undefined; ;) {
-    const rows = await db.documentChunk.findMany({
+    const rows = await tx.documentChunk.findMany({
       where: { documentId, ...(after ? { id: { gt: after } } : {}) }, orderBy: { id: "asc" }, take: 2000,
       select: { id: true, chunkKey: true, ordinal: true, pageNumber: true, text: true, heading: true, tokenCount: true, vector: true, embeddingModelProvider: true, embeddingModelId: true, embeddingContextHash: true },
     });
@@ -55,6 +93,12 @@ export async function packDocumentContent(documentId: string): Promise<Buffer> {
     if (rows.length < 2000) break;
     after = rows.at(-1)!.id;
   }
+  return { pages, chunks, vectors };
+}
+
+export async function packDocumentContent(snapshot: Snapshot): Promise<Buffer> {
+  const { pages, chunks, vectors } = await db.$transaction(tx => readBlock(tx, snapshot), { timeout: 30_000 });
+  checkDocumentContent({ ...snapshot, chunkCount: snapshot._count.chunks }, { pages, chunks });
   const json = Buffer.from(JSON.stringify({ pages, chunks }));
   const head = Buffer.alloc(12);
   MAGIC.copy(head); head.writeUInt32BE(FORMAT, 4); head.writeUInt32BE(json.length, 8);
@@ -63,8 +107,18 @@ export async function packDocumentContent(documentId: string): Promise<Buffer> {
 
 export const contentDigest = (bytes: Buffer) => createHash("sha256").update(bytes).digest("hex");
 
-/** Unpacks and checks one document's block; any inconsistency is an invalid archive. */
-export async function unpackDocumentContent(bytes: Buffer): Promise<DocumentContent> {
+/** Both import and restore validate the unpacked block against the same manifest snapshot. */
+export async function unpackDocumentContent(bytes: Buffer, document: Description, signal?: AbortSignal): Promise<DocumentContent> {
+  signal?.throwIfAborted();
+  const content = await unpackBlock(bytes).catch(() => {
+    throw new ApiError({ code: "VALIDATION_ERROR", message: t("lib.backups.invalidArchive") });
+  });
+  signal?.throwIfAborted();
+  checkDocumentContent(document, content);
+  return content;
+}
+
+async function unpackBlock(bytes: Buffer): Promise<DocumentContent> {
   const frame = await unzip(bytes, { maxOutputLength: DOCUMENT_CONTENT_EXPANDED_BYTES });
   if (frame.length < 12 || !frame.subarray(0, 4).equals(MAGIC) || frame.readUInt32BE(4) !== FORMAT) throw new Error("Unknown document content");
   const length = frame.readUInt32BE(8);

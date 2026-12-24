@@ -38,6 +38,7 @@ export type NextServerOptions = {
    * left holding.
    */
   signal?: AbortSignal;
+  onSpawn?: (server: RunningNextServer) => void;
   /**
    * Told when a service that was ready stops answering because its process is
    * gone.
@@ -115,7 +116,7 @@ async function waitForHealth(
 
   while (Date.now() - startedAt < timeoutMs) {
     if (signal?.aborted) throw launchCancelledError(signal);
-    if (child.exitCode !== null) {
+    if (child.exitCode !== null || child.signalCode !== null) {
       throw new Error(`Local Next.js service exited before becoming ready (code ${child.exitCode}).`);
     }
 
@@ -145,11 +146,15 @@ async function waitForHealth(
 function waitForExit(child: ChildProcess, timeoutMs: number): Promise<boolean> {
   if (child.exitCode !== null || child.signalCode !== null) return Promise.resolve(true);
   return new Promise((resolve) => {
-    const timeout = setTimeout(() => resolve(false), timeoutMs);
-    child.once("exit", () => {
+    function exited() {
       clearTimeout(timeout);
       resolve(true);
-    });
+    }
+    const timeout = setTimeout(() => {
+      child.off("exit", exited);
+      resolve(false);
+    }, timeoutMs);
+    child.once("exit", exited);
   });
 }
 
@@ -170,7 +175,7 @@ async function stopChild(child: ChildProcess, logger: DesktopLogger): Promise<vo
   } else {
     child.kill("SIGKILL");
   }
-  await waitForExit(child, 3_000);
+  if (!await waitForExit(child, 3_000)) throw new Error("Unable to confirm that the local service stopped.");
 }
 
 export async function startNextServer(options: NextServerOptions): Promise<RunningNextServer> {
@@ -228,9 +233,13 @@ export async function startNextServer(options: NextServerOptions): Promise<Runni
    */
   let stopping = false;
   let ready = false;
+  let teardown: Promise<void> | undefined;
   const stop = () => {
     stopping = true;
-    return stopChild(child, options.logger);
+    return teardown ??= stopChild(child, options.logger).catch(error => {
+      teardown = undefined;
+      throw error;
+    });
   };
   child.once("error", (error) => options.logger.error("Local Next.js service process error", error));
   /*
@@ -246,7 +255,9 @@ export async function startNextServer(options: NextServerOptions): Promise<Runni
     options.onUnexpectedExit?.({ child, code, signal });
   });
 
+  const server = { child, origin, stop };
   try {
+    options.onSpawn?.(server);
     await waitForHealth(origin, child, options.signal);
     // The health check can succeed in the same turn the caller gives up, so the
     // last word belongs to the caller: a launch nobody adopted must be stopped
@@ -260,7 +271,7 @@ export async function startNextServer(options: NextServerOptions): Promise<Runni
     }
     ready = true;
     options.logger.info("Local Next.js service is ready", { origin });
-    return { child, origin, stop };
+    return server;
   } catch (error) {
     await stop();
     throw error;

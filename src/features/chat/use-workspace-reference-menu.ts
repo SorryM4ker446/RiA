@@ -12,7 +12,8 @@ export function useWorkspaceReferenceMenu({ input, chatId, grantId, textarea, in
   const [caret, setCaret] = useState(0);
   const [dismissed, setDismissed] = useState<string | null>(null);
   const [result, setResult] = useState<{ key: string; entries: WorkspaceReference[]; failed?: boolean } | null>(null);
-  const match = /(?:^|[^A-Za-z0-9_./@-])@([^\s"@:*?]{0,180})$/u.exec(input.slice(0, caret));
+  const match = chatId && grantId && input.includes("@")
+    ? /(?:^|[^A-Za-z0-9_./@-])@([^\s"@:*?]{0,180})$/u.exec(input.slice(0, caret)) : null;
   const query = match?.[1].replaceAll("\\", "/") ?? "";
   const start = caret - (match?.[1].length ?? 0) - 1;
   const key = chatId && grantId && match ? JSON.stringify([chatId, grantId, start, query]) : null;
@@ -41,8 +42,9 @@ export function useWorkspaceReferenceMenu({ input, chatId, grantId, textarea, in
     run: () => {
       if (!insert(entry, start, caret)) { setDismissed(key); return; }
       const end = start + workspaceReferenceText(entry.path).length + 1;
+      const box = textarea.current;
       setCaret(end);
-      requestAnimationFrame(() => { textarea.current?.focus(); textarea.current?.setSelectionRange(end, end); });
+      requestAnimationFrame(() => { if (box && textarea.current === box) { box.focus(); box.setSelectionRange(end, end); } });
     },
   }));
   const { activeIndex, setActiveIndex } = useMenuSelection(open ? key : null, items);

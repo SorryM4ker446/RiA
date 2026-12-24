@@ -86,7 +86,9 @@ test("a restarted Electron profile migrates historical composer data without con
 
   const env = { ...process.env };
   delete env.ELECTRON_RUN_AS_NODE;
-  const run = (stage: string) => promisify(execFile)(resolveInstalledElectron(), [script, stage], {
+  // Isolate Chromium from other Electron fixtures even before the entry
+  // script runs. All five launches intentionally share this one profile.
+  const run = (stage: string) => promisify(execFile)(resolveInstalledElectron(), [script, "--user-data-dir=" + join(root, "profile"), stage], {
     cwd: root, env, windowsHide: true, timeout: 20_000, signal: t.signal,
   });
   await run("seed");

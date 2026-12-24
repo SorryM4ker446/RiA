@@ -98,13 +98,14 @@ Auto reviews terminal commands that read files too. For exact text, the assistan
 can use the scoped `readProjectFile` tool without sending a shell command for
 approval. The same applies to `readExternalProjectFile` for an individual local file.
 
-Reviews are kept few and short. The calls the model makes in one step are reviewed
-together in one model call, with a verdict for each. A turn has at most one review
-in flight; calls made meanwhile wait and go together in the next one. An **allow**
+Calls that share the same review context are reviewed together, with a verdict
+for each. A turn has at most one review in flight. Pending calls are grouped
+by their instructions, model and evidence, including delegated work. An **allow**
 can be reused for the same action in the same conversation and workspace while
 the request, history revision, summary, user messages and other actions in the
-turn remain unchanged. Reuse lasts up to 30 minutes. A repeated `npm test` is reviewed once, but the
-same command after other steps is reviewed again with them. An **ask** is never
+turn remain unchanged. Reuse lasts up to 30 minutes. A successful `npm test`
+can reuse its review on an immediate repeat. A failed, cancelled, skipped or
+denied attempt, or intervening actions, require a fresh review. An **ask** is never
 reused. File organization outside the workspace and picture generation
 receive fresh reviews. The fixed review rules lead the prompt, so providers with prompt caching bill them at cache rates.
 Each review is billed and recorded like the conversation's other calls. A review
@@ -802,14 +803,27 @@ Historical standalone file-tool references remain readable in these details.
 To follow up on a completed sub-agent task, pass its ID as `previousId` to
 `runSubagent`. Find the ID in the expanded card or through `checkSubagents`.
 Each follow-up gets a new ID. Continue from the most recent successful task.
-The conversation, workspace, document scope and unattended status must match.
+The conversation, workspace, delegated directory, document scope and unattended
+status must match. Repeat the same `directory` for a scoped task. Every call
+defaults to read-only. Terminal work requires explicit `access: "inherit"`
+and remains subject to the conversation's approval rule.
 RiA rechecks current permissions and rebuilds up to eight turns of briefs,
 reports and recent activity summaries within about 24,000 characters. Tool
 payloads and approvals do not transfer. Older tasks with no recorded scope
 remain available as reports only.
 
-The main agent and task sub-agents compare successive tool calls and results
-within each turn. When a sequence of one to four steps repeats three times
-without change, RiA prompts the model to change approach. A fourth identical
-cycle requests a final answer with no further tools. Waiting and status checks
-are excluded.
+The main agent and each task sub-agent track progress independently. When a
+sequence of one to four steps repeats three times with the same inputs and
+results, RiA prompts the model to change approach. A fourth identical cycle
+requests a final answer with tools disabled for that stream. An immediate
+status check counts, even if the elapsed time has changed. A real command
+wait, newly printed output or an answer from the user breaks the cycle.
+
+Changing the search terms can still return the same evidence. After three
+cycles of equivalent search results, errors or blocked actions, RiA suggests
+checking the source, scope or prerequisites. The model keeps its tools for
+further investigation. This comparison requires a matching outcome for every
+call in each step. It preserves differences such as a new source, an advancing
+report page or a change to a file. A new task instruction or background
+report starts a fresh comparison. The reminders apply only to the current
+model request.

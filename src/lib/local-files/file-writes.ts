@@ -12,15 +12,41 @@ import { moveWindowsFileWithoutReplacement } from "./windows-file-security";
 
 type Locks = Map<string, Promise<unknown>>;
 const locks = (): Locks => ((globalThis as { __riaFileWriteLocks?: Locks }).__riaFileWriteLocks ??= new Map());
-const keyOf = (absolutePath: string) => (process.platform === "win32" ? absolutePath.toLowerCase() : absolutePath);
+const keyOf = (absolutePath: string) => process.platform === "win32" ? path.normalize(absolutePath).toLowerCase() : path.normalize(absolutePath);
 
-/** Runs work once every earlier RiA write to the same file has finished. */
-export async function withFileWriteLock<T>(absolutePath: string, work: () => Promise<T>): Promise<T> {
-  const key = keyOf(absolutePath);
-  const previous = locks().get(key) ?? Promise.resolve();
-  const run = previous.catch(() => {}).then(work);
-  locks().set(key, run);
-  try { return await run; } finally { if (locks().get(key) === run) locks().delete(key); }
+export function withFileWriteLock<T>(absolutePath: string, work: () => Promise<T>, signal?: AbortSignal) {
+  return withFileWriteLocks([absolutePath], work, signal);
+}
+
+/** Queue all paths together before yielding. Opposite moves cannot hold one end while waiting on the other. */
+export async function withFileWriteLocks<T>(paths: string[], work: () => Promise<T>, signal?: AbortSignal): Promise<T> {
+  signal?.throwIfAborted();
+  const keys = [...new Set(paths.map(keyOf))].sort();
+  let release!: () => void;
+  const done = new Promise<void>(resolve => { release = resolve; });
+  const pending = keys.map(key => {
+    const previous = locks().get(key);
+    // Cancellation releases free paths immediately. On each occupied path
+    // later waiters must still wait for that path's previous owner.
+    const tail = previous ? previous.then(() => done) : done;
+    locks().set(key, tail);
+    void tail.then(() => { if (locks().get(key) === tail) locks().delete(key); });
+    return previous;
+  });
+  let abort: (() => void) | undefined;
+  try {
+    const ready = Promise.all(pending);
+    if (signal && pending.some(Boolean)) {
+      const cancelled = new Promise<never>((_, reject) => {
+        abort = () => reject(signal.reason);
+        signal.addEventListener("abort", abort, { once: true });
+      });
+      try { await Promise.race([ready, cancelled]); }
+      finally { signal.removeEventListener("abort", abort!); }
+    } else await ready;
+    signal?.throwIfAborted();
+    return await work();
+  } finally { release(); }
 }
 
 /** The target already exists: nothing was written over it. */

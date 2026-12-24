@@ -1,50 +1,57 @@
 import assert from "node:assert/strict";
 import { test } from "node:test";
 import { runMediaGeneration } from "@/features/chat/use-media-generation";
-import { mapStoredMessagesToUI } from "@/features/chat/page-utils";
+import { ConversationSession, DRAFT_CHAT } from "@/features/chat/conversation-session";
+import type { ChatTransport, UIMessage } from "ai";
 
 function deferred<T = any>() {
   let resolve, reject;
   const promise = new Promise<T>((yes, no) => { resolve = yes; reject = no; });
   return { promise, resolve, reject };
 }
-const message = (id, text = id) => ({ id, role: "user", parts: [{ type: "text", text }] });
+const message = (id, text = id): UIMessage => ({ id, role: "user", parts: [{ type: "text", text }] });
+function textOf(message: UIMessage) {
+  const part = message.parts[0];
+  assert.equal(part.type, "text");
+  return part.text;
+}
 const json = (body) => Response.json(body);
 
-type TestMessage = ReturnType<typeof message>;
-type TestState = { messages: TestMessage[]; assets: Record<string, string>; attachments: string[]; error: string | null; generating: boolean };
 type EnsureActiveChatId = (title: string, shouldActivate?: () => boolean) => Promise<string>;
 
-function setup(t, kind: "image" | "video", { initialChatId = "A", ensure }: { initialChatId?: string | null; ensure?: EnsureActiveChatId } = {}) {
-  let version = 0;
-  const originVersion = version;
-  const state: TestState = { messages: [message("A-history")], assets: {}, attachments: ["A-reference"], error: null, generating: false };
-  let view;
-  function switchView(chatId, messages, ready = true) {
-    version += 1;
-    state.messages = messages;
-    state.assets = {};
-    state.attachments = [`${chatId}-reference`];
-    state.error = `${chatId}-error`;
-    view = {
-      chatId, ready,
-      setMessages(update) { state.messages = typeof update === "function" ? update(state.messages) : update; },
-      async reloadMessages(id) {
-        assert.equal(id, view.chatId);
-        const stored = persisted.filter((row) => row.chatId === id).map((row, index) => ({ ...row, id: `db-${index}`, createdAt: new Date().toISOString() }));
-        const mapped = mapStoredMessagesToUI(stored);
-        // Reloading replaces the slot with real UIMessages; the assertions read it as TestMessage.
-        state.messages = mapped.uiMessages as unknown as TestMessage[];
-        state.assets = kind === "image" ? mapped.imageMap : mapped.videoMap;
-        view.ready = true;
-        reloaded.push(id);
-      },
-    };
-  }
+function setup(t, kind: "image" | "video", { initialChatId = "A", ensure, loseReceipts }: {
+  initialChatId?: string | null; ensure?: EnsureActiveChatId; loseReceipts?: boolean;
+} = {}) {
   const persisted = [];
   const reloaded = [];
-  switchView(initialChatId, initialChatId ? state.messages : [], Boolean(initialChatId));
-  version = originVersion;
+  const initialHistory = deferred();
+  function make(id: string) {
+    return new ConversationSession(id, {} as ChatTransport<UIMessage>, {
+      history: id === "A" && !initialChatId ? "idle" : "ready",
+      readHistory: async chatId => {
+        reloaded.push(chatId);
+        return initialHistory.promise;
+      },
+    });
+  }
+  const target = make("A");
+  const origin = initialChatId ? target : make(DRAFT_CHAT);
+  let active = origin;
+  let error: string | null = null;
+  const state = {
+    get messages() { return active.chat.messages; },
+    get assets() { return kind === "image" ? active.getSnapshot().images : active.getSnapshot().videos; },
+    get attachments() { return active.getSnapshot().draft.attachments.map(item => item.filename); },
+    get error() { return error; },
+    get generating() { return active.getSnapshot().directOperation === kind; },
+  };
+  function switchView(chatId, messages) {
+    active = !chatId ? origin : chatId === "A" ? target : make(chatId);
+    active.chat.messages = messages;
+    active.setDraft({ text: "", attachments: [{ type: "file", url: "/api/media/reference", mediaType: "image/png", filename: chatId + "-reference" }] }, { persist: false });
+    error = `${chatId}-error`;
+  }
+  switchView(initialChatId, initialChatId ? [message("A-history")] : []);
   const mediaStarted = deferred();
   const mediaResult = deferred();
   const refreshStarted = deferred();
@@ -55,27 +62,34 @@ function setup(t, kind: "image" | "video", { initialChatId = "A", ensure }: { in
       mediaStarted.resolve(JSON.parse(options.body));
       return await mediaResult.promise;
     }
+    if (loseReceipts && !options.method) {
+      const row = persisted.find(entry => url === "/api/conversations/A/messages/" + entry.clientMessageId);
+      assert.ok(row);
+      return json({ data: row });
+    }
     assert.match(String(url), /^\/api\/conversations\/A\/messages$/);
     persisted.push({ ...JSON.parse(options.body), chatId: "A" });
+    if (loseReceipts) throw new TypeError("Receipt lost");
     return json({ data: {} });
   });
   const options = {
-    kind, content: "draw the sea", model: { providerId: "openrouter" as const, modelId: "test-model" }, uploadParts: [],
-    getView: () => view,
-    isOriginView: () => originVersion === version,
-    ensureActiveChatId: ensure ?? (async () => "A"),
+    kind, content: "draw the sea", model: { providerId: "openrouter" as const, modelId: "test-model" },
+    uploadParts: origin.getSnapshot().draft.attachments,
+    session: origin,
+    isVisible: owner => active === owner,
+    beginDirect: (operation, title) => origin.beginDirect(operation, async () => {
+      if (ensure) assert.equal(await ensure(title, () => active === origin), "A");
+      return target;
+    }),
     async loadChats(options) {
       refreshOptions.push(options);
       refreshStarted.resolve();
       if (refreshResult) await refreshResult.promise;
     },
-    setPageError(error) { state.error = error; },
-    setAsset(id, url) { state.assets[id] = url; },
-    clearAttachments() { state.attachments = []; },
-    setGenerating(value) { state.generating = value; },
+    setPageError(change) { error = typeof change === "function" ? change(error) : change; },
   };
   return {
-    state, options, persisted, reloaded, switchView, mediaStarted, mediaResult, refreshStarted, refreshOptions,
+    state, options, target, persisted, reloaded, initialHistory, switchView, mediaStarted, mediaResult, refreshStarted, refreshOptions,
     holdRefresh() { refreshResult = deferred(); return refreshResult; },
     succeed() { mediaResult.resolve(json({ asset: { assetId: "asset-A", relativePath: "A/result.png", mediaType: kind === "image" ? "image/png" : "video/mp4", url: "/api/media/asset-A" }, modelId: "test-model" })); },
     fail() { mediaResult.reject(new Error("provider A failed")); },
@@ -83,6 +97,40 @@ function setup(t, kind: "image" | "video", { initialChatId = "A", ensure }: { in
 }
 
 for (const kind of ["image", "video"] as const) {
+  test(`${kind} checks committed prompt and result after lost POST receipts without repeating writes`, async t => {
+    const run = setup(t, kind, { loseReceipts: true });
+    run.succeed();
+    await runMediaGeneration(run.options);
+    assert.deepEqual(run.persisted.map(row => [row.role, row.status]), [["user", "success"], ["assistant", "success"]]);
+    assert.equal(run.state.assets[run.persisted[1].clientMessageId], "/api/media/asset-A");
+    assert.deepEqual(run.state.attachments, []);
+  });
+
+  test(`${kind} survives a quiet history request that started before generation`, async t => {
+    const run = setup(t, kind);
+    const stale = run.target.loadHistory({ quiet: true });
+    const pending = runMediaGeneration(run.options);
+    await run.mediaStarted.promise;
+    run.succeed();
+    await pending;
+    run.initialHistory.resolve({ data: [] });
+    await stale;
+    const id = run.persisted[1].clientMessageId;
+    assert.equal(run.state.messages.at(-1)?.id, id);
+    assert.equal(run.state.assets[id], "/api/media/asset-A");
+  });
+
+  test(`${kind} loses permission to save a late result when its owner is removed`, async t => {
+    const run = setup(t, kind);
+    const pending = runMediaGeneration(run.options);
+    await run.mediaStarted.promise;
+    run.target.dispose();
+    run.succeed();
+    await pending;
+    assert.deepEqual(run.persisted.map(item => item.role), ["user"]);
+    assert.deepEqual(run.state.assets, {});
+  });
+
   for (const outcome of ["success", "failure"]) {
     test(`${kind} ${outcome} persists to A without modifying B's messages, assets, attachments or error`, async (t) => {
       const run = setup(t, kind);
@@ -91,6 +139,7 @@ for (const kind of ["image", "video"] as const) {
       assert.equal((await run.mediaStarted.promise).chatId, "A");
       run.switchView("B", [message("B-history"), message("B-draft")]);
       const before = structuredClone(run.state);
+      assert.equal(before.generating, false);
       if (outcome === "success") run.succeed(); else run.fail();
       await pending;
       assert.deepEqual(run.state, { ...before, generating: false });
@@ -112,7 +161,7 @@ for (const kind of ["image", "video"] as const) {
       assert.deepEqual(run.state.messages.slice(0, 3).map(({ id }) => id), ["newly-loaded-history", user.id, "new-message"]);
       assert.equal(run.state.messages.length, 4);
       assert.equal(run.state.messages[3].id, run.persisted[1].clientMessageId);
-      assert.match(run.state.messages[3].parts[0].text, outcome === "success" ? /生成完成/ : /生成失败/);
+      assert.match(textOf(run.state.messages[3]), outcome === "success" ? /生成完成/ : /生成失败/);
       assert.deepEqual(run.state.attachments, ["A-reference"]);
       assert.equal(run.state.error, "A-error");
       assert.equal(Object.keys(run.state.assets).length, outcome === "success" ? 1 : 0);
@@ -157,6 +206,7 @@ for (const kind of ["image", "video"] as const) {
     run.switchView("B", [message("B-history")]);
     assert.equal(shouldActivate(), false);
     ensured.resolve("A");
+    run.initialHistory.resolve({ data: [] });
     await run.mediaStarted.promise;
     run.succeed();
     await pending;
@@ -165,19 +215,23 @@ for (const kind of ["image", "video"] as const) {
     assert.ok(run.persisted.every(({ chatId }) => chatId === "A"));
   });
 
-  test(`${kind} new-chat completion reloads in-flight initial history after persistence`, async (t) => {
+  test(`${kind} waits for initial history before publishing a new-chat result`, async (t) => {
     const ensured = deferred();
     const run = setup(t, kind, { initialChatId: null, ensure: async () => await ensured.promise });
     const pending = runMediaGeneration(run.options);
-    run.switchView("A", [], false);
+    run.switchView("A", []);
     ensured.resolve("A");
-    await run.mediaStarted.promise;
     assert.deepEqual(run.state.messages, []);
+    assert.deepEqual(run.persisted, []);
+    run.initialHistory.resolve({ data: [] });
+    await run.mediaStarted.promise;
     run.succeed();
     await pending;
     assert.deepEqual(run.reloaded, ["A"]);
+    assert.equal(run.options.session.hasDraft, false, "the sent reference leaves its source after first-send creation");
+    assert.deepEqual(run.state.attachments, ["A-reference"], "a reference chosen in the new session survives");
     assert.equal(run.state.messages.length, 2);
-    assert.match(run.state.messages[1].parts[0].text, /生成完成/);
+    assert.match(textOf(run.state.messages[1]), /生成完成/);
   });
 }
 

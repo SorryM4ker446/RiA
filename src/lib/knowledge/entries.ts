@@ -1,6 +1,5 @@
 import { db } from "@/db";
-import { embedTextWithModel } from "@/lib/ai/embedding";
-import { Prisma } from "@prisma/client";
+import { embedEntry, entryEmbeddingFields } from "./entry-embedding";
 import { getEntrySearchCandidates, LOOKUP_ENTRY_POLICY, rankByScore } from "@/lib/knowledge/entry-retrieval";
 import { recordWorkspaceEvent } from "@/lib/activity/events";
 import { ApiError } from "@/lib/server/api-error";
@@ -40,7 +39,7 @@ export async function saveKnowledgeEntry(input: SaveEntryInput) {
   }
 
   // Best-effort embedding; falls back to null (keyword-only retrieval) on failure.
-  const { embedding, modelRef } = await embedTextWithModel(`${normalizedKey} ${normalizedValue}`);
+  const embedded = await embedEntry(normalizedKey, normalizedValue);
 
   const source = input.source ?? "manual";
   const confirmed = source === "manual";
@@ -63,6 +62,7 @@ export async function saveKnowledgeEntry(input: SaveEntryInput) {
     }
   }
   if (!confirmed && existing?.confirmed) return existing;
+  const fields = await entryEmbeddingFields(tx, existing, normalizedValue, embedded);
   const saved = await tx.memory.upsert({
     where: { key },
     update: {
@@ -72,10 +72,7 @@ export async function saveKnowledgeEntry(input: SaveEntryInput) {
       // edit does not silently leave it waiting.
       confirmed: confirmed ? true : undefined,
       ...(input.score !== undefined ? { score: input.score } : {}),
-      // Never retain an embedding for an old value when embedding the new text fails.
-      embedding: embedding ?? Prisma.DbNull,
-      embeddingModelId: embedding ? modelRef?.modelId : null,
-      embeddingModelProvider: embedding ? modelRef?.providerId : null,
+      ...fields,
     },
     create: {
       key,
@@ -83,9 +80,7 @@ export async function saveKnowledgeEntry(input: SaveEntryInput) {
       score: input.score ?? 0.5,
       source,
       confirmed,
-      ...(embedding ? { embedding } : {}),
-      embeddingModelId: embedding ? modelRef?.modelId : null,
-      embeddingModelProvider: embedding ? modelRef?.providerId : null,
+      ...fields,
     },
   });
   if (confirmed && !existing?.confirmed) await recordWorkspaceEvent(tx, { kind: "memory.confirmed", entityId: saved.id, label: saved.key });

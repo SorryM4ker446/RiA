@@ -16,7 +16,9 @@ export const providerIds = ["openrouter", "deepseek"] as const;
 export type ProviderId = typeof providerIds[number];
 export const providerIdSchema = z.enum(providerIds);
 
-const id = z.string().min(1).max(200);
+// An existing bare id can use all 200 characters before migration adds the provider.
+export const preferenceModelKey = z.string().min(1).refine(key => key.length <= 200
+  || providerIds.some(provider => key.startsWith(provider + ":") && key.length <= provider.length + 1 + 200));
 export const modelIdSchema = z.string().min(1).max(200);
 const PRICE_MAX = 1_000_000;
 const price = z.number().min(0).max(PRICE_MAX).nullable();
@@ -96,7 +98,7 @@ export const DEFAULT_MAX_CONCURRENT = 8;
 export const DEFAULT_IMAGE_REQUESTS_PER_MINUTE = 12;
 export const legacyModelCandidateSchema = z.strictObject({ mode: z.enum(libraryModes), ref: modelRefSchema });
 const preferencesShape = {
-  contextLimits: z.record(id, z.strictObject({
+  contextLimits: z.record(preferenceModelKey, z.strictObject({
     contextLength: z.number().int().min(1024).max(100_000_000).nullable(),
     maxOutputTokens: z.number().int().min(1).max(1_000_000).nullable(),
   })).refine(value => Object.keys(value).length <= 100).default({}),
@@ -132,7 +134,7 @@ const preferencesShape = {
   // Cached input is priced separately because providers bill it differently.
 // Both stay nullable: an unset cache rate falls back to the input rate, so an
 // existing configuration keeps meaning exactly what it meant before.
-  rates: z.record(id, z.strictObject({
+  rates: z.record(preferenceModelKey, z.strictObject({
     inputPerMillion: price,
     outputPerMillion: price,
     perRequest: price,
@@ -290,14 +292,14 @@ export function upgradeModelPreferences(value: unknown, legacyEmbeddingModelId?:
       : []),
   ];
   const uniqueCandidates = [...new Map(candidates.map(candidate => [`${candidate.mode}:${modelRefKey(candidate.ref)}`, candidate])).values()].slice(0, 20);
-  return {
+  return preferencesSchema.parse({
     ...defaultModelPreferences(),
     defaultMode: legacy.data.defaultMode,
     legacyCandidates: uniqueCandidates,
     rates: Object.fromEntries(Object.entries(legacy.data.rates).map(([key, rate]) => [qualifyRateKey(key), rate])),
     backupRetentionDays: legacy.data.backupRetentionDays,
     backupMaxCount: legacy.data.backupMaxCount,
-  };
+  });
 }
 
 export function libraryModel(preferences: ModelPreferences, mode: LibraryMode, reference: ModelRef | null | undefined) {

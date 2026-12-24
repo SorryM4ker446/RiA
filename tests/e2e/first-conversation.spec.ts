@@ -3,11 +3,58 @@ import { chatTitle, chooseTemplate } from "../helpers/chat-header";
 import { startStandaloneServer } from "../helpers/standalone-server";
 import { openWorkspace } from "../helpers/workspace-entry";
 import { configureOfflineModels } from "../helpers/model-fixture";
-import { browserData } from "../helpers/browser-api";
+import { browserApi, browserData } from "../helpers/browser-api";
 
 // Each test starts from an empty installation: no conversation exists yet.
 const test = base.extend<{ app: Awaited<ReturnType<typeof startStandaloneServer>> }>({
   app: async ({}, runTest) => { const app = await startStandaloneServer({ modelFixture: true }); try { await runTest(app); } finally { await app.close(); } },
+});
+
+test("switching while a send is delayed preserves its destination and a deleted target stays deleted", async ({ page, app }) => {
+  await openWorkspace(page, app.origin);
+  await configureOfflineModels(page, { chat: "anthropic/claude-opus-4.6" }, ["chat"]);
+  await page.goto(`${app.origin}/chat`);
+  const draft = page.locator("textarea[data-chat-draft]");
+  const send = page.getByRole("button", { name: "发送", exact: true });
+  await draft.fill("首次创建");
+  await send.click();
+  await expect(page.getByText("离线回答：首次创建", { exact: true })).toBeVisible();
+  const [first] = await browserData(page, "/api/conversations");
+  const second = (await browserApi(page, "/api/conversations", "POST", { title: "第二个会话" })).body.data;
+  await page.goto(`${app.origin}/chat?conversationId=${first.id}`);
+  await expect(page.getByTestId("message-list").getByText("首次创建", { exact: true })).toBeVisible();
+
+  let release!: () => void;
+  const gate = new Promise<void>(resolve => { release = resolve; });
+  await page.route("**/api/chat", async route => { await gate; await route.continue(); }, { times: 1 });
+  await draft.fill("只发送到原会话");
+  const posted = page.waitForRequest("**/api/chat");
+  const received = page.waitForResponse("**/api/chat");
+  await send.click();
+  const body = (await posted).postDataJSON();
+  try {
+    expect(body).toMatchObject({ id: first.id, chatId: first.id, storedHistory: true });
+    await page.evaluate(id => window.dispatchEvent(new CustomEvent("ria:open-conversation", { detail: id })), second.id);
+    await expect(page.getByTestId("message-list").getByText("首次创建", { exact: true })).toHaveCount(0);
+    await draft.fill("另一个会话中的草稿");
+    await expect(send).toBeEnabled();
+  } finally {
+    release();
+  }
+  expect((await received).status()).toBe(200);
+  const rows = (id: string) => app.readRows("SELECT role, content FROM messages WHERE chatId = ? ORDER BY createdAt, id", id);
+  await expect.poll(() => rows(first.id)).toHaveLength(4);
+  expect(rows(first.id)[2]).toMatchObject({ role: "user", content: "只发送到原会话" });
+  expect(rows(second.id)).toHaveLength(0);
+  await expect(draft).toHaveValue("另一个会话中的草稿");
+  await page.goto(`${app.origin}/chat?conversationId=${second.id}`);
+  await expect(draft).toHaveValue("另一个会话中的草稿");
+  await expect.poll(async () => (await browserData(page, "/api/conversations")).find((item: { id: string }) => item.id === first.id)?.answering).toBe(false);
+  expect((await browserApi(page, `/api/conversations/${first.id}`, "DELETE")).status).toBe(200);
+  expect((await browserApi(page, "/api/chat", "POST", body)).status).toBe(404);
+  expect(app.readRows("SELECT id FROM chats")).toEqual([{ id: second.id }]);
+  expect(rows(second.id)).toHaveLength(0);
+  await expect(draft).toHaveValue("另一个会话中的草稿");
 });
 
 test("before the first conversation a template can be chosen, and the first message leaves the composer", async ({ page, app }) => {

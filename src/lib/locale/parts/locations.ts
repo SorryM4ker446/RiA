@@ -97,6 +97,7 @@ export const locationMessages = {
   "dataLocation.error.in-use": "有其他程序正在使用这个文件夹，关闭后再试。",
   "dataLocation.error.database-check-failed": "复制的数据库没有通过完整性检查。",
   "dataLocation.error.move-pending": "已经有一次移动等着重启后执行。",
+  "dataLocation.error.busy": "还有工作未结束，或数据位置已发生变化。请稍后重新检查并移动。",
   "dataLocation.error.update-in-progress": "正在下载或安装更新，完成或取消后再移动。",
   "dataLocation.error.cancelled": "移动已取消。",
   "dataLocation.error.unrecoverable": "移动无法完成。",
@@ -172,6 +173,9 @@ export const locationMessages = {
   "server.subagent.noModel": "没有可以运行子代理的模型。",
   "server.subagent.noConversation": "子代理只能在对话里运行。",
   "server.subagent.notFound": "这个对话里没有这个子代理。",
-  "server.subagent.unavailableHistory": "只能续问已完成的子代理。原记录必须具有相同的工作区、资料范围和运行方式。",
+  "server.subagent.directoryReadOnly": "指定子目录时只允许只读委派。",
+  "server.subagent.toolUnavailable": "本次委派不允许使用该工具。",
+  "server.subagent.noMatchingTools": "所列工具均无法用于本次委派。请使用不带命名空间的准确工具 ID，例如 readProjectFile。仅在无需工具、只做推理时传入 []。",
+  "server.subagent.unavailableHistory": "只能续问已完成的子代理。原记录必须具有相同的工作区、子目录、资料范围和运行方式。",
   "server.subagent.alreadyContinued": "该记录已有后续任务。请通过 checkSubagents 查看最新进度，再使用最新完成的编号续问。",
 } as const;

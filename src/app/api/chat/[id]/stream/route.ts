@@ -1,7 +1,11 @@
 import { NextRequest } from "next/server";
 import { requireLocalWorkspace } from "@/lib/local/workspace";
-import { attachTurn, stopTurn } from "@/lib/chat/live-turns";
-import { createApiErrorResponse, normalizeApiError } from "@/lib/server/api-error";
+import { steeringRequest } from "@/lib/chat/steering";
+import { protectDataOperation } from "@/lib/server/data-operations";
+import { readJsonBody } from "@/lib/server/request-body";
+import { t } from "@/lib/locale";
+import { attachTurn, stopTurn, steerTurn } from "@/lib/chat/live-turns";
+import { ApiError, createApiErrorResponse, normalizeApiError } from "@/lib/server/api-error";
 
 type Params = { params: Promise<{ id: string }> };
 
@@ -23,14 +27,28 @@ export async function GET(req: NextRequest, context: Params) {
   }
 }
 
+export const POST = protectDataOperation(async (req: NextRequest, context: Params) => {
+  try {
+    await requireLocalWorkspace(req);
+    const { id } = await context.params;
+    const parsed = steeringRequest.safeParse(await readJsonBody(req, 32 * 1024));
+    if (!parsed.success) throw new ApiError({ code: "VALIDATION_ERROR", message: t("chat.steer.refused") });
+    return Response.json({ data: steerTurn(id, parsed.data) }, { headers: { "Cache-Control": "no-store" } });
+  } catch (error) {
+    return createApiErrorResponse(error, "Failed to update the current answer");
+  }
+});
+
 export async function DELETE(req: NextRequest, context: Params) {
   try {
     await requireLocalWorkspace(req);
     const { id } = await context.params;
     const query = req.nextUrl.searchParams;
     // A name too long to be an id names no turn, rather than every turn.
-    const bound = (name: string) => query.get(name)?.trim().slice(0, 200) || null;
-    return Response.json({ data: { stopped: stopTurn(id, { turnId: bound("turnId"), runId: bound("runId"), messageId: bound("messageId") }) } }, { headers: { "Cache-Control": "no-store" } });
+    const binding = { turnId: query.get("turnId"), runId: query.get("runId"), messageId: query.get("messageId") };
+    const names = Object.values(binding).filter(name => name !== null);
+    const stopped = names.length > 0 && names.every(name => name.trim() && name.length <= 200) && stopTurn(id, binding);
+    return Response.json({ data: { stopped } }, { headers: { "Cache-Control": "no-store" } });
   } catch (error) {
     console.error("/api/chat/[id]/stream DELETE error", normalizeApiError(error).code);
     return createApiErrorResponse(error, "Failed to stop the answer");

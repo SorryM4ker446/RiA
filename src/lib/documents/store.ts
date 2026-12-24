@@ -1,6 +1,6 @@
 import { randomUUID } from "node:crypto";
 import { db } from "@/db";
-import { Prisma } from "@prisma/client";
+import type { Prisma } from "@prisma/client";
 import { t } from "@/lib/locale";
 import { buildDocumentChunks, DOCUMENT_INDEX_VERSION, hashDocumentContent } from "@/lib/documents/chunks";
 import { DOCUMENT_LIMITS, documentPagesSchema, type DocumentEditRestriction, type DocumentPage } from "@/lib/documents/types";
@@ -8,6 +8,7 @@ import { documentEmbeddingText, documentSearchText, documentTerms } from "@/lib/
 import { ApiError } from "@/lib/server/api-error";
 import { recordWorkspaceEvent } from "@/lib/activity/events";
 import type { DocumentRevision } from "./upload";
+import { releaseOcrSource, type StagedOcr } from "./ocr/sources";
 
 export const documentSummarySelect = {
   id: true, filename: true, collection: true, format: true, byteSize: true, characterCount: true,
@@ -27,21 +28,48 @@ function editRestriction(document: { contentHash: string; folderFiles: readonly 
   return null;
 }
 
-/** `textPending`: some pages' text is still to come from OCR, so the document may have no chunks yet. */
-export async function indexDocument(input: DocumentInput, expected?: { id: string; contentHash: string }, importBase?: DocumentRevision | null, options: { textPending?: boolean; editBase?: DocumentRevision } = {}) {
+const ocrIdentity = { id: true, documentId: true, sourceHash: true, status: true } as const;
+type OcrIdentity = Prisma.DocumentOcrGetPayload<{ select: typeof ocrIdentity }>;
+
+/** Replace the job in the same transaction as the pages and their index, including
+ * when two different scans have exactly the same (possibly empty) text layer. */
+async function replaceOcr(tx: Prisma.TransactionClient, documentId: string, contentHash: string, previous: OcrIdentity | null, next: StagedOcr | null) {
+  if (next) {
+    const reusable = previous?.sourceHash === next.sourceHash
+      ? await tx.documentOcr.findUnique({ where: { id: previous.id }, select: { results: true } }) : null;
+    const results = (reusable?.results ?? {}) as Record<string, string>;
+    if (previous) await tx.documentOcr.delete({ where: { id: previous.id } });
+    await tx.documentOcr.create({ data: { ...next, documentId, contentHash, results } });
+  } else if (previous && previous.status !== "done") {
+    await tx.documentOcr.delete({ where: { id: previous.id } });
+  }
+}
+
+type IndexOptions = {
+  editBase?: DocumentRevision;
+  /** An import queues a staged source or clears pending work. Reindexing leaves it alone. */
+  importOcr?: StagedOcr | null;
+};
+type IndexRevision = { id: string; contentHash: string; ocr?: { id: string; action: "preserve" | "complete" } };
+
+export async function indexDocument(input: DocumentInput, expected?: IndexRevision, importBase?: DocumentRevision | null, options: IndexOptions = {}) {
   const pages = documentPagesSchema.parse(input.pages);
   const characterCount = pages.reduce((sum, page) => sum + page.text.length, 0);
   if (characterCount > DOCUMENT_LIMITS.characters) throw new ApiError({ code: "PAYLOAD_TOO_LARGE", message: t("lib.documents.charLimit") });
-  const prepared = buildDocumentChunks(pages, { allowEmpty: options.textPending }).map(chunk => ({ ...chunk, ...documentTerms(documentEmbeddingText(chunk, input)) }));
+  const allowEmpty = Boolean(options.importOcr) || expected?.ocr?.action === "preserve";
+  const prepared = buildDocumentChunks(pages, { allowEmpty }).map(chunk => ({ ...chunk, ...documentTerms(documentEmbeddingText(chunk, input)) }));
   const contentHash = hashDocumentContent(JSON.stringify(pages));
-  return db.$transaction(async tx => {
+  const { retired, ...result } = await db.$transaction(async tx => {
     // Vectors are not needed to compare chunks, and a large document holds many.
-    const existing = await tx.knowledgeDocument.findUnique({ where: { filename: input.filename }, include: { chunks: { omit: { vector: true, embedding: true } } } });
-    if (expected && (!existing || existing.id !== expected.id || existing.contentHash !== expected.contentHash || existing.collection !== (input.collection ?? null))) {
+    const existing = await tx.knowledgeDocument.findUnique({ where: { filename: input.filename }, include: { chunks: { omit: { vector: true, embedding: true } }, ocr: { select: ocrIdentity } } });
+    const pending = existing?.ocr && existing.ocr.status !== "done" ? existing.ocr : null;
+    if (expected && (!existing || existing.id !== expected.id || existing.contentHash !== expected.contentHash
+      || existing.collection !== (input.collection ?? null) || pending?.id !== expected.ocr?.id)) {
       throw new ApiError({ code: "CONFLICT", message: t("lib.documents.modifiedOrDeleted") });
     }
     const base = options.editBase ?? importBase;
-    if (base !== undefined && (base === null ? Boolean(existing) : !existing || existing.id !== base.id || existing.contentHash !== base.contentHash || existing.collection !== base.collection)) {
+    if (base !== undefined && (base === null ? Boolean(existing) : !existing || existing.id !== base.id || existing.contentHash !== base.contentHash
+      || existing.collection !== base.collection || (!options.editBase && pending?.sourceHash !== base.sourceHash))) {
       throw new ApiError({ code: "CONFLICT", message: t(options.editBase ? "ui.knowledge.document-viewer.documentUpdatedRefreshDetailsBeforeEditing" : "errors.theDocumentWithThisNameChangedAfterPreview") });
     }
     if (options.editBase) {
@@ -61,14 +89,22 @@ export async function indexDocument(input: DocumentInput, expected?: { id: strin
     // asked for: importing the same file into a different topic used to answer
     // "unchanged" and leave the document in the old one, so the move was
     // silently dropped while the interface reported success.
-    if (existing?.contentHash === contentHash && existing.indexVersion === DOCUMENT_INDEX_VERSION && !expected
-      && (existing.collection ?? null) === (input.collection ?? null)) {
-      return { document: await tx.knowledgeDocument.findUniqueOrThrow({ where: { id: existing.id }, select: documentSummarySelect }), change: "unchanged", added: 0, removed: 0, retained: existing.chunks.length };
-    }
+    const scanChanged = options.importOcr !== undefined && pending?.sourceHash !== options.importOcr?.sourceHash;
+    const unchanged = existing?.contentHash === contentHash && existing.indexVersion === DOCUMENT_INDEX_VERSION && !expected
+      && !scanChanged && (existing.collection ?? null) === (input.collection ?? null);
     const data = { filename: input.filename, collection: input.collection ?? null, format: input.format, byteSize: input.byteSize, pages, contentHash, characterCount, indexVersion: DOCUMENT_INDEX_VERSION, indexedAt: new Date() };
-    const document = existing
+    const document = unchanged ? existing : existing
       ? await tx.knowledgeDocument.update({ where: { id: existing.id }, data })
       : await tx.knowledgeDocument.create({ data });
+    const retired = options.importOcr !== undefined || expected?.ocr?.action === "complete" ? pending : null;
+    if (options.importOcr !== undefined) {
+      await replaceOcr(tx, document.id, contentHash, existing?.ocr ?? null, options.importOcr);
+    } else if (expected?.ocr?.action === "complete") {
+      await tx.documentOcr.update({ where: { id: expected.ocr.id }, data: { status: "done", error: null } });
+    }
+    if (unchanged) {
+      return { retired, document: await tx.knowledgeDocument.findUniqueOrThrow({ where: { id: existing.id }, select: documentSummarySelect }), change: "unchanged", added: 0, removed: 0, retained: existing.chunks.length };
+    }
     const old = new Map((existing?.chunks ?? []).map(chunk => [chunk.chunkKey, chunk]));
     const next = new Set(prepared.map(chunk => chunk.chunkKey));
     const obsolete = (existing?.chunks ?? []).filter(chunk => !next.has(chunk.chunkKey));
@@ -91,16 +127,19 @@ export async function indexDocument(input: DocumentInput, expected?: { id: strin
     await tx.documentChunkSearch.deleteMany({ where: { chunk: { documentId: document.id } } });
     const search = prepared.map(chunk => ({ chunkId: ids.get(chunk.chunkKey)!, terms: documentSearchText(chunk.terms) }));
     for (let offset = 0; offset < search.length; offset += 500) await tx.documentChunkSearch.createMany({ data: search.slice(offset, offset + 500) });
-    if (!expected && (!existing || existing.contentHash !== contentHash || existing.collection !== document.collection)) {
+    if (!expected && (!existing || scanChanged || existing.contentHash !== contentHash || existing.collection !== document.collection)) {
       await recordWorkspaceEvent(tx, { kind: existing ? "document.updated" : "document.imported", entityId: document.id, label: document.filename });
     }
     return {
+      retired,
       document: await tx.knowledgeDocument.findUniqueOrThrow({ where: { id: document.id }, select: documentSummarySelect }),
       change: expected ? "reindexed" : existing ? "updated" : "created", added: created.length, removed: obsolete.length, retained: retained.length,
     };
     // A document at the chunk limit takes about three seconds to write here; Prisma's default of
     // five would fail it on a slower machine. Other database work waits for it meanwhile.
   }, { timeout: 30_000 });
+  if (retired) await releaseOcrSource(retired);
+  return result;
 }
 
 export async function getDocument(id: string) {
@@ -126,14 +165,19 @@ export async function editDocument(id: string, input: { contentHash: string; pag
 }
 
 export async function reindexDocument(id: string) {
-  const document = await db.knowledgeDocument.findFirst({ where: { id }, include: { ocr: { select: { status: true } } } });
+  const document = await db.knowledgeDocument.findFirst({ where: { id }, include: { ocr: { select: { id: true, status: true } } } });
   if (!document) throw new ApiError({ code: "NOT_FOUND", message: t("lib.documents.notFound") });
   // A scan still being read may have no text to index yet.
-  const textPending = Boolean(document.ocr && document.ocr.status !== "done");
-  return indexDocument({ ...document, pages: documentPagesSchema.parse(document.pages) }, { id, contentHash: document.contentHash }, undefined, { textPending });
+  const ocr = document.ocr && document.ocr.status !== "done" ? { id: document.ocr.id, action: "preserve" as const } : undefined;
+  return indexDocument({ ...document, pages: documentPagesSchema.parse(document.pages) }, { id, contentHash: document.contentHash, ocr });
 }
 
 export async function deleteDocument(id: string) {
-  const result = await db.knowledgeDocument.deleteMany({ where: { id } });
-  if (!result.count) throw new ApiError({ code: "NOT_FOUND", message: t("lib.documents.notFound") });
+  const job = await db.$transaction(async tx => {
+    const owned = await tx.documentOcr.findUnique({ where: { documentId: id }, select: ocrIdentity });
+    const result = await tx.knowledgeDocument.deleteMany({ where: { id } });
+    if (!result.count) throw new ApiError({ code: "NOT_FOUND", message: t("lib.documents.notFound") });
+    return owned;
+  });
+  if (job) await releaseOcrSource(job);
 }

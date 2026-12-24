@@ -1,4 +1,5 @@
 /* The local Next.js service the window talks to: launching it, noticing it stop, and restarting it. */
+import { randomBytes } from "node:crypto";
 import { existsSync } from "node:fs";
 import { app, session } from "electron";
 import { desktopServiceEnvironment, startNextServer, type NextServerExit, type RunningNextServer } from "./next-server";
@@ -20,6 +21,7 @@ export async function launchNextServer(signal?: AbortSignal): Promise<RunningNex
   }
 
   const nodeExecutable = process.env.DESKTOP_NODE_EXECUTABLE || process.env.npm_node_execpath || "node";
+  runtime.desktopHandoffToken = randomBytes(32).toString("hex");
   return startNextServer({
     packagedRuntime,
     projectRoot: runtime.desktopPaths.projectRoot,
@@ -31,7 +33,8 @@ export async function launchNextServer(signal?: AbortSignal): Promise<RunningNex
     cacheDirectory: runtime.desktopPaths.cacheDirectory,
     desktopSessionToken: runtime.desktopSessionToken,
     port: runtime.serverPort,
-    environment: await resolveServerEnvironment(),
+    environment: { ...await resolveServerEnvironment(), DESKTOP_HANDOFF_TOKEN: runtime.desktopHandoffToken },
+    onSpawn: server => { runtime.pendingServer = server; },
     logger: runtime.logger,
     signal,
     onUnexpectedExit: handleUnexpectedServiceExit,
@@ -64,7 +67,7 @@ export function handleUnexpectedServiceExit(exit: NextServerExit): void {
    * is not one either — reporting either would put the window into a state
    * describing a process nothing is waiting for.
    */
-  if (runtime.nextServer && runtime.nextServer.child !== exit.child) return;
+  if (runtime.nextServer?.child !== exit.child) return;
   runtime.nextServer = null;
   /*
    * The poller reads `nextServer` for its connection, so clearing it also ends
@@ -75,7 +78,7 @@ export function handleUnexpectedServiceExit(exit: NextServerExit): void {
     await runtime.reminderPoller?.stop(); await runtime.conversationAlerts?.stop();
     // The quit can land while the poller settles, and there is then nothing
     // left to tell anyone.
-    if (runtime.isQuitting || !runtime.mainWindow || runtime.mainWindow.isDestroyed()) return;
+    if (runtime.isQuitting || runtime.nextServer || runtime.restartInProgress || !runtime.mainWindow || runtime.mainWindow.isDestroyed()) return;
     await runtime.mainWindow.loadURL(serviceStoppedPage());
   })().catch((error) => {
     // Called from a process event, where an unhandled rejection is a crash.
@@ -105,95 +108,107 @@ export async function setDesktopCookie(origin: string) {
  * all. Plain text on a `data:` URL needs no origin to be trusted against, which is
  * why it can be the one page loaded while there is no server to trust anything to.
  */
-export function serviceStoppedPage(): string {
+export function serviceStoppedPage(origin?: string): string {
   const document = [
     `<!doctype html><meta charset='utf-8'><title>${PRODUCT_NAME}</title>`,
     `<body style='font:15px/1.6 system-ui,sans-serif;margin:3rem auto;max-width:34rem;color:#111'>`,
-    `<h1 style='font-size:1.2rem'>The local service is not running.</h1>`,
-    "<p>" + PRODUCT_NAME + " could not restart it after a settings change, so nothing on this screen can reach the service.</p>",
-    "<p>The details are in the desktop log. Close the application and start it again.</p>",
+    origin ? `<h1>Could not open ${PRODUCT_NAME}.</h1><a href="${origin}/chat">Open chat</a>`
+      : "<h1>The local service is not running.</h1>",
+    "<p>The details are in the desktop log. Close the application and start it again if the problem persists.</p>",
   ].join("");
   return `data:text/html;charset=utf-8,${encodeURIComponent(document)}`;
 }
 
-// Saving provider keys restarts the service; the window comes back to chat with
-// the settings still open on those keys and a note that they were saved.
-export async function restartLocalService(destination = "/chat?settings=services&saved=1") {
+/** A navigation can be rejected by Chromium or superseded by a quit. It
+ * never determines who owns a child process. */
+async function navigate(url: string, signal: AbortSignal): Promise<boolean> {
+  const window = runtime.mainWindow;
+  if (!window || window.isDestroyed() || signal.aborted) return false;
+  let cancel!: () => void;
+  const cancelled = new Promise<false>(resolve => {
+    cancel = () => {
+      resolve(false);
+      if (!window.isDestroyed()) window.webContents.stop();
+    };
+  });
+  signal.addEventListener("abort", cancel, { once: true });
+  try {
+    return await Promise.race([window.loadURL(url).then(() => true), cancelled]);
+  } catch {
+    if (!signal.aborted) runtime.logger?.warn("Local service navigation failed");
+    return false;
+  } finally { signal.removeEventListener("abort", cancel); }
+}
+
+async function stopOwnedService() {
+  const server = runtime.nextServer ?? runtime.pendingServer;
+  if (!server) return;
+  runtime.pendingServer = server;
+  runtime.nextServer = null;
+  await server.stop();
+  runtime.pendingServer = null;
+}
+
+async function replaceService(signal: AbortSignal, destination?: string) {
+  if (destination) {
+    runtime.logger?.info("Restarting local Next.js service");
+    await Promise.all([runtime.reminderPoller?.stop(), runtime.conversationAlerts?.stop()]);
+    // Detach HMR before restarting. A rejected navigation is recoverable.
+    if (!await navigate("about:blank", signal) && !signal.aborted) {
+      // A failed detach can leave the old renderer reconnecting to the same
+      // port. Replace its document locally before the service goes away.
+      await navigate("data:text/html;charset=utf-8," + encodeURIComponent("<title>RiA</title>Restarting the local service…"), signal);
+    }
+    await stopOwnedService();
+  }
+  if (signal.aborted) return;
+  const server = await launchNextServer(signal);
+  if (signal.aborted) return;
+  if (destination) await setDesktopCookie(server.origin);
+  if (signal.aborted) return;
+  if (server.child.exitCode !== null || server.child.signalCode !== null) throw new Error("The local service exited during startup.");
+  runtime.nextServer = server;
+  runtime.pendingServer = null;
+  if (!destination) return;
+
+  // Polling belongs to the adopted service even if the requested route fails.
+  runtime.reminderPoller?.start();
+  runtime.conversationAlerts?.start();
+  const opened = await navigate(server.origin + destination, signal);
+  if (!opened && runtime.nextServer === server) {
+    const recovered = destination !== "/chat" && await navigate(server.origin + "/chat", signal);
+    if (!recovered && runtime.nextServer === server) await navigate(serviceStoppedPage(server.origin), signal);
+  }
+  if (!runtime.nextServer && !signal.aborted) throw new Error("The local service stopped while opening the window.");
+  if (!signal.aborted && !smokeTest) {
+    await applyDesktopPresence();
+    const hotkey = await runtime.settingsStore?.getGlobalHotkey().catch(() => "");
+    if (hotkey && !runtime.isQuitting) registerGlobalHotkey(hotkey);
+  }
+}
+
+/** Initial launch and replacement are both joined by the quit handler. */
+function startServiceTransition(destination?: string) {
+  if (runtime.isQuitting) return Promise.resolve();
   if (runtime.restartInProgress) return runtime.restartInProgress;
   const abort = new AbortController();
+  const previous = runtime.nextServer;
   runtime.restartAbort = abort;
-  runtime.restartInProgress = (async () => {
-    if (!runtime.logger) return;
-    runtime.logger.info("Restarting local Next.js service");
-    await runtime.reminderPoller?.stop(); await runtime.conversationAlerts?.stop();
+  runtime.restartInProgress = replaceService(abort.signal, destination).catch(async error => {
     if (runtime.isQuitting) return;
-    // Stop the old renderer's HMR reconnect and requests before restarting.
-    // Otherwise its reload can abort the navigation to the restarted service.
-    //
-    // The stopped server is cleared before the relaunch rather than after it. A
-    // failed launch used to leave `nextServer` pointing at a process that no
-    // longer existed, so `activate` built a window on a dead origin, and the one
-    // already open was parked on `about:blank` — which parses as the origin the
-    // string "null", a value every IPC trust check refuses. The window was then a
-    // dead end the user could only recover from by killing the process.
-    const stopped = runtime.nextServer;
-    runtime.nextServer = null;
-    if (runtime.mainWindow && !runtime.mainWindow.isDestroyed()) await runtime.mainWindow.loadURL("about:blank");
-    if (stopped) await stopped.stop();
-    /*
-     * Clearing `nextServer` above opens a window in which this application owns a
-     * service nothing points at: the old one is stopped, the new one is not yet a
-     * value any of this holds. A quit landing in that window used to be let
-     * straight through, leaving the launch below running on inside a process the
-     * user had just closed. Every step the quit can overtake is a step to give
-     * up at instead, and a launch already under way is stopped at the last moment
-     * anything still can.
-     *
-     */
-    if (runtime.isQuitting || abort.signal.aborted) return;
-    let launched: RunningNextServer;
-    try {
-      launched = await launchNextServer(abort.signal);
-    } catch (error) {
-      if (runtime.isQuitting) return;
-      // Blank is unrecoverable and says nothing, so the window states what
-      // happened rather than leaving a white rectangle with no way forward.
-      if (runtime.mainWindow && !runtime.mainWindow.isDestroyed()) await runtime.mainWindow.loadURL(serviceStoppedPage());
-      throw error;
+    if (!runtime.nextServer && runtime.pendingServer && runtime.pendingServer !== previous) {
+      await stopOwnedService().catch(() => runtime.logger?.error("Unable to stop the unready local service"));
     }
-    /*
-     * The quit can land while the new service is still booting. The child is a
-     * separate process by then, so adopting it here would leave a listener with no
-     * supervisor the instant the shell exits. It is stopped here instead, which is
-     * the last moment something is still able to do so.
-     */
-    if (runtime.isQuitting || abort.signal.aborted) {
-      runtime.logger.info("Discarding a local service that finished launching after the quit was requested");
-      await launched.stop();
-      return;
-    }
-    runtime.nextServer = launched;
-    await setDesktopCookie(runtime.nextServer.origin);
-    if (runtime.isQuitting) return;
-    if (runtime.mainWindow && !runtime.mainWindow.isDestroyed()) {
-      await runtime.mainWindow.loadURL(`${runtime.nextServer.origin}${destination}`);
-    }
-    if (runtime.isQuitting) return;
-    runtime.reminderPoller?.start();
-    runtime.conversationAlerts?.start();
-
-    // The tray and the close behaviour follow the stored setting, including
-    // after a service restart and including a change made in the running app.
-    if (!smokeTest) {
-      await applyDesktopPresence();
-      // A shortcut the operating system refuses is not fatal: the window is
-      // still reachable, and the settings screen says the combination is taken.
-      const hotkey = await runtime.settingsStore?.getGlobalHotkey().catch(() => "");
-      if (hotkey && !runtime.isQuitting) registerGlobalHotkey(hotkey);
-    }
-  })().finally(() => {
+    if (destination && !runtime.nextServer) await navigate(serviceStoppedPage(), abort.signal);
+    throw error;
+  }).finally(() => {
     runtime.restartInProgress = null;
-    if (runtime.restartAbort === abort) runtime.restartAbort = null;
+    runtime.restartAbort = null;
   });
   return runtime.restartInProgress;
+}
+
+export function startLocalService() { return startServiceTransition(); }
+export function restartLocalService(destination = "/chat?settings=services&saved=1") {
+  return startServiceTransition(destination);
 }

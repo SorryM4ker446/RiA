@@ -20,6 +20,33 @@ async function workspace(page: Page) {
   await page.route("**/api/conversations/*/turn-usage?*", route => route.fulfill({ json: { data: null } }));
 }
 
+test("execution records stop the displayed run and reject a receipt for another one", async ({ page }) => {
+  await workspace(page);
+  const requested: unknown[] = [];
+  let cancelled = false;
+  await page.route("**/api/conversations/details-chat/runs?*", route => route.fulfill({ json: { data: [
+    { id: "approval", goal: "Older approval", status: "succeeded", stopReason: "awaiting-approval", startedAt: now, steps: [], budget },
+    { id: "finished", goal: "Old check", status: "succeeded", startedAt: now, steps: [], budget },
+    { id: "active", goal: "Check files", status: cancelled ? "cancelled" : "running", startedAt: now, steps: [], budget },
+  ] } }));
+  await page.route("**/api/conversations/details-chat/runs", route => {
+    requested.push(route.request().postDataJSON());
+    cancelled = requested.length === 2;
+    return route.fulfill({ json: { data: { id: cancelled ? "active" : "different", status: "cancelled" } } });
+  });
+  await page.goto("/chat?conversationId=details-chat");
+  await page.getByRole("button", { name: "执行记录", exact: true }).click();
+  const drawer = page.getByRole("dialog", { name: "执行记录" });
+  await expect(drawer.getByRole("button", { name: /Older approval/ })).toContainText("等待批准");
+  const stop = drawer.getByRole("button", { name: "停止后续步骤" });
+  await stop.click();
+  await expect(drawer.getByRole("alert")).toContainText("停止失败");
+  await stop.click();
+  await expect(stop).toHaveCount(0);
+  await expect(drawer.getByRole("alert")).toHaveCount(0);
+  expect(requested).toEqual([{ action: "stop", runId: "active" }, { action: "stop", runId: "active" }]);
+});
+
 test("turn usage combines approval stages and settles background calls after the run ends", async ({ page }) => {
   await workspace(page);
   await page.clock.install();

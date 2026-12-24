@@ -4,15 +4,17 @@ import * as React from "react";
 import * as AlertDialogPrimitive from "@radix-ui/react-alert-dialog";
 import { cn } from "@/lib/utils/cn";
 import { Button, type ButtonProps } from "@/components/ui/button";
+import { useDialogFocus } from "./focus-return";
 
 export const AlertDialog = AlertDialogPrimitive.Root;
 export const AlertDialogTrigger = AlertDialogPrimitive.Trigger;
 
 export function AlertDialogContent({ className, children, ...props }: React.ComponentPropsWithRef<typeof AlertDialogPrimitive.Content>) {
+  const { capture, restore } = useDialogFocus(props.onCloseAutoFocus);
   return (
     <AlertDialogPrimitive.Portal>
-      <AlertDialogPrimitive.Overlay className="alert-dialog-overlay" />
-      <AlertDialogPrimitive.Content className={cn("alert-dialog-content", className)} {...props}>
+      <AlertDialogPrimitive.Overlay ref={capture} className="alert-dialog-overlay" />
+      <AlertDialogPrimitive.Content className={cn("alert-dialog-content", className)} {...props} onCloseAutoFocus={restore}>
         {children}
       </AlertDialogPrimitive.Content>
     </AlertDialogPrimitive.Portal>

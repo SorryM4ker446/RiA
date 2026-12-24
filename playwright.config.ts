@@ -9,7 +9,8 @@ export default (async () => {
   const run = await getE2ERun();
   // The runner exits after the web server has stopped, so the database is closed by then.
   if (ownsRun) process.once("exit", () => removeE2EWorkspace(run.directory));
-  // Three suites run only on demand, never in an ordinary or CI run: the
+  // The desktop window suite has its own config and starts isolated services.
+  // Three other suites run only on demand, never in an ordinary or CI run: the
   // screenshot baseline (`npm run test:visual`), whose pixels depend on the
   // machine's fonts and graphics and so stay in a local, git-ignored folder;
   // the performance baseline (`npm run test:perf`), which measures rather
@@ -18,15 +19,18 @@ export default (async () => {
   const onDemand = process.env.RIA_ON_DEMAND;
   return defineConfig({
     testDir: "./tests/e2e",
+    testIgnore: ["desktop-*.spec.ts", "chat-window.spec.ts"],
     ...(onDemand === "visual" ? { grep: /@visual/, snapshotPathTemplate: "{testDir}/../../.visual-baseline/{arg}{ext}" }
       : onDemand === "perf" ? { grep: /@perf/ }
       : onDemand === "real" ? { grep: /@real/ }
-      : { grepInvert: /@visual|@perf|@real/ }),
+      : { grepInvert: /@visual|@perf|@real|@desktop/ }),
     outputDir: resolve(run.resultsDirectory, "artifacts"),
     reporter: [
       ["list"],
       ["html", { outputFolder: run.reportDirectory, open: "never" }],
-      ["json", { outputFile: resolve(run.resultsDirectory, "results.json") }],    ],
+      ["json", { outputFile: resolve(run.resultsDirectory, "results.json") }],
+      ...(onDemand === "real" ? [["./tests/helpers/eval-reporter.ts"] as [string]] : []),
+    ],
     metadata: { runId: run.id, origin: run.origin },
     retries: 0,
     workers: process.env.CI ? 2 : undefined,
@@ -60,6 +64,10 @@ export default (async () => {
         HOSTNAME: "127.0.0.1",
         PORT: String(run.port),
         LOCAL_DATABASE_FILE: resolve(run.directory, "app.db"),
+        RIA_CACHE_DIRECTORY: resolve(run.directory, "cache"),
+        RIA_USER_DESKTOP: resolve(run.directory, "Desktop"),
+        RIA_USER_DOCUMENTS: resolve(run.directory, "Documents"),
+        RIA_USER_DOWNLOADS: resolve(run.directory, "Downloads"),
         MEDIA_DIRECTORY: resolve(run.directory, "media"),
         LEGACY_VIDEO_DIRECTORY: resolve(run.directory, "legacy-videos"),
         LOCAL_ACCESS_TOKEN: TEST_ACCESS_TOKEN,

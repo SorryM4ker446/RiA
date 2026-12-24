@@ -1,10 +1,9 @@
 import { protectDataOperation } from "@/lib/server/data-operations";
 import { NextRequest } from "next/server";
 import { z } from "zod";
-import { Prisma } from "@prisma/client";
 import { db } from "@/db";
 import { readJsonBody } from "@/lib/server/request-body";
-import { embedTextWithModel } from "@/lib/ai/embedding";
+import { embedEntry, entryEmbeddingFields } from "@/lib/knowledge/entry-embedding";
 import { ApiError, createApiErrorResponse, normalizeApiError } from "@/lib/server/api-error";
 import { enforceRateLimit } from "@/lib/server/rate-limit";
 import { requireLocalWorkspace } from "@/lib/local/workspace";
@@ -69,9 +68,7 @@ async function PATCHHandler(req: NextRequest, context: Params) {
     }
 
     const nextValue = parsed.data.value ?? existing.value;
-    const { embedding, modelRef } = parsed.data.value === undefined
-      ? { embedding: undefined, modelRef: undefined }
-      : await embedTextWithModel(`${existing.key} ${nextValue}`);
+    const embedded = parsed.data.value === undefined ? null : await embedEntry(existing.key, nextValue);
 
     const updated = await db.$transaction(async tx => {
     const current = await tx.memory.findUnique({ where: { id } });
@@ -80,12 +77,10 @@ async function PATCHHandler(req: NextRequest, context: Params) {
     const result = await tx.memory.update({
       where: { id },
       data: {
-        ...(parsed.data.value === undefined ? {} : {
+        ...(embedded ? {
           value: nextValue,
-          embedding: embedding ?? Prisma.DbNull,
-          embeddingModelId: embedding ? modelRef?.modelId : null,
-          embeddingModelProvider: embedding ? modelRef?.providerId : null,
-        }),
+          ...await entryEmbeddingFields(tx, current, nextValue, embedded),
+        } : {}),
         // Writing the text by hand is an implicit acceptance.
         ...(parsed.data.confirmed === undefined ? (parsed.data.value === undefined ? {} : { confirmed: true }) : { confirmed: parsed.data.confirmed }),
       },

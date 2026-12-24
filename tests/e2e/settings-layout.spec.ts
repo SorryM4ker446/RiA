@@ -100,6 +100,72 @@ test("compact settings preserve unsaved fields across tabs and keep connection o
   }
 });
 
+test("service restarts respect other settings drafts and a delayed refusal keeps the service form", async ({ page, app }) => {
+  await desktopBridge(page);
+  await openWorkspace(page, app.origin);
+  await page.goto(`${app.origin}/chat?settings=backups`);
+  const days = page.getByLabel("保留天数", { exact: true });
+  await days.fill("47");
+  await page.evaluate(() => {
+    const bridge = window.riaDesktop!;
+    bridge.restartService = async () => { sessionStorage.setItem("restarted", "1"); };
+    bridge.saveSettings = () => new Promise((_resolve, reject) => {
+      window.addEventListener("refuse-save", () => reject(new Error("Service busy")), { once: true });
+    });
+  });
+  const services = page.getByRole("tab", { name: "API 密钥", exact: true });
+  await services.click();
+  await page.getByRole("button", { name: "重启本地服务", exact: true }).click();
+  const warning = page.getByRole("alertdialog", { name: "放弃未保存的更改？" });
+  await expect(warning).toContainText("其他设置页");
+  await warning.getByRole("button", { name: "取消", exact: true }).click();
+  expect(await page.evaluate(() => sessionStorage.getItem("restarted"))).toBeNull();
+  await page.getByText("连接与站点选项", { exact: false }).click();
+  const site = page.getByLabel("OpenRouter 站点名称", { exact: true });
+  await site.fill("My site");
+  const save = { name: "保存并重启本地服务", exact: true };
+  await page.getByRole("button", save).click();
+  await warning.getByRole("button", save).click();
+  const close = page.getByRole("button", { name: "关闭设置", exact: true });
+  await expect(close).toBeDisabled();
+  await page.getByRole("tab", { name: "备份与恢复" }).click();
+  await expect(days).toHaveValue("47");
+  await page.evaluate(() => window.dispatchEvent(new Event("refuse-save")));
+  await expect(close).toBeEnabled();
+  await services.click();
+  await expect(site).toHaveValue("My site");
+  await expect(page.getByText("Service busy", { exact: true })).toBeVisible();
+});
+
+test("a pending hotkey change blocks service restart and survives a failed save on another tab", async ({ page, app }) => {
+  await desktopBridge(page);
+  await openWorkspace(page, app.origin);
+  await page.goto(`${app.origin}/chat?settings=application`);
+  await page.evaluate(() => {
+    const bridge = window.riaDesktop!;
+    bridge.restartService = async () => {};
+    bridge.setGlobalHotkey = () => new Promise((_resolve, reject) => {
+      window.addEventListener("refuse-hotkey", () => reject(new Error("Unavailable")), { once: true });
+    });
+  });
+  const hotkey = page.getByLabel("快捷键组合", { exact: true });
+  await expect(hotkey).toHaveValue("Control+Shift+Space");
+  await hotkey.fill("Control+Shift+Y");
+  await page.getByRole("button", { name: "应用", exact: true }).click();
+  await expect(hotkey).toBeDisabled();
+  await page.getByRole("tab", { name: "API 密钥", exact: true }).click();
+  const restart = page.getByRole("button", { name: "重启本地服务", exact: true });
+  await expect(page.getByLabel("OpenRouter API Key", { exact: true })).toBeEnabled();
+  await expect(restart).toBeDisabled();
+  await page.evaluate(() => window.dispatchEvent(new Event("refuse-hotkey")));
+  await restart.click();
+  const warning = page.getByRole("alertdialog", { name: "放弃未保存的更改？" });
+  await warning.getByRole("button", { name: "取消", exact: true }).click();
+  await page.getByRole("tab", { name: "应用偏好", exact: true }).click();
+  await expect(hotkey).toHaveValue("Control+Shift+Y");
+  await expect(hotkey).toBeEnabled();
+});
+
 test("an unreadable model configuration reports unknown readiness while secret settings remain usable", async ({ page, app }) => {
   await desktopBridge(page);
   await openWorkspace(page, app.origin);

@@ -3,13 +3,14 @@ import { useLocale } from "@/lib/locale/client";
 
 import { t } from "@/lib/locale";
 
-import { Fragment, Suspense, useCallback, useEffect, useMemo, useRef, useState, type ReactNode } from "react";
+import { Fragment, Suspense, useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState, type ReactNode } from "react";
 import { useRouter, useSearchParams } from "next/navigation";
 import * as Dialog from "@radix-ui/react-dialog";
 import { Archive, BarChart3, BellRing, Cpu, FolderLock, HardDrive, KeyRound, Puzzle, SlidersHorizontal, Sparkles, X } from "lucide-react";
 import { Button } from "@/components/ui/button";
 import { Tabs, TabsContent, TabsList, TabsTrigger } from "@/components/ui/tabs";
 import { useConfirm } from "@/components/ui/confirm-dialog";
+import { useDialogFocus } from "@/components/ui/focus-return";
 import { PageHeader } from "@/components/layout/page-header";
 import { WindowControls } from "@/components/layout/window-controls";
 import { useDesktopRuntime } from "@/lib/use-desktop-runtime";
@@ -41,15 +42,17 @@ import { DataLocationSettings } from "@/features/settings/data-location";
  */
 export function SettingsProvider({ children }: { children: ReactNode }) {
   // Who reported unsaved edits, and in which section.
-  const [unsaved, setUnsaved] = useState<ReadonlyMap<string, SettingsSectionId>>(() => new Map());
-  const markUnsaved = useCallback((id: string, section: SettingsSectionId, value: boolean) => setUnsaved(current => {
-    if (value === current.has(id)) return current;
+  const [unsaved, setUnsaved] = useState<ReadonlyMap<string, { section: SettingsSectionId; saving: boolean }>>(() => new Map());
+  const markUnsaved = useCallback((id: string, section: SettingsSectionId, value: boolean, saving = false) => setUnsaved(current => {
+    if (!value && !current.has(id)) return current;
     const next = new Map(current);
-    if (value) next.set(id, section); else next.delete(id);
+    if (value) next.set(id, { section, saving }); else next.delete(id);
     return next;
   }), []);
-  const unsavedSections = useMemo(() => new Set(unsaved.values()), [unsaved]);
+  const unsavedSections = useMemo(() => new Set(Array.from(unsaved.values(), item => item.section)), [unsaved]);
+  const saving = Array.from(unsaved.values()).some(item => item.saving);
   const pushedRef = useRef(false);
+  const selectTriggerRef = useRef<HTMLElement>(null);
   const [anchor, setAnchor] = useState<string | null>(null);
   const open = useCallback((section?: SettingsSectionId, target?: string) => {
     const url = settingsUrl(section ?? defaultSettingsSection(Boolean(window.riaDesktop)));
@@ -57,16 +60,23 @@ export function SettingsProvider({ children }: { children: ReactNode }) {
     // Moving between sections replaces the entry, so going back closes the
     // overlay rather than stepping through every section visited.
     if (new URL(window.location.href).searchParams.has(SETTINGS_PARAM)) window.history.replaceState(null, "", url);
-    else { pushedRef.current = true; window.history.pushState(null, "", url); }
+    else {
+      // A select drops aria-controls as soon as the option closes, before
+      // the settings overlay mounts. Keep its durable button as the opener.
+      const list = document.activeElement?.closest('[role="listbox"]');
+      selectTriggerRef.current = list?.id ? document.querySelector<HTMLElement>(`[role="combobox"][aria-controls="${CSS.escape(list.id)}"]`) : null;
+      pushedRef.current = true;
+      window.history.pushState(null, "", url);
+    }
   }, []);
   const clearAnchor = useCallback(() => setAnchor(null), []);
   // A click on the system notification about a new version opens where it can be installed.
   useEffect(() => window.riaDesktop?.updates?.onOpen(() => open("application", "updates")), [open]);
-  const value = useMemo(() => ({ open, unsavedSections, markUnsaved, pushedRef, anchor, clearAnchor }), [open, unsavedSections, markUnsaved, anchor, clearAnchor]);
+  const value = useMemo(() => ({ open, unsavedSections, saving, markUnsaved, pushedRef, anchor, clearAnchor }), [open, unsavedSections, saving, markUnsaved, anchor, clearAnchor]);
   return <SettingsContext.Provider value={value}>
     {children}
     {/* Reading the address suspends while a page is prerendered; only the overlay waits for it. */}
-    <Suspense fallback={null}><SettingsOverlay /></Suspense>
+    <Suspense fallback={null}><SettingsOverlay selectTriggerRef={selectTriggerRef} /></Suspense>
   </SettingsContext.Provider>;
 }
 
@@ -95,7 +105,7 @@ export function settingsSections(): { id: SettingsSectionId; label: string }[] {
   return NAV_GROUPS().flatMap(group => group.items.map(({ id, label }) => ({ id, label })));
 }
 
-function SectionContent({ id }: { id: SettingsSectionId }) {
+function SectionContent({ id, active }: { id: SettingsSectionId; active: boolean }) {
   useLocale();
   switch (id) {
     case "ria": return <YourRia />;
@@ -106,7 +116,7 @@ function SectionContent({ id }: { id: SettingsSectionId }) {
     case "models": return <ModelSettings />;
     case "usage": return <UsageSettings />;
     case "extensions": return <ExtensionManager />;
-    case "backups": return <BackupSettings />;
+    case "backups": return <BackupSettings active={active} />;
     case "storage": return <>
       <PageHeader level={2} title={t("ui.settingsOverlay.storage")} description={t("storage.description")} />
       <DataLocationSettings />
@@ -118,10 +128,17 @@ function SectionContent({ id }: { id: SettingsSectionId }) {
   }
 }
 
-function SettingsOverlay() {
+function SettingsOverlay({ selectTriggerRef }: { selectTriggerRef: React.RefObject<HTMLElement | null> }) {
   useLocale();
+  const { capture, restore } = useDialogFocus();
+  const captureOpener = useCallback((node: HTMLDivElement | null) => {
+    if (!node) return;
+    capture?.(node, selectTriggerRef.current);
+    selectTriggerRef.current = null;
+  }, [capture, selectTriggerRef]);
+  const panel = useRef<HTMLDivElement>(null);
   const context = useSettingsContext();
-  const { unsavedSections, pushedRef, anchor, clearAnchor } = context;
+  const { unsavedSections, saving, pushedRef, anchor, clearAnchor } = context;
   const confirm = useConfirm();
   const desktop = useDesktopRuntime();
   const router = useRouter();
@@ -140,9 +157,15 @@ function SettingsOverlay() {
   const [observed, setObserved] = useState(section);
   const [leaving, setLeaving] = useState(false);
   const [held, setHeld] = useState(false);
+  const [opening, setOpening] = useState(0);
   if (section !== observed) {
     setObserved(section);
-    if (section !== null) { setHeld(false); setLeaving(false); }
+    if (section !== null) {
+      // An exit can reverse before Radix unmounts. Reuse the window but
+      // never revive a discarded form. Canceling Back keeps it held open.
+      if (observed === null && !held) setOpening(value => value + 1);
+      setHeld(false); setLeaving(false);
+    }
     else if (!leaving && unsavedSections.size) setHeld(true);
   }
 
@@ -154,24 +177,24 @@ function SettingsOverlay() {
   }), [confirm]);
 
   useEffect(() => {
-    if (!held || !shown) return;
+    if (!held || !shown || saving) return;
     let current = true;
-    void confirmDiscard().then(discard => {
+    void (unsavedSections.size ? confirmDiscard() : Promise.resolve(true)).then(discard => {
       if (!current) return;
       if (discard) setHeld(false);
       else { pushedRef.current = true; window.history.pushState(null, "", settingsUrl(shown)); }
     });
     return () => { current = false; };
-  }, [held, shown, confirmDiscard, pushedRef]);
+  }, [held, shown, saving, unsavedSections.size, confirmDiscard, pushedRef]);
 
   const requestClose = useCallback(async () => {
     // A confirmation drawn by the section itself is answered first.
-    if (document.querySelector("dialog[open]")) return;
+    if (saving || document.querySelector("dialog[open]")) return;
     if (unsavedSections.size && !(await confirmDiscard())) return;
     setLeaving(true);
     if (pushedRef.current) { pushedRef.current = false; window.history.back(); }
     else window.history.replaceState(null, "", settingsUrl(null));
-  }, [unsavedSections, confirmDiscard, pushedRef]);
+  }, [saving, unsavedSections, confirmDiscard, pushedRef]);
 
   /**
    * A link inside the settings that leads to another page would drop unsaved
@@ -187,6 +210,7 @@ function SettingsOverlay() {
     if (url.hash && url.pathname === window.location.pathname && url.search === window.location.search) return;
     event.preventDefault();
     event.stopPropagation();
+    if (saving) return;
     void confirmDiscard().then(discard => {
       if (!discard) return;
       setLeaving(true);
@@ -199,28 +223,46 @@ function SettingsOverlay() {
     window.history.replaceState(null, "", settingsUrl(next));
   }, [clearAnchor]);
 
-  return <Dialog.Root open={section !== null || held} onOpenChange={next => { if (!next) void requestClose(); }}>
+  const open = section !== null || held;
+  useLayoutEffect(() => {
+    // Reversing an exit reuses the node, so Radix's mount autofocus won't run again.
+    const node = panel.current;
+    if (open && node && !node.contains(document.activeElement)) node.focus({ preventScroll: true });
+  }, [open]);
+  return <Dialog.Root open={open} onOpenChange={next => { if (!next) void requestClose(); }}>
     <Dialog.Portal>
-      <Dialog.Overlay className="settings-scrim">
+      <Dialog.Overlay ref={captureOpener} className="settings-scrim">
         {/* The overlay covers the window's own title row, so it carries the caption controls and the drag handle with it. */}
         {desktop ? <div className="settings-scrim-bar desktop-titlebar-drag"><WindowControls /></div> : null}
       </Dialog.Overlay>
       <Dialog.Content
+        ref={panel}
         className="settings-window"
         aria-describedby={undefined}
         // Focus lands on the window itself, so opening with the mouse shows no focus ring; Tab enters the side list.
-        onOpenAutoFocus={event => { event.preventDefault(); (event.currentTarget as HTMLElement).focus(); }}
+        onOpenAutoFocus={event => {
+          event.preventDefault();
+          const node = event.currentTarget as HTMLElement;
+          const from = document.activeElement;
+          if (from instanceof HTMLElement && from !== document.body) {
+            const rect = from.getBoundingClientRect();
+            node.style.transformOrigin = `${rect.left + rect.width / 2 - node.offsetLeft}px ${rect.top + rect.height / 2 - node.offsetTop}px`;
+          }
+          node.focus({ preventScroll: true });
+        }}
+        onCloseAutoFocus={event => restore(event, () => document.querySelector<HTMLElement>(".workspace-rail-inner:not([inert]) [data-settings-trigger]"))}
         onPointerDownOutside={event => { if ((event.target as Element | null)?.closest(".toast-stack, .settings-scrim-bar")) event.preventDefault(); }}
         onClickCapture={guardLink}
       >
-        {shown ? <SettingsWindow section={shown} kept={unsavedSections} desktop={desktop} anchor={anchor} onAnchorShown={clearAnchor} onSelect={select} /> : null}
+        {shown ? <SettingsWindow key={opening} open={section !== null} section={shown} kept={unsavedSections} desktop={desktop} anchor={anchor} onAnchorShown={clearAnchor} onSelect={select} /> : null}
       </Dialog.Content>
     </Dialog.Portal>
   </Dialog.Root>;
 }
 
-function SettingsWindow({ section, kept, desktop, anchor, onAnchorShown, onSelect }: { section: SettingsSectionId; kept: ReadonlySet<SettingsSectionId>; desktop: boolean; anchor: string | null; onAnchorShown: () => void; onSelect: (section: SettingsSectionId) => void }) {
+function SettingsWindow({ open, section, kept, desktop, anchor, onAnchorShown, onSelect }: { open: boolean; section: SettingsSectionId; kept: ReadonlySet<SettingsSectionId>; desktop: boolean; anchor: string | null; onAnchorShown: () => void; onSelect: (section: SettingsSectionId) => void }) {
   useLocale();
+  const { saving } = useSettingsContext();
   const root = useRef<HTMLDivElement>(null);
   const groups = NAV_GROUPS();
   const order = groups.flatMap(group => group.items.map(item => item.id));
@@ -268,11 +310,11 @@ function SettingsWindow({ section, kept, desktop, anchor, onAnchorShown, onSelec
       </TabsList>
     </aside>
     <Dialog.Close asChild>
-      <Button className="settings-window-close" variant="ghost" size="icon-sm" aria-label={t("ui.settingsOverlay.close")}><X aria-hidden="true" /></Button>
+      <Button className="settings-window-close" variant="ghost" size="icon-sm" disabled={saving} aria-label={t("ui.settingsOverlay.close")}><X aria-hidden="true" /></Button>
     </Dialog.Close>
     {/* Each section scrolls on its own, so one kept in the background is still where it was left. */}
     {mounted.map(id => <TabsContent key={id} value={id} forceMount className="settings-window-panel data-[state=inactive]:hidden">
-      <SettingsSectionContext.Provider value={id}><div className="settings-window-page" data-direction={id === section ? arrival.direction : undefined}><SectionContent id={id} /></div></SettingsSectionContext.Provider>
+      <SettingsSectionContext.Provider value={id}><div className="settings-window-page" data-direction={id === section ? arrival.direction : undefined}><SectionContent id={id} active={open && id === section} /></div></SettingsSectionContext.Provider>
     </TabsContent>)}
   </Tabs>;
 }

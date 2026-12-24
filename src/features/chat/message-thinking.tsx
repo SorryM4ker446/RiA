@@ -61,10 +61,13 @@ export function useDisclosureMotion() {
     const start = from ?? full, end = open ? full : 0;
     node.style.setProperty("--fold-block", `${start}px`);
     node.dataset.folding = open ? "opening" : "closing";
-    const duration = tokenMs("--dur-slow");
+    // A reversal travels only the remaining distance. Keep the slower
+    // full-height timing for long reasoning blocks pinned above an answer.
+    const duration = tokenMs(node.hasAttribute("data-compaction-marker") ? "--dur-base" : "--dur-slow")
+      * Math.min(1, Math.abs(end - start) / Math.max(1, full));
     const began = performance.now();
     const step = (now: number) => {
-      const progress = duration ? Math.min(1, (now - began) / duration) : 1;
+      const progress = duration ? Math.max(0, Math.min(1, (now - began) / duration)) : 1;
       const eased = progress < 0.5 ? 2 * progress * progress : 1 - (-2 * progress + 2) ** 2 / 2;
       const height = Math.round(start + (end - start) * eased);
       if (height !== shown.current) { shown.current = height; node.style.setProperty("--fold-block", `${height}px`); }
@@ -81,8 +84,9 @@ export function useDisclosureMotion() {
  * it by hand holds until the next of those moments. A turn whose provider returned
  * no text says it reasoned, and offers nothing to open.
  */
-export function MessageThinking({ thinking, live, reasoning, answering, toolName }: {
-  thinking: Thinking;
+export function MessageThinking({ thinking, live, reasoning, answering, toolName, receipts }: {
+  thinking: Thinking | null;
+  receipts?: ToolActivityLine[];
   /** The turn is still running, including while it waits for an approval. */
   live: boolean;
   /** Reasoning text is arriving now. */
@@ -95,49 +99,69 @@ export function MessageThinking({ thinking, live, reasoning, answering, toolName
   const disclosure = useRef<HTMLDetailsElement>(null);
   const body = useRef<HTMLDivElement>(null);
   const following = useRef(true);
-  const open = reasoning || (live && !answering);
+  const hidden = thinking?.kind === "hidden";
+  const readable = Boolean(thinking && !hidden);
+  const open = live && readable && !answering;
   const elapsed = useElapsed(reasoning);
   const moveDisclosure = useDisclosureMotion();
-  const placed = useRef(false);
+  const placed = useRef<HTMLDetailsElement | null>(null);
+  useLayoutEffect(() => {
+    const node = disclosure.current;
+    if (!node) return;
+    // Preserve the live height through a fast finish, even if the reader
+    // opened this summary by hand. A later manual opening uses the full size.
+    if (live) node.dataset.compact = "";
+  }, [live, hidden]);
   useLayoutEffect(() => {
     const node = disclosure.current;
     if (!node) return;
     // A reply already in view opens where it stands; only a change after that moves.
     const targetOpen = node.dataset.folding ? node.dataset.folding === "opening" : node.open;
-    if (!placed.current) node.open = open;
+    if (placed.current !== node) node.open = open;
     else if (targetOpen !== open) moveDisclosure(node, open);
-    placed.current = true;
-  }, [open, moveDisclosure]);
+    placed.current = node;
+  }, [open, moveDisclosure, hidden]);
   // Keeps the newest reasoning in view, unless the reader scrolled back through it.
   useLayoutEffect(() => {
     const node = body.current;
     if (node && live && following.current) node.scrollTop = node.scrollHeight;
-  }, [thinking.text.length, live]);
+  }, [thinking?.text.length, live]);
 
-  const taken = seconds(thinking.durationMs ?? elapsed);
-  if (thinking.kind === "hidden") return <p className="message-reasoning-static">
-    {taken ? tf("chat.thinking.hiddenDone", { seconds: taken }) : t("chat.thinking.hiddenDoneShort")}
+  const taken = seconds(reasoning ? elapsed : thinking?.durationMs ?? elapsed);
+  const privateTitle = taken ? tf("chat.thinking.hiddenDone", { seconds: taken }) : t("chat.thinking.hiddenDoneShort");
+  if (hidden && !receipts?.length) return <p className="message-reasoning-static">
+    {privateTitle}
     <span className="message-reasoning-note">{t("chat.thinking.hiddenNote")}</span>
   </p>;
-  const summary = thinking.kind === "summary";
-  const title = reasoning
+  const title = !thinking ? null : hidden ? privateTitle : reasoning
     ? (taken ? tf("chat.thinking.liveTime", { seconds: taken }) : t("chat.messages.reasoningLive"))
-    : summary
+    : thinking.kind === "summary"
       ? (taken ? tf("chat.thinking.summaryDone", { seconds: taken }) : t("chat.thinking.summary"))
       : (taken ? tf("chat.thinking.done", { seconds: taken }) : t("chat.messages.reasoningTitle"));
   return <details ref={disclosure} className="message-reasoning" data-live={live || undefined}>
-    <summary className="message-reasoning-summary" onClick={event => { event.preventDefault(); const node = disclosure.current!; moveDisclosure(node, node.dataset.folding ? node.dataset.folding === "closing" : !node.open); }}>
+    <summary className="message-reasoning-summary" onClick={event => {
+      event.preventDefault();
+      const node = disclosure.current!;
+      const opening = node.dataset.folding ? node.dataset.folding === "closing" : !node.open;
+      if (opening && !live) delete node.dataset.compact;
+      moveDisclosure(node, opening);
+    }}>
       <ChevronRight aria-hidden="true" className="reasoning-chevron" />
-      <span className={reasoning ? "thinking-live" : undefined}>{title}</span>
+      {title ? <span className={reasoning ? "thinking-live" : undefined}>{title}</span> : null}
+      {receipts?.length ? <span className="stage-tool-count">{title ? "· " : ""}{tf("chat.thinking.toolCount", { count: receipts.length })}</span> : null}
     </summary>
     <div ref={body} className="message-reasoning-body" onScroll={event => { const node = event.currentTarget; following.current = node.scrollHeight - node.scrollTop - node.clientHeight < 24; }}>
-      {thinking.segments.map((segment, index) => {
-        const tools = segment.tools.flatMap(id => toolName(id) ?? []);
+      {hidden ? <p className="message-reasoning-note">{t("chat.thinking.hiddenNote")}</p> : null}
+      {thinking?.segments.map((segment, index) => {
+        const tools = receipts ? [] : segment.tools.flatMap(id => toolName(id) ?? []);
         return <div key={index}>
           {segment.text ? <p className="whitespace-pre-wrap">{segment.text}</p> : null}
           {tools.length ? <p className="message-reasoning-step">{tf("chat.thinking.usedTools", { tools: tools.join(t("chat.composer.attachmentSeparator")) })}</p> : null}
         </div>;
       })}
+      {receipts?.length ? <ul className="stage-receipts">
+        {receipts.map(line => <li key={line.id} data-tone={line.tone}>{line.text}</li>)}
+      </ul> : null}
     </div>
   </details>;
 }
@@ -233,12 +257,44 @@ export function ToolRunning({ lines, live, interrupted, paused }: {
   </div>;
 }
 
-/** Between sending and the first thing the model returns: waiting for a place, a retry, or the model itself. */
-export function ReplyPending({ reasoning, organizing = false, notice = null }: { reasoning: boolean; organizing?: boolean; notice?: TurnNotice | null }) {
+/** Keep only the outgoing label for the duration of its motion. The live
+ * region always contains the current text, including on a fast reversal. */
+function StatusLine({ text, manual = false, pending = true }: { text?: string; manual?: boolean; pending?: boolean }) {
+  const node = useRef<HTMLParagraphElement>(null);
+  const [label, setLabel] = useState<{ current?: string; previous?: string }>({ current: text });
+  if (label.current !== text) setLabel({ current: text, previous: label.current });
+  const closing = !text && !!label.previous;
+  useLayoutEffect(() => {
+    if (!closing) return;
+    const animation = node.current?.getAnimations()[0];
+    let active = true;
+    const clear = () => { if (active) setLabel({}); };
+    if (animation) void animation.finished.then(clear, clear);
+    else clear();
+    return () => { active = false; };
+  }, [closing]);
+  if (!text && !closing) return null;
+  return <p ref={node} className={["run-status", manual && "compaction-feedback", pending && text && "reply-pending"].filter(Boolean).join(" ")}
+    role="status" aria-hidden={closing || undefined} data-closing={closing || undefined} data-chat-copy-ignore>
+    <span key={text} className="run-label">
+      {label.previous && text ? <span aria-hidden="true" className="run-previous" data-label={label.previous} /> : null}
+      <span className={pending ? "thinking-live" : undefined}>{text ?? label.previous}</span>
+    </span>
+  </p>;
+}
+
+export function CompactionFeedback({ status }: { status?: "organizing" | "compacted" | "nothing" }) {
+  useLocale();
+  const text = status === "organizing" ? t("chat.thinking.organizing")
+    : status === "compacted" ? t("chat.compact.done") : status === "nothing" ? t("chat.compact.nothing") : undefined;
+  return <StatusLine text={text} manual pending={status === "organizing"} />;
+}
+
+export function ReplyPending({ reasoning, visible = true, notice = null }: { reasoning: boolean; visible?: boolean; notice?: TurnNotice | null }) {
   useLocale();
   const text = notice?.state === "queued" ? (notice.ahead > 0 ? tf("chat.thinking.queued", { ahead: notice.ahead }) : t("chat.thinking.queuedNext"))
     : notice?.state === "retrying" ? tf("chat.thinking.retrying", { seconds: notice.seconds, attempt: notice.attempt })
     : notice?.state === "reviewing" ? t("chat.thinking.reviewing")
-    : organizing ? t("chat.thinking.organizing") : reasoning ? t("chat.messages.reasoningLive") : t("chat.thinking.replying");
-  return <p className="reply-pending" role="status"><span className="thinking-live">{text}</span></p>;
+    : notice?.state === "organizing" ? t("chat.thinking.organizing") : reasoning ? t("chat.messages.reasoningLive") : t("chat.thinking.replying");
+  return <StatusLine text={visible ? text : undefined} />;
 }

@@ -44,7 +44,9 @@ async function parseChatSubmission(raw: unknown) {
     }
     delete latestUserMessage.workspaceReferences;
   }
-  return { body, messages, recovered, requestedChatId, latestUserMessage, isApprovalResume };
+  // A first turn without an id must reserve the same conversation it will save.
+  const targetChatId = requestedChatId ?? crypto.randomUUID();
+  return { body, messages, recovered, requestedChatId, targetChatId, latestUserMessage, isApprovalResume };
 }
 export type ChatSubmission = Awaited<ReturnType<typeof parseChatSubmission>>;
 
@@ -55,6 +57,9 @@ export async function resolveChatRequest(submission: ChatSubmission) {
   const existing = requestedChatId ? await db.chat.findUnique({ where: { id: requestedChatId }, select: {
     id: true, historyRevision: true, ...conversationModelSelect,
   } }) : null;
+  if (requestedChatId && !existing) {
+    throw new ApiError({ code: "NOT_FOUND", message: t("server.conversation.notFound") });
+  }
   // A regeneration made by the app references an existing branch. Capture it
   // before preparing the model request so a stale window cannot recreate a
   // deleted question or replace a newer branch with an obsolete answer.
@@ -65,6 +70,16 @@ export async function resolveChatRequest(submission: ChatSubmission) {
     const [user, ...suffix] = regenerationSnapshot.messages;
     if (!user || user.id !== regenerationSnapshot.from.id || user.role !== "user") {
       throw new ApiError({ code: "NOT_FOUND", message: t("server.chat.regenerateMissing") });
+    }
+    if (body.expectedEdit) {
+      // Appends leave historyRevision unchanged. Check the displayed tail
+      // as well, and read the revision after capturing the replacement branch.
+      const tail = suffix.at(-1) ?? user;
+      const current = await db.chat.findUnique({ where: { id: existing.id }, select: { historyRevision: true } });
+      if (current?.historyRevision !== body.expectedEdit.historyRevision || suffix.some(message => message.role === "user")
+        || (tail.clientMessageId?.trim() || tail.id) !== body.expectedEdit.tailId) {
+        throw new ApiError({ code: "CONFLICT", message: t("server.chat.changedWhileRegenerating") });
+      }
     }
     if (body.messageId && user.id !== body.messageId && user.clientMessageId !== body.messageId) {
       const nextUser = suffix.findIndex(message => message.role === "user");
@@ -142,12 +157,6 @@ export async function resolveChatRequest(submission: ChatSubmission) {
       if (!tool || !(await toolAvailability(id)).available || !parsed?.success || parsed.data.binding?.revision !== tool.extensionRevision || parsed.data.binding?.extensionId !== tool.extensionId || !tool.inputSchema.safeParse(parsed.data).success) {
         throw new ApiError({ code: "CONFLICT", message: t("errors.extensionDisabledDeletedOrReconfiguredStartAndConfirm") });
       }
-    }
-  }
-  if (requestedChatId) {
-    // Resuming an approval requires the conversation that holds the pending request.
-    if (!existing && isApprovalResume) {
-      throw new ApiError({ code: "NOT_FOUND", message: t("server.conversation.notFound") });
     }
   }
   if (isApprovalResume && assistant && messages.at(-1)!.parts.some(part => part.type.startsWith("tool-") && "state" in part && part.state === "approval-responded" && !templateAllowsTool(assistant.tools, part.type.slice(5)))) {

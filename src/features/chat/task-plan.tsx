@@ -5,28 +5,13 @@ import { useState } from "react";
 import { Check, ChevronDown } from "lucide-react";
 import { cn } from "@/lib/utils/cn";
 import { Reveal } from "@/components/ui/reveal";
-import { latestPlan, type PlanItem } from "@/tools/definitions/update-plan";
-import type { UIMessage } from "ai";
+import type { PlanItem } from "@/tools/definitions/update-plan";
 import type { ChatState } from "./use-chat-state";
 
 const planId = (messageId: string) => `task-plan-${messageId}`;
 
 function Mark({ status }: { status: PlanItem["status"] }) {
   return <span className="task-plan-mark" data-status={status} aria-hidden="true">{status === "completed" ? <Check strokeWidth={3} /> : null}</span>;
-}
-
-/**
- * The checklist to show for an answer: while it works through its steps, and
- * no longer once the final answer starts (text after the last tool call) or
- * the turn has ended, as in Claude Code. The calls stay in the execution
- * record; the conversation keeps only the answer.
- */
-export function shownPlan(message: UIMessage | undefined, live: boolean): PlanItem[] | null {
-  if (!live || message?.role !== "assistant") return null;
-  let lastTool = -1;
-  message.parts.forEach((part, index) => { if (part.type.startsWith("tool-") || part.type === "dynamic-tool") lastTool = index; });
-  const answering = message.parts.some((part, index) => index > lastTool && part.type === "text" && part.text.trim().length > 0);
-  return answering ? null : latestPlan(message.parts);
 }
 
 /**
@@ -63,13 +48,15 @@ export function TaskPlan({ messageId, items }: { messageId: string; items: PlanI
  * While an answer runs, the step it is on, just above the composer, so the
  * progress is in view without scrolling back. A click goes to the checklist.
  */
-export function PlanStrip({ messages, isPending }: Pick<ChatState, "messages" | "isPending">) {
+export function PlanStrip({ messages, reply }: Pick<ChatState, "messages" | "reply">) {
   useLocale();
   const last = messages.at(-1);
-  const items = shownPlan(last, isPending);
+  const items = reply.plan;
   const current = items?.find(item => item.status === "in_progress");
   // Folds in and out like the card, rather than appearing and vanishing.
-  return <Reveal>{last && items && current ? <button type="button" className="plan-strip" onClick={() => document.getElementById(planId(last.id))?.scrollIntoView({ behavior: "smooth", block: "center" })}>
+  return <Reveal>{last && items && current ? <button type="button" className="plan-strip" onClick={() => document.getElementById(planId(last.id))?.scrollIntoView({
+    behavior: window.matchMedia("(prefers-reduced-motion: reduce)").matches ? "instant" : "smooth", block: "center",
+  })}>
     <Mark status="in_progress" />
     <span className="min-w-0 truncate">{tf("chat.plan.now", { step: current.content })}</span>
     <span className="plan-strip-count">{items.indexOf(current) + 1}/{items.length}</span>

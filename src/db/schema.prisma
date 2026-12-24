@@ -458,7 +458,7 @@ model DocumentChunk {
 }
 
 /// Text recognition for a scanned PDF's pages without a text layer. The PDF waits in
-/// the cache folder (ocr/<documentId>.pdf) until every page is read and the text is in
+/// the cache folder (ocr/<jobId>.pdf, formerly ocr/<documentId>.pdf) until every page is read and the text is in
 /// the document. `sourceHash` is the PDF's SHA-256, so the same file imported again
 /// reuses the text instead of reading it twice; `contentHash` is the document version
 /// the job belongs to, and a job whose document has moved on is dropped.

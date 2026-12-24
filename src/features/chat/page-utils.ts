@@ -201,14 +201,26 @@ export function mapStoredMessagesToUI(messages: StoredMessage[]): {
 
       // The page receives display text. The server restores native replay data from storage.
       if (parsedAssistantToolMessage.reasoning) {
-        parts.push({ type: "reasoning", text: parsedAssistantToolMessage.reasoning, state: "done" } as UIMessage["parts"][number]);
+        const prefix = parsedAssistantToolMessage.tools.some(tool => tool.state === "approval-requested")
+          ? parsedAssistantToolMessage.steps?.map(step => step.reasoning ?? "").join("") : undefined;
+        parts.push({ type: "reasoning", state: "done",
+          text: prefix?.trim() === parsedAssistantToolMessage.reasoning ? prefix : parsedAssistantToolMessage.reasoning });
       }
 
       if (parsedAssistantToolMessage.text) {
-        parts.push({ type: "text", text: parsedAssistantToolMessage.text });
+        // The SDK appends a continuation to these parts. Preserve trailing
+        // step whitespace so later updates align with the server's reply.
+        const prefix = parsedAssistantToolMessage.tools.some(tool => tool.state === "approval-requested")
+          ? parsedAssistantToolMessage.steps?.map(step => step.text ?? "").join("") : undefined;
+        parts.push({ type: "text", text: prefix?.trim() === parsedAssistantToolMessage.text ? prefix : parsedAssistantToolMessage.text });
       }
 
       for (const tool of parsedAssistantToolMessage.tools) {
+        if (tool.dynamic) {
+          parts.push({ type: "dynamic-tool", toolName: tool.toolName, toolCallId: tool.toolCallId,
+            state: "output-error", input: undefined, errorText: t("chatState.toolRunFailed") });
+          continue;
+        }
         parts.push({
           type: `tool-${tool.toolName}` as `tool-${string}`,
           ...(tool.title ? { title: tool.title } : {}),
@@ -224,8 +236,9 @@ export function mapStoredMessagesToUI(messages: StoredMessage[]): {
       return {
         id: uiMessageId,
         role: message.role,
-          ...(parsedAssistantToolMessage.thinking || parsedAssistantToolMessage.steps || parsedAssistantToolMessage.skippedTool || parsedAssistantToolMessage.usageId || parsedAssistantToolMessage.runId || parsedAssistantToolMessage.runIds?.length || parsedAssistantToolMessage.modelLabel || parsedAssistantToolMessage.contextBudget || parsedAssistantToolMessage.documentSources?.length || parsedAssistantToolMessage.unavailableTools?.length || parsedAssistantToolMessage.documentDiagnostics
+          ...(parsedAssistantToolMessage.steering || parsedAssistantToolMessage.completion || parsedAssistantToolMessage.thinking || parsedAssistantToolMessage.steps || parsedAssistantToolMessage.skippedTool || parsedAssistantToolMessage.usageId || parsedAssistantToolMessage.runId || parsedAssistantToolMessage.runIds?.length || parsedAssistantToolMessage.modelLabel || parsedAssistantToolMessage.contextBudget || parsedAssistantToolMessage.documentSources?.length || parsedAssistantToolMessage.unavailableTools?.length || parsedAssistantToolMessage.documentDiagnostics
           ? { metadata: {
+              ...(parsedAssistantToolMessage.completion ? { completion: parsedAssistantToolMessage.completion } : {}),
               ...(parsedAssistantToolMessage.runId ? { runId: parsedAssistantToolMessage.runId } : {}),
               ...(parsedAssistantToolMessage.usageId ? { usageId: parsedAssistantToolMessage.usageId } : {}),
               ...(parsedAssistantToolMessage.runIds?.length ? { runIds: parsedAssistantToolMessage.runIds } : {}),
@@ -234,12 +247,13 @@ export function mapStoredMessagesToUI(messages: StoredMessage[]): {
               ...(parsedAssistantToolMessage.documentDiagnostics ? { documentDiagnostics: parsedAssistantToolMessage.documentDiagnostics } : {}),
               ...(parsedAssistantToolMessage.documentSources?.length ? { documentSources: parsedAssistantToolMessage.documentSources } : {}),
               ...(parsedAssistantToolMessage.unavailableTools?.length ? { unavailableTools: parsedAssistantToolMessage.unavailableTools } : {}),
+              ...(parsedAssistantToolMessage.steering ? { steering: parsedAssistantToolMessage.steering } : {}),
               ...(parsedAssistantToolMessage.skippedTool ? { skippedTool: parsedAssistantToolMessage.skippedTool } : {}),
               ...(parsedAssistantToolMessage.thinking ? { thinking: parsedAssistantToolMessage.thinking } : {}),
               ...(parsedAssistantToolMessage.steps ? { steps: parsedAssistantToolMessage.steps.map(({ reasoningParts: _native, toolReasoning: _toolNative, ...display }) => display) } : {}),
             } }
           : {}),
-        parts: parts.length > 0 ? parts : [{ type: "text", text: t("chat.messages.toolCallFallback") }],
+        parts: parts.length > 0 || parsedAssistantToolMessage.steering?.length ? parts : [{ type: "text", text: t("chat.messages.toolCallFallback") }],
       } satisfies UIMessage;
     }
 
@@ -316,4 +330,4 @@ export function getMessageRoleLabel(role: UIMessage["role"]): string {
 }
 
 /** What a turn's stream says while it waits for a place, or while the provider is retried. */
-export type TurnNotice = { state: "queued"; ahead: number } | { state: "retrying"; attempt: number; seconds: number } | { state: "reviewing" };
+export type TurnNotice = { state: "organizing" } | { state: "queued"; ahead: number } | { state: "retrying"; attempt: number; seconds: number } | { state: "reviewing" };

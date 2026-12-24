@@ -5,7 +5,8 @@ import { DOCUMENT_LIMITS, documentIdSchema } from "./types";
 import { validateDocumentFile } from "./parser";
 
 import { t } from "@/lib/locale";
-export const documentRevisionSchema = z.strictObject({ id: documentIdSchema, contentHash: z.string().regex(/^[a-f0-9]{64}$/), collection: z.string().max(40).nullable() });
+const digest = z.string().regex(/^[a-f0-9]{64}$/);
+export const documentRevisionSchema = z.strictObject({ id: documentIdSchema, contentHash: digest, collection: z.string().max(40).nullable(), sourceHash: digest.optional() });
 export type DocumentRevision = z.infer<typeof documentRevisionSchema>;
 
 export async function readDocumentUpload(req: Request, preview: boolean | "processor" = false) {

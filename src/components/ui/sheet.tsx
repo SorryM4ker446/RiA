@@ -8,6 +8,7 @@ import * as SheetPrimitive from "@radix-ui/react-dialog";
 import { X } from "lucide-react";
 import { cn } from "@/lib/utils/cn";
 import { Button } from "@/components/ui/button";
+import { useDialogFocus } from "./focus-return";
 
 export const Sheet = SheetPrimitive.Root;
 export const SheetTrigger = SheetPrimitive.Trigger;
@@ -29,13 +30,15 @@ export function SheetContent({
   showClose?: boolean;
 }) {
   useLocale();
+  const { capture, restore } = useDialogFocus(props.onCloseAutoFocus);
   return (
     <SheetPrimitive.Portal>
-      <SheetPrimitive.Overlay className="sheet-overlay" />
+      <SheetPrimitive.Overlay ref={capture} className="sheet-overlay" />
       <SheetPrimitive.Content
         data-side={side}
         className={cn("sheet-content", className)}
         {...props}
+        onCloseAutoFocus={restore}
       >
         {children}
         {showClose ? <SheetClose asChild>

@@ -2,6 +2,7 @@ import { test as base, expect, type Page } from "@playwright/test";
 import { mkdtemp, rmdir, unlink, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
+import { controlledChatStream, readChatError, trackChatStreams, type StreamWindow } from "../helpers/chat-stream";
 import { openWorkspace } from "../helpers/workspace-entry";
 import { startStandaloneServer } from "../helpers/standalone-server";
 import { configureOfflineModels, fixtureLibraryItem, modelsRouteFixture } from "../helpers/model-fixture";
@@ -53,11 +54,12 @@ test("context usage shows full project instructions and reports when the model h
     await info.attach("project instructions usage", { body: await page.screenshot(), contentType: "image/png" });
 
     await writeFile(instructions, "0".repeat(120_000));
+    await trackChatStreams(page);
     const refusal = page.waitForResponse(response => response.url() === `${app.origin}/api/chat` && response.request().method() === "POST");
     await send(page, "再次检查本地项目设置");
     const refused = await refusal;
     expect(refused.status()).toBe(413);
-    const { details } = (await refused.json()).error;
+    const { details } = (await readChatError(page)).error;
     expect(details.projectLimit).toBe("budget");
     expect(details.used).toBeGreaterThan(details.limit);
     await expect(page.getByText(/当前模型的上下文放不下完整的 AGENTS\.md.*工作区操作已暂停/).first()).toBeVisible();
@@ -112,12 +114,59 @@ test("the transcript says context is being organized until the answer can start"
   await expect.poll(() => page.evaluate(() => Boolean((window as unknown as { replyStream: { controller: unknown } }).replyStream.controller))).toBe(true);
   await emit([{ type: "data-context-status", data: { organizing: true }, transient: true }]);
   await expect(pending).toHaveText("正在整理上下文…");
+  // A summary call can wait for a model slot just like the main reply.
+  await emit([{ type: "data-turn-status", data: { state: "queued", ahead: 2 }, transient: true }]);
+  await expect(pending).toHaveText("排队中，前面还有 2 个");
+  await emit([{ type: "data-turn-status", data: { state: "running" }, transient: true }]);
+  await expect(pending).toHaveText("正在整理上下文…");
   await emit([{ type: "data-context-status", data: { organizing: false }, transient: true }]);
   await expect(pending).toHaveText("正在回复…");
-  await emit([{ type: "start", messageId: "live" }, { type: "start-step" }, { type: "text-start", id: "t" }, { type: "text-delta", id: "t", delta: "这是回答" }, { type: "text-end", id: "t" }, { type: "finish-step" }, { type: "finish", finishReason: "stop" }], true);
+  // The next fold happens between steps, after the assistant already owns a row.
+  await emit([{ type: "start", messageId: "live" }, { type: "start-step" },
+    { type: "tool-input-available", toolCallId: "search", toolName: "webSearch", input: { query: "x" } },
+    { type: "tool-output-available", toolCallId: "search", output: { results: [] } }, { type: "finish-step" }]);
+  await expect(page.locator("article")).toHaveCount(2);
+  await emit([{ type: "data-context-status", data: { organizing: true }, transient: true }]);
+  const activeStep = page.locator("article .reply-pending");
+  await expect(activeStep).toHaveText("正在整理上下文…");
+  await emit([{ type: "data-turn-status", data: { state: "retrying", seconds: 8, attempt: 1 }, transient: true }]);
+  await expect(activeStep).toHaveText("服务繁忙，8 秒后重试（第 1 次）");
+  await emit([{ type: "data-turn-status", data: { state: "running" }, transient: true }]);
+  await expect(activeStep).toHaveText("正在整理上下文…");
+  await emit([{ type: "data-context-status", data: { organizing: false }, transient: true },
+    { type: "start-step" }, { type: "text-start", id: "intro" },
+    { type: "text-delta", id: "intro", delta: Array.from({ length: 60 }, (_, i) => "阅读段落" + i).join("\n\n") + "\n\n" },
+    { type: "text-end", id: "intro" },
+    { type: "tool-input-available", toolCallId: "second", toolName: "webSearch", input: { query: "y" } },
+    { type: "tool-output-available", toolCallId: "second", output: { results: [] } }, { type: "finish-step" }]);
+  await expect(page.locator(".run-status")).toHaveCount(0);
+  const paragraph = page.getByText("阅读段落30", { exact: true });
+  await paragraph.evaluate(node => node.scrollIntoView({ block: "center" }));
+  await expect(paragraph).toBeInViewport();
+  const y = () => paragraph.evaluate(node => node.getBoundingClientRect().top);
+  const before = await y();
+  await emit([{ type: "data-context-status", data: { organizing: true }, transient: true }]);
+  await expect(activeStep).toHaveText("正在整理上下文…");
+  expect(Math.abs(await y() - before)).toBeLessThanOrEqual(1);
+  await emit([{ type: "data-context-status", data: { organizing: false }, transient: true }]);
+  await expect(page.locator(".run-status")).toHaveCount(0);
+  expect(Math.abs(await y() - before)).toBeLessThanOrEqual(1);
+  await emit([{ type: "start-step" }, { type: "text-start", id: "t" }, { type: "text-delta", id: "t", delta: "这是回答" }, { type: "text-end", id: "t" }, { type: "finish-step" }, { type: "finish", finishReason: "stop" }], true);
   await expect(page.getByText("这是回答", { exact: true })).toBeVisible();
   await expect(pending).toHaveCount(0);
   await expect(page.locator("article")).toHaveCount(2);
+  await expect(page.getByText("上下文已压缩")).toHaveCount(0);
+  await expect(page.locator(".run-status")).toHaveCount(0);
+
+  // A stop may close the stream without a final context event.
+  await send(page, "先停一下");
+  await expect(pending).toHaveText("正在回复…");
+  await expect.poll(() => page.evaluate(() => (window as unknown as { replyStream: { controller: { desiredSize: number | null } } }).replyStream.controller.desiredSize !== null)).toBe(true);
+  await emit([{ type: "data-context-status", data: { organizing: true }, transient: true }]);
+  await expect(pending).toHaveText("正在整理上下文…");
+  await emit([{ type: "abort" }], true);
+  await expect(page.locator(".run-status")).toHaveCount(0);
+  await expect(page.getByText("上下文已压缩")).toHaveCount(0);
 
   // A reply that fails while organizing does not leave the status behind.
   await send(page, "再问一次");
@@ -128,6 +177,79 @@ test("the transcript says context is being organized until the answer can start"
   await emit([{ type: "error", errorText: JSON.stringify({ error: { code: "UPSTREAM_FAILED", message: "模型暂时不可用" } }) }], true);
   await expect(pending).toHaveCount(0);
   await expect(page.getByRole("button", { name: "发送", exact: true })).toBeVisible();
+});
+
+for (const reducedMotion of ["no-preference", "reduce"] as const) test(`the first text is readable during the context handoff with ${reducedMotion} motion`, async ({ page, app }) => {
+  await page.emulateMedia({ reducedMotion });
+  await openWorkspace(page, app.origin);
+  await configureOfflineModels(page, { chat: "anthropic/claude-opus-4.6" });
+  const chat = await browserApi(page, "/api/conversations", "POST", { title: "交接" });
+  await controlledChatStream(page);
+  await page.goto(app.origin + "/chat?conversationId=" + chat.body.data.id);
+  await send(page, "接着说");
+  await page.waitForFunction(() => (window as unknown as StreamWindow).approvalStream.requests.length > 0);
+  const pending = page.locator(".reply-pending");
+  await expect(pending).toHaveText("正在回复…");
+  await page.evaluate(() => (window as unknown as StreamWindow).approvalStream.emit(0, [
+    { type: "data-context-status", data: { organizing: true }, transient: true },
+  ]));
+  await expect(pending).toHaveText("正在整理上下文…");
+  await expect(pending.locator(".run-previous")).toHaveAttribute("aria-hidden", "true");
+  // Inspect the commit that first makes text available, before any outgoing
+  // animation can finish. The old status must already be silent.
+  const first = await page.getByTestId("message-list").evaluate(list => new Promise(resolve => {
+    const observer = new MutationObserver(() => {
+      if (!list.querySelector('[data-message-role="assistant"] .markdown-message')?.textContent?.includes("首段正文")) return;
+      observer.disconnect();
+      const outgoing = list.querySelector(".run-status[data-closing]");
+      resolve({ active: !!list.querySelector('.run-status:not([aria-hidden])'), closing: !!outgoing?.getAnimations().length });
+    });
+    observer.observe(list, { subtree: true, characterData: true, childList: true });
+    (window as unknown as StreamWindow).approvalStream.emit(0, [
+      { type: "data-context-status", data: { organizing: false }, transient: true },
+      { type: "start", messageId: "answer" }, { type: "start-step" }, { type: "text-start", id: "t" },
+      { type: "text-delta", id: "t", delta: "首段正文" },
+    ]);
+  }));
+  expect(first).toEqual({ active: false, closing: reducedMotion === "no-preference" });
+  await expect(page.getByText("首段正文", { exact: true })).toBeVisible();
+  await page.evaluate(() => (window as unknown as StreamWindow).approvalStream.emit(0, [
+    { type: "text-delta", id: "t", delta: "继续" }, { type: "text-end", id: "t" },
+    { type: "finish-step" }, { type: "finish", finishReason: "stop" },
+  ], true));
+  await expect(page.getByText("首段正文继续", { exact: true })).toBeVisible();
+  await expect(page.locator(".run-status")).toHaveCount(0);
+});
+
+test("an empty conversation shows a local result and a failed fold restores the editable request", async ({ page, app }) => {
+  await openWorkspace(page, app.origin);
+  await configureOfflineModels(page, { chat: "anthropic/claude-opus-4.6" });
+  await page.goto(app.origin + "/chat");
+  const feedback = page.getByTestId("message-list").locator(".compaction-feedback");
+  await chooseFromSlashMenu(page, "压缩上下文");
+  const compact = page.getByRole("button", { name: "开始整理", exact: true });
+  await compact.click();
+  await expect(feedback).toHaveText("暂时无需压缩");
+  await expect(page.locator(".toast")).toHaveCount(0);
+  await expect(page.locator(".chat-welcome")).toBeVisible();
+  await expect(feedback).toHaveCount(0);
+  await send(page, "第一次提问");
+  await expect(page.locator("article")).toHaveCount(2);
+  await page.route("**/api/tools/run", route => route.fulfill({
+    status: 409, json: { error: { code: "CONFLICT", message: "当前对话仍在运行" } },
+  }), { times: 1 });
+  await chooseFromSlashMenu(page, "压缩上下文");
+  await composerInput(page).fill("保留标题");
+  await compact.click();
+  await expect(page.locator(".chat-error")).toContainText("当前对话仍在运行");
+  await expect(composerInput(page)).toHaveValue("保留标题");
+  await expect(compact).toBeEnabled();
+  await compact.click();
+  await expect(feedback).toHaveText("暂时无需压缩");
+  await expect(page.locator(".chat-error, .toast")).toHaveCount(0);
+  await page.reload();
+  await expect(page.locator("article")).toHaveCount(2);
+  await expect(feedback).toHaveCount(0);
 });
 
 test("choosing compact context from the slash menu folds earlier turns with no model answering", async ({ page, app }) => {
@@ -145,7 +267,8 @@ test("choosing compact context from the slash menu folds earlier turns with no m
   await chooseFromSlashMenu(page, "压缩上下文");
   await expect(chosenWords(page)).toHaveCount(1);
   await page.getByRole("button", { name: "开始整理", exact: true }).click();
-  await expect(page.getByText("前面的内容还不需要整理")).toBeVisible();
+  await expect(page.getByTestId("message-list").locator(".compaction-feedback")).toHaveText("暂时无需压缩");
+  await expect(page.locator(".toast")).toHaveCount(0);
   await expect(chosenWords(page)).toHaveCount(0);
 
   await composerInput(page).fill("第二个问题");
@@ -157,7 +280,8 @@ test("choosing compact context from the slash menu folds earlier turns with no m
   await composerInput(page).click();
   await page.keyboard.type("保留第一个问题");
   await page.getByRole("button", { name: "开始整理", exact: true }).click();
-  await expect(page.getByText("前面的对话已经整理好了")).toBeVisible();
+  await expect(page.getByTestId("message-list").locator(".compaction-feedback")).toHaveText("上下文已压缩");
+  await expect(page.locator(".toast")).toHaveCount(0);
   await expect(chosenWords(page)).toHaveCount(0);
   await expect(composerInput(page)).toHaveText("");
   await expect(articles).toHaveCount(4);

@@ -5,6 +5,8 @@ import type { ReviewedAction, ReviewHistory } from "@/lib/approvals/auto-review"
 import type { ConversationImageScope } from "@/lib/media/conversation-images";
 import type { ApiError } from "@/lib/server/api-error";
 import type { LocalFileImages } from "@/lib/project-files/content";
+import type { ToolAccess } from "@/lib/agent/tool-schedule";
+import type { DelegatedDirectory } from "@/lib/local-files/delegated-directory";
 
 export type ToolMode = "chat" | "image" | "video";
 export type ToolTriggerType = "manual" | "auto";
@@ -22,9 +24,12 @@ type ToolExecutionContext<Input> = {
   verifyWorkspaceTarget?: () => Promise<void>;
   recordProgress?: (output: unknown) => Promise<void>;
   imageScope?: ConversationImageScope;
+  restartHistory?: import("@/lib/chat/restart-evidence").RestartHistory;
   localFileImages?: LocalFileImages;
   localImageId?: string;
   runId?: string | null;
+  /** The live child executing the step. The parent run still owns its cost and history. */
+  subagentId?: string;
   documentCollections?: string[];
   usesMemory?: boolean;
   /** The turn belongs to a run nobody is watching (a scheduled task), so nobody can stop what a tool starts. */
@@ -41,6 +46,8 @@ type ToolExecutionContext<Input> = {
   toolCallId?: string;
   /** The tools the conversation's assistant template allows; absent when it has no list. */
   toolIds?: string[];
+  parentCapabilities?: import("@/lib/agent/delegation").ParentCapabilities;
+  directoryScope?: DelegatedDirectory;
   /** The turn's allowance of summary calls, which work a tool does for the turn (a sub-agent's compaction) draws on too. */
   compactionAllowance?: import("@/lib/chat/task-summary").CompactionAllowance;
 };
@@ -129,6 +136,9 @@ export type ToolDescriptor<Input = unknown, Output = unknown> = {
   modelDescription: string;
   modeSupport: ToolMode[];
   surface: ToolSurface;
+  /** Runtime scheduling only. Undeclared tools run exclusively in their
+   * model loop. This never grants access or replaces execution checks. */
+  access?: ToolAccess | ((input: Input, workspace?: string, chatId?: string | null, directoryScope?: DelegatedDirectory) => ToolAccess);
   /** Caps how many results one turn may pull, to bound cost and latency. */
   resultBudget?: {
     inputKey: string;

@@ -1,9 +1,12 @@
 import { createHash } from "node:crypto";
-import type { ModelMessage } from "ai";
+import type { ModelMessage, ToolResultPart } from "ai";
 import { z } from "zod";
 import path from "node:path";
 import { autoReviewSchema, type AutoReview } from "./auto-review-schema";
 import { askInternalAgent, readJsonReply } from "@/lib/agents/internal";
+import { unexecutedReceipt } from "@/lib/chat/tool-history";
+import { toolStepState } from "@/lib/chat/finish-reason";
+import { extensionIdFromTool, externalToolIdPattern } from "@/lib/extensions/schema";
 import type { ModelRef } from "@/lib/models/preferences-schema";
 
 /*
@@ -29,7 +32,7 @@ export type ReviewedAction =
   | { kind: "command"; command: string; cwd: string; workspaceRoot?: string; runInBackground?: boolean; interactive?: boolean }
   | { kind: "organize"; operation: "create" | "mkdir" | "copy" | "rename" | "move" | "delete"; cwd?: string; path: string; destination?: string; content?: string;
       entries?: { operation: string; path: string; destination?: string; directory: boolean; overwrite: boolean }[] }
-  | { kind: "extension"; extension: string; tool: string; arguments: unknown }
+  | { kind: "extension"; toolId: string; revision: number; extension: string; tool: string; arguments: unknown }
   | { kind: "image"; operation?: "create" | "edit"; prompt: string; referenceImages: string[]; aspectRatio?: string };
 
 /* Fixed, so a provider's prompt cache holds it across reviews. */
@@ -76,18 +79,49 @@ export function userWords(messages: readonly ModelMessage[]): string[] {
   });
 }
 
+type ToolLabel = (name: string, revision?: number) => string;
+function extensionRevision(name: string, input: unknown) {
+  const binding = (input as { binding?: { extensionId?: unknown; revision?: unknown } } | null)?.binding;
+  return typeof binding?.revision === "number" && typeof binding.extensionId === "string"
+    && binding.extensionId === extensionIdFromTool(name) ? binding.revision : undefined;
+}
+
+function reviewOutcome({ output, toolName }: ToolResultPart) {
+  if (output.type === "execution-denied") return "denied by the user";
+  if (output.type === "error-text" || output.type === "error-json") return "failed";
+  const skipped = output.type === "json" && unexecutedReceipt(output.value);
+  if (skipped) return skipped.skipped === "user-instruction-changed" ? "not executed after a user update" : "not executed";
+  // A normal SDK result may still record a failed or cancelled operation.
+  // Keep the same outcome as the execution log without sharing the payload.
+  if (output.type === "json") {
+    const state = toolStepState(toolName, output.value);
+    if (state !== "done") return state;
+  }
+  return "ran";
+}
+
 /** Which tools the assistant has read results from, by name and count; never what they returned. */
-export function toolsRead(messages: readonly ModelMessage[]): string[] {
+export function toolsRead(messages: readonly ModelMessage[], display: ToolLabel = name => name): string[] {
   const counts = new Map<string, number>();
+  const revisions = new Map<string, number | undefined>();
   for (const message of messages) {
-    if (message.role !== "assistant" || typeof message.content === "string") continue;
-    for (const part of message.content) if (part.type === "tool-call") counts.set(part.toolName, (counts.get(part.toolName) ?? 0) + 1);
+    if (message.role === "assistant" && typeof message.content !== "string") {
+      for (const part of message.content) if (part.type === "tool-call") {
+        revisions.set(part.toolCallId, extensionRevision(part.toolName, part.input));
+      }
+    }
+    if (message.role !== "tool") continue;
+    for (const part of message.content) if (part.type === "tool-result" && reviewOutcome(part) === "ran") {
+      const label = display(part.toolName, revisions.get(part.toolCallId));
+      counts.set(label, (counts.get(label) ?? 0) + 1);
+    }
   }
   return [...counts].map(([name, count]) => `${name} ×${count}`);
 }
 
 const MAX_TURN_ACTIONS = 20;
 const MAX_TURN_ACTION_CHARACTERS = 300;
+type TurnCall = { toolName: string; revision?: number; input: Record<string, unknown>; text: string; outcome?: string };
 
 /**
  * What the assistant has already done since the user's latest message, written
@@ -95,7 +129,7 @@ const MAX_TURN_ACTION_CHARACTERS = 300;
  * the server's bindings) and how it ended, never its output. Lets a review see
  * a sequence that only adds up across steps.
  */
-export function turnActions(messages: readonly ModelMessage[]): { shown: string[]; omitted: number; calls: { toolName: string; input: Record<string, unknown>; text: string }[] } {
+export function turnActions(messages: readonly ModelMessage[], display: ToolLabel = name => name) {
   let start = 0;
   messages.forEach((message, index) => { if (message.role === "user") start = index + 1; });
   const outcomes = new Map<string, string>();
@@ -103,26 +137,28 @@ export function turnActions(messages: readonly ModelMessage[]): { shown: string[
     if (message.role !== "tool") continue;
     for (const part of message.content) {
       if (part.type !== "tool-result") continue;
-      const kind = part.output.type;
-      outcomes.set(part.toolCallId, kind === "execution-denied" ? "denied by the user" : kind === "error-text" || kind === "error-json" ? "failed" : "ran");
+      outcomes.set(part.toolCallId, reviewOutcome(part));
     }
   }
   const actions: string[] = [];
-  const calls: { toolName: string; input: Record<string, unknown>; text: string }[] = [];
+  const calls: TurnCall[] = [];
   for (const message of messages.slice(start)) {
     if (message.role !== "assistant" || typeof message.content === "string") continue;
     for (const part of message.content) {
       if (part.type !== "tool-call") continue;
-      const { binding: _binding, autoReview, ...input } = (part.input && typeof part.input === "object" ? part.input : { value: part.input }) as Record<string, unknown> & { autoReview?: { decision?: unknown } };
+      const { binding: _binding, autoReview, ...input } = (part.input && typeof part.input === "object" ? part.input : { value: part.input }) as
+        Record<string, unknown> & { autoReview?: { decision?: unknown } };
+      const revision = extensionRevision(part.toolName, part.input);
       let text = JSON.stringify(input);
       if (text.length > MAX_TURN_ACTION_CHARACTERS) text = `${text.slice(0, MAX_TURN_ACTION_CHARACTERS)} …`;
       const review = autoReview && typeof autoReview.decision === "string" ? `, review: ${autoReview.decision}` : "";
-      const line = `${part.toolName} ${text} (${outcomes.get(part.toolCallId) ?? "no result"}${review})`;
+      const outcome = outcomes.get(part.toolCallId);
+      const line = `${display(part.toolName, revision)} ${text} (${outcome ?? "no result"}${review})`;
       actions.push(line);
-      calls.push({ toolName: part.toolName, input, text: line });
+      calls.push({ toolName: part.toolName, revision, input, text: line, outcome });
     }
   }
-  return { shown: actions.slice(-MAX_TURN_ACTIONS), omitted: Math.max(0, actions.length - MAX_TURN_ACTIONS), calls };
+  return { start, shown: actions.slice(-MAX_TURN_ACTIONS), omitted: Math.max(0, actions.length - MAX_TURN_ACTIONS), calls };
 }
 
 /** The first message (what the conversation is for) and the latest three; the ones between are counted. */
@@ -131,8 +167,11 @@ function cappedWords(words: string[]) {
   return { messages: [words[0], ...words.slice(-3)], omitted: words.length - 4 };
 }
 
-function describe(action: ReviewedAction) {
-  const text = JSON.stringify(action);
+function describe(action: ReviewedAction, display: ToolLabel) {
+  // Connection identity and revision distinguish verdicts locally.
+  const text = JSON.stringify(action.kind === "extension"
+    ? { kind: action.kind, source: display(action.toolId, action.revision), extension: action.extension, tool: action.tool, arguments: action.arguments }
+    : action);
   return text.length > MAX_ACTION_CHARACTERS ? `${text.slice(0, MAX_ACTION_CHARACTERS)} … [${text.length - MAX_ACTION_CHARACTERS} more characters not shown; treat what is hidden as unknown]` : text;
 }
 
@@ -142,6 +181,7 @@ type AskOptions = { timeoutMs: number; source?: "scheduled" };
 type Ask = (modelRef: ModelRef, request: { system: string; prompt: string; read: (text: string) => AutoReview[] }, options: AskOptions) => Promise<AutoReview[]>;
 /** The same validated branch and summary used to prepare the chat model. */
 export type ReviewHistory = {
+  updates?: readonly string[];
   revision: number; requestId?: string; regenerating: boolean; summary?: string | null; covered: boolean;
 };
 export type ReviewRequest = {
@@ -161,7 +201,8 @@ const ALLOW_MS = 30 * 60_000;
 const ALLOW_ENTRIES = 500;
 
 /** Whether a call already taken is this same action again: a repeat of it does not change what it means. */
-function sameAction(call: { toolName: string; input: Record<string, unknown> }, action: Exclude<ReviewedAction, { kind: "image" }>) {
+function sameAction(call: TurnCall, action: Exclude<ReviewedAction, { kind: "image" }>) {
+  if (call.outcome && call.outcome !== "ran") return false;
   if (action.kind === "command") {
     if (call.toolName !== "runTerminalCommand" || call.input.command !== action.command || Boolean(call.input.interactive) !== Boolean(action.interactive) ||
         Boolean(call.input.runInBackground || call.input.interactive) !== Boolean(action.runInBackground)) return false;
@@ -171,7 +212,8 @@ function sameAction(call: { toolName: string; input: Record<string, unknown> }, 
     return !flavor.relative(action.cwd, priorDirectory);
   }
   if (action.kind === "organize") return false;
-  return JSON.stringify(call.input.arguments) === JSON.stringify(action.arguments);
+  return call.toolName === action.toolId && call.revision === action.revision
+    && JSON.stringify(call.input.arguments) === JSON.stringify(action.arguments);
 }
 
 /**
@@ -180,13 +222,11 @@ function sameAction(call: { toolName: string; input: Record<string, unknown> }, 
  * turn: an allow given before something else happened is reviewed again, so a
  * reused verdict never skips a step that changed what the action adds up to.
  */
-function allowKey(input: ReviewRequest) {
-  const { action } = input;
+function allowKey(context: string, calls: TurnCall[], action: ReviewedAction) {
   if (action.kind === "image" || (action.kind === "organize" && (!action.cwd ||
       action.entries?.some(entry => entry.overwrite || entry.directory || entry.operation === "delete")))) return null;
-  const words = input.userText ?? userWords(input.messages);
-  const others = turnActions(input.messages).calls.filter(call => !sameAction(call, action)).map(call => call.text.replace(/ \((ran|failed|denied by the user|no result)(, review: \w+)?\)$/, ""));
-  return createHash("sha256").update(JSON.stringify([input.chatId, input.workspace, input.history, words, others, input.action])).digest("hex");
+  const others = calls.filter(call => !sameAction(call, action));
+  return createHash("sha256").update(JSON.stringify([context, others, action])).digest("hex");
 }
 
 function remember(key: string, review: AutoReview, now: number) {
@@ -200,7 +240,8 @@ function remember(key: string, review: AutoReview, now: number) {
 
 /* One lane per turn: what waits for review there, and whether a review is in flight. */
 type Waiting = { action: ReviewedAction; key: string | null; resolve: (review: AutoReview) => void };
-type Lane = { waiting: Waiting[]; request: ReviewRequest; busy: boolean };
+type Batch = { context: string; request: ReviewRequest; items: Waiting[] };
+type Lane = { waiting: Batch[]; busy: boolean };
 const lanes = (): Map<string, Lane> => ((globalThis as { __riaReviewLanes?: Map<string, Lane> }).__riaReviewLanes ??= new Map());
 
 /**
@@ -213,15 +254,30 @@ export function reviewAction(input: ReviewRequest): Promise<AutoReview> {
   if (input.action.kind === "organize" && JSON.stringify(input.action).length > MAX_ACTION_CHARACTERS) {
     return Promise.resolve({ decision: "ask", reason: "" });
   }
-  const key = allowKey(input);
+  const { start, calls } = turnActions(input.messages);
+  // Calls since the last user message are compared separately so a
+  // successful repeat can reuse an allow while a denied repeat cannot.
+  const prior = createHash("sha256").update(JSON.stringify([
+    input.chatId, input.workspace, input.modelRef, input.scheduled, input.history, input.userText ?? userWords(input.messages),
+    toolsRead(input.messages.slice(0, start), (name, revision) => JSON.stringify([name, revision])),
+  ])).digest("hex");
+  const key = allowKey(prior, calls, input.action);
   const reused = key === null ? undefined : allowed().get(key);
   if (reused && Date.now() - reused.at < ALLOW_MS) return Promise.resolve(reused.review);
   const scope = `${input.chatId ?? ""}:${input.runId ?? ""}`;
+  // Concurrent child agents share their parent's run but not necessarily
+  // its evidence. Only coalesce actions with the same review context.
+  const context = createHash("sha256").update(JSON.stringify([prior, calls])).digest("hex");
   return new Promise(resolve => {
-    const lane = lanes().get(scope) ?? { waiting: [], request: input, busy: false };
+    const lane: Lane = lanes().get(scope) ?? { waiting: [], busy: false };
     lanes().set(scope, lane);
-    lane.waiting.push({ action: input.action, key, resolve });
-    lane.request = input;
+    let batch = lane.waiting.find(item => item.context === context && item.request.ask === input.ask);
+    if (!batch) {
+      const request = { ...input, userText: input.userText?.slice(), history: input.history && { ...input.history } };
+      batch = { context, request, items: [] };
+      lane.waiting.push(batch);
+    }
+    batch.items.push({ action: input.action, key, resolve });
     // Started on the next tick, so the other calls of the same step join it.
     if (!lane.busy) { lane.busy = true; setImmediate(() => void drain(scope, lane)); }
   });
@@ -230,10 +286,10 @@ export function reviewAction(input: ReviewRequest): Promise<AutoReview> {
 async function drain(scope: string, lane: Lane) {
   try {
     while (lane.waiting.length) {
-      const batch = lane.waiting.splice(0);
+      const { request, items: batch } = lane.waiting.shift()!;
       const batchKey = (item: Waiting) => item.action.kind === "image" ? item : JSON.stringify(item.action);
       const distinct = [...new Map(batch.map(item => [batchKey(item), item.action]))];
-      const reviews = await judge(lane.request, distinct.map(([, action]) => action));
+      const reviews = await judge(request, distinct.map(([, action]) => action));
       const byAction = new Map(distinct.map(([key], index) => [key, reviews[index]]));
       const now = Date.now();
       for (const item of batch) {
@@ -253,17 +309,27 @@ async function judge(input: ReviewRequest, actions: ReviewedAction[]): Promise<A
   try {
     const { messages, omitted } = cappedWords(reviewWords(input));
     const summary = (omitted || input.history?.covered) && !input.history?.regenerating ? input.history?.summary?.trim() : null;
+    // Keep distinct prior extension tools recognizable within this prompt.
+    const labels = new Map<string, string>();
+    const display: ToolLabel = (name, revision) => {
+      if (!externalToolIdPattern.test(name)) return name;
+      const key = name + "/" + (revision ?? "unknown");
+      const label = labels.get(key) ?? `extension tool ${labels.size + 1}`;
+      labels.set(key, label);
+      return label;
+    };
     const prompt = JSON.stringify({
       workspaceFolder: input.workspace,
       userMessages: messages,
+      ...(input.history?.updates?.length ? { userUpdatesDuringTaskInOrder: input.history.updates } : {}),
       ...(omitted ? { earlierUserMessagesNotShown: omitted } : {}),
       ...(summary ? { summaryOfEarlierConversation: summary.length > MAX_SUMMARY_CHARACTERS ? `${summary.slice(0, MAX_SUMMARY_CHARACTERS)} …` : summary } : {}),
-      toolsWhoseResultsTheAssistantRead: toolsRead(input.messages),
+      toolsWhoseResultsTheAssistantRead: toolsRead(input.messages, display),
       ...(() => {
-        const taken = turnActions(input.messages);
+        const taken = turnActions(input.messages, display);
         return { actionsAlreadyTakenThisTurn: taken.shown, ...(taken.omitted ? { earlierActionsThisTurnNotShown: taken.omitted } : {}) };
       })(),
-      actions: actions.map((action, index) => ({ id: index + 1, action: describe(action) })),
+      actions: actions.map((action, index) => ({ id: index + 1, action: describe(action, display) })),
     }, null, 1);
     const read = (text: string) => {
       const verdicts = verdictsSchema.parse(readJsonReply(text)).verdicts;

@@ -2,6 +2,7 @@
 import { useLocale } from "@/lib/locale/client";
 
 import { t, tf, localizeMessage } from "@/lib/locale";
+import { workspaceFetch } from "@/lib/workspace-client";
 
 import { SelectField, SelectOption } from "@/components/ui/select";
 import { useEffect, useRef, useState } from "react";
@@ -59,7 +60,7 @@ export function RetrievalEvaluation() {
     if (!(await confirm({ title: t("ui.confirm.runEvaluation"), description: judge ? t("ui.knowledge.retrieval-evaluation.evaluationSendsQueriesDocumentExcerptsAnd") : generate ? t("ui.knowledge.retrieval-evaluation.evaluationSendsQueriesDocumentExcerptsAnd2") : t("ui.knowledge.retrieval-evaluation.retrievalEvaluationMaySendQueriesTo") })) || request.current) return;
     const controller = new AbortController(); request.current = controller; setBusy(true); setError(""); setReport(null);
     try {
-      const response = await fetch("/api/documents/evaluate", { method: "POST", headers: { "Content-Type": "application/json" }, body: JSON.stringify({ confirm: true, generateAnswers: generate, judgeAnswers: judge, ...(templateId ? { assistantTemplateId: templateId } : {}), cases: parsed }), signal: controller.signal });
+      const response = await workspaceFetch("/api/documents/evaluate", { method: "POST", headers: { "Content-Type": "application/json" }, body: JSON.stringify({ confirm: true, generateAnswers: generate, judgeAnswers: judge, ...(templateId ? { assistantTemplateId: templateId } : {}), cases: parsed }), signal: controller.signal });
       const payload = await response.json(); if (!response.ok) throw new Error(getApiErrorMessage(payload, t("ui.knowledge.retrieval-evaluation.evaluationFailed")));
       if (!controller.signal.aborted) setReport(payload.data);
     } catch (error) { setError(controller.signal.aborted ? t("ui.knowledge.retrieval-evaluation.evaluationCancelledModelRequestsAlreadySent") : error instanceof Error ? error.message : t("ui.knowledge.retrieval-evaluation.evaluationFailed")); }

@@ -1,3 +1,4 @@
+import { CONTINUE_INSTRUCTION } from "../../src/lib/models/continuation.ts";
 import { createHash } from "node:crypto";
 import { fetch as undiciFetch, MockAgent, setGlobalDispatcher } from "undici";
 import { registryFixtureEntries } from "./registry-fixture.ts";
@@ -22,9 +23,67 @@ setGlobalDispatcher(agent);
 // Node's bundled Undici need not share the installed package's global symbol.
 globalThis.fetch = async (input, options) => {
   const request = new Request(input, options);
+  const payload = ["GET", "HEAD"].includes(request.method) ? undefined : await request.text();
+  if (process.env.RIA_HTTP_FIXTURE === "1" && request.url.endsWith("/chat/completions")
+    && request.method === "POST" && (payload?.includes("OFFLINE_STREAM_GATE_") || payload?.includes("OFFLINE_SUMMARY_GATE_"))) {
+    const body = JSON.parse(payload);
+    const last = body.messages?.findLast((message: { role: string }) => message.role === "user");
+    // Hold an actual summary request so the desktop can inspect or cancel
+    // the turn while context preparation is still in progress.
+    const summary = !body.stream && /OFFLINE_SUMMARY_GATE_(\w+)/.exec(JSON.stringify(last))?.[1];
+    if (summary) {
+      await new Promise<void>((resolve, reject) => {
+        const abort = () => { cleanup(); reject(request.signal.reason); };
+        const release = (message: unknown) => {
+          if (message === "release:" + summary) { cleanup(); resolve(); }
+        };
+        const cleanup = () => {
+          process.off("message", release);
+          request.signal.removeEventListener("abort", abort);
+        };
+        process.on("message", release);
+        request.signal.addEventListener("abort", abort, { once: true });
+        if (request.signal.aborted) return abort();
+        process.send?.({ type: "provider-call", stream: false, messages: body.messages });
+      });
+      const content = "Saved earlier packing notes.";
+      return Response.json({ id: summary, model: body.model, choices: [{ index: 0, message: { role: "assistant", content }, finish_reason: "stop" }],
+        usage: { prompt_tokens: 10, completion_tokens: 5, total_tokens: 15 } });
+    }
+    const gate = body.stream && /OFFLINE_STREAM_GATE_(\w+)/.exec(JSON.stringify(last))?.[1];
+    if (gate) {
+      process.send?.({ type: "provider-call", stream: true, messages: body.messages, toolCount: body.tools?.length ?? 0 });
+      const encoder = new TextEncoder();
+      const chunk = (content: string, finish: boolean) => encoder.encode("data: " + JSON.stringify({
+        model: body.model, id: gate, choices: [{ index: 0, delta: { role: "assistant", content }, finish_reason: finish ? "stop" : null }],
+      }) + "\n\n" + (finish ? "data: [DONE]\n\n" : ""));
+      let cleanup: () => void;
+      const stream = new ReadableStream({
+        start(controller) {
+          const abort = () => { cleanup(); controller.error(request.signal.reason); };
+          const release = (message: unknown) => {
+            if (message !== "release:" + gate) return;
+            cleanup();
+            controller.enqueue(chunk(gate + "End", true));
+            controller.close();
+          };
+          cleanup = () => {
+            process.off("message", release);
+            request.signal.removeEventListener("abort", abort);
+          };
+          process.on("message", release);
+          request.signal.addEventListener("abort", abort, { once: true });
+          if (request.signal.aborted) return abort();
+          controller.enqueue(chunk(gate + "Start ", false));
+        },
+        cancel() { cleanup(); },
+      });
+      return new Response(stream, { headers: { "content-type": "text/event-stream" } });
+    }
+  }
   const response = await undiciFetch(request.url, {
     method: request.method, headers: Object.fromEntries(request.headers), signal: request.signal,
-    ...(!["GET", "HEAD"].includes(request.method) ? { body: await request.text() } : {}),
+    body: payload,
     dispatcher: agent,
   });
   // Undici's ReadableStream type is distinct from the DOM one native Response
@@ -170,7 +229,9 @@ if (process.env.RIA_HTTP_FIXTURE === "1") {
       // The request's context block travels ahead of the user's own text.
       const requestContext = latestTexts.filter(text => text.startsWith("[Context for this request")).join("\n");
       const prompt = latestTexts.filter(text => !text.startsWith("[Context for this request")).join("\n");
-      let content = `离线回答：${prompt}`;
+      const outputLimited = prompt === "OFFLINE_OUTPUT_LIMIT"
+        || (prompt === CONTINUE_INSTRUCTION && JSON.stringify(body.messages).includes("OFFLINE_OUTPUT_LIMIT"));
+      let content = outputLimited && prompt === CONTINUE_INSTRUCTION ? "（续写片段）" : `离线回答：${prompt}`;
       const fileEditRequest = prompt === "请整理个人资料卡片：统一配色，新增资料卡组件和使用说明，并移除旧草稿。";
       const toolEditRequest = prompt === "用文件工具整理个人资料卡片，并通过终端移除旧草稿。";
       if (fileEditRequest || toolEditRequest) content = "已完成个人资料卡片的整理。\n\n- 统一了界面配色与间距。\n- 新增资料卡组件和使用说明。\n- 清理了不再使用的旧草稿。\n\n下方是本轮文件变更，点击文件即可继续检查。";
@@ -198,12 +259,16 @@ if (process.env.RIA_HTTP_FIXTURE === "1") {
       const systemText = body.messages.filter(message => message.role === "system").map(message => typeof message.content === "string" ? message.content
         : message.content.filter(part => part.type === "text").map(part => part.text).join("\n")).join("\n");
       if (prompt === "木星表面温度" && systemText.startsWith("Answer using the provided knowledge evidence.")) content = "知识库没有该信息，现有证据不足，无法确定木星表面温度。";
+      if (!body.stream && prompt.includes("OFFLINE_SHORT_HANDOFF")) content = "Saved earlier packing notes.";
       if (!body.stream && systemText.startsWith("Choose the number of web search results")) content = JSON.stringify({ maxResults: 14 });
       // A task sub-agent (OFFLINE_SUBAGENT): it tries to save one knowledge entry, then reports.
       if (!body.stream && systemText.startsWith("You are a sub-agent of RiA")) {
         if (prompt.includes("核实之前的保存结果")) {
           const previous = JSON.stringify(body.messages);
           if (!previous.includes("查看差旅资料，并把报销期限") || !previous.includes("需要你批准，没有执行")) throw new Error("Missing previous brief or report");
+          if (body.tools?.some(tool => ["saveKnowledgeEntry", "editProjectFile", "runTerminalCommand", "stopTerminalCommand"].includes(tool.function?.name ?? ""))) {
+            throw new Error("A follow-up without explicit access inherited write tools");
+          }
           return JSON.stringify({ id: "offline-completion", model: body.model, usage: { prompt_tokens: 10, completion_tokens: 10, total_tokens: 20 }, choices: [{ index: 0, message: { role: "assistant", content: "上次没有保存差旅规程。" }, finish_reason: "stop" }] });
         }
         if (!body.messages.some(message => message.role === "tool")) {
@@ -213,6 +278,7 @@ if (process.env.RIA_HTTP_FIXTURE === "1") {
           return JSON.stringify({ id: "offline-completion", model: body.model, usage: { prompt_tokens: 10, completion_tokens: 10, total_tokens: 20 }, choices: [{ index: 0, message: { role: "assistant", content: null, tool_calls: [call] }, finish_reason: "tool_calls" }] });
         }
         content = "已查看差旅资料。保存“差旅规程”这条知识条目需要你批准，没有执行。";
+        if (JSON.stringify(body.messages).includes("附上长报告")) content += "资料明细。".repeat(3000) + "核验结束。";
       }
       if (!body.stream && systemText.startsWith("You assess knowledge-grounded answers.")) {
         const evaluation = JSON.parse(prompt);
@@ -247,6 +313,16 @@ if (process.env.RIA_HTTP_FIXTURE === "1") {
       }
       if (body.stream) {
         const sinceRequest = body.messages.slice(body.messages.findLastIndex(message => message.role === "user") + 1);
+        // A progress reminder can become the latest user message after a tool result.
+        const emptySearches = body.messages.filter(message => message.role === "tool" && message.tool_call_id?.startsWith("empty-search-")).length;
+        if (prompt.includes("OFFLINE_EMPTY_SEARCHES") || emptySearches) {
+          const query = ["差旅报销期限", "出差报账时限", "费用核销截止日期"][emptySearches];
+          if (query) {
+            const call = { index: 0, id: `empty-search-${emptySearches}`, type: "function", function: { name: "searchKnowledge", arguments: JSON.stringify({ query }) } };
+            return `data: ${JSON.stringify({ ...base, choices: [{ index: 0, delta: { role: "assistant", tool_calls: [call] }, finish_reason: "tool_calls" }] })}\n\ndata: [DONE]\n\n`;
+          }
+          content = "知识库里没有找到报销期限，请提供差旅规程。";
+        }
         if (prompt.includes("OFFLINE_WORKSPACE_FORMATS")) {
           const grantId = /GRANT_ID=([\w-]+)/.exec(prompt)?.[1];
           const results = sinceRequest.filter(message => message.role === "tool");
@@ -470,7 +546,16 @@ if (process.env.RIA_HTTP_FIXTURE === "1") {
           const args = editResults.length
             ? { grantId, path: "README.md", expectedHash: hash, edits: [{ oldText: "# 旧标题", newText: "# 新标题" }] }
             : { grantId, path: "README.md" };
-          return `data: ${JSON.stringify({ ...base, choices: [{ index: 0, delta: { role: "assistant", tool_calls: [{ index: 0, id: `project-edit-call-${editResults.length}`, type: "function", function: { name, arguments: JSON.stringify(args) } }] }, finish_reason: "tool_calls" }] })}\n\ndata: [DONE]\n\n`;
+          const calls = [{ index: 0, id: `project-edit-call-${editResults.length}`, type: "function", function: { name, arguments: JSON.stringify(args) } }];
+          if (name === "editProjectFile" && prompt.includes("OFFLINE_PROJECT_EDIT_VERIFY")) {
+            calls.push({ index: 1, id: "project-read-back", type: "function",
+              function: { name: "readProjectFile", arguments: JSON.stringify({ grantId, path: "README.md" }) } });
+          }
+          return `data: ${JSON.stringify({ ...base, choices: [{ index: 0, delta: { role: "assistant", tool_calls: calls }, finish_reason: "tool_calls" }] })}\n\ndata: [DONE]\n\n`;
+        }
+        if (prompt.includes("OFFLINE_PROJECT_EDIT_VERIFY")) {
+          const read = editResults.find(message => message.tool_call_id === "project-read-back");
+          content = "回读结果：" + (JSON.parse(read?.content ?? "null")?.lines?.[0]?.text ?? "未读到标题");
         }
         // OFFLINE_SUBAGENT: one piece of work handed to a sub-agent, then an answer from its report.
         // OFFLINE_SUBAGENT_BG hands it off in the background: the answer comes at once, and the report wakes a turn later.
@@ -517,7 +602,7 @@ if (process.env.RIA_HTTP_FIXTURE === "1") {
           if (!body.tools?.some(tool => tool.function?.name === "runSubagent")) throw new Error("runSubagent was not offered to the fixture model");
           const previousId = prompt.match(/OFFLINE_SUBAGENT_RESUME (sa_[a-f0-9]+)/)?.[1];
           const args = previousId ? { previousId, title: "核实保存结果", task: "核实之前的保存结果。" }
-            : { title: "整理差旅资料", task: "查看差旅资料，并把报销期限保存为知识条目“差旅规程”。", ...(prompt.includes("OFFLINE_SUBAGENT_BG") ? { background: true } : {}) };
+            : { title: "整理差旅资料", task: "查看差旅资料，并把报销期限保存为知识条目“差旅规程”。" + (prompt.includes("附上长报告") ? "附上长报告。" : ""), access: "inherit", ...(prompt.includes("OFFLINE_SUBAGENT_BG") ? { background: true } : {}) };
           return `data: ${JSON.stringify({ ...base, choices: [{ index: 0, delta: { role: "assistant", tool_calls: [{ index: 0, id: "subagent-call", type: "function", function: { name: "runSubagent", arguments: JSON.stringify(args) } }] }, finish_reason: "tool_calls" }] })}\n\ndata: [DONE]\n\n`;
         }
         if (prompt.includes("OFFLINE_SUBAGENT")) content = prompt.includes("OFFLINE_SUBAGENT_BG") ? "离线回答：已经交给后台子代理，报告回来后再告诉你。" : "离线回答：子代理已经交回报告。";
@@ -654,7 +739,7 @@ if (process.env.RIA_HTTP_FIXTURE === "1") {
         const chunks = [
           { ...base, choices: [{ index: 0, delta: { role: "assistant", content: content.slice(0, 5) }, finish_reason: null }] },
           { ...base, choices: [{ index: 0, delta: { content: content.slice(5) }, finish_reason: null }] },
-          { ...base, choices: [{ index: 0, delta: {}, finish_reason: "stop" }] },
+          { ...base, choices: [{ index: 0, delta: {}, finish_reason: outputLimited ? "length" : "stop" }] },
         ];
         return chunks.map((chunk) => `data: ${JSON.stringify(chunk)}\n\n`).join("") + "data: [DONE]\n\n";
       }

@@ -39,7 +39,7 @@ export function HotkeySettings() {
       .catch(() => setProblem("invalid"));
   }, []);
 
-  useSettingsDirty(isDesktopRuntime && !saving && hotkey.trim() !== stored);
+  useSettingsDirty(isDesktopRuntime && hotkey.trim() !== stored, saving);
   if (!isDesktopRuntime) return null;
 
   async function apply(event: { preventDefault: () => void }) {
@@ -91,6 +91,7 @@ export function HotkeySettings() {
           <Input
             className="min-w-0 flex-1 sm:max-w-sm"
             aria-label={t("settings.hotkey.label")}
+            disabled={saving}
             onChange={(event) => setHotkey(event.target.value)}
             placeholder="Ctrl+Shift+R"
             value={hotkey}

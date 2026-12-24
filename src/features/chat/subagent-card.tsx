@@ -4,8 +4,9 @@ import type { ToolPart } from "./page-utils";
 import { Bot, ChevronRight } from "lucide-react";
 import { useLocale } from "@/lib/locale/client";
 import { t, tf } from "@/lib/locale";
+import { workspaceFetch } from "@/lib/workspace-client";
 import { useConversationStore, type SubagentNotice } from "@/features/chat/conversation-store";
-import { hasSubagentResult, subagentOutcome, subagentView } from "./turn-outcomes";
+import { hasSubagentResult, reportWarning, subagentOutcome, subagentView } from "./turn-outcomes";
 import { subagentNoticeText } from "@/lib/chat/subagent-notice";
 
 /*
@@ -26,7 +27,8 @@ export type SubagentView = {
 };
 
 /** Records by the call that started them; a provider may give two turns' calls the same id, so the run tells them apart. */
-const SubagentsContext = createContext<{ views: SubagentView[]; loadRecords: () => void; stop: (id: string) => Promise<void> } | null>(null);
+type StopSubagent = (id: string) => Promise<boolean>;
+const SubagentsContext = createContext<{ views: SubagentView[]; loadRecords: () => void; stop: StopSubagent } | null>(null);
 
 export function useSubagentViews(fromRecords = false) {
   const context = useContext(SubagentsContext);
@@ -70,8 +72,12 @@ export function SubagentsProvider({ chatId, enabled, children }: { chatId: strin
     if (!known || notice.status !== "running") setVersion(value => value + 1);
   }), [chatId, onSubagent, views]);
   const stop = useCallback(async (id: string) => {
-    if (!chatId) return;
-    await fetch(`/api/conversations/${chatId}/subagents/${id}/stop`, { method: "POST" }).catch(() => null);
+    if (!chatId) return false;
+    const response = await workspaceFetch(`/api/conversations/${chatId}/subagents/${id}/stop`, { method: "POST" }).catch(() => null);
+    const body = response?.ok ? await response.json().catch(() => null) : null;
+    // The child may have finished before the request arrived, or the reply may have been lost.
+    setVersion(value => value + 1);
+    return body?.data?.stopped === true;
   }, [chatId]);
   const value = useMemo(() => ({ views, stop, loadRecords }), [views, stop, loadRecords]);
   return <SubagentsContext.Provider value={value}>{children}</SubagentsContext.Provider>;
@@ -94,11 +100,11 @@ export function SubagentCard({ part, runId, toolName }: { part: ToolPart; runId?
   const context = useContext(SubagentsContext);
   if (!hasSubagentResult(part, context?.views, runId)) return null;
   const view = subagentView(part, context?.views ?? [], runId);
-  return <StartedSubagent part={part} view={view} stop={context?.stop} toolName={toolName} />;
+  return <StartedSubagent key={view?.id} part={part} view={view} stop={context?.stop} toolName={toolName} />;
 }
 
 function StartedSubagent({ part, view, stop, toolName }: {
-  part: ToolPart; view?: SubagentView; stop?: (id: string) => Promise<void>; toolName: (id: string) => string | null;
+  part: ToolPart; view?: SubagentView; stop?: StopSubagent; toolName: (id: string) => string | null;
 }) {
   const input = (part.input ?? {}) as { title?: unknown; background?: unknown };
   const output = part.state === "output-available" ? part.output : undefined;
@@ -112,9 +118,11 @@ function StartedSubagent({ part, view, stop, toolName }: {
   const error = outcome?.error;
   const notRun = outcome?.notRun.length ?? 0;
   const step = view?.currentStep ? toolName(view.currentStep) ?? view.currentStep : null;
-  const [stopping, setStopping] = useState(false);
+  const [stopState, setStopState] = useState<"idle" | "stopping" | "failed">("idle");
+  const stopping = stopState === "stopping";
   const state = running
     ? [seconds ? tf("chat.subagent.runningFor", { seconds }) : t("chat.subagent.starting"), step ? tf("chat.subagent.step", { tool: step }) : null].filter(Boolean).join(" · ")
+    : status === "done" && (error || notRun) ? t("tasks.state.unverified")
     : status === "done" ? (seconds ? tf("chat.subagent.doneIn", { seconds }) : t("chat.subagent.done"))
     : t(status === "failed" ? "chat.subagent.failed" : status === "stopped" ? "chat.subagent.stopped" : "chat.subagent.interrupted");
 
@@ -124,12 +132,17 @@ function StartedSubagent({ part, view, stop, toolName }: {
       <span className="subagent-card-title">{title}</span>
       {background ? <span className="subagent-card-tag">{t("chat.subagent.background")}</span> : null}
       <span className={running ? "subagent-card-state thinking-live" : "subagent-card-state"} role={running ? "status" : undefined}>{state}</span>
-      {running && view ? <button type="button" className="subagent-card-stop" disabled={stopping} aria-label={tf("chat.subagent.stop", { title })}
-        onClick={() => { setStopping(true); void stop?.(view.id); }}>{t(stopping ? "chat.subagent.stopping" : "chat.subagent.stopShort")}</button> : null}
+      {running && view && stop ? <button type="button" className="subagent-card-stop" disabled={stopping} aria-label={tf("chat.subagent.stop", { title })}
+        onClick={async () => {
+          setStopState("stopping");
+          if (!await stop(view.id)) setStopState("failed");
+        }}>{t(stopping ? "chat.subagent.stopping" : "chat.subagent.stopShort")}</button> : null}
     </div>
+    {running && stopState === "failed" ? <p role="alert" className="text-xs text-destructive">{t("runs.error.stop")}</p> : null}
     {!running && (report || error) ? <details className="subagent-card-report">
       <summary><ChevronRight aria-hidden="true" />{t(report ? "chat.subagent.report" : "chat.subagent.error")}{notRun ? ` · ${tf("chat.subagent.notRun", { count: notRun })}` : ""}</summary>
-      <p className="whitespace-pre-wrap">{report ?? error}</p>
+      {report ? <p className="whitespace-pre-wrap">{report}</p> : null}
+      {error ? <p className="whitespace-pre-wrap text-warning">{reportWarning(error) ?? error}</p> : null}
       {view ? <div className="mt-1 pl-4 text-xs text-muted-foreground [overflow-wrap:anywhere]">
         {tf("chat.subagent.runId", { id: view.id })}
         {view.previousId ? ` · ${tf("chat.subagent.previous", { id: view.previousId })}` : null}

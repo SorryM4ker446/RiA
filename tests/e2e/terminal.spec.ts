@@ -576,6 +576,7 @@ test("a saved copy read before a call finished does not outlast it in the execut
   const held = new Promise<void>(resolve => { release = resolve; });
   await page.route("**/api/chat", async route => { await held; await route.continue(); });
 
+  await trackChatStreams(page);
   await page.getByRole("button", { name: "批准", exact: true }).click();
   const dialog = await openExecutionDetails(page);
   const call = dialog.locator("details.execution-disclosure[data-call-id]");
@@ -584,8 +585,11 @@ test("a saved copy read before a call finished does not outlast it in the execut
 
   readsAsOver = false;
   release();
+  await waitForChatStream(page);
   await expect(page.getByLabel("终端输出", { exact: true })).toContainText("terminal-ready-你好");
-  await expect(dialog.locator(".run-record-trigger"), "the record ends on what happened, not on the copy").toContainText("已完成");
+  // The command completed, but the turn never read back the file it wrote.
+  await expect(call.locator("summary")).toContainText("执行完成");
+  await expect(dialog.locator(".run-record-trigger")).toContainText("待核实");
   await expect(call, "the settled call folds, as it does when no saved copy was read").not.toHaveAttribute("open");
   await call.locator("summary").click();
   await expect(page.getByText("退出码：0", { exact: true })).toBeVisible();
@@ -995,6 +999,53 @@ test("undo and redo cover tool edits while terminal observations and later manua
   const themeAfter = readFileSync(join(app.folder, "src", "theme.ts"), "utf8");
   // The user edits one of the created files afterwards: undo must not discard that.
   writeFileSync(join(app.folder, "README.md"), "我自己改过的说明\n");
+
+  // A response from a cancelled preview must not change a second
+  // selection, close the new dialog or cause a write.
+  const undoButton = files.getByRole("button", { name: "撤销修改", exact: true });
+  const previewDialog = page.getByRole("alertdialog");
+  for (const success of [true, false]) {
+    let started!: () => void;
+    const startedPromise = new Promise<void>(resolve => { started = resolve; });
+    let release!: () => void;
+    const releasePromise = new Promise<void>(resolve => { release = resolve; });
+    let finish!: () => void;
+    const finishPromise = new Promise<void>(resolve => { finish = resolve; });
+    const url = "**/api/conversations/*/undo";
+    await page.route(url, async route => {
+      expect(route.request().postDataJSON().action).toBe("preview");
+      started();
+      await releasePromise;
+      await route.fulfill(success ? { json: { data: { files: [] } } } : { status: 409, json: { error: { message: "obsolete preview" } } });
+      finish();
+    }, { times: 1 });
+    await undoButton.click();
+    await startedPromise;
+    const cancel = previewDialog.getByRole("button", { name: "取消", exact: true });
+    await expect(previewDialog.locator("li")).not.toHaveCount(0);
+    const size = await previewDialog.locator("li").count();
+    const exit = await cancel.evaluate(button => {
+      const content = button.closest('[role="alertdialog"]')!;
+      (button as HTMLButtonElement).click();
+      return new Promise(resolve => requestAnimationFrame(() => resolve(content.isConnected
+        ? { rows: content.querySelectorAll("li").length, disabled: content.querySelector("button:last-child:disabled") !== null }
+        : null)));
+    });
+    if (exit) expect(exit).toEqual({ rows: size, disabled: true });
+    await expect(previewDialog).toHaveCount(0);
+    await undoButton.click();
+    const theme = previewDialog.getByRole("checkbox", { name: "src/theme.ts", exact: true });
+    await theme.click();
+    release();
+    await finishPromise;
+    await page.evaluate(() => new Promise(resolve => requestAnimationFrame(() => requestAnimationFrame(resolve))));
+    await expect(theme).not.toBeChecked();
+    await expect(previewDialog.getByRole("button", { name: "撤销 1 个文件", exact: true })).toBeEnabled();
+    await cancel.click();
+    await expect(previewDialog).toHaveCount(0);
+    await expect(files).not.toContainText("obsolete preview");
+    expect(readFileSync(join(app.folder, "src", "theme.ts"), "utf8")).toBe(themeAfter);
+  }
 
   // Several files: a list first, checked against the files as they are now.
   await files.getByRole("button", { name: "撤销修改", exact: true }).click();
