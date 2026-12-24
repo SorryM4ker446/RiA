@@ -227,6 +227,31 @@ test("a kind this version does not know is skipped rather than guessed at", asyn
   assert.equal(await runDueTask(new Date()), null, "and it is not picked up again on the next poll");
 });
 
+for (const once of [false, true]) test(`orphan recovery preserves a concurrent ${once ? "one-time" : "repeating"} schedule edit`, async t => {
+  const now = new Date("2030-01-01T09:00:20Z");
+  const later = "2030-01-01T10:00:00.000Z";
+  const task = await createTask(daily(once ? { cron: null, runAt: "2030-01-01T09:00:00.000Z" } : {}), new Date(+now - HOUR));
+  await db.scheduledJob.update({ where: { id: task.id }, data: { lastStatus: "running", lastRunAt: now } });
+  // Commit a new schedule after recovery identifies a task with no run history.
+  const scan = db.scheduledJob.findMany;
+  t.after(() => { db.scheduledJob.findMany = scan; });
+  db.scheduledJob.findMany = (async args => {
+    db.scheduledJob.findMany = scan;
+    const rows = await scan.call(db.scheduledJob, args);
+    const edited = await updateTask(task.id, once ? { runAt: later } : { cron: "0 10 * * *" }, now);
+    assert.equal(edited?.nextRunAt, later);
+    return rows;
+  }) as typeof scan;
+  assert.equal(await releaseInterruptedTasks(now), 1);
+  const [current] = await listTasks();
+  assert.equal(current.lastStatus, "interrupted");
+  assert.equal(current.enabled, true);
+  assert.equal(current.nextRunAt, later);
+  assert.equal(await releaseInterruptedTasks(now), 0);
+  assert.equal(await claimDueTask(now), null);
+  assert.equal((await claimDueTask(new Date(later)))?.id, task.id);
+});
+
 test("a run interrupted by the process going away is released once and not owed again", async () => {
   const repeating = await createTask(daily());
   const once = await createTask(daily({ title: "Once", cron: null, runAt: new Date(Date.now() + HOUR).toISOString() }));

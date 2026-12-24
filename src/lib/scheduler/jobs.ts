@@ -554,11 +554,18 @@ export async function releaseInterruptedTasks(now = new Date(), jobId?: string):
   // An older workspace can contain a running task with no corresponding
   // history. Recheck the missing claim in the write to spare a new invocation.
   const orphaned = await db.scheduledJob.findMany({ where: { id: jobId, lastStatus: "running", runs: { none: { status: "running" } } },
-    select: { id: true, cron: true, timeZone: true, nextRunAt: true, lastRunAt: true } });
+    select: { id: true, lastRunAt: true } });
   for (const job of orphaned) {
-    const result = await db.scheduledJob.updateMany({ where: { id: job.id, lastStatus: "running", lastRunAt: job.lastRunAt, runs: { none: { status: "running" } } },
-      data: { lastStatus: "interrupted", lastError: "INTERRUPTED", ...afterRun(job, now) } });
-    released += result.count;
+    // A schedule edit may have committed since the scan. Read the current
+    // schedule and settle the interrupted occurrence in one transaction.
+    released += await db.$transaction(async tx => {
+      const where = { id: job.id, lastStatus: "running", lastRunAt: job.lastRunAt, runs: { none: { status: "running" } } };
+      const current = await tx.scheduledJob.findFirst({ where, select: { cron: true, timeZone: true, nextRunAt: true } });
+      if (!current) return 0;
+      const result = await tx.scheduledJob.updateMany({ where,
+        data: { lastStatus: "interrupted", lastError: "INTERRUPTED", ...afterRun(current, now) } });
+      return result.count;
+    });
   }
   if (released) announceConversationsChanged();
   if (failure) throw failure;
