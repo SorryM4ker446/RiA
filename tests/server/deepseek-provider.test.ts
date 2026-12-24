@@ -249,6 +249,29 @@ test("interleaved tool arguments produce one complete call per provider index", 
   assert.equal(parts.filter(part => part.type === "tool-input-end").length, 2);
 });
 
+test("reused provider IDs keep interleaved input previews paired with their own calls", async () => {
+  handler = () => ({ sse: [
+    { choices: [{ index: 0, delta: { tool_calls: [
+      { index: 0, id: "same", function: { name: "lookup", arguments: '{"a":' } },
+      { index: 1, id: "same", function: { name: "lookup", arguments: '{"b":' } },
+    ] } }] },
+    { choices: [{ index: 0, delta: { tool_calls: [
+      { index: 1, function: { arguments: '2}' } },
+      { index: 0, function: { arguments: '1}' } },
+    ] } }] },
+    { choices: [{ index: 0, delta: {}, finish_reason: "tool_calls" }] },
+  ] });
+  const model = createDeepSeekChatModel({ modelId: "deepseek-v4-pro", getApiKey: () => "test-key", baseURL: deepSeekBaseURL() });
+  const parts = await collect((await model.doStream({ prompt: [{ role: "user", content: [{ type: "text", text: "look up both" }] }] })).stream);
+  const calls = parts.filter(part => part.type === "tool-call");
+  assert.equal(new Set(calls.map(call => call.toolCallId)).size, 2);
+  for (const call of calls) {
+    const input = parts.filter(part => part.id === call.toolCallId);
+    assert.deepEqual(input.map(part => part.type), ["tool-input-start", "tool-input-delta", "tool-input-delta", "tool-input-end"]);
+    assert.equal(input.map(part => part.delta).join(""), call.input);
+  }
+});
+
 test("a truncated tool stream emits no executable call even if its arguments parse", async () => {
   handler = () => ({ sse: [{ choices: [{ index: 0, delta: { tool_calls: [{ index: 0, id: "call_incomplete", function: { name: "createTask", arguments: '{"title":"Do not create"}' } }] } }] }] });
   const model = createDeepSeekChatModel({ modelId: "deepseek-v4-pro", getApiKey: () => "test-key", baseURL: deepSeekBaseURL() });
