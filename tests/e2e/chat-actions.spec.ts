@@ -1683,10 +1683,21 @@ for (const { width, reducedMotion } of [
       await expect(panel).toContainText('Following resumed.');
       await expect.poll(gap).toBeLessThanOrEqual(2);
 
+      // Removing the running controls changes the available width, not the
+      // selected model. Reapplying its old width can unwrap an entire row.
+      const picker = page.getByRole("combobox", { name: "选择模型", exact: true });
+      await picker.evaluate(node => {
+        new MutationObserver(() => {
+          if (node.style.width) node.dataset.resizedOnFinish = "true";
+        }).observe(node, { attributes: true, attributeFilter: ["style"] });
+      });
       await page.evaluate(() => (window as unknown as StreamWindow).approvalStream.emit(0, [
         { type: 'text-end', id: 'answer' }, { type: 'finish', finishReason: 'stop' },
       ], true));
       await expect(reasoning).not.toHaveAttribute('open', '');
+      await expect(page.getByRole("button", { name: "发送", exact: true })).toBeVisible();
+      await picker.evaluate(() => new Promise<void>(resolve => requestAnimationFrame(() => requestAnimationFrame(() => resolve()))));
+      await expect(picker).not.toHaveAttribute("data-resized-on-finish", "true");
       await expect.poll(gap).toBeLessThanOrEqual(2);
       await expect(latest).toHaveCount(0);
       await reasoning.locator('summary').click();
