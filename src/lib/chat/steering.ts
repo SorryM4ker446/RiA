@@ -1,14 +1,35 @@
 import { z } from "zod";
+import { thinkingKinds } from "./thinking";
+
+const maxUpdates = 8;
+const maxLength = 4000;
+const maxTotal = 8000;
 
 export const steeringRequest = z.object({
-  target: z.uuid(), id: z.uuid(), text: z.string().trim().min(1).max(4000),
+  target: z.uuid(), id: z.uuid(), text: z.string().trim().min(1).max(maxLength),
 }).strict();
 export const steeringRecords = z.array(steeringRequest.omit({ target: true }).extend({
   state: z.enum(["received", "applied", "expired"]),
+  // Position in the rendered reply, independent of stream delivery timing.
+  textOffset: z.number().int().nonnegative().optional(),
+  pictureCount: z.number().int().nonnegative().optional(),
+  // The end of the preceding activity. Time is cumulative, while the
+  // disclosure label describes only the activity since the last update.
+  reasoningOffset: z.number().int().nonnegative().optional(),
+  toolCount: z.number().int().nonnegative().optional(),
+  thinkingMs: z.number().int().nonnegative().optional(),
+  thinkingKind: z.enum(thinkingKinds).optional(),
   started: z.array(z.string().max(256)).max(8),
-})).max(8);
+})).max(maxUpdates);
 export type SteeringRecord = z.infer<typeof steeringRecords>[number];
+type UpdatePosition = Pick<SteeringRecord, "textOffset" | "pictureCount" | "reasoningOffset" | "toolCount" | "thinkingMs" | "thinkingKind">;
 export type SteeringSnapshot = { target: string; open: boolean; records: SteeringRecord[] };
+
+export function canSteerText(records: readonly SteeringRecord[], text: string) {
+  const length = text.trim().length;
+  return length > 0 && length <= maxLength && records.length < maxUpdates
+    && records.reduce((total, item) => total + item.text.length, length) <= maxTotal;
+}
 
 export function appliedInstructions(records?: SteeringRecord[]) {
   return records?.filter(item => item.state === "applied").map(item => item.text) ?? [];
@@ -44,7 +65,7 @@ export class TurnSteering {
     if (input.target !== this.target) return false;
     const prior = this.records.find(item => item.id === input.id);
     if (prior) return prior.text === input.text;
-    if (!this.open || this.records.length >= 8 || this.records.reduce((n, item) => n + item.text.length, input.text.length) > 8000) return false;
+    if (!this.open || !canSteerText(this.records, input.text)) return false;
     this.records = [...this.records, { id: input.id, text: input.text, state: "received", started: [...this.started] }];
     this.children.abort();
     this.onRevision?.();
@@ -55,10 +76,11 @@ export class TurnSteering {
 
   /** Only acknowledge the exact prefix fitted into this model request.
    * Instructions arriving during admission are still pending. */
-  applied(count: number) {
-    if (!this.records.slice(0, count).some(item => item.state === "received")) return;
-    this.records = this.records.map((item, index) => index < count && item.state === "received" ? { ...item, state: "applied" } : item);
+  applied(count: number, position: UpdatePosition = { textOffset: 0 }) {
+    if (!this.records.slice(0, count).some(item => item.state === "received")) return false;
+    this.records = this.records.map((item, index) => index < count && item.state === "received" ? { ...item, state: "applied", ...position } : item);
     this.publish(this.snapshot());
+    return true;
   }
 
   startedTool(name: string) {

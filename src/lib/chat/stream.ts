@@ -38,6 +38,7 @@ import { createLocalFileImages } from "@/lib/project-files/content";
 import { latestRecordedImages, selectPriorLocalImages } from "@/lib/project-files/image-reference";
 import { EXTERNAL_FILE_TOOLS } from "@/tools/terminal-companions";
 import { createThinkingClock, thinkingRecordSchema } from "./thinking";
+import { completedToolName } from "./tool-outcome";
 import { summarizeWithInternalAgent, type CompactionAllowance } from "./task-summary";
 import { commitTurnFold, keepRestoredContext } from "./summary";
 import { storedSummary } from "./model-context";
@@ -283,6 +284,9 @@ async function openChatAnswer(params: ChatAnswer & { onSettled: (result: TurnRes
   const approvedExternalFileCalls = new Set<string>();
   const claimedCalls = new Map<string, string>();
   const resumedRecords = params.resumedRecords ?? [];
+  // A prior section may have used tools without producing any reasoning
+  // record. Its updates still divide this turn after approval or regeneration.
+  if (!earlierThinking?.success && resumedRecords.some(item => item.state === "applied")) thinkingClock.startSection();
   let imageInput = input.model?.supportsImageInput === true;
   const localFileImages = createLocalFileImages(() => imageInput);
   const budget = contextBudget(input.model, preferences.contextLimits[modelRefKey(modelRef)]);
@@ -291,6 +295,14 @@ async function openChatAnswer(params: ChatAnswer & { onSettled: (result: TurnRes
     regenerating: !!conversation.regenerationSnapshot, summary: conversation.regenerationSnapshot ? null : stored?.summary,
     covered: !!stored?.coveredIds.length, updates: appliedInstructions(resumedRecords),
   };
+  const request = input.latestUserMessage?.text ?? (input.isApprovalResume ? getLatestUserMessage(messages)?.text : undefined) ?? "";
+  // File discovery and image edits constrain their inputs to the last user
+  // turn. Keep its original words and applied revisions together on replay too.
+  const refreshToolRequest = () => {
+    if (reviewUserText.length && reviewHistory.updates.length)
+      reviewUserText[reviewUserText.length - 1] = [request, ...reviewHistory.updates].join("\n");
+  };
+  refreshToolRequest();
   const tools = toolsEnabled ? await createChatToolSet({ onStepRecordFailure: () => { unverified = true; },
     steering, claimedCalls, restartHistory: params.restartEvidence?.history,
     budget, modelRef, chatId: chat.id, runId, toolIds: input.assistant?.tools, usesMemory: params.usesMemory !== false, documentCollections: conversationCollections(input.conversationPolicy ?? chat), unattended, scheduled, compactionAllowance: params.compactionAllowance,
@@ -298,7 +310,6 @@ async function openChatAnswer(params: ChatAnswer & { onSettled: (result: TurnRes
     activeModel: () => activeRef, reviewMessages: () => reviewMessages, reviewUserText, deferImageOutput: true, imageScope, approvedExternalFileCalls, localFileImages }) : undefined;
   // An assistant's tools can all be unavailable this turn, leaving none to send.
   const modelMessages = tools && !Object.keys(tools).length && !input.isApprovalResume ? withoutToolRecords(params.modelMessages) : params.modelMessages;
-  const request = input.latestUserMessage?.text ?? (input.isApprovalResume ? getLatestUserMessage(messages)?.text : undefined) ?? "";
   const priorLocalImages = request && !input.latestUserMessage?.notice && (tools?.readProjectFile || tools?.readExternalProjectFile)
     ? selectPriorLocalImages(await latestRecordedImages(chat.id, new Date(), imageScope), request, !!tools.readProjectFile, !!tools.readExternalProjectFile) : [];
   const projectStep = (stepMessages: ModelMessage[]) => prepareStepImages(projectReasoning(stepMessages, activeRef), { chatId: chat.id, supportsImages: imageInput, inputTokens: stepContext.report.budget.inputTokens, historyAttachments: params.historyAttachments, signal, imageScope, localFileImages, priorLocalImages, workspaceReferences: input.latestUserMessage?.workspaceReferences });
@@ -412,6 +423,16 @@ async function openChatAnswer(params: ChatAnswer & { onSettled: (result: TurnRes
       return toPrompt((await stepContext.prepare(projected)).messages);
     },
   }));
+  // A receipt may reach the renderer before a buffered text delta. Record
+  // the preceding model output here, in the same coordinates as readText.
+  const continued = input.isApprovalResume ? messages.at(-1) : undefined;
+  const prefix = continued?.parts.flatMap(part => part.type === "text" ? [part.text] : []).join("").trimStart() ?? "";
+  let written = prefix.length;
+  let textOffset = prefix.trimEnd().length;
+  let pictureCount = continued?.parts.filter(part => part.type === "tool-generateImage").length ?? 0;
+  let reasoningOffset = continued?.parts.flatMap(part => part.type === "reasoning" ? [part.text] : []).join("").trimStart().length ?? 0;
+  let toolCount = continued?.parts.filter(part => part.type.startsWith("tool-") || part.type === "dynamic-tool").length ?? 0;
+  let separateText = false;
   let recordedInstructions = 0;
   const model = wrapLanguageModel({ model: observed, middleware: { specificationVersion: "v3",
     async wrapStream({ doStream, params: call }) {
@@ -425,7 +446,15 @@ async function openChatAnswer(params: ChatAnswer & { onSettled: (result: TurnRes
       // its instructions for recovery before the SDK can dispatch a tool.
       try {
         signal.throwIfAborted();
-        steering?.applied(resumedRecords.length + fittedInstructions);
+        if (steering?.pending) {
+          const thinking = thinkingClock.report();
+          const thinkingKind = thinking?.tailKind === undefined ? thinking?.kind : thinking.tailKind;
+          const applied = steering.applied(resumedRecords.length + fittedInstructions, {
+            textOffset, ...(pictureCount ? { pictureCount } : {}), reasoningOffset, toolCount,
+            ...(thinking ? { thinkingMs: thinking.durationMs } : {}), ...(thinkingKind ? { thinkingKind } : {}),
+          });
+          if (applied) thinkingClock.startSection();
+        }
         if (runId && fittedInstructions > recordedInstructions) {
           await recordRunInstructions(runId, chat.id, request, reviewHistory.updates);
           recordedInstructions = fittedInstructions;
@@ -490,7 +519,8 @@ async function openChatAnswer(params: ChatAnswer & { onSettled: (result: TurnRes
       conversation.previousRunIds = previous;
       steering?.resume(resumedRecords, () => stopReplySubagents(chat.id, previous));
       if (steering) for (const part of messages.at(-1)!.parts) {
-        if (part.type.startsWith("tool-") && "state" in part && part.state === "output-available") steering.startedTool(part.type.slice(5));
+        const tool = completedToolName(part);
+        if (tool) steering.startedTool(tool);
       }
       runIds = [...new Set([...previous, ...(runId ? [runId] : [])])];
     }
@@ -535,9 +565,11 @@ async function openChatAnswer(params: ChatAnswer & { onSettled: (result: TurnRes
       reviewMessages = stepMessages;
       const instructions = steering?.snapshot().records.slice(resumedRecords.length) ?? [];
       const updates: ModelMessage[] = instructions.map(item => ({ role: "user", content: item.text }));
-      reviewUserText.push(...instructions.slice(fittedInstructions).map(item => item.text));
-      fittedInstructions = instructions.length;
-      if (updates.length) reviewHistory.updates = [...appliedInstructions(resumedRecords), ...instructions.map(item => item.text)];
+      if (instructions.length !== fittedInstructions) {
+        fittedInstructions = instructions.length;
+        reviewHistory.updates = [...appliedInstructions(resumedRecords), ...instructions.map(item => item.text)];
+        refreshToolRequest();
+      }
       const projected = await projectStep(stepMessages);
       setStepInstructions(projected);
       const advice = repetitionAdvice(previousSteps.length ? [...previousSteps, ...steps] : steps);
@@ -573,6 +605,19 @@ async function openChatAnswer(params: ChatAnswer & { onSettled: (result: TurnRes
     },
     onStepFinish: ({ text, usage, toolCalls, stepNumber, reasoning, providerMetadata }) => {
       finalText = text;
+      if (text) {
+        const chunk = written ? text : text.trimStart();
+        if (separateText && written) written += 2;
+        separateText = false;
+        const visible = chunk.trimEnd().length;
+        if (visible) textOffset = written + visible;
+        written += chunk.length;
+      }
+      pictureCount += toolCalls.filter(call => call.toolName === "generateImage").length;
+      toolCount += toolCalls.length;
+      // Displayed reasoning parts are concatenated verbatim, including
+      // whitespace between steps. Only the start of the turn is trimmed.
+      for (const part of reasoning) reasoningOffset += (reasoningOffset ? part.text : part.text.trimStart()).length;
       stepContext.observeUsage(usage.inputTokens);
       thinkingClock.stepFinished({ reasoning, hiddenReasoning: (usage.outputTokenDetails?.reasoningTokens ?? 0) > 0 || hasEncryptedReasoning(providerMetadata) });
       if (!completedSteps && !fittedInstructions && stepNumber === 0 && params.chosenTool && !toolCalls.some(call => call.toolName === params.chosenTool)) skippedTool = params.chosenTool;
@@ -638,7 +683,8 @@ async function openChatAnswer(params: ChatAnswer & { onSettled: (result: TurnRes
         const stream = result.toUIMessageStream({
           sendStart: completedSteps === 0,
           onError: error => streamError(readFailure(error)),
-          messageMetadata: ({ part }) => part.type === "start" ? { ...answeredAt(), ...usageLink, runId: params.runId ?? undefined, runIds, modelLabel: `${input.modelRef.providerId}/${input.modelRef.modelId}` }
+          messageMetadata: ({ part }) => part.type === "start" ? { ...answeredAt(), ...usageLink, ...(input.regenerationSnapshot && resumedRecords.length ? { steering: resumedRecords } : {}), runId: params.runId ?? undefined, runIds, modelLabel: `${input.modelRef.providerId}/${input.modelRef.modelId}` }
+            : part.type === "reasoning-end" ? { reasoningElapsedMs: thinkingClock.elapsedMs() }
             : part.type === "finish" ? { ...answeredAt(), ...usageLink, runId: params.runId ?? undefined, runIds, modelLabel: `${input.modelRef.providerId}/${input.modelRef.modelId}`, contextBudget: contextReport(), ...(skippedTool ? { skippedTool } : {}), ...(thinkingClock.report() ? { thinking: thinkingClock.report() } : {}) } : undefined,
         });
         let finish: Extract<UIMessageChunk, { type: "finish" }> | undefined;
@@ -655,6 +701,7 @@ async function openChatAnswer(params: ChatAnswer & { onSettled: (result: TurnRes
           completedSteps += steps.length;
           if (steps.length && (stepCeiling === null || completedSteps < stepCeiling) && await runStillAllowsStep(runId) && !signal.aborted) {
             separateReply ||= !!finalText.trim();
+            separateText = separateReply;
             previousSteps.push(...steps);
             history = [...history, ...steps.at(-1)!.response.messages];
             continue;

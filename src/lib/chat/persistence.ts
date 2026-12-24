@@ -1,4 +1,5 @@
 import { thinkingMarks, type ThinkingRecord } from "./thinking";
+import type { SteeringRecord } from "./steering";
 import { placeholderTitle, stepsOfMessage } from "@/lib/ai/ui-message";
 import type { Prisma } from "@prisma/client";
 import { db } from "@/db";
@@ -40,6 +41,19 @@ export function getToolItemsFromResponseMessage(message: UIMessage): PersistedAs
     }];
   });
 }
+
+/** Only failed dynamic calls are persisted. An omitted call must not move a
+ * later, saved tool into an earlier section when the message is restored. */
+export function storedSteering(records: SteeringRecord[], parts: UIMessage["parts"], tools: PersistedAssistantToolItem[]) {
+  const calls = parts.flatMap(part => "toolCallId" in part && (part.type.startsWith("tool-") || part.type === "dynamic-tool") ? [part.toolCallId] : []);
+  if (calls.length === tools.length) return records;
+  const saved = new Set(tools.map(tool => tool.toolCallId));
+  const counts = [0];
+  for (const id of calls) counts.push(counts[counts.length - 1] + Number(saved.has(id)));
+  return records.map(record => record.toolCount === undefined ? record
+    : { ...record, toolCount: counts[Math.min(record.toolCount, calls.length)] });
+}
+
 /**
  * deliverSubagents: background sub-agent reports the new message carries (a
  * woken turn's notice). They count as given only if the message is saved, in
@@ -136,7 +150,7 @@ export async function claimChatApproval(chatId: string, input: ChatRequest) {
     throw error;
   }
 }
-export async function persistChatResponse(params: { steering?: import("./steering").SteeringRecord[]; completion?: import("./finish-reason").Completion; usageId?: string; skippedTool?: string; thinking?: Pick<ThinkingRecord, "kind" | "durationMs"> | null; input: ChatRequest; conversation: ChatPersistence; responseMessage: UIMessage; isAborted: boolean; generationFailed: boolean; unavailableTools?: string[]; runId?: string | null; contextReport?: unknown; scheduled?: boolean; heldReports?: string[]; answeredBy?: ChatRequest["modelRef"] }) {
+export async function persistChatResponse(params: { steering?: SteeringRecord[]; completion?: import("./finish-reason").Completion; usageId?: string; skippedTool?: string; thinking?: Pick<ThinkingRecord, "kind" | "durationMs" | "tailKind"> | null; input: ChatRequest; conversation: ChatPersistence; responseMessage: UIMessage; isAborted: boolean; generationFailed: boolean; unavailableTools?: string[]; runId?: string | null; contextReport?: unknown; scheduled?: boolean; heldReports?: string[]; answeredBy?: ChatRequest["modelRef"] }) {
   const { input, conversation, responseMessage, isAborted, generationFailed } = params;
   const { latestUserMessage, modelRef } = input;
   const { unavailableTools = [] } = params;
@@ -184,7 +198,7 @@ export async function persistChatResponse(params: { steering?: import("./steerin
           modelLabel: `${input.modelRef.providerId}/${input.modelRef.modelId}`,
           ...(!isAborted && !generationFailed && params.answeredBy ? { answeredBy: params.answeredBy } : {}),
           ...(unavailableTools.length ? { unavailableTools } : {}),
-          ...(params.steering?.length ? { steering: params.steering } : {}),
+          ...(params.steering?.length ? { steering: storedSteering(params.steering, responseMessage.parts, toolItems) } : {}),
           ...(params.skippedTool ? { skippedTool: params.skippedTool } : {}),
           tools: toolItems,
         })

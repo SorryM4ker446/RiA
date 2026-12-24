@@ -486,6 +486,9 @@ for (const approvalRule of ["full", "ask"] as const) test(`updated instructions 
   const reply = await db.message.findFirstOrThrow({ where: { chatId: id, role: "assistant" } });
   const saved = decodePersistedAssistantToolMessage(reply.content)!;
   assert.deepEqual(saved.steering?.map(record => record.state), ["applied"]);
+  assert.equal(saved.steering?.[0].textOffset, 0);
+  assert.equal(saved.steering?.[0].toolCount, paths.length);
+  assert.equal(saved.steering?.[0].reasoningOffset, 0);
   assert.equal((await post(instruction)).status, 409);
   await wireText(await route.POST(request({ chatId: id, messages: [user], storedHistory: true, trigger: "regenerate-message", messageId: reply.id })));
   assert.match(prompts[2], /保留原件/);
@@ -509,6 +512,11 @@ test("an update takes precedence over automatically continuing a truncated answe
     }
     return { stream: new ReadableStream<LanguageModelV3StreamPart>({ start(controller) {
       controller.enqueue({ type: "stream-start", warnings: [] });
+      if (first) {
+        controller.enqueue({ type: "reasoning-start", id: "plan" });
+        controller.enqueue({ type: "reasoning-delta", id: "plan", delta: "Original plan." });
+        controller.enqueue({ type: "reasoning-end", id: "plan" });
+      }
       controller.enqueue({ type: "text-start", id: "answer" });
       controller.enqueue({ type: "text-delta", id: "answer", delta: first ? "Initial draft" : "Short version." });
       controller.enqueue({ type: "text-end", id: "answer" });
@@ -523,6 +531,38 @@ test("an update takes precedence over automatically continuing a truncated answe
   assert.equal(prompts[1].split("只给一句话").length - 1, 1);
   assert.match(wire, /"state":"applied"/);
   assert.match(wire, /Short version/);
+  const reply = await db.message.findFirstOrThrow({ where: { chatId, role: "assistant" } });
+  const saved = decodePersistedAssistantToolMessage(reply.content)!;
+  const offset = saved.steering?.[0].textOffset;
+  const sample = wire.match(/"reasoningElapsedMs":(\d+)/);
+  assert.ok(sample, "reasoning time arrives before the final response");
+  assert.equal(Number(sample[1]), saved.steering?.[0].thinkingMs);
+  assert.equal(saved.steering?.[0].reasoningOffset, "Original plan.".length);
+  assert.equal(saved.steering?.[0].thinkingKind, "full");
+  assert.equal(saved.thinking?.tailKind, null);
+  assert.equal(offset, "Initial draft".length);
+  assert.equal(saved.text.slice(0, offset), "Initial draft");
+  assert.equal(saved.text.slice(offset).trim(), "Short version.");
+
+  const { PATCH } = await import("@/app/api/conversations/[id]/messages/[messageId]/route");
+  const patched = await PATCH(new NextRequest("http://localhost/api/messages", {
+    method: "PATCH", headers: { cookie: localAccessCookie(), "content-type": "application/json" },
+    body: JSON.stringify({ content: "Write a short report", expectedTailId: reply.clientMessageId ?? reply.id }),
+  }), { params: Promise.resolve({ id: chatId, messageId: "draft" }) });
+  assert.equal(patched.status, 200);
+  const { historyRevision } = await db.chat.findUniqueOrThrow({ where: { id: chatId } });
+  const regenerated = await route.POST(request({ chatId, storedHistory: true, trigger: "regenerate-message", messageId: "draft",
+    messages: [ui("draft", "Write a short report")], expectedEdit: { historyRevision, tailId: reply.clientMessageId ?? reply.id } }));
+  assert.equal(regenerated.status, 200);
+  await wireText(regenerated);
+  assert.equal(prompts[2].split("只给一句话").length - 1, 1);
+  const updated = await db.message.findFirstOrThrow({ where: { chatId, role: "assistant" } });
+  const inherited = decodePersistedAssistantToolMessage(updated.content)?.steering?.[0];
+  assert.equal(inherited?.textOffset, 0);
+  assert.equal(inherited?.toolCount, 0);
+  assert.equal(inherited?.reasoningOffset, 0);
+  assert.equal(inherited?.thinkingMs, undefined);
+  assert.equal(inherited?.thinkingKind, undefined);
 });
 
 test("an update after approval keeps the first write and requires a fresh decision on the revised target", async t => {
@@ -550,6 +590,18 @@ test("an update after approval keeps the first write and requires a fresh decisi
     }
     return { stream: new ReadableStream<LanguageModelV3StreamPart>({ start(controller) {
       controller.enqueue({ type: "stream-start", warnings: [] });
+      if (path) {
+        controller.enqueue({ type: "reasoning-start", id: "file" });
+        controller.enqueue({ type: "reasoning-delta", id: "file", delta: "  " + path + " 📝\n" });
+        controller.enqueue({ type: "reasoning-end", id: "file" });
+      }
+      if (path === "changed.txt" || path === "original.txt") {
+        controller.enqueue({ type: "text-start", id: "intro" });
+        controller.enqueue({ type: "text-delta", id: "intro", delta: path === "changed.txt" ? "Before.\n\n" : "After." });
+        controller.enqueue({ type: "text-end", id: "intro" });
+      }
+      if (path === "original.txt") controller.enqueue({ type: "tool-call", toolCallId: "stale-read", toolName: "readProjectFile",
+        input: JSON.stringify({ grantId: grant.id, path }) });
       if (path) controller.enqueue({ type: "tool-call", toolCallId: path, toolName: "editProjectFile",
         input: JSON.stringify({ grantId: grant.id, path, expectedHash: contentHash(Buffer.from("before\n")), content: "after\n" }) });
       else {
@@ -578,13 +630,21 @@ test("an update after approval keeps the first write and requires a fresh decisi
   assert.equal(resumed.status, 200, result);
   assert.match(result, /"state":"applied"/);
   const current = await saved();
-  assert.deepEqual(current.tools.map(tool => tool.state), ["output-available", "output-available", "approval-requested"]);
+  assert.deepEqual(current.tools.map(tool => tool.state), ["output-available", "output-available", "output-available", "approval-requested"]);
+  assert.equal((current.tools[2].output as { skipped: string }).skipped, "user-instruction-changed");
   assert.equal((current.tools[1].output as { skipped: string }).skipped, "user-instruction-changed");
+  assert.equal(current.text.slice(0, current.steering?.[0].textOffset), "Before.\n\nAfter.");
+  const beforeUpdate = "changed.txt 📝\n  original.txt 📝\n";
+  assert.equal(current.steering?.[0].toolCount, 3);
+  assert.equal(current.steering?.[0].reasoningOffset, beforeUpdate.length);
+  assert.equal(current.steering?.[0].thinkingKind, "full");
+  assert.equal(current.thinking?.tailKind, "full");
+  assert.equal(current.reasoning?.slice(0, current.steering?.[0].reasoningOffset), beforeUpdate);
   assert.deepEqual(current.steering?.map(item => [item.state, item.started]), [["applied", ["editProjectFile"]]]);
   assert.match(prompts[2], /保留原件，改副本/);
   const contents = () => names.map(path => readFileSync(join(root, path), "utf8").trim());
   assert.deepEqual(contents(), ["after", "before", "before"]);
-  const revised = current.tools[2];
+  const revised = current.tools[3];
   assert.notEqual(revised.approval?.id, first.approval?.id);
   assert.equal((await approve({ ...revised, approval: first.approval })).status, 409);
   assert.deepEqual(contents(), ["after", "before", "before"]);
@@ -596,7 +656,47 @@ test("an update after approval keeps the first write and requires a fresh decisi
   const final = await saved();
   assert.deepEqual(final.steering?.slice(0, 1), current.steering);
   assert.equal(final.steering?.[1].state, "applied");
+  assert.equal(final.steering?.[1].toolCount, 4);
+  assert.deepEqual(final.steering?.[1].started, ["editProjectFile"], "a skipped read was never started");
+  assert.equal(final.steering?.[1].reasoningOffset, (beforeUpdate + "  copy.txt 📝\n").length);
+  assert.equal(final.steering?.[1].thinkingKind, "full");
+  assert.equal(final.steering?.[1].thinkingMs, final.thinking?.durationMs);
+  assert.equal(final.thinking?.tailKind, null);
   assert.ok(final.runId);
   const run = await db.agentRun.findFirstOrThrow({ where: { id: final.runId, chatId, status: "succeeded" } });
   assert.equal(run.goal, "Change the files\n[User update] " + update + "\n[User update] 只报告结果");
+});
+
+test("file discovery uses the original request and all applied instructions in the current turn", async t => {
+  const { currentTurn } = await import("@/lib/models/call-slots");
+  const { observeLanguageModel } = await import("@/lib/models/observe-language");
+  providerState.chatFactory = (ref, options) => observeLanguageModel(languageModel, ref, () => languageModel, options);
+  const root = realpathSync.native(mkdtempSync(join(tmpdir(), "ria-edit-chat-"))); roots.push(root);
+  writeFileSync(join(root, "report.txt"), "test");
+  const { id: chatId } = await db.chat.create({ data: { title: "Find report", approvalRule: "full" } });
+  let step = 0;
+  t.mock.method(languageModel, "doStream", async () => {
+    const current = step++;
+    if (current === 0) {
+      const state = currentTurn()!.steering!;
+      for (const text of ["Only in " + root, "List the result without reading the file."])
+        assert.ok(state.submit({ target: state.snapshot().target, id: crypto.randomUUID(), text }));
+    }
+    return { stream: new ReadableStream<LanguageModelV3StreamPart>({ start(controller) {
+      controller.enqueue({ type: "stream-start", warnings: [] });
+      if (current === 1) controller.enqueue({ type: "tool-call", toolCallId: "find", toolName: "findExternalProjectFiles",
+        input: JSON.stringify({ name: "report.txt", directory: root }) });
+      else {
+        controller.enqueue({ type: "text-start", id: "answer" });
+        controller.enqueue({ type: "text-delta", id: "answer", delta: current ? "Done." : "Looking." });
+        controller.enqueue({ type: "text-end", id: "answer" });
+      }
+      controller.enqueue({ type: "finish", finishReason: { unified: current === 1 ? "tool-calls" : "stop", raw: undefined }, usage });
+      controller.close();
+    } }) };
+  });
+  const wire = await wireText(await route.POST(request({ chatId, messages: [ui("find", "Locate report.txt")] })));
+  const reply = await db.message.findFirstOrThrow({ where: { chatId, role: "assistant" } });
+  const saved = decodePersistedAssistantToolMessage(reply.content)!;
+  assert.equal((saved.tools[0]?.output as { status?: string })?.status, "found", wire);
 });

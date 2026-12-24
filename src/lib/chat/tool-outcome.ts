@@ -1,6 +1,20 @@
+import type { UIMessage } from "ai";
+
 const failures = new Set(["failed", "conflict", "partial", "incomplete", "cancelled", "stopped", "timed-out", "error", "unavailable"]);
 const record = (value: unknown): Record<string, unknown> =>
   value && typeof value === "object" && !Array.isArray(value) ? value as Record<string, unknown> : {};
+
+export function skippedToolCall(part: { state: string; approval?: { approved?: boolean }; output?: unknown }) {
+  const output = record(part.output);
+  return part.state === "output-denied" || part.approval?.approved === false || output.status === "skipped"
+    || typeof output.skipped === "string" || output.skipped === true;
+}
+
+/** An approval or a synthetic skip receipt does not show that the tool ran. */
+export function completedToolName(part: UIMessage["parts"][number]) {
+  if (!("toolCallId" in part) || part.state !== "output-available" || part.preliminary || skippedToolCall(part)) return;
+  return part.type === "dynamic-tool" ? part.toolName : part.type.slice(5);
+}
 
 // These receipts describe the outcome of the operation, not just the SDK's
 // receipt of an output. Interpret completeness where the tool defines it.

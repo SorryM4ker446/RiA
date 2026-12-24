@@ -367,9 +367,15 @@ export async function prepareModelContext(input: ChatRequest, signal?: AbortSign
     regenerationFrom: input.regenerationSnapshot?.from,
   });
   const replaced = input.regenerationSnapshot?.messages[1];
-  if (replaced?.role === "assistant" && !input.body.expectedEdit) {
+  if (replaced?.role === "assistant") {
     const index = stored.messages.length - 1;
-    stored.resumedRecords = decodePersistedAssistantToolMessage(replaced.content)?.steering;
+    // Regeneration includes previous updates in the initial prompt. Their
+    // original positions belong to the answer being replaced.
+    stored.resumedRecords = decodePersistedAssistantToolMessage(replaced.content)?.steering?.map(record =>
+      record.state === "applied" ? {
+        id: record.id, text: record.text, state: record.state, started: record.started,
+        textOffset: 0, pictureCount: 0, reasoningOffset: 0, toolCount: 0,
+      } : record);
     stored.messages[index] = withUserUpdates(stored.messages[index], stored.resumedRecords);
   }
   const { anchor } = stored;
