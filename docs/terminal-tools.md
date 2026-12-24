@@ -802,7 +802,10 @@ Historical standalone file-tool references remain readable in these details.
 To follow up on a completed sub-agent task, pass its ID as `previousId` to
 `runSubagent`. Find the ID in the expanded card or through `checkSubagents`.
 Each follow-up gets a new ID. Continue from the most recent successful task.
-The conversation, workspace, document scope and unattended status must match.
+The conversation, workspace, delegated directory, document scope and unattended
+status must match. Repeat the same `directory` for a scoped task. Every call
+defaults to read-only. Terminal work requires explicit `access: "inherit"`
+and remains subject to the conversation's approval rule.
 RiA rechecks current permissions and rebuilds up to eight turns of briefs,
 reports and recent activity summaries within about 24,000 characters. Tool
 payloads and approvals do not transfer. Older tasks with no recorded scope

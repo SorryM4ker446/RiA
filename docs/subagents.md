@@ -9,7 +9,7 @@ the caller's stop, and cost recording. Their contracts are opposite.
 | Started by | RiA itself, around a turn | The model, with the `runSubagent` tool, when it judges the work suits one; the composer does not offer it |
 | Work | Approval review under Auto, context and task summaries, long-term memory, planning a web search | Any self-contained piece of work the model hands off |
 | Model | The internal sub-agent model, or the model the work is for | The conversation's model |
-| Tools | None | The conversation's tools, with a few exceptions (below) |
+| Tools | None | Read-only by default, bounded by the parent turn and the current delegation |
 | Input | Put together by RiA; conversation content cannot steer it | A brief the model writes |
 | Usage source | `tool` or `summary`, as before | `agent` |
 
@@ -32,23 +32,52 @@ steps or much reading whose details the main answer does not need: researching
 across many documents or pages, examining a large folder, trying several approaches.
 Several calls in one step run at the same time, with no fixed limit.
 
-As in Claude Code, the tool's description also tells the model that the brief should say
-whether the sub-agent may change anything or only look, and that the report comes back to
-the model rather than the user (who sees it only by opening the run record), so the answer
-has to say what it found. The checklist stays the main model's: a sub-agent cannot see or
-update it, the step is marked in progress before handing it off and updated when the report
-comes back, and work handed to several sub-agents at once is one step.
+The brief describes the goal. The runtime enforces the delegation's permissions.
+The main assistant keeps the checklist, checks the report and tells the user what
+the sub-agent found. A user can also open the run record to read the report.
 
-- **Fresh context.** The sub-agent starts with its instructions (including the
-  current date and time) and the brief, nothing else. Its context is compacted like
+### Choosing permissions
+
+| Field | Behavior |
+| --- | --- |
+| `access` | Defaults to `"read-only"` for every invocation, including follow-ups. Workspace edits, knowledge writes, terminal control and extensions require explicit `"inherit"`. |
+| `tools` | An optional list of exact tool IDs. Only eligible tools on the list can run. An empty list allows reasoning from the supplied context alone. |
+| `directory` | A workspace-relative subdirectory. Valid only for read-only work. Paths, search results and workspace instructions use that directory as the root. Only directory listing, file search and file reads are eligible. |
+
+For example, this call limits a review to two tools in one folder.
+
+```json
+{
+  "title": "Review onboarding",
+  "task": "Check the setup guide for inconsistent prerequisites and cite the relevant passages.",
+  "directory": "docs/onboarding",
+  "tools": ["searchProjectFiles", "readProjectFile"]
+}
+```
+
+Read-only limits which actions the assistant can take. Without a directory
+restriction, eligible research tools can still query web or knowledge services.
+Model calls, usage records and application caches still operate. Inherited commands
+share the user's normal operating system permissions and working files. RiA does
+not create a separate process sandbox or working copy for this task.
+
+To follow up, set `previousId` to the last successful run's `id`.
+Repeat any directory restriction.
+The workspace, directory identity, document scope and unattended mode must match.
+Recent briefs, reports and action names can carry over. The runtime checks the new
+request against the current parent turn and applies the current approval rules.
+
+### Execution and reporting
+
+- **Fresh context.** An independent sub-agent starts with its instructions, any
+  applicable workspace rules and the brief. Its context is compacted like
   the main conversation's when it grows, through the internal sub-agent, and those
   summaries draw on the turn's allowance of summary calls, shared with the main
   answer and any other sub-agents of the turn.
-- **Tools.** The conversation's tools, within its assistant template, except
-  `askUser`, `createTask`, `readWorkspaceActivity`, `updatePlan`, `extractMemory`,
-  `readConversationHistory`, `generateImage` (a picture belongs in the conversation the user reads),
-  `runSubagent` itself and `checkSubagents`. Extension tools loaded on demand
-  work as in the main conversation.
+- **Tools.** The parent turn's available tools and extension revisions set the
+  upper bound. On-demand discovery sees the same filtered catalog. Questions,
+  scheduling, the checklist, memory, conversation history, external files,
+  image generation and managing sub-agents stay with the main assistant.
 - **Approval.** What runs follows the conversation's approval rule (see
   [terminal tools](terminal-tools.md#approval-rules)). An action the rule would ask
   the user about is **not run**: the sub-agent is told so and carries on, and its
@@ -133,7 +162,9 @@ on `/api/conversations/events`; `GET /api/conversations/[id]/subagents` lists th
 
 ## Testing
 
-`tests/server/subagents.test.ts` covers the tools offered, actions not run under Ask
+`tests/server/delegated-directory.test.ts` checks directory containment, scoped
+instructions, search cursors and grant changes. `tests/server/subagents.test.ts`
+covers the tools offered, read-only enforcement, follow-ups, actions held under Ask
 and run under Full access, nesting and cost, parallel runs, stopping, provider
 failures, the internal runner's fallback and deadline, the unattended time limit
 only in scheduled turns, summaries counted against the turn's allowance, and in the

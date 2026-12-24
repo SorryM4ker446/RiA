@@ -16,7 +16,7 @@ Current version: **0.1.22** · Windows x64 · Built with Electron, Next.js, the 
 
 Type `/` in the message box to pick a tool, a Skill or an assistant template. Only what you can actually use is listed; the model can also choose tools on its own. Built in: knowledge search, document reading and conversion to Markdown, TXT, HTML or Word, web search through your chat model's provider and reading the pages it finds, tasks that run on a schedule, a PowerShell terminal that can keep commands running in the background, and file reading and editing in folders you grant.
 
-For longer work the model keeps a checklist you can follow, asks you when a decision is yours, and can hand a self-contained piece of work to a sub-agent that runs it with the conversation's tools, in the background if the conversation should go on meanwhile. [Tools](docs/tool-readiness.md) · [Checklists and questions](docs/plans-and-questions.md) · [Sub-agents](docs/subagents.md) · [Assistant templates](docs/assistant-templates.md)
+For longer work the model keeps a checklist you can follow, asks you when a decision is yours, and can delegate independent tasks in the background. Sub-agents start read-only and can work with fewer tools or within one subdirectory. [Tools](docs/tool-readiness.md) · [Checklists and questions](docs/plans-and-questions.md) · [Sub-agents](docs/subagents.md) · [Assistant templates](docs/assistant-templates.md)
 
 ## Control what runs
 
