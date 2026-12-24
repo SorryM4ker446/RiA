@@ -8,7 +8,7 @@ import { conversationList, openRecentConversations } from "../helpers/conversati
 import { settingsDialog } from "../helpers/settings";
 import { chooseRowAction, openMenu } from "../helpers/row-menu";
 import { chooseOption } from "../helpers/select";
-import { expectNoUnexpectedShift, expectSteady, watchLayout } from "../helpers/layout-watch";
+import { expectNoUnexpectedShift, expectSteady, waitForLayoutAnimations, watchLayout } from "../helpers/layout-watch";
 
 /**
  * The interaction inventory: each everyday interaction, watched frame by frame
@@ -142,11 +142,11 @@ for (const variant of variants) test.describe(`${variant.theme} theme, ${variant
     await page.getByRole("button", { name: "设置", exact: true }).click();
     const dialog = settingsDialog(page);
     await expect(dialog).toBeVisible();
-    await page.waitForTimeout(400);
+    await waitForLayoutAnimations(dialog);
     // Every read now answers late, as on a busy machine, so each section paints
     // its loading state first; each section is then left only after its reads end.
     await page.evaluate(() => { (window as unknown as { readDelay: number }).readDelay = 300; });
-    const layout = await watchLayout(page, { window: ".settings-window", categories: dialog.getByRole("tablist") });
+    const layout = await watchLayout(page, { window: ".settings-window", categories: dialog.getByRole("tablist"), bar: ".workspace-topbar" });
     for (const section of ["应用偏好", "自动化与通知", "工作区权限", "模型", "用量", "扩展", "备份与恢复", "API 密钥"]) {
       await dialog.getByRole("tab", { name: section, exact: true }).click();
       await expect(dialog.getByRole("tab", { name: section, exact: true })).toHaveAttribute("aria-selected", "true");
@@ -157,6 +157,9 @@ for (const variant of variants) test.describe(`${variant.theme} theme, ${variant
     const record = await layout.read();
     expectSteady(record, "window");
     expectSteady(record, "categories");
+    expectSteady(record, "bar");
+    await page.keyboard.press("Escape");
+    await expect(page.getByRole("button", { name: "设置", exact: true })).toBeFocused();
     expectNoUnexpectedShift(record);
   });
 

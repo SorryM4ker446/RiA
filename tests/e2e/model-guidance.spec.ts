@@ -117,6 +117,7 @@ test("a send without a chosen model asks for one, and the model menu leads to ad
   await expect(settingsDialog(page).getByRole("tab", { name: "模型", exact: true })).toHaveAttribute("aria-selected", "true");
   // The menu entry opens settings; it is never kept as the selected model.
   await page.keyboard.press("Escape");
+  await expect(picker).toBeFocused();
   await expect(picker).toContainText("Gemini Flash Offline");
 });
 
