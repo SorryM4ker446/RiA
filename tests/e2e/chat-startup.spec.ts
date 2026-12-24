@@ -145,6 +145,7 @@ for (const occupied of [false, true]) {
     const chat = { id: "home-question", title: "Home question", lastMessageAt: "2026-09-28T00:00:00Z", messageCount: 0 };
     let created = 0;
     const sent: Array<{ chatId: string; messages: { parts: { text: string }[] }[] }> = [];
+    await page.route("**/api/models?view=chat-default", route => route.fulfill({ json: { data: { hasModel: true } } }));
     await page.route("**/api/models", route => route.fulfill({ json: modelSettings }));
     await page.route("**/api/conversations", route => {
       if (route.request().method() === "POST") {

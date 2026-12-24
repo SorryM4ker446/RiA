@@ -65,6 +65,32 @@ test("model preferences persist in the workspace and reject unavailable models, 
 });
 const patchPreferences = (changes: unknown[]) => models.PATCH(req("/api/models", "PATCH", { changes }));
 
+test("home reads only the chat default flag without querying catalogs or usage", async t => {
+  const url = "/api/models?view=chat-default";
+  await payload(await models.GET(req(url, "GET", undefined, "")), 401);
+  // Prisma delegates expose their methods through a proxy, without own descriptors.
+  const { findUnique } = db.modelCatalogSnapshot;
+  const { groupBy } = db.modelRequest;
+  const catalogs = t.mock.fn(findUnique);
+  const failures = t.mock.fn(groupBy);
+  t.after(() => {
+    db.modelCatalogSnapshot.findUnique = findUnique;
+    db.modelRequest.groupBy = groupBy;
+  });
+  db.modelCatalogSnapshot.findUnique = catalogs;
+  db.modelRequest.groupBy = failures;
+  const response = await models.GET(req(url));
+  assert.match(response.headers.get("cache-control") ?? "", /no-store/);
+  assert.deepEqual(await payload(response), { data: { hasModel: true } });
+  await db.workspacePreference.deleteMany({});
+  assert.deepEqual(await payload(await models.GET(req(url))), { data: { hasModel: false } });
+  assert.equal(catalogs.mock.callCount(), 0);
+  assert.equal(failures.mock.callCount(), 0);
+  await payload(await models.GET(req("/api/models")));
+  assert.ok(catalogs.mock.callCount() > 0);
+  assert.ok(failures.mock.callCount() > 0);
+});
+
 test("independent edits merge from one snapshot, conflicting edits fail as a unit and retries are idempotent", async () => {
   const base = await getModelPreferences();
   const days = preferenceChanges(base, { backupRetentionDays: 45 });

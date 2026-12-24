@@ -14,6 +14,10 @@ import { t } from "@/lib/locale";
 export const GET = protectDataOperation(async (req: NextRequest) => {
   try {
     await requireLocalWorkspace(req);
+    if (req.nextUrl.searchParams.get("view") === "chat-default") {
+      const settings = await getModelPreferences();
+      return Response.json({ data: { hasModel: Boolean(settings.chat.model) } }, { headers: { "Cache-Control": "private, no-store" } });
+    }
     // Availability reads the stored snapshots only. A page load must not turn
     // into a live request to a provider: an unread category reports "not
     // checked", and the catalog endpoint is the one that fetches.

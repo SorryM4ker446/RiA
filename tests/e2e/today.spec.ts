@@ -150,3 +150,25 @@ test("home says in one line what waits on you and what the tasks still do, shows
   await expect(page).toHaveURL(/\/chat/);
   await expect(chatTitle(page)).toHaveText("旅行清单");
 });
+
+test("a refused notice acknowledgement keeps the item available for another attempt", async ({ page, app }) => {
+  await openWorkspace(page, app.origin);
+  await page.route("**/api/notices", route => route.fulfill({ json: { data: { notices: [
+    { id: "reminder", title: "备份提醒", updatedAt: "2040-01-01T12:00:00.000Z", readAt: null, href: null },
+  ] } } }));
+  let writes = 0;
+  await page.route("**/api/notices/reminder", route => route.fulfill({ status: ++writes === 1 ? 503 : 200, json: {} }));
+  await page.goto(app.origin + "/");
+  const waiting = page.locator(".home-waiting");
+  await waiting.click();
+  const item = page.getByRole("button", { name: "备份提醒" });
+  const refused = page.waitForResponse("**/api/notices/reminder");
+  await item.click();
+  const response = await refused;
+  expect(response.status()).toBe(503);
+  expect(response.request().headers()["if-match"]).toBe('"2040-01-01T12:00:00.000Z"');
+  await expect(item).toBeVisible();
+  await item.click();
+  await expect(waiting).toHaveCount(0);
+  expect(writes).toBe(2);
+});

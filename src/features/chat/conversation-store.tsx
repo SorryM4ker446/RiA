@@ -10,6 +10,9 @@ import { lastActiveChatKey } from "@/features/chat/open-conversation";
 import { t } from "@/lib/locale";
 import { animateRemoval } from "@/lib/ui/removal";
 import { useRefreshOnReturn } from "@/lib/use-refresh-on-return";
+import type { SchedulerSource } from "@/lib/conversations/events";
+
+type ChangeListener = (source: SchedulerSource | "reconnect") => void;
 
 /*
  * The conversations the app lists, in one place.
@@ -82,12 +85,8 @@ type Store = {
   /** `remaining` is the list without it, for a page that has to open another. */
   onRemoved: (listener: RemovedListener, phase?: RemovalPhase) => () => void;
   checkAfterDisconnect: () => (id: string) => Promise<void>;
-  /**
-   * Hears that the service changed conversations or tasks (a run starting or
-   * ending, a task edited elsewhere), as the service says it, and again on
-   * reconnecting, when something may have been missed.
-   */
-  onChanged: (listener: () => void) => () => void;
+  /** Changes to lists outside the sidebar, including a catch-up on reconnect. */
+  onChanged: (listener: ChangeListener) => () => void;
   /** The conversation the chat page has open, and the one answering in this window. */
   activeId: string | null;
   selectedId: string | null;
@@ -147,7 +146,7 @@ export function ConversationStoreProvider({ children }: { children: ReactNode })
   const turnListeners = useRef(new Set<(notice: TurnNotice) => void>());
   const memoryListeners = useRef(new Set<(notice: MemoryNotice) => void>());
   const subagentListeners = useRef(new Set<(notice: SubagentNotice) => void>());
-  const changedListeners = useRef(new Set<() => void>());
+  const changedListeners = useRef(new Set<ChangeListener>());
   // Only writes started and completed on the same ready stream can rely on
   // hearing every removal. The initial connection has no such guarantee.
   const connection = useRef<object | null>(null);
@@ -389,7 +388,7 @@ export function ConversationStoreProvider({ children }: { children: ReactNode })
     } finally { off(); }
   }, [applyRemoval, onRemoved]);
 
-  const onChanged = useCallback((listener: () => void) => {
+  const onChanged = useCallback((listener: ChangeListener) => {
     changedListeners.current.add(listener);
     return () => { changedListeners.current.delete(listener); };
   }, []);
@@ -433,9 +432,9 @@ export function ConversationStoreProvider({ children }: { children: ReactNode })
     };
     // The first connection's `ready` comes while the page's own first read is under way.
     let refreshOnReady = false;
-    const tellChanged = () => {
+    const tellChanged = (source: SchedulerSource | "reconnect") => {
       for (const listener of changedListeners.current) {
-        try { listener(); } catch { /* One listener failing does not keep the others from hearing it. */ }
+        try { listener(source); } catch { /* One listener failing does not keep the others from hearing it. */ }
       }
     };
     source.addEventListener("error", () => { connection.current = null; refreshOnReady = true; });
@@ -444,13 +443,23 @@ export function ConversationStoreProvider({ children }: { children: ReactNode })
       reloadRestoredWorkspace(result.safetyBackupId, result.cleanupFailed);
     });
     source.addEventListener("ready", event => {
-      if (event.data) reloadRestoredWorkspace(JSON.parse(event.data).version);
+      const ready = event.data ? JSON.parse(event.data) : null;
+      if (ready) reloadRestoredWorkspace(ready.version);
       connection.current = {};
       if (refreshOnReady) {
         readSoon();
-        tellChanged();
+        tellChanged("reconnect");
+      } else if (Array.isArray(ready?.scheduler)) {
+        for (const list of ready.scheduler) {
+          if (list === "tasks" || list === "notices") tellChanged(list);
+        }
       }
       refreshOnReady = true;
+    });
+    source.addEventListener("scheduler", event => {
+      let list: unknown;
+      try { list = JSON.parse(event.data); } catch { return; }
+      if (list === "tasks" || list === "notices") tellChanged(list);
     });
     source.addEventListener("changed", event => {
       let readIds: unknown;
@@ -458,6 +467,8 @@ export function ConversationStoreProvider({ children }: { children: ReactNode })
         const change = JSON.parse((event as MessageEvent<string>).data);
         readIds = change?.readIds;
         if (Array.isArray(change?.removedIds)) {
+          // Deleting a conversation detaches its task. Archiving keeps the link.
+          if (change.removedIds.some((id: string) => !change.archivedAt?.[id])) tellChanged("tasks");
           // A later unarchive may already have arrived over HTTP.
           const ids = change.removedIds.filter((id: string) => {
             const archivedAt = change.archivedAt?.[id];
@@ -467,7 +478,7 @@ export function ConversationStoreProvider({ children }: { children: ReactNode })
           if (ids.length) void applyRemoval(ids);
         }
       } catch { /* Older notices only request a full read. */ }
-      if (!Array.isArray(readIds)) { readSoon(); tellChanged(); return; }
+      if (!Array.isArray(readIds)) { readSoon(); return; }
       const ids = new Set(readIds);
       const revision = request.current;
       for (const chat of chatsRef.current) {

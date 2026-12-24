@@ -108,6 +108,8 @@ reviews and conversations it produced are retained unchanged.
 
 `GET /api/models/catalog?mode=chat|image|video|embedding` returns the normalized catalogs grouped by provider (`{ catalogs: { openrouter: { chat, image, video, embedding } } }`) together with `providers`, which reports each provider's display name and whether this instance holds its credentials. `POST /api/models/catalog` refreshes one category (`{ "mode": "image" }`) or everything (`{}`); both accept an optional `providerId`. `POST /api/models/library` accepts `{ "action": "add"|"remove", "model": { "providerId", "modelId" } }`. `GET /api/models` returns `{ data, availability, recentFailures }`, where `availability` is keyed by `provider:model`; `PUT /api/models` accepts a complete strict preference object within 128 KiB and returns `{ data }`. Selected models and fallbacks must be compatible library members, fallback must differ from primary, and prices must be finite nonnegative numbers (maximum 1,000,000) or null. At most 100 model rate entries are accepted. `GET /api/usage` returns `{ data: { recent, totals, days } }`; it cannot query outside the local workspace. Responses are private/no-store and follow the normal local access checks.
 
+The home page uses `GET /api/models?view=chat-default` to check whether a default chat model is selected. It returns only `{ data: { hasModel: boolean } }` and skips catalog and failure history reads. This flag does not check credentials or provider availability.
+
 Settings pages use `PATCH /api/models` to send an atomic list of edits within the same 128 KiB limit. For example, changing the retention period sends the following request.
 
 ```json
