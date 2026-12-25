@@ -2,6 +2,7 @@ import { spawnSync } from "node:child_process";
 import { existsSync, readdirSync, readFileSync, statSync } from "node:fs";
 import { dirname, extname, join, relative, resolve, sep } from "node:path";
 import { fileURLToPath } from "node:url";
+import { hasNativeQueryEngine, isRedundantDesktopSource, isTemporaryPrismaEngine } from "./desktop-copy.mjs";
 import { runtimeCacheDirectories } from "./desktop-package-hooks.mjs";
 
 const repositoryRoot = resolve(dirname(fileURLToPath(import.meta.url)), "..");
@@ -97,10 +98,24 @@ function verifyRuntime(directory, { enforceWindowsPathBudget = false } = {}) {
   }
 
   const files = walk(directory);
-  if (!files.some((path) => path.endsWith("migration.sql"))) {
-    throw new Error("No SQLite migration was copied into the desktop runtime.");
+  for (const file of files) {
+    const path = relative(directory, file);
+    if (isRedundantDesktopSource(path)) throw new Error(`Redundant application source must not be packaged: ${path}`);
+    if (isTemporaryPrismaEngine(path)) throw new Error(`Temporary Prisma engine must not be packaged: ${path}`);
   }
-  if (!files.some((path) => path.endsWith(".node") && path.toLowerCase().includes("query_engine"))) {
+  const migrationsDirectory = join(directory, "prisma", "migrations");
+  const migrations = files.filter(path => path.endsWith(`${sep}migration.sql`) && dirname(dirname(path)) === migrationsDirectory)
+    .map(path => relative(migrationsDirectory, dirname(path))).sort();
+  if (!migrations.length) throw new Error("No SQLite migration was copied into the desktop runtime.");
+  const manifest = JSON.parse(readFileSync(join(directory, "desktop-runtime.json"), "utf8"));
+  if (JSON.stringify(migrations) !== JSON.stringify(manifest.migrations)) {
+    throw new Error("SQLite migrations do not match the desktop runtime manifest.");
+  }
+  const client = join(directory, "node_modules", ".prisma", "client");
+  for (const entry of [".prisma/client/default.js", ".prisma/client/index.js", "@prisma/client/default.js", "@prisma/client/runtime/library.js"]) {
+    requireFile(join(directory, "node_modules", entry), "Prisma client dependency");
+  }
+  if (!hasNativeQueryEngine(client)) {
     throw new Error("Prisma's native query engine is missing from the desktop runtime.");
   }
   if (!files.some((path) => path.endsWith(".node") && /[\\/]@napi-rs[\\/]canvas-/.test(path))) {
