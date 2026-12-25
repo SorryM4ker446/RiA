@@ -5,7 +5,7 @@ import { ApiError } from "@/lib/server/api-error";
 import { cancelExtensionOperations } from "@/lib/extensions/activity";
 import { decryptCredentials } from "@/lib/extensions/secrets";
 import { EXTENSION_LIMITS, extensionToolsSchema } from "@/lib/extensions/schema";
-import { validateProcessConfig } from "@/lib/extensions/transport";
+import { validateProcessConfig } from "@/lib/extensions/connection-config";
 import { installPluginSchema, parsePlugin, PLUGIN_LIMITS, pluginManifestSchema, pluginStateSchema } from "./schema";
 import type { PluginView } from "./types";
 

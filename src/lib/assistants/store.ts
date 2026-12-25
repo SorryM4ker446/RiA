@@ -1,7 +1,7 @@
 import { db } from "@/db";
 import { ApiError } from "@/lib/server/api-error";
 import { modelInLibrary } from "@/lib/models/preferences";
-import { resolveToolDescriptor } from "@/tools/catalog";
+import { resolveToolListing } from "@/tools/directory";
 import { assistantConfigSchema, isDefaultAssistantId, type AssistantConfig, type AssistantTemplate, type AssistantSnapshot } from "./schema";
 import { DEFAULT_ASSISTANTS } from "./defaults";
 import type { Prisma } from "@prisma/client";
@@ -26,7 +26,7 @@ export async function resolveAssistant(id: string, tx: Prisma.TransactionClient 
 }
 export async function saveAssistant(input: AssistantConfig, id?: string, revision?: number) {
   const config = assistantConfigSchema.parse(input);
-  if ((await Promise.all(config.tools.map(resolveToolDescriptor))).some(tool => !tool)) throw new ApiError({ code: "VALIDATION_ERROR", message: t("errors.theTemplateContainsUnsupportedTools") });
+  if ((await Promise.all(config.tools.map(resolveToolListing))).some(tool => !tool)) throw new ApiError({ code: "VALIDATION_ERROR", message: t("errors.theTemplateContainsUnsupportedTools") });
   if (config.model && !await modelInLibrary("chat", config.model)) throw new ApiError({ code: "VALIDATION_ERROR", message: t("errors.onlyChatModelsAlreadyInYourLibraryCan") });
   return db.$transaction(async tx => {
     if (id) {

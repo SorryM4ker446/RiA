@@ -1,22 +1,12 @@
-import { z } from "zod";
 import { resolveSearchRoute, executeProviderSearch } from "./provider-search";
 import type { ModelRef } from "@/lib/models/preferences-schema";
 import { withModelLease } from "@/lib/models/preferences";
 import { beginModelAttempt } from "@/lib/models/call-controls";
 import { recordModelAttempt } from "@/lib/models/usage";
 import { ApiError } from "@/lib/server/api-error";
-
-export const webSearchInput = z.strictObject({
-  query: z.string().trim().max(2000).min(1).describe("A focused web search query. The independent DeepSeek Search API accepts at most 128 Unicode characters."),
-  maxResults: z
-    .number()
-    .int()
-    .min(1)
-    .optional()
-    .describe("Choose a positive result count based on the question's scope. RiA imposes no per-turn result quota; each provider's API limit still applies."),
-});
-
-export type WebSearchInput = z.infer<typeof webSearchInput>;
+import type { ToolSkipReason } from "../types";
+import type { WebSearchInput } from "./inputs";
+export type { WebSearchInput } from "./inputs";
 
 export type WebSearchResultItem = {
   title: string;
@@ -31,7 +21,7 @@ export type WebSearchOutput = {
    * Set when no lookup was made, and why. Absent on a search that ran. A
    * caller cannot tell "found nothing" from "never looked" without it.
    */
-  skipped?: "resultBudget" | "budget" | "notConfigured" | "temporarilyUnavailable" | "runStopped";
+  skipped?: "resultBudget" | ToolSkipReason;
 
   query: string;
   results: WebSearchResultItem[];

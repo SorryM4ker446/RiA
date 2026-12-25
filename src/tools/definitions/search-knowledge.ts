@@ -1,23 +1,10 @@
 import { getEntrySearchCandidates, SEARCH_ENTRY_POLICY, rankByScore } from "@/lib/knowledge/entry-retrieval";
-import { z } from "zod";
+import { DEFAULT_TOP_K, type SearchKnowledgeInput } from "./inputs";
+export type { SearchKnowledgeInput } from "./inputs";
 import { embedTextWithModel } from "@/lib/ai/embedding";
 import type { DocumentDiagnostics } from "@/lib/documents/diagnostics";
 import { documentEmbeddingQuery, retrieveDocuments } from "@/lib/documents/retrieval";
 import { documentSourceSchema, documentSourceUrl, type DocumentSource } from "@/lib/documents/types";
-
-/**
- * Results when the model does not ask for a number. A quarter of the places go to the
- * paragraphs around the best hits, so at four only three passages were ranked hits, and a
- * fourth-ranked answer was lost; six keeps five.
- */
-const DEFAULT_TOP_K = 6;
-
-export const searchKnowledgeInputSchema = z.strictObject({
-  query: z.string().trim().max(2000).min(1, "query is required"),
-  topK: z.number().int().min(1).max(8).optional().default(DEFAULT_TOP_K),
-});
-
-export type SearchKnowledgeInput = z.infer<typeof searchKnowledgeInputSchema>;
 
 /** A document result carries its text in `reference`; an entry, which has none, in `snippet`. */
 export type SearchKnowledgeItem = {

@@ -1,7 +1,8 @@
 import type { ModelMessage, ToolSet } from "ai";
 import { COMPACTED_TAIL, estimateTextTokens, type ContextBudget } from "@/lib/models/context-budget";
 import { prepareToolDefinitions } from "@/lib/chat/tool-definitions";
-import { externalToolIdPattern } from "@/lib/extensions/schema";
+import { externalToolIdPattern } from "@/lib/extensions/tool-input";
+import { FIND_NAME_LIMIT, type DeferredTool } from "./definitions/find-extension-tools";
 import type { AnyToolDescriptor } from "./types";
 
 /*
@@ -37,12 +38,9 @@ export const DEFERRAL_WINDOW_SHARE = 0.1;
 export const DEFERRAL_COUNT = 32;
 /** The list keeps a line on what each tool does while it stays this small; past it, it lists names only. */
 const FULL_CATALOG_BYTES = 8 * 1024;
-/** How many tools one search loads at most. */
-export const FOUND_LIMIT = 5;
-export const FIND_NAME_LIMIT = 200;
 const SUMMARY_CHARACTERS = 120;
 
-export type DeferredTool = { id: string; title: string; summary: string; description: string };
+export type { DeferredTool } from "./definitions/find-extension-tools";
 export type ToolLoading = { deferred: Set<string>; catalog: DeferredTool[]; namesOnly?: boolean };
 
 const plans = new WeakMap<ToolSet, ToolLoading>();
@@ -140,21 +138,6 @@ export async function planBuiltins(tools: ToolSet, budget: ContextBudget, extens
     if (cost(compact) < size) return compact;
   }
   return best;
-}
-
-/** Finds deferred tools by exact name, or by words in their names and descriptions, best matches first. */
-export function searchDeferredTools(catalog: DeferredTool[], input: { names?: string[]; query?: string }) {
-  if (input.names?.length) {
-    const wanted = new Set(input.names.map(name => name.trim()));
-    const found = catalog.filter(tool => wanted.has(tool.id) || wanted.has(tool.title));
-    return { found: found.slice(0, FOUND_LIMIT), missing: [...wanted].filter(name => !found.some(tool => tool.id === name || tool.title === name)) };
-  }
-  const words = (input.query ?? "").toLowerCase().split(/[\s,，、;；]+/u).filter(Boolean);
-  const scored = catalog.map(tool => {
-    const title = tool.title.toLowerCase(), text = `${title} ${tool.description.toLowerCase()}`;
-    return { tool, score: words.reduce((sum, word) => sum + (title.includes(word) ? 3 : 0) + (text.includes(word) ? 1 : 0), 0) };
-  }).filter(entry => entry.score > 0).sort((a, b) => b.score - a.score);
-  return { found: scored.slice(0, FOUND_LIMIT).map(entry => entry.tool), missing: [] as string[] };
 }
 
 /** The tools loaded so far in this conversation, read from its `findExtensionTools` results. */

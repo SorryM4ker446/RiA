@@ -6,7 +6,8 @@ import { historicalToolText } from "./tool-history";
 import { decodePersistedAssistantToolMessage, getLatestUserMessage } from "@/lib/ai/ui-message";
 import { withoutReasoningReplay } from "@/lib/models/reasoning-replay";
 import { terminalInputSchema } from "@/lib/terminal/schema";
-import { checkTerminalCommandInputSchema, stopTerminalCommandInputSchema, terminalModelOutput } from "@/tools/terminal";
+import { checkTerminalCommandInputSchema, stopTerminalCommandInputSchema } from "@/lib/terminal/tool-inputs";
+import { terminalModelOutput } from "@/lib/terminal/model-output";
 import { materializeChatAttachments } from "@/lib/media/messages";
 import {
   ASSISTANT_BASE_PROMPT,
@@ -31,7 +32,8 @@ import { readMemoryDocument, withoutWithheldMemory } from "@/lib/memory/document
 import { mapStoredMessagesToUI } from "@/features/chat/page-utils";
 import { t } from "@/lib/locale";
 import { assetIdFromUrl, decodeMediaMessage, IMAGE_MESSAGE_PREFIX } from "@/lib/media/message-codec";
-import { generatedImageForModel, generateImageModelFields } from "@/tools/definitions/generate-image";
+import { generatedImageForModel } from "@/tools/definitions/generate-image";
+import { generateImageModelFields } from "@/tools/definitions/image-input";
 import type { ProjectInstructionFile } from "@/lib/local-files/project-instructions";
 import type { Prisma } from "@prisma/client";
 /**

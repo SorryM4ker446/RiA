@@ -1,43 +1,11 @@
-import { Client } from "@modelcontextprotocol/sdk/client/index.js";
-import { StdioClientTransport } from "@modelcontextprotocol/sdk/client/stdio.js";
-import { StreamableHTTPClientTransport } from "@modelcontextprotocol/sdk/client/streamableHttp.js";
+import type { Client } from "@modelcontextprotocol/sdk/client/index.js";
 import { execFile } from "node:child_process";
-import { stat } from "node:fs/promises";
+import { validateProcessConfig, connectionCredentials } from "./connection-config";
 import path from "node:path";
-import { ApiError } from "@/lib/server/api-error";
+import { ApiError, failComponentLoad } from "@/lib/server/api-error";
 import { EXTENSION_LIMITS, extensionToolsSchema, validateToolSchema, type ExtensionConfig, type ExtensionTool } from "./schema";
 
 import { t, tf } from "@/lib/locale";
-const forbiddenHeaders = /^(host|content-length|connection|transfer-encoding|accept|mcp-session-id|mcp-protocol-version)$/i;
-export const localProcessConnectionsAllowed = () => ["desktop", "test"].includes(process.env.APP_RUNTIME ?? "");
-export function connectionCredentials(config: ExtensionConfig, credentials: Record<string, string>) {
-  const names = new Set<string>();
-  for (const [name, value] of Object.entries(credentials)) {
-    const normalized = process.platform === "win32" || config.type !== "mcp-stdio" ? name.toLowerCase() : name;
-    if (names.has(normalized)) throw new ApiError({ code: "VALIDATION_ERROR", message: t("errors.credentialNamesMustBeUniqueHTTPHeadersAnd") });
-    names.add(normalized);
-    if (config.type === "mcp-stdio") {
-      if (/^(NODE_OPTIONS|NODE_PATH|ELECTRON_RUN_AS_NODE|RIA_.*|LOCAL_ACCESS_TOKEN|DESKTOP_.*|DATABASE_URL)$/i.test(name)) throw new ApiError({ code: "VALIDATION_ERROR", message: t("errors.thisEnvironmentVariableIsReservedByTheApp") });
-    } else if (forbiddenHeaders.test(name) || /[\r\n]/.test(value)) {
-      throw new ApiError({ code: "VALIDATION_ERROR", message: t("errors.credentialsContainAnUnsupportedHTTPHeader") });
-    }
-  }
-  return credentials;
-}
-
-export async function validateProcessConfig(config: ExtensionConfig) {
-  if (config.type !== "mcp-stdio") return;
-  if (!localProcessConnectionsAllowed()) throw new ApiError({ code: "FORBIDDEN", message: t("errors.localProcessExtensionsAreAvailableOnlyInThe") });
-  // An installed executable is explicit; never resolve a shell or install command from PATH.
-  if (!path.isAbsolute(config.command) || !path.isAbsolute(config.cwd) ||
-    (process.platform === "win32" && !config.command.toLowerCase().endsWith(".exe")) ||
-    /^(cmd|powershell|pwsh|bash|sh|wscript|cscript)(\.exe)?$/i.test(path.basename(config.command))) {
-    throw new ApiError({ code: "VALIDATION_ERROR", message: t("errors.chooseAbsolutePathsToAnInstalledProgramAnd") });
-  }
-  const [program, directory] = await Promise.all([stat(config.command).catch(() => null), stat(config.cwd).catch(() => null)]);
-  if (!program?.isFile() || !directory?.isDirectory()) throw new ApiError({ code: "VALIDATION_ERROR", message: t("errors.programOrWorkingDirectoryDoesNotExist") });
-}
-
 async function boundedResponse(response: Response, signal: AbortSignal): Promise<Response> {
   if (!response.body) return response;
   const reader = response.body.getReader(); let size = 0;
@@ -68,7 +36,16 @@ function extensionFetch(endpoint: string, signal: AbortSignal): typeof fetch {
 
 async function withMcp<T>(config: Exclude<ExtensionConfig, { type: "http" }>, credentials: Record<string, string>, signal: AbortSignal, action: (client: Client) => Promise<T>): Promise<T> {
   signal.throwIfAborted();
+  // Ordinary chats and HTTP connections do not need the MCP client. Load it
+  // before checking the executable so validation stays close to launch.
+  const [{ Client }, { StdioClientTransport }, { StreamableHTTPClientTransport }] = await Promise.all([
+    import("@modelcontextprotocol/sdk/client/index.js"),
+    import("@modelcontextprotocol/sdk/client/stdio.js"),
+    import("@modelcontextprotocol/sdk/client/streamableHttp.js"),
+  ]).catch(failComponentLoad);
+  signal.throwIfAborted();
   await validateProcessConfig(config);
+  signal.throwIfAborted();
   connectionCredentials(config, credentials);
   const transport = config.type === "mcp-http"
     ? new StreamableHTTPClientTransport(new URL(config.url), { requestInit: { headers: credentials, redirect: "error" }, fetch: extensionFetch(config.url, signal), reconnectionOptions: { maxRetries: 0, initialReconnectionDelay: 1000, maxReconnectionDelay: 1000, reconnectionDelayGrowFactor: 1 } })

@@ -18,7 +18,7 @@ import { createCompactionAllowance } from "@/lib/chat/task-summary";
 import { t, tf } from "@/lib/locale";
 import { ApiError } from "@/lib/server/api-error";
 import { setupServerProxy } from "@/lib/server/proxy";
-import { listPublicToolCatalog } from "@/tools/catalog";
+import { listPublicToolCatalog } from "@/tools/directory";
 import { templateAllowsTool } from "@/tools/template-access";
 import { TERMINAL_FOLDER_TOOLS } from "@/tools/terminal-companions";
 import { formatAssistantInstructions } from "@/lib/assistants/schema";
@@ -28,7 +28,7 @@ import { conversationWorkspace, formatWorkspaceContext } from "@/lib/local-files
 import { readProjectInstructions } from "@/lib/local-files/project-instructions";
 import { resolveInvocation } from "@/lib/chat/invocation";
 import { db } from "@/db";
-import { prepareBackgroundCommandContext } from "@/lib/terminal/runtime";
+import { prepareBackgroundCommandContext } from "@/lib/terminal/live-sessions";
 import { prepareUndoContext } from "@/lib/checkpoints/undo";
 import { randomUUID } from "node:crypto";
 import { withUsageStage, type CallSource } from "@/lib/models/call-context";

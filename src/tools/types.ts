@@ -44,6 +44,8 @@ type ToolExecutionContext<Input> = {
   approvalReason?: string;
   /** This call's identity in the conversation. */
   toolCallId?: string;
+  /** The deferred tools this request is allowed to discover. */
+  discoveryCatalog?: import("./definitions/find-extension-tools").DeferredTool[];
   /** The tools the conversation's assistant template allows; absent when it has no list. */
   toolIds?: string[];
   parentCapabilities?: import("@/lib/agent/delegation").ParentCapabilities;
@@ -146,6 +148,11 @@ export type ToolDescriptor<Input = unknown, Output = unknown> = {
   };
   inputSchema: z.ZodType<Input>;
   modelInputSchema?: FlexibleSchema<Input>;
+  /** Prepare a conversation-bound input before the SDK publishes the proposal. */
+  prepareModelInput?: (raw: unknown, context: {
+    chatId: string;
+    waitForWrites: (access: ToolAccess) => Promise<void>;
+  }) => Promise<Input>;
   extensionId?: string;
   /** The connection this tool comes from, as people named it. */
   extensionName?: string;
@@ -166,6 +173,13 @@ export type ToolDescriptor<Input = unknown, Output = unknown> = {
    * through the reference it is handed.
    */
   bindForApproval?: (input: unknown, context?: { chatId?: string | null; imageScope?: ConversationImageScope; request?: string }) => Promise<void | ToolApprovalRefusal>;
+  /** Recheck a saved proposal before the conversation claims the batch.
+   * Must never grant a fresh binding to a stale or unbound call. */
+  verifyApproval?: (input: unknown, context: {
+    chatId: string;
+    signal?: AbortSignal;
+    authorizeFolder: (grantId: string) => Promise<void>;
+  }) => Promise<void>;
   /**
    * What a call does, as the Auto rule's review is shown it. A tool that has
    * this is reviewed under auto instead of waiting for the user; one without it
@@ -187,6 +201,11 @@ export type ToolDescriptor<Input = unknown, Output = unknown> = {
 };
 
 export type AnyToolDescriptor = ToolDescriptor<any, any>;
+
+/** Stable catalog data shared by history validation, templates and execution. */
+export type ToolSpec = Pick<AnyToolDescriptor,
+  "displayName" | "description" | "modelDescription" | "modeSupport" | "surface" | "inputSchema" | "resultBudget" | "approval"
+> & { requiresApproval?: true };
 
 export type PublicToolCatalogItem = {
   extensionId?: string;

@@ -5,5 +5,5 @@
  */
 const RENAMED_TOOLS: Readonly<Record<string, string>> = { saveMemory: "saveKnowledgeEntry" };
 
-export const currentToolId = (id: string) => RENAMED_TOOLS[id] ?? id;
+export const currentToolId = (id: string) => Object.hasOwn(RENAMED_TOOLS, id) ? RENAMED_TOOLS[id] : id;
 export const legacyToolIds = Object.keys(RENAMED_TOOLS);

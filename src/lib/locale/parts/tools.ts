@@ -3,8 +3,8 @@
  *
  * Everything a person reads from a tool — the picker's labels, the field
  * placeholders, and the result summary shown in the collapsed tool panel —
- * lives here. The model-facing half of a tool (`modelDescription`) stays inline
- * in `src/tools/catalog.ts` because it is prompt text, not interface language.
+ * lives here. The English model instructions (`modelDescription`) belong to
+ * the tool specifications in `src/tools/specs.ts` and `src/tools/workspace-specs.ts`.
  *
  * Punctuation is part of the copy, not decoration: these strings are rendered
  * directly and several are asserted verbatim by the E2E suite, so the full-width

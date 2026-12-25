@@ -5,10 +5,11 @@ import { NextRequest } from "next/server";
 import { z } from "zod";
 import { ApiError, normalizeApiError, createApiErrorResponse } from "@/lib/server/api-error";
 import { requireLocalWorkspace } from "@/lib/local/workspace";
-import { executeRegisteredTool, resolveToolDescriptor } from "@/tools/catalog";
+import { executeRegisteredTool } from "@/tools/execution";
+import { resolveToolDescriptor } from "@/tools/registry";
 import { templateAllowsTool } from "@/tools/template-access";
 import { db } from "@/db";
-import { identifierSchema } from "@/lib/server/request-schemas";
+import { identifierSchema } from "@/lib/server/identifier";
 import { conversationCollections } from "@/lib/conversations/document-scope";
 import { readAssistantSnapshot } from "@/lib/assistants/schema";
 

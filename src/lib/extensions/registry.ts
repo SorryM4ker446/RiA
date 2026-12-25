@@ -2,7 +2,7 @@ import { z } from "zod";
 import { ApiError } from "@/lib/server/api-error";
 import { setupServerProxy } from "@/lib/server/proxy";
 import { extensionConfigSchema, credentialSchema } from "./schema";
-import { connectionCredentials } from "./transport";
+import { connectionCredentials } from "./connection-config";
 import type { RegistryPage, RegistryRemote, RegistryServer } from "./registry-types";
 
 import { t } from "@/lib/locale";

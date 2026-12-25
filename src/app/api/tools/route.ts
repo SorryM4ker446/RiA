@@ -3,7 +3,7 @@ import { z } from "zod";
 import { NextRequest } from "next/server";
 import { requireLocalWorkspace } from "@/lib/local/workspace";
 import { createApiErrorResponse, normalizeApiError } from "@/lib/server/api-error";
-import { listPublicToolCatalog } from "@/tools/catalog";
+import { listPublicToolCatalog } from "@/tools/directory";
 import { activeSkillPackages } from "@/lib/plugins/store";
 
 async function GETHandler(req: NextRequest) {

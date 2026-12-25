@@ -15,8 +15,14 @@ import { test } from "node:test";
 const ROOTS = ["src/lib", "src/app/api", "src/tools", "src/proxy.ts"];
 const MODEL_OR_ENVIRONMENT = new Set([
   "src/tools/execution.ts", "src/tools/definitions/provider-search.ts", "src/tools/definitions/web-search.ts", "src/tools/builtins.ts",
-  "src/lib/chat/history-lookup.ts", "src/tools/definitions/create-task.ts", "src/lib/knowledge/entries.ts", "src/lib/knowledge/entry-approval.ts",
-  "src/tools/registry.ts", "src/lib/server/request-security.ts", "src/lib/local/data-directory.ts", "src/lib/models/providers/deepseek-chat.ts", "src/lib/media/storage.ts",
+  "src/lib/chat/history-lookup.ts", "src/lib/knowledge/entries.ts", "src/lib/knowledge/entry-approval.ts",
+  "src/lib/server/request-security.ts", "src/lib/local/data-directory.ts", "src/lib/models/providers/deepseek-chat.ts", "src/lib/media/storage.ts",
+]);
+// These repair instructions go to the model. Keep checking all other errors
+// in the shared schemas, including messages for the connection settings UI.
+const MODEL_INPUT_ERRORS = new Map([
+  ["src/tools/definitions/inputs.ts", "Give either cron for a repeating task or runAt for one that runs once"],
+  ["src/lib/extensions/schema.ts", "Arguments do not match the extension tool schema"],
 ]);
 
 function files(root: string): string[] {
@@ -41,6 +47,13 @@ test("no error the service makes carries a hard-coded Chinese sentence", () => {
 
 test("an error message is a locale key, except where only the model or the service's environment reads it", () => {
   const literal = /message:\s*(["'])(?:\\.|(?!\1).)*\1|message:\s*`(?![^`]*\bt\()/;
-  const found = sources.flatMap(({ path, lines }) => MODEL_OR_ENVIRONMENT.has(path) ? [] : lines.flatMap((line, index) => literal.test(line) ? [`${path}:${index + 1}`] : []));
+  const found = sources.flatMap(({ path, lines }) => {
+    if (MODEL_OR_ENVIRONMENT.has(path)) return [];
+    const instruction = MODEL_INPUT_ERRORS.get(path);
+    return lines.flatMap((line, index) => {
+      const code = instruction && line.includes(".addIssue(") ? line.replace(`message: "${instruction}"`, "") : line;
+      return literal.test(code) ? [`${path}:${index + 1}`] : [];
+    });
+  });
   assert.deepEqual(found, [], "use t() or tf() with a key in src/lib/locale, or add the file to the list above if only the model reads it");
 });
