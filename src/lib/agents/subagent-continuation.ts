@@ -1,8 +1,9 @@
 import { retainDataOperation } from "@/lib/server/data-operations";
 import { db } from "@/db";
 import { isTurnLive, onTurnEvent, waitForUnstartedTurnRelease } from "@/lib/chat/live-turns";
-import { awaitsApproval, runUnattendedTurn, type UnattendedOutcome } from "@/lib/chat/unattended";
-import { hasReportToContinue, hasRunningBackgroundSubagents, onSubagentFinished, pendingSubagentReports, releaseTaskReports, stopTaskSubagents, undeliveredSubagentReports, waitForTaskSubagents, type PendingReports } from "@/lib/agents/subagents";
+import type { UnattendedOutcome } from "@/lib/chat/unattended";
+import { awaitsApproval } from "@/lib/conversations/query";
+import { hasReportToContinue, hasRunningBackgroundSubagents, onSubagentFinished, pendingSubagentReports, startSubagent, undeliveredSubagentReports, type StartSubagent } from "@/lib/agents/subagents";
 
 /*
  * What happens to a background sub-agent's report once the turn that started it
@@ -40,6 +41,13 @@ function wakeWaiters(chatId: string) {
   if (!waiting) return;
   state.waiters.delete(chatId);
   for (const resume of waiting) resume();
+}
+
+/** Subscribe before the child can finish. The tool only starts the work;
+ * delivery and follow-up turns belong to the conversation. */
+export function startConversationSubagent(params: StartSubagent) {
+  watchSubagentReports();
+  return startSubagent(params);
 }
 
 /** Starts listening for ended sub-agents and turns. Safe to call more than once. */
@@ -91,6 +99,7 @@ async function wakeIfDue(chatId: string): Promise<void> {
     // but the launch determines which spending limits apply.
     const task = await db.scheduledJob.findFirst({ where: { chatId }, select: { id: true } });
     // The reports count as given only once the notice carrying them is saved, in the same write.
+    const { answerReports } = await import("@/lib/chat/unattended");
     const outcome = await answerReports(chatId, reports, !!task, new AbortController().signal);
     if (outcome.reportSelectionChanged) {
       // An edit or another reader consumed part of the batch. The rejected
@@ -109,55 +118,6 @@ async function wakeIfDue(chatId: string): Promise<void> {
     if (recheck || reportsChanged) void wakeIfDue(chatId);
     else wakeWaiters(chatId);
     release();
-  }
-}
-
-function answerReports(chatId: string, reports: PendingReports, task: boolean, signal: AbortSignal, taskRunId?: string) {
-  return runUnattendedTurn({
-    chatId, text: reports.text, signal, taskRunId, source: task ? "task" : "chat",
-    callSource: (reports.scheduled ?? task) ? "scheduled" : "chat",
-    notice: { kind: "subagents", titles: reports.titles.slice(0, 50).map(title => title.slice(0, 80)) },
-    deliverSubagents: reports.ids, unverifiedReports: reports.unverified,
-  });
-}
-
-/** A task owns its original prompt and every report turn spawned by it.
- * A manual turn in the same chat can delay acquiring a turn for a report,
- * but cannot supply its result or receive the task's cancellation. */
-export async function runTaskWithReports(params: Parameters<typeof runUnattendedTurn>[0] & { taskRunId: string }): Promise<UnattendedOutcome> {
-  const { taskRunId, chatId, signal } = params;
-  const stop = () => stopTaskSubagents(taskRunId);
-  signal.addEventListener("abort", stop, { once: true });
-  let outcome: UnattendedOutcome | undefined;
-  try {
-    outcome = await runUnattendedTurn(params);
-    while (outcome.status === "succeeded" && await waitForTaskSubagents(taskRunId)) {
-      if (signal.aborted) return { status: "failed", errorCode: "ABORTED" };
-      const reports = await pendingSubagentReports(chatId, [], taskRunId);
-      if (!reports.ids.length) break;
-      // A new report can resolve a pending child. Other failed checks or
-      // denied actions from earlier turns still need independent evidence.
-      if (outcome.delivery === "blocked" || (outcome.delivery === "unverified" && outcome.reason !== "awaiting-subagents")) {
-        reports.unverified = true;
-      }
-      const answered = await answerReports(chatId, reports, true, signal, taskRunId);
-      if (answered.reportSelectionChanged) continue;
-      outcome = answered;
-      if (outcome.status === "succeeded" && await undeliveredSubagentReports(reports.ids)) {
-        outcome = { status: "failed", errorCode: "INTERNAL_ERROR" };
-      }
-    }
-    return outcome;
-  } catch (error) {
-    outcome = undefined;
-    throw error;
-  } finally {
-    if (signal.aborted || !outcome || outcome.status === "failed") {
-      stop();
-      await waitForTaskSubagents(taskRunId);
-    }
-    signal.removeEventListener("abort", stop);
-    await releaseTaskReports(taskRunId, signal.aborted || outcome?.errorCode === "ABORTED");
   }
 }
 

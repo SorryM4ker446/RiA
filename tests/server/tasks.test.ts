@@ -427,9 +427,15 @@ test("a tool that asks first stops the run until the user answers, and later run
   assert.equal(await db.message.count({ where: { chatId: run!.outcome.chatId! } }), 2);
 });
 
-test("a task can be run now whether or not it is on, and stopped while it runs", async () => {
+test("a task can be run now whether or not it is on, and stopped while it runs", async t => {
   const task = await createTask(prompt({ enabled: false }));
-  let release!: () => void;
+  let entered!: () => void, release!: () => void;
+  const streaming = new Promise<void>(resolve => { entered = resolve; });
+  const stream = languageModel.doStream.bind(languageModel);
+  t.mock.method(languageModel, "doStream", (...args: Parameters<typeof stream>) => {
+    entered();
+    return stream(...args);
+  });
   providerState.streamGate = new Promise<void>(resolve => { release = resolve; });
   try {
     const started = await runRoute.POST(req(`/api/tasks/${task.id}/run`, "POST"), context(task.id));
@@ -440,6 +446,7 @@ test("a task can be run now whether or not it is on, and stopped while it runs",
     assert.equal((await runRoute.POST(req(`/api/tasks/${task.id}/run`, "POST"), context(task.id))).status, 409, "it is already running");
     await assert.rejects(deleteTask(task.id), /正在运行/);
     assert.equal((await stopRoute.POST(req(`/api/tasks/${task.id}/stop`, "POST"), context(task.id))).status, 400);
+    await streaming;
     assert.equal((await stopRoute.POST(req(`/api/tasks/${task.id}/stop?runId=${running.runningRunId}`, "POST"), context(task.id))).status, 202);
   } finally { release(); }
   for (let attempt = 0; attempt < 300 && (await listTasks())[0].lastStatus === "running"; attempt += 1) await new Promise(resolve => setTimeout(resolve, 10));

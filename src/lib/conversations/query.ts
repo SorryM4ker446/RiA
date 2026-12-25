@@ -68,6 +68,10 @@ export async function awaitingApproval(chatIds: string[], client: Pick<typeof db
   return new Set(latest.filter(row => decodePersistedAssistantToolMessage(row.content)?.tools.some(tool => tool.state === "approval-requested")).map(row => row.chatId));
 }
 
+export async function awaitsApproval(chatId: string, client: Pick<typeof db, "$queryRaw"> = db) {
+  return (await awaitingApproval([chatId], client)).has(chatId);
+}
+
 /** `waiting`: whether the conversation's latest answer waits for an approval, from `awaitingApproval`. */
 export function conversationSummary(chat: Chat & { tags: { label: string }[]; _count: { messages: number }; workspaceGrant: WorkspaceLink; scheduledJobs: TaskLink[] }, waiting = false) {
   const task = chat.scheduledJobs[0] ?? null;

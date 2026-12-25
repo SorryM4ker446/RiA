@@ -7,12 +7,9 @@ import { raiseNotice } from "@/lib/scheduler/notices";
 import { runBackgroundDataOperation } from "@/lib/server/data-operations";
 import { ApiError } from "@/lib/server/api-error";
 import { pruneScheduledHistory, scheduledErrorCode } from "@/lib/scheduler/history";
-import { createChat } from "@/lib/chat/store";
 import { isTaskTurnSettling } from "@/lib/chat/live-turns";
-import { awaitsApproval } from "@/lib/chat/unattended";
-import { runTaskWithReports } from "@/lib/agents/subagent-continuation";
+import { awaitsApproval } from "@/lib/conversations/query";
 import { admitBackgroundRun } from "@/lib/models/call-controls";
-import { getModelPreferences } from "@/lib/models/preferences";
 import { interfaceLocale, wordTask } from "@/lib/scheduler/task-wording";
 import { announceConversationsChanged, announceSchedulerChange } from "@/lib/conversations/events";
 
@@ -76,9 +73,11 @@ async function runScheduledBackup(): Promise<TaskOutcome> {
  * turned it on: a task repeats the same instruction on its own, and what it
  * says is not something the user said about themselves.
  */
-async function taskConversation(task: ClaimedTask): Promise<string> {
+async function taskConversation(task: ClaimedTask, signal: AbortSignal): Promise<string> {
   const current = await db.scheduledJob.findUnique({ where: { id: task.id }, select: { chatId: true } });
   if (current?.chatId) return current.chatId;
+  const { createChat } = await import("@/lib/chat/store");
+  signal.throwIfAborted();
   // While linked, the task owns this setting. Deleting it copies the latest choice.
   const chat = await createChat({ title: task.title, ephemeral: !task.usesMemory });
   // Kept only while the task still has none, so two runs cannot each leave one behind.
@@ -126,7 +125,12 @@ async function runPrompt(task: ClaimedTask, signal: AbortSignal): Promise<TaskOu
     return { status: "skipped", error: "BACKGROUND_LIMIT", ...(existing ? { chatId: existing } : {}) };
   }
   signal.throwIfAborted();
-  const chatId = existing ?? await taskConversation(task);
+  // The poller and approval reconciliation also run on an idle desktop. Load
+  // the turn executor only for an admitted prompt, before creating its chat.
+  const { runTaskWithReports } = await import("@/lib/chat/unattended");
+  signal.throwIfAborted();
+  const chatId = existing ?? await taskConversation(task, signal);
+  if (signal.aborted) return { status: "failed", error: "ABORTED", chatId };
   const outcome = await runTaskWithReports({ chatId, taskRunId: task.runId, text: task.prompt, signal,
     callSource: background ? "scheduled" : "chat", ...(note ? { requestNote: note } : {}) });
   const status = outcome.status === "succeeded" && (outcome.delivery === "blocked" || outcome.delivery === "unverified")

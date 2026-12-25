@@ -1,12 +1,11 @@
 import { generateId } from "ai";
-import { db } from "@/db";
-import { decodePersistedAssistantToolMessage } from "@/lib/ai/ui-message";
+import { awaitsApproval } from "@/lib/conversations/query";
 import { storedFromSummary } from "@/lib/chat/model-context";
 import { parseChatRequest } from "@/lib/chat/request";
 import { answerChatRequest } from "@/lib/chat/turn";
 import type { Completion, TurnResult } from "./finish-reason";
 import { holdTurn, isTurnLive, waitForTurnEnd, type TurnSource } from "@/lib/chat/live-turns";
-import { ReportsAlreadyDelivered } from "@/lib/agents/subagents";
+import { ReportsAlreadyDelivered, pendingSubagentReports, releaseTaskReports, stopTaskSubagents, undeliveredSubagentReports, waitForTaskSubagents, type PendingReports } from "@/lib/agents/subagents";
 import type { MessageNotice } from "@/lib/chat/invocation-schema";
 import { markTurnAnswered } from "@/lib/conversations/mutations";
 import { ApiError, normalizeApiError } from "@/lib/server/api-error";
@@ -44,12 +43,7 @@ class ApprovalPending extends Error {}
 /** How many of the conversation's latest messages go with the request; the rest is read from storage. */
 const SENT_MESSAGES = 100;
 
-/** Whether the conversation's latest answer is still waiting for the user to approve a tool call. */
-export async function awaitsApproval(chatId: string, client: Pick<typeof db, "message"> = db): Promise<boolean> {
-  const latest = await client.message.findFirst({ where: { chatId }, orderBy: [{ createdAt: "desc" }, { id: "desc" }], select: { role: true, content: true } });
-  if (latest?.role !== "assistant") return false;
-  return decodePersistedAssistantToolMessage(latest.content)?.tools.some(tool => tool.state === "approval-requested") ?? false;
-}
+export { awaitsApproval };
 
 export async function runUnattendedTurn(params: {
   chatId: string; text: string; signal: AbortSignal; callSource?: CallSource; requestNote?: string;
@@ -102,5 +96,54 @@ export async function runUnattendedTurn(params: {
     if (params.signal.aborted) return { status: "failed", errorCode: "ABORTED" };
     if (error instanceof ReportsAlreadyDelivered) return { status: "failed", reportSelectionChanged: true };
     return { status: "failed", errorCode: normalizeApiError(error).code };
+  }
+}
+
+export function answerReports(chatId: string, reports: PendingReports, task: boolean, signal: AbortSignal, taskRunId?: string) {
+  return runUnattendedTurn({
+    chatId, text: reports.text, signal, taskRunId, source: task ? "task" : "chat",
+    callSource: (reports.scheduled ?? task) ? "scheduled" : "chat",
+    notice: { kind: "subagents", titles: reports.titles.slice(0, 50).map(title => title.slice(0, 80)) },
+    deliverSubagents: reports.ids, unverifiedReports: reports.unverified,
+  });
+}
+
+/** A task owns its original prompt and every report turn spawned by it.
+ * A manual turn in the same chat can delay acquiring a turn for a report,
+ * but cannot supply its result or receive the task's cancellation. */
+export async function runTaskWithReports(params: Parameters<typeof runUnattendedTurn>[0] & { taskRunId: string }): Promise<UnattendedOutcome> {
+  const { taskRunId, chatId, signal } = params;
+  const stop = () => stopTaskSubagents(taskRunId);
+  signal.addEventListener("abort", stop, { once: true });
+  let outcome: UnattendedOutcome | undefined;
+  try {
+    outcome = await runUnattendedTurn(params);
+    while (outcome.status === "succeeded" && await waitForTaskSubagents(taskRunId)) {
+      if (signal.aborted) return { status: "failed", errorCode: "ABORTED" };
+      const reports = await pendingSubagentReports(chatId, [], taskRunId);
+      if (!reports.ids.length) break;
+      // A new report can resolve a pending child. Other failed checks or
+      // denied actions from earlier turns still need independent evidence.
+      if (outcome.delivery === "blocked" || (outcome.delivery === "unverified" && outcome.reason !== "awaiting-subagents")) {
+        reports.unverified = true;
+      }
+      const answered = await answerReports(chatId, reports, true, signal, taskRunId);
+      if (answered.reportSelectionChanged) continue;
+      outcome = answered;
+      if (outcome.status === "succeeded" && await undeliveredSubagentReports(reports.ids)) {
+        outcome = { status: "failed", errorCode: "INTERNAL_ERROR" };
+      }
+    }
+    return outcome;
+  } catch (error) {
+    outcome = undefined;
+    throw error;
+  } finally {
+    if (signal.aborted || !outcome || outcome.status === "failed") {
+      stop();
+      await waitForTaskSubagents(taskRunId);
+    }
+    signal.removeEventListener("abort", stop);
+    await releaseTaskReports(taskRunId, signal.aborted || outcome?.errorCode === "ABORTED");
   }
 }

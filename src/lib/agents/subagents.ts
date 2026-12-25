@@ -2,12 +2,12 @@ import { retainDataOperation } from "@/lib/server/data-operations";
 import { randomBytes } from "node:crypto";
 import { Prisma } from "@prisma/client";
 import { db } from "@/db";
-import { runTaskAgent, type NotRun } from "@/lib/agents/task";
+import type { NotRun } from "@/lib/agents/task";
 import { currentTurn } from "@/lib/models/call-slots";
 import { liveSubagents, stopLiveSubagent, type LiveSubagent } from "./live-subagents";
-import { subagentHistory, subagentScope } from "./subagent-history";
+import type { subagentHistory } from "./subagent-history";
 import type { TaskRequest, Delegation } from "./task-runtime";
-import { ApiError } from "@/lib/server/api-error";
+import { ApiError, failComponentLoad } from "@/lib/server/api-error";
 import { t } from "@/lib/locale";
 import { receiptCount, reportNotice, reportPreview, type ReportPreview } from "./report-context";
 export { formatReports } from "./report-context";
@@ -101,6 +101,8 @@ export async function startSubagent(params: StartSubagent): Promise<{ id: string
   let history: Awaited<ReturnType<typeof subagentHistory>> | undefined;
   let delegation: Delegation;
   try {
+    const { subagentScope, subagentHistory } = await import("./subagent-history").catch(failComponentLoad);
+    controller.signal.throwIfAborted();
     const scope = await subagentScope(params);
     delegation = scope.delegation;
     if (params.previousId) {
@@ -128,6 +130,8 @@ export async function startSubagent(params: StartSubagent): Promise<{ id: string
     let result: SubagentOutcome;
     try {
       const { title: _title, background: _background, turnSignal: _turnSignal, ...task } = params;
+      const { runTaskAgent } = await import("./task").catch(failComponentLoad);
+      controller.signal.throwIfAborted();
       const ran = await runTaskAgent({ ...task, subagentId: id, history, chatId: params.chatId, signal: controller.signal,
         onToolCount: count => { live.toolCalls = count; },
         onStep: tool => {
@@ -317,11 +321,12 @@ export async function deliverSubagentReports(client: Pick<Prisma.TransactionClie
   if (marked.count !== new Set(ids).size) throw new ReportsAlreadyDelivered();
 }
 
-/** Marks reports a turn held as given, once its answer is saved; ones another reader saved first stay theirs. */
-export async function settleHeldSubagentReports(ids: string[], client: Pick<Prisma.TransactionClient, "subagentRun"> = db) {
+/** Return the deferred Prisma statement so it can commit in the answer's batch.
+ * Reports already saved by another reader stay theirs. */
+export function settleHeldSubagentReports(ids: string[], client: Pick<Prisma.TransactionClient, "subagentRun"> = db, chatId?: string) {
   const taskRunId = currentTurn()?.taskRunId;
   const owned = ids.filter(id => registry.taskReports.get(id)?.taskRunId === taskRunId);
-  if (owned.length) await client.subagentRun.updateMany({ where: { id: { in: owned }, delivered: false }, data: { delivered: true } });
+  if (owned.length) return client.subagentRun.updateMany({ where: { chatId, id: { in: owned }, delivered: false }, data: { delivered: true } });
 }
 
 /** How many of these reports the model has not been given yet. */
