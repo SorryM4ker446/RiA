@@ -2,26 +2,36 @@ import { chmod, open, stat, writeFile } from "node:fs/promises";
 import { posix } from "node:path";
 import { readScopedProjectInstructions } from "@/lib/local-files/project-instructions";
 import { verifyDelegatedDirectory, type DelegatedDirectory } from "@/lib/local-files/delegated-directory";
-import { z } from "zod";
+import type { z } from "zod";
 import { withFileWriteLock } from "@/lib/local-files/file-writes";
 import { LOCAL_FILE_LIMITS, LocalFileRefused } from "@/lib/local-files/limits";
 import { fileVersionIdentity, resolveProjectFile } from "@/lib/local-files/safe-path";
 import { ApiError } from "@/lib/server/api-error";
-import { terminalGrant } from "@/lib/terminal/runtime";
+import { terminalGrant } from "@/lib/terminal/grant";
 import { prepareEditCheckpoint } from "@/lib/checkpoints/record";
 import { commitFile, type CommitResult } from "@/lib/checkpoints/commit";
 import { sha256 } from "@/lib/checkpoints/store";
-import { applyEdits, changedEdit, editConflict, editSize, matchText, replacementRegion, unifiedDiff, validEdit, type EditSource, type Region } from "./edits";
+import { applyEdits, changedEdit, editConflict, editSize, matchText, replacementRegion, unifiedDiff, type EditSource, type Region } from "./edits";
 import { formatProjectText } from "./format";
-import { cellEdits, notebookRange, readCells, replaceCells } from "./notebook";
+import { readCells, replaceCells } from "./notebook";
 import { contentHash, decodeProjectText, encodeProjectText, lineCount, toWorking, type ProjectText } from "./text";
 import { externalFileTarget } from "./external-target";
 import { t } from "@/lib/locale";
-import { checkDocumentRead, documentReadFields, localFileContentKind, readLocalFileContent, type LocalFileImages } from "./content";
+import { checkDocumentRead, localFileContentKind, readLocalFileContent, type LocalFileImages } from "./content";
 import { isSvgPath } from "./svg-image";
-import { readTable, tableFormat, tableRange } from "./table";
+import { readTable, tableFormat } from "./table";
+import {
+  editProjectFileInputSchema, PROJECT_FILE_LIMITS, tableRange,
+  type EditProjectFileInput, type notebookRange, type ProjectEditBinding, type ReadProjectFileInput, type readProjectFileToolInput,
+} from "./inputs/file";
 
-/**
+export {
+  editModeMessage, editProjectFileFields, editProjectFileInputSchema, PROJECT_FILE_LIMITS, projectEditBindingSchema,
+  projectGrantId, projectPath, readProjectFileInputSchema, readProjectFileToolInput, singleEditMode, textColumnFields,
+  type EditProjectFileInput, type ProjectEditBinding, type ReadProjectFileInput,
+} from "./inputs/file";
+
+/*
  * Line-addressed reads and exact text edits for terminal-enabled folders.
  *
  * Both follow the folder's terminal permission and approval mode. An edit is
@@ -30,64 +40,6 @@ import { readTable, tableFormat, tableRange } from "./table";
  * changed after the model read it, or after the user approved the diff, is
  * refused rather than merged.
  */
-export const PROJECT_FILE_LIMITS = {
-  readLines: 2000,
-  defaultLines: 400,
-  readBytes: 64 * 1024,
-  lineCharacters: 2000,
-  edits: 50,
-  editCharacters: 1_000_000,
-  diffCharacters: 60_000,
-} as const;
-
-const hashSchema = z.string().regex(/^[0-9a-f]{16}$/);
-export const projectGrantId = z.string().min(1).max(200).describe("ID of the conversation's granted workspace.");
-export const projectPath = z.string().min(1).max(2000).describe("Path relative to the workspace, or an absolute path inside it.");
-
-const encodingField = z.enum(["utf-8", "utf-16le", "utf-16be", "gbk", "windows-1252", "shift_jis"]).optional()
-  .describe("Explicit text encoding for ambiguous or legacy files. Repeat on edit. BOM must match.");
-export const readProjectFileInputSchema = z.strictObject({
-  grantId: projectGrantId,
-  path: projectPath,
-  startLine: z.number().int().min(1).default(1).describe("First 1-based line to return."),
-  lineCount: z.number().int().min(1).max(PROJECT_FILE_LIMITS.readLines).default(PROJECT_FILE_LIMITS.defaultLines),
-});
-export type ReadProjectFileInput = z.infer<typeof readProjectFileInputSchema>;
-
-export const projectEditBindingSchema = z.strictObject({
-  grantId: z.string().min(1), revision: z.string().min(1), cwd: z.string().min(1), path: z.string().min(1),
-  beforeHash: hashSchema.nullable(), afterHash: hashSchema,
-  diff: z.string(), added: z.number().int().nonnegative(), removed: z.number().int().nonnegative(), created: z.boolean(),
-  instructionsVersion: hashSchema.nullable().optional(),
-  fileVersion: z.string().max(200).nullable().optional(),
-  /** Set when the file no longer matches what was proposed; execution refuses. */
-  stale: z.boolean().optional(),
-});
-export type ProjectEditBinding = z.infer<typeof projectEditBindingSchema>;
-
-export const editProjectFileFields = z.strictObject({
-  grantId: projectGrantId,
-  path: projectPath,
-  expectedHash: hashSchema.optional().describe("Hash returned by readProjectFile for this file. Required when the file exists; omit to create a new file."),
-  edits: z.array(z.strictObject({
-    oldText: z.string().describe("Exact text to replace. Empty only for insertion with unique surrounding context."),
-    newText: z.string().describe("Replacement text; empty deletes oldText."),
-    contextBefore: z.string().min(1).optional().describe("Exact unchanged text immediately before oldText, including whitespace."),
-    contextAfter: z.string().min(1).optional().describe("Exact unchanged text immediately after oldText, including whitespace."),
-    replaceAll: z.boolean().optional().describe("Replace every occurrence instead of requiring exactly one."),
-  }).refine(validEdit, "Use unique context for insertions. Do not combine context with replaceAll.")).min(1).max(PROJECT_FILE_LIMITS.edits).optional(),
-  encoding: encodingField,
-  cells: cellEdits.optional().describe("Replace source in existing .ipynb cells by 1-based cell number. Keep metadata and saved outputs, which may be stale."),
-  format: z.literal("typescript").optional().describe("Format an existing JS or TS file with the bundled formatter (two spaces). Use alone with expectedHash."),
-  content: z.string().optional().describe("Complete file content, to create a new file or rewrite an existing one."),
-  instructionsVersion: hashSchema.optional().describe("When the target directory has scoped AGENTS.md instructions, use the version returned with them by listProjectDirectory or readProjectFile."),
-  binding: projectEditBindingSchema.optional(),
-});
-export const singleEditMode = (input: { edits?: unknown; content?: string; format?: string; cells?: unknown }) =>
-  [input.edits, input.content, input.format, input.cells].filter(value => value !== undefined).length === 1;
-export const editModeMessage = "Provide either edits or content, or format or cells alone.";
-export const editProjectFileInputSchema = editProjectFileFields.refine(singleEditMode, editModeMessage);
-export type EditProjectFileInput = z.infer<typeof editProjectFileInputSchema>;
 
 const refuse = (message: string) => new ApiError({ code: "CONFLICT", message });
 const invalid = (message: string) => new ApiError({ code: "VALIDATION_ERROR", message });
@@ -151,18 +103,7 @@ export async function recheckProjectGrant(grant: Awaited<ReturnType<typeof termi
   if (current.realPath !== grant.realPath || current.updatedAt.getTime() !== grant.updatedAt.getTime()) throw refuse(t("server.terminal.folderChanged"));
 }
 
-export const textColumnFields = {
-  encoding: encodingField,
-  notebook: notebookRange.optional().describe("Read .ipynb sources by 1-based cell range. Outputs are counted, never executed."),
-  startColumn: z.number().int().min(1).max(LOCAL_FILE_LIMITS.fileBytes + 1).optional().describe("Read only startLine from this 1-based UTF-16 column. Use a search result column or a line's nextColumn."),
-  expectedHash: hashSchema.optional().describe("Hash from the search or previous read. Refuses if the file changed."),
-};
 type TextColumns = { startColumn?: number; expectedHash?: string; encoding?: ProjectText["encoding"]; notebook?: z.infer<typeof notebookRange> };
-export const readProjectFileToolInput = readProjectFileInputSchema.extend({ ...documentReadFields, ...textColumnFields,
-  pdfView: z.enum(["image", "ocr"]).optional().describe("Render one PDF page as a picture or read a scanned page with OCR. Choose startPage (default 1). Omit pdfView for embedded text."),
-  svgView: z.literal("image").optional().describe("Render a static SVG as a picture. Omit svgView to read the SVG source."),
-  table: tableRange.optional().describe("Read a bounded CSV or XLSX range as cells. XLSX defaults to the first sheet and range A1:L20. CSV defaults to raw text when table is omitted."),
-});
 
 export async function readProjectFileForChat(input: z.infer<typeof readProjectFileToolInput>, images?: LocalFileImages,
   verifyWorkspace?: () => Promise<void>, signal?: AbortSignal, imageId?: string, directoryScope?: DelegatedDirectory) {

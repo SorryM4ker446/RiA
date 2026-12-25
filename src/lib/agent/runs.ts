@@ -2,7 +2,7 @@ import { db } from "@/db";
 import { canExecuteForRun, liveSubagents, stopLiveSubagent } from "@/lib/agents/live-subagents";
 import { decodePersistedAssistantToolMessage } from "@/lib/ai/ui-message";
 import { resolveRunMessage } from "./run-messages";
-import { stopTerminalCommandsForRun } from "@/lib/terminal/runtime";
+import { stopTerminalCommandsForRun } from "@/lib/terminal/live-sessions";
 import { backgroundLaunchId } from "@/lib/terminal/background-records";
 import type { Prisma } from "@prisma/client";
 import { ApiError } from "@/lib/server/api-error";

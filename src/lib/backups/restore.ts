@@ -6,7 +6,7 @@ import { randomUUID } from "node:crypto";
 import { Prisma } from "@prisma/client";
 import { db } from "@/db";
 import { pruneTerminalLogs } from "@/lib/terminal/logs";
-import { activeTerminalSessionIds, forgetTerminalSessions } from "@/lib/terminal/runtime";
+import { activeTerminalSessionIds, forgetTerminalSessions } from "@/lib/terminal/live-sessions";
 import { t } from "@/lib/locale";
 import { stageMediaFile } from "@/lib/media/storage";
 import { ASSISTANT_TOOL_MESSAGE_PREFIX } from "@/lib/ai/ui-message";

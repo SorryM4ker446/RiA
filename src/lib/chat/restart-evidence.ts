@@ -7,7 +7,7 @@ import { readProjectFile } from "@/lib/project-files/service";
 import { estimateTextTokens } from "@/lib/models/context-budget";
 import { projectChangeItemsSchema } from "@/lib/project-files/changes";
 import { backgroundLaunchId, backgroundTerminalResultSchema } from "@/lib/terminal/background-records";
-import { terminalGrant } from "@/lib/terminal/runtime";
+import { terminalGrant } from "@/lib/terminal/grant";
 import { isTerminalOutputTool, stripLegacyTerminalFields } from "@/lib/terminal/model-output";
 import { terminalLogReferenceSchema } from "@/lib/terminal/schema";
 import { ApiError } from "@/lib/server/api-error";

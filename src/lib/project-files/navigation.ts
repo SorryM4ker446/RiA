@@ -8,20 +8,12 @@ import { LOCAL_FILE_LIMITS, LocalFileRefused } from "@/lib/local-files/limits";
 import { readScopedProjectInstructions } from "@/lib/local-files/project-instructions";
 import { isSensitiveProjectPath, resolveProjectDirectory, resolveProjectFile } from "@/lib/local-files/safe-path";
 import { ApiError, type ApiErrorCode } from "@/lib/server/api-error";
-import { terminalGrant } from "@/lib/terminal/runtime";
-import { projectGrantId, projectPath, readBoundVersion, recheckProjectGrant } from "./service";
+import { terminalGrant } from "@/lib/terminal/grant";
+import { readBoundVersion, recheckProjectGrant } from "./service";
+import { navigateProjectCodeInput, navigationPosition as position } from "./inputs/discovery";
 import { contentHash, decodeProjectText } from "./text";
 
-const position = z.number().int().positive().max(LOCAL_FILE_LIMITS.fileBytes + 1);
-export const navigateProjectCodeInput = z.strictObject({
-  grantId: projectGrantId, path: projectPath,
-  operation: z.enum(["definition", "references", "diagnostics"]),
-  line: position.optional().describe("1-based line for definition or references."),
-  column: position.optional().describe("1-based UTF-16 column on the symbol."),
-  expectedHash: z.string().regex(/^[0-9a-f]{16}$/).optional().describe("Current target hash from search or read."),
-}).refine(({ operation, line, column }) => operation === "diagnostics"
-  ? line === undefined && column === undefined : line !== undefined && column !== undefined,
-  "Supply both line and column for navigation and neither for file diagnostics.");
+export { navigateProjectCodeInput };
 
 type Input = z.infer<typeof navigateProjectCodeInput>;
 type Grant = Awaited<ReturnType<typeof terminalGrant>>;

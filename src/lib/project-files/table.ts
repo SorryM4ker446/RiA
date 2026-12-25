@@ -1,13 +1,16 @@
 import path from "node:path";
 import type { Element } from "@xmldom/xmldom";
-import JSZip from "jszip";
-import { z } from "zod";
+import type JSZip from "jszip";
+import type { z } from "zod";
 import { t } from "@/lib/locale";
-import { ApiError } from "@/lib/server/api-error";
+import { ApiError, failComponentLoad } from "@/lib/server/api-error";
 import { decodeProjectText } from "./text";
 import { parseFileXml } from "./xml";
 import { calculator } from "./xlsx-calculate";
 import { xlsxDisplay } from "./xlsx-format";
+import { tableRange } from "./inputs/file";
+
+export { tableRange };
 
 const maxInputBytes = 8 * 1024 * 1024;
 const maxPartBytes = 2 * 1024 * 1024;
@@ -20,15 +23,6 @@ const relationshipNamespaces = [
   "http://schemas.openxmlformats.org/officeDocument/2006/relationships", "http://purl.oclc.org/ooxml/officeDocument/relationships",
 ];
 
-export const tableRange = z.strictObject({
-  recalculate: z.boolean().optional().describe("XLSX only. Recompute numeric arithmetic, SUM, AVERAGE, COUNT, MIN and MAX with internal sheet references. Compare calculation with the saved cache."),
-  sheet: z.string().min(1).max(31).optional().describe("XLSX worksheet name. Omit to read the first worksheet."),
-  startRow: z.number().int().min(1).max(1_048_576).default(1),
-  startColumn: z.number().int().min(1).max(16_384).default(1),
-  rowCount: z.number().int().min(1).max(40).default(20),
-  columnCount: z.number().int().min(1).max(20).default(12),
-}).refine(range => range.startRow + range.rowCount <= 1_048_577 && range.startColumn + range.columnCount <= 16_385,
-  "The range must fit within 1,048,576 rows and 16,384 columns.");
 type TableRange = z.infer<typeof tableRange>;
 type Format = "csv" | "xlsx";
 type Cell = { address: string; type: "string" | "number" | "boolean" | "date" | "error" | "blank"; value: string | number | boolean | null;
@@ -232,6 +226,8 @@ function xlsxCell(entry: Element, name: string, strings: string[]): Cell {
 }
 
 async function xlsxSelection(bytes: Buffer, range: TableRange, signal?: AbortSignal): Promise<SheetRead> {
+  const { default: JSZip } = await import("jszip").catch(failComponentLoad);
+  signal?.throwIfAborted();
   const zip = await JSZip.loadAsync(bytes);
   if (Object.keys(zip.files).length > 1000) throw tooLarge();
   const root = await relationships(zip, "", signal);

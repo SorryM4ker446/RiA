@@ -4,15 +4,18 @@ import { constants } from "node:fs";
 import { access, lstat, realpath } from "node:fs/promises";
 import path from "node:path";
 import { promisify } from "node:util";
-import { z } from "zod";
+import type { z } from "zod";
 import { db } from "@/db";
 import { readBlob, sha256 } from "@/lib/checkpoints/store";
 import { isSameOrInside, isSensitiveProjectPath, projectRelativeName, resolveProjectFile } from "@/lib/local-files/safe-path";
 import { LocalFileRefused } from "@/lib/local-files/limits";
-import { terminalGrant } from "@/lib/terminal/runtime";
+import { terminalGrant } from "@/lib/terminal/grant";
 import { decodeProjectText } from "./text";
 import { replacementRegion, unifiedDiff } from "./edits";
-import { projectGrantId, projectPath, readBoundVersion, recheckProjectGrant } from "./service";
+import { readBoundVersion, recheckProjectGrant } from "./service";
+import { projectDiffInput } from "./inputs/discovery";
+
+export { projectDiffInput };
 
 const exec = promisify(execFile);
 const scanLimit = 400;
@@ -20,13 +23,6 @@ const blobLimit = 512 * 1024;
 const totalBytes = 16 * 1024 * 1024;
 const emptyEntry = { oid: "", mode: "" };
 
-export const projectDiffInput = z.strictObject({
-  grantId: projectGrantId,
-  scope: z.enum(["workspace", "run"]).default("workspace"),
-  path: projectPath.optional(),
-  runId: z.string().min(1).max(200).optional().describe("For run scope, an execution ID already known in this conversation. Defaults to the current run."),
-  limit: z.number().int().min(1).max(100).default(40),
-});
 type Input = z.infer<typeof projectDiffInput>;
 type Options = { chatId?: string | null; runId?: string | null; signal?: AbortSignal; verifyWorkspaceTarget?: () => Promise<void> };
 type Entry = typeof emptyEntry;

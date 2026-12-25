@@ -1,17 +1,9 @@
 import { ApiError } from "@/lib/server/api-error";
 import { formatList, tf, type Locale, type MessageKey } from "@/lib/locale";
 import { lineAt, lineStarts } from "./text";
+import { validEdit, type FileEdit } from "./inputs/file";
 
-export type FileEdit = { oldText: string; newText: string; replaceAll?: boolean; contextBefore?: string; contextAfter?: string };
-export function editSize(edit: FileEdit) {
-  return edit.oldText.length + edit.newText.length + (edit.contextBefore?.length ?? 0) + (edit.contextAfter?.length ?? 0);
-}
-
-export function validEdit(edit: FileEdit) {
-  if (!edit.contextBefore && !edit.contextAfter) return !!edit.oldText;
-  return !edit.replaceAll && !!(edit.oldText || edit.newText) &&
-    ![edit.contextBefore, edit.contextAfter, edit.oldText, edit.newText].some(value => value && /[\uD800-\uDFFF]/u.test(value));
-}
+export { editSize, validEdit, type FileEdit } from "./inputs/file";
 
 export function matchText(edit: FileEdit) {
   return (edit.contextBefore ?? "") + edit.oldText + (edit.contextAfter ?? "");

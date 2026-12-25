@@ -2,7 +2,7 @@ import { posix } from "node:path";
 import { t } from "@/lib/locale";
 import { resolveProjectDirectory, resolveProjectFile } from "@/lib/local-files/safe-path";
 import { requireConversationWorkspace } from "@/lib/local-files/workspace";
-import { terminalGrant } from "@/lib/terminal/runtime";
+import { terminalGrant } from "@/lib/terminal/grant";
 import { ApiError } from "@/lib/server/api-error";
 import { listProjectDirectory, searchProjectFiles } from "./discovery";
 import { createLocalFileImages, isLocalImage, localFileContentKind } from "./content";

@@ -1,18 +1,16 @@
 import path from "node:path";
 import { randomUUID } from "node:crypto";
-import { z } from "zod";
-import { parseDocument } from "@/lib/documents/parser";
 import { recognizePdfPage, renderPdfPageImage } from "@/lib/documents/pdf-page-image";
-import { DOCUMENT_LIMITS } from "@/lib/documents/types";
 import { t } from "@/lib/locale";
 import { MEDIA_LIMITS } from "@/lib/media/limits-constants";
 import { validateMediaBytes } from "@/lib/media/storage";
-import { ApiError } from "@/lib/server/api-error";
+import { ApiError, failComponentLoad } from "@/lib/server/api-error";
 import { renderWorkspaceSvg } from "./svg-image";
+
+export { documentReadFields, localContentFormats } from "./inputs/file";
 
 const formats = { ".png": "png", ".jpg": "jpeg", ".jpeg": "jpeg", ".webp": "webp", ".gif": "gif", ".pdf": "pdf", ".docx": "docx" } as const;
 type Format = (typeof formats)[keyof typeof formats];
-export const localContentFormats = z.enum(["png", "jpeg", "webp", "gif", "pdf", "docx"]);
 type ImageFormat = Exclude<Format, "pdf" | "docx">;
 export const localFileContentKind = (filename: string) => {
   const extension = path.extname(filename).toLowerCase();
@@ -21,10 +19,6 @@ export const localFileContentKind = (filename: string) => {
 };
 export const isLocalImage = (format: Format | null): format is ImageFormat => format !== null && format !== "pdf" && format !== "docx";
 
-export const documentReadFields = {
-  startPage: z.number().int().min(1).max(DOCUMENT_LIMITS.pages).optional().describe("First PDF page (1-based). Omit for DOCX."),
-  startOffset: z.number().int().min(0).max(DOCUMENT_LIMITS.characters).optional().describe("Character offset returned by the previous excerpt, within the selected page or the DOCX text."),
-};
 type DocumentReadInput = { startPage?: number; startOffset?: number; pdfView?: "image" | "ocr"; svgView?: "image" };
 
 export function checkDocumentRead(format: Format | "svg" | null, input: DocumentReadInput) {
@@ -62,7 +56,7 @@ export async function decodeLocalImage(format: ImageFormat, original: Buffer) {
   const tooLarge = () => new ApiError({ code: "PAYLOAD_TOO_LARGE", message: t("server.localContent.imageTooLarge") });
   try { validateMediaBytes(original, `image/${format}`, MEDIA_LIMITS.attachmentBytes); }
   catch (error) { if (error instanceof ApiError && error.code === "PAYLOAD_TOO_LARGE") throw tooLarge(); throw invalid(); }
-  const { default: sharp } = await import("sharp");
+  const { default: sharp } = await import("sharp").catch(failComponentLoad);
   const image = sharp(original, { failOn: "warning", limitInputPixels: imagePixels, pages: 1 });
   const info = await image.metadata().catch(() => { throw invalid(); });
   if (info.format !== format || !info.width || !info.height) throw invalid();
@@ -114,6 +108,8 @@ export async function readLocalFileContent(format: Format | "svg", source: { pat
       note: image.frame === "first" ? "Only the first frame of this animated image is included." : "Describe the picture only if its pixels accompany this receipt." };
   }
 
+  const { parseDocument } = await import("@/lib/documents/parser").catch(failComponentLoad);
+  signal?.throwIfAborted();
   const pages = await parseDocument(await source.read(), format, signal);
   const first = (input.startPage ?? 1) - 1;
   const startOffset = input.startOffset ?? 0;

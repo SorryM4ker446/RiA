@@ -13,7 +13,7 @@ import { LocalFileRefused } from "@/lib/local-files/limits";
 import { projectRelativeName, resolveProjectDirectory, resolveProjectFile } from "@/lib/local-files/safe-path";
 import { collectEditedFiles } from "@/lib/terminal/file-change-summary";
 import { isTerminalOutputTool } from "@/lib/terminal/model-output";
-import { terminalGrant } from "@/lib/terminal/runtime";
+import { terminalGrant } from "@/lib/terminal/grant";
 import { readRestoreIndex } from "./project-diff";
 import { planRestoreHunks, planTextRestore, type RestoreHunk } from "./restore-hunks";
 import { projectGrantId, readBoundVersion, recheckProjectGrant } from "./service";

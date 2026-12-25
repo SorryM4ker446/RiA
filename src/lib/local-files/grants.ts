@@ -3,7 +3,7 @@ import { announceSchedulerChange } from "@/lib/conversations/events";
 import { db } from "@/db";
 import { LocalFileRefused, localGrantLabelSchema } from "@/lib/local-files/limits";
 import { resolveGrant } from "@/lib/local-files/safe-path";
-import { activeTerminalSessionIds, stopTerminalCommandsForGrant } from "@/lib/terminal/runtime";
+import { activeTerminalSessionIds, stopTerminalCommandsForGrant } from "@/lib/terminal/live-sessions";
 import { removeTerminalLogsForGrant } from "@/lib/terminal/logs";
 import { forgetFileSnapshot } from "@/lib/terminal/file-changes";
 import { forgetCheckpointsForGrant } from "@/lib/checkpoints/prune";

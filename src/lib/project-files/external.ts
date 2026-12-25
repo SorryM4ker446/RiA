@@ -1,6 +1,6 @@
 import { createHash } from "node:crypto";
 import { chmod, writeFile } from "node:fs/promises";
-import { z } from "zod";
+import type { z } from "zod";
 import { db } from "@/db";
 import { commitFile } from "@/lib/checkpoints/commit";
 import { prepareEditCheckpoint } from "@/lib/checkpoints/record";
@@ -10,31 +10,15 @@ import { isSameOrInside } from "@/lib/local-files/safe-path";
 import { conversationWorkspace } from "@/lib/local-files/workspace";
 import { ApiError } from "@/lib/server/api-error";
 import { t, tf } from "@/lib/locale";
-import { terminalGrant } from "@/lib/terminal/runtime";
+import { terminalGrant } from "@/lib/terminal/grant";
 import { externalFileId, externalFileTarget, filePathKey, verifyExternalCheckpointPath } from "./external-target";
-import { editModeMessage, singleEditMode, editProjectFileFields, planProjectTextEdit, publishEditConflict, readBoundVersion, readProjectFileInputSchema, readProjectText, textColumnFields } from "./service";
+import { planProjectTextEdit, publishEditConflict, readBoundVersion, readProjectText } from "./service";
 import { changedEdit, type EditSource } from "./edits";
-import { checkDocumentRead, documentReadFields, localContentFormats, localFileContentKind, readLocalFileContent, type LocalFileImages } from "./content";
+import { checkDocumentRead, localFileContentKind, readLocalFileContent, type LocalFileImages } from "./content";
+import { editBinding, externalReadInput, externalEditInput } from "./inputs/external";
 
-const absolutePath = z.string().min(1).max(4000).describe("Absolute path of the one local text file.");
-const reason = z.string().trim().min(1).max(500).describe("Why the user's current task needs this file.");
-const targetBinding = z.strictObject({ absolutePath, identity: z.string().min(1).max(200),
-  workspaceId: z.string().nullable(), workspaceRevision: z.iso.datetime().nullable(),
-  scope: z.literal("single-file").optional(), requestHash: z.string().regex(/^[0-9a-f]{64}$/).optional() });
-const readBinding = targetBinding.extend({ contentKind: localContentFormats.optional() });
-const editBinding = targetBinding.extend({ diff: z.string(), added: z.number(), removed: z.number(), afterHash: z.string() });
-const readFields = readProjectFileInputSchema.omit({ grantId: true }).extend({
-  path: absolutePath.describe("Absolute path of one local file."), reason, ...documentReadFields, ...textColumnFields,
-});
-const editFields = editProjectFileFields.omit({ grantId: true, binding: true }).extend({
-  path: absolutePath, reason, readRunId: z.string().min(1).max(200), readCallId: z.string().min(1).max(200),
-  expectedHash: z.string().regex(/^[0-9a-f]{16}$/),
-});
-export const externalReadInput = readFields.extend({ binding: readBinding.optional() });
-export const externalEditInput = editFields.extend({ binding: editBinding.optional() })
-  .refine(singleEditMode, editModeMessage);
-export const externalReadModelInput = readFields;
-export const externalEditModelInput = editFields;
+export { externalReadInput, externalEditInput, externalReadModelInput, externalEditModelInput } from "./inputs/external";
+
 type ReadInput = z.infer<typeof externalReadInput>;
 type EditInput = z.infer<typeof externalEditInput>;
 type Target = Awaited<ReturnType<typeof externalFileTarget>>;
@@ -116,17 +100,25 @@ async function editPlan(input: EditInput, chatId: string, target: Target, signal
 }
 
 export async function prepareExternalFileApproval(id: string, raw: unknown, chatId: string) {
-  if (id === "readExternalProjectFile") {
-    const input = externalReadInput.parse(raw);
-    const format = localFileContentKind(input.path);
-    checkDocumentRead(format, input);
-    if (format && (input.notebook || input.encoding || input.startColumn !== undefined || input.expectedHash !== undefined)) {
-      throw new ApiError({ code: "VALIDATION_ERROR", message: t("server.localContent.invalidRange") });
-    }
-    const target = await targetFor(chatId, input.path, true);
-    if (input.binding) requireBinding(target, input, chatId);
-    return { ...input, binding: input.binding ?? { ...bindingFor(target, input, chatId), ...(format ? { contentKind: format } : {}) } };
+  return id === "readExternalProjectFile" ? prepareExternalRead(raw, chatId) : prepareExternalEdit(raw, chatId);
+}
+
+export async function prepareExternalRead(raw: unknown, chatId: string, beforeRead?: (path: string) => Promise<void>) {
+  const input = externalReadInput.parse(raw);
+  const format = localFileContentKind(input.path);
+  checkDocumentRead(format, input);
+  if (format && (input.notebook || input.encoding || input.startColumn !== undefined || input.expectedHash !== undefined)) {
+    throw new ApiError({ code: "VALIDATION_ERROR", message: t("server.localContent.invalidRange") });
   }
+  // A fresh read takes its version after an earlier local edit. A saved
+  // approval must still match the identity the user saw.
+  if (!input.binding && beforeRead) await beforeRead(input.path);
+  const target = await targetFor(chatId, input.path, true);
+  if (input.binding) requireBinding(target, input, chatId);
+  return { ...input, binding: input.binding ?? { ...bindingFor(target, input, chatId), ...(format ? { contentKind: format } : {}) } };
+}
+
+export async function prepareExternalEdit(raw: unknown, chatId: string) {
   const input = externalEditInput.parse(raw);
   const target = await targetFor(chatId, input.path);
   if (input.binding) requireBinding(target, input, chatId, () => externalEditChanged(target.absolute));

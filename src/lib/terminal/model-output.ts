@@ -71,3 +71,5 @@ export function terminalResultForModel(output: unknown) {
   const logId = typeof view.log?.id === "string" ? view.log.id : null;
   return { ...result, [outField]: excerpt(out, budget - errBudget, logId), [errField]: excerpt(err, errBudget, logId), modelOutputOmitted: true };
 }
+
+export const terminalModelOutput = ({ output }: { output: unknown }) => ({ type: "json" as const, value: terminalResultForModel(output) as never });

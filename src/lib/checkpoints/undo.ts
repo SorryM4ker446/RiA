@@ -9,7 +9,7 @@ import { fileVersionIdentity, isSameOrInside } from "@/lib/local-files/safe-path
 import { ApiError } from "@/lib/server/api-error";
 import { t } from "@/lib/locale";
 import { isTurnLive } from "@/lib/chat/live-turns";
-import { terminalGrant } from "@/lib/terminal/runtime";
+import { terminalGrant } from "@/lib/terminal/grant";
 import { readBoundVersion } from "@/lib/project-files/service";
 import { planEditHunks } from "@/lib/project-files/restore-hunks";
 import { LocalFileRefused } from "@/lib/local-files/limits";

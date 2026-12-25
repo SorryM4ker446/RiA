@@ -1,7 +1,7 @@
 import { z } from "zod";
 import { db } from "@/db";
 import { pruneTerminalLogs } from "@/lib/terminal/logs";
-import { activeTerminalSessionIds, stopTerminalCommandsForChat } from "@/lib/terminal/runtime";
+import { activeTerminalSessionIds, stopTerminalCommandsForChat } from "@/lib/terminal/live-sessions";
 import { ApiError } from "@/lib/server/api-error";
 import { truncateTitle } from "@/lib/ai/ui-message";
 import { awaitingApproval, chatTagSchema, conversationInclude, conversationSummary } from "@/lib/conversations/query";

@@ -1,7 +1,7 @@
 import path from "node:path";
 import { t } from "@/lib/locale";
 import { ApiError } from "@/lib/server/api-error";
-import { terminalGrant } from "@/lib/terminal/runtime";
+import { terminalGrant } from "@/lib/terminal/grant";
 import { resolveProjectDirectory } from "./safe-path";
 import type { ConversationWorkspace } from "./workspace";
 

@@ -12,21 +12,8 @@ import { terminalLogReferenceSchema, type TerminalLogReference, type TerminalOut
 import { isTerminalDiagnosticLine } from "./diagnostic-lines";
 
 import { t } from "@/lib/locale";
-/**
- * Full output of commands that exceeded the in-memory capture. Logs live beside
- * the local database, owned by the command's folder grant and run: they are
- * readable only while that folder keeps terminal access, are removed when
- * their run is deleted or they expire, and are not part of workspace backups.
- */
-export const TERMINAL_LOG_LIMITS = {
-  bytesPerCommand: 64 * 1024 * 1024,
-  totalBytes: 512 * 1024 * 1024,
-  retentionMs: 7 * 86_400_000,
-  readLines: 400,
-  readBytes: 48 * 1024,
-  lineCharacters: 2000,
-  searchMatches: 50,
-};
+import { TERMINAL_LOG_LIMITS, type ReadTerminalLogInput } from "./tool-inputs";
+export { TERMINAL_LOG_LIMITS, readTerminalLogInputSchema, type ReadTerminalLogInput } from "./tool-inputs";
 
 const metaSchema = terminalLogReferenceSchema.extend({ grantId: z.string(), runId: z.string().nullable(), cwd: z.string().optional(), createdAt: z.string(), finishedAt: z.string().nullable() });
 type Meta = z.infer<typeof metaSchema>;
@@ -220,21 +207,6 @@ export async function pruneTerminalLogs(active: string[] = []) {
     total -= log.bytes;
   }
 }
-
-export const readTerminalLogInputSchema = z.strictObject({
-  logId: z.uuid().describe("The id of a terminal log referenced by an earlier runTerminalCommand result."),
-  stream: z.enum(["stdout", "stderr"]).default("stdout"),
-  startLine: z.number().int().min(1).default(1).describe("First 1-based line to return."),
-  startColumn: z.number().int().min(1).max(TERMINAL_LOG_LIMITS.bytesPerCommand + 1).optional()
-    .describe("Optional 1-based UTF-16 column on startLine. Pass the column from checkTerminalCommand to read a match in a long line."),
-  lineCount: z.number().int().min(1).max(TERMINAL_LOG_LIMITS.readLines).default(200).describe(`Lines to return; with search, the most matching lines to return (at most ${TERMINAL_LOG_LIMITS.searchMatches}).`),
-  search: z.string().min(1).max(200).optional().describe("Case-insensitive text to find; returns matching line numbers from startLine instead of a range."),
-  diagnostics: z.literal(true).optional().describe("Locate candidate diagnostic and summary lines with their original numbers. Read nearby unfiltered lines to check what they refer to."),
-  tail: z.literal(true).optional().describe("Read the last lineCount saved lines. Omit search, diagnostics and startLine."),
-}).refine(input => [input.search, input.diagnostics, input.tail].filter(Boolean).length <= 1 && (!input.tail || input.startLine === 1),
-  "Choose at most one of search, diagnostics and tail. A tail read cannot specify a starting line.")
-  .refine(input => input.startColumn === undefined || !(input.search || input.diagnostics || input.tail), "Use startColumn with an unfiltered range.");
-export type ReadTerminalLogInput = z.infer<typeof readTerminalLogInputSchema>;
 
 /** Bounded page, search or tail. Every returned line keeps its original number. */
 export async function readTerminalLog(input: ReadTerminalLogInput, authorize: (grantId: string) => Promise<unknown>, signal?: AbortSignal) {

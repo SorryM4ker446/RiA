@@ -8,7 +8,7 @@ import { isSameOrInside, projectRelativeName } from "@/lib/local-files/safe-path
 import { ApiError, createApiErrorResponse } from "@/lib/server/api-error";
 import { protectDataOperation } from "@/lib/server/data-operations";
 import { readJsonBody } from "@/lib/server/request-body";
-import { terminalGrant } from "@/lib/terminal/runtime";
+import { terminalGrant } from "@/lib/terminal/grant";
 import { db } from "@/db";
 import { externalFileId, externalFileTarget } from "@/lib/project-files/external-target";
 
