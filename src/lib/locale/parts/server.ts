@@ -360,6 +360,7 @@ export const serverMessages = {
   "server.skills.duplicateFiles": "快照中有重复的文件。",
   "server.skills.hashMismatch": "技能快照的内容校验不一致。",
   "server.tasks.notFound": "找不到这个任务。",
+  "server.componentUnavailable": "无法加载所需的应用组件。请重启应用，若仍然失败，请检查安装。",
   "server.request.invalidBody": "请求内容无效。",
   "server.localContent.referenceUnavailable": "本地图像来源已失效。请检查原件和工作区授权，再重新选择或读取。",
   "server.projectBrowse.instructionsUnavailable": "无法完整读取这个目录的 AGENTS.md。请检查文件大小、格式和权限后再试。",

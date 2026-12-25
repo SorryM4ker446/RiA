@@ -6,7 +6,7 @@ import { db } from "@/db";
 import { currentWorkspaceId, requireLocalWorkspace } from "@/lib/local/workspace";
 import { ApiError, createApiErrorResponse, normalizeApiError } from "@/lib/server/api-error";
 import { readJsonBody } from "@/lib/server/request-body";
-import { identifierSchema } from "@/lib/server/request-schemas";
+import { identifierSchema } from "@/lib/server/identifier";
 import { decodePersistedUserMessage } from "@/lib/ai/ui-message";
 import { migrateMessageMedia, prepareMessageMedia, replaceMessageMedia } from "@/lib/media/messages";
 

@@ -1668,6 +1668,7 @@ export const enUS = {
   "server.skills.duplicateFiles": "The snapshot has duplicate files.",
   "server.skills.hashMismatch": "The skill snapshot's content hash does not match.",
   "server.tasks.notFound": "Task not found.",
+  "server.componentUnavailable": "A required app component could not load. Restart the app. If the problem persists, check your installation.",
   "server.request.invalidBody": "Invalid request body.",
   "server.localContent.referenceUnavailable": "The local image reference is unavailable. Check the original and workspace access, then select or read it again.",
   "server.projectBrowse.instructionsUnavailable": "Could not load the directory's AGENTS.md in full. Check the file size, format, and permissions.",

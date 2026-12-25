@@ -3,12 +3,28 @@ import { Worker } from "node:worker_threads";
 import { DOCUMENT_LIMITS, documentPagesSchema, type DocumentFormat, type DocumentPage } from "@/lib/documents/types";
 import { DOCUMENT_PARSER_WORKER, documentParserMessages } from "@/lib/documents/parser-worker";
 import { t } from "@/lib/locale";
-import { ApiError } from "@/lib/server/api-error";
+import { ApiError, failComponentLoad } from "@/lib/server/api-error";
 
 // Workers run outside Turbopack; resolve with native Node, not bundled module IDs.
 const runtimeRequire = process.getBuiltinModule("module").createRequire(join(/* turbopackIgnore: true */ process.cwd(), "package.json"));
 const state = globalThis as typeof globalThis & { __documentParsers?: number };
 const formats = new Set(["pdf", "docx", "md", "txt"]);
+
+function readerPaths(format: DocumentFormat) {
+  try {
+    if (format === "pdf") return {
+      pdfPath: runtimeRequire.resolve("pdfjs-dist/legacy/build/pdf.mjs"),
+      pdfWorkerPath: runtimeRequire.resolve("pdfjs-dist/legacy/build/pdf.worker.mjs"),
+    };
+    if (format === "docx") return {
+      mammothPath: runtimeRequire.resolve("mammoth"),
+      zipPath: runtimeRequire.resolve("jszip"),
+    };
+    return {};
+  } catch {
+    failComponentLoad();
+  }
+}
 
 export function validateDocumentFile(file: File): { filename: string; format: DocumentFormat } {
   const filename = file.name.normalize("NFC").trim();
@@ -50,9 +66,7 @@ export async function parseDocumentForImport(bytes: Uint8Array, format: Document
       eval: true, execArgv: [], env: { DISABLE_SYSTEM_FONTS_LOAD: "1" }, stdout: true, stderr: true,
       resourceLimits: { maxOldGenerationSizeMb: 256, maxYoungGenerationSizeMb: 32 },
       workerData: { bytes, format, escapeMarkdown: options?.escapeMarkdown ?? false, allowTextless: options?.allowTextless ?? false, limits: DOCUMENT_LIMITS, messages: documentParserMessages(),
-        pdfPath: runtimeRequire.resolve("pdfjs-dist/legacy/build/pdf.mjs"),
-        pdfWorkerPath: runtimeRequire.resolve("pdfjs-dist/legacy/build/pdf.worker.mjs"),
-        mammothPath: runtimeRequire.resolve("mammoth"), zipPath: runtimeRequire.resolve("jszip"),
+        ...readerPaths(format),
       },
     });
     worker.stdout?.resume();

@@ -4,9 +4,8 @@ import type { Message, Prisma } from "@prisma/client";
 import type { UIMessage } from "ai";
 import { db } from "@/db";
 import { decodePersistedAssistantToolMessage, decodePersistedUserMessage, encodePersistedUserMessage, USER_MESSAGE_PREFIX, type PersistedFilePart } from "@/lib/ai/ui-message";
-import { ApiError } from "@/lib/server/api-error";
+import { ApiError, failComponentLoad } from "@/lib/server/api-error";
 import { MEDIA_LIMITS, attachmentValidationError, CHAT_DOCUMENT_CHARACTERS, isDocumentAttachment } from "@/lib/media/limits";
-import { parseChatDocument } from "@/lib/media/document-attachments";
 import { ASSET_ID_PATTERN, assetIdFromUrl, decodeMediaMessage, encodeMediaMessage, IMAGE_MESSAGE_PREFIX, VIDEO_MESSAGE_PREFIX, type MediaReference } from "@/lib/media/message-codec";
 import { createMediaAsset, decodeImageDataUrl, getMediaAsset, readMediaAsset, toMediaReference } from "@/lib/media/storage";
 
@@ -174,6 +173,8 @@ export async function materializeChatAttachments(messages: UIMessage[], signal?:
       });
       if (!data) { parts.push({ type: "text", text: "[Earlier attachment unavailable]" }); continue; }
       if (isDocumentAttachment(asset.mediaType)) {
+        const { parseChatDocument } = await import("@/lib/media/document-attachments").catch(failComponentLoad);
+        signal?.throwIfAborted();
         const text = await parseChatDocument(data, asset.mediaType, signal);
         if (characters + text.length > CHAT_DOCUMENT_CHARACTERS) {
           if (message.id === latestUserId) throw new ApiError({ code: "PAYLOAD_TOO_LARGE", message: t("errors.documentTextExceeds100000CharactersInTotal") });

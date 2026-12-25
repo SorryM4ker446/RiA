@@ -2,7 +2,7 @@ import { protectDataOperation } from "@/lib/server/data-operations";
 import { NextRequest } from "next/server";
 import { requireLocalWorkspace } from "@/lib/local/workspace";
 import { revokeGrant } from "@/lib/local-files/grants";
-import { identifierSchema } from "@/lib/server/request-schemas";
+import { identifierSchema } from "@/lib/server/identifier";
 import { ApiError, createApiErrorResponse } from "@/lib/server/api-error";
 import { enforceRateLimit } from "@/lib/server/rate-limit";
 import { t } from "@/lib/locale";

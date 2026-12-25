@@ -3,7 +3,7 @@ import { NextRequest } from "next/server";
 import { db } from "@/db";
 import { requireLocalWorkspace } from "@/lib/local/workspace";
 import { scheduleFolderSync } from "@/lib/documents/folders/sync";
-import { identifierSchema } from "@/lib/server/request-schemas";
+import { identifierSchema } from "@/lib/server/identifier";
 import { ApiError, createApiErrorResponse } from "@/lib/server/api-error";
 import { enforceRateLimit } from "@/lib/server/rate-limit";
 import { readEmptyBody } from "@/lib/server/request-body";

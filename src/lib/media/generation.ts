@@ -2,7 +2,7 @@ import { generateImage, experimental_generateVideo } from "ai";
 import { db } from "@/db";
 import { t } from "@/lib/locale";
 import { getImageModel, getVideoModel } from "@/lib/ai/client";
-import { imageRequestSchema, videoRequestSchema } from "@/lib/server/request-schemas";
+import { imageRequestSchema, videoRequestSchema } from "./request-schemas";
 import { ApiError } from "@/lib/server/api-error";
 import { describeProviderFailure, providerNameOf } from "@/lib/models/provider-errors";
 import { setupServerProxy } from "@/lib/server/proxy";
