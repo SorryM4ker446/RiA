@@ -1,5 +1,12 @@
 # Database migrations
 
+`20261225090000_document_vector_batches` advances the search revision once per
+committed embedding batch or chunk replacement. A transaction inserts and removes a row in
+`document_vector_batches` around its writes. Rollback discards all three
+operations together. Individual writes from older builds still advance the
+revision. Changing a chunk's ID, document or position also invalidates the
+index. No existing vector or backup needs conversion.
+
 `20261223090000_subagent_budget_source` records whether each new sub-agent
 was launched under automatic spending limits. Existing reports have a null
 source and keep their previous task-based handling.

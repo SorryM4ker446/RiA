@@ -432,6 +432,14 @@ model KnowledgeDocument {
   @@map("knowledge_documents")
 }
 
+/// A row exists only inside the transaction publishing a vector batch.
+/// Removing it bumps the owning document's revision once for the whole batch.
+model DocumentVectorBatch {
+  documentId String @id
+
+  @@map("document_vector_batches")
+}
+
 model DocumentChunk {
   id         String @id @default(cuid())
   documentId String

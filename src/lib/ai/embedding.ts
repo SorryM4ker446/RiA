@@ -1,9 +1,9 @@
 import { embedMany } from "ai";
 import { getEmbeddingModel } from "@/lib/ai/client";
 import { setupServerProxy } from "@/lib/server/proxy";
-import { getModelPreferences, modelInLibrary } from "@/lib/models/preferences";
+import { getModelPreferences } from "@/lib/models/preferences";
 import { getModelProvider } from "@/lib/models/providers";
-import type { ModelRef } from "@/lib/models/preferences-schema";
+import { libraryModel, modelRefKey, type ModelRef } from "@/lib/models/preferences-schema";
 
 /**
  * Desktop smoke mode must never reach a paid provider.
@@ -59,7 +59,7 @@ const SMOKE_EMBEDDING_PROVIDER = "openrouter";
  * to keyword scoring. A failed call also returns its `error`, so a caller that
  * must say why (building an index) can.
  */
-export async function embedTextsWithModel(values: string[], signal?: AbortSignal): Promise<{ embeddings: Array<number[] | null>; modelRef: ModelRef | null; error?: unknown }> {
+export async function embedTextsWithModel(values: string[], signal?: AbortSignal, expected?: ModelRef): Promise<{ embeddings: Array<number[] | null>; modelRef: ModelRef | null; error?: unknown }> {
   if (values.length === 0) {
     return { embeddings: values.map(() => null), modelRef: null };
   }
@@ -79,7 +79,7 @@ export async function embedTextsWithModel(values: string[], signal?: AbortSignal
   try {
     const preferences = await getModelPreferences();
     const modelRef = preferences.embedding;
-    if (!modelRef || !await modelInLibrary("embedding", modelRef)) return { embeddings: values.map(() => null), modelRef: null };
+    if (!modelRef || (expected && modelRefKey(expected) !== modelRefKey(modelRef)) || !libraryModel(preferences, "embedding", modelRef)) return { embeddings: values.map(() => null), modelRef: null };
     if (!getModelProvider(modelRef.providerId).isConfigured()) return { embeddings: values.map(() => null), modelRef: null };
     setupServerProxy();
     const { embeddings } = await embedMany({ model: getEmbeddingModel(modelRef), values: normalized, abortSignal: signal, maxRetries: 0, maxParallelCalls: 1 });

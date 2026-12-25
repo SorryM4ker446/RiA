@@ -24,18 +24,22 @@ export const EXACT_CANDIDATES = 256;
 /** How many vectors at most a search returns, closest first. */
 export const SEMANTIC_RESULTS = 64;
 /** Vectors read per query while loading, which bounds the memory a first load needs on the way. */
+const VECTOR_PAGE_SIZE = 256;
 const LOAD_BATCH_CHUNKS = 4000;
 
-type Block = {
+type VectorDocument = {
+  id: string; vectorRevision: number; filename: string; collection: string | null;
+  _count: { chunks: number };
+};
+type Vectors = { ids: Set<string>; dimensions: number; codes: Int8Array; scales: Float32Array };
+type Block = Vectors & {
   revision: number;
-  ids: string[];
-  dimensions: number;
-  codes: Int8Array;
-  scales: Float32Array;
-  /** Vectors whose stored hash no longer matches their text; left out and built again by indexing. */
-  stale: number;
-  /** Vectors that cannot be read, or of another length than the rest of the document's. */
-  invalid: number;
+  stale: Set<string>;
+  invalid: Set<string>;
+  otherDimensions: Map<string, number>;
+  // Only a hint for the next batch of the same document version. A cold
+  // index resumes from the database by skipping the verified ids above.
+  after?: { ordinal: number; id: string; contentHash: string; indexVersion: number; total: number };
 };
 type Segment = { key: string; blocks: Map<string, Block>; syncing: Promise<Map<string, DocumentState>> | null };
 type DocumentState = { collection: string | null };
@@ -52,32 +56,102 @@ function quantize(vector: Float32Array, codes: Int8Array, offset: number): numbe
   return scale;
 }
 
-async function loadBlocks(model: ModelRef, documents: Array<{ id: string; vectorRevision: number; filename: string; collection: string | null }>) {
-  const rows = await db.documentChunk.findMany({
-    where: { documentId: { in: documents.map(document => document.id) }, vector: { not: null }, embeddingModelProvider: model.providerId, embeddingModelId: model.modelId },
-    select: { id: true, documentId: true, text: true, heading: true, vector: true, embeddingContextHash: true },
-    orderBy: { id: "asc" },
-  });
-  const byDocument = new Map<string, typeof rows>();
-  for (const row of rows) { const list = byDocument.get(row.documentId) ?? []; list.push(row); byDocument.set(row.documentId, list); }
-  const blocks = new Map<string, Block>();
-  for (const document of documents) {
-    const list = byDocument.get(document.id) ?? [];
-    const decoded: Array<{ id: string; vector: Float32Array }> = [];
-    let stale = 0, invalid = 0, dimensions = 0;
-    for (const row of list) {
-      if (row.embeddingContextHash !== hashDocumentContent(documentEmbeddingText(row, document))) { stale++; continue; }
+function emptyVectors(dimensions: number): Vectors {
+  return { ids: new Set(), dimensions, codes: new Int8Array(), scales: new Float32Array() };
+}
+
+function append(vectors: Vectors, id: string, vector: Float32Array, total: number) {
+  const size = vectors.ids.size;
+  if (size === vectors.scales.length) {
+    const capacity = Math.max(size + 1, Math.min(total, size * 2));
+    const codes = new Int8Array(capacity * vector.length);
+    const scales = new Float32Array(capacity);
+    codes.set(vectors.codes);
+    scales.set(vectors.scales);
+    vectors.codes = codes;
+    vectors.scales = scales;
+  }
+  vectors.dimensions = vector.length;
+  vectors.scales[size] = quantize(vector, vectors.codes, size * vector.length);
+  vectors.ids.add(id);
+}
+
+async function loadBlocks(model: ModelRef, documents: VectorDocument[], signal?: AbortSignal) {
+  const inputs = new Map(documents.map(document => [document.id, {
+    document, groups: new Map<number, Vectors>(), stale: new Set<string>(), invalid: new Set<string>(),
+  }]));
+  // A single document can exceed the page size. Never materialize all its
+  // text and Float32 blobs together, even on the first search after restart.
+  let after: string | undefined;
+  for (;;) {
+    signal?.throwIfAborted();
+    const rows = await db.documentChunk.findMany({
+      where: { documentId: { in: [...inputs.keys()] }, vector: { not: null }, embeddingModelProvider: model.providerId,
+        embeddingModelId: model.modelId, ...(after ? { id: { gt: after } } : {}) },
+      select: { id: true, documentId: true, text: true, heading: true, vector: true, embeddingContextHash: true },
+      orderBy: { id: "asc" }, take: VECTOR_PAGE_SIZE,
+    });
+    for (const row of rows) {
+      const { document, groups, stale, invalid } = inputs.get(row.documentId)!;
+      if (row.embeddingContextHash !== hashDocumentContent(documentEmbeddingText(row, document))) { stale.add(row.id); continue; }
       const vector = decodeDocumentVector(row.vector);
-      if (!vector || (dimensions && vector.length !== dimensions)) { invalid++; continue; }
-      dimensions = vector.length;
-      decoded.push({ id: row.id, vector });
+      if (!vector) { invalid.add(row.id); continue; }
+      const group = groups.get(vector.length) ?? emptyVectors(vector.length);
+      groups.set(vector.length, group);
+      append(group, row.id, vector, document._count.chunks);
     }
-    const codes = new Int8Array(decoded.length * dimensions);
-    const scales = new Float32Array(decoded.length);
-    decoded.forEach((entry, index) => { scales[index] = quantize(entry.vector, codes, index * dimensions); });
-    blocks.set(document.id, { revision: document.vectorRevision, ids: decoded.map(entry => entry.id), dimensions, codes, scales, stale, invalid });
+    if (rows.length < VECTOR_PAGE_SIZE) break;
+    after = rows[rows.length - 1].id;
+  }
+  const blocks = new Map<string, Block>();
+  for (const [id, { document, groups, stale, invalid }] of inputs) {
+    // A single damaged vector must not disqualify the rest just because its
+    // id sorts first. Ties keep the original first-in-id-order choice.
+    const [vectors = emptyVectors(0), ...others] = [...groups.values()].sort((a, b) => b.ids.size - a.ids.size);
+    const otherDimensions = new Map<string, number>();
+    for (const group of others) for (const chunkId of group.ids) {
+      invalid.add(chunkId);
+      otherDimensions.set(chunkId, group.dimensions);
+    }
+    blocks.set(id, { ...vectors, revision: document.vectorRevision, stale, invalid, otherDimensions });
   }
   return blocks;
+}
+
+function segmentFor(model: ModelRef) {
+  const key = keyOf(model);
+  if (state.segment?.key !== key) state.segment = { key, blocks: new Map(), syncing: null };
+  return state.segment;
+}
+
+/** Reuse exactly the vectors that search accepts. Publish only after the
+ * transaction commits, and never advance a replacement index or revision. */
+export async function documentBatchIndex(model: ModelRef, document: VectorDocument & { contentHash: string; indexVersion: number }, signal?: AbortSignal) {
+  const segment = segmentFor(model);
+  const cached = segment.blocks.get(document.id);
+  const block = cached?.revision === document.vectorRevision ? cached : (await loadBlocks(model, [document], signal)).get(document.id)!;
+  const { after } = block;
+  const total = document._count.chunks;
+  return {
+    ready: block.ids as ReadonlySet<string>,
+    needsRepair: block.invalid.size > 0 || block.stale.size > 0,
+    dimensions: block.dimensions,
+    otherDimensions: block.otherDimensions as ReadonlyMap<string, number>,
+    after: after && after.total === total && after.contentHash === document.contentHash && after.indexVersion === document.indexVersion ? after : undefined,
+    committed(batch: { id: string; ordinal: number }[], vectors: Uint8Array[], revision: number) {
+      if (segment !== state.segment || segment.blocks.get(document.id) !== cached || block.revision !== document.vectorRevision) return;
+      for (const [index, { id }] of batch.entries()) {
+        append(block, id, decodeDocumentVector(vectors[index])!, total);
+        block.stale.delete(id);
+        block.invalid.delete(id);
+        block.otherDimensions.delete(id);
+      }
+      block.revision = revision;
+      const { ordinal, id } = batch[batch.length - 1];
+      block.after = { ordinal, id, total, contentHash: document.contentHash, indexVersion: document.indexVersion };
+      segment.blocks.set(document.id, block);
+    },
+  };
 }
 
 /**
@@ -86,11 +160,10 @@ async function loadBlocks(model: ModelRef, documents: Array<{ id: string; vector
  * search reload that document again rather than keep an old copy.
  */
 async function sync(model: ModelRef): Promise<{ segment: Segment; documents: Map<string, DocumentState> }> {
-  const key = keyOf(model);
-  if (state.segment?.key !== key) state.segment = { key, blocks: new Map(), syncing: null };
-  const segment = state.segment;
+  const segment = segmentFor(model);
   segment.syncing ??= (async () => {
     try {
+      const startingRevisions = new Map([...segment.blocks].map(([id, block]) => [id, block.revision]));
       const documents = await db.knowledgeDocument.findMany({ select: { id: true, vectorRevision: true, filename: true, collection: true, _count: { select: { chunks: true } } } });
       const present = new Set(documents.map(document => document.id));
       for (const id of segment.blocks.keys()) if (!present.has(id)) segment.blocks.delete(id);
@@ -98,7 +171,12 @@ async function sync(model: ModelRef): Promise<{ segment: Segment; documents: Map
       let batch: typeof changed = [], size = 0;
       const flush = async () => {
         if (!batch.length) return;
-        for (const [id, block] of await loadBlocks(model, batch)) segment.blocks.set(id, block);
+        for (const [id, block] of await loadBlocks(model, batch)) {
+          // Indexing can publish while a cold search is still paging. Keep
+          // its committed version and cursor if it caught up or moved ahead.
+          const current = segment.blocks.get(id);
+          if (current?.revision === startingRevisions.get(id)) segment.blocks.set(id, block);
+        }
         batch = []; size = 0;
       };
       for (const document of changed) {
@@ -123,7 +201,7 @@ export type DocumentVectorCoverage = { ready: number; stale: number; invalid: nu
 /** What the index holds per document for this model: usable vectors, and those left out and why. */
 export async function documentVectorCoverage(model: ModelRef): Promise<Map<string, DocumentVectorCoverage>> {
   const { segment } = await sync(model);
-  return new Map([...segment.blocks].map(([id, block]) => [id, { ready: block.ids.length, stale: block.stale, invalid: block.invalid }]));
+  return new Map([...segment.blocks].map(([id, block]) => [id, { ready: block.ids.size, stale: block.stale.size, invalid: block.invalid.size }]));
 }
 
 export type VectorSearch = {
@@ -149,31 +227,34 @@ export async function searchDocumentVectors(input: { model: ModelRef; query: Flo
   const outcome: VectorSearch = { results: [], compatible: 0, scanned: 0, stale: 0, invalid: 0 };
   // Candidates are gathered past the limit and trimmed in batches, which beats keeping a heap in JavaScript.
   let candidates: Array<{ id: string; score: number }> = [];
+  const ranked = (a: { id: string; score: number }, b: { id: string; score: number }) => b.score - a.score || a.id.localeCompare(b.id);
   let floor = 0;
   for (const [id, block] of segment.blocks) {
     const document = documents.get(id);
     if (!document || (scope && !scope.has(document.collection ?? ""))) continue;
-    outcome.stale += block.stale;
-    outcome.invalid += block.invalid;
-    if (!block.ids.length) continue;
+    outcome.stale += block.stale.size;
+    outcome.invalid += block.invalid.size;
+    if (!block.ids.size) continue;
     // Another length than the query's: looked at and refused, so diagnostics say so instead of counting it usable.
-    if (block.dimensions !== dimensions) { outcome.invalid += block.ids.length; outcome.scanned += block.ids.length; continue; }
-    outcome.compatible += block.ids.length;
+    if (block.dimensions !== dimensions) { outcome.invalid += block.ids.size; outcome.scanned += block.ids.size; continue; }
+    outcome.compatible += block.ids.size;
     const { codes, scales, ids } = block;
-    for (let row = 0, offset = 0; row < ids.length; row++, offset += dimensions) {
+    let row = 0;
+    for (const chunkId of ids) {
+      const offset = row * dimensions;
       let sum = 0;
       for (let index = 0; index < dimensions; index++) sum += codes[offset + index] * query[index];
-      const score = sum * scales[row];
+      const score = sum * scales[row++];
       outcome.scanned++;
-      if (score > floor) candidates.push({ id: ids[row], score });
+      if (score > 0 && score >= floor) candidates.push({ id: chunkId, score });
     }
     if (candidates.length > EXACT_CANDIDATES * 8) {
-      candidates.sort((a, b) => b.score - a.score);
+      candidates.sort(ranked);
       candidates = candidates.slice(0, EXACT_CANDIDATES);
       floor = Math.max(0, candidates.at(-1)!.score);
     }
   }
-  candidates.sort((a, b) => b.score - a.score);
+  candidates.sort(ranked);
   candidates = candidates.slice(0, EXACT_CANDIDATES);
   if (!candidates.length) return outcome;
   input.signal?.throwIfAborted();
@@ -186,7 +267,7 @@ export async function searchDocumentVectors(input: { model: ModelRef; query: Flo
     if (!vector || vector.length !== dimensions) return [];
     const score = dot(query, vector);
     return Number.isFinite(score) && score > 0 ? [{ id: row.id, score }] : [];
-  }).sort((a, b) => b.score - a.score || a.id.localeCompare(b.id)).slice(0, SEMANTIC_RESULTS);
+  }).sort(ranked).slice(0, SEMANTIC_RESULTS);
   return outcome;
 }
 

@@ -4,6 +4,7 @@ import { startDesktopWindow } from "../helpers/desktop-window";
 import { chooseMenuAction } from "../helpers/row-menu";
 import { chooseOption } from "../helpers/select";
 import { openDocumentImport } from "../helpers/knowledge";
+import { configureOfflineModels } from "../helpers/model-fixture";
 
 // Let a response already on its way reach the renderer even after cancellation.
 // This tests ownership of the result, independent of transport cancellation.
@@ -63,6 +64,42 @@ const asset = (id: string, image = false) => ({
   id, url: image ? "data:image/gif;base64,R0lGODlhAQABAIAAAAAAAP///ywAAAAAAQABAAACAUwAOw==" : "/clip.mp4",
   mediaType: image ? "image/gif" : "video/mp4", kind: "attachment", byteSize: 100,
   createdAt: new Date().toISOString(), referenceCount: 1, modelId: null, description: id,
+});
+
+test("desktop resumes an interrupted document index after restart and searches the completed version @desktop", async () => {
+  const session = await startDesktopWindow();
+  try {
+    const { server } = session;
+    await configureOfflineModels(session.page, { embedding: "openai/text-embedding-3-small" }, ["embedding"]);
+    const name = "出行制度.md";
+    const status = await session.page.evaluate(async filename => {
+      const body = new FormData();
+      const text = Array.from({ length: 40 }, (_, i) =>
+        `第${i}条 ${i === 39 ? "费用核销" : "会议流程"} OFFLINE_EMBED_FAIL_AT=2 ${"说明".repeat(400)}`).join("\n\n");
+      body.set("file", new File([text], filename));
+      return (await fetch("/api/documents", { method: "POST", body })).status;
+    }, name);
+    expect(status).toBe(201);
+    const stored = () => server.readRows("SELECT id FROM document_chunks WHERE vector IS NOT NULL");
+    const requests = () => server.readRows("SELECT id FROM model_requests WHERE mode='embedding'").length;
+    await session.page.goto(server.origin + "/knowledge?view=documents");
+    const maintenance = session.page.getByTestId("index-maintenance");
+    await maintenance.locator(":scope > summary").click();
+    await expect(maintenance).toContainText("自动建立索引已停止");
+    await expect(session.page.getByText("待处理 32/40", { exact: true })).toBeVisible();
+    expect(stored()).toHaveLength(32);
+    const charged = requests();
+    await session.restart();
+    await session.page.goto(server.origin + "/knowledge?view=documents");
+    await expect.poll(() => stored().length).toBe(40);
+    expect(requests()).toBe(charged + 1);
+    const hits = await session.page.evaluate(async () => {
+      const response = await fetch("/api/documents/search", { method: "POST", headers: { "content-type": "application/json" },
+        body: JSON.stringify({ query: "出门办事的钱怎样领回来" }) });
+      return (await response.json()).data;
+    });
+    expect(hits[0].snippet).toContain("第39条");
+  } finally { await session.close(); }
 });
 
 test("stopping a desktop document batch shows the files that have already committed @desktop", async () => {
