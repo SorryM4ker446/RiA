@@ -125,14 +125,19 @@ for (const interrupted of [false, true]) test(`desktop holds the reading positio
     if (interrupted) await expect(prompt).not.toBeInViewport();
     else await expect(prompt).toBeInViewport();
     const anchor = await readAt(page);
-    if (!interrupted) expect(anchor.id).toBe(await prompt.getAttribute("data-message-id"));
+    const promptId = await prompt.getAttribute("data-message-id");
+    if (!interrupted) expect(anchor.id).toBe(promptId);
     compacted = true;
+    // This answer completed normally. An absent reason makes the client
+    // recover from the saved history, which this fixture seeds only once.
     await page.evaluate(() => (window as unknown as StreamWindow).approvalStream.emit(0, [
       { type: "start", messageId: "after-send" }, { type: "text-start", id: "text" },
       { type: "text-delta", id: "text", delta: "A late answer." },
-      { type: "text-end", id: "text" }, { type: "finish" },
+      { type: "text-end", id: "text" }, { type: "finish", finishReason: "stop" },
     ], true));
     await expect(panel.locator("[data-compaction-marker]")).toHaveCount(1);
+    await expect(panel.locator('[data-message-id="after-send"]')).toContainText("A late answer.");
+    expect(await prompt.getAttribute("data-message-id")).toBe(promptId);
     await assertReading(page, anchor);
   } finally { await session.close(); }
 });
