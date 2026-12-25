@@ -13,7 +13,7 @@ import {
   getTextFromUIMessage,
   type PersistedAssistantToolItem
 } from "@/lib/ai/ui-message";
-import { approvalIsScheduled, claimToolApproval, createChat, getChat, getRegenerationSnapshot, isMatchingSavedSubmission, releaseUnclaimedToolApproval, saveChatMessage, saveRegeneratedResponse } from "@/lib/chat/store";
+import { approvalIsScheduled, claimToolApproval, createChat, getChat, getRegenerationSnapshot, isMatchingSavedSubmission, saveChatMessage, saveRegeneratedResponse } from "@/lib/chat/store";
 import { ApiError, normalizeApiError } from "@/lib/server/api-error";
 import { type UIMessage } from "ai";
 import type { ChatRequest, ChatSubmission } from "@/lib/chat/request";
@@ -131,25 +131,19 @@ export type ChatPersistence = Omit<Awaited<ReturnType<typeof prepareChatPersiste
 };
 export async function claimChatApproval(chatId: string, input: ChatRequest) {
   const message = input.messages.at(-1)!;
-  try {
-    const revision = input.body.storedHistory ? input.conversationPolicy?.historyRevision : undefined;
-    if (input.body.storedHistory && revision === undefined) {
-      throw new ApiError({ code: "CONFLICT", message: t("server.approval.noLongerPending") });
-    }
-    const runIds = await claimToolApproval(chatId, message, revision);
-    // A task waiting on this approval is no longer waiting. Loaded here because
-    // the task runner reaches back into the chat modules.
-    // Bookkeeping: failing it must not refuse the approval the user just gave.
-    await import("@/lib/scheduler/runner").then(runner => runner.settleAnsweredApprovals(chatId)).catch(() => console.error("task.approval.settle_failed"));
-    return runIds;
+  // The server's revision and tail must still match what it prepared.
+  const revision = input.conversationPolicy?.historyRevision;
+  if (revision === undefined) {
+    throw new ApiError({ code: "CONFLICT", message: t("server.approval.noLongerPending") });
   }
-  catch (error) {
-    // Only a validation refusal before claiming may release a pending decision.
-    // A concurrent winner's claim must never be handed back for replay.
-    if (error instanceof ApiError && error.code === "VALIDATION_ERROR") await releaseUnclaimedToolApproval(chatId, message).catch(() => {});
-    throw error;
-  }
+  // Validation never writes. A failed claimant cannot know whether another
+  // request owns a decision, so it must never put a claimed call back.
+  const runIds = await claimToolApproval(chatId, message, revision, input.approvalTail);
+  // Bookkeeping must not refuse an approval that has already been claimed.
+  await import("@/lib/scheduler/runner").then(runner => runner.settleAnsweredApprovals(chatId)).catch(() => console.error("task.approval.settle_failed"));
+  return runIds;
 }
+
 export async function persistChatResponse(params: { steering?: SteeringRecord[]; completion?: import("./finish-reason").Completion; usageId?: string; skippedTool?: string; thinking?: Pick<ThinkingRecord, "kind" | "durationMs" | "tailKind"> | null; input: ChatRequest; conversation: ChatPersistence; responseMessage: UIMessage; isAborted: boolean; generationFailed: boolean; unavailableTools?: string[]; runId?: string | null; contextReport?: unknown; scheduled?: boolean; heldReports?: string[]; answeredBy?: ChatRequest["modelRef"] }) {
   const { input, conversation, responseMessage, isAborted, generationFailed } = params;
   const { latestUserMessage, modelRef } = input;
@@ -209,10 +203,11 @@ export async function persistChatResponse(params: { steering?: SteeringRecord[];
     const completedRun = params.runId && params.completion && !isAborted && !generationFailed
       ? { id: params.runId, reason: params.completion.reason } : undefined;
     const reports = params.heldReports ?? [];
-    const alongside = reports.length || conversation.regenerationRequestContext ? async (client: Prisma.TransactionClient) => {
-      if (reports.length) await settleHeldSubagentReports(reports, client);
-      if (conversation.regenerationRequestContext) await keepRequestContext(chat.id, latestUserMessage?.id, conversation.regenerationRequestContext, client);
-    } : undefined;
+    const reportReceipt = reports.length
+      ? (client: Prisma.TransactionClient) => settleHeldSubagentReports(reports, client, chat.id)
+      : undefined;
+    const context = conversation.regenerationRequestContext;
+    const saveContext = context ? (client: Prisma.TransactionClient) => keepRequestContext(chat.id, latestUserMessage?.id, context, client) : undefined;
     if (regenerationSnapshot && latestUserMessage?.id) {
       if (isAborted || generationFailed) return;
       await saveRegeneratedResponse({
@@ -221,7 +216,10 @@ export async function persistChatResponse(params: { steering?: SteeringRecord[];
         userMessageId: latestUserMessage.id,
         content,
         clientMessageId: responseMessage.id,
-        alongside,
+        alongside: async client => {
+          await reportReceipt?.(client);
+          await saveContext?.(client);
+        },
       });
     } else {
       await saveChatMessage({
@@ -232,7 +230,8 @@ export async function persistChatResponse(params: { steering?: SteeringRecord[];
         status: isAborted || generationFailed ? "error" : "success",
         clientMessageId: responseMessage.id,
         updateExisting: true,
-        alongside,
+        reportReceipt,
+        alongside: saveContext,
       });
     }
   } catch (persistError) {

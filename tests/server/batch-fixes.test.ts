@@ -16,8 +16,8 @@ const { db } = await import("@/db");
 const chatRoute = await import("@/app/api/chat/route");
 const { readChatRequest } = await import("@/lib/chat/request");
 const { decodePersistedAssistantToolMessage, encodePersistedAssistantToolMessage } = await import("@/lib/ai/ui-message");
-const { saveChatMessage, releaseUnclaimedToolApproval } = await import("@/lib/chat/store");
-const { persistChatResponse, prepareChatPersistence } = await import("@/lib/chat/persistence");
+const { saveChatMessage } = await import("@/lib/chat/store");
+const { persistChatResponse, prepareChatPersistence, claimChatApproval } = await import("@/lib/chat/persistence");
 const { runWebSearch } = await import("@/tools/definitions/web-search");
 const { createChatToolSet } = await import("@/tools/catalog");
 const { GET } = await import("@/app/api/local-access/route");
@@ -53,26 +53,47 @@ function chatRequest(body, headers = {}) {
   });
 }
 
-test("approval claimed but lost before tool execution is released for retry", async () => {
-  const owned = await db.chat.create({ data: { title: "Approval retry" } });
-  const approval = { id: "approval-1", approved: true };
+test("a refused approval stays pending and only the winning decision can consume it", async () => {
+  const chat = await db.chat.create({ data: { title: "Approval retry" } });
+  const input = { title: "Buy milk", prompt: "Do it.", cron: "0 9 * * *", timeZone: "UTC" };
+  const tool = { toolName: "createTask", toolCallId: "call-1", state: "approval-requested" as const, input, approval: { id: "approval-1" } };
   await saveChatMessage({
-    chatId: owned.id, role: "assistant",
-    content: encodePersistedAssistantToolMessage({
-      type: "assistant-tool-message", text: "waiting",
-      tools: [{ toolName: "createTask", toolCallId: "call-1", state: "approval-requested", input: { title: "Buy milk", prompt: "Do it.", cron: "0 9 * * *", timeZone: "UTC" }, approval }],
-    }),
-    status: "success",
-    clientMessageId: "assistant-1",
+    chatId: chat.id, role: "assistant", status: "success", clientMessageId: "assistant-1",
+    content: encodePersistedAssistantToolMessage({ type: "assistant-tool-message", text: "waiting", tools: [tool] }),
   });
-  const decision: UIMessage = {
-    id: "assistant-1", role: "assistant",
-    parts: [{ type: "tool-createTask", toolCallId: "call-1", state: "approval-responded", input: { title: "Buy milk" }, approval }],
-  };
-  await releaseUnclaimedToolApproval(owned.id, decision);
-  const rows = await db.message.findMany({ where: { chatId: owned.id } });
-  const restored = decodePersistedAssistantToolMessage(rows[0].content);
-  assert.equal(restored.tools[0].state, "approval-requested", "a claimed-but-unexecuted approval returns to pending");
+  const state = async () => decodePersistedAssistantToolMessage((await db.message.findFirstOrThrow({ where: { chatId: chat.id } })).content)!.tools[0].state;
+  const part = { type: "tool-createTask", toolCallId: tool.toolCallId, state: "approval-responded", input, approval: { id: tool.approval.id, approved: true } };
+  const submit = (decision: typeof part & { providerExecuted?: boolean } = part, storedHistory?: boolean) =>
+    readChatRequest(chatRequest({ chatId: chat.id, storedHistory, messages: [
+      ui("question", "user", "Add my reminder"), { role: "assistant", id: "assistant-1", parts: [decision] },
+    ] }));
+  const forged = await submit({ ...part, providerExecuted: true }, true);
+  await assert.rejects(claimChatApproval(chat.id, forged), { code: "VALIDATION_ERROR" });
+  assert.equal(await state(), "approval-requested");
+  const decision = await submit(part, true);
+  const legacy = await submit();
+  const results = await Promise.allSettled([claimChatApproval(chat.id, decision), claimChatApproval(chat.id, legacy)]);
+  assert.equal(results.filter(result => result.status === "fulfilled").length, 1);
+  assert.equal(await state(), "approval-responded");
+  await assert.rejects(claimChatApproval(chat.id, decision), { code: "CONFLICT" });
+  assert.equal(await state(), "approval-responded");
+});
+
+test("an approval sent with full history cannot pass a newer user message during preflight", async () => {
+  const chat = await db.chat.create({ data: { title: "Full history" } });
+  const input = { title: "Reminder", prompt: "Remind me", cron: "0 9 * * *", timeZone: "UTC" };
+  const tool = { toolName: "createTask", toolCallId: "call", state: "approval-requested" as const, input, approval: { id: "decision" } };
+  const reply = await db.message.create({ data: {
+    chatId: chat.id, role: "assistant", content: encodePersistedAssistantToolMessage({ type: "assistant-tool-message", text: "", tools: [tool] }),
+  } });
+  const request = await readChatRequest(chatRequest({ chatId: chat.id, messages: [
+    ui("question", "user", "Add my reminder"), { role: "assistant", id: reply.id, parts: [
+      { type: "tool-createTask", toolCallId: tool.toolCallId, state: "approval-responded", input, approval: { id: tool.approval.id, approved: true } },
+    ] },
+  ] }));
+  await db.message.create({ data: { chatId: chat.id, role: "user", content: "Stop", createdAt: new Date(reply.createdAt.getTime() + 1) } });
+  await assert.rejects(claimChatApproval(chat.id, request), { code: "CONFLICT" });
+  assert.equal((await db.message.findUniqueOrThrow({ where: { id: reply.id } })).content, reply.content);
 });
 
 test("persistChatResponse never overwrites a title renamed during generation", async () => {

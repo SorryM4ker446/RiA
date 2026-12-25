@@ -12,9 +12,9 @@ import { echoSchema, startExtensionService } from "../helpers/extension-service"
 
 const cleanup = createTestDatabase();
 const { db } = await import("@/db");
-const { saveExtension, testExtension, activateExtension, deleteExtension, listExtensions } = await import("@/lib/extensions/store");
+const { saveExtension, testExtension, activateExtension, deleteExtension, listExtensions, setExtensionToolLoading } = await import("@/lib/extensions/store");
 const { resolveToolDescriptor, listPublicToolCatalog, toolAvailability } = await import("@/tools/registry");
-const { createChatToolSet } = await import("@/tools/execution");
+const { createChatToolSet, createModelTools } = await import("@/tools/execution");
 const { chatRequestSchema } = await import("@/lib/server/request-schemas");
 const routes = await import("@/app/api/extensions/route");
 const itemRoute = await import("@/app/api/extensions/[id]/route");
@@ -104,6 +104,37 @@ test("HTTP and MCP tools require bound approval and reject malformed parameters 
     await tool.execute!(input, toolOptions);
     assert.equal(service.state.calls.length, 1);
   }
+});
+
+test("approval preflight preserves the saved connection revision across discovery and selection changes", async t => {
+  const { isCurrentExtensionCall } = await import("@/tools/directory");
+  const { row, service } = await fixture(t, "http");
+  const enabled = await enable(row);
+  const { id, name } = enabled.tools[0];
+  const { id: chatId } = await db.chat.create({ data: { title: "Resume extension" } });
+  const tools = await createModelTools({ chatId, toolIds: [id] });
+  const input = { arguments: { text: "approved" } };
+  assert.equal(await isCurrentExtensionCall(id, input), false);
+  await assert.rejects(tools.verifyApproval(id, input), { code: "CONFLICT" });
+  assert.equal(await approve(tools.sdk.tools[id], input), true);
+  const saved = structuredClone(input);
+  await setExtensionToolLoading(row.id, { revision: enabled.revision, alwaysLoad: [name] });
+  assert.equal(await isCurrentExtensionCall(id, input), true);
+  assert.equal(await isCurrentExtensionCall(id, { ...input, arguments: { wrong: true } }), false);
+  await tools.verifyApproval(id, input);
+  const restricted = await createModelTools({ chatId, toolIds: [] });
+  await assert.rejects(restricted.verifyApproval(id, input), { code: "FORBIDDEN" });
+
+  // The id survives reactivation. Neither a stale descriptor nor a freshly
+  // enumerated one can convert the old decision to a new authorization.
+  const updated = await activateExtension(row.id, { revision: enabled.revision, enabled: true, tools: [name] });
+  assert.ok(updated.revision > enabled.revision);
+  assert.equal(await isCurrentExtensionCall(id, input), false);
+  await assert.rejects(tools.verifyApproval(id, input), { code: "CONFLICT" });
+  const current = await createModelTools({ chatId, toolIds: [id] });
+  await assert.rejects(current.verifyApproval(id, input), { code: "CONFLICT" });
+  assert.deepEqual(input, saved);
+  assert.equal(service.state.calls.length, 0);
 });
 
 test("HTTP methods preserve their argument encoding and never follow a service redirect", async t => {

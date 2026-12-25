@@ -83,6 +83,7 @@ test("a claim that lost the race leaves the winner's approval claimed", async ()
     messages: [decision],
     latestUserMessage: undefined,
     isApprovalResume: true,
+    conversationPolicy: { historyRevision: chat.historyRevision },
     requestedChatId: chat.id,
     modelRef: CHAT_MODEL_REF,
   } as unknown as ChatRequest;
@@ -124,6 +125,7 @@ test("a refusal before the claim reaches its write still leaves the approval pen
     messages: [decision],
     latestUserMessage: undefined,
     isApprovalResume: true,
+    conversationPolicy: { historyRevision: chat.historyRevision },
     requestedChatId: chat.id,
     modelRef: CHAT_MODEL_REF,
   } as unknown as ChatRequest;

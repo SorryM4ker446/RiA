@@ -27,16 +27,8 @@ import { contextBudget, estimateTextTokens } from "@/lib/models/context-budget";
 import { modelRefKey } from "@/lib/models/preferences-schema";
 import { createStepContext, withoutToolRecords, type PartialHistory } from "./step-context";
 import { restartEvidenceWorkspace, type RestartEvidence } from "./restart-evidence";
-import { prepareExternalOrganizeApproval } from "@/lib/project-files/external-organize";
-import { verifyExternalFileApproval } from "@/lib/project-files/external";
-import { verifyProjectEditApproval } from "@/lib/project-files/service";
-import { verifyTerminalApproval } from "@/lib/terminal/runtime";
-import { terminalInputSchema } from "@/lib/terminal/schema";
-import { batchEditInput, verifyBatchEdit } from "@/lib/project-files/batch-edit";
-import { organizeInput, verifyOrganize } from "@/lib/project-files/organize";
 import { createLocalFileImages } from "@/lib/project-files/content";
 import { latestRecordedImages, selectPriorLocalImages } from "@/lib/project-files/image-reference";
-import { EXTERNAL_FILE_TOOLS } from "@/tools/terminal-companions";
 import { createThinkingClock, thinkingRecordSchema } from "./thinking";
 import { completedToolName } from "./tool-outcome";
 import { summarizeWithInternalAgent, type CompactionAllowance } from "./task-summary";
@@ -297,7 +289,6 @@ async function openChatAnswer(params: ChatAnswer & { onSettled: (result: TurnRes
     message.role === "user" && !readMessageNotice(message.metadata) ? [getTextFromUIMessage(message)] : []);
   const imageScope: ConversationImageScope | undefined = conversation.regenerationSnapshot
     ? { through: conversation.regenerationSnapshot.from, generated: new Set(), ...(runId ? { localRunId: runId } : {}) } : undefined;
-  const approvedExternalFileCalls = new Set<string>();
   const claimedCalls = new Map<string, string>();
   const resumedRecords = params.resumedRecords ?? [];
   // A prior section may have used tools without producing any reasoning
@@ -323,7 +314,7 @@ async function openChatAnswer(params: ChatAnswer & { onSettled: (result: TurnRes
     signal, steering, claimedCalls, parentGrantId: params.projectGrantId ?? null, restartHistory: params.restartEvidence?.history,
     budget, modelRef, chatId: chat.id, runId, toolIds: input.assistant?.tools, usesMemory: params.usesMemory !== false, documentCollections: conversationCollections(input.conversationPolicy ?? chat), unattended, scheduled, compactionAllowance: params.compactionAllowance,
     reviewHistory,
-    activeModel: () => activeRef, reviewMessages: () => reviewMessages, reviewUserText, deferImageOutput: true, imageScope, approvedExternalFileCalls, localFileImages }) : undefined;
+    activeModel: () => activeRef, reviewMessages: () => reviewMessages, reviewUserText, deferImageOutput: true, imageScope, localFileImages }) : undefined;
   const tools = modelTools?.sdk.tools;
   // An assistant's tools can all be unavailable this turn, leaving none to send.
   const modelMessages = tools && !Object.keys(tools).length && !input.isApprovalResume ? withoutToolRecords(params.modelMessages) : params.modelMessages;
@@ -512,44 +503,24 @@ async function openChatAnswer(params: ChatAnswer & { onSettled: (result: TurnRes
       delete conversation.commitSubmission;
     }
     if (input.isApprovalResume && conversation.approvalDeferred) {
-      const approvedFiles: string[] = [];
-      for (const part of messages.at(-1)!.parts) {
-        const id = part.type.slice(5);
-        const external = EXTERNAL_FILE_TOOLS.has(id);
-        if ((!external && !["editProjectFile", "editProjectFiles", "organizeProjectFile", "runTerminalCommand"].includes(id)) || !("state" in part) || part.state !== "approval-responded" || !part.approval?.approved) continue;
-        try {
-          if (external) {
-            if (scheduled || !tools?.[id]) throw new ApiError({ code: "FORBIDDEN", message: t("server.externalFile.unavailable") });
-            if (id === "organizeExternalProjectFile") {
-              if (!(part.input as { binding?: unknown } | null)?.binding) throw new ApiError({ code: "FORBIDDEN", message: t("server.approval.decisionRequired") });
-              await prepareExternalOrganizeApproval(part.input, chat.id);
-            } else await verifyExternalFileApproval(id, part.input, chat.id);
-            approvedFiles.push(part.toolCallId);
-          } else if (id === "runTerminalCommand") {
-            const command = terminalInputSchema.parse(part.input);
-            await requireConversationWorkspace(chat.id, command.grantId);
-            await verifyTerminalApproval(command, signal);
-          } else if (id === "editProjectFiles") {
-            await verifyBatchEdit(batchEditInput.parse(part.input), grantId => requireConversationWorkspace(chat.id, grantId), signal);
-          } else if (id === "organizeProjectFile") {
-            await verifyOrganize(organizeInput.parse(part.input), grantId => requireConversationWorkspace(chat.id, grantId), signal);
-          } else {
-            await verifyProjectEditApproval(part.input, grantId => requireConversationWorkspace(chat.id, grantId));
-          }
-        } catch (error) {
-          if (signal.aborted) throw error;
-          const refusal = normalizeApiError(error, t("lib.chat.generateFailed"));
-          refusal.details = { ...(typeof refusal.details === "object" ? refusal.details : {}), approvalRetained: true };
-          throw refusal;
+      const approvals = messages.at(-1)!.parts.flatMap(part =>
+        part.type.startsWith("tool-") && "state" in part && part.state === "approval-responded" && part.approval.approved
+          ? [{ id: part.type.slice(5), callId: part.toolCallId, input: part.input }] : []);
+      try {
+        for (const approval of approvals) {
+          signal.throwIfAborted();
+          if (!modelTools) throw new ApiError({ code: "FORBIDDEN", message: t("lib.chat.invocation.toolUnavailable") });
+          await modelTools.verifyApproval(approval.id, approval.input);
         }
+      } catch (error) {
+        if (signal.aborted) throw error;
+        const refusal = normalizeApiError(error, t("lib.chat.generateFailed"));
+        refusal.details = { ...(typeof refusal.details === "object" ? refusal.details : {}), approvalRetained: true };
+        throw refusal;
       }
       signal.throwIfAborted();
       const previous = await claimChatApproval(chat.id, input);
-      for (const part of messages.at(-1)!.parts) {
-        if (part.type.startsWith("tool-") && "state" in part && part.state === "approval-responded" && part.approval.approved)
-          claimedCalls.set(part.toolCallId, part.type.slice(5));
-      }
-      for (const id of approvedFiles) approvedExternalFileCalls.add(id);
+      for (const { callId, id } of approvals) claimedCalls.set(callId, id);
       conversation.previousRunIds = previous;
       steering?.resume(resumedRecords, () => stopReplySubagents(chat.id, previous));
       if (steering) for (const part of messages.at(-1)!.parts) {

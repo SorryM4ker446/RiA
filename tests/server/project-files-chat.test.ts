@@ -363,6 +363,58 @@ test("under the ask rule the edit waits with its diff and nothing is written unt
   assert.equal(readFileSync(join(root, "README.md"), "utf8"), "# Old title\n");
 });
 
+test("a stale edit retains the entire approval batch until the user declines it", async t => {
+  const root = realpathSync.native(mkdtempSync(join(tmpdir(), "ria-edit-chat-"))); roots.push(root);
+  const paths = ["first.txt", "second.txt"];
+  for (const path of paths) writeFileSync(join(root, path), "before\n");
+  const grant = await createGrant({ path: root });
+  const { id: chatId } = await db.chat.create({ data: { title: "Review edits", workspaceGrantId: grant.id } });
+  const contents = () => paths.map(path => readFileSync(join(root, path), "utf8"));
+  let calls = 0;
+  t.mock.method(languageModel, "doStream", async () => {
+    const propose = ++calls === 1;
+    return { stream: new ReadableStream<LanguageModelV3StreamPart>({ start(controller) {
+      controller.enqueue({ type: "stream-start", warnings: [] });
+      if (propose) for (const [index, path] of paths.entries()) {
+        controller.enqueue({ type: "tool-call", toolCallId: `edit-${index}`, toolName: "editProjectFile",
+          input: JSON.stringify({ grantId: grant.id, path, expectedHash: contentHash(Buffer.from("before\n")), content: "after\n" }) });
+      } else {
+        controller.enqueue({ type: "text-start", id: "result" });
+        controller.enqueue({ type: "text-delta", id: "result", delta: "Only the first edit was approved." });
+        controller.enqueue({ type: "text-end", id: "result" });
+      }
+      controller.enqueue({ type: "finish", finishReason: { unified: propose ? "tool-calls" : "stop", raw: undefined }, usage });
+      controller.close();
+    } }) };
+  });
+  const user = ui("review", "Edit both files.");
+  const send = (reply?: unknown) => route.POST(request({ chatId, storedHistory: true, messages: reply ? [user, reply] : [user] }));
+  await wireText(await send());
+  const row = await db.message.findFirstOrThrow({ where: { chatId, role: "assistant" } });
+  const saved = () => db.message.findUniqueOrThrow({ where: { id: row.id } });
+  const tools = decodePersistedAssistantToolMessage(row.content)!.tools;
+  assert.deepEqual(tools.map(tool => tool.state), ["approval-requested", "approval-requested"]);
+  const respond = (both: boolean) => send({
+    role: "assistant", id: row.clientMessageId ?? row.id,
+    parts: tools.map((tool, index) => ({ type: "tool-editProjectFile", toolCallId: tool.toolCallId,
+      input: tool.input, state: "approval-responded", approval: { id: tool.approval!.id, approved: both || index === 0 } })),
+  });
+  writeFileSync(join(root, paths[1]), "someone else's edit\n");
+  const refused = await respond(true);
+  assert.equal(refused.status, 409);
+  assert.equal((await refused.json()).error.details.approvalRetained, true);
+  assert.equal((await saved()).content, row.content);
+  assert.deepEqual(contents(), ["before\n", "someone else's edit\n"]);
+  assert.equal(calls, 1);
+  assert.match(await wireText(await respond(false)), /Only the first edit was approved/);
+  assert.deepEqual(contents(), ["after\n", "someone else's edit\n"]);
+  assert.deepEqual(decodePersistedAssistantToolMessage((await saved()).content)!.tools.map(tool => tool.state),
+    ["output-available", "output-denied"]);
+  assert.equal((await respond(false)).status, 409);
+  assert.equal(calls, 2);
+  assert.deepEqual(contents(), ["after\n", "someone else's edit\n"]);
+});
+
 test("pending reads saved under the previous approval policy can resume across workspace switches", async t => {
   const folder = () => {
     const root = realpathSync.native(mkdtempSync(join(tmpdir(), "ria-edit-chat-")));
