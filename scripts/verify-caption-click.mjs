@@ -53,7 +53,14 @@ const testRoot = mkdtempSync(join(testParent, "caption-click-"));
 
 const child = spawn(
   electronExecutable,
-  [join(repositoryRoot, "electron-dist", "main.js"), `--remote-debugging-port=${debugPort}`],
+  [
+    join(repositoryRoot, "electron-dist", "main.js"),
+    `--remote-debugging-port=${debugPort}`,
+    // Restoring can put this test window entirely behind another window.
+    // Keep Chromium rendering so the visibility and animation checks still
+    // measure the caption, independent of other windows on the desktop.
+    ...(process.platform === "win32" ? ["--disable-backgrounding-occluded-windows"] : []),
+  ],
   {
     cwd: repositoryRoot,
     env: {
