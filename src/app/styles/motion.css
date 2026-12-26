@@ -1,0 +1,265 @@
+/* Use instant for hover and press, fast for small controls and exits, base
+   for panels and list changes, and slow for sheets and first paint.
+   Use ease-out to arrive, ease-in-out to leave and spring for check marks
+   and switches. Run `node scripts/check-motion.mjs` to check token usage. */
+:root {
+  --ease-out: cubic-bezier(0.16, 1, 0.3, 1);
+  --ease-in-out: cubic-bezier(0.4, 0, 0.2, 1);
+  --ease-spring: cubic-bezier(0.34, 1.36, 0.64, 1);
+  --dur-instant: 90ms;
+  --dur-fast: 160ms;
+  --dur-base: 240ms;
+  --dur-slow: 360ms;
+  /* The recovery preview resizes in place when the selected changes arrive. */
+  --dur-recovery: 220ms;
+  --ease-recovery: cubic-bezier(.2, 0, 0, 1);
+  /* A word written into a streaming answer fades in over this long: slower than words arrive, so several are
+     settling at once and the text flows in rather than flickering. */
+  --dur-word: 500ms;
+  /* Rows of a list arrive one step after another, not all at once. */
+  --stagger-step: 30ms;
+  /* A placeholder for something still loading appears only after this long. */
+  --delay-placeholder: 200ms;
+  /* A loading shimmer sweeps steadily, once every loop. */
+  --dur-loop: 1.6s;
+  /* One turn of a spinner: steady, quick enough to read as busy, not frantic. */
+  --dur-spin: 800ms;
+  --ease-linear: linear;
+}
+
+@media (prefers-reduced-motion: no-preference) {
+  /* Every interactive surface transitions its paint, not its layout, so
+     hovering a row never reflows the page. */
+  a,
+  button,
+  [role="button"],
+  [role="tab"],
+  [role="switch"],
+  summary,
+  label,
+  input,
+  textarea,
+  select {
+    transition:
+      color var(--dur-fast) var(--ease-out),
+      background-color var(--dur-fast) var(--ease-out),
+      border-color var(--dur-fast) var(--ease-out),
+      box-shadow var(--dur-fast) var(--ease-out),
+      opacity var(--dur-fast) var(--ease-out);
+  }
+
+  /* Hover lift for cards and the panels that read as surfaces. */
+  .card-surface,
+  .card-surface-raised {
+    transition:
+      box-shadow var(--dur-base) var(--ease-out),
+      transform var(--dur-base) var(--ease-out),
+      border-color var(--dur-base) var(--ease-out);
+  }
+
+  /* Focus rings animate in rather than snapping, so keyboard travel is smooth. */
+  :focus-visible {
+    transition: box-shadow var(--dur-fast) var(--ease-out);
+  }
+}
+
+@keyframes dialog-overlay-in {
+  from {
+    opacity: 0;
+  }
+
+  to {
+    opacity: 1;
+  }
+}
+
+@keyframes dialog-panel-in {
+  from {
+    opacity: 0;
+    transform: translateY(8px) scale(0.985);
+  }
+
+  to {
+    opacity: 1;
+    transform: translateY(0) scale(1);
+  }
+}
+
+@keyframes overlay-in {
+  from {
+    opacity: 0;
+  }
+
+  to {
+    opacity: 1;
+  }
+}
+
+@keyframes panel-in-right {
+  from {
+    opacity: 0;
+    transform: translateX(12px);
+  }
+
+  to {
+    opacity: 1;
+    transform: none;
+  }
+}
+
+@keyframes panel-in-left {
+  from {
+    opacity: 0;
+    transform: translateX(-12px);
+  }
+
+  to {
+    opacity: 1;
+    transform: none;
+  }
+}
+
+@keyframes panel-in-up {
+  from {
+    opacity: 0;
+    transform: translateY(8px) scale(.99);
+  }
+
+  to {
+    opacity: 1;
+    transform: none;
+  }
+}
+
+@keyframes row-in {
+  from {
+    opacity: 0;
+    transform: translateY(4px);
+  }
+
+  to {
+    opacity: 1;
+    transform: none;
+  }
+}
+
+@keyframes pop-in {
+  from {
+    opacity: 0;
+    transform: scale(0.97);
+  }
+
+  to {
+    opacity: 1;
+    transform: none;
+  }
+}
+
+@keyframes shimmer {
+  from {
+    background-position: -200% 0;
+  }
+
+  to {
+    background-position: 200% 0;
+  }
+}
+
+@keyframes content-in {
+  from {
+    opacity: 0;
+  }
+
+  to {
+    opacity: 1;
+  }
+}
+
+@keyframes overlay-out {
+  from {
+    opacity: 1;
+  }
+
+  to {
+    opacity: 0;
+  }
+}
+
+@keyframes sheet-in {
+  from {
+    opacity: .7;
+    transform: translateX(var(--sheet-offset));
+  }
+
+  to {
+    opacity: 1;
+    transform: translateX(0);
+  }
+}
+
+@keyframes sheet-out {
+  from {
+    opacity: 1;
+    transform: translateX(0);
+  }
+
+  to {
+    opacity: .7;
+    transform: translateX(var(--sheet-offset));
+  }
+}
+
+@keyframes content-out {
+  from {
+    opacity: 1;
+  }
+
+  to {
+    opacity: 0;
+  }
+}
+
+@keyframes pop-out {
+  from {
+    opacity: 1;
+    transform: scale(1);
+  }
+
+  to {
+    opacity: 0;
+    transform: scale(.97);
+  }
+}
+
+@media (prefers-reduced-motion: no-preference) {
+  details {
+    interpolate-size: allow-keywords;
+  }
+
+  details::details-content {
+    height: 0;
+    opacity: 0;
+    overflow: clip;
+    transition:
+      height var(--dur-base) var(--ease-out),
+      opacity var(--dur-fast) var(--ease-out),
+      content-visibility var(--dur-base) allow-discrete;
+  }
+
+  details[open]::details-content {
+    height: auto;
+    opacity: 1;
+  }
+}
+
+/* Disable motion once for all surfaces. Keep static states such as loading
+   indicators, and rules for other pseudo-elements, with their components. */
+@media (prefers-reduced-motion: reduce) {
+  *,
+  *::before,
+  *::after {
+    animation: none !important;
+    transition: none !important;
+    scroll-behavior: auto !important;
+  }
+}

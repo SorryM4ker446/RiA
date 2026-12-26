@@ -58,7 +58,13 @@ test("code is highlighted under a header with its language and a copy control", 
   await expect(code.locator(".code-block-lang")).toHaveText("ts");
   await expect(code.locator(".hljs-keyword").first()).toHaveText("export");
   await expect(code.locator(".hljs-comment")).toHaveText("// 两数相加");
-  await expect(code.getByRole("button", { name: "复制代码" })).toBeVisible();
+  const copy = code.getByRole("button", { name: "复制代码" });
+  await expect(copy).toBeVisible();
+  const block = code.locator("pre");
+  await copy.press("Tab");
+  await expect(block).toBeFocused();
+  await expect(block).toHaveCSS("outline-style", "solid");
+  await expect(block).toHaveCSS("border-radius", "0px");
   // A fence without a language is plain text, not guessed at.
   const plain = answer.locator(".code-block").filter({ hasText: "plain text block" });
   await expect(plain.locator(".code-block-lang")).toHaveText("文本");

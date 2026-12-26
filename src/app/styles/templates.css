@@ -1,0 +1,212 @@
+/* A template's tools: names to switch on, gathered by what they let it do. */
+.template-tools {
+  display: flex;
+  flex-direction: column;
+  gap: 14px;
+}
+
+.template-tools-head {
+  display: flex;
+  align-items: baseline;
+  gap: 8px;
+}
+
+.template-tools-title {
+  font-size: 14px;
+  font-weight: 500;
+}
+
+.template-tools-count {
+  font-size: 12px;
+  font-variant-numeric: tabular-nums;
+  color: hsl(var(--muted-foreground));
+}
+
+.template-tools-action {
+  flex-shrink: 0;
+  border: 0;
+  background: transparent;
+  padding: 0;
+  font-size: 12px;
+  color: hsl(var(--muted-foreground));
+  cursor: pointer;
+  transition: color var(--dur-fast) var(--ease-out), opacity var(--dur-fast) var(--ease-out);
+}
+
+.template-tools-action:hover {
+  color: hsl(var(--foreground));
+}
+
+.template-tools-action:focus-visible, .template-tools-fold:focus-visible {
+  outline: 2px solid hsl(var(--ring));
+  outline-offset: 2px;
+  border-radius: 4px;
+}
+
+.template-tools-search {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  height: 34px;
+  padding: 0 12px;
+  border-radius: 10px;
+  background: hsl(var(--muted));
+  color: hsl(var(--muted-foreground));
+}
+
+.template-tools-search input {
+  flex: 1;
+  min-width: 0;
+  border: 0;
+  background: transparent;
+  font-size: 13px;
+  color: hsl(var(--foreground));
+  outline: none;
+}
+
+.template-tools-group {
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+}
+
+.template-tools-group-head {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  min-height: 18px;
+  font-size: 12px;
+  line-height: 18px;
+  color: hsl(var(--muted-foreground));
+}
+
+.template-tools-group-count {
+  font-variant-numeric: tabular-nums;
+  color: hsl(var(--muted-foreground) / .75);
+}
+
+.template-tools-group-action {
+  margin-left: auto;
+  opacity: 0;
+}
+
+.template-tools-group:hover .template-tools-group-action,
+.template-tools-group-action:focus-visible {
+  opacity: 1;
+}
+
+.template-tools-fold {
+  display: inline-flex;
+  align-items: center;
+  gap: 4px;
+  border: 0;
+  background: transparent;
+  padding: 0;
+  font: inherit;
+  color: inherit;
+  cursor: pointer;
+  transition: color var(--dur-fast) var(--ease-out);
+}
+
+.template-tools-fold:hover {
+  color: hsl(var(--foreground));
+}
+
+.template-tools-fold svg {
+  width: 13px;
+  height: 13px;
+  transition: transform var(--dur-base) var(--ease-out);
+}
+
+.template-tools-fold svg[data-open] {
+  transform: rotate(90deg);
+}
+
+.template-tools-names {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 6px;
+  padding: 1px;
+}
+
+.template-tool {
+  position: relative;
+  display: inline-flex;
+  align-items: center;
+  height: 30px;
+  padding: 0 12px;
+  border-radius: 999px;
+  font-size: 13px;
+  color: hsl(var(--muted-foreground));
+  background: transparent;
+  box-shadow: inset 0 0 0 1px hsl(var(--border));
+  cursor: pointer;
+  user-select: none;
+  transition:
+    color var(--dur-fast) var(--ease-out),
+    background-color var(--dur-fast) var(--ease-out),
+    box-shadow var(--dur-fast) var(--ease-out),
+    padding var(--dur-fast) var(--ease-out);
+}
+
+.template-tool:hover {
+  color: hsl(var(--foreground));
+  box-shadow: inset 0 0 0 1px hsl(var(--muted-foreground) / .5);
+}
+
+.template-tool input[type="checkbox"] {
+  position: absolute;
+  inset: 0;
+  width: 100%;
+  height: 100%;
+  margin: 0;
+  border: 0;
+  border-radius: inherit;
+  background: transparent;
+  opacity: 0;
+  cursor: pointer;
+}
+
+.template-tool:has(input:focus-visible) {
+  outline: 2px solid hsl(var(--ring));
+  outline-offset: 2px;
+}
+
+.template-tool-check {
+  width: 0;
+  height: 14px;
+  margin-right: 0;
+  opacity: 0;
+  stroke-width: 2.25;
+  transition:
+    width var(--dur-fast) var(--ease-out),
+    margin var(--dur-fast) var(--ease-out),
+    opacity var(--dur-fast) var(--ease-out);
+}
+
+.template-tool:has(input:checked) {
+  padding-left: 10px;
+  color: hsl(var(--primary-foreground));
+  background: hsl(var(--primary));
+  box-shadow: inset 0 0 0 1px hsl(var(--primary));
+}
+
+.template-tool:has(input:checked) .template-tool-check {
+  width: 14px;
+  margin-right: 6px;
+  opacity: 1;
+}
+
+.template-tools-hint {
+  overflow: hidden;
+  margin-top: -4px;
+  font-size: 12px;
+  line-height: 18px;
+  color: hsl(var(--muted-foreground));
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.template-details-sheet {
+  width: min(30rem, 100vw);
+}

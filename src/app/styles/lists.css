@@ -1,0 +1,380 @@
+/* Things you manage, listed inside one hairline frame. The whole row opens the
+   item; its secondary actions wait in a menu at the end. */
+.item-list {
+  display: flex;
+  flex-direction: column;
+  margin-inline: -12px;
+}
+
+.item-row {
+  position: relative;
+  display: flex;
+  align-items: center;
+  gap: 12px;
+  padding: 12px;
+  border-radius: 10px;
+  animation: row-in var(--dur-base) var(--ease-out) both;
+  transition: background-color var(--dur-fast) var(--ease-out);
+}
+
+/* Stagger the entries only. Headers and loading placeholders share these containers. */
+:is(.item-list, .media-grid) > :where(.item-row, .media-card):nth-child(2) {
+  animation-delay: var(--stagger-step);
+}
+
+:is(.item-list, .media-grid) > :where(.item-row, .media-card):nth-child(3) {
+  animation-delay: calc(var(--stagger-step) * 2);
+}
+
+:is(.item-list, .media-grid) > :where(.item-row, .media-card):nth-child(4) {
+  animation-delay: calc(var(--stagger-step) * 3);
+}
+
+:is(.item-list, .media-grid) > :where(.item-row, .media-card):nth-child(5) {
+  animation-delay: calc(var(--stagger-step) * 4);
+}
+
+:is(.item-list, .media-grid) > :where(.item-row, .media-card):nth-child(6) {
+  animation-delay: calc(var(--stagger-step) * 5);
+}
+
+:is(.item-list, .media-grid) > :where(.item-row, .media-card):nth-child(n+7) {
+  animation-delay: calc(var(--stagger-step) * 6);
+}
+
+/* A row's menu button stays quiet until the row is in use, so a list reads as content first. */
+.item-row [aria-haspopup="menu"] {
+  opacity: .5;
+  transition: opacity var(--dur-fast) var(--ease-out), background-color var(--dur-fast) var(--ease-out);
+}
+
+.item-row:hover [aria-haspopup="menu"],
+.item-row:focus-within [aria-haspopup="menu"],
+.item-row [aria-haspopup="menu"][data-state="open"] {
+  opacity: 1;
+}
+
+@media (hover: none) {
+  .item-row [aria-haspopup="menu"] {
+    opacity: 1;
+  }
+}
+
+.item-row + .item-row::before {
+  content: "";
+  position: absolute;
+  top: 0;
+  left: 12px;
+  right: 12px;
+  height: 1px;
+  background: hsl(var(--border) / .55);
+  transition: opacity var(--dur-fast) var(--ease-out);
+}
+
+.item-row:hover::before,
+.item-row:hover + .item-row::before,
+.item-row[data-selected="true"]::before,
+.item-row[data-selected="true"] + .item-row::before {
+  opacity: 0;
+}
+
+/* A row whose content stacks: its body, then anything it opens in place, such as an editor. */
+.item-row-stack {
+  flex-direction: column;
+  align-items: stretch;
+  gap: 8px;
+}
+
+.item-row:has(.item-row-open):hover {
+  background: hsl(var(--accent) / .5);
+}
+
+.item-row[data-selected="true"] {
+  background: hsl(var(--accent) / .55);
+}
+
+.item-row:has(.item-row-open:focus-visible) {
+  box-shadow: inset 0 0 0 2px hsl(var(--ring));
+}
+
+.item-row-icon {
+  display: none;
+  width: 20px;
+  flex-shrink: 0;
+  align-items: center;
+  justify-content: center;
+  color: hsl(var(--muted-foreground));
+}
+
+.item-row-icon svg {
+  width: 16px;
+  height: 16px;
+}
+
+@media (min-width: 640px) {
+  .item-row-icon {
+    display: flex;
+  }
+}
+
+.item-row-open {
+  max-width: 100%;
+  text-align: left;
+  overflow-wrap: anywhere;
+  outline: none;
+}
+
+.item-row-open:disabled {
+  cursor: default;
+}
+
+/* The name's hit area stretches over the row; the row's own controls sit above it. */
+.item-row-open::after {
+  content: "";
+  position: absolute;
+  inset: 0;
+  cursor: pointer;
+}
+
+.item-row-open:disabled::after {
+  cursor: default;
+}
+
+.item-row-action {
+  position: relative;
+  z-index: 1;
+}
+
+/* Topic workspace groups: headed sections divided by a hairline, not stacked cards. */
+.topic-section {
+  border: 0;
+  border-radius: 0;
+  background: transparent;
+}
+
+.topic-section > [data-slot="card-header"] {
+  padding: 0 0 12px;
+}
+
+.topic-section > :not([data-slot="card-header"]) {
+  padding: 0;
+}
+
+.topic-section + .topic-section {
+  border-top: 1px solid hsl(var(--border) / .55);
+  padding-top: 24px;
+}
+
+/* A form or panel that opens in place rises into view instead of popping in. */
+.surface-enter {
+  animation: panel-in-up var(--dur-base) var(--ease-out);
+}
+
+.workspace-section-title {
+  transition: opacity var(--dur-base) var(--ease-out), transform var(--dur-base) var(--ease-out);
+}
+
+.workspace-section-title[data-concealed] {
+  opacity: 0;
+  transform: translateY(4px);
+}
+
+/* Disclosures unfold their content instead of snapping it in. */
+:is(.settings-disclosure, .media-storage)[open] > :not(summary) {
+  animation: panel-in-up var(--dur-base) var(--ease-out);
+}
+
+/* A row of figures read at a glance; each figure sits over its label. */
+.stat-grid {
+  display: grid;
+  grid-template-columns: repeat(auto-fit, minmax(7rem, 1fr));
+  gap: 16px 24px;
+}
+
+.stat-grid > div {
+  display: flex;
+  flex-direction: column-reverse;
+  gap: 2px;
+}
+
+.stat-grid dt {
+  font-size: 12px;
+  color: hsl(var(--muted-foreground));
+}
+
+.stat-grid dd {
+  font-size: 20px;
+  font-weight: 500;
+  letter-spacing: -0.02em;
+  font-variant-numeric: tabular-nums;
+}
+
+/* Page sections sit apart by space and one hairline, not inside boxes. */
+.page-section + .page-section {
+  border-top: 1px solid hsl(var(--border) / .55);
+  padding-top: 28px;
+}
+
+/* Lists with columns: the list sets --cols, its header row and every data row lay out on that grid.
+   On a narrow window the optional columns step aside and --cols-narrow takes over. */
+.data-row, .data-list-head {
+  display: grid;
+  grid-template-columns: var(--cols);
+  align-items: center;
+  column-gap: 16px;
+}
+
+.data-list-head {
+  margin: 0 12px;
+  padding: 0 0 8px;
+  font-size: 11px;
+  letter-spacing: .02em;
+  color: hsl(var(--muted-foreground) / .85);
+  border-bottom: 1px solid hsl(var(--border) / .7);
+}
+
+.data-list-head + .item-row {
+  margin-top: 2px;
+}
+
+.col-end {
+  justify-self: end;
+  text-align: right;
+}
+
+.data-row > [data-slot="button"]:last-child,
+.data-row > :last-child:has(> [data-slot="button"]) {
+  justify-self: end;
+}
+
+.col-meta {
+  min-width: 0;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+  font-size: 12px;
+  color: hsl(var(--muted-foreground));
+}
+
+@media (max-width: 640px) {
+  .data-row, .data-list-head {
+    grid-template-columns: var(--cols-narrow, var(--cols));
+  }
+
+  .data-row > .item-row-icon,
+  .col-optional {
+    display: none !important;
+  }
+}
+
+/* The line above a list: search takes the free width, chips and actions follow. */
+.page-toolbar {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 8px;
+}
+
+.toolbar-search {
+  display: flex;
+  min-width: 12rem;
+  width: 16rem;
+  flex: 1 1 auto;
+  align-items: center;
+  gap: 8px;
+  height: 34px;
+  padding: 0 10px;
+  border-radius: var(--radius-control);
+  background: hsl(var(--field));
+  color: hsl(var(--muted-foreground));
+  transition: background-color var(--dur-fast) var(--ease-out), box-shadow var(--dur-fast) var(--ease-out);
+}
+
+.toolbar-search:hover {
+  background: hsl(var(--field) / .7);
+  box-shadow: inset 0 0 0 1px hsl(var(--border));
+}
+
+.toolbar-search:focus-within {
+  background: transparent;
+  box-shadow: inset 0 0 0 1px hsl(var(--ring));
+}
+
+.toolbar-search svg {
+  width: 15px;
+  height: 15px;
+  flex-shrink: 0;
+}
+
+.toolbar-search input {
+  min-width: 0;
+  flex: 1;
+  height: 100%;
+  border: 0;
+  background: transparent;
+  font-size: 13px;
+  color: hsl(var(--foreground));
+  outline: none;
+}
+
+.toolbar-search input::placeholder {
+  color: hsl(var(--muted-foreground));
+}
+
+.toolbar-search input::-webkit-search-cancel-button {
+  display: none;
+}
+
+/* Filters beside the search take its filled look and its height, so the toolbar reads as one row of fields. */
+.ui-filter-chip {
+  height: 34px;
+  gap: 6px;
+  border-radius: var(--radius-control);
+  background: hsl(var(--field));
+  transition: background-color var(--dur-fast) var(--ease-out), box-shadow var(--dur-fast) var(--ease-out);
+}
+
+.ui-filter-chip:hover:not(:disabled) {
+  background: hsl(var(--field) / .7);
+  box-shadow: inset 0 0 0 1px hsl(var(--border));
+}
+
+.ui-filter-chip[data-state="open"], .ui-filter-chip:focus-visible {
+  outline: none;
+  background: transparent;
+  box-shadow: inset 0 0 0 1px hsl(var(--ring));
+}
+
+.toolbar-chip-input {
+  height: 34px;
+  width: 7.5rem;
+  border: 0;
+  border-radius: var(--radius-control);
+  background: hsl(var(--field));
+  padding: 0 10px;
+  font-size: 13px;
+  color: hsl(var(--foreground));
+  outline: none;
+  transition:
+    background-color var(--dur-fast) var(--ease-out),
+    box-shadow var(--dur-fast) var(--ease-out),
+    width var(--dur-base) var(--ease-out);
+}
+
+.toolbar-chip-input::placeholder {
+  color: hsl(var(--muted-foreground));
+}
+
+.toolbar-chip-input:hover {
+  background: hsl(var(--field) / .7);
+  box-shadow: inset 0 0 0 1px hsl(var(--border));
+}
+
+.toolbar-chip-input:focus, .toolbar-chip-input:not(:placeholder-shown) {
+  width: 10rem;
+}
+
+.toolbar-chip-input:focus {
+  background: transparent;
+  box-shadow: inset 0 0 0 1px hsl(var(--ring));
+}

@@ -1,0 +1,184 @@
+/* Media cards open their details from anywhere on the card, like a row does. */
+.media-card {
+  position: relative;
+  animation: row-in var(--dur-base) var(--ease-out) both;
+}
+
+.media-card > .media-card-image {
+  overflow: hidden;
+  border-radius: 12px;
+  background: hsl(var(--muted));
+  transition: opacity var(--dur-fast) var(--ease-out), transform var(--dur-base) var(--ease-out);
+}
+
+.media-card:hover > .media-card-image {
+  opacity: .92;
+}
+
+/* Thumbnails, many to a row; the grid picks the column count from the width. */
+.media-grid {
+  display: grid;
+  grid-template-columns: repeat(auto-fill, minmax(8.5rem, 1fr));
+  gap: 10px;
+}
+
+.media-card-caption {
+  position: absolute;
+  left: 6px;
+  right: 6px;
+  bottom: 6px;
+  z-index: 0;
+  border-radius: var(--radius-inner);
+  padding: 6px 8px;
+  background: hsl(var(--popover) / .92);
+  color: hsl(var(--popover-foreground));
+  opacity: 0;
+  transform: translateY(4px);
+  transition: opacity var(--dur-fast) var(--ease-out), transform var(--dur-fast) var(--ease-out);
+  pointer-events: none;
+}
+
+.media-card:hover > .media-card-caption, .media-card:focus-within > .media-card-caption {
+  opacity: 1;
+  transform: none;
+}
+
+@media (hover: none) {
+  .media-card-caption {
+    opacity: 1;
+    transform: none;
+  }
+}
+
+.media-detail-sheet {
+  width: min(36rem, 100vw);
+}
+
+.media-card-open {
+  position: absolute;
+  inset: 0;
+  z-index: 1;
+  border-radius: 12px;
+  cursor: pointer;
+}
+
+.media-card-open:disabled {
+  cursor: default;
+}
+
+.media-card-open:focus-visible {
+  outline: 2px solid hsl(var(--ring));
+  outline-offset: 4px;
+}
+
+.media-detail {
+  animation: content-in var(--dur-base) var(--ease-out);
+}
+
+.media-storage {
+  border-block: 1px solid hsl(var(--border) / .55);
+}
+
+.media-storage > summary {
+  min-height: 44px;
+}
+
+.media-storage > summary::-webkit-details-marker {
+  display: none;
+}
+
+.media-storage > summary > svg:last-child {
+  transition: transform var(--dur-base) var(--ease-out);
+}
+
+.media-storage[open] > summary > svg:last-child {
+  transform: rotate(90deg);
+}
+
+/* The image viewer: the picture alone over a dimmed window, its controls in one bar at the top. */
+.image-viewer-overlay {
+  position: fixed;
+  inset: 0;
+  z-index: 60;
+  background: hsl(0 0% 4% / .82);
+  animation: overlay-in var(--dur-fast) var(--ease-out);
+}
+
+.image-viewer {
+  position: fixed;
+  inset: 0;
+  z-index: 61;
+  display: flex;
+  flex-direction: column;
+  outline: none;
+}
+
+.image-viewer-overlay[data-state="closed"] {
+  animation: overlay-out var(--dur-fast) var(--ease-out) both;
+}
+
+.image-viewer[data-state="open"] {
+  animation: image-viewer-in var(--dur-base) var(--ease-out) both;
+}
+
+@keyframes image-viewer-in {
+  from {
+    opacity: 0;
+    scale: .985;
+  }
+
+  to {
+    opacity: 1;
+    scale: 1;
+  }
+}
+
+.image-viewer-toolbar {
+  display: flex;
+  align-self: center;
+  align-items: center;
+  gap: 2px;
+  margin-top: 12px;
+  padding: 4px;
+  border-radius: var(--radius-card);
+  background: hsl(var(--popover) / .92);
+  color: hsl(var(--popover-foreground));
+  box-shadow: 0 1px 2px hsl(0 0% 0% / .2), 0 0 0 1px hsl(var(--border) / .6);
+  max-width: calc(100% - 32px);
+  flex-wrap: wrap;
+  justify-content: center;
+}
+
+.image-viewer-scale {
+  min-width: 3.25rem;
+  text-align: center;
+  font-size: 12px;
+  font-variant-numeric: tabular-nums;
+  color: hsl(var(--muted-foreground));
+}
+
+.image-viewer-stage {
+  position: relative;
+  flex: 1;
+  min-height: 0;
+  margin: 12px 16px 16px;
+  overflow: hidden;
+  touch-action: none;
+  user-select: none;
+}
+
+.image-viewer-stage[data-movable] {
+  cursor: grab;
+}
+
+.image-viewer-stage[data-dragging] {
+  cursor: grabbing;
+}
+
+.image-viewer-picture {
+  position: absolute;
+  left: 50%;
+  top: 50%;
+  max-width: none;
+  border-radius: 4px;
+}

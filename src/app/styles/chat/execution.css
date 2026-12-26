@@ -1,0 +1,236 @@
+.sheet-content.directory-permissions-sheet {
+  width: min(32rem, 100vw);
+}
+
+.run-records-sheet {
+  width: min(30rem, 100vw);
+}
+
+.run-record-list {
+  gap: 2px;
+}
+
+.run-record-entry {
+  border-bottom: 1px solid hsl(var(--border) / .45);
+}
+
+.run-record-entry:last-child {
+  border-bottom: 0;
+}
+
+.run-record-trigger {
+  transition: background-color var(--dur-fast) var(--ease-out);
+}
+
+.run-record-trigger[aria-expanded="true"] {
+  background: hsl(var(--muted) / .5);
+}
+
+.run-record-trigger:hover {
+  background: hsl(var(--accent));
+}
+
+.run-record-trigger:focus-visible {
+  outline: 2px solid hsl(var(--ring));
+  outline-offset: -2px;
+}
+
+.run-detail, .approval-details {
+  display: grid;
+  grid-template-rows: 0fr;
+  opacity: 0;
+  visibility: hidden;
+  transition:
+    grid-template-rows var(--dur-base) var(--ease-out),
+    opacity var(--dur-fast) var(--ease-out),
+    visibility var(--dur-base) var(--ease-out);
+}
+
+.run-detail[data-state="open"], .approval-details[data-state="open"] {
+  grid-template-rows: 1fr;
+  opacity: 1;
+  visibility: visible;
+}
+
+.approval-details .execution-code {
+  max-height: 12rem;
+}
+
+.execution-disclosure > summary {
+  display: flex;
+  min-height: 32px;
+  align-items: center;
+  gap: 6px;
+  border-radius: var(--radius-inner);
+  cursor: pointer;
+  list-style: none;
+  color: hsl(var(--muted-foreground));
+}
+
+.execution-disclosure > summary::-webkit-details-marker {
+  display: none;
+}
+
+.execution-disclosure > summary:hover {
+  color: hsl(var(--foreground));
+}
+
+.execution-disclosure > summary:focus-visible {
+  outline: 2px solid hsl(var(--ring));
+  outline-offset: 2px;
+}
+
+.execution-disclosure > summary > svg {
+  width: 14px;
+  height: 14px;
+  flex-shrink: 0;
+  transition: transform var(--dur-base) var(--ease-out);
+}
+
+.execution-disclosure[open] > summary > svg {
+  transform: rotate(90deg);
+}
+
+.execution-code {
+  max-height: 18rem;
+  overflow: auto;
+  white-space: pre-wrap;
+  overflow-wrap: anywhere;
+  border-radius: var(--radius-inner);
+  background: hsl(var(--muted) / .5);
+  padding: 8px;
+  font-family: var(--font-mono);
+  font-size: 11px;
+  line-height: 1.7;
+}
+
+@media (prefers-reduced-motion: no-preference) {
+  .approval-card {
+    animation: content-in var(--dur-base) var(--ease-out);
+  }
+}
+
+/* What the context window holds, on the usage ring's hover. */
+.context-usage-card {
+  width: 10.5rem;
+  max-width: calc(100vw - 2rem);
+  padding: .625rem .75rem;
+  font-size: 11px;
+  font-weight: 400;
+  line-height: 1rem;
+}
+
+.context-usage-bar {
+  position: relative;
+  display: flex;
+  gap: 1px;
+  height: .25rem;
+  margin-top: .5rem;
+  overflow: hidden;
+  border-radius: 9999px;
+  background: hsl(var(--foreground) / .09);
+}
+
+.context-usage-bar > span {
+  min-width: 2px;
+  height: 100%;
+}
+
+.context-usage-buffer {
+  position: absolute;
+  top: 0;
+  right: 0;
+  bottom: 0;
+  background: hsl(var(--foreground) / .22);
+}
+
+.context-usage-rows {
+  display: grid;
+  row-gap: .125rem;
+  margin-top: .5rem;
+  color: hsl(var(--muted-foreground));
+}
+
+.context-usage-row {
+  display: grid;
+  grid-template-columns: .375rem minmax(0, 1fr) auto;
+  align-items: center;
+  column-gap: .5rem;
+}
+
+/* A row's tokens open beside its share while the pointer is on it; the share stays put. */
+.context-usage-tokens {
+  max-width: 0;
+  overflow: hidden;
+  white-space: nowrap;
+  opacity: 0;
+  transform: translateX(.25rem);
+  transition:
+    max-width var(--dur-fast) var(--ease-out),
+    padding-right var(--dur-fast) var(--ease-out),
+    opacity var(--dur-fast) var(--ease-out),
+    transform var(--dur-fast) var(--ease-out);
+}
+
+.context-usage-row:hover .context-usage-tokens {
+  max-width: 3rem;
+  padding-right: .375rem;
+  opacity: 1;
+  transform: none;
+}
+
+.context-usage-swatch {
+  width: .375rem;
+  height: .375rem;
+  border-radius: 9999px;
+}
+
+.context-usage-divider {
+  height: 1px;
+  margin: .25rem 0;
+  background: hsl(var(--foreground) / .08);
+}
+
+.context-part-1 {
+  background: var(--context-part-1);
+}
+
+.context-part-2 {
+  background: var(--context-part-2);
+}
+
+.context-part-3 {
+  background: var(--context-part-3);
+}
+
+.context-part-4 {
+  background: var(--context-part-4);
+}
+
+.context-part-5 {
+  background: var(--context-part-5);
+}
+
+.context-part-6 {
+  background: var(--context-part-6);
+}
+
+.context-part-7 {
+  background: var(--context-part-7);
+}
+
+.context-part-8 {
+  background: var(--context-part-8);
+}
+
+.context-part-9 {
+  background: var(--context-part-9);
+}
+
+.context-part-buffer {
+  background: hsl(var(--foreground) / .22);
+}
+
+.context-part-free {
+  background: hsl(var(--foreground) / .1);
+}

@@ -3,6 +3,7 @@ import { openWorkspace } from "../helpers/workspace-entry";
 import { startStandaloneServer } from "../helpers/standalone-server";
 import { configureOfflineModels, fixtureLibraryItem, modelsRouteFixture } from "../helpers/model-fixture";
 import { composerInput } from "../helpers/slash-menu";
+import { browserApi } from "../helpers/browser-api";
 
 const test = base.extend<{ app: Awaited<ReturnType<typeof startStandaloneServer>> }>({
   app: async ({}, runTest) => {
@@ -85,6 +86,28 @@ test("what was asked and what was answered each show their time on hover, left o
   for (const key of ["asked", "answered"] as const) expect(Math.abs(Date.parse(live[key]!) - Date.parse(stored[key]!))).toBeLessThan(5_000);
   expect(Date.parse(stored.answered!)).toBeGreaterThanOrEqual(Date.parse(stored.asked!));
   expect(errors).toEqual([]);
+});
+
+test.describe("without hover", () => {
+  test.use({ hasTouch: true });
+
+  test("earlier and latest replies expose their actions before the first tap", async ({ page, app }) => {
+    await openWorkspace(page, app.origin);
+    const chat = (await browserApi(page, "/api/conversations", "POST", { title: "触控操作" })).body.data;
+    for (const [index, content] of ["问题一", "回答一", "问题二", "回答二"].entries()) {
+      const result = await browserApi(page, `/api/conversations/${chat.id}/messages`, "POST", { role: index % 2 ? "assistant" : "user", content });
+      expect(result.status).toBe(201);
+    }
+    await page.goto(`${app.origin}/chat?conversationId=${chat.id}`);
+    const bars = page.locator(".chat-assistant-actions .message-actions");
+    await expect(bars).toHaveCount(2);
+    for (const bar of await bars.all()) await expect(bar).toHaveCSS("opacity", "1");
+    await bars.first().getByRole("button", { name: "删除消息" }).tap();
+    await expect(page.getByRole("button", { name: "确认删除" })).toBeVisible();
+    await page.keyboard.press("Escape");
+    await expect(page.getByRole("button", { name: "确认删除" })).toHaveCount(0);
+    await expect(bars).toHaveCount(2);
+  });
 });
 
 test("earlier messages say the day, a message with no time shows none, and an answer in progress shows none yet", async ({ page }) => {

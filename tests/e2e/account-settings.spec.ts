@@ -20,6 +20,24 @@ async function register(page: Page, origin: string) {
 }
 async function openBackups(page: Page, origin: string) { await page.goto(`${origin}/backups`); await expect(page.getByRole("button", { name: "创建备份", exact: true })).toBeEnabled(); }
 
+test("backup actions stay beside the file size when optional columns change", async ({ page, app }) => {
+  await register(page, app.origin);
+  await openBackups(page, app.origin);
+  await page.getByRole("button", { name: "创建备份", exact: true }).click();
+  const row = settingsDialog(page).getByRole("article");
+  await expect(row).toBeVisible();
+  for (const width of [639, 640, 641]) {
+    await page.setViewportSize({ width, height: 800 });
+    const { gap, offset } = await row.evaluate(node => {
+      const size = node.querySelector(".col-meta")!.getBoundingClientRect();
+      const menu = node.querySelector("button")!.getBoundingClientRect();
+      return { gap: menu.left - size.right, offset: menu.y + menu.height / 2 - size.y - size.height / 2 };
+    });
+    expect(gap, `menu follows size at ${width}px`).toBeGreaterThanOrEqual(0);
+    expect(Math.abs(offset)).toBeLessThan(1);
+  }
+});
+
 test("workspace backup downloads and confirmed restore preserve media and business data across restart", { tag: "@integration" }, async ({ page, app }, info) => {
   await register(page, app.origin);
   await configureOfflineModels(page, { chat: "anthropic/claude-opus-4.6", image: "google/gemini-3.1-flash-image-preview" });

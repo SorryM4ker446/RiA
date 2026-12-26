@@ -56,7 +56,7 @@ const config: Config = {
         surface: "hsl(var(--surface))",
         elevated: "hsl(var(--elevated))",
       },
-      // The same four corner sizes as the CSS (see --radius-* in globals.css):
+      // The same four corner sizes as the CSS (see --radius-* in styles/theme.css):
       // sm an item inside something, md a control, lg/xl a card or menu.
       borderRadius: {
         xl: "var(--radius-card)",
@@ -81,30 +81,14 @@ const config: Config = {
           "0 0 0 1px hsl(var(--border)), 0 2px 4px hsl(var(--shadow) / 0.06), 0 24px 48px -24px hsl(var(--shadow) / 0.24)",
         pop: "0 0 0 1px hsl(var(--border)), 0 8px 28px -8px hsl(var(--shadow) / 0.28)",
       },
-      // Durations and easing come from the --dur-* / --ease-* tokens in
-      // globals.css, so motion stays in step with the rest of the system.
+      // Only utility-specific keyframes belong here. Shared animations below
+      // reference the named keyframes in styles/motion.css directly.
       keyframes: {
         "fade-in": { from: { opacity: "0" }, to: { opacity: "1" } },
         "slide-up": {
           from: { opacity: "0", transform: "translateY(6px)" },
           to: { opacity: "1", transform: "translateY(0)" },
         },
-        "overlay-in": { from: { opacity: "0" }, to: { opacity: "1" } },
-        "panel-in-right": {
-          from: { opacity: "0", transform: "translateX(12px)" },
-          to: { opacity: "1", transform: "none" },
-        },
-        "panel-in-left": {
-          from: { opacity: "0", transform: "translateX(-12px)" },
-          to: { opacity: "1", transform: "none" },
-        },
-        "panel-in-up": {
-          from: { opacity: "0", transform: "translateY(8px) scale(0.99)" },
-          to: { opacity: "1", transform: "none" },
-        },
-        "row-in": { from: { opacity: "0", transform: "translateY(4px)" }, to: { opacity: "1", transform: "none" } },
-        "pop-in": { from: { opacity: "0", transform: "scale(0.97)" }, to: { opacity: "1", transform: "none" } },
-        shimmer: { from: { backgroundPosition: "-200% 0" }, to: { backgroundPosition: "200% 0" } },
       },
       animation: {
         "fade-in": "fade-in var(--dur-base) var(--ease-out) both",

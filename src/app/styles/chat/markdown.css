@@ -1,0 +1,419 @@
+@layer utilities {
+  .markdown-message {
+    @apply space-y-3 leading-7;
+  }
+
+  .markdown-message > :first-child {
+    @apply mt-0;
+  }
+
+  .markdown-message > :last-child {
+    @apply mb-0;
+  }
+
+  .markdown-message h1 {
+    @apply mt-5 text-xl font-semibold leading-7 tracking-tight;
+  }
+
+  .markdown-message h2 {
+    @apply mt-5 text-lg font-semibold leading-7 tracking-tight;
+  }
+
+  .markdown-message h3 {
+    @apply mt-4 text-base font-semibold leading-6 tracking-tight;
+  }
+
+  .markdown-message p {
+    @apply whitespace-normal;
+  }
+
+  /* Running text stops at a comfortable line length (about 40 Chinese
+     characters, 68 Latin ones); code, tables and media keep the full column. */
+  .markdown-message > :is(p, ul, ol, blockquote, h1, h2, h3, h4) {
+    max-width: 68ch;
+  }
+
+  /* While an answer streams, RiA's four-pointed star, small and faint, twinkles
+     where the next words arrive: after the last word of the last paragraph, list
+     item, heading or quote; on a line of its own below a code block or table
+     that ends the answer so far. It takes the text's colour, softened, so it
+     marks the place without drawing the eye. */
+  .markdown-message[data-streaming] > :is(p, h1, h2, h3, h4):last-child::after,
+  .markdown-message[data-streaming] > blockquote:last-child > p:last-child::after,
+  .markdown-message[data-streaming] > :is(ul, ol):last-child > li:last-child:not(:has(> p))::after,
+  .markdown-message[data-streaming] > :is(ul, ol):last-child > li:last-child > p:last-child::after,
+  .markdown-message[data-streaming]:not(:has(> :is(p, h1, h2, h3, h4, blockquote, ul, ol):last-child))::after {
+    content: "";
+    /* Its margins take back its width, so it never wraps a line, and it is
+       shorter than a line, so the answer does not change height when it goes.
+       Centred on the middle of the lowercase letters. */
+    display: inline-block;
+    width: 0.6em;
+    height: 0.84em;
+    margin-left: 0.3em;
+    margin-right: -0.9em;
+    vertical-align: middle;
+    background: hsl(var(--foreground) / .6);
+    mask: var(--ria-star) center / contain no-repeat;
+    animation: stream-star-twinkle var(--dur-loop) var(--ease-in-out) infinite alternate;
+  }
+
+  /* While an answer is written, each new word fades in on its own, a little slower than the words arrive, so
+     the text gathers behind the star like ink settling rather than appearing in bursts. What is not running
+     text (a code block, a table, a rule) rises in as a whole. Nothing stays applied once a word or block has
+     arrived, and an answer that is loaded, not written, appears at once. */
+  @media (prefers-reduced-motion: no-preference) {
+    .stream-word {
+      animation: stream-word-in var(--dur-word) var(--ease-out) backwards;
+    }
+
+    .markdown-message[data-streaming] > :is(div, table, hr) {
+      animation: stream-block-in var(--dur-slow) var(--ease-out) backwards;
+    }
+  }
+
+  /* Below a block that cannot take it inline, it starts the next line. */
+  .markdown-message[data-streaming]:not(:has(> :is(p, h1, h2, h3, h4, blockquote, ul, ol):last-child))::after {
+    display: block;
+    margin: 0.7em 0 0.3em 0.1em;
+  }
+
+  .markdown-message strong {
+    @apply font-semibold;
+  }
+
+  .markdown-message em {
+    @apply italic;
+  }
+
+  .markdown-message a {
+    @apply font-medium text-ring underline decoration-ring/40 underline-offset-4 hover:decoration-ring;
+  }
+
+  .markdown-message ul {
+    @apply ml-5 list-disc space-y-1;
+  }
+
+  .markdown-message ol {
+    @apply ml-5 list-decimal space-y-1;
+  }
+
+  .markdown-message li {
+    @apply pl-1;
+  }
+
+  .markdown-message input[type="checkbox"] {
+    @apply mr-2 align-middle;
+  }
+
+  .markdown-message del {
+    @apply text-muted-foreground;
+  }
+
+  .markdown-table-wrap {
+    @apply overflow-x-auto rounded-lg bg-card/35;
+  }
+
+  .markdown-message table {
+    @apply w-full min-w-max border-collapse text-left text-sm;
+  }
+
+  .markdown-message th {
+    @apply border-b bg-muted px-3 py-2 font-semibold;
+  }
+
+  .markdown-message td {
+    @apply border-t px-3 py-2 align-top;
+  }
+
+  .markdown-message tr:first-child td {
+    @apply border-t-0;
+  }
+
+  .chat-user-bubble .markdown-table-wrap {
+    border-color: hsl(var(--chat-user-fg) / 0.18);
+  }
+
+  .chat-user-bubble .markdown-message th {
+    background-color: hsl(var(--chat-user-fg) / 0.08);
+    border-color: hsl(var(--chat-user-fg) / 0.18);
+  }
+
+  .chat-user-bubble .markdown-message td {
+    border-color: hsl(var(--chat-user-fg) / 0.14);
+  }
+
+  .markdown-message blockquote {
+    @apply border-l-2 pl-3 text-muted-foreground;
+
+    border-left-color: hsl(var(--border));
+  }
+
+  .chat-user-bubble .markdown-message blockquote {
+    color: hsl(var(--chat-user-fg) / 0.82);
+  }
+
+  .markdown-message code {
+    @apply rounded border-0 bg-muted px-1.5 py-0.5 font-mono text-[0.86em];
+  }
+
+  .chat-user-bubble .markdown-message code {
+    background-color: hsl(var(--chat-user-fg) / 0.1);
+  }
+
+  .markdown-message pre {
+    @apply overflow-x-auto rounded-lg border bg-muted p-3 text-sm leading-6;
+  }
+
+  .markdown-message pre code {
+    @apply block whitespace-pre border-0 bg-transparent p-0 text-[12px] leading-6;
+  }
+
+  .chat-user-bubble .markdown-message pre {
+    background-color: hsl(var(--chat-user-fg) / 0.06);
+    border-color: hsl(var(--chat-user-fg) / 0.18);
+  }
+
+  .markdown-code-language {
+    @apply mb-2 block text-[11px] font-medium uppercase tracking-wide text-muted-foreground;
+  }
+
+  .chat-user-bubble .markdown-code-language {
+    color: hsl(var(--chat-user-fg) / 0.68);
+  }
+
+  .markdown-message hr {
+    border: 0;
+    margin-block: 2rem;
+  }
+}
+
+[data-chat-copy-body]:focus-visible, [data-chat-copy-body] pre:focus-visible {
+  outline: 2px solid hsl(var(--ring));
+  outline-offset: 3px;
+  border-radius: var(--radius-inner);
+}
+
+/* Code in an answer: a quiet shell with the language and a copy control on top; diagrams share it. */
+.markdown-message :is(.code-block, .mermaid-block) {
+  margin-block: 14px;
+  overflow: hidden;
+  border-radius: 10px;
+  background: hsl(var(--muted));
+  box-shadow: inset 0 0 0 1px hsl(var(--border));
+}
+
+.markdown-message .code-block pre, .markdown-message .mermaid-block pre {
+  margin: 0;
+  border: 0;
+  border-radius: 0;
+  background: transparent;
+  padding: 10px 14px 12px;
+}
+
+.code-block-head {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+  height: 30px;
+  padding: 0 6px 0 12px;
+  border-bottom: 1px solid hsl(var(--border));
+}
+
+.code-block-lang {
+  font: 500 11px/1 var(--font-mono, ui-monospace, monospace);
+  color: hsl(var(--muted-foreground));
+  text-transform: lowercase;
+}
+
+.code-block-action {
+  display: inline-flex;
+  align-items: center;
+  gap: 4px;
+  height: 22px;
+  padding: 0 7px;
+  border-radius: 6px;
+  font-size: 11.5px;
+  color: hsl(var(--muted-foreground));
+  transition: color var(--dur-fast) var(--ease-out), background-color var(--dur-fast) var(--ease-out);
+}
+
+.code-block-action:hover {
+  color: hsl(var(--foreground));
+  background: hsl(var(--foreground) / .06);
+}
+
+.code-block-action:focus-visible {
+  outline: none;
+  box-shadow: 0 0 0 2px hsl(var(--ring) / .35);
+}
+
+.code-block-action svg {
+  width: 13px;
+  height: 13px;
+}
+
+.mermaid-diagram {
+  display: flex;
+  justify-content: center;
+  padding: 14px;
+  overflow-x: auto;
+}
+
+.mermaid-diagram svg {
+  max-width: 100%;
+  height: auto;
+}
+
+.mermaid-diagram {
+  animation: content-in var(--dur-base) var(--ease-out);
+}
+
+.mermaid-block[data-state="drawing"] .mermaid-loading {
+  min-height: 96px;
+}
+
+.mermaid-loading, .mermaid-error {
+  margin: 0;
+  padding: 10px 14px 0;
+  font-size: 12px;
+  color: hsl(var(--muted-foreground));
+}
+
+.mermaid-error span {
+  display: block;
+  margin-top: 2px;
+  font-family: var(--font-mono, ui-monospace, monospace);
+  font-size: 11.5px;
+  color: hsl(var(--destructive));
+  overflow-wrap: anywhere;
+}
+
+/* Formulas: a wide one scrolls on its own instead of widening the answer. */
+.markdown-message .katex {
+  font-size: 1.05em;
+}
+
+.markdown-message .katex-display {
+  margin: 12px 0;
+  padding: 2px 0;
+  overflow-x: auto;
+  overflow-y: hidden;
+}
+
+/* Highlighted code: a calm palette for each theme, drawn from the same hues. */
+:root {
+  --code-keyword: 280 60% 45%;
+  --code-string: 140 45% 32%;
+  --code-number: 25 80% 42%;
+  --code-title: 215 70% 45%;
+  --code-attr: 195 70% 32%;
+  --code-comment: 220 10% 52%;
+  --code-type: 35 75% 38%;
+  --code-deleted: 0 65% 45%;
+}
+
+.dark {
+  --code-keyword: 285 70% 75%;
+  --code-string: 140 45% 65%;
+  --code-number: 30 85% 68%;
+  --code-title: 215 85% 72%;
+  --code-attr: 190 70% 66%;
+  --code-comment: 220 10% 55%;
+  --code-type: 40 80% 68%;
+  --code-deleted: 0 75% 70%;
+}
+
+.hljs-keyword, .hljs-selector-tag, .hljs-doctag, .hljs-meta .hljs-keyword {
+  color: hsl(var(--code-keyword));
+}
+
+.hljs-string, .hljs-regexp, .hljs-addition, .hljs-meta .hljs-string {
+  color: hsl(var(--code-string));
+}
+
+.hljs-number, .hljs-literal, .hljs-symbol, .hljs-bullet {
+  color: hsl(var(--code-number));
+}
+
+.hljs-title, .hljs-title.function_, .hljs-section, .hljs-name {
+  color: hsl(var(--code-title));
+}
+
+.hljs-attr,
+.hljs-attribute,
+.hljs-property,
+.hljs-variable,
+.hljs-template-variable,
+.hljs-selector-class,
+.hljs-selector-id {
+  color: hsl(var(--code-attr));
+}
+
+.hljs-type, .hljs-built_in, .hljs-class .hljs-title, .hljs-title.class_ {
+  color: hsl(var(--code-type));
+}
+
+.hljs-comment, .hljs-quote, .hljs-meta {
+  color: hsl(var(--code-comment));
+  font-style: italic;
+}
+
+.hljs-deletion {
+  color: hsl(var(--code-deleted));
+}
+
+.hljs-emphasis {
+  font-style: italic;
+}
+
+.hljs-strong {
+  font-weight: 600;
+}
+
+@keyframes stream-word-in {
+  from {
+    opacity: 0;
+  }
+
+  to {
+    opacity: 1;
+  }
+}
+
+@keyframes stream-block-in {
+  from {
+    opacity: 0;
+    transform: translateY(4px);
+  }
+
+  to {
+    opacity: 1;
+    transform: none;
+  }
+}
+
+@keyframes stream-star-twinkle {
+  from {
+    opacity: .3;
+    transform: scale(.62) rotate(-8deg);
+  }
+
+  to {
+    opacity: .85;
+    transform: scale(1) rotate(8deg);
+  }
+}
+
+/* Without motion the star stays still, half seen. */
+@media (prefers-reduced-motion: reduce) {
+  .markdown-message[data-streaming] > :is(p, h1, h2, h3, h4):last-child::after,
+  .markdown-message[data-streaming] > blockquote:last-child > p:last-child::after,
+  .markdown-message[data-streaming] > :is(ul, ol):last-child > li:last-child:not(:has(> p))::after,
+  .markdown-message[data-streaming] > :is(ul, ol):last-child > li:last-child > p:last-child::after,
+  .markdown-message[data-streaming]:not(:has(> :is(p, h1, h2, h3, h4, blockquote, ul, ol):last-child))::after {
+    opacity: .5;
+    transform: none;
+  }
+}

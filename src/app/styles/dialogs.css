@@ -1,0 +1,276 @@
+/* A sheet and its scrim lie over the window's drag band at the top. Both opt out of it, so a click there
+   closes or reaches the sheet instead of grabbing the window; a header inside that should drag (the
+   sidebar's) opts back in, and its own buttons, the close button among them, opt out again. */
+.sheet-overlay, .sheet-content {
+  -webkit-app-region: no-drag;
+}
+
+/* Every other floating layer is placed at the end of the page too, and can reach the drag band: a long list
+   opened upward, the command palette moved to the top, a dialog's backdrop. Each opts out as a whole, so none of
+   its controls loses clicks to the window there. Tooltips take no clicks and need not. */
+[data-radix-popper-content-wrapper],
+.alert-dialog-overlay,
+.alert-dialog-content,
+.dialog-overlay,
+.dialog-content,
+.command-palette {
+  -webkit-app-region: no-drag;
+}
+
+.sheet-overlay {
+  position: fixed;
+  inset: 0;
+  z-index: 50;
+  background: hsl(var(--scrim) / .5);
+  backdrop-filter: blur(8px);
+}
+
+.sheet-content {
+  position: fixed;
+  top: 0;
+  bottom: 0;
+  z-index: 50;
+  width: min(19rem, 88vw);
+  background: hsl(var(--background));
+  color: hsl(var(--foreground));
+  box-shadow: 0 12px 48px hsl(var(--shadow) / .15);
+  outline: none;
+}
+
+.sheet-content[data-side="left"] {
+  left: 0;
+  border-right: 1px solid hsl(var(--border));
+  --sheet-offset: -100%;
+}
+
+.sheet-content[data-side="right"] {
+  right: 0;
+  border-left: 1px solid hsl(var(--border));
+  --sheet-offset: 100%;
+}
+
+/* The room for a scrollbar is kept whether or not one is showing, so a sheet's content does not shift sideways when something in it expands. */
+.sheet-content .overflow-y-auto {
+  scrollbar-gutter: stable;
+}
+
+.dialog-overlay-enter {
+  animation: dialog-overlay-in var(--dur-fast) var(--ease-out) both;
+}
+
+.dialog-panel-enter {
+  animation: dialog-panel-in var(--dur-fast) var(--ease-out) both;
+}
+
+/* Confirmation dialogs sit above sheets and menus, and are centred without a transform so their own animation can use one. */
+.alert-dialog-overlay {
+  position: fixed;
+  inset: 0;
+  z-index: 80;
+  background: hsl(var(--scrim) / .5);
+  backdrop-filter: blur(4px);
+}
+
+.alert-dialog-content {
+  position: fixed;
+  inset: 0;
+  z-index: 80;
+  display: flex;
+  flex-direction: column;
+  gap: 16px;
+  width: min(28rem, calc(100vw - 32px));
+  height: fit-content;
+  max-height: calc(100vh - 32px);
+  margin: auto;
+  overflow-y: auto;
+  border-radius: 12px;
+  padding: 20px;
+  background: hsl(var(--card));
+  color: hsl(var(--card-foreground));
+  box-shadow: 0 0 0 1px hsl(var(--border)), 0 16px 48px -12px hsl(var(--shadow) / .35);
+  outline: none;
+}
+
+.alert-dialog-overlay[data-state="open"] {
+  animation: overlay-in var(--dur-base) var(--ease-out);
+}
+
+.alert-dialog-overlay[data-state="closed"] {
+  animation: overlay-out var(--dur-fast) var(--ease-in-out);
+}
+
+.alert-dialog-content[data-state="open"] {
+  animation: dialog-panel-in var(--dur-base) var(--ease-out);
+}
+
+.alert-dialog-content[data-state="closed"] {
+  animation: pop-out var(--dur-fast) var(--ease-in-out);
+}
+
+/* A form dialog: centred like a confirmation, below one so a confirmation can open over it. */
+.dialog-overlay {
+  position: fixed;
+  inset: 0;
+  z-index: 50;
+  background: hsl(var(--scrim) / .5);
+  backdrop-filter: blur(4px);
+}
+
+.dialog-content {
+  position: fixed;
+  inset: 0;
+  z-index: 50;
+  display: flex;
+  flex-direction: column;
+  gap: 16px;
+  width: min(36rem, calc(100vw - 32px));
+  height: fit-content;
+  max-height: calc(100vh - 32px);
+  margin: auto;
+  overflow-y: auto;
+  scrollbar-gutter: stable;
+  border-radius: 14px;
+  padding: 20px;
+  background: hsl(var(--card));
+  color: hsl(var(--card-foreground));
+  box-shadow: 0 0 0 1px hsl(var(--border)), 0 16px 48px -12px hsl(var(--shadow) / .35);
+  outline: none;
+}
+
+/* The parts of a form dialog. The form between the header and the footer takes the height that is left,
+   and its body scrolls inside it, so the title and the actions stay in view however long the form is. */
+.dialog-header {
+  display: flex;
+  flex-shrink: 0;
+  flex-direction: column;
+  gap: 4px;
+  padding-right: 32px;
+}
+
+.dialog-title {
+  font-size: 16px;
+  font-weight: 600;
+  line-height: 1.4;
+  overflow-wrap: anywhere;
+}
+
+.dialog-description {
+  font-size: 12px;
+  line-height: 1.6;
+  color: hsl(var(--muted-foreground));
+  overflow-wrap: anywhere;
+}
+
+/* The form adds no box of its own: its body and footer take their places in the dialog directly, so the body
+   is what gives way, and scrolls, when the dialog reaches the height of the window. */
+.dialog-form {
+  display: contents;
+}
+
+/* The margin and padding cancel out: they leave room for a focus ring at the body's edge, which scrolling would clip. */
+.dialog-body {
+  position: relative;
+  display: flex;
+  min-height: 0;
+  flex: 1;
+  flex-direction: column;
+  gap: 16px;
+  margin: -3px;
+  padding: 3px;
+  overflow: hidden auto;
+  overscroll-behavior: contain;
+}
+
+/* The body gives way by scrolling, never by squeezing what is in it. */
+.dialog-body > * {
+  flex-shrink: 0;
+}
+
+.dialog-footer {
+  display: flex;
+  flex-shrink: 0;
+  flex-wrap: wrap;
+  align-items: center;
+  justify-content: flex-end;
+  gap: 8px;
+}
+
+/* For a form with long text to write, such as a template's instructions. */
+.dialog-content.dialog-wide {
+  width: min(46rem, calc(100vw - 32px));
+}
+
+.dialog-overlay[data-state="open"] {
+  animation: overlay-in var(--dur-base) var(--ease-out);
+}
+
+.dialog-overlay[data-state="closed"] {
+  animation: overlay-out var(--dur-fast) var(--ease-in-out);
+}
+
+.dialog-content[data-state="open"] {
+  animation: dialog-panel-in var(--dur-base) var(--ease-out);
+}
+
+.dialog-content[data-state="closed"] {
+  animation: pop-out var(--dur-fast) var(--ease-in-out);
+}
+
+/* A form that is discarded goes at once, behind the question that was asked about it. Left to fade, it
+   showed through as that question faded, and read as one more dialog opening on the way out. */
+body:has(.alert-dialog-content) :is(.dialog-overlay, .dialog-content)[data-state="closed"] {
+  animation: none;
+}
+
+.sheet-overlay[data-state="open"] {
+  animation: overlay-in var(--dur-base) var(--ease-out);
+}
+
+.sheet-overlay[data-state="closed"] {
+  animation: overlay-out var(--dur-fast) var(--ease-in-out);
+}
+
+.sheet-content[data-state="open"] {
+  animation: sheet-in var(--dur-slow) var(--ease-out);
+}
+
+.sheet-content[data-state="closed"] {
+  animation: sheet-out var(--dur-base) var(--ease-in-out);
+}
+
+@media (prefers-reduced-motion: no-preference) {
+  dialog {
+    transition: opacity var(--dur-fast) var(--ease-out), transform var(--dur-base) var(--ease-out);
+    opacity: 0;
+    transform: translateY(8px) scale(.99);
+  }
+
+  dialog[open] {
+    opacity: 1;
+    transform: none;
+  }
+
+  dialog::backdrop {
+    transition: opacity var(--dur-base) var(--ease-out);
+    opacity: 0;
+  }
+
+  dialog[open]::backdrop {
+    opacity: 1;
+  }
+
+  @starting-style {
+    dialog[open] {
+      opacity: 0;
+      transform: translateY(8px) scale(.99);
+    }
+
+    dialog[open]::backdrop {
+      opacity: 0;
+    }
+  }
+}
+
+:root dialog::backdrop, .dialog-overlay-enter {
+  background-color: hsl(var(--scrim) / .5);
+}

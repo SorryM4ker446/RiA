@@ -1,0 +1,139 @@
+/*
+ * Electron drag region. Once the native title bar is hidden its strip is
+ * covered by web content, so the top of the page has to act as the window's
+ * move handle. A class keeps this out of the component's inline style, where
+ * React's CSSProperties type does not accept the vendor prefix.
+ */
+.desktop-titlebar-drag {
+  -webkit-app-region: drag;
+}
+
+/*
+ * Anything the user has to click inside the title-bar row — the brand link, a
+ * menu button, a filter — must opt back out of the drag region. Without this
+ * the transparent strip above it swallows the click and the control looks
+ * dead. `-webkit-app-region` is not inherited, so this has to be applied to
+ * each interactive node, not once on a wrapper.
+ */
+.desktop-titlebar-interactive {
+  -webkit-app-region: no-drag;
+}
+
+/*
+ * The browser build has no window to drag, so the top row must not be a drag
+ * region there — it would only cost the browser a text-selection and
+ * click-handling quirk it has no use for. Applied when the preload bridge is
+ * absent.
+ */
+.desktop-titlebar-plain {
+  -webkit-app-region: no-drag;
+}
+
+/* Each region owns its scrolling, including in the native desktop window. */
+html, body {
+  height: 100%;
+  overflow: hidden;
+}
+
+html[data-desktop-runtime="true"], html[data-desktop-runtime="true"] body {
+  background: transparent;
+}
+
+/*
+ * Rounded window corners. Each surface that reaches a corner rounds itself
+ * rather than the whole page being clipped: a clip-path on body makes it the
+ * backdrop root of every popover and overlay, and their background blur then
+ * fails, leaving the text behind them legible through the glass.
+ */
+html[data-desktop-runtime="true"] .workspace-shell {
+  border-radius: 14px;
+  overflow: clip;
+}
+
+html[data-window-maximized="true"] .workspace-shell {
+  border-radius: 0;
+}
+
+html[data-desktop-runtime="true"]:not([data-window-maximized="true"]) :is(.sheet-overlay, .alert-dialog-overlay, .dialog-overlay, .dialog-overlay-enter, .desktop-startup, .settings-scrim),
+html[data-desktop-runtime="true"]:not([data-window-maximized="true"]) dialog::backdrop {
+  border-radius: 14px;
+}
+
+html[data-desktop-runtime="true"]:not([data-window-maximized="true"]) .sheet-content[data-side="right"] {
+  border-radius: 0 14px 14px 0;
+}
+
+html[data-desktop-runtime="true"]:not([data-window-maximized="true"]) .sheet-content[data-side="left"] {
+  border-radius: 14px 0 0 14px;
+}
+
+.desktop-startup-stage {
+  height: 100%;
+}
+
+.desktop-startup-stage[data-starting="true"] {
+  background: hsl(var(--background));
+}
+
+.desktop-startup-workspace {
+  height: 100%;
+  isolation: isolate;
+}
+
+.desktop-startup-workspace[data-starting="true"] {
+  opacity: 0;
+}
+
+.desktop-startup {
+  position: fixed;
+  inset: 0;
+  display: grid;
+  place-items: center;
+  background: hsl(var(--background));
+  color: hsl(var(--foreground));
+}
+
+.desktop-startup-caption {
+  position: absolute;
+  inset: 0 0 auto;
+  display: flex;
+  height: 40px;
+  justify-content: flex-end;
+}
+
+.desktop-startup-mark {
+  display: flex;
+  flex-direction: column;
+  align-items: center;
+  gap: 20px;
+  padding-bottom: 16px;
+}
+
+.desktop-startup-wordmark {
+  display: inline-flex;
+  font-size: clamp(48px, 6vw, 60px);
+  font-weight: 500;
+  line-height: 1.15;
+  letter-spacing: -.055em;
+}
+
+.desktop-startup-letter {
+  display: block;
+  overflow: hidden;
+  padding-inline: .025em;
+}
+
+.desktop-startup-glyph {
+  display: block;
+  opacity: 0;
+  transform: translateY(110%);
+}
+
+.desktop-startup-note {
+  margin: 0;
+  font-size: 12px;
+  line-height: 1.5;
+  letter-spacing: .08em;
+  color: hsl(var(--muted-foreground));
+  opacity: 0;
+}

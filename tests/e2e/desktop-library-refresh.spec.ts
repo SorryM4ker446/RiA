@@ -66,6 +66,35 @@ const asset = (id: string, image = false) => ({
   createdAt: new Date().toISOString(), referenceCount: 1, modelId: null, description: id,
 });
 
+test("desktop media placeholders appear together before cards enter in sequence @desktop", async () => {
+  const session = await startDesktopWindow();
+  let release!: () => void;
+  const gate = new Promise<void>(resolve => { release = resolve; });
+  try {
+    const { page, server } = session;
+    await page.emulateMedia({ reducedMotion: "no-preference" });
+    await page.route("**/api/media/library?*", async route => {
+      await gate;
+      await route.fulfill({ json: { data: [asset("one"), asset("two")], pageInfo: { nextCursor: null } } });
+    });
+    await page.goto(server.origin + "/media");
+    const placeholders = page.locator(".media-grid > .skeleton");
+    await expect(placeholders.last()).toBeVisible();
+    const delays = await placeholders.evaluateAll(nodes => nodes.map(node => getComputedStyle(node).animationDelay));
+    expect(delays.length).toBeGreaterThan(1);
+    expect(delays.every(delay => delay.split(",").every(value => parseFloat(value) === 0))).toBe(true);
+    release();
+    const cards = page.locator(".media-grid > article");
+    await expect(cards).toHaveCount(2);
+    await expect(placeholders).toHaveCount(0);
+    await expect(cards.first()).toHaveCSS("animation-delay", "0s");
+    expect(await cards.last().evaluate(node => parseFloat(getComputedStyle(node).animationDelay))).toBeGreaterThan(0);
+  } finally {
+    release();
+    await session.close();
+  }
+});
+
 test("desktop resumes an interrupted document index after restart and searches the completed version @desktop", async () => {
   const session = await startDesktopWindow();
   try {

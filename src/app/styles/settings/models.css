@@ -1,0 +1,88 @@
+/* A model's price sheet: hairlines between rows, none above the first or below the last. */
+.price-details-row + .price-details-row {
+  border-top: 1px solid hsl(var(--border) / .55);
+}
+
+.price-details-list {
+  border-block: 1px solid hsl(var(--border) / .55);
+}
+
+/* The catalog's results: held at full height while the catalog is read, then fitted to what they show (up to that
+   height, then scrolling), easing between sizes so the sections below glide instead of jumping. */
+.catalog-scroll {
+  --catalog-frame-max: min(30rem, 65dvh);
+  max-height: var(--catalog-frame-max);
+  transition: height var(--dur-base) var(--ease-out);
+  overflow-y: auto;
+  overscroll-behavior-y: contain;
+  border: 1px solid hsl(var(--border));
+  border-radius: 12px;
+  background: hsl(var(--background));
+  scrollbar-gutter: stable;
+}
+
+.catalog-scroll-state {
+  display: grid;
+  place-items: center;
+  min-height: 9rem;
+}
+
+.catalog-scroll[data-state="loading"] .catalog-scroll-state {
+  min-height: calc(var(--catalog-frame-max) - 2px);
+}
+
+.catalog-scroll-content {
+  animation: overlay-in var(--dur-base) var(--ease-out);
+}
+
+.catalog-scroll:focus-visible {
+  outline: 2px solid hsl(var(--ring));
+  outline-offset: 2px;
+}
+
+.catalog-row {
+  animation: row-in var(--dur-base) var(--ease-out);
+  transition: background-color var(--dur-fast) var(--ease-out);
+}
+
+.catalog-row:hover {
+  background: hsl(var(--muted));
+}
+
+.catalog-scroll-hint {
+  padding: 16px;
+  text-align: center;
+  font-size: 12px;
+  color: hsl(var(--muted-foreground));
+}
+
+.models-section {
+  scroll-margin-top: 1.5rem;
+}
+
+/* The last row's own padding is not added to the space before the next section's line, so the library
+   ends as far above it as the catalog starts below it, with rows or with the empty note. */
+.models-library-list {
+  margin-bottom: -12px;
+}
+
+.models-library-empty {
+  padding: 0;
+}
+
+.models-section-nav {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 4px 16px;
+}
+
+.models-section-nav a {
+  padding: 2px 0;
+  font-size: 13px;
+  color: hsl(var(--muted-foreground));
+  transition: color var(--dur-fast) var(--ease-out);
+}
+
+.models-section-nav a:hover, .models-section-nav a:focus-visible {
+  color: hsl(var(--foreground));
+}

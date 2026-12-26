@@ -1,0 +1,253 @@
+/* Placeholders: invisible but in place until a load has taken a moment, then a fade and a steady shimmer. */
+.skeleton {
+  visibility: hidden;
+  animation: shimmer var(--dur-loop) var(--ease-linear) infinite;
+}
+
+.skeleton[data-late] {
+  visibility: visible;
+  animation: content-in var(--dur-base) var(--ease-out), shimmer var(--dur-loop) var(--ease-linear) infinite;
+}
+
+/* Notes in the bottom-right corner, newest at the bottom; across the bottom in a narrow window.
+   --toast-bottom lifts the stack over a page's own bottom area (useToastClearance). */
+.toast-stack {
+  position: fixed;
+  right: 20px;
+  bottom: var(--toast-bottom, 20px);
+  z-index: 60;
+  width: 340px;
+  max-width: calc(100vw - 32px);
+  pointer-events: none;
+  transition: bottom var(--dur-slow) var(--ease-out);
+}
+
+@media (max-width: 639px) {
+  .toast-stack {
+    right: 16px;
+    left: 16px;
+    width: auto;
+    max-width: none;
+  }
+}
+
+/* Frosted glass like the menus, but denser: the blur is heavy enough that text underneath reads only as soft light and
+   colour, never as words. A fine edge and a lit top line give it a pane's thickness; the shadow lifts it off the page.
+   Each one sits at its offset above the newer ones; it slides in from just below and fades as it goes. */
+.toast {
+  position: absolute;
+  right: 0;
+  bottom: 0;
+  width: 280px;
+  max-width: 100%;
+  display: flex;
+  align-items: flex-start;
+  gap: 10px;
+  padding: 10px 34px 10px 14px;
+  border-radius: 12px;
+  background: hsl(var(--popover) / .74);
+  color: hsl(var(--popover-foreground));
+  box-shadow:
+    0 0 0 1px hsl(var(--foreground) / .07),
+    inset 0 1px 0 hsl(0 0% 100% / .55),
+    0 1px 2px hsl(var(--shadow) / .06),
+    0 16px 36px -12px hsl(var(--shadow) / .3);
+  backdrop-filter: blur(24px) saturate(1.8);
+  font-size: 13px;
+  line-height: 20px;
+  text-align: left;
+  overflow-wrap: anywhere;
+  pointer-events: none;
+  opacity: 1;
+  transform: translateY(calc(var(--toast-offset) * -1));
+  transition: transform var(--dur-slow) var(--ease-out), opacity var(--dur-base) var(--ease-out);
+}
+
+.dark .toast {
+  background: hsl(var(--popover) / .68);
+  box-shadow:
+    0 0 0 1px hsl(var(--foreground) / .11),
+    inset 0 1px 0 hsl(var(--foreground) / .07),
+    0 1px 2px hsl(var(--shadow) / .2),
+    0 18px 40px -12px hsl(var(--shadow) / .7);
+}
+
+/* Two fixed sizes, whatever the text: a plain note, and a wider one for a note with a line on what it means or an
+   action. Longer text wraps inside, so notes stay small and line up on the right. In a narrow window they run across
+   the bottom. */
+.toast[data-size="wide"] {
+  width: 340px;
+}
+
+@media (max-width: 639px) {
+  .toast, .toast[data-size="wide"] {
+    left: 0;
+    width: auto;
+  }
+}
+
+/* Someone who asked the system for less transparency gets the solid pane. */
+@media (prefers-reduced-transparency: reduce) {
+  .toast, .dark .toast {
+    background: hsl(var(--popover) / .98);
+    backdrop-filter: none;
+  }
+}
+
+.toast[data-state="entering"] {
+  opacity: 0;
+  transform: translateY(calc(var(--toast-offset) * -1 + 18px)) scale(.97);
+}
+
+.toast[data-state="leaving"] {
+  opacity: 0;
+  transform: translateY(calc(var(--toast-offset) * -1 + 6px)) scale(.97);
+  transition-duration: var(--dur-base), var(--dur-fast);
+}
+
+.toast[data-state="leaving"] :is(.toast-action, .toast-close) {
+  pointer-events: none;
+}
+
+.toast-icon {
+  flex: none;
+  width: 16px;
+  height: 16px;
+  margin-top: 2px;
+}
+
+.toast[data-tone="error"] .toast-icon {
+  color: hsl(var(--destructive));
+}
+
+.toast[data-tone="warning"] .toast-icon {
+  color: hsl(var(--warning));
+}
+
+.toast-text {
+  display: flex;
+  flex: 1;
+  flex-direction: column;
+  gap: 1px;
+  min-width: 0;
+}
+
+.toast-title {
+  font-weight: 500;
+  letter-spacing: -.006em;
+}
+
+.toast-description {
+  display: -webkit-box;
+  overflow: hidden;
+  -webkit-box-orient: vertical;
+  -webkit-line-clamp: 3;
+  font-size: 12px;
+  line-height: 18px;
+  color: hsl(var(--muted-foreground));
+}
+
+/* One with an action reads left to right: what happened, then the way back. */
+.toast[data-action] {
+  align-items: center;
+}
+
+.toast-action {
+  flex: none;
+  pointer-events: auto;
+  height: 28px;
+  padding: 0 12px;
+  border-radius: 8px;
+  font-size: 12px;
+  font-weight: 500;
+  color: hsl(var(--popover-foreground));
+  background: hsl(var(--foreground) / .07);
+  transition: background-color var(--dur-fast) var(--ease-out);
+}
+
+.toast-action:hover {
+  background: hsl(var(--foreground) / .12);
+}
+
+.toast-action:focus-visible {
+  outline: none;
+  box-shadow: 0 0 0 2px hsl(var(--ring) / .35);
+}
+
+/* Closing by hand is there on the note being pointed at (or focused), and takes clicks only then. */
+.toast-close {
+  position: absolute;
+  top: 8px;
+  right: 8px;
+  display: grid;
+  place-items: center;
+  width: 20px;
+  height: 20px;
+  border-radius: 6px;
+  color: hsl(var(--muted-foreground));
+  opacity: 0;
+  transition:
+    opacity var(--dur-fast) var(--ease-out),
+    color var(--dur-fast) var(--ease-out),
+    background-color var(--dur-fast) var(--ease-out);
+}
+
+.toast[data-pointed] .toast-close, .toast:focus-within .toast-close {
+  opacity: 1;
+  pointer-events: auto;
+}
+
+.toast-close:hover {
+  color: hsl(var(--foreground));
+  background: hsl(var(--foreground) / .07);
+}
+
+.toast-close:focus-visible {
+  opacity: 1;
+  outline: none;
+  box-shadow: 0 0 0 2px hsl(var(--ring) / .35);
+}
+
+.toast-close svg {
+  width: 13px;
+  height: 13px;
+}
+
+@media (prefers-reduced-motion: reduce) {
+  .toast[data-state="entering"], .toast[data-state="leaving"] {
+    transform: translateY(calc(var(--toast-offset) * -1));
+  }
+}
+
+/* Structured inline notice banner shared across non-chat workspace pages. */
+.page-notice {
+  display: flex;
+  align-items: flex-start;
+  gap: 10px;
+  padding: 10px 14px;
+  border-radius: var(--radius-control);
+  font-size: 13px;
+  line-height: 1.55;
+  color: hsl(var(--foreground));
+  background: hsl(var(--field) / .7);
+  box-shadow: inset 0 0 0 1px hsl(var(--border));
+  animation: row-in var(--dur-base) var(--ease-out) both;
+}
+
+.page-notice > svg {
+  width: 15px;
+  height: 15px;
+  margin-top: 2px;
+  flex-shrink: 0;
+  color: hsl(var(--muted-foreground));
+}
+
+.page-notice[data-tone="warning"] {
+  color: hsl(var(--warning));
+  background: hsl(var(--warning) / .08);
+  box-shadow: inset 0 0 0 1px hsl(var(--warning) / .24);
+}
+
+.page-notice[data-tone="warning"] > svg {
+  color: hsl(var(--warning));
+}
