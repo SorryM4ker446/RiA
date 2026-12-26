@@ -5,6 +5,7 @@ import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { fixtureLibraryItem, modelsRouteFixture } from "../helpers/model-fixture";
 import { openRecentConversations } from "../helpers/conversations";
+import { waitForLayoutAnimations } from "../helpers/layout-watch";
 
 const screenshots = join(tmpdir(), "ria-message-navigation-qa");
 const now = "2026-10-20T00:00:00Z";
@@ -205,13 +206,15 @@ test("switching conversations removes old locations during loading and ignores a
   } finally { release(); }
 });
 
-type StreamWindow = Window & { navigationStream: { started: boolean; emit: (chunks: object[], finish?: boolean) => void } };
+type StreamWindow = Window & { navigationStream: {
+  started: boolean; pendingId?: string; emit: (chunks: object[], finish?: boolean) => void;
+} };
 
-async function delayedReply(page: Page) {
-  await page.addInitScript(() => {
+async function delayedReply(page: Page, { holdReceipts = false } = {}) {
+  await page.addInitScript(holdReceipts => {
     const original = window.fetch.bind(window), encoder = new TextEncoder();
     let controller: ReadableStreamDefaultController<Uint8Array>;
-    const stream = { started: false, emit(chunks: object[], finish = false) {
+    const stream: StreamWindow["navigationStream"] = { started: false, emit(chunks: object[], finish = false) {
       for (const chunk of chunks) controller.enqueue(encoder.encode(`data: ${JSON.stringify(chunk)}\n\n`));
       if (finish) { controller.enqueue(encoder.encode("data: [DONE]\n\n")); controller.close(); }
     } };
@@ -222,11 +225,136 @@ async function delayedReply(page: Page) {
       stream.started = true;
       return new Response(new ReadableStream<Uint8Array>({ start(value) {
         controller = value;
-        stream.emit([{ type: "data-submission-saved", data: JSON.parse(String(init?.body)).messages.at(-1).id, transient: true }]);
+        const id = JSON.parse(String(init?.body)).messages.at(-1).id;
+        if (holdReceipts) stream.pendingId = id;
+        else stream.emit([{ type: "data-submission-saved", data: id, transient: true }]);
       } }), { headers: { "content-type": "text/event-stream", "x-vercel-ai-ui-message-stream": "v1" } });
     };
+  }, holdReceipts);
+}
+
+test("saving a queued question never replays the previous manual send's scroll", async ({ page }) => {
+  await panels(page);
+  await page.setViewportSize({ width: 1120, height: 760 });
+  await page.route("**/api/conversations", route => route.fulfill({ json: { data: [summary("a")] } }));
+  await page.route("**/api/conversations/a/messages", route => route.fulfill({ json: { data: history() } }));
+  await delayedReply(page, { holdReceipts: true });
+  await page.goto("/chat");
+  await expect(mark(page, "a-22")).toHaveAttribute("aria-current", "location");
+  const transcript = page.getByTestId("message-list");
+  const gap = () => transcript.evaluate(panel => panel.scrollHeight - panel.clientHeight - panel.scrollTop);
+  const draft = page.locator("textarea[data-chat-draft]");
+  const answer = async (question: string, id: string, text: string) => {
+    const prompt = transcript.getByText(question, { exact: true });
+    await expect(prompt).toBeInViewport();
+    const promptId = await prompt.evaluate(node => node.closest<HTMLElement>("[data-message-id]")!.dataset.messageId);
+    await expect.poll(() => page.evaluate(() => (window as unknown as StreamWindow).navigationStream.pendingId)).toBe(promptId);
+    await page.evaluate(chunks => (window as unknown as StreamWindow).navigationStream.emit(chunks), [
+      { type: "data-submission-saved", data: promptId, transient: true },
+      { type: "start", messageId: id }, { type: "text-start", id: "text" },
+      { type: "text-delta", id: "text", delta: (text + "\n\n").repeat(40) },
+    ]);
+    await expect(anchor(page, id)).toContainText(text);
+    await expect.poll(gap).toBeLessThanOrEqual(2);
+  };
+  await draft.fill("第一个问题");
+  await page.getByRole("button", { name: "发送", exact: true }).click();
+  await answer("第一个问题", "first-answer", "第一段回复。");
+  await draft.fill("排队的问题");
+  await draft.press("Enter");
+  await expect(page.getByRole("list", { name: "排队中的消息" })).toContainText("排队的问题");
+  await page.evaluate(() => (window as unknown as StreamWindow).navigationStream.emit([
+    { type: "text-end", id: "text" }, { type: "finish", finishReason: "stop" },
+  ], true));
+  await answer("排队的问题", "next-answer", "第二段回复。");
+});
+
+for (const interaction of ["scrolling inside reasoning", "selecting the current question"] as const) {
+  test(`${interaction} at the bottom keeps the transcript following new output`, async ({ page }) => {
+    await panels(page);
+    await page.setViewportSize({ width: 1120, height: 760 });
+    await page.route("**/api/conversations", route => route.fulfill({ json: { data: [summary("a")] } }));
+    await page.route("**/api/conversations/a/messages", route => route.fulfill({ json: { data: history() } }));
+    await delayedReply(page);
+    await page.goto("/chat");
+    await expect(mark(page, "a-22")).toHaveAttribute("aria-current", "location");
+    const transcript = page.getByTestId("message-list");
+    const gap = () => transcript.evaluate(panel => panel.scrollHeight - panel.clientHeight - panel.scrollTop);
+    const emit = (chunks: object[]) => page.evaluate(parts => (window as unknown as StreamWindow).navigationStream.emit(parts), chunks);
+    await page.locator("textarea[data-chat-draft]").fill("继续完善这个方案");
+    await page.getByRole("button", { name: "发送", exact: true }).click();
+    await expect.poll(() => page.evaluate(() => (window as unknown as StreamWindow).navigationStream.started)).toBe(true);
+    await emit([
+      { type: "start", messageId: "live-answer" }, { type: "reasoning-start", id: "r" },
+      { type: "reasoning-delta", id: "r", delta: "逐条检查设计细节。\n".repeat(100) },
+    ]);
+    const body = transcript.locator(".message-reasoning-body");
+    await expect(body).toBeVisible();
+    await waitForLayoutAnimations(transcript);
+    await expect.poll(gap).toBeLessThanOrEqual(2);
+    if (interaction === "scrolling inside reasoning") {
+      const start = await body.evaluate(node => node.scrollTop);
+      expect(start).toBeGreaterThan(100);
+      await body.hover();
+      await page.mouse.wheel(0, -100);
+      await expect.poll(() => body.evaluate(node => node.scrollTop)).toBeLessThan(start);
+    } else {
+      await page.getByRole("button", { name: /定位提问 13：继续完善这个方案/ }).click();
+    }
+    expect(await gap()).toBeLessThanOrEqual(2);
+    await emit([
+      { type: "reasoning-end", id: "r" }, { type: "text-start", id: "text" },
+      { type: "text-delta", id: "text", delta: "整理设计细节。\n\n".repeat(36) },
+    ]);
+    await expect(anchor(page, "live-answer")).toContainText("整理设计细节。");
+    await expect.poll(gap).toBeLessThanOrEqual(2);
+    await expect(page.getByRole("button", { name: "回到最新", exact: true })).toHaveCount(0);
   });
 }
+
+test("a refused send before the first smooth scroll frame restores the draft and bottom following", async ({ page }) => {
+  await panels(page);
+  await page.setViewportSize({ width: 1120, height: 760 });
+  await page.emulateMedia({ reducedMotion: "no-preference" });
+  await page.route("**/api/conversations", route => route.fulfill({ json: { data: [summary("a")] } }));
+  await page.route("**/api/conversations/a/messages", route => route.fulfill({ json: { data: history() } }));
+  let refuse!: () => void;
+  const gate = new Promise<void>(resolve => { refuse = resolve; });
+  await page.route("**/api/chat", async route => {
+    const message = route.request().postDataJSON().messages.at(-1);
+    await gate;
+    await route.fulfill({ status: 400, json: { error: {
+      code: "VALIDATION_ERROR", message: "Refused", details: { unsavedMessageId: message.id },
+    } } });
+  });
+  await page.goto("/chat");
+  await expect(mark(page, "a-22")).toHaveAttribute("aria-current", "location");
+  const transcript = page.getByTestId("message-list");
+  const gap = () => transcript.evaluate(panel => panel.scrollHeight - panel.clientHeight - panel.scrollTop);
+  const draft = page.locator("textarea[data-chat-draft]");
+  const text = "长消息开头\n\n" + "这一段需要完整保留。\n\n".repeat(60) + "长消息结尾";
+  await draft.fill(text);
+  await expect.poll(gap).toBeLessThanOrEqual(2);
+  // Hold only the native animation. Its cancellation and all layout scrolls are real.
+  await transcript.evaluate(panel => {
+    const scroll = panel.scrollTo.bind(panel);
+    panel.scrollTo = (options?: ScrollToOptions | number, y?: number) => {
+      if (typeof options === "number") scroll(options, y ?? 0);
+      else if (options?.behavior === "smooth") panel.setAttribute("data-send-started", "");
+      else scroll(options);
+    };
+  });
+  try {
+    await page.getByRole("button", { name: "发送", exact: true }).click();
+    await expect(transcript).toHaveAttribute("data-send-started", "");
+    await expect(transcript).toContainText("长消息开头");
+  } finally { refuse(); }
+  await expect(draft).toHaveValue(text);
+  await expect(transcript.locator("[data-message-id]")).toHaveCount(24);
+  await expect.poll(gap).toBeLessThanOrEqual(2);
+  await page.setViewportSize({ width: 1120, height: 580 });
+  await expect.poll(gap).toBeLessThanOrEqual(2);
+});
 
 test("locating an earlier message during streaming preserves reading position and returning to latest resumes following", async ({ page }) => {
   await panels(page); await page.setViewportSize({ width: 1440, height: 960 });
@@ -542,7 +670,7 @@ test("returning to a growing reply moves smoothly and can be interrupted", async
   await expect.poll(bottomGap).toBeLessThanOrEqual(2);
 });
 
-test("manually scrolling interrupts the send animation and keeps the resulting reading position", async ({ page }) => {
+for (const cpuRate of [1, 3]) test(`manually scrolling interrupts the send animation and keeps the resulting reading position${cpuRate > 1 ? " with CPU throttling" : ""}`, async ({ page }) => {
   await panels(page);
   await page.setViewportSize({ width: 1120, height: 760 });
   await page.route("**/api/conversations", route => route.fulfill({ json: { data: [summary("a")] } }));
@@ -553,6 +681,11 @@ test("manually scrolling interrupts the send animation and keeps the resulting r
   const transcript = page.getByTestId("message-list");
   await transcript.evaluate(panel => { panel.scrollTop = 0; });
   await expect(mark(page, "a-0")).toHaveAttribute("aria-current", "location");
+  if (cpuRate > 1) {
+    // A new compositor frame can land between the wheel gesture and its handler.
+    const session = await page.context().newCDPSession(page);
+    await session.send("Emulation.setCPUThrottlingRate", { rate: cpuRate });
+  }
   await page.getByPlaceholder(/输入你的问题/).fill("可打断的长消息\n\n" + "检查滚动是否已经停止。\n\n".repeat(45));
   const moving = transcript.evaluate(panel => new Promise<void>(resolve => {
     const onScroll = () => {

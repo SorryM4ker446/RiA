@@ -96,7 +96,7 @@ for (const outcome of ["failure", "duplicates", "prepend"] as const) test(`deskt
   } finally { release(); await session.close(); }
 });
 
-for (const interrupted of [false, true]) test(`desktop holds the reading position when a summary arrives after a smooth send ${interrupted ? "is interrupted" : "lands"} @desktop`, async () => {
+for (const interrupt of [null, "pointer", "wheel", "second scroll"] as const) test(`desktop holds the reading position when a summary arrives after a smooth send ${interrupt ? "is interrupted by a " + interrupt : "lands"} @desktop`, async () => {
   const session = await startDesktopWindow();
   try {
     const { page, server } = session;
@@ -115,18 +115,31 @@ for (const interrupted of [false, true]) test(`desktop holds the reading positio
       node.addEventListener(type, function stop() {
         if (node.scrollTop <= 460 || !node.textContent?.includes("长消息开头")) return;
         node.removeEventListener(type, stop);
-        if (interrupt) node.dispatchEvent(new PointerEvent("pointerdown"));
+        if (interrupt === "pointer") node.dispatchEvent(new PointerEvent("pointerdown"));
+        if (interrupt === "wheel") {
+          const before = node.scrollTop;
+          node.dispatchEvent(new WheelEvent("wheel", { deltaY: -36, cancelable: true }));
+          node.setAttribute("data-wheel-distance", String(node.scrollTop - before));
+        }
+        if (interrupt === "second scroll") {
+          // A control outside the transcript can scroll to a different message.
+          node.addEventListener("scrollend", () => node.setAttribute("data-send-stopped", ""), { once: true });
+          node.scrollTo({ top: 380, behavior: "instant" });
+          return;
+        }
         node.setAttribute("data-send-stopped", "");
       });
-    }, interrupted);
+    }, interrupt);
     await page.getByRole("button", { name: "发送", exact: true }).click();
     await expect(panel).toHaveAttribute("data-send-stopped", "");
+    if (interrupt === "wheel") await expect(panel).toHaveAttribute("data-wheel-distance", "-36");
+    if (interrupt === "second scroll") expect(await panel.evaluate(node => node.scrollTop)).toBe(380);
     const prompt = panel.locator('[data-message-role="user"]').last();
-    if (interrupted) await expect(prompt).not.toBeInViewport();
+    if (interrupt) await expect(prompt).not.toBeInViewport();
     else await expect(prompt).toBeInViewport();
     const anchor = await readAt(page);
     const promptId = await prompt.getAttribute("data-message-id");
-    if (!interrupted) expect(anchor.id).toBe(promptId);
+    if (!interrupt) expect(anchor.id).toBe(promptId);
     compacted = true;
     // This answer completed normally. An absent reason makes the client
     // recover from the saved history, which this fixture seeds only once.
@@ -139,6 +152,8 @@ for (const interrupted of [false, true]) test(`desktop holds the reading positio
     await expect(panel.locator('[data-message-id="after-send"]')).toContainText("A late answer.");
     expect(await prompt.getAttribute("data-message-id")).toBe(promptId);
     await assertReading(page, anchor);
+    // Once it has stopped, further wheel gestures belong to the browser.
+    expect(await panel.evaluate(node => node.dispatchEvent(new WheelEvent("wheel", { deltaY: -36, cancelable: true })))).toBe(true);
   } finally { await session.close(); }
 });
 

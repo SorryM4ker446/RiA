@@ -5,12 +5,14 @@ import { CompactionFeedback, ReplyPending } from "./message-thinking";
 import { useDayRollover } from "./message-time";
 import { readThinking } from "@/lib/chat/thinking";
 import { MessageNavigator } from "./message-navigator";
+import { scrollsTranscript, startSendScroll } from "./send-scroll";
 import { storedUpdates } from "./steering-display";
 import { replyResults } from "./reply-presentation";
 import { Button } from "@/components/ui/button";
 import { useAwaitingFirstLoad } from "@/lib/use-awaiting-first-load";
 import { getFileParts, hasLaterUserMessage, readText } from "@/features/chat/page-utils";
 import { writeToClipboard } from "@/lib/clipboard";
+import { motionDurationMs } from "@/lib/ui/motion";
 import { ArrowDown } from "lucide-react";
 import { Fragment, useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState, type MouseEvent } from "react";
 import type { ChatState } from "@/features/chat/use-chat-state";
@@ -61,7 +63,7 @@ function visibleMessageAnchor(panel: HTMLElement, content: HTMLElement) {
   return null;
 }
 
-type ScrollMotion = { kind: "send"; top: number } | { kind: "latest"; frame: number };
+type ScrollMotion = ReturnType<typeof startSendScroll> | { kind: "latest"; frame: number };
 
 function openingIsVisible(article: HTMLElement, rowTop: number, viewport: DOMRect) {
   const markdown = article.querySelector(".markdown-message");
@@ -163,6 +165,7 @@ export function MessageRenderer({
   const unreadMessage = useRef<string | null>(null);
   const unreadFrame = useRef(0);
   const positionedSend = useRef<string | null>(null);
+  const handledReceipt = useRef<typeof sentMessage>(null);
   const scrollMotion = useRef<ScrollMotion | null>(null);
   const previousOutput = useRef<{ id: string; counts: number[] } | null>(null);
   const readingAnchor = useRef<ReturnType<typeof visibleMessageAnchor>>(null);
@@ -264,13 +267,42 @@ export function MessageRenderer({
       onReuseImageForEditing, copyAnswer, onShowSources,
     };
   });
-  const cancelScrollMotion = useCallback(() => {
+  const cancelScrollMotion = useCallback((event?: Event) => {
     const motion = scrollMotion.current;
     scrollMotion.current = null;
     if (motion?.kind === "latest") cancelAnimationFrame(motion.frame);
-    const panel = scrollRef.current;
-    if (motion?.kind === "send" && panel) panel.scrollTo({ top: panel.scrollTop, behavior: "instant" });
+    if (motion?.kind === "send") motion.cancel(event);
   }, []);
+
+  const settleSendScroll = useCallback((panel: HTMLElement, resumeFollowing = false) => {
+    const position = scrollPosition(panel);
+    lastScrollRef.current = position;
+    followingRef.current = resumeFollowing || position.end - position.top <= 2;
+    rememberReading(panel);
+  }, [rememberReading]);
+
+  const interruptScroll = useCallback((event: Event) => {
+    const panel = scrollRef.current;
+    if (!panel || !scrollMotion.current) return;
+    cancelScrollMotion(event);
+    followingRef.current = false;
+    rememberReading(panel);
+    clearVisibleUnread(panel);
+    publishUnread();
+  }, [cancelScrollMotion, clearVisibleUnread, publishUnread, rememberReading]);
+
+  const onWheel = useCallback((event: WheelEvent) => {
+    const panel = scrollRef.current;
+    if (!panel || !scrollsTranscript(panel, event)) return;
+    interruptScroll(event);
+    // The wheel event can arrive before the viewport moves or before a text delta is painted.
+    wheelUp.current = event.deltaY < 0 && panel.scrollTop > 1;
+    if (wheelUp.current) followingRef.current = false;
+    if (event.deltaY > 0 && panel.scrollHeight - panel.scrollTop - panel.clientHeight <= 2) {
+      followingRef.current = true;
+      waitForSendOutput.current = false;
+    }
+  }, [interruptScroll]);
 
   const followLayout = useCallback(() => {
     const panel = scrollRef.current;
@@ -295,6 +327,7 @@ export function MessageRenderer({
       const position = scrollPosition(panel);
       const previous = lastScrollRef.current;
       const gap = position.end - position.top;
+      if (scrollMotion.current?.kind === "send") scrollMotion.current.onScroll(position.top);
       if (!scrollMotion.current) {
         if (gap <= 2 && !wheelUp.current) {
           followingRef.current = true;
@@ -309,33 +342,12 @@ export function MessageRenderer({
     const onScrollEnd = () => {
       wheelUp.current = false;
       const motion = scrollMotion.current;
-      if (motion?.kind !== "send" || Math.abs(panel.scrollTop - Math.min(motion.top, panel.scrollHeight - panel.clientHeight)) > 2) return;
+      if (motion?.kind !== "send" || !motion.finish()) return;
       scrollMotion.current = null;
-      // Only a send that actually lands at the end can resume following.
-      followingRef.current = panel.scrollHeight - panel.clientHeight - panel.scrollTop <= 2;
-      rememberReading(panel);
-    };
-    const interruptScroll = () => {
-      if (!scrollMotion.current) return;
-      cancelScrollMotion();
-      followingRef.current = false;
-      rememberReading(panel);
-      clearVisibleUnread(panel);
-      publishUnread();
-    };
-    const onWheel = (event: WheelEvent) => {
-      if (event.ctrlKey || !event.deltaY) return;
-      interruptScroll();
-      // The wheel event can arrive before the viewport moves or before a text delta is painted.
-      wheelUp.current = event.deltaY < 0 && panel.scrollTop > 1;
-      if (wheelUp.current) followingRef.current = false;
-      if (event.deltaY > 0 && panel.scrollHeight - panel.scrollTop - panel.clientHeight <= 2) {
-        followingRef.current = true;
-        waitForSendOutput.current = false;
-      }
+      settleSendScroll(panel);
     };
     const interruptWithKey = (event: KeyboardEvent) => {
-      if (["ArrowUp", "ArrowDown", "PageUp", "PageDown", "Home", "End", " "].includes(event.key)) interruptScroll();
+      if (["ArrowUp", "ArrowDown", "PageUp", "PageDown", "Home", "End", " "].includes(event.key)) interruptScroll(event);
     };
     panel.addEventListener("scroll", onScroll, { passive: true });
     panel.addEventListener("scrollend", onScrollEnd);
@@ -355,7 +367,7 @@ export function MessageRenderer({
       panel.removeEventListener("pointerdown", interruptScroll);
       panel.removeEventListener("keydown", interruptWithKey);
     };
-  }, [activeChatId, cancelScrollMotion, clearVisibleUnread, publishUnread, rememberReading]);
+  }, [activeChatId, cancelScrollMotion, clearVisibleUnread, interruptScroll, onWheel, rememberReading, settleSendScroll]);
 
   // A moved summary can displace the reader without changing total height.
   const firstMessageId = messages[0]?.id;
@@ -410,6 +422,13 @@ export function MessageRenderer({
     const panel = scrollRef.current;
     if (!panel || awaitingFirstHistoryLoad) return;
     if (!submitting && positionedSend.current && !messages.some(message => message.id === positionedSend.current)) {
+      if (scrollMotion.current?.kind === "send") {
+        // Only followers see an optimistic send move. A refused write may
+        // remove it before the first scroll event. User input cancels it first.
+        cancelScrollMotion();
+        settleSendScroll(panel, sentMessage?.id !== positionedSend.current);
+      }
+      waitForSendOutput.current = false;
       positionedSend.current = null;
     }
     // A reader already following the conversation can see the optimistic
@@ -422,9 +441,12 @@ export function MessageRenderer({
     if (output) output.counts.push(Number(Boolean(imageByMessageId[output.id] || videoByMessageId[output.id])), visibleChanges, visibleSources, updates?.filter(record => record.state === "applied").length ?? 0);
     const previous = previousOutput.current;
     previousOutput.current = output;
-    const confirmedSend = sentMessage?.chatId === activeChatId && positionedSend.current !== sentMessage.id ? sentMessage.id : null;
-    const sentId = pendingSend ? submitting : confirmedSend;
-    const newSend = pendingSend ?? (sentId ? messageElement(panel, sentId) : null);
+    // A queued send can move the viewport without replacing the last manual
+    // receipt. Consume that receipt once, including when already positioned.
+    const receipt = !submitting && sentMessage?.chatId === activeChatId && sentMessage !== handledReceipt.current ? sentMessage : null;
+    const sentId = pendingSend ? submitting : receipt?.id;
+    const newSend = pendingSend ?? (sentId && sentId !== positionedSend.current ? messageElement(panel, sentId) : null);
+    if (receipt && (newSend || receipt.id === positionedSend.current)) handledReceipt.current = receipt;
     const opening = shouldOpenOnLayout({
       openedChatId: openedChatIdRef.current,
       activeChatId,
@@ -478,8 +500,8 @@ export function MessageRenderer({
       unreadMessage.current = null;
       publishUnread();
       cancelScrollMotion();
-      scrollMotion.current = animate ? { kind: "send", top: next } : null;
-      if (!alreadyVisible) panel.scrollTo({ top: next, behavior: animate ? "smooth" : "instant" });
+      if (animate) scrollMotion.current = startSendScroll(panel, next, onWheel);
+      else if (!alreadyVisible) panel.scrollTo({ top: next, behavior: "instant" });
       lastScrollRef.current = scrollPosition(panel);
       if (!animate) {
         const atBottom = lastScrollRef.current.end - lastScrollRef.current.top <= 2;
@@ -504,7 +526,7 @@ export function MessageRenderer({
         publishUnread();
       }
     }
-  }, [messages, lastReply, updates, visibleChanges, visibleSources, imageByMessageId, videoByMessageId, activeChatId, awaitingFirstHistoryLoad, sentMessage, submitting, cancelScrollMotion, followLayout, publishUnread]);
+  }, [messages, lastReply, updates, visibleChanges, visibleSources, imageByMessageId, videoByMessageId, activeChatId, awaitingFirstHistoryLoad, sentMessage, submitting, cancelScrollMotion, followLayout, onWheel, publishUnread, settleSendScroll]);
 
   function jumpToLatest(event: MouseEvent<HTMLButtonElement>) {
     const panel = scrollRef.current;
@@ -520,13 +542,13 @@ export function MessageRenderer({
       clearUnread();
     };
     const position = scrollPosition(panel);
-    if (position.end - position.top <= 2 || window.matchMedia("(prefers-reduced-motion: reduce)").matches) {
+    const duration = window.matchMedia("(prefers-reduced-motion: reduce)").matches
+      ? 0 : motionDurationMs("--dur-base", getComputedStyle(panel), 240);
+    if (position.end - position.top <= 2 || duration === 0) {
       panel.scrollTo({ top: position.end, behavior: "instant" });
       finish();
       return;
     }
-    const durationToken = getComputedStyle(panel).getPropertyValue("--dur-base").trim();
-    const duration = Number.parseFloat(durationToken) * (durationToken.endsWith("ms") ? 1 : 1000) || 240;
     const started = performance.now();
     const motion: ScrollMotion = { kind: "latest", frame: 0 };
     scrollMotion.current = motion;
@@ -550,10 +572,10 @@ export function MessageRenderer({
     if (!panel || !target) return false;
     cancelScrollMotion();
     waitForSendOutput.current = false;
-    followingRef.current = false;
     const top = Math.max(0, Math.min(panel.scrollHeight - panel.clientHeight,
       panel.scrollTop + target.getBoundingClientRect().top - panel.getBoundingClientRect().top - 20));
     if (Math.abs(top - panel.scrollTop) <= 1) return false;
+    followingRef.current = false;
     panel.scrollTo({ top,
       behavior: isPending || window.matchMedia("(prefers-reduced-motion: reduce)").matches ? "auto" : "smooth" });
     return true;
