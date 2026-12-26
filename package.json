@@ -41,7 +41,7 @@
     "desktop:update-manifest": "node scripts/update-manifest.mjs",
     "desktop:acceptance": "node scripts/desktop-release-acceptance.mjs",
     "desktop:verify": "node scripts/verify-desktop-package.mjs",
-    "test:desktop": "npm run desktop:compile && node --import ./tests/helpers/register-typescript.ts --test tests/desktop/*.test.ts",
+    "test:desktop": "npm run desktop:compile && node --import ./tests/helpers/register-typescript.ts --test --test-concurrency=1 \"tests/desktop/@(*-window|settings-store|chat-storage-worker).test.ts\" && node --import ./tests/helpers/register-typescript.ts --test --test-concurrency=2 \"tests/desktop/!(*-window|settings-store|chat-storage-worker).test.ts\"",
     "test:desktop:smoke": "node scripts/smoke-desktop.mjs",
     "test:desktop:dev": "npm run desktop:compile && node scripts/smoke-desktop.mjs --development",
     "test:desktop:package": "node scripts/smoke-desktop.mjs --packaged",

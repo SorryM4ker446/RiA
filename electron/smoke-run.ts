@@ -1,5 +1,6 @@
 /* The checks a desktop smoke run makes against the real window and service. */
 import { canvasSamplePoints, imageAlphaSampler, type CanvasGeometry } from "./workspace-transparency";
+import { once } from "node:events";
 import { existsSync, readFileSync, statSync, writeFileSync } from "node:fs";
 import { dirname, join } from "node:path";
 import { request as httpRequest } from "node:http";
@@ -11,6 +12,19 @@ import { prepareAccountSettingsSmoke, verifyAccountBackupSmoke } from "./account
 import { verifyDocumentProcessorSmoke } from "./document-processor-smoke";
 import { runtime, DESKTOP_COOKIE_NAME, packagedRuntime, applicationVersion, smokeReminders } from "./runtime-state";
 import { restartLocalService } from "./local-service";
+
+// Reopen the page the next check needs. Loading the default service
+// settings first would compile a second page and start unrelated requests
+// on every restart. A fallback to chat is a failed navigation here.
+async function restartAt(destination: string) {
+  await restartLocalService(destination);
+  const origin = runtime.nextServer?.origin;
+  if (!origin) throw new Error("Desktop service did not restart.");
+  if (runtime.mainWindow?.webContents.getURL() !== origin + destination) {
+    throw new Error(`Desktop service did not reopen ${destination}.`);
+  }
+  return origin;
+}
 
 export async function runSmokeAssertion() {
   if (!runtime.mainWindow || !runtime.nextServer) throw new Error("Smoke-test window was not created.");
@@ -133,84 +147,106 @@ export async function runSmokeAssertion() {
   if (caption.lastRight > caption.contentRight) {
     throw new Error(`The window controls overlap the document scrollbar: ${JSON.stringify(caption)}`);
   }
-  async function verifyWorkspaceTransparency() {
-    if (process.platform !== "win32") return;
-    const captureWindow = runtime.mainWindow!;
-    const restoreHidden = !captureWindow.isVisible();
-    if (restoreHidden) captureWindow.showInactive();
+  const captureWindow = runtime.mainWindow;
+  // The native event and its triggering script must both complete. Keep
+  // the deadline in the main process even when the renderer stops painting.
+  async function windowStep(label: string, action: () => unknown, event?: "maximize" | "unmaximize") {
+    const controller = new AbortController();
+    let timer: ReturnType<typeof setTimeout> | undefined;
+    const timeout = new Promise<never>((_, reject) => {
+      timer = setTimeout(() => reject(new Error(`Desktop window timed out during ${label}`)), 8_000);
+    });
     try {
-      await runtime.mainWindow!.webContents.executeJavaScript(`Promise.allSettled(
-        document.getAnimations().filter(animation => animation.effect?.getComputedTiming().endTime !== Infinity).map(animation => animation.finished)
-      ).then(() => new Promise(resolve => requestAnimationFrame(() => requestAnimationFrame(resolve))))`);
-      const geometry = await captureWindow.webContents.executeJavaScript(`(() => {
-        const node = document.querySelector(".chat-transcript");
-        if (!node) throw new Error("The chat transcript did not render");
-        const rect = node.getBoundingClientRect();
-        return { viewport: { width: innerWidth, height: innerHeight }, transcript: {
-          left: rect.left, top: rect.top, height: rect.height, clientLeft: node.clientLeft,
-          paddingLeft: parseFloat(getComputedStyle(node).paddingLeft)
-        }};
-      })()`) as CanvasGeometry;
-      const image = await captureWindow.capturePage();
-      const alpha = imageAlphaSampler(image);
-      const sidebarAlpha = alpha(0.04, 0.55);
-      // Above the corner, where a development run shows Next's own badge.
-      const dockAlpha = alpha(0.98, 0.92);
-      const headerAlpha = alpha(0.8, 0.02);
-      const canvasPoints = canvasSamplePoints(geometry);
-      const canvasAlpha = canvasPoints.map(point => alpha(point.x, point.y));
-      const composerPoint = await captureWindow.webContents.executeJavaScript(`(() => {
-        const node = document.querySelector(".composer-surface");
-        if (!node) throw new Error("The composer surface did not render");
-        const rect = node.getBoundingClientRect();
-        return { x: (rect.left + rect.width / 2) / innerWidth, y: (rect.top + 12) / innerHeight };
-      })()`) as { x: number; y: number };
-      const composerAlpha = alpha(composerPoint.x, composerPoint.y);
-      if ([sidebarAlpha, composerAlpha].some(value => value !== 255) || [dockAlpha, headerAlpha, ...canvasAlpha].some(value => value < 210 || value >= 240)) {
-        try { writeFileSync(join(runtime.desktopPaths!.logsDirectory, "transparency-failure.png"), image.toPNG()); }
-        catch (error) { runtime.logger?.warn("Unable to save transparency failure screenshot", error); }
-        const surfaces = await runtime.mainWindow!.webContents.executeJavaScript(`({
-          route: location.pathname, desktop: document.documentElement.dataset.desktopRuntime,
-          surfaces: ["body", ".workspace-shell", ".workspace-content", ".chat-canvas", ".chat-transcript"].map(selector => {
-            const node = document.querySelector(selector); if (!node) return {selector, absent: true};
-            const style = getComputedStyle(node); return {selector, background: style.backgroundColor, opacity: style.opacity};
-          })
-        })`);
-        throw new Error(`Desktop workspace transparency is incorrect: ${JSON.stringify({ sidebarAlpha, dockAlpha, composerAlpha, headerAlpha, canvasAlpha, canvasPoints, geometry, surfaces })}`);
-      }
-      runtime.logger?.info("Verified solid composer with translucent canvas and dock", { sidebarAlpha, dockAlpha, composerAlpha, headerAlpha, canvasAlpha });
+      const changed = event && once(captureWindow, event, { signal: controller.signal });
+      await Promise.race([Promise.all([changed, Promise.resolve().then(action)]), timeout]);
     } finally {
-      if (restoreHidden && !captureWindow.isDestroyed()) captureWindow.hide();
+      clearTimeout(timer);
+      controller.abort();
     }
   }
 
-  await verifyWorkspaceTransparency();
-
-  // Drive the bridge exactly as a click does, and require the window to change.
-  const captionWindow = runtime.mainWindow;
-  if (captionWindow && !captionWindow.isMaximized()) {
-    const maximized = new Promise<boolean>((resolve) => {
-      const timer = setTimeout(() => resolve(false), 8000);
-      captionWindow.once("maximize", () => { clearTimeout(timer); resolve(true); });
-    });
-    await captionWindow.webContents.executeJavaScript(
-      "window.riaDesktop.windowControls.toggleMaximize()",
-      true,
-    );
-    if (!(await maximized)) {
-      throw new Error(`The maximise caption verb did not reach the window: ${JSON.stringify(caption)}`);
+  async function verifyWorkspaceTransparency() {
+    if (process.platform !== "win32") return;
+    // Wait for two settled frames. An animation can pause or be replaced
+    // while the window changes size, leaving its finished promise pending.
+    await captureWindow.webContents.executeJavaScript(`new Promise(resolve => {
+      let settled = false;
+      function frame() {
+        const busy = document.getAnimations().some(animation =>
+          animation.playState === "running" && animation.playbackRate !== 0 &&
+          Number.isFinite(animation.effect?.getComputedTiming().endTime));
+        if (!busy && settled) return resolve();
+        settled = !busy;
+        requestAnimationFrame(frame);
+      }
+      requestAnimationFrame(frame);
+    })`);
+    const geometry = await captureWindow.webContents.executeJavaScript(`(() => {
+      const node = document.querySelector(".chat-transcript");
+      if (!node) throw new Error("The chat transcript did not render");
+      const rect = node.getBoundingClientRect();
+      return { viewport: { width: innerWidth, height: innerHeight }, transcript: {
+        left: rect.left, top: rect.top, height: rect.height, clientLeft: node.clientLeft,
+        paddingLeft: parseFloat(getComputedStyle(node).paddingLeft)
+      }};
+    })()`) as CanvasGeometry;
+    const image = await captureWindow.capturePage();
+    const alpha = imageAlphaSampler(image);
+    const sidebarAlpha = alpha(0.04, 0.55);
+    // Above the corner, where a development run shows Next's own badge.
+    const dockAlpha = alpha(0.98, 0.92);
+    const headerAlpha = alpha(0.8, 0.02);
+    const canvasPoints = canvasSamplePoints(geometry);
+    const canvasAlpha = canvasPoints.map(point => alpha(point.x, point.y));
+    const composerPoint = await captureWindow.webContents.executeJavaScript(`(() => {
+      const node = document.querySelector(".composer-surface");
+      if (!node) throw new Error("The composer surface did not render");
+      const rect = node.getBoundingClientRect();
+      return { x: (rect.left + rect.width / 2) / innerWidth, y: (rect.top + 12) / innerHeight };
+    })()`) as { x: number; y: number };
+    const composerAlpha = alpha(composerPoint.x, composerPoint.y);
+    if ([sidebarAlpha, composerAlpha].some(value => value !== 255) || [dockAlpha, headerAlpha, ...canvasAlpha].some(value => value < 210 || value >= 240)) {
+      try { writeFileSync(join(runtime.desktopPaths!.logsDirectory, "transparency-failure.png"), image.toPNG()); }
+      catch (error) { runtime.logger?.warn("Unable to save transparency failure screenshot", error); }
+      const surfaces = await captureWindow.webContents.executeJavaScript(`({
+        route: location.pathname, desktop: document.documentElement.dataset.desktopRuntime,
+        surfaces: ["body", ".workspace-shell", ".workspace-content", ".chat-canvas", ".chat-transcript"].map(selector => {
+          const node = document.querySelector(selector); if (!node) return {selector, absent: true};
+          const style = getComputedStyle(node); return {selector, background: style.backgroundColor, opacity: style.opacity};
+        })
+      })`);
+      throw new Error(`Desktop workspace transparency is incorrect: ${JSON.stringify({ sidebarAlpha, dockAlpha, composerAlpha, headerAlpha, canvasAlpha, canvasPoints, geometry, surfaces })}`);
     }
-    await verifyWorkspaceTransparency();
-    const restored = new Promise<boolean>(resolve => {
-      const timer = setTimeout(() => resolve(false), 8000);
-      captionWindow.once("unmaximize", () => { clearTimeout(timer); resolve(true); });
-    });
-    captionWindow.unmaximize();
-    if (!(await restored)) throw new Error("The transparent window did not restore after maximization");
-    const bounds = captionWindow.getBounds();
-    captionWindow.setSize(1100, 720);
-    await verifyWorkspaceTransparency();
-    captionWindow.setBounds(bounds);
+    runtime.logger?.info("Verified solid composer with translucent canvas and dock", { sidebarAlpha, dockAlpha, composerAlpha, headerAlpha, canvasAlpha });
+  }
+
+  // Keep the same window visible across the native transitions. An
+  // occluding window must not suspend the frames used for pixel checks.
+  const showForCapture = process.platform === "win32" && !captureWindow.isVisible();
+  const wasThrottled = process.platform === "win32" && captureWindow.webContents.getBackgroundThrottling();
+  try {
+    if (wasThrottled) captureWindow.webContents.setBackgroundThrottling(false);
+    if (showForCapture) captureWindow.showInactive();
+    await windowStep("initial capture", verifyWorkspaceTransparency);
+    if (!captureWindow.isMaximized()) {
+      await windowStep("caption maximize", () => captureWindow.webContents.executeJavaScript(
+        "window.riaDesktop.windowControls.toggleMaximize()", true,
+      ), "maximize");
+      await windowStep("maximized capture", verifyWorkspaceTransparency);
+      await windowStep("restore", () => captureWindow.unmaximize(), "unmaximize");
+      const bounds = captureWindow.getBounds();
+      try {
+        captureWindow.setSize(1100, 720);
+        await windowStep("resized capture", verifyWorkspaceTransparency);
+      } finally {
+        if (!captureWindow.isDestroyed()) captureWindow.setBounds(bounds);
+      }
+    }
+  } finally {
+    if (!captureWindow.isDestroyed()) {
+      if (showForCapture) captureWindow.hide();
+      if (wasThrottled) captureWindow.webContents.setBackgroundThrottling(true);
+    }
   }
 
   const unauthenticatedResponse = await fetch(`${runtime.nextServer.origin}/api/conversations`);
@@ -292,8 +328,9 @@ export async function runSmokeAssertion() {
   await prepareConversationSmoke(runtime.nextServer.origin, `${DESKTOP_COOKIE_NAME}=${runtime.desktopSessionToken}`, conversationId);
   const libraryFixture = seedMediaLibrarySmoke(runtime.desktopPaths.databaseFile, runtime.desktopPaths.mediaDirectory, asset.assetId, conversationId);
   await prepareAccountSettingsSmoke(runtime.nextServer.origin, `${DESKTOP_COOKIE_NAME}=${runtime.desktopSessionToken}`);
-  await restartLocalService();
-  if (!runtime.nextServer) throw new Error("Desktop service did not restart.");
+  const wordDocument = importedDocuments.find(document => document.pageNumber === null);
+  if (!wordDocument) throw new Error("Desktop Word fixture is missing");
+  await restartAt(`/knowledge/documents/${encodeURIComponent(wordDocument.id)}`);
   await runtime.reminderPoller?.poll();
   if (smokeReminders.filter(task => task.id === reminderId).length !== 1) throw new Error("Desktop task notification replayed after service restart");
   const persistedResponse = await fetch(`${runtime.nextServer.origin}/api/conversations`, {
@@ -328,18 +365,13 @@ export async function runSmokeAssertion() {
     const results = await search.json() as { data?: Array<{ documentId: string }> };
     if (!search.ok || !results.data?.some(result => result.documentId === document.id)) throw new Error("Desktop document index did not survive a service restart");
   }
-  const wordDocument = importedDocuments.find(document => document.pageNumber === null);
-  if (!wordDocument) throw new Error("Desktop Word fixture is missing");
   const sessionCookie = `${DESKTOP_COOKIE_NAME}=${runtime.desktopSessionToken}`;
   const dataDirectory = dirname(runtime.desktopPaths.databaseFile);
-  await verifyDocumentProcessorSmoke(runtime.mainWindow!, runtime.nextServer.origin, sessionCookie, wordDocument.id, dataDirectory);
+  await verifyDocumentProcessorSmoke(runtime.mainWindow!, runtime.nextServer.origin, sessionCookie, dataDirectory);
   await verifyConversationSmoke(runtime.mainWindow!, runtime.nextServer.origin, sessionCookie, conversationId, dataDirectory);
   await verifyMediaLibrarySmoke(runtime.mainWindow!, runtime.nextServer.origin, sessionCookie, libraryFixture, asset.assetId, mediaBytes, dataDirectory);
   await runtime.reminderPoller?.stop(); await runtime.conversationAlerts?.stop();
-  await verifyAccountBackupSmoke(runtime.mainWindow!, runtime.nextServer.origin, sessionCookie, dataDirectory, async () => {
-    await restartLocalService();
-    return runtime.nextServer!.origin;
-  });
+  await verifyAccountBackupSmoke(runtime.mainWindow!, runtime.nextServer.origin, sessionCookie, dataDirectory, restartAt);
   const log = readFileSync(runtime.desktopPaths.logFile, "utf8");
   if (!log.includes("Next stdout") || log.includes(`desktop-smoke-key-${process.pid}`) || statSync(runtime.desktopPaths.logFile).size > DESKTOP_LOG_LIMITS.maxBytes) {
     throw new Error("Desktop service output did not use bounded, redacted logging");

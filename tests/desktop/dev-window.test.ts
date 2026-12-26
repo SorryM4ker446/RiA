@@ -1,5 +1,6 @@
 import assert from "node:assert/strict";
-import { spawnSync } from "node:child_process";
+import { spawn, spawnSync } from "node:child_process";
+import { once } from "node:events";
 import { copyFileSync, existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { dirname, join, resolve } from "node:path";
@@ -13,7 +14,7 @@ const repositoryRoot = resolve(dirname(fileURLToPath(import.meta.url)), "..", ".
 test("desktop development launcher allows the application window to become visible", {
   skip: process.platform !== "win32" && "Windows process startup visibility regression",
   timeout: 30_000,
-}, () => {
+}, async () => {
   const electronExecutable = resolveInstalledElectron();
   const root = mkdtempSync(join(tmpdir(), "ria-dev-window-"));
   try {
@@ -27,13 +28,15 @@ test("desktop development launcher allows the application window to become visib
       const { writeFileSync } = require("node:fs");
       const { join } = require("node:path");
       const root = join(__dirname, "..");
+      writeFileSync(join(root, "electron.pid"), String(process.pid));
+      const profile = app.commandLine.getSwitchValue("user-data-dir");
       app.setPath("userData", join(root, "user-data"));
       let finished = false;
       function finish(result) {
         if (finished) return;
         finished = true;
         clearTimeout(deadline);
-        writeFileSync(join(root, "window-result.json"), JSON.stringify(result));
+        writeFileSync(join(root, "window-result.json"), JSON.stringify({ ...result, profile }));
         process.exitCode = result.visible ? 0 : 1;
         // Close the window normally so its renderer releases the fixture directory before teardown.
         app.quit();
@@ -52,16 +55,30 @@ test("desktop development launcher allows the application window to become visib
         return window.loadURL("data:text/html,<title>Desktop startup regression check</title><p>Checking window visibility</p>");
       }).catch(() => finish({ visible: false, error: "Window initialization failed" }));
     `);
-    const environment: NodeJS.ProcessEnv = { ...process.env, OPENROUTER_API_KEY: "" };
+    const environment: NodeJS.ProcessEnv = { ...process.env, OPENROUTER_API_KEY: "", DESKTOP_USER_DATA_DIR: join(root, "user-data") };
     delete environment.ELECTRON_RUN_AS_NODE;
-    const result = spawnSync(process.execPath, [join(root, "scripts", "run-desktop-dev.mjs")], {
-      cwd: root, env: environment, encoding: "utf8", windowsHide: true, timeout: 20_000,
+    const launcher = spawn(process.execPath, [join(root, "scripts", "run-desktop-dev.mjs")], {
+      cwd: root, env: environment, stdio: ["ignore", "ignore", "inherit"], windowsHide: true,
     });
-    assert.ifError(result.error);
+    // Let the launcher observe Electron exiting. Killing the launcher first
+    // can leave Chromium holding the directory and hide the timeout behind EPERM.
+    const deadline = AbortSignal.timeout(20_000);
+    const stop = () => {
+      if (!launcher.pid || launcher.exitCode !== null || launcher.signalCode !== null) return;
+      const pidFile = join(root, "electron.pid");
+      const electronPid = existsSync(pidFile) ? Number(readFileSync(pidFile, "utf8")) : 0;
+      const target = Number.isSafeInteger(electronPid) && electronPid > 0 ? electronPid : launcher.pid;
+      spawnSync(join(process.env.SystemRoot ?? "C:/Windows", "System32", "taskkill.exe"),
+        ["/PID", String(target), "/T", "/F"], { windowsHide: true, stdio: "ignore" });
+    };
+    deadline.addEventListener("abort", stop, { once: true });
+    const [status] = await once(launcher, "close").finally(() => deadline.removeEventListener("abort", stop));
+    deadline.throwIfAborted();
     assert.ok(existsSync(join(root, "window-result.json")), "Electron must report window visibility");
     const windowResult = JSON.parse(readFileSync(join(root, "window-result.json"), "utf8"));
+    assert.equal(windowResult.profile, join(root, "user-data"));
     assert.equal(windowResult.visible, true, windowResult.error || "The desktop window remained hidden after show()");
-    assert.equal(result.status, 0);
+    assert.equal(status, 0);
   } finally {
     if (resolve(dirname(root)) !== resolve(tmpdir())) throw new Error("Unexpected test directory");
     rmSync(root, { recursive: true, force: true });

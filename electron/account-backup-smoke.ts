@@ -1,3 +1,4 @@
+import { once } from "node:events";
 import { mkdirSync, readFileSync } from "node:fs";
 import { dirname, resolve } from "node:path";
 import type { BrowserWindow, DownloadItem, Event, WebContents } from "electron";
@@ -11,7 +12,7 @@ export async function prepareAccountSettingsSmoke(origin: string, cookie: string
   await saved.json();
 }
 
-export async function verifyAccountBackupSmoke(window: BrowserWindow, origin: string, cookie: string, dataDirectory: string, restart: () => Promise<string>) {
+export async function verifyAccountBackupSmoke(window: BrowserWindow, origin: string, cookie: string, dataDirectory: string, restart: (destination: string) => Promise<string>) {
   if (process.env.DESKTOP_SMOKE_TEST !== "1") throw new Error("Account check requires smoke mode");
   const headers = { Cookie: cookie, "Content-Type": "application/json" };
   async function data(path: string, method = "GET", body?: unknown) {
@@ -32,15 +33,19 @@ export async function verifyAccountBackupSmoke(window: BrowserWindow, origin: st
     }
     throw new Error('Desktop backup page did not render');
   })()`);
-  const id = await window.webContents.executeJavaScript(`(async () => {
+  const waitForBackup = (expected?: string): Promise<string> => window.webContents.executeJavaScript(`(async () => {
+    const expected = ${JSON.stringify(expected ?? null)};
     const deadline = Date.now() + 10000;
     while (Date.now() < deadline) {
-      const article = document.querySelector('article[aria-label^="备份 "]');
-      if (article) return article.getAttribute('aria-label').slice(3);
+      for (const article of document.querySelectorAll('article[aria-label^="备份 "]')) {
+        const id = article.getAttribute('aria-label').slice(3);
+        if (article.getClientRects().length && (!expected || expected === id)) return id;
+      }
       await new Promise(resolve => setTimeout(resolve, 100));
     }
-    throw new Error('Desktop backup was not created');
-  })()`) as string;
+    throw new Error(expected ? 'Desktop safety backup did not appear after restore' : 'Desktop backup was not created');
+  })()`);
+  const id = await waitForBackup();
   if (!/^[a-f0-9-]{36}$/.test(id)) throw new Error("Invalid backup smoke ID");
   const folder = resolve(dataDirectory, "smoke-backup-downloads"), destination = resolve(folder, `${id}.riab`);
   if (dirname(destination) !== folder) throw new Error("Unexpected backup download path");
@@ -79,9 +84,31 @@ export async function verifyAccountBackupSmoke(window: BrowserWindow, origin: st
   const unconfirmed = await fetch(`${origin}/api/backups/${id}`, { method: "POST", headers, body: JSON.stringify({ confirm: false }) });
   if (unconfirmed.status !== 400) throw new Error("Desktop restore did not require confirmation");
   await unconfirmed.json();
-  const restored = await data(`/api/backups/${id}`, "POST", { confirm: true });
-  if (!restored.safetyBackupId) throw new Error("Desktop restore omitted the safety backup");
-  origin = await restart();
+  // Restore replaces the open document via the workspace event stream.
+  // Subscribe first so the restart cannot race that navigation.
+  const reload = new AbortController();
+  const deadline = setTimeout(() => reload.abort(new Error("Desktop restore did not reload the window")), 10_000);
+  const windowVersion = () => window.webContents.executeJavaScript("document.documentElement.dataset.workspaceVersion");
+  let restoredVersion: string;
+  try {
+    const [, restored] = await Promise.all([
+      once(window.webContents, "did-finish-load", { signal: reload.signal }),
+      data(`/api/backups/${id}`, "POST", { confirm: true }),
+    ]);
+    if (!restored.safetyBackupId) throw new Error("Desktop restore omitted the safety backup");
+    restoredVersion = restored.safetyBackupId;
+    if (window.webContents.getURL() !== `${origin}/chat?settings=backups` || await windowVersion() !== restoredVersion) {
+      throw new Error("Desktop backup page did not reopen in the restored workspace");
+    }
+  } finally {
+    clearTimeout(deadline);
+    reload.abort();
+  }
+  // The document can finish loading before the settings overlay has
+  // fetched the restored backup list and mounted its controls.
+  await waitForBackup(restoredVersion);
+  origin = await restart("/?settings=models");
+  if (await windowVersion() !== restoredVersion) throw new Error("Desktop workspace version did not survive restart");
   if ((await data("/api/models")).backupRetentionDays !== 7 || (await data(`/api/backups/${id}`)).counts.assets !== original.counts.assets) throw new Error("Desktop restored data did not survive restart");
   if ((await data("/api/tasks")).some((task: { enabled: boolean }) => task.enabled)) throw new Error("Desktop restore left a task switched on");
   const media = await data("/api/media/library");
@@ -89,7 +116,6 @@ export async function verifyAccountBackupSmoke(window: BrowserWindow, origin: st
     const response = await fetch(`${origin}${asset.url}`, { headers });
     if (!response.ok || (await response.arrayBuffer()).byteLength !== asset.byteSize) throw new Error("Desktop restored media is unavailable");
   }
-  await window.loadURL(`${origin}/?settings=models`);
   await window.webContents.executeJavaScript(`(async () => {
     const deadline = Date.now() + 10000;
     while (Date.now() < deadline) {

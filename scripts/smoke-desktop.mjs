@@ -12,6 +12,7 @@ const packageVersion = JSON.parse(readFileSync(join(repositoryRoot, "package.jso
 const development = process.argv.includes("--development");
 const installed = process.argv.includes("--installed");
 const packaged = installed || process.argv.includes("--packaged");
+if (development && packaged) throw new Error("Choose either a development server or a packaged application.");
 const forceStandalone = !development && !packaged;
 /*
  * Records a data folder move before the launch, so the application has to run it
@@ -39,8 +40,11 @@ const documentFixtures = JSON.stringify([
   { filename: "scan.pdf", data: (await scannedPdf([["Aurora warehouse opens on Thursdays."]])).toString("base64"), expected: "Thursdays", pageNumber: 1 },
 ]);
 
-if (!existsSync(join(repositoryRoot, ".desktop-runtime", "server.js"))) {
-  throw new Error("Desktop runtime is missing. Run npm run desktop:build first.");
+const runtimeDirectory = packaged ? join(dirname(electronExecutable), "resources", ".desktop-runtime") : join(repositoryRoot, ".desktop-runtime");
+const serverEntry = join(runtimeDirectory, "server.js");
+if (!development && !existsSync(serverEntry)) {
+  const hint = packaged ? "Check the selected application package." : "Run npm run desktop:build first.";
+  throw new Error(`Desktop runtime is missing: ${serverEntry}. ${hint}`);
 }
 if (!existsSync(electronExecutable)) {
   throw new Error(`Desktop executable is missing: ${electronExecutable}`);
@@ -48,7 +52,6 @@ if (!existsSync(electronExecutable)) {
 
 // The installed runtime directory is read-only for standard users and must be
 // left empty by uninstall, so the service may not write caches beside its code.
-const runtimeDirectory = packaged ? join(dirname(electronExecutable), "resources", ".desktop-runtime") : join(repositoryRoot, ".desktop-runtime");
 const startedAt = Date.now();
 function runtimeCacheWrites() {
   const written = [];
@@ -124,7 +127,10 @@ function verifyDataMove() {
 
 const child = spawn(
   electronExecutable,
-  packaged ? [] : [join(repositoryRoot, "electron-dist", "main.js")],
+  [
+    ...(packaged ? [] : [join(repositoryRoot, "electron-dist", "main.js")]),
+    `--user-data-dir=${testRoot}`,
+  ],
   {
   cwd: repositoryRoot,
   env: {
@@ -133,7 +139,7 @@ const child = spawn(
     DESKTOP_SMOKE_TEST: "1",
     DESKTOP_SMOKE_START_MAXIMIZED: process.argv.includes("--maximized") ? "1" : "0",
     DESKTOP_PROJECT_ROOT: repositoryRoot,
-    DESKTOP_RUNTIME_DIR: forceStandalone ? join(repositoryRoot, ".desktop-runtime") : "",
+    DESKTOP_RUNTIME_DIR: forceStandalone ? runtimeDirectory : "",
     DESKTOP_USER_DATA_DIR: testRoot,
     DESKTOP_DATA_DIR: development ? join(testRoot, "data") : "",
     DESKTOP_NODE_EXECUTABLE: process.execPath,

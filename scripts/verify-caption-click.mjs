@@ -55,6 +55,7 @@ const child = spawn(
   electronExecutable,
   [
     join(repositoryRoot, "electron-dist", "main.js"),
+    `--user-data-dir=${testRoot}`,
     `--remote-debugging-port=${debugPort}`,
     // Restoring can put this test window entirely behind another window.
     // Keep Chromium rendering so the visibility and animation checks still

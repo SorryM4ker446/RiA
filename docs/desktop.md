@@ -75,7 +75,9 @@ Quitting hides the Windows UI, removes the tray icon, unregisters global keyboar
 
 Desktop logs rotate at 2 MiB per file, retaining the active file plus three archives (`desktop.log.1` through `.3`), up to 8 MiB total. Next stdout/stderr goes through the same parent-process writer and redaction rules instead of a file descriptor that bypasses rotation. Complete output lines are buffered across chunks for redaction; lines over 16 Ki characters are omitted, and entries larger than a file are replaced with an omission marker. Oversized logs from older versions are capped when rotated. Rotation/write failures do not stop the app; diagnostics may be lost when the log directory is unwritable. Do not use these bounded diagnostic files as durable audit logs.
 
-There is no browser-only variant. `npm run dev` still starts the bare Next.js service for a fast loop and for the development-mode desktop smoke, but it is not a delivery form and it does not exercise Electron IPC or the desktop-session boundary.
+Use `npm run dev` (Webpack) or `npm run dev:turbopack` to iterate on shared browser behaviour. Electron development and `npm run test:desktop:dev` both launch `next dev` with Turbopack. The Electron development server keeps hot reload active within each run and starts with a fresh compilation after a restart. Reusing the previous development cache can trigger repeated page reloads. Browser development and production builds keep their default cache settings.
+
+The development smoke test uses the checkout's migrations and needs no standalone build. It exercises Electron IPC and restarts the local service twice, first opening the imported document and then checking the model settings after a backup restore.
 
 ## Sidebar
 
@@ -244,7 +246,9 @@ If an installed copy fails to start, inspect the log at the fixed path.
 %APPDATA%/RiA/data/logs/desktop.log
 ```
 
-Migration failures keep the previous database and create a timestamped backup before applying migrations to an existing application database. Do not delete the data directory while diagnosing a failure.
+RiA initializes a new database in one transaction. Before upgrading an existing database it saves a timestamped copy of `app.db` in `backups/`. It then commits each migration separately, after checking foreign keys. If one step fails, that step rolls back and earlier steps stay applied. The next launch resumes at the first pending step. Keep the data directory and the backup from before the first upgrade attempt while diagnosing a failure.
+
+If you return to an older version, use the database backup that matches that version. For example, builds that predate schedule tracking cannot maintain the record of which due time a running task claimed. Restoring a backup also returns the database to its state at that time. Keep a separate copy of newer data before restoring. The migration backup covers only `app.db`.
 
 The same log helps when the window freezes while the process keeps running. Startup records the Windows version and GPU feature status, and the log notes when the window stops and resumes responding (with the stall length) and when the renderer or another child process such as the GPU process exits unexpectedly.
 

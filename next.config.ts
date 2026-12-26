@@ -135,6 +135,11 @@ const nextConfig: NextConfig = {
   },
   // Leave room for handlers to detect overflow before Proxy truncates a network chunk.
   experimental: {
+    // Electron restarts the dev server in place. Restoring Turbopack's
+    // previous entry can make each HMR subscription request another reload.
+    ...(process.env.NODE_ENV === "development" && process.env.APP_RUNTIME === "desktop"
+      ? { turbopackFileSystemCacheForDev: false }
+      : {}),
     proxyClientMaxBodySize: Math.max(MEDIA_LIMITS.uploadBodyBytes, DOCUMENT_UPLOAD_LIMITS.bodyBytes) + 1024 * 1024,
     // The desktop service runs from a per-machine installation directory that
     // standard users cannot write and that uninstall must leave empty. Keep the
