@@ -31,13 +31,13 @@ async function desktopBridge(page: Page, locale: string) {
 /** The same content every run, so only a change to the interface shows up. */
 async function seed(page: Page) {
   await configureOfflineModels(page, { chat: "anthropic/claude-opus-4.6" });
-  // Created last, so chat opens on the conversation with messages.
   for (const title of ["旅行行李清单", "读书笔记：设计心理学"]) await browserApi(page, "/api/conversations", "POST", { title });
   const chat = (await browserApi(page, "/api/conversations", "POST", { title: "季度复盘提纲" })).body.data;
   const lines = ["帮我整理本季度的复盘提纲。", "## 复盘提纲\n\n1. **目标回顾**：对照季度目标逐项核对。\n2. **关键数据**：收入、留存与成本三项。\n3. **问题与改进**：每个问题对应一个负责人。\n\n> 先给结论，再展开细节。"];
   for (const [index, content] of lines.entries()) await browserApi(page, `/api/conversations/${chat.id}/messages`, "POST", { role: index ? "assistant" : "user", content, status: "success" });
   for (const title of ["复习泛型笔记", "整理周报"]) await browserApi(page, "/api/tasks", "POST", { kind: "prompt", title, prompt: `${title}。`, cron: "0 9 * * *", timeZone: "UTC" });
   await browserApi(page, "/api/knowledge", "POST", { key: "回答风格", value: "先给结论，再列三点理由。" });
+  return chat.id as string;
 }
 
 const pages: { name: string; path: string; ready: (page: Page) => Promise<void> }[] = [
@@ -65,9 +65,12 @@ for (const size of windows) for (const locale of ["zh-CN", "en-US"] as const) {
       // A fixed afternoon, so what follows the clock (the home page greets by the hour) is the same in every run.
       await page.clock.setFixedTime(new Date("2026-11-14T15:00:00Z"));
       await openWorkspace(page, app.origin);
-      await seed(page);
+      const conversationId = await seed(page);
       for (const entry of pages) {
-        await page.goto(`${app.origin}${entry.path}`);
+        const url = new URL(entry.path, app.origin);
+        // The active conversation can differ from the most recently created one.
+        if (url.pathname === "/chat") url.searchParams.set("conversationId", conversationId);
+        await page.goto(url.href);
         await entry.ready(page);
         await page.waitForFunction(() => document.fonts.status === "loaded");
         await page.waitForTimeout(300);
