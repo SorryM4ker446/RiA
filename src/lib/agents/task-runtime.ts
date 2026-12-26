@@ -11,8 +11,15 @@ import { t } from "@/lib/locale";
 import type { ModelRef } from "@/lib/models/preferences-schema";
 import { ApiError } from "@/lib/server/api-error";
 import { projectAccess } from "@/tools/file-access";
+import { templateAllowsTool } from "@/tools/template-access";
+import { db } from "@/db";
+import { readAssistantSnapshot } from "@/lib/assistants/schema";
+import type { TaskContextMode, TaskContextRecord } from "./context-info";
+import type { ParentContext } from "./parent-context";
 
 export type TaskRequest = DelegationRequest & {
+  context?: TaskContextMode;
+  parentContext?: ParentContext;
   task: string; runId?: string | null; modelRef: ModelRef; toolIds?: string[]; documentCollections?: string[];
   parentToolCallId: string; userText: readonly string[];
   parentCapabilities?: ParentCapabilities;
@@ -24,6 +31,7 @@ export type TaskRequest = DelegationRequest & {
 };
 
 export type TaskLifetime = {
+  onContext?: (info: TaskContextRecord) => Promise<void>;
   signal?: AbortSignal; subagentId?: string;
   onStep?: (tool: string) => void;
   onToolCount?: (count: number) => void;
@@ -33,6 +41,7 @@ export type Delegation = Awaited<ReturnType<typeof prepareDelegation>>;
 /** Bind once per invocation, before looking up history or publishing a running task. */
 export async function prepareDelegation(request: DelegationRequest & {
   chatId?: string | null; parentCapabilities?: ParentCapabilities;
+  context?: TaskContextMode; documentCollections?: string[]; toolIds?: string[];
 }) {
   const { chatId, parentCapabilities: parent, directory, access = "read-only" } = request;
   const allows = delegatedTools(request, parent);
@@ -53,10 +62,40 @@ export async function prepareDelegation(request: DelegationRequest & {
   const directoryScope = selected && directory !== undefined ? await resolveDelegatedDirectory(selected, directory) : undefined;
   const workspace = selected && directoryScope
     ? { ...selected, label: directoryScope.relativePath, path: directoryScope.absolutePath } : selected;
+  const inherited = request.context === "summary" || request.context === "fork";
+  const collections = new Set(request.documentCollections ?? []);
+  const documents = new Map<string, string>();
+  async function eligibleDocuments(ids: string[]) {
+    if (!ids.length) return new Map<string, string>();
+    const rows = await db.knowledgeDocument.findMany({ where: { id: { in: ids } }, select: { id: true, contentHash: true, collection: true } });
+    return new Map(rows.filter(row => !collections.size || collections.has(row.collection ?? "")).map(row => [row.id, row.contentHash]));
+  }
+  async function bindDocuments(sources: { documentId: string; contentHash: string }[]) {
+    const allowed = await eligibleDocuments([...new Set(sources.map(source => source.documentId))]);
+    for (const { documentId, contentHash } of sources) {
+      if (allowed.get(documentId) === contentHash) documents.set(documentId, contentHash);
+    }
+    return documents as ReadonlyMap<string, string>;
+  }
   async function verifyWorkspace() {
     const current = await conversationWorkspace(chatId);
     if (current?.id !== selected?.id || current?.path !== selected?.path) throw changed();
     if (directoryScope) await verifyDelegatedDirectory(directoryScope);
+    // The live parent can lose authority even when a child starts from a
+    // brief or a previous report. Only recheck tools actually delegated.
+    if (chatId && (parent || inherited)) {
+      const chat = await db.chat.findUnique({ where: { id: chatId }, select: { assistantConfig: true } });
+      if (!chat) throw changed();
+      const template = readAssistantSnapshot(chat.assistantConfig);
+      if (parent && template && (!templateAllowsTool(template.tools, "runSubagent")
+        || parent.hasAction(tool => allows(tool) && !templateAllowsTool(template.tools, tool.id)))) throw changed();
+      const currentCollections = new Set(template?.collections ?? []);
+      if (collections.size !== currentCollections.size || [...collections].some(id => !currentCollections.has(id))) throw changed();
+      if (documents.size) {
+        const visible = await eligibleDocuments([...documents.keys()]);
+        for (const [id, hash] of documents) if (visible.get(id) !== hash) throw changed();
+      }
+    }
   }
   async function readInstructions(signal?: AbortSignal) {
     if (!workspace) return null;
@@ -69,7 +108,7 @@ export async function prepareDelegation(request: DelegationRequest & {
       return readProjectInstructions(workspace);
     }, () => true);
   }
-  return { access, allows, workspace, directoryScope, verifyWorkspace, readInstructions };
+  return { access, allows, workspace, directoryScope, verifyWorkspace, readInstructions, bindDocuments };
 }
 
 export function taskExecutionGuard(delegation: Delegation, { signal, runId, subagentId }: TaskLifetime & { runId?: string | null }) {

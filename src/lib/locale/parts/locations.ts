@@ -172,6 +172,8 @@ export const locationMessages = {
   "server.knowledgeFolders.nested": "这个文件夹和已同步的「{folder}」重叠，同一个文件会变成两份文档。请选择不重叠的文件夹。",
   "server.subagent.noModel": "没有可以运行子代理的模型。",
   "server.subagent.noConversation": "子代理只能在对话里运行。",
+  "server.subagent.contextConflict": "使用 previousId 续问时请省略 context。如需继承主对话上下文，请省略 previousId 并新建任务。",
+  "server.subagent.contextRequired": "无法安全地传递主对话上下文。请在完整的任务简报中重述所有约束并使用 fresh，或缩小任务范围。",
   "server.subagent.notFound": "这个对话里没有这个子代理。",
   "server.subagent.directoryReadOnly": "指定子目录时只允许只读委派。",
   "server.subagent.toolUnavailable": "本次委派不允许使用该工具。",

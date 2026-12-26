@@ -428,8 +428,9 @@ between 2,048 and 16,384 tokens and never above the model's output limit. Regula
 summary calls enforce a stored state budget and follow the chat output rule above.
 Each call may use the input budget less that length. The timeout is
 60 seconds per 2,048 output tokens. A request may make at most **Compaction calls per request**
-summary calls (default 20, in model call limits), shared by older-turn summaries
-and in-stream compaction. Once used up, the request continues with labelled
+summary calls (default 20, in model call limits), shared by older-turn summaries,
+in-stream compaction and [sub-agent handoffs](subagents.md#choosing-context).
+Once used up, ordinary compaction continues with labelled
 excerpts and its execution details show that the limit was reached. If an
 older-turn summary ran out of calls after completing some batches, the waiting
 request can also use that bounded draft as incomplete historical evidence. The draft
@@ -452,11 +453,11 @@ handoff and the effort setting gives no portable bound for that share.
 The attempt requires at least two calls remaining, leaving the receiving model
 a call to write a draft if it fails. Older messages without an actual model
 record use the regular path.
-Summary calls run within a chat request or in the background job after one, are attributed
-as `summary` in usage and are subject to the concurrency limit; those within a
-request stop with it, and they
-do not consume the daily background allowance or background cost ceilings,
-which apply to scheduled work. Failure, timeout or incomplete output can leave
+Summary calls count as `summary` in usage and share the concurrency limit.
+Calls within a request stop with it. Ordinary history and task compaction do
+not consume the daily background allowance or background cost ceilings.
+When an automatic task delegates work, generating the child's initial handoff
+also counts against that task's spending limits. Failure, timeout or incomplete output can leave
 explicitly incomplete excerpts in place. Original records remain intact, and the model can look them
 up: `readConversationHistory` finds text in this conversation's saved messages and tool
 results and reads one by the `toolCallId` or message id it was shown, a page of 20,000

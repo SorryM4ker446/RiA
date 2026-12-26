@@ -44,6 +44,48 @@ test("sub-agents inherit scheduled spending limits and keep their own usage sour
   assert.equal(summary.controls.calls, 0);
 });
 
+test("a delegated summary uses automatic spending limits while a manually started task still runs", async t => {
+  const { getModelProvider } = await import("@/lib/models/providers");
+  const { runTaskAgent } = await import("@/lib/agents/task");
+  const { captureParentContext } = await import("@/lib/agents/parent-context");
+  const provider = new MockLanguageModelV3({ doGenerate: async () => ({
+    content: [{ type: "text", text: "Review only." }], finishReason: { unified: "stop", raw: "stop" }, warnings: [],
+    usage: { inputTokens: { total: 10, noCache: 10, cacheRead: 0, cacheWrite: 0 }, outputTokens: { total: 5, text: 5, reasoning: 0 } },
+  }) });
+  t.mock.method(getModelProvider("openrouter"), "createChatModel", () => provider);
+  const { id: chatId } = await db.chat.create({ data: { title: "Summary admission" } });
+  const text = "Do not edit the document.";
+  const parentContext = captureParentContext({
+    chatId, runId: null, updates: [], textOnlySummary: false,
+    original: [
+      { id: "request", role: "user", parts: [{ type: "text", text }] },
+      { id: "reply", role: "assistant", parts: [{ type: "text", text: "Understood." }] },
+      { id: "review", role: "user", parts: [{ type: "text", text: "Review the proposal." }] },
+    ],
+    fitted: { messages: [{ role: "user", content: text }, { role: "assistant", content: "Understood." },
+      { role: "user", content: "Review the proposal." }], summary: "", requests: [] },
+  });
+  const task = { chatId, modelRef: CHAT_MODEL_REF, task: "Review the proposal.", parentToolCallId: "review",
+    context: "summary" as const, parentContext, tools: [], unattended: true, userText: [text] };
+  const prefs = await getModelPreferences();
+  const rates = { ["openrouter:" + CHAT_MODEL_REF.modelId]: { inputPerMillion: 1, outputPerMillion: 1, perRequest: null } };
+  await saveModelPreferences({ ...prefs, rates, callLimits: { ...prefs.callLimits, backgroundDailyEstimatedUsd: 0 } });
+  assert.equal((await runTaskAgent({ ...task, scheduled: true })).status, "failed");
+  assert.equal(provider.doGenerateCalls.length, 0);
+  assert.equal((await runTaskAgent({ ...task, scheduled: false })).status, "done");
+  assert.equal(provider.doGenerateCalls.length, 2);
+  const manual = await usageSummary("summary");
+  assert.equal(manual.totals.requests, 1);
+  assert.equal(manual.controls.estimatedUsd, 0);
+  assert.equal((await usageSummary("agent")).totals.requests, 1);
+  await limits({ backgroundDailyEstimatedUsd: 1 });
+  assert.equal((await runTaskAgent({ ...task, scheduled: true })).status, "done");
+  const summary = await usageSummary("summary");
+  assert.equal(summary.totals.requests, 2);
+  assert.equal((await usageSummary("agent")).totals.requests, 2);
+  assert.ok(summary.controls.estimatedUsd > 0);
+});
+
 test("scheduled estimates count visual input once and include tool definitions on both call paths", async () => {
   const prefs = await getModelPreferences();
   await saveModelPreferences({ ...prefs, rates: { [CHAT_MODEL_REF.providerId + ":" + CHAT_MODEL_REF.modelId]: { inputPerMillion: 1, outputPerMillion: 1, perRequest: null } } });

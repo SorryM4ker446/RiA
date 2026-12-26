@@ -7,6 +7,7 @@ import { currentTurn } from "@/lib/models/call-slots";
 import { liveSubagents, stopLiveSubagent, type LiveSubagent } from "./live-subagents";
 import type { subagentHistory } from "./subagent-history";
 import type { TaskRequest, Delegation } from "./task-runtime";
+import { readTaskContextInfo, type TaskContextRecord } from "./context-info";
 import { ApiError, failComponentLoad } from "@/lib/server/api-error";
 import { t } from "@/lib/locale";
 import { receiptCount, reportNotice, reportPreview, type ReportPreview } from "./report-context";
@@ -36,12 +37,13 @@ export { formatReports } from "./report-context";
 export type SubagentStatus = "running" | "done" | "failed" | "stopped" | "interrupted";
 export type SubagentView = {
   previousId?: string;
+  contextInfo?: TaskContextRecord;
   id: string; chatId: string; runId: string | null; toolCallId: string; title: string; background: boolean; status: SubagentStatus;
   startedAt: string; finishedAt: string | null; currentStep: string | null; toolCalls: number;
   report: string | null; notRun: NotRun[]; error: string | null;
 };
-export type SubagentEvent = { chatId: string; id: string; toolCallId: string; status: SubagentStatus; currentStep: string | null };
-export type SubagentOutcome = { status: "done" | "failed" | "stopped"; report: string; notRun: NotRun[]; toolCalls: number; error?: string };
+export type SubagentEvent = { chatId: string; id: string; toolCallId: string; status: SubagentStatus; currentStep: string | null; contextInfo?: TaskContextRecord };
+export type SubagentOutcome = { status: "done" | "failed" | "stopped"; report: string; notRun: NotRun[]; toolCalls: number; error?: string; contextInfo?: TaskContextRecord };
 
 type Registry = {
   listeners: Set<(event: SubagentEvent) => void>;
@@ -83,6 +85,9 @@ export type StartSubagent = TaskRequest & {
  * turn, is an outcome like the others.
  */
 export async function startSubagent(params: StartSubagent): Promise<{ id: string; outcome: Promise<SubagentOutcome> }> {
+  if (params.previousId !== undefined && params.context !== undefined) {
+    throw new ApiError({ code: "VALIDATION_ERROR", message: t("server.subagent.contextConflict") });
+  }
   const id = newId();
   const controller = new AbortController();
   const live: LiveSubagent = { id, chatId: params.chatId, runId: params.runId, taskRunId: currentTurn()?.taskRunId,
@@ -100,6 +105,11 @@ export async function startSubagent(params: StartSubagent): Promise<{ id: string
   else params.turnSignal?.addEventListener("abort", stopWithTurn, { once: true });
   let history: Awaited<ReturnType<typeof subagentHistory>> | undefined;
   let delegation: Delegation;
+  // A brief alone needs no model-specific fitting. Other decisions are made
+  // when the child knows its window, and can change if the model switches.
+  const requested = params.context ?? "fresh";
+  let contextInfo: TaskContextRecord | undefined = params.previousId ? undefined
+    : requested === "fresh" ? { requested, actual: requested } : { requested };
   try {
     const { subagentScope, subagentHistory } = await import("./subagent-history").catch(failComponentLoad);
     controller.signal.throwIfAborted();
@@ -110,7 +120,7 @@ export async function startSubagent(params: StartSubagent): Promise<{ id: string
       history = await subagentHistory(params.chatId, params.previousId, scope.scopeHash, visibleToTurn);
     }
     controller.signal.throwIfAborted();
-    await db.subagentRun.create({ data: { id, previousId: params.previousId, scopeHash: scope.scopeHash,
+    await db.subagentRun.create({ data: { id, previousId: params.previousId, scopeHash: scope.scopeHash, contextInfo,
       scheduled: params.scheduled ?? params.unattended ?? false,
       chatId: params.chatId, runId: params.runId ?? null, toolCallId: params.parentToolCallId, title: params.title, task: params.task, background: params.background } });
   } catch (error) {
@@ -133,6 +143,20 @@ export async function startSubagent(params: StartSubagent): Promise<{ id: string
       const { runTaskAgent } = await import("./task").catch(failComponentLoad);
       controller.signal.throwIfAborted();
       const ran = await runTaskAgent({ ...task, subagentId: id, history, chatId: params.chatId, signal: controller.signal,
+        onContext: params.previousId || requested === "fresh" ? undefined : async info => {
+          controller.signal.throwIfAborted();
+          const decision = readTaskContextInfo(info);
+          if (!decision || decision.requested !== requested) {
+            throw new ApiError({ code: "VALIDATION_ERROR", message: t("server.subagent.contextRequired") });
+          }
+          try {
+            await db.subagentRun.update({ where: { id, status: "running" }, data: { contextInfo: decision } });
+          } catch (cause) {
+            throw new Error("persistence-error", { cause });
+          }
+          contextInfo = decision;
+          emit({ chatId: params.chatId, id, toolCallId: live.toolCallId, status: "running", currentStep: live.currentStep, contextInfo });
+        },
         onToolCount: count => { live.toolCalls = count; },
         onStep: tool => {
           live.currentStep = tool;
@@ -148,6 +172,7 @@ export async function startSubagent(params: StartSubagent): Promise<{ id: string
       live.settling = true;
       params.turnSignal?.removeEventListener("abort", stopWithTurn);
     }
+    if (contextInfo) result = { ...result, contextInfo };
     // A foreground report goes straight back to the step waiting for it, so it is delivered as it ends.
     try {
       await db.subagentRun.update({ where: { id }, data: {
@@ -165,7 +190,7 @@ export async function startSubagent(params: StartSubagent): Promise<{ id: string
     // Out of the registry only once the record says how it ended: a record still "running" that the
     // registry does not hold reads as cut off by a restart, and its report would be lost.
     liveSubagents.delete(id);
-    emit({ chatId: params.chatId, id, toolCallId: live.toolCallId, status: result.status, currentStep: null });
+    emit({ chatId: params.chatId, id, toolCallId: live.toolCallId, status: result.status, currentStep: null, contextInfo });
     for (const listener of registry.finished) {
       try { listener(params.chatId, result, params.background); } catch { /* One listener failing does not keep the others from hearing it. */ }
     }
@@ -238,8 +263,10 @@ type Row = Awaited<ReturnType<typeof db.subagentRun.findMany>>[number];
 const notRunOf = (value: unknown): NotRun[] => Array.isArray(value) ? value as NotRun[] : [];
 function view(row: Row): SubagentView {
   const live = row.status === "running" ? liveSubagents.get(row.id) : undefined;
+  const contextInfo = !row.previousId && readTaskContextInfo(row.contextInfo);
   return {
     ...(row.previousId ? { previousId: row.previousId } : {}),
+    ...(contextInfo && { contextInfo }),
     id: row.id, chatId: row.chatId, runId: row.runId, toolCallId: row.toolCallId, title: row.title, background: row.background, status: row.status as SubagentStatus,
     startedAt: row.startedAt.toISOString(), finishedAt: row.finishedAt?.toISOString() ?? null, currentStep: live?.currentStep ?? null,
     toolCalls: live?.toolCalls ?? row.toolCalls, report: row.report, notRun: notRunOf(row.notRun), error: row.error,
