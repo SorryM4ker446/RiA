@@ -7,7 +7,7 @@ These rules apply to all Codex work in this repository.
 - Do not run `git commit`, `git push`, create or merge a pull request, or otherwise publish changes. The user performs all of these operations manually.
 - After completing the requested changes, run the relevant validation, summarize the changes and results, and stop for user acceptance.
 - Read-only remote queries needed for the task, such as inspecting GitHub Actions workflows or logs, are allowed during investigation and validation.
-- Keep internal planning labels private to local planning material. Do not include them in source code, test names, code comments, public documentation, commit messages, or pull request descriptions. Describe observable behavior and actual functionality instead.
+- Internal development plans, review reports, and phase records must remain local and must never be tracked, committed, or pushed with Git. Keep internal planning labels private to local planning material. Do not include them in source code, test names, code comments, public documentation, commit messages, or pull request descriptions. Describe observable behavior and actual functionality instead.
 - Preserve unrelated user changes and never overwrite or discard them.
 - Do not record real passwords, database connection strings, signing secrets, or other credentials in repository files, logs, or handoff notes.
 - For CI-related validation, first inspect the current GitHub Actions workflow and any relevant failed-run logs. Match its Node/npm versions, environment variables, worker/shard settings and clean dependency installation; do not infer runner behavior from the local machine.
