@@ -1,8 +1,9 @@
 import assert from "node:assert/strict";
+import { createHash } from "node:crypto";
 import { after, beforeEach, test } from "node:test";
 import type { TestContext } from "node:test";
 import { existsSync, mkdtempSync, readdirSync, realpathSync, rmSync } from "node:fs";
-import { utimes } from "node:fs/promises";
+import { utimes, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { NextRequest } from "next/server";
@@ -79,6 +80,34 @@ test("portable restore keeps task conversations' effective memory settings when 
     assert.equal(chat.scheduledJobs.length, 0);
     assert.equal(chat.ephemeral, !usesMemory);
   }
+});
+
+test("portable messages drop local execution and usage links without rewriting tool results", async () => {
+  const { ASSISTANT_TOOL_MESSAGE_PREFIX: prefix } = await import("@/lib/ai/ui-message");
+  const reply = {
+    type: "assistant-tool-message", text: "kept answer", modelLabel: "provider/model",
+    tools: [{ toolName: "external", toolCallId: "call", state: "output-available", output: { runId: "external-job", usageId: "external-ref" } }],
+  };
+  const current = prefix + JSON.stringify(reply);
+  const previous = prefix + JSON.stringify({ ...reply, runId: "local", runIds: ["first", "local"], usageId: "local-usage" });
+  await db.chat.create({ data: { title: "executions", messages: { create: { role: "assistant", content: previous } } } });
+  const backup = await exclusiveDataOperation(() => archive.createAccountBackup());
+  const file = await files.openBackup(backup.id);
+  const { manifest } = await archive.readBackupManifest(file).finally(() => file.close());
+  const archived = manifest.chats[0].messages[0].content;
+  assert.equal((await db.message.findFirstOrThrow()).content, previous);
+
+  // Restore a manifest from a build that still exported local links.
+  manifest.chats[0].messages[0].content = previous;
+  const bytes = Buffer.from(JSON.stringify(manifest));
+  const header = Buffer.alloc(44);
+  header.write("RIAB0001");
+  header.writeUInt32BE(bytes.length, 8);
+  createHash("sha256").update(bytes).digest().copy(header, 12);
+  await writeFile(await files.backupFile(backup.id), Buffer.concat([header, bytes]));
+  await exclusiveDataOperation(() => restoreAccountBackup(backup.id));
+  const restored = (await db.message.findFirstOrThrow()).content;
+  assert.deepEqual({ archived, restored }, { archived: current, restored: current });
 });
 
 test("portable restore interrupts pending model calls and retains local daily allowances", async () => {

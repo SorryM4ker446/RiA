@@ -16,7 +16,10 @@ of their own after the media files, and the manifest describes each block by siz
 and SHA-256. Restore checks every block before anything is replaced, keeps chunk
 identities so citations still resolve, rebuilds the keyword index from the text,
 and restores usable vectors with their provider and model when the contextual
-hash still matches the passage. With an embedding model configured, the library
+hash still matches the passage. Some older format 2 archives contain unreadable
+vectors or references to unknown providers. RiA skips those vectors and keeps
+the associated text. Import and restore still reject vector ranges that overlap,
+leave gaps or extend beyond the block. With an embedding model configured, the library
 can rebuild missing or incompatible vectors in the background. This can send
 text to the provider and incur charges. Archives from before format 2 contain
 no document vectors. Older readers reject format 2 archives.

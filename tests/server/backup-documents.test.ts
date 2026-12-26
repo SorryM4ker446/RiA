@@ -2,6 +2,7 @@ import assert from "node:assert/strict";
 import { createHash } from "node:crypto";
 import { syncBuiltinESMExports } from "node:module";
 import fs, { writeFile } from "node:fs/promises";
+import { gzipSync, gunzipSync } from "node:zlib";
 import { after, beforeEach, test, type TestContext } from "node:test";
 import { createTestDatabase } from "../helpers/database";
 
@@ -75,6 +76,40 @@ test("format 2 archives carry each document's chunks and vectors in a block, and
   assert.ok(keyword.sources.some(source => source.snippet.includes("SQLITE_MAX_ATTACHED")), "the keyword index is rebuilt from the text, terms with underscores included");
 });
 
+test("a damaged local vector cannot make a new portable or safety backup unrestorable", async () => {
+  const pages = Array.from({ length: 6 }, (_, index) => ({ pageNumber: index + 1, text: `policy${index} original passage` }));
+  const { document } = await indexDocument({ filename: "policies.pdf", format: "pdf", byteSize: 80, pages });
+  const chunks = await db.documentChunk.findMany({ where: { documentId: document.id }, orderBy: { ordinal: "asc" } });
+  assert.equal(chunks.length, pages.length);
+  for (const [index, chunk] of chunks.entries()) {
+    await db.documentChunk.update({ where: { id: chunk.id }, data: {
+      vector: index === 1 ? new Uint8Array([1, 2, 3]) : index === 2 ? new Uint8Array(8) : encodeDocumentVector([index, 1]),
+      embeddingModelProvider: index === 3 ? "unrecognized" : model.providerId,
+      embeddingModelId: index === 4 ? "x".repeat(201) : model.modelId,
+      embeddingContextHash: hashDocumentContent(documentEmbeddingText(chunk, document)),
+    } });
+  }
+  const backup = await exclusiveDataOperation(() => archive.createAccountBackup(false));
+  const bytes = await fs.readFile(await files.backupFile(backup.id));
+  const imported = await upload(bytes);
+  await exclusiveDataOperation(() => imports.completeBackupImport(imported));
+  assert.deepEqual((await db.documentChunk.findUniqueOrThrow({ where: { id: chunks[1].id } })).vector, new Uint8Array([1, 2, 3]));
+  const checkRestored = async () => {
+    const restored = await db.knowledgeDocument.findFirstOrThrow({ include: { chunks: { orderBy: { ordinal: "asc" } } } });
+    assert.deepEqual(restored.pages, pages);
+    assert.deepEqual(restored.chunks.map(chunk => chunk.id), chunks.map(chunk => chunk.id));
+    assert.deepEqual(restored.chunks.map(chunk => chunk.vector), [
+      encodeDocumentVector([0, 1]), null, null, null, null, encodeDocumentVector([5, 1]),
+    ]);
+    assert.ok((await retrieveDocuments("policy1")).sources.some(source => source.chunkId === chunks[1].id));
+  };
+  const { safetyBackupId } = await exclusiveDataOperation(() => restoreAccountBackup(imported));
+  await checkRestored();
+  await db.knowledgeDocument.deleteMany({});
+  await exclusiveDataOperation(() => restoreAccountBackup(safetyBackupId));
+  await checkRestored();
+});
+
 test("an archive written before format 2 still restores its documents, with the keyword index rebuilt from the text", async () => {
   const settings = defaultModelPreferences();
   const date = new Date().toISOString();
@@ -134,15 +169,90 @@ async function upload(bytes: Buffer) {
   return id;
 }
 
-for (const damage of ["checksum", "document metadata", "repeated chunk IDs"]) {
+function documentBlock(payload: unknown, vectors: Uint8Array[]) {
+  const json = Buffer.from(JSON.stringify(payload));
+  const header = Buffer.alloc(12);
+  header.write("RIAD"); header.writeUInt32BE(1, 4); header.writeUInt32BE(json.length, 8);
+  return gzipSync(Buffer.concat([header, json, ...vectors]));
+}
+
+test("older format 2 archives keep the text and usable vectors around invalid slices", async () => {
+  const valid = encodeDocumentVector([1, 0])!;
+  const vectors = [new Uint8Array([1, 2, 3]), valid, valid, valid, new Uint8Array(8), new Uint8Array(0), valid];
+  const pages = vectors.map((_, i) => ({ pageNumber: i + 1, text: `policy${i} original passage` }));
+  const { document } = await indexDocument({ filename: "legacy.pdf", format: "pdf", byteSize: 80, pages });
+  const chunks = await db.documentChunk.findMany({ where: { documentId: document.id }, orderBy: { id: "asc" },
+    select: { id: true, chunkKey: true, ordinal: true, pageNumber: true, text: true, heading: true, tokenCount: true } });
+  assert.equal(chunks.length, vectors.length);
+  await db.chat.create({ data: { title: "kept conversation" } });
+  const manifest = await manifestOf((await archive.createAccountBackup(false)).id);
+
+  // The old writer included the raw bytes and metadata of each local vector in chunk order.
+  let offset = 0;
+  const archived = chunks.map((chunk, i) => {
+    const vector = {
+      providerId: i === 2 ? "former-provider" : model.providerId, modelId: i === 3 ? "x".repeat(201) : model.modelId,
+      contextHash: hashDocumentContent(documentEmbeddingText(chunk, document)), offset, length: vectors[i].byteLength,
+    };
+    offset += vector.length;
+    return { ...chunk, vector };
+  });
+  const block = documentBlock({ pages, chunks: archived }, vectors);
+  const description = manifest.documents[0];
+  assert.ok("content" in description);
+  description.content = { byteSize: block.length, sha256: createHash("sha256").update(block).digest("hex") };
+  const id = await upload(archiveBytes(manifest, [block]));
+  await db.knowledgeDocument.deleteMany({});
+  await db.chat.deleteMany({});
+  assert.equal((await exclusiveDataOperation(() => imports.completeBackupImport(id))).counts.documents, 1);
+  assert.equal(await db.knowledgeDocument.count(), 0);
+  await exclusiveDataOperation(() => restoreAccountBackup(id));
+  assert.equal((await db.chat.findFirstOrThrow()).title, "kept conversation");
+  const restored = await db.knowledgeDocument.findFirstOrThrow({ include: { chunks: { orderBy: { id: "asc" } } } });
+  assert.deepEqual(restored.pages, pages);
+  assert.deepEqual(restored.chunks.map(chunk => chunk.id), chunks.map(chunk => chunk.id));
+  assert.deepEqual(restored.chunks.map(chunk => chunk.vector), [null, valid, null, null, null, null, valid]);
+  assert.deepEqual(restored.chunks.map(chunk => chunk.embeddingModelProvider), [null, model.providerId, null, null, null, null, model.providerId]);
+  assert.ok((await retrieveDocuments(`policy${chunks[0].ordinal}`)).sources.some(source => source.chunkId === chunks[0].id));
+});
+
+for (const damage of ["checksum", "document metadata", "repeated chunk IDs", "misaligned vector", "vector overlap", "vector gap", "vector overflow", "non-string vector provider", "extra vector field"]) {
   test(`import rejects a damaged second document before publishing the archive (${damage})`, async () => {
+    const damageVector = damage.includes("vector");
     for (const filename of ["first.txt", "second.txt"]) {
-      await indexDocument({ filename, format: "txt", byteSize: 6, pages: [{ pageNumber: null, text: "sample" }] });
+      await indexDocument({ filename, format: "txt", byteSize: 6, pages: damageVector
+        ? [{ pageNumber: 1, text: "first" }, { pageNumber: 2, text: "second" }] : [{ pageNumber: null, text: "sample" }] });
+    }
+    if (damageVector) {
+      for (const chunk of await db.documentChunk.findMany({ include: { document: true } })) {
+        await db.documentChunk.update({ where: { id: chunk.id }, data: {
+          vector: encodeDocumentVector([1, 0]), embeddingModelProvider: model.providerId, embeddingModelId: model.modelId,
+          embeddingContextHash: hashDocumentContent(documentEmbeddingText(chunk, chunk.document)),
+        } });
+      }
     }
     const original = await archive.createAccountBackup(false);
     let bytes: Buffer = await fs.readFile(await files.backupFile(original.id));
     if (damage === "checksum") bytes[bytes.length - 3] ^= 0xff;
-    else if (damage === "repeated chunk IDs") {
+    else if (damageVector) {
+      const start = 44 + bytes.readUInt32BE(8);
+      const manifest = JSON.parse(bytes.subarray(44, start).toString("utf8"));
+      const end = start + manifest.documents[0].content.byteSize;
+      const frame = gunzipSync(bytes.subarray(end));
+      const vectorStart = 12 + frame.readUInt32BE(8);
+      const payload = JSON.parse(frame.subarray(12, vectorStart).toString("utf8"));
+      const vector = payload.chunks[1].vector;
+      assert.deepEqual([vector.offset, vector.length], [8, 8]);
+      if (damage === "vector overlap") Object.assign(vector, { offset: 4, length: 12 });
+      else if (damage === "vector gap") Object.assign(vector, { offset: 12, length: 4 });
+      else if (damage === "vector overflow") vector.length = 12;
+      else if (damage === "non-string vector provider") vector.providerId = null;
+      else if (damage === "extra vector field") vector.extra = "unknown";
+      else vector.length = 3;
+      const broken = documentBlock(payload, [frame.subarray(vectorStart)]);
+      manifest.documents[1].content = { byteSize: broken.length, sha256: createHash("sha256").update(broken).digest("hex") };
+      bytes = archiveBytes(manifest, [bytes.subarray(start, end), broken]);
+    } else if (damage === "repeated chunk IDs") {
       const start = 44 + bytes.readUInt32BE(8);
       const manifest = JSON.parse(bytes.subarray(44, start).toString("utf8"));
       const first = manifest.documents[0].content;

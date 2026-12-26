@@ -66,6 +66,29 @@ test("workspace backup downloads and confirmed restore preserve media and busine
   expect(app.providerCalls).toHaveLength(1);
 });
 
+test("restore confirmation distinguishes providers and still shows legacy model IDs", { tag: "@integration" }, async ({ page, app }) => {
+  await register(page, app.origin);
+  await openBackups(page, app.origin);
+  await page.getByRole("button", { name: "创建备份", exact: true }).click();
+  const row = page.getByRole("article");
+  await expect(row).toHaveCount(1);
+  await page.route("**/api/backups/*", async route => {
+    const response = await route.fetch();
+    const json = await response.json();
+    const shared = { name: "Shared", modelId: "chat-v1" };
+    json.data.models = {
+      restored: [{ ...shared, providerId: "openrouter" }, { name: "Legacy", modelId: "vendor/chat:free" }],
+      removed: [{ ...shared, providerId: "deepseek" }],
+    };
+    await route.fulfill({ response, json });
+  }, { times: 1 });
+  await chooseRowAction(page, row, "恢复");
+  const dialog = page.getByRole("dialog", { name: "确认覆盖当前数据？" });
+  await expect(dialog.getByText("重新添加：Shared·openrouter:chat-v1、Legacy·vendor/chat:free", { exact: true })).toBeVisible();
+  await expect(dialog.getByText("移除：Shared·deepseek:chat-v1", { exact: true })).toBeVisible();
+  await dialog.getByRole("button", { name: "取消操作" }).click();
+});
+
 test("a late restore preview cannot open over a different settings section", { tag: "@integration" }, async ({ page, app }) => {
   await register(page, app.origin);
   await openBackups(page, app.origin);

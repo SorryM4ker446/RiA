@@ -372,6 +372,32 @@ test("manual writes leave unusable vectors eligible for a future rebuild", async
   assert.equal((await staleEmbeddingSummary()).stale, 0);
 });
 
+test("portable restore keeps usable entry vectors and rebuilds only the unusable ones", async () => {
+  const { createAccountBackup } = await import("@/lib/backups/archive");
+  const { restoreAccountBackup } = await import("@/lib/backups/restore");
+  const { exclusiveDataOperation } = await import("@/lib/server/data-operations");
+  await selectEmbeddingModel();
+  await db.memory.createMany({ data: [[], [0, 0], [1, 0]].map((embedding, index) => ({
+    key: `policy${index}`, value: "travel allowance", embedding,
+    embeddingModelId: modelRef.modelId, embeddingModelProvider: modelRef.providerId,
+  })) });
+  const backup = await exclusiveDataOperation(() => createAccountBackup(false));
+  await exclusiveDataOperation(() => restoreAccountBackup(backup.id));
+  const stored = await db.memory.findMany({ orderBy: { key: "asc" } });
+  assert.deepEqual(stored.map(row => row.embedding), [null, null, [1, 0]]);
+  assert.deepEqual(stored.map(row => row.embeddingModelId), [null, null, modelRef.modelId]);
+  assert.deepEqual(stored.map(row => row.embeddingModelProvider), [null, null, modelRef.providerId]);
+  assert.equal((await staleEmbeddingSummary()).stale, 2);
+  assert.equal(providerState.embeddingCalls.length, 0);
+  providerState.embeddingFunction = () => [1, 0];
+  const rebuilt = await reindexStaleEmbeddings();
+  assert.equal(rebuilt.reindexed, 2);
+  assert.equal(rebuilt.remaining, 0);
+  assert.deepEqual(providerState.embeddingCalls.flat().sort(), ["policy0 travel allowance", "policy1 travel allowance"]);
+  const found = await searchKnowledge({ query: "reimbursement", topK: 3 });
+  assert.deepEqual(found.results.map(item => item.title).sort(), ["policy0", "policy1", "policy2"]);
+});
+
 test("an unusable vector cannot count as indexed or start another automatic request", async () => {
   await selectEmbeddingModel();
   await db.memory.create({ data: { key: "missing", value: "content", embeddingModelId: modelRef.modelId, embeddingModelProvider: modelRef.providerId } });
