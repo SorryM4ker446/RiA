@@ -17,6 +17,7 @@ import { sendChatCommand } from "@/features/commands/chat-commands";
 import { t, tf } from "@/lib/locale";
 import { useLocale } from "@/lib/locale/client";
 import { removalKey } from "@/lib/ui/removal";
+import { motionDurationMs } from "@/lib/ui/motion";
 import { sidebarWorkspaces, workspacePathDetails } from "./workspace-labels";
 
 /*
@@ -180,7 +181,7 @@ export function SidebarConversations() {
       }));
     if (moved && !reduced) {
       const style = getComputedStyle(document.documentElement);
-      const duration = Number.parseFloat(style.getPropertyValue("--dur-base"));
+      const duration = motionDurationMs("--dur-base", style);
       const easing = style.getPropertyValue("--ease-out").trim();
       for (const [node, position] of positions) {
         const offset = (previousPositions.current.get(node) ?? position) - position;

@@ -3,6 +3,7 @@ import { useCallback, useEffect, useLayoutEffect, useRef, useState } from "react
 import { ChevronRight } from "lucide-react";
 import { useLocale } from "@/lib/locale/client";
 import { t, tf } from "@/lib/locale";
+import { motionDurationMs } from "@/lib/ui/motion";
 import type { readThinking } from "@/lib/chat/thinking";
 import type { TurnNotice } from "./page-utils";
 import type { ToolActivityLine } from "./tool-activity";
@@ -27,12 +28,6 @@ function useElapsed(running: boolean) {
     };
   }, [running]);
   return elapsed;
-}
-
-/** A motion token in milliseconds. The production build rewrites them, so 360ms is served as .36s. */
-function tokenMs(name: string) {
-  const value = getComputedStyle(document.documentElement).getPropertyValue(name).trim();
-  return (parseFloat(value) || 0) * (value.endsWith("ms") ? 1 : 1000);
 }
 
 /**
@@ -63,7 +58,7 @@ export function useDisclosureMotion() {
     node.dataset.folding = open ? "opening" : "closing";
     // A reversal travels only the remaining distance. Keep the slower
     // full-height timing for long reasoning blocks pinned above an answer.
-    const duration = tokenMs(node.hasAttribute("data-compaction-marker") ? "--dur-base" : "--dur-slow")
+    const duration = motionDurationMs(node.hasAttribute("data-compaction-marker") ? "--dur-base" : "--dur-slow")
       * Math.min(1, Math.abs(end - start) / Math.max(1, full));
     const began = performance.now();
     const step = (now: number) => {
@@ -178,7 +173,7 @@ function ActivityRow({ line, index, tail, paused }: {
   if (!running && !settling && lastAction !== null) setLastAction(null);
   useEffect(() => {
     if (!settling) return;
-    const timer = window.setTimeout(() => setLastAction(null), tokenMs("--dur-fast"));
+    const timer = window.setTimeout(() => setLastAction(null), motionDurationMs("--dur-fast"));
     return () => window.clearTimeout(timer);
   }, [settling]);
   return <p style={{ "--index": index } as React.CSSProperties}

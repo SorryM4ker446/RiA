@@ -10,6 +10,7 @@ import { Spinner } from "@/components/ui/spinner";
 import { formatDateTime, t, tf } from "@/lib/locale";
 import { workspaceFetch } from "@/lib/workspace-client";
 import { useLocale } from "@/lib/locale/client";
+import { motionDurationMs } from "@/lib/ui/motion";
 import type { RestoreHunk } from "@/lib/project-files/restore-hunks";
 import type { TerminalRecoveryResult } from "@/lib/project-files/terminal-recovery";
 import type { EditHunkResult } from "@/lib/checkpoints/undo";
@@ -64,8 +65,11 @@ export function FileRecovery({ chatId, runIds, grantId, path, disabled, onApplie
     if (matchMedia("(prefers-reduced-motion: reduce)").matches) return;
     const after = node.offsetHeight;
     if (before === after) return;
-    const animation = node.animate([{ height: before + "px" }, { height: after + "px" }],
-      { duration: 220, easing: "cubic-bezier(.2, 0, 0, 1)" });
+    const style = getComputedStyle(node);
+    const animation = node.animate([{ height: before + "px" }, { height: after + "px" }], {
+      duration: motionDurationMs("--dur-recovery", style),
+      easing: style.getPropertyValue("--ease-recovery").trim() || undefined,
+    });
     return () => animation.cancel();
   }, [view]);
   const [picked, setPicked] = useState<number[]>([]);

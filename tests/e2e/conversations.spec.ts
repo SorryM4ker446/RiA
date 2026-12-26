@@ -105,12 +105,33 @@ test("project chats keep their selection, move after a workspace change, and exi
 
     const switcher = page.getByRole("button", { name: "工作区：RiA", exact: true });
     await switcher.click();
+    // Production CSS can express the same duration in seconds. Observe the
+    // layout animation at the move, even when it finishes before the next poll.
+    const moveDurations = await page.evaluateHandle(({ project, chat }) => {
+      document.documentElement.style.setProperty("--dur-base", ".25s");
+      const durations: number[] = [];
+      const observer = new MutationObserver(() => {
+        if (!document.querySelector(`[data-removal-key="workspace:${project}"] [data-removal-key="${chat}"]`)) return;
+        observer.disconnect();
+        const rows = document.querySelectorAll("[data-conversation-layout], .sidebar-chat-row");
+        for (const row of rows) for (const { effect } of row.getAnimations()) {
+          if (effect instanceof KeyframeEffect && effect.getKeyframes().some(frame => "translate" in frame)) {
+            durations.push(Number(effect.getTiming().duration));
+          }
+        }
+      });
+      observer.observe(document.body, { childList: true, subtree: true });
+      return durations;
+    }, { project: blog, chat: created.id });
     await page.getByRole("menuitemradio", { name: /Blog-Studio/ }).click();
     await expect(blogHeader).not.toHaveAttribute("aria-current", /.+/);
     await expect(blogHeader).toHaveAttribute("aria-expanded", "true");
     await expect(riaGroup.locator(".sidebar-chat-open")).toHaveText(["RiA 首条会话"]);
     const current = blogGroup.locator(".sidebar-chat-open[aria-current=true]");
     await expect(current).toBeVisible();
+    expect(await moveDurations.jsonValue()).toContain(250);
+    await moveDurations.dispose();
+    await page.evaluate(() => document.documentElement.style.removeProperty("--dur-base"));
     expect((await browserData(page, `/api/conversations/${created.id}`)).workspaceGrantId).toBe(blog);
 
     await current.hover();
