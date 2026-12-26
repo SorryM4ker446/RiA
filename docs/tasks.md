@@ -8,7 +8,7 @@ A task is something RiA does by itself at a time you choose. There are three kin
 | **Back up the workspace** | A workspace backup is created. No model is involved. |
 | **Remind me to back up** | A reminder is raised when there has been no backup for 7 days. No model is involved. |
 
-Open **Tasks** in the sidebar and choose **New task**, or ask in a conversation ("every weekday at 9, summarise …"). The model proposes the task with the `createTask` tool. You approve it before it is saved, and an approved task is switched on.
+Open **Tasks** in the sidebar and choose **New task**, or ask in a conversation ("every weekday at 9, summarise …"). The model uses `createTask`. Under **Ask**, **Accept edits** or **Auto**, you approve the proposed task before RiA saves it. **Full access** allows creation without an approval card. Tasks created through chat start switched on.
 
 The tasks themselves are made and changed on the **Tasks** page. **Settings → Automation & notifications** holds only what applies to all of them: the [background task rules](#background-task-rules) and which outcomes [notify you](#being-told).
 
@@ -30,7 +30,7 @@ A run is a turn the service holds, like any other ([several conversations at onc
 
 The conversation starts with nothing from the conversation the task was created in, so a prompt must say everything the run needs.
 
-A task's conversation belongs to the task. It is always a **General assistant** conversation: every tool a conversation can use and no assistant template. The template choice in its title menu stays on General assistant, and the service refuses a request to apply a template to it.
+A task's conversation uses the **General assistant**. You cannot apply an assistant template to it. During an automatic run the model cannot ask an interactive question or use the tools for finding, reading, editing or organising files outside the workspace. Choose a working folder for tasks that need project files. Turning on memory or choosing **Full access** leaves those restrictions in place.
 
 ## What a task decides
 
@@ -38,7 +38,7 @@ Besides its prompt and schedule, a task decides how every turn in its conversati
 
 - **Model**: the task's own model, or, while it is set to **Follow the default chat model** (the default), the default chat model at the time of each turn. A template's bound model plays no part. The model picker in the conversation shows the task's model, and choosing one there changes the task; **Default** hands it back to the default chat model. A model that has since been removed from the library is refused when a run starts, rather than replaced with another.
 - **Working folder**: none by default, so a task starts as a conversation without a workspace. A folder chosen for the task is the one its turns work in, from the first run on, and it stays with the task if the conversation is deleted. The folder picker in the conversation changes the task's folder. Withdrawing the folder's permission clears it.
-- **Approval rule**: **Ask** (the default), **Accept edits**, **Auto** or **Full access**, as for any conversation ([approval rules](terminal-tools.md#approval-rules)). A task runs while you are away, so under **Ask** the first file edit or command stops the run until you answer ([Approvals](#approvals)); **Accept edits** lets it edit files in its folder, **Auto** also runs the commands its review allows, and **Full access** runs every command there. A task is not offered the question tool, since no one is there to answer ([Checklists and questions](plans-and-questions.md)). The approval picker in the conversation changes the task's rule.
+- **Approval rule** defaults to **Ask**. An edit or command that needs approval waits in the task's conversation. **Accept edits** permits edits to workspace files. **Auto** also allows reviewed commands and extension calls that pass review. **Full access** permits these actions without review. See [approval rules](terminal-tools.md#approval-rules) and [Approvals](#approvals).
 - **Long-term memory**: off by default: a task repeats the same instruction by itself, and what it says is not something you said about yourself. Turned on, the task's conversation reads and adds to MEMORY.md like any other; turned back on after a while off, nothing said while it was off is read for notes. The memory switch in the conversation changes the task's.
 - **Effort**: **Follow settings** (the default) uses the reasoning setting in Settings → Models; **No thinking**, **Low**, **High** or **Max** override it for the task's turns.
 - **Notifications**: which of its outcomes become system notifications, see [Being told](#being-told).
@@ -76,38 +76,44 @@ A run that starts more than 10 minutes after its time is **late**: RiA was not r
 
 Each run in the history shows the time it was due when it ran late, and how many later times of the task passed without a run of their own, whether before it could start or while it was still running. A run started by hand is never late.
 
-Each task runs at most once at a time. Prompt tasks falling due together all start at once; there is no separate limit on how many run. Only their model calls take places (the **Maximum concurrent calls** in Settings → Models, up to 32), each for as long as that call is in flight, and a call past them waits rather than being refused. Your calls go before a task's when both wait, and a task running a long command or build holds no place meanwhile, so your next message waits at most for a call already in flight. A background call the provider refuses for being busy is retried like any other, unless a money limit below is set, since each attempt then spends that allowance. Built-in actions do not wait for those places, but the two backup actions wait for each other, so two backups never read the workspace at once. While a restore holds the workspace, due tasks wait unclaimed and run once it ends; a restore switches every task off.
+Each task runs at most once at a time. Different prompt tasks can start together. Their model calls share **Maximum concurrent calls** in **Settings → Models** (up to 32). Interactive calls go first when both are waiting. A task releases its place while a command or build runs. A temporary provider failure can be retried automatically unless a background spending limit is set.
 
-A run that was in progress when the app quit or crashed is recorded as **Interrupted** at the next start. It is not replayed. A repeating task resumes at its next time, and a one-off task stays off.
+The two built-in backup actions take turns and use no model slots. A restore leaves due tasks unclaimed. A successful restore switches every task off. Review the folder and approval settings before turning a task back on.
+
+On restart RiA marks unfinished runs **Interrupted** and leaves their prompts, reminders and backups alone. A repeating task continues at its next scheduled time. A one-off occurrence already claimed by the scheduler is used up. A manual run before a future one-off time leaves that time in place.
+
+If RiA could not record the result of a run, a later poll, opening run history or a manual start can repair the record. A failed run with `OUTCOME_UNKNOWN` means the action may already have happened. Check the conversation, files or backup list before starting it again. Recovery itself never reruns the action.
 
 A browser-only session (`next dev` or the browser test harness) shows the tasks and can run one by hand, but runs nothing on its own.
 
 ## Approvals
 
-A run never approves anything on your behalf. If the model calls a tool that asks first under the task's approval rule, such as a file edit or terminal command under **Ask**, or creating another task under any rule, the run stops with the request saved in the task's conversation. The task's state becomes **Needs approval** and you are notified.
+If the model calls a tool that needs your approval, RiA saves the request in the task's conversation. The task shows **Needs approval** and you receive a notice. Examples include editing a file under **Ask** and creating another task under any rule except **Full access**.
 
 Approve or reject it in the conversation, and the turn carries on as it would have with you present. Until you answer, later runs of that task do not send another message past the open request; each one records **Needs approval** and does nothing else.
 
-Once the request is answered — approved, rejected, given up, or passed over by sending another message — the task no longer says **Needs approval**, and its notice is marked read.
+Answering the request, declining it or sending a new message past it closes that wait and marks the matching notice read. An older response cannot close a newer request. Approving a call that came from an automatic run keeps its background spending limits and external file restrictions.
 
 ## Background task rules
 
-**Settings → Automation & notifications → Background task rules** applies to every run that starts on its own. A run you start with **Run now** is yours and is not held to these rules.
+**Settings → Automation & notifications → Background task rules** covers prompt tasks that start on their own. **Run now** uses the normal interactive limits. Backups and backup reminders use no model calls.
 
-- **Runs a day** (default 1000, the most it can be: the money limits below are what bound spending, when set; settings still at the earlier default of 20 moved to it on upgrade). Each automatic run counts once, however many model calls it makes as it uses tools. A run past the limit does not happen: it is recorded as **Skipped**, you are notified, and the task's next run goes ahead as planned. A one-off task whose run was skipped is used up like one that ran.
-- **Estimated limit per call** and **Estimated daily limit**, in USD, are optional. They are checked for each model call against the prices set in Settings → Models, and with either one set a model without prices cannot be used by background runs. A run that reaches one stops at that step and is recorded as failed with `BACKGROUND_LIMIT`.
+- **Runs a day** accepts 0–1,000 and defaults to 1,000. Each automatic prompt takes one place, even if it needs several model calls. A task still waiting for approval sends no new prompt and uses no additional place. At the limit, RiA records **Skipped**, sends a notice and advances the schedule. A skipped one-off occurrence is used up.
+- **Estimated limit per call** and **Estimated daily limit** are optional USD limits. RiA reserves the estimate before sending each attempt. With either limit set, missing prices or an estimate above the remaining allowance can block a call with `BACKGROUND_LIMIT`. A failed attempt keeps its reservation. Concurrent calls cannot both spend the same remaining allowance.
 
-A day follows the budget time zone in Settings → Models. Calls made by automatic runs are reported as **Automatic task runs** in usage; calls made by runs you start by hand are reported as chat.
+Estimates include visual input and tool definitions when present. The same spending limits cover [sub-agent](subagents.md) calls, summary handoffs and follow-ups on background reports. If the main assistant generates an image during an automatic run, each image attempt, including a fallback, needs its own rate and allowance when a money limit is set. Estimates can differ from provider charges.
+
+A day follows the budget time zone in **Settings → Models**. Restoring an older backup leaves the device's daily counters in place. Usage lists the main conversation calls under **Automatic task runs** for scheduled work and under chat for **Run now**. Sub-agent and media calls keep their own usage labels.
 
 ## Running, stopping and editing by hand
 
 - **Run now** starts the task immediately, whether or not it is switched on, and does not switch it on.
-- **Stop** ends a run in progress. It is recorded as failed with `ABORTED`. What the run had already done stays done, and a model call already sent may still be charged.
+- **Stop** targets the displayed run, including the background sub-agents it started. An accepted stop ends the run with `ABORTED`. A delayed stop cannot cancel a later run or a separate reply in the same conversation. A queued backup can be stopped until its write begins. Completed changes remain, and the provider may still charge for a submitted call.
 - **Edit** changes the name, prompt, schedule, time zone, model, folder or what happens to a missed time. Changing when it runs recomputes the next run; pausing, resuming, and saving the form with the schedule as it was do not, so a run already due stays due.
 - **Pause** and **Turn on** switch the task off and on.
 - **Delete** removes the task. A running task must be stopped first.
 
-The kind of a task cannot be changed after it is created.
+The kind of a task cannot be changed after creation. While a save is pending the form locks its fields. If a competing change to the schedule causes a conflict, reopen the task and check the current schedule before saving again.
 
 ## Being told
 

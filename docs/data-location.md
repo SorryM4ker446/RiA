@@ -1,14 +1,18 @@
 # Data and cache location
 
-RiA keeps everything it stores on the computer it runs on. By default that is `%APPDATA%\RiA\data` for an installed copy and `.desktop-data/dev` in a development checkout, on the system drive whichever drive RiA is installed on. **Settings › Storage › Data location** moves it to another drive, and can give the cache a folder of its own.
+An installed copy uses `%APPDATA%\RiA\data` by default. In a development checkout the desktop app uses `.desktop-data/dev`. **Settings › Storage › Data location** moves the data to another local drive and lets you choose a separate cache folder.
 
 ## What lives where
 
 | Part | Contents | Moves with |
 | --- | --- | --- |
-| Data | `app.db` (conversations, tasks, knowledge, usage), `media/`, `backups/` (workspace archives, pre-migration `.bak` files, workspace-upgrade snapshots), `config/settings.json` (encrypted keys), `logs/` | **Data location** |
+| Data | `app.db` (conversations, tasks, knowledge, usage), `config/chat-storage.db` (drafts, outgoing queues and unconfirmed submissions), `config/settings.json` (including encrypted keys), `media/`, `backups/` (workspace archives, pre-migration `.bak` files and upgrade snapshots), `logs/` | **Data location** |
 | Cache | `checkpoints/` (undo copies), `terminal-logs/` (full terminal output), `ocr/` (scanned PDFs waiting for their text to be read), `chromium-cache/` (the window's web cache) | The data, unless a cache folder is chosen |
-| Profile | `%APPDATA%\RiA` itself: Chromium's encryption key, drafts and screen state (Local Storage), the data location record `data.location.json` | Never moves; it is small |
+| Profile | `%APPDATA%\RiA` itself, including Chromium's encryption key, screen state, older Local Storage records and the data location record `data.location.json` | Stays with the Windows account |
+
+The desktop composer saves to `%APPDATA%\RiA\data\config\chat-storage.db` by default. Its records follow a data move, even if the local service starts on a different port. Moving only the cache leaves them in place. [Portable workspace backups](workspace-backups.md#restore-safety) exclude these records. After a restore, use **View previous records** to check unsent work from the previous workspace.
+
+Older desktop builds kept drafts and queues in Chromium Local Storage. RiA looks for these records at the current origin and at earlier local addresses it can identify from the desktop launch logs. Recovery depends on the old profile and records still being available. A separate browser session keeps its own composer data in that browser's Local Storage for the site.
 
 ## How the data is found
 
@@ -25,7 +29,7 @@ RiA always opens its data at the same fixed path. After a move, that path is a d
    - there must be room for the data plus 10% and 256 MB.
 
    An empty folder receives a copy. A folder that already holds RiA data (one RiA moved there, or a copy whose database RiA's migrations ran on) is used as it is; the current data is not merged into it and stays where it is as an old copy.
-2. The dialog shows where from and to, how much is copied and how much is free, and warns when conversations or tasks are answering, since the restart cuts them short. **Move and restart** records the move and restarts RiA. A move cannot be requested while an update is downloading, downloaded or installing, and an update does not start while a move is waiting.
+2. The dialog shows both folders, how much will be copied and the free space. **Move and restart** reserves the local service before recording the move. If the service is busy, let active work finish or stop it, then try again. The app blocks a move while an update is downloading, ready to install or installing, and blocks updates while a move is pending.
 3. At the next start, before anything opens the data (the desktop log included), a small window shows the progress:
    - the database is copied with SQLite's online backup and checked with `PRAGMA integrity_check`;
    - every other file is copied and compared by SHA-256, then file counts and sizes are compared;
@@ -55,7 +59,7 @@ The same question is asked when a move could neither finish nor put the old fold
 
 The cache follows the data by default, at the same paths as before. **Change cache location…** moves undo copies, terminal output and scanned PDFs waiting for OCR to a folder of their own at the next start, each file checked, and then removes the old ones; the web cache is rebuilt there. **Follow the data again** brings them back.
 
-A chosen cache folder that cannot be found does not stop the start: losing the cache loses no workspace content. RiA keeps the cache in the data folder for that run and says so in **Settings › Storage**; once the drive is back, a restart returns to it. Moving the cache again from there carries what was written in the meantime. The data cannot be moved into the cache folder, or the cache into the data folder.
+If the selected cache drive is missing, RiA opens the workspace using the data folder for that run's cache and shows a notice in **Settings › Storage**. Earlier undo copies and full terminal logs can be unavailable. A pending OCR job may need the source PDF again. Once the drive is back, restart RiA to use it. Moving the cache again carries what was written in the meantime. The cache and data folders cannot contain each other.
 
 ## Low disk space
 
@@ -70,7 +74,7 @@ When the drive holding the data has less than 5 GB free, RiA suggests once, afte
 
 ## Downgrading and rollback
 
-An older version opens the data through the junction like any other folder. Before installing a version from before this feature over a moved workspace, move the data back to the default location if that version has to see later moves or old copies; the junction itself keeps working. The pre-migration `.bak` file in `backups/` restores the database as before any migration.
+The junction lets an older version find moved data, but the database schema may have changed. Before downgrading, keep a separate copy of the entire data folder and check the [upgrade and recovery guide](workspace-upgrade.md#recovering-from-a-failed-upgrade). A pre-migration `.bak` in `backups/` covers the main database only. Older versions that used Chromium Local Storage for drafts may be unable to read newer composer records.
 
 ## Development and tests
 

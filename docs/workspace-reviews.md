@@ -12,10 +12,10 @@ A daily review covers the previous complete local calendar day; a weekly review 
 ## Recorded changes and source evidence
 
 - Documents: first import records an import; changed content or collection records an update. An identical import and index repair record nothing.
-- Memories: a new manually accepted memory, or an unconfirmed memory the user then accepts, records a confirmation. Assistant inference and edits to an already confirmed memory record nothing.
+- Knowledge entries gain a confirmation event when a confirmed entry is created or a pending one is accepted. Editing a confirmed entry, rebuilding its search vector and updating [MEMORY.md](long-term-memory.md) do not add confirmations.
 - To-dos: completing and reopening a to-do were recorded until to-dos were folded into tasks. Those events remain in their periods, labelled as they were, and their sources are shown as no longer available. No new ones are recorded.
 
-Each event and its change share a transaction; a failed event write rolls back the change. An event keeps a short label and timestamp after its source is deleted, not a copy of the source. Source links open the current document or memory and say clearly when it has been deleted. A later rename, edit or deletion does not rewrite the recorded event or its count.
+RiA saves the event and its change together. If writing the event fails, the change rolls back. Each event keeps a short label and timestamp. A source link opens the current document or knowledge entry, or indicates that it was deleted. Later edits and deletions leave the original event and count intact.
 
 Recording started when this feature was installed; existing data was never backfilled as activity. A review says when complete coverage begins, and a partially recorded period means "recorded changes", not a claim that earlier activity was zero. Counts include every retained event in the period; only the first 100 sources are listed, with the number left out.
 
@@ -23,7 +23,7 @@ Recording started when this feature was installed; existing data was never backf
 
 `readWorkspaceActivity` returns the period, its time zone and boundaries, the counts, whether coverage is complete, and the listed sources with their labels. It writes nothing. It is offered to the model with `createTask`: a conversation with no template restrictions has it, and a template has it when it allows `createTask`. A person cannot pick it from the menu.
 
-What the model writes from it is interpretation, kept in the task's conversation. The counts in the local review remain the record.
+The task's conversation keeps the model's interpretation. The local review shows the recorded counts even if the model call fails or the [background task rules](tasks.md#background-task-rules) prevent a scheduled brief from running. Task attempts and their outcomes appear in **Tasks** under run history.
 
 ## Retention, portability and upgrade
 

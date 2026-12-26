@@ -1,9 +1,8 @@
 # Local workspace upgrade and recovery
 
-The application is moving from account-scoped data to a single local workspace.
-This page describes the upgrade machinery that runs **before** the application
-itself changes, so an installed copy can be converted without silently losing
-content.
+RiA stores one local workspace per installation profile. This guide covers
+upgrading an older account-based database and recovering from a failed schema
+change. For a portable archive, use [Backup & restore](workspace-backups.md).
 
 ## What "an account" means here
 
@@ -22,21 +21,24 @@ npm run workspace:restore    # put the newest verified snapshot back
 npm run workspace:inventory  # read-only report of every local data file
 ```
 
-Browser development runs the first two automatically as part of
-`npm run dev`. The desktop application prepares the upgrade itself before its
-migrations.
+Desktop startup prepares any required account conversion before applying
+database migrations. In a checkout, `npm run dev` also prepares and migrates
+its database. The commands above default to the development workspace.
+Check the database and backup paths with `npm run workspace:status` before
+using a command that writes data. Close RiA and any development service
+using that database before a manual conversion or restore.
 
 The preparation step:
 
 1. Inspects the database read-only: every account and how much content it owns.
 2. Decides which account to adopt.
-3. Copies the whole database into `.desktop-data/*/backups/<timestamp>-pre-upgrade/`
-   together with a manifest holding counts, the SQLite integrity result, a
-   SHA-256 checksum and an index of the media files the database refers to.
-4. Re-verifies that copy, and only then records the adopted account.
+3. Creates or reuses a verified account-conversion snapshot in
+   `backups/<timestamp>-pre-upgrade/` under the selected data folder. It includes
+   the database, counts, a checksum and an inventory of referenced media.
+4. Verifies the snapshot before recording the account choice.
 
-The upgrade never deletes anything on its own. An account that is not adopted
-stays in the snapshot.
+The converted workspace keeps the selected account's content. The snapshot
+preserves the other accounts as they were before conversion.
 
 ## How the account is chosen
 
@@ -63,16 +65,26 @@ underscores and dashes; anything else is refused rather than ignored.
 
 ## Recovering from a failed upgrade
 
-Every snapshot is self-describing and verified before it is used:
+Check which type of backup you have before trying to recover.
 
-- `snapshot.json` records the source database, its size and SHA-256, the adopted
-  account, per-table counts, and how many referenced media files were missing.
-- `media-index.json` lists each referenced media file with its size and
-  checksum.
+- **Account-conversion snapshot.** The `-pre-upgrade` directory contains the
+  database and `snapshot.json`, which identifies the source database,
+  checksum, adopted account and counts. When present, `media-index.json`
+  lists referenced files and flags missing ones. `npm run workspace:restore`
+  selects the latest verified snapshot matching the selected database path.
+  If it replaces an existing database it saves the previous file as
+  `app.db.<timestamp>-before-restore.bak`.
+- **Pre-migration database backup.** When there are pending migrations for
+  an existing workspace, the migrator first creates a standalone
+  `backups/app.db.<timestamp>.<id>.bak` including committed SQLite WAL changes.
+  If that backup fails, the upgrade stops. The account-conversion command
+  above only reads snapshot directories.
+- **Portable archive.** A `.riab` file includes managed media and has its own
+  [restore procedure](workspace-backups.md#restore-safety).
 
-`npm run workspace:restore` refuses to restore a snapshot that fails
-verification, and keeps the file it replaced as
-`app.db.<timestamp>-before-restore.bak` so a restore can itself be reversed.
+Keep a separate copy of the complete [data folder](data-location.md#what-lives-where)
+before rollback. Database snapshots omit both media bytes and the desktop
+composer's separate draft and queue database.
 
 ## Media files
 
@@ -100,7 +112,8 @@ contract.
 
 ## Migration ledgers
 
-A database carries two records: Prisma's `_prisma_migrations` and the desktop
-runtime's `desktop_migrations`. Browser development and the desktop application
-now use the same migrator, which skips anything either ledger already records,
-so the two paths cannot disagree about what a database has received.
+Browser development and desktop startup use the same migrator. It checks
+`desktop_migrations` and records each migration in the same transaction as
+its schema and data changes. A failed transaction leaves that migration
+pending for the next start. An older database may still contain Prisma's
+`_prisma_migrations` table.

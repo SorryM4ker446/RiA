@@ -15,11 +15,11 @@ their identities, headings and token counts) and semantic vectors are a gzip blo
 of their own after the media files, and the manifest describes each block by size
 and SHA-256. Restore checks every block before anything is replaced, keeps chunk
 identities so citations still resolve, rebuilds the keyword index from the text,
-and brings a vector back only when its provider, model and contextual hash still
-describe its chunk; any other chunk is embedded again in the background. Archives
-from before format 2 still restore: they hold no vectors, so their documents are
-embedded again. Builds older than format 2 reject format 2 archives. Memory
-embeddings keep their existing archive behavior.
+and restores usable vectors with their provider and model when the contextual
+hash still matches the passage. With an embedding model configured, the library
+can rebuild missing or incompatible vectors in the background. This can send
+text to the provider and incur charges. Archives from before format 2 contain
+no document vectors. Older readers reject format 2 archives.
 
 An archive includes conversations/messages/tags, MEMORY.md, memories and embeddings (tagged with the provider and model that created each vector), extracted document text and indexes, private media files and references, generation recipes, model preferences and the **My models** library, retention settings, and up to 5,000 recorded model attempts. OpenRouter catalog snapshots are a refreshable cache and are not included. Older preference and memory records remain importable. Preference documents from before model references were provider-qualified are converted on read: the earliest format becomes explicit migration candidates that are not automatically enabled, and the bare-id format becomes OpenRouter references, because every model this application has called so far was reached through that provider. Original PDF and Word files are excluded. A scan awaiting text recognition has a local working copy only. Reimport the original after restoring to recover any pages that had not been recognized.
 
@@ -27,23 +27,31 @@ Scheduled backups capture related rows together and verify document versions bef
 
 The local access credential, desktop encrypted settings, provider API keys, proxy configuration, logs (including saved terminal command logs), per-model context calibration and other archives are excluded. Structured media paths and tool approval credentials are omitted. Conversation text, tool outputs, recipes and documents can themselves contain sensitive information that the user entered; this content is preserved. **Archives are not encrypted.** Protect exported files like the original data and only import trusted archives. Checksums detect corruption, not who authored the file.
 
-The portable archive is a versioned JSON manifest with SHA-256 checksums followed by the original media bytes. New archives start with the `RIAB0001` header and name the `ria-account-backup` format. Archives exported before the RiA rename, with the `PAIB0001` header and `private-ai-account-backup` format, still inspect, import and restore; builds from before the rename do not import archives with the new identifiers. New archives are saved and downloaded as `.riab`. Archives already saved as `.paib` keep that name: they are listed, inspected, downloaded under their own extension, exported, counted by retention and pruned like new ones, and imported archives are saved as `.riab`. It is not a SQLite file or ZIP archive and is not executed as code. Restore rejects unknown formats, invalid relationships, duplicate identifiers, cycles, unrecognized fields, invalid media signatures and checksum/length mismatches. There are no archive-selected filesystem paths.
+A portable archive contains a versioned JSON manifest and SHA-256 checksums, followed by the original media bytes and, in format 2, the compressed document blocks. New archives use the `RIAB0001` header and the `ria-account-backup` format. RiA can inspect, import and restore archives from before the rename with the `PAIB0001` header and `private-ai-account-backup` format. Older builds may reject newer files.
+
+Existing `.paib` files keep their extension when downloaded or exported and follow the same retention rules as `.riab` files. RiA saves newly created and imported archives as `.riab`. Restore rejects unknown formats, invalid relationships, duplicate identifiers, cycles, unrecognized fields, invalid media signatures and checksum or length mismatches. RiA selects the destination paths.
 
 Backups are private files under `backups/<workspace>/` beside the configured media directory, where `<workspace>` is the hashed local workspace identifier. For the default layout this is next to `app.db`. These archives are separate from Electron's timestamped database migration `.bak` files. Automated cleanup never removes migration backups, unknown files, links or unrelated files.
 
 ## Restore safety
 
-[Tasks](tasks.md) and their run history are machine-local, like folder grants: they
-are excluded from portable archives. Restore keeps them on this machine, clears run
-links to replaced conversations and switches every task off. See
-[execution history](execution-history.md). The archive's `tasks` field is kept for
-compatibility and is always empty; to-dos in an older archive are not restored.
+[Tasks](tasks.md) and their run history stay on this machine. The archive keeps a task's conversation with the [memory setting](long-term-memory.md) in effect at backup time. It comes back as an ordinary conversation. The archive's `tasks` field stays empty for compatibility. Restoring an older archive skips its to-dos.
 
-Stop generation and wait for other requests to finish first. Backup, import and restore operations use a single-process maintenance gate: an in-flight request returns HTTP 409 to a maintenance operation, and a business request during maintenance receives HTTP 503. Chat consumption and persistence retain the gate even after an HTTP reader disconnects. There are no forced cancellations or unlimited retries.
+The same transaction that replaces the workspace also applies these changes.
+
+- RiA switches off the device's scheduled tasks and clears their links to replaced conversations. Pending task approvals close. Their notices are marked read and task notices for those conversations lead to **Tasks**.
+- RiA withdraws directory grants and disables local extensions and plugins. The restore reports how many schedules and folder grants were affected. Review these settings before turning automation back on or granting access again.
+- If any of those changes fails, the whole replacement rolls back.
+
+Before a manual backup or restore, let active work finish. This includes terminal commands, background sub-agents and responses still being saved after a window disconnects. A busy service can reject a maintenance request with HTTP 409. During exclusive maintenance other workspace requests receive HTTP 503. Scheduled backups can take a consistent snapshot while a conversation continues. They still exclude a simultaneous restore.
 
 Restore validates files, stages new immutable media paths, and creates a safety archive of the current workspace before changing business rows in one SQLite transaction. The safety backup and the transaction are serialized with model-settings mutations, so a concurrent model removal or settings save cannot interleave with the restored snapshot. The access credential is not part of a restore and stays as it is. Any database failure rolls back the business changes. IDs and internal media/document/source references are remapped, so the same archive can be imported repeatedly without collisions. Document chunks keep their identities from a format 2 archive, since a restore replaces every document; a citation that names a chunk still resolves. A restore requires space for the archive, the safety archive and another copy of its media. A restore's transaction may run for up to 30 minutes, since writing a large knowledge base back takes that long; past it the transaction rolls back rather than running on. Nothing else can change the workspace while it runs.
 
-Pending messages become errors and historical pending tool approvals become denied. Model preferences, backup retention settings and the **My models** library return to their archived values; the restore confirmation shows which models will be re-added or removed, by name and model id, so two providers offering the same id stay distinguishable. Stop active terminal commands and subagents or wait for them to finish before restoring. Connected windows reload after a restore. The safety backup ID identifies the new workspace version on this installation. Drafts, outgoing queues and unconfirmed submissions stay with their previous version, even when a restored conversation has the same title. In **Backup & restore**, select **View previous records** to copy any unsent text, check delivery and select attachments again. Drafts, queues and receipts share the device's composer storage quota. A Home question still waiting for navigation stays in that window's session storage. Copy it before closing the window. Clear reviewed records only after copying what you need.
+Pending messages become errors and unresolved tool approvals are denied. Restore reinstates model preferences, backup retention and **My models**. The confirmation lists model names and provider-qualified identifiers so you can check what will change.
+
+Connected windows reload after a restore. The safety backup ID identifies the new workspace version on this installation. Drafts, outgoing queues and unconfirmed submissions stay on the device with the previous version. Restoring the archive cannot send them again. See [desktop data location](data-location.md#what-lives-where).
+
+In **Backup & restore**, select **View previous records** to copy unsent text, check delivery and select attachments again. Drafts, queues and receipts share the device's composer storage quota. A Home question still waiting for navigation stays in that window's session storage. Copy it before closing the window. Clear reviewed records only after copying what you need.
 
 Previous live media files and files staged by interrupted restores are left as managed orphans, eligible for the existing confirmed media cleanup after its grace period. Archive cleanup errors after a successful commit do not turn that restore into a failure; the response reports `cleanupFailed`. Disk failure, abrupt termination and operating-system interference cannot guarantee file durability. Keep a second copy on separate storage.
 
@@ -67,9 +75,7 @@ begin while a task is running. While a restore is active, polling leaves due tas
 unclaimed; the next poll rechecks whether they are still on. A successful restore
 switches every task off, so deferred tasks do not resume automatically.
 
-Conversation collection scopes support the full normal input limit in archives:
-12 names of 40 characters, plus separators (491 characters). Existing shorter
-version-1 archives remain readable; no database migration is required.
+Assistant templates keep their document collection choices. A conversation's former knowledge-topic scope is discarded when importing a legacy archive.
 
 All endpoints retain the normal credential, Host and Origin checks and sanitized error envelope. IDs are server-generated UUIDs; callers cannot select a path.
 
@@ -78,7 +84,7 @@ All endpoints retain the normal credential, Host and Origin checks and sanitized
 | `GET /api/backups` | List completed archives |
 | `POST /api/backups` | Empty body; create an archive, HTTP 201 |
 | `GET /api/backups/:id` | Inspect manifest counts and model-library differences; `?download=1` streams the archive |
-| `POST /api/backups/:id` | Strict `{ "confirm": true }`, at most 16 KiB; restore and return `safetyBackupId`, `restored`, `cleanupFailed` |
+| `POST /api/backups/:id` | Strict `{ "confirm": true }`, at most 16 KiB. Returns `safetyBackupId`, `restored`, `cleanupFailed`, `pausedSchedules` and `revokedDirectoryGrants`. |
 | `DELETE /api/backups/:id` | Permanently delete that archive |
 | `POST /api/backups/import` | Strict `{ "bytes": integer }`; return upload ID and chunk size |
 | `PUT /api/backups/import/:id?offset=0` | Sequential `application/octet-stream` chunk; return next offset |
@@ -97,34 +103,33 @@ Deleted sources remain explicit historical evidence. Restore itself does not
 create completion, document import or memory confirmation events. Pending model
 commentary is restored as interrupted and is never automatically replayed.
 
-Older version-1 archives without activity fields remain importable: restoration
-starts a new coverage boundary and creates no synthetic past events. The archive
-version remains 1 with optional new fields. Older application versions with strict
-manifest validation may reject archives containing these fields; create and test
-a backup with the target version before rollback. Scheduled execution history
+Older version-1 archives without activity fields remain importable. Restoration
+starts a new coverage boundary and creates no synthetic past events. Older
+applications with strict manifest validation may reject newer archives. Check
+compatibility with the target version before rollback. Scheduled execution history
 remains excluded and local to the restoring machine. See [Workspace reviews](workspace-reviews.md)
 for retention and the distinction between current previews and frozen reports.
 
 ## Summary and citation evidence
 
-Chat snapshots include optional history/summary revisions. A valid summary keeps
-its covered-message pointer remapped on restore, along with what goes with it: the
-tool calls it stands in for, the files and skills to put back, what was put back and
-the exact record of what was done. Files named there belong to a machine-local folder
-grant, so after a restore elsewhere they are simply not put back. Messages keep the
-reference data they were sent with, so the restored conversation repeats it. Summaries without matching revision evidence are cleared, while
-original messages remain. Citation snapshots
-keep document hashes and answer-time excerpts; structured IDs and local Markdown
-source links are remapped to the restored documents and chunks. Old citation
-snapshots without hashes remain readable and explicitly unverified.
+RiA preserves message order even when several messages have the same timestamp.
+For a valid summary it updates the history boundary and the references from
+saved excerpts to the original questions and applied corrections. If RiA cannot
+verify which history a summary covers, it discards that summary and keeps the
+messages. Stored file references still require a current folder grant.
 
-Pending desktop/local migrations recognize both older account databases and the
-current single-workspace schema. Their pre-upgrade SQLite snapshot includes WAL
-commits and is a standalone database file; failure to create it stops migration.
-This safety snapshot is separate from the portable archive and its retention rules.
+Citations keep the excerpt shown with the answer. Restore updates local document
+links and passage anchors. For an older archive that used a different document
+hash, only citations of the archived revision receive the new version. A citation
+of earlier text still warns that the document changed. Citations without version
+evidence remain readable and unverified.
 
+Desktop and local development migrations make a separate [database backup](workspace-upgrade.md#recovering-from-a-failed-upgrade)
+before changing an existing workspace. It includes committed SQLite WAL data.
+If RiA cannot create that backup, migration stops. Portable archive retention
+leaves migration backups alone.
 
-Model usage snapshots include optional call source and pre-call estimate fields. Old rows remain unattributed. Restored pending calls become interrupted with unknown billing and are never replayed. Local daily admission counters are not exported or cleared by a restore; restoring older history cannot replenish the current device's allowance. Older strict readers may reject new fields; verify archives before downgrading.
+Model usage snapshots include optional call source and pre-call estimates. Old rows remain unattributed. Restore marks pending calls interrupted with unknown billing and leaves the device's daily allowance counters in place. RiA never replays those calls. Check compatibility with the target version before downgrading.
 
 ## Backups from before knowledge topics were removed
 
