@@ -45,10 +45,11 @@ export type UndoItem = { grantId: string; path: string; action: UndoAction; stat
 export type UndoSelection = { grantId: string; path: string }[] | undefined;
 
 type Row = Awaited<ReturnType<typeof rowsFor>>[number];
+type MoveSource = { path: string; hash: string; parent: string; workspaceId: string | null };
 type Group = { first: Row; last: Row; ids: string[]; origins: Map<string, Row>; continuous: boolean;
   textOnly: boolean; partial?: z.infer<typeof partialEdit>;
-  bindings: { root: string; parent: string; workspaceId: string | null }[]; move?: Set<Group>;
-  incompleteSource?: { path: string; hash: string; parent: string; workspaceId: string | null };
+  bindings: { root: string; parent: string; workspaceId: string | null }[]; move?: Set<Group>; unchangedCopies?: Group[];
+  incompleteSources?: MoveSource[];
   beforeMetadata?: FileRecoveryMetadata | null; afterMetadata?: FileRecoveryMetadata | null };
 
 /** New undos require an attributed tool write. Keep redo available for earlier undos. */
@@ -67,7 +68,8 @@ const selectable = (group: Group) => group.continuous && group.textOnly && !grou
 
 function groups(rows: Row[], selection?: UndoSelection): Group[] {
   const chosen = selection ? new Set(selection.map(keyOf)) : null;
-  const moves = new Map<string, { group: Group; source?: Group["incompleteSource"] }>();
+  type Endpoint = { group: Group; row: Row; source?: MoveSource };
+  const moves = new Map<string, Endpoint & { removal?: Endpoint }>();
   const found = new Map<string, Group>();
   for (const row of rows) {
     const identity = filePathKey(path.join(row.root, row.path));
@@ -97,17 +99,21 @@ function groups(rows: Row[], selection?: UndoSelection): Group[] {
       group.origins.set(keyOf(row), row);
     } else found.set(identity, { first: row, last: row, bindings: [], ids: [row.id], origins: new Map([[keyOf(row), row]]), continuous: metadataReadable, textOnly, partial,
       beforeMetadata: saved?.before, afterMetadata: saved?.after });
-    if (organization) {
+    const move = organization ?? (row.source === "organize" ? saved?.move : undefined);
+    if (move) {
       const current = found.get(identity)!;
-      current.bindings.push({ root: row.root, parent: organization.parent, workspaceId: organization.workspaceId ?? null });
-      const id = organization.moveId;
+      if (organization) current.bindings.push({ root: row.root, parent: organization.parent, workspaceId: organization.workspaceId ?? null });
+      const id = move.moveId;
       if (!id) continue;
       const prior = moves.get(id);
-      if (!prior) moves.set(id, { group: current, source: organization.moveSource && organization.moveSourceParent && row.afterHash
-        ? { path: organization.moveSource, parent: organization.moveSourceParent, workspaceId: organization.moveSourceWorkspaceId ?? null, hash: row.afterHash }
-        : undefined });
-      else if (prior.group !== current) {
-        moves.delete(id);
+      const endpoint: Endpoint = { group: current, row, source: move.moveSource && move.moveSourceParent && row.afterHash
+        ? { path: move.moveSource, parent: move.moveSourceParent, workspaceId: organization ? organization.moveSourceWorkspaceId ?? null : row.grantId, hash: row.afterHash }
+        : undefined };
+      if (!prior) moves.set(id, endpoint);
+      else if (prior.removal || prior.group === current) {
+        prior.group.continuous = current.continuous = false;
+      } else {
+        moves.set(id, prior.source ? { ...prior, removal: endpoint } : { ...endpoint, removal: prior });
         const connected = new Set([...(prior.group.move ?? [prior.group]), ...(current.move ?? [current])]);
         for (const member of connected) member.move = connected;
       }
@@ -116,11 +122,22 @@ function groups(rows: Row[], selection?: UndoSelection): Group[] {
   for (const group of found.values()) {
     if (group.partial && (!group.textOnly || group.partial.group !== groupHash(group))) group.continuous = false;
   }
-  // An interrupted move can leave just the creation checkpoint. Never
-  // remove that copy if the source was already removed before interruption.
-  for (const { group, source } of moves.values()) {
-    if (source && !group.incompleteSource) group.incompleteSource = source;
-    else group.continuous = false;
+  // An interrupted move can leave just the destination checkpoint. A later
+  // retry can cover it even after a rename, but only within the same linked
+  // move and only when undo will restore the original bytes at the source.
+  const restored = new Map<string, Set<Group>>();
+  const sourceKey = (source: MoveSource) => JSON.stringify([filePathKey(source.path), source.parent, source.workspaceId, source.hash]);
+  for (const { group, source, removal } of [...moves.values()].reverse()) {
+    if (removal) {
+      if (source && group.move && removal.row.kind === "deleted" && removal.row.beforeHash === source.hash
+        && filePathKey(path.join(removal.row.root, removal.row.path)) === filePathKey(source.path)
+        && removal.group.first.beforeHash === source.hash && removal.group.last.afterHash !== source.hash) {
+        restored.set(sourceKey(source), group.move);
+      }
+      continue;
+    }
+    if (!source) group.continuous = false;
+    else if (!group.move || restored.get(sourceKey(source)) !== group.move) (group.incompleteSources ??= []).push(source);
   }
   // A file the turns created and then removed again, or put back as it was, has nothing to undo.
   const active = [...found.values()].filter(({ first, last, continuous, beforeMetadata, afterMetadata }) => !continuous || (!(first.kind === "created" && last.kind === "deleted")
@@ -134,7 +151,15 @@ function groups(rows: Row[], selection?: UndoSelection): Group[] {
     if (visible.has(group) || !group.move) continue;
     group.move.delete(group);
     const owner = [...group.move].find(member => visible.has(member));
-    if (owner) owner.ids.push(...group.ids);
+    if (!owner) continue;
+    owner.ids.push(...group.ids);
+    // An interrupted A → B followed by B → C still depends on A, even
+    // though the intermediate B has disappeared from the visible changes.
+    if (group.incompleteSources) (owner.incompleteSources ??= []).push(...group.incompleteSources);
+    // Overwriting an identical destination leaves no visible edit, but
+    // redoing the move may remove the only other copy. Keep the destination
+    // as a read-only dependency, unlike a now-absent intermediate path.
+    if (group.last.kind !== "deleted") (owner.unchangedCopies ??= []).push(group);
   }
   return active.filter(group => !chosen || [...(group.move ?? [group])].some(member => [...member.origins.keys()].some(key => chosen.has(key))));
 }
@@ -157,7 +182,8 @@ function pairRenames(items: UndoItem[], all: Group[]) {
       item.pairedGrantId = peer.last.grantId;
     }
   }
-  const inferred = all.filter(group => !group.bindings.length && group.first.source !== "organize" && group.last.source !== "organize");
+  const inferred = all.filter(group => !group.bindings.length && !group.move && !group.incompleteSources &&
+    group.first.source !== "organize" && group.last.source !== "organize");
   const byKey = new Map(inferred.map(group => [keyOf(group.last), group]));
   const created = inferred.filter(group => actionOf(group) === "delete");
   for (const item of items) {
@@ -213,27 +239,36 @@ function matchesExternalVersion(group: Group, redo: boolean, current: string | n
 }
 
 type Checked = UndoItem & { group: Group; absolute?: string };
+type MoveVersions = Map<Group | MoveSource, string | null>;
+type GrantClient = Pick<typeof db, "directoryGrant">;
 
-async function originalStillPresent(group: Group) {
-  const source = group.incompleteSource;
-  if (!source) return true;
+async function originalTarget(source: MoveSource, client: GrantClient = db) {
+  if (source.workspaceId && !isSameOrInside(source.path, (await terminalGrant(source.workspaceId, client)).realPath)) return null;
+  const info = await lstat(path.dirname(source.path), { bigint: true });
+  if (!info.isDirectory() || `${info.dev}:${info.ino}` !== source.parent) return null;
+  return externalFileTarget(source.path);
+}
+
+async function originalsIntact(sources: MoveSource[] = [], versions?: MoveVersions) {
   try {
-    if (source.workspaceId && !isSameOrInside(source.path, (await terminalGrant(source.workspaceId)).realPath)) return false;
-    const info = await lstat(path.dirname(source.path), { bigint: true });
-    if (!info.isDirectory() || `${info.dev}:${info.ino}` !== source.parent) return false;
-    const file = await externalFileTarget(source.path);
-    const bytes = await readBoundVersion(file.absolute, file.identity);
-    return sha256(bytes) === source.hash && (await externalFileTarget(source.path)).identity === file.identity;
+    for (const source of sources) {
+      const file = await originalTarget(source);
+      if (!file) return false;
+      const bytes = await readBoundVersion(file.absolute, file.identity);
+      if (sha256(bytes) !== source.hash || (await externalFileTarget(source.path)).identity !== file.identity) return false;
+      versions?.set(source, file.identity);
+    }
+    return true;
   } catch { return false; }
 }
 
-async function groupPlace(group: Group, roots: Map<string, string | null>) {
+async function groupPlace(group: Group, roots: Map<string, string | null>, client: GrantClient = db) {
   for (const row of group.origins.values()) {
     if (isExternal(row)) {
       if (!await verifyExternalCheckpointPath(row.root, row.path, row.grantId).then(() => true, () => false)) return null;
       roots.set(row.grantId, row.root);
     } else {
-      if (!roots.has(row.grantId)) roots.set(row.grantId, await terminalGrant(row.grantId).then(grant => grant.realPath, () => null));
+      if (!roots.has(row.grantId)) roots.set(row.grantId, await terminalGrant(row.grantId, client).then(grant => grant.realPath, () => null));
       if (roots.get(row.grantId) !== row.root) return null;
     }
   }
@@ -242,7 +277,7 @@ async function groupPlace(group: Group, roots: Map<string, string | null>) {
     if (!info?.isDirectory() || `${info.dev}:${info.ino}` !== binding.parent) return null;
     const id = binding.workspaceId;
     if (!id) continue;
-    if (!roots.has(id)) roots.set(id, await terminalGrant(id).then(grant => grant.realPath, () => null));
+    if (!roots.has(id)) roots.set(id, await terminalGrant(id, client).then(grant => grant.realPath, () => null));
     const workspace = roots.get(id);
     if (!workspace || !isSameOrInside(binding.root, workspace)) return null;
   }
@@ -266,7 +301,7 @@ async function check(group: Group, roots: Map<string, string | null>): Promise<C
   const place = await groupPlace(group, roots);
   if (!place) return { ...base, status: "folder-unavailable" };
   if (place.readOnly && includesExternal(group) && !readOnlyCopy(group)) return { ...base, status: "failed", reason: "locked" };
-  if (!matchesExternalVersion(group, false, place.version) || !await originalStillPresent(group)) return { ...base, status: "changed" };
+  if (!matchesExternalVersion(group, false, place.version) || !await originalsIntact(group.incompleteSources)) return { ...base, status: "changed" };
   // Still exactly as the last change left it?
   const asLeft = last.kind === "deleted" ? !place.exists : place.exists && await matchesFile(place.absolute, group.partial?.hash ?? last.afterHash, group.afterMetadata);
   return { ...base, absolute: place.absolute, status: asLeft ? "ready" : "changed" };
@@ -277,6 +312,17 @@ const view = ({ group: _group, absolute: _absolute, ...item }: Checked): UndoIte
 
 async function matchesFile(absolute: string, hash: string | null, metadata?: FileRecoveryMetadata | null) {
   return !!hash && await sha256OfFile(absolute).catch(() => null) === hash && (!metadata || await matchesFileRecoveryMetadata(absolute, metadata));
+}
+
+async function copiesIntact(copies: Group[], versions?: MoveVersions) {
+  for (const copy of copies) {
+    const place = await groupPlace(copy, new Map());
+    // Neither undo nor redo writes this file. Its last version remains current.
+    if (!place?.exists || !matchesExternalVersion(copy, false, place.version)
+      || !await matchesFile(place.absolute, copy.last.afterHash, copy.afterMetadata)) return false;
+    versions?.set(copy, place.version);
+  }
+  return true;
 }
 
 /** Whether an undone change can be redone: the content the undo replaced is kept, or there was none (the change was a deletion). */
@@ -363,7 +409,9 @@ type Step = { expected: Expected; expectedMetadata?: FileRecoveryMetadata | null
 // Carry both ends of an exact version link forward so that adjacent turns can
 // still be undone separately. Matching bytes alone cannot establish that link.
 type Published = { group: Group; result: Committed };
-async function recordChanges(writes: Published[], redo: boolean, fromHunks = false) {
+async function recordChanges(writes: Published[], redo: boolean, { fromHunks, moveVersions }: {
+  fromHunks?: boolean; moveVersions?: MoveVersions;
+} = {}) {
   await db.$transaction(async tx => {
     for (const { group, result: { publishedVersion } } of writes) {
       const endpoint = redo ? group.last : group.first;
@@ -401,6 +449,16 @@ async function recordChanges(writes: Published[], redo: boolean, fromHunks = fal
         await tx.fileCheckpoint.update({ where: { id: row.id }, data: { fileMetadata: saved } });
       }
     }
+    if (moveVersions) {
+      // The checkpoint updates can wait behind another writer. Recheck the
+      // exact versions verified before the transaction while both the records
+      // and the files can still roll back. Keep content reads outside SQLite.
+      const roots = new Map<string, string | null>();
+      for (const [target, version] of moveVersions) {
+        const current = "first" in target ? (await groupPlace(target, roots, tx))?.version : (await originalTarget(target, tx))?.identity;
+        if (current !== version) throw new Error("Move dependency changed while recording recovery");
+      }
+    }
   });
 }
 
@@ -421,13 +479,47 @@ function stepFor(group: Group, redo: boolean): Step {
   };
 }
 
+// A replacement can itself be the source of the next move. Publish a
+// verified copy of its current bytes before giving up that name. A single
+// published copy satisfies all dependencies on the same content.
+function publicationOrder(items: Checked[], redo: boolean, copies: Group[]) {
+  const steps = items.map(item => ({ ...item, step: stepFor(item.group, redo) }));
+  const ordered = steps.filter(({ step }) => !step.expected && step.next);
+  const replacements = steps.filter(({ step }) => step.expected && step.next);
+  const needed = new Map(replacements.map(item => [item.step.next!.hash, item]));
+  for (const { step } of ordered) needed.delete(step.next!.hash);
+  for (const copy of copies) needed.delete(copy.last.afterHash!);
+
+  while (replacements.length) {
+    let next = replacements.find(({ step }) => !needed.has(step.expected!));
+    if (!next) {
+      // A swap has no free name. Break the cycle itself, not a move
+      // depending on it. commitFile keeps the displaced file until finish.
+      next = replacements[0];
+      const seen = new Set<string>();
+      while (!seen.has(next.step.expected!)) {
+        seen.add(next.step.expected!);
+        next = needed.get(next.step.expected!)!;
+      }
+    }
+    ordered.push(next);
+    needed.delete(next.step.next!.hash);
+    replacements.splice(replacements.indexOf(next), 1);
+  }
+  return ordered.concat(steps.filter(({ step }) => !step.next));
+}
+
 // Keep both paths locked through publication and recording. Restore the file
 // under its new name before removing the other copy, including across volumes.
 async function change(items: Checked[], redo: boolean) {
-  const paths = items.flatMap(item => item.group.incompleteSource ? [item.absolute!, item.group.incompleteSource.path] : [item.absolute!]);
-  const steps = items.map(item => ({ ...item, step: stepFor(item.group, redo) }));
-  steps.sort((a, b) => Number(!a.step.next) - Number(!b.step.next));
+  const sources = items.flatMap(item => item.group.incompleteSources ?? []);
+  const paths = [...items.map(item => item.absolute!), ...sources.map(source => source.path)];
+  const copies = items.flatMap(item => item.group.unchangedCopies ?? []);
+  for (const copy of copies) paths.push(path.join(copy.last.root, copy.last.path));
+  const steps = publicationOrder(items, redo, copies);
   const writes: Published[] = [];
+  const moveVersions: MoveVersions | undefined = sources.length || items.some(item => item.group.move) ? new Map() : undefined;
+  let incomplete = false;
   async function publish() {
     using _content = await pinBlobs(steps.flatMap(({ step, group }) => [step.expected, step.next?.hash, group.last.afterHash]));
     let recorded = false;
@@ -441,14 +533,15 @@ async function change(items: Checked[], redo: boolean) {
         if (external && step.next && step.expected && !step.next.metadata && process.platform !== "win32") {
           step.next = fromStore(step.next.hash, { kind: "posix", mode: (await lstat(absolute)).mode & 0o777 });
         }
+        const verifyMove = group.bindings.length || group.move || sources.length;
         const verify = async () => {
-          if (!await groupPlace(group, new Map()) || (!redo && !await originalStillPresent(group))) throw new Error("File location changed");
-          if (step.next) return;
+          if (!await groupPlace(group, new Map()) || (!redo && !await originalsIntact(sources, moveVersions))
+            || !await copiesIntact(copies, moveVersions)) throw new Error("File location changed");
+          if (!step.expected) return;
           for (const write of writes) {
             const next = stepFor(write.group, redo).next;
-            if (!next) continue;
             const copy = await groupPlace(write.group, new Map());
-            if (!copy || copy.version !== write.result.publishedVersion || !await matchesFile(copy.absolute, next.hash, next.metadata)) {
+            if (!copy || (next ? copy.version !== write.result.publishedVersion || !await matchesFile(copy.absolute, next.hash, next.metadata) : copy.exists)) {
               throw new Error("Restored file changed");
             }
           }
@@ -458,26 +551,38 @@ async function change(items: Checked[], redo: boolean) {
           keep: step.keep, respectReadOnly: (external || !!step.expectedMetadata) && (redo || !readOnlyCopy(group)), preserveWindowsMetadata: true,
           fileVersion: current.version ?? undefined,
           expectedMetadata: step.expectedMetadata ?? undefined,
-          ...(group.bindings.length ? { verifyBeforeClaim: verify, verifyBeforePublish: verify } : {}),
+          ...(verifyMove ? { verifyBeforeClaim: verify, verifyBeforePublish: verify } : {}),
         });
-        if (result.status !== "done") return result.status;
+        if (result.status !== "done") {
+          // A competing save may prevent the old destination from taking
+          // its name back. Keep the source we have already restored.
+          incomplete = result.status === "changed" && !!result.retainedOriginal;
+          return result.status;
+        }
         writes.push({ group, result });
-        if (!step.next && group.bindings.length) await verify();
+        moveVersions?.set(group, result.publishedVersion ?? null);
+        if (step.expected && verifyMove) await verify();
       }
-      await recordChanges(writes, redo);
+      await recordChanges(writes, redo, { moveVersions });
       recorded = true;
       for (const { result } of writes) await result.finish();
       return "done";
     } finally {
-      if (!recorded) {
+      if (!recorded && !incomplete) {
         for (const { result } of writes.reverse()) {
           // If the old name cannot be restored, keep the other copy.
-          if (!await result.revert().catch(() => false)) break;
+          if (!await result.revert().catch(() => false)) { incomplete = true; break; }
         }
       }
     }
   }
-  return withFileWriteLocks(paths, publish);
+  try {
+    const result = await withFileWriteLocks(paths, publish);
+    return incomplete ? "incomplete" : result;
+  } catch (error) {
+    if (incomplete) return "incomplete";
+    throw error;
+  }
 }
 
 async function reviewChanges(chatId: string, runIds: string[], selection: UndoSelection, redo: boolean, apply: boolean) {
@@ -498,7 +603,12 @@ async function reviewChanges(chatId: string, runIds: string[], selection: UndoSe
     const items: Checked[] = [];
     for (const member of group.move ?? [group]) {
       seen.add(member);
-      items.push(await (redo ? checkRedo : check)(member, roots));
+      const item = await (redo ? checkRedo : check)(member, roots);
+      if (item.status === "ready" && member.unchangedCopies && !await copiesIntact(member.unchangedCopies)) {
+        item.status = "changed";
+        if (redo) item.redoable = false;
+      }
+      items.push(item);
     }
     const blocked = items.find(item => item.status !== "ready");
     if (blocked) {
@@ -515,7 +625,8 @@ async function reviewChanges(chatId: string, runIds: string[], selection: UndoSe
             item.redoable = !redo && await redoable(item.group);
           } else {
             if (redo) item.redoable = false;
-            item.status = outcome === "changed" ? "changed" : "not-kept";
+            item.status = outcome === "changed" ? "changed" : outcome === "incomplete" ? "failed" : "not-kept";
+            if (outcome === "incomplete") item.reason = "incomplete";
             if (outcome === "missing-content") item.reason = "expired";
           }
         }
@@ -657,7 +768,7 @@ export async function editHunks(chatId: string, input: HunkInput, signal?: Abort
         if (!result.publishedVersion || (await verify()).version !== result.publishedVersion) throw new ChangedEdit();
         if (plan.clean && (!removed.size || removed.size === plan.count)) {
           if (nextHash !== (removed.size ? first.beforeHash : last.afterHash)) throw new ChangedEdit();
-          await recordChanges([{ group, result }], redo, true);
+          await recordChanges([{ group, result }], redo, { fromHunks: true });
         } else {
           const state = { group: chain, removed: [...removed], clean: plan.clean, hash: nextHash, version: recoveryVersion(result.publishedVersion) };
           const updated = await db.fileCheckpoint.updateMany({ where: { id: last.id, undoneAt: null, restorable: true },

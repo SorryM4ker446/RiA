@@ -301,6 +301,7 @@ export const interfaceMessages = {
   "ui.chat.edited-files.undoTooLarge": "文件超过 64 MB，原内容没有保留",
   "ui.chat.edited-files.undoFolderUnavailable": "文件夹已不可用",
   "ui.chat.edited-files.undoFileFailed": "写入失败，文件可能被占用",
+  "ui.chat.edited-files.undoIncomplete": "未能恢复所有文件，请检查原文件、目标文件和同目录下的 .aside 副本",
   "ui.chat.edited-files.modified": "修改",
   "ui.chat.edited-files.fileDeleted": "文件已删除",
   "ui.chat.edited-files.previouslyLines": "原 {v0} 行",

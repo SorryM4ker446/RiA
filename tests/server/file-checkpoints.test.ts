@@ -23,7 +23,7 @@ const { pruneCheckpoints } = await import("@/lib/checkpoints/prune");
 const { prepareEditCheckpoint } = await import("@/lib/checkpoints/record");
 const { commitFile } = await import("@/lib/checkpoints/commit");
 const { readFileRecoveryMetadata } = await import("@/lib/checkpoints/file-metadata");
-const { readWindowsFileMetadata } = await import("@/lib/local-files/windows-file-security");
+const { createPrivateWindowsDirectory, readWindowsFileMetadata } = await import("@/lib/local-files/windows-file-security");
 const { withFileWriteLock } = await import("@/lib/local-files/file-writes");
 const { fileVersionIdentity } = await import("@/lib/local-files/safe-path");
 const { hasBlob, putBlob, readBlob, sha256, checkpointRoot } = await import("@/lib/checkpoints/store");
@@ -543,7 +543,8 @@ test("Windows external edits, undo and redo keep access rules, integrity labels 
   // The target is short enough for ordinary file tools, but the protected staging directory's
   // random suffix makes it longer than the legacy Windows directory limit.
   const directory = path.join(outside.root, "nested-" + "x".repeat(Math.max(1, 215 - outside.root.length - 8)));
-  mkdirSync(directory);
+  // A custom TEMP may allow ordinary writes but not setting integrity labels.
+  await createPrivateWindowsDirectory(directory);
   const file = path.join(directory, "外部 notes.txt");
   const stream = `${file}:ria-属性`;
   const original = "original content\n", edited = "edited\n", metadata = "stream contents";
@@ -1092,6 +1093,39 @@ test("when a newer file takes the target name, publication preserves it and iden
   });
   assert.equal(readFileSync(target, "utf8"), "newer version");
   assert.equal(await db.fileCheckpoint.count({ where: { runId: where.runId } }), 0);
+});
+
+for (const conflict of [false, true]) test(`a failed read of a claimed file reports whether the original was put back (conflict ${conflict})`, async () => {
+  const { root } = await workspace();
+  const target = path.join(root, "notes.txt");
+  writeFileSync(target, "original");
+  const { readFile } = fs;
+  const interrupted = new Error("read interrupted");
+  try {
+    fs.readFile = (async (...args: Parameters<typeof readFile>) => {
+      if (String(args[0]).endsWith(".aside")) {
+        if (conflict) writeFileSync(target, "outside save", { flag: "wx" });
+        throw interrupted;
+      }
+      return readFile(...args);
+    }) as typeof readFile;
+    syncBuiltinESMExports();
+    const pending = commitFile(target, sha256(Buffer.from("original")), null);
+    if (!conflict) {
+      await assert.rejects(pending, interrupted);
+      assert.equal(readFileSync(target, "utf8"), "original");
+      assert.deepEqual(leftovers(root), []);
+    } else {
+      const result = await pending;
+      assert.equal(result.status, "changed");
+      assert.ok(result.retainedOriginal);
+      assert.equal(readFileSync(result.retainedOriginal, "utf8"), "original");
+      assert.equal(readFileSync(target, "utf8"), "outside save");
+    }
+  } finally {
+    fs.readFile = readFile;
+    syncBuiltinESMExports();
+  }
 });
 
 for (const preserve of [false, true]) test(`a concurrent same-content replacement never becomes the published version (metadata ${preserve})`, async () => {

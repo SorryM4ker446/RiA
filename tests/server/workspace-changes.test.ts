@@ -6,6 +6,7 @@ import { mkdir, mkdtemp, readFile, realpath, rename, rm, writeFile } from "node:
 import { tmpdir } from "node:os";
 import path from "node:path";
 import { after, test } from "node:test";
+import type { Prisma } from "@prisma/client";
 import { createTestDatabase } from "../helpers/database";
 
 const cleanup = createTestDatabase();
@@ -16,17 +17,20 @@ const { bindBatchEdit, applyBatchEdit } = await import("@/lib/project-files/batc
 const { bindOrganize, applyOrganize, organizeInput, verifyOrganize } = await import("@/lib/project-files/organize");
 const { readProjectDiff, projectDiffInput } = await import("@/lib/project-files/project-diff");
 const { contentHash } = await import("@/lib/project-files/text");
-const { applyUndo, applyRedo, previewUndo } = await import("@/lib/checkpoints/undo");
+const { applyUndo, applyRedo, previewUndo, previewRedo } = await import("@/lib/checkpoints/undo");
 const { createChatToolSet } = await import("@/tools/execution");
 const { readFileRecoveryMetadata } = await import("@/lib/checkpoints/file-metadata");
+const { createPrivateWindowsDirectory } = await import("@/lib/local-files/windows-file-security");
 const { withFileWriteLock, withFileWriteLocks } = await import("@/lib/local-files/file-writes");
 const { readScopedProjectInstructions } = await import("@/lib/local-files/project-instructions");
 type Result = import("@/lib/project-files/changes").ProjectChangeResult;
 
 const roots: string[] = [];
-async function fixture() {
-  const root = await realpath(await mkdtemp(path.join(tmpdir(), "ria-workspace-changes-")));
-  roots.push(root);
+async function fixture({ privateDirectory = false } = {}) {
+  const temp = await realpath(await mkdtemp(path.join(tmpdir(), "ria-workspace-changes-")));
+  roots.push(temp);
+  const root = privateDirectory ? path.join(temp, "private") : temp;
+  if (privateDirectory) await createPrivateWindowsDirectory(root);
   const grant = await createGrant({ path: root });
   const chat = await db.chat.create({ data: { title: "Review project files", workspaceGrantId: grant.id } });
   const run = await db.agentRun.create({ data: { chatId: chat.id, goal: "Review and edit files" } });
@@ -496,6 +500,399 @@ test("cancelling after the first copy preserves the source and a reversible dest
   assert.deepEqual(await readFileRecoveryMetadata(source), metadata);
 });
 
+test("workspace moves keep the only copy when either endpoint blocks undo or redo", async () => {
+  const ws = await fixture();
+  const grantId = ws.grant.id;
+  const source = ws.file("source"), target = ws.file("target");
+  await writeFile(source, "original");
+  const bound = await bindOrganize({ grantId, operation: "move", path: "source", destination: "target" });
+  assert.equal((await applyOrganize(bound, ws)).status, "done");
+  const selected = [{ grantId, path: "target" }];
+  await writeFile(source, "new source");
+  const preview = await previewUndo(ws.chatId, [ws.runId], selected);
+  assert.deepEqual(preview.map(item => [item.path, item.pairedWith, item.status]).sort(),
+    [["source", "target", "changed"], ["target", "source", "changed"]]);
+  assert.deepEqual((await applyUndo(ws.chatId, [ws.runId])).map(item => item.status), ["changed", "changed"]);
+  assert.equal(await readFile(source, "utf8"), "new source");
+  assert.equal(await readFile(target, "utf8"), "original");
+  await fs.unlink(source);
+  assert.deepEqual((await applyUndo(ws.chatId, [ws.runId], selected)).map(item => item.status), ["undone", "undone"]);
+  await writeFile(target, "new target");
+  assert.deepEqual((await applyRedo(ws.chatId, [ws.runId], selected)).map(item => item.status), ["changed", "changed"]);
+  assert.equal(await readFile(source, "utf8"), "original");
+  assert.equal(await readFile(target, "utf8"), "new target");
+  await fs.unlink(target);
+  assert.deepEqual((await applyRedo(ws.chatId, [ws.runId], selected)).map(item => item.status), ["redone", "redone"]);
+  await assert.rejects(readFile(source), { code: "ENOENT" });
+  assert.equal(await readFile(target, "utf8"), "original");
+});
+
+test("redo keeps the source when an identical move destination disappears or changes", async () => {
+  const ws = await fixture();
+  const grantId = ws.grant.id;
+  const source = ws.file("a"), target = ws.file("b");
+  await writeFile(source, "same");
+  await writeFile(target, "same");
+  const bound = await bindOrganize({ grantId, operation: "move", path: "a", destination: "b", overwrite: true });
+  assert.equal((await applyOrganize(bound, ws)).status, "done");
+  const selected = [{ grantId, path: "a" }];
+  const identity = async () => {
+    const info = await fs.stat(target, { bigint: true });
+    return [info.ino, info.mtimeNs];
+  };
+  const original = await identity();
+  assert.deepEqual((await applyUndo(ws.chatId, [ws.runId], selected)).map(item => [item.path, item.status]), [["a", "undone"]]);
+  assert.deepEqual(await identity(), original);
+  await fs.unlink(target);
+  const redo = await applyRedo(ws.chatId, [ws.runId], selected);
+  assert.equal(await readFile(source, "utf8"), "same");
+  assert.deepEqual(redo.map(item => [item.status, item.redoable]), [["changed", false]]);
+  await writeFile(target, "other");
+  assert.deepEqual((await previewRedo(ws.chatId, [ws.runId])).map(item => item.status), ["changed"]);
+  assert.deepEqual((await applyRedo(ws.chatId, [ws.runId])).map(item => item.status), ["changed"]);
+  assert.equal(await readFile(source, "utf8"), "same");
+  assert.equal(await readFile(target, "utf8"), "other");
+  await writeFile(target, "same");
+  const replacement = await identity();
+  assert.deepEqual((await applyRedo(ws.chatId, [ws.runId], selected)).map(item => item.status), ["redone"]);
+  await assert.rejects(readFile(source), { code: "ENOENT" });
+  assert.deepEqual(await identity(), replacement);
+});
+
+test("a multi-hop move rolls back a selected redo if its unchanged destination vanishes during removal", async () => {
+  const ws = await fixture();
+  const grantId = ws.grant.id;
+  const source = ws.file("a"), target = ws.file("c");
+  await writeFile(source, "same");
+  await writeFile(target, "same");
+  await writeFile(ws.file("other"), "unrelated");
+  for (const [path, destination] of [["a", "b"], ["b", "c"], ["other", "separate"]]) {
+    const bound = await bindOrganize({ grantId, operation: "move", path, destination, overwrite: destination === "c" });
+    assert.equal((await applyOrganize(bound, ws)).status, "done");
+  }
+  const selected = [{ grantId, path: "a" }];
+  await writeFile(ws.file("b"), "new file");
+  assert.deepEqual((await applyUndo(ws.chatId, [ws.runId], selected)).map(item => [item.path, item.status]), [["a", "undone"]]);
+  const move = fs.rename;
+  try {
+    fs.rename = async (from, to) => {
+      await move(from, to);
+      if (from === source) await fs.unlink(target);
+    };
+    syncBuiltinESMExports();
+    assert.deepEqual((await applyRedo(ws.chatId, [ws.runId], selected)).map(item => item.status), ["failed"]);
+  } finally {
+    fs.rename = move;
+    syncBuiltinESMExports();
+  }
+  assert.equal(await readFile(source, "utf8"), "same");
+  await assert.rejects(readFile(target), { code: "ENOENT" });
+  assert.deepEqual((await previewRedo(ws.chatId, [ws.runId])).map(item => [item.path, item.status]), [["a", "changed"]]);
+  await writeFile(target, "same");
+  assert.deepEqual((await applyRedo(ws.chatId, [ws.runId], selected)).map(item => [item.path, item.status]), [["a", "redone"]]);
+  assert.equal(await readFile(ws.file("b"), "utf8"), "new file");
+  assert.equal(await readFile(ws.file("separate"), "utf8"), "unrelated");
+});
+
+for (const dependency of ["identical destination", "interrupted source", "restored source"] as const) {
+  test(`a move rolls back if the ${dependency} changes while recording recovery`, async () => {
+    const ws = await fixture();
+    const source = ws.file("a"), target = ws.file("b");
+    const redo = dependency === "identical destination";
+    await writeFile(source, "moving");
+    if (redo) await writeFile(target, "moving");
+    if (dependency === "interrupted source") await interruptAfterCopy(ws, "a", "b");
+    else {
+      const bound = await bindOrganize({ grantId: ws.grant.id, operation: "move", path: "a", destination: "b", overwrite: redo });
+      assert.equal((await applyOrganize(bound, ws)).status, "done");
+    }
+    if (redo) assert.deepEqual((await applyUndo(ws.chatId, [ws.runId])).map(item => item.status), ["undone"]);
+    const prior = { runId: ws.runId, undoneAt: redo ? { not: null } : null };
+    const count = await db.fileCheckpoint.count({ where: prior });
+    let interrupted = false;
+    const transaction = db.$transaction;
+    try {
+      // Interleave an external save after the final checkpoint update, while
+      // the real SQLite transaction can still roll back all its changes.
+      db.$transaction = (async (work: (tx: Prisma.TransactionClient) => Promise<unknown>) =>
+        transaction.call(db, async (tx: Prisma.TransactionClient) => {
+          const checkpoints: { updateMany(args: Prisma.FileCheckpointUpdateManyArgs): Promise<Prisma.BatchPayload> } = tx.fileCheckpoint;
+          const update = checkpoints.updateMany;
+          checkpoints.updateMany = async args => {
+            const result = await update(args);
+            if (!interrupted && !await tx.fileCheckpoint.count({ where: prior })) {
+              if (redo) await fs.unlink(target);
+              else await writeFile(source, "external");
+              interrupted = true;
+            }
+            return result;
+          };
+          return work(tx);
+        })) as typeof db.$transaction;
+      const result = await (redo ? applyRedo : applyUndo)(ws.chatId, [ws.runId]);
+      assert.equal(interrupted, true);
+      assert.ok(result.length && result.every(item => item.status === "failed"));
+    } finally { db.$transaction = transaction; }
+    assert.equal(await db.fileCheckpoint.count({ where: prior }), count);
+    assert.equal(await readFile(redo ? source : target, "utf8"), "moving");
+    if (redo) await assert.rejects(readFile(target), { code: "ENOENT" });
+    else assert.equal(await readFile(source, "utf8"), "external");
+  });
+}
+
+test("a workspace rename with replacement rolls back both files when undo cannot be recorded", async () => {
+  const ws = await fixture();
+  const grantId = ws.grant.id;
+  const source = ws.file("a"), target = ws.file("b");
+  await writeFile(source, "moving");
+  await writeFile(target, "replaced");
+  const bound = await bindOrganize({ grantId, operation: "rename", path: "a", destination: "b", overwrite: true });
+  assert.equal((await applyOrganize(bound, ws)).status, "done");
+  const selected = [{ grantId, path: "b" }];
+  await db.$executeRawUnsafe("CREATE TRIGGER refuse_undo BEFORE UPDATE ON file_checkpoints WHEN OLD.path = 'b' BEGIN SELECT RAISE(ABORT, 'test failure'); END");
+  try {
+    assert.deepEqual((await applyUndo(ws.chatId, [ws.runId], selected)).map(item => item.status), ["failed", "failed"]);
+    await assert.rejects(readFile(source), { code: "ENOENT" });
+    assert.equal(await readFile(target, "utf8"), "moving");
+  } finally { await db.$executeRawUnsafe("DROP TRIGGER refuse_undo"); }
+  assert.deepEqual((await applyUndo(ws.chatId, [ws.runId], selected)).map(item => item.status), ["undone", "undone"]);
+  assert.equal(await readFile(source, "utf8"), "moving");
+  assert.equal(await readFile(target, "utf8"), "replaced");
+  assert.deepEqual((await applyRedo(ws.chatId, [ws.runId], selected)).map(item => item.status), ["redone", "redone"]);
+  await assert.rejects(readFile(source), { code: "ENOENT" });
+  assert.equal(await readFile(target, "utf8"), "moving");
+});
+
+test("a recursive move links each file individually and legacy checkpoints stay independent", async () => {
+  const ws = await fixture();
+  const grantId = ws.grant.id;
+  await mkdir(ws.file("src"));
+  for (const name of ["src/a", "src/b", "old"]) await writeFile(ws.file(name), "same");
+  const bound = await bindOrganize({ grantId, operation: "move", path: "src", destination: "dst", recursive: true,
+    additional: [{ operation: "move", path: "old", destination: "new" }] });
+  assert.equal((await applyOrganize(bound, ws)).status, "done");
+  await db.$executeRawUnsafe("UPDATE file_checkpoints SET fileMetadata = json_remove(fileMetadata, '$.move') WHERE runId = ? AND path IN ('old', 'new')", ws.runId);
+  const selection = [{ grantId, path: "dst/b" }];
+  const files = await previewUndo(ws.chatId, [ws.runId]);
+  assert.deepEqual(files.filter(item => item.pairedWith).map(item => [item.path, item.pairedWith]).sort(),
+    [["dst/a", "src/a"], ["dst/b", "src/b"], ["src/a", "dst/a"], ["src/b", "dst/b"]]);
+  assert.deepEqual((await applyUndo(ws.chatId, [ws.runId], selection)).map(item => item.status), ["undone", "undone"]);
+  assert.equal(await readFile(ws.file("src/b"), "utf8"), "same");
+  assert.equal(await readFile(ws.file("dst/a"), "utf8"), "same");
+  await assert.rejects(readFile(ws.file("dst/b")), { code: "ENOENT" });
+  assert.deepEqual((await applyRedo(ws.chatId, [ws.runId], selection)).map(item => item.status), ["redone", "redone"]);
+  const legacy = await applyUndo(ws.chatId, [ws.runId], [{ grantId, path: "old" }]);
+  assert.deepEqual(legacy.map(item => [item.path, item.status]), [["old", "undone"]]);
+  for (const name of ["old", "new"]) assert.equal(await readFile(ws.file(name), "utf8"), "same");
+});
+
+async function interruptAfterCopy(ws: Awaited<ReturnType<typeof fixture>>, source: string, destination: string) {
+  const controller = new AbortController();
+  const bound = await bindOrganize({ grantId: ws.grant.id, operation: "move", path: source, destination, overwrite: true });
+  const result = await applyOrganize(bound, { ...ws, recordProgress: async output => {
+    if ((output as Result).items[0].outcome === "written") controller.abort();
+  } }, controller.signal);
+  assert.equal(result.status, "cancelled");
+  assert.deepEqual(result.items.map(item => item.outcome), ["written", "not-run"]);
+}
+
+test("a completed retry restores the source for earlier interrupted moves, including after a further rename", async () => {
+  const ws = await fixture();
+  const grantId = ws.grant.id;
+  await writeFile(ws.file("a"), "moving");
+  await writeFile(ws.file("b"), "replaced");
+  await interruptAfterCopy(ws, "a", "b");
+  await interruptAfterCopy(ws, "a", "b");
+  const retry = await bindOrganize({ grantId, operation: "move", path: "a", destination: "b", overwrite: true });
+  assert.equal((await applyOrganize(retry, ws)).status, "done");
+  const next = await bindOrganize({ grantId, operation: "rename", path: "b", destination: "c" });
+  assert.equal((await applyOrganize(next, ws)).status, "done");
+  const one = [{ grantId, path: "c" }];
+  const all = ["a", "b", "c"].map(path => ({ grantId, path }));
+  assert.deepEqual((await previewUndo(ws.chatId, [ws.runId], one)).map(item => item.status), Array(3).fill("ready"));
+  await assert.rejects(applyUndo(ws.chatId, [ws.runId], one), { code: "CONFLICT" });
+  assert.equal(await readFile(ws.file("c"), "utf8"), "moving");
+  assert.deepEqual((await applyUndo(ws.chatId, [ws.runId], all)).map(item => item.status), Array(3).fill("undone"));
+  assert.equal(await readFile(ws.file("a"), "utf8"), "moving");
+  assert.equal(await readFile(ws.file("b"), "utf8"), "replaced");
+  await assert.rejects(readFile(ws.file("c")), { code: "ENOENT" });
+  assert.deepEqual((await applyRedo(ws.chatId, [ws.runId], all)).map(item => item.status), Array(3).fill("redone"));
+  assert.equal(await readFile(ws.file("c"), "utf8"), "moving");
+  await assert.rejects(readFile(ws.file("a")), { code: "ENOENT" });
+  await assert.rejects(readFile(ws.file("b")), { code: "ENOENT" });
+});
+
+for (const linked of [false, true]) test(`a retry to a new name only covers a copy in its own move chain (linked ${linked})`, async () => {
+  const ws = await fixture();
+  const grantId = ws.grant.id;
+  await writeFile(ws.file("a"), "moving");
+  await interruptAfterCopy(ws, "a", "b");
+  if (linked) {
+    const renamed = await bindOrganize({ grantId, operation: "rename", path: "b", destination: "c" });
+    assert.equal((await applyOrganize(renamed, ws)).status, "done");
+  }
+  const retry = await bindOrganize({ grantId, operation: "move", path: "a", destination: "c", overwrite: true });
+  assert.equal((await applyOrganize(retry, ws)).status, "done");
+  const copy = [{ grantId, path: "b" }], selected = [{ grantId, path: "c" }];
+  if (!linked) {
+    assert.deepEqual((await applyUndo(ws.chatId, [ws.runId], copy)).map(item => item.status), ["changed"]);
+    assert.equal(await readFile(ws.file("b"), "utf8"), "moving");
+  }
+  assert.deepEqual((await applyUndo(ws.chatId, [ws.runId], selected)).map(item => item.status), ["undone", "undone"]);
+  assert.equal(await readFile(ws.file("a"), "utf8"), "moving");
+  if (!linked) assert.deepEqual((await applyUndo(ws.chatId, [ws.runId], copy)).map(item => item.status), ["undone"]);
+  assert.deepEqual((await applyRedo(ws.chatId, [ws.runId], selected)).map(item => item.status), ["redone", "redone"]);
+  assert.equal(await readFile(ws.file("c"), "utf8"), "moving");
+});
+
+test("a completed retry cannot stand in for a temporary source that undo will not recreate", async () => {
+  const ws = await fixture();
+  const grantId = ws.grant.id;
+  await writeFile(ws.file("other"), "moving");
+  const copy = await bindOrganize({ grantId, operation: "copy", path: "other", destination: "a" });
+  assert.equal((await applyOrganize(copy, ws)).status, "done");
+  await interruptAfterCopy(ws, "a", "b");
+  const retry = await bindOrganize({ grantId, operation: "move", path: "a", destination: "b", overwrite: true });
+  assert.equal((await applyOrganize(retry, ws)).status, "done");
+  await fs.unlink(ws.file("other"));
+  assert.deepEqual((await applyUndo(ws.chatId, [ws.runId])).map(item => item.status), ["changed"]);
+  assert.equal(await readFile(ws.file("b"), "utf8"), "moving");
+});
+
+test("an unchanged source still requires its original parent after a completed retry", async () => {
+  const ws = await fixture();
+  const grantId = ws.grant.id;
+  await mkdir(ws.file("dir"));
+  for (const file of ["dir/a", "other"]) await writeFile(ws.file(file), "moving");
+  await interruptAfterCopy(ws, "dir/a", "b");
+  for (const [path, destination] of [["dir/a", "b"], ["other", "dir/a"]]) {
+    const move = await bindOrganize({ grantId, operation: "move", path, destination, overwrite: destination === "b" });
+    assert.equal((await applyOrganize(move, ws)).status, "done");
+  }
+  assert.deepEqual((await previewUndo(ws.chatId, [ws.runId])).map(item => item.path).sort(), ["b", "other"]);
+  await rename(ws.file("dir"), ws.file("previous"));
+  await mkdir(ws.file("dir"));
+  await rename(ws.file("previous/a"), ws.file("dir/a"));
+  assert.deepEqual((await applyUndo(ws.chatId, [ws.runId])).map(item => item.status), ["changed", "changed"]);
+  assert.equal(await readFile(ws.file("b"), "utf8"), "moving");
+  assert.equal(await readFile(ws.file("dir/a"), "utf8"), "moving");
+});
+
+for (const differentSource of [false, true]) test(`a retry must restore the interrupted move's original path and content (different source ${differentSource})`, async () => {
+  const ws = await fixture();
+  const grantId = ws.grant.id;
+  await writeFile(ws.file("a"), differentSource ? "moving" : "before");
+  if (!differentSource) {
+    const { bindProjectEdit, applyProjectEdit } = await import("@/lib/project-files/service");
+    const patch = await bindProjectEdit({ grantId, ...edit("a", "before", "moving") });
+    await applyProjectEdit(patch, undefined, ws);
+  }
+  await interruptAfterCopy(ws, "a", "b");
+  if (differentSource) {
+    await fs.unlink(ws.file("a"));
+    await writeFile(ws.file("other"), "moving");
+  }
+  const retry = await bindOrganize({ grantId, operation: "move", path: differentSource ? "other" : "a", destination: "b", overwrite: true });
+  assert.equal((await applyOrganize(retry, ws)).status, "done");
+  assert.deepEqual((await applyUndo(ws.chatId, [ws.runId], [{ grantId, path: "b" }])).map(item => item.status), ["changed", "changed"]);
+  assert.equal(await readFile(ws.file("b"), "utf8"), "moving");
+  await assert.rejects(readFile(ws.file("a")), { code: "ENOENT" });
+});
+
+for (const chained of [false, true]) test(`an interrupted workspace move cannot discard a copy after the source disappears${chained ? " and the copy moves again" : ""}`, async () => {
+  const ws = await fixture();
+  const source = ws.file("source"), target = ws.file("destination");
+  await writeFile(source, "original");
+  const approved = await bindOrganize({ grantId: ws.grant.id, operation: "move", path: "source", destination: "destination" });
+  const result = await applyOrganize(approved, { ...ws, recordProgress: async output => {
+    if ((output as Result).items[0].outcome === "written") await rm(source, { force: true });
+  } });
+  assert.equal(result.status, "partial");
+  if (chained) {
+    const next = await bindOrganize({ grantId: ws.grant.id, operation: "move", path: "destination", destination: "final" });
+    assert.equal((await applyOrganize(next, ws)).status, "done");
+  }
+  assert.deepEqual((await applyUndo(ws.chatId, [ws.runId])).map(item => item.status), ["changed"]);
+  assert.equal(await readFile(chained ? ws.file("final") : target, "utf8"), "original");
+});
+
+async function claimVacatedName<T>(target: string, apply: () => Promise<T>) {
+  const move = fs.rename;
+  let interrupted = false;
+  try {
+    fs.rename = async (from, to) => {
+      await move(from, to);
+      if (from === target && !interrupted) {
+        interrupted = true;
+        await writeFile(target, "external", { flag: "wx" });
+      }
+    };
+    syncBuiltinESMExports();
+    const result = await apply();
+    assert.equal(interrupted, true);
+    assert.equal(await readFile(target, "utf8"), "external");
+    return result;
+  } finally {
+    fs.rename = move;
+    syncBuiltinESMExports();
+  }
+}
+
+test("undo keeps a restored source if another writer takes the overwritten destination", async () => {
+  const ws = await fixture();
+  const source = ws.file("a"), target = ws.file("b");
+  await writeFile(source, "moving");
+  await writeFile(target, "replaced");
+  const bound = await bindOrganize({ grantId: ws.grant.id, operation: "move", path: "a", destination: "b", overwrite: true });
+  assert.equal((await applyOrganize(bound, ws)).status, "done");
+  const result = await claimVacatedName(target, () => applyUndo(ws.chatId, [ws.runId]));
+  assert.equal(await readFile(source, "utf8"), "moving");
+  assert.deepEqual(result.map(item => [item.status, item.reason]), [["failed", "incomplete"], ["failed", "incomplete"]]);
+  assert.equal(await db.fileCheckpoint.count({ where: { runId: ws.runId, undoneAt: { not: null } } }), 0);
+});
+
+for (const redo of [false, true]) test(`${redo ? "redo" : "undo"} keeps each moved file visible when a name is claimed halfway through a chain of replacements`, async () => {
+  const ws = await fixture();
+  for (const name of ["a", "b", "c"]) await writeFile(ws.file(name), name);
+  // On undo, restore c before a, then a before b. On redo, b needs the
+  // current a before a can take c, and b must be saved in d first.
+  const moves = redo
+    ? [["a", "temp"], ["b", "a"], ["temp", "b"], ["a", "d"], ["c", "a"]]
+    : [["a", "b"], ["c", "a"]];
+  for (const [path, destination] of moves) {
+    const bound = await bindOrganize({ grantId: ws.grant.id, operation: "move", path, destination, overwrite: !redo && destination === "b" });
+    assert.equal((await applyOrganize(bound, ws)).status, "done");
+  }
+  if (redo) assert.deepEqual((await applyUndo(ws.chatId, [ws.runId])).map(item => item.status), Array(4).fill("undone"));
+  const target = ws.file(redo ? "b" : "a");
+  const result = await claimVacatedName(target, () => (redo ? applyRedo : applyUndo)(ws.chatId, [ws.runId]));
+  assert.equal(await readFile(ws.file(redo ? "a" : "b"), "utf8"), "a");
+  assert.equal(await readFile(ws.file("c"), "utf8"), "c");
+  if (redo) assert.equal(await readFile(ws.file("d"), "utf8"), "b");
+  assert.deepEqual(result.map(item => [item.status, item.reason]), Array(redo ? 4 : 3).fill(["failed", "incomplete"]));
+  assert.equal(await db.fileCheckpoint.count({ where: { runId: ws.runId, undoneAt: redo ? null : { not: null } } }), 0);
+});
+
+test("a file swap can be undone and redone and keeps both originals recoverable when another writer claims a name", async () => {
+  const ws = await fixture();
+  for (const name of ["a", "b"]) await writeFile(ws.file(name), name);
+  for (const [path, destination] of [["a", "temp"], ["b", "a"], ["temp", "b"]]) {
+    const bound = await bindOrganize({ grantId: ws.grant.id, operation: "move", path, destination });
+    assert.equal((await applyOrganize(bound, ws)).status, "done");
+  }
+  const contents = (paths: string[]) => Promise.all(paths.map(name => readFile(ws.file(name), "utf8")));
+  assert.deepEqual((await applyUndo(ws.chatId, [ws.runId])).map(item => item.status), ["undone", "undone"]);
+  assert.deepEqual(await contents(["a", "b"]), ["a", "b"]);
+  assert.deepEqual((await applyRedo(ws.chatId, [ws.runId])).map(item => item.status), ["redone", "redone"]);
+  assert.deepEqual(await contents(["a", "b"]), ["b", "a"]);
+  assert.deepEqual((await fs.readdir(ws.root)).sort(), ["a", "b"]);
+  const result = await claimVacatedName(ws.file("b"), () => applyUndo(ws.chatId, [ws.runId]));
+  assert.deepEqual(result.map(item => [item.status, item.reason]), [["failed", "incomplete"], ["failed", "incomplete"]]);
+  const saved = (await fs.readdir(ws.root)).filter(name => name.endsWith(".aside"));
+  assert.deepEqual(new Set(await contents(["a", ...saved])), new Set(["a", "b"]));
+  assert.equal(await db.fileCheckpoint.count({ where: { runId: ws.runId, undoneAt: { not: null } } }), 0);
+});
+
 test("a move restores the source when another program replaces the destination during removal", async () => {
   const ws = await fixture();
   const bytes = Buffer.from([0, 18, 76, 255]);
@@ -548,7 +945,8 @@ test("moving a file checks the destination parent and preserves a later save of 
 });
 
 test("Windows file organization and recovery preserve access rules and the integrity label", { skip: process.platform !== "win32" }, async () => {
-  const ws = await fixture();
+  // Setting an integrity label requires more than the Modify right on some TEMP roots.
+  const ws = await fixture({ privateDirectory: true });
   const source = ws.file("source.txt"), renamed = ws.file("renamed.txt"), moved = ws.file("nested/moved.txt");
   const copy = ws.file("copy.txt");
   const icacls = path.join(process.env.SystemRoot || "C:/Windows", "System32", "icacls.exe");

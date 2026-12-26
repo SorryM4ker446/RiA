@@ -1,3 +1,4 @@
+import { randomUUID } from "node:crypto";
 import { lstat, mkdir, opendir, rmdir, writeFile } from "node:fs/promises";
 import path from "node:path";
 import { isDeepStrictEqual } from "node:util";
@@ -247,9 +248,13 @@ export async function applyOrganize(input: Input, owner: ChangeOwner, signal?: A
         changedRules.size ? { approved, paths: changedRules } : undefined);
     };
     let copiedVersion: string | undefined;
+    // Each file in a directory move has its own pair, even if the files have identical contents.
+    const moveId = destination && binding.operation !== "copy" ? randomUUID() : null;
     const checkpoint = (entry: Target, before: Buffer | null, after: Buffer | null, saved: { before: FileRecoveryMetadata | null; after: FileRecoveryMetadata | null }) => prepareEditCheckpoint(
       { chatId: owner.chatId!, runId: owner.runId, grantId: grant.id, root: grant.realPath, source: "organize" },
-      { path: entry.relativePath, before, after, metadata: saved });
+      { path: entry.relativePath, before, after, metadata: moveId ? { ...saved, move: {
+        moveId, ...(entry === destination ? { moveSource: source.absolutePath, moveSourceParent: source.parent } : {}),
+      } } : saved });
     const finish = async (name: string, result: Awaited<ReturnType<typeof commitFile>>, saved: Awaited<ReturnType<typeof checkpoint>>,
       verify: (version?: string) => Promise<void>) => {
       if (result.status !== "done") throw publishEditConflict({ path: name, readTool: "readProjectFile" }, result);

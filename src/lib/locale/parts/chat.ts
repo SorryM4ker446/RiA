@@ -17,6 +17,7 @@ export const chatMessages = {
   "chat.delivery.filtered": "模型服务过滤了内容，报告不完整。",
   "chat.delivery.empty": "模型未返回正文。",
   "chat.messages.interruptedTools": "回复已中断，请在执行记录中核对未完成的操作。",
+  "chat.messages.unconfirmedResult": "暂时无法确认结果是否已保存到会话。请先下载需要保留的文件，再重新打开会话核对。",
   "chat.messages.artifacts": "图片和下载（{count}）",
   // --- shared across the chat surface -------------------------------------
   "chat.common.cancel": "取消",

@@ -523,7 +523,11 @@ tools they previously received through the terminal selection.
   Full access runs it directly. Parent folders must
   already exist, and destination names must be free unless overwrite was requested. Rename stays within the
   source directory. Rename and move verify the destination copy before removing
-  the source. File recovery uses saved contents and permission metadata. On
+  the source. Undo and redo link each moved file to its old path, including
+  moves that replace another file. A conflict at either path blocks that pair.
+  If only the copy succeeded, undo checks that the source still holds the
+  copied contents. Older workspace checkpoints without a recorded link remain
+  independent. File recovery uses saved contents and permission metadata. On
   Windows this includes the owner, group, access rules and integrity label.
   Undo and redo leave a file in place if its recorded permissions changed.
   Folder creation has no automatic undo. Windows files with named data streams
@@ -719,7 +723,7 @@ these actions for eligible checkpoint records:
   against the files as they are now. Every file that can be undone is ticked; untick
   the ones to keep. The button says how many files it will undo. With only one file
   to undo, it is undone at once.
-- **Undo this file** in a row's ⋯ menu undoes that file alone, at once.
+- **Undo this file** in a row's ⋯ menu undoes that file and any linked moves.
 - **Undo or redo selected changes** opens a preview of the reply's text
   edits to an existing file. Select changes to undo or changes to reapply,
   one direction at a time. Each preview compares the original edit with
@@ -752,8 +756,11 @@ that is no longer as the reply (or the undo) left it is put back untouched and
 reported as changed, and its records stay as they were. New content takes the name
 only while nothing else holds it (a hard link, or an exclusive copy where the drive
 has none), so a file created under the same name in the meantime is never written
-over. The moved-aside file is removed only once the change is recorded; a change that
-cannot be recorded is taken back. RiA's own writes to one file take turns
+over. RiA removes the moved-aside file once it records the change. If recording fails,
+it tries to put the file back. When another program takes the old name or blocks
+restoration, RiA stops rollback, keeps the copies it has already restored and marks
+the affected rows as incomplete. Check both paths and any `.ria-undo-*.aside` files
+in their folders before making further changes. RiA's own writes to one file take turns
 (`src/lib/local-files/file-writes.ts`): an undo and an `editProjectFile` edit of the
 same file never interleave, and the edit's own hash check refuses an edit planned
 against content an undo replaced.
