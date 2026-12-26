@@ -47,6 +47,8 @@ test("a completion event retains the report from its own foreground receipt whil
   const part = { ...launch, output };
   const event = task("third", "failed");
   const view = subagentView(part, [event]);
+  const contextInfo = { requested: "fork", actual: "summary", reason: "window" };
+  assert.deepEqual(subagentOutcome({ ...output, contextInfo }, { ...event, contextInfo: { requested: "fork", actual: "fork" } })?.contextInfo, contextInfo);
   assert.deepEqual(subagentOutcome(output, view), {
     status: "failed", report: "Partial findings", error: "Read failed", notRun: [{ tool: "editProjectFile" }],
   });

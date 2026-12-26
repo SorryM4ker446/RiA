@@ -2,6 +2,7 @@ import { askUserInput, readAnswer, type AskUserOutput } from "@/tools/definition
 import type { ToolPart } from "./page-utils";
 import type { SubagentView } from "./subagent-card";
 import { t } from "@/lib/locale";
+import { readTaskContextInfo } from "@/lib/agents/context-info";
 
 export function reportWarning(reason?: string) {
   switch (reason) {
@@ -17,15 +18,15 @@ export function reportWarning(reason?: string) {
 }
 
 type Call = { toolCallId: string; state: string; output?: unknown };
-export type SubagentOutcome = Pick<SubagentView, "status" | "report" | "error" | "notRun">;
+export type SubagentOutcome = Pick<SubagentView, "status" | "report" | "error" | "notRun" | "contextInfo">;
 
 function subagentReceipt(output: unknown): (SubagentOutcome & { id: string }) | undefined {
   if (!output || typeof output !== "object") return;
-  const { id, status, report, error, notRun } = output as Record<string, unknown>;
+  const { id, status, report, error, notRun, contextInfo } = output as Record<string, unknown>;
   if (typeof id !== "string" || !id) return;
   if (status !== "running" && status !== "done" && status !== "failed" && status !== "stopped" && status !== "interrupted") return;
   return {
-    id, status,
+    id, status, ...(contextInfo && typeof contextInfo === "object" ? { contextInfo: readTaskContextInfo(contextInfo) } : {}),
     report: typeof report === "string" ? report : null,
     error: typeof error === "string" ? error : null,
     notRun: Array.isArray(notRun) ? notRun.flatMap(item => typeof item?.tool === "string" ? [{ tool: item.tool }] : []) : [],
@@ -37,8 +38,10 @@ export function subagentOutcome(output: unknown, view?: SubagentView): SubagentO
   const receipt = subagentReceipt(output);
   if (!view || (receipt && receipt.id !== view.id)) return receipt;
   if (view.finishedAt || !receipt || receipt.status !== view.status || view.status === "running") return view;
+  const contextInfo = receipt.contextInfo ?? view.contextInfo;
   return {
     status: view.status,
+    ...(contextInfo && { contextInfo }),
     report: view.report ?? receipt.report,
     error: view.error ?? receipt.error,
     notRun: view.notRun.length ? view.notRun : receipt.notRun,

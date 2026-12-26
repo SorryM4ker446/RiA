@@ -11,6 +11,7 @@ import { t } from "@/lib/locale";
 import { animateRemoval } from "@/lib/ui/removal";
 import { useRefreshOnReturn } from "@/lib/use-refresh-on-return";
 import type { SchedulerSource } from "@/lib/conversations/events";
+import type { SubagentEvent } from "@/lib/agents/subagents";
 
 type ChangeListener = (source: SchedulerSource | "reconnect") => void;
 
@@ -45,8 +46,9 @@ function readSidebarFolds(): Record<string, boolean> {
 }
 
 export type TurnNotice = { type: "turn-started" | "turn-finished"; chatId: string; source: "chat" | "task"; outcome?: string; title?: string | null };
+export type SubagentNotice = SubagentEvent;
+type SubagentListener = (notice: SubagentNotice | "ready") => void;
 /** What a background note-taking run did for a conversation (see announceMemoryWrite). */
-export type SubagentNotice = { chatId: string; id: string; toolCallId: string; status: "running" | "done" | "failed" | "stopped" | "interrupted"; currentStep: string | null };
 export type MemoryNotice = { chatId: string; outcome: "updated" | "unchanged" | "full" | "failed"; added: number; updated: number; removed: number; dropped: number };
 
 export type ReloadOutcome = { status: "read"; list: ChatSummary[] } | { status: "superseded" } | { status: "failed"; message: string };
@@ -102,7 +104,7 @@ type Store = {
   /** Hears what each background note-taking run did, until the returned function is called. */
   onMemory: (listener: (notice: MemoryNotice) => void) => () => void;
   /** Hears each sub-agent start, step and end, in any conversation. */
-  onSubagent: (listener: (notice: SubagentNotice) => void) => () => void;
+  onSubagent: (listener: SubagentListener) => () => void;
 };
 
 const ConversationStoreContext = createContext<Store | null>(null);
@@ -145,7 +147,7 @@ export function ConversationStoreProvider({ children }: { children: ReactNode })
   useEffect(() => { chatsRef.current = chats; }, [chats]);
   const turnListeners = useRef(new Set<(notice: TurnNotice) => void>());
   const memoryListeners = useRef(new Set<(notice: MemoryNotice) => void>());
-  const subagentListeners = useRef(new Set<(notice: SubagentNotice) => void>());
+  const subagentListeners = useRef(new Set<SubagentListener>());
   const changedListeners = useRef(new Set<ChangeListener>());
   // Only writes started and completed on the same ready stream can rely on
   // hearing every removal. The initial connection has no such guarantee.
@@ -399,7 +401,7 @@ export function ConversationStoreProvider({ children }: { children: ReactNode })
     return () => { changedListeners.current.delete(listener); };
   }, []);
 
-  const onSubagent = useCallback((listener: (notice: SubagentNotice) => void) => {
+  const onSubagent = useCallback((listener: SubagentListener) => {
     subagentListeners.current.add(listener);
     return () => { subagentListeners.current.delete(listener); };
   }, []);
@@ -443,6 +445,11 @@ export function ConversationStoreProvider({ children }: { children: ReactNode })
         try { listener(source); } catch { /* One listener failing does not keep the others from hearing it. */ }
       }
     };
+    const tellSubagents = (notice: SubagentNotice | "ready") => {
+      for (const listener of subagentListeners.current) {
+        try { listener(notice); } catch { /* One listener failing does not keep the others from hearing it. */ }
+      }
+    };
     source.addEventListener("error", () => { connection.current = null; refreshOnReady = true; });
     source.addEventListener("restored", event => {
       const result = JSON.parse(event.data);
@@ -452,6 +459,8 @@ export function ConversationStoreProvider({ children }: { children: ReactNode })
       const ready = event.data ? JSON.parse(event.data) : null;
       if (ready) reloadRestoredWorkspace(ready.version);
       connection.current = {};
+      // A background task can finish after the card's first read but before this subscription.
+      tellSubagents("ready");
       if (refreshOnReady) {
         readSoon();
         tellChanged("reconnect");
@@ -514,9 +523,7 @@ export function ConversationStoreProvider({ children }: { children: ReactNode })
     source.addEventListener("subagent", event => {
       let notice: SubagentNotice;
       try { notice = JSON.parse((event as MessageEvent<string>).data); } catch { return; }
-      for (const listener of subagentListeners.current) {
-        try { listener(notice); } catch { /* One listener failing does not keep the others from hearing it. */ }
-      }
+      tellSubagents(notice);
     });
     return () => { connection.current = null; window.clearTimeout(timer); source.close(); };
   }, [applyRemoval]);

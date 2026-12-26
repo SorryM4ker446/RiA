@@ -25,17 +25,18 @@ globalThis.fetch = async (input, options) => {
   const request = new Request(input, options);
   const payload = ["GET", "HEAD"].includes(request.method) ? undefined : await request.text();
   if (process.env.RIA_HTTP_FIXTURE === "1" && request.url.endsWith("/chat/completions")
-    && request.method === "POST" && (payload?.includes("OFFLINE_STREAM_GATE_") || payload?.includes("OFFLINE_SUMMARY_GATE_"))) {
+    && request.method === "POST" && (payload?.includes("OFFLINE_STREAM_GATE_") || payload?.includes("OFFLINE_SUMMARY_GATE_") || payload?.includes("OFFLINE_HOLD_AFTER_SAVE"))) {
     const body = JSON.parse(payload);
     const last = body.messages?.findLast((message: { role: string }) => message.role === "user");
-    // Hold an actual summary request so the desktop can inspect or cancel
-    // the turn while context preparation is still in progress.
-    const summary = !body.stream && /OFFLINE_SUMMARY_GATE_(\w+)/.exec(JSON.stringify(last))?.[1];
-    if (summary) {
+    // Pause at the summary request or at the child's next request after a write.
+    const afterSave = payload.includes("OFFLINE_HOLD_AFTER_SAVE") && body.messages.some(message =>
+      message.role === "tool" && message.tool_call_id === "subagent-save-call");
+    const held = !body.stream && (afterSave ? "afterSave" : /OFFLINE_SUMMARY_GATE_(\w+)/.exec(JSON.stringify(last))?.[1]);
+    if (held) {
       await new Promise<void>((resolve, reject) => {
         const abort = () => { cleanup(); reject(request.signal.reason); };
         const release = (message: unknown) => {
-          if (message === "release:" + summary) { cleanup(); resolve(); }
+          if (message === "release:" + held) { cleanup(); resolve(); }
         };
         const cleanup = () => {
           process.off("message", release);
@@ -46,8 +47,8 @@ globalThis.fetch = async (input, options) => {
         if (request.signal.aborted) return abort();
         process.send?.({ type: "provider-call", stream: false, messages: body.messages });
       });
-      const content = "Saved earlier packing notes.";
-      return Response.json({ id: summary, model: body.model, choices: [{ index: 0, message: { role: "assistant", content }, finish_reason: "stop" }],
+      const content = afterSave ? "已保存差旅规程。" : "Saved earlier packing notes.";
+      return Response.json({ id: held, model: body.model, choices: [{ index: 0, message: { role: "assistant", content }, finish_reason: "stop" }],
         usage: { prompt_tokens: 10, completion_tokens: 5, total_tokens: 15 } });
     }
     const gate = body.stream && /OFFLINE_STREAM_GATE_(\w+)/.exec(JSON.stringify(last))?.[1];
@@ -260,6 +261,9 @@ if (process.env.RIA_HTTP_FIXTURE === "1") {
         : message.content.filter(part => part.type === "text").map(part => part.text).join("\n")).join("\n");
       if (prompt === "木星表面温度" && systemText.startsWith("Answer using the provided knowledge evidence.")) content = "知识库没有该信息，现有证据不足，无法确定木星表面温度。";
       if (!body.stream && prompt.includes("OFFLINE_SHORT_HANDOFF")) content = "Saved earlier packing notes.";
+      if (!body.stream && systemText.startsWith("Write a handoff") && prompt.includes("OFFLINE_TRAVEL_HANDOFF")) {
+        content = prompt.includes("OFFLINE_TRAVEL_HANDOFF_EMPTY") ? "" : "差旅资料只使用已确认的报销期限。";
+      }
       if (!body.stream && systemText.startsWith("Choose the number of web search results")) content = JSON.stringify({ maxResults: 14 });
       // A task sub-agent (OFFLINE_SUBAGENT): it tries to save one knowledge entry, then reports.
       if (!body.stream && systemText.startsWith("You are a sub-agent of RiA")) {
@@ -601,8 +605,10 @@ if (process.env.RIA_HTTP_FIXTURE === "1") {
         if (prompt.includes("OFFLINE_SUBAGENT") && !sinceRequest.some(message => message.role === "tool")) {
           if (!body.tools?.some(tool => tool.function?.name === "runSubagent")) throw new Error("runSubagent was not offered to the fixture model");
           const previousId = prompt.match(/OFFLINE_SUBAGENT_RESUME (sa_[a-f0-9]+)/)?.[1];
+          const context = prompt.match(/\bCONTEXT=(fresh|summary|fork)\b/)?.[1];
           const args = previousId ? { previousId, title: "核实保存结果", task: "核实之前的保存结果。" }
-            : { title: "整理差旅资料", task: "查看差旅资料，并把报销期限保存为知识条目“差旅规程”。" + (prompt.includes("附上长报告") ? "附上长报告。" : ""), access: "inherit", ...(prompt.includes("OFFLINE_SUBAGENT_BG") ? { background: true } : {}) };
+            : { title: "整理差旅资料", task: "查看差旅资料，并把报销期限保存为知识条目“差旅规程”。" + (prompt.includes("附上长报告") ? "附上长报告。" : ""),
+              access: "inherit", ...(context ? { context } : {}), ...(prompt.includes("OFFLINE_SUBAGENT_BG") ? { background: true } : {}) };
           return `data: ${JSON.stringify({ ...base, choices: [{ index: 0, delta: { role: "assistant", tool_calls: [{ index: 0, id: "subagent-call", type: "function", function: { name: "runSubagent", arguments: JSON.stringify(args) } }] }, finish_reason: "tool_calls" }] })}\n\ndata: [DONE]\n\n`;
         }
         if (prompt.includes("OFFLINE_SUBAGENT")) content = prompt.includes("OFFLINE_SUBAGENT_BG") ? "离线回答：已经交给后台子代理，报告回来后再告诉你。" : "离线回答：子代理已经交回报告。";

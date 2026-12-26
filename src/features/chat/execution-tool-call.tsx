@@ -35,8 +35,8 @@ function TerminalOutputMatch({ output }: { output: unknown }) {
 function SubagentResult({ output }: { output: SubagentOutcome }) {
   const { report, notRun } = output;
   return <div className="flex min-w-0 flex-col gap-2">
-    {output.status === "failed" ? <p className="break-words leading-5 text-destructive">{tf("ui.chat.subagent.failed", { error: output.error ?? "" })}</p>
-      : output.error ? <p className="break-words leading-5 text-warning">{reportWarning(output.error) ?? output.error}</p> : null}
+    {output.status === "failed" ? <p className="break-words leading-5 text-destructive">{tf("ui.chat.subagent.failed", { error: localizeMessage(output.error ?? "") })}</p>
+      : output.error ? <p className="break-words leading-5 text-warning">{reportWarning(output.error) ?? localizeMessage(output.error)}</p> : null}
     {report ? <div className="flex min-w-0 flex-col gap-1">
       <p className="text-[11px] text-muted-foreground">{t("ui.chat.subagent.report")}</p>
       <p className="whitespace-pre-wrap break-words font-normal leading-5">{report}</p>
