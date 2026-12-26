@@ -147,6 +147,46 @@ test("closing the palette from inside returns focus to where the user was", asyn
   await expect(composer).toBeFocused();
 });
 
+for (const key of ["Control+K", "Control+/"]) {
+  test(`${key} returns to the menu trigger after the menu item disappears`, async ({ page }) => {
+    await page.goto("/chat");
+    const title = page.locator(".chat-title");
+    const panel = key === "Control+K" ? palette(page) : page.getByRole("dialog", { name: "键盘快捷键" });
+    await title.press("ArrowDown");
+    await expect(page.getByRole("menu").locator(":focus")).toBeVisible();
+    await page.keyboard.press(key);
+    await expect(panel).toBeFocused();
+    await expect(page.getByRole("menu")).toHaveCount(0);
+    await page.keyboard.press("Escape");
+    await expect(panel).toHaveCount(0);
+    await expect(title).toBeFocused();
+  });
+
+  test(`${key} keeps the new opener when a previous panel finishes closing`, async ({ page }) => {
+    await page.goto("/chat");
+    const panel = key === "Control+K" ? palette(page) : page.getByRole("dialog", { name: "键盘快捷键" });
+    const search = page.getByRole("button", { name: /搜索会话、页面和操作/ });
+    await page.locator("textarea[data-chat-draft]").click();
+    await page.clock.install();
+    await page.clock.pauseAt(Date.now() + 1000);
+    await page.keyboard.press(key);
+    await expect(panel).toBeFocused();
+    await page.keyboard.press("Escape");
+    await expect(panel).toHaveCount(0);
+
+    // Open from a different control before the first deferred autofocus runs.
+    await search.focus();
+    await page.keyboard.press(key);
+    await expect(panel).toBeFocused();
+    await page.clock.runFor(16);
+    await expect(panel).toBeFocused();
+    await page.keyboard.press("Escape");
+    await expect(panel).toHaveCount(0);
+    await page.clock.runFor(16);
+    await expect(search).toBeFocused();
+  });
+}
+
 test("the chat title bar search opens the palette and names its shortcut", async ({ page, app }) => {
   await openWorkspace(page, app.origin);
   await page.goto(`${app.origin}/`);

@@ -3,7 +3,7 @@ import { useLocale } from "@/lib/locale/client";
 
 import { t, tf } from "@/lib/locale";
 
-import { createContext, useCallback, useContext, useEffect, useMemo, useState, type ReactNode } from "react";
+import { createContext, useCallback, useContext, useEffect, useMemo, useRef, useState, type ReactNode } from "react";
 import { AlertDialog, AlertDialogCancel, AlertDialogContent, AlertDialogDescription, AlertDialogFooter, AlertDialogHeader, AlertDialogTitle } from "@/components/ui/alert-dialog";
 import { Button } from "@/components/ui/button";
 
@@ -88,6 +88,7 @@ export function updateFailureText(state: DesktopUpdateState): string | null {
 }
 
 function UpdateDialog({ open, state, unavailable, onClose, onRetry }: { open: boolean; state: DesktopUpdateState; unavailable: boolean; onClose: () => void; onRetry: () => void }) {
+  const dialog = useRef<HTMLDivElement>(null);
   const version = state.availableVersion ?? "";
   const percent = updatePercent(state);
   const failure = unavailable ? t("settings.updates.unavailable") : updateFailureText(state);
@@ -99,7 +100,7 @@ function UpdateDialog({ open, state, unavailable, onClose, onRetry }: { open: bo
   const megabytes = (bytes: number) => (bytes / 1024 / 1024).toFixed(1);
 
   /*
-   * Escape belongs to this dialog while it is up, including over the settings.
+   * Escape belongs to this dialog while it has focus, including over the settings.
    * Radix decides which layer gets Escape by the order the layers registered in,
    * and a dialog reopened over the settings (hidden, then shown again from the
    * card) was ranked beneath them: Escape closed the settings behind it and left
@@ -109,9 +110,10 @@ function UpdateDialog({ open, state, unavailable, onClose, onRetry }: { open: bo
   useEffect(() => {
     if (!visible) return;
     const onKey = (event: KeyboardEvent) => {
-      if (event.key !== "Escape") return;
-      event.preventDefault();
+      if (event.key !== "Escape" || event.defaultPrevented || !dialog.current?.contains(document.activeElement)) return;
       event.stopPropagation();
+      if (event.isComposing || event.keyCode === 229) return;
+      event.preventDefault();
       onClose();
     };
     window.addEventListener("keydown", onKey, true);
@@ -126,7 +128,13 @@ function UpdateDialog({ open, state, unavailable, onClose, onRetry }: { open: bo
   return (
     // Escape only hides it: the download carries on and the sidebar keeps its progress.
     <AlertDialog open={visible} onOpenChange={next => { if (!next) onClose(); }}>
-      <AlertDialogContent>
+      <AlertDialogContent ref={dialog} onOpenAutoFocus={event => {
+        // Verification and installation have no cancel button for Radix to focus.
+        if (working && state.phase !== "downloading") {
+          event.preventDefault();
+          dialog.current?.focus({ preventScroll: true });
+        }
+      }}>
         <AlertDialogHeader>
           <AlertDialogTitle>{failed ? t("update.dialog.failedTitle") : tf("update.dialog.title", { version })}</AlertDialogTitle>
           <AlertDialogDescription>

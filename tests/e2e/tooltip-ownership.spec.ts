@@ -47,6 +47,47 @@ test("clipped model names and ordinary sidebar text hand off the tooltip without
   await expect(model).not.toHaveAttribute("aria-describedby", /.+/);
 });
 
+test("a background tooltip cannot take Escape away from the focused command palette", async ({ page }) => {
+  const model = await openChat(page, "Mini");
+  const draft = page.locator("textarea[data-chat-draft]");
+  await draft.click();
+  await page.keyboard.press("Control+K");
+  const palette = page.getByRole("combobox", { name: "命令面板" });
+  await expect(palette).toBeFocused();
+  await palette.dispatchEvent("compositionstart");
+  await page.keyboard.press("Escape");
+  await palette.dispatchEvent("compositionend");
+  await expect(palette).toBeFocused();
+  // The palette is non-modal. The pointer can still inspect the page behind it.
+  await model.hover();
+  await expectDescription(page, model, "切换模型 · 当前为 Mini");
+  await expect(palette).toBeFocused();
+  await page.keyboard.press("Escape");
+  await expect(palette).toHaveCount(0);
+  await expect(draft).toBeFocused();
+  await expect(page.getByRole("tooltip")).toHaveCount(0);
+  await expect(model).not.toHaveAttribute("aria-describedby", /.+/);
+});
+
+test("Escape closes shortcut help over an existing tooltip and leaves later hints usable", async ({ page }) => {
+  const model = await openChat(page, "Mini");
+  const draft = page.locator("textarea[data-chat-draft]");
+  await draft.click();
+  await model.hover();
+  await expectDescription(page, model, "切换模型 · 当前为 Mini");
+  await page.keyboard.press("Control+/");
+  const help = page.getByRole("dialog", { name: "键盘快捷键", exact: true });
+  await expect(help).toBeFocused();
+  await page.keyboard.press("Escape");
+  await expect(help).toHaveCount(0);
+  await expect(draft).toBeFocused();
+  await expect(page.getByRole("tooltip")).toHaveCount(0);
+  await expect(model).not.toHaveAttribute("aria-describedby", /.+/);
+  const mode = page.getByRole("combobox", { name: "聊天模式" });
+  await mode.hover();
+  await expectDescription(page, mode, "切换聊天、文生图或视频生成模式");
+});
+
 test("an unbroken model identifier wraps inside a narrow viewport", async ({ page }) => {
   await page.setViewportSize({ width: 540, height: 600 });
   const name = "model-" + "longname".repeat(15);

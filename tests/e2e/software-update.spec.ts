@@ -88,8 +88,15 @@ test("a new version appears above settings and one click updates it with visible
   await notice.click();
   await expect(dialog).toBeVisible();
 
+  // The download buttons may disappear while another panel owns focus.
+  await page.keyboard.press("Control+K");
+  const palette = page.getByRole("combobox", { name: "命令面板" });
+  await expect(palette).toBeFocused();
   await set(page, { phase: "ready", received: 52_428_800 });
   await expect(dialog).toContainText("更新包已通过校验");
+  await page.keyboard.press("Escape");
+  await expect(palette).toHaveCount(0);
+  await expect(dialog).toBeFocused();
   await set(page, { phase: "installing" });
   await expect(dialog).toContainText("RiA 即将退出并安装新版本");
   await expect(dialog.getByRole("progressbar")).toHaveAttribute("aria-valuenow", "100");
@@ -230,6 +237,13 @@ test("the settings card checks, reports the last install and starts the same upd
   await expect(card).toContainText("正在下载 0.1.16 · 50%");
   await card.getByRole("button", { name: "查看进度", exact: true }).click();
   await expect(dialog).toBeVisible();
+  // Opening a foreground command panel gives it the first Escape.
+  await page.keyboard.press("Control+K");
+  const palette = page.getByRole("combobox", { name: "命令面板" });
+  await expect(palette).toBeFocused();
+  await page.keyboard.press("Escape");
+  await expect(palette).toHaveCount(0);
+  await expect(dialog.getByRole("button", { name: "后台下载", exact: true })).toBeFocused();
   // Escape hides the update dialog alone; the settings beneath stay open.
   await page.keyboard.press("Escape");
   await expect(dialog).toBeHidden();

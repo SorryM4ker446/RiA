@@ -9,6 +9,13 @@ const TooltipProvider = TooltipPrimitive.Provider
 
 const Tooltip = TooltipPrimitive.Root
 
+// A foreground panel can consume Escape before Radix's document listener.
+// Radix Tooltip 1.x uses this internal event to dismiss open tips through
+// their own close handler, including the provider's hover delay and ARIA cleanup.
+export function dismissOpenTooltips() {
+  document.dispatchEvent(new CustomEvent("tooltip.open"))
+}
+
 // Ownership starts before Radix opens. aria-describedby only exists once open,
 // and a nested Select or DropdownMenu may set its own data-state.
 const TooltipTrigger = React.forwardRef<

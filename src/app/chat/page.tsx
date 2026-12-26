@@ -51,7 +51,10 @@ export default function ChatPage() {
     if (command.type === "new-conversation") void chat.createNewChat(command.workspaceGrantId);
     else if (command.type === "ask") void chat.askInNewChat(command.text);
     else if (command.type === "open-conversation") void chat.switchActiveChat(command.id);
-    else if (command.type === "focus-composer") chat.textareaRef.current?.focus();
+    else if (command.type === "focus-composer") {
+      const input = chat.textareaRef.current;
+      if (input && !input.closest('[inert], [aria-hidden="true"]')) input.focus();
+    }
     else if (command.type === "select-model") { if (chat.modelMode !== "chat") chat.onModeSelect("chat"); chat.onModelSelect(command.model); }
     else if (command.type === "toggle-records") setExecutionPanel(previous => previous || !chat.activeChatId ? null : { chatId: chat.activeChatId });
   }, !chat.isLoadingChats);

@@ -2,6 +2,112 @@ import { expect, test } from "@playwright/test";
 import { startDesktopWindow } from "../helpers/desktop-window";
 import { waitForLayoutAnimations } from "../helpers/layout-watch";
 import { settingsDialog } from "../helpers/settings";
+import { browserApi } from "../helpers/browser-api";
+
+test("keyboard shortcuts return through help and the palette or go directly to the composer @desktop", async () => {
+  const session = await startDesktopWindow();
+  try {
+    const { page } = session;
+    const search = page.getByRole("button", { name: /搜索会话、页面和操作/ });
+    const palette = page.getByRole("combobox", { name: "命令面板" });
+    const help = page.getByRole("dialog", { name: "键盘快捷键", exact: true });
+    const composer = page.locator("textarea[data-chat-draft]");
+    await search.click();
+    await expect(palette).toBeFocused();
+    await page.keyboard.press("Control+/");
+    await expect(help).toBeFocused();
+    await page.keyboard.press("Escape");
+    await expect(help).toHaveCount(0);
+    await expect(palette).toBeFocused();
+    await page.keyboard.press("Escape");
+    await expect(palette).toHaveCount(0);
+    await expect(search).toBeFocused();
+
+    await page.keyboard.press("Control+K");
+    await expect(palette).toBeFocused();
+    await page.keyboard.press("Shift+Escape");
+    await expect(palette).toHaveCount(0);
+    await expect(composer).toBeFocused();
+    await page.keyboard.type("draft");
+    await expect(composer).toHaveValue("draft");
+  } finally { await session.close(); }
+});
+
+test("settings suspend a pinned palette and restore its original focus path @desktop", async () => {
+  const session = await startDesktopWindow();
+  try {
+    const { page } = session;
+    const composer = page.locator("textarea[data-chat-draft]");
+    const palette = page.getByRole("combobox", { name: "命令面板" });
+    const pin = page.getByRole("button", { name: "固定命令面板", exact: true });
+    const settings = settingsDialog(page);
+    await composer.click();
+    await page.keyboard.press("Control+K");
+    await pin.click();
+    await palette.fill("API 密钥");
+    await page.keyboard.press("Enter");
+    await expect(settings).toBeFocused();
+    await expect(page.locator(".command-palette")).toHaveCSS("visibility", "hidden");
+    await page.keyboard.press("Control+K");
+    await expect(settings).toBeFocused();
+    await page.keyboard.press("Escape");
+    await expect(settings).toBeHidden();
+    await expect(palette).toBeFocused();
+    await expect(pin).toHaveAttribute("aria-pressed", "true");
+    await page.keyboard.press("Escape");
+    await expect(composer).toBeFocused();
+  } finally { await session.close(); }
+});
+
+test("composer shortcuts above settings never type into the covered draft @desktop", async () => {
+  const session = await startDesktopWindow();
+  try {
+    const { page, server } = session;
+    await page.goto(server.origin + "/chat?settings=application");
+    const settings = settingsDialog(page);
+    const palette = page.getByRole("combobox", { name: "命令面板" });
+    const composer = page.locator("textarea[data-chat-draft]");
+    await expect(settings).toBeFocused();
+    for (const key of ["Shift+Escape", "Enter"]) {
+      await page.keyboard.press("Control+K");
+      await expect(palette).toBeFocused();
+      if (key === "Enter") await palette.fill("聚焦输入框");
+      await page.keyboard.press(key);
+      await expect(palette).toHaveCount(0);
+      await page.keyboard.type("draft");
+      await expect(composer).toHaveValue("");
+      await expect(settings).toBeFocused();
+    }
+  } finally { await session.close(); }
+});
+
+test("Escape closes the focused palette without canceling the message confirmation beneath it @desktop", async () => {
+  const session = await startDesktopWindow();
+  try {
+    const { page, server } = session;
+    const chat = (await browserApi(page, "/api/conversations", "POST", { title: "删除确认" })).body.data;
+    await browserApi(page, `/api/conversations/${chat.id}/messages`, "POST", { role: "user", content: "保留这条消息" });
+    await page.goto(`${server.origin}/chat?conversationId=${chat.id}`);
+    await page.getByText("保留这条消息", { exact: true }).hover();
+    await page.getByRole("button", { name: "删除消息", exact: true }).click();
+    const confirm = page.getByRole("button", { name: "确认删除" });
+    await expect(confirm).toBeVisible();
+    await page.keyboard.press("Control+K");
+    const palette = page.getByRole("combobox", { name: "命令面板" });
+    await expect(palette).toBeFocused();
+    await palette.dispatchEvent("compositionstart");
+    await page.keyboard.press("Shift+Escape");
+    await palette.dispatchEvent("compositionend");
+    await expect(palette).toBeFocused();
+    await expect(confirm).toBeVisible();
+    await page.keyboard.press("Escape");
+    await expect(palette).toHaveCount(0);
+    await expect(confirm).toBeVisible();
+    await page.keyboard.press("Escape");
+    await expect(confirm).toHaveCount(0);
+    await expect(page.getByText("保留这条消息", { exact: true })).toBeVisible();
+  } finally { await session.close(); }
+});
 
 test("a late same-name model keeps the palette's keyboard, pointer and accessible target aligned @desktop", async () => {
   const session = await startDesktopWindow();

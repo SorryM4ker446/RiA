@@ -7,6 +7,8 @@ import { CornerDownLeft, Cpu, GripHorizontal, Keyboard, MessageSquarePlus, Messa
 import { t } from "@/lib/locale";
 import { useLocale } from "@/lib/locale/client";
 import { cn } from "@/lib/utils/cn";
+import { focusReturnOrigin } from "@/components/ui/focus-return";
+import { dismissOpenTooltips } from "@/components/ui/tooltip";
 import { useOpenSettings } from "@/features/settings/settings-context";
 import { settingsSections } from "@/features/settings/settings-overlay";
 import { conversationsApi, type Conversation } from "@/features/conversations/api-client";
@@ -20,6 +22,23 @@ export type PalettePage = { href: string; label: string; icon: Icon };
 /** Ctrl on Windows and Linux, ⌘ on macOS. */
 const modifierLabel = () => (typeof navigator !== "undefined" && /Mac|iPhone|iPad/.test(navigator.platform) ? "⌘" : "Ctrl");
 const withModifier = (event: KeyboardEvent) => (/Mac|iPhone|iPad/.test(navigator.platform) ? event.metaKey : event.ctrlKey) && !event.altKey;
+const focusesComposer = (event: KeyboardEvent) => event.key === "Escape" && event.shiftKey && !withModifier(event);
+
+type FocusOrigin = { layer: EventTarget | null } & ReturnType<typeof focusReturnOrigin>;
+
+// Radix defers restoration until after unmount. A new panel may already
+// own the return target, or the command itself may have moved focus.
+function restoreFocus(event: Event, origin: React.RefObject<FocusOrigin | null>) {
+  event.preventDefault();
+  if (!origin.current || origin.current.layer !== event.target) return;
+  const { target, parent } = origin.current;
+  origin.current = null;
+  if (document.activeElement !== document.body || parent?.dataset.state === "closed") return;
+  // A progress dialog may have replaced its buttons while the panel was open.
+  const destination = target?.isConnected && !target.matches(":disabled") ? target : parent;
+  if (destination?.isConnected && !destination.closest('[inert], [aria-hidden="true"]')) destination.focus({ preventScroll: true });
+}
+
 const EDGE = 8;
 type Position = { left: number; top: number };
 /** Keeps a moved panel whole inside the window. */
@@ -100,10 +119,14 @@ export function CommandPalette({ pages }: { pages: PalettePage[] }) {
   const listId = useId();
   const list = useRef<HTMLDivElement>(null);
   const panel = useRef<HTMLDivElement>(null);
+  const helpPanel = useRef<HTMLDivElement>(null);
   const input = useRef<HTMLInputElement>(null);
-  // Where focus was when the box opened, and whether it was dismissed by clicking elsewhere.
-  const returnFocus = useRef<HTMLElement | null>(null);
-  const leftByClick = useRef(false);
+  const returnFocus = useRef<FocusOrigin | null>(null);
+  const helpReturnFocus = useRef<FocusOrigin | null>(null);
+  const attachPanel = useCallback((node: HTMLDivElement | null) => {
+    panel.current = node;
+    if (node && returnFocus.current) returnFocus.current.layer = node;
+  }, []);
 
   const changeOpen = useCallback((value: boolean) => {
     setOpen(value);
@@ -112,19 +135,36 @@ export function CommandPalette({ pages }: { pages: PalettePage[] }) {
 
   // Closed: open. Open but set aside: take focus back. Open with focus: close.
   const summon = useCallback((toggle = true) => {
-    if (panel.current && !panel.current.contains(document.activeElement)) { input.current?.focus(); input.current?.select(); }
-    else if (!panel.current) {
-      composing.current = false;
-      returnFocus.current = document.activeElement instanceof HTMLElement ? document.activeElement : null;
-      leftByClick.current = false;
-      changeOpen(true);
+    if (panel.current?.closest('[inert], [aria-hidden="true"]')) return;
+    if (panel.current?.contains(document.activeElement)) {
+      if (toggle) changeOpen(false);
+      return;
     }
-    else if (toggle) changeOpen(false);
+    const focused = focusReturnOrigin();
+    const origin = helpPanel.current?.contains(focused.target) ? helpReturnFocus.current : focused;
+    if (origin?.target && !panel.current?.contains(origin.target)) returnFocus.current = { ...origin, layer: panel.current };
+    composing.current = false;
+    if (panel.current) { input.current?.focus(); input.current?.select(); }
+    else changeOpen(true);
   }, [changeOpen]);
 
   const chat = useCallback((command: ChatCommand) => sendChatCommand(command, { onChatPage: pathname === "/chat", navigate: href => router.push(href) }), [pathname, router]);
 
   useEffect(() => {
+    // Radix handles Escape at document capture. Its top layer may still be
+    // the previous dialog, or a tooltip behind the focused panel.
+    const onEscape = (event: KeyboardEvent) => {
+      if (event.key !== "Escape") return;
+      const active = document.activeElement;
+      const close = helpPanel.current?.contains(active) ? setHelp : panel.current?.contains(active) ? changeOpen : null;
+      if (!close) return;
+      event.stopPropagation();
+      if (composing.current || event.isComposing || event.keyCode === 229) return;
+      event.preventDefault();
+      dismissOpenTooltips();
+      close(false);
+      if (focusesComposer(event)) chat({ type: "focus-composer" });
+    };
     const onKey = (event: KeyboardEvent) => {
       if (event.isComposing || event.keyCode === 229 || composing.current) return;
       const key = event.key.toLowerCase();
@@ -132,13 +172,18 @@ export function CommandPalette({ pages }: { pages: PalettePage[] }) {
       if (withModifier(event) && !event.shiftKey && key === "/") { event.preventDefault(); setHelp(value => !value); return; }
       if (withModifier(event) && event.shiftKey && key === "o") { event.preventDefault(); chat({ type: "new-conversation" }); return; }
       if (withModifier(event) && event.shiftKey && key === "e") { event.preventDefault(); chat({ type: "toggle-records" }); return; }
-      if (event.shiftKey && key === "escape" && !withModifier(event)) { event.preventDefault(); chat({ type: "focus-composer" }); }
+      if (focusesComposer(event)) { event.preventDefault(); chat({ type: "focus-composer" }); }
     };
     const onOpen = () => summon(false);
+    window.addEventListener("keydown", onEscape, true);
     window.addEventListener("keydown", onKey);
     window.addEventListener(OPEN_EVENT, onOpen);
-    return () => { window.removeEventListener("keydown", onKey); window.removeEventListener(OPEN_EVENT, onOpen); };
-  }, [chat, summon]);
+    return () => {
+      window.removeEventListener("keydown", onEscape, true);
+      window.removeEventListener("keydown", onKey);
+      window.removeEventListener(OPEN_EVENT, onOpen);
+    };
+  }, [changeOpen, chat, summon]);
 
   // The panel itself can grow when results arrive, even in a stationary window.
   const moved = position !== null;
@@ -250,7 +295,7 @@ export function CommandPalette({ pages }: { pages: PalettePage[] }) {
     <Dialog.Root open={open} onOpenChange={changeOpen} modal={false}>
       <Dialog.Portal>
         <Dialog.Content
-          ref={panel} className="command-palette" aria-describedby={undefined}
+          ref={attachPanel} className="command-palette" aria-describedby={undefined}
           data-moved={position ? true : undefined} data-pinned={pinned || undefined}
           style={position ? { left: position.left, top: position.top, translate: "none" } : undefined}
           // Only a click elsewhere means leaving. Focus that a page moves on its
@@ -258,19 +303,10 @@ export function CommandPalette({ pages }: { pages: PalettePage[] }) {
           onFocusOutside={event => event.preventDefault()}
           onPointerDownOutside={event => {
             if (pinned || (event.target as HTMLElement | null)?.closest(`[${PALETTE_TRIGGER}]`)) event.preventDefault();
-            else leftByClick.current = true;
+            else returnFocus.current = null;
           }}
-          // Without a modal focus trap nothing returns focus on its own: closing
-          // from the box goes back to where the user was, while a click elsewhere
-          // leaves focus where that click put it.
-          onCloseAutoFocus={event => {
-            event.preventDefault();
-            const target = returnFocus.current;
-            returnFocus.current = null;
-            if (!leftByClick.current && target?.isConnected && !target.closest(".command-palette")) target.focus();
-          }}
-          // Escape belongs to whatever has focus; elsewhere it stops a reply.
-          onEscapeKeyDown={event => { if (composing.current || event.isComposing || event.keyCode === 229 || !panel.current?.contains(document.activeElement)) event.preventDefault(); }}
+          onCloseAutoFocus={event => restoreFocus(event, returnFocus)}
+          onEscapeKeyDown={event => event.preventDefault()}
         >
           <Dialog.Title className="sr-only">{t("commands.label")}</Dialog.Title>
           <label className="command-palette-search" onPointerDown={startDrag}>
@@ -319,7 +355,16 @@ export function CommandPalette({ pages }: { pages: PalettePage[] }) {
     </Dialog.Root>
     <Dialog.Root open={help} onOpenChange={setHelp} modal={false}>
       <Dialog.Portal>
-        <Dialog.Content className="command-palette command-palette-help" aria-describedby={undefined}>
+        <Dialog.Content ref={helpPanel} className="command-palette command-palette-help" aria-describedby={undefined}
+          onOpenAutoFocus={event => {
+            const focused = focusReturnOrigin();
+            const origin = focused.target ? focused : returnFocus.current ?? helpReturnFocus.current;
+            helpReturnFocus.current = origin && { ...origin, layer: event.target };
+          }}
+          onPointerDownOutside={() => { helpReturnFocus.current = null; }}
+          onCloseAutoFocus={event => restoreFocus(event, helpReturnFocus)}
+          onEscapeKeyDown={event => event.preventDefault()}
+        >
           <Dialog.Title className="px-4 pb-2 pt-4 text-sm font-semibold">{t("commands.shortcuts")}</Dialog.Title>
           <dl className="flex flex-col px-2 pb-3">
             {shortcutList().map(shortcut => <div key={shortcut.label} className="flex items-center justify-between gap-4 rounded-[--radius-inner] px-2 py-2 text-sm">
