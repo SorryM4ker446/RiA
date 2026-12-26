@@ -4,6 +4,15 @@ const failures = new Set(["failed", "conflict", "partial", "incomplete", "cancel
 const record = (value: unknown): Record<string, unknown> =>
   value && typeof value === "object" && !Array.isArray(value) ? value as Record<string, unknown> : {};
 
+/** Retries have their own session and approval verdict. The command,
+ * workspace, target directory and its versions still identify the operation. */
+export function operationInput(tool: string, input: unknown) {
+  if (tool !== "runTerminalCommand" || !input || typeof input !== "object" || Array.isArray(input)) return input;
+  const { binding, autoReview: _review, ...request } = record(input);
+  const { sessionId: _session, ...target } = record(binding);
+  return { ...request, binding: target };
+}
+
 export function skippedToolCall(part: { state: string; approval?: { approved?: boolean }; output?: unknown }) {
   const output = record(part.output);
   return part.state === "output-denied" || part.approval?.approved === false || output.status === "skipped"

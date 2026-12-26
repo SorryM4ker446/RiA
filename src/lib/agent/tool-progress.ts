@@ -7,7 +7,7 @@ export type ToolStep = { toolCalls: readonly { toolName: string; toolCallId: str
   content?: readonly { type: string; toolCallId?: string; error?: unknown }[] };
 
 type Projection = (call: ToolStep["toolCalls"][number], output: unknown, failed: boolean) =>
-  { value: unknown; evidence?: unknown } | undefined;
+  { input: unknown; value: unknown; evidence?: unknown } | undefined;
 
 function canonical(_key: string, value: unknown) {
   if (!value || typeof value !== "object" || Object.getPrototypeOf(value) !== Object.prototype) return value;
@@ -45,7 +45,7 @@ function fingerprint(step: ToolStep, project: Projection) {
       if (!projected) return;
       const { value: result, evidence: signal } = projected;
       const receipt = JSON.stringify([call.toolName, output.failed, result], canonical);
-      hash.update(JSON.stringify([call.input], canonical)).update(receipt);
+      hash.update(JSON.stringify([projected.input], canonical)).update(receipt);
       if (outcomes) {
         if (signal === undefined) outcomes = undefined;
         else outcomes.update(signal === result ? receipt : JSON.stringify([call.toolName, output.failed, signal], canonical));

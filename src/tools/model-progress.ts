@@ -1,5 +1,6 @@
 import type { ModelMessage, ToolSet } from "ai";
 import { ToolProgress, type ToolStep } from "@/lib/agent/tool-progress";
+import { operationInput } from "@/lib/chat/tool-outcome";
 import type { TerminalCommandUpdate } from "@/lib/terminal/runtime";
 import type { CheckTerminalCommandInput } from "@/lib/terminal/tool-inputs";
 
@@ -93,6 +94,7 @@ function evidence(call: ToolStep["toolCalls"][number], output: unknown) {
 }
 
 function project(call: ToolStep["toolCalls"][number], output: unknown, failed: boolean) {
+  const input = call.invalid ? call.input : operationInput(call.toolName, call.input);
   if (failed) {
     // For invalid calls the SDK stringifies the whole input in tool-error.
     // Compare the underlying schema issues without losing the exact receipt.
@@ -100,16 +102,16 @@ function project(call: ToolStep["toolCalls"][number], output: unknown, failed: b
       let cause = call.error;
       for (let depth = 0; depth < 4 && cause instanceof Error; depth++) {
         if ("issues" in cause && Array.isArray(cause.issues) && cause.issues.length) {
-          return { value: output, evidence: { issues: cause.issues } };
+          return { input, value: output, evidence: { issues: cause.issues } };
         }
         cause = cause.cause;
       }
     }
-    return { value: output, evidence: output };
+    return { input, value: output, evidence: output };
   }
   if (breaksCycle(call, output)) return;
   const value = receiptValue(call.toolName, output);
-  return { value, evidence: evidence(call, value) };
+  return { input, value, evidence: evidence(call, value) };
 }
 
 const notes = {

@@ -111,6 +111,25 @@ test("report search pages advance independently of repeated reads of the same pa
   assert.equal(repetitionAdvice(trace(read(32))).stop, true);
 });
 
+test("command retries compare the operation and outcome independently of per-attempt approval metadata", () => {
+  const retries = (change: Record<string, unknown> = {}, target: Record<string, unknown> = {}) =>
+    [1, 2, 3, 4].map(attempt => trace({ name: "runTerminalCommand", input: {
+      command: "echo review", grantId: "folder", ...(attempt === 4 && change),
+      binding: { sessionId: String(attempt), cwd: "/project", revision: "1", instructionsVersion: "v1", ...(attempt === 4 && target) },
+      autoReview: { decision: "ask", reason: `Review ${attempt}` },
+    }, output: { notRun: true } })[0]);
+  assert.equal(repetitionAdvice(retries()).stop, true);
+  for (const input of [{ command: "echo other" }, { grantId: "different" }, { interactive: true }]) {
+    assert.equal(repetitionAdvice(retries(input)).stop, false);
+  }
+  for (const target of [{ cwd: "/other" }, { revision: "2" }, { instructionsVersion: "v2" }]) {
+    assert.equal(repetitionAdvice(retries({}, target)).stop, false);
+  }
+  const completed = retries();
+  completed[3].toolResults[0].output = { status: "completed", exitCode: 0 };
+  assert.equal(repetitionAdvice(completed).stop, false);
+});
+
 test("only an outstanding bounded terminal wait interrupts a repeated check, even with parallel log reads", () => {
   for (const waiting of [check(5), check(5, "running", "wait-expired")]) {
     assert.deepEqual(repetitionAdvice(trace(waiting, log)), { stop: false, messages: [] });
