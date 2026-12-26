@@ -1,4 +1,5 @@
 import { db } from "@/db";
+import { randomUUID } from "node:crypto";
 import { settingsHref } from "@/lib/settings/sections";
 import { createAccountBackup } from "@/lib/backups/archive";
 import { isArchiveExtension, listBackupFiles } from "@/lib/backups/files";
@@ -65,31 +66,26 @@ async function runScheduledBackup(): Promise<TaskOutcome> {
   }
 }
 
-/**
- * The task's one conversation, started the first time it is needed or after the
- * user deleted it.
- *
- * Whether it uses long-term memory is the task's choice, off unless the user
- * turned it on: a task repeats the same instruction on its own, and what it
- * says is not something the user said about themselves.
- */
-async function taskConversation(task: ClaimedTask, signal: AbortSignal): Promise<string> {
-  const current = await db.scheduledJob.findUnique({ where: { id: task.id }, select: { chatId: true } });
-  if (current?.chatId) return current.chatId;
-  const { createChat } = await import("@/lib/chat/store");
-  signal.throwIfAborted();
-  // While linked, the task owns this setting. Deleting it copies the latest choice.
-  const chat = await createChat({ title: task.title, ephemeral: !task.usesMemory });
-  // Kept only while the task still has none, so two runs cannot each leave one behind.
-  const kept = await db.scheduledJob.updateMany({ where: { id: task.id, chatId: null }, data: { chatId: chat.id } });
-  if (kept.count === 1) {
-    announceSchedulerChange("tasks");
-    return chat.id;
-  }
-  await db.chat.delete({ where: { id: chat.id } }).catch(() => null);
-  const winner = await db.scheduledJob.findUnique({ where: { id: task.id }, select: { chatId: true } });
-  if (!winner?.chatId) throw new ApiError({ code: "NOT_FOUND", message: t("server.tasks.notFound") });
-  return winner.chatId;
+/** Called only while holding the conversation's turn. Creating the chat,
+ * attaching it to this run's task and taking a daily place all commit together. */
+async function admitTaskPrompt(task: ClaimedTask, newChatId: string | null, signal: AbortSignal): Promise<boolean> {
+  const chat = newChatId ? await (await import("@/lib/chat/store")).newChatData({
+    chatId: newChatId, title: task.title, ephemeral: !task.usesMemory,
+  }) : null;
+  return db.$transaction(async tx => {
+    signal.throwIfAborted();
+    if (task.trigger === "scheduled" && !(await admitBackgroundRun(new Date(), tx)).admitted) return false;
+    if (chat) {
+      const created = await tx.chat.create({ data: chat, select: { id: true } });
+      const linked = await tx.scheduledJob.updateMany({
+        where: { id: task.id, chatId: null, lastStatus: "running", runs: { some: { id: task.runId, status: "running" } } },
+        data: { chatId: created.id },
+      });
+      if (!linked.count) throw new ApiError({ code: "CONFLICT", message: t("server.conversation.changed") });
+    }
+    signal.throwIfAborted();
+    return true;
+  });
 }
 
 /**
@@ -117,22 +113,28 @@ async function runPrompt(task: ClaimedTask, signal: AbortSignal): Promise<TaskOu
   if (existing && await reconcileTaskApproval(task.id, existing)) {
     return { status: "waiting_approval", chatId: existing };
   }
-  // A run that started on its own takes a place in the day's background
-  // allowance before anything is sent; one the user started is theirs to pay for.
   const background = task.trigger === "scheduled";
   signal.throwIfAborted();
-  if (background && !(await admitBackgroundRun()).admitted) {
-    return { status: "skipped", error: "BACKGROUND_LIMIT", ...(existing ? { chatId: existing } : {}) };
-  }
-  signal.throwIfAborted();
   // The poller and approval reconciliation also run on an idle desktop. Load
-  // the turn executor only for an admitted prompt, before creating its chat.
+  // the turn executor only for a prompt, before creating its chat.
   const { runTaskWithReports } = await import("@/lib/chat/unattended");
   signal.throwIfAborted();
-  const chatId = existing ?? await taskConversation(task, signal);
-  if (signal.aborted) return { status: "failed", error: "ABORTED", chatId };
-  const outcome = await runTaskWithReports({ chatId, taskRunId: task.runId, text: task.prompt, signal,
+  // Reserve a fresh ID before the conversation becomes visible to another
+  // sender. Only a committed conversation belongs in the run's history.
+  const target = existing ?? randomUUID();
+  let chatId = existing ?? undefined;
+  const outcome = await runTaskWithReports({ chatId: target, taskRunId: task.runId, text: task.prompt, signal,
+    admitRun: existing && !background ? undefined : async turnSignal => {
+      if (!await admitTaskPrompt(task, existing ? null : target, turnSignal)) return false;
+      if (!existing) {
+        chatId = target;
+        announceConversationsChanged();
+        announceSchedulerChange("tasks");
+      }
+      return true;
+    },
     callSource: background ? "scheduled" : "chat", ...(note ? { requestNote: note } : {}) });
+  if (outcome.status === "skipped") return { status: "skipped", error: outcome.errorCode, ...(chatId ? { chatId } : {}) };
   const status = outcome.status === "succeeded" && (outcome.delivery === "blocked" || outcome.delivery === "unverified")
     ? "unverified" : outcome.status;
   return { status, chatId, ...(status === "failed" ? { error: outcome.errorCode ?? "INTERNAL_ERROR" } : {}) };

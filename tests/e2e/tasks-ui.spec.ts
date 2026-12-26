@@ -2,6 +2,7 @@ import { test as base, expect, type Page } from "@playwright/test";
 import { closeChatMenu, openChatMenu } from "../helpers/chat-header";
 import { join } from "node:path";
 import { tmpdir } from "node:os";
+import { DatabaseSync } from "node:sqlite";
 import { startStandaloneServer } from "../helpers/standalone-server";
 import { openWorkspace, setWorkspaceAccessCookie } from "../helpers/workspace-entry";
 import { browserApi, browserData } from "../helpers/browser-api";
@@ -193,6 +194,39 @@ test("a one-off task stays scheduled after running early, and deleting keeps its
   await expect(row(page, "Send the report")).toHaveCount(0);
   expect(await browserData(page, `${app.origin}/api/tasks`)).toEqual([]);
   expect((await browserData(page, `${app.origin}/api/conversations`) as Array<{ id: string }>).map(chat => chat.id)).toEqual([chatId]);
+});
+
+test("re-enabling a recovered one-time task after a clock correction asks for a new date", async ({ page, app }) => {
+  const year = new Date().getUTCFullYear() + 1;
+  const runAt = `${year}-01-15T14:30:00.000Z`;
+  await openWorkspace(page, app.origin);
+  const title = "Check the archive";
+  const created = await browserApi(page, `${app.origin}/api/tasks`, "POST", {
+    kind: "backupReminder", title, enabled: true, runAt, timeZone: "UTC",
+  });
+  expect(created.status).toBe(201);
+  const id = created.body.data.id;
+  const { file } = app.readRows("PRAGMA database_list")[0] as { file: string };
+  // The previous process reached that time and claimed it before the clock was corrected.
+  await app.restart(() => {
+    const sqlite = new DatabaseSync(file);
+    try {
+      sqlite.prepare("UPDATE scheduled_jobs SET lastStatus='running', lastRunAt=nextRunAt, scheduleClaimed=1 WHERE id=?").run(id);
+    } finally { sqlite.close(); }
+  });
+  await expect.poll(async () => (await browserData(page, `${app.origin}/api/tasks`) as Task[])[0]?.lastStatus).toBe("interrupted");
+  await page.goto(`${app.origin}/tasks`);
+  await rowAction(page, title, "Turn on");
+  const editor = page.getByRole("dialog", { name: "Edit task", exact: true });
+  await expect(editor).toBeVisible();
+  expect((await browserData(page, `${app.origin}/api/tasks`) as Task[])[0].enabled).toBe(false);
+  await chooseTaskDateTime(page, editor, "Date", `${year}-01-16T14:30`);
+  await editor.getByRole("button", { name: "Save", exact: true }).click();
+  await expect(editor).toHaveCount(0);
+  expect((await browserData(page, `${app.origin}/api/tasks`) as Task[])[0]).toMatchObject({
+    id, enabled: true, nextRunAt: `${year}-01-16T14:30:00.000Z`,
+  });
+  expect(app.providerCalls).toEqual([]);
 });
 
 test("a built-in action needs no prompt and makes a backup without the model", async ({ page, app }) => {

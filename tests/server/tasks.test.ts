@@ -15,7 +15,7 @@ const cleanup = createTestDatabase();
 process.env.RIA_TEST_PROVIDER = "1";
 const { db } = await import("@/db");
 const { nextCronOccurrence, parseCron, parseRunTime, presetOfCron, cronOfPreset } = await import("@/lib/scheduler/cron");
-const { createTask, updateTask, deleteTask, listTasks, claimDueTask, completeTask, releaseInterruptedTasks, TASK_LIMITS } = await import("@/lib/scheduler/jobs");
+const { createTask, updateTask, deleteTask, listTasks, claimDueTask, claimTaskNow, completeTask, releaseInterruptedTasks, TASK_LIMITS } = await import("@/lib/scheduler/jobs");
 const { runDueTask, startDueTask, startTaskNow, stopTask, startScheduler } = await import("@/lib/scheduler/runner");
 const { claimNoticesToAnnounce } = await import("@/lib/scheduler/notices");
 const { listScheduledRuns } = await import("@/lib/scheduler/history");
@@ -28,6 +28,7 @@ const notificationsRoute = await import("@/app/api/tasks/notifications/route");
 
 const { getModelPreferences, saveModelPreferences } = await import("@/lib/models/preferences");
 const chatRoute = await import("@/app/api/chat/route");
+const { compactionsSettled } = await import("@/lib/chat/compaction");
 const tasksRoute = await import("@/app/api/tasks/route");
 const declineRoute = await import("@/app/api/conversations/[id]/messages/[messageId]/decline/route");
 const conversationRoute = await import("@/app/api/conversations/[id]/route");
@@ -42,6 +43,8 @@ const req = (path: string, method = "GET", authenticated = true) =>
 const context = (id: string) => ({ params: Promise.resolve({ id }) });
 
 beforeEach(async (t: TestContext) => {
+  // A finished prompt can still be reading its history for compaction.
+  await compactionsSettled();
   t.mock.method(console, "info", () => {});
   t.mock.method(console, "error", () => {});
   globalThis.__riaRateLimitStore?.clear();
@@ -58,7 +61,7 @@ beforeEach(async (t: TestContext) => {
   await db.workspacePreference.deleteMany({});
   await seedTestModelPreferences(db);
 });
-after(async () => { await db.$disconnect(); cleanup(); });
+after(async () => { await compactionsSettled(); await db.$disconnect(); cleanup(); });
 
 const daily = (overrides: Record<string, unknown> = {}) => ({ kind: "backupReminder" as const, title: "Reminder", enabled: true, cron: "0 9 * * *", timeZone: "UTC", ...overrides });
 const prompt = (overrides: Record<string, unknown> = {}) => ({ kind: "prompt" as const, title: "Morning note", prompt: "Write the morning note.", enabled: true, cron: "0 9 * * *", timeZone: "UTC", ...overrides });
@@ -118,6 +121,65 @@ for (const once of [false, true]) test(`editing a ${once ? "one-time" : "repeati
   assert.equal(edited?.nextRunAt, once ? due : "2030-01-02T09:00:00.000Z");
   assert.equal(await claimDueTask(new Date(+now + 1_000)), null);
   assert.equal((await listScheduledRuns(task.id)).length, 1);
+});
+
+for (const interrupted of [false, true]) {
+  for (const change of ["one-off", "repeating", "manual"] as const) {
+    test(`${interrupted ? "interruption" : "completion"} leaves a ${change} run's unclaimed time due even if it has passed`, async () => {
+      const start = new Date("2030-01-01T09:00:20Z");
+      const due = "2030-01-01T09:01:00.000Z";
+      const later = new Date("2030-01-01T09:03:00Z");
+      const manual = change === "manual";
+      const task = await createTask(daily(manual ? { cron: null, runAt: due } : {}), new Date(+start - HOUR));
+      const run = manual ? await claimTaskNow(task.id, start) : await claimDueTask(start);
+      assert.ok(run);
+      if (!manual) {
+        const edited = await updateTask(task.id, change === "one-off" ? { runAt: due } : { cron: "* * * * *" }, start);
+        assert.equal(edited?.nextRunAt, due);
+      }
+      if (interrupted) assert.equal(await releaseInterruptedTasks(later), 1);
+      else assert.equal(await completeTask(task.id, { status: "succeeded" }, later, run.runId), true);
+      const [current] = await listTasks();
+      assert.equal(current.enabled, true);
+      assert.equal(current.nextRunAt, due);
+      assert.equal((await listScheduledRuns(task.id))[0].missedCount, 0);
+      const next = await claimDueTask(later);
+      assert.equal(next?.scheduledFor?.toISOString(), due);
+      assert.equal(await claimDueTask(later), null);
+      assert.equal(await completeTask(task.id, { status: "succeeded" }, later, next!.runId), true);
+      assert.equal(await claimDueTask(later), null);
+    });
+  }
+}
+
+for (const finish of ["complete", "recover", "no history"] as const) {
+  test(`a manual start cannot consume an edited time after the clock moves back (${finish})`, async () => {
+    const start = new Date("2030-01-01T10:00:00Z");
+    const earlier = new Date(+start - HOUR);
+    const task = await createTask(daily({ cron: null, runAt: "2030-01-01T11:00:00.000Z" }), earlier);
+    const run = await claimTaskNow(task.id, start);
+    const replacement = "2030-01-01T09:30:00.000Z";
+    await updateTask(task.id, { runAt: replacement }, earlier);
+    if (finish === "no history") await db.scheduledRun.delete({ where: { id: run.runId } });
+    if (finish === "complete") assert.equal(await completeTask(task.id, { status: "succeeded" }, earlier, run.runId), true);
+    else assert.equal(await releaseInterruptedTasks(earlier), 1);
+    const [current] = await listTasks();
+    assert.equal(current.enabled, true);
+    assert.equal(current.nextRunAt, replacement);
+    assert.equal(await claimDueTask(earlier), null);
+    assert.equal((await claimDueTask(new Date(replacement)))?.id, task.id);
+  });
+}
+
+test("a manual start still consumes the occurrence already due when it started", async () => {
+  const start = new Date("2030-01-01T10:00:00Z");
+  const task = await createTask(daily({ cron: null, runAt: "2030-01-01T09:30:00.000Z" }), new Date(+start - HOUR));
+  const run = await claimTaskNow(task.id, start);
+  assert.equal(run.scheduledFor, null);
+  await updateTask(task.id, { title: "Edited" }, start);
+  assert.equal(await completeTask(task.id, { status: "succeeded" }, start, run.runId), true);
+  assert.equal((await listTasks())[0].enabled, false);
+  assert.equal(await claimDueTask(start), null);
 });
 
 test("a stale change to the schedule conflicts without applying any part of the edit", async t => {
@@ -211,6 +273,52 @@ test("a task that runs once is switched off after it has run, and asks for a new
   await assert.rejects(updateTask(task.id, { runAt: "2020-01-01T09:00" }), /already passed/);
 });
 
+for (const finish of ["success", "interrupted", "no history", "legacy"] as const) {
+  test(`a consumed one-time task still needs a new time after a clock correction (${finish})`, async () => {
+    const now = new Date();
+    const due = new Date(+now + HOUR);
+    const task = await createTask(daily({ cron: null, runAt: due.toISOString() }), now);
+    const run = await claimDueTask(due);
+    assert.equal(run?.id, task.id);
+    if (finish === "no history") await db.scheduledRun.delete({ where: { id: run!.runId } });
+    if (finish === "interrupted" || finish === "no history") assert.equal(await releaseInterruptedTasks(now), 1);
+    else assert.equal(await completeTask(task.id, { status: "succeeded" }, now, run!.runId), true);
+    if (finish === "legacy") await db.scheduledJob.update({ where: { id: task.id }, data: { scheduleClaimed: null } });
+    const [used] = await listTasks();
+    assert.equal(used.enabled, false);
+    await assert.rejects(updateTask(task.id, { enabled: true }, now), /Choose a new time/);
+    await assert.rejects(updateTask(task.id, { enabled: true, runAt: due.toISOString() }, now), /Choose a new time/);
+    const { needsNewTaskTime, taskState } = await import("@/features/tasks/task-client");
+    assert.equal(needsNewTaskTime(used), true);
+    if (used.lastStatus === "done") assert.equal(taskState(used), "finished");
+    // Starting by hand while the clock is behind must not revive the old time.
+    const manual = await claimTaskNow(task.id, now);
+    await completeTask(task.id, { status: "succeeded" }, now, manual.runId);
+    await assert.rejects(updateTask(task.id, { enabled: true }, now), /Choose a new time/);
+    assert.equal(await claimDueTask(due), null);
+    const replacement = new Date(+due + HOUR);
+    const edited = await updateTask(task.id, { enabled: true, runAt: replacement.toISOString() }, now);
+    assert.equal(edited?.enabled, true);
+    assert.equal(await claimDueTask(due), null);
+    assert.equal((await claimDueTask(replacement))?.id, task.id);
+  });
+}
+
+test("a newly paused one-time task after a clock correction keeps its explicitly chosen earlier time", async () => {
+  const now = new Date();
+  const due = new Date(+now + 2 * HOUR);
+  const earlier = new Date(+now + HOUR);
+  const task = await createTask(daily({ cron: null, runAt: due.toISOString() }), now);
+  const run = await claimDueTask(due);
+  await completeTask(task.id, { status: "succeeded" }, due, run!.runId);
+  const edited = await updateTask(task.id, { runAt: earlier.toISOString() }, now);
+  const { needsNewTaskTime, taskState } = await import("@/features/tasks/task-client");
+  assert.equal(needsNewTaskTime(edited!), false);
+  assert.equal(taskState(edited!), "paused");
+  assert.equal((await updateTask(task.id, { enabled: true }, now))?.enabled, true);
+  assert.equal((await claimDueTask(earlier))?.id, task.id);
+});
+
 test("editing the schedule changes what is owed, and pausing does not", async () => {
   const task = await createTask(daily());
   const paused = await updateTask(task.id, { enabled: false });
@@ -244,6 +352,32 @@ test("a kind this version does not know is skipped rather than guessed at", asyn
   assert.equal(await runDueTask(new Date()), null, "and it is not picked up again on the next poll");
 });
 
+for (const shape of ["history only", "job only", "missing both", "different occurrence", "started early"] as const) {
+  test(`an interrupted legacy task infers the occurrence from the available records (${shape})`, async () => {
+    const due = new Date("2030-01-01T09:00:00Z");
+    const started = new Date(+due + (shape === "started early" ? -60_000 : 60_000));
+    const recoveredAt = new Date(+due + HOUR);
+    const job = await createTask(daily(), new Date(+due - HOUR));
+    await db.scheduledJob.update({ where: { id: job.id }, data: {
+      lastStatus: "running", lastRunAt: shape === "job only" ? started : null,
+    } });
+    if (shape !== "job only" && shape !== "missing both") {
+      await db.scheduledRun.create({ data: {
+        jobId: job.id, requestId: "interrupted-legacy", kind: job.kind, startedAt: started,
+        trigger: shape === "started early" ? "manual" : "scheduled",
+        scheduledFor: shape === "different occurrence" ? new Date(+due - HOUR) : null,
+      } });
+    }
+    assert.equal(await releaseInterruptedTasks(recoveredAt), 1);
+    assert.equal(await releaseInterruptedTasks(recoveredAt), 0);
+    const [current] = await listTasks();
+    assert.equal(current.lastStatus, "interrupted");
+    const stillDue = shape === "different occurrence" || shape === "started early";
+    assert.equal(current.nextRunAt, stillDue ? due.toISOString() : "2030-01-02T09:00:00.000Z");
+    assert.equal((await claimDueTask(recoveredAt))?.id, stillDue ? job.id : undefined);
+  });
+}
+
 for (const once of [false, true]) test(`orphan recovery preserves a concurrent ${once ? "one-time" : "repeating"} schedule edit`, async t => {
   const now = new Date("2030-01-01T09:00:20Z");
   const later = "2030-01-01T10:00:00.000Z";
@@ -259,12 +393,14 @@ for (const once of [false, true]) test(`orphan recovery preserves a concurrent $
     assert.equal(edited?.nextRunAt, later);
     return rows;
   }) as typeof scan;
-  assert.equal(await releaseInterruptedTasks(now), 1);
+  // Recovery can run well after the new occurrence became due.
+  const recoveredAt = new Date(+now + HOUR);
+  assert.equal(await releaseInterruptedTasks(recoveredAt), 1);
   const [current] = await listTasks();
   assert.equal(current.lastStatus, "interrupted");
   assert.equal(current.enabled, true);
   assert.equal(current.nextRunAt, later);
-  assert.equal(await releaseInterruptedTasks(now), 0);
+  assert.equal(await releaseInterruptedTasks(recoveredAt), 0);
   assert.equal(await claimDueTask(now), null);
   assert.equal((await claimDueTask(new Date(later)))?.id, task.id);
 });
@@ -283,6 +419,22 @@ for (const removed of [false, true]) test(`recovering a run refreshes history wh
   await releaseInterruptedTasks();
   assert.deepEqual(changes, ["tasks"]);
   assert.equal((await db.scheduledRun.findUniqueOrThrow({ where: { id: run.runId } })).status, "interrupted");
+});
+
+for (const history of [true, false]) test(`recovery after a clock rollback never replays a claimed time ${history ? "with" : "without"} run history`, async () => {
+  const due = new Date("2030-01-01T09:00:00Z");
+  const earlier = new Date(+due - 1_000);
+  const recurring = await createTask(daily({ cron: "0 9 * * *" }), new Date(+due - HOUR));
+  const once = await createTask(daily({ cron: null, runAt: due.toISOString() }), new Date(+due - HOUR));
+  assert.ok(await claimDueTask(due));
+  assert.ok(await claimDueTask(due));
+  if (!history) await db.scheduledRun.deleteMany({});
+  assert.equal(await releaseInterruptedTasks(earlier), 2);
+  const tasks = await listTasks();
+  assert.equal(tasks.find(task => task.id === once.id)?.enabled, false);
+  assert.equal(tasks.find(task => task.id === recurring.id)?.nextRunAt, "2030-01-02T09:00:00.000Z");
+  assert.equal(await claimDueTask(due), null);
+  if (history) for (const row of await db.scheduledRun.findMany()) assert.equal(row.finishedAt?.getTime(), +due);
 });
 
 test("a run interrupted by the process going away is released once and not owed again", async () => {
@@ -751,6 +903,112 @@ test("a run that starts on its own is billed as background work, one the user st
   sources.length = 0;
   await (await startTaskNow(task.id)).finished;
   assert.deepEqual([...new Set(sources)], ["chat"]);
+});
+
+test("the first scheduled prompt owns its conversation when the task link becomes visible", async t => {
+  const { DatabaseSync } = await import("node:sqlite");
+  const { onSchedulerChange } = await import("@/lib/conversations/events");
+  const { holdTurn } = await import("@/lib/chat/live-turns");
+  const { encodePersistedAssistantToolMessage } = await import("@/lib/ai/ui-message");
+  await db.modelCallDay.deleteMany({});
+  await callLimits({ backgroundDailyCalls: 1 });
+  const task = await createTask(prompt());
+  await makeDue(task.id);
+  // Read the committed link synchronously at publication. Waiting for another
+  // asynchronous query here would miss the gap before the turn was acquired.
+  const reader = new DatabaseSync(process.env.DATABASE_URL!.slice(5), { readOnly: true });
+  const link = reader.prepare("SELECT chatId FROM scheduled_jobs WHERE id = ?");
+  let competing: Promise<string> | undefined;
+  const off = onSchedulerChange(source => {
+    if (source !== "tasks" || competing) return;
+    const chatId = link.get(task.id)?.chatId;
+    if (typeof chatId !== "string") return;
+    competing = holdTurn(chatId, async () => {
+      const content = encodePersistedAssistantToolMessage({
+        type: "assistant-tool-message", text: "",
+        tools: [{ toolCallId: "review", toolName: "createTask", state: "approval-requested", approval: { id: "pending" } }],
+      });
+      await db.message.create({ data: { chatId, role: "assistant", content } });
+      return new Response(null);
+    }, { source: "chat", waitForResult: true }).then(() => "started", error => error.code);
+  });
+  t.after(() => { off(); reader.close(); });
+  const run = await runDueTask();
+  assert.equal(await competing, "CONFLICT");
+  assert.equal(run?.outcome.status, "succeeded");
+  assert.equal(await db.message.count({ where: { role: "user" } }), 1);
+  assert.equal((await db.modelCallDay.aggregate({ _sum: { calls: true } }))._sum.calls, 1);
+});
+
+for (const failedWrite of ["create", "link"]) test(`a failed first conversation ${failedWrite} consumes no daily place and leaves no empty chat`, async () => {
+  await db.modelCallDay.deleteMany({});
+  await callLimits({ backgroundDailyCalls: 1 });
+  const task = await createTask(prompt());
+  await makeDue(task.id);
+  const write = failedWrite === "create" ? "INSERT ON chats" : "UPDATE OF chatId ON scheduled_jobs";
+  await db.$executeRawUnsafe(`CREATE TRIGGER refuse_task_conversation BEFORE ${write}
+    BEGIN SELECT RAISE(ABORT, 'refused task conversation'); END`);
+  try {
+    const run = await runDueTask();
+    assert.equal(run?.outcome.status, "failed");
+    assert.equal(run?.outcome.chatId, undefined);
+    assert.equal((await listScheduledRuns(task.id))[0].chatId, null);
+    assert.equal((await listTasks())[0].chatId, null);
+    assert.equal(await db.chat.count(), 0);
+    assert.equal((await db.modelCallDay.aggregate({ _sum: { calls: true } }))._sum.calls ?? 0, 0);
+  } finally { await db.$executeRawUnsafe("DROP TRIGGER IF EXISTS refuse_task_conversation"); }
+  await makeDue(task.id);
+  assert.equal((await runDueTask())?.outcome.status, "succeeded");
+  assert.equal(await db.chat.count(), 1);
+  assert.equal((await db.modelCallDay.aggregate({ _sum: { calls: true } }))._sum.calls, 1);
+});
+
+test("only the winner of the last daily place creates a first conversation, and a manual start still works", async () => {
+  await db.modelCallDay.deleteMany({});
+  await callLimits({ backgroundDailyCalls: 1 });
+  for (const title of ["First", "Second"]) await makeDue((await createTask(prompt({ title }))).id);
+  const runs = await Promise.all([runDueTask(), runDueTask()]);
+  assert.deepEqual(runs.map(run => run?.outcome.status).sort(), ["skipped", "succeeded"]);
+  const skipped = runs.find(run => run?.outcome.status === "skipped")!;
+  assert.equal(skipped.outcome.error, "BACKGROUND_LIMIT");
+  assert.equal(skipped.outcome.chatId, undefined);
+  assert.equal((await listTasks()).find(task => task.id === skipped.task.id)?.chatId, null);
+  assert.equal((await listScheduledRuns(skipped.task.id))[0].chatId, null);
+  assert.equal(await db.chat.count(), 1);
+  assert.equal((await (await startTaskNow(skipped.task.id)).finished).status, "succeeded");
+  assert.equal(await db.chat.count(), 2);
+  assert.equal((await db.modelCallDay.aggregate({ _sum: { calls: true } }))._sum.calls, 1);
+});
+
+test("an approval arriving between the scheduler check and the turn reservation leaves the daily place free", async t => {
+  await db.modelCallDay.deleteMany({});
+  await callLimits({ backgroundDailyCalls: 1 });
+  const task = await createTask(prompt());
+  const { chatId } = await (await startTaskNow(task.id)).finished;
+  assert.ok(chatId);
+  await makeDue(task.id);
+  const { encodePersistedAssistantToolMessage } = await import("@/lib/ai/ui-message");
+  const content = encodePersistedAssistantToolMessage({
+    type: "assistant-tool-message", text: "",
+    tools: [{ toolCallId: "review", toolName: "createTask", state: "approval-requested", approval: { id: "pending" } }],
+  });
+  // A different turn saves an approval immediately after the initial check.
+  const transaction = db.$transaction;
+  t.after(() => { db.$transaction = transaction; });
+  db.$transaction = (async (work: (tx: Prisma.TransactionClient) => Promise<unknown>) => {
+    const result = await transaction.call(db, work);
+    if ((result as { waiting?: boolean } | null)?.waiting === false) {
+      db.$transaction = transaction;
+      await db.message.create({ data: { chatId, role: "assistant", content } });
+    }
+    return result;
+  }) as typeof db.$transaction;
+  assert.equal((await runDueTask())?.outcome.status, "waiting_approval");
+  assert.equal(await db.message.count({ where: { chatId, role: "user" } }), 1);
+  const other = await createTask(prompt({ title: "Other" }));
+  await makeDue(other.id);
+  assert.equal((await runDueTask())?.outcome.status, "succeeded");
+  assert.equal((await db.modelCallDay.aggregate({ _sum: { calls: true } }))._sum.calls, 1);
 });
 
 test("past the day's run limit a run is skipped, says so, and sends nothing; a run by hand still goes", async () => {

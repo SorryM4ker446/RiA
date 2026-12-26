@@ -31,7 +31,7 @@ import type { CallSource } from "@/lib/models/call-context";
  */
 
 export type UnattendedOutcome = {
-  status: "succeeded" | "failed" | "waiting_approval";
+  status: "succeeded" | "failed" | "waiting_approval" | "skipped";
   reason?: string;
   delivery?: Completion["delivery"];
   errorCode?: string;
@@ -39,6 +39,7 @@ export type UnattendedOutcome = {
 };
 
 class ApprovalPending extends Error {}
+class RunLimitReached extends Error {}
 
 /** How many of the conversation's latest messages go with the request; the rest is read from storage. */
 const SENT_MESSAGES = 100;
@@ -50,6 +51,8 @@ export async function runUnattendedTurn(params: {
   /** Who the turn is for: a task (the default), or the conversation itself, woken by an automatic notice. */
   source?: TurnSource;
   taskRunId?: string;
+  /** Reserve the turn before publishing a new task conversation or spending its daily place. */
+  admitRun?: (signal: AbortSignal) => Promise<boolean>;
   unverifiedReports?: boolean;
   /** The message is an automatic notice, not something the user said; the conversation shows it as one. */
   notice?: MessageNotice;
@@ -68,11 +71,16 @@ export async function runUnattendedTurn(params: {
       }
       params.signal.throwIfAborted();
       let result: TurnResult;
+      let acquired = false;
       try {
         result = await holdTurn(params.chatId, async signal => {
+          acquired = true;
           // Read only after acquiring the turn. Another window may have
           // finished and left an approval pending between the wait and here.
           if (await awaitsApproval(params.chatId)) throw new ApprovalPending();
+          signal.throwIfAborted();
+          if (params.admitRun && !await params.admitRun(signal)) throw new RunLimitReached();
+          signal.throwIfAborted();
           const { messages } = await storedFromSummary(params.chatId);
           const input = await parseChatRequest({
             chatId: params.chatId,
@@ -84,8 +92,10 @@ export async function runUnattendedTurn(params: {
         }, { waitForResult: true, taskRunId: params.taskRunId, source: params.source ?? "task", outer: params.signal, settle: markTurnAnswered });
       } catch (error) {
         if (error instanceof ApprovalPending) return { status: "waiting_approval" };
-        // Another turn began between the wait and the start: wait for that one too.
-        if (error instanceof ApiError && error.code === "CONFLICT" && isTurnLive(params.chatId)) continue;
+        if (error instanceof RunLimitReached) return { status: "skipped", errorCode: "BACKGROUND_LIMIT" };
+        // Only a lost reservation can be retried. Once acquired, the prompt
+        // may already have spent its daily place or committed a message.
+        if (!acquired && error instanceof ApiError && error.code === "CONFLICT" && isTurnLive(params.chatId)) continue;
         throw error;
       }
       const { outcome, errorCode, completion } = result;

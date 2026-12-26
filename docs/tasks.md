@@ -59,7 +59,7 @@ Times are read in the task's IANA time zone, which starts as the device's own. A
 
 A schedule that never occurs (`0 0 31 2 *`) is refused when saved. So is a one-off time that has passed or does not exist in its time zone.
 
-A task that runs once is switched off after it runs at its time. Running it by hand before then leaves that time still to come. To run a used-up task again, choose a new time; switching it back on without one is refused rather than running it at once.
+A task that runs once is switched off after it runs at its time. Running it by hand before then leaves that time still to come. A manual start at or after the due time covers that occurrence. If you change the schedule during a run, the new time survives completion and restart, even if the system clock moves back. To run a used-up task again, choose a new time before switching it back on.
 
 ## While RiA is running
 
@@ -178,6 +178,8 @@ Creation fields:
 | `reasoningEffort` | `null` (default, follow Settings → Models), `off`, `low`, `high` or `max`. Prompt tasks only. |
 
 A task reads back with `id`, `kind`, `title`, `prompt`, `enabled`, `cron`, `timeZone`, `catchUp`, `model`, `workspaceGrantId`, `approvalRule`, `usesMemory`, `notify`, `reasoningEffort`, `chatId`, `nextRunAt` (`null` for a task run only by hand), `lastRunAt`, `lastStatus` and `lastError`. Use the active task's `runningRunId` to stop that particular run.
+
+A disabled one-time task can return `timeConsumed: true`. Its displayed `nextRunAt` has already been claimed, even if a clock correction puts that date in the future. Choose a new time before enabling it again. The service maintains this flag and rejects an attempt to reuse the claimed time.
 
 `lastStatus` starts as `null`. Possible values are `running`, `done`, `unverified`, `failed`, `interrupted`, `waiting_approval`, `approval_closed`, `skipped` and `missed`. Run history uses `succeeded` for `done` and also includes `scheduledFor` (when an automatic run was due), `late` and `missedCount`.
 

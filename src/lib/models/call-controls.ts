@@ -1,5 +1,6 @@
 import { estimateAdmissionInput } from "./context-budget";
 import { randomUUID } from "node:crypto";
+import type { Prisma } from "@prisma/client";
 import { db } from "@/db";
 import { ApiError } from "@/lib/server/api-error";
 import { dataRequestContext } from "@/lib/server/data-operations";
@@ -100,16 +101,16 @@ export async function recoverModelAttempts() {
  * taken under the same writer lock as call admission, so two runs starting
  * together cannot both take the last place.
  */
-export async function admitBackgroundRun(now = new Date()): Promise<{ admitted: boolean; limit: number }> {
-  return db.$transaction(async tx => {
-    await tx.$executeRaw`INSERT OR IGNORE INTO model_call_days (day, calls, estimatedUsd) VALUES ('lock', 0, 0)`;
-    await tx.$executeRaw`UPDATE model_call_days SET calls = calls WHERE day = 'lock'`;
-    const stored = await tx.workspacePreference.findUnique({ where: { id: "local" } });
-    const limits = (stored ? upgradeModelPreferences(stored.settings) : defaultModelPreferences()).callLimits;
-    const day = budgetDay(now, limits.timeZone);
-    const counter = await tx.modelCallDay.upsert({ where: { day }, create: { day }, update: {} });
-    if (counter.calls >= limits.backgroundDailyCalls) return { admitted: false, limit: limits.backgroundDailyCalls };
-    await tx.modelCallDay.update({ where: { day }, data: { calls: { increment: 1 } } });
-    return { admitted: true, limit: limits.backgroundDailyCalls };
-  });
+export async function admitBackgroundRun(now = new Date(), tx?: Prisma.TransactionClient): Promise<{ admitted: boolean; limit: number }> {
+  // A first run commits its conversation and its daily place together.
+  if (!tx) return db.$transaction(client => admitBackgroundRun(now, client));
+  await tx.$executeRaw`INSERT OR IGNORE INTO model_call_days (day, calls, estimatedUsd) VALUES ('lock', 0, 0)`;
+  await tx.$executeRaw`UPDATE model_call_days SET calls = calls WHERE day = 'lock'`;
+  const stored = await tx.workspacePreference.findUnique({ where: { id: "local" } });
+  const limits = (stored ? upgradeModelPreferences(stored.settings) : defaultModelPreferences()).callLimits;
+  const day = budgetDay(now, limits.timeZone);
+  const counter = await tx.modelCallDay.upsert({ where: { day }, create: { day }, update: {} });
+  if (counter.calls >= limits.backgroundDailyCalls) return { admitted: false, limit: limits.backgroundDailyCalls };
+  await tx.modelCallDay.update({ where: { day }, data: { calls: { increment: 1 } } });
+  return { admitted: true, limit: limits.backgroundDailyCalls };
 }
