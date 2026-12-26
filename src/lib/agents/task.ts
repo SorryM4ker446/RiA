@@ -43,7 +43,7 @@ import { taskHandoff } from "./task-handoff";
  * it. Several started in one step run side by side.
  */
 
-export type NotRun = { tool: string; input: unknown; reason: string };
+export type NotRun = { tool: string; input?: unknown; reason: string };
 export type TaskAgentResult = { status: "done" | "failed"; report: string; notRun: NotRun[]; toolCalls: number; error?: string };
 
 const NOT_RUN_REASON = "Not run: under this conversation's approval rule, this action needs the user's approval, which a sub-agent cannot ask for. Carry on without it, and list it in your report so the main assistant can do it.";
@@ -89,11 +89,16 @@ export async function runTaskAgent(params: TaskRequest & TaskLifetime & {
   const localFileImages = createLocalFileImages(() => imageInput);
   const budget = contextBudget(model, preferences.contextLimits[modelRefKey(params.modelRef)]);
   let missingReceipt = false;
+  const messages: ModelMessage[] = [...(params.history ?? []), { role: "user", content: params.task }];
+  let currentMessages = messages;
   const modelTools = await createModelTools({ onStepRecordFailure: () => { missingReceipt = true; },
     budget, signal: params.signal, modelRef: params.modelRef, chatId: params.chatId, runId: params.runId, toolIds: params.toolIds, usesMemory: false,
     documentCollections: params.documentCollections, unattended: params.unattended ?? false, scheduled, localFileImages, activeModel: () => activeRef,
     reviewHistory: params.reviewHistory, reviewUserText: params.userText, restartHistory: params.restartHistory,
-    subagent: { delegation, id: params.subagentId, parentToolCallId: params.parentToolCallId, userText: params.userText,
+    // Review this child's actual actions, even if they were folded out of
+    // its prompt. Neither the brief nor an earlier report is a user request.
+    reviewMessages: () => currentMessages.slice(messages.length),
+    subagent: { delegation, id: params.subagentId, parentToolCallId: params.parentToolCallId, userText: params.userText, beforeSubmit: checkExecution,
       onStep: params.onStep, hold: (tool, input) => {
         notRun.push({ tool, input, reason: NOT_RUN_REASON });
         return { notRun: true, reason: NOT_RUN_REASON };
@@ -115,8 +120,6 @@ export async function runTaskAgent(params: TaskRequest & TaskLifetime & {
     calibration: await contextCalibration(params.modelRef),
     summarize: async (records, previous) => (await summarizeWithInternalAgent({ main: activeRef, records, previous, beforeSubmit: checkExecution, signal: params.signal, allowance: params.compactionAllowance })).state,
   });
-  const messages: ModelMessage[] = [...(params.history ?? []), { role: "user", content: params.task }];
-  let currentMessages = messages;
   const projectStep = () => prepareStepImages(projectReasoning(currentMessages, activeRef), {
     chatId: params.chatId ?? "", supportsImages: imageInput, inputTokens: context.report.budget.inputTokens, localFileImages, signal: params.signal,
   });
@@ -217,6 +220,13 @@ export async function runTaskAgent(params: TaskRequest & TaskLifetime & {
     return { status: "done", report, notRun, toolCalls, ...(evidence.reason ? { error: evidence.reason } : {}) };
   } catch (error) {
     params.signal?.throwIfAborted();
+    // A model error can bypass the final access check. Both its message
+    // and the arguments of a held action may quote a now-inaccessible source.
+    try { await delegation.verifyWorkspace(); }
+    catch (accessError) {
+      return { status: "failed", report: "", toolCalls, notRun: notRun.map(({ tool, reason }) => ({ tool, reason })),
+        error: accessError instanceof ApiError ? accessError.message : t("server.workspace.notCurrent") };
+    }
     return { status: "failed", report: "", notRun, toolCalls, error: (error instanceof Error ? error.message : String(error)).slice(0, 500) };
   }
 }

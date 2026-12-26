@@ -3,9 +3,10 @@ import { readMessageNotice } from "@/lib/chat/invocation-schema";
 import { readWorkspaceReferences } from "@/lib/project-files/reference-schema";
 import type { Delegation } from "./task-runtime";
 
+type FileLine = { line: number; text: string; startColumn?: number; truncated?: true; nextColumn?: number };
 type ParentRecord =
   | { kind: "user" | "assistant"; text: string }
-  | { kind: "readProjectFile"; grantId: string; path: string; hash: string; lines: { line: number; text: string }[] }
+  | { kind: "readProjectFile"; grantId: string; path: string; hash: string; lines: FileLine[] }
   | { kind: "readDocument"; documentId: string; contentHash: string; offset: number; text: string };
 
 export type ParentContext = {
@@ -43,13 +44,21 @@ function readRecord(name: string, input: unknown, output: unknown): ParentRecord
     && typeof result.path === "string" && typeof result.hash === "string" && Array.isArray(result.lines)) {
     const path = result.path.replaceAll("\\", "/");
     if (typeof args.path !== "string" || args.path.replaceAll("\\", "/") !== path || /(^|\/)\.{0,2}(\/|$)|[:\0]/.test(path)) return;
-    const lines = result.lines.flatMap(item => Number.isInteger(item?.line) && typeof item.text === "string"
-      ? [{ line: item.line as number, text: item.text as string }] : []);
+    const lines = result.lines.flatMap<FileLine>(item => {
+      if (!Number.isInteger(item?.line) || typeof item.text !== "string") return [];
+      const line: FileLine = { line: item.line, text: item.text };
+      if (Number.isSafeInteger(item.startColumn) && item.startColumn > 0) line.startColumn = item.startColumn;
+      if (item.truncated === true) {
+        line.truncated = true;
+        if (Number.isSafeInteger(item.nextColumn) && item.nextColumn > (line.startColumn ?? 1)) line.nextColumn = item.nextColumn;
+      }
+      return [line];
+    });
     if (!lines.length || lines.some(line => /-----(?:BEGIN|END) .*PRIVATE KEY/i.test(line.text))) return;
     const clean = referenceText(lines.map(item => item.text).join("\n")).split("\n");
     if (clean.length !== lines.length) return;
     return { kind: name, grantId: result.grantId, path, hash: result.hash,
-      lines: lines.map(({ line }, index) => ({ line, text: clean[index] })) };
+      lines: lines.map((line, index) => ({ ...line, text: clean[index] })) };
   }
   if (name === "readDocument" && typeof result.documentId === "string" && args.documentId === result.documentId
     && typeof result.contentHash === "string" && typeof result.offset === "number" && typeof result.text === "string") {

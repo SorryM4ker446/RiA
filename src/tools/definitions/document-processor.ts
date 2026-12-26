@@ -5,9 +5,10 @@ import { implementBuiltin } from "../implement";
 export const documentProcessorTools = {
   readDocument: implementBuiltin("readDocument", {
     access: { resource: "documents", write: false },
-    execute: async ({ input, signal, documentCollections }) => {
+    execute: async ({ input, signal, documentCollections, recordDocument }) => {
       const parsed = documentReadSchema.parse(input); signal?.throwIfAborted();
       const document = await loadProcessorDocument(parsed.documentId, { collections: documentCollections }); signal?.throwIfAborted();
+      recordDocument?.(document.source.id, document.source.contentHash);
       const end = Math.min(document.content.length, parsed.offset + parsed.limit);
       let position = 0;
       // Where each page's part of the excerpt starts. The excerpt itself is sent once, in text: it used to be
@@ -18,13 +19,14 @@ export const documentProcessorTools = {
   }),
   convertDocument: implementBuiltin("convertDocument", {
     access: { resource: "documents", write: false },
-    execute: async ({ input, signal, documentCollections }) => {
+    execute: async ({ input, signal, documentCollections, recordDocument }) => {
       const parsed = documentConvertSchema.parse(input); signal?.throwIfAborted();
       if (parsed.attachmentId) {
         const document = await loadAttachmentDocument(parsed.attachmentId, signal); signal?.throwIfAborted();
         return { attachmentId: parsed.attachmentId, filename: exportFilename(document.filename, parsed.format), format: parsed.format, downloadUrl: `/api/media/${encodeURIComponent(parsed.attachmentId)}/export?format=${parsed.format}`, notes: conversionNotes() };
       }
       const document = await loadProcessorDocument(parsed.documentId!, { collections: documentCollections }); signal?.throwIfAborted();
+      recordDocument?.(document.source.id, document.source.contentHash);
       return { documentId: parsed.documentId, contentHash: document.source.contentHash, filename: exportFilename(document.filename, parsed.format), format: parsed.format, downloadUrl: `/api/documents/${encodeURIComponent(parsed.documentId!)}/export?format=${parsed.format}&version=${document.source.contentHash}`, notes: conversionNotes() };
     },
   }),

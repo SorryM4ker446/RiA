@@ -177,14 +177,15 @@ function describe(action: ReviewedAction, display: ToolLabel) {
 
 const verdictsSchema = z.object({ verdicts: z.array(autoReviewSchema.extend({ id: z.number().int() })) });
 
-type AskOptions = { timeoutMs: number; source?: "scheduled" };
+type ReviewScope = { signal?: AbortSignal; beforeSubmit?: () => Promise<void> };
+type AskOptions = ReviewScope & { timeoutMs: number; source?: "scheduled" };
 type Ask = (modelRef: ModelRef, request: { system: string; prompt: string; read: (text: string) => AutoReview[] }, options: AskOptions) => Promise<AutoReview[]>;
 /** The same validated branch and summary used to prepare the chat model. */
 export type ReviewHistory = {
   updates?: readonly string[];
   revision: number; requestId?: string; regenerating: boolean; summary?: string | null; covered: boolean;
 };
-export type ReviewRequest = {
+export type ReviewRequest = ReviewScope & {
   action: ReviewedAction; workspace: string | null; messages: readonly ModelMessage[]; modelRef: ModelRef;
   /** Actual user message text, before attachment and application context was added. */
   userText?: readonly string[];
@@ -248,11 +249,12 @@ const lanes = (): Map<string, Lane> => ((globalThis as { __riaReviewLanes?: Map<
  * Reviews one action. Never throws: a failure is a decision to ask, with an
  * empty reason. Actions asked for together (one model step) share one call.
  */
-export function reviewAction(input: ReviewRequest): Promise<AutoReview> {
-  if (input.action.kind === "image" && !reviewWords(input).at(-1)?.trim()) return Promise.resolve({ decision: "ask", reason: "" });
+export async function reviewAction(input: ReviewRequest): Promise<AutoReview> {
+  if (input.signal?.aborted) return { decision: "ask", reason: "" };
+  if (input.action.kind === "image" && !reviewWords(input).at(-1)?.trim()) return { decision: "ask", reason: "" };
   // Never approve a file operation whose full paths or proposed text the reviewer cannot see.
   if (input.action.kind === "organize" && JSON.stringify(input.action).length > MAX_ACTION_CHARACTERS) {
-    return Promise.resolve({ decision: "ask", reason: "" });
+    return { decision: "ask", reason: "" };
   }
   const { start, calls } = turnActions(input.messages);
   // Calls since the last user message are compared separately so a
@@ -263,7 +265,15 @@ export function reviewAction(input: ReviewRequest): Promise<AutoReview> {
   ])).digest("hex");
   const key = allowKey(prior, calls, input.action);
   const reused = key === null ? undefined : allowed().get(key);
-  if (reused && Date.now() - reused.at < ALLOW_MS) return Promise.resolve(reused.review);
+  if (reused && Date.now() - reused.at < ALLOW_MS) {
+    // Only the verdict is reusable. The current caller still owns its
+    // access check, including when a sibling first obtained the verdict.
+    try {
+      await input.beforeSubmit?.();
+      input.signal?.throwIfAborted();
+      return reused.review;
+    } catch { return { decision: "ask", reason: "" }; }
+  }
   const scope = `${input.chatId ?? ""}:${input.runId ?? ""}`;
   // Concurrent child agents share their parent's run but not necessarily
   // its evidence. Only coalesce actions with the same review context.
@@ -271,7 +281,8 @@ export function reviewAction(input: ReviewRequest): Promise<AutoReview> {
   return new Promise(resolve => {
     const lane: Lane = lanes().get(scope) ?? { waiting: [], busy: false };
     lanes().set(scope, lane);
-    let batch = lane.waiting.find(item => item.context === context && item.request.ask === input.ask);
+    let batch = lane.waiting.find(item => item.context === context && item.request.ask === input.ask
+      && item.request.beforeSubmit === input.beforeSubmit && item.request.signal === input.signal);
     if (!batch) {
       const request = { ...input, userText: input.userText?.slice(), history: input.history && { ...input.history } };
       batch = { context, request, items: [] };
@@ -338,8 +349,12 @@ async function judge(input: ReviewRequest, actions: ReviewedAction[]): Promise<A
         return found ? { decision: found.decision, reason: found.reason } : { decision: "ask" as const, reason: "" };
       });
     };
-    return await (input.ask ?? askInternalAgent)(input.modelRef, { system: REVIEW_RULES, prompt, read }, {
+    input.signal?.throwIfAborted();
+    const decisions = await (input.ask ?? askInternalAgent)(input.modelRef, { system: REVIEW_RULES, prompt, read }, {
+      signal: input.signal, beforeSubmit: input.beforeSubmit,
       timeoutMs: REVIEW_TIMEOUT_MS, ...(input.scheduled ? { source: "scheduled" } : {}),
     });
+    input.signal?.throwIfAborted();
+    return decisions;
   } catch { return failed; }
 }

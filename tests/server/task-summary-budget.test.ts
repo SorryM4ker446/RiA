@@ -4,7 +4,7 @@ import { tool } from "ai";
 import { z } from "zod";
 import { createTestDatabase } from "../helpers/database";
 import { CHAT_MODEL_REF, seedTestModelPreferences } from "../helpers/model-library";
-import { languageModel } from "../helpers/model-provider";
+import { languageModel, providerState, resetProviderState } from "../helpers/model-provider";
 
 const cleanup = createTestDatabase();
 process.env.RIA_TEST_PROVIDER = "1";
@@ -14,6 +14,23 @@ const { db } = await import("@/db");
 const { contextBudget } = await import("@/lib/models/context-budget");
 const { createCompactionAllowance, summarizeWithInternalAgent, summaryCapacity } = await import("@/lib/chat/task-summary");
 after(async () => { await db.$disconnect(); cleanup(); });
+
+test("losing access to a conversation stops the record summary fallback too", async t => {
+  await seedTestModelPreferences(db);
+  const { observeLanguageModel } = await import("@/lib/models/observe-language");
+  providerState.chatFactory = (ref, options) => observeLanguageModel(languageModel, ref, () => languageModel, options);
+  t.after(resetProviderState);
+  const stopped = new Error("Lost access to the conversation");
+  const allowance = createCompactionAllowance(3);
+  let checks = 0;
+  await assert.rejects(summarizeWithInternalAgent({
+    main: CHAT_MODEL_REF, records: ["record evidence"], allowance,
+    conversation: { system: "system", messages: [{ role: "user", content: "conversation evidence" }], tools: {} },
+    beforeSubmit: async () => { checks++; throw stopped; },
+  }), stopped);
+  assert.equal(checks, 1);
+  assert.equal(allowance.remaining, 2);
+});
 
 test("summary inputs reserve only the extra output space the handoff needs", () => {
   for (const contextLength of [4096, 12_000, 1_000_000]) {

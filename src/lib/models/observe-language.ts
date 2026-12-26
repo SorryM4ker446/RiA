@@ -29,6 +29,8 @@ type StreamParams = Parameters<Model["doStream"]>[0];
 type Prompt = StreamParams["prompt"];
 
 export type ObserveOptions = {
+  /** Tool IDs already used by the conversation, including records absent from the fitted prompt. */
+  reservedToolCallIds?: readonly string[];
   /** Let the chat loop re-plan a truncated text reply before automatically continuing it. */
   yieldTextLimit?: () => boolean;
   /** An agent can inherit a scheduled turn’s spending limits while keeping its own usage source. */
@@ -143,7 +145,7 @@ export function observeLanguageModel(model: Model, ref: ModelRef, alternate: (re
   // of the request, or the selected one again if the fallback fails first.
   let current: ModelRef = modelRef;
   // The SDK uses one ID namespace for all tool parts in an assistant message.
-  const usedToolIds = new Set<string>();
+  const usedToolIds = new Set(options.reservedToolCallIds);
   const callSource = modelCallSource();
   const background = callSource === "scheduled" || options.scheduled === true;
   // An unattended call under a money ceiling spends its allowance on every
@@ -222,6 +224,7 @@ export function observeLanguageModel(model: Model, ref: ModelRef, alternate: (re
         const selected = candidates[attempt], started = Date.now();
         const isFallback = !sameRef(selected, modelRef);
         let admission: Awaited<ReturnType<typeof beginModelAttempt>> | undefined;
+        let submitted = false;
         try {
           if (!sameRef(selected, current)) base = await switchTo(selected, params);
           const projected = { ...base, prompt: projectTerminalInputs(projectReasoning(base.prompt, selected, true)) };
@@ -233,6 +236,7 @@ export function observeLanguageModel(model: Model, ref: ModelRef, alternate: (re
               await options.beforeSubmit();
               params.abortSignal?.throwIfAborted();
             }
+            submitted = true;
             return (isFallback ? alternate(selected) : model).doGenerate(selectedParams);
           });
           if (admission) await recordModelAttempt({ attemptId: admission.id, requestId: context?.requestId, mode: "chat", modelId: selected.modelId, modelProvider: selected.providerId, started, usage: result.usage, metadata: result.providerMetadata, fallback: isFallback, rate: admission.rate });
@@ -242,6 +246,9 @@ export function observeLanguageModel(model: Model, ref: ModelRef, alternate: (re
           return { ...result, content: result.content.map(part => distinguish(part.type === "tool-call" ? sanitizeTerminalToolCall(part) : part)) };
         } catch (error) {
           if (admission) await recordModelAttempt({ attemptId: admission.id, requestId: context?.requestId, mode: "chat", modelId: selected.modelId, modelProvider: selected.providerId, started, error, fallback: isFallback });
+          // Local authorization can stop the call after admission. Retrying
+          // or degrading the model would charge more attempts for that stop.
+          if (admission && !submitted) throw error;
           // The fallback, when there is one left to try, takes over quickly; the last model is waited for.
           const delay = admission && await retriable() ? retryDelay(error, retries, params.abortSignal, attempt + 1 < candidates.length ? QUICK_RETRIES : MODEL_RETRIES) : null;
           if (delay !== null) { retries++; announceRetry(retries, delay); await waitForRetry(delay, params.abortSignal); continue; }
@@ -274,6 +281,7 @@ export function observeLanguageModel(model: Model, ref: ModelRef, alternate: (re
         let finished: Extract<Part, { type: "finish" }> | undefined;
         let streamError: unknown;
         let recorded = false;
+        let submitted = false;
         let admission: Awaited<ReturnType<typeof beginModelAttempt>> | undefined;
         let releaseLease: (() => Promise<void>) | undefined;
         const context = dataRequestContext();
@@ -301,6 +309,7 @@ export function observeLanguageModel(model: Model, ref: ModelRef, alternate: (re
             await options.beforeSubmit();
             params.abortSignal?.throwIfAborted();
           }
+          submitted = true;
           const result = await (isFallback ? alternate(selected) : model).doStream(selectedParams);
           reader = result.stream.getReader();
           const buffered: Part[] = [];
@@ -367,6 +376,7 @@ export function observeLanguageModel(model: Model, ref: ModelRef, alternate: (re
           try { await reader?.cancel(); } catch { /* Preserve the original provider failure. */ }
           reader?.releaseLock();
           await record(error);
+          if (admission && !submitted) throw error;
           // The fallback, when there is one left to try, takes over quickly; the last model is waited for.
           const delay = admission && await retriable() ? retryDelay(error, retries, params.abortSignal, attempt + 1 < candidates.length ? QUICK_RETRIES : MODEL_RETRIES) : null;
           if (delay !== null) { retries++; announceRetry(retries, delay); await waitForRetry(delay, params.abortSignal); continue; }

@@ -2,7 +2,7 @@ import { generateText, type ModelMessage, type ToolSet } from "ai";
 import { getChatModel } from "@/lib/ai/client";
 import { withModelCallSource } from "@/lib/models/call-context";
 import { getModelPreferences, internalAgentModel, modelInLibrary } from "@/lib/models/preferences";
-import { runInternalAgent } from "@/lib/agents/internal";
+import { internalAgentAccess, runInternalAgent } from "@/lib/agents/internal";
 import { libraryModel, modelRefKey, type ModelLibraryItem, type ModelPreferences, type ModelRef } from "@/lib/models/preferences-schema";
 import { assertContextFits, contextBudget, estimateContextTokens, type ContextBudget } from "@/lib/models/context-budget";
 import { contextCalibration } from "@/lib/models/context-calibration";
@@ -118,13 +118,15 @@ async function summarizeConversation(params: Pick<RecordSummary, "signal" | "all
  */
 export async function summarizeWithInternalAgent(params: Omit<Parameters<typeof summarizeTaskState>[0], "modelRef"> & { main: ModelRef; conversation?: ConversationForSummary; previousModel?: ModelRef }) {
   const { main, conversation, previousModel, ...rest } = params;
+  const access = internalAgentAccess(rest.beforeSubmit);
+  rest.beforeSubmit = access.beforeSubmit;
   if (previousModel) {
     try {
       const state = await summarizeBeforeDownshift({ ...rest, main, previousModel });
       if (state) return { state, modelRef: previousModel };
     } catch (error) {
       params.signal?.throwIfAborted();
-      if (!params.allowance?.remaining) throw error;
+      if (!access.canFallback() || !params.allowance?.remaining) throw error;
     }
   }
   const chosen = await internalAgentModel(main);
@@ -132,12 +134,12 @@ export async function summarizeWithInternalAgent(params: Omit<Parameters<typeof 
     try { return { state: await summarizeConversation({ ...rest, modelRef: main, conversation }), modelRef: main }; }
     catch (error) {
       params.signal?.throwIfAborted();
-      if (params.allowance?.exhausted) throw error;
+      if (!access.canFallback() || params.allowance?.exhausted) throw error;
     }
   }
   // A summary has no deadline of its own: its calls are bounded by their size.
   return runInternalAgent(main, async (modelRef, signal) => ({ state: await summarizeTaskState({ ...rest, signal, modelRef }), modelRef }),
-    { timeoutMs: null, signal: params.signal, source: "summary", fallback: () => !params.allowance?.exhausted });
+    { timeoutMs: null, signal: params.signal, source: "summary", fallback: () => access.canFallback() && !params.allowance?.exhausted });
 }
 
 type RecordSummary = { records: string[]; previous?: string; signal?: AbortSignal; allowance?: CompactionAllowance; focus?: string;

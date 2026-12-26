@@ -100,7 +100,11 @@ const TOOL_CATALOG = {
   }),
   searchKnowledge: implementBuiltin("searchKnowledge", {
     access: { resource: "knowledge", write: false },
-    execute: async ({ input, documentCollections, signal }) => searchKnowledge(input, { collections: documentCollections, signal }),
+    execute: async ({ input, documentCollections, signal, recordDocument }) => {
+      const result = await searchKnowledge(input, { collections: documentCollections, signal });
+      for (const { reference } of result.results) if (reference) recordDocument?.(reference.documentId, reference.contentHash);
+      return result;
+    },
   }),
   createTask: implementBuiltin("createTask", {
     access: { resource: "tasks", write: true, append: true },

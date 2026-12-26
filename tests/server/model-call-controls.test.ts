@@ -111,12 +111,59 @@ async function limits(patch: Partial<Awaited<ReturnType<typeof getModelPreferenc
 }
 async function settle(id: string, error?: Error) { await recordModelAttempt({ attemptId: id, mode: "chat", modelId: CHAT_MODEL_REF.modelId, started: Date.now(), ...(error ? { error } : {}) }); }
 
+test("interactive requests keep priority and arrival order while the concurrency setting is being read", async t => {
+  const { acquireSlot, setSlotCapacity, slotUsage } = await import("@/lib/models/call-slots");
+  let finish!: (capacity: number) => void;
+  const delayed = new Promise<number>(resolve => { finish = resolve; });
+  let reads = 0;
+  setSlotCapacity(() => ++reads === 2 ? delayed : Promise.resolve(1));
+  t.after(() => setSlotCapacity(async () => (await getModelPreferences()).callLimits.maxConcurrent));
+  const release = await acquireSlot({ priority: "foreground" });
+  const order: string[] = [];
+  const request = async (name: string, priority: "foreground" | "background") => {
+    const done = await acquireSlot({ priority });
+    order.push(name);
+    done();
+  };
+  const requests = [request("scheduled", "background"), request("first", "foreground"), request("second", "foreground")];
+  release();
+  finish(1);
+  await Promise.all(requests);
+  assert.deepEqual(order, ["first", "second", "scheduled"]);
+  assert.deepEqual(slotUsage(), { inUse: 0, waiting: 0 });
+});
+
+test("a cancelled settings read cannot admit work from a later queue", async t => {
+  const { acquireSlot, setSlotCapacity, slotUsage } = await import("@/lib/models/call-slots");
+  let finishOld!: (capacity: number) => void;
+  const old = new Promise<number>(resolve => { finishOld = resolve; });
+  let reads = 0;
+  setSlotCapacity(() => ++reads === 1 ? old : Promise.resolve(1));
+  t.after(() => setSlotCapacity(async () => (await getModelPreferences()).callLimits.maxConcurrent));
+  const release = await acquireSlot({ priority: "foreground" });
+  const cancelled = new AbortController();
+  const obsolete = acquireSlot({ priority: "background", signal: cancelled.signal });
+  cancelled.abort();
+  assert.deepEqual(slotUsage(), { inUse: 1, waiting: 0 });
+  let queued!: () => void;
+  const waiting = new Promise<void>(resolve => { queued = resolve; });
+  finishOld(8);
+  const current = acquireSlot({ priority: "foreground", onWait: queued });
+  const first = await Promise.race([waiting.then(() => "queued"), current.then(() => "admitted")]);
+  release();
+  (await current)();
+  await assert.rejects(obsolete, { name: "AbortError" });
+  assert.equal(first, "queued");
+  assert.deepEqual(slotUsage(), { inUse: 0, waiting: 0 });
+});
+
 test("admission past the limit waits for a place instead of being refused, and an attempt that ends frees its place", async () => {
+  const { slotUsage } = await import("@/lib/models/call-slots");
   await limits({ maxConcurrent: 1 });
   const first = await beginModelAttempt({ ...request, source: "scheduled" });
   let admitted = false;
   const second = beginModelAttempt({ ...request, source: "scheduled" }).then(value => { admitted = true; return value; });
-  await new Promise(resolve => setTimeout(resolve, 50));
+  assert.deepEqual(slotUsage(), { inUse: 1, waiting: 1 });
   assert.equal(admitted, false, "the second waits rather than being refused");
   assert.equal(await db.modelRequest.count({ where: { status: "pending" } }), 1);
   await settle(first.id, new DOMException("cancelled", "AbortError"));
@@ -127,10 +174,14 @@ test("admission past the limit waits for a place instead of being refused, and a
   const order: string[] = [];
   const background = beginModelAttempt({ ...request, source: "scheduled" }).then(value => { order.push("background"); return value; });
   const foreground = beginModelAttempt({ ...request, source: "chat" }).then(value => { order.push("foreground"); return value; });
-  await new Promise(resolve => setTimeout(resolve, 20));
+  assert.deepEqual(slotUsage(), { inUse: 1, waiting: 2 });
   await settle(next.id);
-  await settle((await foreground).id);
-  await settle((await background).id);
+  // Settle whichever attempt actually won so a priority regression fails
+  // the order assertion instead of leaving both calls blocked indefinitely.
+  const winner = await Promise.race([foreground, background]);
+  await settle(winner.id);
+  const both = await Promise.all([foreground, background]);
+  await settle(both.find(attempt => attempt !== winner)!.id);
   assert.deepEqual(order, ["foreground", "background"]);
   // A wait can be given up, and leaves the queue at once.
   const holder = await beginModelAttempt({ ...request, source: "chat" });
@@ -589,6 +640,25 @@ test("a one-attempt summary spends one admission even with a retryable error and
   const rows = await db.modelRequest.findMany({ select: { modelId: true, source: true, status: true, fallback: true } });
   assert.deepEqual(rows, [{ modelId: CHAT_MODEL_REF.modelId, source: "summary", status: "error", fallback: false }]);
 });
+
+for (const method of ["doGenerate", "doStream"] as const) {
+  test(`a local access check failure never retries or switches the provider for ${method}`, async t => {
+    skipRetryWaits(t);
+    const settings = await getModelPreferences();
+    settings.chat.fallback = { providerId: "openrouter", modelId: "google/gemini-3-flash-preview" };
+    await saveModelPreferences(settings);
+    const stopped = new Error("Sub-agent execution stopped");
+    let checks = 0;
+    const provider = new MockLanguageModelV3();
+    const model = observeLanguageModel(provider, CHAT_MODEL_REF, () => provider, {
+      beforeSubmit: async () => { checks++; throw stopped; },
+    });
+    await assert.rejects(async () => model[method]({ prompt: userPrompt }), stopped);
+    assert.equal(checks, 1);
+    assert.equal(provider.doStreamCalls.length + provider.doGenerateCalls.length, 0);
+    assert.equal(await db.modelRequest.count(), 1);
+  });
+}
 
 test("a retry checks access again before sending the prepared chat prompt", async () => {
   const { ApiError } = await import("@/lib/server/api-error");

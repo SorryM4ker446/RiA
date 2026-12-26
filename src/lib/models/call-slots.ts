@@ -24,7 +24,7 @@ export type SlotNotice = { state: "queued"; ahead: number } | { state: "running"
   | { state: "reviewing" };
 
 type Waiter = { priority: SlotPriority; grant: () => void; onWait?: (ahead: number) => void };
-type Slots = { inUse: number; queue: Waiter[]; capacity: () => Promise<number> };
+type Slots = { inUse: number; queue: Waiter[]; capacity: () => Promise<number>; reading?: Promise<number> };
 
 const slots: Slots = ((globalThis as { __riaCallSlots?: Slots }).__riaCallSlots ??= {
   inUse: 0,
@@ -48,17 +48,20 @@ function tellPositions() {
 
 /** Gives free places to the work waiting longest at the highest priority. */
 async function grant() {
-  // Nobody waiting: nothing to give, and no need to read the setting.
-  if (!slots.queue.length) return;
-  const capacity = Math.max(1, await slots.capacity().catch(() => FALLBACK_CAPACITY));
-  let moved = false;
+  // Everyone waiting during a settings read shares its result. Decide who
+  // gets a place from the queue at completion, including arrivals and exits.
+  if (!slots.queue.length || slots.reading) return;
+  const reading = slots.reading = slots.capacity().catch(() => FALLBACK_CAPACITY);
+  const capacity = Math.max(1, await reading);
+  if (slots.reading !== reading) return;
+  slots.reading = undefined;
   while (slots.inUse < capacity && slots.queue.length) {
     const next = slots.queue.shift()!;
     slots.inUse++;
-    moved = true;
     next.grant();
   }
-  if (moved) tellPositions();
+  // Calls with an immediately available place never report a wait.
+  tellPositions();
 }
 
 /**
@@ -82,28 +85,22 @@ export async function acquireSlot(options: { priority: SlotPriority; signal?: Ab
     slots.inUse++;
     return release;
   }
-  const capacity = Math.max(1, await slots.capacity().catch(() => FALLBACK_CAPACITY));
-  options.signal?.throwIfAborted();
-  // Free, and nobody of the same or higher priority is waiting for it.
-  if (slots.inUse < capacity && !slots.queue.some(waiter => rank(waiter.priority) <= rank(options.priority))) {
-    slots.inUse++;
-    return release;
-  }
+  // Register before awaiting any I/O. A slow read must not let a later
+  // request or a scheduled call take the place of an interactive one.
   return new Promise<() => void>((resolve, reject) => {
     const waiter: Waiter = { priority: options.priority, onWait: options.onWait, grant: () => { options.signal?.removeEventListener("abort", abort); resolve(release); } };
     const abort = () => {
       const index = slots.queue.indexOf(waiter);
       if (index < 0) return;
       slots.queue.splice(index, 1);
-      tellPositions();
+      if (!slots.queue.length) slots.reading = undefined;
+      else if (!slots.reading) tellPositions();
       reject(options.signal!.reason ?? new DOMException("Aborted", "AbortError"));
     };
     // After every waiter of the same or higher priority, before any lower one.
     const at = slots.queue.findIndex(other => rank(other.priority) > rank(options.priority));
     if (at < 0) slots.queue.push(waiter); else slots.queue.splice(at, 0, waiter);
     options.signal?.addEventListener("abort", abort, { once: true });
-    tellPositions();
-    // A place may have come free while this was being queued.
     void grant();
   });
 }

@@ -4,7 +4,7 @@ import { parentCapabilities, type ParentCapabilities } from "@/lib/agent/delegat
 import { prepareDelegation, type Delegation } from "@/lib/agents/task-runtime";
 import { createModelSchedule } from "./model-schedule";
 import type { CompactionAllowance } from "@/lib/chat/task-summary";
-import { approvalFor } from "@/lib/approvals/rules";
+import { approvalFor, type ApprovalDecision } from "@/lib/approvals/rules";
 import { FIND_TOOLS_ID, findToolsDescription, planBuiltins, planToolLoading, rememberToolLoading } from "./deferred";
 import type { DeferredTool } from "./definitions/find-extension-tools";
 import { ToolRunError } from "@/lib/chat/tool-failure";
@@ -40,7 +40,10 @@ type TurnConstraints = {
 const superseded = { skipped: "user-instruction-changed", message: "Not executed. Reconsider this action under the updated user instructions." };
 const unmet = { skipped: "dependency-unmet", message: "Not executed. An earlier conflicting operation failed, is pending or did not finish. Check its result and current state before deciding what to do next." };
 const ruleChanged = { skipped: "approval-rule-changed", message: "Not executed. The approval rule changed before execution. Reconsider the action under the current rule." };
+type AutomaticApproval = Exclude<ApprovalDecision, "ask">;
 type ExecutionOptions = TurnConstraints & {
+  /** Only automatic decisions depend on the rule still being in effect. */
+  automaticApproval?: AutomaticApproval;
   discoveryCatalog?: DeferredTool[];
   delegation?: Delegation;
   parentCapabilities?: ParentCapabilities;
@@ -274,6 +277,14 @@ export async function executeRegisteredTool(tool: AnyToolDescriptor, input: unkn
       });
     }
 
+    // Queue admission, step reservation and scope checks may all have waited.
+    // Recheck after preparation, before committing budget or starting work.
+    if (options.automaticApproval && tool.approval
+      && approvalFor(await conversationApprovalRule(options.chatId), tool.approval) !== options.automaticApproval) {
+      await settleStep({ state: "skipped", output: ruleChanged });
+      return { output: ruleChanged, input };
+    }
+
     if (budget) {
       const requestedBudget = readNumericInputValue(preparedParsedInput.data, budget.inputKey);
       if (requestedBudget === null) {
@@ -353,6 +364,7 @@ export async function executeRegisteredTool(tool: AnyToolDescriptor, input: unkn
         localImageId: step ? `local-${step.id}` : undefined,
         runId: options.runId, subagentId: options.subagentId,
         documentCollections: options.documentCollections,
+        recordDocument: options.delegation?.recordDocument,
         usesMemory: options.usesMemory,
         unattended: options.unattended,
         scheduled: options.scheduled,
@@ -456,7 +468,7 @@ export async function createModelTools(options?: TurnConstraints & { budget?: Co
   /** Workspace chosen when the parent turn was prepared, including an explicit absence. */
   parentGrantId?: string | null;
   captureParentContext?: () => import("@/lib/agents/parent-context").ParentContext | undefined;
-  subagent?: { delegation?: Delegation; id?: string; parentToolCallId: string; userText: readonly string[];
+  subagent?: { delegation?: Delegation; id?: string; parentToolCallId: string; userText: readonly string[]; beforeSubmit?: () => Promise<void>;
     onStep?: (id: string) => void; hold?: (name: string, input: unknown) => { notRun: true; reason: string } } }) {
   const resultBudgetUsed = new Map<string, number>();
   const preflightRefusals = new WeakMap<object, ToolApprovalRefusal>();
@@ -484,12 +496,17 @@ export async function createModelTools(options?: TurnConstraints & { budget?: Co
   // granted folder, so the model cannot pick a folder the user did not choose.
   const canDelegate = descriptors.some(tool => tool.id === "runSubagent");
   const workspace = delegation ? delegation.workspace
-    : canDelegate || descriptors.some(tool => TERMINAL_FOLDER_TOOLS.has(tool.id)) ? await conversationWorkspace(options?.chatId) : null;
+    : canDelegate || descriptors.some(tool => tool.reviewAction || TERMINAL_FOLDER_TOOLS.has(tool.id))
+      ? await conversationWorkspace(options?.chatId) : null;
+  // A review can wait for other reviews and for model capacity. Keep the
+  // guard stable for tools in this batch and check it at provider dispatch.
+  const verifyReviewScope = options?.subagent?.beforeSubmit ?? delegation?.verifyWorkspace
+    ?? (workspace ? () => requireConversationWorkspace(options?.chatId, workspace.id) : undefined);
   const parent = canDelegate
     ? parentCapabilities(options?.parentGrantId === undefined ? workspace?.id ?? null : options.parentGrantId, descriptors)
     : undefined;
   const dispatch = createModelSchedule(descriptors, workspace?.path, options?.chatId, delegation?.directoryScope);
-  const automatic = new WeakMap<object, "allow" | "review">();
+  const automatic = new WeakMap<object, AutomaticApproval>();
   const terminalFolders = workspace ? [{ id: workspace.id, label: workspace.label, realPath: workspace.path, approvalRule: workspace.approvalRule }] : [];
   const folderMismatch = () => new ApiError({ code: "FORBIDDEN", message: t(workspace ? "server.workspace.notCurrent" : "server.workspace.notChosen") });
   const authorizeFolder = async (grantId: string) => {
@@ -631,19 +648,20 @@ export async function createModelTools(options?: TurnConstraints & { budget?: Co
       options?.signal?.throwIfAborted();
       const reviewWorkspace = action.kind === "command" ? action.workspaceRoot ?? action.cwd
         : action.kind === "organize" && action.cwd ? action.cwd
-        : (delegation ? delegation.workspace : await conversationWorkspace(chatId))?.path ?? null;
+        : workspace?.path ?? null;
       // The turn says it is checking the call while the review runs.
       const turn = currentTurn();
       turn?.notify({ state: "reviewing" });
       const review = options?.modelRef
         ? await reviewAction({
           action, workspace: reviewWorkspace, modelRef: options.modelRef,
-          messages: options.subagent ? options.subagent.userText.map(text => ({ role: "user" as const, content: text })) : options.reviewMessages?.() ?? approvalOptions?.messages ?? [],
-          ...(options.reviewUserText ? { userText: options.reviewUserText } : {}),
+          messages: options.reviewMessages?.() ?? approvalOptions?.messages ?? [],
+          userText: options.subagent?.userText ?? options.reviewUserText,
           chatId, runId: options.runId ?? null, scheduled: options.scheduled,
-          history: options.reviewHistory,
+          history: options.reviewHistory, signal: options.signal, beforeSubmit: verifyReviewScope,
         }).finally(() => turn?.notify({ state: "running" }))
         : { decision: "ask" as const, reason: "" };
+      options?.signal?.throwIfAborted();
       Object.assign(input as object, { autoReview: review });
       return decision(review.decision !== "allow", true);
     } } : {}),
@@ -677,16 +695,13 @@ export async function createModelTools(options?: TurnConstraints & { budget?: Co
           if (!refusal && TERMINAL_FOLDER_TOOLS.has(tool.id) && (!workspace || workspace.id !== (input as { grantId?: unknown })?.grantId)) {
             refusal = { error: folderMismatch() };
           }
-          const permission = automatic.get(input as object);
-          if (!refusal && permission && tool.approval &&
-            approvalFor(await conversationApprovalRule(options?.chatId), tool.approval) !== permission) refusal = { output: ruleChanged };
           callOptions?.abortSignal?.throwIfAborted();
           options?.subagent?.onStep?.(tool.id);
           return (await executeRegisteredTool(tool, input, { ...options, trigger: "auto", signal: callOptions?.abortSignal, toolCallId: callOptions?.toolCallId, parentToolCallId: options?.subagent?.parentToolCallId, subagentId: options?.subagent?.id, resultBudgetUsed,
             userText: pageUpdates.length ? [...(userText ?? []), ...userWords(pageUpdates.map(content => ({ role: "user", content })))] : userText,
             discoveryCatalog: tool.id === FIND_TOOLS_ID ? loading?.catalog : undefined,
             delegation, parentContext, parentCapabilities: tool.id === "runSubagent" ? parent : undefined,
-            preflightRefusal: refusal,
+            preflightRefusal: refusal, automaticApproval: automatic.get(input as object),
             approvalReason: tool.requiresApproval ? approvalReasonFor(callOptions?.messages ?? [], callOptions?.toolCallId) : undefined })).output;
         }, output => toolStepState(tool.id, output) === "done" && (tool.id !== "runTerminalCommand" || output?.status === "completed"));
       }

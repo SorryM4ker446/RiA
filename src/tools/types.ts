@@ -31,6 +31,8 @@ type ToolExecutionContext<Input> = {
   /** The live child executing the step. The parent run still owns its cost and history. */
   subagentId?: string;
   documentCollections?: string[];
+  /** Bind the library version actually returned to a delegated task. */
+  recordDocument?: (documentId: string, contentHash?: string) => void;
   usesMemory?: boolean;
   /** The turn belongs to a run nobody is watching (a scheduled task), so nobody can stop what a tool starts. */
   unattended?: boolean;

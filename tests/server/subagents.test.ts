@@ -139,6 +139,31 @@ test("same-step forks share only the fitted user history and eligible paired rea
   assert.equal((await subagents.listSubagents(chatId)).filter(row => row.contextInfo?.actual === "fork").length, 2);
 });
 
+test("a scoped file handoff preserves the location and continuation of a partial line", async t => {
+  const { readProjectFile } = await import("@/lib/project-files/service");
+  const { captureParentContext, eligibleContext } = await import("@/lib/agents/parent-context");
+  const { prepareDelegation } = await import("@/lib/agents/task-runtime");
+  const { root, grantId, chatId } = await reviewWorkspace(t);
+  await mkdir(join(root, "docs"));
+  await writeFile(join(root, "docs", "notes.txt"), "prefix" + "x".repeat(3000));
+  const input = { grantId, path: "docs/notes.txt", startLine: 1, lineCount: 1, startColumn: 7 };
+  const read = await readProjectFile(input);
+  assert.ok(read.lines[0].truncated && read.lines[0].nextColumn);
+  const call = { toolName: "readProjectFile", toolCallId: "partial" };
+  const snapshot = captureParentContext({ chatId, runId: null, original: [], updates: [], textOnlySummary: false,
+    fitted: { summary: "", requests: [], messages: [
+      { role: "assistant", content: [{ ...call, type: "tool-call", input }] },
+      { role: "tool", content: [{ ...call, type: "tool-result", output: { type: "json",
+        value: { grantId, path: read.path, hash: read.hash, lines: read.lines.map(line => ({ ...line, extra: "private" })) } } }] },
+    ] } });
+  const delegation = await prepareDelegation({ chatId, directory: "docs" });
+  const allowed = await eligibleContext(snapshot, delegation, { readProjectFile: {} });
+  assert.deepEqual(allowed.records.map(line => JSON.parse(line)), [
+    { tool: "readProjectFile", input: { path: "notes.txt" }, result: { hash: read.hash, lines: read.lines } },
+  ]);
+  assert.deepEqual((await eligibleContext(snapshot, delegation, {})).records, []);
+});
+
 test("the handoff model sees scoped evidence and applied steering before a child loads its own nested instructions", async t => {
   const { currentTurn } = await import("@/lib/models/call-slots");
   const { root, grantId, chatId } = await reviewWorkspace(t);
@@ -322,6 +347,146 @@ test("document handoffs filter bindings by collection and revoke access before a
   assert.match(seen.subagent[0].prompt, /allowed-evidence/);
   assert.doesNotMatch(seen.subagent[0].prompt, /excluded-evidence/);
   assert.equal(result.status, "failed");
+});
+
+for (const [name, mutation] of [
+  ["readDocument", "move"],
+  ["searchKnowledge", "edit"],
+  ["convertDocument", "delete"],
+  ["readDocument", "unrelated edit"],
+] as const) test(`a child checks its ${name} source before submission and delivery (${mutation})`, async t => {
+  const { indexDocument } = await import("@/lib/documents/store");
+  const { parentCapabilities } = await import("@/lib/agent/delegation");
+  const config = { name: "Review", tools: [name, "runSubagent"], instructions: "Review", collections: ["alpha"], templateId: "desk", templateRevision: 1 };
+  const { id: chatId } = await db.chat.create({ data: { title: "Review", assistantConfig: config } });
+  const put = async (filename: string, text: string, collection = "alpha") => (await indexDocument({
+    filename, collection, format: "txt", byteSize: text.length, pages: [{ pageNumber: null, text }],
+  })).document;
+  const text = "Callisto review evidence";
+  const source = await put("notes.txt", text);
+  const other = await put("other.txt", "Unrelated document");
+  t.after(async () => { await db.knowledgeDocument.deleteMany({ where: { id: { in: [source.id, other.id] } } }); });
+  const input = name === "searchKnowledge" ? { query: "Callisto" }
+    : name === "convertDocument" ? { documentId: source.id, format: "md" } : { documentId: source.id };
+  const duringReport = mutation === "delete";
+  const unrelated = mutation === "unrelated edit";
+  const seen = script(t, [], async call => {
+    if (!call) return { tool: { name, input } };
+    if (duringReport) await db.knowledgeDocument.delete({ where: { id: source.id } });
+    return { text: "Checked." };
+  });
+  // Change the source after planning the next step, as if its model slot were busy.
+  let changed = false;
+  providerState.chatFactory = (ref, options) => observeLanguageModel(languageModel, ref, () => languageModel, {
+    ...options, beforeSubmit: async () => {
+      if (seen.subagent.length && !changed && !duringReport) {
+        if (unrelated) await put(other.filename, "Revised text");
+        else if (mutation === "move") await put(source.filename, text, "beta");
+        else await put(source.filename, "New evidence");
+        changed = true;
+      }
+      await options?.beforeSubmit?.();
+    },
+  });
+  const result = await runTaskAgent({ chatId, task: "Review", modelRef: CHAT_MODEL_REF, parentToolCallId: "review",
+    access: name === "convertDocument" ? "inherit" : "read-only", tools: [name], userText: [],
+    parentCapabilities: parentCapabilities(null, config.tools.map(id => ({ id }))), toolIds: config.tools, documentCollections: config.collections });
+  assert.equal(changed, !duringReport);
+  assert.equal(result.toolCalls, 1);
+  assert.equal(seen.subagent.length, unrelated || duringReport ? 2 : 1);
+  if (seen.subagent.length === 2) assert.ok(seen.subagent[1].prompt.includes(source.contentHash));
+  assert.equal(result.status, unrelated ? "done" : "failed");
+  assert.equal(result.report, unrelated ? "Checked." : "");
+});
+
+for (const outcome of ["deleted document", "revoked tool", "provider failure", "ordinary approval"] as const)
+test(`a held action keeps its arguments only while the child retains access (${outcome})`, async t => {
+  const { indexDocument } = await import("@/lib/documents/store");
+  const { parentCapabilities } = await import("@/lib/agent/delegation");
+  const { reportPage } = await import("@/lib/agents/report-context");
+  const config = { name: "Review", tools: ["readDocument", "saveKnowledgeEntry", "runSubagent"],
+    instructions: "Review", collections: ["alpha"], templateId: "desk", templateRevision: 1 };
+  const { id: chatId } = await db.chat.create({ data: { title: "Review", approvalRule: "ask", assistantConfig: config } });
+  const text = "private document excerpt 39142";
+  const { document } = await indexDocument({ filename: "source.txt", collection: "alpha", format: "txt",
+    byteSize: text.length, pages: [{ pageNumber: null, text }] });
+  t.after(async () => { await db.knowledgeDocument.deleteMany({ where: { id: document.id } }); });
+  const seen = script(t, [], async call => {
+    if (!call) return { tool: { name: "readDocument", input: { documentId: document.id } } };
+    if (call === 1) return { tool: { name: "saveKnowledgeEntry", input: { key: "Observation", value: text } } };
+    if (outcome === "deleted document") await db.knowledgeDocument.delete({ where: { id: document.id } });
+    if (outcome === "revoked tool") {
+      await db.chat.update({ where: { id: chatId }, data: { assistantConfig: { ...config, tools: ["runSubagent"] } } });
+      throw new Error(`Model interrupted while handling ${text}`);
+    }
+    if (outcome === "provider failure") throw new Error("Model interrupted");
+    return { text: `Proposed saving ${text}` };
+  });
+  const started = await subagents.startSubagent({ chatId, title: "Inspect", task: "Take notes", background: true,
+    modelRef: CHAT_MODEL_REF, parentToolCallId: "review", userText: [], access: "inherit",
+    parentCapabilities: parentCapabilities(null, config.tools.map(id => ({ id }))), toolIds: config.tools, documentCollections: config.collections });
+  const result = await started.outcome;
+  assert.equal(seen.subagent.length, 3);
+  assert.ok(seen.subagent[1].prompt.includes(text));
+  assert.equal(await db.memory.count(), 0);
+  assert.equal(result.notRun.length, 1);
+  assert.match(result.notRun[0].tool, /知识条目|knowledge entry/i);
+  assert.match(result.notRun[0].reason, /not run/i);
+  const saved = await subagents.readSubagent(chatId, started.id);
+  assert.ok(saved);
+  const pending = await subagents.pendingSubagentReports(chatId);
+  assert.deepEqual(pending.ids, [started.id]);
+  const allowed = outcome === "ordinary approval" || outcome === "provider failure";
+  assert.equal(result.status, outcome === "ordinary approval" ? "done" : "failed");
+  for (const record of [result, saved]) {
+    assert.equal("input" in record.notRun[0], allowed);
+    assert.equal(JSON.stringify(record.notRun).includes(text), allowed);
+  }
+  for (const record of [result, saved, reportPage(saved), pending.text]) {
+    assert.equal(JSON.stringify(record).includes(text), allowed);
+  }
+});
+
+test("a delegation that observed revoked access stays invalid for in-flight and later checks after restoration", async t => {
+  const { prepareDelegation } = await import("@/lib/agents/task-runtime");
+  const { parentCapabilities } = await import("@/lib/agent/delegation");
+  const config = { name: "Review", tools: ["readDocument", "runSubagent"], instructions: "Review",
+    collections: [], templateId: "desk", templateRevision: 1 };
+  const { id: chatId } = await db.chat.create({ data: { title: "Review", assistantConfig: config } });
+  const request = { chatId, parentCapabilities: parentCapabilities(null, config.tools.map(id => ({ id }))) };
+  const child = await prepareDelegation(request);
+  await child.verifyWorkspace();
+  // Pause one lookup while a sibling notices revocation. Restore the
+  // template before the original lookup can return its older permission.
+  const read = db.chat.findUnique;
+  t.after(() => { db.chat.findUnique = read; });
+  db.chat.findUnique = (async args => {
+    db.chat.findUnique = read;
+    const row = await read.call(db.chat, args);
+    await db.chat.update({ where: { id: chatId }, data: { assistantConfig: { ...config, tools: ["runSubagent"] } } });
+    await assert.rejects(child.verifyWorkspace(), { code: "FORBIDDEN" });
+    await db.chat.update({ where: { id: chatId }, data: { assistantConfig: config } });
+    return row;
+  }) as typeof read;
+  await assert.rejects(child.verifyWorkspace(), { code: "FORBIDDEN" });
+  await assert.rejects(child.verifyWorkspace(), { code: "FORBIDDEN" });
+  await (await prepareDelegation(request)).verifyWorkspace();
+});
+
+test("a parallel read of the current document version cannot clear conflicting evidence", async t => {
+  const { prepareDelegation } = await import("@/lib/agents/task-runtime");
+  const { indexDocument } = await import("@/lib/documents/store");
+  const { document } = await indexDocument({
+    filename: "report.txt", format: "txt", byteSize: 6, pages: [{ pageNumber: null, text: "Report" }],
+  });
+  t.after(async () => { await db.knowledgeDocument.delete({ where: { id: document.id } }); });
+  const task = await prepareDelegation({ tools: ["readDocument"] });
+  task.recordDocument(document.id, document.contentHash);
+  task.recordDocument(document.id, document.contentHash);
+  await task.verifyWorkspace();
+  task.recordDocument(document.id, "older-version");
+  task.recordDocument(document.id, document.contentHash);
+  await assert.rejects(task.verifyWorkspace(), { code: "CONFLICT" });
 });
 
 test("a fork cannot use a replaced template's tool authority to deliver a report", async t => {
@@ -1032,6 +1197,23 @@ test("sub-agents started in one step run at the same time", async t => {
   assert.equal(totals.providerUsd, 0.004);
   assert.equal(totals.outputTokens, 20);
   assert.deepEqual((await subagentOutputs(chat.id)).map(output => output.status), ["done", "done"]);
+});
+
+test("a child stops repeating the same held command even when each attempt receives a new session", async t => {
+  const { chatId, grantId } = await reviewWorkspace(t);
+  await db.chat.update({ where: { id: chatId }, data: { approvalRule: "ask" } });
+  const task = "Review the directory.";
+  const seen = script(t, [], call => call < 4
+    ? { tool: { name: "runTerminalCommand", input: { grantId, command: "echo review" } } }
+    : { text: "The command requires approval." });
+  const result = await runTaskAgent({ task, chatId, modelRef: CHAT_MODEL_REF, parentToolCallId: "review", userText: [task],
+    access: "inherit", tools: ["runTerminalCommand"] });
+  assert.equal(result.notRun.length, 4);
+  assert.equal(seen.subagent.length, 5);
+  assert.match(seen.subagent[3].prompt, /repeated three times/);
+  assert.ok(seen.subagent[3].tools.includes("runTerminalCommand"));
+  assert.match(seen.subagent[4].prompt, /Finish now/);
+  assert.deepEqual(seen.subagent[4].tools, []);
 });
 
 test("a task agent keeps its tools after repeated empty searches without warning its parent", async t => {
