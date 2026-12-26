@@ -58,11 +58,18 @@ All operations require normal ownership/session and desktop Host/Cookie checks. 
 | Endpoint | Input and response |
 | --- | --- |
 | `GET /api/conversations` | Optional `q`, `tag`, `state=active\|archived\|all`, `workspace=none\|id:<grant-id>`, `limit=1..100` and opaque `cursor`. Defaults to active in all workspaces, 30 rows. The first unfiltered active page includes authorized `workspaces` with `hasActiveConversations` calculated across all pages. |
-| `POST /api/conversations` | Optional `workspaceGrantId` assigns an active directory grant as part of creation. An unavailable grant returns `409 CONFLICT`. |
+| `POST /api/conversations` | Accepts optional `id`, `title`, `titleSource`, `assistantTemplateId`, `modelPreferences` and `workspaceGrantId`. An unavailable grant returns `409 CONFLICT`. |
 | `GET /api/conversations/:id` | Summary with `pinned`, `archived`, `tags`, timestamps and `messageCount` |
-| `PATCH /api/conversations/:id` | At least one of `title`, boolean `pinned`, boolean `archived`, string-array `tags`, or `workspaceGrantId` (an active directory grant ID, or `null` to clear; an unknown or withdrawn grant returns `409 CONFLICT`); returns updated `data`, including `workspaceGrantId`; title keeps the existing 60-character display truncation, and a `title` is the user's name for it (`titleSource: "manual"`) unless sent with `titleSource: "auto"` (the page's placeholder from the first message) |
+| `PATCH /api/conversations/:id` | Submit a nonempty set of changes to the title, pinned or archived state, tags, workspace, approval rule, memory setting, assistant or model selection. Send `unread: false` to mark the conversation read. Returns the updated summary. |
 | `POST /api/conversations/bulk-delete` | `{ "ids": ["chat-id"], "confirm": true }`; 1–50 unique IDs, 16 KiB body; returns `data.deletedCount` |
 | `GET /api/conversations/:id/export?format=markdown` | `markdown` (default) or `json`; attachment response with safe filename, `Cache-Control: no-store` and `X-Content-Type-Options: nosniff` |
+
+Conversation updates use the [mutation schema](../src/lib/conversations/mutations.ts).
+
+- A supplied `title` is manual unless paired with `titleSource: "auto"` for a placeholder. Tags are deduplicated and sorted.
+- Set `workspaceGrantId` to an active grant ID or `null` to clear it. A withdrawn or unknown grant returns `409`. `approvalRule` selects the [approval policy](terminal-tools.md#approval-rules).
+- Send `assistantTemplateId` separately from the `ephemeral` memory override. `ephemeral: true` switches long-term memory off. A [task](tasks.md) owns its folder, approval rule and memory setting and uses the general assistant.
+- `modelPreferences` includes `modelMode` and all three nullable selections, `selectedChatModel`, `selectedImageModel` and `selectedVideoModel`.
 
 Unknown/duplicate query parameters and invalid fields return the shared error envelope. Search, export and bulk-delete have separate per-instance quotas of 30, 6 and 10 requests per minute. Default list reads are not charged as searches. Cursor scope includes query, tag, archive status and workspace. Start at the first page when changing a filter.
 
@@ -105,17 +112,23 @@ Clicking a row opens that conversation in chat and keeps the loaded sidebar page
 
 ## Several conversations at once
 
-An answer belongs to the service, not to the page that asked for it. Switching to another conversation, going to another page or reloading leaves the answer being written; several conversations can answer at once. Opening a conversation that is answering shows the answer from where it has got to and follows it to the end, with **stop** available. A window keeps reading the answers of the conversations it left, so switching back and forth between conversations that are answering shows each at once where it has got to, still being written, without loading or catching up; it does this for up to two such conversations besides the one open (each holds a connection, and a browser allows only a few), and one beyond that catches up from the service when opened again. Conversations not answering are kept as they were last seen, up to six, so going back to one is immediate; what is saved is then read again and replaces it if anything changed elsewhere. A conversation answers one turn at a time. What you write there while it answers can be queued (Enter, or **Queue to send** beside **stop**): queued messages show above the composer, where each can be edited or removed, and are sent in order once the answer ends and no approval is waiting. A queued message the chosen model cannot take (no model chosen, or images for a model without image input) stays queued and the queue says why, until the model is changed or the message edited or removed. The queue belongs to the conversation and uses the same storage as drafts. A tool or skill choice is not queued.
+Each conversation runs one turn at a time. You can switch chats, reload the window or send RiA to the tray while an answer is in progress. As long as the desktop service is running, reopening the conversation reconnects you to that answer. **Stop** is available after reconnecting.
+
+A **New answer** dot marks a conversation that finished while you were elsewhere. When the desktop window is in the background, a system notification can take you to a finished answer, an approval or a failure. Scheduled tasks have their own notification setting.
+
+### Queuing follow-ups
+
+While RiA answers or waits for an approval, press **Enter** or choose **Queue** to save a follow-up for a separate turn. You can queue up to ten messages per conversation. Wait for attachments to finish uploading first. Clear any selected tool or skill before queuing.
+
+- Open the conversation to send queued messages in order. RiA waits until history is ready, the previous turn has ended and there is no pending question or approval.
+- To change a queued message, empty the composer first, then move the message back for editing. You can also remove a message or [use it to steer the current answer](#changing-a-task-while-it-runs).
+- If the first message is held, check the reason above the composer. Select a compatible model for an image, or edit or remove a failed message. For an unconfirmed steering update, check the reply before resending. Later messages wait their turn.
 
 ### When every place is taken
 
-How many model calls are in flight at once is **Maximum concurrent calls** in Settings → Models, 8 unless changed. A place is taken by a call only while it is in flight: an answer that is running its tools, a command or a build holds none, so any number of conversations and tasks can be answering at once. A call past the limit is not refused: it waits, its conversation shows **Queued — n ahead** and a hollow dot in the sidebar, and it goes on by itself when a place frees up. Your own conversations' calls go before tasks' calls. An answer starts, and your message is saved, at once; **stop** takes a waiting call out of the queue.
+**Queued — 2 ahead** or **Queued — starting next** inside an answer means the current request is waiting for a model call to finish. It starts automatically when a place opens. **Stop** withdraws a waiting request.
 
-When the provider is busy or rate-limited, a call is retried with growing waits, or after the wait the provider asks for (up to a minute), about half a minute in all; the answer says **The service is busy — retrying in n s (attempt n)** meanwhile. With a fallback model configured, the failing model gets two quick retries and the fallback takes over.
-
-When an answer ends while its conversation is not open, the row gets the **New answer** dot. In the desktop app, when the RiA window is not in front, a system notification also says the answer is ready (or waits for approval, or could not be finished); clicking it opens the conversation. Tasks keep their own notification setting instead.
-
-The service keeps running answers only while it runs: an answer still being written when the application quits is lost, as before, and its run record says it was interrupted.
+**Settings → Models → Maximum concurrent calls** defaults to eight. Running a command or waiting for a tool result leaves the model slot free. Interactive calls take priority over scheduled calls. If the provider is busy, RiA can show a retry countdown or use a [configured fallback](model-usage.md#optional-fallback).
 
 ## Tool activity and results
 
@@ -127,21 +140,30 @@ Background agents keep their own cards after the main reply finishes. Their exec
 
 ## Changing a task while it runs
 
-While RiA answers, **Enter** queues a new message for the next turn. Choose **Steer** or press **Ctrl+Enter** (**⌘+Enter** on macOS) to give the running task a text-only instruction. **Shift+Enter** adds a line. **Esc** in the composer stops the answer when no menu is open. Attachments, workspace references, tool choices and skills belong in a separate message.
+| What you want to do | Action | What happens |
+| --- | --- | --- |
+| Correct the running task | **Steer** or **Ctrl+Enter** (**⌘+Enter** on macOS) | RiA adds your instruction to the same answer at the next model step. |
+| Ask for something afterwards | **Queue** or **Enter** while RiA is working | The message waits for its own turn. |
+| Answer a question from RiA | Choose an option or type an answer and press **Enter** | The paused task continues with your [answer](plans-and-questions.md#questions-askuser). |
+| Change course at an approval | **Decline & steer** | RiA declines pending actions on that reply, then sends your instructions as a new message. |
 
-You can also choose **Steer** on a queued text message. This leaves your current draft and the order of the other messages intact. RiA pauses automatic sending for the selected message before contacting the service. If confirmation is missing, check the turn's updates before editing or removing the message. Retrying on the same task uses the original request ID.
+Use **Steer** for plain text. Send attachments, workspace references, tool choices and skills separately. You can also choose **Steer** on a queued text message without changing the draft or the order of the other messages. Each turn accepts up to eight updates of at most 4,000 characters each, with a combined limit of 8,000.
 
-While an update is waiting, open the line above the composer to review pending instructions. Once the model receives an instruction, that line clears and the instruction appears on the right, between the earlier output and the continuation. It belongs to the same answer. Copying the answer excludes these instructions. Expired updates stay marked as unused. Older replies without recorded positions show applied instructions together at the beginning.
+At an approval, **Enter** queues a follow-up and leaves the decision open. The steering shortcut cannot decline an action. If sending fails after **Decline & steer**, the refusal still stands. Review any new approval separately.
 
-When RiA starts working from your update, the previous reasoning folds above it. Open that section to review the reasoning the model shared and the outcomes of its tool calls. New activity appears below your update. Instructions included in the same model request appear together. Each section shows its own reasoning time when available. Hidden reasoning has no text to expand. Detailed results remain in the execution history.
+### Following several updates in one answer
 
-Regenerating an answer, including after editing its question, keeps the applied instructions at the beginning of the replacement answer. If confirmation is lost, RiA keeps the draft and its request ID. Check the reply, retry the same update while the original task is running, or edit the draft to send it as a new message.
+While an instruction is pending, click the line above the composer to open its steering history. **Waiting for the next step** means RiA has received it. Once included in the model input, the instruction moves into the reply. Check the result to see how the model acted on it. **Not applied** means the instruction expired. It will never move to a later turn.
 
-The model can revise a text answer in the same turn. A tool proposed before the update can be skipped, and RiA requests cancellation of related sub-agents. Check execution history for operations that already started. An update cannot reverse a file change, command, external request or charge.
+Each applied update appears on the right between the earlier output and the continuation. For example, if you change the scope after a search and then change the output format after a file read, the search stays above the first update and the file read stays between the two. Several instructions sent to the model together appear together in the order you gave them.
 
-When an action is waiting for approval, **Enter** queues a follow-up and leaves the decision open. The steering shortcut cannot decline an action. Choosing **Decline & steer** rejects the pending requests on that reply before sending your new instructions. Review any new approval on its own terms. If sending fails after the refusal, the refusal still stands.
+Expand an earlier section to review any reasoning the model shared, the time spent reasoning when available and the outcomes of its tool calls. New activity and answer text follow your update. Reopening the chat preserves this order. Older replies without recorded positions group applied instructions at the beginning.
 
-A turn accepts up to eight updates of at most 4,000 characters each, with a combined limit of 8,000. Leaving and reopening the conversation reconnects to its running answer. A stopped or expired update never moves to a later answer. If the service exits before the next model step, check the stored task and repeat any missing instructions before resuming.
+- An applied update is part of the answer. It has no separate edit, delete or retry action. **Copy** on the answer leaves out your steering instructions.
+- Regenerating an answer, including after editing its question, places the applied instructions at the beginning of the replacement answer.
+- If confirmation is lost, RiA keeps the draft or holds the queued message. Check the reply first. Retrying the same update on the running task reuses its request ID. If the task ended, include any missing instructions in a new message.
+
+RiA can skip a proposed tool call and request cancellation of sub-agents working on the earlier plan. An action that already started may still finish. Check [execution records](execution-history.md) before repeating a command, file change or external request. Steering cannot undo earlier effects or charges.
 
 ## Unsent drafts
 
@@ -200,18 +222,20 @@ it is truncated and in its keyboard-accessible menu.
 
 ## Stopping a turn
 
-While a turn is running, the send control is replaced by **stop**. Stopping asks the service to stop the turn, wherever it was started: whatever the model produced stays on screen and is stored once, as an interrupted answer. Leaving the conversation does not stop it. Stopping does not mean the provider stopped billing for what it had already produced.
+Choose **Stop** or press **Esc** in the composer with its menus closed. The request targets the answer you were viewing, even if a later turn starts before it arrives. If stopping fails, RiA stays connected to the answer so you can check its state.
 
-A stop carries the identity of the turn shown when it was pressed. The request that starts a turn and any window that reconnects to it share that identity, including turns without tools and repeated sends of the same message. A late stop leaves the next turn running.
+- A stop before submission can prevent the message from being saved. A question already saved stays in history. Any saved partial reply is marked interrupted. Stopping a regeneration leaves the original answer in place.
+- Pending steering instructions expire. **Queued follow-ups stay in the queue** and can start when the conversation is ready. Remove any you no longer want.
+- Stopping before an approval continuation starts can leave the decision open. Check the approval and any operations already started before proceeding. Stopping cannot reverse completed changes or charges.
 
-Another window's changes reach this one when it is not reading a turn of its own: a conversation that was empty here gets its first turn, and a message shown here that was updated elsewhere (an approval answered in another window, an answer finished there) is replaced by the saved version. A history read that comes back after something happened here (an answer started or ended) is older than what is shown and replaces nothing.
+Quitting RiA ends the local service. After a restart, check the last saved reply and [execution records](execution-history.md) for interrupted work. Use **Continue this execution** when offered, or explain what still needs doing in a new message. RiA does not automatically replay an interrupted operation.
 
 ## Keyboard and copying
 
 - User bubbles omit the role header. Edit and delete controls appear just below
   the bottom right corner on hover or keyboard focus, without changing bubble
   size. Touch devices keep these controls visible.
-- **Enter** sends, **Shift+Enter** adds a line; an Enter that is part of an input-method composition does not send.
+- **Enter** sends a message, queues a follow-up or answers a pending question [depending on the turn](#changing-a-task-while-it-runs). **Shift+Enter** adds a line. Pressing Enter to confirm input-method composition does not send.
 - A draft image thumbnail opens the shared media viewer. Closing it returns focus to the thumbnail and preserves the draft.
 - **Escape** closes the context menu or a delete confirmation. In the composer with those closed, it stops a running turn.
 - Right-click, press the menu key, or press **Shift+F10** in the composer to open its editing menu. It opens by the pointer or caret and adjusts near the window edges. Switching conversations starts a fresh undo history for the draft editor. Paste replaces selected text or inserts at the caret. When the clipboard carries both files and plain text, the files attach and the text goes into the draft.
@@ -221,7 +245,9 @@ Another window's changes reach this one when it is not reading a turn of its own
 
 ## Following the scroll
 
-Sending a short message keeps the viewport in place when the message is already fully visible. Otherwise, RiA scrolls to show it. A message taller than the viewport stays in place when its opening is visible. When the opening is offscreen, RiA scrolls to it and holds that position for reading. Manual scrolling can interrupt the positioning animation. Reduced motion makes the positioning immediate.
+Sending a short message keeps the viewport in place when the message is already fully visible. Otherwise, RiA scrolls to show it. For a long message, RiA keeps the opening in view so you can read from the beginning. Manual scrolling can interrupt the movement. Reduced motion makes the positioning immediate.
+
+Queuing a follow-up does not scroll back to your last manual send. If RiA refuses a message before scrolling starts, it restores the draft and keeps your place.
 
 The transcript follows incoming content while the reader is at the bottom. Scrolling up preserves the reading position. **Jump to latest** appears when new output reaches below the viewport. A pending media-generation indicator keeps the button hidden until a result arrives. The button scrolls smoothly to the latest output, including during a streamed reply. Manual scrolling can interrupt the trip. Reduced motion goes directly to the bottom, and arriving at the bottom resumes following.
 

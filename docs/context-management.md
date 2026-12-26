@@ -1,36 +1,22 @@
 # Model context capacity and task compaction
 
-The model library retains each provider's reported context window and maximum
-output size. OpenRouter's top-provider context is respected when it is smaller
-than the model-wide window; DeepSeek supplies `context_window` and
-`max_output_tokens`. Refresh the catalog and re-add an existing model to update
-its saved capability metadata. Old catalog and library entries remain readable.
-Saving the new settings or model metadata adds fields that older builds with
-strict preference schemas may reject. Keep an upgrade-time workspace backup if
-you need to downgrade; no SQL migration is required by this feature.
+RiA keeps the conversation on screen even when the model can no longer take the whole transcript in one request. It can shorten older tool results and summarize completed work. The latest question, active decisions and recent results take priority.
 
-In **Models → Defaults and call settings → Context capacity and compaction**,
-each chat model can have a context window and output limit. Empty fields use
-automatic values. Configured limits cannot increase a known catalog limit.
-When capacity is unknown, the application uses a labelled 131,072-token planning
-ceiling; this does not establish the provider's actual capacity. Configure it
-from provider documentation before relying on large requests.
+- Hover over the [context ring](#usage-indicator) in the chat composer to see how much room the latest input used. For the cost of all the calls behind an answer, open [Turn usage](model-usage.md#turn-usage).
+- **Organizing context…** can appear at the start of an answer or between steps. RiA continues the same answer when the input is ready. You can still use **Stop**. A separate job maintaining the conversation summary can finish after you stop.
+- To organize a long chat yourself, choose [**Compact context**](#compaction-tool) from the slash menu. Summaries can omit details. Restate a critical constraint or ask RiA to check the original record when exact wording matters.
+
+Under **Settings → Models → Defaults & call settings → Context capacity and compaction**, set a context window and maximum output for each chat model or leave them blank for automatic values. A configured value cannot increase a known catalog limit. If the window is unknown, RiA uses a provisional 131,072-token ceiling. Check your provider's limit before relying on large requests.
+
+The library saves capacity when you add a model. For OpenRouter, RiA uses a smaller top-provider window when one is listed. Refreshing the [catalog](model-catalog.md#caching-and-failure) alone can leave the capacity stored in **My models** unchanged. Older library entries remain readable. Keep a workspace backup before upgrading if you might return to a version with an older settings format.
 
 ## Prompt layout
 
-The base system prompt holds the assistant's instructions, tool rules, capability
-status, user preferences, assistant template and skill index. This turn's
-reference data — excerpts of any older turns no summary covers, which files changed,
-and MEMORY.md when this copy has not been sent yet — is sent as one labelled
-context block at the start of the user message it belongs to. The conversation's summary, when there is one, opens
-the messages as a labelled user message, with an exact record of what was done and
-the files and skills put back underneath. Earlier turns follow exactly as they were
-sent: each with the context block and directive it went out with, step by step, with
-its real tool calls and results, so a provider's prompt cache matches everything up to
-the new message. The block is saved with its message for this, unless it is over
-64,000 characters, in which case it is sent once. An approval resuming continues the
-same request and sends the block it already had. A file not read back the same way, or
-a turn saved before steps were recorded, simply misses the cache once.
+The system prompt includes instructions, tool rules, preferences and the assistant template. Ordinary chat can include an index of enabled Skills for on-demand reading, or inline instructions when the reader is unavailable. RiA adds relevant references to the user message they belong to. These can include older excerpts, file changes and memory. A conversation summary, when available, precedes the recent exchanges and includes a task record with selected file and skill references.
+
+The model can receive a different view of the conversation from the one you see. RiA keeps recent messages and paired tool calls and results when they fit. Older exchanges may be represented by a summary or excerpts. A model switch can change the available space, image input and compatible reasoning history. Reopening the chat still shows the saved conversation.
+
+[Steering instructions](conversation-management.md#changing-a-task-while-it-runs) enter the model input in the order RiA applies them. Pending and expired updates do not become instructions for a later turn. When older exchanges are compacted, the task record can keep short excerpts from the first and latest covered requests and up to three recent applied updates, in order. These excerpts can be shortened or omitted when space is tight. The original messages remain available in the conversation.
 
 When a conversation has an authorized workspace, RiA reads UTF-8 `AGENTS.md`
 from its root as the answer starts, including when an approval resumes. The
@@ -54,14 +40,9 @@ still carries its contents as tool evidence.
 
 ### Prompt caching
 
-OpenAI, DeepSeek and Gemini models cache a repeated prompt prefix on their own.
-Anthropic models only reuse a prefix up to an explicit breakpoint, so chat
-requests to an `anthropic/` model through OpenRouter mark three: the end of the
-system prompt, the end of the previous turn and the end of the request, which
-the next step of a tool loop extends. Generated one-off calls such as summaries
-are not marked, since a cache write costs more than ordinary input and they
-would not read it back. Usage records do not store cache read or write counts;
-the cost a provider reports already reflects its cache discount.
+RiA reuses the unchanged beginning of a request where possible. Chat requests to Anthropic models through OpenRouter can mark cache boundaries at the system prompt, the previous turn and the end of the request. A summary written from the existing prompt can also reuse that prefix. A summary built from separate records has a different input.
+
+The provider decides what it can reuse. [Usage estimates](model-usage.md#usage-and-estimates) can apply configured cache rates when the provider supplies a breakdown. The call history stores the resulting cost and token totals without separate cache counts.
 
 ## Repeated reads
 
@@ -87,8 +68,7 @@ to keep large tool results from immediately refilling a compacted window.
 
 ## Request budgets
 
-Input budget is context capacity minus output reservation and a safety margin of
-5% of the window, at most 32,768 tokens.
+RiA subtracts output space and a safety margin from the context window to get the input budget. The margin is 5% of the window, bounded between 32 and 32,768 tokens.
 The automatic output reservation is at most 8,192 tokens and at most a quarter
 of the context window. The reservation only sizes the input budget; it is not
 the cap sent to the provider. Each call is capped by the known output limit — the
@@ -164,18 +144,7 @@ covered turns and whether the replacement used fallback excerpts. Final fitting
 can still remove supplemental material. These estimates are for diagnosis.
 Use the model call records to total actual usage.
 
-A conversation is scaled by its own latest request, since what it is written in
-matters most: DeepSeek counts about 0.62 of the estimate on English with tools and
-0.41 on Chinese. A conversation with no such request yet, or last answered
-by another model, goes by what the model has seen: each turn records its largest
-provider-to-estimate ratio, and the largest of the model's last 20 scales the first
-step, the history window and summary batching. The scale can fall below one, since
-the local count deliberately overestimates, but never below a third; without recorded
-ratios the estimate is used unscaled. A conversation that turns heavier than its last
-request is caught by the provider's count on the next step, and an underestimate the
-provider refuses is recovered from as below.
-This per-model calibration is a planning cache in its own table: it is not backed
-up, and missing or unreadable data falls back to the uncalibrated estimate.
+RiA uses a recent measurement from the conversation when it matches the selected model. Otherwise it can use the largest ratio among that model's last 20 recorded measurements. The scale can fall below one, with a minimum of one third. The local planning cache is excluded from portable backups. When data is missing or unreadable, RiA uses the unscaled estimate.
 
 The history is the stored conversation, not only what the browser has loaded:
 turns before the browser's first message are read from storage, starting at the
@@ -274,7 +243,7 @@ initial context is checked. The provider middleware checks every actual request
 again, including summaries and attempts to use a smaller fallback model; as the
 callers measure more precisely, it refuses only input that cannot fit even at the
 lowest calibration, and sizes the output cap from the learned one.
-Capacity refusals do not automatically retry or replay tool calls.
+A local capacity check never replays a completed tool call.
 
 At 90% of the input budget, results of finished tool interactions are first
 shortened to bounded excerpts, oldest first, until the step is back near 60%.
@@ -313,52 +282,31 @@ model's window, the local count was too low. The step's calibration is raised
 (by at least 1.25x and at most 2x), the usage anchor is dropped, every completed
 interaction is folded as above, and the step is sent once more. A second refusal
 of the same step, or an input that still cannot fit, ends the run as before.
-Recognised refusals are a 400 or 413 whose wording names the context length or
-window, or an OpenAI-style `context_length_exceeded` code; the DeepSeek adapter
-classifies its own refusal body and keeps only that flag, never the text. The
-execution details count these recoveries.
+RiA recognizes certain 400 or 413 errors that name the context length or window, or a `context_length_exceeded` code. The saved context report records recoveries. A [task sub-agent](subagents.md#choosing-context) can also shorten inherited context to fit its own model. A provider refusal allows a single retry only if RiA can make that step smaller without repeating completed tools.
 
 ### Compaction tool
 
-`compactContext` is registered with the other tools and is never in the tool set
-sent to the model: when to compact is decided from usage, and a model could not call
-anything once a request is already over the limit. The application runs the fold
-automatically as described above, and a person runs it by choosing **压缩上下文** in
-the slash menu, optionally typing what to keep, and sending. All of them write the
-conversation's one summary.
+1. In the chat composer, open the slash menu and choose **Compact context**.
+2. Optionally describe what to preserve, such as a scope decision, an error message or the next step.
+3. Choose **Organize**. RiA reports the result or tells you there is nothing to organize. Your input and the latest exchange stay in place while it works.
 
-A person's request needs no model to answer and adds no message: it folds the
-stored conversation up to the latest exchange and reports the result as a toast, or
-says there is nothing to organize yet. It tries even when automatic folding has
-paused after failures. A failure is reported and puts the choice back. The next
-request's window starts after the new summary, and the usage indicator reflects the
-freed space straight away.
+This action can make [billable summary calls](model-usage.md#call-attribution-and-admission) without adding a question or answer to the transcript. It can run even when automatic compaction has paused after failures. On failure, the existing summary coverage stays in place. Check the composer for your instructions before trying again.
 
-Where the summary ends, the transcript shows a marker that opens to what it says. The
-turns above it stay readable; the model now sees them as the summary.
+Open **Earlier turns were compacted** at the boundary to read the summary. The earlier messages stay readable. If RiA only shortened tool work within a turn, there may be no boundary between messages to mark. Automatic compaction and the slash command update the same conversation summary.
 
 ### Internal sub-agent model
 
-**Models → Defaults and call settings → Internal sub-agent model** picks a chat model for
-work around a turn: summaries, in-stream folds and planning a web search (see
-[sub-agents](subagents.md)). Unset,
-the model the work is for does it. A chosen model that was removed or whose
-provider has no key falls back the same way, a summary it fails to write is tried
-once on the model the work is for, and removing a model from the library clears the
-choice.
+Choose **Settings → Models → Defaults & call settings → Internal sub-agent model** for work such as summaries, planning a web search, memory and approval reviews. This choice is separate from the model that carries out a [delegated task](subagents.md#internal-sub-agents).
+
+Without a usable internal model, RiA can use the model handling the request. A failed summary on the internal model can be tried on the main model if the request still has summary calls available. Removing the internal model from **My models** clears the selection.
 
 ### Usage indicator
 
-Beside **Automatic tools** in the composer, a small ring and percentage show how much of
-the model's window the conversation's latest request used, from what the provider
-counted when it said, otherwise the estimate saved in the execution details. It stays muted until usage nears the compaction trigger.
-Hovering shows what the window holds: a bar, and a row with the share of the window
-each for messages, tool results, the summary and what was restored, the system prompt,
-built-in tools, extension tools, skills, memory and references, then the buffer kept for
-compaction and the free space; pointing at a row also shows its tokens. A part the request did not use is left out. The parts are
-local estimates whose proportions divide up the total, so they add up to it. Requests
-saved before this show the total only. Conversations without saved details, and image or video modes, show
-nothing.
+Hover over or focus the ring in the chat composer. Its percentage compares the input from the latest available context report with that request's context window. RiA uses the provider's count when available and a local estimate otherwise. After manual compaction, the updated figure is an estimate until the next report.
+
+The breakdown estimates how that space was shared by messages, tool results, summaries and restored material, system instructions, tools, skills, memory, `AGENTS.md` and references. The buffer includes room for output and safety. Free space shows how much more input fits before the compaction threshold. Older reports may have only a total. The ring is hidden without a report and in image and video modes.
+
+A long answer can make several calls, each with its own input. [Turn usage](model-usage.md#turn-usage) adds those calls together, so its input total can exceed the window even when the ring shows room to spare.
 
 ## Task state and recovery
 
@@ -422,14 +370,15 @@ on a large model sees much more of each result, and a fold reads the results
 themselves even when the model was only shown excerpts of them. Summaries reason the
 way the conversation is set to: thinking turned off stays off for them too. Summarizer
 requests go in one call whenever the model can hold the evidence, and are otherwise
-batched. Summary room follows the model's window: the requested handoff length is a
-sixteenth of the context window,
-between 2,048 and 16,384 tokens and never above the model's output limit. Regular
-summary calls enforce a stored state budget and follow the chat output rule above.
-Each call may use the input budget less that length. The timeout is
-60 seconds per 2,048 output tokens. A request may make at most **Compaction calls per request**
-summary calls (default 20, in model call limits), shared by older-turn summaries,
-in-stream compaction and [sub-agent handoffs](subagents.md#choosing-context).
+batched. For summary planning RiA reserves a sixteenth of the window, normally
+2,048 to 16,384 tokens, capped at the model's known output limit. Only the
+amount above the usual output reservation needs extra room. The writing
+instructions aim for three quarters of that space. Regular calls follow the
+chat output rule and keep the saved summary within a separate size limit.
+The deadline is one minute per 2,048 reserved tokens, rounded up to a whole
+minute. **Compaction calls per request** in model call limits defaults to 20.
+Older-turn summaries, in-stream compaction and
+[sub-agent handoffs](subagents.md#choosing-context) share this allowance.
 Once used up, ordinary compaction continues with labelled
 excerpts and its execution details show that the limit was reached. If an
 older-turn summary ran out of calls after completing some batches, the waiting
@@ -453,36 +402,22 @@ handoff and the effort setting gives no portable bound for that share.
 The attempt requires at least two calls remaining, leaving the receiving model
 a call to write a draft if it fails. Older messages without an actual model
 record use the regular path.
-Summary calls count as `summary` in usage and share the concurrency limit.
-Calls within a request stop with it. Ordinary history and task compaction do
-not consume the daily background allowance or background cost ceilings.
-When an automatic task delegates work, generating the child's initial handoff
-also counts against that task's spending limits. Failure, timeout or incomplete output can leave
-explicitly incomplete excerpts in place. Original records remain intact, and the model can look them
-up: `readConversationHistory` finds text in this conversation's saved messages and tool
-results and reads one by the `toolCallId` or message id it was shown, a page of 20,000
-characters at a time. It is the model's alone: a person cannot run it or choose it,
-and no template lists it, though a template allows it whenever it allows any tool. It
-reaches nothing outside the conversation. Tool execution details record compaction counts and indicate excerpt fallback after
-reload. Cancellation prevents the next model request and summary write; already
-completed filesystem side effects are not rolled back. Output token exhaustion
-marks an execution failed with `output-limit` rather than declaring it complete.
+Summary calls use the `summary` source in [usage records](model-usage.md#call-attribution-and-admission) and share the concurrency limit. Ordinary history and task compaction are exempt from background spending limits. When an automatic task delegates work, generating the child's initial handoff counts against that task's spending limits.
+
+If summarizing fails, times out or produces incomplete output, RiA can use labelled excerpts. The original records stay intact. Ask RiA to check a specific earlier statement or tool result. When tools are available, the model can search this conversation with `readConversationHistory` and read a matching message or tool result in pages of up to 20,000 characters. This tool is not available in the composer.
+
+Execution details can show the compaction count and whether RiA used excerpts, including after a reload. Stopping an answer cancels its remaining steps. Independent summary maintenance can finish for a later turn. Completed filesystem changes remain. If the answer exhausts its output allowance and cannot continue, RiA marks the execution failed with `output-limit`.
 
 ## Remaining limits
 
-- Summary text is model-generated and lossy; correct token budgeting cannot
-  guarantee coding quality or prevent every forgotten detail.
-- Sending real tool records across turns has been run against DeepSeek directly and
-  through OpenRouter, not yet against Anthropic with thinking on. Providers differ in
-  what they accept in tool history.
-- The usage indicator's figure after a manual fold is an estimate until the next
-  request.
-- A window not much larger than the tool definitions plus the output a tool returns,
-  such as 18,000 tokens for a task reading files of 4,000, keeps only excerpts of what
-  was read, so a model that needs the middle of a file reads it again. The task can
-  still finish, at the cost of those reads, or be stopped by the limit on folds.
-- A summary holding only tool work folded during a turn ends at no message, so the
-  transcript shows no marker for it.
+- A generated summary can omit details. Use the original message or tool result
+  to verify an exact quote, constraint or operation.
+- Different providers accept different forms of tool and reasoning history.
+  Only compatible records can be replayed in their native form.
+- If tool definitions and one tool result take up most of the window, the
+  model may need to read smaller sections of a file or request more excerpts.
+  Repeated compaction can stop the task. Ask for narrower reads or switch to
+  a model with a larger window.
 - Chat and task agents warn after three identical tool cycles and request a
   final reply without tools after four. A bounded terminal wait that expires
   while work continues or an actual user answer breaks the cycle. Immediate
@@ -493,9 +428,8 @@ marks an execution failed with `output-limit` rather than declaring it complete.
   folder's permission. See [terminal tools](terminal-tools.md).
 - Estimates are calibrated from provider-reported usage, which providers may omit;
   without it the first step relies on the character-class estimate alone.
-- Recovery from a provider's window refusal covers chat steps. Summary, tool
-  synthesis and continuation requests report such a refusal as a failure, and a
-  provider whose refusal wording is not recognised is treated as any other 400.
+- Summary and tool synthesis requests can fail if the provider refuses the input.
+  An unrecognized provider error may be reported as an ordinary request failure.
 - The latest mandatory input, active reasoning or approved command may exceed a
   small model's budget. Such requests are refused without shortening the command.
 - A process or service restart interrupts active work; it does not automatically
