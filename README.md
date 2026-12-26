@@ -6,90 +6,117 @@
 
 ![RiA answering a question from the user's own documents, with citations](docs/images/en/chat.png)
 
-RiA keeps your conversations, knowledge base, memory and settings on your computer, in a local SQLite database. You bring the model: connect OpenRouter for hundreds of chat, image, video and embedding models, or DeepSeek directly. Only what an operation needs is sent to the service that performs it.
+RiA keeps your chats, documents, memory and settings on your PC. Connect OpenRouter or DeepSeek for chat. OpenRouter also provides image, video and embedding models. [What leaves your computer](#privacy)
 
-Current version: **0.1.22** · Windows x64 · Built with Electron, Next.js, the Vercel AI SDK, Prisma and SQLite.
+Windows x64 · [Package version 0.1.28](package.json) · [Get started](#get-started) · [Documentation](docs/README.md) · [Releases](https://github.com/SorryM4ker446/RiA/releases)
+
+This guide describes the current source tree. Installed versions may differ.
+
+## Guide work in progress
+
+While RiA is working, use **Steer** to change the current reply, **Queue** to save a separate request for later, or **Stop** to interrupt the run. Here, a correction narrows a travel reminder to deadlines and late claims. The translation waits in the queue.
+
+![RiA applying a correction mid-reply while a translation request waits above the composer](docs/images/en/steering.png)
+
+- Follow reasoning, tool calls and each correction in order in the same reply. Check whether each correction reached the model. Stopping expires pending corrections, but queued messages can still send. Review any actions already started.
+- Switch conversations while work continues. The desktop app keeps drafts, queued messages and pending submissions per conversation. After reconnecting, check any unconfirmed send before trying it again.
+- Expand **Execution records** to inspect the steps, sources, sub-agent reports, token totals and known cost of a reply. The ring beside the composer shows the latest recorded or estimated context usage.
+
+[Conversations](docs/conversation-management.md) · [Execution records](docs/execution-history.md) · [Turn usage](docs/model-usage.md#turn-usage)
 
 ## Tools, one keystroke away
 
-![The slash menu listing tools and assistant templates](docs/images/en/slash-menu.png)
+![The slash menu with tools for reading documents, searching knowledge and creating tasks](docs/images/en/slash-menu.png)
 
-Type `/` in the message box to pick a tool, a Skill or an assistant template. Only what you can actually use is listed; the model can also choose tools on its own. Built in: knowledge search, document reading and conversion to Markdown, TXT, HTML or Word, web search through your chat model's provider and reading the pages it finds, tasks that run on a schedule, a PowerShell terminal that can keep commands running in the background, and file reading and editing in folders you grant.
+Type `/` to pick a tool, Skill or assistant template. The model can also choose tools and load additional definitions on demand. Ask it to search your knowledge base, convert a document to Word, read a web page or schedule a recurring task.
 
-For longer work the model keeps a checklist you can follow, asks you when a decision is yours, and can delegate independent tasks in the background. Sub-agents start read-only and can work with fewer tools or within one subdirectory. [Tools](docs/tool-readiness.md) · [Checklists and questions](docs/plans-and-questions.md) · [Sub-agents](docs/subagents.md) · [Assistant templates](docs/assistant-templates.md)
+For a project, choose a workspace and type `@` to reference a file or folder. RiA can search files, navigate TypeScript code, edit across files, run PowerShell commands in the background and check their logs. Follow the checklist and answer questions as the work progresses.
+
+The assistant can delegate a review or another independent task in the foreground or background. A sub-agent starts read-only with a brief. The assistant can also share a focused summary or a filtered snapshot of the conversation. The selected context grants no extra access. Steering asks sub-agents on the current plan to stop. The assistant can delegate again with updated instructions.
+
+[Tools](docs/tool-readiness.md) · [Checklists and questions](docs/plans-and-questions.md) · [Sub-agent context](docs/subagents.md#choosing-context) · [Assistant templates](docs/assistant-templates.md)
 
 ## Control what runs
 
-![An approval card showing the knowledge entry text that will be replaced](docs/images/en/approval.png)
+![An approval card comparing the current and proposed hours for the finance desk](docs/images/en/approval.png)
 
-You grant access per folder and choose an approval rule for each conversation. **Ask** lets you review commands, file diffs and other actions as they come up. **Accept edits** allows file edits, **Auto** reviews commands and extension calls before deciding whether to ask, and **Full access** lets the conversation's tools act directly within their configured permissions. **Execution records** keep the steps, sources and results. You can undo eligible file changes. [Execution records](docs/execution-history.md) · [Terminal and approval rules](docs/terminal-tools.md#approval-rules)
+Choose an approval rule for each conversation. **Ask** pauses for edits, file organization, commands and extension calls. **Accept edits** allows text edits directly. **Auto** also reviews file organization, commands and extension calls to decide when to ask. **Full access** runs actions directly within configured permissions.
+
+**File reads can send content to the model without approval**, even under Ask. Supported individual files can be read outside the workspace or with no folder selected. PowerShell requires a granted workspace and runs with your Windows account's permissions. The working folder is not a sandbox.
+
+Review file changes by reply and undo or redo eligible changes while their versions are available. [Approval rules](docs/terminal-tools.md#approval-rules) · [Individual files](docs/terminal-tools.md#files-outside-the-workspace) · [Undo and redo](docs/terminal-tools.md#undoing-a-replys-file-changes)
 
 ## Ask your own documents
 
-![The knowledge library: imported documents under their topics, each ready to search](docs/images/en/knowledge.png)
+![Imported documents grouped by topic in the knowledge library](docs/images/en/knowledge.png)
 
-Import PDF, Word, Markdown or text files, many at once or a whole folder, check the extracted text, and save them under topics such as Finance or IT. A synced folder keeps the knowledge base in step with it, and scanned PDF pages are read with local OCR. RiA indexes them in the background as soon as an embedding model is chosen; each document simply shows **Ready**, **Processing** or **Pending**.
+Import PDF, Word, Markdown or text files, preview the extracted text and organize documents by topic. Sync a folder to pick up changes. Local OCR can read scanned PDF pages. Short facts such as addresses and definitions can go in knowledge entries.
 
-Search combines keyword matching (BM25) with search by meaning, so a question in your own words still finds the paragraph that uses different ones. In chat the model searches when a question depends on your material and cites the exact passage, with a link back to the version it read. Knowledge entries hold short facts you want kept, such as an address, a code or a definition. [Knowledge library](docs/document-knowledge.md)
+Local keyword search works immediately. Choose an embedding model to add semantic search. RiA indexes chunks in batches and can reuse unchanged chunks when a document changes. Chat keeps the cited excerpt. Opening the source shows the current document and flags changes since the citation. [Knowledge library](docs/document-knowledge.md) · [Document processing](docs/document-processor.md)
 
-## It remembers what matters
+## Keep context across turns
 
 ![Long-term memory sorted into topics under Settings, Your RiA](docs/images/en/memory.png)
 
-With long-term memory on, the model notes durable things about you, such as your role, how you like answers and the projects you work on, in a plain **MEMORY.md**. It judges carefully: most turns write nothing, and it never writes when you tell it not to. The notes are sorted into topics you can browse, edit and delete under **Settings → Your RiA**. Long conversations stay usable: as the context fills up, older turns are summarized while the model can still look up the original messages. [Long-term memory](docs/long-term-memory.md) · [Context management](docs/context-management.md)
+Turn on long-term memory in a conversation to let RiA record durable preferences and project details in **MEMORY.md**. Browse, edit or delete notes under **Settings → Your RiA**.
+
+Within one long conversation, RiA can summarize earlier turns as the context fills up. You can also start compaction from `/` and specify what to preserve. The model can look up original messages when it needs details. [Long-term memory](docs/long-term-memory.md) · [Context management](docs/context-management.md)
 
 ## Your models, your keys
 
-![My models: chat, image, video and embedding models from OpenRouter](docs/images/en/models.png)
+![My models with chat, image, video and embedding models from OpenRouter](docs/images/en/models.png)
 
-Add the models you want from the live OpenRouter catalog or DeepSeek, choose defaults for chat, images, video and embeddings, and optionally choose an **Internal sub-agent model** for work such as summaries and approval reviews. Context window, tool support and pricing come from the provider. Usage is recorded per request, and the usage ring in the message box shows what the context currently holds. A model without tool calling can still chat. RiA asks you to confirm first and explains the available features. API keys are kept in the system-encrypted store. [Models and usage](docs/model-usage.md)
+Add models from OpenRouter or DeepSeek and choose defaults for each type of work. A chat model without tool support can still answer in text. You can configure a fallback and choose an **Internal sub-agent model** for summaries and approval reviews.
+
+Check usage by request or by reply. Totals include calls made by delegated tasks and distinguish provider charges, estimates and unknown costs. Independent background indexing appears in usage history. [Models and usage](docs/model-usage.md)
 
 ## Extend it
 
-- **Community Skills** from skills.sh: instructions and reference files the model reads when they are relevant.
-- **MCP servers and HTTP APIs**: discover servers in the official MCP Registry or connect Streamable HTTP, local stdio MCP or plain HTTP tools yourself. Calls follow the conversation's approval rule. [Connections](docs/extensions.md)
-- **RiA plugin packages** (`.ria-plugin.json`) combine Skills with connections and install in one step.
-
-Installing a Skill never runs its scripts or grants file access. [Plugins](docs/plugin-packages.md) · [Connections](docs/extensions.md)
+- **Community Skills** from skills.sh supply instructions and reference files on demand. Installing a Skill gives it no file permissions and runs no scripts.
+- **MCP servers and HTTP APIs** can be configured manually. Discover MCP servers in the official MCP Registry or connect via Streamable HTTP or local stdio. Calls follow the conversation's approval rule. [Connections](docs/extensions.md)
+- **RiA plugin packages** (`.ria-plugin.json`) combine Skills and connections in one installation. [Plugins](docs/plugin-packages.md)
 
 ## More in the box
 
-| | |
+| Feature | What you can do |
 | --- | --- |
-| Chat | Streaming answers, reasoning shown while the model thinks and folded when it answers, highlighted code, formulas and Mermaid diagrams, image/PDF/Word attachments, several conversations running at once with unread marks, search, tags, archive and export. [Conversations](docs/conversation-management.md) |
+| Chat | Streaming answers, highlighted code, formulas, Mermaid diagrams and image, PDF or Word attachments. Search, tag, archive and export conversations and track unread replies. [Conversations](docs/conversation-management.md) |
 | Media | Image and video generation through supported OpenRouter models, kept in a private media library. [Media library](docs/media-library.md) |
-| Tasks | Have RiA do something by itself, once or on a schedule, each task in its own conversation, with a notification when it is done. [Tasks](docs/tasks.md) |
+| Tasks | Run a prompt once or on a schedule in its own conversation. Schedule backups or reminders separately, and choose which notifications to receive. [Tasks](docs/tasks.md) |
 | Desktop | Tray, global hotkey, command palette (**Ctrl+K**), notifications when an answer or a task finishes, in-app updates, light and dark themes, Chinese and English interface. [Desktop](docs/desktop.md) |
 | Your data | Backup and restore, storage cleanup, backups as a scheduled task, workspace reviews, and moving the data or the cache to another drive. [Backups](docs/workspace-backups.md) · [Storage](docs/media-storage.md) · [Data location](docs/data-location.md) |
 
 ![The same conversation in the light theme](docs/images/en/chat-light.png)
 
-<sub>Screenshots are of RiA 0.1.22 running with demo documents and a test model.</sub>
+<sub>Captured in the RiA 0.1.28 development build for Windows using Electron, sample data and simulated model responses.</sub>
 
 ## Get started
 
-1. On Windows x64, download `RiA-Setup-<version>-x64.exe` from the release for the RiA installer, or choose `RiA-<version>-x64.msi` for Windows Installer. To build them locally, see [Build an installer](#build-an-installer).
+1. On Windows x64, download `RiA-Setup-<version>-x64.exe` from [Releases](https://github.com/SorryM4ker446/RiA/releases) for the RiA installer, or choose `RiA-<version>-x64.msi` for Windows Installer. To build them locally, see [Build an installer](#build-an-installer).
 2. Open **Settings → API keys** and add an OpenRouter or DeepSeek key. OpenRouter is needed for images, video and embeddings.
-3. In **Settings → Models**, add models to **My models** and choose a default chat model. Pick one that supports tool calling to use tools, Skills and knowledge search, and choose an embedding model to search by meaning.
-4. Use **Workspace permissions** to grant the folder you want RiA to work in, then give it a task. Type `/` to choose tools, or import documents under **Knowledge** to make them available for search across chats.
+3. In **Settings → Models**, add models to **My models** and choose a default chat model. Pick one that supports tool calling for file operations, on-demand Skill references and knowledge search in chat. Add an embedding model for semantic search.
+4. Use **Workspace permissions** to grant a folder, then select it as the conversation’s workspace above the composer. Type `/` to choose tools, or import documents under **Knowledge** to make them available for search across chats.
 
 History, local keyword search and scheduled backups work without a model service. Tasks run while RiA is open, including in the tray.
 
 ## Privacy
 
-Everything RiA stores is local: by default under `%APPDATA%\RiA`, or wherever you move it under **Settings → Storage**. A model, embedding, search or connector request sends only what that operation needs to the service you configured; choosing an embedding model is the consent to send your knowledge base's text to it. Portable backups exclude API keys and the local access credential. Local API requests are checked for the access credential, Host and Origin, size limits and rate limits. [API security](docs/api-security.md) · [Backups](docs/workspace-backups.md)
+The installed desktop app stores workspace data under `%APPDATA%\RiA\data` by default. You can move data and cache separately under **Settings → Storage**. Desktop API keys use OS-backed encryption. Portable backups exclude configured API keys, local access credentials and the desktop draft and queue database. **Backups are unencrypted** and can contain secrets pasted into messages or documents.
+
+Model requests can include chat history, attachments, file excerpts, memory, instructions and tool results. Choosing an embedding model allows background indexing to send document passages, surrounding context and knowledge entries to that provider. Web searches, page reads and connectors contact their respective services. Review your model, extension and folder settings before working with sensitive data. [API security](docs/api-security.md) · [Backups](docs/workspace-backups.md)
 
 ## Development
 
-Development and CI use Node.js **24.9.0** and npm **11.19.1** on Windows x64.
+RiA uses Electron, Next.js, the Vercel AI SDK, Prisma and SQLite. The Windows x64 workflows use Node.js **24.9.0** and npm **11.19.1**.
 
 ```powershell
 npx --yes npm@11.19.1 ci
 npm run db:generate
+node node_modules/electron/install.js
 npm run desktop:dev
 ```
 
-Electron starts and stops the local Next.js service as a child process; configure keys in the desktop Settings. `npm run dev` runs a browser-based development loop on `.desktop-data/dev/app.db`; the delivered application is the desktop build. After dependency changes, run `npx --yes npm@11.19.1 audit --audit-level=low`. See [project structure](docs/project-structure.md), [local API contracts](docs/local-api.md) and [model catalog maintenance](docs/model-catalog.md).
+Electron manages the local Next.js service. Configure keys in the desktop settings. `npm run dev` runs the shared interface in a browser. Both development modes default to `.desktop-data/dev/app.db`. After dependency changes, run `npx --yes npm@11.19.1 audit --audit-level=low`. See [project structure](docs/project-structure.md), [local API contracts](docs/local-api.md) and [model catalog maintenance](docs/model-catalog.md).
 
 ### Build an installer
 
@@ -98,7 +125,7 @@ npm run desktop:make
 npm run desktop:setup
 ```
 
-These commands build the desktop runtime and put both installers and their SHA-256 verification metadata in `out/make/wix/x64/`. To change the version before a release, run `npm run desktop:version`.
+The first command provisions the pinned WiX tools when needed and builds the MSI. The second uses the Windows .NET Framework compiler to wrap that verified MSI in the offline setup program. To change the version before a release, run `npm run desktop:version` and update the package version in both READMEs.
 
 | Command | Output |
 | --- | --- |
@@ -107,27 +134,31 @@ These commands build the desktop runtime and put both installers and their SHA-2
 | `npm run desktop:make` | MSI and verification metadata in `out/make/wix/x64/` |
 | `npm run desktop:setup` | RiA Setup EXE and SHA-256 in the same directory |
 
-The installer lets you choose the program directory; workspace data is kept apart from it, by default under `%APPDATA%\RiA`. A manually started release workflow builds a draft GitHub release with a signed update manifest, and installed copies offer published releases in Settings. Windows code signing is not configured. See [desktop development and release](docs/desktop.md) and [Windows release acceptance](docs/windows-release-acceptance.md).
+The installer lets you choose the program directory. Workspace data is kept apart from it, by default under `%APPDATA%\RiA\data`. A manually started release workflow builds a draft GitHub release with a signed update manifest, and installed copies offer published releases in Settings. Windows code signing is not configured. See [desktop development and release](docs/desktop.md) and [Windows release acceptance](docs/windows-release-acceptance.md).
 
 ### Validation
 
-`npm test` runs the type, lint, schema, server, desktop, diagnostic and browser checks. Individually:
+Install Chromium before the first browser run. `npm test` covers types, lint, schema drift, server and desktop modules, diagnostics and Chromium end-to-end tests.
 
 ```powershell
-npm run lint
-npm run typecheck
-npm run test:server
-npm run test:db
-npm run test:desktop
-npm run test:e2e
-npm run test:desktop:smoke
+npx playwright install chromium
+npm test
 ```
 
-Tests use isolated SQLite databases and deterministic fixtures for external services. They check application behavior; they do not measure live model quality or replace installation and upgrade acceptance on a clean Windows machine. See [testing](docs/testing.md) and [CI validation](docs/ci-validation.md).
+Run the local database checks and real Electron window checks separately in this order.
+
+```powershell
+npm run test:db
+npm run desktop:build
+npm run test:desktop:smoke
+npm run test:desktop:window:e2e
+```
+
+Default regression tests use isolated data and simulated services. Live model evaluations are opt-in and may incur charges. Installation, upgrades and rollback need separate Windows acceptance. See [testing](docs/testing.md) and [CI validation](docs/ci-validation.md).
 
 ### Upgrading older workspaces
 
-Older account-based databases are inventoried and snapshotted before becoming a local workspace, and data from several accounts needs an explicit ownership decision rather than a silent merge. Use `npm run workspace:status`, `workspace:inventory`, `workspace:prepare` and `workspace:restore`; see [workspace upgrade and recovery](docs/workspace-upgrade.md).
+For an older account-based database, start with the read-only `npm run workspace:status` and `npm run workspace:inventory` commands. When several accounts own data, choose which one to carry forward. See [workspace upgrade and recovery](docs/workspace-upgrade.md) for snapshots and restore instructions.
 
 ### Project layout
 
@@ -135,12 +166,13 @@ Older account-based databases are inventoried and snapshotted before becoming a 
 | --- | --- |
 | `electron/` | Main process, preload bridge, settings, migrations and desktop security |
 | `src/app/` | Pages and local API route handlers |
-| `src/features/` | Interface by area: chat, knowledge, models, assistants, settings |
+| `src/features/` | Interface grouped by feature |
 | `src/lib/chat/` | Requests, context, compaction, streaming and persistence |
+| `src/lib/agent/`, `src/lib/agents/` | Execution records, tool scheduling, internal model jobs and delegation |
 | `src/lib/documents/` | Extraction, chunking, indexing and hybrid retrieval |
 | `src/lib/knowledge/` | Knowledge entries and their search |
 | `src/lib/memory/` | Long-term memory (MEMORY.md) and its topics |
-| `src/tools/` | Tool registry, descriptors and execution |
+| `src/tools/` | Tool specifications, discovery, approvals and execution |
 | `src/lib/plugins/`, `src/lib/extensions/` | Plugin packages, Skills, MCP/HTTP connections and Registry discovery |
 | `src/db/` | Prisma schema and SQLite migrations |
 | `scripts/` | Development, migration, packaging and validation utilities |
