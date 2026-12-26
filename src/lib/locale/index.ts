@@ -53,16 +53,27 @@ export function tf(key: MessageKey, vars: Record<string, string | number>, local
 // interface uses, so the cache stays small.
 const dateTimeFormats = new Map<string, Intl.DateTimeFormat>();
 const dateTimeComponents = ["weekday", "year", "month", "day", "dayPeriod", "hour", "minute", "second", "fractionalSecondDigits", "dateStyle", "timeStyle"] as const;
+function offsetZone(offset: number) {
+  const minutes = Math.abs(offset);
+  return `${offset > 0 ? "-" : "+"}${String(Math.floor(minutes / 60)).padStart(2, "0")}:${String(minutes % 60).padStart(2, "0")}`;
+}
 /** The same text as `Date#toLocaleString(locale, options)`, from a reused formatter. */
 export function formatDateTime(value: string | number | Date, options: Intl.DateTimeFormatOptions = {}, locale: Locale = getLocale()): string {
   const date = new Date(value);
   if (Number.isNaN(date.getTime())) return date.toLocaleString(locale, options);
-  const key = `${locale}|${JSON.stringify(options)}`;
+  // Intl captures the system zone at construction. Use this instant's local
+  // offset across zone and DST changes, except for names and historical seconds.
+  const offset = options.timeZone === undefined ? date.getTimezoneOffset() : null;
+  if (offset !== null && (options.timeZoneName || options.timeStyle === "long" || options.timeStyle === "full" || date.getSeconds() !== date.getUTCSeconds())) {
+    return date.toLocaleString(locale, options);
+  }
+  const key = `${locale}|${offset}|${JSON.stringify(options)}`;
   let formatter = dateTimeFormats.get(key);
   if (!formatter) {
     // With no date or time field named, `toLocaleString` shows both; a formatter alone shows only the date.
     const named = dateTimeComponents.some(name => options[name] !== undefined);
-    formatter = new Intl.DateTimeFormat(locale, named ? options : { ...options, year: "numeric", month: "numeric", day: "numeric", hour: "numeric", minute: "numeric", second: "numeric" });
+    const fields: Intl.DateTimeFormatOptions = named ? options : { ...options, year: "numeric", month: "numeric", day: "numeric", hour: "numeric", minute: "numeric", second: "numeric" };
+    formatter = new Intl.DateTimeFormat(locale, offset === null ? fields : { ...fields, timeZone: offsetZone(offset) });
     dateTimeFormats.set(key, formatter);
   }
   return formatter.format(date);

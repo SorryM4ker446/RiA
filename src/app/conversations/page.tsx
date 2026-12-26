@@ -46,14 +46,21 @@ export default function ConversationsPage() {
   // first paint again.
   const awaitingFirstChatLoad = useAwaitingFirstLoad(loading, JSON.stringify(filters));
   const [busy, setBusy] = useState(false);
-  const [error, setError] = useState("");
+  const [loadError, setLoadError] = useState("");
+  const [actionError, setActionError] = useState("");
+  const error = [actionError, loadError].filter(Boolean).map(message => localizeMessage(message)).join(" ");
   const dialog = useRef<HTMLDialogElement>(null);
   const confirmation = useRef<Conversation[]>([]);
   const sequence = useRef({ version: 0 });
   const mutating = useRef(false);
-  const { reload: reloadSidebar, remove, onRemoved, readVersion, workspaces, activeId, selectedId } = useConversationStore();
+  const mounted = useRef(false);
+  useLayoutEffect(() => {
+    mounted.current = true;
+    return () => { mounted.current = false; };
+  }, []);
+  const { reload: reloadSidebar, remove, onRemoved, lastRead, workspaces, activeId, selectedId } = useConversationStore();
   const include = activeId ?? selectedId;
-  const seenSidebarRead = useRef(readVersion);
+  const seenSidebarRead = useRef(lastRead.version);
   const workspacePaths = useMemo(() => workspacePathDetails(workspaces), [workspaces]);
 
   const applyFilters = useCallback((next: Filters) => {
@@ -61,6 +68,7 @@ export default function ConversationsPage() {
     // Invalidate outstanding pages at the moment the user changes the query.
     sequence.current.version++;
     requestedFilters.current = next;
+    setActionError("");
     setSelected([]);
     setCursor(null);
     setLoading(true);
@@ -71,7 +79,7 @@ export default function ConversationsPage() {
     // A save may finish after a newer query has been applied.
     const query = requestedFilters.current;
     const version = ++sequence.current.version;
-    setLoading(true); setError("");
+    setLoading(true); setLoadError("");
     try {
       const result = await conversationsApi.list(query, nextCursor);
       if (version !== sequence.current.version) return;
@@ -92,7 +100,7 @@ export default function ConversationsPage() {
           setChats([]);
           setLoadedFilters(query);
         }
-        setError(cause instanceof Error ? cause.message : t("conversations.error.load"));
+        setLoadError(cause instanceof Error ? cause.message : t("conversations.error.load"));
       }
     } finally { if (version === sequence.current.version) setLoading(false); }
   }, []);
@@ -103,28 +111,29 @@ export default function ConversationsPage() {
     const timer = window.setTimeout(() => applyFilters(draft), FILTER_DELAY_MS);
     return () => window.clearTimeout(timer);
   }, [draft, filters, applyFilters, composing]);
-  useEffect(() => onRemoved(id => {
+  useEffect(() => onRemoved((id, _remaining, _removed, archived) => {
+    if (archived && requestedFilters.current.state !== "active") return;
     setChats(current => current.filter(chat => chat.id !== id));
     setSelected(current => current.filter(selectedId => selectedId !== id));
   }), [onRemoved]);
-  // The sidebar's separate read can be pending or fail on window focus.
-  useRefreshOnReturn(() => { if (!mutating.current) return load(); });
+  // Read independently of the sidebar on return. A slower sidebar response
+  // must not reset pages loaded since this refresh.
+  useRefreshOnReturn(() => { void load(); });
   useEffect(() => {
     const query = requestedFilters.current;
-    if (readVersion && query.workspace.startsWith("id:") && !workspaces.some(item => `id:${item.id}` === query.workspace)) {
+    if (lastRead.version && query.workspace.startsWith("id:") && !workspaces.some(item => `id:${item.id}` === query.workspace)) {
       // Revoke only the workspace. Unfinished input still belongs to the editor.
-      seenSidebarRead.current = readVersion;
+      seenSidebarRead.current = lastRead.version;
       applyFilters({ ...query, workspace: "all" });
       setDraft(current => ({ ...current, workspace: "all" }));
       return;
     }
     // Keep a newer external read pending until the local save and its own
     // first-page refresh have finished.
-    if (busy || seenSidebarRead.current >= readVersion) return;
-    const first = seenSidebarRead.current === 0;
-    seenSidebarRead.current = readVersion;
-    if (!first) void load();
-  }, [workspaces, readVersion, busy, load, applyFilters]);
+    if (busy || seenSidebarRead.current >= lastRead.version) return;
+    seenSidebarRead.current = lastRead.version;
+    if (lastRead.source === "change") void load();
+  }, [workspaces, lastRead, busy, load, applyFilters]);
 
   function submitFilters() {
     if (sameFilters(requestedFilters.current, draft)) void load();
@@ -137,15 +146,22 @@ export default function ConversationsPage() {
 
   const act = useCallback(async (action: () => Promise<void>) => {
     if (mutating.current) return false;
-    mutating.current = true; setBusy(true); setError("");
+    mutating.current = true; setBusy(true); setActionError("");
     try { await action(); return true; }
-    catch (cause) { setError(cause instanceof Error ? cause.message : t("conversations.error.act")); return false; }
+    catch (cause) { setActionError(cause instanceof Error ? cause.message : t("conversations.error.act")); return false; }
     finally { mutating.current = false; setBusy(false); }
   }, []);
-  const refreshAfterWrite = useCallback(async () => {
+  const refreshAfterWrite = useCallback(async (removed: string[] = []) => {
+    if (!mounted.current) {
+      void reloadSidebar({ background: true });
+      return;
+    }
+    // A removed sidebar selection is no longer an active chat to retain.
+    // Rechecking it could remove a valid archived row from the All results.
+    const keep = include && !removed.includes(include) ? include : null;
     // React can deliver the sidebar read after the user has loaded another
     // page. Its result belongs to this refresh, even if the sidebar was slower.
-    const [sidebar] = await Promise.all([reloadSidebar({ include }), load()]);
+    const [sidebar] = await Promise.all([reloadSidebar({ include: keep }), load()]);
     if (sidebar.status === "read") seenSidebarRead.current = Math.max(seenSidebarRead.current, sidebar.version);
   }, [reloadSidebar, include, load]);
   const update = useCallback(async (chat: Conversation, value: { pinned?: boolean; archived?: boolean; tags?: string[] }) => {
@@ -157,19 +173,21 @@ export default function ConversationsPage() {
       const save = () => conversationsApi.update(chat.id, value);
       if (value.archived) await remove(chat.id, save);
       else await save();
-      toast(t("conversations.notice.updated")); await refreshAfterWrite();
+      toast(t("conversations.notice.updated")); await refreshAfterWrite(value.archived ? [chat.id] : []);
     });
     if (!saved && optimistic) setChats(previous => previous.map(item => item === optimistic ? chat : item));
     return saved;
   }, [act, refreshAfterWrite, remove, toast]);
   const open = useCallback((chat: Conversation) => {
     void act(async () => {
-      if (chat.archived) {
-        await conversationsApi.update(chat.id, { archived: false });
-        void reloadSidebar();
+      if (chat.archived) await conversationsApi.update(chat.id, { archived: false });
+      if (!mounted.current) {
+        void reloadSidebar({ background: true });
+        return;
       }
       window.localStorage.setItem(lastActiveChatKey(), chat.id);
       router.push("/chat");
+      void reloadSidebar({ include: chat.id });
     });
   }, [act, reloadSidebar, router]);
   const download = useCallback((id: string, format: "markdown" | "json") => {
@@ -207,7 +225,7 @@ export default function ConversationsPage() {
     dialog.current?.close();
     void act(async () => {
       const result = await remove(ids, () => conversationsApi.delete(ids));
-      await refreshAfterWrite();
+      await refreshAfterWrite(ids);
       toast(`${t("conversations.notice.deletedBefore")} ${result.data.deletedCount} ${t("conversations.notice.deletedAfter")}`);
       focusAfterDelete.current = true;
     });
@@ -264,7 +282,7 @@ export default function ConversationsPage() {
         <Button type="button" size="sm" variant="ghost" className={filtered ? "text-muted-foreground" : "invisible"} aria-hidden={!filtered || undefined} tabIndex={filtered ? undefined : -1} onClick={resetFilters}>{t("conversations.filter.reset")}</Button>
       </fieldset>
     </form>
-    <Reveal className="-mt-5">{error ? <p role="alert" className="mt-5 rounded-lg bg-destructive/5 p-3 text-sm text-destructive shadow-hairline">{localizeMessage(error)}</p> : null}</Reveal>
+    <Reveal className="-mt-5">{error ? <p role="alert" className="mt-5 rounded-lg bg-destructive/5 p-3 text-sm text-destructive shadow-hairline">{error}</p> : null}</Reveal>
     {/* Bulk actions exist only while something is selected. */}
     <Reveal className="-mt-5">{selected.length ? <div className="selection-bar mt-5">
       <span className="mr-auto text-xs text-muted-foreground" aria-live="polite">{`${t("conversations.counts.selected")} ${selected.length} / ${SELECTION_LIMIT}`}</span>

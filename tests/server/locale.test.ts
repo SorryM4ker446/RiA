@@ -69,6 +69,26 @@ test("relative times follow the current clock and locale across minute, day and 
   }
 });
 
+test("cached local dates follow a system time zone change while explicit zones stay fixed", () => {
+  const previous = process.env.TZ;
+  const now = Date.parse("2026-06-18T12:00:00Z");
+  const options: Intl.DateTimeFormatOptions[] = [{}, { timeStyle: "long" }, { timeZoneName: "short" }, { timeZone: "UTC" }];
+  try {
+    // Los Angeles and Phoenix share a summer offset but differ in winter.
+    for (const zone of ["UTC", "America/Los_Angeles", "America/Phoenix", "Asia/Kathmandu", "UTC"]) {
+      process.env.TZ = zone;
+      for (const date of [new Date("2025-07-01T07:30:00Z"), new Date("2025-01-01T01:30:00Z"), new Date("1880-01-01T01:30:00Z")]) {
+        const expected = date.toLocaleDateString("en-US", { year: "numeric", month: "short", day: "numeric" });
+        assert.equal(formatRelativeTime(date, now, "en-US"), expected, zone);
+        for (const fields of options) assert.equal(formatDateTime(date, fields, "en-US"), date.toLocaleString("en-US", fields), zone);
+      }
+    }
+  } finally {
+    if (previous === undefined) delete process.env.TZ;
+    else process.env.TZ = previous;
+  }
+});
+
 test("formatted dates read exactly as toLocaleString does, whether the formatter is new or reused", () => {
   const dates = [new Date("2026-10-20T12:00:00Z"), new Date("2025-01-03T23:59:30Z"), new Date("2026-03-08T09:05:00Z")];
   const optionSets: Intl.DateTimeFormatOptions[] = [

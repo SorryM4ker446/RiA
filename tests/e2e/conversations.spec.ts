@@ -571,11 +571,7 @@ test("conversation search, pinning, tags and archive restoration survive browser
   expect(app.providerCalls).toHaveLength(0);
 });
 
-test("a change already read after pinning cannot discard the next page, but a newer change still refreshes", async ({ page, app }) => {
-  await page.clock.install();
-  await register(page, app.origin);
-  for (let i = 0; i < 31; i++) await create(page, `分页记录 ${i}`);
-  // Deliver the change before its PATCH response and hold the slower sidebar.
+async function controlChanges(page: Page) {
   await page.addInitScript(() => {
     class Notices extends EventTarget {
       constructor(url: string) {
@@ -586,7 +582,203 @@ test("a change already read after pinning cannot discard the next page, but a ne
     }
     Reflect.set(window, "EventSource", Notices);
   });
-  const changed = () => page.evaluate(() => Reflect.get(window, "notices").dispatchEvent(new MessageEvent("changed", { data: "{}" })));
+  return () => page.evaluate(() => Reflect.get(window, "notices").dispatchEvent(new MessageEvent("changed", { data: "{}" })));
+}
+
+for (const elsewhere of [false, true]) test(`archiving the remembered conversation keeps it in All when the sidebar returns last (external=${elsewhere})`, async ({ page, app }) => {
+  await register(page, app.origin);
+  const id = await create(page, "刚打开的会话");
+  if (elsewhere) await create(page, "另一个会话");
+  await controlChanges(page);
+  await page.goto(`${app.origin}/chat?conversationId=${id}`);
+  await expect(chatTitle(page)).toHaveText("刚打开的会话");
+  const sidebar = await openRecentConversations(page);
+  await sidebar.getByRole("link", { name: "管理全部会话" }).click();
+  const row = page.getByRole("article", { name: "刚打开的会话" });
+  await expect(row).toBeVisible();
+  await chooseOption(page.getByLabel("会话状态"), "全部");
+  await expect(row.getByRole("button", { name: /更多操作/ })).toBeEnabled();
+  if (elsewhere) {
+    expect((await browserApi(page, `/api/conversations/${id}`, "PATCH", { archived: true })).status).toBe(200);
+  }
+  let release!: () => void;
+  const gate = new Promise<void>(resolve => { release = resolve; });
+  await page.route("**/api/conversations", async route => { await gate; await route.continue(); });
+  const restore = row.getByRole("button", { name: "恢复并打开" });
+  try {
+    if (elsewhere) {
+      await page.getByRole("article", { name: "另一个会话" }).getByRole("button", { name: "置顶", exact: true }).click();
+    } else {
+      await row.getByRole("button", { name: /更多操作/ }).click();
+      await page.getByRole("menuitem", { name: "归档", exact: true }).click();
+    }
+    await expect(restore).toBeVisible();
+  } finally { release(); }
+  await expect(page.getByLabel("搜索标题和消息正文")).toBeEnabled();
+  await expect(sidebar.locator(".sidebar-chat-open").filter({ hasText: "刚打开的会话" })).toHaveCount(0);
+  await expect(restore).toBeEnabled();
+  await restore.click();
+  await expect(chatTitle(page)).toHaveText("刚打开的会话");
+});
+
+test("a late restore cannot replace the conversation opened from the sidebar", async ({ page, app }) => {
+  await register(page, app.origin);
+  await controlChanges(page);
+  const old = await create(page, "待恢复的会话");
+  await browserApi(page, `/api/conversations/${old}`, "PATCH", { archived: true });
+  const next = await create(page, "选择的会话");
+  await manage(page, app.origin);
+  const sidebar = await openRecentConversations(page);
+  await chooseOption(page.getByLabel("会话状态"), "已归档");
+  let release!: () => void;
+  const gate = new Promise<void>(resolve => { release = resolve; });
+  const path = `/api/conversations/${old}`;
+  await page.route(`**${path}`, async route => {
+    if (route.request().method() === "PATCH") await gate;
+    await route.continue();
+  });
+  const restored = page.waitForResponse(response => response.url().endsWith(path) && response.request().method() === "PATCH");
+  try {
+    await page.getByRole("button", { name: "恢复并打开" }).click();
+    await expect(page.getByLabel("搜索标题和消息正文")).toBeDisabled();
+    await sidebar.getByRole("button", { name: "选择的会话", exact: true }).click();
+    await expect(chatTitle(page)).toHaveText("选择的会话");
+  } finally { release(); }
+  expect((await restored).ok()).toBe(true);
+  await expect(sidebar.getByRole("button", { name: "待恢复的会话", exact: true })).toBeVisible();
+  expect(await page.evaluate(() => localStorage.getItem("chat:last-active-id"))).toBe(next);
+  await page.reload();
+  await expect(chatTitle(page)).toHaveText("选择的会话");
+});
+
+test("opening a management result refreshes a stale sidebar summary without live notifications", async ({ page, app }) => {
+  await register(page, app.origin);
+  const id = await create(page, "之前的标题");
+  await controlChanges(page);
+  await manage(page, app.origin);
+  await expect(page.locator(".sidebar-chat-open").filter({ hasText: "之前的标题" }).first()).toBeAttached();
+  expect((await browserApi(page, `/api/conversations/${id}`, "PATCH", { title: "新会话标题" })).status).toBe(200);
+  await page.getByLabel("搜索标题和消息正文").fill("新会话标题");
+  const result = page.getByRole("article", { name: "新会话标题" });
+  await result.getByRole("button", { name: "打开会话" }).click();
+  await expect(chatTitle(page)).toHaveText("新会话标题");
+});
+
+test("a slow sidebar on focus leaves the new page and its selection intact", async ({ page, app }) => {
+  await register(page, app.origin);
+  for (let i = 0; i < 30; i++) await create(page, `重新显示 ${i}`);
+  await controlChanges(page);
+  await manage(page, app.origin);
+  const rows = page.getByRole("article");
+  await expect(rows).toHaveCount(30);
+  await expect(page.locator(".sidebar-chat-open").first()).toBeAttached();
+  await create(page, "回到前台");
+  let releaseSidebar!: () => void, releaseList!: () => void;
+  const sidebar = new Promise<void>(resolve => { releaseSidebar = resolve; });
+  const list = new Promise<void>(resolve => { releaseList = resolve; });
+  await page.route("**/api/conversations", async route => { await sidebar; await route.continue(); });
+  await page.route("**/api/conversations?*", async route => { await list; await route.continue(); });
+  const selected = rows.nth(30).getByRole("checkbox");
+  try {
+    await rows.first().getByRole("button", { name: /更多操作/ }).click();
+    await page.evaluate(() => window.dispatchEvent(new Event("focus")));
+    await expect(page.getByRole("menuitem", { name: "归档", exact: true })).toBeDisabled();
+    await page.keyboard.press("Escape");
+    releaseList();
+    await expect(page.getByRole("article", { name: "回到前台" })).toBeVisible();
+    await page.getByRole("button", { name: "加载更多会话" }).click();
+    await selected.check();
+  } finally { releaseList(); releaseSidebar(); }
+  await expect(page.locator(".sidebar-chat-open").filter({ hasText: "回到前台" }).first()).toBeAttached();
+  await page.getByRole("button", { name: "删除所选" }).click();
+  await expect(page.getByRole("dialog").getByRole("listitem")).toHaveCount(1);
+  await page.keyboard.press("Escape");
+  await expect(selected).toBeChecked();
+});
+
+test("a second return refreshes both the filtered list and sidebar despite delayed snapshots", async ({ page, app }) => {
+  await register(page, app.origin);
+  const id = await create(page, "回焦旧标题");
+  await controlChanges(page);
+  await manage(page, app.origin);
+  const list = (url: URL) => url.pathname === "/api/conversations" && url.searchParams.get("q") === "回焦";
+  await expect(page.getByRole("article", { name: "回焦旧标题" })).toBeVisible();
+  const sidebar = page.locator(".sidebar-chat-open");
+  await expect(sidebar.filter({ hasText: "回焦旧标题" }).first()).toBeAttached();
+  const filtered = page.waitForResponse(response => list(new URL(response.url())));
+  await page.getByLabel("搜索标题和消息正文").fill("回焦");
+  await filtered;
+  let release!: () => void;
+  const gate = new Promise<void>(resolve => { release = resolve; });
+  const captured = [];
+  for (const url of [list, "**/api/conversations"]) {
+    let capture!: () => void;
+    captured.push(new Promise<void>(resolve => { capture = resolve; }));
+    await page.route(url, async route => {
+      const response = await route.fetch();
+      capture();
+      await gate;
+      await route.fulfill({ response });
+    }, { times: 1 });
+  }
+  const focus = () => page.evaluate(() => {
+    window.dispatchEvent(new Event("blur"));
+    window.dispatchEvent(new Event("focus"));
+  });
+  const updated = page.getByRole("article", { name: "回焦新标题" });
+  try {
+    await focus();
+    await Promise.all(captured);
+    await browserApi(page, `/api/conversations/${id}`, "PATCH", { title: "回焦新标题" });
+    await focus();
+    await expect(updated).toBeVisible();
+    const old = page.waitForResponse(response => list(new URL(response.url())));
+    release();
+    await old;
+  } finally { release(); }
+  await expect(sidebar.filter({ hasText: "回焦新标题" }).first()).toBeAttached();
+  await expect(updated).toBeVisible();
+});
+
+test("a deferred sidebar refresh preserves a rejected tag edit and its error until retry", async ({ page, app }) => {
+  await register(page, app.origin);
+  const id = await create(page, "标签编辑");
+  const changed = await controlChanges(page);
+  await manage(page, app.origin);
+  const row = page.getByRole("article", { name: "标签编辑" });
+  await row.getByRole("button", { name: /更多操作/ }).click();
+  await page.getByRole("menuitem", { name: "编辑标签" }).click();
+  const input = row.getByLabel("标签（逗号分隔）");
+  await input.fill("旅行");
+  let release!: () => void;
+  const gate = new Promise<void>(resolve => { release = resolve; });
+  await page.route(`**/api/conversations/${id}`, async route => {
+    await gate;
+    await route.fulfill({ status: 409, json: { error: { message: "这个标签没有保存" } } });
+  }, { times: 1 });
+  const save = row.getByRole("button", { name: "保存标签" });
+  try {
+    await save.click();
+    await expect(input).toBeDisabled();
+    await create(page, "其他窗口新建");
+    await changed();
+    await expect(page.locator(".sidebar-chat-open").filter({ hasText: "其他窗口新建" }).first()).toBeAttached();
+  } finally { release(); }
+  await expect(page.getByRole("article", { name: "其他窗口新建" })).toBeVisible();
+  await expect(input).toHaveValue("旅行");
+  const alert = page.locator("main").getByRole("alert");
+  await expect(alert).toContainText("这个标签没有保存");
+  await save.click();
+  await expect(row.getByText("旅行", { exact: true })).toBeVisible();
+  await expect(alert).toHaveCount(0);
+});
+
+test("a change already read after pinning cannot discard the next page, but a newer change still refreshes", async ({ page, app }) => {
+  await page.clock.install();
+  await register(page, app.origin);
+  for (let i = 0; i < 31; i++) await create(page, `分页记录 ${i}`);
+  // Deliver the change before its PATCH response and hold the slower sidebar.
+  const changed = await controlChanges(page);
   await manage(page, app.origin);
   const rows = page.getByRole("article");
   await expect(rows).toHaveCount(30);

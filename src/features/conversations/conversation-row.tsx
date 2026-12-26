@@ -71,10 +71,10 @@ const ConversationRow = memo(function ConversationRow({ chat, selected, disabled
         <DropdownMenu modal={false}>
           <DropdownMenuTrigger asChild><Button id={`chat-actions-${chat.id}`} size="icon-sm" variant="ghost" className="item-row-action" aria-label={tf("ui.assistants.moreActionsFor", { v0: chat.title })} disabled={disabled}><MoreHorizontal aria-hidden="true" /></Button></DropdownMenuTrigger>
           <DropdownMenuContent align="end" onCloseAutoFocus={event => { if (editing) event.preventDefault(); }}><DropdownMenuGroup>
-            <DropdownMenuItem onSelect={() => void update(chat, { archived: !chat.archived })}>{chat.archived ? <ArchiveRestore aria-hidden="true" /> : <Archive aria-hidden="true" />}{chat.archived ? t("conversationRow.restore") : t("conversationRow.archive")}</DropdownMenuItem>
-            <DropdownMenuItem onSelect={() => { setTags(chat.tags.join(", ")); setEditing(true); }}><Tags aria-hidden="true" />{t("conversationRow.editTags")}</DropdownMenuItem>
-            <DropdownMenuItem onSelect={() => download(chat.id, "markdown")}><Download aria-hidden="true" />{`${t("conversationRow.export")} Markdown`}</DropdownMenuItem>
-            <DropdownMenuItem onSelect={() => download(chat.id, "json")}><Download aria-hidden="true" />{`${t("conversationRow.export")} JSON`}</DropdownMenuItem>
+            <DropdownMenuItem disabled={disabled} onSelect={() => void update(chat, { archived: !chat.archived })}>{chat.archived ? <ArchiveRestore aria-hidden="true" /> : <Archive aria-hidden="true" />}{chat.archived ? t("conversationRow.restore") : t("conversationRow.archive")}</DropdownMenuItem>
+            <DropdownMenuItem disabled={disabled} onSelect={() => { setTags(chat.tags.join(", ")); setEditing(true); }}><Tags aria-hidden="true" />{t("conversationRow.editTags")}</DropdownMenuItem>
+            <DropdownMenuItem disabled={disabled} onSelect={() => download(chat.id, "markdown")}><Download aria-hidden="true" />{`${t("conversationRow.export")} Markdown`}</DropdownMenuItem>
+            <DropdownMenuItem disabled={disabled} onSelect={() => download(chat.id, "json")}><Download aria-hidden="true" />{`${t("conversationRow.export")} JSON`}</DropdownMenuItem>
           </DropdownMenuGroup></DropdownMenuContent>
         </DropdownMenu>
       </div>

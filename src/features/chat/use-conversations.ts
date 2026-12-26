@@ -63,7 +63,7 @@ export function useConversations({ activeChatId, setActiveChatId, preferences, a
     };
   }, [activeChatId]);
   // The sidebar marks the conversation this page has open.
-  const { setActiveId: publishActive, setCreating: publishCreating, onRemoved, readVersion } = store;
+  const { setActiveId: publishActive, setCreating: publishCreating, onRemoved, lastRead: { version: readVersion } } = store;
   useEffect(() => { publishActive(activeChatId); }, [activeChatId, publishActive]);
   useEffect(() => () => publishActive(null), [publishActive]);
   useEffect(() => { publishCreating(creation !== null, creation?.workspaceGrantId); }, [creation, publishCreating]);
