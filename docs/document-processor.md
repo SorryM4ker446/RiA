@@ -1,20 +1,31 @@
 # Document processing and export
 
-Open **Knowledge → document details** to read a document, choose **Export** for a format,
-or choose **Edit copy** to revise extracted content before downloading it.
-Knowledge import accepts PDF, Word `.docx`, UTF-8 Markdown and TXT. It uses
-the bounded local extraction worker: up to 8 MiB, 200 PDF pages and 100,000
-extracted characters, with a 30-second parse deadline.
-Corrupt, encrypted, scanned-only and oversized documents fail visibly. OCR and
-legacy `.doc` are not supported.
+Open a document in **Knowledge** to read its stored text or choose **Export**.
+**Edit content** lets you revise the text page by page. **Save to knowledge base**
+updates the stored document and schedules indexing. RiA checks the version before
+saving, and an old citation can point to a superseded version. For a synced
+document, edit the original file and sync again. For a scan, wait for text
+recognition to finish. While saving is unavailable, **Edit copy** still lets
+you export the available text.
 
-The detail page defaults to original-text reading with two compact actions.
-Editing reveals content/preview tabs; filename and content-type settings remain
-collapsed under **Export options**. The editable copy lives only in the current page;
-download it before leaving. It does not update the stored document, search index
-or citations, and requires no model call. Returning to the original retains the
-copy until navigation. Failure and cancellation preserve edits; an obsolete source
-read cannot overwrite a newer copy. Citation anchors return to original text.
+**Export copy** downloads the current edits without saving them to the library.
+Check the layout in the preview tab and change the filename or syntax under
+**Export options**. Returning to the original keeps unsaved edits until you
+leave the page. A failed or cancelled export also keeps them.
+
+## Input limits
+
+| Source | Accepted input | Text recognition |
+| --- | --- | --- |
+| [Knowledge import](document-knowledge.md) | PDF, Word `.docx`, UTF-8 Markdown or TXT, up to 32 MiB per file | RiA can read scanned PDF pages in the background and index the recognised text. |
+| Chat attachments | PDF or Word `.docx` for document processing, up to 8 MiB per file. All uploads in one message share the six-file and 24 MiB limits. | Chat extracts existing text. Import a scan into Knowledge first for OCR. |
+| Standalone parse API | The same formats and file limit as knowledge import, in a multipart request of at most 33 MiB | Returns extracted text immediately and requires readable text. It does not start a background job. |
+
+The shared local parser allows up to 1,000 PDF pages and 4,000,000 extracted
+characters, with a 90-second parse deadline. Legacy `.doc` files are unsupported.
+When preparing a model request, RiA includes at most 100,000 characters of
+document attachment text in total. It rejects an oversized current message and
+can omit earlier attachments to stay within that limit.
 
 The independent document-processor navigation entry and workspace are removed.
 Existing `/document-processor` links redirect to the knowledge library; links
@@ -46,34 +57,35 @@ permit HTTP(S)/mailto only, and HTML exports carry a restrictive content policy.
 The preview runs in an iframe without script, form or same-origin permissions.
 Styles remain confined to that frame.
 
-Exports accept at most 100,000 characters and 20,000 syntax nodes, with nesting
-limited to 32 levels and tables to 2,000 rows / 64 columns. Output is capped at
-8 MiB. Invalid Unicode/control characters fail before generating XML or filenames.
-Generated files are not stored on the server; there are no new persistent tables,
-artifact directories or backup formats to migrate.
+Exports accept up to 4,000,000 characters and 20,000 syntax nodes, with nesting
+limited to 32 levels and tables to 2,000 rows and 64 columns. Preview and
+**Export copy** send a JSON body limited to 1 MiB, so a large stored document
+may still export directly when the edited copy exceeds the request limit.
+Output is capped at 8 MiB. Invalid Unicode or control characters fail before
+generating XML or filenames. RiA generates downloads on demand.
 
 ## Chat tools
 
-The existing unified registry exposes two additional built-in tools:
+Two built-in tools work with document content.
 
 | Tool | Behavior |
 | --- | --- |
 | `readDocument` | Read a knowledge document by `documentId`, with `offset` and `limit` (default 6,000, maximum 12,000 UTF-16 characters); returns page excerpts, a content version and `nextOffset` |
 | `convertDocument` | Prepare a download of a knowledge document (`documentId`) or a PDF or Word attachment (`attachmentId`) as `md`, `txt`, `html` or `docx`; returns a URL and a download button |
 
-The model can find document IDs through `searchKnowledge`. Both tools obey the
-conversation's document collections, assistant tool allowlist, shared execution
-records and run/step budgets. In the composer, type `/` and choose **Read document**
+The model can find document IDs through `searchKnowledge`. Access to knowledge
+documents follows the conversation's topic scope. Both tools follow the
+assistant tool allowlist and run budgets. In the composer, type `/` and choose **Read document**
 or **Convert and export document**. Attached PDF or Word files are the source when
 there are any; otherwise choose a document by filename from the current topics.
 Converting with no message text runs at once and needs no model, one result per
 file, and a failure keeps the choice for a retry. With text, or for reading, the
-message goes to the model with the chosen document. A choice applies to one message
-and does not change which tools the model can use afterwards.
+message goes to the model. An attachment's extracted text travels with the
+message, so reading it needs no separate `readDocument` call. A choice applies
+to one message and does not change which tools the model can use afterwards.
 They do not read arbitrary filesystem paths, write files to granted folders or
 upload content. File saving happens when the user clicks download. Model-assisted
-chat remains subject to normal provider usage; editing and export in document
-details require no model key.
+chat remains subject to normal provider usage. Preview and export require no model key.
 
 Downloads in chat survive service restart while that source version exists; an
 attachment's copy lasts as long as the attachment does. A changed source returns 409 and requires a fresh conversion; a deleted source
@@ -86,14 +98,16 @@ All endpoints use the existing local session, Host/Origin checks and restore gat
 
 | Endpoint | Request / result |
 | --- | --- |
-| `POST /api/document-processor/parse` | Multipart `file` only; 9 MiB envelope; returns extracted pages, editable content, content syntax and limitations |
+| `POST /api/document-processor/parse` | Multipart `file` only, 33 MiB envelope. Returns extracted pages, editable content, syntax and limitations |
 | `POST /api/document-processor/export` | JSON `{ filename, content, syntax, format }`, at most 1 MiB; returns attachment bytes with UTF-8 filename metadata |
 | `GET /api/document-processor/source/:id` | Current full extracted knowledge document, without original file bytes |
+| `PATCH /api/documents/:id` | Save edited text with the current `contentHash` and a `pages` array of strings in the original page order |
 | `GET /api/documents/:id/export?format=docx&version=<hash>` | Download exactly the named source version; unsupported or duplicate parameters fail |
+| `GET /api/media/:id/export?format=docx` | Convert an existing PDF or Word attachment by its media ID |
 
-Parsing shares the existing document-preview quota of six attempts per minute.
-Exports and layout previews share 20 attempts per minute. Built-in tool execution
-also uses the existing tool quota. There are no automatic conversion retries.
+Parsing shares the document-preview quota of 30 attempts per minute.
+Exports and layout previews share 20 attempts per minute. Saving changes uses
+the document quota of 60 attempts per minute. There are no automatic conversion retries.
 
 ## Verification
 

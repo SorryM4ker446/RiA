@@ -10,6 +10,13 @@ the notes sorted by the model into topics, and **MEMORY.md**, the text itself.
 Knowledge entries are a different thing: part of the [knowledge base](document-knowledge.md),
 saved on request and found by matching. The switch does not touch them.
 
+A [prompt task](tasks.md#what-a-task-decides) starts with long-term memory off. Its
+switch applies to scheduled runs and to messages you type in the task's conversation.
+Changing it in either place updates the task. Deleting the task leaves the
+conversation with the last setting you chose. A [portable backup](workspace-backups.md)
+also captures the setting in effect at backup time. The restored conversation
+keeps that choice even though the task itself stays on the original device.
+
 ## How a note gets written
 
 Judging and extracting are separate, so neither can stand in for the other.
@@ -54,8 +61,8 @@ It answers with changes by line number: add, replace or remove. They are applied
 mechanically, so one bad reply cannot lose the rest; a reply that cannot be read changes
 nothing. A write checks the revision it read, so a person's deletion during the call
 stands. If another extraction moved the document instead, it reads the document again and
-tries once more, so two conversations noting at once both get written. The document holds at most 200 lines and 25,000 characters, the amount Claude Code
-loads, each note up to 500 characters. Once full, new notes stay out until the model
+tries once more. The document holds up to 200 lines and 25,000 characters, with
+up to 500 characters per note. Once full, new notes stay out until the model
 replaces or removes old ones.
 
 ## Topics

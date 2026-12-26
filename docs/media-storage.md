@@ -11,7 +11,7 @@ New generated images, videos, and uploaded attachments are written to private fi
 
 Media is part of the data: the files live in `media/` inside the data folder and move with it when the data is moved under **Settings → Storage**. The settings show no separate media location; `MEDIA_DIRECTORY` points elsewhere only in development and tests. Changing the installation directory or rebuilding `.desktop-runtime` does not move this storage. Media files are placed in a hashed workspace directory with server-generated UUID filenames. Client filenames and relative paths are never used to choose a filesystem destination.
 
-For a complete copy, **quit RiA and copy the whole data folder**, which holds the database and the media together (its location is under **Settings → Storage**). Existing automatic pre-migration database backups do not include media files. Reinstallation retains media only while the user-data directory is retained; manually deleting it removes the data.
+To copy the media and its references together, **quit RiA and copy the whole [data folder](data-location.md#what-lives-where)**. Automatic pre-migration database backups omit media files. A [portable workspace archive](workspace-backups.md) includes the managed media and generation recipes. Keep original project files used for local image edits separately.
 
 ## API contract
 
@@ -35,6 +35,8 @@ Responses carry no `Content-Length`: from Next.js 16.4.5 the framework removes `
 
 The chat UI passes the active `chatId` to record the generation source. External image and video clients may omit it. The server resolves private media locally before a model request. Current attachments and explicitly selected pictures can supply image bytes. Earlier image references cover uploads, chat tool results and image-mode answers. Reading a saved message returns its image references, and `readConversationHistory` with `imageIds` requests the corresponding pixels in the current conversation. Older documents can still supply extracted text. The request has a combined document-text limit of 100,000 characters, and oversized current documents produce an explicit error. [Pictures made in chat](media-library.md#pictures-made-in-chat)
 
+In chat, the assistant can also use a named local image that was read in the current conversation. RiA rechecks its version and access before generation. These local references and stored media share the four-image, 20 MiB limit. When a local reference is used, RiA saves the output without a replayable recipe. The upload and generation APIs still take stored media URLs.
+
 ## PDF and Word in chat
 
 In chat mode, use the paperclip or drag files into the composer to attach PDF and Word (`.docx`) files alongside images. Uploading parses all selected documents with the existing isolated document parser before storing any file in that batch. The composer displays a compact document card, a processing indicator and individual removal actions. Drafts retain uploaded references across reloads; sent messages offer original-file downloads and retain their references across restarts and portable backup/restore.
@@ -54,7 +56,7 @@ Legacy `.doc`, encrypted documents and PDFs without searchable text are unsuppor
 - Multipart requests have a 25 MiB limit including framing. Generation and message-write JSON have a 2 MiB limit. Chat JSON permits complete terminal scripts, approvals and history, with attachment count and file-size checks.
 - Generated output: images up to 20 MiB, videos up to 100 MiB. Supported video containers are MP4/QuickTime with an `ftyp` header and WebM with an EBML header.
 - MIME types must match recognized file signatures. This is not a malware scan or complete media-decoder validation.
-- Document MIME types must agree with their filename extension and parse successfully. Missing/`application/octet-stream` document MIME hints are normalized by extension and then validated against the actual bytes. Documents also retain the parser's 200-page, 100,000-character, bounded-worker and timeout limits.
+- Document MIME types must agree with their filename extension and parse successfully. Missing or `application/octet-stream` hints are normalised by extension and checked against the bytes. The [document parser](document-knowledge.md#bounds-and-supported-content) accepts up to 1,000 PDF pages. Chat additionally limits the combined extracted text to 100,000 characters.
 - Size checks read the request stream incrementally; omitting or lying about `Content-Length` does not bypass the limit.
 - Asset lookups resolve managed files before reading them. Managed paths are checked against server-generated names, and symlinks/junctions at the media root, owner directory, or file are rejected.
 - Responses use private/no-store caching, `nosniff`, and a restrictive content security policy. Video range requests return 206 or 416 as appropriate.
@@ -75,7 +77,7 @@ Runtime-only filesystem access is excluded from Turbopack file tracing. Preparat
 
 Deleting a message, replacing its media, regenerating later history, or deleting a conversation releases only the corresponding references. Shared assets remain available to other messages. The last-use timestamp is updated when references change, so a just-detached old asset receives a fresh 24-hour grace period.
 
-Stored generation recipes also protect their reference images. An input cannot be deleted or reclaimed while any generated output depends on it, even if no message references it. Removing an output releases only its dependencies and refreshes the inputs' grace period. Deleting a source conversation clears its source pointer without deleting the generated files. Reference counts and cleanup eligibility include both message and generation references.
+Stored generation recipes also protect their reference images. An input cannot be deleted or reclaimed while a saved generation recipe depends on it, even if no message references it. Removing an output releases only its dependencies and refreshes the inputs' grace period. Deleting a source conversation clears its source pointer without deleting the generated files. Reference counts and cleanup eligibility include both message and generation references.
 
 The storage page and media library require confirmation before reclaiming eligible files. Cleanup does not remove referenced assets, recent uploads/generations, or unrecognized files. Failed deletions retain a tombstone and can be retried. There is no automatic background cleanup. The explicit asset DELETE endpoint does not wait for the grace period, but still refuses to delete a referenced asset.
 
