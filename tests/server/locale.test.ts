@@ -4,7 +4,7 @@ import { join } from "node:path";
 import { test } from "node:test";
 import { zhCN } from "@/lib/locale/zh-CN";
 import { enUS } from "@/lib/locale/en-US";
-import { applyLocale, formatDateTime, formatList, getLocale, localizeMessage, normalizeLocale, subscribeLocale, systemLocale, t, tf } from "@/lib/locale";
+import { applyLocale, formatDateTime, formatList, formatRelativeTime, getLocale, localizeMessage, normalizeLocale, subscribeLocale, systemLocale, t, tf } from "@/lib/locale";
 import { ASSISTANT_BASE_PROMPT } from "@/lib/prompts";
 import { getApiErrorMessage } from "@/lib/api-error-message";
 import { readToolError } from "@/lib/ai/ui-message";
@@ -50,6 +50,23 @@ test("the default is Chinese, unsupported preferences fall back, and server rend
   const date = new Date("2026-10-20T12:00:00Z");
   const options: Intl.DateTimeFormatOptions = { timeZone: "UTC", month: "long", day: "numeric" };
   assert.equal(formatDateTime(date, options, "en-US"), date.toLocaleString("en-US", options));
+});
+
+test("relative times follow the current clock and locale across minute, day and year boundaries", () => {
+  const now = new Date(2026, 5, 18, 12).getTime();
+  for (const locale of ["zh-CN", "en-US", "zh-CN"] as const) {
+    const relative = new Intl.RelativeTimeFormat(locale, { numeric: "auto" });
+    assert.equal(formatRelativeTime(now, now, locale), relative.format(0, "second"));
+    assert.equal(formatRelativeTime(now, now + 60_000, locale), relative.format(-1, "minute"));
+    assert.equal(formatRelativeTime(new Date(2026, 5, 17, 23), now, locale), relative.format(-1, "day"));
+    for (const year of [2026, 2025]) {
+      const date = new Date(year, 5, 11, 12);
+      const options: Intl.DateTimeFormatOptions = { month: "short", day: "numeric" };
+      if (year !== 2026) options.year = "numeric";
+      assert.equal(formatRelativeTime(date, now, locale), date.toLocaleDateString(locale, options));
+    }
+    assert.equal(formatRelativeTime("invalid", now, locale), "invalid");
+  }
 });
 
 test("formatted dates read exactly as toLocaleString does, whether the formatter is new or reused", () => {

@@ -169,6 +169,15 @@ test("project chats keep their selection, move after a workspace change, and exi
 
     await chooseOption(workspaceFilter, "Blog-Studio");
     await expect(page.getByRole("article")).toHaveCount(1);
+    const composing = page.getByLabel("搜索标题和消息正文");
+    await composing.focus();
+    await composing.dispatchEvent("compositionstart");
+    await composing.fill("项");
+    const incompleteQueries: string[] = [];
+    page.on("request", request => {
+      const url = new URL(request.url());
+      if (url.pathname === "/api/conversations" && url.searchParams.get("q") === "项") incompleteQueries.push(request.url());
+    });
     await page.emulateMedia({ reducedMotion: "no-preference" });
     const exits = page.evaluate(key => new Promise<boolean>(resolve => {
       const target = document.querySelector<HTMLElement>(`[data-removal-key="${CSS.escape(key)}"]`);
@@ -184,6 +193,11 @@ test("project chats keep their selection, move after a workspace change, and exi
     expect(await exits).toBe(true);
     await expect(blogGroup).toHaveCount(0);
     await expect(workspaceFilter).toContainText("全部");
+    await expect(page.locator(".conversation-results")).toHaveAttribute("aria-busy", "false");
+    await expect(composing).toHaveValue("项");
+    expect(incompleteQueries).toEqual([]);
+    await composing.clear();
+    await composing.dispatchEvent("compositionend");
     await expect(ordinaryGroup.getByRole("button", { name: "项目已有会话", exact: true })).toBeVisible();
     expect((await browserData(page, `/api/conversations/${existing}`)).workspaceGrantId).toBeNull();
     const ordinaryResponse = page.waitForResponse(response => new URL(response.url()).pathname === "/api/conversations" && response.request().method() === "POST");
@@ -385,6 +399,132 @@ test("search controls keep their appearance during reads and ignore obsolete sta
   expect(await appearance()).toEqual(baseline);
 });
 
+test("refocusing retries a failed conversation list independently of the sidebar", async ({ page, app }) => {
+  await register(page, app.origin);
+  await create(page, "重新读取");
+  let fail = true;
+  await page.route(url => url.pathname === "/api/conversations", route => {
+    if (fail || !new URL(route.request().url()).searchParams.has("state")) {
+      return route.fulfill({ status: 503, json: {} });
+    }
+    return route.continue();
+  });
+  await manage(page, app.origin);
+  await expect(page.locator("main").getByRole("alert")).toBeVisible();
+  fail = false;
+  await page.evaluate(() => window.dispatchEvent(new Event("focus")));
+  await expect(page.getByRole("article", { name: "重新读取" })).toBeVisible();
+  await expect(page.locator("main").getByRole("alert")).toHaveCount(0);
+});
+
+test("conversation filters wait for composition to end before debouncing or accepting Enter", async ({ page, app }) => {
+  await page.clock.install();
+  await register(page, app.origin);
+  await create(page, "東京旅行");
+  await manage(page, app.origin);
+  await expect(page.getByRole("article", { name: "東京旅行" })).toBeVisible();
+  await page.clock.pauseAt(Date.now() + 1000);
+  const reads: string[][] = [];
+  page.on("request", request => {
+    const url = new URL(request.url());
+    if (url.pathname === "/api/conversations" && url.searchParams.has("q")) {
+      reads.push([url.searchParams.get("q")!, url.searchParams.get("tag") ?? ""]);
+    }
+  });
+  const search = page.getByLabel("搜索标题和消息正文");
+  const tag = page.getByLabel("标签筛选");
+  for (const [field, text] of [[search, "東京"], [tag, "旅行"]] as const) {
+    await field.focus();
+    await field.dispatchEvent("compositionstart");
+    await field.fill(text);
+    await field.dispatchEvent("keydown", { key: "Enter", isComposing: true });
+    await page.clock.runFor(300);
+    await field.dispatchEvent("compositionend", { data: text });
+    await page.clock.runFor(299);
+    expect(reads).toHaveLength(field === search ? 0 : 1);
+    if (field === search) await page.clock.runFor(1);
+    else await field.press("Enter");
+    await expect.poll(() => reads.length).toBe(field === search ? 1 : 2);
+  }
+  await page.clock.runFor(300);
+  await expect(page.getByText("没有符合条件的会话。", { exact: true })).toBeVisible();
+  expect(reads).toEqual([["東京", ""], ["東京", "旅行"]]);
+});
+
+test("conversation times and language update without losing selection or a tag draft", async ({ page, app }) => {
+  await page.clock.install();
+  await register(page, app.origin);
+  await create(page, "编辑中的会话");
+  await manage(page, app.origin);
+  const row = page.getByRole("article", { name: "编辑中的会话" });
+  const time = row.locator("time");
+  await row.getByRole("checkbox").check();
+  await row.getByRole("button", { name: /更多操作/ }).click();
+  await page.getByRole("menuitem", { name: "编辑标签" }).click();
+  const draft = row.getByRole("textbox");
+  await draft.fill("尚未保存");
+  const originalTitle = await time.getAttribute("title");
+  await page.clock.fastForward(60_000);
+  await expect(time).toHaveText(/1\s*分钟前/);
+  await expect(draft).toBeFocused();
+  await page.evaluate(() => window.dispatchEvent(new StorageEvent("storage", { key: "ui:locale", newValue: "en-US" })));
+  await expect(row.getByRole("checkbox", { name: "Select 编辑中的会话" })).toBeChecked();
+  await expect(row.getByLabel("Tags (comma-separated)")).toHaveValue("尚未保存");
+  await expect(draft).toBeFocused();
+  await expect(time).toHaveText("1 minute ago");
+  const englishTitle = await time.evaluate(node => new Date(node.getAttribute("datetime")!).toLocaleString("en-US", {
+    month: "2-digit", day: "2-digit", hour: "2-digit", minute: "2-digit",
+  }));
+  expect(englishTitle).not.toBe(originalTitle);
+  await expect(time).toHaveAttribute("title", englishTitle);
+});
+
+test("a pin finishing after the search changes cannot reload its old query", async ({ page, app }) => {
+  await page.clock.install();
+  await register(page, app.origin);
+  const id = await create(page, "原先讨论");
+  await create(page, "最新讨论");
+  await manage(page, app.origin);
+  const search = page.getByLabel("搜索标题和消息正文");
+  const original = page.getByRole("article", { name: "原先讨论" });
+  const current = page.getByRole("article", { name: "最新讨论" });
+  await expect(original).toBeVisible();
+  await expect(current).toBeVisible();
+  await search.fill("原先");
+  await filter(page);
+  await expect(current).toHaveCount(0);
+  await expect(original.getByRole("button", { name: "置顶", exact: true })).toBeEnabled();
+
+  let release!: () => void;
+  const gate = new Promise<void>(resolve => { release = resolve; });
+  await page.route(`**/api/conversations/${id}`, async route => {
+    if (route.request().method() === "PATCH") await gate;
+    await route.continue();
+  });
+  const pin = page.waitForRequest(request => request.method() === "PATCH" && request.url().endsWith(`/api/conversations/${id}`));
+  const queries: (string | null)[] = [];
+  try {
+    // Hold the typing delay until the row action has actually started.
+    await page.clock.pauseAt(Date.now() + 1000);
+    await search.fill("最新");
+    await original.getByRole("button", { name: "置顶", exact: true }).click();
+    expect((await pin).postDataJSON()).toEqual({ pinned: true });
+    await page.clock.runFor(300);
+    await expect(current).toBeVisible();
+    await expect(original).toHaveCount(0);
+    page.on("request", request => {
+      const url = new URL(request.url());
+      if (url.pathname === "/api/conversations" && url.searchParams.has("state")) queries.push(url.searchParams.get("q"));
+    });
+  } finally { release(); await page.clock.resume(); }
+  await expect(search).toBeEnabled();
+  await expect(current.getByRole("button", { name: "置顶", exact: true })).toBeEnabled();
+  await expect(original).toHaveCount(0);
+  expect(queries).toContain("最新");
+  expect(queries.filter(q => q !== "最新")).toEqual([]);
+  expect((await browserData(page, `/api/conversations/${id}`)).pinned).toBe(true);
+});
+
 test("conversation search, pinning, tags and archive restoration survive browser and service restart", { tag: "@integration" }, async ({ page, app }) => {
   await register(page, app.origin);
   const id = await create(page, "旅行记录");
@@ -431,11 +571,99 @@ test("conversation search, pinning, tags and archive restoration survive browser
   expect(app.providerCalls).toHaveLength(0);
 });
 
+test("a change already read after pinning cannot discard the next page, but a newer change still refreshes", async ({ page, app }) => {
+  await page.clock.install();
+  await register(page, app.origin);
+  for (let i = 0; i < 31; i++) await create(page, `分页记录 ${i}`);
+  // Deliver the change before its PATCH response and hold the slower sidebar.
+  await page.addInitScript(() => {
+    class Notices extends EventTarget {
+      constructor(url: string) {
+        super();
+        if (url === "/api/conversations/events") Reflect.set(window, "notices", this);
+      }
+      close() {}
+    }
+    Reflect.set(window, "EventSource", Notices);
+  });
+  const changed = () => page.evaluate(() => Reflect.get(window, "notices").dispatchEvent(new MessageEvent("changed", { data: "{}" })));
+  await manage(page, app.origin);
+  const rows = page.getByRole("article");
+  await expect(rows).toHaveCount(30);
+  await expect(page.locator(".sidebar-chat-open").first()).toBeAttached();
+  await page.clock.pauseAt(Date.now() + 1000);
+  let release!: () => void;
+  const gate = new Promise<void>(resolve => { release = resolve; });
+  const sidebar = (url: URL) => url.pathname === "/api/conversations" && !url.search;
+  await page.route(sidebar, async route => { await gate; await route.continue(); });
+  await page.route("**/api/conversations/*", async route => {
+    if (route.request().method() !== "PATCH") return route.continue();
+    const response = await route.fetch();
+    await changed();
+    await route.fulfill({ response });
+  });
+  const reads: string[] = [];
+  page.on("request", request => {
+    const url = new URL(request.url());
+    if (url.pathname === "/api/conversations" && request.method() === "GET") {
+      reads.push(sidebar(url) ? "sidebar" : url.searchParams.has("cursor") ? "more" : "first");
+    }
+  });
+  const more = page.getByRole("button", { name: "加载更多会话" });
+  try {
+    const pending = page.waitForRequest(request => sidebar(new URL(request.url())));
+    await rows.first().getByRole("button", { name: "置顶", exact: true }).click();
+    await pending;
+    await page.clock.runFor(200);
+  } finally { release(); }
+  await more.click();
+  await expect(rows).toHaveCount(31);
+  await page.clock.runFor(200);
+  expect(reads.filter(read => read === "sidebar")).toHaveLength(1);
+  expect(reads.filter(read => read !== "sidebar")).toEqual(["first", "more"]);
+  // In the opposite order, a later sidebar read must outlive the manager's
+  // slow response. The new conversation is absent from that older snapshot.
+  let releaseList!: () => void;
+  const slowList = new Promise<void>(resolve => { releaseList = resolve; });
+  let captured!: () => void;
+  const snapshot = new Promise<void>(resolve => { captured = resolve; });
+  await page.route("**/api/conversations?*", async route => {
+    const response = await route.fetch();
+    captured();
+    await slowList;
+    await route.fulfill({ response });
+  }, { times: 1 });
+  try {
+    await rows.first().getByRole("button", { name: "取消置顶", exact: true }).click();
+    await snapshot;
+    await create(page, "来自其他窗口");
+    await changed();
+    await page.clock.runFor(200);
+    await expect(page.locator(".sidebar-chat-open").filter({ hasText: "来自其他窗口" }).first()).toBeAttached();
+  } finally { releaseList(); }
+  await expect(page.getByRole("article", { name: "来自其他窗口" })).toBeVisible();
+  await expect(rows).toHaveCount(30);
+  await expect(more).toBeEnabled();
+});
+
 test("conversation pagination and bulk deletion require visible selection and explicit confirmation", { tag: "@integration" }, async ({ page, app }) => {
   await register(page, app.origin);
   for (let i = 0; i < 33; i++) await create(page, `批量会话 ${i}`);
   await manage(page, app.origin);
   await expect(page.getByRole("article")).toHaveCount(30);
+  const search = page.getByLabel("搜索标题和消息正文");
+  const more = page.getByRole("button", { name: "加载更多会话" });
+  const first = page.getByRole("article").first().getByRole("checkbox");
+  await first.check();
+  await search.focus();
+  await search.dispatchEvent("compositionstart");
+  await search.fill("批量");
+  await expect(more).toBeDisabled();
+  await expect(page.getByRole("button", { name: "删除所选" })).toBeDisabled();
+  await search.clear();
+  await search.dispatchEvent("compositionend");
+  await expect(first).toBeChecked();
+  await first.uncheck();
   await page.getByRole("button", { name: "加载更多会话" }).click();
   await expect(page.getByRole("article")).toHaveCount(33);
   await page.getByRole("checkbox", { name: "选择 批量会话 0", exact: true }).check();
@@ -447,6 +675,19 @@ test("conversation pagination and bulk deletion require visible selection and ex
   await expect(confirm.getByRole("button", { name: "取消删除" })).toBeFocused();
   await page.keyboard.press("Escape");
   await expect(confirm).not.toBeVisible();
+  expect(app.readRows("SELECT id FROM chats")).toHaveLength(33);
+  // A refresh replaces the loaded pages. The open confirmation must not
+  // silently become permission to delete only the remaining first-page row.
+  await page.getByRole("button", { name: "清除选择" }).click();
+  const rows = page.getByRole("article");
+  await rows.first().getByRole("checkbox").check();
+  await rows.nth(30).getByRole("checkbox").check();
+  await page.getByRole("button", { name: "删除所选" }).click();
+  await expect(confirm.getByRole("listitem")).toHaveCount(2);
+  await page.evaluate(() => window.dispatchEvent(new Event("focus")));
+  await expect(page.locator("main article")).toHaveCount(30);
+  await expect(confirm).not.toBeVisible();
+  await expect(rows.first().getByRole("checkbox")).toBeChecked();
   expect(app.readRows("SELECT id FROM chats")).toHaveLength(33);
   await chooseOption(page.getByLabel("会话状态"), "全部");
   await filter(page);

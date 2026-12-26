@@ -6,13 +6,14 @@ The management page uses compact rows and an inline search/filter bar. Changing 
 
 ## Organizing history
 
-- Search matches literal fragments in conversation titles and all stored message text, including older messages outside the loaded chat page. Enter 2–200 characters and submit **Search**. Search returns conversations, not individual message locations; use **Load earlier messages** to read older history after opening one.
+- Search matches literal fragments in conversation titles and all stored message text, including older messages outside the loaded chat page. Enter 2–200 characters. Search and tag filters apply after a 300 ms pause or when you press Enter. With an input method, finish choosing characters first. Open a matching conversation and use **Load earlier messages** to read older history.
 - Pinned conversations appear first, followed by last-message time and ID. Metadata edits do not change the last-message time.
 - Tags are normalized with Unicode NFKC, trimmed and lowercased. Each conversation supports eight tags of up to 32 characters. Commas/control characters are invalid; duplicate normalized tags collapse into one. Tag filtering matches a complete tag.
 - Archived conversations disappear from the sidebar and the default list and can be searched with **Archived** or **All**. **Restore and open** makes one active again. Archiving does not delete messages or revoke API access. It does not make a conversation read-only or stop its independent tasks/reminders.
-- Select up to 50 loaded conversations to delete. The confirmation dialog lists exactly those titles. Changing filters or refreshing clears selection. Deletion is irreversible; an invalid, missing or foreign ID rejects the entire batch without deleting any conversation. Shared media references are retained, and unreferenced files still require the separate storage-cleanup confirmation.
+- Select up to 50 loaded conversations to delete. **Load more** and bulk deletion pause while a filter edit is pending. Applying different filters clears the selection. Refreshing the current results keeps only selected conversations still listed. If the confirmed list of conversations or their titles changes, the dialog closes so you can review the new selection.
+- Deletion is irreversible. An invalid, missing or foreign ID rejects the entire batch without deleting any conversation. Shared media references are retained, and unreferenced files still require the separate storage-cleanup confirmation.
 
-The manager loads 30 conversations at a time. It refreshes after conversation changes and when the window regains focus. Pinning, archiving and new messages can change the order between requests.
+The manager loads 30 conversations at a time. It refreshes after conversation changes and when the window regains focus. Pinning, archiving and new messages can change the order between requests. Relative time labels update every minute without fetching the list again.
 
 ## In-conversation navigation
 

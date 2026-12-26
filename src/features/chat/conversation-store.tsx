@@ -53,7 +53,7 @@ type SubagentListener = (notice: SubagentNotice | "ready") => void;
 /** What a background note-taking run did for a conversation (see announceMemoryWrite). */
 export type MemoryNotice = { chatId: string; outcome: "updated" | "unchanged" | "full" | "failed"; added: number; updated: number; removed: number; dropped: number };
 
-export type ReloadOutcome = { status: "read"; list: ChatSummary[] } | { status: "superseded" } | { status: "failed"; message: string };
+export type ReloadOutcome = { status: "read"; list: ChatSummary[]; version: number } | { status: "superseded" } | { status: "failed"; message: string };
 type RemovedListener = (id: string, remaining: ChatSummary[], removed: ChatSummary | undefined) => void;
 type RemovalPhase = "confirmed" | "after-animation";
 type ProjectPage = { cursor?: string | null; loading?: boolean; error?: string };
@@ -84,7 +84,7 @@ type Store = {
    * aside while another read is under way instead of making it stale.
    */
   reload: (options?: { include?: string | null; background?: boolean }) => Promise<ReloadOutcome>;
-  /** Counts the reads that landed, so a page can act on each new list whoever asked for it. */
+  /** Monotonic request ID of the last first-page read that landed. */
   readVersion: number;
   loadMore: () => Promise<string | null>;
   projectPages: Record<string, ProjectPage | undefined>;
@@ -176,6 +176,9 @@ export function ConversationStoreProvider({ children }: { children: ReactNode })
   }, []);
   // A change heard while a read is under way is read after it, not dropped.
   const readAgain = useRef(false);
+  // A foreground read started after a stream notice may already cover it.
+  // Keep notices separate from reads required by removals and invalidations.
+  const pendingNotice = useRef<{ due: boolean } | null>(null);
 
   const invalidatePage = useCallback(() => {
     loadingMore.current = null;
@@ -224,6 +227,7 @@ export function ConversationStoreProvider({ children }: { children: ReactNode })
     if (background && inFlight.current > 0) return { status: "superseded" };
     invalidate(true);
     const id = request.current;
+    const notice = pendingNotice.current;
     inFlight.current += 1;
     try {
       const payload = await chatApi.listConversations();
@@ -253,6 +257,9 @@ export function ConversationStoreProvider({ children }: { children: ReactNode })
             list.push(known);
             readAgain.current = true;
           }
+        } else if (notice && notice === pendingNotice.current) {
+          // Only this notice is covered. A change during the read still needs its own refresh.
+          pendingNotice.current = null;
         }
         // A page started during the refresh still belongs to the old list,
         // even if the new first page happens to return the same cursor.
@@ -267,7 +274,7 @@ export function ConversationStoreProvider({ children }: { children: ReactNode })
         cursorRef.current = payload.pageInfo?.nextCursor ?? null;
         setNextCursor(cursorRef.current);
         setIsLoading(false);
-        setReadVersion(version => version + 1);
+        setReadVersion(id);
       };
       const visible = grants ? sidebarWorkspaces(grants, list) : null;
       const remainingProjects = new Set(visible?.map(workspace => workspace.id));
@@ -280,7 +287,7 @@ export function ConversationStoreProvider({ children }: { children: ReactNode })
         finally { if (workspaceExit.current === exit) workspaceExit.current = null; }
         if (exit.signal.aborted) return { status: "superseded" };
       } else commit();
-      return { status: "read", list };
+      return { status: "read", list, version: id };
     } catch (error) {
       if (id !== request.current) return { status: "superseded" };
       // A list that could not be read cannot disprove anything; it stays as it was.
@@ -288,6 +295,10 @@ export function ConversationStoreProvider({ children }: { children: ReactNode })
       return { status: "failed", message: error instanceof Error ? error.message : t("chatApi.listConversationsFailed") };
     } finally {
       inFlight.current -= 1;
+      if (!inFlight.current && pendingNotice.current?.due) {
+        pendingNotice.current = null;
+        readAgain.current = true;
+      }
       if (inFlight.current === 0 && !removing.current.size && readAgain.current) {
         readAgain.current = false;
         void reloadRef.current({ include: visibleIdRef.current, background: true });
@@ -516,8 +527,12 @@ export function ConversationStoreProvider({ children }: { children: ReactNode })
     let timer = 0;
     const readSoon = () => {
       window.clearTimeout(timer);
+      const notice = { due: false };
+      pendingNotice.current = notice;
       timer = window.setTimeout(() => {
-        if (inFlight.current > 0) { readAgain.current = true; return; }
+        if (pendingNotice.current !== notice) return;
+        if (inFlight.current > 0) { notice.due = true; return; }
+        pendingNotice.current = null;
         void reloadRef.current({ include: visibleIdRef.current, background: true });
       }, COALESCE_MS);
     };
@@ -607,7 +622,7 @@ export function ConversationStoreProvider({ children }: { children: ReactNode })
       try { notice = JSON.parse((event as MessageEvent<string>).data); } catch { return; }
       tellSubagents(notice);
     });
-    return () => { connection.current = null; window.clearTimeout(timer); source.close(); };
+    return () => { connection.current = null; pendingNotice.current = null; window.clearTimeout(timer); source.close(); };
   }, [applyRemoval, update]);
 
   const value = useMemo<Store>(() => ({

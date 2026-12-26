@@ -29,7 +29,7 @@ The following suites run on demand outside the ordinary test and CI runs. The br
 | --- | --- |
 | `npm run test:visual` / `test:visual:update` | Compares (or records) screenshots of the main pages, at two widths, in both themes and both languages, against the git-ignored `.visual-baseline/`. Machine-specific: record before an interface change, compare after it. |
 | `npm run test:perf` | In Chromium, measures switching between long conversations, typing delay and opening the command palette, and prints the numbers with main-thread long tasks. Only a gross regression fails it. |
-| `npm run test:desktop:window:e2e` | After `npm run desktop:build`, runs the full Electron window scenarios and the chat performance test serially against that build. Use `-- --grep "@desktop"` or `-- --grep "@perf"` to select one mode. |
+| `npm run test:desktop:window:e2e` | After `npm run desktop:build`, runs the full Electron window scenarios and performance tests serially against that build. Use `-- --grep "@desktop"` or `-- --grep "@perf"` to select one mode. |
 | `npm run test:real` | Scenarios against a real model provider; they cost money. See [Real model scenarios](#real-model-scenarios). |
 
 Regenerate Prisma after a schema change. After a dependency change, verify a clean installation from the lockfile. For packaging changes, follow the [Windows desktop job](ci-validation.md#windows-desktop) through packaged smoke and installer verification.
@@ -48,17 +48,20 @@ The smoke harness drives a real window through `electron/smoke-run.ts`, with Ele
 
 The Windows examples use `npm.cmd` when passing options after `--`. Some PowerShell wrappers consume the separator, so npm can treat a Playwright filter as its own option and run the entire suite.
 
-Build once for the current source. Run the caption and smoke checks together with `test:desktop:window`. Use `test:desktop:window:e2e` for Playwright interactions in the production window. The following examples select the full-window scenarios, a single file and the separate performance test.
+Build once for the current source. Run the caption and smoke checks together with `test:desktop:window`. Use `test:desktop:window:e2e` for Playwright interactions in the production window. The following examples select the full-window scenarios, individual files and the performance tests.
 
 ```powershell
 npm run desktop:build
 npm run test:desktop:window
 npm.cmd run test:desktop:window:e2e -- --grep "@desktop"
 npm.cmd run test:desktop:window:e2e -- tests/e2e/desktop-subagent-context.spec.ts
+npm.cmd run test:desktop:window:e2e -- tests/e2e/desktop-conversation-filters.spec.ts
 npm.cmd run test:desktop:window:e2e -- --grep "@perf"
 ```
 
-[playwright.desktop.config.ts](../playwright.desktop.config.ts) selects `@desktop` and `@perf` cases in `desktop-*.spec.ts` and `chat-window.spec.ts`. It runs one worker with zero retries to keep focus in a single window. Full mode uses the production window factory, startup presentation, Windows caption, preload, IPC handlers, background throttling and quit sequence. The performance test starts at 1280 × 800 with startup animation and background throttling disabled. It measures typing and streaming, instruments IPC and SQLite commits, and simulates slow commits and renderer loss.
+[playwright.desktop.config.ts](../playwright.desktop.config.ts) selects `@desktop` and `@perf` cases in `desktop-*.spec.ts` and `chat-window.spec.ts`. It runs one worker with zero retries to keep focus in a single window. Full mode uses the production window factory, startup presentation, Windows caption, preload, IPC handlers, background throttling and quit sequence. Performance tests start at 1280 × 800 with startup animation and background throttling disabled. The chat test measures typing and streaming, instruments IPC and SQLite commits, and simulates slow commits and renderer loss.
+
+The [conversation filter test](../tests/e2e/desktop-conversation-filters.spec.ts) loads 20, 100 and 200 SQLite conversations through the real paging controls. It checks that typing leaves the sampled row alone, that selection respects the 50-row limit and that each filter returns the expected row. The `conversation-filters.json` attachment records input handling and time to the next animation frame callback in milliseconds (median, p95, maximum), a checkbox click to the next callback, and the last input to the filtered rows appearing in the DOM, including the debounce. Compare timings on the same machine. The callbacks precede physical display.
 
 Most cases use [startDesktopWindow](../tests/helpers/desktop-window.ts). Playwright owns an offline service, a temporary workspace database, a separate composer database, a cache and an Electron profile. Restarting within the same case reuses these records. Teardown waits for the processes to exit before removing the workspace. In `desktop-service.spec.ts`, Electron itself owns the service so the test can check restart and verify that quitting closes the listener.
 

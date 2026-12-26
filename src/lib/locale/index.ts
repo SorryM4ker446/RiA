@@ -67,6 +67,7 @@ export function formatDateTime(value: string | number | Date, options: Intl.Date
   }
   return formatter.format(date);
 }
+const relativeTimeFormats = new Map<Locale, Intl.RelativeTimeFormat>();
 /**
  * Recent moments read relative ("刚刚", "5 分钟前", "昨天"); anything older than a week reads as a
  * date, with the year only when it differs from now's. Under an hour counts minutes; past that, days
@@ -77,7 +78,11 @@ export function formatRelativeTime(value: string | number | Date, now: number = 
   const time = date.getTime();
   if (Number.isNaN(time)) return String(value);
   const seconds = Math.round((time - now) / 1000);
-  const relative = new Intl.RelativeTimeFormat(locale, { numeric: "auto" });
+  let relative = relativeTimeFormats.get(locale);
+  if (!relative) {
+    relative = new Intl.RelativeTimeFormat(locale, { numeric: "auto" });
+    relativeTimeFormats.set(locale, relative);
+  }
   if (Math.abs(seconds) < 45) return relative.format(0, "second");
   if (Math.abs(seconds) < 3600) return relative.format(Math.round(seconds / 60), "minute");
   const startOfDay = (moment: number) => { const day = new Date(moment); day.setHours(0, 0, 0, 0); return day.getTime(); };
@@ -85,7 +90,7 @@ export function formatRelativeTime(value: string | number | Date, now: number = 
   if (days === 0) return relative.format(Math.round(seconds / 3600), "hour");
   if (Math.abs(days) < 7) return relative.format(days, "day");
   const sameYear = date.getFullYear() === new Date(now).getFullYear();
-  return date.toLocaleDateString(locale, sameYear ? { month: "short", day: "numeric" } : { year: "numeric", month: "short", day: "numeric" });
+  return formatDateTime(date, sameYear ? { month: "short", day: "numeric" } : { year: "numeric", month: "short", day: "numeric" }, locale);
 }
 export function formatNumber(value: number, options: Intl.NumberFormatOptions = {}): string {
   return value.toLocaleString(getLocale(), options);
