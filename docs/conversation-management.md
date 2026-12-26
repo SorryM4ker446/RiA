@@ -60,7 +60,7 @@ All operations require normal ownership/session and desktop Host/Cookie checks. 
 | `GET /api/conversations` | Optional `q`, `tag`, `state=active\|archived\|all`, `workspace=none\|id:<grant-id>`, `limit=1..100` and opaque `cursor`. Defaults to active in all workspaces, 30 rows. The first unfiltered active page includes authorized `workspaces` with `hasActiveConversations` calculated across all pages. |
 | `POST /api/conversations` | Accepts optional `id`, `title`, `titleSource`, `assistantTemplateId`, `modelPreferences` and `workspaceGrantId`. An unavailable grant returns `409 CONFLICT`. |
 | `GET /api/conversations/:id` | Summary with `pinned`, `archived`, `tags`, timestamps and `messageCount` |
-| `PATCH /api/conversations/:id` | Submit a nonempty set of changes to the title, pinned or archived state, tags, workspace, approval rule, memory setting, assistant or model selection. Send `unread: false` to mark the conversation read. Returns the updated summary. |
+| `PATCH /api/conversations/:id` | Submit a nonempty set of changes to the title, pinned or archived state, tags, workspace, approval rule, memory setting, assistant or model selection. To [mark the conversation read](local-api.md), send `unread: false` with the `readThrough` value from the newest message page displayed in the window. A newer reply stays unread. Returns the current summary. |
 | `POST /api/conversations/bulk-delete` | `{ "ids": ["chat-id"], "confirm": true }`; 1–50 unique IDs, 16 KiB body; returns `data.deletedCount` |
 | `GET /api/conversations/:id/export?format=markdown` | `markdown` (default) or `json`; attachment response with safe filename, `Cache-Control: no-store` and `X-Content-Type-Options: nosniff` |
 

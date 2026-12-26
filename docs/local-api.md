@@ -99,7 +99,9 @@ When rejecting to revise the request, include `revising: true` with the approval
 | `subagent` | Update the matching delegated task. Refresh the conversation's sub-agent list after a missed event. |
 | `memory` | Update the memory write notification for the relevant conversation. |
 
-Conversation summaries add `answering` (a turn is running in it now, or waiting for a place, whoever started it), `queued` (that turn is waiting for a place) and `unread` (an answer ended there that has not been opened). A conversation's title is written by a model only while it is the placeholder made from its first message; see [Conversation titles](conversation-management.md#conversation-titles). `PATCH /api/conversations/:id` with `{ "unread": false }` marks it read; only the service marks a conversation unread, when a turn ends there other than one stopped by the user.
+Conversation summaries add `answering` (a turn is running in it now, or waiting for a place, whoever started it), `queued` (that turn is waiting for a place) and `unread` (an answer ended there that has not been opened). A conversation's title is written by a model only while it is the placeholder made from its first message. See [Conversation titles](conversation-management.md#conversation-titles). Only the service marks a conversation unread, when a turn ends there other than one stopped by the user.
+
+The newest page from `GET /api/conversations/:id/messages` includes a `readThrough` object with `lastMessageAt` and `messageCount` from the same snapshot as the messages. Older pages omit it. Once the window displays that page, send its `readThrough` with `unread: false` to `PATCH /api/conversations/:id`. The sidebar may already describe a newer reply. Submit other changes separately. If either value has changed, the service returns the current summary without clearing the unread flag. The older `{ "unread": false }` request still marks the conversation read unconditionally.
 
 Running turns live as long as the service process. A turn still running when the service stops is lost, as before, and its run record says so on restart.
 

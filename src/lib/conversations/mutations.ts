@@ -4,7 +4,7 @@ import { pruneTerminalLogs } from "@/lib/terminal/logs";
 import { activeTerminalSessionIds, stopTerminalCommandsForChat } from "@/lib/terminal/live-sessions";
 import { ApiError } from "@/lib/server/api-error";
 import { truncateTitle } from "@/lib/ai/ui-message";
-import { awaitingApproval, chatTagSchema, conversationInclude, conversationSummary } from "@/lib/conversations/query";
+import { awaitsApproval, chatTagSchema, conversationInclude, conversationSummary } from "@/lib/conversations/query";
 import { Prisma } from "@prisma/client";
 import { assistantIdSchema, readAssistantSnapshot } from "@/lib/assistants/schema";
 import { resolveAssistant } from "@/lib/assistants/store";
@@ -33,7 +33,9 @@ export const updateConversationSchema = z.strictObject({
   tags: z.array(chatTagSchema).max(8).transform(tags => [...new Set(tags)].sort()).optional(),
   // Opening a conversation reads what arrived in it; only the service marks it unread.
   unread: z.literal(false).optional(),
+  readThrough: z.strictObject({ lastMessageAt: z.iso.datetime(), messageCount: z.int().nonnegative() }).optional(),
 }).refine(value => Object.keys(value).length > 0, "At least one field is required")
+  .refine(value => !value.readThrough || (value.unread === false && Object.keys(value).length === 2), "Send the read position only with unread: false")
   .refine(value => value.assistantTemplateId === undefined || value.ephemeral === undefined, "Apply a template separately from memory overrides");
 
 export const bulkDeleteSchema = z.strictObject({
@@ -42,6 +44,24 @@ export const bulkDeleteSchema = z.strictObject({
 });
 
 export async function updateConversation(id: string, input: z.infer<typeof updateConversationSchema>) {
+  const position = input.readThrough;
+  if (position) {
+    // Check the same message position the window opened. A reply can finish
+    // before this request reaches us, even after the user has switched away.
+    const { summary, changed } = await db.$transaction(async tx => {
+      const chat = await tx.chat.findUnique({ where: { id }, include: conversationInclude });
+      if (!chat) throw new ApiError({ code: "NOT_FOUND", message: t("server.conversation.notFound") });
+      const changed = chat.unread && chat.lastMessageAt.getTime() === Date.parse(position.lastMessageAt)
+        && chat._count.messages === position.messageCount;
+      if (changed) {
+        const receipt = await tx.chat.update({ where: { id }, data: { unread: false }, select: { updatedAt: true, unread: true } });
+        Object.assign(chat, receipt);
+      }
+      return { summary: conversationSummary(chat, await awaitsApproval(id, tx)), changed };
+    });
+    if (changed) announceConversationsChanged(id);
+    return summary;
+  }
   // A task's conversation belongs to the task: it stays a general-assistant
   // conversation, and its folder, approval rule and memory switch are the
   // task's, changed on the task.
@@ -85,7 +105,7 @@ export async function updateConversation(id: string, input: z.infer<typeof updat
       ...(input.unread !== undefined ? { unread: false } : {}),
       ...(input.tags !== undefined ? { tags: { deleteMany: {}, create: input.tags.map(label => ({ label })) } } : {}),
     }, include: conversationInclude });
-    return conversationSummary(chat, (await awaitingApproval([chat.id], tx)).has(chat.id));
+    return conversationSummary(chat, await awaitsApproval(chat.id, tx));
   });
   const readOnlyUpdate = input.unread === false && Object.keys(input).length === 1;
   announceConversationsChanged(readOnlyUpdate ? id : undefined, input.archived ? [id] : undefined, input.archived ? updated.updatedAt.toISOString() : undefined);

@@ -64,27 +64,32 @@ export async function getChat(chatId: string) {
  * replace, "manual" for a name someone gave. A conversation with no title of its own yet ("New Chat" or
  * its template's name) is "auto"; any other given title is kept ("named").
  */
-export async function createChat(params: { chatId?: string; title?: string; assistantTemplateId?: string; ephemeral?: boolean; titleSource?: "auto" | "manual"; modelPreferences?: ChatModelPreferences; workspaceGrantId?: string }) {
-  const { chatId, title, workspaceGrantId } = params;
+type ChatOptions = { chatId?: string; title?: string; assistantTemplateId?: string; ephemeral?: boolean; titleSource?: "auto" | "manual"; modelPreferences?: ChatModelPreferences; workspaceGrantId?: string };
+
+/** Resolve conversation defaults before the caller opens its write transaction. */
+export async function newChatData(params: Omit<ChatOptions, "workspaceGrantId">): Promise<Prisma.ChatUncheckedCreateInput> {
+  const { chatId, title } = params;
+  const assistant = params.assistantTemplateId ? await resolveAssistant(params.assistantTemplateId) : null;
+  return {
+    approvalRule: await defaultApprovalRule(),
+    ...(assistant ? { assistantConfig: assistant, ephemeral: !assistant.usesMemory } : {}),
+    modelPreferences: params.modelPreferences,
+    ...(chatId ? { id: chatId } : {}),
+    ...(params.ephemeral === undefined ? {} : { ephemeral: params.ephemeral }),
+    title: truncateTitle(title ?? assistant?.name ?? "New Chat"),
+    titleSource: params.titleSource ?? (title === undefined ? "auto" : "named"),
+    lastMessageAt: new Date(),
+  };
+}
+
+export async function createChat(params: ChatOptions) {
+  const { chatId, workspaceGrantId } = params;
   const findExisting = async (client: Pick<typeof db, "chat">) => chatId ? client.chat.findUnique({ where: { id: chatId } }) : null;
   if (!workspaceGrantId) {
     const existing = await findExisting(db);
     if (existing) return existing;
   }
-
-  const assistant = params.assistantTemplateId ? await resolveAssistant(params.assistantTemplateId) : null;
-  const data: Prisma.ChatUncheckedCreateInput = {
-      // A new conversation starts from the default approval rule; changing the default later leaves it as it is.
-      approvalRule: await defaultApprovalRule(),
-      ...(assistant ? { assistantConfig: assistant, ephemeral: !assistant.usesMemory } : {}),
-      modelPreferences: params.modelPreferences,
-      ...(chatId ? { id: chatId } : {}),
-      ...(params.ephemeral === undefined ? {} : { ephemeral: params.ephemeral }),
-      title: truncateTitle(title ?? assistant?.name ?? "New Chat"),
-      titleSource: params.titleSource ?? (title === undefined ? "auto" : "named"),
-      lastMessageAt: new Date(),
-      workspaceGrantId,
-  };
+  const data = { ...await newChatData(params), workspaceGrantId };
   const created = workspaceGrantId ? await db.$transaction(async tx => {
     await assertSelectableWorkspace(workspaceGrantId, tx);
     const existing = await findExisting(tx);
@@ -107,20 +112,29 @@ export async function deleteChat(chatId: string) {
 }
 
 export async function listChatMessagePage(chatId: string, options: PageOptions) {
-  if (!await getChat(chatId)) return null;
   const cursor = options.cursor;
-  const rows = await db.message.findMany({
-    where: { chatId, ...(cursor ? { OR: [
-      { createdAt: { lt: cursor.date } },
-      { createdAt: cursor.date, id: { lt: cursor.id } },
-    ] } : {}) },
-    orderBy: [{ createdAt: "desc" }, { id: "desc" }],
-    take: options.limit + 1,
-  });
+  // Only the newest page can acknowledge a reply. Its position must come
+  // from the same database snapshot as the messages the window receives.
+  const [chat, rows] = await db.$transaction([
+    cursor
+      ? db.chat.findUnique({ where: { id: chatId }, select: { id: true } })
+      : db.chat.findUnique({ where: { id: chatId }, select: { lastMessageAt: true, _count: { select: { messages: true } } } }),
+    db.message.findMany({
+      where: { chatId, ...(cursor ? { OR: [
+        { createdAt: { lt: cursor.date } },
+        { createdAt: cursor.date, id: { lt: cursor.id } },
+      ] } : {}) },
+      orderBy: [{ createdAt: "desc" }, { id: "desc" }],
+      take: options.limit + 1,
+    }),
+  ]);
+  if (!chat) return null;
   const page = pageResult(rows, options, `messages:${chatId}`, (row) => row.createdAt);
   const data = [];
   for (const message of page.data.reverse()) data.push(await migrateMessageMedia(message));
-  return { ...page, data };
+  return { ...page, data, ...("_count" in chat ? {
+    readThrough: { lastMessageAt: chat.lastMessageAt.toISOString(), messageCount: chat._count.messages },
+  } : {}) };
 }
 
 type CompletedRun = { id: string; reason?: string };
