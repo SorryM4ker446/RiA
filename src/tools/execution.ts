@@ -44,6 +44,7 @@ type ExecutionOptions = TurnConstraints & {
   discoveryCatalog?: DeferredTool[];
   delegation?: Delegation;
   parentCapabilities?: ParentCapabilities;
+  parentContext?: import("@/lib/agents/parent-context").ParentContext;
   onStepRecordFailure?: () => void; modelRef?: ModelRef; chatId?: string | null; runId?: string | null; toolCallId?: string; parentToolCallId?: string; subagentId?: string; toolIds?: string[]; compactionAllowance?: CompactionAllowance; usesMemory?: boolean; documentCollections?: string[]; signal?: AbortSignal; trigger: ToolTriggerType; resultBudgetUsed?: Map<string, number>; unattended?: boolean; scheduled?: boolean; userText?: readonly string[]; reviewHistory?: ReviewHistory; approvalReason?: string; imageScope?: ConversationImageScope; localFileImages?: LocalFileImages; preflightRefusal?: ToolApprovalRefusal };
 
 function skipReasonForRunRefusal(reason: string): ToolSkipReason {
@@ -363,6 +364,7 @@ export async function executeRegisteredTool(tool: AnyToolDescriptor, input: unkn
         toolIds: options.toolIds,
         directoryScope: options.delegation?.directoryScope,
         parentCapabilities: options.parentCapabilities,
+        parentContext: options.parentContext,
         compactionAllowance: options.compactionAllowance,
       });
     } catch (error) {
@@ -453,6 +455,7 @@ export async function createModelTools(options?: TurnConstraints & { budget?: Co
   localFileImages?: LocalFileImages;
   /** Workspace chosen when the parent turn was prepared, including an explicit absence. */
   parentGrantId?: string | null;
+  captureParentContext?: () => import("@/lib/agents/parent-context").ParentContext | undefined;
   subagent?: { delegation?: Delegation; id?: string; parentToolCallId: string; userText: readonly string[];
     onStep?: (id: string) => void; hold?: (name: string, input: unknown) => { notRun: true; reason: string } } }) {
   const resultBudgetUsed = new Map<string, number>();
@@ -658,6 +661,9 @@ export async function createModelTools(options?: TurnConstraints & { budget?: Co
       const userText = tool.id === EXTERNAL_FILE_DISCOVERY || tool.id === "generateImage" ? options?.reviewUserText?.slice(-1)
         : tool.id === "runSubagent" && options?.reviewUserText ? options.reviewUserText
         : ownWords(options?.reviewMessages?.() ?? callOptions?.messages ?? []);
+      // Bind the accepted model input before waiting for resource reservations.
+      const mode = tool.id === "runSubagent" && (input as { context?: string }).context;
+      const parentContext = mode === "summary" || mode === "fork" ? options?.captureParentContext?.() : undefined;
       // The SDK's step history omits the extra instructions fitted into this
       // call. Only words already given to the model count as user input.
       const pageUpdates = tool.id === "readWebPage" && options?.steering && !options.subagent
@@ -679,7 +685,7 @@ export async function createModelTools(options?: TurnConstraints & { budget?: Co
           return (await executeRegisteredTool(tool, input, { ...options, trigger: "auto", signal: callOptions?.abortSignal, toolCallId: callOptions?.toolCallId, parentToolCallId: options?.subagent?.parentToolCallId, subagentId: options?.subagent?.id, resultBudgetUsed,
             userText: pageUpdates.length ? [...(userText ?? []), ...userWords(pageUpdates.map(content => ({ role: "user", content })))] : userText,
             discoveryCatalog: tool.id === FIND_TOOLS_ID ? loading?.catalog : undefined,
-            delegation, parentCapabilities: tool.id === "runSubagent" ? parent : undefined,
+            delegation, parentContext, parentCapabilities: tool.id === "runSubagent" ? parent : undefined,
             preflightRefusal: refusal,
             approvalReason: tool.requiresApproval ? approvalReasonFor(callOptions?.messages ?? [], callOptions?.toolCallId) : undefined })).output;
         }, output => toolStepState(tool.id, output) === "done" && (tool.id !== "runTerminalCommand" || output?.status === "completed"));

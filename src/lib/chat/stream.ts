@@ -1,4 +1,5 @@
 import { stopReplySubagents } from "@/lib/agents/live-subagents";
+import { captureParentContext, type ParentContext } from "@/lib/agents/parent-context";
 import { appliedInstructions, type SteeringRecord } from "./steering";
 import { currentTurn } from "@/lib/models/call-slots";
 import { withModelCallSource, type CallSource } from "@/lib/models/call-context";
@@ -97,6 +98,7 @@ type ChatAnswer = { unverifiedReports?: boolean; unattendedReport?: boolean; usa
   historyMessages?: UIMessage[];
   resumedRecords?: SteeringRecord[];
   partialHistory?: PartialHistory;
+  historyGap?: { text: string; requests?: readonly string[] };
   /** The messages this request sent, and whether they and the summary leave nothing out. */
   foldHistory?: { messages: UIMessage[]; complete: () => boolean; revision: number; selection: ContextReport["history"] };
   /** Whose calls these are: a turn the user is waiting on, or a task that started on its own and is held to the background limits. */
@@ -109,7 +111,7 @@ const streamError = (error: unknown) => JSON.stringify(apiErrorPayload(normalize
  * tells the reader context is being organized, then the answer opens once it is
  * ready, so anything that refuses the answer from then on reads as a stream error.
  */
-export async function streamChatResponse(params: Omit<ChatAnswer, "modelMessages"> & ({ modelMessages: ModelMessage[]; settleContext?: undefined } | { modelMessages?: undefined; settleContext: () => Promise<Pick<ChatAnswer, "modelMessages" | "partialHistory">> })): Promise<TurnExecution> {
+export async function streamChatResponse(params: Omit<ChatAnswer, "modelMessages"> & ({ modelMessages: ModelMessage[]; settleContext?: undefined } | { modelMessages?: undefined; settleContext: () => Promise<Pick<ChatAnswer, "modelMessages" | "partialHistory" | "historyGap">> })): Promise<TurnExecution> {
   let settled: TurnResult | undefined;
   const onSettled = (result: TurnResult) => { settled = result; };
   // A fold may be what opens the response, or happen between tool steps
@@ -310,7 +312,20 @@ async function openChatAnswer(params: ChatAnswer & { onSettled: (result: TurnRes
       reviewUserText[reviewUserText.length - 1] = [request, ...reviewHistory.updates].join("\n");
   };
   refreshToolRequest();
+  let batchContext: ParentContext | undefined;
+  function captureBatch() {
+    if (batchContext) return batchContext;
+    const fitted = stepContext.delegationInput();
+    if (!fitted) return;
+    return batchContext = captureParentContext({
+      chatId: chat.id, runId, fitted, original: messages, historyGap: params.historyGap,
+      // Earlier applied updates are already part of their replayed user message.
+      updates: reviewHistory.updates.slice(appliedInstructions(resumedRecords).length),
+      textOnlySummary: !!foldState.textOnly && fitted.summary === stored?.summary,
+    });
+  }
   const modelTools = toolsEnabled ? await createModelTools({ onStepRecordFailure: () => { unverified = true; },
+    captureParentContext: captureBatch,
     signal, steering, claimedCalls, parentGrantId: params.projectGrantId ?? null, restartHistory: params.restartEvidence?.history,
     budget, modelRef, chatId: chat.id, runId, toolIds: input.assistant?.tools, usesMemory: params.usesMemory !== false, documentCollections: conversationCollections(input.conversationPolicy ?? chat), unattended, scheduled, compactionAllowance: params.compactionAllowance,
     reviewHistory,
@@ -471,6 +486,7 @@ async function openChatAnswer(params: ChatAnswer & { onSettled: (result: TurnRes
       // its instructions for recovery before the SDK can dispatch a tool.
       try {
         signal.throwIfAborted();
+        batchContext = undefined;
         if (steering?.pending) {
           const thinking = thinkingClock.report();
           const thinkingKind = thinking?.tailKind === undefined ? thinking?.kind : thinking.tailKind;

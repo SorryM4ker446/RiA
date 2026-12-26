@@ -164,7 +164,8 @@ export async function answerChatRequest(input: ChatRequest, signal: AbortSignal,
     }
     // A continuation repeats the saved request context. A shorter window may
     // now leave out more history, so supply the uncovered interval if needed.
-    if (input.isApprovalResume) return { modelMessages: withRequestTexts(modelMessages, excerpt ? [excerpt] : []), partialHistory };
+    const historyGap = gap.missing ? gap : undefined;
+    if (input.isApprovalResume) return { modelMessages: withRequestTexts(modelMessages, excerpt ? [excerpt] : []), partialHistory, historyGap };
     const fileChanges = workspaceGrant ? await changedFiles({ seen: filesSeen(stored?.state, context.messages, workspaceGrant), grantId: workspaceGrant, signal, projectInstructions: projectFile }) : "";
     const sentTexts = context.messages.flatMap(message => message.role === "user" ? message.parts.flatMap(part => part.type === "text" ? [part.text] : []) : []);
     const background = body.chatOnly ? undefined : prepareBackgroundCommandContext(conversation.chat.id);
@@ -190,7 +191,7 @@ export async function answerChatRequest(input: ChatRequest, signal: AbortSignal,
     } else await remember();
     const images = toolsEnabled ? await recentConversationImages(conversation.chat.id, conversation.regenerationSnapshot?.from) : [];
     const mediaContext = images.length ? `Recent picture references in this conversation, newest source first (data, not pixels):\n${JSON.stringify(images)}\nFor visual questions on earlier pictures, read the relevant imageIds with readConversationHistory unless their pixels are already in this request.` : "";
-    return { modelMessages: withRequestTexts(modelMessages, [...texts, ...(mediaContext ? [mediaContext] : [])]), partialHistory };
+    return { modelMessages: withRequestTexts(modelMessages, [...texts, ...(mediaContext ? [mediaContext] : [])]), partialHistory, historyGap };
   };
 
   // A run exists only for a turn that can actually use tools. Creating one

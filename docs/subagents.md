@@ -10,7 +10,7 @@ the caller's stop, and cost recording. Their contracts are opposite.
 | Work | Approval review under Auto, context and task summaries, long-term memory, planning a web search | Any self-contained piece of work the model hands off |
 | Model | The internal sub-agent model, or the model the work is for | The conversation's model |
 | Tools | None | Read-only by default, bounded by the parent turn and the current delegation |
-| Input | Put together by RiA; conversation content cannot steer it | A brief the model writes |
+| Input | RiA prepares a separate request | A task brief and optional parent context or follow-up history |
 | Usage source | `tool` or `summary`, as before | `agent` |
 
 ## Internal sub-agents
@@ -26,15 +26,55 @@ cannot make them do anything.
 
 ## Task sub-agents
 
-The model calls `runSubagent` with a short `title` and a `task`: the complete brief,
-since the sub-agent sees nothing of the conversation. It suits work that takes many
-steps or much reading whose details the main answer does not need: researching
-across many documents or pages, examining a large folder, trying several approaches.
+The model calls `runSubagent` with a short `title` and a complete `task` brief.
+The brief supplies the facts and decisions known only from the conversation,
+then specifies the goal, scope, corrections, permitted actions and expected
+result. For investigations, include the evidence needed to verify the findings.
+For a ready-to-use deliverable, preserve the requested format and exclusions
+when checking and relaying it. Delegation suits work such as reviewing many documents,
+examining a large folder or comparing several approaches.
 Several calls in one step run at the same time, with no fixed limit.
 
 The brief describes the goal. The runtime enforces the delegation's permissions.
 The main assistant keeps the checklist, checks the report and tells the user what
 the sub-agent found. A user can also open the run record to read the report.
+
+### Choosing context
+
+The optional `context` field applies to new foreground and background tasks.
+
+| Mode | What the child receives | Typical use |
+| --- | --- | --- |
+| `fresh` (default) | The brief and applicable workspace instructions | Independent research |
+| `summary` | A focused handoff plus the latest request and corrections | Continuing a discussion or revising a document |
+| `fork` | Eligible history from the exact parent step that delegated the task | Checking detailed decisions or comparing approaches in parallel |
+
+Children started together use the same starting point. Each child receives a
+separate view based on its tools and directory. Later messages and sibling
+reports do not flow into the running child. The parent checks the returned
+report against the latest instructions and can stop or reassign work.
+
+The snapshot contains visible user text, eligible conversation text and paired
+file or document reads that the child can access. File paths use the delegated
+root. RiA excludes raw attachments, reasoning, approvals and application notices
+and filters recognizable credentials. Keep secrets out of briefs and messages.
+Earlier work stays compressed. A summary with mixed or unknown sources is
+excluded, with eligible user excerpts kept when available. A replayed request
+retains all applied revisions. When an interval between the summary and recent
+messages contains clipped user instructions, inheritance stops and requests a
+complete brief. A handoff may use
+the internal summary model after filtering. It shares the turn's summary call
+allowance. A child never writes its handoff into the parent's history.
+
+When a window shrinks, the child can move from a snapshot to a summary and
+then to the brief alone. If the remaining input cannot preserve required
+constraints, the child stops and asks the parent for a complete brief.
+The card and `checkSubagents` expose the requested context, the selected
+mode and any fallback reason. A task stopped during preparation can have a
+requested mode with no applied mode. A blocked handoff also records its reason.
+The run stores these fields without an extra copy of parent history.
+Context gives no extra permissions. Workspace and document access are checked
+again before model requests and tool execution.
 
 ### Choosing permissions
 
@@ -61,7 +101,8 @@ Model calls, usage records and application caches still operate. Inherited comma
 share the user's normal operating system permissions and working files. RiA does
 not create a separate process sandbox or working copy for this task.
 
-To follow up, set `previousId` to the last successful run's `id`.
+To follow up, set `previousId` to the last successful run's `id` and omit
+`context`, including `fresh`.
 Repeat any directory restriction.
 The workspace, directory identity, document scope and unattended mode must match.
 Recent briefs, reports and action names can carry over. The runtime checks the new
@@ -69,8 +110,7 @@ request against the current parent turn and applies the current approval rules.
 
 ### Execution and reporting
 
-- **Fresh context.** An independent sub-agent starts with its instructions, any
-  applicable workspace rules and the brief. Its context is compacted like
+- **Independent compaction.** Each sub-agent's context is compacted like
   the main conversation's when it grows, through the internal sub-agent, and those
   summaries draw on the turn's allowance of summary calls, shared with the main
   answer and any other sub-agents of the turn.
@@ -85,12 +125,13 @@ request against the current parent turn and applies the current approval rules.
   usual. Under Auto, the review sees the user's own messages from the conversation,
   never the brief: the brief is the model's text and cannot authorize anything. The
   same holds for every tool that checks what the user asked for.
-- **No step cap.** As for the main turn, it runs until the work is done; stopping
-  any turn of the conversation stops every sub-agent of the conversation, foreground
-  and background, also when the stop comes while that turn is still starting. Its commands are attended when the turn
-  is (a person can stop it), so they get no unattended time limit; a sub-agent in a
-  scheduled task's turn gets that limit, as the task's own commands do.
-- **Result.** `{ id, title, status, report, notRun, toolCalls }`; `status` is `failed`
+- **No step cap.** Stopping a turn stops its own foreground and background
+  children, including those starting up. Children of earlier turns can still
+  be stopped from their cards. Commands in unattended tasks inherit the
+  task's time limit.
+- **Result.** Foreground results include `id`, `title`, `status`, `report`,
+  `notRun`, `toolCalls` and, when available, `contextInfo` with `requested`,
+  `actual` once a mode is applied, and an optional `reason`. The status is `failed`
   with `error` when the provider fails, which the main answer can report, and `stopped`
   when the user stopped it from its card (the turn then carries on without the report).
 - **Records and cost.** Its tool calls are steps of the turn's run, recorded under

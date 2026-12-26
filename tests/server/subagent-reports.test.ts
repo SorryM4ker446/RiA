@@ -11,7 +11,7 @@ process.env.RIA_TEST_PROVIDER = "1";
 const { db } = await import("@/db");
 const { startRun } = await import("@/lib/agent/runs");
 const { createChatToolSet } = await import("@/tools/execution");
-const { onSubagentEvent, onSubagentFinished, readSubagent, startSubagent, stopSubagent, formatReports } = await import("@/lib/agents/subagents");
+const { listSubagents, onSubagentEvent, onSubagentFinished, readSubagent, startSubagent, stopSubagent, formatReports } = await import("@/lib/agents/subagents");
 
 beforeEach(async (t: TestContext) => {
   t.mock.method(console, "info", () => {});
@@ -21,6 +21,80 @@ beforeEach(async (t: TestContext) => {
   await seedTestModelPreferences(db);
 });
 after(async () => { await db.$disconnect(); cleanup(); });
+
+test("new runs record a brief by default and follow-ups cannot request another parent context", async () => {
+  const { id: chatId } = await db.chat.create({ data: { title: "Brief" } });
+  const params = { chatId, title: "Review", task: "Check", background: false,
+    modelRef: CHAT_MODEL_REF, parentToolCallId: "delegate", userText: ["Private detail"] };
+  const first = await startSubagent(params);
+  const brief = { requested: "fresh", actual: "fresh" };
+  assert.deepEqual((await first.outcome).contextInfo, brief);
+  assert.deepEqual((await db.subagentRun.findUniqueOrThrow({ where: { id: first.id } })).contextInfo, brief);
+  const continuation = { ...params, previousId: first.id, parentToolCallId: "follow" };
+  for (const context of ["fresh", "summary", "fork"] as const) {
+    await assert.rejects(startSubagent({ ...continuation, context }), { code: "VALIDATION_ERROR" });
+  }
+  const follow = await startSubagent(continuation);
+  const result = await follow.outcome;
+  assert.equal(result.status, "done");
+  assert.equal(result.contextInfo, undefined);
+  assert.equal((await db.subagentRun.findUniqueOrThrow({ where: { id: follow.id } })).contextInfo, null);
+  const rows = await listSubagents(chatId);
+  assert.equal(rows.length, 2);
+  assert.deepEqual(rows.find(row => row.id === first.id)?.contextInfo, brief);
+  assert.equal(rows.find(row => row.id === follow.id)?.contextInfo, undefined);
+});
+
+test("a stop at launch preserves the requested mode without claiming a context decision", async () => {
+  const { id: chatId } = await db.chat.create({ data: { title: "Stop before fitting" } });
+  const off = onSubagentEvent(event => {
+    if (event.chatId === chatId && event.status === "running") stopSubagent(chatId, event.id);
+  });
+  try {
+    const child = await startSubagent({ chatId, title: "Review", task: "Check", context: "fork", background: false,
+      modelRef: CHAT_MODEL_REF, parentToolCallId: "delegate", userText: [] });
+    const result = await child.outcome;
+    assert.equal(result.status, "stopped");
+    const request = { requested: "fork" };
+    assert.deepEqual(result.contextInfo, request);
+    assert.deepEqual((await readSubagent(chatId, child.id))?.contextInfo, request);
+    const tools = await createChatToolSet({ chatId, modelRef: CHAT_MODEL_REF });
+    const detail = await tools.checkSubagents.execute!({ id: child.id }, { toolCallId: "check", messages: [] });
+    assert.deepEqual(detail.contextInfo, request);
+  } finally { off(); }
+});
+
+test("interrupted runs retain context metadata without exposing extra or unknown fields", async () => {
+  const { id: chatId } = await db.chat.create({ data: { title: "Restart" } });
+  const contextInfo = { requested: "fork", actual: "summary", reason: "window" };
+  const saved = await db.subagentRun.create({ data: { id: "prior-context", chatId, title: "Review", task: "Check",
+    toolCallId: "prior", background: true, contextInfo: { ...contextInfo, contents: "unrecognized field" } } });
+  const record = await readSubagent(chatId, saved.id);
+  assert.equal(record?.status, "interrupted");
+  assert.deepEqual(record.contextInfo, contextInfo);
+  assert.deepEqual((await listSubagents(chatId))[0].contextInfo, contextInfo);
+  for (const invalid of [{ ...contextInfo, reason: "unknown reason" }, { requested: "fork", actual: "invalid" },
+    { requested: "fork", reason: "invalid" }, { requested: "unknown" }]) {
+    await db.subagentRun.update({ where: { id: saved.id }, data: { contextInfo: invalid } });
+    assert.equal((await readSubagent(chatId, saved.id))?.contextInfo, undefined);
+  }
+});
+
+test("a blocked handoff publishes the same reason as its stored record without implying the child ran", async t => {
+  const { id: chatId } = await db.chat.create({ data: { title: "No parent" } });
+  const events: unknown[] = [];
+  t.after(onSubagentEvent(event => {
+    if (event.chatId === chatId && event.contextInfo) events.push([event.status, event.contextInfo]);
+  }));
+  const child = await startSubagent({ chatId, title: "Review", task: "Check", context: "summary", background: true,
+    modelRef: CHAT_MODEL_REF, parentToolCallId: "delegate", userText: [] });
+  const result = await child.outcome;
+  const blocked = { requested: "summary", reason: "unavailable" };
+  assert.equal(result.status, "failed");
+  assert.deepEqual(result.contextInfo, blocked);
+  assert.deepEqual(events, [["running", blocked], ["failed", blocked]]);
+  assert.deepEqual((await readSubagent(chatId, child.id))?.contextInfo, blocked);
+});
 
 test("a task cannot claim a manual background report through a follow-up before delivery", async () => {
   const { runInTurn } = await import("@/lib/models/call-slots");

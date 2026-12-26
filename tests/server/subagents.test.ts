@@ -48,8 +48,8 @@ type Step = { tool?: { name: string; input: unknown }; tools?: Array<{ name: str
 const isSubagent = (options: { prompt: unknown }) => JSON.stringify(options.prompt).includes("You are a sub-agent of RiA");
 
 /** The parent turn streams; each sub-agent generates. Both follow their own script and record what they were offered. */
-function script(t: TestContext, parent: Step[], subagent: (call: number, options: { prompt: unknown }) => Promise<Step> | Step) {
-  const seen = { parent: [] as Array<{ tools: string[]; prompt: string }>, subagent: [] as Array<{ tools: string[]; prompt: string }> };
+function script(t: TestContext, parent: Step[], subagent: (call: number, options: { prompt: unknown }) => Promise<Step> | Step, summarize?: (prompt: string) => string) {
+  const seen = { summary: [] as string[], parent: [] as Array<{ tools: string[]; prompt: string }>, subagent: [] as Array<{ tools: string[]; prompt: string }> };
   t.mock.method(languageModel, "doStream", async (options: { tools?: Array<{ name: string }>; prompt: unknown; abortSignal?: AbortSignal }) => {
     const step = parent[seen.parent.length] ?? { text: "Done." };
     seen.parent.push({ tools: (options.tools ?? []).map(tool => tool.name), prompt: JSON.stringify(options.prompt) });
@@ -65,7 +65,14 @@ function script(t: TestContext, parent: Step[], subagent: (call: number, options
   });
   const original = languageModel.doGenerate.bind(languageModel);
   t.mock.method(languageModel, "doGenerate", async (options: { prompt: unknown; tools?: Array<{ name: string }> }): Promise<LanguageModelV3GenerateResult> => {
-    if (!isSubagent(options)) return original(options as never);
+    if (!isSubagent(options)) {
+      const prompt = JSON.stringify(options.prompt);
+      if (prompt.includes("Write a handoff")) {
+        seen.summary.push(prompt);
+        if (summarize) return { content: [{ type: "text", text: summarize(prompt) }], finishReason: { unified: "stop", raw: undefined }, usage, warnings: [] };
+      }
+      return original(options as never);
+    }
     const call = seen.subagent.length;
     seen.subagent.push({ tools: (options.tools ?? []).map(tool => tool.name), prompt: JSON.stringify(options.prompt,
       (_key, value: unknown) => value instanceof Uint8Array ? Buffer.from(value).toString("base64") : value) });
@@ -104,6 +111,461 @@ async function reviewWorkspace(t: TestContext) {
   const { id: chatId } = await db.chat.create({ data: { title: "Review", workspaceGrantId: grant.id, approvalRule: "full" } });
   return { chatId, root, grantId: grant.id };
 }
+
+test("same-step forks share only the fitted user history and eligible paired reads, before any sibling report", async t => {
+  const { root, grantId, chatId } = await reviewWorkspace(t);
+  for (const folder of ["north", "south"]) {
+    await mkdir(join(root, folder));
+    await writeFile(join(root, folder, "record.txt"), "evidence-" + folder + "\napi_key=private-sentinel");
+  }
+  const children = ["north", "south"].map(directory => ({ name: "runSubagent", input: {
+    title: directory, task: "Inspect folder " + directory, directory, context: "fork",
+  } }));
+  const seen = script(t, [
+    { tools: ["north", "south"].map(folder => ({ name: "readProjectFile", input: { grantId, path: folder + "/record.txt" } })) },
+    { tools: [...children, { name: "runSubagent", input: { title: "Separate", task: "Independent", context: "fresh" } }] },
+  ], call => ({ text: "sibling-report-" + call }));
+  await ask(chatId, "Run basic checks only. Do not edit files.");
+  assert.equal(seen.subagent.length, 3);
+  assert.equal(seen.summary.length, 0);
+  for (const folder of ["north", "south"]) {
+    const prompt = seen.subagent.find(call => call.prompt.includes("Inspect folder " + folder))!.prompt;
+    assert.match(prompt, /Run basic checks only. Do not edit files/);
+    assert.ok(prompt.includes("evidence-" + folder));
+    assert.ok(!prompt.includes("evidence-" + (folder === "north" ? "south" : "north")));
+    assert.doesNotMatch(prompt, /sibling-report-|private-sentinel|parent-2-|tool-call|tool-result/);
+  }
+  assert.doesNotMatch(seen.subagent.find(call => call.prompt.includes("Independent"))!.prompt, /Run basic checks|evidence-|sibling-report-/);
+  assert.equal((await subagents.listSubagents(chatId)).filter(row => row.contextInfo?.actual === "fork").length, 2);
+});
+
+test("the handoff model sees scoped evidence and applied steering before a child loads its own nested instructions", async t => {
+  const { currentTurn } = await import("@/lib/models/call-slots");
+  const { root, grantId, chatId } = await reviewWorkspace(t);
+  await mkdir(join(root, "docs", "nested"), { recursive: true });
+  await writeFile(join(root, "private.txt"), "excluded-file");
+  await writeFile(join(root, "docs", "public.txt"), "eligible-file");
+  await writeFile(join(root, "docs", "nested", "AGENTS.md"), "nested-rules-318");
+  await writeFile(join(root, "docs", "nested", "guide.txt"), "nested-evidence");
+  const change = "Correction-561: no changes allowed.";
+  const seen = script(t, [
+    { before: async () => {
+      const steering = currentTurn()!.steering!;
+      assert.ok(steering.submit({ id: randomUUID(), target: steering.snapshot().target, text: change }));
+    }, tool: { name: "searchKnowledge", input: { query: "superseded" } } },
+    { tools: ["private.txt", "docs/public.txt"].map(path => ({ name: "readProjectFile", input: { grantId, path } })) },
+    { tool: { name: "runSubagent", input: { title: "Review", task: "Inspect nested/guide.txt", directory: "docs", context: "summary" } } },
+  ], call => call ? { text: "Reviewed." } : { tool: { name: "readProjectFile", input: { grantId, path: "nested/guide.txt" } } },
+  () => "Handoff-740");
+  await ask(chatId, "Parent-request-376\nAuthorization: Bearer private-sentinel");
+  assert.equal(seen.summary.length, 1);
+  assert.match(seen.summary[0], /Parent-request-376[\s\S]*eligible-file[\s\S]*Correction-561/);
+  assert.doesNotMatch(seen.summary[0], /private-sentinel|excluded-file|nested-rules-318/);
+  assert.equal(seen.subagent.length, 2);
+  for (const { prompt } of seen.subagent) {
+    assert.match(prompt, /Handoff-740[\s\S]*Correction-561/);
+    assert.doesNotMatch(prompt, /private-sentinel|excluded-file/);
+  }
+  assert.match(seen.subagent[1].prompt, /nested-rules-318/);
+  assert.equal((await db.chat.findUniqueOrThrow({ where: { id: chatId } })).summary, null);
+});
+
+test("a child reuses a fitted text handoff with user excerpts and receives later corrections without another summary call", async t => {
+  const { id: chatId } = await createChat({ title: "Prior decisions" });
+  const { createCompactionAllowance } = await import("@/lib/chat/task-summary");
+  const { captureParentContext } = await import("@/lib/agents/parent-context");
+  const { createStepContext } = await import("@/lib/chat/step-context");
+  const { contextBudget } = await import("@/lib/models/context-budget");
+  const user = "Only report findings.";
+  const context = createStepContext({ system: "", budget: contextBudget(), handoff: { state: "prior-decision-581", calls: [] },
+    userHistory: () => [{ messageId: "q", text: 'Preserve the appendix. {"password":"sensitive-value"}' }],
+    summarize: async () => assert.fail("unexpected fold") });
+  await context.prepare([{ role: "user", content: user }]);
+  const parentContext = captureParentContext({ chatId, runId: null, original: [{ id: "m", role: "user", parts: [{ type: "text", text: user }] }],
+    fitted: context.delegationInput()!, updates: ["Use revision seven."], textOnlySummary: true });
+  const seen = script(t, [], () => ({ text: "Complete." }));
+  const result = await runTaskAgent({ chatId, task: "Check", userText: [], parentToolCallId: "delegate", modelRef: CHAT_MODEL_REF,
+    tools: [], context: "summary", parentContext, compactionAllowance: createCompactionAllowance(0) });
+  assert.equal(result.status, "done", result.error);
+  assert.match(seen.subagent[0].prompt, /prior-decision-581[\s\S]*Preserve the appendix[\s\S]*Only report findings[\s\S]*Use revision seven/);
+  assert.doesNotMatch(seen.subagent[0].prompt, /sensitive-value/);
+  assert.equal(seen.summary.length, 0);
+});
+
+test("a missing source or exhausted summary allowance cannot silently remove required context", async t => {
+  const { id: chatId } = await createChat({ title: "Must stay read-only" });
+  const { createCompactionAllowance } = await import("@/lib/chat/task-summary");
+  const { runSubagentInput } = await import("@/tools/definitions/run-subagent");
+  for (const context of ["fresh", "summary", "fork"]) {
+    assert.equal(runSubagentInput.safeParse({ title: "New", task: "Review", previousId: "prior", context }).success, false);
+  }
+  const seen = script(t, [], () => ({ text: "Should not execute." }));
+  const params = { chatId, parentToolCallId: "delegate", title: "Audit", background: false, task: "Check", userText: [],
+    context: "summary" as const, tools: [], modelRef: CHAT_MODEL_REF, compactionAllowance: createCompactionAllowance(0) };
+  const parentContext = { chatId, runId: null, summary: "", excerpts: "", omittedSummary: false, records: [], updates: ["No edits"] };
+  for (const [reason, snapshot] of [
+    ["unavailable", { ...parentContext, chatId: "other" }], ["unavailable", { ...parentContext, runId: "other" }],
+    ["constraints", { ...parentContext, omittedSummary: true }], ["allowance", parentContext],
+  ] as const) {
+    const result = await (await subagents.startSubagent({ ...params, parentContext: snapshot })).outcome;
+    assert.equal(result.status, "failed");
+    assert.deepEqual(result.contextInfo, { requested: "summary", reason });
+  }
+  assert.equal(seen.subagent.length + seen.summary.length, 0);
+  const safe = await (await subagents.startSubagent({ ...params, parentContext, task: "Check. No edits" })).outcome;
+  assert.equal(safe.status, "done", safe.error);
+  assert.equal(safe.contextInfo?.actual, "fresh");
+  assert.equal(seen.subagent.length, 1);
+});
+
+test("fork refits for a smaller fallback and preserves the live correction when the summary omits it", async t => {
+  const { clearChatDegradations } = await import("@/lib/models/observe-language");
+  const { createCompactionAllowance } = await import("@/lib/chat/task-summary");
+  t.after(clearChatDegradations);
+  await db.modelContextCalibration.deleteMany({});
+  const { id: chatId } = await createChat({ title: "Window change" });
+  const fallback = { providerId: "openrouter" as const, modelId: "google/gemini-3-flash-preview" };
+  const prefs = await getModelPreferences();
+  prefs.chat.fallback = fallback;
+  prefs.contextLimits["openrouter:" + fallback.modelId] = { contextLength: 16_000, maxOutputTokens: 2048 };
+  await saveModelPreferences(prefs);
+  accountCalls();
+  const seen = script(t, [], call => {
+    if (!call) throw Object.assign(new Error("Unavailable"), { statusCode: 404 });
+    return { text: "Checked." };
+  }, () => "Condensed review 673");
+  const allowance = createCompactionAllowance(6);
+  const parentContext = { chatId, runId: null, summary: "", excerpts: "", omittedSummary: false, updates: ["latest-adjustment-996"],
+    records: [{ kind: "assistant" as const, text: "past-evidence-777 " + "1".repeat(15_000) }, { kind: "user" as const, text: "Audit only." }] };
+  const started = await subagents.startSubagent({ title: "Check", background: false, chatId, task: "Review",
+    modelRef: CHAT_MODEL_REF, parentToolCallId: "fork", userText: [], tools: [], context: "fork", parentContext, compactionAllowance: allowance });
+  const result = await started.outcome;
+  assert.equal(result.status, "done", result.error);
+  assert.equal(seen.subagent.length, 2);
+  assert.match(seen.subagent[0].prompt, /past-evidence-777/);
+  assert.doesNotMatch(seen.subagent[1].prompt, /past-evidence-777/);
+  assert.match(seen.subagent[1].prompt, /Condensed review 673[\s\S]*Audit only[\s\S]*latest-adjustment-996/);
+  assert.ok(seen.summary.length && seen.summary[0].includes("past-evidence-777"));
+  assert.equal(allowance.remaining, 6 - seen.summary.length);
+  assert.deepEqual((await subagents.readSubagent(chatId, started.id))?.contextInfo, { requested: "fork", actual: "summary", reason: "window" });
+});
+
+test("a handoff keeps the full replayed user turn even when the summary omits earlier steering", async t => {
+  const { captureParentContext } = await import("@/lib/agents/parent-context");
+  const { id: chatId } = await createChat({ title: "Resumed work" });
+  const parts = ["Analyze without changing files.", "\n[User update during this task]\nOnly compare published entries.",
+    "\n[User update during this task]\nWrite in Italian."].map(text => ({ type: "text" as const, text }));
+  const parentContext = captureParentContext({ chatId, runId: null, textOnlySummary: false, updates: ["Keep the table short."],
+    original: [{ id: "goal", role: "user", parts }],
+    fitted: { summary: "", requests: [], messages: [{ role: "user", content: [
+      { type: "text", text: "Injected file data" }, ...parts,
+    ] }] } });
+  const seen = script(t, [], () => ({ text: "Reviewed." }), () => "Prior progress.");
+  const result = await runTaskAgent({ chatId, task: "Review", modelRef: CHAT_MODEL_REF, parentToolCallId: "audit",
+    context: "summary", parentContext, userText: [], tools: [] });
+  assert.equal(result.status, "done", result.error);
+  assert.equal(seen.summary.length, 1);
+  for (const prompt of [seen.summary[0], seen.subagent[0].prompt]) {
+    assert.match(prompt, /without changing files[\s\S]*published entries[\s\S]*Italian[\s\S]*table short/);
+    assert.doesNotMatch(prompt, /Injected file data/);
+  }
+});
+
+test("a fitted mixed summary passes only visible user excerpts, never reasoning, attachments, credentials or incomplete calls", async t => {
+  const { captureParentContext } = await import("@/lib/agents/parent-context");
+  const { id: chatId } = await createChat({ title: "Reference provenance" });
+  const own = "Run basic checks only. Do not edit files.";
+  const updates = ["Read only 121"];
+  const parentContext = captureParentContext({ chatId, runId: null, textOnlySummary: false, updates,
+    original: [
+      { id: "f", role: "user", parts: [{ type: "text", text: own }, { type: "file", mediaType: "text/plain", url: "/private-file" }] },
+      { id: "a", role: "assistant", parts: [{ type: "text", text: "private-echo" }] },
+    ],
+    fitted: { summary: "private-summary", requests: [{ text: "known-constraint-611" }], messages: [
+      { role: "user", content: [{ type: "text", text: "private-rendered-file" }, { type: "text", text: own }] },
+      { role: "assistant", content: [{ type: "text", text: "private-echo" }, { type: "reasoning", text: "private-reasoning" },
+        { type: "tool-call", toolCallId: "unfinished", toolName: "readProjectFile", input: { path: "private-path" } },
+        { type: "tool-approval-request", approvalId: "private-approval", toolCallId: "unfinished" }] },
+    ] } });
+  updates.push("private-future");
+  const seen = script(t, [], () => ({ text: "Reviewed." }), () => "Task-324");
+  for (const context of ["summary", "fork"] as const) {
+    const result = await runTaskAgent({ chatId, task: "Review", modelRef: CHAT_MODEL_REF, parentToolCallId: context,
+      context, parentContext, userText: [], tools: [] });
+    assert.equal(result.status, "done", result.error);
+  }
+  assert.equal(seen.summary.length, 1);
+  for (const prompt of [seen.summary[0], seen.subagent[0].prompt, seen.subagent[1].prompt]) {
+    assert.match(prompt, /known-constraint-611[\s\S]*Run basic checks only. Do not edit files.[\s\S]*Read only 121/);
+    assert.doesNotMatch(prompt, /private-|unfinished/);
+  }
+  assert.match(seen.subagent[0].prompt, /Task-324/);
+});
+
+test("document handoffs filter bindings by collection and revoke access before another child request", async t => {
+  const config = { name: "Plan", tools: ["readDocument", "runSubagent"], instructions: "Read", collections: ["allowed"], templateId: "desk", templateRevision: 1 };
+  const { id: chatId } = await db.chat.create({ data: { title: "Documents", assistantConfig: config } });
+  const entries = await Promise.all(["allowed", "excluded"].map(collection => db.knowledgeDocument.create({
+    data: { filename: randomUUID() + ".txt", collection, format: "txt", byteSize: 20, contentHash: collection + "-hash",
+      pages: [{ pageNumber: 1, text: "review" }], characterCount: 6, indexVersion: 1 },
+  })));
+  t.after(async () => { await db.knowledgeDocument.deleteMany({ where: { id: { in: entries.map(row => row.id) } } }); });
+  const parentContext = { chatId, runId: null, summary: "", excerpts: "", omittedSummary: false, updates: ["Check evidence"],
+    records: entries.map(row => ({ kind: "readDocument" as const, documentId: row.id, offset: 0, text: row.collection + "-evidence", contentHash: row.contentHash })) };
+  const seen = script(t, [], async () => {
+    await db.knowledgeDocument.update({ where: { id: entries[0].id }, data: { collection: "other" } });
+    return { tool: { name: "readDocument", input: { documentId: entries[0].id } } };
+  });
+  const result = await runTaskAgent({ chatId, task: "Review", modelRef: CHAT_MODEL_REF, parentToolCallId: "docs", tools: ["readDocument"],
+    context: "fork", parentContext, userText: [], documentCollections: ["allowed"] });
+  assert.equal(seen.subagent.length, 1);
+  assert.match(seen.subagent[0].prompt, /allowed-evidence/);
+  assert.doesNotMatch(seen.subagent[0].prompt, /excluded-evidence/);
+  assert.equal(result.status, "failed");
+});
+
+test("a fork cannot use a replaced template's tool authority to deliver a report", async t => {
+  const { chatId, grantId } = await reviewWorkspace(t);
+  const { parentCapabilities } = await import("@/lib/agent/delegation");
+  const config = { name: "Plan", tools: ["readProjectFile", "runSubagent"], instructions: "Read", collections: [], templateId: "desk", templateRevision: 1 };
+  await db.chat.update({ where: { id: chatId }, data: { assistantConfig: config } });
+  const parentContext = { chatId, runId: null, summary: "", excerpts: "", omittedSummary: false, records: [], updates: ["Proceed with caution"] };
+  const seen = script(t, [], async () => {
+    await db.chat.update({ where: { id: chatId }, data: { assistantConfig: { ...config, tools: ["runSubagent"] } } });
+    return { text: "Obsolete report" };
+  });
+  const result = await runTaskAgent({ chatId, task: "Review", modelRef: CHAT_MODEL_REF, parentToolCallId: "scope",
+    parentCapabilities: parentCapabilities(grantId, config.tools.map(id => ({ id }))), toolIds: config.tools,
+    context: "fork", parentContext, userText: [] });
+  assert.equal(seen.subagent.length, 1);
+  assert.equal(result.status, "failed");
+  assert.equal(result.report, "");
+});
+
+test("a delayed background fork keeps its launch context across a later parent step and delivers just one report", async t => {
+  const { id: chatId } = await createChat({ title: "Background context" });
+  const waiting = gate(), release = gate(), finished = gate();
+  t.after(subagents.onSubagentFinished(id => { if (id === chatId) finished.open(); }));
+  const seen = script(t, [
+    { tool: { name: "runSubagent", input: { title: "Check", task: "Find facts", context: "fork", background: true } } },
+    { before: async () => {
+      await waiting.wait();
+      await db.subagentRun.create({ data: { id: "sa_other", chatId, title: "Other", task: "Independent", toolCallId: "other",
+        background: true, status: "done", report: "Later-sibling-581", finishedAt: new Date() } });
+    }, tool: { name: "searchKnowledge", input: { query: "parent-step-only" } } },
+    { before: async () => { release.open(); await finished.wait(); }, tool: { name: "checkSubagents", input: {} } },
+    { text: "Reviewed." },
+  ], async call => {
+    if (call) return { text: "Finished-review-482" };
+    waiting.open();
+    await release.wait();
+    return { tool: { name: "searchKnowledge", input: { query: "child-step-only" } } };
+  });
+  await ask(chatId, "Check launch facts 317.");
+  assert.equal(seen.subagent.length, 2);
+  assert.match(seen.parent[2].prompt, /Later-sibling-581/);
+  assert.match(seen.parent[3].prompt, /Finished-review-482/);
+  for (const { prompt } of seen.subagent) {
+    assert.match(prompt, /Check launch facts 317/);
+    assert.doesNotMatch(prompt, /Later-sibling-581|parent-step-only/);
+  }
+  assert.equal(await subagents.hasReportToContinue(chatId), false);
+});
+
+test("a rejected fallback handoff remains blocked even if another provider has a larger window", async () => {
+  const { createCompactionAllowance } = await import("@/lib/chat/task-summary");
+  const { contextBudget } = await import("@/lib/models/context-budget");
+  const { prepareDelegation } = await import("@/lib/agents/task-runtime");
+  const { taskHandoff } = await import("@/lib/agents/task-handoff");
+  const { id: chatId } = await createChat({ title: "Limited context" });
+  const parentContext = { chatId, runId: null, summary: "", excerpts: "", omittedSummary: false, updates: ["No changes"],
+    records: [{ kind: "assistant" as const, text: "3".repeat(12_000) }] };
+  const request = { chatId, task: "Check file", modelRef: CHAT_MODEL_REF, parentToolCallId: "child", context: "fork" as const,
+    userText: [], parentContext, compactionAllowance: createCompactionAllowance(0) };
+  const delegation = await prepareDelegation(request);
+  const fit = await taskHandoff(request, delegation, {}, delegation.verifyWorkspace);
+  for (const contextLength of [10_000, 64_000]) {
+    await assert.rejects(fit!({ main: CHAT_MODEL_REF, budget: contextBudget({ contextLength }), calibration: 1,
+      messages: [{ role: "user", content: "Check file" }], notes: [], system: "" }), { code: "VALIDATION_ERROR" });
+  }
+});
+
+test("a provider overflow shortens a fork once before any child tool is dispatched", async t => {
+  const { createCompactionAllowance } = await import("@/lib/chat/task-summary");
+  const { id: chatId } = await createChat({ title: "Provider window" });
+  const parentContext = { chatId, runId: null, summary: "", excerpts: "", omittedSummary: false, updates: ["Keep the original."],
+    records: [{ kind: "assistant" as const, text: "Prior observation ".repeat(300) }] };
+  const allowance = createCompactionAllowance(1);
+  const seen = script(t, [], call => {
+    if (!call) throw Object.assign(new Error("Prompt is too long"), { statusCode: 400 });
+    return { text: "Complete." };
+  }, () => "Short version.");
+  const result = await (await subagents.startSubagent({ chatId, parentToolCallId: "overflow", title: "Review", task: "Check",
+    modelRef: CHAT_MODEL_REF, background: false, userText: [], tools: [], context: "fork", parentContext, compactionAllowance: allowance })).outcome;
+  assert.equal(result.status, "done", result.error);
+  assert.deepEqual(result.contextInfo, { requested: "fork", actual: "summary", reason: "window" });
+  assert.equal(seen.subagent.length, 2);
+  assert.match(seen.subagent[0].prompt, /Prior observation/);
+  assert.match(seen.subagent[1].prompt, /Short version[\s\S]*Keep the original/);
+  assert.equal(seen.summary.length, 1);
+  assert.equal(allowance.remaining, 0);
+  assert.equal(result.toolCalls, 0);
+});
+
+for (const switching of [false, true]) test(`a fork leaves room for the latest child tool pair ${switching ? "after a model switch" : "on the next step"}`, async t => {
+  const { clearChatDegradations } = await import("@/lib/models/observe-language");
+  const { createCompactionAllowance } = await import("@/lib/chat/task-summary");
+  const { contextBudget } = await import("@/lib/models/context-budget");
+  t.after(clearChatDegradations);
+  await db.modelContextCalibration.deleteMany({});
+  const { id: chatId } = await createChat({ title: "Tool result pressure" });
+  const settings = await getModelPreferences();
+  const target = switching ? { providerId: "openrouter" as const, modelId: "google/gemini-3-flash-preview" } : CHAT_MODEL_REF;
+  if (switching) settings.chat.fallback = target;
+  const limits = { contextLength: 16_000, maxOutputTokens: 4096 };
+  settings.contextLimits[`openrouter:${target.modelId}`] = limits;
+  await saveModelPreferences(settings);
+  accountCalls();
+  const prompts: string[] = [], summaries: string[] = [], steps: string[] = [], modes: string[] = [];
+  t.mock.method(languageModel, "doGenerate", async (options): Promise<LanguageModelV3GenerateResult> => {
+    const prompt = JSON.stringify(options.prompt);
+    if (!isSubagent(options)) summaries.push(prompt);
+    else {
+      prompts.push(prompt);
+      if (prompts.length === 1) {
+        // The brief alone still fits. Its latest tool interaction must also survive.
+        const total = switching ? 5000 : contextBudget(limits).inputTokens - 64;
+        return { content: [{ type: "text", text: "Progress " + "3".repeat(3200) },
+          { type: "tool-call", toolCallId: "child-query", toolName: "searchKnowledge", input: JSON.stringify({ query: "proposal" }) }],
+          finishReason: { unified: "tool-calls", raw: undefined }, warnings: [],
+          usage: { ...usage, inputTokens: { ...usage.inputTokens, total, noCache: total } } };
+      }
+      if (switching && prompts.length === 2) throw Object.assign(new Error("Unavailable"), { statusCode: 404 });
+    }
+    return { content: [{ type: "text", text: isSubagent(options) ? "Checked." : "Short handoff 614" }],
+      finishReason: { unified: "stop", raw: undefined }, warnings: [], usage };
+  });
+  const parentContext = { chatId, runId: null, summary: "", excerpts: "", omittedSummary: false, updates: ["Review only."],
+    records: [{ kind: "assistant" as const, text: "Prior analysis " + "1".repeat(8300) }] };
+  const result = await runTaskAgent({ chatId, task: "Check", modelRef: CHAT_MODEL_REF, parentToolCallId: "review",
+    userText: [], tools: ["searchKnowledge"], context: "fork", parentContext, compactionAllowance: createCompactionAllowance(1),
+    onContext: async info => { assert.ok(info.actual); modes.push(info.actual); }, onStep: tool => { steps.push(tool); } });
+  assert.equal(result.status, "done", result.error);
+  assert.deepEqual(modes, ["fork", "summary"]);
+  assert.deepEqual(steps, ["searchKnowledge"]);
+  assert.equal(result.toolCalls, 1);
+  assert.equal(prompts.length, switching ? 3 : 2);
+  assert.equal(summaries.length, 1);
+  assert.match(summaries[0], /Prior analysis/);
+  assert.doesNotMatch(summaries[0], /child-query/);
+  assert.doesNotMatch(prompts.at(-1)!, /Prior analysis/);
+  assert.match(prompts.at(-1)!, /Short handoff 614[\s\S]*Review only[\s\S]*child-query[\s\S]*tool-result[\s\S]*child-query/);
+});
+
+test("follow-ups stop on revoked tool access while losing an undelegated tool does not interrupt the task", async t => {
+  const { chatId, grantId } = await reviewWorkspace(t);
+  const { parentCapabilities } = await import("@/lib/agent/delegation");
+  const config = { name: "Review", tools: ["readProjectFile", "readDocument", "runSubagent"], instructions: "Read", collections: [], templateId: "desk", templateRevision: 1 };
+  const setTools = (tools: string[]) => db.chat.update({ where: { id: chatId }, data: { assistantConfig: { ...config, tools } } });
+  const params = (toolIds: string[]) => ({ chatId, task: "Review", title: "Review", background: false, modelRef: CHAT_MODEL_REF,
+    userText: [], tools: ["readProjectFile"], toolIds, parentCapabilities: parentCapabilities(grantId, toolIds.map(id => ({ id }))) });
+  const retained = ["readProjectFile", "runSubagent"];
+  await setTools(config.tools);
+  const seen = script(t, [], async call => {
+    await setTools(call === 0 ? retained : ["runSubagent"]);
+    return { text: call === 0 ? "Initial report." : "Outdated report." };
+  });
+  const first = await subagents.startSubagent({ ...params(config.tools), parentToolCallId: "first" });
+  assert.equal((await first.outcome).status, "done");
+  const next = await subagents.startSubagent({ ...params(retained), previousId: first.id, parentToolCallId: "next" });
+  const result = await next.outcome;
+  assert.equal(seen.subagent.length, 2);
+  assert.match(seen.subagent[1].prompt, /Initial report/);
+  assert.equal(result.status, "failed");
+  assert.equal(result.report, "");
+});
+
+test("the default brief cannot keep reading a collection removed by a template change", async t => {
+  const { parentCapabilities } = await import("@/lib/agent/delegation");
+  const config = { name: "Review", tools: ["readDocument", "runSubagent"], instructions: "Read", collections: ["alpha"], templateId: "desk", templateRevision: 1 };
+  const { id: chatId } = await db.chat.create({ data: { title: "Review", assistantConfig: config } });
+  const seen = script(t, [], async call => {
+    if (call) return { text: "Outdated report." };
+    await db.chat.update({ where: { id: chatId }, data: { assistantConfig: { ...config, collections: ["beta"] } } });
+    return { tool: { name: "readDocument", input: { documentId: "previously-visible" } } };
+  });
+  const result = await runTaskAgent({ chatId, task: "Review", modelRef: CHAT_MODEL_REF, parentToolCallId: "brief",
+    parentCapabilities: parentCapabilities(null, config.tools.map(id => ({ id }))), toolIds: config.tools, documentCollections: config.collections, userText: [] });
+  assert.equal(seen.subagent.length, 1);
+  assert.equal(result.status, "failed");
+  assert.equal(result.report, "");
+});
+
+test("reference text removes complete credentials without cutting off the adjacent restrictions", async () => {
+  const { referenceText } = await import("@/lib/agents/parent-context");
+  const restriction = "The client requires authorization: no writes.";
+  assert.equal(referenceText(restriction), restriction);
+  for (const value of [
+    'password: "quoted\\"hidden fixture-tail"',
+    "token: 'quoted\\'hidden fixture-tail'",
+    "api_key: \x60quoted\nhidden fixture-tail\x60",
+    "Authorization: Bearer fixture-tail",
+    "authorization: Basic fixture-tail",
+    "Cookie: session=fixture-tail; language=hidden",
+    "approval_token: Bearer fixture-tail",
+    JSON.stringify({ authorization: "Bearer fixture-tail", password: 'quoted"hidden fixture-tail' }),
+  ]) {
+    const result = referenceText(value + "; Do not publish. 不要写入文件。");
+    assert.doesNotMatch(result, /quoted|hidden|fixture-tail/);
+    assert.match(result, /Do not publish. 不要写入文件。/);
+  }
+  assert.doesNotMatch(referenceText('password: "truncated fixture-tail'), /truncated|fixture-tail/);
+});
+
+test("an uncovered interval passes complete user requirements only while the parent can still see them", async t => {
+  const { buildChatContext } = await import("@/lib/chat/context");
+  const { captureParentContext } = await import("@/lib/agents/parent-context");
+  const { id: chatId } = await createChat({ title: "Request excerpts" });
+  const user = (text: string): UIMessage => ({ id: randomUUID(), role: "user", parts: [{ type: "text", text }] });
+  const original: UIMessage[] = [user("Omit unpublished rows."),
+    { id: "answer", role: "assistant", parts: [{ type: "text", text: "private-answer" }] },
+    { ...user("private-notice"), metadata: { notice: { kind: "subagents", titles: ["private-title"] } } },
+    { id: "last", role: "assistant", parts: [{ type: "text", text: "Reply" }] }, user("Make the table.")];
+  const seen = script(t, [], () => ({ text: "Done." }), () => "Earlier tasks.");
+  for (const clipped of [false, true]) {
+    const historyGap = buildChatContext(original, { maxMessages: 2, excerptCharacters: clipped ? 18 : 500 }).historyGap();
+    assert.ok(historyGap.missing);
+    for (const visible of [true, false]) {
+      const parentContext = captureParentContext({ original, historyGap, chatId, runId: null, updates: [], textOnlySummary: false,
+        fitted: { requests: [], summary: "", messages: [{ role: "user", content: [
+          { type: "text", text: visible ? "Request data\n" + historyGap.text : "Other data" }, { type: "text", text: "Make the table." },
+        ] }] } });
+      const result = await runTaskAgent({ chatId, task: "Prepare the table", modelRef: CHAT_MODEL_REF, parentToolCallId: "table",
+        context: "summary", parentContext, userText: [], tools: [] });
+      assert.equal(result.status, visible && !clipped ? "done" : "failed");
+    }
+  }
+  assert.equal(seen.subagent.length, 1);
+  assert.equal(seen.summary.length, 1);
+  for (const prompt of [seen.summary[0], seen.subagent[0].prompt]) {
+    assert.match(prompt, /Omit unpublished rows[\s\S]*Make the table/);
+    assert.doesNotMatch(prompt, /private-|Request data/);
+  }
+});
+
+test("a refused handoff cannot be retried with a larger serialized summary", async t => {
+  const { id: chatId } = await createChat({ title: "Encoded context" });
+  const parentContext = { chatId, runId: null, summary: "", excerpts: "", omittedSummary: false, updates: ["No changes."],
+    records: [{ kind: "assistant" as const, text: "1".repeat(110) }] };
+  const seen = script(t, [], () => { throw Object.assign(new Error("Prompt is too long"), { statusCode: 400 }); }, () => '"'.repeat(78));
+  const result = await (await subagents.startSubagent({ chatId, parentToolCallId: "rejected", title: "Review", task: "Check",
+    modelRef: CHAT_MODEL_REF, background: false, userText: [], tools: [], context: "fork", parentContext })).outcome;
+  assert.equal(result.status, "failed");
+  assert.deepEqual(result.contextInfo, { requested: "fork", reason: "window" });
+  assert.equal(seen.summary.length, 1);
+  assert.equal(seen.subagent.length, 1);
+  assert.equal(result.toolCalls, 0);
+});
 
 test("a stale parent turn cannot start a child in a newly selected workspace", async t => {
   const { chatId } = await reviewWorkspace(t);

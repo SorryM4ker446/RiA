@@ -133,14 +133,15 @@ const TOOL_CATALOG = {
   // A task sub-agent: its own context and the conversation's tools, within the conversation's approval rule (see src/lib/agents/task.ts).
   runSubagent: implementBuiltin("runSubagent", {
     access: "control",
-    execute: async ({ input, chatId, runId, modelRef, toolIds, parentCapabilities, documentCollections, signal, toolCallId, userText, reviewHistory, restartHistory, unattended, scheduled, compactionAllowance }) => {
+    execute: async ({ input, chatId, runId, modelRef, toolIds, parentCapabilities, parentContext, documentCollections, signal, toolCallId, userText, reviewHistory, restartHistory, unattended, scheduled, compactionAllowance }) => {
       if (!modelRef) throw new ApiError({ code: "CONFIGURATION_ERROR", message: t("server.subagent.noModel") });
       if (!chatId) throw new ApiError({ code: "VALIDATION_ERROR", message: t("server.subagent.noConversation") });
       const { startConversationSubagent } = await import("@/lib/agents/subagent-continuation").catch(failComponentLoad);
       signal?.throwIfAborted();
       const background = input.background === true;
-      const started = await startConversationSubagent({ ...input, parentCapabilities, background, chatId, runId, modelRef, toolIds, documentCollections, unattended, scheduled, compactionAllowance,
-        turnSignal: signal, parentToolCallId: toolCallId ?? `subagent-${Date.now()}`, userText: userText ?? [], reviewHistory, restartHistory });
+      const started = await startConversationSubagent({ ...input, parentCapabilities, parentContext, background, chatId, runId, modelRef, toolIds, documentCollections, unattended, scheduled, compactionAllowance,
+        turnSignal: signal, parentToolCallId: toolCallId ?? `subagent-${Date.now()}`, userText: userText?.slice() ?? [],
+        reviewHistory: reviewHistory && { ...reviewHistory, updates: reviewHistory.updates?.slice() }, restartHistory });
       if (background) return { id: started.id, title: input.title, background: true, status: "running" as const,
         note: "Running in the background. Its report reaches you by itself when it ends; do not wait or poll for it." };
       const outcome = await started.outcome;
@@ -164,10 +165,10 @@ const TOOL_CATALOG = {
         const page = view.status === "running" ? (input.offset === undefined && input.searchOffset === undefined ? {} : null)
           : input.search ? searchReport(view, input.search, input.searchOffset) : reportPage(view, input.offset);
         if (!page) throw new ApiError({ code: "VALIDATION_ERROR", message: t("server.tools.invalidInput") });
-        return { id: view.id, previousId: view.previousId, title: view.title, status: view.status, background: view.background, seconds: seconds(view), currentStep: view.currentStep, toolCalls: view.toolCalls,
+        return { id: view.id, previousId: view.previousId, contextInfo: view.contextInfo, title: view.title, status: view.status, background: view.background, seconds: seconds(view), currentStep: view.currentStep, toolCalls: view.toolCalls,
           ...(view.status === "running" ? {} : { ...page, error: view.error }) };
       }
-      return { subagents: (await listSubagents(chatId)).map(view => ({ id: view.id, previousId: view.previousId, title: view.title, status: view.status, background: view.background, seconds: seconds(view), currentStep: view.currentStep, toolCalls: view.toolCalls })) };
+      return { subagents: (await listSubagents(chatId)).map(view => ({ id: view.id, previousId: view.previousId, contextInfo: view.contextInfo, title: view.title, status: view.status, background: view.background, seconds: seconds(view), currentStep: view.currentStep, toolCalls: view.toolCalls })) };
     },
   }),
   // Offered only when extension tools are deferred; each request then gives it the deferred tools of that request.

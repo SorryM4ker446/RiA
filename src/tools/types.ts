@@ -49,6 +49,7 @@ type ToolExecutionContext<Input> = {
   /** The tools the conversation's assistant template allows; absent when it has no list. */
   toolIds?: string[];
   parentCapabilities?: import("@/lib/agent/delegation").ParentCapabilities;
+  parentContext?: import("@/lib/agents/parent-context").ParentContext;
   directoryScope?: DelegatedDirectory;
   /** The turn's allowance of summary calls, which work a tool does for the turn (a sub-agent's compaction) draws on too. */
   compactionAllowance?: import("@/lib/chat/task-summary").CompactionAllowance;
