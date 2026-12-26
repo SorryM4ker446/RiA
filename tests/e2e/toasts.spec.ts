@@ -31,11 +31,26 @@ async function chooseRule(page: Page, rule: string) {
   await page.getByRole("menuitemradio", { name: new RegExp(`^${rule}${rule === "自动" ? "(?!接受)" : ""}`) }).click();
   await expect(toasts(page).locator('.toast:not([data-state="leaving"])').last()).toContainText(`审批规则已改为“${rule}”`);
 }
+
+/** The service can take longer to save the next rule than the first note
+ * stays on screen. Measure the stack before expiry, advancing the two
+ * animation frames that put each note in place. */
+async function stackNotes(page: Page, rules: string[]) {
+  await page.clock.install();
+  await page.clock.pauseAt(Date.now() + 1000);
+  const notes = toasts(page).locator('.toast:not([data-state="leaving"])');
+  for (const rule of rules) {
+    await chooseRule(page, rule);
+    await page.clock.runFor(32);
+    await expect(notes.last()).toHaveAttribute("data-state", "shown");
+  }
+  return notes;
+}
+
 test("notes stack in the bottom-right corner above the composer, newest at the bottom, at most three", async ({ page, app }) => {
   await page.setViewportSize({ width: 1280, height: 860 });
   await chat(page, app, "通知位置");
-  for (const rule of ["自动接受编辑", "自动", "完全访问", "询问"]) await chooseRule(page, rule);
-  const notes = toasts(page).locator('.toast:not([data-state="leaving"])');
+  const notes = await stackNotes(page, ["自动接受编辑", "自动", "完全访问", "询问"]);
   await expect(notes).toHaveCount(3);
   await expect(notes.last()).toContainText("审批规则已改为“询问”");
   await expect(notes.first()).toContainText("审批规则已改为“自动”");
@@ -156,10 +171,8 @@ test("a note shown before moving to another page still goes on its own there", a
 test("notes keep one compact size whatever their text, and a wider one only with an action", async ({ page, app }) => {
   await page.setViewportSize({ width: 1280, height: 860 });
   await chat(page, app, "通知尺寸");
-  await chooseRule(page, "自动");
-  await chooseRule(page, "自动接受编辑");
-  const notes = toasts(page).locator('.toast:not([data-state="leaving"])');
-  await expect(notes.last()).toHaveAttribute("data-state", "shown");
+  const notes = await stackNotes(page, ["自动", "自动接受编辑"]);
+  await expect(notes).toHaveCount(2);
   await waitForLayoutAnimations(toasts(page));
   // Different lengths of text, the same width, both on the right edge.
   const boxes = await Promise.all((await notes.all()).map(note => note.boundingBox()));

@@ -1,11 +1,72 @@
 import assert from "node:assert/strict";
 import { spawnSync } from "node:child_process";
-import { existsSync, readFileSync, writeFileSync } from "node:fs";
+import { copyFileSync, existsSync, mkdirSync, readFileSync, writeFileSync } from "node:fs";
 import { join, resolve } from "node:path";
 import { test } from "node:test";
 import JSZip from "jszip";
 import playwrightConfig from "../../playwright.config.ts";
 import { createTempDirectory } from "../helpers/temp-directory";
+
+test("browser suites that own their servers build once without starting a shared service", () => {
+  const { root, remove } = createTempDirectory("ria-browser-build-");
+  try {
+    mkdirSync(join(root, "node_modules/typescript/bin"), { recursive: true });
+    mkdirSync(join(root, "scripts"));
+    copyFileSync(resolve("scripts/prepare-browser-runtime.mjs"), join(root, "scripts/prepare-browser-runtime.mjs"));
+    const step = (name: string) => `
+      const env = process.env;
+      if (env.APP_RUNTIME !== "test" || env.RIA_REAL_API_KEY || env.OPENROUTER_API_KEY || env.DEEPSEEK_API_KEY) process.exit(7);
+      for (const value of [env.LOCAL_DATABASE_FILE, env.RIA_CACHE_DIRECTORY, env.MEDIA_DIRECTORY]) {
+        if (!value.startsWith(process.cwd()) || !value.includes("e2e-")) process.exit(8);
+      }
+      console.log("stage", process.argv.includes("--migrate") ? "service" : "${name}");
+      if (env.FAIL_STAGE === "${name}") process.exit(9);
+    `;
+    writeFileSync(join(root, "node_modules/typescript/bin/tsc"), step("migrator"));
+    writeFileSync(join(root, "scripts/run-with-local-db.mjs"), step("build"));
+    writeFileSync(join(root, "scripts/prepare-desktop.mjs"), step("prepare"));
+    const probe = `
+      import { execSync } from "node:child_process";
+      import config from ${JSON.stringify(new URL("../../playwright.config.ts", import.meta.url).href)};
+      import setup from ${JSON.stringify(new URL("../e2e/global.setup.ts", import.meta.url).href)};
+      const { webServer, use } = await config;
+      console.log(webServer ? "shared service" : "isolated services");
+      if (webServer) {
+        execSync(webServer.command, { env: { ...process.env, ...webServer.env }, stdio: "inherit", windowsHide: true });
+      }
+      setup({ webServer, projects: [{ use }] });
+    `;
+    const run = (suite: string, fail = "") => spawnSync(process.execPath, [
+      "--import", new URL("../helpers/register-typescript.ts", import.meta.url).href, "--input-type=module", "-e", probe,
+    ], {
+      cwd: root, encoding: "utf8", windowsHide: true,
+      env: { ...process.env, RIA_ON_DEMAND: suite, FAIL_STAGE: fail, RIA_REAL_API_KEY: "fixture", OPENROUTER_API_KEY: "fixture", DEEPSEEK_API_KEY: "fixture" },
+    });
+    const shared = run("");
+    assert.equal(shared.status, 0, shared.stderr);
+    const preparation = ["stage migrator", "stage build", "stage prepare"];
+    assert.deepEqual(shared.stdout.trim().split(/\r?\n/), ["shared service", ...preparation, "stage service"]);
+    for (const suite of ["visual", "perf", "real"]) {
+      const isolated = run(suite);
+      assert.equal(isolated.status, 0, isolated.stderr);
+      assert.deepEqual(isolated.stdout.trim().split(/\r?\n/), ["isolated services", ...preparation]);
+    }
+    const failure = run("visual", "build");
+    assert.notEqual(failure.status, 0);
+    assert.match(failure.stdout, /stage build/);
+    assert.doesNotMatch(failure.stdout, /stage prepare/);
+  } finally { remove(); }
+});
+
+test("listing real model scenarios never requests a key or launches a service", () => {
+  const listed = spawnSync(process.execPath, ["scripts/on-demand.mjs", "real", "--list", "--reporter=list"], {
+    encoding: "utf8", windowsHide: true,
+    env: { ...process.env, RIA_REAL_PROVIDER: "", RIA_REAL_MODEL: "", RIA_REAL_API_KEY: "" },
+  });
+  assert.equal(listed.status, 0, listed.stderr);
+  assert.match(listed.stdout, /@real/);
+  assert.doesNotMatch(listed.stdout, /Real-model scenarios with|Creating an optimized production build/);
+});
 
 test("a first browser failure preserves a trace, screenshot and reports without retrying", { timeout: 45_000 }, async () => {
   const configuration = await playwrightConfig;

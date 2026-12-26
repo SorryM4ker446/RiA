@@ -55,13 +55,14 @@ function askHidden(question) {
   });
 }
 
-const env = { ...process.env, RIA_ON_DEMAND: suite };
-if (suite === "real") {
+const env = { ...process.env, RIA_ON_DEMAND: suite, RIA_REAL_API_KEY: "" };
+async function configureRealProvider() {
   const provider = takeOption(rest, "provider") ?? process.env.RIA_REAL_PROVIDER;
   const model = takeOption(rest, "model") ?? process.env.RIA_REAL_MODEL;
   const maxUsd = takeOption(rest, "max-usd") ?? process.env.RIA_REAL_MAX_USD ?? "0.05";
   // Optional: an image model of the same provider, for the scenarios that make pictures.
   const imageModel = takeOption(rest, "image-model") ?? process.env.RIA_REAL_IMAGE_MODEL ?? "";
+  if (rest.includes("--list") || rest.includes("--help") || rest.includes("-h")) return;
   if (!provider || !PROVIDERS.includes(provider) || !model) {
     console.error(`Usage: npm run test:real -- --provider ${PROVIDERS.join("|")} --model <model id> [--image-model <model id>] [--max-usd 0.05] [playwright arguments]`);
     process.exit(2);
@@ -82,6 +83,7 @@ if (suite === "real") {
   // One at a time: the spending cap is counted as the scenarios run.
   if (!rest.some(arg => arg.startsWith("--workers"))) rest.push("--workers=1");
 }
+if (suite === "real") await configureRealProvider();
 const cli = createRequire(import.meta.url).resolve("@playwright/test/cli");
 const result = spawnSync(process.execPath, [cli, "test", ...rest], { stdio: "inherit", env });
 process.exit(result.status ?? 1);

@@ -6,6 +6,7 @@ import { randomBytes } from "node:crypto";
 import { dirname, join, resolve } from "node:path";
 import { DatabaseSync } from "node:sqlite";
 import { pathToFileURL } from "node:url";
+import { browserWorkspaceEnvironment } from "./e2e-run";
 import { TEST_ACCESS_TOKEN } from "./workspace-entry";
 import { createDesktopLogger, createDesktopLogSink } from "../../electron/logger";
 
@@ -32,21 +33,20 @@ export async function startStandaloneServer(options: { modelFixture?: boolean; m
   // for one name is never sent to the other, so the whole harness must agree.
   const origin = `http://localhost:${port}`;
   const env: NodeJS.ProcessEnv = {
-    ...process.env, NODE_ENV: "production", NODE_OPTIONS: "", APP_RUNTIME: options.desktopScheduler ? "desktop" : "test", APP_ORIGIN: "",
+    ...process.env, ...browserWorkspaceEnvironment(root),
+    NODE_ENV: "production", NODE_OPTIONS: "", APP_RUNTIME: options.desktopScheduler ? "desktop" : "test",
     // The harness must present the same credential the page will use.
     LOCAL_ACCESS_TOKEN: TEST_ACCESS_TOKEN,
     DESKTOP_SERVER_HOST: options.desktopScheduler ? `localhost:${port}` : "",
     DESKTOP_SESSION_TOKEN: options.desktopScheduler ? TEST_ACCESS_TOKEN : "",
-    HOSTNAME: "127.0.0.1", PORT: String(port), LOCAL_DATABASE_FILE: database,
-    DATABASE_URL: `file:${database.replaceAll("\\", "/")}`, MEDIA_DIRECTORY: join(root, "media"), LEGACY_VIDEO_DIRECTORY: join(root, "legacy-videos"),
-    OPENROUTER_API_KEY: options.modelFixture ? "offline-fixture-placeholder" : "", DEEPSEEK_API_KEY: "",
+    HOSTNAME: "127.0.0.1", PORT: String(port), DATABASE_URL: `file:${database.replaceAll("\\", "/")}`,
+    OPENROUTER_API_KEY: options.modelFixture ? "offline-fixture-placeholder" : "",
     OUTBOUND_PROXY_URL: "", HTTP_PROXY: "", HTTPS_PROXY: "", ALL_PROXY: "", http_proxy: "", https_proxy: "", all_proxy: "",
     RIA_HTTP_FIXTURE: options.modelFixture ? "1" : "0",
     RIA_FIXTURE_CONTEXT_LENGTH: String(options.modelContextLength ?? 200_000),
     RIA_EXTENSION_FIXTURE_ORIGIN: options.extensionFixtureOrigin ?? "",
     RIA_CACHE_DIRECTORY: cacheDirectory, DESKTOP_SMOKE_TEST: "0",
-    RIA_USER_DESKTOP: options.externalDesktop ?? join(root, "Desktop"),
-    RIA_USER_DOCUMENTS: join(root, "Documents"), RIA_USER_DOWNLOADS: join(root, "Downloads"),
+    ...(options.externalDesktop ? { RIA_USER_DESKTOP: options.externalDesktop } : {}),
     RIA_EXTENSION_KEY: randomBytes(32).toString("base64"),
   };
   let server: ChildProcess | undefined;

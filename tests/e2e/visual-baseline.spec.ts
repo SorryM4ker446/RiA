@@ -1,6 +1,6 @@
 import { test as base, expect, type Page } from "@playwright/test";
 import { startStandaloneServer } from "../helpers/standalone-server";
-import { openWorkspace } from "../helpers/workspace-entry";
+import { openWorkspaceForSeeding } from "../helpers/workspace-entry";
 import { configureOfflineModels } from "../helpers/model-fixture";
 import { browserApi } from "../helpers/browser-api";
 
@@ -41,15 +41,15 @@ async function seed(page: Page) {
 }
 
 const pages: { name: string; path: string; ready: (page: Page) => Promise<void> }[] = [
-  { name: "home", path: "/", ready: async page => { await expect(page.locator("main")).toBeVisible(); } },
+  { name: "home", path: "/", ready: async page => { await expect(page.locator("main .home-recent").getByText("季度复盘提纲")).toBeVisible(); } },
   { name: "chat", path: "/chat", ready: async page => { await expect(page.getByText("先给结论，再展开细节。")).toBeVisible(); } },
   { name: "tasks", path: "/tasks", ready: async page => { await expect(page.getByTestId("task-item").first()).toBeVisible(); } },
   { name: "conversations", path: "/conversations", ready: async page => { await expect(page.getByRole("article").first()).toBeVisible(); } },
   { name: "knowledge", path: "/knowledge", ready: async page => { await expect(page.getByText("回答风格").first()).toBeVisible(); } },
-  { name: "media", path: "/media", ready: async page => { await expect(page.locator("main")).toBeVisible(); } },
+  { name: "media", path: "/media", ready: async page => { await expect(page.locator("main .empty-state")).toBeVisible(); } },
   { name: "assistants", path: "/assistants", ready: async page => { await expect(page.getByRole("article").first()).toBeVisible(); } },
-  { name: "settings-keys", path: "/chat?settings=services", ready: async page => { await expect(page.getByRole("dialog")).toBeVisible(); } },
-  { name: "settings-models", path: "/chat?settings=models", ready: async page => { await expect(page.getByRole("dialog")).toBeVisible(); } },
+  { name: "settings-keys", path: "/chat?settings=services", ready: async page => { await expect(page.getByRole("dialog").locator("#service-keys")).toBeVisible(); } },
+  { name: "settings-models", path: "/chat?settings=models", ready: async page => { await expect(page.getByRole("dialog").locator("#model-library")).toBeVisible(); } },
 ];
 
 // A roomy window and one close to the desktop app's minimum width (900px).
@@ -64,7 +64,7 @@ for (const size of windows) for (const locale of ["zh-CN", "en-US"] as const) {
       await page.emulateMedia({ colorScheme: theme, reducedMotion: "reduce" });
       // A fixed afternoon, so what follows the clock (the home page greets by the hour) is the same in every run.
       await page.clock.setFixedTime(new Date("2026-11-14T15:00:00Z"));
-      await openWorkspace(page, app.origin);
+      await openWorkspaceForSeeding(page, app.origin);
       const conversationId = await seed(page);
       for (const entry of pages) {
         const url = new URL(entry.path, app.origin);
@@ -72,8 +72,9 @@ for (const size of windows) for (const locale of ["zh-CN", "en-US"] as const) {
         if (url.pathname === "/chat") url.searchParams.set("conversationId", conversationId);
         await page.goto(url.href);
         await entry.ready(page);
+        await expect(page.locator(".sidebar-chat-title")).toHaveCount(3);
+        if (entry.name === "home") await expect(page.locator(".sidebar-chat-row[data-active]")).toHaveCount(0);
         await page.waitForFunction(() => document.fonts.status === "loaded");
-        await page.waitForTimeout(300);
         await expect(page).toHaveScreenshot(`${entry.name}-${size.width}-${locale}-${theme}.png`, {
           // Times and dates move with the clock, not with the interface.
           mask: [page.locator("time"), page.locator(".conversation-metadata"), page.locator(".col-meta"), page.locator("[data-relative-time]")],
