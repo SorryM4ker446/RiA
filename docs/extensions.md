@@ -42,7 +42,7 @@ prefilled. Secret values and unresolved header placeholders are left empty; fill
 the complete required header value (including an authentication prefix if needed).
 Optional empty header fields are omitted. Review and save the draft, then detect
 the connection, review the returned tools and explicitly enable them. Saving or
-viewing a registry item never enables tools or bypasses per-call approval.
+viewing a registry item never enables tools or changes the approval rule.
 Connections with the same address can represent different accounts; an existing
 address is indicated but does not prevent adding another configuration.
 
@@ -138,12 +138,16 @@ servers, arbitrary UI plugins and DSH/Cordis plugins are not implemented here.
    endpoint refuses external tools, so it cannot bypass this. Read-only hints from a
    server do not authorize running a call without the rule allowing it.
 
-All call sites use the shared registry and execution pipeline. Internal tools
-keep their existing input schemas and IDs. External IDs are stable, connection-
-qualified provider function names shorter than 64 characters; display labels
-include the connection and original tool name. Tool results and labels survive
-chat reloads and uninstallation. A removed tool remains historical evidence and
-cannot execute again. Assistant templates still select at most 20 tools each.
+The tool directory lists what the user and [assistant templates](assistant-templates.md#tools-and-permissions)
+can select. A disabled connection can still have a listing. At execution time
+RiA checks whether the tool is available and whether the current conversation
+allows it. The local service loads the MCP client when connecting to an MCP
+server. Ordinary chats and HTTP API connections can run without loading it.
+
+External IDs are stable, connection-qualified provider function names shorter
+than 64 characters. Display labels include the connection and original tool name.
+Tool results and labels survive chat reloads and uninstallation. A removed tool
+remains historical evidence and cannot execute again.
 
 External calls share the existing run/step budget, execution records and error
 handling. Each operation has a 20-second deadline with no automatic call retries.
@@ -152,7 +156,11 @@ charged separately by that external service.
 
 ## Loading tools on demand
 
-Every enabled external tool is sent to the model with each request: its description and its parameter schema. Once the enabled external tools of a request together pass a tenth of the model's context window, but at most about 6,000 tokens (they go with every request, so on a large window their cost sets the bound; a model whose window is not known gets it), or there are more than 32 of them however small (some providers refuse a request offering more than about 128 tools), they are loaded on demand instead:
+RiA first limits the tool set to those available for the request. It sends
+external descriptions and parameter schemas in full until their estimated size
+exceeds 10% of the model's context window or 6,000 tokens, whichever is smaller.
+If the window is unknown, RiA uses 6,000 tokens. More than 32 external tools
+also triggers on-demand loading, regardless of size.
 
 - The model gets one line per tool in `findExtensionTools`, with its name and a short summary. When the list exceeds 8 KiB or the initial tools still exceed their budget, the catalog can switch to names only. Entries with ambiguous or oversized names show a callable ID. Search still matches the full description.
 - It calls `findExtensionTools` with exact names, or with words to look for, to load at most five tools at a time. From its next step those tools are sent in full and can be called; the others stay a line each.
@@ -223,6 +231,7 @@ All routes use the existing local session, Host/Origin and restore gates.
 | `PUT /api/extensions/:id` | Replace configuration using its current `revision`; disables the connection |
 | `POST /api/extensions/:id/test` | Detect using `{ "revision": 1 }`; returns the current tool definitions and new revision |
 | `PATCH /api/extensions/:id` | Set `{ "revision": 2, "enabled": true, "tools": ["echo"] }` using discovered tool names |
+| `PUT /api/extensions/:id/loading` | Set `{ "revision": 2, "alwaysLoad": ["echo"] }` using discovered tool names. Changes only loading preferences and preserves the revision |
 | `DELETE /api/extensions/:id?revision=3` | Delete only that revision; uses the existing bodyless DELETE contract |
 
 Registry reads share a separate 30-request-per-minute quota. Duplicate or unknown
@@ -231,8 +240,8 @@ and unpinned detail versions are rejected. Responses use `Cache-Control: no-stor
 the bounded one-hour server cache is independent of browser caching.
 
 Writes and detection share 30 attempts per minute. Configuration JSON is capped
-at 128 KiB, activation at 16 KiB and detection at 1 KiB. Revision mismatches return
-409; callers must read current state and review it before retrying.
+at 128 KiB, activation and loading preferences at 16 KiB each and detection at
+1 KiB. Revision mismatches return 409. Read and review current state before retrying.
 
 Portable workspace archives exclude connections and credentials. Restore retains
 machine-local configuration but disables connections and invalidates prior tests

@@ -9,55 +9,51 @@ continuations share one execution entry. [Approval rules](terminal-tools.md#appr
 
 RiA has a shared tool registry and execution pipeline for built-in tools, MCP servers and HTTP connectors.
 
-Normal chat uses automatic tool selection. Typing `/` in the composer chooses a tool or skills for one message: a chosen tool is offered alone on the first step only, so it does not restrict later model calls. Each tool declares who can reach it (`surface`), and the slash menu, template editor and built-in tool list all follow that declaration. Tools only the model uses, such as the terminal and the Skill reader, never appear in the slash menu.
+In chat, type `/` to see what you can select. The same tool can have different entry points.
+
+- **Direct operations** run from the composer. Document conversion uses the stored text. Context compaction can call a summary model.
+- **Model calls** use the current conversation. Choosing a tool can restrict the first model step, and later steps return to the eligible catalog. A tool-enabled model can also choose a tool on its own.
+- **Model-only tools** such as the terminal and the Skill reader are absent from the slash menu. A template can allow a capability and include its companion tools.
+
+A tool can be enabled but absent from the initial model input. Specialized tools and large extension catalogs can [load on demand](extensions.md#loading-tools-on-demand). A task, assistant template or sub-agent may have a narrower set of tools. See [the execution pipeline](tool-trigger-unified-pipeline.md) for the checks applied on each call.
 
 ## Implemented capabilities
 
 | Area | Current behavior | Boundaries and documentation |
 | --- | --- | --- |
 | Knowledge: `searchKnowledge` | Confirmed knowledge entries and documents, local keyword retrieval, optional semantic + BM25 retrieval, collection scope and versioned citations | The document library also offers explicit quality evaluation. Embedding and answer-quality checks may call configured services. [Document knowledge](document-knowledge.md) |
-| Memory: `extractMemory` | The model's own: a person cannot run or choose it, and it is offered only while long-term memory is on. See [long-term memory](long-term-memory.md) | Always ready while memory is on |
-| Knowledge: `saveKnowledgeEntry` | Adds a named entry to the knowledge base, with provenance; a save the model requests waits for approval unless the conversation has full access; saving under an existing name replaces that entry after the approval shows the text being replaced, and an entry edited meanwhile is not overwritten | Always ready |
-| Tasks: `createTask`, `readWorkspaceActivity` | Schedules a prompt for RiA to carry out later, once or on a cron schedule in an IANA time zone, in the task's own conversation; asks for approval unless the conversation has full access. `readWorkspaceActivity` is the model's own read of recorded workspace changes for a day or week, offered with `createTask` | Tasks run only while the desktop app is running. [Tasks](tasks.md) |
-| Web pages: `readWebPage` | Reads one page's main content as Markdown (HTML through Readability, PDF through the document parser, plain text, JSON, XML), long pages in parts | Needs no search provider. Public http(s) addresses only, unless the user wrote a local or private address themselves; 10 MB, 30 s, 10 redirects. [Reading web pages](web-search-budget-and-quality.md#reading-a-page) |
-| Checklist: `updatePlan` | The model's own checklist for a task of several steps, shown as one card in the answer and as the current step above the composer | Offered with any tool; shows the plan and does nothing else. [Checklists and questions](plans-and-questions.md) |
+| Long-term memory (`extractMemory`) | The main assistant can request an update to `MEMORY.md`. | Requires an eligible tool-enabled conversation with memory on. [Long-term memory](long-term-memory.md) |
+| Knowledge entries (`saveKnowledgeEntry`) | Saves a named fact with its source. If replacing an entry requires approval, the user sees the previous value. A concurrent edit invalidates the proposed replacement. | Requires approval except under Full access. |
+| Tasks (`createTask`, `readWorkspaceActivity`) | Schedule a prompt once or on a cron schedule with an IANA time zone. The companion tool reads recorded activity for a day or week. | Creating a task requires approval except under Full access. Scheduled work needs the desktop app running. [Tasks](tasks.md) |
+| Web pages (`readWebPage`) | Fetch a page, extract the main text and continue a long read by offset. No search provider is required. | Private addresses require a user-supplied destination. The fetch allows 10 MiB, 30 seconds and 10 redirects. [Reading web pages](web-search-budget-and-quality.md#reading-a-page) |
+| Context: `compactContext`, `readConversationHistory` | Summarize older turns from the composer with an optional focus. The model can retrieve earlier messages or inspect authorized recovery evidence. | Compaction can incur model charges. [Context management](context-management.md) · [Recovery](execution-history.md#resuming-after-a-restart) |
+| Checklist: `updatePlan` | The current step appears above the composer. Earlier updates can be reviewed in the execution record. | The plan tracks intended work. Check results separately. [Checklists and questions](plans-and-questions.md) |
 | Questions: `askUser` | The model's own: asks the user 1–3 questions with 2–5 options each, pausing the turn like an approval | Waits for the user under every approval rule; not offered in scheduled tasks. [Checklists and questions](plans-and-questions.md) |
 | Search: `webSearch` | DeepSeek native/Search API, OpenRouter gateway search through the selected chat model's provider, model-selected result counts and citations | No RiA per-turn result-count quota; provider API ceilings and run execution limits apply. Missing configuration is distinct from zero results. No general search-result cache or automatic retry is promised. [Search notes](web-search-budget-and-quality.md) |
 | Documents: `readDocument`, `convertDocument` | Reads stored extracted text in bounded ranges; exports Markdown, TXT, HTML or DOCX | Knowledge document details integrate copy editing, preview and export; import supports PDF/DOCX/Markdown/TXT. Chat PDF/DOCX attachments are parsed without automatic knowledge import. [Document processing](document-processor.md) · [Chat attachments](media-storage.md#pdf-and-word-in-chat) |
-| Terminal: `runTerminalCommand`, `checkTerminalCommand`, `stopTerminalCommand` | General Windows PowerShell for file management and development commands, approval per the conversation's rule, bounded output, live status and stop controls; background commands the model checks and stops itself | Uses the conversation's granted workspace. Each command gets a fresh non-interactive process. See [terminal limits](terminal-tools.md#authority-and-limits) for the execution boundary. |
-| Project files: `readProjectFile`, `editProjectFile` | Line-range UTF-8 and BOM-marked UTF-16 reads with a content hash, PDF page images and OCR, static SVG images, and bounded CSV/XLSX ranges. Text edits and file creation apply atomically, with the diff shown for approval. | Requires the conversation's authorized workspace and follows its approval mode. Visual reads require a model that accepts images. `.git` and credential files are refused. [Terminal](terminal-tools.md#project-file-tools) |
-| External tools | MCP Streamable HTTP, desktop stdio and HTTP connectors; detection, explicit tool selection, enablement and per-call approval following the conversation's approval rule (reviewed under Auto, run directly under Full access). Past a tenth of the context window (at most about 6,000 tokens) of tool definitions or 32 tools, the model gets a line per tool (names only in a long list) and loads the ones it needs with `findExtensionTools` (the model's own); a tool set to always load is sent in full | Required runtimes and accounts are configured separately; no automatic OAuth or dependency installation. [Extensions](extensions.md) |
-| Sub-agents: `runSubagent` | The model delegates independent tasks in separate contexts. Each call defaults to read-only and can narrow the tools or restrict reads to one subdirectory. Foreground calls wait for a report. Background reports arrive automatically and `checkSubagents` shows progress. | Explicit inheritance is bounded by the parent turn. Actions requiring approval return to the main assistant. [Sub-agents](subagents.md) |
+| PowerShell: `runTerminalCommand`, `readTerminalLog`, `checkTerminalCommand`, `stopTerminalCommand` | Run a command, inspect retained output, wait for readiness or exit, and stop it. Background commands can outlive the reply. | Select a granted workspace. Interactive input is available to the main chat only. [Terminal limits](terminal-tools.md#authority-and-limits) |
+| Workspace inspection: `listProjectDirectory`, `searchProjectFiles`, `readProjectFile`, `navigateProjectCode`, `readProjectDiff` | Search the selected folder, follow code references, inspect changes and read text, PDF pages, images or spreadsheet ranges. | Reads follow the current grant and delegated directory. Image results require a compatible model. [Project files](terminal-tools.md#project-file-tools) |
+| Workspace changes: `editProjectFile`, `editProjectFiles`, `organizeProjectFile` | Propose changes and check the outcome for each path. Review retained versions before undoing or redoing an edit. | Organization follows command approvals. A batch can have partial results. [File changes](terminal-tools.md#files-changed-by-a-reply) |
+| Individual files: `findExternalProjectFiles`, `readExternalProjectFile`, `editExternalProjectFile`, `organizeExternalProjectFile` | Find or read a supported local file even with no workspace. Reading can send content directly to the model under every approval rule. | Main interactive chat only. Reading a file gives no directory grant. Edits and organization have separate checks. [Individual files](terminal-tools.md#files-outside-the-workspace) |
+| External tools | Configure a Streamable HTTP or desktop stdio MCP server or an HTTP connector. Detect, select and enable its tools. | Calls follow the conversation's approval rule. Large catalogs support [on-demand loading](extensions.md#loading-tools-on-demand). |
+| Sub-agents: `runSubagent`, `checkSubagents` | Delegate foreground or background work with a brief, summary or scoped snapshot. Read reports and check progress. | Read-only by default. Tool inheritance, directory limits and context are independent. A child cannot grant itself approval. [Sub-agents](subagents.md#choosing-context) |
 | Pictures: `generateImage` | Makes a picture with the default image model and displays it in the answer. The media ID lets the model edit it later. A visual inspection requires an actual image in the tool result. | Requires a default image model and its provider's API key. Runs under full access or when the reviewer confirms the user's latest message asks for a picture. Otherwise it waits for approval. Scheduled calls use the background cost allowance. Available only to the main chat model. [Pictures made in chat](media-library.md#pictures-made-in-chat) |
-| Skills: `readPluginSkill` | Enabled community Skills contribute an index; instructions and reference files load on demand from saved textual snapshots | Needs a tool-capable chat model. Skill installation adds no script execution or filesystem permission. [Plugin packages](plugin-packages.md) |
+| Skills: `readPluginSkill` | Load enabled Skill instructions and reference files from saved text. A selected Skill can also supply its instructions directly. | Without the reader, ordinary chat can receive enabled instructions inline. Installation runs no scripts and grants no file permissions. [Plugin packages](plugin-packages.md) |
 
 ## Shared execution contract
 
-- Descriptors own schemas, input preparation, execution and output policy. Built-in and external tools resolve through the same registry; chosen and model-selected calls retain the relevant shared checks. [Pipeline](tool-trigger-unified-pipeline.md)
-- Availability is checked before exposing tools and again when executing. Optional missing/unavailable tools can return a controlled skip; invalid input, rejected approval and refused writes are not treated as successful fallback.
-- Model tool support, assistant scope, connection state, directory grants and per-call approvals are separate requirements. Importing a plugin or viewing marketplace metadata satisfies none of these automatically.
-- Runs and steps record kind, tool name, state, error code, timing and a bounded input/output summary. Step, failure, time and cost controls apply; cancellation stops subsequent work and does not undo completed effects. Interrupted writes and old approvals are not automatically replayed. [Execution records](execution-history.md)
+- A built-in specification owns the schema and surfaces. A typed handler adds preparation, execution and output policy. Built-ins and connectors resolve through the same registry. [Pipeline](tool-trigger-unified-pipeline.md)
+- Availability, template scope, workspace identity and approval are separate checks. A missing optional service can produce a controlled skip. Check the result before treating an operation as completed.
+- The scheduler can overlap independent reads and orders conflicting writes. A failed change can prevent dependent calls in that step. [Concurrent calls](tool-trigger-unified-pipeline.md#concurrent-calls)
+- New interactive runs have no fixed step or failure cap. Repeated work can trigger a progress reminder or a final response with tools disabled. Timeouts on individual operations, unattended limits and model budgets still apply.
+- Steering or stopping can interrupt pending work. Inspect [execution records](execution-history.md) for completed or uncertain effects before starting again. Interrupted writes and old approvals are never replayed automatically.
 - Disabling a plugin/connection blocks subsequent calls and invalidates approvals. Uninstall removes owned configuration while retaining unrelated connections and historical results. Portable restore keeps local declarations but disables them. [Persistence](plugin-packages.md#persistence-and-api)
 
 ## How a tool's description is written
 
-Every built-in tool's `modelDescription` follows one order, as Claude Code's tools do; a part
-that has nothing to say is left out:
+Use the opening sentence to describe the result. The discovery catalog can show only a short summary. For a tool that requires judgment, explain when it helps and when another approach is appropriate. Use examples to illustrate a decision, without depending on exact wording in a request.
 
-1. **What it does**, in one sentence.
-2. **When it is worth calling**: the test the model applies, stated as its own judgement
-   ("whether to use it is your judgement; the test is …"), not as a keyword rule. Triggers
-   such as "when the user says X" are avoided: the model reads what the user wants.
-3. **Use it for / Skip it for**: a few short examples in the user's words, each with the
-   reason in parentheses. Only tools whose timing is a judgement get them (memory, the
-   checklist, sub-agents, knowledge search, web search and pages, questions, tasks, the
-   terminal, knowledge entries, pictures). Operational tools (reading a log, checking a command,
-   converting a document, loading a skill) skip this part: an example there only costs tokens.
-4. **How to call it**: inputs, limits, approval.
-5. **What comes back**, and what the answer then has to tell the user.
-
-Descriptions are sent with every request, so each sentence has to earn its place. A change
-to one is checked against the real-model eval (`tests/e2e/real-eval.spec.ts`) before and after.
+Describe required inputs, important limits, approvals and the meaning of partial or failed output. Keep operational tools focused on the contract. Verify changes with the affected [server tests and optional model evaluations](testing.md).
 
 ## Discovery and installation
 
@@ -74,6 +70,7 @@ The repository includes contract, server/SQLite, browser and desktop coverage fo
 | Contract | Regression coverage |
 | --- | --- |
 | Shared tools, schemas and route behavior | `tests/server/tool-contracts.test.ts`, `tests/server/tool-http.test.ts` |
+| Scheduling, discovery and progress | `tests/server/tool-schedule.test.ts`, `tests/server/tool-directory.test.ts`, `tests/server/extension-tool-loading.test.ts`, `tests/server/repeated-tools.test.ts` |
 | Documents and attachments | `tests/server/document-processor.test.ts`, `tests/e2e/document-processor.spec.ts`, `tests/e2e/chat-documents.spec.ts` |
 | Connectors and Registry discovery | `tests/server/extensions.test.ts`, `tests/server/extension-registry.test.ts`, `tests/e2e/extensions.spec.ts`, `tests/e2e/extension-discovery.spec.ts` |
 | Plugin lifecycle and Skill snapshots | `tests/server/plugin-packages.test.ts`, `tests/server/skill-marketplace.test.ts`, `tests/e2e/plugin-packages.spec.ts`, `tests/e2e/skill-marketplace.spec.ts` |
@@ -86,19 +83,13 @@ Before release, validate representative configured Skills/connectors with their 
 
 ## Models that cannot call tools
 
-A chat model without tool calling loses everything built on tools: knowledge search, web
-search, the terminal, file reading and editing, tasks and extension tools. Before chatting
-with one, the chat page says so and asks the person to carry on or change the model. Leaving
-the model menu without changing it asks again. The answer holds for that model until the app
-closes. Choosing an assistant template that uses tools asks again for that template, and what
-follows is the same as for the model. A model set by the assistant template can only be accepted here, a template with no
-tools is not asked about, and image and video modes do not use tools.
+A chat model without tool calling can answer directly. It cannot search your knowledge base, run commands, edit files, create tasks or invoke extensions. The chat page explains these limits and asks whether to continue or change models. Confirmation applies to that model until the app closes. A tool-enabled assistant template can require a separate confirmation.
 
-With such a model the composer offers what needs no model call, such as compacting the
-context, and explains in the slash menu why the rest is missing; a tool the model would have
-to call can be found but not chosen, and one chosen earlier is dropped. The workspace folder
-picker is hidden, since no tool would use it. A request already waiting for approval cannot
+The composer can still offer direct operations such as context compaction,
+which can use an internal model. Enabled Skill instructions can be included
+inline. Loading reference files on demand requires the Skill reader. The
+workspace picker is hidden when the model cannot call tools. A request already waiting for approval cannot
 be approved, because either answer continues the turn. Its card offers to change the model, after
 which it is answered as usual, or to give the request up: that records it as rejected without
 running it or calling the model, and the conversation goes on from the next message.
-The system prompt says once that no tools are available, rather than naming each tool.
+The system prompt tells the model that tool calls are unavailable.

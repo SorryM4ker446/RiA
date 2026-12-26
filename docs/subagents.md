@@ -1,8 +1,6 @@
 # Sub-agents
 
-RiA hands work to sub-agents of two kinds. They share one runner underneath
-(`src/lib/agents/`): the model a call runs on, one deadline across its attempts,
-the caller's stop, and cost recording. Their contracts are opposite.
+RiA uses internal model calls for application tasks and lets the chat model delegate independent work. Open a delegated task's card to see its status, context choice, current activity and final report. You can stop the task from its card.
 
 | | Internal sub-agents | Task sub-agents |
 | --- | --- | --- |
@@ -11,18 +9,11 @@ the caller's stop, and cost recording. Their contracts are opposite.
 | Model | The internal sub-agent model, or the model the work is for | The conversation's model |
 | Tools | None | Read-only by default, bounded by the parent turn and the current delegation |
 | Input | RiA prepares a separate request | A task brief and optional parent context or follow-up history |
-| Usage source | `tool` or `summary`, as before | `agent` |
+| Usage source | `tool` or `summary` | `agent` |
 
 ## Internal sub-agents
 
-**Models → Defaults and call settings → Internal sub-agent model** picks the chat
-model for this work; unset, the model the work is for does it (stored as
-`auxiliary` in the preferences, as before). Each call runs on the chosen model and,
-if that fails, once on the model the work is for, within one deadline: a fallback
-gets no fresh time. Summaries keep no deadline of their own (their calls are bounded
-by size) and are not retried once a turn has no summary calls left. Their
-instructions are fixed and they get no tools, so text in a page, file or tool result
-cannot make them do anything.
+Choose an **Internal sub-agent model** under **Settings → Models → Defaults & call settings**. Without a separate selection, RiA uses the model associated with the task. If a different internal model fails and the caller allows fallback, RiA can try the task's model once within the remaining deadline. Summary calls have their own input and call allowances. These internal jobs receive fixed instructions and no tools.
 
 ## Task sub-agents
 
@@ -33,7 +24,7 @@ result. For investigations, include the evidence needed to verify the findings.
 For a ready-to-use deliverable, preserve the requested format and exclusions
 when checking and relaying it. Delegation suits work such as reviewing many documents,
 examining a large folder or comparing several approaches.
-Several calls in one step run at the same time, with no fixed limit.
+Independent tasks can run concurrently. [Model call limits](model-usage.md) and [tool scheduling](tool-trigger-unified-pipeline.md#concurrent-calls) can make some operations wait.
 
 The brief describes the goal. The runtime enforces the delegation's permissions.
 The main assistant keeps the checklist, checks the report and tells the user what
@@ -51,8 +42,7 @@ The optional `context` field applies to new foreground and background tasks.
 
 Children started together use the same starting point. Each child receives a
 separate view based on its tools and directory. Later messages and sibling
-reports do not flow into the running child. The parent checks the returned
-report against the latest instructions and can stop or reassign work.
+reports do not flow into the running child. [Steering the parent](conversation-management.md#changing-a-task-while-it-runs) requests cancellation of children working on the old plan. The parent can reassign work with a new brief. Review any actions that had already started.
 
 The snapshot contains visible user text, eligible conversation text and paired
 file or document reads that the child can access. File paths use the delegated
@@ -142,19 +132,7 @@ request against the current parent turn and applies the current approval rules.
 
 ## Foreground and background
 
-By default the step that calls `runSubagent` waits for the report. With `background: true`
-the call answers at once with the sub-agent's `id` and the turn goes on, as Claude Code's
-`run_in_background` does. The tool's description says which suits what: waiting when the
-result is needed to go on, the background when there is other work meanwhile or the user
-should not wait.
-
-Whether to start one is the model's judgement, not a keyword match. The description gives
-the test (work that can be written up as a brief, and is either heavy enough to crowd the
-model's context or something the user wants done apart: split up, side by side, out of the
-way) with worked examples of both kinds, in the manner of the checklist tool. A user who wants
-work handed off is understood without saying "sub-agent"; a user asking what sub-agents are
-is answered, not handed a sub-agent. The real-model eval scores both
-(`subagent-by-intent`, `subagent-question-is-not-a-request`).
+A foreground `runSubagent` call waits for the report. With `background: true` the call returns the task ID immediately, so the parent can continue work that does not depend on the report. The user can follow progress in either case. The assistant chooses whether and how to delegate from the request and the available tools.
 
 While a sub-agent runs, both the list and detail views of `checkSubagents`
 include the number of tool calls in completed steps. This count can advance
@@ -163,7 +141,7 @@ calls, so check the report for the actual outcome.
 
 Every sub-agent has a record in `subagent_runs` (status, report, actions not run, whether
 the model has been given the report), kept by the registry in `src/lib/agents/subagents.ts`.
-A background report reaches the model by itself, once. It counts as handed over only when
+The service delivers a background report automatically. A large report can arrive as a preview with a reference to the saved evidence. It counts as handed over only when
 the conversation has saved what carries it, and it is marked in the same write; until
 then it stays waiting:
 
@@ -192,8 +170,13 @@ then it stays waiting:
   unattended tool restrictions. [Spending limits](model-usage.md#turn-usage)
   follow the launch that produced the report, including when a manual task
   finishes its work in a later turn.
-- **On demand.** `checkSubagents` lists the conversation's sub-agents with their status,
-  run time and current tool, and with an id gives one report. The model need not poll.
+- **On demand.** `checkSubagents` lists status, elapsed time and current activity. With an `id` it reads the corresponding task in this conversation. Reading a report does not start another child.
+
+### Reading a long report
+
+For a complete record, follow `nextOffset` with `offset` and the same task ID. When the result contains fragments, join them in order to reconstruct the JSON containing `report` and `notRun`. For a literal search, supply `search` with the task ID, then pass `nextSearchOffset` as `searchOffset` with the same query. The two cursors are independent. A search excerpt can omit surrounding evidence. Use the complete record to resolve uncertainties about a finding or a blocked action.
+
+### Stopping and reconnecting
 
 A sub-agent still marked running when the service starts again was cut off by the restart:
 it reads as **interrupted** and is not run again. A task's run counts as done only once its
@@ -208,18 +191,12 @@ on `/api/conversations/events`; `GET /api/conversations/[id]/subagents` lists th
 
 ## Testing
 
-`tests/server/delegated-directory.test.ts` checks directory containment, scoped
-instructions, search cursors and grant changes. `tests/server/subagents.test.ts`
-covers the tools offered, read-only enforcement, follow-ups, actions held under Ask
-and run under Full access, nesting and cost, parallel runs, stopping, provider
-failures, the internal runner's fallback and deadline, the unattended time limit
-only in scheduled turns, summaries counted against the turn's allowance, and in the
-background: the id handed back at once with the report joining the next step, a late
-report waking the conversation with a notice, stopping one from its card and all of
-them with a turn, interrupted ones after a restart, a task waiting for them, a report
-held through an approval and delivered once it is declined, a notice that cannot be
-saved leaving its report for the next request, reports ending one after another each
-waking once, and two readers racing to hand over the same report.
-`tests/e2e/subagents.spec.ts` checks the card, the execution record and the background
-flow through the offline model (`OFFLINE_SUBAGENT`, `OFFLINE_SUBAGENT_BG`), and that a
-notice shows as a line.
+| Layer | Coverage |
+| --- | --- |
+| [Delegated directories](../tests/server/delegated-directory.test.ts) | Containment, workspace instructions, scoped search cursors and grant changes |
+| [Task execution](../tests/server/subagents.test.ts) | Context selection and fallback, authority, follow-ups, approval, interruption, concurrent tasks and report delivery |
+| [Reports](../tests/server/subagent-reports.test.ts) | Context metadata, task ownership, stop races, bounded previews, literal searches and pagination |
+| [Shared interface](../tests/e2e/subagents.spec.ts) | Foreground and background cards, execution history and automatic continuation notices |
+| [Electron window](../tests/e2e/desktop-subagent-context.spec.ts) | Context badges, handoff content, cancellation and reconnecting |
+
+The optional [real-model scenarios](testing.md#real-model-scenarios) compare context choices across reviews, revisions, lookups and deliverables. Inspect both the child report and the answer delivered to the user. A correct mode label alone cannot establish answer quality.
