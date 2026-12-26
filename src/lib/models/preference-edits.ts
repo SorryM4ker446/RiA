@@ -95,5 +95,15 @@ export function mergePreferenceChanges(current: ModelPreferences, changes: z.inf
     if (!same(actual, change.before)) return null;
     pending.push(change);
   }
-  return copyFields(current, pending, "after");
+  const next = copyFields(current, pending, "after");
+  // An empty override uses the same defaults as an absent key. Reclaim
+  // those slots, including older empty rows, before checking map capacity.
+  for (const section of ["rates", "contextLimits"] as const) {
+    if (!changes.some(change => change.path[0] === section)) continue;
+    const entries = next[section];
+    for (const [key, fields] of Object.entries(entries)) {
+      if (Object.values(fields).every(value => value == null)) delete entries[key];
+    }
+  }
+  return next;
 }

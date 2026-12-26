@@ -159,6 +159,44 @@ test("clearing already absent rate and context fields does not consume map capac
   assert.equal(data.backupRetentionDays, 45);
 });
 
+test("clearing the last rate or context override frees space for another model, including in older settings", async () => {
+  const base = await getModelPreferences();
+  const emptyRate = { inputPerMillion: null, outputPerMillion: null, perRequest: null };
+  const automatic = { contextLength: null, maxOutputTokens: null };
+  for (let i = 0; i < 100; i++) {
+    const key = "openrouter:" + i;
+    base.rates[key] = { ...emptyRate, inputPerMillion: i === 0 ? null : 1 };
+    base.contextLimits[key] = { ...automatic, contextLength: i === 0 ? null : 8192 };
+  }
+  base.rates["openrouter:2"].cacheReadPerMillion = 0;
+  base.contextLimits["openrouter:2"].maxOutputTokens = 1024;
+  await saveModelPreferences(base);
+  const edits = preferenceChanges(base, {
+    rates: {
+      "openrouter:a": { ...emptyRate, perRequest: 0 }, "openrouter:b": { ...emptyRate, inputPerMillion: 2 },
+      "openrouter:1": emptyRate, "openrouter:2": { ...emptyRate, cacheReadPerMillion: 0 },
+    },
+    contextLimits: {
+      "openrouter:a": { ...automatic, maxOutputTokens: 512 }, "openrouter:b": { ...automatic, contextLength: 4096 },
+      "openrouter:1": automatic, "openrouter:2": { ...automatic, maxOutputTokens: 1024 },
+    },
+  });
+  const { data } = await payload(await patchPreferences(edits));
+  for (const map of [data.rates, data.contextLimits]) {
+    assert.equal(Object.keys(map).length, 100);
+    assert.equal(map["openrouter:0"], undefined);
+    assert.equal(map["openrouter:1"], undefined);
+  }
+  assert.deepEqual(data.rates["openrouter:2"], { ...emptyRate, cacheReadPerMillion: 0 });
+  assert.deepEqual(data.contextLimits["openrouter:2"], { ...automatic, maxOutputTokens: 1024 });
+  assert.equal(data.rates["openrouter:a"].perRequest, 0);
+  assert.deepEqual((await payload(await patchPreferences(edits))).data, data);
+  assert.deepEqual(await getModelPreferences(), data);
+  await payload(await patchPreferences([{ path: ["rates", "openrouter:1", "inputPerMillion"], before: 1, after: 2 }]), 409);
+  await payload(await patchPreferences([{ path: ["rates", "openrouter:c", "inputPerMillion"], before: null, after: 2 }]), 400);
+  assert.deepEqual(await getModelPreferences(), data);
+});
+
 test("a library larger than the write limit stays on the server through additions, removals and stale edits", async () => {
   const base = await getModelPreferences();
   base.library.push(...Array.from({ length: 80 }, (_, i) => ({
