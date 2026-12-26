@@ -1,5 +1,10 @@
 # Database migrations
 
+`20261226090000_subagent_context` adds the requested and effective parent
+context modes and an optional reason for a change of mode to sub-agent runs.
+The column holds no conversation content. Earlier records and follow-ups
+keep a null value. Older builds ignore the additional column.
+
 `20261225090000_document_vector_batches` advances the search revision once per
 committed embedding batch or chunk replacement. A transaction inserts and removes a row in
 `document_vector_batches` around its writes. Rollback discards all three

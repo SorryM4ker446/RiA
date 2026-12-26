@@ -248,6 +248,8 @@ model SubagentRun {
   background  Boolean  @default(false)
   /// Whether this launch draws on automatic-task limits. Null for legacy reports.
   scheduled   Boolean?
+  /// Requested and effective parent context modes and any fallback reason. No inherited content.
+  contextInfo Json?
   /// running, done, failed, stopped or interrupted.
   status      String   @default("running")
   report      String?
