@@ -302,6 +302,29 @@ test("importing the same file again after a failed reading reads it again", asyn
   assert.ok((await searchDocuments("Aurora warehouse Thursdays")).length);
 });
 
+for (const action of ["retry", "reimport"]) test(`a ${action} after an all-empty OCR result reads the scan again`, async () => {
+  const bytes = await scannedPdf([scanLines]);
+  const filename = "unread.pdf";
+  const { pages, pending, sourceHash } = await readImportedPages(bytes, "pdf");
+  const { document } = await withStagedOcr(bytes, sourceHash!, pending, job =>
+    indexDocument({ filename, format: "pdf", byteSize: bytes.length, pages }, undefined, undefined, { importOcr: job }));
+  // A previous reader finished the last page without recognizing any text, then stopped before indexing.
+  await db.documentOcr.update({ where: { documentId: document.id }, data: { status: "running", results: { "1": "" } } });
+  await resumeDocumentOcr();
+  await documentOcrSettled();
+  const failed = await snapshot(filename);
+  assert.equal(failed.ocr?.status, "failed");
+  assert.match(failed.ocr?.error ?? "", /没有识别出文字|No text was found/);
+  if (action === "retry") {
+    await data(await retry.POST(new NextRequest("http://localhost/api/documents", { method: "POST", headers: { cookie } }), context(document.id)));
+  } else {
+    await data(await send(collection, filename, bytes));
+  }
+  await documentOcrSettled();
+  assert.equal((await snapshot(filename)).ocr?.status, "done");
+  assert.ok((await searchDocuments("Aurora warehouse Thursdays")).some(row => row.documentId === document.id));
+});
+
 test("a scan with nothing to read says so, and a page where nothing was read keeps its own text", async () => {
   const { document } = await data(await send(collection, "blank.pdf", await scannedPdf([{ text: "" }])), 201);
   await documentOcrSettled();

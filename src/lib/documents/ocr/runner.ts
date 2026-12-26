@@ -53,7 +53,7 @@ export async function reusableOcrText(sourceHash: string): Promise<Results | nul
   return job ? job.results as Results : null;
 }
 
-/** Tries a failed job again from the pages it has not read yet. */
+/** Tries a failed job again, retaining progress unless every page yielded no text. */
 export async function retryDocumentOcr(documentId: string) {
   const { count } = await db.documentOcr.updateMany({ where: { documentId, status: "failed" }, data: { status: "pending", error: null } });
   if (!count) throw new ApiError({ code: "CONFLICT", message: t("server.documents.ocrNothingToRetry") });
@@ -121,7 +121,13 @@ async function runJob(job: Job) {
   const document = await db.knowledgeDocument.findUnique({ where: { id: job.documentId } });
   if (!document || document.contentHash !== job.contentHash) { await drop(); return; }
   const pages = job.pages as number[];
-  const results: Results = { ...(job.results as Results) };
+  const original = documentPagesSchema.parse(document.pages);
+  const saved = job.results as Results;
+  // An explicit retry or a fresh import queues a pending job. A crash leaves
+  // it running, so resuming a finished blank scan must not start a new pass.
+  const retryBlank = job.status === "pending" && !original.some(page => page.text.trim()) &&
+    pages.every(page => saved[String(page)]?.trim() === "");
+  const results: Results = retryBlank ? {} : { ...saved };
   const remaining = pages.filter(page => !Object.hasOwn(results, String(page)));
 
   if (remaining.length) {
@@ -130,7 +136,7 @@ async function runJob(job: Job) {
     catch { await fail(t("server.documents.ocrSourceMissing")); return; }
     if (sourceDigest(bytes) !== job.sourceHash) { await fail(t("server.documents.ocrSourceChanged")); return; }
     const langPath = await ocrLanguageDirectory();
-    const claimed = await db.documentOcr.updateMany({ where: mine, data: { status: "running", error: null } });
+    const claimed = await db.documentOcr.updateMany({ where: mine, data: { status: "running", error: null, ...(retryBlank ? { results } : {}) } });
     if (!claimed.count) return;
     const outcome = await readPages(job, bytes, remaining, langPath, async (page, text) => {
       results[String(page)] = cleanOcrText(text);
@@ -142,7 +148,7 @@ async function runJob(job: Job) {
     if (outcome !== "done") { await fail(outcome); return; }
   }
 
-  const pagesRead = withOcrText(documentPagesSchema.parse(document.pages), results);
+  const pagesRead = withOcrText(original, results);
   if (!pagesRead.some(page => page.text.trim())) { await fail(t("server.documents.ocrNoText")); return; }
   await indexDocument(
     { filename: document.filename, collection: document.collection, format: document.format, byteSize: document.byteSize, pages: pagesRead },
