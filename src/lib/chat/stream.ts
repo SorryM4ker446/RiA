@@ -440,6 +440,10 @@ async function openChatAnswer(params: ChatAnswer & { onSettled: (result: TurnRes
   let interruptedText = false;
   const observed: ReturnType<typeof getChatModel> = withModelCallSource(source, () => getChatModel(modelRef, {
     reasoning: input.reasoning,
+    // Approval resumes append to the original reply. The fitted prompt can
+    // omit both folded results and unfinished calls that the UI still owns.
+    reservedToolCallIds: [...foldState.calls, ...messages.flatMap(message => message.role === "assistant"
+      ? message.parts.flatMap(part => "toolCallId" in part ? [part.toolCallId] : []) : [])],
     yieldTextLimit: () => {
       interruptedText = !!steering?.pending;
       return interruptedText;

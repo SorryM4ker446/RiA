@@ -1,4 +1,6 @@
-import { failedOperation, reportedOutcome } from "./tool-outcome";
+import { failedOperation, operationInput, reportedOutcome } from "./tool-outcome";
+import { isTerminalOutputTool } from "@/lib/terminal/model-output";
+import { workspaceFileKey } from "@/lib/terminal/file-change-summary";
 
 /** The model's finish describes generation. Delivery depends on the final
  * step's content and on evidence from the operations in this turn. */
@@ -61,13 +63,7 @@ export function toolStepState(name: string, output: unknown) {
 }
 
 function operationKey(name: string, input: unknown) {
-  if (name === "runTerminalCommand") {
-    // Each retry has its own process identity and approval verdict.
-    const { binding, autoReview: _review, ...request } = record(input);
-    const { sessionId: _session, ...target } = record(binding);
-    input = { ...request, binding: target };
-  }
-  return name + "/" + JSON.stringify(input);
+  return name + "/" + JSON.stringify(operationInput(name, input));
 }
 
 // A read receipt can show that content was inspected, never that it met the user's requirements.
@@ -88,6 +84,8 @@ export function deliveryEvidence(operations: Operation[], unverified = false, re
   const unresolved = new Set<string>();
   const pending = new Set<string>();
   const finishedCommands = new Set<string>();
+  const launches = new Map<string, string>();
+  const roots = new Map<unknown, string>();
   const agents = new Set<string>();
   const finishedAgents = new Set<string>();
   const files = new Set<string>();
@@ -100,19 +98,53 @@ export function deliveryEvidence(operations: Operation[], unverified = false, re
       || (toolName === "checkSubagents" && typeof value.notRunCount === "number" && value.notRunCount > 0)) {
       return { delivery: "blocked", reason: "operation-denied" };
     }
-    const key = operationKey(toolName, input);
-    const terminal = toolName === "runTerminalCommand" || toolName === "checkTerminalCommand";
+    let key = operationKey(toolName, input);
+    const terminal = isTerminalOutputTool(toolName);
     const agent = toolName === "runSubagent" || toolName === "checkSubagents";
     const id = typeof value.id === "string" ? value.id : key;
-    if (terminal || agent || toolName === "stopTerminalCommand") {
+    const grant = value.grantId ?? record(input).grantId;
+    const fileKey = (path: string) => JSON.stringify([grant, workspaceFileKey(roots.get(grant), path)]);
+    if (toolName === "runTerminalCommand" && typeof value.id === "string") launches.set(id, key);
+    if (terminal || agent) {
       // Concurrent checks can finish out of order. A stale running
       // observation must not replace a final result, including a failure.
       const active = agent ? agents : pending;
       const finished = agent ? finishedAgents : finishedCommands;
-      if (value.status === "running") {
+      // Exit can precede the final directory snapshot. Older receipts may
+      // omit finishedAt entirely, but an explicit null means still settling.
+      if (value.status === "running" || (terminal && value.finishedAt === null)) {
         if (finished.has(id)) continue;
         active.add(id);
+        if (terminal && state === "output-available" && !value.error) {
+          if (toolName !== "runTerminalCommand") unresolved.delete(key);
+          continue;
+        }
       } else if (["done", "completed", "failed", "timed-out", "stopped", "interrupted"].includes(String(value.status))) {
+        // A successful query resolves its own error, even for a process
+        // launched in an earlier turn. Track the exit separately so observing
+        // it again cannot clear a failed command or reopen a verified one.
+        if (terminal && state === "output-available" && typeof value.id === "string") {
+          if (toolName !== "runTerminalCommand") {
+            unresolved.delete(key);
+            // Stopping a retry completes the stop request. Only a successful
+            // execution can resolve the previous attempt's failure.
+            if (value.status !== "stopped") key = launches.get(id) ?? `terminal/${id}`;
+          }
+          if (finished.has(id)) continue;
+        }
+        // Check and stop return the same snapshot as the command. Observing
+        // it again does not invalidate a later read. Failed commands can also
+        // leave files behind, even when the next attempt succeeds.
+        if (terminal) {
+          const root = value.workspaceRoot ?? value.cwd;
+          if (typeof root === "string") roots.set(grant, root);
+          const changes = record(value.fileChanges);
+          if (changes.complete === false) unverified = true;
+          if (Array.isArray(changes.files)) for (const file of changes.files) {
+            const path = record(file).path;
+            if (typeof path === "string") files.add(fileKey(path));
+          }
+        }
         finished.add(id);
         active.delete(id);
       }
@@ -131,17 +163,9 @@ export function deliveryEvidence(operations: Operation[], unverified = false, re
     }
     if (value.status === "running" || toolName === "findExtensionTools"
       || (toolName === "checkSubagents" && (!value.id || (Array.isArray(value.matches) && !value.matches.length)))) continue;
-    const fileKey = (path: string) => JSON.stringify([value.grantId ?? record(input).grantId, path]);
-    if (terminal) {
-      const changes = record(value.fileChanges);
-      if (changes.complete === false) unverified = true;
-      if (Array.isArray(changes.files)) for (const file of changes.files) {
-        const path = record(file).path;
-        if (typeof path === "string") files.add(fileKey(path));
-      }
-    }
     if (toolName === "readProjectFile" && observedContent(value)) {
-      const path = value.kind === "local-file-image" || value.kind === "local-file-document" ? record(input).path : value.path;
+      const media = value.kind === "local-file-image" || value.kind === "local-file-document";
+      const path = media && (!roots.has(grant) || typeof value.path !== "string") ? record(input).path : value.path;
       if (typeof path === "string") files.delete(fileKey(path));
     }
     evidence = true;

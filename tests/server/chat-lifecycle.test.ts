@@ -2,9 +2,9 @@ import assert from "node:assert/strict";
 import { randomUUID } from "node:crypto";
 import { mkdir, mkdtemp, writeFile } from "node:fs/promises";
 import { dirname, join } from "node:path";
-import { after, beforeEach, test } from "node:test";
+import { after, afterEach, beforeEach, test } from "node:test";
 import type { TestContext } from "node:test";
-import type { LanguageModelV3StreamPart, LanguageModelV3TextPart } from "@ai-sdk/provider";
+import type { LanguageModelV3Prompt, LanguageModelV3StreamPart, LanguageModelV3TextPart } from "@ai-sdk/provider";
 import type { UIMessage } from "ai";
 import { DefaultChatTransport, readUIMessageStream, type UIMessageChunk } from "ai";
 import type { StoredMessage } from "@/features/chat/page-utils";
@@ -24,6 +24,7 @@ process.env.RIA_TEST_PROVIDER = "1";
 const { db } = await import("@/db");
 
 const { saveChatMessage } = await import("@/lib/chat/store");
+const { compactionsSettled } = await import("@/lib/chat/compaction");
 const { readChatRequest } = await import("@/lib/chat/request");
 const { getToolItemsFromResponseMessage, prepareChatPersistence, persistChatResponse } = await import("@/lib/chat/persistence");
 const chat = await import("@/app/api/chat/route");
@@ -55,6 +56,7 @@ beforeEach(async (t: TestContext) => {
   await db.workspacePreference.deleteMany({});
   await seedTestModelPreferences(db);
 });
+afterEach(compactionsSettled);
 after(async () => { await db.$disconnect(); cleanup(); });
 const ui = (id: string, role: UIMessage["role"], text: string) => ({ id, role, parts: [{ type: "text", text }] } satisfies UIMessage);
 function request(body, signal = undefined) {
@@ -78,6 +80,61 @@ for (const change of ["append", "rewrite"] as const) test(`a stored approval is 
     clientMessageId: change === "append" ? "later" : user.id, updateExisting: change === "rewrite" });
   await assert.rejects(answerChatRequest(input, new AbortController().signal), { code: "CONFLICT" });
   assert.equal((await db.message.findUniqueOrThrow({ where: { id: pending.id } })).content, pending.content);
+});
+
+test("an approval resume keeps folded and unfinished calls when the provider reuses their ids", async t => {
+  const { observeLanguageModel } = await import("@/lib/models/observe-language");
+  providerState.chatFactory = (ref, options) => observeLanguageModel(languageModel, ref, () => languageModel, options);
+  t.after(() => { providerState.chatFactory = undefined; });
+  const { id: chatId } = await db.chat.create({ data: { title: "Pending decision" } });
+  const user = ui("question", "user", "Look up the facts and plan my work");
+  await saveChatMessage({ chatId, role: "user", clientMessageId: user.id, content: user.parts[0].text });
+  const call = { toolCallId: "plan", input: { title: "Next task", prompt: "Plan my work", cron: "0 9 * * *", timeZone: "UTC" }, approval: { id: "confirm" } };
+  const prior = [
+    { toolName: "searchKnowledge", toolCallId: "folded", input: { query: "Old query" }, output: { results: [] }, state: "output-available" },
+    { toolName: "searchKnowledge", toolCallId: "started", input: { query: "Paused" }, state: "input-available" },
+  ];
+  const reply = await saveChatMessage({ chatId, role: "assistant", clientMessageId: "reply",
+    content: encodePersistedAssistantToolMessage({ type: "assistant-tool-message", text: "", tools: [
+      ...prior, { ...call, toolName: "createTask", state: "approval-requested" },
+    ] }) });
+  const { historyRevision } = await db.chat.findUniqueOrThrow({ where: { id: chatId } });
+  await db.chat.update({ where: { id: chatId }, data: { summary: "[Task state v1]\nPrior research", summaryRevision: historyRevision,
+    summaryState: JSON.stringify({ calls: ["folded", "older"] }) } });
+  const decision = { id: "reply", role: "assistant", parts: [{ ...call, type: "tool-createTask",
+    state: "approval-responded", approval: { id: call.approval.id, approved: false } }] };
+  const finish = languageModel.doStream.bind(languageModel);
+  const prompts: LanguageModelV3Prompt[] = [];
+  t.mock.method(languageModel, "doStream", async options => {
+    prompts.push(options.prompt);
+    if (prompts.length > 1) return finish(options);
+    return { stream: new ReadableStream<LanguageModelV3StreamPart>({ start(controller) {
+      controller.enqueue({ type: "stream-start", warnings: [] });
+      for (const [index, toolCallId] of ["folded", "started", "older", "new"].entries()) {
+        controller.enqueue({ type: "tool-call", toolCallId, toolName: "searchKnowledge", input: JSON.stringify({ query: `New query ${index}` }) });
+      }
+      controller.enqueue({ type: "finish", finishReason: { unified: "tool-calls", raw: undefined },
+        usage: { inputTokens: { total: 1, noCache: 1, cacheRead: 0, cacheWrite: 0 }, outputTokens: { total: 1, text: 1, reasoning: 0 } } });
+      controller.close();
+    } }) };
+  });
+  assert.match(await wireText(await chat.POST(request({ chatId, storedHistory: true, messages: [user, decision] }))), /Generated answer/);
+  assert.equal(prompts.length, 2);
+  assert.ok(JSON.stringify(prompts[0]).includes("Prior research"));
+  assert.ok(!JSON.stringify(prompts).includes("Old query"), "the previous result remains folded");
+  const saved = decodePersistedAssistantToolMessage((await db.message.findUniqueOrThrow({ where: { id: reply.id } })).content)!;
+  assert.deepEqual(saved.tools.slice(0, 2), prior);
+  assert.deepEqual(saved.tools[2], { ...call, toolName: "createTask", state: "output-denied", approval: decision.parts[0].approval });
+  assert.equal(saved.tools.length, 7);
+  assert.equal(new Set(saved.tools.map(tool => tool.toolCallId)).size, 7);
+  assert.equal(saved.tools.at(-1)?.toolCallId, "new");
+  for (const tool of saved.tools.slice(3)) {
+    assert.notEqual(tool.toolCallId, "older");
+    assert.equal(tool.state, "output-available");
+    const parts = prompts[1].flatMap(message => message.role === "assistant" || message.role === "tool"
+      ? message.content.flatMap(part => "toolCallId" in part && part.toolCallId === tool.toolCallId ? [part.type] : []) : []);
+    assert.deepEqual(parts, ["tool-call", "tool-result"]);
+  }
 });
 
 for (const status of [402, 429]) test(`a first-step ${status} keeps the submitted message and failed run without an empty assistant`, async t => {

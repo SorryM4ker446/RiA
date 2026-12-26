@@ -42,6 +42,7 @@ A tool can be enabled but absent from the initial model input. Specialized tools
 
 ## Shared execution contract
 
+- Each execution step records its kind, state and timing. For tool calls, it can also store the tool name, call ID, a bounded summary of the input and output, and an error code. [Execution records](execution-history.md) retain these summaries when full results are unavailable.
 - A built-in specification owns the schema and surfaces. A typed handler adds preparation, execution and output policy. Built-ins and connectors resolve through the same registry. [Pipeline](tool-trigger-unified-pipeline.md)
 - Availability, template scope, workspace identity and approval are separate checks. A missing optional service can produce a controlled skip. Check the result before treating an operation as completed.
 - The scheduler can overlap independent reads and orders conflicting writes. A failed change can prevent dependent calls in that step. [Concurrent calls](tool-trigger-unified-pipeline.md#concurrent-calls)

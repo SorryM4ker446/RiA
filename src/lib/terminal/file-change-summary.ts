@@ -12,6 +12,13 @@ const localChanges = terminalFileChangesSchema.extend({
 type EditRecoveryWarning = Exclude<EditRecovery, "tracked">;
 export type EditedFile = TerminalFileChange & { grantId: string; cwd: string; external?: true; standalone?: true; observed?: true; recoveryWarning?: EditRecoveryWarning };
 
+/** Receipts for documents and images use an absolute path. Terminal changes
+ * and text reads use paths relative to the workspace, even in a nested cwd. */
+export function workspaceFileKey(root: string | undefined, path: string) {
+  const absolute = root && !/^(?:[a-z]:[\\/]|[\\/])/i.test(path) ? `${root.replace(/[\\/]+$/, "")}/${path}` : path;
+  return /^[a-z]:[\\/]/i.test(absolute) ? absolute.replaceAll("\\", "/").toLowerCase() : absolute;
+}
+
 /** Merge observations from this reply without carrying a second persisted list. */
 export function collectEditedFiles(parts: readonly unknown[]): { files: EditedFile[]; complete: boolean } {
   const files = new Map<string, EditedFile>();
@@ -35,8 +42,7 @@ export function collectEditedFiles(parts: readonly unknown[]): { files: EditedFi
       const grantId = "grantId" in change ? change.grantId : sharedGrant;
       const cwd = "cwd" in change ? change.cwd : root;
       if (typeof grantId !== "string" || typeof cwd !== "string") continue;
-      const absolute = `${cwd.replace(/[\\/]+$/, "")}/${change.path}`;
-      const key = /^[a-z]:[\\/]/i.test(absolute) ? absolute.replaceAll("\\", "/").toLowerCase() : absolute;
+      const key = workspaceFileKey(cwd, change.path);
       const previous = files.get(key);
       const before = previous ? previous.before : change.before;
       files.delete(key);
