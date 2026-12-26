@@ -52,6 +52,9 @@ export function userHistoryAfter(previous: UserStatement[] = [], added: UserStat
  * and an exact record of what was done, which no model wrote and so none can lose.
  */
 const summaryStateSchema = z.object({
+  /** Only set for handoffs made exclusively from plain conversation turns.
+   * A live fold may mix in private references and drops this provenance. */
+  textOnly: z.literal(true).optional().catch(undefined),
   userHistory: z.array(userStatement).max(5).optional().catch(undefined),
   calls: z.array(z.string()).default([]),
   files: z.array(z.object({ grantId: z.string(), path: z.string(), hash: z.string().optional() })).default([]),

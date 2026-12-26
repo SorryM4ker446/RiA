@@ -11,6 +11,20 @@ const message = (id: string, role: UIMessage["role"], text: string): UIMessage =
 const approvalRecord = { type: "tool-createTask", toolCallId: "call-1", state: "approval-responded", input: { title: "Buy milk" }, approval: { id: "approval-1", approved: true } };
 const approval = approvalRecord as ToolPart;
 
+test("the interval outside the window separates complete user instructions from private history", () => {
+  const earlier = message("u1", "user", "Keep the approved wording.");
+  earlier.parts.push({ type: "file", mediaType: "text/plain", filename: "confidential.txt", url: "private" });
+  const replies = [earlier, message("a1", "assistant", "Previous draft"),
+    message("u2", "user", "Use short lines."), message("a2", "assistant", "Understood."),
+    message("u3", "user", "Finish the draft.")];
+  const gap = buildChatContext(replies, { maxMessages: 2 }).historyGap;
+  assert.deepEqual(gap().requests, ["Keep the approved wording.", "Use short lines."]);
+  assert.deepEqual(gap(["a1"]).requests, ["Use short lines."]);
+  assert.deepEqual(gap(["a2"]).requests, []);
+  assert.equal(buildChatContext(replies, { maxMessages: 2, excerptCharacters: 20 }).historyGap().requests, undefined);
+  assert.equal(buildChatContext(replies, { maxMessages: 2, excerptMessageCharacters: 10 }).historyGap().requests, undefined);
+});
+
 test("normal follow-up retains the previous assistant answer", async () => {
   const messages: UIMessage[] = [message("u1", "user", "Give me two options"), message("a1", "assistant", "A: SQLite; B: PostgreSQL"), message("u2", "user", "Explain option B")];
   const context = buildChatContext(messages);

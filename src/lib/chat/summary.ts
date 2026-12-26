@@ -155,12 +155,20 @@ export async function attemptOlderTurnSummary(params: {
       records: delta.map(message => summaryRecord(message, folded, recordCharacters, toolCalls)), signal: params.signal, allowance: params.allowance, focus: params.focus });
     if (!summary) return null;
     params.signal?.throwIfAborted();
+    const textOnly = (!previous || state.textOnly) && !params.focus && delta.every(message => {
+      if (decodeMediaMessage(message.content)) return false;
+      if (message.role === "user") {
+        const user = decodePersistedUserMessage(message.content);
+        return !user?.notice && !user?.files.length && !user?.workspaceReferences?.length && !user?.resumeRunId;
+      }
+      return message.role === "assistant" && !decodePersistedAssistantToolMessage(message.content)?.tools.length;
+    });
     const saved = await db.chat.updateMany({
       where: { id: params.chatId, historyRevision: existing.historyRevision,
         summaryUpToMessageId: existing.summaryUpToMessageId, summaryRevision: existing.summaryRevision, summary: existing.summary },
       data: { summary, summaryUpToMessageId: snapshot.covered.id, summaryModelId: `${chosen.providerId}:${chosen.modelId}`, summaryRevision: existing.historyRevision,
-        summaryState: JSON.stringify(foldIntoState({ ...state, calls: [...folded],
-          userHistory: userHistoryAfter(snapshot.priorHistory, delta.flatMap(userStatements)) }, { toolCalls })) },
+        summaryState: JSON.stringify({ ...foldIntoState({ ...state, calls: [...folded],
+          userHistory: userHistoryAfter(snapshot.priorHistory, delta.flatMap(userStatements)) }, { toolCalls }), ...(textOnly && { textOnly: true }) }) },
     });
     if (!saved.count) return null;
     return { summary, upToMessageId: snapshot.covered.id, modelId: chosen.modelId };

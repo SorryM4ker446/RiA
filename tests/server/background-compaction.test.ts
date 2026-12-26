@@ -130,7 +130,9 @@ test("a conversation with no summary starts its response first, says it is organ
   const budget = decodePersistedAssistantToolMessage(row.content)?.contextBudget;
   assert.ok(budget?.history?.requestedSummary && budget.history.omittedMessages > 0);
   assert.equal(budget.modelLabel, `${CHAT_MODEL_REF.providerId}/${CHAT_MODEL_REF.modelId}`);
-  assert.match((await db.chat.findUniqueOrThrow({ where: { id: chat.id } })).summary!, /Lisbon/);
+  const saved = await db.chat.findUniqueOrThrow({ where: { id: chat.id } });
+  assert.match(saved.summary!, /Lisbon/);
+  assert.equal(readSummaryState(saved.summaryState).textOnly, true);
   assert.equal((await db.agentRun.findFirstOrThrow({ where: { chatId: chat.id }, orderBy: { startedAt: "desc" } })).status, "succeeded");
 });
 
@@ -828,6 +830,7 @@ test("there is one summary: it leads the prompt, and tool work folded during a t
   const after = await db.chat.findUniqueOrThrow({ where: { id: chat.id } });
   assert.ok(after.summaryUpToMessageId, "now it ends at a message");
   assert.deepEqual(readSummaryState(after.summaryState).calls, [], "the whole message is covered, so its call ID is free to be reused");
+  assert.equal(readSummaryState(after.summaryState).textOnly, undefined, "retiring a tool id cannot make a mixed handoff safe for a child");
   assert.deepEqual(JSON.parse(after.summaryState!).skills, ["pkg"], "what to put back carries over");
 });
 
