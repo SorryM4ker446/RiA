@@ -43,6 +43,20 @@ async function openUsage(page: Page) {
   return { request, panel, metrics, drawer, list, select };
 }
 
+test("memory extraction and topic sorting have separate usage filters and detail labels", async ({ page }) => {
+  const { request, metrics, list, select } = await openUsage(page);
+  (await request(0, "all"))(usage(3));
+  await expect(metrics.first()).toHaveText("3 次");
+  await page.getByRole("button", { name: "查看调用明细" }).click();
+  for (const [i, label, source] of [[1, "记忆提取", "memory-extraction"], [2, "记忆主题整理", "memory-topics"]] as const) {
+    await select(label);
+    (await request(i, source))(usage(i, source));
+    await expect(metrics.first()).toHaveText(`${i} 次`);
+    await expect(list.getByRole("listitem")).toHaveCount(i);
+    await expect(list.getByRole("listitem").first()).toContainText(`chat · ${label}`);
+  }
+});
+
 test("first usage read and a failed read never masquerade as zero calls", async ({ page }) => {
   const { request, panel, metrics } = await openUsage(page);
   const finish = await request(0, "all");

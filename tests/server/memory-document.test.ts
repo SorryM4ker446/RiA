@@ -5,17 +5,20 @@ import { NextRequest } from "next/server";
 import { createTestDatabase } from "../helpers/database";
 import { localAccessCookie } from "../helpers/local-access";
 import { CHAT_MODEL_REF, seedTestModelPreferences } from "../helpers/model-library";
-import { languageModel, resetProviderState } from "../helpers/model-provider";
+import { languageModel, providerState, resetProviderState } from "../helpers/model-provider";
 
 const cleanup = createTestDatabase();
 process.env.RIA_TEST_PROVIDER = "1";
 const { db } = await import("@/db");
 const chatRoute = await import("@/app/api/chat/route");
 const documentRoute = await import("@/app/api/memory/document/route");
+const usageRoute = await import("@/app/api/usage/route");
+const { observeLanguageModel } = await import("@/lib/models/observe-language");
+const { withUsageStage } = await import("@/lib/models/call-context");
 const toolRoute = await import("@/app/api/tools/run/route");
 const { applyMemoryChanges, applyMemoryChangesCounted, memoryCapacity, clearMemoryDocument, deleteMemoryLines, memoryForRequest, memoryContextSection, memoryNotes, parseMemoryDocument, readMemoryDocument, renderMemoryDocument, withoutWithheldMemory, writeMemoryDocument, MAX_MEMORY_LINES } = await import("@/lib/memory/document");
-const { pruneStoredTopics, readStoredTopics, renameStoredNote, topicsFromReply, viewTopics } = await import("@/lib/memory/topic-view");
-const { MEMORY_TOPICS_INSTRUCTIONS, memoryTopicsRunning, scheduleMemoryTopics } = await import("@/lib/memory/topics");
+const { readStoredTopics, topicsAfterWrite, topicsFromReply, viewTopics } = await import("@/lib/memory/topic-view");
+const { MEMORY_TOPICS_INSTRUCTIONS, memoryTopicsSettled } = await import("@/lib/memory/topics");
 const { withoutRetiredContext, formatKnowledgeScope } = await import("@/lib/chat/model-context");
 const { exportConversation } = await import("@/lib/conversations/export");
 const { getRetrievalDiagnostics } = await import("@/features/chat/message-presentation");
@@ -33,11 +36,11 @@ beforeEach(async (t: TestContext) => {
   t.mock.method(console, "error", () => {}); t.mock.method(console, "info", () => {});
   resetProviderState(); globalThis.__riaRateLimitStore?.clear();
   process.env.APP_RUNTIME = "test"; process.env.OPENROUTER_API_KEY = "offline-fixture-placeholder";
-  await memoryExtractionsSettled(); await compactionsSettled();
-  await db.chat.deleteMany({}); await db.memoryDocument.deleteMany({});
+  await memoryExtractionsSettled(); await memoryTopicsSettled(); await compactionsSettled();
+  await db.chat.deleteMany({}); await db.memoryDocument.deleteMany({}); await db.modelRequest.deleteMany({});
   await seedTestModelPreferences(db);
 });
-after(async () => { await memoryExtractionsSettled(); await compactionsSettled(); await db.$disconnect(); cleanup(); });
+after(async () => { await memoryExtractionsSettled(); await memoryTopicsSettled(); await compactionsSettled(); await db.$disconnect(); cleanup(); });
 
 const answer = (text: string) => ({ content: [{ type: "text" as const, text }], finishReason: { unified: "stop" as const, raw: "stop" }, usage: { inputTokens: { total: 10, noCache: 10, cacheRead: 0, cacheWrite: 0 }, outputTokens: { total: 5, text: 5, reasoning: 0 } }, warnings: [] });
 const changes = (...items: unknown[]) => answer(JSON.stringify({ changes: items }));
@@ -348,6 +351,21 @@ test("what a person deleted, and everything once memory is off, is not sent agai
   assert.equal(withoutWithheldMemory(block, { memoryOn: false, deletedRevision: 0 }), "time\n\nKnowledge entries that may be relevant:\n1. a: b\n\nevidence", "knowledge entries are not memory, and stay");
 });
 
+test("forgetting a note through extraction removes its earlier context from an existing conversation", async t => {
+  await writeMemoryDocument(notes("FORGET-THIS.", "Keep the other note."), 0);
+  const sent = prompts(t);
+  const chat = await chatWith();
+  await send(chat.id, "before", "First question");
+  assert.match(sent[0], /FORGET-THIS/);
+  const other = await chatWith("Forget the first note.");
+  replies(t, () => changes({ op: "remove", line: 1 }), () => sorted());
+  await scheduleMemoryExtraction({ chatId: other.id, modelRef: CHAT_MODEL_REF, hint: "x", userAsked: true });
+  await memoryExtractionsSettled();
+  await send(chat.id, "after", "Second question");
+  assert.match(sent[1], /Keep the other note/);
+  assert.doesNotMatch(sent[1], /FORGET-THIS/);
+});
+
 test("topics show the notes that exist: nothing invented, nothing lost, and no summary of what has gone", () => {
   const lines = [{ line: 1, text: "Draws." }, { line: 2, text: "Is a nurse." }, { line: 3, text: "Paints." }];
   const reply = [
@@ -367,6 +385,7 @@ test("topics show the notes that exist: nothing invented, nothing lost, and no s
   assert.equal(viewTopics([lines[0], lines[2]], topics).settled, true);
 
   const gone = viewTopics([lines[0], lines[1]], topics);
+  assert.equal(gone.topics[0].title, "", "a title that may name a deleted note is not shown");
   assert.equal(gone.topics[0].summary, "", "a summary that may speak of a deleted note is not shown");
   assert.equal(gone.settled, false);
   assert.deepEqual(viewTopics([], topics).topics, []);
@@ -375,22 +394,109 @@ test("topics show the notes that exist: nothing invented, nothing lost, and no s
   assert.equal(topicsFromReply([{ id: topics[0].id, title: "Hobbies", summary: "Drawing and painting.", lines: [3, 1] }], lines, topics, later)[0].updatedAt, topics[0].updatedAt, "unchanged keeps its date");
   assert.equal(topicsFromReply([{ id: topics[0].id, title: "Art", summary: "Drawing and painting.", lines: [1, 3] }], lines, topics, later)[0].updatedAt, later.toISOString());
 
-  const pruned = pruneStoredTopics(topics, ["Draws."]);
+  const pruned = topicsAfterWrite(view.topics, new Map([[1, lines[0]]]), false);
   assert.deepEqual(pruned[0].notes, ["Draws."]);
+  assert.equal(pruned[0].title, "");
   assert.equal(pruned[0].summary, "");
-  assert.deepEqual(pruneStoredTopics(topics, []), []);
-  assert.deepEqual(renameStoredNote(topics, "Draws.", "Sketches.")[0].notes, ["Sketches.", "Paints."]);
+  assert.deepEqual(topicsAfterWrite(view.topics, new Map(), false), []);
+  const edited = new Map([[1, { line: 1, text: "Sketches." }], [3, lines[2]]]);
+  assert.deepEqual(topicsAfterWrite(view.topics, edited, true)[0].notes, ["Sketches.", "Paints."]);
   assert.deepEqual(readStoredTopics("not json"), [], "a value it cannot read means not sorted yet");
 });
 
-test("the notes are sorted after an extraction writes them, from MEMORY.md alone, and topics never reach the chat model", async t => {
+const openTopics = async () => (await (await documentRoute.POST(request("/api/memory/document", "POST"))).json()).data;
+
+test("a delayed sort request cannot start a new attempt for a newer revision", async t => {
+  const sent = replies(t, () => changes(), () => sorted());
+  await writeMemoryDocument(notes("First."), 0);
+  await writeMemoryDocument(notes("First.", "Second."), 1);
+  const sort = (revision: string) => documentRoute.POST(request(`/api/memory/document?revision=${revision}`, "POST"));
+  assert.equal((await sort("invalid")).status, 400);
+  assert.equal((await sort("2&revision=1")).status, 400);
+  const { data } = await (await sort("1")).json();
+  assert.equal(data.revision, 2);
+  assert.equal(data.organizing, false);
+  await memoryTopicsSettled();
+  assert.equal(sent.topics.length, 0);
+  assert.equal((await (await sort("2")).json()).data.organizing, true);
+  await memoryTopicsSettled();
+  assert.equal(sent.topics.length, 1);
+});
+
+test("editing and removing equal notes respects their displayed lines, including old groups without line numbers", async t => {
+  replies(t, () => changes(), () => answer("Unavailable."));
+  const content = notes("First.", "Second.");
+  await writeMemoryDocument(content, 0);
+  const groups = topicsFromReply([
+    { title: "Second group", summary: "Two.", lines: [2] },
+    { title: "First group", summary: "One.", lines: [1] },
+  ], memoryNotes(content), []);
+  const legacy = JSON.stringify(groups, (key, value) => key === "lines" ? undefined : value);
+  await db.memoryDocument.update({ where: { id: "local" }, data: { topics: legacy } });
+  const revise = async (revision: number, line: number, text: string) =>
+    (await (await documentRoute.PATCH(request("/api/memory/document", "PATCH", { revision, line, text }))).json()).data;
+  const equal = await revise(1, 2, "First.");
+  await memoryTopicsSettled();
+  assert.deepEqual(equal.topics.map((topic: { notes: { line: number }[] }) => topic.notes[0].line), [2, 1]);
+  const changed = await revise(2, 1, "Revised.");
+  await memoryTopicsSettled();
+  assert.deepEqual(changed.topics.map((topic: { notes: { text: string }[] }) => topic.notes[0].text), ["First.", "Revised."]);
+  await revise(3, 1, "First.");
+  await memoryTopicsSettled();
+  const remaining = await deleteMemoryLines(4, [2]);
+  assert.deepEqual(readStoredTopics(remaining.topics).map(topic => topic.id), [groups[1].id]);
+});
+
+test("an unusable or partial reply cannot discard unaffected groups", () => {
+  const lines = memoryNotes(notes("First.", "Second."));
+  const prior = topicsFromReply([{ title: "First group", summary: "One.", lines: [1] }], lines, []);
+  assert.deepEqual(topicsFromReply([], lines, prior), prior);
+  const partial = topicsFromReply([
+    { title: "  ", summary: "Invalid.", lines: [2] },
+    { title: "Second group", summary: "Two.", lines: [2] },
+  ], lines, prior);
+  assert.deepEqual(partial.map(topic => topic.title).sort(), ["First group", "Second group"]);
+  assert.equal(viewTopics(lines, partial).settled, true);
+});
+
+test("an earlier section can grow without moving the existing notes out of their topics", async t => {
+  const content = applyMemoryChanges("", [{ op: "add", section: "project", text: "An existing project." }]);
+  await writeMemoryDocument(content, 0);
+  const groups = topicsFromReply([{ title: "Project", summary: "Ongoing work.", lines: [1] }], memoryNotes(content), []);
+  await db.memoryDocument.update({ where: { id: "local" }, data: { topics: JSON.stringify(groups) } });
+  const sent = replies(t, () => changes({ op: "add", section: "user", text: "An earlier note." }), () => sorted());
+  await scheduleMemoryExtraction({ chatId: (await chatWith("New note")).id, modelRef: CHAT_MODEL_REF, hint: "x" });
+  await memoryExtractionsSettled();
+  const current = await readMemoryDocument();
+  const view = viewTopics(memoryNotes(current.content), readStoredTopics(current.topics));
+  assert.deepEqual(view.unsorted, [{ line: 1, text: "An earlier note." }]);
+  assert.equal(view.topics[0].id, groups[0].id);
+  assert.deepEqual(view.topics[0].notes, [{ line: 2, text: "An existing project." }]);
+  assert.equal(view.topics[0].summary, "Ongoing work.");
+  assert.equal(sent.topics.length, 0);
+});
+
+test("extraction and reading MEMORY.md leave sorting to the topic list, and topics never reach the chat model", async t => {
   const chat = await chatWith("I draw in my spare time, and I'm a nurse.");
   const sent = replies(t,
     () => changes({ op: "add", section: "user", text: "Draws in their spare time." }, { op: "add", section: "user", text: "Is a nurse." }),
     () => sorted({ title: "TOPIC-TITLE Hobbies", summary: "TOPIC-SUMMARY drawing.", lines: [1] }, { title: "Work", summary: "Their job.", lines: [2] }));
   await scheduleMemoryExtraction({ chatId: chat.id, modelRef: CHAT_MODEL_REF, hint: "x" });
   await memoryExtractionsSettled();
-  assert.equal(sent.topics.length, 1, "one further call, for sorting");
+  await memoryTopicsSettled();
+  const chatPrompts = prompts(t);
+  await send((await chatWith()).id, "before-manage", "What do you know about me?");
+  assert.match(chatPrompts[0], /Draws in their spare time/);
+  assert.match(chatPrompts[0], /Is a nurse/);
+  assert.equal(sent.topics.length, 0, "a new conversation can read both notes before any settings request");
+  const pending = (await (await documentRoute.GET(request("/api/memory/document", "GET"))).json()).data;
+  assert.equal(pending.unsorted.length, 2);
+  assert.equal(pending.organizing, false);
+  assert.equal(sent.topics.length, 0);
+  assert.equal((await openTopics()).organizing, true);
+  await memoryTopicsSettled();
+  assert.equal((await openTopics()).organizing, false);
+  assert.equal(sent.topics.length, 1, "only opening the unsorted revision needs a call");
   assert.doesNotMatch(sent.topics[0], /spare time, and I'm/, "it reads the notes, not the conversation");
   const before = await readMemoryDocument();
   assert.equal(before.revision, 1, "sorting does not change the document");
@@ -401,11 +507,160 @@ test("the notes are sorted after an extraction writes them, from MEMORY.md alone
   assert.deepEqual(read.unsorted, []);
   assert.equal(read.settled, true);
 
-  const chatPrompts = prompts(t);
   const other = await db.chat.create({ data: { title: "Later" } });
   await send(other.id, "later", "What do you know about me?");
-  assert.match(chatPrompts[0], /Draws in their spare time/);
-  assert.doesNotMatch(chatPrompts[0], /TOPIC-/, "the model reads MEMORY.md, not how it was sorted for a person");
+  assert.match(chatPrompts[1], /Draws in their spare time/);
+  assert.doesNotMatch(chatPrompts[1], /TOPIC-/, "the model reads MEMORY.md, not how it was sorted for a person");
+});
+
+test("usage separates extractions from one on-demand sort and its retry, outside the answer", async t => {
+  providerState.chatFactory = (ref, options) => observeLanguageModel(languageModel, ref, () => languageModel, options);
+  const priced = (reply: ReturnType<typeof answer>, cost: number) => ({ ...reply, providerMetadata: { openrouter: { cost } } });
+  const lines = ["Draws.", "Paints.", "Keeps a garden."];
+  let index = 0, attempts = 0;
+  const sent = replies(t,
+    () => priced(changes({ op: "add", section: "user", text: lines[index++] }), 0.001),
+    () => ++attempts === 1 ? answer("invalid") : priced(sorted({ title: "Hobbies", summary: "Interests.", lines: [1, 2, 3] }), 0.002));
+  const chat = await chatWith(...lines);
+  for (const hint of lines) {
+    await withUsageStage({ id: "parent", chatId: chat.id }, () =>
+      scheduleMemoryExtraction({ chatId: chat.id, modelRef: CHAT_MODEL_REF, hint, userAsked: true }));
+    await memoryExtractionsSettled();
+    await memoryTopicsSettled();
+  }
+  assert.equal(sent.topics.length, 0);
+  assert.equal((await readMemoryDocument()).revision, 3);
+  const usage = async (source: string) => {
+    const response = await usageRoute.GET(request(`/api/usage?source=${source}`, "GET"));
+    assert.equal(response.status, 200);
+    return (await response.json()).data;
+  };
+  assert.equal((await usage("memory-topics")).totals.requests, 0);
+  await openTopics();
+  await memoryTopicsSettled();
+  assert.equal((await usage("memory-topics")).totals.unknownCostRequests, 1);
+  await openTopics();
+  await memoryTopicsSettled();
+  assert.equal((await openTopics()).settled, true);
+  assert.equal(sent.topics.length, 2);
+  for (const text of lines) assert.ok(sent.topics[0].includes(text));
+  const extraction = await usage("memory-extraction");
+  const topics = await usage("memory-topics");
+  assert.deepEqual(extraction.totals, { requests: 3, inputTokens: 30, outputTokens: 15, costUsd: 0.003, unknownCostRequests: 0 });
+  assert.deepEqual(topics.totals, { requests: 2, inputTokens: 20, outputTokens: 10, costUsd: 0.002, unknownCostRequests: 1 });
+  assert.equal((await usage("tool")).totals.requests, 0);
+  assert.equal(await db.modelRequest.count({ where: { usageId: { not: null } } }), 0);
+  assert.equal(await db.turnUsage.count({ where: { id: "parent" } }), 0);
+});
+
+test("the internal model can sort without a default chat model and duplicate readers share a partial result", async t => {
+  const settings = await seedTestModelPreferences(db);
+  settings.auxiliary = CHAT_MODEL_REF;
+  settings.chat.model = null;
+  await db.workspacePreference.update({ where: { id: "local" }, data: { settings } });
+  await writeMemoryDocument(notes("First.", "Second."), 0);
+  const sent = replies(t, () => changes(), async () => {
+    await openTopics();
+    return sorted({ title: "Partial", summary: "One.", lines: [1] });
+  });
+  const saved = await documentRoute.PATCH(request("/api/memory/document", "PATCH", { revision: 1, line: 1, text: "First." }));
+  assert.equal((await saved.json()).data.organizing, false);
+  const missing = await documentRoute.DELETE(request("/api/memory/document?revision=1&lines=99", "DELETE"));
+  assert.equal((await missing.json()).data.revision, 1);
+  await openTopics();
+  await memoryTopicsSettled();
+  assert.equal(sent.topics.length, 1);
+  assert.deepEqual((await stored())[0].notes, ["First."]);
+});
+
+test("a new extraction during sorting invalidates the reply without requesting another sort", async t => {
+  await writeMemoryDocument(notes("First."), 0);
+  const chat = await chatWith("Draws.");
+  let organizing: boolean | undefined;
+  const sent = replies(t, () => changes({ op: "add", section: "user", text: "Draws." }), async () => {
+    await scheduleMemoryExtraction({ chatId: chat.id, modelRef: CHAT_MODEL_REF, hint: "x" });
+    await memoryExtractionsSettled();
+    organizing = (await (await documentRoute.GET(request("/api/memory/document", "GET"))).json()).data.organizing;
+    return sorted({ title: "Stale", summary: "Old.", lines: [1] });
+  });
+  await openTopics();
+  await memoryTopicsSettled();
+  assert.equal(sent.topics.length, 1);
+  assert.equal(organizing, false, "only the previous revision was requested");
+  assert.deepEqual(await stored(), []);
+  assert.equal((await readMemoryDocument()).revision, 2);
+});
+
+async function holdModelSlot(t: TestContext) {
+  const { acquireSlot, setSlotCapacity, slotUsage } = await import("@/lib/models/call-slots");
+  const { getModelPreferences } = await import("@/lib/models/preferences");
+  let queued: () => void;
+  const waiting = new Promise<void>(resolve => { queued = resolve; });
+  setSlotCapacity(async () => { queued(); return 1; });
+  t.after(() => setSlotCapacity(async () => (await getModelPreferences()).callLimits.maxConcurrent));
+  providerState.chatFactory = (ref, options) => observeLanguageModel(languageModel, ref, () => languageModel, options);
+  const release = await acquireSlot({ priority: "foreground" });
+  return { release, waiting, slotUsage };
+}
+
+test("a queued extraction cannot send notes withdrawn before submission", async t => {
+  const chat = await chatWith("Remember this.");
+  await writeMemoryDocument(notes("Withdrawn."), 0);
+  const sent = replies(t, () => changes(), () => sorted());
+  const { release, waiting, slotUsage } = await holdModelSlot(t);
+  try {
+    await scheduleMemoryExtraction({ chatId: chat.id, modelRef: CHAT_MODEL_REF, hint: "x" });
+    await waiting;
+    assert.equal(slotUsage().waiting, 1);
+    await clearMemoryDocument(1);
+  } finally { release(); }
+  await memoryExtractionsSettled();
+  assert.deepEqual(sent.extraction, []);
+  assert.equal((await readMemoryDocument()).content, "");
+  const attempts = await db.modelRequest.findMany({ where: { source: "memory-extraction" }, select: { status: true, errorCode: true } });
+  assert.deepEqual(attempts, [{ status: "aborted", errorCode: "ABORTED" }]);
+  assert.deepEqual(slotUsage(), { inUse: 0, waiting: 0 });
+});
+
+test("queued sorting skips superseded notes and coalesces successive edits", async t => {
+  await writeMemoryDocument(notes("Private.", "Original."), 0);
+  const sent = replies(t, () => changes(), () => sorted({ title: "New", summary: "Updated.", lines: [1] }));
+  const { release, waiting, slotUsage } = await holdModelSlot(t);
+  try {
+    assert.equal((await openTopics()).organizing, true);
+    await waiting;
+    assert.equal(slotUsage().waiting, 1);
+    const deleted = await documentRoute.DELETE(request("/api/memory/document?revision=1&lines=1", "DELETE"));
+    assert.equal(deleted.status, 200);
+    for (const [revision, text] of [[2, "Intermediate."], [3, "Final."]] as const) {
+      const edited = await documentRoute.PATCH(request("/api/memory/document", "PATCH", { revision, line: 1, text }));
+      assert.equal(edited.status, 200);
+    }
+  } finally { release(); }
+  await memoryTopicsSettled();
+  assert.equal(sent.topics.length, 1);
+  assert.doesNotMatch(sent.topics[0], /Private\.|Original\.|Intermediate\./);
+  assert.match(sent.topics[0], /Final\./);
+  assert.deepEqual((await stored())[0].notes, ["Final."]);
+  const attempts = await db.modelRequest.findMany({ where: { source: "memory-topics" }, select: { status: true, errorCode: true }, orderBy: { status: "asc" } });
+  assert.deepEqual(attempts, [{ status: "aborted", errorCode: "ABORTED" }, { status: "success", errorCode: null }]);
+  assert.deepEqual(slotUsage(), { inUse: 0, waiting: 0 });
+});
+
+test("an edit during each outstanding request still sorts the last requested revision once", async t => {
+  await writeMemoryDocument(notes("First."), 0);
+  let revision = 1;
+  const sent = replies(t, () => changes(), async () => {
+    if (revision < 5) {
+      const edited = await documentRoute.PATCH(request("/api/memory/document", "PATCH", { revision, line: 1, text: `Edit ${revision}.` }));
+      revision = (await edited.json()).data.revision;
+    }
+    return sorted({ title: "Work", summary: "Current.", lines: [1] });
+  });
+  await openTopics();
+  await memoryTopicsSettled();
+  assert.equal(sent.topics.length, 5);
+  assert.deepEqual((await stored())[0].notes, ["Edit 4."]);
 });
 
 test("a reply that cannot be read leaves the notes readable, and it can be asked again", async t => {
@@ -414,14 +669,14 @@ test("a reply that cannot be read leaves the notes readable, and it can be asked
   replies(t, () => changes(), () => reply);
   const started = await (await documentRoute.POST(request("/api/memory/document", "POST"))).json();
   assert.equal(started.data.organizing, true);
-  await memoryExtractionsSettled();
+  await memoryTopicsSettled();
   const failed = (await (await documentRoute.GET(request("/api/memory/document", "GET"))).json()).data;
   assert.deepEqual(failed.unsorted, [{ line: 1, text: "One note." }]);
   assert.equal(failed.organizing, false);
 
   reply = sorted({ title: "Topic", summary: "A note.", lines: [1] });
   await documentRoute.POST(request("/api/memory/document", "POST"));
-  await memoryExtractionsSettled();
+  await memoryTopicsSettled();
   assert.equal((await stored())[0].title, "Topic");
   const quiet = await documentRoute.POST(request("/api/memory/document", "POST"));
   assert.equal((await quiet.json()).data.organizing, false, "with nothing to sort, no call is made");
@@ -430,28 +685,34 @@ test("a reply that cannot be read leaves the notes readable, and it can be asked
 test("what a person deletes leaves the topics in the same write, and sorting under way cannot bring it back", async t => {
   await writeMemoryDocument(notes("SECRET-NOTE.", "Keeps a garden."), 0);
   const document = await readMemoryDocument();
-  await db.memoryDocument.update({ where: { id: "local" }, data: { topics: JSON.stringify(topicsFromReply([{ title: "Home", summary: "SECRET-SUMMARY and gardening.", lines: [1, 2] }], memoryNotes(document.content), [])) } });
+  await db.memoryDocument.update({ where: { id: "local" }, data: { topics: JSON.stringify(topicsFromReply([{ title: "PRIVATE-TITLE", summary: "SECRET-SUMMARY and gardening.", lines: [1, 2] }], memoryNotes(document.content), [])) } });
   let calls = 0;
-  replies(t, () => changes(), () => { calls++; return sorted({ title: "Home", summary: "Gardening.", lines: [1] }); });
+  const sent = replies(t, () => changes(), () => { calls++; return sorted({ title: "Home", summary: "Gardening.", lines: [1] }); });
 
   const body = (await (await documentRoute.DELETE(request("/api/memory/document?revision=1&lines=1", "DELETE"))).json()).data;
-  assert.doesNotMatch((await db.memoryDocument.findUniqueOrThrow({ where: { id: "local" } })).topics, /SECRET/, "gone from storage at once, before any model call");
+  assert.doesNotMatch((await db.memoryDocument.findUniqueOrThrow({ where: { id: "local" } })).topics, /SECRET|PRIVATE-TITLE/, "gone from storage at once, before any model call");
   assert.equal(body.organizing, true, "the summary is written again");
+  assert.equal(body.topics[0].title, "");
   assert.equal(body.topics[0].summary, "");
-  await memoryExtractionsSettled();
+  await memoryTopicsSettled();
   assert.equal(calls, 1);
+  assert.doesNotMatch(sent.topics[0], /PRIVATE-TITLE|SECRET/);
   assert.equal((await stored())[0].summary, "Gardening.");
 
   // A deletion while the call is out: the line numbers it was given mean something else now.
   await writeMemoryDocument(notes("First.", "Second."), (await readMemoryDocument()).revision);
   let once = true;
   t.mock.method(languageModel, "doGenerate", async () => {
-    if (once) { once = false; await deleteMemoryLines((await readMemoryDocument()).revision, [1]); return sorted({ title: "Wrong", summary: "About First.", lines: [1] }); }
+    if (once) {
+      once = false;
+      const revision = (await readMemoryDocument()).revision;
+      await documentRoute.DELETE(request(`/api/memory/document?revision=${revision}&lines=1`, "DELETE"));
+      return sorted({ title: "Wrong", summary: "About First.", lines: [1] });
+    }
     return sorted({ title: "Right", summary: "About Second.", lines: [1] });
   });
-  scheduleMemoryTopics();
-  assert.equal(memoryTopicsRunning(), true);
-  await memoryExtractionsSettled();
+  assert.equal((await openTopics()).organizing, true);
+  await memoryTopicsSettled();
   const finished = await stored();
   assert.deepEqual(finished.map(topic => [topic.title, topic.notes]), [["Right", ["Second."]]], "the stale result was dropped and sorting ran again");
 });
@@ -466,14 +727,17 @@ test("a topic is deleted whole, and a reworded note keeps its topic and goes to 
   assert.equal((await patched({ revision: 1, line: 3, text: "   " })).status, 400);
   assert.equal((await patched({ revision: 1, line: 99, text: "Nowhere." })).status, 409);
 
+  const workId = (await stored()).find(topic => topic.title === "Work")!.id;
   const saved = (await (await patched({ revision: 1, line: 3, text: "Is a head nurse." })).json()).data;
   assert.match(saved.content, /Is a head nurse/);
   assert.doesNotMatch(saved.content, /- Is a nurse/);
   assert.deepEqual(saved.unsorted, [], "it stays in its topic");
-  assert.equal(saved.topics.find((topic: { title: string }) => topic.title === "Work").notes[0].text, "Is a head nurse.");
-  assert.equal(saved.topics.find((topic: { title: string }) => topic.title === "Work").summary, "", "what it said may no longer hold");
+  const retained = saved.topics.find((topic: { id: string }) => topic.id === workId);
+  assert.equal(retained.notes[0].text, "Is a head nurse.");
+  assert.equal(retained.title, "", "the old title may quote the wording that was replaced");
+  assert.equal(retained.summary, "", "what it said may no longer hold");
   assert.equal((await readMemoryDocument()).deletedRevision, saved.revision, "copies of the old wording are not sent again");
-  await memoryExtractionsSettled();
+  await memoryTopicsSettled();
 
   const current = await readMemoryDocument();
   const unchanged = (await (await patched({ revision: current.revision, line: 1, text: "Draws." })).json()).data;

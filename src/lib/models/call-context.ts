@@ -1,7 +1,7 @@
 import { AsyncLocalStorage } from "node:async_hooks";
+import type { CallSource } from "./call-sources";
 
-export const callSources = ["chat", "summary", "scheduled", "tool", "agent", "embedding", "media", "unattributed"] as const;
-export type CallSource = typeof callSources[number];
+export type { CallSource } from "./call-sources";
 type UsageStage = { id: string; chatId: string };
 const stages = globalThis as typeof globalThis & { modelUsageStage?: AsyncLocalStorage<UsageStage> };
 const stage = stages.modelUsageStage ??= new AsyncLocalStorage<UsageStage>();

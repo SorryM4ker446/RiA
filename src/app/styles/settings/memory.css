@@ -59,42 +59,47 @@
   box-shadow: 0 0 0 1px hsl(var(--border));
 }
 
+.memory-groups {
+  container-type: inline-size;
+}
+
+/* Keep a full control height even while the results are still pending. */
 .memory-group-title {
   display: flex;
   align-items: center;
   justify-content: space-between;
   gap: 12px;
-  min-height: 28px;
-  padding-bottom: 4px;
+  min-height: 36px;
+  padding-bottom: 8px;
   font-size: 12px;
   font-weight: 500;
   line-height: 20px;
   color: hsl(var(--muted-foreground));
 }
 
+.memory-sort-status,
 .memory-organizing {
   display: inline-flex;
   align-items: center;
   gap: 6px;
   font-weight: 400;
-  animation: content-in var(--dur-base) var(--ease-out) both;
 }
 
+.memory-sort-status svg,
 .memory-organizing svg {
-  width: 12px;
-  height: 12px;
+  flex: none;
+  width: 14px;
+  height: 14px;
 }
 
 .memory-organize {
-  height: 24px;
-  margin-right: -8px;
-  padding-inline: 8px;
-  color: hsl(var(--muted-foreground));
-  font-weight: 400;
+  height: 28px;
+  padding-inline: 10px;
+  gap: 6px;
 }
 
-.memory-organize:hover {
-  color: hsl(var(--foreground));
+.memory-organize:not(.memory-results) {
+  margin-right: -8px;
 }
 
 .memory-topic {
@@ -128,7 +133,7 @@
   white-space: nowrap;
 }
 
-@media (max-width: 640px) {
+@container (max-width: 540px) {
   .memory-topic-open {
     grid-template-columns: minmax(0, 1fr) auto;
     gap: 2px 12px;
@@ -191,6 +196,10 @@
   font-weight: 500;
   line-height: 20px;
   color: hsl(var(--muted-foreground));
+}
+
+.memory-facts .memory-group-title {
+  min-height: 24px;
 }
 
 .memory-facts dd {

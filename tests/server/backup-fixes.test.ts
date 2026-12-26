@@ -125,6 +125,23 @@ test("portable restore interrupts pending model calls and retains local daily al
   assert.equal((await db.modelCallDay.findUniqueOrThrow({ where: { day: "2026-10-05:Asia/Shanghai" } })).calls, 3);
 });
 
+test("portable restore keeps memory extraction and topic costs separate from earlier internal calls", async () => {
+  const calls = [
+    { requestId: "extraction", source: "memory-extraction", costSource: "provider", costUsd: 0.002 },
+    { requestId: "legacy", source: "tool", costSource: "provider", costUsd: 0 },
+    { requestId: "topics", source: "memory-topics", costSource: "configured", costUsd: 0.001 },
+    { requestId: "unpriced", source: "memory-topics", costSource: "unknown", costUsd: null },
+  ];
+  await db.modelRequest.createMany({ data: calls.map(call => ({ ...call, mode: "chat", modelId: "fixture", status: "success", durationMs: 1 })) });
+  const backup = await exclusiveDataOperation(() => archive.createAccountBackup());
+  await db.modelRequest.deleteMany({});
+  await exclusiveDataOperation(() => restoreAccountBackup(backup.id));
+  assert.deepEqual(await db.modelRequest.findMany({
+    select: { requestId: true, source: true, costSource: true, costUsd: true },
+    orderBy: { requestId: "asc" },
+  }), calls);
+});
+
 /** One conversation with a message, plus a media asset referenced by it. */
 async function seed() {
   const chat = await db.chat.create({ data: { title: "Live workspace", tags: { create: { label: "keep" } } } });

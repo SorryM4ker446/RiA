@@ -132,7 +132,9 @@ before changing an existing workspace. It includes committed SQLite WAL data.
 If RiA cannot create that backup, migration stops. Portable archive retention
 leaves migration backups alone.
 
-Model usage snapshots include optional call source and pre-call estimates. Old rows remain unattributed. Restore marks pending calls interrupted with unknown billing and leaves the device's daily allowance counters in place. RiA never replays those calls. Check compatibility with the target version before downgrading.
+Model usage snapshots include optional call source and pre-call estimates. Rows without a recorded source remain unattributed. Older memory calls keep their original `tool` source. Versions that predate the `memory-extraction` and `memory-topics` sources can reject an archive containing those values or fail to export a database that contains them. Keep a pre-upgrade backup for rollback.
+
+Restore marks pending calls interrupted with unknown billing and leaves the device's daily allowance counters in place. RiA never replays those calls.
 
 ## Backups from before knowledge topics were removed
 

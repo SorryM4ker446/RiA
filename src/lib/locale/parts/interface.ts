@@ -893,6 +893,8 @@ export const interfaceMessages = {
   "ui.models.usage-history.historySummary": "历史摘要",
   "ui.models.usage-history.scheduledReview": "自动运行的任务",
   "ui.models.usage-history.internalTasks": "内部任务",
+  "ui.models.usage-history.memoryExtraction": "记忆提取",
+  "ui.models.usage-history.memoryTopics": "记忆主题整理",
   "ui.models.usage-history.subagents": "子代理",
   "ui.models.usage-history.mediaGeneration": "媒体生成",
   "ui.models.usage-history.sourceNotRecorded": "来源未记录",

@@ -121,9 +121,11 @@ Running turns live as long as the service process. A turn still running when the
 | `POST /api/memory` | Upsert a knowledge entry using `key` (1–120 characters), `value` (1–4000) and optional `score` (0–1); returns `201` with `data` |
 | `GET /api/memory/document` | MEMORY.md as `data` with `content`, `revision`, `updatedAt`, the notes sorted into `topics`, those not yet sorted in `unsorted`, and whether sorting is `settled` or `organizing` |
 | `PATCH /api/memory/document` | Rewords a note, with `revision`, `line` and `text` (1–500 characters); a revision that is out of date returns `409` |
-| `POST /api/memory/document` | Sorts the notes into topics in the background if they need it, using the model; returns the same `data` as `GET` |
+| `POST /api/memory/document?revision=...` | Requests [topic sorting](long-term-memory.md#topics) for the displayed revision. A stale revision returns the latest view without scheduling work. Omitting the revision requests the current one. Concurrent requests share work and an up-to-date list costs no model call. |
 | `DELETE /api/memory/document?revision=...&lines=1,2` | Deletes those notes, or everything when `lines` is left out; a revision that is out of date returns `409` |
 | `POST /api/retrieval` | Retrieve local memories using JSON `query` (1–2000 characters) and optional `limit` (1–20, default 6); returns `data` |
+
+Reading the document and extracting notes from a conversation never start topic sorting. Editing or deleting notes through this API can refresh affected groups in the background. A group with an edited or removed note can have an empty `title` and `summary` until it is sorted again. The `organizing` flag refers to the returned revision. Poll with `GET` while it is true. If sorting ends with `settled: false`, the notes remain readable and a user can request another attempt.
 
 The knowledge page uses `GET /api/knowledge` with optional `q`, `view` (`all`, `confirmed` or `candidates`), `limit` and `cursor`. Save a named entry with `POST /api/knowledge` using `key`, `value` and optional `score`. `PATCH /api/knowledge/:id` updates the value or confirmation, and `DELETE /api/knowledge/:id` removes the entry. These records are distinct from [long-term memory](long-term-memory.md).
 
@@ -271,7 +273,7 @@ The stream can send transient `data-context-status` parts with `organizing: true
 ## Model settings and usage
 
 - `GET /api/models` reads preferences and cached availability. `PATCH /api/models` applies one atomic list of field changes against the current values. A conflicting edit returns `409`. Reload and reconcile before resubmitting. `PUT /api/models` replaces editable preferences. Library membership is managed through `/api/models/library`. [Settings contract](model-usage.md#local-api-and-configuration)
-- `GET /api/usage` accepts a single optional `source` filter. Values are `chat`, `summary`, `scheduled`, `tool`, `agent`, `embedding`, `media` and `unattributed`. The response includes limits and the current local-date allowance.
+- `GET /api/usage` accepts a single optional `source` filter. Values are `chat`, `summary`, `scheduled`, `tool`, `memory-extraction`, `memory-topics`, `agent`, `embedding`, `media` and `unattributed`. The response includes limits and the current local-date allowance.
 - `GET /api/conversations/:id/turn-usage?ids=...` takes one comma-separated list of 1–101 stage IDs. Each ID contains 1–128 letters, digits, underscores or hyphens. The server deduplicates IDs and reads only stages owned by this conversation. Include linked approval stages when requesting a whole reply. If no matching counters or active execution exist, `data` is `null`.
 
 Check `active` and `pending` before treating a result as settled. `incomplete` signals missing stages or the stored history limit. `missingInput` and `missingOutput` count calls with unknown token counts. `providerUsd` and `configuredUsd` separate reported charges from configured estimates. [Turn usage](model-usage.md#turn-usage) explains how to interpret these totals.

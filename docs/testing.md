@@ -99,7 +99,7 @@ Run shards 1 to 4 for the whole server suite. With `CI=true`, use `npm.cmd run t
 | Answers held by the service, parallel conversations, steering and queueing | `live-turns`, `stream-backlog`, `conversation-session`, `model-call-controls`, `steering-display` | `parallel-conversations` | `conversation-alerts`, `chat-storage*`, `legacy-chat-storage-window`, `desktop-turns`, `desktop-restore` |
 | Delegation, context modes and background reports | `subagents`, `subagent-reports` | `subagents` | `subagent-migration`, `desktop-subagent-context`, `desktop-turns` |
 | Chat page behaviour | `chat-client`, `chat-modules`, `composer-invocation`, `ui-fixes` | `chat-actions`, `composer-tools`, `message-navigation`, `thinking`, `stream-responsiveness`, `interaction-*` | — |
-| Context, compaction, memory | `context*`, `background-compaction`, `memory-lifecycle`, `prompt-*` | `context-organizing`, `memory-document` | `summary-migration` |
+| Context, compaction, memory | `context*`, `background-compaction`, `memory-document`, `memory-lifecycle`, `prompt-*` | `context-organizing`, `memory-document`, `usage-source` | `summary-migration`, `desktop-memory` (window) |
 | Tools, terminal, approvals | `tool-*`, `terminal*`, `approval-rules`, `run-steps`, `agent-budget` | `terminal`, `tool-execution`, `execution-*`, `chat-permissions` | `terminal-migration` |
 | Documents and knowledge | `document*`, `knowledge-*`, `retrieval-diagnostics` | `document*`, `knowledge-*` | `document-*-migration` |
 | Tasks and scheduling | `tasks`, `scheduler-fixes` | `tasks-ui` | `task-*` |

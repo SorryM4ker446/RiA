@@ -3,7 +3,7 @@ import { z } from "zod";
 import { requireLocalWorkspace } from "@/lib/local/workspace";
 import { ApiError, createApiErrorResponse } from "@/lib/server/api-error";
 import { protectDataOperation } from "@/lib/server/data-operations";
-import { callSources } from "@/lib/models/call-context";
+import { callSources } from "@/lib/models/call-sources";
 import { usageSummary } from "@/lib/models/usage";
 import { t } from "@/lib/locale";
 export const GET = protectDataOperation(async (req: NextRequest) => {

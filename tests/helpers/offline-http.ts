@@ -233,6 +233,10 @@ if (process.env.RIA_HTTP_FIXTURE === "1") {
       const outputLimited = prompt === "OFFLINE_OUTPUT_LIMIT"
         || (prompt === CONTINUE_INSTRUCTION && JSON.stringify(body.messages).includes("OFFLINE_OUTPUT_LIMIT"));
       let content = outputLimited && prompt === CONTINUE_INSTRUCTION ? "（续写片段）" : `离线回答：${prompt}`;
+      if (body.stream && prompt === "OFFLINE_READ_MEMORY") {
+        const document = requestContext.match(/\[MEMORY\.md revision \d+:[^\n]*\n([\s\S]*?)\n\[End of MEMORY\.md\]/)?.[1];
+        content = document?.split("\n").find(line => line.startsWith("- "))?.slice(2) ?? "No memory in the request";
+      }
       const fileEditRequest = prompt === "请整理个人资料卡片：统一配色，新增资料卡组件和使用说明，并移除旧草稿。";
       const toolEditRequest = prompt === "用文件工具整理个人资料卡片，并通过终端移除旧草稿。";
       if (fileEditRequest || toolEditRequest) content = "已完成个人资料卡片的整理。\n\n- 统一了界面配色与间距。\n- 新增资料卡组件和使用说明。\n- 清理了不再使用的旧草稿。\n\n下方是本轮文件变更，点击文件即可继续检查。";
@@ -265,6 +269,12 @@ if (process.env.RIA_HTTP_FIXTURE === "1") {
         content = prompt.includes("OFFLINE_TRAVEL_HANDOFF_EMPTY") ? "" : "差旅资料只使用已确认的报销期限。";
       }
       if (!body.stream && systemText.startsWith("Choose the number of web search results")) content = JSON.stringify({ maxResults: 14 });
+      if (!body.stream && systemText.startsWith("You keep MEMORY.md") && prompt.includes("OFFLINE_MEMORY_NOTE")) {
+        content = JSON.stringify({ changes: [{ op: "add", section: "feedback", text: "偏好用表格比较方案。" }] });
+      }
+      if (!body.stream && systemText.startsWith("You sort a person's memory notes") && prompt.includes("偏好用表格比较方案。")) {
+        content = JSON.stringify({ topics: [{ title: "表达偏好", summary: "方案比较用表格呈现。", lines: [1] }] });
+      }
       // A task sub-agent (OFFLINE_SUBAGENT): it tries to save one knowledge entry, then reports.
       if (!body.stream && systemText.startsWith("You are a sub-agent of RiA")) {
         if (prompt.includes("核实之前的保存结果")) {
@@ -317,6 +327,11 @@ if (process.env.RIA_HTTP_FIXTURE === "1") {
       }
       if (body.stream) {
         const sinceRequest = body.messages.slice(body.messages.findLastIndex(message => message.role === "user") + 1);
+        if (prompt.includes("OFFLINE_MEMORY_NOTE") && !sinceRequest.some(message => message.role === "tool")) {
+          if (!body.tools?.some(tool => tool.function?.name === "extractMemory")) throw new Error("Memory extraction was unavailable");
+          const call = { index: 0, id: "memory-call", type: "function", function: { name: "extractMemory", arguments: JSON.stringify({ userAsked: true, worthKeeping: "比较方案时用表格。" }) } };
+          return `data: ${JSON.stringify({ ...base, choices: [{ index: 0, delta: { role: "assistant", tool_calls: [call] }, finish_reason: "tool_calls" }] })}\n\ndata: [DONE]\n\n`;
+        }
         // A progress reminder can become the latest user message after a tool result.
         const emptySearches = body.messages.filter(message => message.role === "tool" && message.tool_call_id?.startsWith("empty-search-")).length;
         if (prompt.includes("OFFLINE_EMPTY_SEARCHES") || emptySearches) {

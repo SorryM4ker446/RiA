@@ -65,7 +65,7 @@ An image or video fallback keeps the request's prompt and options. A request wit
 
 Open **Settings → Usage** for totals over the last 30 days. Choose **View call details** to browse up to 100 recent attempts. Scroll down to load more of that list. A source filter applies to both the totals and the list. If a refresh fails, check the warning and the source of the displayed results before interpreting the numbers.
 
-Each row identifies the actual provider and model, mode, result, duration and any reported tokens, error code or fallback status. A retry gets its own row. Duration covers that attempt. A validation failure before a call starts creates no attempt.
+Each row identifies the selected provider and model, mode, result, duration and any reported tokens, error code or fallback status. A retry gets its own row. Duration covers that attempt. Validation failures before admission create no row. An admitted attempt can be canceled locally before submission, for example when the notes change while a topic request is queued. Such attempts appear as canceled even though the provider received no request.
 
 | Cost source | How to read it |
 | --- | --- |
@@ -112,7 +112,7 @@ In a conversation, open **Execution records** and expand an answer. **Turn usage
 
 - [Steering](conversation-management.md#changing-a-task-while-it-runs), answering a question and resuming after approval keep the same answer. An update can lead to more model calls. Several updates can also reach the model in one call.
 - A queued message, **Decline & steer**, regeneration or a new message after stopping starts a separate answer.
-- Sub-agent calls belong to the launching answer even if they finish later. A new reply triggered by a late report has its own totals. A summary started for the answer counts once even if a later request waits for it. Independent maintenance such as post-answer compaction, memory extraction and indexing stays in the general usage history.
+- Sub-agent calls belong to the launching answer even if they finish later. A new reply triggered by a late report has its own totals. A summary started for the answer counts once even if a later request waits for it. Independent work such as post-answer compaction, memory extraction, topic sorting and indexing stays in the general usage history.
 
 The open panel refreshes while work continues. It separates provider charges from estimates and marks missing token counts, pending calls, unknown costs and incomplete totals. If the update fails, use the retry control. An interrupted answer with no saved content or execution record can still leave attempts under **Settings → Usage**.
 
@@ -138,7 +138,9 @@ In **Settings → Usage**, filter by source to narrow the recent attempts and th
 | `scheduled` | Main model in a task that starts automatically |
 | `summary` | Conversation compaction and a generated [context handoff](subagents.md#choosing-context) for a new sub-agent |
 | `agent` | Model calls made by a task sub-agent |
-| `tool` | Search planning, approval reviews and memory work |
+| `tool` | Search planning, approval reviews and older memory calls recorded as internal tasks |
+| `memory-extraction` | Reading conversation evidence to update [long-term memory](long-term-memory.md), including attempts that leave the notes unchanged |
+| `memory-topics` | [Sorting notes into topics](long-term-memory.md#topics) for browsing in Settings, including retries |
 | `embedding` | Indexing and semantic queries |
 | `media` | Image and video generation |
 | `unattributed` | Older attempts with no recorded source |
