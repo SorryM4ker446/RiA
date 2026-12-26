@@ -29,7 +29,9 @@ async function conversation(page: Page, origin: string, title: string): Promise<
   return (await browserApi(page, `${origin}/api/conversations`, "POST", { title })).body.data.id;
 }
 const messagesOf = async (page: Page, origin: string, id: string) => (await browserData(page, `${origin}/api/conversations/${id}/messages`)) as Message[];
-const summaryOf = async (page: Page, origin: string, id: string) => (await browserData(page, `${origin}/api/conversations/${id}`)) as { answering: boolean; unread: boolean };
+const summaryOf = async (page: Page, origin: string, id: string) => (await browserData(page, `${origin}/api/conversations/${id}`)) as {
+  answering: boolean; unread: boolean; lastMessageAt: string; messageCount: number;
+};
 const transcript = (page: Page) => page.getByTestId("message-list");
 /* The latest answer. Its last word is also the last word of the long question, so waiting for the answer to
    end has to look at the answer, not at the whole transcript, which shows the question at once. */
@@ -304,7 +306,13 @@ test("after its own answer ends the page does not ask to follow it again", async
   await page.goto(`${app.origin}/chat?conversationId=${id}`);
   await expect(title(page)).toHaveText("自己的回答");
   const follows: string[] = [];
-  page.on("request", request => { if (request.method() === "GET" && request.url().includes(`/api/chat/${id}/stream`)) follows.push(request.url()); });
+  const receipts: unknown[] = [];
+  page.on("request", request => {
+    if (request.method() === "GET" && request.url().includes(`/api/chat/${id}/stream`)) follows.push(request.url());
+    if (request.method() === "PATCH" && request.url().endsWith(`/api/conversations/${id}`) && request.postDataJSON().unread === false) {
+      receipts.push(request.postDataJSON().readThrough);
+    }
+  });
   await send(page, "短问题");
   await expect(transcript(page)).toContainText("离线回答：短问题");
   await expect(page.getByRole("button", { name: "停止", exact: true })).toHaveCount(0);
@@ -312,6 +320,10 @@ test("after its own answer ends the page does not ask to follow it again", async
   await expect.poll(async () => (await summaryOf(page, app.origin, id)).answering).toBe(false);
   const sidebar = await openRecentConversations(page);
   await expect(row(sidebar, "自己的回答").locator(".sidebar-chat-dot")).not.toHaveAttribute("data-state", "working");
+  const { lastMessageAt, messageCount } = await summaryOf(page, app.origin, id);
+  expect(messageCount).toBe(2);
+  await expect.poll(() => receipts).toEqual([{ lastMessageAt, messageCount }]);
+  await expect.poll(async () => (await summaryOf(page, app.origin, id)).unread).toBe(false);
   expect(follows).toEqual([]);
 });
 

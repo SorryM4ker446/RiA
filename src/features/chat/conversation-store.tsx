@@ -5,7 +5,9 @@ import { reloadRestoredWorkspace, takeRestoreNotice } from "./workspace-restore"
 import { useToast } from "@/components/ui/toast";
 import { chatApi, type ConversationWorkspace } from "@/features/chat/api-client";
 import { sidebarWorkspaces } from "@/features/chat/workspace-labels";
-import type { ChatSummary } from "@/features/chat/page-utils";
+import { mergeConversationReceipt, sameModelPreferences, type ChatSummary, type SummaryChange } from "@/features/chat/page-utils";
+import type { ChatScopedPreferences } from "@/features/chat/types";
+import { taskApi } from "@/features/tasks/task-client";
 import { lastActiveChatKey } from "@/features/chat/open-conversation";
 import { t } from "@/lib/locale";
 import { animateRemoval } from "@/lib/ui/removal";
@@ -55,6 +57,15 @@ export type ReloadOutcome = { status: "read"; list: ChatSummary[] } | { status: 
 type RemovedListener = (id: string, remaining: ChatSummary[], removed: ChatSummary | undefined) => void;
 type RemovalPhase = "confirmed" | "after-animation";
 type ProjectPage = { cursor?: string | null; loading?: boolean; error?: string };
+export type ModelPreferenceWrite = {
+  value: ChatScopedPreferences;
+  waitsForTask: boolean;
+  settled: Promise<{ confirmed: Partial<ChatScopedPreferences> | null; error?: string }>;
+};
+type TaskSelection = Pick<NonNullable<ChatSummary["task"]>, "id" | "model"> & { switchMode: boolean };
+function sameTaskModel(a: TaskSelection["model"], b: TaskSelection["model"]) {
+  return a?.providerId === b?.providerId && a?.modelId === b?.modelId;
+}
 
 type Store = {
   chats: ChatSummary[];
@@ -80,8 +91,9 @@ type Store = {
   loadProjectPage: (workspaceId: string, cursor?: string) => Promise<string | null>;
   /** Makes reads already under way stale: they started before a change and must not land after it. */
   invalidate: () => void;
-  /** Replaces one conversation with what the service returned for it. */
-  update: (chat: ChatSummary) => void;
+  update: (before: Pick<ChatSummary, "id"> & Partial<ChatSummary>, saved: ChatSummary, change: SummaryChange) => void;
+  pendingModelPreferences: (id: string) => ModelPreferenceWrite | undefined;
+  saveModelPreferences: (chat: ChatSummary, value: ChatScopedPreferences, task?: TaskSelection) => ModelPreferenceWrite;
   /** Takes a conversation out of the list (deleted or archived) and tells whoever has it open. */
   remove: <T>(ids: string | string[], commit: () => Promise<T>) => Promise<T>;
   /** `remaining` is the list without it, for a page that has to open another. */
@@ -335,7 +347,9 @@ export function ConversationStoreProvider({ children }: { children: ReactNode })
     }
   }, []);
 
-  const update = useCallback((chat: ChatSummary) => setChats(current => current.map(item => item.id === chat.id ? chat : item)), []);
+  const update = useCallback<Store["update"]>((before, saved, change) => {
+    if (!removing.current.has(before.id)) setChats(current => mergeConversationReceipt(current, before, saved, change));
+  }, []);
 
   const applyRemoval = useCallback(async (ids: string[]) => {
     // The service event may precede the response to the same local action.
@@ -383,6 +397,75 @@ export function ConversationStoreProvider({ children }: { children: ReactNode })
     removedListeners.current.set(listener, phase);
     return () => { removedListeners.current.delete(listener); };
   }, []);
+
+  // The chat page can unmount and reopen between two selections. Keep each
+  // conversation's writes in order until the last one settles or the row leaves.
+  const modelWrites = useRef(new Map<string, ModelPreferenceWrite & { owner: object }>());
+  useEffect(() => {
+    const writes = modelWrites.current;
+    const off = onRemoved(id => { writes.delete(id); }, "confirmed");
+    return () => { off(); writes.clear(); };
+  }, [onRemoved]);
+  const pendingModelPreferences = useCallback((id: string) => modelWrites.current.get(id), []);
+  const saveModelPreferences = useCallback<Store["saveModelPreferences"]>(({ id, modelPreferences, task: originalTask }, value, task) => {
+    const writes = modelWrites.current;
+    const previous = writes.get(id);
+    const owner = previous?.owner ?? {};
+    const ownsWrite = () => writes.get(id)?.owner === owner;
+    // Changing a task doesn't advance the conversation timestamp. Compare
+    // the task itself so a late response cannot undo a newer list refresh.
+    const publishTask = (model: TaskSelection["model"]) => {
+      if (!task || !originalTask) return;
+      setChats(rows => rows.map(row => row.id === id && row.task?.id === task.id && sameTaskModel(row.task.model, originalTask.model)
+        ? { ...row, task: { ...row.task, model } } : row));
+    };
+    const prior = previous?.settled ?? Promise.resolve({ confirmed: modelPreferences ?? null });
+    const settled: ModelPreferenceWrite["settled"] = prior.then(async ({ confirmed }) => {
+      if (!ownsWrite()) return { confirmed };
+      try {
+        // A task turn omits the model from the request. Change its owner
+        // before enabling chat mode, even when the user leaves this page.
+        if (task) {
+          const { data } = await taskApi.update(task.id, { model: task.model });
+          if (!ownsWrite()) return { confirmed };
+          if (data?.id !== task.id || data.chatId !== id || !sameTaskModel(data.model, task.model)) throw new Error(t("tasks.saveFailed"));
+          invalidate();
+          publishTask(data.model);
+          if (!task.switchMode) return { confirmed };
+        }
+        const { data } = await chatApi.setModelPreferences(id, value);
+        if (!ownsWrite()) return { confirmed };
+        if (data?.id !== id || !data.modelPreferences) throw new Error(t("chatPrefs.saveFailed"));
+        invalidate();
+        update({ id, modelPreferences: confirmed }, data, "modelPreferences");
+        return { confirmed: data.modelPreferences };
+      } catch (error) {
+        if (!ownsWrite()) return { confirmed };
+        // A missing response can follow a committed write. Verify that
+        // conversation before rolling back a selection on a reopened page.
+        const message = error instanceof Error ? error.message : t("chatPrefs.saveFailed");
+        const latest = await chatApi.getConversation(id).catch(() => null);
+        if (!ownsWrite()) return { confirmed };
+        const saved = latest?.data;
+        if (saved?.id === id && "modelPreferences" in saved) {
+          invalidate();
+          update({ id, modelPreferences: confirmed }, saved, "modelPreferences");
+          if (task && saved.task?.id === task.id) publishTask(saved.task.model);
+          const taskSaved = !task || (saved.task?.id === task.id && sameTaskModel(saved.task.model, task.model));
+          const matched = taskSaved && ((task && !task.switchMode) || sameModelPreferences(saved.modelPreferences, value));
+          return { confirmed: saved.modelPreferences ?? null, error: matched ? undefined : message };
+        }
+        const known = chatsRef.current.find(row => row.id === id)?.modelPreferences;
+        if (!task && known && sameModelPreferences(known, value)) return { confirmed: known };
+        return { confirmed, error: message };
+      } finally {
+        if (writes.get(id)?.settled === settled) writes.delete(id);
+      }
+    });
+    const write = { value, settled, owner, waitsForTask: !!task };
+    writes.set(id, write);
+    return write;
+  }, [invalidate, update]);
 
   const remove = useCallback(async <T,>(ids: string | string[], commit: () => Promise<T>) => {
     // A removed row can already have been restored and reopened when the
@@ -500,8 +583,7 @@ export function ConversationStoreProvider({ children }: { children: ReactNode })
         if (!chat.unread || !ids.has(chat.id)) continue;
         void chatApi.getConversation(chat.id).then(({ data }) => {
           if (!data || request.current !== revision) return;
-          setChats(current => current.map(item => item.id === data.id && (item.updatedAt ?? item.lastMessageAt) <= (data.updatedAt ?? data.lastMessageAt)
-            ? { ...item, unread: data.unread, updatedAt: data.updatedAt } : item));
+          update(chat, data, "unread");
         }).catch(() => { /* A reconnect or a later change refreshes unread state. */ });
       }
     });
@@ -526,13 +608,13 @@ export function ConversationStoreProvider({ children }: { children: ReactNode })
       tellSubagents(notice);
     });
     return () => { connection.current = null; window.clearTimeout(timer); source.close(); };
-  }, [applyRemoval]);
+  }, [applyRemoval, update]);
 
   const value = useMemo<Store>(() => ({
-    checkAfterDisconnect,
+    checkAfterDisconnect, pendingModelPreferences, saveModelPreferences,
     chats, workspaces, sidebarFolds, setSidebarFold, setChats, isLoading, nextCursor, isLoadingMore, reload, readVersion, loadMore, projectPages, loadProjectPage, invalidate, update, remove, onRemoved, onChanged,
     activeId, selectedId, setActiveId, workingId, setWorkingId, isCreating, creatingWorkspaceId, setCreating, onTurn, onMemory, onSubagent,
-  }), [chats, workspaces, sidebarFolds, setSidebarFold, isLoading, nextCursor, isLoadingMore, reload, readVersion, loadMore, projectPages, loadProjectPage, invalidate, update, remove, onRemoved, onChanged, checkAfterDisconnect, activeId, selectedId, setActiveId, workingId, isCreating, creatingWorkspaceId, setCreating, onTurn, onMemory, onSubagent]);
+  }), [chats, workspaces, sidebarFolds, setSidebarFold, isLoading, nextCursor, isLoadingMore, reload, readVersion, loadMore, projectPages, loadProjectPage, invalidate, update, remove, onRemoved, onChanged, checkAfterDisconnect, pendingModelPreferences, saveModelPreferences, activeId, selectedId, setActiveId, workingId, isCreating, creatingWorkspaceId, setCreating, onTurn, onMemory, onSubagent]);
   return <ConversationStoreContext.Provider value={value}>{children}</ConversationStoreContext.Provider>;
 }
 

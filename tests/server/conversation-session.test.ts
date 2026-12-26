@@ -4,6 +4,7 @@ import { join } from "node:path";
 import { DesktopChatStorage, type ComposerEdit } from "../../electron/chat-storage";
 import { createTempDirectory } from "../helpers/temp-directory";
 import type { ChatTransport, UIMessage, UIMessageChunk } from "ai";
+import type { HistorySource } from "@/features/chat/conversation-session";
 
 // The browser's storage, as the session keeps drafts and queues in it.
 const storage = new Map<string, string>();
@@ -498,6 +499,39 @@ test("only a matching receipt confirms a submission, even if the model fails bef
   assert.equal(saved, 1);
   assert.deepEqual(texts(session), ["Keep this"]);
   assert.deepEqual(session.getSnapshot().queue, []);
+});
+
+for (const saved of [true, false]) test(`an unconfirmed result stays with its exact prompt across edits (saved=${saved})`, async t => {
+  const { open } = desktopComposer(t);
+  const session = open();
+  const original = userMessage("Before");
+  const edited = { ...userMessage("After"), id: original.id };
+  const preview: UIMessage = {
+    id: "preview", role: "assistant", metadata: { unconfirmedResultFor: original.id },
+    parts: [{ type: "text", text: "Result before the edit" }],
+  };
+  session.chat.messages = [original, preview];
+  session.setAsset("image", preview.id, "/api/media/generated");
+  t.mock.method(globalThis, "fetch", async (_url: unknown, init: RequestInit) => {
+    if (init.method === "PATCH") return saved ? Response.json({ historyRevision: 2 })
+      : Response.json({ error: { message: "Edit refused" } }, { status: 400 });
+    return Response.json({ data: [stored(original.id, "user", saved ? "After" : "Before")] });
+  });
+  const refresh = t.mock.method(session, "addNewTurns");
+  const saving = session.saveUserEdit(original, edited, "After", { text: "After", attachments: [] }, { initial: "Before", tailId: original.id });
+  if (saved) {
+    await saving;
+    assert.deepEqual(texts(session), ["After"]);
+    assert.deepEqual(session.getSnapshot().images, {});
+    // Even without a replacement answer, a refresh must not attach the old result.
+    await session.addNewTurns();
+    assert.deepEqual(texts(session), ["After"]);
+  } else {
+    await assert.rejects(saving, /Edit refused/);
+    await refresh.mock.calls[0].result;
+    assert.deepEqual(texts(session), ["Before", "Result before the edit"]);
+    assert.equal(session.getSnapshot().images.preview, "/api/media/generated");
+  }
 });
 
 for (const committed of [false, true]) test(`a failed edit response preserves the exact edit and rechecks history without resending (committed=${committed})`, async t => {
@@ -1373,19 +1407,21 @@ test("a send waits for the history, so reading it cannot replace what was sent",
 });
 
 test("only the latest history read lands, and a quiet one redraws only what changed", async () => {
-  const replies: Array<(value: { data: unknown[] }) => void> = [];
+  const position = (messageCount: number) => ({ lastMessageAt: "2026-10-03T00:01:00Z", messageCount });
+  const replies: Array<(value: { data: unknown[]; readThrough: ReturnType<typeof position> }) => void> = [];
   const session = new ConversationSession("reads", service(answer("x")).transport, { readHistory: () => new Promise(resolve => replies.push(resolve)) });
   const first = session.loadHistory();
   const second = session.loadHistory();
-  replies[1]({ data: [stored("new", "user", "Newer read")] });
+  replies[1]({ data: [stored("new", "user", "Newer read")], readThrough: position(2) });
   await second;
-  replies[0]({ data: [stored("old", "user", "Older read")] });
+  replies[0]({ data: [stored("old", "user", "Older read")], readThrough: position(1) });
   await first;
+  assert.deepEqual(session.getSnapshot().readThrough, position(2));
   assert.deepEqual(texts(session), ["Newer read"], "the older read did not land after the newer one");
 
   const kept = session.chat.messages[0];
   const quiet = session.loadHistory({ quiet: true });
-  replies[2]({ data: [stored("new", "user", "Newer read"), stored("added", "assistant", "Added elsewhere")] });
+  replies[2]({ data: [stored("new", "user", "Newer read"), stored("added", "assistant", "Added elsewhere")], readThrough: position(3) });
   await quiet;
   assert.equal(session.chat.messages[0], kept, "an unchanged message is the same object");
   assert.deepEqual(texts(session), ["Newer read", "Added elsewhere"]);
@@ -1394,9 +1430,99 @@ test("only the latest history read lands, and a quiet one redraws only what chan
   // Something happened in it while the quiet read was out: the read leaves it alone.
   const late = session.loadHistory({ quiet: true });
   session.chat.messages = [...session.chat.messages, userMessage("Typed meanwhile")];
-  replies[3]({ data: [stored("new", "user", "Newer read")] });
+  replies[3]({ data: [stored("new", "user", "Newer read")], readThrough: position(4) });
   await late;
   assert.equal(texts(session).at(-1), "Typed meanwhile");
+  assert.deepEqual(session.getSnapshot().readThrough, position(3), "a discarded page cannot move the read receipt");
+});
+
+async function cachedHistory() {
+  const pages: Array<(page: Awaited<ReturnType<HistorySource>>) => void> = [];
+  const session = new ConversationSession("paged", service(answer("unused")).transport, {
+    readHistory: () => new Promise(resolve => pages.push(resolve)),
+  });
+  const prompt = stored("prompt", "user", "Draw a tree");
+  const cached = {
+    data: [stored("u", "user", "Earlier"), stored("a", "assistant", "Earlier answer"), prompt],
+    pageInfo: { nextCursor: "before-u" }, readThrough: { lastMessageAt: "2026-10-03T00:01:00Z", messageCount: 5 },
+  };
+  const latest = {
+    data: [prompt, stored("task", "user", "Scheduled"), stored("reply", "assistant", "Finished")],
+    pageInfo: { nextCursor: "before-prompt" }, readThrough: { lastMessageAt: "2026-10-03T00:02:00Z", messageCount: 7 },
+  };
+  const first = session.loadHistory();
+  pages.shift()!(cached);
+  await first;
+  return { session, pages, cached, latest };
+}
+
+test("a quiet refresh joins a page prepended while it was pending and keeps the matching local preview", async () => {
+  const { encodeMediaMessage } = await import("@/lib/media/message-codec");
+  const { session, pages, cached, latest } = await cachedHistory();
+  const preview: UIMessage = { id: "preview", role: "assistant", metadata: { unconfirmedResultFor: "prompt" }, parts: [] };
+  session.chat.messages = [...session.chat.messages, preview];
+  session.setAsset("image", "preview", "/api/media/local");
+  const refresh = session.loadHistory({ quiet: true });
+  const older = session.loadOlder();
+  const assetId = crypto.randomUUID();
+  pages[1]({
+    data: [stored("video", "assistant", encodeMediaMessage({ type: "video-result", assetId, modelId: "test", text: "Movie" }))],
+    pageInfo: { nextCursor: "before-video" },
+  });
+  await older;
+  assert.deepEqual(session.getSnapshot().readThrough, cached.readThrough);
+  pages[0](latest);
+  await refresh;
+  assert.deepEqual(session.chat.messages.map(row => row.id), ["video", "u", "a", "prompt", "preview", "task", "reply"]);
+  assert.deepEqual(session.getSnapshot().readThrough, latest.readThrough);
+  assert.equal(session.getSnapshot().olderCursor, "before-video");
+  assert.equal(session.getSnapshot().videos.video, `/api/media/${assetId}`);
+  assert.equal(session.getSnapshot().images.preview, "/api/media/local");
+});
+
+test("a late earlier page cannot restore a branch replaced by a quiet refresh", async () => {
+  const { session, pages, latest } = await cachedHistory();
+  const refresh = session.loadHistory({ quiet: true });
+  const older = session.loadOlder();
+  pages[0]({ data: latest.data.slice(1), readThrough: latest.readThrough, pageInfo: { nextCursor: "new-branch" } });
+  await refresh;
+  pages[1]({ data: [stored("old", "user", "Obsolete branch")] });
+  await older;
+  assert.deepEqual(texts(session), ["Scheduled", "Finished"]);
+  assert.deepEqual(session.getSnapshot().readThrough, latest.readThrough);
+  assert.equal(session.getSnapshot().olderCursor, "new-branch");
+  assert.equal(session.getSnapshot().loadingOlder, false);
+});
+
+test("a turn refresh supersedes an in-flight quiet page even when that page arrives first", async () => {
+  const { session, pages, cached, latest } = await cachedHistory();
+  const refresh = session.loadHistory({ quiet: true });
+  const finished = session.addNewTurns();
+  pages[0]({
+    data: [...cached.data.slice(1), latest.data[1]],
+    pageInfo: { nextCursor: "before-a" }, readThrough: { lastMessageAt: "2026-10-03T00:01:30Z", messageCount: 6 },
+  });
+  await refresh;
+  pages[1](latest);
+  await finished;
+  assert.deepEqual(texts(session), ["Earlier", "Earlier answer", "Draw a tree", "Scheduled", "Finished"]);
+  assert.deepEqual(session.getSnapshot().readThrough, latest.readThrough);
+});
+
+for (const change of ["edit", "dispose"] as const) test(`a quiet page after a prepend cannot overwrite a session after ${change}`, async () => {
+  const { session, pages, cached, latest } = await cachedHistory();
+  const refresh = session.loadHistory({ quiet: true });
+  const older = session.loadOlder();
+  pages[1]({ data: [stored("old", "user", "Oldest")] });
+  await older;
+  if (change === "edit") {
+    session.chat.messages = session.chat.messages.map(row => row.id === "u" ? { ...userMessage("Edited"), id: row.id } : row);
+  } else session.dispose();
+  const before = session.chat.messages;
+  pages[0](latest);
+  await refresh;
+  assert.equal(session.chat.messages, before);
+  assert.deepEqual(session.getSnapshot().readThrough, cached.readThrough);
 });
 
 test("a late quiet read preserves the newer transcript's generated assets and pagination cursor", async () => {

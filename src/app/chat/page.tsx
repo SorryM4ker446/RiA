@@ -18,7 +18,6 @@ import { DirectoryPermissions } from "@/features/chat/directory-permissions";
 import { ComposerNotice } from "@/features/chat/composer-notice";
 import { useChatState, type ChatState } from "@/features/chat/use-chat-state";
 import { DRAFT_CHAT } from "@/features/chat/conversation-session";
-import { useChatCommands } from "@/features/commands/chat-commands";
 import { TriangleAlert } from "lucide-react";
 import { ToolLessModelNotice } from "@/features/chat/tool-less-model-notice";
 import { localizeMessage, t } from "@/lib/locale";
@@ -36,7 +35,8 @@ function InputGuidance({ chat }: { chat: ChatState }) {
 
 export default function ChatPage() {
   useLocale();
-  const chat = useChatState();
+  const [executionPanel, setExecutionPanel] = useState<{ chatId: string; messageId?: string } | null>(null);
+  const chat = useChatState(chatId => setExecutionPanel(previous => previous || !chatId ? null : { chatId }));
   const contextMenu = useChatContextMenu(chat.activeChatId,
     chat.modelMode === "chat" && chat.selectedModelInfo?.supportsImageInput && chat.isConversationReady
       ? imageUrl => chat.onReuseImageForEditing({ imageUrl, key: imageUrl, filenameBase: "reference" })
@@ -45,19 +45,6 @@ export default function ChatPage() {
   // Notes in the corner rise above the composer and the cards over it whenever they would cover them.
   const dock = useRef<HTMLDivElement>(null);
   useToastClearance(dock);
-  const [executionPanel, setExecutionPanel] = useState<{ chatId: string; messageId?: string } | null>(null);
-  // Commands from the palette and keyboard shortcuts; one sent from another page runs once chat is ready.
-  useChatCommands(command => {
-    if (command.type === "new-conversation") void chat.createNewChat(command.workspaceGrantId);
-    else if (command.type === "ask") void chat.askInNewChat(command.text);
-    else if (command.type === "open-conversation") void chat.switchActiveChat(command.id);
-    else if (command.type === "focus-composer") {
-      const input = chat.textareaRef.current;
-      if (input && !input.closest('[inert], [aria-hidden="true"]')) input.focus();
-    }
-    else if (command.type === "select-model") { if (chat.modelMode !== "chat") chat.onModeSelect("chat"); chat.onModelSelect(command.model); }
-    else if (command.type === "toggle-records") setExecutionPanel(previous => previous || !chat.activeChatId ? null : { chatId: chat.activeChatId });
-  }, !chat.isLoadingChats);
   const showExecutionDetails = (messageId: string) => {
     if (chat.activeChatId) setExecutionPanel({ chatId: chat.activeChatId, messageId });
   };

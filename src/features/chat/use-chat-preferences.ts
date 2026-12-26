@@ -1,12 +1,11 @@
 import { ModelMode } from "@/features/chat/page-utils";
 import { t } from "@/lib/locale";
 import type { ModelLibraryItem, ModelRef } from "@/lib/models/preferences-schema";
-import { useEffect, useRef, useState } from "react";
+import { useCallback, useEffect, useLayoutEffect, useRef, useState } from "react";
 import { getDefaultChatPreferences, readChatPreferences, loadAccountChatDefaults, parseModelRefValue, resolveChatPreferences, staleChatModelWarning } from "@/features/chat/preferences";
-import type { ChatScopedPreferences } from "@/features/chat/types";
+import { TASK_DEFAULT_MODEL, type ChatScopedPreferences } from "@/features/chat/types";
 import { onModelPreferencesChanged } from "@/features/models/preference-events";
-import { chatApi } from "@/features/chat/api-client";
-import { useConversationStore } from "@/features/chat/conversation-store";
+import { useConversationStore, type ModelPreferenceWrite } from "@/features/chat/conversation-store";
 
 type StoredPreferences = Partial<ChatScopedPreferences> | null;
 
@@ -17,8 +16,8 @@ function restorePreferences(chatId: string, saved: StoredPreferences): StoredPre
 }
 
 export function useChatPreferences(activeChatId: string | null) {
-  const store = useConversationStore();
-  const chat = store.chats.find(item => item.id === activeChatId);
+  const { chats, pendingModelPreferences, saveModelPreferences } = useConversationStore();
+  const chat = chats.find(item => item.id === activeChatId);
   // A notification can open a row beyond the loaded pages. A history read
   // alone cannot authorize a queued send with the account's default model.
   const waitingForChat = activeChatId !== null && !chat;
@@ -31,9 +30,23 @@ export function useChatPreferences(activeChatId: string | null) {
   const accountDefaults = useRef(getDefaultChatPreferences());
   // The account's default chat model, which a task without a model of its own follows.
   const [defaultChatModel, setDefaultChatModel] = useState<ModelRef | null>(null);
-  const activeIdRef = useRef(activeChatId);
-  activeIdRef.current = activeChatId;
-  const writes = useRef(new Map<string, { value: ChatScopedPreferences; settled: Promise<StoredPreferences> }>());
+  // A reopened page observes the pending selection too. Only the view still
+  // showing that selection may roll it back or display its error.
+  const observed = useRef<ModelPreferenceWrite | null>(null);
+  const [selectionResult, setSelectionResult] = useState<{ id: string; error?: string } | null>(null);
+  if (selectionResult && selectionResult.id !== activeChatId) setSelectionResult(null);
+  useLayoutEffect(() => () => { observed.current = null; }, [activeChatId]);
+  const observe = useCallback((id: string, write: ModelPreferenceWrite) => {
+    if (observed.current === write) return;
+    observed.current = write;
+    void write.settled.then(({ error }) => {
+      if (observed.current !== write) return;
+      observed.current = null;
+      // Re-read the store even when the JSON hasn't changed: a list refresh
+      // could have confirmed or superseded this choice while it was pending.
+      setSelectionResult({ id, error });
+    });
+  }, []);
   const defaultsErrorRef = useRef<string | null>(null);
   // Bumped whenever the settings window changes the model library or defaults,
   // so the chat offers what was just added without a reload. A reload after the
@@ -53,60 +66,47 @@ export function useChatPreferences(activeChatId: string | null) {
     if (isLoadingPreferences) return;
     applyChatPreferences(value);
     setPreferencesError(null);
-    if (!activeChatId) return;
-    const id = activeChatId;
-    // A rapid second selection must be committed after the first one, even
-    // when the user opens a different conversation while the save is pending.
-    const previous = writes.current.get(id)?.settled ?? Promise.resolve(restorePreferences(id, chat?.modelPreferences ?? null));
-    const settled = previous.then(async confirmed => {
-      try {
-        const { data } = await chatApi.setModelPreferences(id, value);
-        store.invalidate();
-        store.setChats(current => current.map(item => item.id === id ? { ...item, modelPreferences: data.modelPreferences } : item));
-        return data.modelPreferences ?? null;
-      } catch (error) {
-        if (writes.current.get(id)?.settled === settled && activeIdRef.current === id) {
-          applyChatPreferences(resolveChatPreferences(confirmed, accountDefaults.current));
-          setPreferencesError(error instanceof Error ? error.message : t("chatPrefs.saveFailed"));
-        }
-        return confirmed;
-      } finally {
-        if (writes.current.get(id)?.settled === settled) writes.current.delete(id);
-      }
-    });
-    writes.current.set(id, { value, settled });
+    setSelectionResult(null);
+    if (chat) observe(chat.id, saveModelPreferences(chat, value));
   }
 
-  function onModelSelect(value: string) {
+  function onModelSelect(value: string, mode: ModelMode = modelMode) {
     // Switching mode re-renders the model select against a different,
     // mode-filtered option list. Radix can emit an empty string in that window,
     // and only the literal "none" mapped to null -- so the empty value stored
     // "" and silently blanked a model that was still configured.
-    if (!value) return;
+    if (!value || isLoadingPreferences) return;
     const selected = value === "none" ? null : parseModelRefValue(value);
-    if (modelMode === "chat") {
-      choosePreferences({ ...preferences, selectedChatModel: selected });
+    if (chat?.task && mode === "chat") {
+      if (!selected && value !== TASK_DEFAULT_MODEL) return;
+      setPreferencesError(null);
+      setSelectionResult(null);
+      setHydratedChatId(null);
+      observe(chat.id, saveModelPreferences(chat, { ...preferences, modelMode: mode },
+        { id: chat.task.id, model: selected, switchMode: modelMode !== mode }));
       return;
     }
-    if (modelMode === "image") {
-      choosePreferences({ ...preferences, selectedImageModel: selected });
-      return;
-    }
-    choosePreferences({ ...preferences, selectedVideoModel: selected });
+    // The palette can change mode and model in one action. Both belong to
+    // the same preference write, including when a media mode was on screen.
+    const field = mode === "chat" ? "selectedChatModel" : mode === "image" ? "selectedImageModel" : "selectedVideoModel";
+    choosePreferences({ ...preferences, modelMode: mode, [field]: selected });
   }
   useEffect(() => {
     if (!defaultsLoaded || waitingForChat) return;
-    const stored = activeChatId ? writes.current.get(activeChatId)?.value ?? restorePreferences(activeChatId, JSON.parse(savedPreferences)) : null;
+    const pending = activeChatId ? pendingModelPreferences(activeChatId) : undefined;
+    if (activeChatId && pending) observe(activeChatId, pending);
+    if (pending?.waitsForTask) return;
+    const stored = activeChatId ? pending?.value ?? restorePreferences(activeChatId, JSON.parse(savedPreferences)) : null;
     applyChatPreferences(resolveChatPreferences(stored, accountDefaults.current));
     const warning = staleChatModelWarning(stored, modelLibrary);
     setPreferencesError(warning ?? defaultsErrorRef.current);
     setHydratedChatId(activeChatId);
-  }, [activeChatId, defaultsLoaded, modelLibrary, savedPreferences, waitingForChat]);
+  }, [activeChatId, defaultsLoaded, modelLibrary, savedPreferences, waitingForChat, pendingModelPreferences, observe, selectionResult]);
   return {
     modelMode, setModelMode: (mode: ModelMode) => choosePreferences({ ...preferences, modelMode: mode }), selectedChatModel, selectedImageModel,
     selectedVideoModel, applyChatPreferences, onModelSelect,
-    isLoadingPreferences, preferencesError, modelLibrary,
+    isLoadingPreferences, preferencesError: selectionResult?.error ?? preferencesError, modelLibrary,
     defaultChatModel,
-    clearPreferencesError() { defaultsErrorRef.current = null; setPreferencesError(null); },
+    clearPreferencesError() { defaultsErrorRef.current = null; setPreferencesError(null); setSelectionResult(null); },
   };
 }

@@ -421,10 +421,10 @@ function Row({ chat, active, state, onOpen }: { chat: ChatSummary; active: boole
     const title = draft.trim();
     setEditing(false);
     if (!title || title === chat.title) return;
-    try { store.update((await chatApi.renameConversation(chat.id, title)).data); } catch (cause) { failed(cause); }
+    try { store.update(chat, (await chatApi.renameConversation(chat.id, title)).data, "title"); } catch (cause) { failed(cause); }
   }
   async function setPinned(pinned: boolean) {
-    try { store.update((await chatApi.setPinned(chat.id, pinned)).data); } catch (cause) { failed(cause); }
+    try { store.update(chat, (await chatApi.setPinned(chat.id, pinned)).data, "pinned"); } catch (cause) { failed(cause); }
   }
   async function archive() {
     try {

@@ -6,7 +6,7 @@ import { lastAssistantMessageIsCompleteWithApprovalResponses, type ChatTransport
 import { chatApi, isConflictError, isNotFoundError, isSubmissionSaved } from "@/features/chat/api-client";
 import { isApprovalRetained, refusedSubmission } from "@/lib/api-error-message";
 import { draftChanges, draftSnapshot, draftValue, isUploadablePart, readChatDraft, releaseStoredChatDraft, snapshotDraft, writeChatDraft, type DraftRelease } from "@/features/chat/draft";
-import { mapStoredMessagesToUI, type TurnNotice, type UploadableFilePart } from "@/features/chat/page-utils";
+import { mapStoredMessagesToUI, readText, unconfirmedResultFor, type MessagePosition, type TurnNotice, type UploadableFilePart } from "@/features/chat/page-utils";
 import { completedChatFinish } from "@/lib/chat/finish-reason";
 import { t } from "@/lib/locale";
 import { chatStorage, ComposerEdits, mutateChatStorage, type ChatStorage, type ChatStorageChange, type StoredVersion } from "./chat-storage";
@@ -88,6 +88,8 @@ export type SessionState = {
   draftStorageError?: boolean | "conflict";
   damagedQueue?: boolean;
   history: HistoryState;
+  /** Position of the latest history page actually applied to this conversation. */
+  readThrough?: MessagePosition;
   olderCursor: string | null;
   loadingOlder: boolean;
   /** Waiting for a place, or the provider being retried: said until the turn moves on. */
@@ -337,8 +339,40 @@ export function keepUnchanged(shown: UIMessage[], saved: UIMessage[]): UIMessage
   return changed ? merged : shown;
 }
 
+/** Loading an earlier page can prepend rows while a refresh is pending.
+ * Any other change may be a newer local turn or edit. */
+function sameMessageSuffix(before: UIMessage[], current: UIMessage[]) {
+  const offset = current.length - before.length;
+  return current === before || (before.length > 0 && offset > 0 &&
+    before.every((message, index) => current[offset + index] === message));
+}
+
+/** A background refresh may arrive before a direct result can be confirmed.
+ * Keep the preview only beside its original, still unanswered prompt. */
+function withUnconfirmedResults(previous: UIMessage[], saved: UIMessage[]) {
+  const previews = new Map<string, UIMessage>();
+  for (const message of previous) {
+    const promptId = unconfirmedResultFor(message);
+    if (promptId) previews.set(promptId, message);
+  }
+  if (!previews.size) return saved;
+  const byId = new Map(previous.map(message => [message.id, message]));
+  const savedIds = new Set(saved.map(message => message.id));
+  return saved.flatMap((message, index) => {
+    const preview = previews.get(message.id);
+    const prompt = byId.get(message.id);
+    return preview && !savedIds.has(preview.id) && saved[index + 1]?.role !== "assistant"
+      && prompt?.role === "user" && message.role === "user" && readText(prompt) === readText(message)
+      ? [message, preview] : [message];
+  });
+}
+
 /** Where the history is read from; the service's, unless a test gives another. */
-export type HistorySource = (chatId: string, cursor?: string, turnId?: string, signal?: AbortSignal) => Promise<{ data?: unknown[]; pageInfo?: { nextCursor?: string | null } }>;
+export type HistorySource = (chatId: string, cursor?: string, turnId?: string, signal?: AbortSignal) => Promise<{
+  data?: unknown[];
+  pageInfo?: { nextCursor?: string | null };
+  readThrough?: MessagePosition;
+}>;
 
 export class ConversationSession {
   readonly id: string;
@@ -1081,6 +1115,8 @@ export class ConversationSession {
     if (this.disposed || (this.state.directOperation && this.state.history === "ready")) return {};
     if (this.id === DRAFT_CHAT || this.state.regenerating || this.state.savingEditId) return {};
     const request = ++this.historyRequest;
+    let recent: number | undefined;
+    const currentPage = () => request === this.historyRequest && (recent === undefined || recent === this.recentRequest);
     const unsettled = this.unsettledRegeneration;
     const controller = unsettled ? new AbortController() : undefined;
     if (controller) {
@@ -1110,16 +1146,21 @@ export class ConversationSession {
         });
         if (request !== this.historyRequest) return {};
       }
+      // Queue recovery belongs to this opening. Once it finishes, share the
+      // page sequence with turn refreshes so the newest request owns the suffix.
+      recent = ++this.recentRequest;
       const payload = await this.readHistory(this.id, undefined, unsettled, controller?.signal);
-      if (request !== this.historyRequest) return {};
+      if (!currentPage()) return {};
       if (!Array.isArray(payload.data)) throw new HistoryUnavailableError();
       // A read that comes back after something happened here (an answer started, or one ended) is
       // older than what is shown. Asset URLs and the page cursor belong to
       // the same snapshot as the rows and must not be replaced independently.
-      const unchangedHere = this.chat.messages === before && !isAnswering(this.chat) && !this.state.submitting;
+      const current = this.chat.messages;
+      const unchangedHere = (options.quiet ? sameMessageSuffix(before, current) : current === before)
+        && !isAnswering(this.chat) && !this.state.submitting;
       if (unsettled && !unchangedHere) throw new HistoryUnavailableError();
       if (unchangedHere) {
-        this.applyRecentHistory(payload, options.quiet ? before : []);
+        this.applyRecentHistory(payload, current, !!options.quiet);
       } else if (this.state.recoveringApprovalId && this.chat.lastMessage === before.at(-1) && !isAnswering(this.chat)) {
         // An older row changed while the decision was being restored. Never
         // put that row back from this read. Reconcile just the affected suffix.
@@ -1134,14 +1175,14 @@ export class ConversationSession {
           if (mapped.imageMap[id]) images[id] = mapped.imageMap[id]; else delete images[id];
           if (mapped.videoMap[id]) videos[id] = mapped.videoMap[id]; else delete videos[id];
         }
-        this.set({ images, videos });
+        this.set({ images, videos, readThrough: payload.readThrough });
       }
       this.readOnce = true;
       if (unchangedHere && unsettled === this.unsettledRegeneration) this.unsettledRegeneration = undefined;
       this.set({ history: "ready", recoveringApprovalId: undefined });
       return {};
     } catch (error) {
-      if (request !== this.historyRequest) return {};
+      if (!currentPage()) return {};
       if (!options.quiet || unsettled || this.state.recoveringApprovalId) this.set({ history: "error" });
       return { error };
     } finally {
@@ -1186,16 +1227,16 @@ export class ConversationSession {
     }
   }
 
-  /** A recent page owns the whole saved suffix, including deletions and replacements.
-   * Retain already-loaded older pages only when their boundary still joins it. */
-  private applyRecentHistory(payload: Awaited<ReturnType<HistorySource>>, previous: UIMessage[]) {
+  /** A full reload resets pagination, but local results still belong to
+   * unchanged, unanswered prompts on the page that actually came back. */
+  private applyRecentHistory(payload: Awaited<ReturnType<HistorySource>>, previous: UIMessage[], keepOlderPages = true) {
     if (!Array.isArray(payload.data)) throw new HistoryUnavailableError();
     const mapped = mapStoredMessagesToUI((payload.data ?? []) as Parameters<typeof mapStoredMessagesToUI>[0]);
     const cursor = payload.pageInfo?.nextCursor ?? null;
-    const boundary = cursor && mapped.uiMessages.length ? previous.findIndex(message => message.id === mapped.uiMessages[0].id) : -1;
-    const prefix = boundary > 0 ? previous.slice(0, boundary) : [];
+    const boundary = keepOlderPages && cursor && mapped.uiMessages.length ? previous.findIndex(message => message.id === mapped.uiMessages[0].id) : -1;
+    const prefix = boundary > 0 ? previous.slice(0, boundary).filter(message => !unconfirmedResultFor(message)) : [];
     const current = this.chat.messages;
-    const next = keepUnchanged(current, [...prefix, ...mapped.uiMessages]);
+    const next = keepUnchanged(current, withUnconfirmedResults(previous, [...prefix, ...mapped.uiMessages]));
     const olderCursor = prefix.length ? this.state.olderCursor : cursor;
     if (next !== current || olderCursor !== this.state.olderCursor) {
       this.olderRequest++;
@@ -1203,10 +1244,12 @@ export class ConversationSession {
     }
     if (next !== current) this.chat.messages = next;
     this.checkSavedUpdates(mapped.uiMessages);
-    const prefixIds = new Set(prefix.map(message => message.id));
+    const retainedIds = new Set(prefix.map(message => message.id));
+    for (const message of next) if (unconfirmedResultFor(message)) retainedIds.add(message.id);
     this.set({
-      images: { ...Object.fromEntries(Object.entries(this.state.images).filter(([id]) => prefixIds.has(id))), ...mapped.imageMap },
-      videos: { ...Object.fromEntries(Object.entries(this.state.videos).filter(([id]) => prefixIds.has(id))), ...mapped.videoMap },
+      images: { ...Object.fromEntries(Object.entries(this.state.images).filter(([id]) => retainedIds.has(id))), ...mapped.imageMap },
+      videos: { ...Object.fromEntries(Object.entries(this.state.videos).filter(([id]) => retainedIds.has(id))), ...mapped.videoMap },
+      readThrough: payload.readThrough,
       olderCursor,
       loadingOlder: this.olderInFlight,
     });
@@ -1234,11 +1277,7 @@ export class ConversationSession {
     const payload = await this.readHistory(this.id).catch(() => null);
     if (!payload || !Array.isArray(payload.data) || recent !== this.recentRequest || history !== this.historyRequest || !canRead()) return;
     const current = this.chat.messages;
-    // Loading an earlier page can finish while this read is pending. A pure
-    // prepend does not supersede the saved suffix; any other change may be a
-    // newer local turn and the read must be discarded.
-    if (current !== before && !(before.length && current.length > before.length && before.every((message, index) =>
-      current[current.length - before.length + index] === message))) return;
+    if (!sameMessageSuffix(before, current)) return;
     const mapped = this.applyRecentHistory(payload, current);
 
     if (!forReconnect) return;
@@ -1257,16 +1296,20 @@ export class ConversationSession {
       || this.state.history !== "ready" || this.reconnecting || isAnswering(this.chat)
       || !this.chat.messages.includes(original)) throw new HistoryUnavailableError();
     this.set({ savingEditId: original.id });
+    // A local result belongs to the prompt as submitted. Hide it during
+    // the optimistic edit and restore it only if that same prompt returns.
+    const preview = this.chat.messages.find(item => unconfirmedResultFor(item) === original.id);
     let refresh = false;
     try {
-      this.chat.messages = this.chat.messages.map(item => item === original ? edited : item);
+      this.chat.messages = this.chat.messages.flatMap(item => item === preview ? [] : [item === original ? edited : item]);
       const { tailId, initial } = expected;
       const { historyRevision } = await chatApi.editMessage(this.id, original.id, content, tailId, initial);
+      if (preview && !this.disposed) this.releaseAssets([preview.id]);
       // Older services can save an edit without issuing a revision.
       return Number.isSafeInteger(historyRevision) ? { historyRevision, tailId } : undefined;
     } catch (error) {
       if (!this.disposed && this.chat.messages.includes(edited)) {
-        this.chat.messages = this.chat.messages.map(item => item === edited ? original : item);
+        this.chat.messages = this.chat.messages.flatMap(item => item === edited ? (preview ? [original, preview] : [original]) : [item]);
       }
       if (!this.disposed) {
         // A lost response can follow a committed edit. Keep the exact input
@@ -1344,6 +1387,19 @@ export class ConversationSession {
   }
 
   // --- media ----------------------------------------------------------------------------------
+
+  private releaseAssets(ids: string[]) {
+    if (!ids.some(id => this.state.images[id] || this.state.videos[id])) return;
+    const images = { ...this.state.images }, videos = { ...this.state.videos };
+    for (const id of ids) { delete images[id]; delete videos[id]; }
+    this.set({ images, videos });
+  }
+
+  removeDeletedMessage(id: string) {
+    const removed = this.chat.messages.filter(item => item.id === id || unconfirmedResultFor(item) === id);
+    this.chat.messages = this.chat.messages.filter(item => !removed.includes(item));
+    this.releaseAssets(removed.map(item => item.id));
+  }
 
   setAsset(kind: "image" | "video", messageId: string, url: string) {
     if (kind === "image") this.set({ images: { ...this.state.images, [messageId]: url } });

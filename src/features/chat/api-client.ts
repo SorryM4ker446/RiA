@@ -8,7 +8,7 @@ import { decodeMediaMessage, type MediaReference } from "@/lib/media/message-cod
 import { DefaultChatTransport } from "ai";
 import type { ModelRef } from "@/lib/models/preferences-schema";
 import type { AssistantTemplate } from "@/lib/assistants/schema";
-import type { ChatSummary, MessageStatus, StoredMessage, UploadableFilePart } from "@/features/chat/page-utils";
+import { unconfirmedResultFor, type ChatSummary, type MessagePosition, type MessageStatus, type StoredMessage, type UploadableFilePart } from "@/features/chat/page-utils";
 import type { ChatScopedPreferences, SkillCatalogItem, ToolCatalogItem } from "@/features/chat/types";
 
 type Data<T> = { data: T };
@@ -72,7 +72,8 @@ export const chatApi = {
   setWorkspace: (id: string, workspaceGrantId: string | null) => requestJson<Data<ChatSummary>>(conversationPath(id), t("ui.chat.workspace.failed"), jsonBody("PATCH", { workspaceGrantId })),
   setEphemeral: (id: string, ephemeral: boolean) => requestJson<Data<ChatSummary>>(conversationPath(id), t("chatApi.setEphemeralFailed"), jsonBody("PATCH", { ephemeral })),
   // Opened: what arrived in it has been seen.
-  markRead: (id: string) => requestJson<Data<ChatSummary>>(conversationPath(id), t("sidebar.failed"), jsonBody("PATCH", { unread: false })),
+  markRead: ({ id, lastMessageAt, messageCount }: MessagePosition & { id: string }) =>
+    requestJson<Data<ChatSummary>>(conversationPath(id), t("sidebar.failed"), jsonBody("PATCH", { unread: false, readThrough: { lastMessageAt, messageCount } })),
   // Stops the turn the service is holding in this conversation; false when none was running. With a
   // binding, only the turn it names: a stop that arrives after that turn ended leaves the next one alone.
   stopTurn: async (id: string, binding: { turnId?: string | null; runId?: string | null; messageId?: string | null } = {}) => {
@@ -85,7 +86,7 @@ export const chatApi = {
   },
   setApprovalRule: (id: string, approvalRule: ApprovalRule) => requestJson<Data<ChatSummary>>(conversationPath(id), t("approval.saveFailed"), jsonBody("PATCH", { approvalRule })),
   deleteConversation: (id: string) => requestJson<unknown>(conversationPath(id), t("chatApi.deleteConversationFailed"), { method: "DELETE" }),
-  listMessages: (id: string, cursor?: string, turnId?: string, signal?: AbortSignal) => requestJson<Page<StoredMessage>>(withCursor(`${conversationPath(id)}/messages`, cursor), t("chatApi.listMessagesFailed"),
+  listMessages: (id: string, cursor?: string, turnId?: string, signal?: AbortSignal) => requestJson<Page<StoredMessage> & { readThrough?: MessagePosition }>(withCursor(`${conversationPath(id)}/messages`, cursor), t("chatApi.listMessagesFailed"),
     { ...(turnId ? { headers: { "x-ria-wait-turn-id": turnId } } : {}), signal }),
   async editMessage(chatId: string, messageId: string, content: string, expectedTailId: string, originalText: string) {
     // Sending a second full question could exceed the JSON request limit.
@@ -153,16 +154,33 @@ export async function persistConversationMessage(params: {
 }) {
   const { chatId, status = "success", ...message } = params;
   const fallback = t("chatApi.persistMessageFailed");
+  const matches = (saved?: StoredMessage | null) => saved?.clientMessageId === message.clientMessageId && saved.role === message.role
+    && saved.status === status && typeof saved.content === "string" && sameDirectContent(message.content, saved.content);
+  let receipt: StoredMessage;
   try {
-    await requestJson<unknown>(`${conversationPath(chatId)}/messages`, fallback, jsonBody("POST", { ...message, status }));
+    receipt = (await requestJson<Data<StoredMessage>>(`${conversationPath(chatId)}/messages`, fallback, jsonBody("POST", { ...message, status }))).data;
+    if (!receipt?.clientMessageId) throw new Error(fallback);
   } catch (error) {
     if (error instanceof ApiClientError && error.status >= 400 && error.status < 500) throw error;
     // Removing a prompt or replacing a result on a lost response would leave
     // this session out of sync. Check the original ID without replaying a POST.
     const saved = await requestJson<Data<StoredMessage>>(messagePath(chatId, message.clientMessageId), fallback)
       .then(result => result.data, () => null);
-    if (saved?.clientMessageId !== message.clientMessageId || saved.role !== message.role || saved.status !== status
-      || typeof saved.content !== "string" || !sameDirectContent(message.content, saved.content)) throw error;
+    if (!matches(saved)) throw error;
+    return;
+  }
+  // An idempotent write can return the row that already owned this ID.
+  if (!matches(receipt)) throw new Error(fallback);
+}
+
+/** The operation has already finished. A missing receipt affects only how
+ * its result is displayed, never the outcome or whether to run it again. */
+export async function persistDirectResult({ promptId, ...result }: Omit<Parameters<typeof persistConversationMessage>[0], "role"> & { promptId: string }) {
+  try {
+    await persistConversationMessage({ ...result, role: "assistant" });
+    return { createdAt: new Date().toISOString() };
+  } catch {
+    return { unconfirmedResultFor: promptId };
   }
 }
 
@@ -176,17 +194,16 @@ export async function filesToUploadParts(files: File[]): Promise<UploadableFileP
   return payload.data.map((asset) => ({ type: "file", url: asset.url, mediaType: asset.mediaType, filename: asset.filename }));
 }
 
-export function createChatTransport(activeChatId: string | null, preferences: Pick<ChatScopedPreferences, "selectedChatModel" | "modelMode">) {
+/** The session can open before its conversation settings arrive. Only the
+ * conversation id is stable. Each request supplies its mode and, unless the
+ * task owns that choice, its current model. */
+export function createChatTransport(activeChatId: string | null) {
   return new DefaultChatTransport({
     api: "/api/chat",
     headers: () => workspaceHeaders(),
-    body: {
-      ...(activeChatId ? { chatId: activeChatId } : {}),
-      ...(preferences.selectedChatModel ? { model: preferences.selectedChatModel } : {}),
-      mode: preferences.modelMode,
-    },
+    body: activeChatId ? { chatId: activeChatId } : {},
     prepareSendMessagesRequest: ({ id, messages, trigger, messageId, body }) => ({
-      body: { ...body, id, messages: messages.slice(-100), trigger, messageId, storedHistory: true },
+      body: { ...body, id, messages: messages.filter(message => !unconfirmedResultFor(message)).slice(-100), trigger, messageId, storedHistory: true },
     }),
   });
 }

@@ -29,16 +29,28 @@ async function service(page: Page, chats: Summary[]) {
     if (route.request().method() === "PATCH") {
       const body = route.request().postDataJSON();
       patches.push({ id, body });
-      Object.assign(chat, body);
+      const { readThrough, ...changes } = body;
+      if (!readThrough || (readThrough.lastMessageAt === chat.lastMessageAt && readThrough.messageCount === chat.messageCount)) {
+        Object.assign(chat, changes);
+      }
     }
     await route.fulfill({ json: { data: chat } });
   });
-  await page.route("**/api/conversations/*/messages", route => route.fulfill({ json: { data: [] } }));
+  await page.route("**/api/conversations/*/messages", route => {
+    const id = new URL(route.request().url()).pathname.split("/").at(-2);
+    const chat = chats.find(item => item.id === id);
+    if (!chat) return route.fulfill({ status: 404, json: { error: "NOT_FOUND" } });
+    const { lastMessageAt, messageCount } = chat;
+    return route.fulfill({ json: { readThrough: { lastMessageAt, messageCount }, data: [{
+      id: "row-" + id, clientMessageId: "reply-" + id, role: "assistant", content: "Reply in " + id, createdAt: lastMessageAt,
+    }] } });
+  });
   return patches;
 }
 
 test("conversations sort into pinned, scheduled tasks and the rest, and say which need attention", async ({ page }) => {
   await panels(page);
+  const unseen = summary("unseen", "没看过的回答", { unread: true, lastMessageAt: new Date(Date.now() - 3 * 60_000).toISOString() });
   const patches = await service(page, [
     summary("pinned", "置顶的会话", { pinned: true }),
     summary("brief", "每日简报", { task: { id: "t1", model: null, running: true } }),
@@ -46,7 +58,7 @@ test("conversations sort into pinned, scheduled tasks and the rest, and say whic
     summary("waiting", "等着批准的会话", { awaitingApproval: true }),
     summary("plain", "普通会话"),
     summary("elsewhere", "别处在回答", { answering: true, lastMessageAt: new Date(Date.now() - 2 * 60_000).toISOString() }),
-    summary("unseen", "没看过的回答", { unread: true, lastMessageAt: new Date(Date.now() - 3 * 60_000).toISOString() }),
+    unseen,
     // Last in what the service returns (a conversation kept from beyond its first page), yet the latest.
     summary("latest", "刚刚回答的会话", { lastMessageAt: new Date(Date.now() + 60_000).toISOString() }),
   ]);
@@ -78,8 +90,11 @@ test("conversations sort into pinned, scheduled tasks and the rest, and say whic
   // Opened, it is read: the dot goes, and the service is told.
   await row("没看过的回答").click();
   await expect(chatTitle(page)).toHaveText("没看过的回答");
+  await expect(page.getByText("Reply in unseen", { exact: true })).toBeVisible();
   await expect(row("没看过的回答").locator(".sidebar-chat-dot")).not.toHaveAttribute("data-state", /.+/);
-  await expect.poll(() => patches.some(patch => patch.id === "unseen" && patch.body.unread === false)).toBe(true);
+  await expect.poll(() => patches.filter(patch => patch.id === unseen.id)).toEqual([{
+    id: unseen.id, body: { unread: false, readThrough: { lastMessageAt: unseen.lastMessageAt, messageCount: unseen.messageCount } },
+  }]);
   await expect(row("普通会话").locator(".sidebar-chat-dot")).not.toHaveAttribute("data-state", /.+/);
 
   // A section folds away, and stays folded the next time the app opens.

@@ -7,7 +7,7 @@ import { readWorkspaceReferences } from "@/lib/project-files/reference-schema";
 import { animateRemoval } from "@/lib/ui/removal";
 import type { ModelRef } from "@/lib/models/preferences-schema";
 import { chatApi } from "@/features/chat/api-client";
-import { hasLaterUserMessage, readText, type ChatSummary, type ModelMode, type UploadableFilePart } from "@/features/chat/page-utils";
+import { hasLaterUserMessage, readText, unconfirmedResultFor, type ChatSummary, type ModelMode, type UploadableFilePart } from "@/features/chat/page-utils";
 import type { DeleteTarget } from "@/features/chat/types";
 import { HistoryUnavailableError, type ConversationSession } from "@/features/chat/conversation-session";
 import { isLiveTurnMessage, type ReplyPresentation } from "./reply-presentation";
@@ -62,14 +62,15 @@ export function useMessageActions(options: Options) {
   }
 
   function canChange(message: UIMessage) {
-    return activeSession.current === session && !session.isDisposed && session.chat.messages.includes(message) && !protectedMessage(message.id);
+    return activeSession.current === session && !session.isDisposed && session.chat.messages.includes(message) && !unconfirmedResultFor(message) && !protectedMessage(message.id);
   }
 
   function startEditingMessage(message: UIMessage) {
     if (isPending || reply.live || !canChange(message)) return;
     editRevision.current++;
     editingText.current = readText(message);
-    setEditor({ session, messageId: message.id, initial: editingText.current, tailId: session.chat.lastMessage!.id });
+    const tailId = session.chat.messages.filter(item => !unconfirmedResultFor(item)).at(-1)!.id;
+    setEditor({ session, messageId: message.id, initial: editingText.current, tailId });
   }
   function cancelEditingMessage() {
     // A conflict receipt delivered by flush must not re-create a cancelled edit.
@@ -218,7 +219,7 @@ export function useMessageActions(options: Options) {
       if (!canChange(message)) return;
       await chatApi.deleteMessage(activeChatId, message.id);
       if (session.isDisposed) return;
-      session.chat.messages = session.chat.messages.filter(item => item.id !== message.id);
+      session.removeDeletedMessage(message.id);
       await options.loadChats();
     });
   }

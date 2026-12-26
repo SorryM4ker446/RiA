@@ -31,7 +31,7 @@ import { ImageViewer, type ViewedImage } from "@/components/media/image-viewer";
 import { Button } from "@/components/ui/button";
 import { Skeleton } from "@/components/ui/skeleton";
 import { Textarea } from "@/components/ui/textarea";
-import { getFileParts, getMessageRoleLabel, isToolPart, readText } from "@/features/chat/page-utils";
+import { getFileParts, getMessageRoleLabel, isToolPart, readText, unconfirmedResultFor } from "@/features/chat/page-utils";
 import { cn } from "@/lib/utils/cn";
 import { AlertCircle, Check, Copy, ImagePlus, PencilLine, RefreshCw, Trash2 } from "lucide-react";
 import { Spinner } from "@/components/ui/spinner";
@@ -321,6 +321,7 @@ export const MessageRow = memo(function MessageRow({
   const results = useMemo(() => latestResults ?? (!isLive && message.role === "assistant" ? replyResults(message) : undefined),
     [latestResults, isLive, message]);
   const isUser = message.role === "user";
+  const unconfirmed = unconfirmedResultFor(message);
   const text = readText(message);
   const fileParts = getFileParts(message);
   const toolParts = message.parts.filter(isToolPart);
@@ -577,6 +578,7 @@ export const MessageRow = memo(function MessageRow({
         })}
         </div>
         {warning ? <p role="status" className="mt-2 text-xs text-warning" data-chat-copy-ignore>{warning}</p> : null}
+        {unconfirmed ? <p role="status" className="mt-2 text-xs text-warning" data-chat-copy-ignore>{t("chat.messages.unconfirmedResult")}</p> : null}
         {fallback && !results?.changes.files.length ? <ToolFallback parts={toolParts} runId={runId} text={fallback} /> : null}
         {results && (results.changes.files.length > 0 || !results.changes.complete)
           ? <EditedFiles changes={results.changes} chatId={chatId} runIds={runIds} /> : null}
@@ -609,7 +611,7 @@ export const MessageRow = memo(function MessageRow({
                   )}
                 </Button>
               ) : null}
-              {isRegenerable && !actionsLocked ? (
+              {isRegenerable && !actionsLocked && !unconfirmed ? (
                 <Button
                   disabled={isPending}
                   aria-label={t("chat.messages.regenerate")}
@@ -622,7 +624,7 @@ export const MessageRow = memo(function MessageRow({
                   <RefreshCw aria-hidden="true" className="h-3.5 w-3.5" />
                 </Button>
               ) : null}
-              {!actionsLocked ? <Button
+              {!actionsLocked && !unconfirmed ? <Button
                 aria-label={t("chat.messages.delete")}
                 title={t("chat.messages.delete")}
                 onClick={() => actions.current?.requestDeleteMessage(message)}
