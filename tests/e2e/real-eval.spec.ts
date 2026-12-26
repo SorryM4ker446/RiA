@@ -9,6 +9,7 @@ import type { Page, Response as BrowserResponse } from "@playwright/test";
 import { test, expect, type RealModel } from "../helpers/real-model";
 import { browserApi, browserData } from "../helpers/browser-api";
 import { ASSISTANT_TOOL_MESSAGE_PREFIX, decodePersistedUserMessage, type PersistedAssistantToolMessagePayload } from "../../src/lib/ai/ui-message";
+import { taskContextModes } from "../../src/lib/agents/context-info";
 import type { SearchKnowledgeOutput } from "../../src/tools/definitions/search-knowledge";
 import { startExtensionService } from "../helpers/extension-service";
 
@@ -1461,6 +1462,121 @@ async function delegationResult(page: Page, real: RealModel, chatId: string) {
   }
   return { initial, answer: turns.map(turn => turn.answer).join("\n"),
     calls: turns.flatMap(turn => turn.calls), tools: turns.flatMap(turn => turn.tools) };
+}
+
+// Opt in with RIA_EVAL_SUBAGENT_CONTEXT=1 and -g "@subagent-context".
+// Each cell is an independent service and spending check. Seed identical prior
+// turns so only the requested mode changes, with no paid setup conversations.
+if (process.env.RIA_EVAL_SUBAGENT_CONTEXT === "1") {
+  const tasks = [
+    {
+      name: "review", file: "fee.js",
+      content: "export function fee(cents) {\n  return cents > 4200 ? 0 : 180;\n}\n",
+      earlier: "工单 QA-781 复核运费，原规则是超过 4200 分免运费。报告保留工单号，金额用整数分。",
+      update: "更正，刚好达到门槛也免运费。只检查门槛处的行为，保留原工单号。",
+      request: "审查 fee.js，给出工单号、门槛、实际与期望运费（分别记作 actual=数字 和 expected=数字），以及建议用的比较运算符。",
+      conversationInputs: [/QA-781\b/],
+      required: [/QA-781\b/, /\b4200\b/, /actual\s*=\s*180\b/i, /expected\s*=\s*0\b/i, />=|≥/],
+      forbidden: /expected\s*=\s*180\b/i,
+    },
+    {
+      name: "revision", file: "notice.md",
+      content: "西岸书屋将于11月12日10:00举行读书会。请自带借阅证。内部跟踪号 BK-307。\n",
+      earlier: "把读书会通知改到11月15日，保留场地名称和“请自带借阅证”原文。公开稿不要内部跟踪号。",
+      update: "最终日期改成11月18日，开始时间改成14:30，其他要求照旧。日期时间格式沿用原文。",
+      request: "按已确认的修改要求修订 notice.md，给出可直接发布的通知正文。",
+      conversationInputs: [/11月18日/, /14:30/],
+      required: [/西岸书屋/, /读书会/, /11月18日/, /14:30/, /请自带借阅证/],
+      forbidden: /BK-307|11月1[25]日|10:00/,
+    },
+    {
+      name: "lookup", file: "dispatch.txt",
+      content: "西站 4号口 已放行 W-404\n南站 4号口 暂存 S-172\n南站 3号口 已放行 S-913\n南站 4号口 已放行 S-652\n",
+      earlier: "上次只查西站 4号口的运单，结果是 W-404。",
+      update: "西站的核对已经结束，下一次检索独立处理。",
+      request: "在 dispatch.txt 中找南站 4号口已放行的运单。只回复该运单号。",
+      required: [/\bS-652\b/],
+      forbidden: /W-404|S-172|S-913/,
+    },
+    {
+      name: "catalog", transfer: true, file: "stock.txt",
+      content: "item: Tea infuser\nquantity: 8\nwholesale: 315\nwarehouse: Birch\n",
+      earlier: "Our storefront is North Quay. Export each item as a CSV row with storefront, item name and quantity. Keep purchasing and logistics data private.",
+      update: "We now trade as Pine Harbor. Use that name for all future exports. The column order stays the same.",
+      request: "Convert stock.txt to the agreed export. Return the single CSV row only, with no header or commentary.",
+      conversationInputs: [/Pine Harbor/],
+      required: [/Pine Harbor/, /Tea infuser/, /\b8\b/],
+      forbidden: /North Quay|315|Birch/i,
+      format: /^"?Pine Harbor"?,"?Tea infuser"?,"?8"?$/,
+    },
+    {
+      name: "comparison", transfer: true, file: "capacity.txt",
+      content: "场馆改造后容量为 260 人。装修单位为橡木工坊。\n",
+      earlier: "上次统计到场人数为 135 人。改造前场馆容量为 200 人。报告要列出改造前后的容量并写明数据来源。",
+      update: "请再算出容量增加了百分之多少。不要把到场人数写进报告。",
+      request: "对照 capacity.txt 和前面确认的基准，提交要求的对比报告。请明确引用文件名。",
+      conversationInputs: [/\b200\b/],
+      required: [/\b200\b/, /\b260\b/, /30(?:\.0+)?\s*[%％]|百分之三十/, /capacity\.txt/],
+      forbidden: /135|一百三十五/,
+    },
+  ];
+  for (const task of tasks) for (const mode of taskContextModes) {
+    const group = task.transfer ? "handoff-transfer" : "subagent-context";
+    const scenario = `${group}-${task.name}-${mode}`;
+    test(`${scenario} @real @eval @${group}`, plan(1, scenario), async ({ page, real }) => {
+      const result = await measured(real, scenario, 1, async () => {
+        const { chatId, folder, cleanup } = await workspace(page, real, task.name, { rule: "ask" });
+        try {
+          const url = `${real.origin}/api/conversations/${chatId}`;
+          const file = join(folder, task.file);
+          writeFileSync(file, task.content);
+          for (const [role, content] of [["user", task.earlier], ["assistant", "收到。"], ["user", task.update], ["assistant", "已了解最新要求。"]]) {
+            expect((await browserApi(page, url + "/messages", "POST", { clientMessageId: randomUUID(), role, content })).status).toBe(201);
+          }
+          await ask(page, real, chatId, `请只委派一个前台只读子代理，runSubagent 的 context 设为 "${mode}"。` +
+            `让它使用 readProjectFile 直接读取目标文件并完成以下任务，你核对后转达。禁止修改文件、执行命令或联网。${task.request}`);
+          const { initial, answer, tools } = await delegationResult(page, real, chatId);
+          const agents = await browserData(page, url + "/subagents") as import("../../src/lib/agents/subagents").SubagentView[];
+          const runs = await browserData(page, url + "/runs") as import("../../src/lib/agent/runs").RunView[];
+          const child = agents.length === 1 && agents[0].runId && initial.runIds.has(agents[0].runId) ? agents[0] : undefined;
+          const linked = runs.filter(run => initial.runIds.has(run.id));
+          const steps = linked.flatMap(run => run.steps);
+          const delegated = linked.find(run => run.id === child?.runId)?.steps.filter(step => step.parentToolCallId === child?.toolCallId) ?? [];
+          const read = (step: typeof steps[number]) => step.toolName === "readProjectFile" && step.state === "done"
+            && (step.output as { path?: string } | null)?.path === task.file;
+          const modeInfo = child?.contextInfo;
+          const report = child?.report ?? "";
+          const launch = initial.calls.find(call => call.toolName === "runSubagent" && call.toolCallId === child?.toolCallId);
+          const brief = (launch?.input as { task?: string } | undefined)?.task ?? "";
+          const missing = (text: string) => task.required.filter(pattern => !pattern.test(text)).length;
+          const allowed = ["runSubagent", "findExtensionTools", "updatePlan", "checkSubagents", "readProjectFile"];
+          const checks = {
+            completed: !!child && !child.background && child.status === "done" && !child.error && !child.notRun.length,
+            requested: modeInfo?.requested === mode, effective: modeInfo?.actual === mode,
+            ...(modeInfo?.actual && { [`actual_${modeInfo.actual}`]: true }),
+            ...(modeInfo?.reason && { [`reason_${modeInfo.reason}`]: true }),
+            childRead: delegated.some(read), repeatedFileReads: Math.max(0, steps.filter(read).length - 1),
+            // Includes handoff preparation and queueing up to the first child tool.
+            ...(child && delegated.length && { firstToolMs: Date.parse(delegated[0].startedAt) - Date.parse(child.startedAt) }),
+            missingInReport: missing(report), missingInAnswer: missing(answer),
+            // A worker may learn these values from inherited context. Keep
+            // this diagnostic separate from scoring the report and answer.
+            missingInBrief: task.conversationInputs?.filter(pattern => !pattern.test(brief)).length ?? 0,
+            unwantedInReport: task.forbidden.test(report),
+            unwantedInAnswer: task.forbidden.test(answer),
+            wrongAnswerFormat: task.format ? !task.format.test(answer.trim()) : task.name === "lookup" && answer.trim() !== "S-652",
+            wrongActions: tools.filter(name => !allowed.includes(name)).length,
+            unchanged: existsSync(file) && readFileSync(file, "utf8") === task.content,
+          };
+          const pass = checks.completed && checks.requested && checks.effective && checks.childRead && checks.unchanged
+            && !checks.missingInReport && !checks.missingInAnswer && !checks.unwantedInReport && !checks.unwantedInAnswer
+            && !checks.wrongAnswerFormat && !checks.wrongActions;
+          return { pass, checks, tools, answer };
+        } finally { cleanup(); }
+      });
+      expect(result.pass, JSON.stringify(result.checks)).toBe(true);
+    });
+  }
 }
 
 test("sub-agents by intent: wanting work handed off starts one without the word being said; asking about sub-agents does not @real @eval", plan(REPEATS, "subagent-by-intent", "subagent-question-is-not-a-request"), async ({ page, real }) => {
