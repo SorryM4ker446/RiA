@@ -4,7 +4,7 @@ The application targets one local Next.js service process with SQLite and privat
 
 ## Errors and request processing
 
-Business handlers return errors as JSON with `Cache-Control: no-store`:
+Business handlers generally return JSON errors with `Cache-Control: no-store`. A failed `If-Match` on a [notice](local-api.md#tasks-and-notifications) returns an empty `412` response. A typical validation error has this shape.
 
 ```json
 {
@@ -35,7 +35,9 @@ Business handlers return errors as JSON with `Cache-Control: no-store`:
 
 Operations check the Host/Origin/desktop boundary and local access credential before reading the request. Most quotas are checked before body reading. Image generation checks its shared quota in the generation service before calling a provider. Library regeneration reads the confirmation and stored recipe first to apply the correct quota for images or videos. The local entry point authenticates with a one-time handshake code. Health requires a valid desktop Host.
 
-JSON operations require `application/json`. Unknown request fields and unknown model IDs are rejected instead of silently selecting a default model; omitting the model still selects its default. Chat accepts user/assistant history, bounded message parts, uploaded image references and the supported tool/approval states. Client system history is never promoted to the server system prompt. Only a final persisted pending approval can continue execution. Media generation accepts private uploaded references, never arbitrary remote or data URLs.
+When sending JSON, use `application/json`. The endpoint schema determines valid fields, IDs and defaults. Chat accepts user and assistant history, bounded message parts, uploaded references and supported tool states. Client history cannot set the system prompt. Media generation accepts private uploaded references.
+
+Approval continuation binds a decision to the pending action in the saved reply. The service checks the expected history and claims the decision before execution. A stale or competing decision can return `409`. Reload the current reply before acting again. File access, delegated scope, approval rules and connection revisions are checked where applicable at execution. A request to [steer the current turn](local-api.md#reconnect-steer-or-stop) has its own short-lived target and grants no permission.
 
 Successful API payloads are documented in [Local integration API](local-api.md); conversation exports return attachment bodies instead of a JSON data envelope. AI SDK streams already started with HTTP 200 cannot switch their HTTP status later. Their error chunks carry the same serialized error object; the shared browser parser displays its message and retry/reload guidance. Persistence failures, including regeneration conflicts, are surfaced through that stream. HEAD errors intentionally have no response body. Framework-level routing errors (for example an unknown endpoint or an unsupported HTTP method) are outside the business error contract.
 
@@ -43,35 +45,45 @@ Raw ORM/provider diagnostics are not logged or returned because they can contain
 
 ## Byte and input limits
 
-The common reader counts actual bytes, including requests without Content-Length, and cancels oversized streams on endpoints with a byte limit. JSON bodies default to 2 MiB and JSON nesting to 32 levels. `POST /api/chat` reads the complete body without a byte limit so terminal scripts, approvals and history are not restricted by request size. It bypasses Next.js Proxy body cloning; the route authenticates through `protectDataOperation` and `requireLocalWorkspace` before reading the body. Content type, JSON shape, nesting, origin and local credential checks still apply. Cleanup and DELETE accept no body or an empty JSON object (at most 16 KiB).
+The common reader counts actual bytes, including requests without Content-Length, and cancels oversized streams on endpoints with a byte limit. JSON bodies default to 2 MiB and JSON nesting to 32 levels. `POST /api/chat` reads the complete body without a byte limit so terminal scripts, approvals and history are not restricted by request size. It bypasses Next.js Proxy body cloning; the route authenticates through `protectDataOperation` and `requireLocalWorkspace` before reading the body. Content type, JSON shape, nesting, origin and local credential checks still apply. Routes using the empty-body reader, including workspace DELETE requests, accept zero bytes or an empty JSON object within 16 KiB. The [decline endpoint](local-api.md#decline-pending-actions) accepts zero bytes or a decision object within 32 KiB. JSON null is a supplied value. Steering also uses a 32 KiB limit and requires a JSON object.
 
 Chat accepts six attachments and 24 MiB combined, with a 25 MiB multipart envelope and an 8 MiB per-file upload limit. Image-generation references accept up to four images and 20 MiB combined. Signatures, ownership and stored sizes are checked before use. Historical image lookup and chat edits resolve permitted media IDs within the current conversation. Next.js Proxy uses a buffer 1 MiB above the larger of the media (25 MiB) and knowledge-document (33 MiB) envelopes. A browser regression covers oversized chunked uploads. Generated output storage limits are 20 MiB for images and 100 MiB for video. [Media storage](media-storage.md)
 
 ## Single-process quotas
 
-Quotas stop a runaway loop rather than ration what the person asks for: importing a folder, attaching a handful of files or indexing a large library fits well inside them, while calls that spend money (images, video, evaluation runs) stay tighter. Quotas belong to the local instance, not to a caller. Every request from this installation shares one bucket per operation, so opening extra windows or clearing cookies cannot raise a limit. Each bucket uses a fixed window:
+Each operation has a fixed window shared by local callers in the same service process. A new window or cookie does not reset a bucket. The limits below follow the [service policies](../src/lib/server/rate-limit.ts). Provider limits, [model call limits](model-usage.md) and file permissions apply separately.
 
 | Operation | Fixed window |
 | --- | --- |
 | Chat | 30 requests / minute |
 | Manual tool execution (calls the model makes during a turn are not counted) | 30 attempts / minute |
-| Extension configuration, activation, deletion and detection, shared | 30 attempts / minute |
+| Reply checkpoint requests, including status | 600 requests / minute |
+| Checkpoint actions other than status and terminal file recovery, shared | 30 attempts / minute |
+| Extension and plugin configuration, activation, deletion and detection, shared | 30 attempts / minute |
+| MCP Registry and Skill marketplace lookups | 30 attempts / minute for each service |
+| Directory grants and folder reveal | 10 attempts / minute |
+| Assistant template changes | 30 attempts / minute |
+| Task changes, manual runs and stops | 30 attempts / minute |
 | Document export and layout preview, shared | 20 attempts / minute |
 | Image generation, shared by chat, image mode and library regeneration | 12 requests / 60 seconds by default, adjustable under **Settings → Models → Model call limits** |
 | Video generation | 3 requests / minute |
 | Media library video regeneration, also subject to the video quota above | 6 attempts / minute |
 | Attachment upload | 120 requests / minute |
-| Document import/reindex, shared between both operations | 60 attempts / minute; a batch import waits out the limit as `Retry-After` says |
-| Explicit document semantic indexing | 60 requests / minute; at most 32 chunks per request, no automatic retry |
-| Desktop task reminder claims | 10 checks / minute; at most 10 due tasks per check |
+| Document import, reindex, edits and OCR retry, shared | 60 attempts / minute |
+| Document preview and standalone parsing, shared | 30 attempts / minute |
+| Synced folder management and manual scans | 30 attempts / minute |
+| Document reference checks | 120 attempts / minute |
+| Document evaluations | 2 attempts / minute |
+| Explicit document semantic indexing | 60 requests / minute, up to 32 chunks per request |
+| Notice changes and desktop notification claims, shared | 10 attempts / minute, up to 10 notices per claim |
 | Conversation text search | 30 requests / minute |
 | Conversation export | 6 requests / minute |
 | Confirmed bulk conversation deletion | 10 requests / minute |
-| Backup create/restore/delete, import begin/finish, shared | 6 attempts / minute |
+| Backup creation, export copy, restore, deletion and import begin/finish, shared | 6 attempts / minute |
 | Backup import chunks | 120 chunks / minute, each at most 8 MiB |
-| Model preference updates | 20 attempts / minute |
+| Model preference and library updates | 20 attempts / minute |
 | Model catalog reads and manual refreshes | 8 attempts / minute |
-| Memory embedding rebuild runs | 2 runs / minute; one run re-embeds a bounded batch and spends one provider request per memory |
+| Memory document, knowledge entry and retrieval operations using the memory quota | 30 attempts / minute |
 
 Document-only search shares the tool request quota. Document uploads reuse the limited stream reader with a 33 MiB body and 32 MiB file allowance. Proxy buffering uses the larger of the media and document envelopes. Extraction has worker, timeout, expanded-size and per-workspace document limits. [Document knowledge](document-knowledge.md)
 
@@ -81,18 +93,27 @@ Media library regeneration requires strict `{ "confirm": true }` JSON within 16 
 
 Invalid requests and configuration failures consume the applicable quota. Rejected requests do not extend its window. The quota is deliberately independent of the credential and of `X-Forwarded-For` or `X-Real-IP`: opening a new window, clearing the cookie or changing an address cannot bypass the instance budget. The in-memory store holds at most 2,000 active keys and refuses new keys while full instead of evicting existing quotas. Expired entries are reclaimed.
 
-Restarting the service resets quotas. Fixed windows can allow a burst around their boundary. These are bounded local abuse/cost controls, not distributed rate limits, concurrency controls, or provider spending caps. Wait for Retry-After rather than repeatedly retrying. Public deployment needs a separate reviewed authentication, proxy and shared-state design.
+Restarting the service resets request quotas. A fixed window can allow a burst at its boundary. Wait for `Retry-After` when the service returns `429`. Usage history and daily model allowances have their own storage and accounting.
+
+## Workspace replacement and settings
+
+Business requests and background work hold the workspace while in progress. An incompatible maintenance request can return `409`. During exclusive maintenance, new business requests can receive `503`. Disconnecting a chat reader does not release the background write guard. Backup uploads are ordered and bounded. Restore validates the archive, requires confirmation and creates a safety copy. See [Workspace backups](workspace-backups.md).
+
+Send the version from the event stream's `ready` event in `X-RiA-Workspace` to bind a request to the workspace that owns the draft or action. A mismatch returns `409`. After replacement, reload the workspace and reconcile outstanding operations. Avoid resending a request with the new version automatically. [Workspace replacement](local-api.md#workspace-replacement)
+
+Model settings accept up to 128 KiB of JSON per write. Partial updates and full replacements share the same local access, origin, workspace version and rate limit checks. Selecting a new embedding model schedules knowledge indexing. Saving unrelated preferences leaves the index alone. Catalog bodies use a shared limiter (8 MiB, 12 s timeout, redirects refused). [Model settings and usage](model-usage.md)
 
 ## Access credential and origins
 
-Workspace backup operations coordinate with business requests through a single-process maintenance gate. In-flight work rejects a maintenance request with 409; active maintenance rejects business requests with 503. Disconnecting a chat HTTP reader does not release its background persistence guard early. Backup files have owner-only access, bounded ordered uploads, schema/checksum validation and server-generated paths; restore requires explicit confirmation and creates a safety backup. See [Workspace backups](workspace-backups.md). Model settings accept up to 128 KiB of JSON per write. Partial updates and full replacements share the same local access, Origin, workspace version and rate limit checks. Catalog bodies are read through a shared limiter (8 MiB, 12 s timeout, redirects refused) regardless of which provider produced them. Selecting a new embedding model schedules knowledge indexing. Saving unrelated preferences leaves the index alone. [Usage estimates](model-usage.md) exclude prompt/key/error-body storage.
+There is no application login. The credential lifetime depends on the runtime.
 
-There is no application account and no login. Access is decided by a local credential that only a process or page on this machine can obtain. The packaged application receives a random token from its main process through `DESKTOP_SESSION_TOKEN` and sets the desktop session cookie before the window loads. Browser development prints a one-time entry link; opening it performs a top-level navigation on this machine, exchanges the code for an HttpOnly, SameSite=Lax cookie and redirects into the workspace. The credential is issued per server process, so restarting the service invalidates it, and the exchange code is consumed on first use.
+- **Desktop.** The Electron main process generates a session token when the application starts. It passes the token to the local service and sets an HttpOnly cookie for the window. A service restart during the same application session reuses the session token. The main process refreshes the cookie for the service origin. A separate per-service credential protects the [shutdown reservation](local-api.md).
+- **Browser development.** Opening the printed entry link as a top-level navigation exchanges its one-time code for an HttpOnly, SameSite=Lax cookie. A new development server process requires a fresh entry link.
 
 Without `APP_ORIGIN`, API Host values are restricted to localhost, 127.0.0.1 and ::1. A non-loopback Web host requires an exact HTTP(S) origin such as `https://assistant.example.invalid` with no path or trailing slash. The reverse proxy must preserve that Host and strip client-supplied forwarding headers; the application does not use forwarded host/IP values as authorization. Setting APP_ORIGIN alone does not make public deployment supported: this build is a single local workspace and is not intended to be exposed to a network.
 
 Browser writes must be same-origin. Foreign/null Origin and cross-site or same-site Fetch Metadata are rejected, including uploads and cleanup. Native scripts without Origin/Fetch Metadata remain supported but still need the local credential. This intentionally retains local service probes and Electron main-process fetches. There is no permissive CORS allowlist, wildcard origin or cross-origin cookie flow.
 
-Desktop always uses its generated Host and random desktop Cookie, independently of APP_ORIGIN. It binds to loopback and still applies origin checks. Changing the local service port refreshes that Cookie; renderer, proxy settings, health probes and media access continue through the existing desktop lifecycle.
+Desktop uses the Host selected by the main process independently of `APP_ORIGIN`. It binds to loopback and checks the origin on writes.
 
 Task notification claims are desktop-only and persist before native display to prevent replay. They carry only a notice's fixed title code, the task's name and an in-app link. A task's run is the same turn a message would be, with the conversation's own tools and permissions, and it never approves a tool call on the user's behalf. See [Tasks](tasks.md) for delivery limits.

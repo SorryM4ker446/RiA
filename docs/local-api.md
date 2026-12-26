@@ -9,16 +9,20 @@ in [Document processing and export](document-processor.md#local-api).
 External tool discovery, connection configuration and activation are documented
 in [Extensions](extensions.md#local-management-api), including official Registry
 search and exact-version details under `/api/extensions/registry`. These endpoints use the same
-local authentication and restore gates; tool calls still require chat approval.
+local authentication and restore gates. Tool calls follow the conversation’s approval rule.
 
 Task runs, their history and sanitized diagnostics are documented in
 [Tasks](tasks.md#api) and [execution history and recovery](execution-history.md).
 
-These endpoints are supported for authenticated local integrations as well as the shared browser/Electron UI. They are not anonymous public services. All retain the Cookie, Host, Origin, ownership and error rules in [API security](api-security.md). A caller needs its own valid session; desktop automation must also use the current desktop session boundary. Never copy session secrets into scripts or documentation.
+These routes serve the shared UI and authenticated local integrations. Callers need a valid session and must satisfy the [request security checks](api-security.md). Desktop-only operations also require the desktop runtime. Keep credentials out of scripts and documentation.
+
+`GET /api/health` is the service readiness probe. `GET /api/local-access` exchanges a one-time browser development code. The desktop main process establishes the desktop session separately. `POST /api/desktop/handoff` is an internal shutdown reservation held by the main process while the service exits. Integrations should close their own operations before a restart.
 
 ## Workspace replacement
 
 Clients can send the workspace version from the `ready` event as `X-RiA-Workspace` on local workspace requests. An outdated version returns HTTP 409. Keep the version that owned a draft, queue entry or pending action until the operation ends. After a `restored` event or a different version on reconnect, reload the workspace and set previous unsent text aside for manual review. A version identifies the current data and grants no access. Integrations that omit this optional header retain the existing API behavior.
+
+`GET /api/backups/exports` lists recorded exports. On desktop, `POST /api/backups/exports` accepts an existing backup `id` and a user-selected `destination` to write a copy. Check the [backup contents and exclusions](workspace-backups.md) before copying the unencrypted archive.
 
 ## Conversation and message pagination
 
@@ -37,7 +41,7 @@ Ordering uses timestamp plus ID, so equal timestamps are deterministic and delet
 
 The sidebar's conversation list requests the next page only as it is scrolled to its end; the transcript offers “Load earlier messages”. Reloading restores the selected active conversation by its detail endpoint even when it is outside the first page; archived selections are not restored into the sidebar. Stale page responses are ignored after switching conversations. Conversation details count messages without loading their bodies or migrating media; media migration runs only for messages actually read.
 
-Conversation lists also accept `q`, `tag` and `state`. Cursors are scoped to those filters and use a new version: refresh old cursors after upgrading. See [Conversation management](conversation-management.md) for literal full-history search, organization, atomic confirmed bulk deletion and Markdown/JSON exports. Summary responses add `pinned`, `archived` and `tags`; default list reads exclude archived conversations.
+Conversation lists also accept `q`, `tag`, `state` and `workspace`. Cursors belong to the selected filters. Start a fresh page after changing a filter. See [Conversation management](conversation-management.md) for literal full-history search, organization, atomic confirmed bulk deletion and Markdown/JSON exports. Summary responses add `pinned`, `archived` and `tags`; default list reads exclude archived conversations.
 
 Chat submissions send at most the latest 100 loaded messages. With `storedHistory: true`, as used by the chat page, the service reads saved history for new user turns and adds the submitted question. This keeps a deleted or replaced answer from another window out of the next model request. Regeneration in this mode uses the existing stored question and its preceding history and rejects a reply that no longer belongs to that branch. When claiming an approval, the service checks that the saved history revision is unchanged and the approval still belongs to the latest reply. If either check fails, it returns HTTP 409 without applying the decision. Automatic review, including review inside a subagent, takes user instructions from the same confirmed history as the model. Review excerpts are bounded, and the decision cache distinguishes different history revisions, instructions, summaries and workspaces. Local integrations that supply their own explicit history can omit this option. The server context window, summary and excerpts then decide what reaches the model, independent of how many pages are loaded for display. Regeneration checks the target user message and subsequent affected history, preserves earlier messages, and rejects concurrent changes to the affected range. Regenerating near the beginning of a long conversation can therefore inspect a large affected range.
 
@@ -59,11 +63,41 @@ When opening the latest question for editing, capture the displayed last message
 
 When every place for model work is taken (**Maximum concurrent calls**), the turn waits rather than being refused: the response is returned at once, the user's message is saved, and the stream carries transient `data-turn-status` parts — `{ "state": "queued", "ahead": n }` while it waits, `{ "state": "running" }` when it starts — before the answer. The same part says `{ "state": "retrying", "attempt": n, "seconds": n }` while a busy provider is retried. A turn that cannot start after waiting ends its stream with an `error` part. `DELETE /api/chat/:id/stream` also takes a queued turn out of the queue.
 
-- `GET /api/chat/:id/stream` reads the turn running in a conversation from its start and follows it to its end, in the same UI message stream format as `POST /api/chat` (this is the URL the AI SDK reconnects to). What the turn had said before the reader joined comes first, with consecutive `text-delta` or `reasoning-delta` parts of one part id merged into one (parts carrying anything besides `type`, `id` and `delta` are kept as they are); everything after it arrives as written. It returns `204` when none is running.
-- `DELETE /api/chat/:id/stream?turnId=...` targets the submission identified by `x-ria-turn-id`, including while queued. Older callers can use `?runId=` or `?messageId=` for an active turn. The response contains `{ "data": { "stopped": true } }` when accepted. Missing, invalid or stale identifiers return `stopped: false`. Once the turn starts saving its final result it can no longer be cancelled.
-- The conversation event stream sends a `scheduler` event with `"tasks"` or `"notices"` when the corresponding list changes. The `ready` event includes a `scheduler` array of lists changed since service startup.
-- `GET /api/conversations/live` returns `{ "data": { "answering": n } }`: how many conversations are answering now, task runs and queued turns included. The storage settings read it before a data or cache move, which restarts the application.
-- `GET /api/conversations/events` is a server-sent event stream for as long as it stays open: `ready` once on connecting (`{ "answering": [ids], "version": string }`), `restored` after a workspace replacement (`{ "safetyBackupId": string, "cleanupFailed": boolean }`), `turn` when a turn starts, leaves the queue or ends (`{ "type": "turn-started" | "turn-running" | "turn-finished", "chatId", "source": "chat" | "task", "queued"?, "outcome"?, "title"? }`, where `outcome` is `succeeded`, `failed`, `waiting_approval` or `stopped`), and `changed` whenever conversations, their messages or the tasks that own them change. A `changed` event may include `readIds` for read receipts or `removedIds` for archived or deleted conversations. For an archive, `archivedAt` maps the ID to the saved update timestamp. Ignore an older archive notice after a newer restored summary has loaded. Release in-flight local writers for removed IDs even when those rows are off screen. If the stream was interrupted during creation or upload, verify the target before applying the result. Refresh the list when no read receipt IDs are supplied. A client that reconnects reads the list again on `ready`.
+### Reconnect, steer or stop
+
+| Request | Behavior |
+| --- | --- |
+| `GET /api/chat/:id/stream` | Replays the current turn and follows it in the same UI message stream format as `POST /api/chat`. Returns `204` if there is no attachable stream or if the supplied `x-ria-seen-run-id` equals its `x-chat-run-id`. Send this header only for a reply already loaded from storage. |
+| `POST /api/chat/:id/stream` | Sends a correction to the active reply. Use the current steering target as described below. |
+| `DELETE /api/chat/:id/stream?turnId=...` | Targets the submission identified by `x-ria-turn-id`, including a queued turn. Older callers can supply `runId` or `messageId` for an active turn. Check `data.stopped`. Missing, invalid or stale identifiers and turns already saving their final result return `false`. |
+
+During replay, consecutive plain `text-delta` or `reasoning-delta` parts with the same part ID can arrive merged. Use the saved reply and steering positions to render the timeline. Stream chunk boundaries can change across connections.
+
+The transient `data-turn-steering` part supplies `{ target, open, records }`. While `open` is true, post a strict JSON object containing `target` (the UUID supplied by the service for this turn), `id` (a fresh client UUID for this correction) and `text` (trimmed plain text). The body limit is 32 KiB. One correction allows 1–4,000 UTF-16 code units after trimming. A turn accepts up to eight corrections and 8,000 units in total.
+
+The response contains the steering snapshot in `data`. On the same live target, sending the same ID and text again returns the existing record. A different text for that ID, an obsolete target or an exhausted turn allowance returns `409`. Follow each record from `received` to `applied` or `expired`. Receipt alone does not establish that a model request included the correction. Check execution history for effects already started. Never redirect an uncertain correction to a later turn.
+
+### Decline pending actions
+
+`POST /api/conversations/:id/messages/:messageId/decline` rejects a reply's pending approvals without asking the model to continue. Send `approvals` as the complete list of **approval IDs** shown to the user. A changed set or a competing decision returns `409`. A successful response gives the affected **tool call IDs** in `data.toolCallIds`.
+
+When rejecting to revise the request, include `revising: true` with the approval IDs. This also stops sub-agents associated with the reply. Submit the revised request separately after the refusal succeeds. Older clients can decline with zero bytes or `{}`. Prefer the ID list because a later approval round may reuse the same reply ID.
+
+### Watch the workspace
+
+`GET /api/conversations/live` returns the current count in `data.answering`, including task turns and queued turns. Storage settings use it before restarting to move data or cache.
+
+`GET /api/conversations/events` provides server-sent events. Reconcile from current state on reconnect.
+
+| Event | Client action |
+| --- | --- |
+| `ready` | Refresh the list. Read `answering` (conversation IDs), `version` (workspace identity) and `scheduler` (lists changed since startup). |
+| `restored` | Reload the replaced workspace. The event includes `safetyBackupId` and `cleanupFailed`. Keep previous unsent work separate. |
+| `turn` | Track `turn-started`, `turn-running` and `turn-finished` by `chatId` and source (`chat` or `task`). The finish outcome can be `succeeded`, `failed`, `waiting_approval` or `stopped`. |
+| `changed` | Apply `readIds` for read receipts. Refresh the list when absent. Release writers for `removedIds` even off screen. Use `archivedAt` timestamps to ignore older archive notices after a restore. |
+| `scheduler` | Refresh the affected list, `tasks` or `notices`. |
+| `subagent` | Update the matching delegated task. Refresh the conversation's sub-agent list after a missed event. |
+| `memory` | Update the memory write notification for the relevant conversation. |
 
 Conversation summaries add `answering` (a turn is running in it now, or waiting for a place, whoever started it), `queued` (that turn is waiting for a place) and `unread` (an answer ended there that has not been opened). A conversation's title is written by a model only while it is the placeholder made from its first message; see [Conversation titles](conversation-management.md#conversation-titles). `PATCH /api/conversations/:id` with `{ "unread": false }` marks it read; only the service marks a conversation unread, when a turn ends there other than one stopped by the user.
 
@@ -78,6 +112,9 @@ Running turns live as long as the service process. A turn still running when the
 | `GET /api/conversations/:id/messages/:messageId` | Message by persisted or client message ID; returns `data` with role, content, status and timestamps; retains private-media migration |
 | `GET /api/conversations/:id/runs?runId=...` | Persisted assistant message associated with a server-issued run ID, or `null` when unavailable; verifies run ownership in this conversation and uses private/no-store caching |
 | `GET /api/conversations/:id/runs?limit=...` | Execution summaries with optional `messageId` (client message ID when available) for grouping approval continuations; steps include saved bounded `input`/`output` summaries |
+| `GET /api/conversations/:id/subagents` | Delegated tasks and reports for this conversation. [Sub-agents](subagents.md) |
+| `POST /api/conversations/:id/subagents/:subagentId/stop` | Stops one active child and returns `data.stopped`. A completed child keeps its recorded result. |
+| `GET /api/conversations/:id/turn-usage?ids=...` | Aggregates usage across execution stages within the conversation. See [usage below](#model-settings-and-usage). |
 | `GET /api/memory?query=...&limit=5` | Relevant knowledge entries (the path keeps its older name); maximum 20, empty query returns an empty list |
 | `POST /api/memory` | Upsert a knowledge entry using `key` (1–120 characters), `value` (1–4000) and optional `score` (0–1); returns `201` with `data` |
 | `GET /api/memory/document` | MEMORY.md as `data` with `content`, `revision`, `updatedAt`, the notes sorted into `topics`, those not yet sorted in `unsorted`, and whether sorting is `settled` or `organizing` |
@@ -86,19 +123,30 @@ Running turns live as long as the service process. A turn still running when the
 | `DELETE /api/memory/document?revision=...&lines=1,2` | Deletes those notes, or everything when `lines` is left out; a revision that is out of date returns `409` |
 | `POST /api/retrieval` | Retrieve local memories using JSON `query` (1–2000 characters) and optional `limit` (1–20, default 6); returns `data` |
 
-The memory and retrieval endpoints remain deliberate local integration contracts even though the UI uses the knowledge page and tools. Missing or foreign detail records return `404`; unauthenticated requests return `401`. Mutations use the same bounded JSON parsing and same-origin checks as UI requests. Embedding configuration is optional; keyword retrieval remains available without a provider key.
+The knowledge page uses `GET /api/knowledge` with optional `q`, `view` (`all`, `confirmed` or `candidates`), `limit` and `cursor`. Save a named entry with `POST /api/knowledge` using `key`, `value` and optional `score`. `PATCH /api/knowledge/:id` updates the value or confirmation, and `DELETE /api/knowledge/:id` removes the entry. These records are distinct from [long-term memory](long-term-memory.md).
 
-File actions are offered through `runTerminalCommand`, `readProjectFile` and
-`editProjectFile` in any granted folder. Whether an edit or command waits for
-approval is the conversation's approval rule (`approvalRule` on
-`PATCH /api/conversations/:id`: `ask`, `acceptEdits`, `auto` or `full`); a task's
-conversation follows the task's. `GET`/`PUT /api/approval-preferences` reads and
-sets `{ defaultRule }`, the rule new conversations start with. An approval reply's `reason`
-may be up to 8,000 characters: for a model's question (`askUser`) it carries the answer,
-`{ "answers": [{ "selected": [labels], "other"?: text }] }`, checked against the question
-([Checklists and questions](plans-and-questions.md)). There is no
-`PATCH /api/directory-grants/:id`: a folder has no terminal switch. Completed replies can show observed
-file changes from terminal results and exact edits.
+## Files and approvals
+
+Project tools use the selected workspace for directory search, code navigation, multi-file edits and PowerShell. Individual local files can also be read without a workspace. Reads can send content to the model without approval. See [file access](terminal-tools.md#files-outside-the-workspace) for supported formats, edit prerequisites and limits.
+
+| Request | Behavior |
+| --- | --- |
+| `GET /api/directory-grants` | Lists grants. Use `includeRevoked=true` for former grants. |
+| `POST /api/directory-grants` | Grants a folder by `path` and optional `label`. Select it separately using `workspaceGrantId` on `PATCH /api/conversations/:id`. Set that field to `null` to clear the selection. A task owns its conversation's selection. |
+| `DELETE /api/directory-grants/:id` | Revokes a grant. There is no separate permission switch for the terminal. |
+| `POST /api/directory-grants/reveal` | Resolves `{ grantId, path }` under an active grant for the desktop file manager. |
+| `GET /api/conversations/:id/workspace-references` | Accepts `grantId` and `query` to populate the composer's `@` file and folder picker. |
+| `GET /api/conversations/:id/local-images/:imageId` | Checks a recorded image and returns preview bytes. With `original=1` it resolves the original path for the desktop app. |
+| `GET /api/terminal/sessions/:id` | Reads the state of a command using its session UUID. |
+| `PATCH /api/terminal/sessions/:id` | Sends `{ revision, line }` to an interactive command. Pass one line without newline characters or `null` to close input. Check the session before resending uncertain input. |
+| `POST /api/terminal/sessions/:id` | Requests a stop with an empty body. Closing the chat reader has no such effect. |
+
+`PATCH /api/conversations/:id` accepts `approvalRule` values `ask`, `acceptEdits`, `auto` and `full`. A task supplies its own rule. `GET /api/approval-preferences` and `PUT /api/approval-preferences` read and set `{ defaultRule }` for new chats.
+
+An approval reply's `reason` allows up to 8,000 characters. For `askUser` it carries the selected labels and any free text as an `answers` array checked against the saved questions. See [checklists and questions](plans-and-questions.md).
+
+### File recovery
+
 `POST /api/conversations/:id/undo` reads checkpoint status and previews or applies
 undo or redo for eligible records, for all or chosen files.
 New undos apply to writes recorded by the file tools.
@@ -134,11 +182,24 @@ and `writeLocalFile` IDs are no longer executable catalog entries. Legacy templa
 selections normalize to the terminal without enabling folder permission. Old
 transcripts remain readable; old file-tool approvals cannot execute after upgrade.
 
-Task endpoints, schedule formats and the desktop-only notification claim are documented in [Tasks](tasks.md#api). Claiming is a mutation with delivery consequences, so integrations must not poll it as a task-list endpoint.
+## Tasks and notifications
+
+See [Tasks](tasks.md#api) for schedules, run history and the desktop-only notification claim. Claiming a notification changes its delivery state.
+
+- `GET /api/notices` reads notices and the unread count. Supply `includeRead=true` to include read notices. `POST /api/notices` marks all as read.
+- `PATCH /api/notices/:id` marks a notice read. `DELETE /api/notices/:id` removes it. Send `If-Match` with the returned `updatedAt` as a quoted ISO timestamp to target that occurrence. An empty `412` response means the precondition failed. Refresh the list before another action.
+
+## Media
+
+`POST /api/video` generates and stores a video using the configured provider. See [media storage](media-storage.md) for input and output limits.
 
 Media browsing uses `GET /api/media/library` with filtered cursor pagination and `GET /api/media/:id/details` for stored provenance and generation parameters. `POST /api/media/:id/regenerate` requires explicit confirmation, reuses the stored recipe and creates a new asset without replacing history. `POST /api/media/:id/locate` gives the checked path of an asset's own file for the desktop app to show in File Explorer. See [Media library](media-library.md) for contracts, quotas, legacy limitations and input-reference protection. `GET /api/media` continues to return storage statistics.
 
 ## Retrieval behavior
+
+`GET /api/knowledge-folders` lists synced folders. `POST /api/knowledge-folders` accepts `path` and optional `collection`. `POST /api/knowledge-folders/:id/sync` returns `202` when a scan is requested. Check the folder state for completion. `DELETE /api/knowledge-folders/:id` requires a choice between `documents=keep` and `documents=delete`. This choice concerns the imported library copies.
+
+After an OCR failure, send `POST /api/documents/:id/ocr` with an empty body to retry unread pages. [Document knowledge](document-knowledge.md) explains which documents qualify.
 
 Document imports now offer `POST /api/documents/preview` (multipart `file` and optional
 `collection`), returning local extraction chunks, notes, `previewHash` and nullable
@@ -147,11 +208,10 @@ the original file and collection plus `previewHash` and JSON-string `base` toget
 The server verifies extraction and the current same-filename revision atomically;
 concurrent changes return 409 and require a fresh preview. Direct imports without
 these fields remain compatible. Unknown/duplicate upload fields and collection
-names over 40 trimmed characters are rejected. Preview has a separate six-attempt
-minute quota. Summaries add `lexicalCurrent`, `stale`, `differentModel` and `invalid`
-inside `semantic`; only fresh valid vectors count as indexed. Bulk maintenance uses
-the existing bounded embedding endpoint, with no background job or new write API.
-See [Document knowledge](document-knowledge.md) for structure, limits and continuation.
+names over 40 trimmed characters are rejected. Preview has a separate limit of 30 attempts per minute.
+Summaries expose `lexicalCurrent` and the semantic index state. Only fresh valid vectors count as indexed.
+
+`POST /api/documents/:id/embeddings` accepts `{ confirm: true, contentHash, modelRef }` for the current document version. One call handles up to 32 chunks. Read `indexed`, `total` and `remaining` from `data` before requesting more. Automatic background indexing also runs when an embedding model is configured. See [Document knowledge](document-knowledge.md) for incremental reuse, limits and recovery.
 
 Assistant template CRUD and conversation snapshot fields are documented in
 [Assistant templates](assistant-templates.md). Preview retrieval retains its `data`
@@ -166,7 +226,7 @@ Queries use the runtime's Chinese word segmentation, Unicode compatibility norma
 
 Entry search compares every confirmed knowledge entry, by keyword and, where a compatible vector exists, by meaning. Nothing is added to a chat request on its own: the model reaches entries and documents through `searchKnowledge`, which merges both. This is keyword/embedding retrieval, not a guarantee of semantic recall.
 
-Imported documents use local BM25 ranking plus optional semantic vectors in SQLite. Explicit indexing and queries against compatible vectors call the selected embedding provider and may incur costs; import/reindex remain local. See [Document knowledge](document-knowledge.md) for endpoints, confirmation, batching and limits. Knowledge-tool results preserve fused document ranking and adjacent evidence before filling remaining slots with confirmed memories and built-in entries. Each document result has `source: "document"` and a versioned `reference` containing document/chunk IDs, filename, excerpt, heading, retrieval method and optional PDF page. Chat streams include server-produced `metadata.documentSources`; persisted assistant messages retain these snapshots and actual citation-link status for history rendering. Source pages require the local workspace credential and do not provide public file URLs.
+Imported documents use local BM25 ranking plus optional semantic vectors in SQLite. Extraction and keyword indexing run locally. Background or explicit semantic indexing and queries against compatible vectors may incur provider charges. See [Document knowledge](document-knowledge.md) for endpoints, confirmation, batching and limits. Knowledge-tool results preserve fused document ranking and adjacent evidence before filling remaining slots with confirmed memories and built-in entries. Each document result has `source: "document"` and a versioned `reference` containing document/chunk IDs, filename, excerpt, heading, retrieval method and optional PDF page. Chat streams include server-produced `metadata.documentSources`; persisted assistant messages retain these snapshots and actual citation-link status for history rendering. Source pages require the local workspace credential and do not provide public file URLs.
 
 ## Workspace activity reviews
 
@@ -192,30 +252,25 @@ checks use `POST /api/documents/references`; see [Document knowledge](document-k
 for status and validation rules. Historical excerpts remain unchanged when
 current source text changes or is deleted.
 
+## Tool selection and direct operations
 
-`POST /api/tools/run` runs only tools that finish without a model, currently `convertDocument` and `compactContext`. The second folds a conversation's turns before its latest exchange into its summary: it takes an optional `focus` and the `chatId`, and returns `status` (`compacted` or `nothing`) and an estimate of `freedTokens`. Any other tool returns a validation error and goes through the conversation, where the model has the context to fill in its input and use its result.
+`POST /api/tools/run` accepts tools whose `surface.user.run` is `direct`. `convertDocument` exports stored text. `compactContext` uses a `chatId` and optional `focus` to summarize older conversation history, returning `status` (`compacted` or `nothing`) and an estimated `freedTokens`. Direct execution bypasses a new chat turn. Compaction can still call a model and incur costs. [Execution pipeline](tool-trigger-unified-pipeline.md)
 
-Normal chat offers all available tools allowed by the current assistant to a
-tool-capable model. The retired `manualToolsOnly` boolean remains accepted by
-`POST /api/chat` for older clients but is ignored; it cannot disable automatic
-tools. A user message may carry `metadata.invocation`, what the person chose in the
-composer's slash menu: at most one tool and any number of skills. The server checks
-the choice against the assistant's allowlist, the model's tool support and current
-availability, and refuses the message when it cannot be honoured. A chosen tool is
-the only one offered on the turn's first step, and every allowed tool is offered
-after that; a chosen skill's instructions travel with the message. An approval
-resume does not repeat the choice. When the model answers without calling the chosen
-tool, the saved answer records it as `skippedTool`. The choice never changes the
-assistant's tool allowlist or bypasses external-tool approval.
+Normal chat builds a catalog for the selected assistant, model and current permissions. Specialized tools and large extension catalogs can [load on demand](extensions.md#loading-tools-on-demand). `POST /api/chat` still accepts the legacy `manualToolsOnly` flag and ignores it.
 
-A conversation with older turns and no summary yet starts its response before the
-answer: the stream opens with a transient `data-context-status` part, `{ organizing: true }`,
-then `{ organizing: false }` once the answer can start. A refusal after that point
-arrives as a stream error rather than an HTTP status.
+A user message can carry `metadata.invocation` with one tool and selected Skills. The service checks the chosen tool against the template, model support and current availability before saving the message. If a model call is needed, only the selected tool is offered on the first step. Text from an attached document can already be present in the message. Later steps use normal tool selection. A skipped selection can be recorded as `skippedTool`. An approval continuation does not repeat that selection.
 
-`GET /api/tools` lists the registered tools, with `surface` stating who can
-call each; one with `underlying` set to `application` is never offered to the model, and one set to `model` is for the model alone. It also returns the `toolCalling` entry for the model's ability to call tools at all and
-the enabled `skills`.
+Selected Skills contribute their saved instructions to the message. Their instructions cannot grant tool access or bypass approval. See [plugin packages](plugin-packages.md).
 
-Usage supports an optional `source` query (`chat`, `summary`, `scheduled`, `tool`, `embedding`, `media`, `unattributed`), rejecting invalid or duplicated parameters. Limits and current local-date allowance are returned with usage. A denied admission reports a conflict or configuration problem and submits no provider call; it does not fabricate a usage charge. See [Model settings and usage](model-usage.md).
+The stream can send transient `data-context-status` parts with `organizing: true` during context preparation and `organizing: false` when that phase ends. Once the stream has started, a later refusal arrives as a stream error.
+
+`GET /api/tools` lists tool availability and surfaces, the `toolCalling` capability and enabled Skills. Application-only tools stay outside the model catalog. Model-only tools cannot be run directly from the composer.
+
+## Model settings and usage
+
+- `GET /api/models` reads preferences and cached availability. `PATCH /api/models` applies one atomic list of field changes against the current values. A conflicting edit returns `409`. Reload and reconcile before resubmitting. `PUT /api/models` replaces editable preferences. Library membership is managed through `/api/models/library`. [Settings contract](model-usage.md#local-api-and-configuration)
+- `GET /api/usage` accepts a single optional `source` filter. Values are `chat`, `summary`, `scheduled`, `tool`, `agent`, `embedding`, `media` and `unattributed`. The response includes limits and the current local-date allowance.
+- `GET /api/conversations/:id/turn-usage?ids=...` takes one comma-separated list of 1–101 stage IDs. Each ID contains 1–128 letters, digits, underscores or hyphens. The server deduplicates IDs and reads only stages owned by this conversation. Include linked approval stages when requesting a whole reply. If no matching counters or active execution exist, `data` is `null`.
+
+Check `active` and `pending` before treating a result as settled. `incomplete` signals missing stages or the stored history limit. `missingInput` and `missingOutput` count calls with unknown token counts. `providerUsd` and `configuredUsd` separate reported charges from configured estimates. [Turn usage](model-usage.md#turn-usage) explains how to interpret these totals.
 
