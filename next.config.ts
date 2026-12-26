@@ -1,4 +1,5 @@
 import type { NextConfig } from "next";
+import { PHASE_DEVELOPMENT_SERVER } from "next/constants.js";
 import { MEDIA_LIMITS } from "./src/lib/media/limits-constants";
 import { DOCUMENT_UPLOAD_LIMITS } from "./src/lib/documents/limits-constants";
 import { LEGACY_SETTINGS_PATHS, settingsHref } from "./src/lib/settings/sections";
@@ -61,7 +62,6 @@ const nextConfig: NextConfig = {
       `node_modules/@vscode/ripgrep-${process.platform}-${process.arch}/LICENSE`,
       `node_modules/@vscode/ripgrep-${process.platform}-${process.arch}/bin/${process.platform === "win32" ? "rg.exe" : "rg"}`,
     ],
-    "/api/documents": documentRuntimeFiles(),
     "/api/chat": [
       // The native decoder loads these DLLs next to the traced Sharp binding on Windows.
       "node_modules/@img/sharp-win32-*/lib/*.dll",
@@ -135,11 +135,6 @@ const nextConfig: NextConfig = {
   },
   // Leave room for handlers to detect overflow before Proxy truncates a network chunk.
   experimental: {
-    // Electron restarts the dev server in place. Restoring Turbopack's
-    // previous entry can make each HMR subscription request another reload.
-    ...(process.env.NODE_ENV === "development" && process.env.APP_RUNTIME === "desktop"
-      ? { turbopackFileSystemCacheForDev: false }
-      : {}),
     proxyClientMaxBodySize: Math.max(MEDIA_LIMITS.uploadBodyBytes, DOCUMENT_UPLOAD_LIMITS.bodyBytes) + 1024 * 1024,
     // The desktop service runs from a per-machine installation directory that
     // standard users cannot write and that uninstall must leave empty. Keep the
@@ -148,4 +143,25 @@ const nextConfig: NextConfig = {
   },
 };
 
-export default nextConfig;
+export default function config(phase: string): NextConfig {
+  // Only standalone builds trace files. Don't walk the parser and OCR
+  // package trees on every development service start or restart.
+  if (phase !== PHASE_DEVELOPMENT_SERVER) return {
+    ...nextConfig,
+    outputFileTracingIncludes: { ...nextConfig.outputFileTracingIncludes, "/api/documents": documentRuntimeFiles() },
+  };
+  if (process.env.APP_RUNTIME !== "desktop") return nextConfig;
+  return {
+    ...nextConfig,
+    experimental: {
+      ...nextConfig.experimental,
+      // Restoring a previous entry on service restart can make each HMR
+      // subscription request another reload. Keep the compiler process-local.
+      turbopackFileSystemCacheForDev: false,
+      // Defer both halves of an import. Otherwise opening plain chat also
+      // compiles and writes the server copy of unused diagram renderers.
+      turbopackLazyDynamicImports: true,
+      turbopackLazyDynamicImportsSSR: true,
+    },
+  };
+}

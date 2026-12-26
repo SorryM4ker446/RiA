@@ -4,7 +4,7 @@ import { createRequire } from "node:module";
 import { dirname, join, resolve } from "node:path";
 import { fileURLToPath } from "node:url";
 import { resolveInstalledElectron } from "./resolve-installed-electron.mjs";
-import { printDesktopSmokeDiagnostics } from "./smoke-desktop-diagnostics.mjs";
+import { desktopSmokeReport, printDesktopSmokeDiagnostics } from "./smoke-desktop-diagnostics.mjs";
 import { scannedPdf, textPdf, wordTableDocument } from "../tests/helpers/document-fixtures.ts";
 
 const repositoryRoot = resolve(dirname(fileURLToPath(import.meta.url)), "..");
@@ -90,18 +90,6 @@ function verifyCacheMove() {
   if (!paths.cacheSeparate || !samePlace(paths.cacheDirectory, movedCache)) throw new Error(`The diagnostics did not report the moved cache folder: ${JSON.stringify(paths)}`);
 }
 
-/*
- * A clean exit is not a passed run: the application also exits 0 when it quits
- * on its own partway through start-up. Only the smoke run's own last line says
- * every check ran.
- */
-function verifySmokeCompleted() {
-  const log = join(dataRoot, "logs", "desktop.log");
-  if (!existsSync(log) || !readFileSync(log, "utf8").includes("Desktop Electron smoke test passed")) {
-    throw new Error("The application exited before the smoke checks finished");
-  }
-}
-
 /** The paths the diagnostics report, as the smoke run logged them. */
 function reportedPaths() {
   const log = readFileSync(join(dataRoot, "logs", "desktop.log"), "utf8");
@@ -125,6 +113,7 @@ function verifyDataMove() {
   if (!paths.dataMoved || !samePlace(paths.dataDirectory, movedData)) throw new Error(`The diagnostics did not report the moved data folder: ${JSON.stringify(paths)}`);
 }
 
+const launchedAt = Date.now();
 const child = spawn(
   electronExecutable,
   [
@@ -166,13 +155,23 @@ child.on("error", (error) => {
 });
 child.on("exit", (code, signal) => {
   clearTimeout(timeout);
+  const elapsed = Date.now() - launchedAt;
+  let contents = "";
+  try { contents = readFileSync(join(dataRoot, "logs", "desktop.log"), "utf8"); }
+  catch { /* Missing completion evidence fails the check below. */ }
+  const { completed, timings } = desktopSmokeReport(contents, launchedAt);
+  if (development) {
+    for (const timing of timings) console.log(timing);
+    console.log(`Electron process elapsed: ${elapsed} ms`);
+  }
   const cacheWrites = code === 0 && !timedOut ? runtimeCacheWrites() : [];
   if (cacheWrites.length) {
     console.error(`The service wrote ${cacheWrites.length} cache file(s) into its runtime directory, e.g. ${cacheWrites[0]}`);
     process.exitCode = 1;
   } else if (code === 0 && !timedOut) {
     try {
-      verifySmokeCompleted();
+      // Electron can also exit cleanly partway through start-up.
+      if (!completed) throw new Error("The application exited before the smoke checks finished");
       if (dataMove) verifyDataMove();
       if (cacheMove) verifyCacheMove();
     } catch (error) {

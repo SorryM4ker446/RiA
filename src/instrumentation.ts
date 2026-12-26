@@ -24,19 +24,22 @@ export async function register() {
     if (process.env.APP_RUNTIME === "desktop") {
       const { startScheduler } = await import("@/lib/scheduler/runner");
       startScheduler().start();
-      // The knowledge base's vectors are loaded in the background shortly after start, so the
-      // first search does not wait for them. Delayed so the window and the first page come first.
-      const { warmDocumentSearch } = await import("@/lib/documents/semantic");
-      const warm = setTimeout(() => { void warmDocumentSearch().catch(() => console.error("documents.index.warm.failed")); }, 5_000);
-      warm.unref();
+      // Defer loading each worker's dependencies along with its work so the
+      // initial health check does not wait for idle document services.
+      setTimeout(() => {
+        void import("@/lib/documents/semantic").then(module => module.warmDocumentSearch())
+          .catch(() => console.error("documents.index.warm.failed"));
+      }, 5_000).unref();
       // Scanned pages a restart left unread carry on, after the window and the first page.
-      const { resumeDocumentOcr } = await import("@/lib/documents/ocr/runner");
-      const ocr = setTimeout(() => { void resumeDocumentOcr().catch(() => console.error("documents.ocr.resume.failed")); }, 8_000);
-      ocr.unref();
+      setTimeout(() => {
+        void import("@/lib/documents/ocr/runner").then(module => module.resumeDocumentOcr())
+          .catch(() => console.error("documents.ocr.resume.failed"));
+      }, 8_000).unref();
       // Synced folders are watched from now on, and each is scanned once for what changed while RiA was closed.
-      const { startKnowledgeFolderWatching } = await import("@/lib/documents/folders/sync");
-      const folders = setTimeout(() => { void startKnowledgeFolderWatching().catch(() => console.error("documents.folders.start.failed")); }, 10_000);
-      folders.unref();
+      setTimeout(() => {
+        void import("@/lib/documents/folders/sync").then(module => module.startKnowledgeFolderWatching())
+          .catch(() => console.error("documents.folders.start.failed"));
+      }, 10_000).unref();
     }
   }
 }

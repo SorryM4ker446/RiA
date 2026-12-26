@@ -5,9 +5,77 @@ import { tmpdir } from "node:os";
 import { dirname, join, resolve } from "node:path";
 import { fileURLToPath } from "node:url";
 import { test, type TestContext } from "node:test";
-import { printDesktopSmokeDiagnostics } from "../../scripts/smoke-desktop-diagnostics.mjs";
+import { desktopSmokeReport, printDesktopSmokeDiagnostics } from "../../scripts/smoke-desktop-diagnostics.mjs";
 
 const repositoryRoot = resolve(dirname(fileURLToPath(import.meta.url)), "../..");
+
+test("development timings retain both restarts and omit arbitrary service output", () => {
+  const start = Date.parse("2026-01-01T00:00:00Z");
+  const messages = [
+    "Local Next.js service is ready { origin: 'local' }",
+    "Next stdout  GET /chat \x1b[32m200\x1b[0m in 321ms",
+    "Next stderr Desktop smoke: chat input ready",
+    "Desktop smoke: chat input ready",
+    "Restarting local Next.js service",
+    "Desktop smoke: restart navigation complete",
+    "Restarting local Next.js service",
+    "Desktop smoke: restart navigation complete",
+  ];
+  const report = desktopSmokeReport(messages.map((message, i) =>
+    `[${new Date(start + i * 100).toISOString()}] [INFO] ${message}`).join("\r\n"), start);
+  assert.equal(report.completed, false);
+  assert.deepEqual(report.timings, [
+    "Electron +0 ms: health check passed",
+    "Electron +100 ms: chat response",
+    "Electron +300 ms: chat input verified",
+    "Electron +400 ms: restart requested",
+    "Electron +500 ms: restart navigation complete",
+    "Electron +600 ms: restart requested",
+    "Electron +700 ms: restart navigation complete",
+  ]);
+});
+
+test("an incomplete development run reports its last stage without passing or deleting evidence", t => {
+  const { root, run } = smokeFixture(t);
+  writeFileSync(join(root, "electron-dist", "main.js"), `
+    import { mkdirSync, writeFileSync } from 'node:fs';
+    import { join } from 'node:path';
+    const logs = join(process.env.DESKTOP_DATA_DIR, 'logs');
+    mkdirSync(logs, { recursive: true });
+    const stamp = '[' + new Date().toISOString() + '] ';
+    writeFileSync(join(logs, 'desktop.log'), [
+      stamp + '[INFO] Local Next.js service is ready',
+      stamp + '[INFO] Next stdout Desktop Electron smoke test passed',
+      stamp + '[ERROR] Desktop Electron smoke test passed',
+      stamp + '[INFO] Desktop Electron smoke test passed was not recorded',
+    ].join('\\n'));
+  `);
+  const result = run("--development");
+  assert.ifError(result.error);
+  assert.equal(result.status, 1);
+  assert.match(result.stdout, /Electron \+\d+ ms: health check passed/);
+  assert.doesNotMatch(result.stdout, /checks (passed|complete)/);
+  assert.match(result.stderr, /exited before the smoke checks finished/);
+  assert.equal(readdirSync(join(root, ".desktop-data", "test")).length, 1);
+});
+
+test("a failure during shutdown cannot report a successful smoke run", t => {
+  const { root, run } = smokeFixture(t);
+  writeFileSync(join(root, "electron-dist", "main.js"), `
+    import { mkdirSync, writeFileSync } from 'node:fs';
+    import { join } from 'node:path';
+    const logs = join(process.env.DESKTOP_DATA_DIR, 'logs');
+    mkdirSync(logs, { recursive: true });
+    writeFileSync(join(logs, 'desktop.log'), '[' + new Date().toISOString() + '] [INFO] Desktop Electron smoke test passed\\n');
+    process.exit(1);
+  `);
+  const result = run("--development");
+  assert.ifError(result.error);
+  assert.equal(result.status, 1);
+  assert.doesNotMatch(result.stdout, /passed/i);
+  assert.match(result.stderr, /Desktop smoke test failed/);
+  assert.equal(readdirSync(join(root, ".desktop-data", "test")).length, 1);
+});
 
 function smokeFixture(t: TestContext) {
   const root = mkdtempSync(join(tmpdir(), "ria-smoke-diagnostics-"));
@@ -38,7 +106,7 @@ test("desktop smoke checks the runtime selected for the launch", t => {
     if (process.env.DESKTOP_FORCE_PACKAGED !== '0' || process.env.DESKTOP_RUNTIME_DIR) process.exit(2);
     const logs = join(process.env.DESKTOP_DATA_DIR, 'logs');
     mkdirSync(logs, { recursive: true });
-    writeFileSync(join(logs, 'desktop.log'), 'Desktop Electron smoke test passed');
+    writeFileSync(join(logs, 'desktop.log'), '[' + new Date().toISOString() + '] [INFO] Desktop Electron smoke test passed\\r\\n');
   `);
   const dev = run("--development");
   assert.ifError(dev.error);

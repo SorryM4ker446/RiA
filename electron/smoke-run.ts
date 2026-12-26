@@ -23,6 +23,7 @@ async function restartAt(destination: string) {
   if (runtime.mainWindow?.webContents.getURL() !== origin + destination) {
     throw new Error(`Desktop service did not reopen ${destination}.`);
   }
+  runtime.logger?.info("Desktop smoke: restart navigation complete");
   return origin;
 }
 
@@ -146,6 +147,16 @@ export async function runSmokeAssertion() {
   }
   if (caption.lastRight > caption.contentRight) {
     throw new Error(`The window controls overlap the document scrollbar: ${JSON.stringify(caption)}`);
+  }
+  if (!packagedRuntime) {
+    const editable = await runtime.mainWindow.webContents.executeJavaScript(`(() => {
+      const draft = document.querySelector("textarea[data-chat-draft]");
+      if (!draft || !draft.getClientRects().length || draft.disabled || draft.readOnly) return false;
+      draft.focus({ preventScroll: true });
+      return document.activeElement === draft;
+    })()`);
+    if (!editable) throw new Error("Desktop chat input is not editable");
+    runtime.logger?.info("Desktop smoke: chat input ready");
   }
   const captureWindow = runtime.mainWindow;
   // The native event and its triggering script must both complete. Keep
@@ -368,10 +379,14 @@ export async function runSmokeAssertion() {
   const sessionCookie = `${DESKTOP_COOKIE_NAME}=${runtime.desktopSessionToken}`;
   const dataDirectory = dirname(runtime.desktopPaths.databaseFile);
   await verifyDocumentProcessorSmoke(runtime.mainWindow!, runtime.nextServer.origin, sessionCookie, dataDirectory);
+  runtime.logger?.info("Desktop smoke: document export verified");
   await verifyConversationSmoke(runtime.mainWindow!, runtime.nextServer.origin, sessionCookie, conversationId, dataDirectory);
   await verifyMediaLibrarySmoke(runtime.mainWindow!, runtime.nextServer.origin, sessionCookie, libraryFixture, asset.assetId, mediaBytes, dataDirectory);
   await runtime.reminderPoller?.stop(); await runtime.conversationAlerts?.stop();
-  await verifyAccountBackupSmoke(runtime.mainWindow!, runtime.nextServer.origin, sessionCookie, dataDirectory, restartAt);
+  await verifyAccountBackupSmoke(runtime.mainWindow!, runtime.nextServer.origin, sessionCookie, dataDirectory, destination => {
+    runtime.logger?.info("Desktop smoke: restored workspace verified");
+    return restartAt(destination);
+  });
   const log = readFileSync(runtime.desktopPaths.logFile, "utf8");
   if (!log.includes("Next stdout") || log.includes(`desktop-smoke-key-${process.pid}`) || statSync(runtime.desktopPaths.logFile).size > DESKTOP_LOG_LIMITS.maxBytes) {
     throw new Error("Desktop service output did not use bounded, redacted logging");
