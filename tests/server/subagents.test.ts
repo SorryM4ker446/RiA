@@ -452,6 +452,29 @@ test(`a held action keeps its arguments only while the child retains access (${o
   }
 });
 
+test("spending the remaining budget during delegation prevents handing off a background child", async t => {
+  const { startRun } = await import("@/lib/agent/runs");
+  const { liveSubagents } = await import("@/lib/agents/live-subagents");
+  const { executeRegisteredTool, getToolDescriptor } = await import("@/tools/catalog");
+  const { id: chatId } = await db.chat.create({ data: { title: "Review" } });
+  const { id: runId } = await startRun({ chatId, goal: "Review", budget: { maxCostUsd: 1 } });
+  const read = db.chat.findUnique;
+  t.after(() => { db.chat.findUnique = read; });
+  db.chat.findUnique = (async args => {
+    db.chat.findUnique = read;
+    const row = await read.call(db.chat, args);
+    await db.agentRun.update({ where: { id: runId }, data: { spentCostUsd: 1 } });
+    return row;
+  }) as typeof read;
+  const result = await executeRegisteredTool(getToolDescriptor("runSubagent")!,
+    { title: "Review", task: "Review the design", background: true },
+    { chatId, runId, toolCallId: "delegate", trigger: "auto", modelRef: CHAT_MODEL_REF });
+  assert.equal((result.output as { skipped?: string }).skipped, "budget");
+  assert.equal(await db.subagentRun.count({ where: { runId } }), 0);
+  assert.equal([...liveSubagents.values()].some(child => child.runId === runId), false);
+  assert.equal((await db.agentStep.findFirstOrThrow({ where: { runId } })).state, "skipped");
+});
+
 test("a delegation that observed revoked access stays invalid for in-flight and later checks after restoration", async t => {
   const { prepareDelegation } = await import("@/lib/agents/task-runtime");
   const { parentCapabilities } = await import("@/lib/agent/delegation");
@@ -476,6 +499,27 @@ test("a delegation that observed revoked access stays invalid for in-flight and 
   await assert.rejects(child.verifyWorkspace(), { code: "FORBIDDEN" });
   await assert.rejects(child.verifyWorkspace(), { code: "FORBIDDEN" });
   await (await prepareDelegation(request)).verifyWorkspace();
+});
+
+test("a new handoff projection only includes documents still offered and visible at the captured version", async t => {
+  const { eligibleContext } = await import("@/lib/agents/parent-context");
+  const { prepareDelegation } = await import("@/lib/agents/task-runtime");
+  const { indexDocument } = await import("@/lib/documents/store");
+  const { document } = await indexDocument({
+    filename: "projection.txt", format: "txt", byteSize: 6, pages: [{ pageNumber: null, text: "Review" }],
+  });
+  t.after(async () => { await db.knowledgeDocument.delete({ where: { id: document.id } }); });
+  const delegation = await prepareDelegation({ tools: ["readDocument"] });
+  const snapshot = { chatId: "parent", runId: null, summary: "", excerpts: "", omittedSummary: false, updates: [],
+    records: [{ kind: "readDocument" as const, documentId: document.id, contentHash: document.contentHash, offset: 0, text: "Review" }] };
+  const tools = { readDocument: {} };
+  const project = async (offered: object) => (await eligibleContext(snapshot, delegation, offered)).records;
+  assert.equal((await project(tools)).length, 1);
+  assert.deepEqual(await project({}), []);
+  assert.equal((await project(tools)).length, 1);
+  await db.knowledgeDocument.update({ where: { id: document.id }, data: { contentHash: "new-version" } });
+  assert.deepEqual(await project(tools), []);
+  await assert.rejects(delegation.verifyWorkspace(), { code: "CONFLICT" });
 });
 
 test("a parallel read of the current document version cannot clear conflicting evidence", async t => {
@@ -543,7 +587,7 @@ test("a delayed background fork keeps its launch context across a later parent s
 });
 
 test("a rejected fallback handoff remains blocked even if another provider has a larger window", async () => {
-  const { createCompactionAllowance } = await import("@/lib/chat/task-summary");
+  const { createCompactionAllowance, summarizeWithInternalAgent } = await import("@/lib/chat/task-summary");
   const { contextBudget } = await import("@/lib/models/context-budget");
   const { prepareDelegation } = await import("@/lib/agents/task-runtime");
   const { taskHandoff } = await import("@/lib/agents/task-handoff");
@@ -553,11 +597,129 @@ test("a rejected fallback handoff remains blocked even if another provider has a
   const request = { chatId, task: "Check file", modelRef: CHAT_MODEL_REF, parentToolCallId: "child", context: "fork" as const,
     userText: [], parentContext, compactionAllowance: createCompactionAllowance(0) };
   const delegation = await prepareDelegation(request);
-  const fit = await taskHandoff(request, delegation, {}, delegation.verifyWorkspace);
+  const fit = await taskHandoff(request, delegation, {}, {
+    check: delegation.verifyWorkspace,
+    summarize: async (records, previous, focus) => (await summarizeWithInternalAgent({
+      main: CHAT_MODEL_REF, records, previous, focus, beforeSubmit: delegation.verifyWorkspace, allowance: request.compactionAllowance,
+    })).state,
+  });
   for (const contextLength of [10_000, 64_000]) {
-    await assert.rejects(fit!({ main: CHAT_MODEL_REF, budget: contextBudget({ contextLength }), calibration: 1,
+    await assert.rejects(fit!({ budget: contextBudget({ contextLength }), calibration: 1,
       messages: [{ role: "user", content: "Check file" }], notes: [], system: "" }), { code: "VALIDATION_ERROR" });
   }
+});
+
+test("a fresh child can fold its own past tool calls after a provider refusal without repeating them", async t => {
+  const { createCompactionAllowance } = await import("@/lib/chat/task-summary");
+  const { id: chatId } = await createChat({ title: "Child window" });
+  const allowance = createCompactionAllowance(1);
+  const seen = script(t, [], call => {
+    if (call < 2) return { tool: { name: "searchKnowledge", input: { query: call ? "latest-source" : "old-source" } } };
+    if (call === 2) throw Object.assign(new Error("Prompt is too long"), { statusCode: 400 });
+    return { text: "Checked both." };
+  }, () => "First search completed.");
+  const result = await runTaskAgent({ chatId, parentToolCallId: "search", task: "Check both sources.",
+    modelRef: CHAT_MODEL_REF, userText: [], tools: ["searchKnowledge"], compactionAllowance: allowance });
+  assert.equal(result.status, "done", result.error);
+  assert.equal(result.toolCalls, 2);
+  assert.equal(seen.subagent.length, 4);
+  assert.equal(seen.summary.length, 1);
+  assert.equal(allowance.remaining, 0);
+  assert.match(seen.subagent[2].prompt, /old-source/);
+  assert.doesNotMatch(seen.subagent[3].prompt, /old-source/);
+  assert.match(seen.subagent[3].prompt, /First search completed/);
+  assert.match(seen.subagent[3].prompt, /latest-source/);
+  assert.deepEqual(seen.subagent[3].tools, seen.subagent[2].tools);
+});
+
+test("a scheduled child rechecks spending limits when folding its own history outside a parent turn", async t => {
+  accountCalls();
+  const { id: chatId } = await createChat({ title: "Scheduled history" });
+  const seen = script(t, [], async call => {
+    if (call < 2) return { tool: { name: "searchKnowledge", input: { query: call ? "later" : "first" } } };
+    if (call === 2) {
+      const prefs = await getModelPreferences();
+      await saveModelPreferences({ ...prefs, callLimits: { ...prefs.callLimits, backgroundMaxEstimatedUsd: 0.01 } });
+      throw Object.assign(new Error("Prompt is too long"), { statusCode: 400 });
+    }
+    return { text: "Checked." };
+  }, () => "First search completed.");
+  const result = await runTaskAgent({ chatId, parentToolCallId: "scheduled", task: "Check both sources.", scheduled: true,
+    modelRef: CHAT_MODEL_REF, userText: [], tools: ["searchKnowledge"] });
+  assert.equal(seen.subagent.length, 3);
+  assert.equal(seen.summary.length, 0);
+  assert.equal(result.status, "failed");
+});
+
+test("a provider refusal with only the latest tool pair shortens the handoff without losing the pair", async t => {
+  const { id: chatId } = await createChat({ title: "Receiving window" });
+  const parentContext = { chatId, runId: null, summary: "", excerpts: "", omittedSummary: false, updates: ["Do not edit."],
+    records: [{ kind: "assistant" as const, text: "Early findings ".repeat(300) }] };
+  const seen = script(t, [], call => {
+    if (!call) return { tool: { name: "searchKnowledge", input: { query: "current-source" } } };
+    if (call === 1) throw Object.assign(new Error("Prompt is too long"), { statusCode: 400 });
+    return { text: "Checked." };
+  }, () => "Short findings.");
+  const result = await runTaskAgent({ chatId, parentToolCallId: "review", task: "Check",
+    modelRef: CHAT_MODEL_REF, userText: [], tools: ["searchKnowledge"], context: "fork", parentContext });
+  assert.equal(result.status, "done", result.error);
+  assert.equal(result.toolCalls, 1);
+  assert.equal(seen.subagent.length, 3);
+  assert.equal(seen.summary.length, 1);
+  assert.match(seen.subagent[2].prompt, /Short findings[\s\S]*Do not edit[\s\S]*current-source/);
+  assert.doesNotMatch(seen.subagent[2].prompt, /Early findings/);
+});
+
+for (const enoughRoom of [false, true]) test(`a shorter handoff ${enoughRoom ? "can" : "cannot"} offset a larger child summary after refusal`, async t => {
+  const { id: chatId } = await createChat({ title: "Combined input" });
+  const parentContext = { chatId, runId: null, summary: "", excerpts: "", omittedSummary: false, updates: ["Do not edit."],
+    records: [{ kind: "assistant" as const, text: "Prior findings " + "1".repeat(enoughRoom ? 1500 : 100) }] };
+  const seen = script(t, [], call => {
+    if (call < 2) return { tool: { name: "searchKnowledge", input: { query: call ? "latest-source" : "old-source" } } };
+    if (call === 2) throw Object.assign(new Error("Prompt is too long"), { statusCode: 400 });
+    return { text: "Checked both." };
+  }, prompt => prompt.includes("old-source") ? "First search " + "2".repeat(700) : "Short handoff.");
+  const result = await runTaskAgent({ chatId, parentToolCallId: "review", task: "Check both sources.",
+    modelRef: CHAT_MODEL_REF, userText: [], tools: ["searchKnowledge"], context: "fork", parentContext });
+  assert.equal(result.toolCalls, 2);
+  assert.equal(seen.summary.length, 2);
+  assert.match(seen.summary[0], /old-source/);
+  assert.match(seen.summary[1], /Prior findings/);
+  if (!enoughRoom) {
+    assert.equal(result.status, "failed");
+    assert.equal(result.error, "Prompt is too long");
+    assert.equal(seen.subagent.length, 3);
+    return;
+  }
+  assert.equal(result.status, "done", result.error);
+  assert.equal(seen.subagent.length, 4);
+  assert.match(seen.subagent[3].prompt, /First search[\s\S]*Short handoff[\s\S]*Do not edit[\s\S]*latest-source/);
+  assert.doesNotMatch(seen.subagent[3].prompt, /old-source|Prior findings/);
+  assert.deepEqual(seen.subagent[3].tools, seen.subagent[2].tools);
+});
+
+test("an irreducible brief does not cause an identical provider submission", async t => {
+  const seen = script(t, [], () => { throw Object.assign(new Error("Prompt is too long"), { statusCode: 400 }); });
+  const result = await runTaskAgent({ parentToolCallId: "brief", task: "Check", modelRef: CHAT_MODEL_REF, userText: [], tools: [] });
+  assert.equal(result.status, "failed");
+  assert.equal(seen.subagent.length, 1);
+  assert.equal(seen.summary.length, 0);
+});
+
+test("a window refusal without an HTTP status never resubmits the same brief as a transport retry", async t => {
+  accountCalls();
+  const attempts = await db.modelRequest.count({ where: { source: "agent" } });
+  const seen = script(t, [], call => {
+    if (!call) throw Object.assign(new Error("Request refused"), {
+      data: { error: { code: "context_length_exceeded" } }, responseHeaders: { "retry-after": "0" },
+    });
+    return { text: "Duplicate brief." };
+  });
+  const result = await runTaskAgent({ parentToolCallId: "brief", task: "Check", modelRef: CHAT_MODEL_REF, userText: [], tools: [] });
+  assert.equal(seen.subagent.length, 1);
+  assert.equal(result.status, "failed");
+  assert.equal(await db.modelRequest.count({ where: { source: "agent" } }), attempts + 1);
+  assert.equal(await db.modelRequest.count({ where: { source: "agent", status: "pending" } }), 0);
 });
 
 test("a provider overflow shortens a fork once before any child tool is dispatched", async t => {
@@ -1000,6 +1162,7 @@ test("a child cannot resend history to a fallback summarizer after losing its wo
 
 test("a task agent refits its history for a smaller fallback and uses it for the handoff", async t => {
   const { clearChatDegradations } = await import("@/lib/models/observe-language");
+  const { modelCallSource } = await import("@/lib/models/call-context");
   t.after(clearChatDegradations);
   const fallback = { providerId: "openrouter" as const, modelId: "google/gemini-3-flash-preview" };
   const settings = await getModelPreferences();
@@ -1008,7 +1171,7 @@ test("a task agent refits its history for a smaller fallback and uses it for the
   await saveModelPreferences(settings);
   const summaries: string[] = [];
   providerState.chatFactory = (ref, options) => {
-    if (!options?.onSwitch) summaries.push(ref.modelId);
+    if (modelCallSource() === "summary") summaries.push(ref.modelId);
     return observeLanguageModel(languageModel, ref, () => languageModel, options);
   };
   const seen = script(t, [], call => {
@@ -1629,6 +1792,53 @@ test("a background sub-agent hands back its id at once, the turn goes on, and it
   assert.equal(await db.message.count({ where: { chatId: chat.id, role: "user" } }), 1);
 });
 
+for (const scheduledArrival of [false, true]) {
+  test(`a notice takes its own completed child at the next step${scheduledArrival ? " while a scheduled report waits" : ""}`, async t => {
+    const { modelCallSource } = await import("@/lib/models/call-context");
+    const { id: chatId } = await createChat({ title: "Notice follow-up" });
+    const other = await db.agentRun.create({ data: { chatId, goal: "Another active parent" } });
+    const finished = (id: string, scheduled: boolean, runId?: string) => db.subagentRun.create({ data: {
+      id, chatId, runId, title: id, toolCallId: id, task: "Verify", report: id + " result",
+      background: true, status: "done", scheduled, finishedAt: new Date(),
+    } });
+    await finished("sa_notice", false);
+    await finished("sa_unrelated", false, other.id);
+    const release = gate(), completed = gate();
+    const off = subagents.onSubagentFinished(id => { if (id === chatId) completed.open(); });
+    t.after(off);
+    const answerSources: string[] = [];
+    let deliveredBeforeSave: boolean | undefined;
+    const seen = script(t, [
+      { tool: { name: "runSubagent", input: background } },
+      { tool: { name: "checkSubagents", input: {} }, before: async () => {
+        if (scheduledArrival) await finished("sa_scheduled", true);
+        release.open();
+        await completed.wait();
+      } },
+      { text: "The follow-up verified the receipt.", before: async () => {
+        answerSources.push(modelCallSource());
+        deliveredBeforeSave = (await db.subagentRun.findFirstOrThrow({ where: { chatId, title: background.title } })).delivered;
+      } },
+      { text: "The scheduled report arrived.", before: async () => { answerSources.push(modelCallSource()); } },
+    ], async () => {
+      await release.wait();
+      return { text: "Independent receipt confirmed." };
+    });
+    try { await continuation.settleSubagentWork(chatId, new AbortController().signal); }
+    finally { release.open(); }
+    assert.match(seen.parent[2].prompt, /Independent receipt confirmed/);
+    assert.doesNotMatch(seen.parent[2].prompt, /sa_unrelated|sa_scheduled/);
+    assert.equal(deliveredBeforeSave, false);
+    assert.deepEqual(answerSources, scheduledArrival ? ["chat", "scheduled"] : ["chat"]);
+    assert.equal(seen.parent.length, scheduledArrival ? 4 : 3);
+    if (scheduledArrival) assert.match(seen.parent[3].prompt, /sa_scheduled result/);
+    const replies = await db.message.findMany({ where: { chatId, role: "assistant" }, orderBy: { createdAt: "asc" } });
+    assert.equal(replies.length, scheduledArrival ? 2 : 1);
+    assert.equal(decodePersistedAssistantToolMessage(replies[0].content)?.completion?.delivery, "reported");
+    assert.deepEqual((await subagents.pendingSubagentReports(chatId)).ids, ["sa_unrelated"]);
+  });
+}
+
 test("a report that arrives after the turn has ended wakes the conversation with an automatic notice", async t => {
   accountCalls();
   continuation.watchSubagentReports();
@@ -1921,7 +2131,7 @@ test("reports that end one after another each wake once, and two readers never b
   await db.subagentRun.create({ data: { id: "sa_0000000000aa", chatId: chat.id, toolCallId: "call-x", title: "Raced", task: "Anything", background: true, status: "done", report: "Raced report.", finishedAt: new Date() } });
   const held = await subagents.pendingSubagentReports(chat.id);
   assert.deepEqual(held.ids, ["sa_0000000000aa"]);
-  const results = await Promise.allSettled([0, 1].map(() => db.$transaction(tx => subagents.deliverSubagentReports(tx, held.ids))));
+  const results = await Promise.allSettled([0, 1].map(() => db.$transaction(tx => subagents.deliverSubagentReports(tx, held.ids, chat.id))));
   assert.deepEqual(results.map(result => result.status).sort(), ["fulfilled", "rejected"]);
   assert.ok(results.some(result => result.status === "rejected" && result.reason instanceof subagents.ReportsAlreadyDelivered));
 });

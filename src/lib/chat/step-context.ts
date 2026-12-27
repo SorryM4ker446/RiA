@@ -10,7 +10,6 @@ import { scopedRulePath, stepImageStats } from "./step-parts";
 import { toolCallsIn, type RestoredContextSnapshot, type SummaryState } from "./compaction-state";
 import { issuedReportCursor, reportSearchProgress, type Search, type ReportSearchSource } from "./compaction-report-search";
 import type { ProjectInstructionFile } from "@/lib/local-files/instruction-file";
-import type { RestartEvidence } from "./restart-evidence";
 
 async function reportSearchResume(source: ReportSearchSource, searches: Search[], recorded: Search[]) {
   if (!searches.length) return;
@@ -165,7 +164,11 @@ export function createStepContext(params: {
   /** The conversation's summary, the tool calls it stands in for and what was put back under it. */
   handoff?: { state: string; calls: string[]; restored?: RestoredContextSnapshot } | null;
   partialHistory?: PartialHistory;
-  restartEvidence?: RestartEvidence & { currentWorkspace: () => Promise<string | null> };
+  restartEvidence?: {
+    text: string; workspaceId?: string; sourceRunId?: string;
+    currentWorkspace: () => Promise<string | null>;
+    takePage?: () => string | undefined;
+  };
   /** The exact record of what was done, which travels under the summary. */
   recorded?: () => string | Promise<string>;
   userHistory?: () => SummaryState["userHistory"];
@@ -504,10 +507,9 @@ export function createStepContext(params: {
       restartEvidence = undefined;
       version++;
     }
-    if (restartEvidence?.history?.page) {
-      const history = restartEvidence.history;
-      restartEvidence = { ...restartEvidence, text: restartEvidence.history.page };
-      delete history.page;
+    const page = restartEvidence?.takePage?.();
+    if (restartEvidence && page !== undefined) {
+      restartEvidence = { ...restartEvidence, text: page };
       version++;
     }
     for (const message of messages) {

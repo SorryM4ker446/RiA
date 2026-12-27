@@ -1,19 +1,16 @@
 import type { ModelMessage, UIMessage } from "ai";
 import { readMessageNotice } from "@/lib/chat/invocation-schema";
 import { readWorkspaceReferences } from "@/lib/project-files/reference-schema";
-import type { Delegation } from "./task-runtime";
+import type { ParentContext, ParentFileLine, ParentRecord } from "./context-info";
 
-type FileLine = { line: number; text: string; startColumn?: number; truncated?: true; nextColumn?: number };
-type ParentRecord =
-  | { kind: "user" | "assistant"; text: string }
-  | { kind: "readProjectFile"; grantId: string; path: string; hash: string; lines: FileLine[] }
-  | { kind: "readDocument"; documentId: string; contentHash: string; offset: number; text: string };
+export type { ParentContext } from "./context-info";
 
-export type ParentContext = {
-  chatId: string; runId: string | null;
-  summary: string; excerpts: string; omittedSummary: boolean;
-  incompleteRequest?: boolean;
-  records: readonly ParentRecord[]; updates: readonly string[];
+/** A projection needs the current scope and document versions, never the executor. */
+export type ParentContextAccess = {
+  workspace: { id: string } | null;
+  directoryScope?: { relativePath: string };
+  allows: (tool: { id: string }) => boolean;
+  bindDocuments: (sources: { documentId: string; contentHash: string }[]) => Promise<ReadonlyMap<string, string>>;
 };
 
 const credentialName = /api[-_ ]?key|token|secret|password|passwd|approval[-_ ]?(?:id|token|code)|密码|密钥|令牌|审批凭证/;
@@ -44,9 +41,9 @@ function readRecord(name: string, input: unknown, output: unknown): ParentRecord
     && typeof result.path === "string" && typeof result.hash === "string" && Array.isArray(result.lines)) {
     const path = result.path.replaceAll("\\", "/");
     if (typeof args.path !== "string" || args.path.replaceAll("\\", "/") !== path || /(^|\/)\.{0,2}(\/|$)|[:\0]/.test(path)) return;
-    const lines = result.lines.flatMap<FileLine>(item => {
+    const lines = result.lines.flatMap<ParentFileLine>(item => {
       if (!Number.isInteger(item?.line) || typeof item.text !== "string") return [];
-      const line: FileLine = { line: item.line, text: item.text };
+      const line: ParentFileLine = { line: item.line, text: item.text };
       if (Number.isSafeInteger(item.startColumn) && item.startColumn > 0) line.startColumn = item.startColumn;
       if (item.truncated === true) {
         line.truncated = true;
@@ -129,11 +126,11 @@ export function captureParentContext(params: {
 
 /** Emit inert, paired observations with paths relative to the child's root.
  * No SDK tool or approval parts are replayed in the task. */
-export async function eligibleContext(snapshot: ParentContext, delegation: Delegation, tools: object) {
+export async function eligibleContext(snapshot: ParentContext, delegation: ParentContextAccess, tools: object) {
   const directory = delegation.directoryScope?.relativePath.replaceAll("\\", "/");
   const permits = (id: string) => Object.hasOwn(tools, id) && delegation.allows({ id });
-  const documents = await delegation.bindDocuments(permits("readDocument") ? snapshot.records.flatMap(item =>
-    item.kind === "readDocument" ? [item] : []) : []);
+  const documents = permits("readDocument") ? await delegation.bindDocuments(snapshot.records.flatMap(item =>
+    item.kind === "readDocument" ? [{ documentId: item.documentId, contentHash: item.contentHash }] : [])) : undefined;
   const records: string[] = [];
   const required: string[] = [];
   if (snapshot.excerpts) required.push(snapshot.excerpts);
@@ -153,7 +150,7 @@ export async function eligibleContext(snapshot: ParentContext, delegation: Deleg
         break;
       }
       case "readDocument":
-        if (documents.get(item.documentId) === item.contentHash) records.push(JSON.stringify({ tool: item.kind, input: { documentId: item.documentId, offset: item.offset },
+        if (documents?.has(item.documentId) && documents.get(item.documentId) === item.contentHash) records.push(JSON.stringify({ tool: item.kind, input: { documentId: item.documentId, offset: item.offset },
           result: { contentHash: item.contentHash, text: item.text } }));
     }
   }

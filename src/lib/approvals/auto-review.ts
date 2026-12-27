@@ -2,10 +2,10 @@ import { createHash } from "node:crypto";
 import type { ModelMessage, ToolResultPart } from "ai";
 import { z } from "zod";
 import path from "node:path";
-import { autoReviewSchema, type AutoReview } from "./auto-review-schema";
+import { autoReviewSchema, type AutoReview, type ReviewedAction, type ReviewHistory } from "./auto-review-schema";
 import { askInternalAgent, readJsonReply } from "@/lib/agents/internal";
 import { unexecutedReceipt } from "@/lib/chat/tool-history";
-import { toolStepState } from "@/lib/chat/finish-reason";
+import { toolStepState } from "@/lib/chat/tool-outcome";
 import { extensionIdFromTool, externalToolIdPattern } from "@/lib/extensions/schema";
 import type { ModelRef } from "@/lib/models/preferences-schema";
 
@@ -28,12 +28,7 @@ import type { ModelRef } from "@/lib/models/preferences-schema";
 
 export { autoReviewSchema, type AutoReview };
 
-export type ReviewedAction =
-  | { kind: "command"; command: string; cwd: string; workspaceRoot?: string; runInBackground?: boolean; interactive?: boolean }
-  | { kind: "organize"; operation: "create" | "mkdir" | "copy" | "rename" | "move" | "delete"; cwd?: string; path: string; destination?: string; content?: string;
-      entries?: { operation: string; path: string; destination?: string; directory: boolean; overwrite: boolean }[] }
-  | { kind: "extension"; toolId: string; revision: number; extension: string; tool: string; arguments: unknown }
-  | { kind: "image"; operation?: "create" | "edit"; prompt: string; referenceImages: string[]; aspectRatio?: string };
+export type { ReviewedAction, ReviewHistory } from "./auto-review-schema";
 
 /* Fixed, so a provider's prompt cache holds it across reviews. */
 const REVIEW_RULES = `You review actions an AI assistant wants to take on the user's Windows computer, before they run. The user chose to let safe actions run without asking them; you decide, for each action, whether it may.
@@ -180,11 +175,6 @@ const verdictsSchema = z.object({ verdicts: z.array(autoReviewSchema.extend({ id
 type ReviewScope = { signal?: AbortSignal; beforeSubmit?: () => Promise<void> };
 type AskOptions = ReviewScope & { timeoutMs: number; source?: "scheduled" };
 type Ask = (modelRef: ModelRef, request: { system: string; prompt: string; read: (text: string) => AutoReview[] }, options: AskOptions) => Promise<AutoReview[]>;
-/** The same validated branch and summary used to prepare the chat model. */
-export type ReviewHistory = {
-  updates?: readonly string[];
-  revision: number; requestId?: string; regenerating: boolean; summary?: string | null; covered: boolean;
-};
 export type ReviewRequest = ReviewScope & {
   action: ReviewedAction; workspace: string | null; messages: readonly ModelMessage[]; modelRef: ModelRef;
   /** Actual user message text, before attachment and application context was added. */

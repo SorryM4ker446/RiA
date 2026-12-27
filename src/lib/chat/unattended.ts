@@ -3,9 +3,9 @@ import { awaitsApproval } from "@/lib/conversations/query";
 import { storedFromSummary } from "@/lib/chat/model-context";
 import { parseChatRequest } from "@/lib/chat/request";
 import { answerChatRequest } from "@/lib/chat/turn";
-import type { Completion, TurnResult } from "./finish-reason";
+import type { Completion, TurnResult } from "./turn-result";
 import { holdTurn, isTurnLive, waitForTurnEnd, type TurnSource } from "@/lib/chat/live-turns";
-import { ReportsAlreadyDelivered, pendingSubagentReports, releaseTaskReports, stopTaskSubagents, undeliveredSubagentReports, waitForTaskSubagents, type PendingReports } from "@/lib/agents/subagents";
+import { ReportsAlreadyDelivered, pendingSubagentReports, releaseTaskReports, scheduledReportBatch, stopTaskSubagents, undeliveredSubagentReports, waitForTaskSubagents, type PendingReports } from "@/lib/agents/subagents";
 import type { MessageNotice } from "@/lib/chat/invocation-schema";
 import { markTurnAnswered } from "@/lib/conversations/mutations";
 import { ApiError, normalizeApiError } from "@/lib/server/api-error";
@@ -89,7 +89,9 @@ export async function runUnattendedTurn(params: {
           });
           signal.throwIfAborted();
           return answerChatRequest(input, signal, { unverifiedReports: params.unverifiedReports, unattendedReport: params.source === "task" && !!params.deliverSubagents, callSource: params.callSource, requestNote: params.requestNote, deliverSubagents: params.deliverSubagents });
-        }, { waitForResult: true, taskRunId: params.taskRunId, source: params.source ?? "task", outer: params.signal, settle: markTurnAnswered });
+        }, { waitForResult: true, taskRunId: params.taskRunId,
+          noticeReports: params.taskRunId ? undefined : params.deliverSubagents,
+          source: params.source ?? "task", outer: params.signal, settle: markTurnAnswered });
       } catch (error) {
         if (error instanceof ApprovalPending) return { status: "waiting_approval" };
         if (error instanceof RunLimitReached) return { status: "skipped", errorCode: "BACKGROUND_LIMIT" };
@@ -112,7 +114,7 @@ export async function runUnattendedTurn(params: {
 export function answerReports(chatId: string, reports: PendingReports, task: boolean, signal: AbortSignal, taskRunId?: string) {
   return runUnattendedTurn({
     chatId, text: reports.text, signal, taskRunId, source: task ? "task" : "chat",
-    callSource: (reports.scheduled ?? task) ? "scheduled" : "chat",
+    callSource: scheduledReportBatch(reports, task) ? "scheduled" : "chat",
     notice: { kind: "subagents", titles: reports.titles.slice(0, 50).map(title => title.slice(0, 80)) },
     deliverSubagents: reports.ids, unverifiedReports: reports.unverified,
   });

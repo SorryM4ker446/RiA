@@ -74,8 +74,11 @@ export async function prepareChatPersistence(input: ChatRequest, options: { defe
   if (!chat) throw new ApiError({ code: "NOT_FOUND", message: t(input.regenerationSnapshot ? "server.chat.regenerateMissing" : "server.conversation.notFound") });
 
   let previousRunIds: string[] = [];
+  let previousEvidence: Omit<Awaited<ReturnType<typeof claimToolApproval>>, "runIds"> | undefined;
   const scheduledApproval = isApprovalResume && await approvalIsScheduled(chat.id, messages.at(-1)!.id);
-  if (isApprovalResume && !options.deferApproval) previousRunIds = await claimChatApproval(chat.id, input);
+  if (isApprovalResume && !options.deferApproval) {
+    ({ runIds: previousRunIds, ...previousEvidence } = await claimChatApproval(chat.id, input));
+  }
 
   let commitSubmission: (() => Promise<unknown>) | undefined;
   if (latestUserMessage && !isApprovalResume && !input.regenerationSnapshot) {
@@ -90,7 +93,7 @@ export async function prepareChatPersistence(input: ChatRequest, options: { defe
       status: "success",
       clientMessageId: latestUserMessage.id,
       requireMatchingSubmission: body.trigger !== "regenerate-message",
-      ...(options.deliverSubagents?.length ? { alongside: (client: Prisma.TransactionClient) => deliverSubagentReports(client, options.deliverSubagents!) } : {}),
+      ...(options.deliverSubagents?.length ? { alongside: (client: Prisma.TransactionClient) => deliverSubagentReports(client, options.deliverSubagents!, chat.id) } : {}),
     }).then(() => {
       if (latestUserMessage.id) markSubmissionSaved(chat.id, latestUserMessage.id);
     });
@@ -105,6 +108,7 @@ export async function prepareChatPersistence(input: ChatRequest, options: { defe
     : null);
 
   return { chat, regenerationSnapshot, previousRunIds, regenerationRequestContext: undefined as string[] | undefined,
+    ...(previousEvidence ? { previousEvidence } : {}),
     ...(commitSubmission ? { commitSubmission } : {}), ...(scheduledApproval ? { scheduledApproval: true } : {}), ...(isApprovalResume && options.deferApproval ? { approvalDeferred: true } : {}) };
 }
 
@@ -141,20 +145,20 @@ export async function claimChatApproval(chatId: string, input: ChatRequest) {
   }
   // Validation never writes. A failed claimant cannot know whether another
   // request owns a decision, so it must never put a claimed call back.
-  const runIds = await claimToolApproval(chatId, message, revision, input.approvalTail);
+  const claimed = await claimToolApproval(chatId, message, revision, input.approvalTail);
   // Bookkeeping must not refuse an approval that has already been claimed.
   await settleAnsweredApprovals(chatId).catch(() => console.error("task.approval.settle_failed"));
-  return runIds;
+  return claimed;
 }
 
-export async function persistChatResponse(params: { steering?: SteeringRecord[]; completion?: import("./finish-reason").Completion; usageId?: string; skippedTool?: string; thinking?: Pick<ThinkingRecord, "kind" | "durationMs" | "tailKind"> | null; input: ChatRequest; conversation: ChatPersistence; responseMessage: UIMessage; isAborted: boolean; generationFailed: boolean; unavailableTools?: string[]; runId?: string | null; contextReport?: unknown; shownReportMatches?: (id: string) => number | undefined; scheduled?: boolean; heldReports?: string[]; answeredBy?: ChatRequest["modelRef"] }) {
+export async function persistChatResponse(params: { steering?: SteeringRecord[]; completion?: import("./finish-reason").Completion; usageId?: string; skippedTool?: string; thinking?: Pick<ThinkingRecord, "kind" | "durationMs" | "tailKind"> | null; input: ChatRequest; conversation: ChatPersistence; responseMessage: UIMessage; toolItems?: PersistedAssistantToolItem[]; isAborted: boolean; generationFailed: boolean; unavailableTools?: string[]; runId?: string | null; contextReport?: unknown; shownReportMatches?: (id: string) => number | undefined; scheduled?: boolean; heldReports?: string[]; answeredBy?: ChatRequest["modelRef"] }) {
   const { input, conversation, responseMessage, isAborted, generationFailed } = params;
   const { latestUserMessage, modelRef } = input;
   const { unavailableTools = [] } = params;
   const { chat, regenerationSnapshot } = conversation;
   try {
     const assistantText = getTextFromUIMessage(responseMessage).trim();
-    const toolItems = getToolItemsFromResponseMessage(responseMessage, params.shownReportMatches);
+    const toolItems = params.toolItems ?? getToolItemsFromResponseMessage(responseMessage, params.shownReportMatches);
     // Approval continuations can emit a result without repeating the SDK tool
     // title. Preserve the label from the call whose decision is being resumed.
     for (const item of toolItems) {
@@ -181,7 +185,7 @@ export async function persistChatResponse(params: { steering?: SteeringRecord[];
           type: "assistant-tool-message",
           text: assistantText,
           ...(params.completion ? { completion: params.completion } : {}),
-          ...(params.scheduled && toolItems.some(tool => tool.state === "approval-requested") ? { scheduled: true } : {}),
+          ...(toolItems.some(tool => tool.state === "approval-requested") ? { scheduled: params.scheduled === true } : {}),
           ...(reasoning ? { reasoning } : {}),
           ...(params.thinking ? { thinking: { ...params.thinking, ...(reasoning ? { marks: thinkingMarks(responseMessage.parts) } : {}) } } : {}),
           ...(contextReport.success ? { contextBudget: contextReport.data } : {}),

@@ -273,11 +273,11 @@ test("a rule changed during tool preparation stops the automatic write and its d
   assert.equal(await (tools.saveKnowledgeEntry.needsApproval as Approval)(input, call as never), false);
 
   // Let the conversation change after queue admission and step reservation.
-  const verify = delegation.verifyWorkspace;
-  delegation.verifyWorkspace = async () => {
-    delegation.verifyWorkspace = verify;
+  const verify = delegation.scope.verifyTarget;
+  delegation.scope.verifyTarget = async () => {
+    delegation.scope.verifyTarget = verify;
     assert.equal((await patch(chatId, { approvalRule: "ask" })).status, 200);
-    await verify();
+    await verify?.();
   };
   const write = tools.saveKnowledgeEntry.execute!(input, call);
   const read = tools.searchKnowledge.execute!({ query: input.key }, { ...call, toolCallId: "lookup" });

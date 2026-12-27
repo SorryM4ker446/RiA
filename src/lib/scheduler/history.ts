@@ -1,6 +1,7 @@
 import { createHash } from "node:crypto";
 import type { Prisma } from "@prisma/client";
 import { db } from "@/db";
+import { isBudgetRefusal } from "@/lib/agent/run-budget";
 import { t } from "@/lib/locale";
 import { ApiError } from "@/lib/server/api-error";
 import { interfaceLocale, wordTask } from "@/lib/scheduler/task-wording";
@@ -86,7 +87,9 @@ export async function listScheduledRuns(jobId?: string): Promise<ScheduledRunVie
 const token = (value: string | null) => value === null ? null : createHash("sha256").update(value).digest("hex").slice(0, 16);
 const safe = (value: string | null, allowed: readonly string[]) => value !== null && allowed.includes(value) ? value : value === null ? null : "other";
 const kinds = ["prompt", "backupReminder", "scheduledBackup", "dailyBrief", "weeklySummary"];
-const codes = ["TIMEOUT", "ABORTED", "UNAUTHORIZED", "FORBIDDEN", "CONFIGURATION_ERROR", "SERVICE_UNAVAILABLE", "UPSTREAM_FAILED", "INTERNAL_ERROR", "VALIDATION_ERROR", "CONTEXT_LIMIT", "BACKGROUND_LIMIT", "NOT_FOUND", "CONFLICT", "RATE_LIMITED", "MODEL_UNAVAILABLE", "INTERRUPTED", "OUTCOME_UNKNOWN", "UNSUPPORTED_KIND"];
+const codes = ["TIMEOUT", "ABORTED", "UNAUTHORIZED", "FORBIDDEN", "CONFIGURATION_ERROR", "SERVICE_UNAVAILABLE", "UPSTREAM_FAILED", "INTERNAL_ERROR", "VALIDATION_ERROR", "CONTEXT_LIMIT", "BACKGROUND_LIMIT", "NOT_FOUND", "CONFLICT", "RATE_LIMITED", "MODEL_UNAVAILABLE", "INTERRUPTED", "OUTCOME_UNKNOWN", "UNSUPPORTED_KIND", "run-budget-unreadable"];
+const diagnosticCode = (code: string | null) => isBudgetRefusal(code) ? code : safe(code, codes);
+
 export async function exportExecutionDiagnostics() {
   const [scheduled, agents] = await Promise.all([
     db.scheduledRun.findMany({ orderBy: [{ startedAt: "desc" }, { id: "desc" }], take: 100 }),
@@ -99,12 +102,12 @@ export async function exportExecutionDiagnostics() {
       kind: safe(run.kind, kinds),
       trigger: safe(run.trigger, ["scheduled", "manual"]), status: safe(run.status, ["running", "approval_closed", "unverified", "succeeded", "failed", "interrupted", "waiting_approval", "skipped", "missed"]),
       missedCount: run.missedCount,
-      errorCode: safe(run.errorCode, codes), startedAt: run.startedAt, finishedAt: run.finishedAt,
+      errorCode: diagnosticCode(run.errorCode), startedAt: run.startedAt, finishedAt: run.finishedAt,
       hasConversation: !!run.chatId, hasBackup: !!run.backupId,
     })),
     agents: agents.map(run => ({ id: token(run.id), status: safe(run.status, ["running", "waiting_approval", "paused", "succeeded", "failed", "cancelled"]),
       startedAt: run.startedAt, finishedAt: run.finishedAt,
-      steps: run.steps.map(step => ({ state: safe(step.state, ["running", "waiting_approval", "done", "failed", "skipped", "denied", "cancelled"]), errorCode: safe(step.errorCode, codes) })),
+      steps: run.steps.map(step => ({ state: safe(step.state, ["running", "waiting_approval", "done", "failed", "skipped", "denied", "cancelled"]), errorCode: diagnosticCode(step.errorCode) })),
     })),
   };
 }

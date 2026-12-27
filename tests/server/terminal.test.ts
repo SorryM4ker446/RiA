@@ -2,7 +2,8 @@ import assert from "node:assert/strict";
 import { copyFileSync, mkdtempSync, realpathSync, renameSync, rmSync, existsSync, readFileSync, mkdirSync, symlinkSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import path from "node:path";
-import { spawn, spawnSync } from "node:child_process";
+import childProcess, { spawn, spawnSync } from "node:child_process";
+import { syncBuiltinESMExports } from "node:module";
 import { pathToFileURL } from "node:url";
 import { after, beforeEach, test } from "node:test";
 import { NextRequest } from "next/server";
@@ -16,7 +17,7 @@ const { createGrant, listGrants, revokeGrant } = await import("@/lib/local-files
 const { bindTerminalApproval, runTerminalCommand, getTerminalSession, stopTerminalSession, terminalEnvironment } = await import("@/lib/terminal/runtime");
 const { mergeConfiguredTerminalEnvironment } = await import("@/lib/terminal/environment");
 const { createChatToolSet } = await import("@/tools/catalog");
-const { startRun, cancelRun } = await import("@/lib/agent/runs");
+const { startRun, cancelRun, finishRun } = await import("@/lib/agent/runs");
 const { terminalInputSchema, TERMINAL_LIMITS, TERMINAL_MAX_TIMEOUT_SECONDS, TERMINAL_UNATTENDED_TIMEOUT_SECONDS } = await import("@/lib/terminal/schema");
 const permissionRoute = await import("@/app/api/directory-grants/[id]/route");
 const sessionsRoute = await import("@/app/api/terminal/sessions/[id]/route");
@@ -605,6 +606,112 @@ test("terminal approval inputs are immutable and cannot be claimed twice", async
   await assert.rejects(claimToolApproval(chat.id, response("different command")));
   await claimToolApproval(chat.id, response());
   await assert.rejects(claimToolApproval(chat.id, response()));
+});
+
+for (const reason of ["parent failure", "cost limit"] as const) {
+  test(`a late ${reason} during terminal preparation prevents process launch`, async () => {
+    const grant = await folder();
+    const chatId = await workspaceChat(grant.id);
+    const run = await startRun({ chatId, goal: "Late refusal", budget: { maxCostUsd: 1 } });
+    const input = await prepared(grant.id, win ? "Set-Content -Path launched.txt -Value started" : "echo started > launched.txt");
+    const result = await runTerminalCommand(input, undefined, run.id, { chatId, verifyWorkspaceTarget: async () => {
+      if (reason === "parent failure") await finishRun(run.id, "failed", "persistence-error");
+      else await db.agentRun.update({ where: { id: run.id }, data: { spentCostUsd: 1 } });
+    } });
+    assert.equal(existsSync(path.join(input.binding.cwd, "launched.txt")), false);
+    assert.equal(result.status, "stopped");
+    assert.equal(result.exitCode, null);
+    assert.ok(result.finishedAt);
+  });
+}
+
+for (const automatic of [true, false]) {
+  test(`a rule change just before spawn respects ${automatic ? "a revoked automatic decision" : "a claimed manual approval"}`, async () => {
+    const { getToolDescriptor, executeRegisteredTool } = await import("@/tools/catalog");
+    const grant = await folder();
+    const chatId = await workspaceChat(grant.id);
+    await db.chat.update({ where: { id: chatId }, data: { approvalRule: "full" } });
+    const run = await startRun({ chatId, goal: "Recheck approval" });
+    const input = await prepared(grant.id, win ? "Set-Content -Path launched.txt -Value started" : "echo started > launched.txt");
+    const tool = getToolDescriptor("runTerminalCommand")!;
+    const result = await executeRegisteredTool({ ...tool, async execute(context) {
+      const verify = context.verifyWorkspaceTarget;
+      return tool.execute({ ...context, verifyWorkspaceTarget: async () => {
+        await verify?.();
+        await db.chat.update({ where: { id: chatId }, data: { approvalRule: "ask" } });
+      } });
+    } }, input, { chatId, runId: run.id, trigger: "auto", automaticApproval: automatic ? "allow" : undefined });
+    assert.equal(existsSync(path.join(input.binding.cwd, "launched.txt")), !automatic);
+    assert.equal(result.output.status, automatic ? "stopped" : "completed");
+    assert.ok(result.output.finishedAt);
+  });
+}
+
+test("clearing the workspace during the final launch check prevents the command from starting", async () => {
+  const { getToolDescriptor, executeRegisteredTool } = await import("@/tools/catalog");
+  const grant = await folder();
+  const chatId = await workspaceChat(grant.id);
+  const run = await startRun({ chatId, goal: "Recheck workspace" });
+  const input = await prepared(grant.id, win ? "Set-Content -Path launched.txt -Value started" : "echo started > launched.txt");
+  const tool = getToolDescriptor("runTerminalCommand")!;
+  let cleared = false;
+  await assert.rejects(executeRegisteredTool({ ...tool, execute(context) {
+    return tool.execute({ ...context, verifyWorkspaceTarget: async () => {
+      await context.verifyWorkspaceTarget!();
+      await db.chat.update({ where: { id: chatId }, data: { workspaceGrantId: null } });
+      cleared = true;
+    } });
+  } }, input, { chatId, runId: run.id, trigger: "auto" }), { code: "FORBIDDEN" });
+  assert.ok(cleared);
+  assert.equal(existsSync(path.join(input.binding.cwd, "launched.txt")), false);
+  const step = await db.agentStep.findFirstOrThrow({ where: { runId: run.id } });
+  assert.ok(step.finishedAt);
+  assert.equal(step.state, "failed");
+  assert.equal(step.errorCode, "FORBIDDEN");
+});
+
+for (const cancel of [false, true]) {
+  test(cancel ? "cancelling before background terminal handoff stops the command"
+    : "a background terminal launch failure never hands back a running command", async t => {
+    const grant = await folder();
+    const chatId = await workspaceChat(grant.id);
+    const run = await startRun({ chatId, goal: "Start a background command" });
+    const input = await bindTerminalApproval({ grantId: grant.id, command: echo, runInBackground: true });
+    const id = input.binding.sessionId;
+    const controller = new AbortController();
+    const launch = spawn;
+    const hook = t.mock.method(childProcess, "spawn", (...args: Parameters<typeof spawn>) => {
+      if (!cancel) return launch(path.join(grant.realPath, "missing-shell"), [], { windowsHide: true });
+      const child = launch(...args);
+      child.once("spawn", () => controller.abort());
+      return child;
+    });
+    syncBuiltinESMExports();
+    try {
+      const command = runTerminalCommand(input, controller.signal, run.id, { chatId });
+      if (cancel) assert.equal((await command).status, "stopped");
+      else await assert.rejects(command, { code: "ENOENT" });
+    } finally {
+      hook.mock.restore();
+      syncBuiltinESMExports();
+    }
+    const session = getTerminalSession(id);
+    assert.equal(session.status, cancel ? "stopped" : "failed");
+    assert.ok(session.finishedAt);
+    const record = await db.backgroundTerminalCommand.findUniqueOrThrow({ where: { id } });
+    assert.equal((record.result as { status: string }).status, session.status);
+  });
+}
+
+test("a terminal command can use the final step it already reserved", async () => {
+  const grant = await folder();
+  const chatId = await workspaceChat(grant.id);
+  const run = await startRun({ chatId, goal: "Last step", budget: { maxSteps: 1 } });
+  const tools = await createChatToolSet({ toolIds: ["runTerminalCommand"], chatId, runId: run.id });
+  const input = await prepared(grant.id);
+  await tools.runTerminalCommand.execute!(input, {} as never);
+  assert.equal(getTerminalSession(input.binding.sessionId).status, "completed");
+  assert.deepEqual((await db.agentStep.findMany({ where: { runId: run.id } })).map(step => step.state), ["done"]);
 });
 
 test("cancelling an execution record stops its terminal command and keeps the step cancelled", async () => {

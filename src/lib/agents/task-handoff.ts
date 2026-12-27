@@ -1,24 +1,30 @@
 import type { ModelMessage } from "ai";
-import { summarizeWithInternalAgent } from "@/lib/chat/task-summary";
 import { t } from "@/lib/locale";
 import { estimateContentTokens, estimateContextTokens, type ContextBudget } from "@/lib/models/context-budget";
-import type { ModelRef } from "@/lib/models/preferences-schema";
 import { ApiError } from "@/lib/server/api-error";
-import type { TaskContextInfo } from "./context-info";
-import { eligibleContext, referenceText } from "./parent-context";
-import type { Delegation, TaskLifetime, TaskRequest } from "./task-runtime";
+import type { TaskContextInfo, TaskContextInput, TaskContextRecord } from "./context-info";
+import { eligibleContext, referenceText, type ParentContextAccess } from "./parent-context";
 
 type Reason = NonNullable<TaskContextInfo["reason"]>;
 const needsBrief = () => new ApiError({ code: "VALIDATION_ERROR", message: t("server.subagent.contextRequired") });
 type Inputs = {
   system: string; tools?: unknown; messages: ModelMessage[]; notes: ModelMessage[];
-  main: ModelRef; budget: ContextBudget; calibration: number; overflow?: unknown;
+  budget: ContextBudget; calibration: number; overflow?: unknown;
+};
+type HandoffRequest = TaskContextInput & {
+  chatId?: string | null;
+  onContext?: (info: TaskContextRecord) => Promise<void>;
+  compactionAllowance?: { readonly exhausted: boolean };
+};
+type HandoffServices = {
+  check: () => Promise<void>;
+  summarize: (records: string[], previous: string | undefined, focus: string) => Promise<string>;
 };
 
 /** A delegate owns one projection for its entire lifetime. A smaller window
  * can shorten it once, but cannot pull in newer parent or sibling work. */
-export async function taskHandoff(params: TaskRequest & TaskLifetime & { chatId?: string | null },
-  delegation: Delegation, tools: object, check: () => Promise<void>) {
+export async function taskHandoff(params: HandoffRequest, delegation: ParentContextAccess, tools: object,
+  { check, summarize }: HandoffServices) {
   const requested = params.context ?? "fresh";
   if (requested === "fresh") return;
   const snapshot = params.parentContext;
@@ -57,7 +63,7 @@ export async function taskHandoff(params: TaskRequest & TaskLifetime & { chatId?
     mode = "fresh";
     text = "";
   }
-  return async ({ system, tools: offer, messages, notes, main, budget, calibration, overflow }: Inputs) => {
+  return async ({ system, tools: offer, messages, notes, budget, calibration, overflow }: Inputs) => {
     // A failed projection cannot be resumed by the provider's fallback loop.
     if (blocked) throw needsBrief();
     blocked = true;
@@ -95,13 +101,9 @@ export async function taskHandoff(params: TaskRequest & TaskLifetime & { chatId?
           // A cached summary may itself exceed the receiving window. The
           // summarizer can batch records but cannot split its previous state.
           const reflow = source.summary && (reason === "window" || source.records.length === Number(!!latest));
-          const handoff = await summarizeWithInternalAgent({
-            main, records: reflow ? ["Previous task state: " + source.summary, ...records] : records,
-            previous: reflow ? undefined : source.summary, focus: referenceText(params.task),
-            scheduled: params.scheduled ?? params.unattended ?? false,
-            signal: params.signal, beforeSubmit: check, allowance: params.compactionAllowance,
-          });
-          text = [referenceText(handoff.state), ...pinned].join("\n\n");
+          const state = await summarize(reflow ? ["Previous task state: " + source.summary, ...records] : records,
+            reflow ? undefined : source.summary, referenceText(params.task));
+          text = [referenceText(state), ...pinned].join("\n\n");
         } catch {
           await check();
           await briefOnly(params.compactionAllowance?.exhausted ? "allowance" : "summary-failed");

@@ -311,7 +311,8 @@ function approvalMessage(chatId: string, messageId: string) {
 export async function approvalIsScheduled(chatId: string, messageId: string) {
   const row = await approvalMessage(chatId, messageId);
   if (!row) return false;
-  if (decodePersistedAssistantToolMessage(row.content)?.scheduled) return true;
+  const scheduled = decodePersistedAssistantToolMessage(row.content)?.scheduled;
+  if (scheduled !== undefined) return scheduled;
   // An approval already waiting when the app was updated can still be linked
   // to the scheduled run that saved it.
   return Boolean(await db.scheduledRun.findFirst({ where: {
@@ -327,6 +328,7 @@ export async function claimToolApproval(chatId: string, message: UIMessage, hist
   if (!existing || !persisted) {
     throw new ApiError({ code: "NOT_FOUND", message: t("server.approval.notFound") });
   }
+  const previous = persisted.completion;
   const decisions = message.parts.filter((part) => "state" in part && part.state === "approval-responded");
   if (decisions.length === 0) throw new ApiError({ code: "VALIDATION_ERROR", message: t("server.approval.decisionRequired") });
   for (const part of decisions) {
@@ -349,7 +351,7 @@ export async function claimToolApproval(chatId: string, message: UIMessage, hist
   }
   if (!persisted.tools.some(tool => tool.state === "approval-requested")) {
     const denied = persisted.tools.some(tool => tool.approval?.approved === false);
-    persisted.completion = { ...persisted.completion, delivery: denied ? "blocked" : "unverified",
+    persisted.completion = { ...previous, missingEvidence: undefined, delivery: denied ? "blocked" : "unverified",
       reason: denied ? "operation-denied" : "awaiting-verification" };
   }
   // Preflight can outlive the history it checked. Rewrites change the revision,
@@ -373,7 +375,13 @@ export async function claimToolApproval(chatId: string, message: UIMessage, hist
   if (claimed.count !== 1) {
     throw new ApiError({ code: "CONFLICT", message: t(historyRevision === undefined ? "server.approval.alreadyProcessed" : "server.approval.noLongerPending") });
   }
-  return [...new Set([...(persisted.runIds ?? []), ...(persisted.runId ? [persisted.runId] : [])])];
+  // Resume from the same saved snapshot whose approval we just claimed.
+  return {
+    runIds: [...new Set([...(persisted.runIds ?? []), ...(persisted.runId ? [persisted.runId] : [])])],
+    ...(previous?.missingEvidence ? { missingEvidence: previous.missingEvidence } : {}),
+    ...(previous?.offeredTools ? { offeredTools: previous.offeredTools } : {}),
+    ...(persisted.skippedTool ? { skippedTool: persisted.skippedTool } : {}),
+  };
 }
 
 /**
@@ -399,7 +407,7 @@ export async function declineToolApprovals(chatId: string, messageId: string, re
     tool.state = "output-denied";
     tool.approval = { ...tool.approval!, approved: false, reason };
   }
-  persisted.completion = { ...persisted.completion, delivery: "blocked", reason: "operation-denied" };
+  persisted.completion = { ...persisted.completion, missingEvidence: undefined, delivery: "blocked", reason: "operation-denied" };
   // Guarded on the content read, so a decision made at the same moment elsewhere wins once.
   const declined = await db.message.updateMany({
     where: { id: existing.id, content: existing.content },

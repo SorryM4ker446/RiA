@@ -3,7 +3,7 @@ import { randomUUID } from "node:crypto";
 import { existsSync, mkdtempSync, readFileSync, realpathSync, writeFileSync } from "node:fs";
 import { dirname, join } from "node:path";
 import { after, beforeEach, test, type TestContext } from "node:test";
-import type { LanguageModelV3StreamPart } from "@ai-sdk/provider";
+import type { LanguageModelV3CallOptions, LanguageModelV3StreamPart } from "@ai-sdk/provider";
 import { NextRequest } from "next/server";
 import { createTestDatabase } from "../helpers/database";
 import { localAccessCookie } from "../helpers/local-access";
@@ -15,9 +15,10 @@ const cleanup = createTestDatabase();
 process.env.RIA_TEST_PROVIDER = "1";
 const { db } = await import("@/db");
 const chat = await import("@/app/api/chat/route");
-const { decodePersistedAssistantToolMessage } = await import("@/lib/ai/ui-message");
-const { listRuns, recordStep } = await import("@/lib/agent/runs");
-const { readRestartEvidence, readRestartPage, selectRestartPage, matchesUnconfirmedOperation } = await import("@/lib/chat/restart-evidence");
+const { decodePersistedAssistantToolMessage, encodePersistedAssistantToolMessage, encodePersistedUserMessage } = await import("@/lib/ai/ui-message");
+const { recordStep } = await import("@/lib/agent/runs");
+const { listRuns } = await import("@/lib/agent/run-history");
+const { readRestartEvidence, restartStepInput, readRestartPage, selectRestartPage, matchesUnconfirmedOperation } = await import("@/lib/chat/restart-evidence");
 const { bindTerminalApproval, getTerminalSession, runTerminalCommand, prepareBackgroundCommandContext } = await import("@/lib/terminal/runtime");
 const { applyProjectEdit, bindProjectEdit } = await import("@/lib/project-files/service");
 const { applyUndo, prepareUndoContext } = await import("@/lib/checkpoints/undo");
@@ -94,6 +95,17 @@ test("recovery checks pending operations before paging past a long tail of reads
     offset = result.nextOffset;
   } while (offset !== null);
   assert.equal(ids.size, 144);
+  const input = restartStepInput(chatId, evidence);
+  assert.ok(!("history" in input));
+  const selecting = selectRestartPage(chatId, history, runId, 8);
+  assert.equal(input.takePage(), undefined);
+  const overlapping = assert.rejects(selectRestartPage(chatId, history, runId, 16), { code: "CONFLICT" });
+  await Promise.all([selecting, overlapping]);
+  await assert.rejects(selectRestartPage(chatId, history, runId, 16), { code: "CONFLICT" });
+  assert.match(input.takePage() ?? "", /offset 8\b/);
+  assert.equal(input.takePage(), undefined);
+  await selectRestartPage(chatId, history, runId, 16);
+  assert.match(input.takePage() ?? "", /offset 16\b/);
   const narrow = await readRestartEvidence(chatId, "continue", grantId, [], selected, { inputTokens: 2048 });
   const next = (await readRestartPage(chatId, narrow?.history, runId, 0)).nextOffset;
   assert.ok(next && next > 0 && next < 8);
@@ -135,6 +147,299 @@ test("unfinished delegated work can be checked without reopening a settled paren
   const evidence = await readRestartEvidence(chatId, undefined, undefined, [], { runId, visibleHistory: [] });
   assert.match(evidence!.text, /sendMessage.*outcome unknown.*Rescheduled/);
   assert.equal(await matchesUnconfirmedOperation(evidence?.history, "sendMessage", {}), true);
+});
+
+const schedule = { title: "Recover the review", prompt: "Check progress", cron: "0 9 * * *", timeZone: "UTC" };
+const pendingApproval = (runId: string, runIds?: string[], input = schedule) => encodePersistedAssistantToolMessage({
+  type: "assistant-tool-message", runId, runIds, text: "", completion: { delivery: "waiting_approval" },
+  tools: [{ toolName: "createTask", toolCallId: "schedule", input, state: "approval-requested", approval: { id: "decision" } }],
+});
+
+const completedReply = (runId: string, runIds: string[]) => encodePersistedAssistantToolMessage({
+  type: "assistant-tool-message", runId, runIds, text: "The request was reviewed.", completion: { delivery: "reported" }, tools: [],
+});
+
+async function checkRepeatedWriteAfterApproval(t: TestContext, explicit: boolean) {
+  const { chatId, runId, grantId, startedAt } = await workspace();
+  const task = { ...schedule, title: explicit ? "Review a selected execution" : "Review submitted work" };
+  await db.agentRun.update({ where: { id: runId }, data: { status: "succeeded", stopReason: "awaiting-approval", finishedAt: startedAt } });
+  await db.agentStep.create({ data: { runId, position: 1, kind: "tool", parentToolCallId: "worker", toolName: "createTask",
+    input: task, state: "running", startedAt } });
+  const later = new Date(+startedAt + 5_000);
+  const final = await db.agentRun.create({ data: { chatId, goal: "Finish the reply", startedAt: later, status: "succeeded", finishedAt: later } });
+  if (explicit) {
+    // The execution list groups the reply and resumes its latest eligible stage.
+    await db.backgroundTerminalCommand.create({ data: { id: randomUUID(), runId: final.id, grantId,
+      grantRevision: startedAt.toISOString(), startedAt: later, command: "check status" } });
+  }
+  // The approval updated the original message in place, before the final run's timestamp.
+  const reply = await db.message.create({ data: { chatId, role: "assistant", createdAt: startedAt,
+    content: completedReply(final.id, [runId, final.id]) } });
+  const ordinary = languageModel.doStream.bind(languageModel);
+  let calls = 0;
+  t.mock.method(languageModel, "doStream", async (options: LanguageModelV3CallOptions) => {
+    if (++calls > 1) return ordinary(options);
+    return { stream: new ReadableStream<LanguageModelV3StreamPart>({ start(controller) {
+      controller.enqueue({ type: "stream-start", warnings: [] });
+      controller.enqueue({ type: "tool-call", toolCallId: "repeat", toolName: "createTask", input: JSON.stringify(task) });
+      controller.enqueue({ type: "finish", finishReason: { unified: "tool-calls", raw: undefined },
+        usage: { inputTokens: { total: 1, noCache: 1, cacheRead: 0, cacheWrite: 0 }, outputTokens: { total: 1, text: 1, reasoning: 0 } } });
+      controller.close();
+    } }) };
+  });
+  const response = await send(chatId, { ...user("next"), ...(explicit ? { metadata: { resumeRunId: final.id } } : {}) });
+  assert.equal(response.status, 200);
+  await wireText(response);
+  assert.equal(await db.scheduledJob.count({ where: { title: task.title } }), 0);
+  assert.equal(calls, 1);
+  const row = await db.message.findFirstOrThrow({ where: { chatId, role: "assistant", id: { not: reply.id } } });
+  const saved = decodePersistedAssistantToolMessage(row.content)!;
+  assert.equal(saved.tools[0]?.state, "approval-requested");
+  assert.equal(saved.completion?.delivery, "waiting_approval");
+}
+
+test("an ordinary follow-up after completed approval still asks before repeating a delegated write lost on restart",
+  t => checkRepeatedWriteAfterApproval(t, false));
+test("continuing a selected stage after completed approval asks before repeating an earlier write in that reply",
+  t => checkRepeatedWriteAfterApproval(t, true));
+
+test("only linked stages of the adjacent reply guard a repeat, without changing the selected execution or its page", async () => {
+  const { chatId, runId, grantId, startedAt } = await workspace();
+  const time = (seconds: number) => new Date(+startedAt + seconds * 1000);
+  const other = await db.chat.create({ data: { title: "Other chat" } });
+  const stage = async (title: string, seconds: number, owner = chatId) => {
+    const run = await db.agentRun.create({ data: { chatId: owner, goal: title, startedAt: time(seconds),
+      status: "succeeded", finishedAt: time(seconds) } });
+    await db.agentStep.create({ data: { runId: run.id, position: 1, kind: "tool", state: "running",
+      parentToolCallId: "worker", toolName: "createTask", input: { title }, startedAt: time(seconds) } });
+    return run.id;
+  };
+  const earlier = await stage("older question", -2);
+  const foreign = await stage("other conversation", 1, other.id);
+  const first = await stage("first write", 1);
+  const second = await stage("second write", 2);
+  const unlinked = await stage("unrelated", 3);
+  const receipt = { runId: first, grantId, grantRevision: startedAt.toISOString(), startedAt: time(1) };
+  await db.backgroundTerminalCommand.createMany({ data: [
+    { ...receipt, id: randomUUID(), command: "earlier pending command" },
+    { ...receipt, id: randomUUID(), grantRevision: time(-1).toISOString(), command: "expired grant" },
+    { ...receipt, id: randomUUID(), grantId: "other-workspace", command: "different workspace" },
+  ] });
+  await db.agentRun.update({ where: { id: runId }, data: { startedAt: time(4), status: "succeeded", finishedAt: time(4) } });
+  await db.backgroundTerminalCommand.createMany({ data: Array.from({ length: 9 }, (_, index) => ({
+    id: randomUUID(), runId, grantId, grantRevision: startedAt.toISOString(), command: "check " + index,
+    startedAt: new Date(+time(4) + index), result: { status: "completed", exitCode: 0, stdout: "", stderr: "",
+      outputOmitted: false, finishedAt: time(5).toISOString() },
+  })) });
+  const reply = await db.message.create({ data: { chatId, role: "assistant", createdAt: time(1),
+    content: completedReply(runId, [earlier, foreign, first, second, runId]) } });
+  const ordinary = await readRestartEvidence(chatId, "follow-up", grantId, []);
+  const selected = await readRestartEvidence(chatId, undefined, grantId, [], { runId, visibleHistory: [] });
+  assert.equal(selected?.sourceRunId, runId);
+  assert.deepEqual(selected?.history?.records, ordinary?.history?.records);
+  for (const evidence of [ordinary, selected]) {
+    const history = evidence?.history;
+    assert.ok(history);
+    assert.equal(history.runId, runId);
+    assert.equal(history.goal, "Check progress");
+    assert.equal(history.unknown, 0);
+    assert.equal(history.records.length, 9);
+    assert.doesNotMatch(evidence.text, /first write|second write|earlier pending command/);
+    assert.match((await readRestartPage(chatId, history, runId, 8)).text, /check 0/);
+    await assert.rejects(readRestartPage(chatId, history, first), { code: "FORBIDDEN" });
+    for (const title of ["first write", "second write"]) assert.equal(await matchesUnconfirmedOperation(history, "createTask", { title }), true);
+    for (const title of ["older question", "other conversation", "unrelated"]) {
+      assert.equal(await matchesUnconfirmedOperation(history, "createTask", { title }), false);
+    }
+    assert.equal(await matchesUnconfirmedOperation(history, "runTerminalCommand", { command: "earlier pending command" }), true);
+    for (const command of ["expired grant", "different workspace"]) {
+      assert.equal(await matchesUnconfirmedOperation(history, "runTerminalCommand", { command }), false);
+    }
+  }
+  const separate = await readRestartEvidence(chatId, undefined, grantId, [], { runId: unlinked, visibleHistory: [] });
+  assert.equal(await matchesUnconfirmedOperation(separate?.history, "createTask", { title: "unrelated" }), true);
+  assert.equal(await matchesUnconfirmedOperation(separate?.history, "createTask", { title: "first write" }), false);
+
+  // A decision on the follow-up keeps its prior guards. A later, independent user turn drops them.
+  const next = await db.message.create({ data: { chatId, role: "user", content: "Continue", createdAt: time(6) } });
+  const unrelated = await stage("past the reply window", 6);
+  const current = await stage("current write", 7);
+  const pending = await db.message.create({ data: { chatId, role: "assistant", createdAt: time(8), content: pendingApproval(current) } });
+  await db.message.update({ where: { id: reply.id }, data: { content: completedReply(runId, [first, second, runId, unrelated]) } });
+  const selectedAgain = await readRestartEvidence(chatId, undefined, grantId, [], { runId, visibleHistory: [] });
+  assert.equal(await matchesUnconfirmedOperation(selectedAgain?.history, "createTask", { title: "first write" }), true);
+  assert.equal(await matchesUnconfirmedOperation(selectedAgain?.history, "createTask", { title: "past the reply window" }), false);
+  const outside = await readRestartEvidence(chatId, undefined, grantId, [], { runId: unrelated, visibleHistory: [] });
+  assert.equal(await matchesUnconfirmedOperation(outside?.history, "createTask", { title: "first write" }), false);
+  for (const source of [undefined, { runId, visibleHistory: [] }]) {
+    const resumed = await readRestartEvidence(chatId, next.id, grantId, [], source, { approvalReplyId: pending.id });
+    assert.equal(resumed?.history?.runId, runId);
+    for (const title of ["first write", "second write", "current write"]) {
+      assert.equal(await matchesUnconfirmedOperation(resumed?.history, "createTask", { title }), true);
+    }
+    assert.equal(await matchesUnconfirmedOperation(resumed?.history, "createTask", { title: "past the reply window" }), false);
+  }
+  const later = await readRestartEvidence(chatId, "another", grantId, []);
+  assert.equal(await matchesUnconfirmedOperation(later?.history, "createTask", { title: "first write" }), false);
+});
+
+const reportNotice = { kind: "subagents" as const, titles: ["Review"] };
+const approvalScenarios = ["ordinary reply", "report notice", "explicit history", "omitted notice metadata"] as const;
+for (const scenario of approvalScenarios) {
+  test(`resuming an approval after restart honors one decision and blocks a repeat of an unconfirmed delegated write (${scenario})`,
+    t => checkResumedWrite(t, scenario));
+}
+
+async function checkResumedWrite(t: TestContext, scenario: typeof approvalScenarios[number]) {
+  const { chatId, runId, startedAt } = await workspace();
+  const task = { ...schedule, title: "Review after " + scenario };
+  const question = await db.message.findFirstOrThrow({ where: { chatId, role: "user" } });
+  const notice = scenario !== "ordinary reply";
+  const text = notice ? "Review the attached report." : question.content;
+  if (notice) {
+    const earlier = new Date(+startedAt - 2_000);
+    await db.message.create({ data: { chatId, role: "user", content: "Previous task", createdAt: new Date(+earlier - 1_000) } });
+    const prior = await db.agentRun.create({ data: { chatId, goal: "Unrelated earlier execution", startedAt: earlier } });
+    await db.agentStep.create({ data: { runId: prior.id, position: 1, kind: "tool", toolName: "createTask",
+      input: { title: "Unrelated earlier write" }, state: "running", startedAt: earlier } });
+    await db.message.update({ where: { id: question.id }, data: { content: encodePersistedUserMessage({
+      type: "user-message", text, files: [], notice: reportNotice,
+    }) } });
+  }
+  await db.agentRun.update({ where: { id: runId }, data: { status: "succeeded", stopReason: "awaiting-approval", finishedAt: startedAt } });
+  await db.agentStep.create({ data: { runId, position: 1, kind: "tool", parentToolCallId: "worker", toolName: "createTask",
+    input: task, state: "running", startedAt } });
+  const reply = await db.message.create({ data: { chatId, role: "assistant", clientMessageId: "pending", content: pendingApproval(runId, undefined, task) } });
+  let calls = 0;
+  let prompt = "";
+  t.mock.method(languageModel, "doStream", async (options: LanguageModelV3CallOptions) => ({ stream: new ReadableStream<LanguageModelV3StreamPart>({ start(controller) {
+    prompt = JSON.stringify(options.prompt);
+    const repeat = ++calls === 1;
+    controller.enqueue({ type: "stream-start", warnings: [] });
+    if (repeat) controller.enqueue({ type: "tool-call", toolCallId: "repeat", toolName: "createTask", input: JSON.stringify(task) });
+    controller.enqueue({ type: "finish", finishReason: { unified: repeat ? "tool-calls" : "stop", raw: undefined },
+      usage: { inputTokens: { total: 1, noCache: 1, cacheRead: 0, cacheWrite: 0 }, outputTokens: { total: 1, text: 1, reasoning: 0 } } });
+    controller.close();
+  } }) }));
+  const decision = { id: "pending", role: "assistant", parts: [{ type: "tool-createTask", state: "approval-responded",
+    toolCallId: "schedule", input: task, approval: { id: "decision", approved: true } }] };
+  const response = await chat.POST(new NextRequest("http://localhost/api/chat", {
+    method: "POST", headers: { cookie: localAccessCookie(), "content-type": "application/json" },
+    body: JSON.stringify({ chatId, storedHistory: scenario === "ordinary reply" || scenario === "report notice",
+      messages: [{ id: question.id, role: "user", parts: [{ type: "text", text }],
+        ...(notice && scenario !== "omitted notice metadata" ? { metadata: { notice: reportNotice } } : {}) }, decision] }),
+  }));
+  assert.equal(response.status, 200);
+  await wireText(response);
+  assert.equal(await db.scheduledJob.count({ where: { title: task.title } }), 1);
+  assert.equal(calls, 1);
+  assert.match(prompt, /unknown outcomes: 1/);
+  assert.doesNotMatch(prompt, /Unrelated earlier/);
+  const saved = decodePersistedAssistantToolMessage((await db.message.findUniqueOrThrow({ where: { id: reply.id } })).content)!;
+  assert.equal(saved.tools.at(-1)?.toolCallId, "repeat");
+  assert.equal(saved.tools.at(-1)?.state, "approval-requested");
+  assert.equal(saved.completion?.delivery, "waiting_approval");
+}
+
+test("a new automatic report notice does not resume the preceding execution after a restart", async t => {
+  const { runUnattendedTurn } = await import("@/lib/chat/unattended");
+  const { chatId, runId, startedAt } = await workspace();
+  await db.agentStep.create({ data: { runId, position: 1, kind: "tool", toolName: "createTask",
+    input: { title: "Unrelated earlier write" }, state: "running", startedAt } });
+  const ordinary = languageModel.doStream.bind(languageModel);
+  const prompts: string[] = [];
+  t.mock.method(languageModel, "doStream", async (options: LanguageModelV3CallOptions) => {
+    prompts.push(JSON.stringify(options.prompt));
+    return ordinary(options);
+  });
+  const result = await runUnattendedTurn({ chatId, text: "Review the attached report.", callSource: "chat", source: "chat",
+    notice: reportNotice, signal: new AbortController().signal });
+  assert.equal(result.status, "succeeded");
+  assert.equal(prompts.length, 1);
+  assert.doesNotMatch(prompts[0], /Unrelated earlier write|Execution evidence from/);
+  assert.equal(prompts[0].includes(runId), false);
+});
+
+test("approval recovery checks linked writes across decisions without changing the original page or reading other turns", async () => {
+  const { chatId, grantId, runId, startedAt } = await workspace();
+  const time = (seconds: number) => new Date(+startedAt + seconds * 1000);
+  await db.agentStep.createMany({ data: Array.from({ length: 9 }, (_, index) => ({
+    runId, position: index + 1, kind: "tool", toolName: "readProjectFile", state: "done", input: { grantId, path: "document-" + index },
+  })) });
+  const question = await db.message.create({ data: { chatId, role: "user", content: "Continue", createdAt: time(2) } });
+  const other = await db.chat.create({ data: { title: "Other conversation" } });
+  const stage = async (title: string, startedAt: Date, owner = chatId) => {
+    const run = await db.agentRun.create({ data: { chatId: owner, goal: title, startedAt, status: "succeeded",
+      stopReason: "awaiting-approval", finishedAt: startedAt } });
+    await db.agentStep.create({ data: { runId: run.id, kind: "tool", parentToolCallId: "worker", position: 1,
+      toolName: "createTask", input: { title }, state: "running", startedAt } });
+    return run.id;
+  };
+  const earlier = await stage("earlier", time(-1));
+  const first = await stage("first decision", time(3));
+  const second = await stage("second decision", time(5));
+  await stage("unlinked", time(6));
+  const foreign = await stage("other chat", time(6), other.id);
+  await db.message.create({ data: { chatId, role: "user", content: "Next request", createdAt: time(7) } });
+  const later = await stage("later", time(8));
+  const live = await stage("current process", new Date());
+  await db.backgroundTerminalCommand.create({ data: { id: randomUUID(), runId: first, grantId, grantRevision: startedAt.toISOString(),
+    startedAt: time(3), command: "append receipt" } });
+  const reply = await db.message.create({ data: { chatId, role: "assistant", createdAt: time(4),
+    content: pendingApproval(second, [earlier, first, foreign, later, live]) } });
+  for (const source of [undefined, { runId, visibleHistory: [] }]) {
+    const evidence = await readRestartEvidence(chatId, question.id, grantId, [], source, { approvalReplyId: reply.id });
+    const history = evidence?.history;
+    assert.ok(history);
+    assert.equal(history.runId, runId);
+    assert.equal(history.unknown, 0);
+    assert.equal(history.records.length, 9);
+    assert.doesNotMatch(evidence.text, /document-0|decision|append receipt/);
+    assert.match((await readRestartPage(chatId, history, runId, 8)).text, /document-0/);
+    await assert.rejects(readRestartPage(chatId, history, second), { code: "FORBIDDEN" });
+    for (const title of ["first decision", "second decision"]) {
+      assert.equal(await matchesUnconfirmedOperation(history, "createTask", { title }), true, title);
+    }
+    for (const title of ["unlinked", "earlier", "later", "other chat", "current process"]) {
+      assert.equal(await matchesUnconfirmedOperation(history, "createTask", { title }), false, title);
+    }
+    assert.equal(await matchesUnconfirmedOperation(history, "runTerminalCommand", { command: "append receipt" }), true);
+  }
+});
+
+test("approval recovery pages only the linked unknown operations still in scope", async () => {
+  const { chatId, runId, grantId, startedAt } = await workspace();
+  await db.agentRun.update({ where: { id: runId }, data: { status: "succeeded", stopReason: "awaiting-approval", finishedAt: startedAt } });
+  await db.message.create({ data: { chatId, role: "assistant", clientMessageId: "reply", content: pendingApproval(runId) } });
+  await db.agentStep.createMany({ data: Array.from({ length: 70 }, (_, index) => ({
+    runId, position: index + 1, kind: "tool", toolName: "createTask", input: { title: "job-" + index }, state: "running", startedAt,
+  })) });
+  await db.agentStep.create({ data: { runId, position: 71, kind: "tool", toolName: "createTask",
+    input: { title: "not started" }, state: "waiting_approval", startedAt } });
+  const command = { runId, grantId, grantRevision: startedAt.toISOString(), startedAt };
+  await db.backgroundTerminalCommand.createMany({ data: [
+    { ...command, id: randomUUID(), command: "receipt missing" },
+    { ...command, id: randomUUID(), command: "older permission", grantRevision: new Date(+startedAt - 1).toISOString() },
+    { ...command, id: randomUUID(), command: "already settled", result: { status: "completed", exitCode: 0,
+      stdout: "", stderr: "", outputOmitted: false, finishedAt: startedAt.toISOString() } },
+  ] });
+  const history = (await readRestartEvidence(chatId, undefined, grantId, [], undefined, { approvalReplyId: "reply" }))?.history;
+  assert.ok(history);
+  assert.equal(history.runId, runId);
+  assert.equal(history.unknown, 71);
+  assert.equal(history.records.length, 71);
+  assert.equal((await readRestartPage(chatId, history, runId)).nextOffset, 8);
+  const last = await readRestartPage(chatId, history, runId, 64);
+  assert.match(last.text, /receipt missing/);
+  assert.equal(last.nextOffset, null);
+  assert.equal(await matchesUnconfirmedOperation(history, "createTask", { title: "job-0" }), true);
+  assert.equal(await matchesUnconfirmedOperation(history, "createTask", { title: "not started" }), false);
+  for (const command of ["older permission", "already settled"]) {
+    assert.equal(await matchesUnconfirmedOperation(history, "runTerminalCommand", { command }), false);
+  }
+  await db.directoryGrant.update({ where: { id: grantId }, data: { updatedAt: new Date() } });
+  await assert.rejects(matchesUnconfirmedOperation(history, "runTerminalCommand", { command: "receipt missing" }), { code: "FORBIDDEN" });
+  await assert.rejects(readRestartPage(chatId, history, runId), { code: "FORBIDDEN" });
 });
 
 test("visible parent results do not hide a delegated action with the same call ID", async () => {

@@ -3,7 +3,8 @@ import { db } from "@/db";
 import { isTurnLive, onTurnEvent, waitForUnstartedTurnRelease } from "@/lib/chat/live-turns";
 import type { UnattendedOutcome } from "@/lib/chat/unattended";
 import { awaitsApproval } from "@/lib/conversations/query";
-import { hasReportToContinue, hasRunningBackgroundSubagents, onSubagentFinished, pendingSubagentReports, startSubagent, undeliveredSubagentReports, type StartSubagent } from "@/lib/agents/subagents";
+import { hasRunningBackgroundSubagents } from "./live-subagents";
+import { hasReportToContinue, onSubagentFinished, pendingSubagentReports, startSubagent, undeliveredSubagentReports, type StartSubagent } from "./subagents";
 
 /*
  * What happens to a background sub-agent's report once the turn that started it
@@ -92,9 +93,9 @@ async function wakeIfDue(chatId: string): Promise<void> {
   let reportsChanged = false;
   try {
     if (reservation && (!(await reservation) || isTurnLive(chatId))) return;
-    if (await awaitsApproval(chatId) || !(await hasReportToContinue(chatId))) return;
-    const reports = await pendingSubagentReports(chatId, [], null);
-    if (!reports.text) return;
+    if (await awaitsApproval(chatId)) return;
+    const reports = await pendingSubagentReports(chatId, [], null, [], "wake");
+    if (!reports.ids.length) return;
     // A task can also be started by hand. Its report is still unattended,
     // but the launch determines which spending limits apply.
     const task = await db.scheduledJob.findFirst({ where: { chatId }, select: { id: true } });

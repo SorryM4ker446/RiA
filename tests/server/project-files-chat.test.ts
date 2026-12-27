@@ -46,6 +46,29 @@ const ui = (id: string, text: string): UIMessage => ({ id, role: "user", parts: 
 const request = (body: unknown) => new NextRequest("http://localhost/api/chat", { method: "POST", headers: { cookie: localAccessCookie(), "content-type": "application/json" }, body: JSON.stringify(body) });
 const usage = { inputTokens: { total: 10, noCache: 10, cacheRead: 0, cacheWrite: 0 }, outputTokens: { total: 10, text: 10, reasoning: 0 } };
 
+test("a queued model call cannot submit the previous workspace after a switch even without project instructions", async t => {
+  const { observeLanguageModel } = await import("@/lib/models/observe-language");
+  const { compactionsSettled } = await import("@/lib/chat/compaction");
+  t.after(compactionsSettled);
+  const root = realpathSync.native(mkdtempSync(join(tmpdir(), "ria-edit-chat-"))); roots.push(root);
+  const grant = await createGrant({ path: root });
+  const { id: chatId } = await db.chat.create({ data: { title: "Project", workspaceGrantId: grant.id } });
+  let checked = false;
+  const sent = t.mock.method(languageModel, "doStream");
+  providerState.chatFactory = (ref, options) => observeLanguageModel(languageModel, ref, () => languageModel, {
+    ...options, beforeSubmit: async () => {
+      checked = true;
+      await db.chat.update({ where: { id: chatId }, data: { workspaceGrantId: null } });
+      await options?.beforeSubmit?.();
+    },
+  });
+  const response = await route.POST(request({ chatId, messages: [ui("inspect", "Check this workspace.")] }));
+  await response.text();
+  assert.equal(checked, true);
+  assert.equal(sent.mock.callCount(), 0);
+  assert.equal((await db.agentRun.findFirstOrThrow({ where: { chatId } })).status, "failed");
+});
+
 for (const format of ["png", "svg"] as const) test(`a saved local ${format} is sent again for a follow-up and an explicit image edit only while its source is current`, async t => {
   const { loadRecordedImage } = await import("@/lib/project-files/image-reference");
   const { runGenerateImage } = await import("@/tools/definitions/generate-image");

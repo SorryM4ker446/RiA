@@ -1,27 +1,23 @@
+import { notifyObserver } from "@/lib/agent/observer";
+import type { NotRun } from "./report-context";
 import { deliveryEvidence, reportFailure } from "@/lib/chat/finish-reason";
 import { generateText, wrapLanguageModel, type ModelMessage } from "ai";
-import { convertToLanguageModelPrompt, standardizePrompt } from "ai/internal";
-import { prepareToolDefinitions } from "@/lib/chat/tool-definitions";
+import { createStepTarget } from "@/lib/agent/model-step";
+import { stepPrompt, stepResources } from "@/lib/chat/step-resources";
+import { createStepHarness } from "@/lib/agent/step-harness";
+import { createModelRuntime } from "@/lib/agent/model-runtime";
 import { getChatModel } from "@/lib/ai/client";
-import { prepareDelegation, taskExecutionGuard, type Delegation, type TaskRequest, type TaskLifetime } from "./task-runtime";
+import { prepareDelegation, type Delegation, type TaskRequest, type TaskLifetime } from "./task-runtime";
 import { createStepContext } from "@/lib/chat/step-context";
-import { createModelProgress } from "@/tools/model-progress";
 import { summarizeWithInternalAgent } from "@/lib/chat/task-summary";
 import { withModelCallSource } from "@/lib/models/call-context";
-import { contextBudget } from "@/lib/models/context-budget";
 import { contextCalibration } from "@/lib/models/context-calibration";
-import { isContextOverflow } from "@/lib/models/context-overflow";
 import { ApiError } from "@/lib/server/api-error";
-import { projectReasoning } from "@/lib/models/reasoning-replay";
 import { t } from "@/lib/locale";
 import { getModelPreferences, modelInLibrary } from "@/lib/models/preferences";
-import { modelRefKey } from "@/lib/models/preferences-schema";
-import { stepToolOffer } from "@/tools/deferred";
 import { createModelTools } from "@/tools/execution";
 import { DELIVERABLE_INSTRUCTIONS, TOOL_ORDER_INSTRUCTIONS } from "@/lib/prompts";
 import { TERMINAL_FOLDER_TOOLS } from "@/tools/terminal-companions";
-import { createLocalFileImages } from "@/lib/project-files/content";
-import { prepareStepImages } from "@/lib/chat/step-images";
 import { taskHandoff } from "./task-handoff";
 
 /*
@@ -43,10 +39,14 @@ import { taskHandoff } from "./task-handoff";
  * it. Several started in one step run side by side.
  */
 
-export type NotRun = { tool: string; input?: unknown; reason: string };
 export type TaskAgentResult = { status: "done" | "failed"; report: string; notRun: NotRun[]; toolCalls: number; error?: string };
 
 const NOT_RUN_REASON = "Not run: under this conversation's approval rule, this action needs the user's approval, which a sub-agent cannot ask for. Carry on without it, and list it in your report so the main assistant can do it.";
+
+function needsSmallerHandoff(error: unknown) {
+  return error instanceof ApiError && error.code === "CONTEXT_LIMIT" && error.details && typeof error.details === "object"
+    && ("estimatedInputTokens" in error.details || "projectLimit" in error.details);
+}
 
 function instructions(now: Date, continuation: boolean, delegation: Delegation, inherited: boolean) {
   const zone = Intl.DateTimeFormat().resolvedOptions().timeZone;
@@ -78,27 +78,28 @@ export async function runTaskAgent(params: TaskRequest & TaskLifetime & {
 }, prepared?: Delegation): Promise<TaskAgentResult> {
   if (params.history && params.context) throw new Error(t("server.subagent.contextConflict"));
   const delegation = prepared ?? await prepareDelegation(params);
-  const checkExecution = taskExecutionGuard(delegation, params);
+  const runtime = createModelRuntime(params, delegation.scope);
+  const checkExecution = runtime.requirePermission;
   const scheduled = params.scheduled ?? params.unattended ?? false;
   const notRun: NotRun[] = [];
   const preferences = await getModelPreferences();
   const model = await modelInLibrary("chat", params.modelRef);
   if (!model) return { status: "failed", report: "", notRun, toolCalls: 0, error: "The conversation's model is not available." };
 
-  let activeRef = params.modelRef, imageInput = model.supportsImageInput;
-  const localFileImages = createLocalFileImages(() => imageInput);
-  const budget = contextBudget(model, preferences.contextLimits[modelRefKey(params.modelRef)]);
+  const target = createStepTarget(params.modelRef, model, preferences.contextLimits, stepResources);
+  const { initialBudget: budget, localFileImages } = target;
   let missingReceipt = false;
   const messages: ModelMessage[] = [...(params.history ?? []), { role: "user", content: params.task }];
   let currentMessages = messages;
   const modelTools = await createModelTools({ onStepRecordFailure: () => { missingReceipt = true; },
     budget, signal: params.signal, modelRef: params.modelRef, chatId: params.chatId, runId: params.runId, toolIds: params.toolIds, usesMemory: false,
-    documentCollections: params.documentCollections, unattended: params.unattended ?? false, scheduled, localFileImages, activeModel: () => activeRef,
+    documentCollections: params.documentCollections, unattended: params.unattended ?? false, scheduled, localFileImages, activeModel: () => target.ref,
     reviewHistory: params.reviewHistory, reviewUserText: params.userText, restartHistory: params.restartHistory,
     // Review this child's actual actions, even if they were folded out of
     // its prompt. Neither the brief nor an earlier report is a user request.
     reviewMessages: () => currentMessages.slice(messages.length),
-    subagent: { delegation, id: params.subagentId, parentToolCallId: params.parentToolCallId, userText: params.userText, beforeSubmit: checkExecution,
+    beforeReview: checkExecution,
+    subagent: { delegation, id: params.subagentId, parentToolCallId: params.parentToolCallId, userText: params.userText,
       onStep: params.onStep, hold: (tool, input) => {
         notRun.push({ tool, input, reason: NOT_RUN_REASON });
         return { notRun: true, reason: NOT_RUN_REASON };
@@ -108,109 +109,103 @@ export async function runTaskAgent(params: TaskRequest & TaskLifetime & {
   if (params.tools?.length && !Object.keys(tools).length) {
     return { status: "failed", report: "", notRun, toolCalls: 0, error: t("server.subagent.noMatchingTools") };
   }
-  const definitions = await prepareToolDefinitions(tools);
+  const harness = await createStepHarness(tools);
 
   const project = Object.keys(tools).some(id => TERMINAL_FOLDER_TOOLS.has(id))
     ? await delegation.readInstructions(params.signal) : null;
   if (project?.status === "too-large") return { status: "failed", report: "", notRun, toolCalls: 0, error: "The workspace AGENTS.md exceeds the file-read limit." };
   const system = instructions(new Date(), !!params.history?.length, delegation, !!params.context && params.context !== "fresh") + (project?.status === "loaded" ? project.prompt : "");
+  const summarize = async (records: string[], previous?: string, focus?: string) =>
+    (await summarizeWithInternalAgent({ main: target.ref, records, previous, focus, scheduled,
+      beforeSubmit: checkExecution, signal: params.signal, allowance: params.compactionAllowance })).state;
   const context = createStepContext({
     budget, system, signal: params.signal,
     ...(project?.status === "loaded" ? { projectInstructionsFile: project.file, sizes: { projectInstructions: project.prompt } } : {}),
     calibration: await contextCalibration(params.modelRef),
-    summarize: async (records, previous) => (await summarizeWithInternalAgent({ main: activeRef, records, previous, beforeSubmit: checkExecution, signal: params.signal, allowance: params.compactionAllowance })).state,
+    summarize: (records, previous) => summarize(records, previous),
   });
-  const projectStep = () => prepareStepImages(projectReasoning(currentMessages, activeRef), {
-    chatId: params.chatId ?? "", supportsImages: imageInput, inputTokens: context.report.budget.inputTokens, localFileImages, signal: params.signal,
-  });
+  const projectStep = () => target.project(currentMessages, context, { chatId: params.chatId ?? "", signal: params.signal });
   let toolCalls = 0;
-  const progress = createModelProgress(tools);
   try {
-    const handoff = await taskHandoff(params, delegation, tools, checkExecution);
-    let offer: unknown;
+    const progress = harness.startLoop();
+    const handoff = await taskHandoff(params, delegation, tools, { check: checkExecution, summarize });
     let notes: ModelMessage[] = [];
     let coveredCalls: ReadonlySet<string> = new Set();
-    const prepare = async (messages: ModelMessage[], options?: Parameters<typeof context.prepare>[1], overflow?: unknown) => {
+    const prepare = async (messages: ModelMessage[], options?: Parameters<typeof context.prepare>[1]) => {
       if (!handoff) return context.prepare(messages, options);
+      let overflow = options?.providerRefusal;
       for (;;) {
-        const fitted = await handoff({ system, messages, notes, overflow, tools: offer, main: activeRef,
+        const fitted = await handoff({ system, messages, notes, overflow, tools: harness.offered,
           budget: context.report.budget, calibration: context.report.usageCalibration });
         try { return await context.prepare(fitted, options); }
         catch (error) {
           // Even after folding, the child's own summary and latest tool pair
           // may need room. Refit the same step with its committed folds. Each
           // overflow strictly shortens the handoff or stops at the brief.
-          if (!(error instanceof ApiError) || error.code !== "CONTEXT_LIMIT" || !error.details || typeof error.details !== "object"
-            || !("estimatedInputTokens" in error.details || "projectLimit" in error.details)) throw error;
+          if (!needsSmallerHandoff(error)) throw error;
           await checkExecution();
           overflow = error;
         }
       }
     };
-    const refitPrompt = async (overflow?: unknown) => {
-      const prepared = await prepare(await projectStep(), undefined, overflow);
-      return convertToLanguageModelPrompt({ prompt: await standardizePrompt({ system, ...prepared }),
-        supportedUrls: await agentModel.supportedUrls, download: undefined });
+    const refitPrompt = async (providerRefusal?: unknown) => {
+      const prepared = await prepare(await projectStep(), { providerRefusal });
+      return stepPrompt(agentModel, system, prepared.messages);
     };
     const agentModel: ReturnType<typeof getChatModel> = withModelCallSource("agent", () => getChatModel(params.modelRef, {
       reasoning: preferences.thinking, scheduled, beforeSubmit: checkExecution,
       onSwitch: async ref => {
         await checkExecution();
-        activeRef = ref;
-        const next = await modelInLibrary("chat", ref);
-        imageInput = next?.supportsImageInput === true;
-        context.retarget(contextBudget(next, preferences.contextLimits[modelRefKey(ref)]), await contextCalibration(ref));
+        await target.retarget(ref, context);
         // The provider attempt retains the tool offer already dispatched by the SDK.
         return refitPrompt();
       },
     }));
-    const modelForStep = !handoff ? agentModel : wrapLanguageModel({ model: agentModel, middleware: {
+    const modelForStep = wrapLanguageModel({ model: agentModel, middleware: {
       specificationVersion: "v3",
-      async wrapGenerate({ doGenerate, params: call }) {
-        try { return await doGenerate(); }
-        catch (error) {
-          if (!isContextOverflow(error)) throw error;
-          await checkExecution();
-          // A provider rejected this prompt before issuing any tool calls.
-          // Only a strictly smaller handoff may retry the same step once.
-          return agentModel.doGenerate({ ...call, prompt: await refitPrompt(error) });
-        }
+      wrapGenerate({ doGenerate, params: call }) {
+        return runtime.recover(doGenerate, async error => {
+          // Try the child's own completed work before reducing inherited
+          // constraints. An initial handoff has no child history to fold.
+          if (handoff && currentMessages.length === messages.length) return refitPrompt(error);
+          try { return await stepPrompt(agentModel, system, await context.recoverFromOverflow(error)); }
+          catch (failure) {
+            if (!handoff || (failure !== error && !needsSmallerHandoff(failure))) throw failure;
+            return refitPrompt(error);
+          }
+        }, prompt => agentModel.doGenerate({ ...call, prompt }));
       },
     } });
     const result = await withModelCallSource("agent", () => generateText({
       ...modelTools.forGeneration(modelForStep),
       system, messages, maxRetries: 0, abortSignal: params.signal,
-      // No step cap, as for the main turn: it ends when the work is done, or with the turn.
-      stopWhen: () => progress.finalAnswerOnly,
+      tools: progress.tools,
+      stopWhen: progress.stopWhen(runtime.canContinue),
       prepareStep: async ({ messages: stepMessages, steps }) => {
         await checkExecution();
         notes = progress.beforeStep(steps.at(-1));
         currentMessages = stepMessages;
         const projected = await projectStep();
-        let active: string[] | null = null;
         context.setStepNotes(notes);
+        const select = progress.select(stepMessages);
         const selectTools = (covered: ReadonlySet<string>) => {
           coveredCalls = covered;
-          const next = stepToolOffer(tools, definitions, stepMessages, covered, progress.finalAnswerOnly ? [] : undefined);
-          active = next.activeTools;
-          offer = next.tools;
-          return next;
+          return select(covered);
         };
         if (handoff) selectTools(coveredCalls);
-        const { messages: prepared } = await prepare(projected, { selectTools });
-        return { messages: prepared, ...(progress.finalAnswerOnly ? { toolChoice: "none" as const } : {}),
-          ...(active ? { activeTools: active } : {}) };
+        return { ...await prepare(projected, { selectTools }), ...progress.selection() };
       },
       onStepFinish: step => {
+        runtime.stepFinished();
         context.observeUsage(step.usage.inputTokens);
         toolCalls += step.toolCalls.length;
-        params.onToolCount?.(toolCalls);
+        if (params.onToolCount) void notifyObserver("subagent.progress_failed", () => params.onToolCount?.(toolCalls));
       },
     }));
     params.signal?.throwIfAborted();
     await delegation.verifyWorkspace();
     const report = result.text.trim();
-    const failure = reportFailure(result.finishReason, report);
+    const failure = runtime.refusal ?? reportFailure(result.finishReason, report);
     if (failure) return { status: "failed", report, notRun, toolCalls, error: failure };
     const evidence = deliveryEvidence(result.steps.flatMap(step => step.content.flatMap(part =>
       part.type === "tool-result" || part.type === "tool-error" ? [{
@@ -227,6 +222,6 @@ export async function runTaskAgent(params: TaskRequest & TaskLifetime & {
       return { status: "failed", report: "", toolCalls, notRun: notRun.map(({ tool, reason }) => ({ tool, reason })),
         error: accessError instanceof ApiError ? accessError.message : t("server.workspace.notCurrent") };
     }
-    return { status: "failed", report: "", notRun, toolCalls, error: (error instanceof Error ? error.message : String(error)).slice(0, 500) };
+    return { status: "failed", report: "", notRun, toolCalls, error: runtime.refusal ?? (error instanceof Error ? error.message : String(error)).slice(0, 500) };
   }
 }

@@ -94,7 +94,8 @@ test("the knowledge list separates accepted entries from candidates", async () =
 });
 
 test("an execution record bounds the turn and can be stopped without undoing it", async () => {
-  const { startRun, checkRunAllowance, recordStep, finishRun, listRuns, cancelRun } = await import("@/lib/agent/runs");
+  const { startRun, checkRunAllowance, recordStep, finishRun, cancelRun } = await import("@/lib/agent/runs");
+  const { listRuns } = await import("@/lib/agent/run-history");
   const { getChat, createChat } = await import("@/lib/chat/store");
   const chat = await createChat({ title: "执行记录" });
   const run = await startRun({ chatId: chat.id, goal: "整理资料并建任务" });

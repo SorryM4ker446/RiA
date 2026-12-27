@@ -1,15 +1,18 @@
 import { matchesUnconfirmedOperation } from "@/lib/chat/restart-evidence";
-import { toolStepState } from "@/lib/chat/finish-reason";
+import { toolStepState } from "@/lib/chat/tool-outcome";
 import { parentCapabilities, type ParentCapabilities } from "@/lib/agent/delegation";
 import { prepareDelegation, type Delegation } from "@/lib/agents/task-runtime";
 import { createModelSchedule } from "./model-schedule";
-import type { CompactionAllowance } from "@/lib/chat/task-summary";
+import type { CompactionAllowance } from "@/lib/chat/compaction-allowance";
 import { approvalFor, type ApprovalDecision } from "@/lib/approvals/rules";
 import { FIND_TOOLS_ID, findToolsDescription, planBuiltins, planToolLoading, rememberToolLoading } from "./deferred";
 import type { DeferredTool } from "./definitions/find-extension-tools";
 import { ToolRunError } from "@/lib/chat/tool-failure";
 import { ApiError } from "@/lib/server/api-error";
-import { finishToolStep, reserveRunStep, updateStep, type StepState } from "@/lib/agent/runs";
+import { beginToolStep, StepRefused } from "@/lib/agent/tool-runtime";
+import { notifyObserver } from "@/lib/agent/observer";
+import { isBudgetRefusal } from "@/lib/agent/run-budget";
+import { createModelRuntime } from "@/lib/agent/model-runtime";
 import { logToolExecution } from "@/lib/server/tool-log";
 import { LOCAL_WORKSPACE_ID } from "@/lib/local/workspace";
 import { isTerminalOutputTool } from "@/lib/terminal/model-output";
@@ -25,12 +28,12 @@ import { EXTERNAL_FILE_DISCOVERY, EXTERNAL_FILE_TOOLS, TERMINAL_FOLDER_TOOLS } f
 import type { LocalFileImages } from "@/lib/project-files/content";
 import { localImageReceiptSchema } from "@/lib/project-files/image-receipt";
 import { templateAllowsTool } from "./template-access";
-import { conversationApprovalRule, conversationWorkspace, requireConversationWorkspace } from "@/lib/local-files/workspace";
+import { conversationApprovalRule, conversationWorkspace, requireConversationWorkspace, workspaceApprovalRule } from "@/lib/local-files/workspace";
 import { appliedInstructions } from "@/lib/chat/steering";
 import { reviewAction, userWords, type ReviewHistory } from "@/lib/approvals/auto-review";
 import { approvalReasonFor } from "@/tools/definitions/ask-user";
 import { autoReviewSchema } from "@/lib/approvals/auto-review-schema";
-import { currentTurn } from "@/lib/models/call-slots";
+import { currentTurn } from "@/lib/agent/turn-context";
 import { t } from "@/lib/locale";
 
 type TurnConstraints = {
@@ -53,7 +56,9 @@ type ExecutionOptions = TurnConstraints & {
 
 function skipReasonForRunRefusal(reason: string): ToolSkipReason {
   if (reason === "run-budget-unreadable") return "run-budget-unreadable";
-  if (reason.endsWith("-budget")) return "budget";
+  // A deadline closes the run itself. There is no remaining turn in
+  // which the model could choose a less expensive action.
+  if (reason !== "deadline-exceeded" && isBudgetRefusal(reason)) return "budget";
   return "runStopped";
 }
 
@@ -159,23 +164,23 @@ export async function executeRegisteredTool(tool: AnyToolDescriptor, input: unkn
       ...(binding.sourceWorkspace || binding.destinationWorkspace ? { requiresWorkspace: true } : {}),
       ...(binding.scope ? { scope: binding.scope } : {}) });
   }
-  // A run that has been stopped, or has spent its budget, does not get to
-  // start another step. The refusal is returned as a result so the model
-  // can finish with what it has instead of retrying into a wall.
-  const reservation = runId
-    ? await reserveRunStep({ runId, toolName: tool.id, toolCallId: options.toolCallId, parentToolCallId: options.parentToolCallId, subagentId: options.subagentId, input: inputRecord })
-        .catch(() => ({ step: null, reason: "run-budget-unreadable" }))
-    : null;
-  if (reservation && !reservation.step) return { output: skippedResult(tool, input, reservation.reason ?? "run-stopped"), input };
-  const step = reservation?.step ?? null;
-  // Every exit settles once. If the write fails, preserve the actual tool
-  // output for the model and mark delivery unverified without re-executing.
-  let stepSettled = false;
-  const settleStep = async (data: { state: StepState; output?: unknown; errorCode?: string | null }) => {
-    if (!step || stepSettled) return;
-    stepSettled = true;
-    if (!await finishToolStep(step.id, data)) options.onStepRecordFailure?.();
-  };
+  const owner = runId ? { runId, chatId: options.chatId, parentToolCallId: options.parentToolCallId, subagentId: options.subagentId } : null;
+  const folderTool = TERMINAL_FOLDER_TOOLS.has(tool.id);
+  let grantId: string | undefined;
+  const step = await beginToolStep(owner, { toolName: tool.id, toolCallId: options.toolCallId, input: inputRecord }, {
+    signal, onReceiptFailure: options.onStepRecordFailure,
+    scope: options.delegation?.scope,
+    verifyAccess: folderTool || options.automaticApproval && tool.approval ? async client => {
+      if (folderTool && !grantId) throw new ApiError({ code: "FORBIDDEN", message: t("server.workspace.notChosen") });
+      const rule = grantId
+        ? await workspaceApprovalRule(options.chatId, grantId, client)
+        : await conversationApprovalRule(options.chatId, client);
+      return options.automaticApproval && tool.approval && approvalFor(rule, tool.approval) !== options.automaticApproval
+        ? ruleChanged.skipped : null;
+    } : undefined,
+  });
+  if (!step.allowed) return { output: skippedResult(tool, input, step.reason), input };
+  const { requirePermission: beforeSubmit, settle: settleStep } = step;
   try {
     if (options.preflightRefusal) {
       if ("error" in options.preflightRefusal) throw options.preflightRefusal.error;
@@ -249,16 +254,15 @@ export async function executeRegisteredTool(tool: AnyToolDescriptor, input: unkn
       logToolExecution({ toolId: tool.id, trigger, state: "output-available", durationMs: Date.now() - startedAt, errorCode: error.code });
       return { output: builder({ input, reason, error }), input };
     }
-    await options.delegation?.verifyWorkspace();
     // Recheck user-granted scope for every operation, including approval resumes.
-    const verifyWorkspaceTarget = TERMINAL_FOLDER_TOOLS.has(tool.id)
-      ? () => requireConversationWorkspace(options.chatId, (parsedInput.data as { grantId: string }).grantId)
-      : undefined;
+    if (folderTool) grantId = (parsedInput.data as { grantId: string }).grantId;
+    const verifyWorkspaceTarget = grantId ? requireConversationWorkspace.bind(null, options.chatId, grantId) : undefined;
     if (verifyWorkspaceTarget) await verifyWorkspaceTarget();
     if (tool.id === "runTerminalCommand" && (options.parentToolCallId || options.scheduled || options.unattended) &&
       (parsedInput.data as { interactive?: boolean }).interactive) {
       throw new ApiError({ code: "FORBIDDEN", message: t("server.terminal.interactiveChat") });
     }
+    if (tool.prepareInput) await beforeSubmit();
     const preparedInput = tool.prepareInput
       ? await tool.prepareInput({
           workspaceId,
@@ -266,7 +270,7 @@ export async function executeRegisteredTool(tool: AnyToolDescriptor, input: unkn
           modelRef: options.modelRef,
           trigger,
           remainingResultBudget,
-          signal,
+          signal, scheduled: options.scheduled, beforeSubmit,
         })
       : parsedInput.data;
     const preparedParsedInput = tool.inputSchema.safeParse(preparedInput);
@@ -277,14 +281,13 @@ export async function executeRegisteredTool(tool: AnyToolDescriptor, input: unkn
         details: preparedParsedInput.error.flatten(),
       });
     }
-
-    // Queue admission, step reservation and scope checks may all have waited.
-    // Recheck after preparation, before committing budget or starting work.
-    if (options.automaticApproval && tool.approval
-      && approvalFor(await conversationApprovalRule(options.chatId), tool.approval) !== options.automaticApproval) {
-      await settleStep({ state: "skipped", output: ruleChanged });
-      return { output: ruleChanged, input };
+    if (folderTool && (preparedParsedInput.data as { grantId: string }).grantId !== grantId) {
+      throw new ApiError({ code: "FORBIDDEN", message: t("server.workspace.notCurrent") });
     }
+
+    // Preparation, approvals and reservations may all have waited. A paid
+    // tool also rechecks this same step after acquiring its provider slot.
+    await beforeSubmit();
 
     if (budget) {
       const requestedBudget = readNumericInputValue(preparedParsedInput.data, budget.inputKey);
@@ -355,15 +358,18 @@ export async function executeRegisteredTool(tool: AnyToolDescriptor, input: unkn
         signal: tool.id === "runSubagent" && options.steering
           ? AbortSignal.any([options.steering.childSignal, ...(signal ? [signal] : [])]) : signal,
         chatId: options.chatId,
-        verifyWorkspaceTarget,
-        ...(step && (tool.id === "editProjectFiles" || tool.id === "organizeProjectFile" || tool.id === "organizeExternalProjectFile") ? {
+        verifyWorkspaceTarget: verifyWorkspaceTarget && (tool.approval === "edit" || tool.id === "organizeProjectFile")
+          ? beforeSubmit : verifyWorkspaceTarget,
+        beforeSubmit, writeRefusal: step.writeRefusal,
+        canStartStep: step.canStart,
+        ...(step.id && (tool.id === "editProjectFiles" || tool.id === "organizeProjectFile" || tool.id === "organizeExternalProjectFile") ? {
           recordProgress: async (output: unknown) => {
-            if (!(await updateStep(step.id, { output })).count) throw new ApiError({ code: "CONFLICT", message: t("server.projectChange.snapshotRequired") });
+            if (!await step.recordProgress(output)) throw new ApiError({ code: "CONFLICT", message: t("server.projectChange.snapshotRequired") });
           },
         } : {}),
         imageScope: options.imageScope,
         localFileImages: options.localFileImages,
-        localImageId: step ? `local-${step.id}` : undefined,
+        localImageId: step.id ? `local-${step.id}` : undefined,
         runId: options.runId, subagentId: options.subagentId,
         documentCollections: options.documentCollections,
         recordDocument: options.delegation?.recordDocument,
@@ -382,7 +388,7 @@ export async function executeRegisteredTool(tool: AnyToolDescriptor, input: unkn
         compactionAllowance: options.compactionAllowance,
       });
     } catch (error) {
-      if (trigger === "manual") throw error;
+      if (trigger === "manual" || error instanceof StepRefused) throw error;
       // The configuration can disappear between building the tool set and
       // running it — a key cleared in another window, a settings save in
       // between turns. An optional tool that is merely unavailable
@@ -422,6 +428,12 @@ export async function executeRegisteredTool(tool: AnyToolDescriptor, input: unkn
 
     return { output, input: preparedParsedInput.data };
   } catch (error) {
+    if (error instanceof StepRefused) {
+      const changed = error.reason === ruleChanged.skipped;
+      const output = changed ? ruleChanged : skippedResult(tool, input, error.reason);
+      await settleStep({ state: "skipped", ...(changed ? { output } : { errorCode: error.reason }) });
+      return { output, input };
+    }
     const errorCode = error instanceof ApiError ? error.code : "INTERNAL_ERROR";
     logToolExecution({
       toolId: tool.id,
@@ -441,17 +453,6 @@ export async function executeRegisteredTool(tool: AnyToolDescriptor, input: unkn
   }
 }
 
-/**
- * Tools a task sub-agent does not get: asking the user, scheduling, the checklist,
- * memory, the conversation's own history, starting more sub-agents, and making
- * pictures, which belong in the conversation the user is reading.
- */
-/**
- * `subagent`: the set is a task sub-agent's. Its calls are recorded under the call
- * that started it, and what the user asked for comes from the parent conversation:
- * the brief the sub-agent got was written by the model, so it never counts as the
- * user's words, for a review under Auto or for anything else.
- */
 /** The context window of the model a request is for, when its catalog entry or the user's setting says; null otherwise. */
 async function knownContextWindow(modelRef?: ModelRef) {
   if (!modelRef) return null;
@@ -474,6 +475,7 @@ function directReportCursors(): ReportCursors {
 
 export async function createModelTools(options?: TurnConstraints & { budget?: ContextBudget; modelRef?: ModelRef; chatId?: string | null; toolIds?: string[]; runId?: string | null; usesMemory?: boolean; documentCollections?: string[]; unattended?: boolean; scheduled?: boolean; compactionAllowance?: CompactionAllowance;
   acceptsReportCursor?: ReportCursors["accepts"];
+  beforeReview?: () => Promise<void>;
   onStepRecordFailure?: () => void;
   activeModel?: () => ModelRef; reviewMessages?: () => ModelMessage[] | undefined; reviewUserText?: readonly string[]; deferImageOutput?: boolean;
   reviewHistory?: ReviewHistory;
@@ -484,7 +486,7 @@ export async function createModelTools(options?: TurnConstraints & { budget?: Co
   /** Workspace chosen when the parent turn was prepared, including an explicit absence. */
   parentGrantId?: string | null;
   captureParentContext?: () => import("@/lib/agents/parent-context").ParentContext | undefined;
-  subagent?: { delegation?: Delegation; id?: string; parentToolCallId: string; userText: readonly string[]; beforeSubmit?: () => Promise<void>;
+  subagent?: { delegation?: Delegation; id?: string; parentToolCallId: string; userText: readonly string[];
     onStep?: (id: string) => void; hold?: (name: string, input: unknown) => { notRun: true; reason: string } } }) {
   const resultBudgetUsed = new Map<string, number>();
   const reportCursors = options?.acceptsReportCursor ? { accepts: options.acceptsReportCursor } : directReportCursors();
@@ -517,8 +519,14 @@ export async function createModelTools(options?: TurnConstraints & { budget?: Co
       ? await conversationWorkspace(options?.chatId) : null;
   // A review can wait for other reviews and for model capacity. Keep the
   // guard stable for tools in this batch and check it at provider dispatch.
-  const verifyReviewScope = options?.subagent?.beforeSubmit ?? delegation?.verifyWorkspace
-    ?? (workspace ? () => requireConversationWorkspace(options?.chatId, workspace.id) : undefined);
+  const checkReview = options?.beforeReview ?? createModelRuntime({
+    runId: options?.runId, chatId: options?.chatId, signal: options?.signal,
+    subagentId: options?.subagent?.id, parentToolCallId: options?.subagent?.parentToolCallId,
+  }, delegation?.scope).requirePermission;
+  const verifyReviewScope = async () => {
+    if (!delegation && workspace) await requireConversationWorkspace(options?.chatId, workspace.id);
+    await checkReview();
+  };
   const parent = canDelegate
     ? parentCapabilities(options?.parentGrantId === undefined ? workspace?.id ?? null : options.parentGrantId, descriptors)
     : undefined;
@@ -620,6 +628,9 @@ export async function createModelTools(options?: TurnConstraints & { budget?: Co
           // An approval can outlive this batch. Only offer it after the
           // changes it depends on have settled, before closing steering.
           await dispatch.schedule.waitForWrites(operation.access, options?.signal);
+          // A failed review can request a decision only while the turn that
+          // would own the approval still has permission to proceed.
+          await options?.beforeReview?.();
           if (options?.steering?.pending) return false;
           if (dispatch.schedule.shouldSkip(operation, callId)) {
             preflightRefusals.set(input as object, { output: unmet });
@@ -667,8 +678,11 @@ export async function createModelTools(options?: TurnConstraints & { budget?: Co
         : action.kind === "organize" && action.cwd ? action.cwd
         : workspace?.path ?? null;
       // The turn says it is checking the call while the review runs.
-      const turn = currentTurn();
-      turn?.notify({ state: "reviewing" });
+      const turn = options?.modelRef && currentTurn();
+      const showReview = (state: "reviewing" | "running") => {
+        if (turn && !turn.ended) void notifyObserver("tool.review.notify_failed", () => turn.notify({ state }));
+      };
+      showReview("reviewing");
       const review = options?.modelRef
         ? await reviewAction({
           action, workspace: reviewWorkspace, modelRef: options.modelRef,
@@ -676,7 +690,7 @@ export async function createModelTools(options?: TurnConstraints & { budget?: Co
           userText: options.subagent?.userText ?? options.reviewUserText,
           chatId, runId: options.runId ?? null, scheduled: options.scheduled,
           history: options.reviewHistory, signal: options.signal, beforeSubmit: verifyReviewScope,
-        }).finally(() => turn?.notify({ state: "running" }))
+        }).finally(() => showReview("running"))
         : { decision: "ask" as const, reason: "" };
       options?.signal?.throwIfAborted();
       Object.assign(input as object, { autoReview: review });
@@ -705,16 +719,19 @@ export async function createModelTools(options?: TurnConstraints & { budget?: Co
         ? appliedInstructions(options.steering.snapshot().records) : [];
       try {
         const operation = dispatch.operation(tool, input, callOptions);
-        return await dispatch.schedule.run(operation, callOptions?.abortSignal, async blocked => {
+        const signal = callOptions?.abortSignal && options?.signal && callOptions.abortSignal !== options.signal
+          ? AbortSignal.any([options.signal, callOptions.abortSignal]) : callOptions?.abortSignal ?? options?.signal;
+        return await dispatch.schedule.run(operation, signal, async blocked => {
           if (options?.steering?.pending) return superseded;
           let refusal = preflight;
           if (!refusal && blocked) refusal = { output: unmet };
           if (!refusal && TERMINAL_FOLDER_TOOLS.has(tool.id) && (!workspace || workspace.id !== (input as { grantId?: unknown })?.grantId)) {
             refusal = { error: folderMismatch() };
           }
-          callOptions?.abortSignal?.throwIfAborted();
-          options?.subagent?.onStep?.(tool.id);
-          return (await executeRegisteredTool(tool, input, { ...options, trigger: "auto", signal: callOptions?.abortSignal, toolCallId: callOptions?.toolCallId, parentToolCallId: options?.subagent?.parentToolCallId, subagentId: options?.subagent?.id, resultBudgetUsed,
+          signal?.throwIfAborted();
+          const onStep = options?.subagent?.onStep;
+          if (onStep) void notifyObserver("subagent.progress_failed", () => onStep(tool.id));
+          return (await executeRegisteredTool(tool, input, { ...options, trigger: "auto", signal, toolCallId: callOptions?.toolCallId, parentToolCallId: options?.subagent?.parentToolCallId, subagentId: options?.subagent?.id, resultBudgetUsed,
             userText: pageUpdates.length ? [...(userText ?? []), ...userWords(pageUpdates.map(content => ({ role: "user", content })))] : userText,
             discoveryCatalog: tool.id === FIND_TOOLS_ID ? loading?.catalog : undefined,
             reportCursors: tool.id === "checkSubagents" ? reportCursors : undefined,

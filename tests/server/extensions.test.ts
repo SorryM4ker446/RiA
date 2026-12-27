@@ -184,6 +184,30 @@ test("configuration edits invalidate pending approval and cannot reuse credentia
   await assert.rejects(() => saveExtension({ name: row.name, config: row.config, revision: enabled.revision }, row.id), /变化/);
 });
 
+for (const change of ["permission", "cost"] as const) {
+  test(`MCP discovery cannot carry an action past a change in ${change}`, async t => {
+    const { row, service } = await fixture(t, "mcp-http");
+    const enabled = await enable(row);
+    const { id: chatId } = await db.chat.create({ data: { title: "Extension", approvalRule: "full" } });
+    const run = await startRun({ chatId, goal: "Check a value", budget: { maxCostUsd: 1, maxSteps: 1 } });
+    const tool = (await createChatToolSet({ chatId, runId: run.id }))[enabled.tools[0].id];
+    const input = { arguments: { text: "Approved automatically" } };
+    assert.equal(await approve(tool, input), false);
+    let changed = false;
+    service.state.onProbe = async () => {
+      if (change === "permission") await db.chat.update({ where: { id: chatId }, data: { approvalRule: "ask" } });
+      else await db.agentRun.update({ where: { id: run.id }, data: { spentCostUsd: 1 } });
+      changed = true;
+    };
+    const result = await tool.execute!(input, toolOptions) as { skipped?: string };
+    assert.equal(changed, true);
+    assert.equal(service.state.calls.length, 0);
+    assert.equal(result.skipped, change === "permission" ? "approval-rule-changed" : "budget");
+    const steps = await db.agentStep.findMany({ where: { runId: run.id } });
+    assert.deepEqual(steps.map(step => step.state), ["skipped"]);
+  });
+}
+
 test("MCP definition drift is refused before execution even when a server labels its tool read-only", async t => {
   const { row, service } = await fixture(t, "mcp-http");
   const enabled = await enable(row), tool = (await createChatToolSet())[enabled.tools[0].id];

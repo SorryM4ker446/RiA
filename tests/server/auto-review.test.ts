@@ -85,7 +85,26 @@ test("delegated reviews inherit the saved user text and summary without model-ad
 const verdicts = (...items: { decision: string; reason: string }[]) => JSON.stringify({ verdicts: items.map((item, index) => ({ id: index + 1, ...item })) });
 const base = { workspace: "C:/work", messages: conversation, modelRef: CHAT_MODEL_REF };
 
-for (const change of ["revoke", "revoke child", "revoke image only", "cancel"] as const) {
+test("a failed progress notification cannot change an automatic review decision", async t => {
+  const { runInTurn } = await import("@/lib/models/call-slots");
+  const { id: chatId } = await db.chat.create({ data: { title: "Review", approvalRule: "auto" } });
+  const tools = await createChatToolSet({ toolIds: ["generateImage"], chatId, modelRef: CHAT_MODEL_REF });
+  const generate = t.mock.method(languageModel, "doGenerate", async () => reply(verdicts({ decision: "allow", reason: "ok" })));
+  const notices: string[] = [], diagnostics: unknown[][] = [];
+  t.mock.method(console, "error", (...args: unknown[]) => { diagnostics.push(args); });
+  const approve = tools.generateImage.needsApproval as Approval;
+  const needed = await runInTurn({ ended: false, notify: notice => {
+    notices.push(notice.state);
+    if (notice.state === "reviewing") throw new Error("Private review details");
+    return Promise.reject(new Error("Private result"));
+  } }, () => approve({ operation: "create", prompt: "A cat" }, { messages: [{ role: "user", content: "Draw a cat." }] }));
+  assert.equal(needed, false);
+  assert.equal(generate.mock.callCount(), 1);
+  assert.deepEqual(notices, ["reviewing", "running"]);
+  assert.deepEqual(diagnostics, [["tool.review.notify_failed"], ["tool.review.notify_failed"]]);
+});
+
+for (const change of ["revoke", "revoke child", "revoke image only", "cancel", "cost limit", "settled run"] as const) {
   test(`a queued auto review checks access again before sending tool inputs (${change})`, async t => {
     const { runInTurn, setSlotCapacity, slotForCall, slotUsage } = await import("@/lib/models/call-slots");
     const { getModelPreferences } = await import("@/lib/models/preferences");
@@ -95,11 +114,12 @@ for (const change of ["revoke", "revoke child", "revoke image only", "cancel"] a
     const root = realpathSync.native(mkdtempSync(path.join(tmpdir(), "ria-auto-review-"))); roots.push(root);
     const grant = await createGrant({ path: root });
     const chat = await db.chat.create({ data: { title: "Waiting", workspaceGrantId: grant.id, approvalRule: "auto" } });
+    const run = await db.agentRun.create({ data: { chatId: chat.id, goal: "Check", maxCostUsd: 1 } });
     const controller = new AbortController();
     const imageOnly = change === "revoke image only";
     const tool = imageOnly ? "generateImage" : "runTerminalCommand";
     const tools = await createChatToolSet({
-      toolIds: [tool], chatId: chat.id, modelRef: CHAT_MODEL_REF, signal: controller.signal,
+      toolIds: [tool], chatId: chat.id, runId: run.id, modelRef: CHAT_MODEL_REF, signal: controller.signal,
       subagent: change === "revoke child" ? {
         delegation: await prepareDelegation({ chatId: chat.id, access: "inherit" }),
         parentToolCallId: "delegate", userText: ["Inspect the workspace."],
@@ -119,6 +139,8 @@ for (const change of ["revoke", "revoke child", "revoke image only", "cancel"] a
     try {
       await Promise.race([queued, pending.then(() => assert.fail("Review never waited for a slot"))]);
       if (change === "cancel") controller.abort();
+      else if (change === "cost limit") await db.agentRun.update({ where: { id: run.id }, data: { spentCostUsd: 1 } });
+      else if (change === "settled run") await db.agentRun.update({ where: { id: run.id }, data: { status: "failed", finishedAt: new Date() } });
       else await revokeGrant(grant.id);
     } finally { occupied.release(); }
     if (change === "cancel") await assert.rejects(pending, { name: "AbortError" });

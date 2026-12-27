@@ -25,7 +25,8 @@ const { encodePersistedAssistantToolMessage } = await import("@/lib/ai/ui-messag
 const { prepareChatPersistence, persistChatResponse } = await import("@/lib/chat/persistence");
 const { streamChatResponse } = await import("@/lib/chat/stream");
 const { readChatRequest } = await import("@/lib/chat/request");
-const { startRun, listRuns } = await import("@/lib/agent/runs");
+const { startRun } = await import("@/lib/agent/runs");
+const { listRuns } = await import("@/lib/agent/run-history");
 const { executionEntries } = await import("@/features/chat/execution-entries");
 const { executionCalls } = await import("@/features/chat/execution-calls");
 const request = (url: string, method = "GET", body?: unknown, auth = localAccessCookie()) => new NextRequest(`http://localhost${url}`, { method, headers: { cookie: auth, "content-type": "application/json" }, ...(body ? { body: JSON.stringify(body) } : {}) });
@@ -218,7 +219,7 @@ async function preparedStream() {
   const run = await startRun({ chatId: conversation.chat.id, goal: "Hello" });
   return { input, conversation, chatId: conversation.chat.id, runId: run.id, start: () => streamChatResponse({
     input, conversation, systemPrompt: "Answer briefly.", modelMessages: [{ role: "user", content: "Hello" }], projectInstructions: null, toolsEnabled: false,
-    signal: new AbortController().signal, runId: run.id, usesMemory: false,
+    signal: new AbortController().signal, runId: run.id, usesMemory: false, unattended: false,
   }) };
 }
 
