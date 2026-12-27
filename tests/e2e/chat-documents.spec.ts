@@ -9,6 +9,8 @@ import { browserApi, browserData } from "../helpers/browser-api";
 import { configureOfflineModels } from "../helpers/model-fixture";
 import { textPdf, wordDocument } from "../helpers/document-fixtures";
 import { openRecentConversations } from "../helpers/conversations";
+import { trackChatStreams, waitForChatStream } from "../helpers/chat-stream";
+import { openWorkspaceForSeeding } from "../helpers/workspace-entry";
 
 const test = base.extend<{ app: Awaited<ReturnType<typeof startStandaloneServer>> }>({ app: async ({}, provide) => {
   const app = await startStandaloneServer({ modelFixture: true });
@@ -19,9 +21,11 @@ const docxMime = "application/vnd.openxmlformats-officedocument.wordprocessingml
 const png = Buffer.from("iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mP8/x8AAwMCAO+a8XcAAAAASUVORK5CYII=", "base64");
 
 async function openChat(page: Page, origin: string) {
-  await page.goto(`${origin}/chat`);
-  await configureOfflineModels(page, { chat: "anthropic/claude-opus-4.6", image: "google/gemini-3.1-flash-image-preview" });
-  const chat = (await browserApi(page, "/api/conversations", "POST", { title: "文档附件分析" })).body.data;
+  await openWorkspaceForSeeding(page, origin);
+  await configureOfflineModels(page, { chat: "anthropic/claude-opus-4.6", image: "google/gemini-3.1-flash-image-preview" }, ["chat", "image"]);
+  const created = await browserApi(page, "/api/conversations", "POST", { title: "文档附件分析" });
+  expect(created.status).toBe(201);
+  const chat = created.body.data;
   await page.goto(`${origin}/chat?conversationId=${chat.id}`);
   await expect(page.locator(".composer-input")).toBeVisible();
   await expect(page.getByLabel("选择要上传的附件", { exact: true })).toBeEnabled();
@@ -101,12 +105,15 @@ test("mixed chat attachments survive draft reload and restart, send document tex
   const chat = await openChat(page, app.origin);
   const input = page.getByLabel("选择要上传的附件", { exact: true });
   expect(await input.getAttribute("accept")).toContain(".docx");
-  const pdf = textPdf("Attachment support hours are 09:00 to 18:00.");
-  await input.setInputFiles([
+  const hours = "Attachment support hours are 09:00 to 18:00.";
+  const rollback = "附件发布的回滚窗口为三十分钟。";
+  const pdf = textPdf(hours);
+  const files = [
     { name: "支持时间.pdf", mimeType: "application/pdf", buffer: pdf },
-    { name: "发布说明.docx", mimeType: docxMime, buffer: await wordDocument("附件发布的回滚窗口为三十分钟。") },
+    { name: "发布说明.docx", mimeType: docxMime, buffer: await wordDocument(rollback) },
     { name: "参考图.png", mimeType: "image/png", buffer: png },
-  ]);
+  ];
+  await input.setInputFiles(files);
   const attachments = page.getByRole("list", { name: "已添加的附件", exact: true });
   await expect(attachments.getByText("支持时间.pdf", { exact: true })).toBeVisible();
   await expect(attachments.getByText("发布说明.docx", { exact: true })).toBeVisible();
@@ -131,9 +138,11 @@ test("mixed chat attachments survive draft reload and restart, send document tex
   })).not.toContain("参考图.png");
   expect((await controls.boundingBox())!.height).toBeLessThan(44);
   await page.locator(".composer-surface").screenshot({ path: test.info().outputPath("composer-attachments.png"), animations: "disabled" });
-  await page.locator(".composer-input").fill("分析这两个文档并比较说明。");
+  // An echoed answer would let the follow-up recover the text even if the attachments were lost.
+  const question = "OFFLINE_ACKNOWLEDGE 分析这两个文档并比较说明。";
+  await page.locator(".composer-input").fill(question);
   await page.reload();
-  await expect(page.locator(".composer-input")).toHaveValue("分析这两个文档并比较说明。");
+  await expect(page.locator(".composer-input")).toHaveValue(question);
   await expect(attachments.getByText("支持时间.pdf", { exact: true })).toBeVisible();
   expect(app.readRows('SELECT id FROM "knowledge_documents"')).toHaveLength(0);
   expect(app.readRows('SELECT id FROM "document_chunks"')).toHaveLength(0);
@@ -145,33 +154,58 @@ test("mixed chat attachments survive draft reload and restart, send document tex
   expect(await page.evaluate(() => document.documentElement.scrollWidth <= innerWidth)).toBe(true);
   await page.screenshot({ path: join(screenshots, "mobile-draft-dark.png"), animations: "disabled" });
   await page.setViewportSize({ width: 1440, height: 960 });
+  await trackChatStreams(page);
   await page.getByRole("button", { name: "发送", exact: true }).click();
   const download = page.getByRole("link", { name: "下载附件 支持时间.pdf", exact: true });
   await expect(download).toBeVisible();
+  expect(await waitForChatStream(page)).toBeUndefined();
   await expect.poll(() => app.providerCalls.filter(call => call.stream).length).toBe(1);
-  const call = JSON.stringify(app.providerCalls.find(call => call.stream)!.messages);
-  expect(call).toContain("Attachment support hours are 09:00 to 18:00.");
-  expect(call).toContain("附件发布的回滚窗口为三十分钟。");
-  expect(call).toContain("image_url"); expect(call).not.toContain("/api/media/");
+  const firstTurn = app.providerCalls.find(call => call.stream)!.messages;
+  const firstInput = JSON.stringify(firstTurn.find(message => message.role === "user")?.content);
+  expect(firstInput).toContain(hours);
+  expect(firstInput).toContain(rollback);
+  expect(firstInput).toContain("image_url");
+  expect(JSON.stringify(firstTurn)).not.toContain("/api/media/");
   await expect(page.getByRole("button", { name: "停止", exact: true })).toBeHidden();
+  const acknowledgement = page.getByText("离线回答：已收到。", { exact: true });
+  await expect(acknowledgement).toBeVisible();
   await download.scrollIntoViewIfNeeded();
   await page.screenshot({ path: join(screenshots, "desktop-attachments-dark.png"), animations: "disabled" });
   const history = await browserData(page, `/api/conversations/${chat.id}/messages`);
   const stored = history.find(message => message.role === "user").content;
-  expect(stored).toContain("支持时间.pdf"); expect(stored).not.toContain("base64");
+  for (const { name } of files) expect(stored).toContain(name);
+  expect(stored).not.toContain("base64");
   expect(stored).not.toContain("09:00");
+  expect(stored).not.toContain("三十分钟");
   const href = await download.getAttribute("href");
   const file = await page.request.get(`${app.origin}${href}`);
   expect(file.headers()["content-type"]).toBe("application/pdf");
   expect(file.headers()["content-disposition"]).toContain("attachment;");
   expect(await file.body()).toEqual(pdf);
   expect(app.readRows('SELECT id FROM "knowledge_documents"')).toHaveLength(0);
-  await app.restart(); await page.reload();
+  const conversation = page.url();
+  await page.goto("about:blank");
+  await app.restart();
+  await page.goto(conversation);
   await expect(download).toBeVisible();
-  await page.locator(".composer-input").fill("继续分析之前附件中的回滚窗口。");
+  await expect(acknowledgement).toBeVisible();
+  await trackChatStreams(page);
+  const followUp = "OFFLINE_ACKNOWLEDGE 继续分析之前附件中的回滚窗口。";
+  await page.locator(".composer-input").fill(followUp);
   await page.getByRole("button", { name: "发送", exact: true }).click();
+  expect(await waitForChatStream(page)).toBeUndefined();
   await expect.poll(() => app.providerCalls.filter(call => call.stream).length).toBe(2);
-  expect(JSON.stringify(app.providerCalls.filter(call => call.stream).at(-1)!.messages)).toContain("附件发布的回滚窗口为三十分钟。");
+  const inputs = app.providerCalls.filter(call => call.stream).at(-1)!.messages
+    .filter(message => message.role === "user").map(message => JSON.stringify(message.content));
+  expect(inputs).toHaveLength(2);
+  expect(inputs[0]).toContain(question);
+  expect(inputs[0]).toContain(hours);
+  expect(inputs[0]).toContain(rollback);
+  expect(inputs[1]).toContain(followUp);
+  expect(inputs[1]).not.toContain(hours);
+  expect(inputs[1]).not.toContain(rollback);
+  expect(inputs[1]).not.toContain("image_url");
+  await expect(acknowledgement).toHaveCount(2);
   await expect(page.getByRole("button", { name: "停止", exact: true })).toBeHidden();
   await useLightTheme(page);
   await page.emulateMedia({ reducedMotion: "reduce" });

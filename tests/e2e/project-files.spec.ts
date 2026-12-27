@@ -6,7 +6,7 @@ import { DatabaseSync } from "node:sqlite";
 import { openExecutionDetails } from "../helpers/execution-records";
 import { readChatError, trackChatStreams, waitForChatStream } from "../helpers/chat-stream";
 import { startStandaloneServer } from "../helpers/standalone-server";
-import { openWorkspace } from "../helpers/workspace-entry";
+import { openWorkspace, openWorkspaceForSeeding } from "../helpers/workspace-entry";
 import { configureOfflineModels } from "../helpers/model-fixture";
 import { browserApi, browserData } from "../helpers/browser-api";
 import { scannedPdf } from "../helpers/document-fixtures";
@@ -74,14 +74,17 @@ async function proposeBatch(page: Page, app: App, managed = false) {
     writeFileSync(join(app.folder, "source.ts"), "const sum=1;\n");
     writeFileSync(join(app.folder, "test.txt"), "left=1\nright=1\n");
   } else for (const file of ["source.txt", "test.txt", "unrelated.txt"]) writeFileSync(join(app.folder, file), "before\n");
-  await openWorkspace(page, app.origin);
-  await configureOfflineModels(page, { chat: "anthropic/claude-opus-4.6" });
+  await openWorkspaceForSeeding(page, app.origin);
+  await configureOfflineModels(page, { chat: "anthropic/claude-opus-4.6" }, ["chat"]);
   const grant = (await browserApi(page, "/api/directory-grants", "POST", { path: app.folder })).body.data;
   const chat = (await browserApi(page, "/api/conversations", "POST", { title: "审阅相关文件" })).body.data;
   expect((await browserApi(page, `/api/conversations/${chat.id}`, "PATCH", { workspaceGrantId: grant.id })).status).toBe(200);
   await page.goto(`${app.origin}/chat?conversationId=${chat.id}`);
+  await trackChatStreams(page);
   await page.getByPlaceholder(/输入你的问题/).fill(`OFFLINE_REVIEW_WORKSPACE_WRITES ${managed ? "MANAGED_FORMAT_PATCH" : ""} GRANT_ID=${grant.id}`);
   await page.getByRole("button", { name: "发送", exact: true }).click();
+  // The stream publishes the approval only after preparing and saving the entire batch.
+  expect(await waitForChatStream(page)).toBeUndefined();
   const card = page.getByRole("region", { name: "操作审批", exact: true });
   const diff = card.getByLabel("待批准的文件修改", { exact: true });
   await expect(diff).toContainText("b/test.txt");
@@ -257,9 +260,8 @@ test("selected edit hunks preserve manual saves and can be reapplied after reloa
 
 test("a checkpoint saved just before interruption can be undone from the execution record", async ({ page, app }) => {
   const { card, chat, grant } = await proposeBatch(page, app);
-  await trackChatStreams(page);
   await card.getByRole("button", { name: "批准", exact: true }).click();
-  await waitForChatStream(page);
+  await waitForChatStream(page, 2);
   await expect(page.getByText("已核对两个文件的写入。", { exact: true })).toBeVisible();
 
   // Recreate the persisted boundary immediately after the first checkpoint,

@@ -233,6 +233,8 @@ if (process.env.RIA_HTTP_FIXTURE === "1") {
       const outputLimited = prompt === "OFFLINE_OUTPUT_LIMIT"
         || (prompt === CONTINUE_INSTRUCTION && JSON.stringify(body.messages).includes("OFFLINE_OUTPUT_LIMIT"));
       let content = outputLimited && prompt === CONTINUE_INSTRUCTION ? "（续写片段）" : `离线回答：${prompt}`;
+      // Keep the answer independent of the input when a later turn must recover the original evidence.
+      if (body.stream && prompt.includes("OFFLINE_ACKNOWLEDGE")) content = "离线回答：已收到。";
       if (body.stream && prompt === "OFFLINE_READ_MEMORY") {
         const document = requestContext.match(/\[MEMORY\.md revision \d+:[^\n]*\n([\s\S]*?)\n\[End of MEMORY\.md\]/)?.[1];
         content = document?.split("\n").find(line => line.startsWith("- "))?.slice(2) ?? "No memory in the request";
