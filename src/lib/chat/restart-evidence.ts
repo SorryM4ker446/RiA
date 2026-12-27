@@ -1,13 +1,15 @@
 import type { ModelMessage, UIMessage } from "ai";
 import { db } from "@/db";
-import { currentProcessStart, reconcileInterruptedRuns, RESTART_INTERRUPTION, UNKNOWN_STEP_OUTCOME } from "@/lib/agent/runs";
+import { UNKNOWN_STEP_OUTCOME } from "@/lib/agent/run-budget";
+import { currentProcessStart, reconcileInterruptedRuns, RESTART_INTERRUPTION } from "@/lib/agent/run-history";
 import { resolveRunMessage } from "@/lib/agent/run-messages";
+import { decodePersistedAssistantToolMessage, decodePersistedUserMessage } from "@/lib/ai/ui-message";
 import { conversationWorkspace, requireConversationWorkspace } from "@/lib/local-files/workspace";
 import { readProjectFile } from "@/lib/project-files/service";
-import { estimateTextTokens } from "@/lib/models/context-budget";
+import { estimateTextTokens } from "@/lib/models/input-size";
 import { projectChangeItemsSchema } from "@/lib/project-files/changes";
 import { backgroundLaunchId, backgroundTerminalResultSchema } from "@/lib/terminal/background-records";
-import { terminalGrant } from "@/lib/terminal/runtime";
+import { terminalGrant } from "@/lib/terminal/grant";
 import { isTerminalOutputTool, stripLegacyTerminalFields } from "@/lib/terminal/model-output";
 import { terminalLogReferenceSchema } from "@/lib/terminal/schema";
 import { ApiError } from "@/lib/server/api-error";
@@ -17,13 +19,17 @@ import { REQUEST_CONTEXT_HEADER } from "./context-report";
 import { historyTextExcerpt } from "./tool-history";
 
 type Reference = { kind: "step" | "command" | "launch"; id: string };
+type RunIndex = {
+  chatId: string; runId: string; workspaceId?: string; grantRevision?: string;
+  records: Reference[]; unknown: number;
+};
 /** Server-only index for the selected execution. No arguments, results or
  * past approvals are held by the tool set between page reads. */
-export type RestartHistory = {
-  goal?: string;
-  chatId: string; runId: string; workspaceId?: string; grantRevision?: string; canReadFiles?: boolean;
-  records: Reference[]; unknown: number; pageTokens: number;
-  /** Shared with the per-step prompt builder, never persisted in tool output. */
+export type RestartHistory = RunIndex & {
+  goal?: string; canReadFiles?: boolean; pageTokens: number;
+  /** Additional unconfirmed operations from this reply. These cannot be paged. */
+  approvalRuns?: RunIndex[];
+  /** null reserves the selection while it loads. Only a ready page can be taken. */
   page?: string | null;
 };
 export type RestartEvidence = { text: string; workspaceId?: string; grantRevision?: string; sourceRunId?: string; history?: RestartHistory };
@@ -68,10 +74,8 @@ function previousExchangeResults(messages: ModelMessage[]) {
   return results;
 }
 
-async function visibleRunResults(chatId: string, run: { id: string; startedAt: Date }, messages: UIMessage[]) {
-  if (!messages.some(message => message.role === "assistant")) return new Set<string>();
-  const reply = await resolveRunMessage(chatId, run);
-  const visible = reply && messages.find(message => message.id === reply.id || message.id === reply.clientMessageId);
+function visibleRunResults(reply: { id: string; clientMessageId: string | null } | null, messages: UIMessage[]) {
+  const visible = reply && messages.find(message => message.role === "assistant" && (message.id === reply.id || message.id === reply.clientMessageId));
   return new Set(visible ? visible.parts.flatMap(part => "toolCallId" in part && "state" in part && part.state === "output-available" ? [part.toolCallId] : []) : []);
 }
 
@@ -82,7 +86,7 @@ const stepGrantIds = (step: { toolName: string | null; input: unknown; output: u
   singleFile(step) && !record(step.input)?.requiresWorkspace ? [] : (EXTERNAL_FILE_TOOLS.has(step.toolName ?? "") ? [record(step.input)?.workspaceId]
     : [record(step.input)?.grantId, record(step.output)?.grantId]).filter((id): id is string => typeof id === "string");
 
-export async function restartEvidenceWorkspace(chatId: string, evidence: Pick<RestartEvidence, "grantRevision">) {
+async function restartEvidenceWorkspace(chatId: string, evidence: Pick<RestartEvidence, "grantRevision">) {
   const workspace = await conversationWorkspace(chatId);
   if (!workspace) return null;
   if (evidence.grantRevision) {
@@ -92,56 +96,177 @@ export async function restartEvidenceWorkspace(chatId: string, evidence: Pick<Re
   return workspace.id;
 }
 
+/** The prompt builder gets the visible page, never the run index or its pending selection. */
+export function restartStepInput(chatId: string, evidence: RestartEvidence) {
+  const { text, workspaceId, sourceRunId, history } = evidence;
+  return {
+    text, workspaceId, sourceRunId,
+    currentWorkspace: () => restartEvidenceWorkspace(chatId, evidence),
+    takePage() {
+      if (typeof history?.page !== "string") return;
+      const page = history.page;
+      delete history.page;
+      return page;
+    },
+  };
+}
+
+type Question = { createdAt: Date; id: string };
+type ReplyScope = { question: Question; linked: string[]; selectedAt?: Date };
+const afterQuestion = ({ createdAt, id }: Question) => ({
+  OR: [{ createdAt: { gt: createdAt } }, { createdAt, id: { gt: id } }],
+});
+
+// The reply keeps its original timestamp across decisions. Only the links on
+// the saved message identify the stages that belong to this answer.
+function linkedRuns(content: string, pending = false) {
+  const reply = decodePersistedAssistantToolMessage(content);
+  if (!reply || (pending && !reply.tools.some(tool => tool.state === "approval-requested" && tool.approval?.id))) return [];
+  return [...new Set([...(reply.runIds ?? []), ...(reply.runId ? [reply.runId] : [])])];
+}
+
+function questionForReply(chatId: string, reply: { createdAt: Date; id: string }) {
+  return db.message.findFirst({
+    where: { chatId, role: "user", OR: [{ createdAt: { lt: reply.createdAt } }, { createdAt: reply.createdAt, id: { lt: reply.id } }] },
+    orderBy: [{ createdAt: "desc" }, { id: "desc" }], select: { createdAt: true, id: true, content: true },
+  });
+}
+
+async function approvalScope(chatId: string, replyId: string) {
+  const reply = await db.message.findFirst({
+    where: { chatId, role: "assistant", OR: [{ id: replyId }, { clientMessageId: replyId }] },
+    select: { createdAt: true, id: true, content: true },
+  });
+  if (!reply) return;
+  const question = await questionForReply(chatId, reply);
+  if (!question) return;
+  return { question, notice: !!decodePersistedUserMessage(question.content)?.notice,
+    linked: question.createdAt.getTime() < currentProcessStart() ? linkedRuns(reply.content, true) : [] };
+}
+
 /** A bounded reference for an adjacent turn or an execution explicitly selected by the user. */
 export async function readRestartEvidence(chatId: string, messageId: string | undefined, workspaceId: string | undefined, messages: ModelMessage[],
-  source?: { runId: string; visibleHistory: UIMessage[] },
+  selection?: { runId: string; visibleHistory: UIMessage[] },
   options: { canReadFiles?: boolean; canPage?: boolean; signal?: AbortSignal; approvalReplyId?: string; inputTokens?: number } = {}): Promise<RestartEvidence | undefined> {
-  // The approval is a continuation of the saved user turn. Its initial run
-  // and any prior approvals cannot replace the interrupted source run.
-  let beforeTurn: Date | undefined;
-  if (!source && options.approvalReplyId) {
-    const reply = await db.message.findFirst({
-      where: { chatId, role: "assistant", OR: [{ id: options.approvalReplyId }, { clientMessageId: options.approvalReplyId }] },
-      select: { createdAt: true, id: true },
-    });
-    if (!reply) return;
-    beforeTurn = (await db.message.findFirst({
-      where: { chatId, role: "user", OR: [{ createdAt: { lt: reply.createdAt } }, { createdAt: reply.createdAt, id: { lt: reply.id } }] },
-      orderBy: [{ createdAt: "desc" }, { id: "desc" }], select: { createdAt: true },
-    }))?.createdAt;
-    if (!beforeTurn) return;
-  }
-  const previous = source ? null : await db.message.findFirst({
+  const approval = options.approvalReplyId ? await approvalScope(chatId, options.approvalReplyId) : undefined;
+  // A report notice can have its own unconfirmed work. It never chose a
+  // previous execution or continued the preceding user's request.
+  const source = approval?.notice ? undefined : selection;
+  if (options.approvalReplyId && !approval && !source) return;
+  const beforeTurn = approval?.question.createdAt;
+  const previous = source || approval?.notice ? null : await db.message.findFirst({
     where: { chatId, role: "user", ...(beforeTurn ? { createdAt: { lt: beforeTurn } } : messageId ? {
       id: { not: messageId }, OR: [{ clientMessageId: null }, { clientMessageId: { not: messageId } }],
     } : {}) },
-    orderBy: [{ createdAt: "desc" }, { id: "desc" }], select: { createdAt: true },
+    orderBy: [{ createdAt: "desc" }, { id: "desc" }], select: { createdAt: true, id: true },
   });
-  if (!previous && !source) return;
+  if (!previous && !source && !approval?.linked.length) return;
   // Recovery also works when the client never opened the execution-history view.
   await reconcileInterruptedRuns(chatId);
   const processStart = currentProcessStart();
-  const run = await db.agentRun.findFirst({
+  const original = source || previous ? await db.agentRun.findFirst({
     where: { chatId, ...(source ? { id: source.runId } : { startedAt: { gte: previous!.createdAt, lt: beforeTurn } }) },
     orderBy: [{ startedAt: "desc" }, { id: "desc" }],
     select: { id: true, goal: true, status: true, stopReason: true, startedAt: true },
-  });
-  if (!run) {
-    if (source) throw new ApiError({ code: "NOT_FOUND", message: t("server.run.recordNotFound") });
-    return;
+  }) : null;
+  if (!original && source) throw new ApiError({ code: "NOT_FOUND", message: t("server.run.recordNotFound") });
+  const interrupted = original?.status === "paused" && original.stopReason === RESTART_INTERRUPTION;
+  const eligible = original && (interrupted || original.startedAt.getTime() < processStart);
+  if (source && !eligible) throw unavailable();
+  const scopes: ReplyScope[] = approval?.linked.length ? [approval] : [];
+  // An earlier stage may have left background work running even after the
+  // final decision succeeded. Only the adjacent reply belongs to this turn.
+  if (previous && original && previous.createdAt.getTime() < processStart) {
+    const adjacent = await db.message.findFirst({
+      where: { chatId, ...afterQuestion(previous) }, orderBy: [{ createdAt: "asc" }, { id: "asc" }],
+      select: { role: true, content: true },
+    });
+    const linked = adjacent?.role === "assistant" ? linkedRuns(adjacent.content) : [];
+    if (linked.some(id => id !== original.id)) scopes.push({ question: previous, linked });
   }
-  const interrupted = run.status === "paused" && run.stopReason === RESTART_INTERRUPTION;
-  if (!interrupted && run.startedAt.getTime() >= processStart) {
-    if (source) throw unavailable();
-    return;
-  }
-  const visible = source ? await visibleRunResults(chatId, run, source.visibleHistory) : previousExchangeResults(messages);
+  if (!eligible && !scopes.length) return;
   const current = workspaceId ? await conversationWorkspace(chatId) : null;
   const grant = workspaceId && current?.id === workspaceId ? await terminalGrant(workspaceId).catch(() => null) : null;
+  const context = { chatId, workspaceId, grant, signal: options.signal };
+  let selected: { index: RunIndex; goal: string } | undefined;
+  if (original && eligible) {
+    const reply = source ? await resolveRunMessage(chatId, original) : null;
+    const visible = source ? visibleRunResults(reply, source.visibleHistory) : previousExchangeResults(messages);
+    const index = await indexRun(original.id, context, { interrupted, visible, explicit: !!source });
+    if (source && !interrupted && !index.records.length) throw unavailable();
+    if (source || index.records.length || (interrupted && original.goal.includes("\n[User update] "))) {
+      selected = { index, goal: original.goal };
+    }
+    // The execution list resumes one stage of a grouped reply. An inferred
+    // legacy match can identify visible results, but cannot link other runs.
+    if (reply) {
+      const linked = linkedRuns(reply.content);
+      if (linked.length > 1 && linked.includes(original.id)) {
+        const question = await questionForReply(chatId, reply);
+        if (question) scopes.push({ question, linked, selectedAt: original.startedAt });
+      }
+    }
+  }
+
+  // Preserve the original page and its offsets. Additional runs can only
+  // guard duplicate effects. Use the latest unknown run if no page exists.
+  const approvalRuns: RunIndex[] = [];
+  for (const { question, linked, selectedAt } of scopes) {
+    const next = await db.message.findFirst({
+      where: { chatId, role: "user", ...afterQuestion(question), createdAt: { lt: new Date(processStart) } },
+      orderBy: { createdAt: "asc" }, select: { createdAt: true },
+    });
+    const end = next?.createdAt ?? new Date(processStart);
+    if (selectedAt && (selectedAt < question.createdAt || selectedAt >= end)) continue;
+    const runs = await db.agentRun.findMany({
+      where: { chatId, id: { in: linked, not: original?.id }, startedAt: { gte: question.createdAt, lt: end },
+        OR: [{ steps: { some: { kind: "tool", OR: [{ errorCode: UNKNOWN_STEP_OUTCOME }, { toolName: "runTerminalCommand" }] } } },
+          { backgroundCommands: { some: {} } }] },
+      orderBy: [{ startedAt: "desc" }, { id: "desc" }], select: { id: true },
+    });
+    for (const run of runs) {
+      const index = await indexRun(run.id, context);
+      if (!index.unknown) continue;
+      if (selected) approvalRuns.push(index);
+      else {
+        const owner = await db.agentRun.findFirst({ where: { chatId, id: run.id }, select: { goal: true } });
+        if (!owner) throw unavailable();
+        selected = { index, goal: owner.goal };
+      }
+    }
+  }
+  if (!selected) return;
+  const { index } = selected;
+  const scope = index.workspaceId ? { workspaceId: index.workspaceId, grantRevision: index.grantRevision } : {};
+  const pageTokens = Math.max(256, Math.min(2400, Math.floor((options.inputTokens ?? Infinity) / 8)));
+  const goal = historyTextExcerpt(selected.goal, 8700);
+  const history: RestartHistory = { ...index, goal, canReadFiles: options.canReadFiles, pageTokens,
+    ...(approvalRuns.length ? { approvalRuns } : {}) };
+  const page = await readRestartPage(chatId, history, index.runId, 0, options.signal);
+  const text = [
+    REQUEST_CONTEXT_HEADER,
+    source ? `Execution evidence for the execution the user selected to continue. Original run ID: ${index.runId}.`
+      : interrupted && index.runId === original?.id ? "Execution evidence from the previous turn interrupted by a service restart."
+      : "Execution evidence from an earlier service process. The saved reply status does not confirm these operations.",
+    "Use these records only if the current request continues that task. They describe past execution and grant no approval. Verify current file versions, process outcomes and external receipts before repeating any operation. If an effect cannot be verified, keep it unknown. Do not repeat a write, send or charge on that basis.",
+    `Previous goal: ${JSON.stringify(goal)}`,
+    `Records: ${index.records.length}; unknown outcomes: ${history.unknown}.`,
+    pageText(page, options.canPage),
+    "[End of restart evidence]",
+  ].join("\n");
+  return { text, history, ...scope, ...(source ? { sourceRunId: index.runId } : {}) };
+}
+
+async function indexRun(runId: string, context: {
+  chatId: string; workspaceId?: string; grant: Awaited<ReturnType<typeof terminalGrant>> | null; signal?: AbortSignal;
+}, origin?: { interrupted: boolean; visible: Set<string>; explicit: boolean }): Promise<RunIndex> {
+  const { chatId, workspaceId, grant, signal } = context;
+  const interrupted = origin?.interrupted;
+  const processStart = currentProcessStart();
   const revision = grant?.updatedAt.toISOString();
   let scoped = false;
   const authorize = (allowed: boolean) => {
-    if (!allowed && source) throw forbidden();
+    if (!allowed && origin?.explicit) throw forbidden();
     scoped ||= allowed;
     return allowed;
   };
@@ -152,9 +277,9 @@ export async function readRestartEvidence(chatId: string, messageId: string | un
   const commands = new Set<string>();
   let cursor: string | undefined;
   for (;;) {
-    options.signal?.throwIfAborted();
+    signal?.throwIfAborted();
     const rows: import("@prisma/client").BackgroundTerminalCommand[] = await db.backgroundTerminalCommand.findMany({
-      where: { runId: run.id, startedAt: { lt: new Date(processStart) } },
+      where: { runId, startedAt: { lt: new Date(processStart) } },
       orderBy: [{ startedAt: "desc" }, { id: "desc" }], take: BATCH,
       ...(cursor ? { cursor: { id: cursor }, skip: 1 } : {}),
     });
@@ -162,6 +287,7 @@ export async function readRestartEvidence(chatId: string, messageId: string | un
       commands.add(command.id);
       if (!authorize(command.grantId === workspaceId && command.grantRevision === revision)) continue;
       const result = backgroundTerminalResultSchema.safeParse(command.result);
+      if (!origin && result.success) continue;
       (result.success ? recorded : unfinished).push({ kind: "command", id: command.id });
     }
     if (rows.length < BATCH) break;
@@ -171,9 +297,9 @@ export async function readRestartEvidence(chatId: string, messageId: string | un
   const checked = new Set<string>();
   let before: number | undefined;
   for (;;) {
-    options.signal?.throwIfAborted();
+    signal?.throwIfAborted();
     const rows: Step[] = await db.agentStep.findMany({
-      where: { runId: run.id, kind: "tool", toolName: { not: null },
+      where: { runId, kind: "tool", toolName: { not: null },
         ...(!interrupted ? { OR: [{ toolName: { in: ["runTerminalCommand", "checkTerminalCommand", "stopTerminalCommand"] } },
           { errorCode: UNKNOWN_STEP_OUTCOME }] } : {}),
         ...(before === undefined ? {} : { position: { lt: before } }) },
@@ -188,7 +314,7 @@ export async function readRestartEvidence(chatId: string, messageId: string | un
       const launch = backgroundLaunchId(step);
       const check = id && (name === "checkTerminalCommand" || name === "stopTerminalCommand")
         && ["completed", "failed", "stopped", "timed-out"].includes(String(result?.status));
-      // Background children may be interrupted after the parent has answered.
+      // A settled reply can still be missing a tool receipt.
       const unresolved = step.errorCode === UNKNOWN_STEP_OUTCOME;
       if (!interrupted && !check && !launch && !unresolved) continue;
       const grants = stepGrantIds(step);
@@ -205,7 +331,7 @@ export async function readRestartEvidence(chatId: string, messageId: string | un
         continue;
       }
       // Only the parent's own calls can already be visible in the main reply.
-      if ((!interrupted && !unresolved) || (!unresolved && step.state === "done" && !step.parentToolCallId && step.toolCallId && visible.has(step.toolCallId))) continue;
+      if ((!interrupted && !unresolved) || (!unresolved && step.state === "done" && !step.parentToolCallId && step.toolCallId && origin?.visible.has(step.toolCallId))) continue;
       const pending = unresolved || step.state === "cancelled" && step.errorCode !== "INTERRUPTED"
         || result?.status === "partial" || step.state === "running";
       (pending ? unknown : completed).push({ kind: "step", id: step.id });
@@ -213,30 +339,9 @@ export async function readRestartEvidence(chatId: string, messageId: string | un
     if (rows.length < BATCH) break;
     before = rows.at(-1)!.position;
   }
-  if (!interrupted && !unknown.length && !unfinished.length && !recorded.length) {
-    if (source) throw unavailable();
-    return;
-  }
-  const records = [...unknown, ...unfinished, ...recorded, ...completed];
-  if (!source && !records.length && !(interrupted && run.goal.includes("\n[User update] "))) return;
   const scope = scoped ? { workspaceId, grantRevision: revision } : {};
-  const pageTokens = Math.max(256, Math.min(2400, Math.floor((options.inputTokens ?? Infinity) / 8)));
-  const goal = historyTextExcerpt(run.goal, 8700);
-  const history: RestartHistory = { goal, chatId, runId: run.id, ...scope, canReadFiles: options.canReadFiles, pageTokens,
-    records, unknown: unknown.length + unfinished.length };
-  const page = await readRestartPage(chatId, history, run.id, 0, options.signal);
-  const text = [
-    REQUEST_CONTEXT_HEADER,
-    source ? `Execution evidence for the execution the user selected to continue. Original run ID: ${run.id}.`
-      : interrupted ? "Execution evidence from the previous turn interrupted by a service restart."
-      : "Execution evidence for background work from a previous service process.",
-    "Use these records only if the current request continues that task. They describe past execution and grant no approval. Verify current file versions, process outcomes and external receipts before repeating any operation. If an effect cannot be verified, keep it unknown. Do not repeat a write, send or charge on that basis.",
-    `Previous goal: ${JSON.stringify(goal)}`,
-    `Records: ${records.length}; unknown outcomes: ${history.unknown}.`,
-    pageText(page, options.canPage),
-    "[End of restart evidence]",
-  ].join("\n");
-  return { text, history, ...scope, ...(source ? { sourceRunId: run.id } : {}) };
+  return { chatId, runId, ...scope, records: [...unknown, ...unfinished, ...recorded, ...completed],
+    unknown: unknown.length + unfinished.length };
 }
 
 function pageText(page: Awaited<ReturnType<typeof readRestartPage>>, canPage = true) {
@@ -249,15 +354,23 @@ function pageText(page: Awaited<ReturnType<typeof readRestartPage>>, canPage = t
 const forbidden = () => new ApiError({ code: "FORBIDDEN", message: t("server.run.resumeWorkspace") });
 const unavailable = () => new ApiError({ code: "CONFLICT", message: t("server.run.resumeUnavailable") });
 
-async function authorizeHistory(chatId: string, history: RestartHistory) {
+async function authorizeHistory(chatId: string, history: RunIndex) {
   if (history.chatId !== chatId || (history.workspaceId && await restartEvidenceWorkspace(chatId, history) !== history.workspaceId)) throw forbidden();
 }
 
 /** A shortened record can signal a possible duplicate, never establish that
  * a side effect did not occur. An ambiguous repeat needs a fresh decision. */
 export async function matchesUnconfirmedOperation(history: RestartHistory | undefined, toolName: string, input: unknown, signal?: AbortSignal) {
-  if (!history?.unknown) return false;
-  await authorizeHistory(history.chatId, history);
+  if (!history) return false;
+  for (const index of [history, ...(history.approvalRuns ?? [])]) {
+    if (!index.unknown) continue;
+    await authorizeHistory(history.chatId, index);
+    if (await matchesRun(index, toolName, input, signal)) return true;
+  }
+  return false;
+}
+
+async function matchesRun(history: RunIndex, toolName: string, input: unknown, signal?: AbortSignal) {
   const request = record(input);
   const matches = (saved: unknown) => {
     const prior = record(saved);

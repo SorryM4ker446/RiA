@@ -72,6 +72,12 @@ export class ApiError extends Error {
   }
 }
 
+/** An import failure can expose installation paths. Keep it distinct from
+ * malformed user data or a failed connection to an external service. */
+export function failComponentLoad(): never {
+  throw new ApiError({ code: "INTERNAL_ERROR", message: t("server.componentUnavailable") });
+}
+
 export function normalizeApiError(error: unknown, fallbackMessage = "Request failed"): ApiError {
   if (error instanceof ApiError) return error;
   if (error instanceof ZodError) {

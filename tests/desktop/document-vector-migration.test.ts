@@ -68,10 +68,17 @@ test("upgrading converts JSON vectors to binary in the migration's transaction, 
       assert.equal(revision(), beforeInsert);
       after.prepare("INSERT INTO document_chunks (id,documentId,chunkKey,ordinal,text,vector) VALUES ('vectored','doc','k10',10,'more',?)").run(encodeDocumentVector([0, 1])!);
       assert.ok(revision() > beforeInsert, "one written with a vector is reloaded");
+      const beforeMove = revision();
+      after.exec("UPDATE document_chunks SET ordinal = 8 WHERE id = 'new'");
+      assert.ok(revision() > beforeMove, "moving a pending chunk invalidates the indexing cursor");
+      const beforeRename = revision();
+      after.exec("UPDATE document_chunks SET id = 'renamed' WHERE id = 'vectored'");
+      assert.ok(revision() > beforeRename, "search must use the new id");
+      assert.deepEqual(Buffer.from(row("renamed").vector!), Buffer.from(encodeDocumentVector([0, 1])!));
       const beforeDelete = revision();
       after.exec("DELETE FROM document_chunks WHERE id = 'new'");
       assert.equal(revision(), beforeDelete);
-      after.exec("DELETE FROM document_chunks WHERE id = 'vectored'");
+      after.exec("DELETE FROM document_chunks WHERE id = 'renamed'");
       assert.ok(revision() > beforeDelete);
     } finally { after.close(); }
     assert.deepEqual(runDesktopMigrations({ databaseFile, migrationsDirectory, backupsDirectory: join(root, "backups"), logger: silent }).applied, []);

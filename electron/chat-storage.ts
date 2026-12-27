@@ -1,13 +1,14 @@
 import { closeSync, openSync } from "node:fs";
 import { DatabaseSync } from "node:sqlite";
-import { createHash } from "node:crypto";
+import { createHash, randomUUID } from "node:crypto";
+import { isDeepStrictEqual } from "node:util";
 import { join } from "node:path";
 import { Worker } from "node:worker_threads";
-import { DRAFT_MAX_AGE_MS, NEW_CONVERSATION_DRAFT, chatQueueKey, isStoredAttachment } from "./chat-draft-policy";
+import { DRAFT_MAX_AGE_MS, NEW_CONVERSATION_DRAFT, chatQueueKey, hasReadableReferences, isStoredAttachment, isStoredSteering } from "./chat-draft-policy";
 
 const QUEUE_KEY = "ria.chat.queue";
 const DRAFT_KEY = /^(?:ria|private-ai)\.chat\.draft\.(?:[A-Za-z0-9_-]{1,200}|:new)$/;
-const SUBMISSION_KEY = /^ria\.chat\.submission\.[A-Za-z0-9_-]{1,200}\/[A-Za-z0-9_-]{1,200}$/;
+const SUBMISSION_KEY = /^ria\.chat\.submission\.([A-Za-z0-9_-]{1,200})\/[A-Za-z0-9_-]{1,200}$/;
 const SUBMISSION_PREFIX = /^ria\.chat\.submission\.[A-Za-z0-9_-]{1,200}\/$/;
 const VERSION = /^[a-f0-9]{8}-[a-f0-9]{4}-[a-f0-9]{4}-[a-f0-9]{4}-[a-f0-9]{12}\//;
 const STORAGE_BYTES = 5 * 1024 * 1024;
@@ -83,13 +84,39 @@ function assertChanges(entries: unknown): asserts entries is ChatStorageChange[]
 }
 
 const fingerprint = (value: string) => createHash("sha256").update(value, "utf16le").digest("hex");
+const queueRecord = (chatId: string, id: string) => `queue:${fingerprint(JSON.stringify([chatId, id]))}`;
 type QueuedItem = { id: string; text: string; attachments: unknown[]; held?: "failed" | "unconfirmed"; [key: string]: unknown };
 function validQueuedItem(item: unknown): item is QueuedItem {
   if (!item || typeof item !== "object") return false;
   const candidate = item as Partial<QueuedItem>;
   return typeof candidate.id === "string" && /^[A-Za-z0-9_-]{1,200}$/.test(candidate.id)
     && typeof candidate.text === "string" && Array.isArray(candidate.attachments) && candidate.attachments.every(isStoredAttachment)
+    && hasReadableReferences(candidate.workspaceReferences)
+    && ((candidate.steeringTarget === undefined && candidate.steeringId === undefined)
+      || (candidate.held === "failed" && isStoredSteering(candidate.steeringTarget, candidate.steeringId, candidate.text)))
     && (candidate.held === undefined || candidate.held === "failed" || candidate.held === "unconfirmed");
+}
+
+function readSubmission(key: string, raw: string | null) {
+  if (raw === null) return;
+  try {
+    const item: unknown = JSON.parse(raw);
+    if (validQueuedItem(item) && item.held === "unconfirmed" && key.endsWith(`/${item.id}`)) return item;
+  } catch { /* An unreadable receipt cannot stand in for a queued version. */ }
+}
+
+function sameQueuedContent(left: QueuedItem, right: QueuedItem) {
+  return left.text === right.text && left.steeringId === right.steeringId
+    && left.steeringTarget === right.steeringTarget && left.queueTransfer === right.queueTransfer
+    && isDeepStrictEqual(left.attachments, right.attachments)
+    && isDeepStrictEqual(left.workspaceReferences ?? [], right.workspaceReferences ?? []);
+}
+
+// Only the receipt can use the original id for reconciliation with the
+// service. A distinct edit must survive either outcome without auto-sending.
+function recoverQueuedVersion(item: QueuedItem, receipt: QueuedItem): QueuedItem | null {
+  if (sameQueuedContent(item, receipt)) return null;
+  return { ...item, id: randomUUID(), held: "failed" };
 }
 
 function queueObject(raw: string | null): object {
@@ -98,12 +125,16 @@ function queueObject(raw: string | null): object {
   return value;
 }
 
-function draftContent(raw: string): { text: string; attachments: unknown[]; workspaceReferences?: unknown } | null {
+function draftContent(raw: string) {
   const parsed = JSON.parse(raw);
+  const pending = parsed?.pendingUpdate;
   if (typeof parsed?.text !== "string" || !Array.isArray(parsed.attachments) || !parsed.attachments.every(isStoredAttachment)
+    || !hasReadableReferences(parsed.workspaceReferences)
+    || (pending !== undefined && !isStoredSteering(pending?.target, pending?.id, parsed.text))
     || typeof parsed.updatedAt !== "number" || !Number.isFinite(parsed.updatedAt)) throw new Error("Invalid stored draft.");
   if (Date.now() - parsed.updatedAt > DRAFT_MAX_AGE_MS || (!parsed.text && !parsed.attachments.length)) return null;
-  return { text: parsed.text, attachments: parsed.attachments, workspaceReferences: parsed.workspaceReferences };
+  return { text: parsed.text, attachments: parsed.attachments, workspaceReferences: parsed.workspaceReferences,
+    ...(pending ? { steeringTarget: pending.target, steeringId: pending.id } : {}) };
 }
 
 /** Preserves composer state across desktop launches, which use different web origins. */
@@ -406,24 +437,31 @@ export class DesktopChatStorage {
     if (!Array.isArray(entries)) throw new Error("Invalid desktop chat storage entries.");
     let complete = true;
     const valid: LegacyChatStorageEntry[] = [];
-    const keys = new Set<string>();
+    const source = new Map<string, string | null>();
+    let sourceQueue = new Map<string, unknown>();
     for (const entry of entries) {
-      if (!entry || typeof entry !== "object" || !isLegacyChatStorageKey(entry.key) || keys.has(entry.key)) {
+      if (!entry || typeof entry !== "object" || !isLegacyChatStorageKey(entry.key) || source.has(entry.key)) {
         complete = false;
         continue;
       }
-      keys.add(entry.key);
       if (typeof entry.value !== "string" || entry.value.length * 2 > STORAGE_BYTES) {
+        source.set(entry.key, null);
         complete = false;
         continue;
+      }
+      source.set(entry.key, entry.value);
+      if (entry.key === QUEUE_KEY) {
+        try { sourceQueue = new Map(Object.entries(queueObject(entry.value))); }
+        catch { complete = false; continue; }
       }
       valid.push(entry);
     }
-    // A current-name draft takes precedence over the old product-name key.
-    valid.sort((left, right) => Number(left.key.startsWith("private-ai.")) - Number(right.key.startsWith("private-ai.")));
+    // Establish the owner of a submitted id before importing editable copies.
+    // Current-name drafts still take precedence over old product-name keys.
+    const priority = (key: string) => SUBMISSION_KEY.test(key) ? 0 : key.startsWith("private-ai.") ? 2 : 1;
+    valid.sort((left, right) => priority(left.key) - priority(right.key));
     for (const entry of valid) {
-      const shadowed = entry.key.startsWith("private-ai.") && keys.has(entry.key.replace(/^private-ai\./, "ria."));
-      try { if (!this.importLegacyEntry(origin, entry, shadowed)) complete = false; }
+      try { if (!this.importLegacyEntry(origin, entry, source, sourceQueue)) complete = false; }
       catch { complete = false; }
     }
     // False means the source must stay intact. The successful entries'
@@ -431,7 +469,8 @@ export class DesktopChatStorage {
     return complete;
   }
 
-  private importLegacyEntry(origin: string, { key, value }: LegacyChatStorageEntry, shadowed: boolean): boolean {
+  private importLegacyEntry(origin: string, { key, value }: LegacyChatStorageEntry,
+    source: ReadonlyMap<string, string | null>, sourceQueue: ReadonlyMap<string, unknown>): boolean {
     return this.transaction(database => {
       const seen = database.prepare("SELECT 1 FROM legacy_chat_records WHERE origin = ? AND record = ?");
       const remember = database.prepare("INSERT INTO legacy_chat_records (origin, record) VALUES (?, ?)");
@@ -440,68 +479,127 @@ export class DesktopChatStorage {
       let queue: Map<string, unknown> | undefined;
       let queueChanged = false;
       let complete = true;
-      const append = (key: string, item: QueuedItem) => {
+      const readQueue = () => {
         if (!queue) {
           nativeQueue = this.getItem(QUEUE_KEY);
-          queue = new Map(Object.entries(queueObject(nativeQueue)));
+          try { queue = new Map(Object.entries(queueObject(nativeQueue))); }
+          catch { return; }
         }
-        // Preserve malformed native records in place. Only the destination
-        // list or a conflicting identity can block this particular import.
-        // The old "draft" bucket and the new unbound key name the same queue.
-        const chatId = (key === "draft" || key === NEW_CONVERSATION_DRAFT)
-          ? (queue.has(NEW_CONVERSATION_DRAFT) ? NEW_CONVERSATION_DRAFT : "draft") : key;
-        const items = queue.has(chatId) ? queue.get(chatId) : [];
-        if (!Array.isArray(items)) return false;
-        const match = items.find(existing => existing?.id === item.id);
-        if (match) return validQueuedItem(match);
-        items.push(item);
-        queue.set(chatId, items);
-        queueChanged = true;
+        return queue;
+      };
+      const merge = (bucket: string, incoming: QueuedItem, submission?: LegacyChatStorageEntry) => {
+        const queues = readQueue();
+        const unbound = bucket === "draft" || bucket === NEW_CONVERSATION_DRAFT;
+        const chatId = unbound ? (queues?.has(NEW_CONVERSATION_DRAFT) ? NEW_CONVERSATION_DRAFT : "draft") : bucket;
+        const stored = queues?.has(chatId) ? queues.get(chatId) : [];
+        const items = Array.isArray(stored) ? stored : [];
+        const index = items.findIndex(item => item?.id === incoming.id);
+        const native = items[index];
+        if (native && !validQueuedItem(native)) return false;
+
+        // Both formats of native receipt take priority. A receipt already
+        // resolved on an earlier import can still identify a stale queue row.
+        let receipt: QueuedItem | undefined;
+        if (!unbound) {
+          const pending = `ria.chat.submission.${chatId === ":draft" ? "draft" : chatId}/${incoming.id}`;
+          if (!submission && source.has(pending) && !seen.get(origin, pending)) {
+            // The receipt failed to import. Leave this source row for a
+            // retry and keep an existing native copy out of automatic sends.
+            if (native && !native.held) {
+              items[index] = { ...native, held: "failed" };
+              queueChanged = true;
+            }
+            return false;
+          }
+          const current = this.getItem(pending);
+          if (current !== null) {
+            receipt = readSubmission(pending, current);
+            if (!receipt) return false;
+          } else if (native?.held === "unconfirmed") receipt = native;
+          else if (submission) receipt = incoming;
+          else if (source.has(pending)) {
+            receipt = readSubmission(pending, source.get(pending)!);
+            if (!receipt) return false;
+          } else if (incoming.held === "unconfirmed") receipt = incoming;
+        }
+
+        const replacements: QueuedItem[] = [];
+        if (receipt) {
+          if (receipt === native || (!submission && receipt === incoming)) replacements.push(receipt);
+          for (const version of [native, incoming]) {
+            if (!version || replacements.some(copy => sameQueuedContent(copy, version))) continue;
+            const copy = recoverQueuedVersion(version, receipt);
+            if (copy) replacements.push(copy);
+          }
+        } else {
+          if (native) return true;
+          replacements.push(incoming);
+        }
+        if (native || replacements.length) {
+          // Standalone receipts can survive a damaged queue, but do not
+          // retire a distinct edit unless the queue can actually keep it.
+          if (!queues || !Array.isArray(stored)) return false;
+          if (index < 0) items.push(...replacements);
+          else items.splice(index, 1, ...replacements);
+          queues.set(chatId, items);
+          queueChanged = true;
+        }
+        if (submission) {
+          if (receipt === incoming) changes.push({ ...submission, expected: null });
+          // Mark a duplicate source row in the receipt's transaction, so
+          // a quota failure on an unrelated row cannot bring it back.
+          const older = sourceQueue.get(chatId);
+          const alias = Array.isArray(older) && older.find(row => row?.id === incoming.id);
+          if (validQueuedItem(alias) && [native, incoming, receipt].some(item => item && sameQueuedContent(item, alias))) {
+            const record = queueRecord(chatId, incoming.id);
+            if (!seen.get(origin, record)) remember.run(origin, record);
+          }
+        }
         return true;
       };
       if (key === QUEUE_KEY) {
-        for (const [chatId, items] of Object.entries(queueObject(value))) {
+        for (const [chatId, items] of sourceQueue) {
           if (!/^(?:[A-Za-z0-9_-]{1,200}|:new|:draft)$/.test(chatId) || !Array.isArray(items)) { complete = false; continue; }
           for (const item of items) {
             if (!validQueuedItem(item)) { complete = false; continue; }
-            const record = `queue:${fingerprint(JSON.stringify([chatId, item.id]))}`;
+            const record = queueRecord(chatId, item.id);
             if (seen.get(origin, record)) continue;
-            if (!append(chatId, item)) { complete = false; continue; }
+            if (!merge(chatId, item)) { complete = false; continue; }
             remember.run(origin, record);
           }
         }
+      } else if (SUBMISSION_KEY.test(key)) {
+        if (seen.get(origin, key)) return true;
+        const incoming = readSubmission(key, value);
+        const chatId = chatQueueKey(SUBMISSION_KEY.exec(key)![1], {});
+        if (!incoming || !merge(chatId, incoming, { key, value })) return false;
+        remember.run(origin, key);
       } else {
-        const isDraft = DRAFT_KEY.test(key);
-        const record = isDraft ? `${key}:${fingerprint(value)}` : key;
+        const record = `${key}:${fingerprint(value)}`;
         if (seen.get(origin, record)) return true;
-        const draft = isDraft && !shadowed ? draftContent(value) : null;
-        if (isDraft && !draft) {
+        const shadowed = key.startsWith("private-ai.") && source.has(key.replace(/^private-ai\./, "ria."));
+        const draft = !shadowed ? draftContent(value) : null;
+        if (!draft) {
           // Source cleanup can be interrupted after removing just the current key.
           // A stale alias must remain superseded even when seen alone next time.
           remember.run(origin, record);
           return true;
         }
-        if (!isDraft) {
-          const pending: unknown = JSON.parse(value);
-          if (!validQueuedItem(pending) || pending.held !== "unconfirmed" || !key.endsWith(`/${pending.id}`)) {
-            throw new Error("Invalid legacy pending submission.");
-          }
-        }
-        const canonical = isDraft ? key.replace(/^private-ai\./, "ria.") : key;
+        const canonical = key.replace(/^private-ai\./, "ria.");
         const current = this.getItem(canonical);
         const alias = canonical.replace(/^ria\./, "private-ai.");
-        const previous = isDraft ? this.getItem(alias) : null;
+        const previous = this.getItem(alias);
         const existing = current ?? previous;
-        const existingDraft = existing !== null && isDraft ? draftContent(existing) : null;
-        if (existing === null || (isDraft && !existingDraft)) {
+        const existingDraft = existing !== null ? draftContent(existing) : null;
+        if (!existingDraft) {
           changes.push({ key: canonical, expected: current, value });
           if (previous !== null) changes.push({ key: alias, expected: previous, value: null });
-        } else if (draft && existing !== value) {
+        } else if (existing !== value) {
           if (JSON.stringify(draft) !== JSON.stringify(existingDraft)) {
             const chatId = key.slice(key.lastIndexOf(".") + 1);
             // A distinct older draft is still the user's unsent message.
             // Keep it editable in that conversation (or the new-chat queue).
-            if (!append(chatQueueKey(chatId, {}),
+            if (!merge(chatQueueKey(chatId, {}),
               { ...draft, id: `legacy-${fingerprint(JSON.stringify([origin, record]))}`, held: "failed" })) return false;
           }
         }

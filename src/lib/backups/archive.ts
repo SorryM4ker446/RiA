@@ -70,11 +70,28 @@ async function copyAndHash(source: FileHandle, target?: FileHandle) {
   for (;;) { const { bytesRead } = await source.read(buffer, 0, buffer.length, position); if (!bytesRead) break; const bytes = buffer.subarray(0, bytesRead); hash.update(bytes); if (target) await target.writeFile(bytes); position += bytesRead; }
   return hash.digest("hex");
 }
+/** Runs and turn counters stay on this device. Strip their links from the
+ * message envelope on export and when opening archives from older builds.
+ * An extension's own output may legitimately use the same field names. */
+export function parsePortableMessage(content: string) {
+  const match = /^__(USER_MESSAGE|ASSISTANT_TOOL_MESSAGE|IMAGE_RESULT|VIDEO_RESULT)__:/.exec(content);
+  if (!match) return null;
+  const [prefix, kind] = match;
+  const payload = JSON.parse(content.slice(prefix.length));
+  if (kind === "ASSISTANT_TOOL_MESSAGE" && payload && typeof payload === "object") {
+    delete payload.runId;
+    delete payload.runIds;
+    delete payload.usageId;
+  }
+  return { prefix, payload };
+}
+
 function portableContent(content: string) {
-  const prefix = /^__(?:USER_MESSAGE|ASSISTANT_TOOL_MESSAGE|IMAGE_RESULT|VIDEO_RESULT)__:/.exec(content)?.[0];
-  if (!prefix) return content;
-  try { return prefix + JSON.stringify(JSON.parse(content.slice(prefix.length)), (key, value) => key === "relativePath" || key === "approval" ? undefined : value); }
-  catch { return content; }
+  try {
+    const message = parsePortableMessage(content);
+    if (!message) return content;
+    return message.prefix + JSON.stringify(message.payload, (key, value) => key === "relativePath" || key === "approval" ? undefined : value);
+  } catch { return content; }
 }
 
 // Capture all relational links together. File I/O and compression never occupy

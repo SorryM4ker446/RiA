@@ -1,23 +1,13 @@
-import { z } from "zod";
+import type { z } from "zod";
 import { isDeepStrictEqual } from "node:util";
 import { ApiError } from "@/lib/server/api-error";
 import { t } from "@/lib/locale";
-import { editSize } from "./edits";
-import { editModeMessage, singleEditMode, applyProjectEdit, bindProjectEdit, editProjectFileFields, projectEditBindingSchema, projectGrantId } from "./service";
+import { batchEditInput } from "./inputs/changes";
+import { applyProjectEdit, bindProjectEdit } from "./service";
 import { runProjectChanges, type ChangeOwner } from "./changes";
 
-const limit = 8;
-const target = editProjectFileFields.omit({ grantId: true, binding: true })
-  .refine(singleEditMode, editModeMessage);
-const fields = { grantId: projectGrantId, changes: z.array(target).min(2).max(limit) };
-const withinBudget = ({ changes }: { changes: z.infer<typeof target>[] }) => changes.reduce((sum, file) => sum
-  + (file.cells?.reduce((n, cell) => n + cell.source.length, 0) ?? 0)
-  + (file.content?.length ?? 0) + (file.edits?.reduce((size, edit) => size + editSize(edit), 0) ?? 0), 0) <= 1_000_000;
-const budgetMessage = "The combined edit contents exceed one million characters.";
-export const modelBatchEdit = z.strictObject(fields).refine(withinBudget, budgetMessage);
-export const batchEditInput = z.strictObject({ ...fields, binding: z.strictObject({
-  cwd: z.string(), files: z.array(projectEditBindingSchema).min(2).max(limit), diff: z.string().max(120_000),
-}).optional() }).refine(withinBudget, budgetMessage);
+export { batchEditInput, modelBatchEdit } from "./inputs/changes";
+
 type Input = z.infer<typeof batchEditInput>;
 
 const changed = () => new ApiError({ code: "CONFLICT", message: t("server.projectChange.batchChanged") });

@@ -1,4 +1,4 @@
-import JSZip from "jszip";
+import { failComponentLoad } from "@/lib/server/api-error";
 import { escapeMarkup, plainText, type DocumentNode, type DocumentTree } from "./ast";
 
 const namespace = "http://schemas.openxmlformats.org/wordprocessingml/2006/main";
@@ -11,6 +11,9 @@ function run(value: string, marks: Marks = {}) {
   return `<w:r>${properties ? `<w:rPr>${properties}</w:rPr>` : ""}${value.split(/(\n|\t)/).map(part => part === "\n" ? "<w:br/>" : part === "\t" ? "<w:tab/>" : `<w:t xml:space="preserve">${escapeMarkup(part)}</w:t>`).join("")}</w:r>`;
 }
 export async function wordDocument(tree: DocumentTree, signal?: AbortSignal) {
+  signal?.throwIfAborted();
+  const { default: JSZip } = await import("jszip").catch(failComponentLoad);
+  signal?.throwIfAborted();
   const numbering: Array<{ abstract: string; num: string }> = [];
   function inline(node: DocumentNode, marks: Marks = {}): string {
     const children = () => "children" in node ? node.children.map(child => inline(child, marks)).join("") : "";

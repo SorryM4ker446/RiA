@@ -187,7 +187,6 @@ export async function startNextServer(options: NextServerOptions): Promise<Runni
     : [
         join(options.projectRoot, "node_modules", "next", "dist", "bin", "next"),
         "dev",
-        "--webpack",
         "--hostname",
         "127.0.0.1",
         "--port",

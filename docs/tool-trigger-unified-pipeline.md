@@ -1,40 +1,60 @@
-# Tool Trigger Unified Pipeline
+# Tool discovery and execution
 
-## Core Rule
+RiA separates three decisions. Which tools are configured for this conversation? Which definitions fit the current model step? Can this particular operation still run? Each decision uses the same tool specification. Permission to execute depends on the current request and its target.
 
-Direct tool calls and model tool calls share the descriptor and executor.
+## Entry points
 
-- `manual`: the composer calls `/api/tools/run` for a descriptor marked `surface.user.run: "direct"`, such as document conversion.
-- `auto`: the model calls a tool in a conversation. This also covers a user selecting a tool or Skill in the slash menu when the model is needed to prepare or use it.
+| Entry point | Trigger | Contract |
+| --- | --- | --- |
+| A direct operation in the composer | `manual` | [POST /api/tools/run](../src/app/api/tools/run/route.ts) requires `surface.user.run` set to `direct`. The request carries `tool`, `input` and an optional `chatId`. The route checks the conversation and template when supplied and returns `{ tool, data }`. |
+| A chat tool call | `auto` | The model provides arguments. A tool selected through `/` can restrict the first step. Later steps resume normal discovery. A selected Skill supplies instructions and grants no additional access. |
+| A task or delegated call | `auto` | The caller narrows the eligible catalog for unattended work or [delegation](subagents.md). Model input and execution both respect that scope. |
 
-The descriptor's surface determines where the tool can run. The trigger records which execution entry point started the call.
+`convertDocument` and `compactContext` support direct invocation. Compaction can still use an internal model. A template, slash selection or successful discovery never substitutes for an approval.
 
-## Required Pipeline
+## Where to make a change
 
-Both entry points use `executeRegisteredTool` in `src/tools/execution.ts`.
+| Responsibility | Source |
+| --- | --- |
+| Declare the built-in ID, schema, modes, surfaces, description and approval category | [specs.ts](../src/tools/specs.ts) and [workspace-specs.ts](../src/tools/workspace-specs.ts) |
+| Decide which companion tools a template includes | [template-access.ts](../src/tools/template-access.ts) |
+| List tools and current availability without loading execution handlers | [directory.ts](../src/tools/directory.ts) |
+| Bind a typed implementation to its specification and resolve executable descriptors | [implement.ts](../src/tools/implement.ts), [builtins.ts](../src/tools/builtins.ts) and [registry.ts](../src/tools/registry.ts) |
+| Decide which eligible definitions to send to the model on this step | [deferred.ts](../src/tools/deferred.ts) and [tool-definitions.ts](../src/lib/chat/tool-definitions.ts) |
+| Prepare model calls, handle approval and execute both entry points | [execution.ts](../src/tools/execution.ts) and [approval rules](../src/lib/approvals/rules.ts) |
+| Order operations with shared effects | [model-schedule.ts](../src/tools/model-schedule.ts), [file-access.ts](../src/tools/file-access.ts) and [tool-schedule.ts](../src/lib/agent/tool-schedule.ts) |
+| Choose model input, expose tools and recognize repeated work | [model-step.ts](../src/lib/agent/model-step.ts), [step-harness.ts](../src/lib/agent/step-harness.ts) and [model-progress.ts](../src/tools/model-progress.ts) |
+| Decide whether a reply has enough evidence | [answer-harness.ts](../src/lib/chat/answer-harness.ts) and [finish-reason.ts](../src/lib/chat/finish-reason.ts) |
+| Check execution scope, cancellation and budget | [run-permission.ts](../src/lib/agent/run-permission.ts), [model-runtime.ts](../src/lib/agent/model-runtime.ts) and [tool-runtime.ts](../src/lib/agent/tool-runtime.ts) |
+| Reserve and settle steps, read past executions | [runs.ts](../src/lib/agent/runs.ts) and [run-history.ts](../src/lib/agent/run-history.ts) |
 
-1. Validate the initial input against the descriptor's schema and check the tool's availability.
-2. Check the active directory grant for workspace tools, apply the descriptor's optional input preparation and validate the prepared input.
-3. Apply the applicable result budget and admission checks, and use the conversation's approval rule for tools that declare an action.
-4. Execute the tool and record its outcome. The route returns the structured result, and the conversation can apply the descriptor's model-facing output policy.
+The chat and sub-agent entry points assemble the same step policy and execution checks. The policy receives the available tools, history, model capabilities and access to resources such as images. It can propose a smaller input or request a final answer. The runtime decides whether that request may start and owns the reservation until settlement. A successful execution can still leave the user's goal unverified.
 
-The descriptor owns its input schema, preparation, execution and model-facing output. The shared executor enforces common rules. [Tool readiness](tool-readiness.md) · [Approval rules](terminal-tools.md#approval-rules)
+## From the catalog to a result
 
-## Why This Matters
+1. **Build the eligible catalog.** `createModelTools` applies model availability, the assistant snapshot, memory and task settings and any delegated scope. The parent captures the eligible tools, including extension revisions, before the step's context budget narrows the list.
+2. **Fit the step.** Large extension catalogs and groups of specialized built-ins can load through `findExtensionTools`. Previously loaded names come from retained tool results. After those results are summarized, the model may need to look a tool up again. Only definitions sent on the step count toward its input. [Loading tools on demand](extensions.md#loading-tools-on-demand)
+3. **Prepare the decision.** A model call can require a bound target, an automatic review or explicit user approval. The runtime checks the saved action before claiming an approval continuation. The decision belongs to that call. Model text, a child brief or a serialized review cannot authorize another call.
+4. **Dispatch.** The model adapter orders calls by their declared effects. Both entry points use `executeRegisteredTool` to validate input, check availability and applicable workspace scope, apply optional `prepareInput`, validate the prepared input and reserve any declared result budget. The runtime checks cancellation and steering before starting the handler.
+5. **Return evidence.** A chat call can keep a bounded execution record and give the model a separate output selected for its context. A refused or skipped operation must remain distinguishable from a successful empty result. If an action had already started before interruption, check [execution history](execution-history.md) before repeating it.
 
-Keeping calls on one pipeline gives each tool the same schema, preparation and security checks wherever it is available. A model-selected tool uses the same policy when a user requests it from the slash menu.
+## Concurrent calls
 
-Shared preparation also makes later changes easier to reason about:
+Input previews can appear as the arguments arrive. RiA waits for a complete response before submitting local actions for approval or execution. It uses the provider's call order even if the arguments of a later call finish first. A truncated batch, a missing tool name, conflicting call identities or a missing completion receipt prevents the entire batch from running. A complete call with invalid fields still goes through the usual per-tool validation.
 
-- Parameter defaults and model planning are updated once.
-- Result budgets and caps are enforced consistently.
-- Errors and logs stay comparable across trigger sources.
-- UI behavior matches backend behavior more reliably.
+One tool reservation covers preparation and any waiting for a provider. File checks run outside the database transaction. Immediately before dispatch, RiA checks the delegated scope, approval and run allowance against the same database snapshot. Knowledge writes, scheduled task creation and sub-agent handoff repeat the applicable checks in the transaction that records the change. A background child that has already started retains its own cancellation signal and shares the parent's budget.
 
-## Implementation Notes
+Independent reads can overlap. A write to a file or directory conflicts with overlapping reads and writes, including operations in other conversations in the same local service. A waiting writer takes precedence over later conflicting readers. Other resources are scoped to the model loop and can use a key to distinguish targets. Undeclared access defaults to exclusive within that loop. Control operations can still stop work.
 
-- `trigger` is context metadata, not a branching point for core tool behavior.
-- Branch on `trigger` only when the difference is intentionally user-facing or operational, such as analytics labels, source badges, or manual-only UI affordances.
-- Do not duplicate parameter preparation logic in API routes or UI components when the tool descriptor can own it.
-- If a new tool adds `prepareInput`, verify both manual and automatic execution paths call it.
+A rejected, cancelled or failed write can block later dependent calls in the same model step. For example, if a move fails, a later edit that depends on the destination must not run against an unrelated file already there. A fresh step can inspect the result and choose another action. The queue tracks declared effects only. A PowerShell command still runs with the Windows user's permissions.
+
+## Verification
+
+Run the focused server tests after installing dependencies and generating Prisma.
+
+```powershell
+node --import ./tests/helpers/register-typescript.ts --test tests/server/tool-contracts.test.ts tests/server/tool-directory.test.ts tests/server/tool-http.test.ts tests/server/tool-schedule.test.ts tests/server/extension-tool-loading.test.ts tests/server/repeated-tools.test.ts
+```
+
+For changes to permissions or side effects, also exercise the affected workflow with a stale approval, changed workspace or interrupted call. See [tool readiness](tool-readiness.md), [terminal and file tools](terminal-tools.md) and [testing](testing.md).
 

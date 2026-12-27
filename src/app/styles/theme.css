@@ -1,0 +1,100 @@
+/* Shared semantic tokens keep light surfaces and layered graphite surfaces consistent. */
+:root {
+  --background: 0 0% 100%;
+  --foreground: 240 6% 10%;
+  --card: 0 0% 100%;
+  --card-foreground: 240 6% 10%;
+  --popover: 0 0% 100%;
+  --popover-foreground: 240 6% 10%;
+  --primary: 240 6% 10%;
+  --primary-foreground: 0 0% 100%;
+  --secondary: 240 5% 95.5%;
+  --secondary-foreground: 240 6% 10%;
+  --muted: 240 5% 96.5%;
+  --muted-foreground: 240 4% 42%;
+  --accent: 240 5% 94.5%;
+  --accent-foreground: 240 6% 10%;
+  --destructive: 0 72% 40%;
+  --destructive-foreground: 0 0% 100%;
+  --context-part-1: #2a78d6;
+  --context-part-2: #eb6834;
+  --context-part-3: #1baf7a;
+  --context-part-4: #eda100;
+  --context-part-5: #e87ba4;
+  --context-part-6: #008300;
+  --context-part-7: #6250d6;
+  --context-part-8: #e34948;
+  --context-part-9: #167f94;
+  --success: 152 62% 26%;
+  --success-foreground: 0 0% 100%;
+  --warning: 32 84% 32%;
+  --warning-foreground: 0 0% 100%;
+  --border: 240 6% 91%;
+  --input: 240 5% 86%;
+  --ring: 240 4% 52%;
+  --radius: 0.75rem;
+  --shadow: 240 10% 8%;
+  --selection: 240 6% 90%;
+  --surface: 240 6% 98.4%;
+  --rail-bg: 240 5% 97.4%;
+  /* A filled control or quiet panel on the workspace surface: one step darker than --surface, so it reads without an outline. */
+  --field: 240 5% 94.8%;
+  --elevated: 0 0% 100%;
+  --chat-user-bg: 240 5% 95.5%;
+  --chat-user-fg: 240 6% 10%;
+  --chat-user-border: 240 5% 87%;
+  --scrim: 225 12% 3%;
+  /* RiA's four-pointed star, as in its icon: taller than wide, with fine points. */
+  --ria-star: url("data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 20 28'%3E%3Cpath d='M10 0C10.6 9.2 12.6 12.9 20 14C12.6 15.1 10.6 18.8 10 28C9.4 18.8 7.4 15.1 0 14C7.4 12.9 9.4 9.2 10 0Z'/%3E%3C/svg%3E");
+  /* Corners in four sizes, smallest inside largest: an item in a menu or card,
+     a control, a card or menu, a window. The composer keeps its own softer
+     18px corner as the one deliberate exception. */
+  --radius-inner: 6px;
+  --radius-control: 10px;
+  --radius-card: 12px;
+  --radius-window: 14px;
+}
+
+.dark {
+  --background: 225 8% 9%;
+  --foreground: 220 14% 92%;
+  --card: 225 6% 13%;
+  --card-foreground: 220 14% 92%;
+  --popover: 225 7% 14.5%;
+  --popover-foreground: 220 14% 92%;
+  --primary: 220 12% 90%;
+  --primary-foreground: 225 8% 9%;
+  --secondary: 225 6% 15.5%;
+  --secondary-foreground: 220 14% 92%;
+  --muted: 225 6% 12.5%;
+  --muted-foreground: 222 7% 61%;
+  --accent: 225 6% 17%;
+  --accent-foreground: 220 14% 94%;
+  --destructive: 0 66% 67%;
+  --destructive-foreground: 225 8% 9%;
+  --context-part-1: #3987e5;
+  --context-part-2: #d95926;
+  --context-part-3: #199e70;
+  --context-part-4: #c98500;
+  --context-part-5: #d55181;
+  --context-part-6: #008300;
+  --context-part-7: #9085e9;
+  --context-part-8: #e66767;
+  --context-part-9: #4ab2c6;
+  --success: 152 45% 63%;
+  --success-foreground: 225 8% 9%;
+  --warning: 38 72% 66%;
+  --warning-foreground: 225 8% 9%;
+  --border: 225 6% 19%;
+  --input: 225 6% 25%;
+  --ring: 222 10% 60%;
+  --shadow: 225 14% 2%;
+  --selection: 225 10% 26%;
+  --surface: 225 7% 10.5%;
+  --rail-bg: 225 7% 9.8%;
+  --field: 225 6% 14%;
+  --elevated: 225 6% 15%;
+  --chat-user-bg: 225 6% 17%;
+  --chat-user-fg: 220 14% 92%;
+  --chat-user-border: 225 6% 24%;
+}

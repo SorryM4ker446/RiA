@@ -10,7 +10,7 @@ import { DocumentDownload } from "@/features/document-processor/document-downloa
 import { documentDownload } from "@/lib/document-processor/schema";
 import { EditedFiles } from "./edited-files";
 import { toolActivity } from "./tool-activity";
-import { hasSubagentResult, questionRecords, reportWarning } from "./turn-outcomes";
+import { deliveryWarning, hasSubagentResult, questionRecords } from "./turn-outcomes";
 import { ReplyPending } from "./message-thinking";
 import { ReplyProcess } from "./reply-process";
 import { replyResults, type ReplyPresentation, type ReplyResults } from "./reply-presentation";
@@ -31,7 +31,7 @@ import { ImageViewer, type ViewedImage } from "@/components/media/image-viewer";
 import { Button } from "@/components/ui/button";
 import { Skeleton } from "@/components/ui/skeleton";
 import { Textarea } from "@/components/ui/textarea";
-import { getFileParts, getMessageRoleLabel, isToolPart, readText } from "@/features/chat/page-utils";
+import { getFileParts, getMessageRoleLabel, isToolPart, readText, unconfirmedResultFor } from "@/features/chat/page-utils";
 import { cn } from "@/lib/utils/cn";
 import { AlertCircle, Check, Copy, ImagePlus, PencilLine, RefreshCw, Trash2 } from "lucide-react";
 import { Spinner } from "@/components/ui/spinner";
@@ -321,6 +321,7 @@ export const MessageRow = memo(function MessageRow({
   const results = useMemo(() => latestResults ?? (!isLive && message.role === "assistant" ? replyResults(message) : undefined),
     [latestResults, isLive, message]);
   const isUser = message.role === "user";
+  const unconfirmed = unconfirmedResultFor(message);
   const text = readText(message);
   const fileParts = getFileParts(message);
   const toolParts = message.parts.filter(isToolPart);
@@ -348,6 +349,7 @@ export const MessageRow = memo(function MessageRow({
   const interrupted = !isLive && !!(message.metadata as { interrupted?: boolean } | undefined)?.interrupted;
   const warning = !isLive && activity && !waitingFor
     ? [interrupted ? t("chat.messages.interruptedTools") : null, activity.warning].filter(Boolean).join(" ") : null;
+  const delivery = !waitingFor && deliveryWarning(completion, Boolean(warning || skippedTool));
   // Declining without resuming ends this reply intentionally. The decision
   // below explains the outcome when no operation ran.
   const declined = completion?.delivery === "blocked" && toolParts.length > 0 && toolParts.every(part => part.state === "output-denied");
@@ -504,9 +506,7 @@ export const MessageRow = memo(function MessageRow({
         {!isUser && reply && !waitingFor && !interrupted && !warning && stages.at(-1)?.content.length
           ? <ReplyPending visible={isLive && !!notice} reasoning={alwaysReasons} notice={notice} /> : null}
         <div className="contents" data-chat-copy-ignore>
-        {!warning && !skippedTool && (completion?.delivery === "blocked" || completion?.delivery === "incomplete" ||
-          (completion?.delivery === "unverified" && completion.reason !== "awaiting-subagents")) ?
-          <p className="mt-2 text-xs text-warning">{reportWarning(completion.reason) ?? t(`chat.delivery.${completion.delivery}`)}</p> : null}
+        {delivery ? <p className="mt-2 text-xs text-warning">{delivery}</p> : null}
         {expired?.length ? <SteeringStatus records={expired} toolName={toolName} /> : null}
         {skippedTool ? <p className="answer-skipped-tool mt-2 text-xs text-muted-foreground">{tf("chat.slash.toolNotCalled", { name: skippedTool })}</p> : null}
         {memoryNote && !isUser && !isLive ? <p className="answer-memory-note mt-2 text-xs text-muted-foreground" data-outcome={memoryNote.outcome}>
@@ -577,6 +577,7 @@ export const MessageRow = memo(function MessageRow({
         })}
         </div>
         {warning ? <p role="status" className="mt-2 text-xs text-warning" data-chat-copy-ignore>{warning}</p> : null}
+        {unconfirmed ? <p role="status" className="mt-2 text-xs text-warning" data-chat-copy-ignore>{t("chat.messages.unconfirmedResult")}</p> : null}
         {fallback && !results?.changes.files.length ? <ToolFallback parts={toolParts} runId={runId} text={fallback} /> : null}
         {results && (results.changes.files.length > 0 || !results.changes.complete)
           ? <EditedFiles changes={results.changes} chatId={chatId} runIds={runIds} /> : null}
@@ -609,7 +610,7 @@ export const MessageRow = memo(function MessageRow({
                   )}
                 </Button>
               ) : null}
-              {isRegenerable && !actionsLocked ? (
+              {isRegenerable && !actionsLocked && !unconfirmed ? (
                 <Button
                   disabled={isPending}
                   aria-label={t("chat.messages.regenerate")}
@@ -622,7 +623,7 @@ export const MessageRow = memo(function MessageRow({
                   <RefreshCw aria-hidden="true" className="h-3.5 w-3.5" />
                 </Button>
               ) : null}
-              {!actionsLocked ? <Button
+              {!actionsLocked && !unconfirmed ? <Button
                 aria-label={t("chat.messages.delete")}
                 title={t("chat.messages.delete")}
                 onClick={() => actions.current?.requestDeleteMessage(message)}

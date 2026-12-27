@@ -1,6 +1,6 @@
 # Web search routing and evidence
 
-RiA exposes one `webSearch` tool. The model decides when it helps; ordinary questions do not start a mandatory lookup. Template restrictions continue to apply. Search always runs through the selected chat model's provider; there is no separate search service or key.
+RiA exposes one `webSearch` tool. The model decides when a question needs a lookup. Search runs through the selected chat model's provider using that provider's key. [Assistant templates](assistant-templates.md#tools-and-permissions) can enable search and [reading a page](#reading-a-page) independently.
 
 | Selected provider | Preferred search path |
 | --- | --- |
@@ -15,11 +15,13 @@ Sources: [DeepSeek Search](https://api-docs.deepseek.com/guides/search/), [DeepS
 
 ## Limits and failure handling
 
-The conversation model chooses `maxResults` according to the question. RiA has no fixed five-result default, ten-result call limit or per-turn result-count quota. Manual Web Search shows only the query; when the count is absent, the selected chat model produces a structured count plan before the search. That planning call uses normal model admission and usage accounting; if planning fails or is cancelled, no search is started and no fixed count is substituted.
+The tool accepts a query of up to 2,000 characters and an optional positive integer `maxResults`. The independent DeepSeek route has the shorter limit above. RiA has no fixed result-count quota per turn.
 
-Only the search services' documented per-request limits are applied at transport: DeepSeek independent Search accepts up to 50 results and OpenRouter gateway search up to 25. Native engines may ignore requested counts; the DeepSeek native request includes the model's target in its prompt. Requests larger than a service's ceiling are capped to that ceiling; the model can make further focused searches within the existing run step, time and failure limits. All normalized requested results are available to answer synthesis, rather than only the first five.
+When the caller omits the count, an internal agent receives the query and any provider limit to plan the count. It uses the configured internal model or the chat model. If a separate internal model fails, the chat model can try once within the same ten-minute deadline. These planning attempts use normal [model admission and usage accounting](model-usage.md). If planning fails or is cancelled, the search does not start. The planning model never changes which provider performs the search.
 
-Provider requests and count planning have a 60-second transport deadline. OpenRouter still receives `max_tool_calls: 1` and `max_uses: 1` per tool invocation. DeepSeek does not support a server-side `max_tool_calls` bound. These execution controls remain separate from result counts and do not bound all upstream internal searches.
+RiA caps the count at 50 for independent DeepSeek Search and 25 for OpenRouter gateway search. The native DeepSeek request puts the target in its prompt, so the returned count may differ. The model can make further focused searches within the run's step, time and failure limits.
+
+Each provider search request has a 60-second transport deadline and a 2 MiB response limit. RiA keeps up to 1,000 characters per snippet. OpenRouter receives `max_tool_calls: 1` and `max_uses: 1` per invocation. These controls do not bound every search a provider might perform internally.
 
 Native searches run as a tool subrequest, then pass citations, excerpts and any evidence summary to the conversation model. Requests use existing model-library leases, admission and usage accounting. Provider-reported OpenRouter cost is recorded; unreported charges remain unknown. Search fees may be additional to token costs. These limits are not a guaranteed total-spend cap.
 
@@ -35,9 +37,9 @@ Offline tests cover each protocol, provider-only routing, missing searches versu
 
 `readWebPage` reads one page instead of searching: the user gives a URL, or a search result's snippet is not enough. It needs no search provider or key, since RiA fetches the page itself.
 
-- **What comes back.** An HTML page's main content as Markdown, through Mozilla Readability (navigation, scripts, forms and images dropped; links made absolute), with the page title. A page Readability cannot handle gives its body text. PDFs go through the document parser; plain text, Markdown, CSV, JSON, XML and YAML come back as they are. Other content types are refused with the type named.
+- **What comes back.** RiA uses Mozilla Readability to extract the main content and converts it to Markdown with absolute links. If extraction fails, it converts the page body. PDFs go through the [local text parser](document-processor.md#input-limits) without background OCR. Text formats such as Markdown, CSV, JSON, XML and YAML come back as text. Other content types are refused with the type named.
 - **Long pages.** 20,000 characters per call unless the model asks for more (up to 200,000), ending at a line break when one is near, with `nextOffset` to read on. A fetched page is kept 15 minutes (30 pages at most), so reading on does not fetch it again.
-- **Limits.** http and https only, no user name or password in the address, 10 MB, 30 seconds, 10 redirects. Each redirect is checked like the first address.
-- **Local and private addresses.** A read to a local or private destination requires the user's own messages to name its origin in a URL or name the host and port directly, as in "look at localhost:3000". A bare host covers its default HTTP or HTTPS port. This also applies to redirects and later reads from cache. The connection uses the checked address.
+- **Limits.** RiA accepts HTTP and HTTPS addresses without embedded credentials. The fetch allows 10 MiB, 30 seconds and 10 redirects. Each redirect is checked like the first address.
+- **Local and private addresses.** A local or private destination must appear in the user's own words as a URL with the same origin or as a host and port, such as `localhost:3000`. A bare host covers its default HTTP or HTTPS port. In the main conversation, a [steering update](conversation-management.md#changing-a-task-while-it-runs) can supply the address once it reaches the model. A host mentioned only in a search result or a page grants no access. These checks also apply to redirects and cached reads. The connection uses the checked address.
 - **Proxy and fake-IP DNS.** The outbound HTTP(S) proxy is selected using the original hostname and `NO_PROXY`. The proxy must support a CONNECT tunnel to the checked IP and target port. HTTP and TLS retain the original hostname. With **Look up proxy virtual addresses** enabled, a hostname whose system DNS returns only recognized fake IPs is queried through Cloudflare DNS over HTTPS. Cloudflare receives the hostname and record types (A and AAAA). The responses must match the queries and contain at least one public address with no private or fake addresses. A failed lookup stops that request with an explanation. The option is off by default.
-- **No model call.** Reading costs nothing beyond the request; it appears in execution records like other tools, and the Auto approval review sees that a page was read, never what it said.
+- **Usage.** Fetching a page requires no model call. A subsequent model request that uses the text can incur normal input charges. The read appears in execution records. Auto approval review receives the tool name and count without the page contents.

@@ -7,7 +7,10 @@ const require = createRequire(import.meta.url);
 const repositoryRoot = resolve(dirname(fileURLToPath(import.meta.url)), "..");
 const electronExecutable = require("electron");
 console.log("Starting Electron development window. Service startup details are written to desktop.log.");
-const child = spawn(electronExecutable, [join(repositoryRoot, "electron-dist", "main.js")], {
+const args = [join(repositoryRoot, "electron-dist", "main.js")];
+// Chromium starts opening its profile before the main script can call app.setPath.
+if (process.env.DESKTOP_USER_DATA_DIR) args.push(`--user-data-dir=${process.env.DESKTOP_USER_DATA_DIR}`);
+const child = spawn(electronExecutable, args, {
   cwd: repositoryRoot,
   env: {
     ...process.env,

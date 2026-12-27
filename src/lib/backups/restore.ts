@@ -6,17 +6,18 @@ import { randomUUID } from "node:crypto";
 import { Prisma } from "@prisma/client";
 import { db } from "@/db";
 import { pruneTerminalLogs } from "@/lib/terminal/logs";
-import { activeTerminalSessionIds, forgetTerminalSessions } from "@/lib/terminal/runtime";
+import { activeTerminalSessionIds, forgetTerminalSessions } from "@/lib/terminal/live-sessions";
 import { t } from "@/lib/locale";
 import { stageMediaFile } from "@/lib/media/storage";
 import { ASSISTANT_TOOL_MESSAGE_PREFIX } from "@/lib/ai/ui-message";
 import { openBackup } from "@/lib/backups/files";
-import { createAccountBackup, pruneAccountBackupsSafely, readBackupAsset, readBackupManifest, verifyBackupBlock } from "@/lib/backups/archive";
+import { createAccountBackup, parsePortableMessage, pruneAccountBackupsSafely, readBackupAsset, readBackupManifest, verifyBackupBlock } from "@/lib/backups/archive";
 import { unpackDocumentContent } from "@/lib/backups/documents";
 import { hasDocumentContent } from "@/lib/backups/schema";
 import { hashDocumentContent } from "@/lib/documents/chunks";
 import { documentEmbeddingText, documentSearchText, documentTerms } from "@/lib/documents/lexical";
 import { decodeDocumentVector } from "@/lib/documents/vectors";
+import { entryVector } from "@/lib/knowledge/entry-embedding";
 import { PREFERENCE_ROW_ID, withModelSettingsLock } from "@/lib/models/preferences";
 import { upgradeModelPreferences } from "@/lib/models/preferences-schema";
 import { isDefaultAssistantId } from "@/lib/assistants/schema";
@@ -105,11 +106,11 @@ export async function restoreAccountBackup(id: string, signal?: AbortSignal) {
       return value;
     }
     function content(text: string) {
-      const prefix = /^__(?:USER_MESSAGE|ASSISTANT_TOOL_MESSAGE|IMAGE_RESULT|VIDEO_RESULT)__:/.exec(text)?.[0];
-      if (!prefix) return documentLinks(text);
       try {
-        const payload = JSON.parse(text.slice(prefix.length));
-        if (prefix === ASSISTANT_TOOL_MESSAGE_PREFIX && Array.isArray(payload.tools)) {
+        const message = parsePortableMessage(text);
+        if (!message) return documentLinks(text);
+        const { prefix, payload } = message;
+        if (prefix === ASSISTANT_TOOL_MESSAGE_PREFIX && Array.isArray(payload?.tools)) {
           for (const tool of payload.tools) if (!["output-available", "output-error", "output-denied"].includes(tool.state)) { tool.state = "output-denied"; tool.errorText = t("lib.backups.approvalNotReplayed"); }
         }
         return prefix + JSON.stringify(transform(payload));
@@ -172,7 +173,17 @@ export async function restoreAccountBackup(id: string, signal?: AbortSignal) {
       for (let i = 0; i < references.length; i += 500) await tx.messageMedia.createMany({ data: references.slice(i, i + 500) });
       const inputs = manifest.assets.flatMap(asset => asset.inputs.map(ref => ({ assetId: mapped(ref.assetId), inputAssetId: mapped(ref.inputAssetId) })));
       for (let i = 0; i < inputs.length; i += 500) await tx.mediaGenerationInput.createMany({ data: inputs.slice(i, i + 500) });
-      for (let i = 0; i < manifest.memories.length; i += 250) await tx.memory.createMany({ data: manifest.memories.slice(i, i + 250).map(memory => ({ ...memory, id: mapped(memory.id), embedding: memory.embedding ?? Prisma.DbNull, embeddingModelId: memory.embeddingModelId ?? null, embeddingModelProvider: memory.embeddingModelProvider ?? null, source: memory.source ?? "manual", confirmed: memory.confirmed ?? true, lastUsedAt: memory.lastUsedAt ?? null })) });
+      for (let i = 0; i < manifest.memories.length; i += 250) {
+        await tx.memory.createMany({ data: manifest.memories.slice(i, i + 250).map(memory => {
+          const embedding = entryVector(memory.embedding);
+          return {
+            ...memory, id: mapped(memory.id), embedding: embedding ?? Prisma.DbNull,
+            embeddingModelId: embedding ? memory.embeddingModelId ?? null : null,
+            embeddingModelProvider: embedding ? memory.embeddingModelProvider ?? null : null,
+            source: memory.source ?? "manual", confirmed: memory.confirmed ?? true, lastUsedAt: memory.lastUsedAt ?? null,
+          };
+        }) });
+      }
       // To-dos from an older archive are not brought back: the workspace no longer has them.
       for (const [index, document] of manifest.documents.entries()) {
         signal?.throwIfAborted();

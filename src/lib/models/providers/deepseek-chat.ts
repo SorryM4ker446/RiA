@@ -1,7 +1,7 @@
 import { isContextOverflow } from "@/lib/models/context-overflow";
 import { z } from "zod";
-import { APICallError, InvalidResponseDataError, type LanguageModelV3, type LanguageModelV3CallOptions, type LanguageModelV3Content, type LanguageModelV3FinishReason, type LanguageModelV3GenerateResult, type LanguageModelV3Prompt, type LanguageModelV3StreamPart, type LanguageModelV3ToolResultOutput, type LanguageModelV3Usage, type SharedV3Warning } from "@ai-sdk/provider";
-import { createEventSourceResponseHandler, postJsonToApi } from "@ai-sdk/provider-utils";
+import { APICallError, InvalidResponseDataError, type LanguageModelV3, type LanguageModelV3CallOptions, type LanguageModelV3Content, type LanguageModelV3FinishReason, type LanguageModelV3GenerateResult, type LanguageModelV3Prompt, type LanguageModelV3StreamPart, type LanguageModelV3ToolResultOutput, type LanguageModelV3Usage } from "@ai-sdk/provider";
+import { createEventSourceResponseHandler, postJsonToApi, type ParseResult } from "@ai-sdk/provider-utils";
 
 /**
  * DeepSeek's official chat API, spoken directly.
@@ -135,10 +135,12 @@ function toFinishReason(raw: string | null | undefined, hasToolCalls: boolean): 
   const reason = raw ?? undefined;
   if (raw === "length") return { unified: "length", raw: reason };
   if (raw === "content_filter") return { unified: "content-filter", raw: reason };
-  if (raw === "tool_calls" || hasToolCalls) return { unified: "tool-calls", raw: reason };
-  if (raw === "insufficient_system_resource") return { unified: "error", raw: reason };
+  // Compatible endpoints can end a complete tool batch with "stop". The
+  // presence of arguments alone cannot establish successful completion.
+  if (raw === "tool_calls" || (raw === "stop" && hasToolCalls)) return { unified: "tool-calls", raw: reason };
   if (raw === "stop") return { unified: "stop", raw: reason };
-  return { unified: "other", raw: reason ?? "unknown" };
+  if (!raw || raw === "insufficient_system_resource" || raw === "aborted") return { unified: "error", raw: reason };
+  return { unified: "other", raw: reason };
 }
 
 type DeepSeekMessage = Record<string, unknown> & { role: string };
@@ -325,8 +327,6 @@ function createDeepSeekChatModel(options: { modelId: string; getApiKey: () => st
       body: stream ? { ...body, stream: true, stream_options: { include_usage: true } } : { ...body, stream: false },
       abortSignal,
       ...(options.fetch ? { fetch: options.fetch } : {}),
-      // The provider's own error text is not forwarded into diagnostics: it can
-      // echo the request, and this application records no prompt text anywhere.
       // The provider's error text is not forwarded into diagnostics: it can echo
       // the request, and this application records no prompt text anywhere. The
       // status code is kept, because that is what the retry and fallback rules
@@ -334,7 +334,9 @@ function createDeepSeekChatModel(options: { modelId: string; getApiKey: () => st
       failedResponseHandler: async ({ response, url, requestBodyValues }) => {
         // The body is read only to classify a context-window refusal, which
         // the application recovers from by compacting; its text is not kept.
-        const body = response.status === 400 || response.status === 413 ? await response.text().catch(() => "") : "";
+        const checkContext = response.status === 400 || response.status === 413;
+        const body = checkContext ? await response.text().catch(() => "") : "";
+        if (!checkContext) await response.body?.cancel().catch(() => console.error("deepseek.response.cancel_failed"));
         const contextOverflow = isContextOverflow({ statusCode: response.status, message: body });
         return {
           value: new APICallError({
@@ -374,7 +376,9 @@ function createDeepSeekChatModel(options: { modelId: string; getApiKey: () => st
       if (reasoning) content.push({ type: "reasoning", text: reasoning });
       if (choice?.message?.content) content.push({ type: "text", text: choice.message.content });
       const toolCalls = choice?.message?.tool_calls ?? [];
-      for (const call of toolCalls) {
+      const finishReason = toFinishReason(choice?.finish_reason, toolCalls.length > 0);
+      // The SDK dispatches any emitted tool call before consulting the finish reason.
+      for (const call of finishReason.unified === "tool-calls" ? toolCalls : []) {
         const toolCall: LanguageModelV3Content = {
           type: "tool-call",
           toolCallId: call.id,
@@ -388,11 +392,11 @@ function createDeepSeekChatModel(options: { modelId: string; getApiKey: () => st
       }
       return {
         content,
-        finishReason: toFinishReason(choice?.finish_reason, toolCalls.length > 0),
+        finishReason,
         usage: toUsage(parsed.data.usage),
         warnings: [],
         request: { body },
-        response: { id: parsed.data.id ?? undefined, modelId: parsed.data.model ?? options.modelId, timestamp: new Date(), headers: responseHeaders },
+        response: { id: parsed.data.id ?? undefined, modelId: parsed.data.model ?? undefined, timestamp: new Date(), headers: responseHeaders },
       };
     },
     async doStream(callOptions) {
@@ -400,7 +404,7 @@ function createDeepSeekChatModel(options: { modelId: string; getApiKey: () => st
       const { body } = toRequestBody(options.modelId, callOptions, carriesTools, defaultThinking);
       const { value, responseHeaders } = await post(body, callOptions.abortSignal, true);
       return {
-        stream: streamResponse({ source: value as ReadableStream<unknown>, warnings: [] }),
+        stream: streamResponse(value as ReadableStream<CompletionEvent>, callOptions.tools, callOptions.includeRawChunks),
         request: { body },
         response: { headers: responseHeaders },
       };
@@ -419,59 +423,60 @@ function createJsonResponseHandler() {
   };
 }
 
-function streamResponse(options: {
-  source: ReadableStream<unknown>;
-  warnings: SharedV3Warning[];
-}): ReadableStream<LanguageModelV3StreamPart> {
-  const { source, warnings } = options;
-  const reader = source.getReader();
+type CompletionEvent = ParseResult<z.infer<typeof completionChunk>>;
+type Output = TransformStreamDefaultController<LanguageModelV3StreamPart>;
+type PendingCall = { id: string; wireId?: string; name: string; input: string[]; started: boolean };
+
+function streamResponse(source: ReadableStream<CompletionEvent>, tools: LanguageModelV3CallOptions["tools"], includeRawChunks = false): ReadableStream<LanguageModelV3StreamPart> {
   let responseId: string | undefined;
   let responseModel: string | undefined;
   let textOpen = false;
   let reasoningOpen = false;
   let usage: LanguageModelV3Usage | undefined;
   let finishReason: LanguageModelV3FinishReason | null = null;
-  const toolCalls = new Map<number, { id: string; name: string; input: string; started: boolean }>();
+  const toolCalls = new Map<number, PendingCall>();
   const toolIds = new Set<string>();
+  // The SDK fixes a UI part's tool type at input-start. Even an exact name
+  // can be a prefix of another offered tool, and arguments can arrive first.
+  const names = (tools ?? []).filter(tool => tool.type === "function").map(tool => tool.name).sort();
+  const completeNames = new Set(names.filter((name, i) => !names[i + 1]?.startsWith(name)));
 
-  /**
-   * Turns one provider chunk into stream parts. Returns how many it produced.
-   *
-   * A chunk can legitimately produce nothing: the last chunk of a tool call
-   * often carries only a finish reason, and a keep-alive can carry only an id.
-   */
-  function emit(controller: ReadableStreamDefaultController<LanguageModelV3StreamPart>, value: unknown) {
-    const chunk = completionChunk.safeParse(unwrapParsed(value));
-    if (!chunk.success) {
-      controller.enqueue({ type: "error", error: new InvalidResponseDataError({ data: value, message: "DeepSeek sent a stream chunk this adapter cannot read" }) });
-      controller.close();
-      return -1;
-    }
-    const parsed = chunk.data;
-    let emitted = 0;
+  function startPreview(call: PendingCall, controller: Output) {
+    controller.enqueue({ type: "tool-input-start", id: call.id, toolName: call.name });
+    call.started = true;
+    for (const delta of call.input) controller.enqueue({ type: "tool-input-delta", id: call.id, delta });
+  }
+
+  function emit(parsed: z.infer<typeof completionChunk>, controller: Output) {
     const id = responseId ? undefined : parsed.id ?? undefined;
     const model = responseModel ? undefined : parsed.model ?? undefined;
     if (id || model) {
       responseId ??= id;
       responseModel ??= model;
       controller.enqueue({ type: "response-metadata", ...(id ? { id, timestamp: new Date() } : {}), ...(model ? { modelId: model } : {}) });
-      emitted += 1;
     }
     if (parsed.usage) usage = toUsage(parsed.usage);
     const choice = parsed.choices[0];
-    if (!choice) return emitted;
+    if (!choice) return;
     const delta = choice.delta;
-    if (choice.finish_reason) finishReason = toFinishReason(choice.finish_reason, (delta?.tool_calls ?? []).length > 0);
+    if (finishReason) {
+      // Usage trailers are harmless. Conflicting endings or further output
+      // cannot complete a call which already ended with an error.
+      if ((choice.finish_reason && choice.finish_reason !== finishReason.raw)
+        || delta?.content || delta?.reasoning_content || delta?.tool_calls?.length) {
+        finishReason = { unified: "error", raw: "invalid-stream-trailer" };
+      }
+      return;
+    }
+    if (choice.finish_reason) finishReason = toFinishReason(choice.finish_reason, toolCalls.size > 0 || !!delta?.tool_calls?.length);
 
     if (delta?.reasoning_content) {
-      if (!reasoningOpen) { controller.enqueue({ type: "reasoning-start", id: "reasoning-0" }); reasoningOpen = true; emitted += 1; }
+      if (!reasoningOpen) { controller.enqueue({ type: "reasoning-start", id: "reasoning-0" }); reasoningOpen = true; }
       controller.enqueue({ type: "reasoning-delta", id: "reasoning-0", delta: delta.reasoning_content });
-      emitted += 1;
     }
     if (delta?.content) {
-      if (!textOpen) { controller.enqueue({ type: "text-start", id: "text-0" }); textOpen = true; emitted += 1; }
+      if (!textOpen) { controller.enqueue({ type: "text-start", id: "text-0" }); textOpen = true; }
       controller.enqueue({ type: "text-delta", id: "text-0", delta: delta.content });
-      emitted += 1;
     }
     for (const call of delta?.tool_calls ?? []) {
       let pending = toolCalls.get(call.index);
@@ -481,72 +486,60 @@ function streamResponse(options: {
         let id = call.id && toolId.safeParse(call.id).success ? call.id : `call-${call.index}`;
         while (toolIds.has(id)) id = `call_${crypto.randomUUID()}`;
         toolIds.add(id);
-        pending = { id, name: "", input: "", started: false };
+        pending = { id, name: "", input: [], started: false };
         toolCalls.set(call.index, pending);
       }
+      if (call.id && pending.wireId && pending.wireId !== call.id) {
+        finishReason = { unified: "error", raw: "invalid-tool-id" };
+        return;
+      }
+      if (call.id) pending.wireId = call.id;
+      if (pending.started && call.function?.name) {
+        // This would change a published preview into a different, unoffered tool.
+        finishReason = { unified: "error", raw: "invalid-tool-name" };
+        return;
+      }
       if (call.function?.name) pending.name += call.function.name;
-      if (call.function?.arguments) pending.input += call.function.arguments;
-      if (!pending.started && pending.name) {
-        controller.enqueue({ type: "tool-input-start", id: pending.id, toolName: pending.name });
-        pending.started = true;
-        emitted += 1;
-        if (pending.input) { controller.enqueue({ type: "tool-input-delta", id: pending.id, delta: pending.input }); emitted += 1; }
-      } else if (pending.started && call.function?.arguments) {
-        controller.enqueue({ type: "tool-input-delta", id: pending.id, delta: call.function.arguments });
-        emitted += 1;
+      if (call.function?.arguments) {
+        pending.input.push(call.function.arguments);
+        if (pending.started) controller.enqueue({ type: "tool-input-delta", id: pending.id, delta: call.function.arguments });
       }
+      if (!pending.started && completeNames.has(pending.name)) startPreview(pending, controller);
     }
-    return emitted;
   }
 
-  return new ReadableStream<LanguageModelV3StreamPart>({
+  // A single pipe owns the SSE reader and propagates cancellation and parse
+  // failures back to the HTTP body. Only normal EOF reaches flush.
+  return source.pipeThrough(new TransformStream<CompletionEvent, LanguageModelV3StreamPart>({
     start(controller) {
-      controller.enqueue({ type: "stream-start", warnings });
+      controller.enqueue({ type: "stream-start", warnings: [] });
     },
-    async pull(controller) {
-      for (;;) {
-        const { done, value } = await reader.read();
-        if (done) {
-          closeOpen(controller, { textOpen, reasoningOpen, toolCallIds: [...toolCalls.values()].filter(call => call.started).map(call => call.id) });
-          textOpen = false; reasoningOpen = false;
-          // A stream that ends without a finish reason was cut off. Reporting
-          // it as an ordinary stop would store a half answer as a successful
-          // one, so it is surfaced as an error and the answer is not trusted.
-          const ended = finishReason ?? { unified: "error" as const, raw: "stream-ended-without-finish" };
-          // Input deltas only update the preview. The SDK executes or requests
-          // approval when it receives this complete call. A truncated stream
-          // must never commit a side effect from partially received arguments.
-          if (ended.unified !== "error" && ended.unified !== "content-filter") {
-            for (const call of toolCalls.values()) {
-              controller.enqueue({ type: "tool-call", toolCallId: call.id, toolName: call.name || "unknown", input: call.input || "{}" });
-            }
-          }
-          toolCalls.clear();
-          controller.enqueue({ type: "finish", finishReason: ended, usage: usage ?? toUsage(null) });
-          controller.close();
-          return;
-        }
-        // A pull that enqueues nothing leaves the stream with no reason to ask
-        // again, and the answer hangs. Keep reading here until this pull has
-        // something to hand over or the provider is finished.
-        if (emit(controller, value) !== 0) return;
-        if (controller.desiredSize === null) return;
+    transform(event, controller) {
+      if (includeRawChunks) controller.enqueue({ type: "raw", rawValue: event.rawValue });
+      if (event.success === false) throw event.error;
+      emit(event.value, controller);
+    },
+    flush(controller) {
+      for (const call of toolCalls.values()) if (!call.started && call.name.trim()) startPreview(call, controller);
+      const started = [...toolCalls.values()].filter(call => call.started).map(call => call.id);
+      closeOpen(controller, { textOpen, reasoningOpen, toolCallIds: started });
+      // An unnamed action cannot be dispatched. Preserve other terminal
+      // reasons, including length, for the owner of the continuation policy.
+      if (started.length !== toolCalls.size && finishReason?.unified === "tool-calls") {
+        finishReason = { unified: "error", raw: finishReason.raw };
       }
+      const ended = finishReason ?? { unified: "error" as const, raw: "stream-ended-without-finish" };
+      if (ended.unified === "tool-calls") {
+        for (const [, call] of [...toolCalls].sort(([a], [b]) => a - b)) {
+          controller.enqueue({ type: "tool-call", toolCallId: call.id, toolName: call.name, input: call.input.join("") || "{}" });
+        }
+      }
+      controller.enqueue({ type: "finish", finishReason: ended, usage: usage ?? toUsage(null) });
     },
-  });
+  }));
 }
 
-/** `parseJsonEventStream` yields `{ success, value | error }`; only the value is the chunk. */
-function unwrapParsed(value: unknown) {
-  if (value && typeof value === "object" && "success" in value) {
-    const parsed = value as { success: boolean; value?: unknown; error?: unknown };
-    if (parsed.success) return parsed.value;
-    throw parsed.error ?? new Error("DeepSeek sent a stream chunk this adapter cannot read");
-  }
-  return value;
-}
-
-function closeOpen(controller: ReadableStreamDefaultController<LanguageModelV3StreamPart>, state: { textOpen: boolean; reasoningOpen: boolean; toolCallIds: string[] }) {
+function closeOpen(controller: Output, state: { textOpen: boolean; reasoningOpen: boolean; toolCallIds: string[] }) {
   if (state.textOpen) controller.enqueue({ type: "text-end", id: "text-0" });
   if (state.reasoningOpen) controller.enqueue({ type: "reasoning-end", id: "reasoning-0" });
   for (const id of state.toolCallIds) controller.enqueue({ type: "tool-input-end", id });

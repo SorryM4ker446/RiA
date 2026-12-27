@@ -65,6 +65,7 @@ function service(directory: string, options: { checkLocation?: ConstructorParame
     fetch: async (url, init) => {
       requests.push(url);
       if (url.endsWith("manifest.json")) {
+        if (options.manifest instanceof Response) return options.manifest;
         return options.status ? new Response("", { status: options.status }) : Response.json(options.manifest ?? signed());
       }
       init?.signal?.throwIfAborted();
@@ -283,20 +284,53 @@ test("a download is kept only when its bytes match the manifest", async () => {
   }
 });
 
+test("oversized update responses stop at the first excess chunk and release their streams", async () => {
+  const folder = temporary("ria-update-limit-");
+  try {
+    for (const manifest of [true, false]) {
+      let cancelled = false;
+      let pulls = 0;
+      const response = new Response(new ReadableStream<Uint8Array>({
+        pull(controller) {
+          if (++pulls === 1) controller.enqueue(new Uint8Array(manifest ? 64 * 1024 : installerBytes.length));
+          else if (pulls === 2) controller.enqueue(new Uint8Array(1));
+          else controller.error(new Error("Read beyond the limit"));
+        },
+        cancel() { cancelled = true; },
+      }, { highWaterMark: 0 }));
+      const run = service(folder.root, manifest ? { manifest: response } : { installer: () => response });
+      const checked = await run.updates.check();
+      const result = manifest ? checked : await run.updates.apply();
+      assert.equal(result.failure, "verification");
+      assert.equal(pulls, 2);
+      assert.equal(cancelled, true);
+      assert.equal(response.body?.locked, false);
+      assert.deepEqual(readdirSync(folder.root), []);
+      assert.equal(run.launched.length, 0);
+    }
+  } finally {
+    folder.remove();
+  }
+});
+
 test("a cancelled download is removed and cannot report afterwards", async () => {
   const folder = temporary("ria-update-cancel-");
   try {
-    let release!: () => void;
-    const gate = new Promise<void>(resolve => { release = resolve; });
-    const run = service(folder.root, { installer: () => streamed(installerBytes, gate) });
+    let cancelled = false;
+    const body = new ReadableStream<Uint8Array>({
+      start(controller) { controller.enqueue(installerBytes.subarray(0, 1024)); },
+      cancel() { cancelled = true; },
+    });
+    const run = service(folder.root, { installer: () => new Response(body) });
     await run.updates.check();
     const downloading = run.updates.startDownload();
-    await new Promise(resolve => setTimeout(resolve, 50));
+    await waitFor(() => run.updates.getState().received === 1024);
     assert.equal(run.updates.getState().phase, "downloading");
     assert.equal(run.updates.cancelDownload().phase, "available");
     const changes = run.states.length;
-    release();
+    assert.equal(cancelled, true);
     const settled = await downloading;
+    assert.equal(body.locked, false);
     assert.deepEqual([settled.phase, settled.failure], ["available", null]);
     assert.equal(run.states.length, changes, "the cancelled download changed the state after it was cancelled");
     assert.deepEqual(readdirSync(folder.root), []);

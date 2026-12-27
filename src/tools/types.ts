@@ -1,7 +1,8 @@
 import type { z } from "zod";
-import type { FlexibleSchema } from "ai";
+import type { WriteAccess } from "@/db/checked-write";
+import type { ToolListing } from "./listing";
 import type { ModelRef } from "@/lib/models/preferences-schema";
-import type { ReviewedAction, ReviewHistory } from "@/lib/approvals/auto-review";
+import type { ReviewedAction, ReviewHistory } from "@/lib/approvals/auto-review-schema";
 import type { ConversationImageScope } from "@/lib/media/conversation-images";
 import type { ApiError } from "@/lib/server/api-error";
 import type { LocalFileImages } from "@/lib/project-files/content";
@@ -13,24 +14,35 @@ export type ToolTriggerType = "manual" | "auto";
 export type ToolExecutionState = "output-available" | "output-error";
 export type ToolApprovalRefusal = { error: ApiError } | { output: unknown };
 
-type ToolExecutionContext<Input> = {
+export type ReportCursors = {
+  accepts: (id: string, search: string, offset: number) => boolean;
+  issued?: (id: string, search: string, offset: number) => void;
+};
+
+type ToolExecutionContext<Input> = WriteAccess & {
   workspaceId: string;
   input: Input;
   modelRef?: ModelRef;
   trigger: ToolTriggerType;
-  signal?: AbortSignal;
   chatId?: string | null;
+  /** Recheck the reserved step before submitting work after another wait. */
+  beforeSubmit?: () => Promise<void>;
   /** Recheck the current conversation's folder access just before a local write or process launch. */
   verifyWorkspaceTarget?: () => Promise<void>;
+  /** Recheck the existing reservation after asynchronous launch preparation. */
+  canStartStep?: () => Promise<boolean>;
   recordProgress?: (output: unknown) => Promise<void>;
   imageScope?: ConversationImageScope;
   restartHistory?: import("@/lib/chat/restart-evidence").RestartHistory;
+  reportCursors?: ReportCursors;
   localFileImages?: LocalFileImages;
   localImageId?: string;
   runId?: string | null;
   /** The live child executing the step. The parent run still owns its cost and history. */
   subagentId?: string;
   documentCollections?: string[];
+  /** Bind the library version actually returned to a delegated task. */
+  recordDocument?: (documentId: string, contentHash?: string) => void;
   usesMemory?: boolean;
   /** The turn belongs to a run nobody is watching (a scheduled task), so nobody can stop what a tool starts. */
   unattended?: boolean;
@@ -44,12 +56,15 @@ type ToolExecutionContext<Input> = {
   approvalReason?: string;
   /** This call's identity in the conversation. */
   toolCallId?: string;
+  /** The deferred tools this request is allowed to discover. */
+  discoveryCatalog?: import("./definitions/find-extension-tools").DeferredTool[];
   /** The tools the conversation's assistant template allows; absent when it has no list. */
   toolIds?: string[];
   parentCapabilities?: import("@/lib/agent/delegation").ParentCapabilities;
+  parentContext?: import("@/lib/agents/context-info").ParentContext;
   directoryScope?: DelegatedDirectory;
   /** The turn's allowance of summary calls, which work a tool does for the turn (a sub-agent's compaction) draws on too. */
-  compactionAllowance?: import("@/lib/chat/task-summary").CompactionAllowance;
+  compactionAllowance?: import("@/lib/chat/compaction-allowance").CompactionAllowance;
 };
 
 type ToolBudgetExceededContext = {
@@ -67,6 +82,8 @@ type ToolPrepareInputContext<Input> = {
   trigger: ToolTriggerType;
   remainingResultBudget?: number;
   signal?: AbortSignal;
+  scheduled?: boolean;
+  beforeSubmit?: () => Promise<void>;
 };
 
 export type ToolMemoryDraft = {
@@ -116,24 +133,7 @@ export type ToolSurface = {
   underlying?: "application" | "model";
 };
 
-export type ToolDescriptor<Input = unknown, Output = unknown> = {
-  id: string;
-  displayName: string;
-  /** Interface copy, rendered under the tool picker. Stays in the UI language. */
-  description: string;
-  /**
-   * Model-facing description, English by design.
-   *
-   * This is the only text the chat model gets for choosing between tools, so
-   * it carries the whole decision: what the tool does, and when not to reach
-   * for it. Keep the "do not use when" clause explicit — without a separate
-   * intent classifier, the description is the only brake against firing a
-   * tool on an ordinary question.
-   *
-   * Reply language is decided separately by the system prompt, which tells the
-   * model to match the language the user wrote in.
-   */
-  modelDescription: string;
+export type ToolDescriptor<Input = unknown, Output = unknown> = ToolListing<Input> & {
   modeSupport: ToolMode[];
   surface: ToolSurface;
   /** Runtime scheduling only. Undeclared tools run exclusively in their
@@ -145,13 +145,14 @@ export type ToolDescriptor<Input = unknown, Output = unknown> = {
     maxPerTurn: number;
   };
   inputSchema: z.ZodType<Input>;
-  modelInputSchema?: FlexibleSchema<Input>;
-  extensionId?: string;
+  /** Prepare a conversation-bound input before the SDK publishes the proposal. */
+  prepareModelInput?: (raw: unknown, context: {
+    chatId: string;
+    waitForWrites: (access: ToolAccess) => Promise<void>;
+  }) => Promise<Input>;
   /** The connection this tool comes from, as people named it. */
   extensionName?: string;
   extensionRevision?: number;
-  /** An extension tool sent in full even when extension tools are loaded on demand. */
-  alwaysLoad?: boolean;
   /** The kind of action, which the conversation's approval rule decides (see approvalGate). */
   approval?: import("@/lib/approvals/rules").ApprovalAction;
   /** Whether a call waits for the user; a function decides per call, from its input and the conversation it is in. */
@@ -166,6 +167,13 @@ export type ToolDescriptor<Input = unknown, Output = unknown> = {
    * through the reference it is handed.
    */
   bindForApproval?: (input: unknown, context?: { chatId?: string | null; imageScope?: ConversationImageScope; request?: string }) => Promise<void | ToolApprovalRefusal>;
+  /** Recheck a saved proposal before the conversation claims the batch.
+   * Must never grant a fresh binding to a stale or unbound call. */
+  verifyApproval?: (input: unknown, context: {
+    chatId: string;
+    signal?: AbortSignal;
+    authorizeFolder: (grantId: string) => Promise<void>;
+  }) => Promise<void>;
   /**
    * What a call does, as the Auto rule's review is shown it. A tool that has
    * this is reviewed under auto instead of waiting for the user; one without it
@@ -187,6 +195,11 @@ export type ToolDescriptor<Input = unknown, Output = unknown> = {
 };
 
 export type AnyToolDescriptor = ToolDescriptor<any, any>;
+
+/** Stable catalog data shared by history validation, templates and execution. */
+export type ToolSpec = Pick<AnyToolDescriptor,
+  "displayName" | "description" | "modelDescription" | "modeSupport" | "surface" | "inputSchema" | "resultBudget" | "approval"
+> & { requiresApproval?: true };
 
 export type PublicToolCatalogItem = {
   extensionId?: string;

@@ -1,5 +1,6 @@
 import assert from "node:assert/strict";
 import { after, beforeEach, test, type TestContext } from "node:test";
+import type { Prisma } from "@prisma/client";
 import { NextRequest } from "next/server";
 import { MockLanguageModelV3 } from "ai/test";
 import type { LanguageModelV3StreamPart } from "@ai-sdk/provider";
@@ -76,6 +77,106 @@ test("parallel tool sets share one atomic step budget", async () => {
   assert.equal(await db.agentStep.count({ where: { runId: run.id } }), 1);
   assert.equal(await db.scheduledJob.count(), 1);
 });
+
+for (const [change, skipped, state, errorCode, status, stopReason] of [
+  ["cancel", "runStopped", "cancelled", "OUTCOME_UNKNOWN", "cancelled", "user"],
+  ["cost", "budget", "skipped", "cost-budget", "running", null],
+  ["deadline", "runStopped", "skipped", "deadline-exceeded", "failed", "deadline-exceeded"],
+  ["none", undefined, "done", null, "running", null],
+] as const) {
+  test(`a reserved task rechecks permission after preparation (${change}) without spending a second step`, async () => {
+    const { cancelRun } = await import("@/lib/agent/runs");
+    const { id: runId } = await startRun({ chatId: null, goal: "Prepare one task", budget: { maxSteps: 1, maxCostUsd: 1 } });
+    const tool = getToolDescriptor("createTask")!;
+    let prepared = false;
+    const { output } = await executeRegisteredTool({ ...tool, async prepareInput({ input }) {
+      assert.equal(await db.agentStep.count({ where: { runId, state: "running" } }), 1);
+      prepared = true;
+      if (change === "cancel") await cancelRun(runId, "user");
+      if (change === "cost") await db.agentRun.update({ where: { id: runId }, data: { spentCostUsd: 1 } });
+      if (change === "deadline") await db.agentRun.update({ where: { id: runId }, data: { deadlineMs: 1, startedAt: new Date(0) } });
+      return input;
+    } }, { title: "One task", prompt: "Do it.", cron: "0 9 * * *", timeZone: "UTC" }, { runId, trigger: "auto" });
+    assert.ok(prepared);
+    assert.equal(output.skipped, skipped);
+    assert.equal(await db.scheduledJob.count(), change === "none" ? 1 : 0);
+    const steps = await db.agentStep.findMany({ where: { runId } });
+    assert.deepEqual(steps.map(step => [step.position, step.state, step.errorCode]), [[1, state, errorCode]]);
+    assert.ok(steps[0].finishedAt);
+    const saved = await db.agentRun.findUniqueOrThrow({ where: { id: runId } });
+    assert.deepEqual([saved.status, saved.stopReason, !!saved.finishedAt], [status, stopReason, status !== "running"]);
+  });
+}
+
+const writes = [
+  ["createTask", { title: "One task", prompt: "Do it.", cron: "0 9 * * *", timeZone: "UTC" }],
+  ["saveKnowledgeEntry", { key: "Transaction", value: "A note", binding: { replaces: null } }],
+] as const;
+
+for (const [name, input] of writes) {
+  for (const [change, reason] of [
+    ["approval", "approval-rule-changed"], ["cost", "budget"], ["deadline", "runStopped"],
+  ] as const) {
+    test(`${name} checks ${change} after reaching the write transaction`, async () => {
+      const { id: chatId } = await db.chat.create({ data: { title: name, approvalRule: "full" } });
+      const { id: runId } = await startRun({ chatId, goal: name, budget: { maxSteps: 1, maxCostUsd: 1 } });
+      const tool = getToolDescriptor(name)!;
+      const events = await db.workspaceEvent.count();
+      const { output } = await executeRegisteredTool({ ...tool, async execute(context) {
+        // The change is committed while this tool is waiting for its writer.
+        // Its last preflight already passed.
+        const transaction = db.$transaction;
+        let waiting = true;
+        db.$transaction = (async (work: (tx: Prisma.TransactionClient) => Promise<unknown>) => {
+          if (waiting) {
+            waiting = false;
+            if (change === "approval") await db.chat.update({ where: { id: chatId }, data: { approvalRule: "ask" } });
+            else await db.agentRun.update({ where: { id: runId }, data: change === "cost"
+              ? { spentCostUsd: 1 } : { deadlineMs: 1, startedAt: new Date(0) } });
+          }
+          return transaction.call(db, work);
+        }) as typeof db.$transaction;
+        try { return await tool.execute(context); }
+        finally { db.$transaction = transaction; }
+      } }, input, { runId, chatId, trigger: "auto", automaticApproval: "allow" });
+      assert.equal(output.skipped, reason);
+      assert.equal(await db.scheduledJob.count(), 0);
+      assert.equal(await db.memory.count(), 0);
+      assert.equal(await db.workspaceEvent.count(), events);
+      const steps = await db.agentStep.findMany({ where: { runId } });
+      assert.deepEqual(steps.map(step => [step.position, step.state]), [[1, "skipped"]]);
+      const saved = await db.agentRun.findUniqueOrThrow({ where: { id: runId } });
+      assert.equal(saved.stopReason, change === "deadline" ? "deadline-exceeded" : null);
+    });
+  }
+
+  test(`${name} rolls back a cancellation during the last database write`, async () => {
+    const controller = new AbortController();
+    const events = await db.workspaceEvent.count();
+    const transaction = db.$transaction;
+    let inserted = false;
+    db.$transaction = (async (work: (tx: Prisma.TransactionClient) => Promise<unknown>) =>
+      transaction.call(db, async (tx: Prisma.TransactionClient) => {
+        const table: { create(args: never): Promise<unknown> } = name === "createTask" ? tx.scheduledJob : tx.workspaceEvent;
+        const create = table.create;
+        table.create = async args => {
+          const row = await create(args);
+          inserted = true;
+          controller.abort();
+          return row;
+        };
+        return work(tx);
+      })) as typeof db.$transaction;
+    try {
+      await assert.rejects(executeRegisteredTool(getToolDescriptor(name)!, input,
+        { trigger: "auto", signal: controller.signal }), { name: "AbortError" });
+    } finally { db.$transaction = transaction; }
+    assert.ok(inserted);
+    assert.equal(await db.scheduledJob.count(), 0);
+    assert.equal(await db.memory.count(), 0);
+    assert.equal(await db.workspaceEvent.count(), events);
+  });
+}
 
 test("a failed budget reservation cannot execute a task", async () => {
   const run = await startRun({ chatId: null, goal: "No unrecorded writes" });

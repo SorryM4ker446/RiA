@@ -6,7 +6,8 @@ import { historicalToolText } from "./tool-history";
 import { decodePersistedAssistantToolMessage, getLatestUserMessage } from "@/lib/ai/ui-message";
 import { withoutReasoningReplay } from "@/lib/models/reasoning-replay";
 import { terminalInputSchema } from "@/lib/terminal/schema";
-import { checkTerminalCommandInputSchema, stopTerminalCommandInputSchema, terminalModelOutput } from "@/tools/terminal";
+import { checkTerminalCommandInputSchema, stopTerminalCommandInputSchema } from "@/lib/terminal/tool-inputs";
+import { terminalModelOutput } from "@/lib/terminal/model-output";
 import { materializeChatAttachments } from "@/lib/media/messages";
 import {
   ASSISTANT_BASE_PROMPT,
@@ -31,7 +32,8 @@ import { readMemoryDocument, withoutWithheldMemory } from "@/lib/memory/document
 import { mapStoredMessagesToUI } from "@/features/chat/page-utils";
 import { t } from "@/lib/locale";
 import { assetIdFromUrl, decodeMediaMessage, IMAGE_MESSAGE_PREFIX } from "@/lib/media/message-codec";
-import { generatedImageForModel, generateImageModelFields } from "@/tools/definitions/generate-image";
+import { generatedImageForModel } from "@/tools/definitions/generate-image";
+import { generateImageModelFields } from "@/tools/definitions/image-input";
 import type { ProjectInstructionFile } from "@/lib/local-files/project-instructions";
 import type { Prisma } from "@prisma/client";
 /**
@@ -113,7 +115,17 @@ async function storedConversation(chatId: string | undefined, messages: UIMessag
       : "callProviderMetadata" in part && part.callProviderMetadata
         ? { ...part, callProviderMetadata: withoutReasoningReplay(part.callProviderMetadata) } : part);
     const saved = content ? decodePersistedAssistantToolMessage(content) : null;
-    const restored = withSteps({ ...message, parts }, saved?.steps);
+    // Only recorded tool results can issue continuation positions or supply
+    // computed answers. An explicit-history client can have stale tool data.
+    const recorded = new Map(saved?.tools.map(item => [item.toolCallId, item]));
+    const restored = withSteps({ ...message, parts: parts.map(part => {
+      if ((part.type !== "tool-checkSubagents" && part.type !== "tool-analyzeReport") || part.state !== "output-available") return part;
+      const tool = recorded.get(part.toolCallId);
+      if (tool?.state !== "output-available" || part.type !== "tool-" + tool.toolName) {
+        return { type: "text" as const, text: "[Unconfirmed report lookup. Recheck the source if needed.]" };
+      }
+      return { ...part, input: tool.input, output: tool.output };
+    }) }, saved?.steps);
     const note = deliveryNote(saved?.completion);
     if (!note || options.approvalResume && message.id === messages.at(-1)?.id) return restored;
     return { ...restored, parts: [...restored.parts, { type: "text" as const, text: "\n" + note }] };

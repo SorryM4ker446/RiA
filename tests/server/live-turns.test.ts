@@ -3,7 +3,7 @@ import assert from "node:assert/strict";
 import { test } from "node:test";
 
 const { attachTurn, holdTurn, isTurnLive, isTurnQueued, onTurnEvent, stopTurn, trackIncomingTurn, waitForTurnEnd, waitForTurnSettlement } = await import("@/lib/chat/live-turns");
-const { setSlotCapacity, slotForCall, slotUsage } = await import("@/lib/models/call-slots");
+const { acquireSlot, currentTurn, setSlotCapacity, slotForCall, slotUsage } = await import("@/lib/models/call-slots");
 let capacity = 8;
 setSlotCapacity(async () => capacity);
 
@@ -175,6 +175,48 @@ test("a final-looking chunk cannot settle a turn ahead of its actual failed writ
   assert.equal(isTurnLive("saving"), false);
 });
 
+test("a throwing settlement observer cannot keep a saved turn busy", async t => {
+  const errors = t.mock.method(console, "error", () => {});
+  const events: unknown[] = [];
+  t.after(onTurnEvent(event => events.push(event)));
+  const result = await holdTurn("notify", async () => ({
+    response: new Response("done"), result: Promise.resolve({ outcome: "succeeded" as const }),
+  }), { source: "task", waitForResult: true, settle() { throw new Error("private notification"); } });
+  assert.deepEqual(result, { outcome: "succeeded" });
+  assert.equal(isTurnLive("notify"), false);
+  assert.deepEqual(events, [
+    { type: "turn-started", chatId: "notify", source: "task", queued: false },
+    { type: "turn-finished", chatId: "notify", source: "task", outcome: "succeeded" },
+  ]);
+  assert.deepEqual(errors.mock.calls.map(call => call.arguments), [["chat.turn.settle_failed"]]);
+});
+
+test("a locked response body still settles from the executor's receipt", async t => {
+  const errors = t.mock.method(console, "error", () => {});
+  const response = new Response("busy");
+  const reader = response.body!.getReader();
+  t.after(() => reader.releaseLock());
+  const receipt: TurnResult = { outcome: "failed", errorCode: "RATE_LIMITED" };
+  const result = await holdTurn("locked", async () => ({ response, result: Promise.resolve(receipt) }),
+    { source: "task", waitForResult: true });
+  assert.deepEqual(result, receipt);
+  assert.equal(isTurnLive("locked"), false);
+  assert.deepEqual(errors.mock.calls.map(call => call.arguments), [["chat.turn.stream_failed"]]);
+});
+
+test("an executor rejection is handled immediately while the stream drains", async () => {
+  let close!: () => void;
+  const body = new ReadableStream({ start(controller) { close = () => controller.close(); } });
+  const result = holdTurn("rejected", async () => ({
+    response: new Response(body), result: Promise.reject(new Error("failed before drain")),
+  }), { source: "task", waitForResult: true });
+  await new Promise<void>(resolve => setImmediate(resolve));
+  assert.ok(isTurnLive("rejected"));
+  close();
+  assert.deepEqual(await result, { outcome: "failed", errorCode: "INTERNAL_ERROR" });
+  assert.equal(isTurnLive("rejected"), false);
+});
+
 test("a failed start releases its reservation and a response cannot displace another conversation", async () => {
   await assert.rejects(holdTurn("broken", async () => { throw new Error("no model"); }, { source: "chat" }));
   assert.equal(isTurnLive("broken"), false);
@@ -230,12 +272,19 @@ test("a call waits for a place another call holds; its turn says it is queued, t
   const off = onTurnEvent(event => events.push(event));
   const inFlight = await slotForCall("background");
   const turn = turnWithCall("foreground");
-  const response = await holdTurn("waiting-call", turn.start, { source: "chat" });
+  let context!: NonNullable<ReturnType<typeof currentTurn>>;
+  const response = await holdTurn("waiting-call", signal => {
+    context = currentTurn()!;
+    return turn.start(signal);
+  }, { source: "chat" });
   const reader = response.body!.getReader();
   const waiting = await readUntil(reader, "data-turn-status");
   assert.match(waiting, /"state":"queued","ahead":0/);
   assert.equal(isTurnQueued("waiting-call"), true);
   assert.equal(turn.granted(), false);
+  // An independent review can finish while this call still waits.
+  context.notify({ state: "running" });
+  const stillQueued = isTurnQueued("waiting-call");
   // The other call ends: this one runs, and the turn says so.
   inFlight.release();
   await settle();
@@ -251,6 +300,87 @@ test("a call waits for a place another call holds; its turn says it is queued, t
   assert.equal(slotUsage().inUse, 0, "every place is given back");
   off();
   capacity = 8;
+  assert.equal(stillQueued, true);
+});
+
+test("queue changes before admission are published with the accepted turn only", async t => {
+  const events: string[] = [];
+  t.after(onTurnEvent(event => {
+    if (event.chatId === "opening") events.push(event.type === "turn-started" ? `start:${event.queued}` : event.type);
+  }));
+  await assert.rejects(holdTurn("opening", async () => {
+    currentTurn()!.notify({ state: "queued", ahead: 0 });
+    throw new Error("preflight failed");
+  }, { source: "chat" }));
+  const turn = scriptedTurn();
+  const response = await holdTurn("opening", signal => {
+    currentTurn()!.notify({ state: "queued", ahead: 0 });
+    return turn.start(signal);
+  }, { source: "chat" });
+  turn.end();
+  assert.match(await readAll(response), /"state":"queued"/);
+  assert.deepEqual(events, ["start:true", "turn-finished"]);
+});
+
+test("a background call outlives its reply without sending stale queue events to the next turn", async t => {
+  let finishRead!: (value: number) => void;
+  const delayed = new Promise<number>(resolve => { finishRead = resolve; });
+  setSlotCapacity(() => delayed);
+  t.after(() => setSlotCapacity(async () => capacity));
+  const events: string[] = [];
+  const chatId = "new-owner";
+  t.after(onTurnEvent(event => { if (event.chatId === chatId) events.push(event.type); }));
+  const occupied = await slotForCall("foreground");
+  const parent = scriptedTurn();
+  let context!: NonNullable<ReturnType<typeof currentTurn>>;
+  let child!: ReturnType<typeof slotForCall>;
+  const response = await holdTurn(chatId, signal => {
+    context = currentTurn()!;
+    child = slotForCall("background", signal);
+    return parent.start(signal);
+  }, { source: "chat" });
+  parent.end();
+  await readAll(response);
+  const next = scriptedTurn();
+  const replacement = await holdTurn(chatId, next.start, { source: "chat" });
+  // A second waiter confirms that the queue reached the child's position.
+  let report!: (ahead: number) => void;
+  const position = new Promise<number>(resolve => { report = resolve; });
+  const follower = acquireSlot({ priority: "background", onWait: report });
+  finishRead(1);
+  const ahead = await position;
+  const waiting = context.waiting ?? 0;
+  // A review can also hold a reference to the original turn across an await.
+  context.notify({ state: "queued", ahead });
+  context.notify({ state: "running" });
+  occupied.release();
+  (await child).release();
+  (await follower)();
+  assert.equal(isTurnQueued(chatId), false);
+  next.end();
+  assert.doesNotMatch(await readAll(replacement), /data-turn-status/);
+  assert.equal(ahead, 1);
+  assert.equal(waiting, 0);
+  assert.deepEqual(events, ["turn-started", "turn-finished", "turn-started", "turn-finished"]);
+  assert.deepEqual(slotUsage(), { inUse: 0, waiting: 0 });
+});
+
+test("a failed event listener cannot interrupt delivery to the other turn observers", async t => {
+  const diagnostics: unknown[][] = [];
+  t.mock.method(console, "error", (...args: unknown[]) => diagnostics.push(args));
+  const events: string[] = [];
+  t.after(onTurnEvent(event => {
+    if (event.type === "turn-started") throw new Error("private start details");
+    return Promise.reject(new Error("private finish details"));
+  }));
+  t.after(onTurnEvent(event => { events.push(event.type); }));
+  const turn = scriptedTurn();
+  const response = await holdTurn("observers", turn.start, { source: "chat" });
+  turn.end();
+  await readAll(response);
+  assert.deepEqual(events, ["turn-started", "turn-finished"]);
+  assert.deepEqual(diagnostics, [["chat.turn.listener_failed"], ["chat.turn.listener_failed"]]);
+  assert.equal(isTurnLive("observers"), false);
 });
 
 test("the user's calls go before a task's waiting for the same place", async () => {

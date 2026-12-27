@@ -20,6 +20,24 @@ async function register(page: Page, origin: string) {
 }
 async function openBackups(page: Page, origin: string) { await page.goto(`${origin}/backups`); await expect(page.getByRole("button", { name: "创建备份", exact: true })).toBeEnabled(); }
 
+test("backup actions stay beside the file size when optional columns change", async ({ page, app }) => {
+  await register(page, app.origin);
+  await openBackups(page, app.origin);
+  await page.getByRole("button", { name: "创建备份", exact: true }).click();
+  const row = settingsDialog(page).getByRole("article");
+  await expect(row).toBeVisible();
+  for (const width of [639, 640, 641]) {
+    await page.setViewportSize({ width, height: 800 });
+    const { gap, offset } = await row.evaluate(node => {
+      const size = node.querySelector(".col-meta")!.getBoundingClientRect();
+      const menu = node.querySelector("button")!.getBoundingClientRect();
+      return { gap: menu.left - size.right, offset: menu.y + menu.height / 2 - size.y - size.height / 2 };
+    });
+    expect(gap, `menu follows size at ${width}px`).toBeGreaterThanOrEqual(0);
+    expect(Math.abs(offset)).toBeLessThan(1);
+  }
+});
+
 test("workspace backup downloads and confirmed restore preserve media and business data across restart", { tag: "@integration" }, async ({ page, app }, info) => {
   await register(page, app.origin);
   await configureOfflineModels(page, { chat: "anthropic/claude-opus-4.6", image: "google/gemini-3.1-flash-image-preview" });
@@ -46,6 +64,29 @@ test("workspace backup downloads and confirmed restore preserve media and busine
   await app.restart(); await openBackups(page, app.origin); expect((await browserData(page, `/api/backups/${backup.id}`)).counts.assets).toBe(1);
   await page.screenshot({ path: info.outputPath("workspace-backups.png"), fullPage: true });
   expect(app.providerCalls).toHaveLength(1);
+});
+
+test("restore confirmation distinguishes providers and still shows legacy model IDs", { tag: "@integration" }, async ({ page, app }) => {
+  await register(page, app.origin);
+  await openBackups(page, app.origin);
+  await page.getByRole("button", { name: "创建备份", exact: true }).click();
+  const row = page.getByRole("article");
+  await expect(row).toHaveCount(1);
+  await page.route("**/api/backups/*", async route => {
+    const response = await route.fetch();
+    const json = await response.json();
+    const shared = { name: "Shared", modelId: "chat-v1" };
+    json.data.models = {
+      restored: [{ ...shared, providerId: "openrouter" }, { name: "Legacy", modelId: "vendor/chat:free" }],
+      removed: [{ ...shared, providerId: "deepseek" }],
+    };
+    await route.fulfill({ response, json });
+  }, { times: 1 });
+  await chooseRowAction(page, row, "恢复");
+  const dialog = page.getByRole("dialog", { name: "确认覆盖当前数据？" });
+  await expect(dialog.getByText("重新添加：Shared·openrouter:chat-v1、Legacy·vendor/chat:free", { exact: true })).toBeVisible();
+  await expect(dialog.getByText("移除：Shared·deepseek:chat-v1", { exact: true })).toBeVisible();
+  await dialog.getByRole("button", { name: "取消操作" }).click();
 });
 
 test("a late restore preview cannot open over a different settings section", { tag: "@integration" }, async ({ page, app }) => {

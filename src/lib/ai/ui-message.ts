@@ -11,6 +11,7 @@ import { contextReportSchema, type ContextReport } from "@/lib/chat/context-repo
 import { modelRefSchema, type ModelRef } from "@/lib/models/preferences-schema";
 import { isTerminalOutputTool, stripLegacyTerminalFields } from "@/lib/terminal/model-output";
 import { localizeApiError } from "@/lib/api-error-message";
+import { t } from "@/lib/locale";
 import { readWorkspaceReferences, type WorkspaceReference } from "@/lib/project-files/reference-schema";
 
 export type PersistedFilePart = {
@@ -41,6 +42,8 @@ export type PersistedAssistantToolItem = {
   toolName: string;
   toolCallId: string;
   state: string;
+  /** Number of whole passages retained when the result was shown as an excerpt. */
+  shownReportMatches?: number;
   input?: unknown;
   output?: unknown;
   errorText?: string;
@@ -57,6 +60,7 @@ const completionSchema = z.object({
   delivery: z.enum(["reported", "unverified", "blocked", "incomplete", "waiting_approval", "stopped"]),
   reason: z.string().max(80).optional(),
   offeredTools: z.array(z.string().max(128)).max(1024).optional(),
+  missingEvidence: z.literal(true).optional(),
 });
 
 export type PersistedAssistantToolMessagePayload = {
@@ -64,8 +68,8 @@ export type PersistedAssistantToolMessagePayload = {
   type: "assistant-tool-message";
   text: string;
   tools: PersistedAssistantToolItem[];
-  /** Preserves the budget of a scheduled turn across a pending approval. */
-  scheduled?: true;
+  /** Pending approvals keep the originating turn's spending policy. Older records may omit it. */
+  scheduled?: boolean;
   /**
    * The model's chain of thought for this answer.
    *
@@ -241,10 +245,28 @@ export function stepsOfMessage(parts: UIMessage["parts"]): PersistedStep[] | und
   return steps.some(step => step.calls.length || step.reasoningParts) ? steps : undefined;
 }
 
+export function interruptedApprovalError() {
+  return JSON.stringify({ error: { code: "CONFLICT", message: t("server.approval.interrupted") } });
+}
+
+/** A proposal in an interrupted batch never became an actionable decision.
+ * Apply this on read too, so old messages cannot revive a cancelled request. */
+function closeInterruptedApprovals(payload: PersistedAssistantToolMessagePayload) {
+  const delivery = payload.completion?.delivery;
+  if (delivery !== "incomplete" && delivery !== "stopped") return payload;
+  if (!payload.tools.some(tool => tool.state === "approval-requested")) return payload;
+  const tools = payload.tools.map(tool => {
+    if (tool.state !== "approval-requested") return tool;
+    const { approval: _approval, ...saved } = tool;
+    return { ...saved, state: "output-error", errorText: interruptedApprovalError() };
+  });
+  return { ...payload, scheduled: undefined, tools };
+}
+
 export function encodePersistedAssistantToolMessage(
   payload: PersistedAssistantToolMessagePayload,
 ): string {
-  return `${ASSISTANT_TOOL_MESSAGE_PREFIX}${JSON.stringify(payload)}`;
+  return `${ASSISTANT_TOOL_MESSAGE_PREFIX}${JSON.stringify(closeInterruptedApprovals(payload))}`;
 }
 
 export function decodePersistedAssistantToolMessage(
@@ -287,6 +309,8 @@ export function decodePersistedAssistantToolMessage(
           toolName,
           toolCallId: tool.toolCallId,
           state: tool.state,
+          ...(toolName === "checkSubagents" && Number.isSafeInteger(tool.shownReportMatches) && tool.shownReportMatches! >= 0
+            ? { shownReportMatches: tool.shownReportMatches } : {}),
           ...(tool.input !== undefined ? { input: tool.input } : {}),
           ...(output !== undefined ? { output } : {}),
           ...(typeof tool.errorText === "string" ? { errorText: tool.errorText } : {}),
@@ -305,12 +329,12 @@ export function decodePersistedAssistantToolMessage(
     const answeredBy = modelRefSchema.safeParse(parsed.answeredBy);
     const report = contextReportSchema.safeParse(parsed.contextBudget);
     if (report.success && answeredBy.success) report.data.modelLabel ??= `${answeredBy.data.providerId}/${answeredBy.data.modelId}`;
-    return {
+    return closeInterruptedApprovals({
       type: "assistant-tool-message",
       text: parsed.text,
       ...(steering.success ? { steering: steering.data } : {}),
       ...(completion.success ? { completion: completion.data } : {}),
-      ...(parsed.scheduled === true ? { scheduled: true } : {}),
+      ...(typeof parsed.scheduled === "boolean" ? { scheduled: parsed.scheduled } : {}),
       ...(typeof parsed.usageId === "string" && /^[a-zA-Z0-9_-]{1,128}$/.test(parsed.usageId) ? { usageId: parsed.usageId } : {}),
       ...(typeof parsed.runId === "string" && /^[a-zA-Z0-9_-]{1,128}$/.test(parsed.runId) ? { runId: parsed.runId } : {}),
       ...(Array.isArray(parsed.runIds) ? { runIds: [...new Set(parsed.runIds.filter((id): id is string => typeof id === "string" && /^[a-zA-Z0-9_-]{1,128}$/.test(id)))].slice(-100) } : {}),
@@ -328,7 +352,7 @@ export function decodePersistedAssistantToolMessage(
         const result = documentSourceSchema.safeParse(source);
         return result.success ? [result.data] : [];
       }) } : {}),
-    };
+    });
   } catch {
     return null;
   }

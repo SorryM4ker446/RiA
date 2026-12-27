@@ -5,7 +5,7 @@ import { NextRequest } from "next/server";
 import { requireLocalWorkspace } from "@/lib/local/workspace";
 import { createApiErrorResponse, normalizeApiError } from "@/lib/server/api-error";
 import { declineToolApprovals } from "@/lib/chat/store";
-import { settleAnsweredApprovals } from "@/lib/scheduler/runner";
+import { settleAnsweredApprovals } from "@/lib/scheduler/approvals";
 import { wakeForSubagentReports } from "@/lib/agents/subagent-continuation";
 import { t } from "@/lib/locale";
 

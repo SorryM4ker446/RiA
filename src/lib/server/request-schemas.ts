@@ -1,15 +1,14 @@
 import { z } from "zod";
-import { CHAT_ATTACHMENT_TYPES, IMAGE_MEDIA_TYPES, MEDIA_LIMITS } from "@/lib/media/limits";
+import { CHAT_ATTACHMENT_TYPES, MEDIA_LIMITS } from "@/lib/media/limits";
 import { modelRefSchema } from "@/lib/models/preferences-schema";
-import { imageAspectRatioSchema } from "@/lib/media/generation-recipe";
-import { getToolDescriptor, listToolDescriptors } from "@/tools/builtins";
+import { imageReference } from "@/lib/media/request-schemas";
+import { getBuiltinSpec, builtinIds } from "@/tools/specs";
 import { currentToolId, legacyToolIds } from "@/tools/legacy-names";
-import { externalToolIdPattern, externalInputSchema } from "@/lib/extensions/schema";
+import { externalToolIdPattern, externalInputSchema } from "@/lib/extensions/tool-input";
 import { resumeRunIdSchema } from "@/lib/ai/ui-message";
 
 import { t } from "@/lib/locale";
 import { identifierSchema } from "./identifier";
-export { identifierSchema };
 // A client names a model by provider as well as id. Validating the pair here
 // only fixes the shape; membership of "我的模型" is checked server-side before
 // any call, so a request cannot talk this application into a model the user did
@@ -18,10 +17,6 @@ export const chatModelSchema = modelRefSchema;
 const providerMetadata = z.record(z.string(), z.record(z.string(), z.json())).optional();
 // Citation ids come from the provider and never identify application resources.
 const sourceId = z.string().min(1).max(2000);
-const imageReference = z.strictObject({
-  url: z.string().max(200).regex(/^\/api\/media\/[a-zA-Z0-9_-]+$/),
-  mediaType: z.enum(IMAGE_MEDIA_TYPES).optional(),
-});
 const textPart = z.strictObject({
   type: z.literal("text"), text: z.string(),
   state: z.enum(["streaming", "done"]).optional(), providerMetadata,
@@ -43,12 +38,12 @@ const filePart = imageReference.extend({ type: z.literal("file"), mediaType: z.e
  * every later request, so one tool absent from the list makes each following
  * message fail validation with no way for the user to recover.
  */
-const chatToolPartTypes = [...listToolDescriptors("chat").map(tool => tool.id), ...legacyToolIds].map(id => `tool-${id}` as const);
+const chatToolPartTypes = [...builtinIds("chat"), ...legacyToolIds].map(id => `tool-${id}` as const);
 /** The client echoes saved tool calls with later messages. Recognize the old
  * terminal input shape here without adding it back to the execution schema. */
 function validSavedToolInput(type: string, input: unknown) {
   const id = type.slice(5);
-  const schema = externalToolIdPattern.test(id) ? externalInputSchema : getToolDescriptor(currentToolId(id))?.inputSchema;
+  const schema = externalToolIdPattern.test(id) ? externalInputSchema : getBuiltinSpec(currentToolId(id))?.inputSchema;
   if (schema?.safeParse(input).success) return true;
   if (id !== "runTerminalCommand" || !input || typeof input !== "object" || !("environmentNames" in input)) return false;
   const { environmentNames, ...command } = input;
@@ -135,20 +130,3 @@ export const chatRequestSchema = z.strictObject({
   if (last?.role === "assistant" && !(body.chatId || body.conversationId || body.id)) fail("Approval continuation requires an existing conversation");
   if (last?.role === "assistant" && body.trigger === "regenerate-message") fail("Regeneration cannot resume a tool approval");
 });
-
-export const imageRequestSchema = z.strictObject({
-  chatId: z.string().min(1).max(200).regex(/^[a-zA-Z0-9_-]+$/).optional(),
-  prompt: z.string().trim().max(4000).default(""),
-  model: chatModelSchema.optional(),
-  inputImages: z.array(imageReference).max(MEDIA_LIMITS.referenceCount).default([]),
-  aspectRatio: imageAspectRatioSchema.optional(),
-}).refine((body) => Boolean(body.prompt || body.inputImages.length), "prompt or inputImages is required");
-
-export const videoRequestSchema = z.strictObject({
-  chatId: z.string().min(1).max(200).regex(/^[a-zA-Z0-9_-]+$/).optional(),
-  prompt: z.string().trim().max(4000).default(""),
-  model: chatModelSchema.optional(),
-  aspectRatio: z.enum(["16:9", "9:16", "1:1"]).default("16:9"),
-  duration: z.number().int().min(1).max(60).optional(), fps: z.number().int().min(1).max(120).optional(),
-  inputImage: imageReference.optional(),
-}).refine((body) => Boolean(body.prompt || body.inputImage), "prompt or inputImage is required");

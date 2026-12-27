@@ -144,7 +144,7 @@ test("a settings card that sends one field does not wipe the fields beside it", 
   try {
     const runnerFile = join(root, "runner.js");
     writeRunner(runnerFile);
-    const result = spawnSync(resolveInstalledElectron(), [runnerFile], {
+    const result = spawnSync(resolveInstalledElectron(), [runnerFile, "--user-data-dir=" + join(root, "profile")], {
       // Electron helpers can briefly retain the working directory after exit.
       // The runner uses __dirname for data, so its disposable directory need not be cwd.
       cwd: repositoryRoot, env: electronEnvironment(), encoding: "utf8", windowsHide: true, timeout: 45_000,
@@ -187,7 +187,7 @@ test("a key save and a window-geometry save in flight together both survive", {
   try {
     const runnerFile = join(root, "runner.js");
     writeRunner(runnerFile);
-    const result = spawnSync(resolveInstalledElectron(), [runnerFile], {
+    const result = spawnSync(resolveInstalledElectron(), [runnerFile, "--user-data-dir=" + join(root, "profile")], {
       cwd: repositoryRoot, env: electronEnvironment(), encoding: "utf8", windowsHide: true, timeout: 45_000,
     });
     assert.ifError(result.error);

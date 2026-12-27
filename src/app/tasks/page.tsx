@@ -13,7 +13,7 @@ import { Reveal } from "@/components/ui/reveal";
 import { Dialog, DialogContent, DialogHeader } from "@/components/ui/dialog";
 import { Status } from "@/components/ui/status";
 import { useToast } from "@/components/ui/toast";
-import { describeSchedule, isManualTask, taskApi, taskState, taskTitle, type ScheduledRunView, type TaskDraft, type TaskState, type TaskView } from "@/features/tasks/task-client";
+import { describeSchedule, isManualTask, needsNewTaskTime, taskApi, taskState, taskTitle, type ScheduledRunView, type TaskDraft, type TaskState, type TaskView } from "@/features/tasks/task-client";
 import { TaskEditor } from "@/features/tasks/task-editor";
 import { TaskHistory } from "@/features/tasks/task-history";
 import { conversationHref } from "@/features/chat/open-conversation";
@@ -154,7 +154,7 @@ export default function TasksPage() {
 
   function toggle(task: TaskView) {
     // A task that already ran once has no time left to run at, so switching it on starts by choosing one.
-    if (!task.enabled && !task.cron && task.nextRunAt && new Date(task.nextRunAt).getTime() <= Date.now()) { setEditing({ task, enable: true }); return; }
+    if (needsNewTaskTime(task)) { setEditing({ task, enable: true }); return; }
     void act(() => taskApi.update(task.id, { enabled: !task.enabled }), task.enabled ? t("tasks.toast.paused") : t("tasks.toast.resumed"));
   }
 

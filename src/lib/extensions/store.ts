@@ -5,7 +5,8 @@ import { ApiError } from "@/lib/server/api-error";
 import { cancelExtensionOperations, startExtensionOperation } from "./activity";
 import { credentialEncryptionAvailable, decryptCredentials, encryptCredentials } from "./secrets";
 import { activationSchema, EXTENSION_LIMITS, extensionConfigSchema, extensionToolsSchema, externalToolId, saveExtensionSchema, toolLoadingSchema, type SaveExtension } from "./schema";
-import { canonical, connectionCredentials, probeConnection, publicExtensionError, sameDefinition, validateProcessConfig } from "./transport";
+import { connectionCredentials, validateProcessConfig } from "./connection-config";
+import { canonical, probeConnection, publicExtensionError, sameDefinition } from "./transport";
 import { pluginManifestSchema } from "@/lib/plugins/schema";
 
 import { t, tf } from "@/lib/locale";
@@ -72,7 +73,13 @@ export async function testExtension(id: string, revision: number, signal?: Abort
     return extensionView(await requireExtension(id));
   } catch (error) {
     const failure = publicExtensionError(error, operation.signal);
-    await db.extension.updateMany({ where: { id, revision, testId: token }, data: { testId: null, ...(operation.signal.aborted ? {} : { enabled: false, testedRevision: null, lastTestAt: new Date(), lastError: failure.message }) } });
+    // A cancelled or locally unavailable probe says nothing about the last
+    // verified connection. Release only this probe's token in that case.
+    const inconclusive = operation.signal.aborted || failure.code === "INTERNAL_ERROR";
+    await db.extension.updateMany({
+      where: { id, revision, testId: token },
+      data: { testId: null, ...(inconclusive ? {} : { enabled: false, testedRevision: null, lastTestAt: new Date(), lastError: failure.message }) },
+    });
     throw failure;
   } finally { operation.finish(); }
 }

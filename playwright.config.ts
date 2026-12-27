@@ -1,6 +1,6 @@
 import { defineConfig, devices } from "@playwright/test";
 import { resolve } from "node:path";
-import { getE2ERun, removeE2EWorkspace } from "./tests/helpers/e2e-run";
+import { browserWorkspaceEnvironment, getE2ERun, removeE2EWorkspace } from "./tests/helpers/e2e-run";
 import { TEST_ACCESS_TOKEN } from "./tests/helpers/workspace-entry";
 
 export default (async () => {
@@ -17,6 +17,7 @@ export default (async () => {
   // than passes or fails on a shared runner's timing; and the real-model
   // scenarios (`npm run test:real`), which call a provider and cost money.
   const onDemand = process.env.RIA_ON_DEMAND;
+  const isolatedServices = onDemand === "visual" || onDemand === "perf" || onDemand === "real";
   return defineConfig({
     testDir: "./tests/e2e",
     testIgnore: ["desktop-*.spec.ts", "chat-window.spec.ts"],
@@ -50,29 +51,19 @@ export default (async () => {
       trace: "retain-on-failure",
       screenshot: "only-on-failure",
     },
-    webServer: {
+    // On-demand fixtures launch and supervise their own services. Their
+    // build belongs in global setup, before any fixture waits for readiness.
+    webServer: isolatedServices ? undefined : {
       // Development hot reloads can reset a page while other tests compile routes.
-      command: "npm run build && node scripts/prepare-desktop.mjs && node scripts/run-with-local-db.mjs --migrate node .desktop-runtime/server.js",
+      command: "node scripts/prepare-browser-runtime.mjs && node scripts/run-with-local-db.mjs --migrate node .desktop-runtime/server.js",
       url: `${run.origin}/chat`,
       reuseExistingServer: false,
       timeout: 180_000,
       env: {
-        // Playwright inherits the process environment itself. Only explicit
-        // test overrides belong here: the JSON reporter serializes this object.
-        APP_RUNTIME: "test",
-        APP_ORIGIN: "",
+        ...browserWorkspaceEnvironment(run.directory),
         HOSTNAME: "127.0.0.1",
         PORT: String(run.port),
-        LOCAL_DATABASE_FILE: resolve(run.directory, "app.db"),
-        RIA_CACHE_DIRECTORY: resolve(run.directory, "cache"),
-        RIA_USER_DESKTOP: resolve(run.directory, "Desktop"),
-        RIA_USER_DOCUMENTS: resolve(run.directory, "Documents"),
-        RIA_USER_DOWNLOADS: resolve(run.directory, "Downloads"),
-        MEDIA_DIRECTORY: resolve(run.directory, "media"),
-        LEGACY_VIDEO_DIRECTORY: resolve(run.directory, "legacy-videos"),
         LOCAL_ACCESS_TOKEN: TEST_ACCESS_TOKEN,
-        OPENROUTER_API_KEY: "",
-        DEEPSEEK_API_KEY: "",
       },
     },
     projects: [

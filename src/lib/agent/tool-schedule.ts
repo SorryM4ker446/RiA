@@ -121,11 +121,15 @@ export class ToolSchedule {
   async run<T>(operation: Operation, signal: AbortSignal | undefined,
     work: (blocked: boolean) => Promise<T>, succeeded: (result: T) => boolean): Promise<T> {
     const { access } = operation;
-    signal?.throwIfAborted();
-    if (access === "control") return work(false);
+    if (access === "control") {
+      signal?.throwIfAborted();
+      return work(false);
+    }
     const entry: Entry = { owner: this, access };
     queue.push(entry);
     try {
+      // Even a cancellation before admission leaves dependent reads without their write.
+      signal?.throwIfAborted();
       // Reserve the directory before resolving aliases. Other reads can
       // resolve concurrently and a later writer cannot overtake this read.
       if (typeof access === "object" && "paths" in access && access.resolvePaths) {

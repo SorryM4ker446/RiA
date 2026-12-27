@@ -1,7 +1,7 @@
 import { createHash } from "node:crypto";
 import { z } from "zod";
 import { extensionConfigSchema } from "@/lib/extensions/schema";
-import { connectionCredentials } from "@/lib/extensions/transport";
+import { connectionCredentials } from "@/lib/extensions/connection-config";
 import { ApiError } from "@/lib/server/api-error";
 import { skillPackageId, skillSnapshotSchema } from "./skill-source";
 

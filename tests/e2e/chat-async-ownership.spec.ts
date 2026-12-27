@@ -51,14 +51,16 @@ async function open(page: Page, empty = false) {
   await page.route("**/api/conversations/*", route => {
     const id = new URL(route.request().url()).pathname.split("/").at(-1);
     const data = chats.find(item => item.id === id);
-    if (["PATCH", "DELETE"].includes(route.request().method())) chats = chats.filter(item => item !== data);
+    const method = route.request().method();
+    if (method === "PATCH" && data) Object.assign(data, route.request().postDataJSON());
+    if (method === "DELETE" || (data && "archived" in data && data.archived)) chats = chats.filter(item => item !== data);
     return route.fulfill({ json: { data } });
   });
   await page.route("**/api/conversations/*/messages", route => {
     const id = new URL(route.request().url()).pathname.split("/").at(-2)!;
     if (route.request().method() === "POST") {
       writes.push({ ...route.request().postDataJSON(), id });
-      return route.fulfill({ status: 201, json: { data: {} } });
+      return route.fulfill({ status: 201, json: { data: route.request().postDataJSON() } });
     }
     return route.fulfill({ json: { data: ["user", "assistant"].map(role => ({
       id: role + id, clientMessageId: role + id, role, content: role + " from " + id, createdAt: now,
@@ -335,6 +337,59 @@ test("a conversion error settles only its own placeholder and preserves a later 
   expect(writes.map(entry => [entry.id, entry.role, entry.status])).toEqual([["A", "user", "success"], ["A", "assistant", "error"]]);
 });
 
+for (const lookup of ["saved", "unavailable"]) test(`a partial document conversion keeps its download after the result receipt is lost (lookup ${lookup})`, async ({ page }) => {
+  await open(page);
+  const secondId = "22222222-2222-4222-8222-222222222222";
+  await page.route("**/api/media/upload", route => route.fulfill({ json: { data: [
+    { ...asset, filename: "report.pdf", mediaType: "application/pdf" },
+    { assetId: secondId, url: "/api/media/" + secondId, filename: "other.pdf", mediaType: "application/pdf" },
+  ] } }));
+  const calls: string[] = [];
+  await page.route("**/api/tools/run", route => {
+    const { attachmentId, format } = route.request().postDataJSON().input;
+    calls.push(attachmentId);
+    if (attachmentId === secondId) return route.fulfill({ status: 400, json: { error: { message: "Conversion refused" } } });
+    return route.fulfill({ json: { data: { attachmentId, format, filename: "report.docx", downloadUrl: `/api/media/${attachmentId}/export?format=${format}` } } });
+  });
+  const rows: Array<{ id: string; clientMessageId: string; role: string; status: string; content: string }> = [];
+  let confirmed = false, lookups = 0;
+  await page.route("**/api/conversations/A/messages", route => {
+    if (route.request().method() === "POST") {
+      const row = route.request().postDataJSON();
+      rows.push({ ...row, id: row.clientMessageId });
+      return row.role === "assistant" ? route.abort() : route.fulfill({ status: 201, json: { data: row } });
+    }
+    return route.fulfill({ json: { data: [
+      { id: "assistantA", role: "assistant", content: "assistant from A" },
+      ...rows.filter(row => confirmed || row.role === "user"),
+    ] } });
+  });
+  await page.route("**/api/conversations/A/messages/*", route => {
+    lookups++;
+    const saved = rows.find(row => route.request().url().endsWith("/" + row.id));
+    return lookup === "saved" ? route.fulfill({ json: { data: saved } }) : route.abort();
+  });
+  await chooseFromSlashMenu(page, "转换并导出文档");
+  await picker(page).setInputFiles(["report.pdf", "other.pdf"].map(name => ({ name, mimeType: "application/pdf", buffer: Buffer.from("%PDF") })));
+  await expect(attached(page)).toHaveCount(2);
+  await page.getByRole("button", { name: "转换", exact: true }).click();
+  const download = page.getByRole("button", { name: "下载 Word · report.docx" });
+  const warning = page.getByText(/暂时无法确认结果是否已保存到会话/);
+  await expect(download).toBeVisible();
+  await expect(page.getByTestId("message-list")).toContainText("1 个文件已转换，1 个失败");
+  await expect(attached(page)).toHaveCount(1);
+  await expect(warning).toHaveCount(lookup === "saved" ? 0 : 1);
+  await switchTo(page, "B");
+  await expect(warning).toHaveCount(0);
+  confirmed = true;
+  await switchTo(page, "A");
+  await expect(warning).toHaveCount(0);
+  await expect(download).toHaveCount(1);
+  expect(lookups).toBe(1);
+  expect(calls.sort()).toEqual([asset.assetId, secondId]);
+  expect(rows.map(row => [row.role, row.status])).toEqual([["user", "success"], ["assistant", "success"]]);
+});
+
 test("image generation survives switching without blocking B or losing the A result", async ({ page }) => {
   const writes = await open(page);
   const { gate, release } = deferred();
@@ -357,6 +412,7 @@ test("image generation survives switching without blocking B or losing the A res
     await draft(page).fill("A next");
   } finally { release(); }
   await expect(page.getByTestId("message-list")).toContainText("图片生成完成 · test-image");
+  await expect(page.getByRole("combobox").filter({ hasText: "文生图模式" })).toBeVisible();
   await expect(page.getByTestId("generated-image")).toBeAttached();
   await expect(draft(page)).toHaveValue("A next");
   expect(writes.map(entry => [entry.id, entry.role])).toEqual([["A", "user"], ["A", "assistant"]]);
@@ -391,6 +447,48 @@ test("the first image prompt and file survive a creation failure and leave the d
   await expect(draft(page)).toHaveValue("");
   await expect(attached(page)).toHaveCount(0);
   await expect.poll(() => page.evaluate(() => localStorage.getItem("ria.chat.draft.:new"))).toBeNull();
+});
+
+test("reopening a first image conversation confirms a lost receipt without generating twice", async ({ page }) => {
+  await controlNotices(page);
+  await open(page, true);
+  const rows: Array<{ id: string; clientMessageId: string; role: string; status: string; content: string }> = [];
+  let generations = 0, lookups = 0, historyReads = 0;
+  await page.route("**/api/image", route => {
+    generations++;
+    return route.fulfill({ json: { asset, modelId: "first-image" } });
+  });
+  await page.route("**/api/conversations/A/messages", route => {
+    if (route.request().method() === "POST") {
+      const row = route.request().postDataJSON();
+      rows.push({ ...row, id: row.clientMessageId });
+      return row.role === "assistant" ? route.abort() : route.fulfill({ status: 201, json: { data: row } });
+    }
+    historyReads++;
+    return route.fulfill({ json: { data: rows } });
+  });
+  await page.route("**/api/conversations/A/messages/*", route => { lookups++; return route.abort(); });
+  await page.getByRole("combobox").filter({ hasText: "聊天模式" }).click();
+  await page.getByRole("option", { name: "文生图模式", exact: true }).click();
+  await draft(page).fill("Draw rain");
+  await send(page).click();
+  const warning = page.getByText(/暂时无法确认结果是否已保存到会话/);
+  const image = page.getByTestId("generated-image");
+  await expect(warning).toBeVisible();
+  await expect(image).toBeVisible();
+  const sidebar = await openRecentConversations(page);
+  await sidebar.locator(".sidebar-chat-open").filter({ hasText: "Session B" }).click();
+  await expect(page.getByText("assistant from B", { exact: true })).toBeVisible();
+  await expect(warning).toHaveCount(0);
+  const beforeReopening = historyReads;
+  await sidebar.locator(".sidebar-chat-open").filter({ hasText: "Session A" }).click();
+  await expect(page.getByTestId("message-list")).toContainText("图片生成完成 · first-image");
+  await expect(warning).toHaveCount(0);
+  await expect(image).toBeVisible();
+  expect(historyReads).toBeGreaterThan(beforeReopening);
+  expect(lookups).toBe(1);
+  expect(generations).toBe(1);
+  expect(rows.map(row => row.role)).toEqual(["user", "assistant"]);
 });
 
 test("a refused first send restores its tool and retries with the original invocation", async ({ page }) => {

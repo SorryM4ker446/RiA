@@ -1,0 +1,176 @@
+/* Knowledge overview: a section names itself, then what needs a decision and the way to all of it. */
+.knowledge-section-head {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px 12px;
+}
+
+.see-all-link {
+  display: inline-flex;
+  align-items: center;
+  gap: 2px;
+  margin-right: -6px;
+  padding: 4px 6px;
+  border-radius: var(--radius-inner);
+  font-size: 13px;
+  color: hsl(var(--muted-foreground));
+  outline: none;
+}
+
+.see-all-link svg {
+  width: 14px;
+  height: 14px;
+  transition: translate var(--dur-fast) var(--ease-out);
+}
+
+.see-all-link:hover {
+  color: hsl(var(--foreground));
+  background: hsl(var(--accent) / .6);
+}
+
+.see-all-link:hover svg {
+  translate: 2px 0;
+}
+
+.see-all-link:focus-visible,
+.knowledge-pending:focus-visible,
+.knowledge-search-action:focus-visible {
+  box-shadow: 0 0 0 2px hsl(var(--ring));
+}
+
+.knowledge-pending {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  height: 22px;
+  padding: 0 8px;
+  border-radius: 999px;
+  font-size: 12px;
+  color: hsl(var(--warning));
+  background: hsl(var(--warning) / .1);
+  outline: none;
+}
+
+.knowledge-pending::before {
+  content: "";
+  width: 6px;
+  height: 6px;
+  border-radius: 999px;
+  background: currentColor;
+}
+
+.knowledge-pending:hover {
+  background: hsl(var(--warning) / .16);
+}
+
+/* Importing opens as a quiet card at the top of the documents, from the page's own action. */
+.knowledge-import-card {
+  display: flex;
+  flex-direction: column;
+  gap: 10px;
+  padding: 16px;
+  border-radius: var(--radius-card);
+  background: hsl(var(--field) / .6);
+  box-shadow: inset 0 0 0 1px hsl(var(--border) / .8);
+}
+
+/* The overview's search: matching entries, then searching the documents themselves as a row of its own. */
+.knowledge-search-results {
+  display: flex;
+  min-width: 0;
+  flex-direction: column;
+  gap: 12px;
+  animation: content-in var(--dur-base) var(--ease-out);
+}
+
+.knowledge-search-group {
+  margin-top: 4px;
+  font-size: 12px;
+  color: hsl(var(--muted-foreground));
+}
+
+.knowledge-search-action {
+  display: flex;
+  width: 100%;
+  align-items: center;
+  gap: 10px;
+  padding: 12px;
+  border-radius: var(--radius-card);
+  font-size: 14px;
+  text-align: left;
+  background: hsl(var(--field) / .55);
+  box-shadow: inset 0 0 0 1px hsl(var(--border));
+  outline: none;
+  transition: background-color var(--dur-fast) var(--ease-out);
+}
+
+.knowledge-search-action:hover:not(:disabled) {
+  background: hsl(var(--field));
+}
+
+.knowledge-search-action:disabled {
+  cursor: progress;
+}
+
+.knowledge-search-action > svg {
+  width: 16px;
+  height: 16px;
+  flex-shrink: 0;
+  color: hsl(var(--muted-foreground));
+}
+
+.knowledge-search-action > span {
+  min-width: 0;
+  flex: 1;
+  overflow-wrap: anywhere;
+}
+
+.knowledge-search-action kbd {
+  flex-shrink: 0;
+  padding: 1px 6px;
+  border-radius: 5px;
+  font: 12px var(--font-mono);
+  color: hsl(var(--muted-foreground));
+  box-shadow: inset 0 0 0 1px hsl(var(--border));
+}
+
+.knowledge-match {
+  border-radius: 2px;
+  padding: 0 1px;
+  color: inherit;
+  background: hsl(var(--warning) / .22);
+}
+
+.knowledge-disclosure > summary {
+  list-style: none;
+}
+
+.knowledge-disclosure > summary::-webkit-details-marker {
+  display: none;
+}
+
+.knowledge-document-row, .knowledge-entry-row, .knowledge-preview {
+  animation: content-in var(--dur-base) var(--ease-out);
+}
+
+.knowledge-entry-disclosure:focus-visible {
+  outline: 2px solid hsl(var(--ring));
+  outline-offset: 4px;
+}
+
+.knowledge-entry-excerpt .markdown-message {
+  font-size: 14px;
+  line-height: 1.8;
+}
+
+.knowledge-entry-excerpt .markdown-message :is(h1, h2, h3, h4, h5, h6) {
+  font-size: 14px;
+  line-height: 1.6;
+  margin-block: .75rem .35rem;
+}
+
+.knowledge-entry-excerpt .markdown-message > :first-child {
+  margin-top: 0;
+}

@@ -1,20 +1,9 @@
 import { z } from "zod";
 import { Prisma } from "@prisma/client";
 import { db } from "@/db";
-import { terminalLogReferenceSchema, type TerminalSessionView } from "./schema";
+import { backgroundTerminalResultSchema, type BackgroundTerminalOutcome, type TerminalSessionView } from "./schema";
 
-export const backgroundTerminalResultSchema = z.object({
-  status: z.enum(["completed", "failed", "stopped", "timed-out"]),
-  exitCode: z.number().int().nullable(),
-  finishedAt: z.iso.datetime(),
-  stdout: z.string(),
-  stderr: z.string(),
-  outputOmitted: z.boolean(),
-  cwd: z.string().optional(),
-  log: terminalLogReferenceSchema.optional(),
-});
-
-export type BackgroundTerminalOutcome = Pick<z.infer<typeof backgroundTerminalResultSchema>, "status" | "exitCode" | "log" | "cwd"> & { command: string };
+export { backgroundTerminalResultSchema } from "./schema";
 
 /** A completed background process can have a result even if nobody called check or stop. */
 export async function readBackgroundTerminalOutcomes(chatId: string, ids: string[]) {

@@ -1,3 +1,5 @@
+import { WEB_PAGE_LIMITS } from "./limits";
+export { WEB_PAGE_LIMITS } from "./limits";
 import dns from "node:dns/promises";
 import { addAbortListener } from "node:events";
 import { BlockList, isIP } from "node:net";
@@ -20,17 +22,6 @@ import { resolveCloudflareAddresses } from "./cloudflare-dns";
  * read cannot send it into the local network. The address that was checked is
  * the one connected to.
  */
-
-export const WEB_PAGE_LIMITS = {
-  bytes: 10 * 1024 * 1024,
-  timeoutMs: 30_000,
-  redirects: 10,
-  defaultCharacters: 20_000,
-  maxCharacters: 200_000,
-  /** Pages kept for reading on in parts, and for how long. */
-  cachedPages: 30,
-  cacheMs: 15 * 60_000,
-} as const;
 
 export type WebPage = { url: string; title: string; siteName: string | null; contentType: string; content: string };
 export type WebPageSlice = { url: string; title: string; siteName: string | null; contentType: string; content: string; offset: number; nextOffset: number | null; totalCharacters: number };

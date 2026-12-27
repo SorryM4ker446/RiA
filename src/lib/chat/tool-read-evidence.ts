@@ -1,16 +1,30 @@
 import { createHash } from "node:crypto";
-import { isProjectInstructionFile, type ProjectInstructionFile } from "@/lib/local-files/project-instructions";
+import { operationInput } from "./tool-outcome";
+import { isProjectInstructionFile, type ProjectInstructionFile } from "@/lib/local-files/instruction-file";
 
-export function readEvidence(tool: string, value: unknown) {
+export function readEvidence(tool: string, value: unknown, input?: unknown) {
   if (!value || typeof value !== "object") return null;
   const item = value as Record<string, unknown>;
-  if (tool === "checkSubagents" && typeof item.id === "string" && item.status === "done" && !item.error
-    && item.notRunCount === 0 && Array.isArray(item.matches) && item.matches.length && typeof item.more === "boolean") {
-    // A finished report is immutable. Only replace an identical successful
-    // result while its complete original still travels in this prompt.
-    const exact = createHash("sha256").update(JSON.stringify(item)).digest("hex");
-    return { key: JSON.stringify([tool, exact]),
-      location: { id: item.id, status: item.status, more: item.more, nextSearchOffset: item.nextSearchOffset } };
+  if ((tool === "checkSubagents" || tool === "analyzeReport") && typeof item.id === "string" && item.status === "done"
+    && !item.error && !item.skipped && !item.notRun && typeof item.notRunCount === "number" && Number.isSafeInteger(item.notRunCount) && item.notRunCount >= 0) {
+    const request = input as Record<string, unknown> | undefined;
+    if (request?.id !== item.id) return null;
+    const search = tool === "checkSubagents" && typeof request.search === "string" && Array.isArray(item.matches)
+      && item.matches.length > 0 && (item.more === false && item.nextSearchOffset === undefined
+          || item.more === true && Number.isSafeInteger(item.nextSearchOffset));
+    // A JSON fragment can include unexecuted arguments. Only body-only
+    // reads may reuse evidence when there is still work awaiting approval.
+    const fragment = tool === "checkSubagents" && !item.notRunCount && typeof item.fragment === "string"
+      && item.fragment.length > 0 && Number.isSafeInteger(item.offset);
+    const calculation = tool === "analyzeReport" && request.operation === item.operation && typeof item.answer === "string" && item.scope;
+    if (!search && !fragment && !calculation) return null;
+    // Different filters or search terms can return the very same excerpt.
+    const exact = createHash("sha256").update(JSON.stringify([operationInput(tool, input), item])).digest("hex");
+    const location = search
+      ? { search: request.search, searchOffset: item.searchOffset, more: item.more, nextSearchOffset: item.nextSearchOffset, literalHits: item.literalHits }
+      : fragment ? { offset: item.offset, nextOffset: item.nextOffset, totalCharacters: item.totalCharacters }
+      : { operation: item.operation, answer: item.answer, verification: item.verification, scope: item.scope };
+    return { key: JSON.stringify([tool, exact]), location: { id: item.id, status: item.status, notRunCount: item.notRunCount, ...location } };
   }
   if (tool === "readProjectFile" && typeof item.grantId === "string" && typeof item.path === "string" && typeof item.hash === "string" && Array.isArray(item.lines) && item.lines.length) {
     const startLine = item.lines[0]?.line, endLine = item.lines.at(-1)?.line;
@@ -31,7 +45,12 @@ export function readEvidence(tool: string, value: unknown) {
 }
 
 export function readEvidenceReference(evidence: NonNullable<ReturnType<typeof readEvidence>>, firstCallId: string) {
-  return JSON.stringify({ unchanged: true, ...evidence.location, toolCallId: firstCallId, note: "Use the earlier result for this same version and range." });
+  const location = evidence.location;
+  const note = "operation" in location ? "Identical calculation. Reuse the earlier evidence for these conditions."
+    : "literalHits" in location ? "The same search page is already visible. Count it only once."
+    : "Use the earlier result for this same version and range.";
+  const pending = "notRunCount" in location && location.notRunCount ? " Unexecuted actions still require approval." : "";
+  return JSON.stringify({ unchanged: true, ...location, toolCallId: firstCallId, note: note + pending });
 }
 
 /** Keep the read's version and location when its full text already travels in AGENTS.md. */

@@ -7,7 +7,7 @@ import { join, resolve } from "node:path";
 import { DatabaseSync } from "node:sqlite";
 import { TEST_ACCESS_TOKEN, openWorkspace } from "./workspace-entry";
 import { browserApi, browserData } from "./browser-api";
-import { getE2ERun } from "./e2e-run";
+import { browserWorkspaceEnvironment, getE2ERun } from "./e2e-run";
 import { realBudget } from "./real-budget";
 
 /*
@@ -63,15 +63,11 @@ async function startService(provider: Provider, key: string) {
   await new Promise<void>(done => listener.listen(0, "127.0.0.1", done));
   const port = (listener.address() as { port: number }).port;
   await new Promise<void>(done => listener.close(() => done()));
-  // Only what this service needs: the real key goes here and nowhere else.
-  const { RIA_REAL_API_KEY: _key, ...inherited } = process.env;
-  void _key;
+  // Migrations inherit the isolated workspace. Only start() adds the selected provider's key.
   const env: NodeJS.ProcessEnv = {
-    ...inherited, NODE_ENV: "production", NODE_OPTIONS: "", APP_RUNTIME: "test", APP_ORIGIN: "",
+    ...process.env, ...browserWorkspaceEnvironment(root), NODE_ENV: "production", NODE_OPTIONS: "",
     LOCAL_ACCESS_TOKEN: TEST_ACCESS_TOKEN, DESKTOP_SERVER_HOST: "", DESKTOP_SESSION_TOKEN: "",
-    HOSTNAME: "127.0.0.1", PORT: String(port), LOCAL_DATABASE_FILE: database,
-    DATABASE_URL: `file:${database.replaceAll("\\", "/")}`, MEDIA_DIRECTORY: join(root, "media"), LEGACY_VIDEO_DIRECTORY: join(root, "legacy-videos"),
-    OPENROUTER_API_KEY: "", DEEPSEEK_API_KEY: "",
+    HOSTNAME: "127.0.0.1", PORT: String(port), DATABASE_URL: `file:${database.replaceAll("\\", "/")}`,
     RIA_HTTP_FIXTURE: "0", RIA_EXTENSION_KEY: randomBytes(32).toString("base64"),
   };
   const origin = `http://localhost:${port}`;

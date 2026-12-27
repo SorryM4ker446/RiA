@@ -25,7 +25,8 @@ const { encodePersistedAssistantToolMessage } = await import("@/lib/ai/ui-messag
 const { prepareChatPersistence, persistChatResponse } = await import("@/lib/chat/persistence");
 const { streamChatResponse } = await import("@/lib/chat/stream");
 const { readChatRequest } = await import("@/lib/chat/request");
-const { startRun, listRuns } = await import("@/lib/agent/runs");
+const { startRun } = await import("@/lib/agent/runs");
+const { listRuns } = await import("@/lib/agent/run-history");
 const { executionEntries } = await import("@/features/chat/execution-entries");
 const { executionCalls } = await import("@/features/chat/execution-calls");
 const request = (url: string, method = "GET", body?: unknown, auth = localAccessCookie()) => new NextRequest(`http://localhost${url}`, { method, headers: { cookie: auth, "content-type": "application/json" }, ...(body ? { body: JSON.stringify(body) } : {}) });
@@ -82,7 +83,8 @@ test("approval continuations retain every server run link and display one reques
   const decision = mapStoredMessagesToUI([stored]).uiMessages[0];
   decision.metadata = { runId: "forged-run", runIds: ["forged-run"] };
   Object.assign(decision.parts.find(part => "toolCallId" in part)!, { state: "approval-responded", approval: { id: "task-approval", approved: true } });
-  const input = { body: { messages: [decision] }, messages: [decision], requestedChatId: chat.id, isApprovalResume: true, modelRef: CHAT_MODEL_REF } as never;
+  const input = { body: { messages: [decision] }, messages: [decision], requestedChatId: chat.id, isApprovalResume: true,
+    conversationPolicy: { historyRevision: chat.historyRevision }, modelRef: CHAT_MODEL_REF } as never;
   const conversation = await prepareChatPersistence(input);
   assert.deepEqual(conversation.previousRunIds, [first.id]);
   const second = await db.agentRun.create({ data: { chatId: chat.id, goal: "Create task", status: "succeeded", finishedAt: new Date() } });
@@ -215,11 +217,50 @@ async function preparedStream() {
   const input = await readChatRequest(request("/api/chat", "POST", { model: CHAT_MODEL_REF, messages: [{ id: "save-user", role: "user", parts: [{ type: "text", text: "Hello" }] }] }));
   const conversation = await prepareChatPersistence(input);
   const run = await startRun({ chatId: conversation.chat.id, goal: "Hello" });
-  return { chatId: conversation.chat.id, runId: run.id, start: () => streamChatResponse({
+  return { input, conversation, chatId: conversation.chat.id, runId: run.id, start: () => streamChatResponse({
     input, conversation, systemPrompt: "Answer briefly.", modelMessages: [{ role: "user", content: "Hello" }], projectInstructions: null, toolsEnabled: false,
-    signal: new AbortController().signal, runId: run.id, usesMemory: false,
+    signal: new AbortController().signal, runId: run.id, usesMemory: false, unattended: false,
   }) };
 }
+
+test("a reply, its run and held reports commit together without an interactive transaction", async () => {
+  const { chatId, input, conversation, runId } = await preparedStream();
+  const reports = ["review-a", "review-b"];
+  await db.subagentRun.createMany({ data: reports.map(id => ({
+    id, chatId, toolCallId: id, title: id, task: "Review", background: true, status: "done", report: "Ready", finishedAt: new Date(),
+  })) });
+  const other = await createChat({ title: "Other review" });
+  const foreign = await db.subagentRun.create({ data: {
+    id: "review-other", chatId: other.id, toolCallId: "other", title: "Other", task: "Review", background: true, status: "done", report: "Ready",
+  } });
+  const save = () => persistChatResponse({
+    input, conversation, runId, heldReports: [...reports, foreign.id], completion: { delivery: "reported" },
+    isAborted: false, generationFailed: false,
+    responseMessage: { id: "reviewed", role: "assistant", parts: [{ type: "text", text: "Reviewed." }] },
+  });
+  const state = async () => [
+    (await db.agentRun.findUniqueOrThrow({ where: { id: runId } })).status,
+    await db.message.count({ where: { chatId, role: "assistant" } }),
+    await db.subagentRun.count({ where: { chatId, delivered: true } }),
+  ];
+  const original = db.$transaction;
+  db.$transaction = (async (...args) => {
+    // A busy event loop can outlive an interactive transaction.
+    if (!Array.isArray(args[0])) throw Object.assign(new Error("Transaction expired"), { code: "P2028" });
+    return original.apply(db, args);
+  }) as typeof db.$transaction;
+  try {
+    await db.$executeRawUnsafe(`CREATE TRIGGER refuse_reply BEFORE INSERT ON messages
+      WHEN NEW.role = 'assistant' BEGIN SELECT RAISE(ABORT, 'refuse reply'); END`);
+    try {
+      await assert.rejects(save());
+      assert.deepEqual(await state(), ["running", 0, 0]);
+    } finally { await db.$executeRawUnsafe("DROP TRIGGER refuse_reply"); }
+    await save();
+    assert.deepEqual(await state(), ["succeeded", 1, 2]);
+    assert.equal((await db.subagentRun.findUniqueOrThrow({ where: { id: foreign.id } })).delivered, false);
+  } finally { db.$transaction = original; }
+});
 
 test("runs remain active while saving full details and close after those details are readable", async () => {
   const fixture = await preparedStream();

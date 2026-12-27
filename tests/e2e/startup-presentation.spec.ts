@@ -23,6 +23,17 @@ async function desktop(page: Page, theme = "dark", locale: "zh-CN" | "en-US" = "
   }, { theme, locale });
 }
 
+// The overlay can render before its effect requests native presentation.
+async function waitForPresentationRequest(page: Page) {
+  await expect.poll(() => page.evaluate("typeof window.releaseStartup")).toBe("function");
+}
+
+async function startPresentation(page: Page) {
+  await waitForPresentationRequest(page);
+  await page.evaluate("window.releaseStartup(true)");
+  await expect.poll(() => page.locator(".desktop-startup").evaluate(node => node.getAnimations().length)).toBe(1);
+}
+
 async function seekStartup(page: Page, time: number) {
   await page.evaluate(time => {
     const surface = document.querySelector(".desktop-startup")!;
@@ -56,8 +67,7 @@ for (const theme of ["dark", "light"]) {
     await expect(page.locator(".desktop-startup-workspace")).toHaveAttribute("inert", "");
     await expect(startup.getByRole("button", { name: "关闭", exact: true })).toBeVisible();
     expect(await startup.evaluate(node => getComputedStyle(node).backgroundColor)).toBe(theme === "light" ? "rgb(255, 255, 255)" : "rgb(21, 22, 25)");
-    await page.evaluate("window.releaseStartup(true)");
-    await expect.poll(() => startup.evaluate(node => node.getAnimations().length)).toBe(1);
+    await startPresentation(page);
     await seekStartup(page, 600);
     await expect(page.locator(".desktop-startup-glyph").first()).toHaveCSS("opacity", "1");
     await expect(page.locator(".desktop-startup-workspace")).toHaveCSS("opacity", "0");
@@ -104,8 +114,7 @@ test("startup has no skip action and Escape leaves it playing until completion",
   const startup = page.locator(".desktop-startup");
   await expect(startup).toBeVisible();
   await expect(page.getByRole("button", { name: "跳过动画", exact: true })).toHaveCount(0);
-  await page.evaluate("window.releaseStartup(true)");
-  await expect.poll(() => startup.evaluate(node => node.getAnimations().length)).toBe(1);
+  await startPresentation(page);
   await seekStartup(page, 400);
   await page.keyboard.press("Escape");
   await expect(startup).toBeVisible();
@@ -125,8 +134,7 @@ test("desktop startup reads an English device preference without losing the star
   await expect(startup).toBeVisible();
   await expect(startup.getByRole("button", { name: "Close", exact: true })).toBeVisible();
   await expect(page.locator("html")).toHaveAttribute("lang", "en-US");
-  await page.evaluate("window.releaseStartup(true)");
-  await expect.poll(() => startup.evaluate(node => node.getAnimations().length)).toBe(1);
+  await startPresentation(page);
   await completeStartup(page);
   await expect(startup).toHaveCount(0);
   await expect(page.locator(".desktop-startup-workspace")).not.toHaveAttribute("inert");
@@ -137,15 +145,14 @@ test("reduced motion bypasses startup and changing the preference dismisses it",
   await desktop(page);
   await page.emulateMedia({ reducedMotion: "reduce" });
   await page.goto("/");
-  await expect.poll(() => page.evaluate("typeof window.releaseStartup")).toBe("function");
+  await waitForPresentationRequest(page);
   await expect(page.locator(".desktop-startup")).toHaveCount(0);
   await expect(page.locator(".desktop-startup-workspace")).not.toHaveAttribute("inert");
   await page.evaluate(() => sessionStorage.removeItem("startup-consumed"));
   await page.emulateMedia({ reducedMotion: "no-preference" });
   await page.reload();
   await expect(page.locator(".desktop-startup")).toBeVisible();
-  await page.evaluate("window.releaseStartup(true)");
-  await expect.poll(() => page.locator(".desktop-startup").evaluate(node => node.getAnimations().length)).toBe(1);
+  await startPresentation(page);
   await seekStartup(page, 1000);
   await page.emulateMedia({ reducedMotion: "reduce" });
   await expect(page.locator(".desktop-startup")).toHaveCount(0);
@@ -159,12 +166,13 @@ test("failed and stalled readiness cannot block the workspace", async ({ page })
   await desktop(page);
   await page.goto("/");
   await expect(page.locator(".desktop-startup")).toBeVisible();
+  await waitForPresentationRequest(page);
   await page.evaluate("window.rejectStartup(new Error('Readiness unavailable'))");
   await expect(page.locator(".desktop-startup")).toHaveCount(0);
   await page.evaluate(() => sessionStorage.removeItem("startup-consumed"));
   await page.reload();
   await expect(page.locator(".desktop-startup")).toBeVisible();
-  await expect.poll(() => page.evaluate("typeof window.releaseStartup")).toBe("function");
+  await waitForPresentationRequest(page);
   await page.clock.runFor(2000);
   await expect(page.locator(".desktop-startup")).toHaveCount(0);
   await expect(page.locator(".desktop-startup-workspace")).not.toHaveAttribute("inert");

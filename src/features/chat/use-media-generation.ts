@@ -7,7 +7,7 @@ import type { UIMessage } from "ai";
 import type { ModelRef } from "@/lib/models/preferences-schema";
 import type { Dispatch, RefObject, SetStateAction } from "react";
 import { type ChangeEvent, useLayoutEffect, useRef, useSyncExternalStore } from "react";
-import { chatApi, filesToUploadParts, persistConversationMessage } from "@/features/chat/api-client";
+import { chatApi, filesToUploadParts, persistConversationMessage, persistDirectResult } from "@/features/chat/api-client";
 import { attachmentLabel } from "@/features/chat/draft";
 import { DRAFT_CHAT, type BeginDirect, type ComposerDraft, type ConversationSession } from "@/features/chat/conversation-session";
 
@@ -100,10 +100,10 @@ export async function runMediaGeneration({ kind, model, content, uploadParts, dr
     parts: [...(content ? [{ type: "text" as const, text: content }] : []), ...uploadParts],
   };
   const assistantId = crypto.randomUUID();
-  function publish(text: string, settled = true) {
+  function publish(text: string, metadata: UIMessage["metadata"]) {
     const result: UIMessage = {
       id: assistantId, role: "assistant", parts: [{ type: "text", text }],
-      metadata: settled ? { createdAt: new Date().toISOString() } : { mediaGenerationPending: true },
+      metadata,
     };
     const current = chat.messages;
     const withUser = current.some(message => message.id === userMessage.id) ? current : [...current, userMessage];
@@ -115,7 +115,7 @@ export async function runMediaGeneration({ kind, model, content, uploadParts, dr
   try {
     if (target.isDisposed) return;
     if (isVisible(session) || isVisible(target)) onUserMessage?.({ chatId, id: userMessage.id });
-    publish(`${t("mediaGen.generatingPrefix")}${label}...`, false);
+    publish(`${t("mediaGen.generatingPrefix")}${label}...`, { mediaGenerationPending: true });
     await persistConversationMessage({
       chatId, role: "user", clientMessageId: userMessage.id,
       content: uploadParts.length ? encodePersistedUserMessage({ type: "user-message", text: content, files: uploadParts.map(({ url, mediaType, filename }) => ({ url, mediaType, ...(filename ? { filename } : {}) })) }) : content,
@@ -123,35 +123,36 @@ export async function runMediaGeneration({ kind, model, content, uploadParts, dr
     if (target.isDisposed) return;
     promptSaved = true;
     if (draft && session.getSnapshot().draft === draft) session.setDraft({ ...draft, text: "" }, { typed: false });
-    const payload = await chatApi.generateMedia(kind, content, model, uploadParts, chatId);
+    let payload;
+    try {
+      payload = await chatApi.generateMedia(kind, content, model, uploadParts, chatId);
+    } catch (error) {
+      if (!target.isDisposed && isVisible(target)) setPageError(current => current ?? (error instanceof Error ? error.message : `${label}${t("mediaGen.failedShortSuffix")}`));
+    }
     if (target.isDisposed) return;
-    const text = `${label}${t("mediaGen.completedSuffix")} · ${payload.modelId ?? model.modelId}`;
-    const result = { assetId: payload.asset.assetId, relativePath: payload.asset.relativePath, mediaType: payload.asset.mediaType, modelId: payload.modelId ?? model.modelId, text };
-    await persistConversationMessage({
-      chatId, role: "assistant", clientMessageId: assistantId,
-      content: kind === "image" ? encodeImageMessage({ ...result, type: "image-result" }) : encodeVideoMessage({ ...result, type: "video-result" }),
+    const modelId = payload?.modelId ?? model.modelId;
+    const text = payload ? `${label}${t("mediaGen.completedSuffix")} · ${modelId}` : `${label}${t("mediaGen.failedSuffix")}`;
+    let resultContent = text;
+    if (payload) {
+      const { assetId, relativePath, mediaType } = payload.asset;
+      const result = { assetId, relativePath, mediaType, modelId, text };
+      resultContent = kind === "image" ? encodeImageMessage({ ...result, type: "image-result" }) : encodeVideoMessage({ ...result, type: "video-result" });
+    }
+    const metadata = await persistDirectResult({
+      chatId, promptId: userMessage.id, clientMessageId: assistantId, content: resultContent, status: payload ? "success" : "error",
     });
     if (target.isDisposed) return;
-    target.setAsset(kind, assistantId, payload.asset.url);
-    publish(text);
-    if (uploadParts.length) session.setDraft(current => ({ ...current, attachments: remainingAttachments(current.attachments, uploadParts) }));
+    if (payload) target.setAsset(kind, assistantId, payload.asset.url);
+    publish(text, metadata);
+    if (payload && uploadParts.length) session.setDraft(current => ({ ...current, attachments: remainingAttachments(current.attachments, uploadParts) }));
     await loadChats({ silent: true });
   } catch (error) {
     if (target.isDisposed) return;
     if (!promptSaved) {
       // A refused prompt cannot own an assistant error row.
       chat.messages = chat.messages.filter(message => message.id !== userMessage.id && message.id !== assistantId);
-    } else {
-      const text = `${label}${t("mediaGen.failedSuffix")}`;
-      publish(text);
-      try {
-        await persistConversationMessage({ chatId, role: "assistant", content: text, clientMessageId: assistantId, status: "error" });
-        await loadChats({ silent: true });
-      } catch {
-        // The failed generation stays visible even if its error cannot be saved.
-      }
     }
-    if (isVisible(target)) setPageError(current => current ?? (error instanceof Error ? error.message : `${label}${t("mediaGen.failedShortSuffix")}`));
+    if (isVisible(target)) setPageError(current => current ?? (error instanceof Error ? error.message : t("chatApi.persistMessageFailed")));
   } finally { finish(); }
 }
 

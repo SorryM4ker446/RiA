@@ -3,7 +3,8 @@ import { createContext, useCallback, useContext, useEffect, useMemo, useState, t
 import type { ToolPart } from "./page-utils";
 import { Bot, ChevronRight } from "lucide-react";
 import { useLocale } from "@/lib/locale/client";
-import { t, tf } from "@/lib/locale";
+import { localizeMessage, t, tf } from "@/lib/locale";
+import { readTaskContextInfo, type TaskContextRecord } from "@/lib/agents/context-info";
 import { workspaceFetch } from "@/lib/workspace-client";
 import { useConversationStore, type SubagentNotice } from "@/features/chat/conversation-store";
 import { hasSubagentResult, reportWarning, subagentOutcome, subagentView } from "./turn-outcomes";
@@ -22,6 +23,7 @@ import { subagentNoticeText } from "@/lib/chat/subagent-notice";
 type Status = SubagentNotice["status"];
 export type SubagentView = {
   previousId?: string;
+  contextInfo?: TaskContextRecord;
   id: string; runId: string | null; toolCallId: string; title: string; background: boolean; status: Status; startedAt: string; finishedAt: string | null;
   currentStep: string | null; toolCalls: number; report: string | null; notRun: Array<{ tool: string }>; error: string | null;
 };
@@ -65,12 +67,19 @@ export function SubagentsProvider({ chatId, enabled, children }: { chatId: strin
     return () => { current = false; };
   }, [chatId, needed, version]);
   useEffect(() => onSubagent(notice => {
+    if (notice === "ready") {
+      if (chatId && needed) setVersion(value => value + 1);
+      return;
+    }
     if (notice.chatId !== chatId) return;
-    // A new one, or one that ended, is read again for what the event does not carry: its title, report.
+    // A terminal event carries the final decision even if the report read fails.
     const known = views.some(view => view.id === notice.id);
-    if (known) setRead(current => current.chatId !== chatId ? current : { chatId, views: current.views.map(view => view.id === notice.id && view.status === "running" ? { ...view, status: notice.status, currentStep: notice.currentStep } : view) });
-    if (!known || notice.status !== "running") setVersion(value => value + 1);
-  }), [chatId, onSubagent, views]);
+    const contextInfo = readTaskContextInfo(notice.contextInfo);
+    if (known) setRead(current => current.chatId !== chatId ? current : { chatId, views: current.views.map(view =>
+      view.id === notice.id && view.status === "running"
+        ? { ...view, status: notice.status, currentStep: notice.currentStep, ...(contextInfo && { contextInfo }) } : view) });
+    if (!known || contextInfo || notice.status !== "running") setVersion(value => value + 1);
+  }), [chatId, needed, onSubagent, views]);
   const stop = useCallback(async (id: string) => {
     if (!chatId) return false;
     const response = await workspaceFetch(`/api/conversations/${chatId}/subagents/${id}/stop`, { method: "POST" }).catch(() => null);
@@ -106,11 +115,12 @@ export function SubagentCard({ part, runId, toolName }: { part: ToolPart; runId?
 function StartedSubagent({ part, view, stop, toolName }: {
   part: ToolPart; view?: SubagentView; stop?: StopSubagent; toolName: (id: string) => string | null;
 }) {
-  const input = (part.input ?? {}) as { title?: unknown; background?: unknown };
+  const input = (part.input ?? {}) as { title?: unknown; background?: unknown; previousId?: unknown };
   const output = part.state === "output-available" ? part.output : undefined;
   const title = view?.title ?? (typeof input.title === "string" ? input.title : t("chat.subagent.untitled"));
   const background = view?.background ?? ((output as { background?: unknown } | undefined)?.background === true || input.background === true);
   const outcome = subagentOutcome(output, view);
+  const handoff = !input.previousId && outcome?.contextInfo;
   const status = outcome?.status ?? (part.state === "output-error" ? "failed" : "running");
   const running = status === "running";
   const seconds = useSeconds(view?.startedAt ?? null, view?.finishedAt ?? null, running);
@@ -138,11 +148,18 @@ function StartedSubagent({ part, view, stop, toolName }: {
           if (!await stop(view.id)) setStopState("failed");
         }}>{t(stopping ? "chat.subagent.stopping" : "chat.subagent.stopShort")}</button> : null}
     </div>
+    {handoff ? <p className="mt-1 text-xs text-muted-foreground" data-context={handoff.actual}
+      data-context-requested={handoff.requested} data-context-reason={handoff.reason}>
+      {handoff.actual ? t(`chat.subagent.context.${handoff.actual}`)
+        : tf(running && !handoff.reason ? "chat.subagent.context.preparing" : "chat.subagent.context.unapplied", { mode: t(`chat.subagent.context.${handoff.requested}`) })}
+      {handoff.actual && handoff.requested !== handoff.actual ? ` · ${tf("chat.subagent.context.requested", { mode: t(`chat.subagent.context.${handoff.requested}`) })}` : null}
+      {handoff.reason ? ` · ${t(`chat.subagent.reason.${handoff.reason}`)}` : null}
+    </p> : null}
     {running && stopState === "failed" ? <p role="alert" className="text-xs text-destructive">{t("runs.error.stop")}</p> : null}
     {!running && (report || error) ? <details className="subagent-card-report">
       <summary><ChevronRight aria-hidden="true" />{t(report ? "chat.subagent.report" : "chat.subagent.error")}{notRun ? ` · ${tf("chat.subagent.notRun", { count: notRun })}` : ""}</summary>
       {report ? <p className="whitespace-pre-wrap">{report}</p> : null}
-      {error ? <p className="whitespace-pre-wrap text-warning">{reportWarning(error) ?? error}</p> : null}
+      {error ? <p className="whitespace-pre-wrap text-warning">{reportWarning(error) ?? localizeMessage(error)}</p> : null}
       {view ? <div className="mt-1 pl-4 text-xs text-muted-foreground [overflow-wrap:anywhere]">
         {tf("chat.subagent.runId", { id: view.id })}
         {view.previousId ? ` · ${tf("chat.subagent.previous", { id: view.previousId })}` : null}

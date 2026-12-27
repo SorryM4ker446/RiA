@@ -1,6 +1,6 @@
 import { test as base, expect, type Page } from "@playwright/test";
 import { startStandaloneServer } from "../helpers/standalone-server";
-import { openWorkspace } from "../helpers/workspace-entry";
+import { openWorkspaceForSeeding } from "../helpers/workspace-entry";
 import { configureOfflineModels } from "../helpers/model-fixture";
 import { browserApi } from "../helpers/browser-api";
 import { openRecentConversations } from "../helpers/conversations";
@@ -22,7 +22,8 @@ async function longConversation(page: Page, title: string, count: number) {
     const content = index % 2
       ? `## ${title} 第 ${index} 段\n\n${"这是一段用于测量渲染的回答内容，包含**强调**、\`代码\`和列表。".repeat(4)}\n\n- 第一点\n- 第二点\n\n\`\`\`ts\nconst value = ${index};\n\`\`\``
       : `${title} 的第 ${index} 个问题？`;
-    await browserApi(page, `/api/conversations/${chat.id}/messages`, "POST", { role: index % 2 ? "assistant" : "user", content, status: "success" });
+    const saved = await browserApi(page, `/api/conversations/${chat.id}/messages`, "POST", { role: index % 2 ? "assistant" : "user", content, status: "success" });
+    expect(saved.status).toBe(201);
   }
   return chat.id as string;
 }
@@ -39,7 +40,7 @@ async function watchLongTasks(page: Page) {
 
 test("everyday interactions on long conversations @perf", async ({ page, app }, info) => {
   test.setTimeout(600_000);
-  await openWorkspace(page, app.origin);
+  await openWorkspaceForSeeding(page, app.origin);
   await configureOfflineModels(page, { chat: "anthropic/claude-opus-4.6" });
   const firstId = await longConversation(page, "长会话甲", 300);
   await longConversation(page, "长会话乙", 300);
@@ -134,14 +135,17 @@ test("a long answer streams with its words fading in, on a slowed processor @per
   const paragraph = (index: number) => `第 ${index + 1} 段：先把最要紧的放在前面，再按截止时间排好顺序。Keep the **main action** easy to find, and let details unfold on demand. 每一项都写了预计用时，方便安排日程。`;
   const answer = ["## 计划", ...Array.from({ length: 24 }, (_, index) => index % 6 === 5 ? `- 要点一：${paragraph(index)}\n- 要点二：保持层级清楚。` : paragraph(index))].join("\n\n");
   await scriptedStream(page, answer, 4, 16);
-  await openWorkspace(page, app.origin);
+  await openWorkspaceForSeeding(page, app.origin);
   await configureOfflineModels(page, { chat: "anthropic/claude-opus-4.6" });
   const cdp = await page.context().newCDPSession(page);
   const results: Record<string, unknown> = { characters: answer.length };
   for (const motion of ["fading", "reduced"] as const) {
     await page.emulateMedia({ reducedMotion: motion === "reduced" ? "reduce" : "no-preference" });
-    await browserApi(page, "/api/conversations", "POST", { title: `流式 ${motion}` });
-    await page.goto(`${app.origin}/chat`);
+    const title = `流式 ${motion}`;
+    const created = await browserApi(page, "/api/conversations", "POST", { title });
+    expect(created.status).toBe(201);
+    await page.goto(`${app.origin}/chat?conversationId=${encodeURIComponent(created.body.data.id)}`);
+    await expect(page.locator(".sidebar-chat-row[data-active] .sidebar-chat-title")).toHaveText(title);
     const composer = page.getByPlaceholder(/输入你的问题/);
     await composer.fill("给我一份计划");
     await cdp.send("Emulation.setCPUThrottlingRate", { rate: 4 });

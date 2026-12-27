@@ -1,0 +1,37 @@
+/* Task cards keep their delete control out of the way until the card is in use. */
+.task-card {
+  background: transparent;
+  border-color: hsl(var(--border) / .6);
+  animation: row-in var(--dur-base) var(--ease-out);
+  transition: border-color var(--dur-base) var(--ease-out);
+}
+
+.task-card:hover {
+  border-color: hsl(var(--border));
+}
+
+.task-card [data-slot="card-footer"] {
+  border-color: hsl(var(--border) / .5);
+}
+
+.task-card .task-delete, .task-row .task-delete {
+  opacity: 0;
+  transition: opacity var(--dur-fast) var(--ease-out);
+}
+
+.task-card:hover .task-delete,
+.task-card:focus-within .task-delete,
+.task-row:hover .task-delete,
+.task-row:focus-within .task-delete {
+  opacity: 1;
+}
+
+.task-row:hover {
+  background: hsl(var(--accent) / .35);
+}
+
+@media (hover: none) {
+  .task-delete {
+    opacity: 1;
+  }
+}

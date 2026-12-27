@@ -1,6 +1,7 @@
 import assert from "node:assert/strict";
 import { test } from "node:test";
 import { NextRequest } from "next/server";
+import { PHASE_DEVELOPMENT_SERVER } from "next/constants.js";
 import { GET } from "@/app/api/local-access/route";
 import { issueHandshakeCode } from "@/lib/server/local-access";
 import { assertRequestSecurity } from "@/lib/server/request-security";
@@ -8,7 +9,7 @@ import { assertRequestSecurity } from "@/lib/server/request-security";
 test("the development launcher prints a localhost entry that matches the dev asset fence", async () => {
   const launcherSource = await import("node:fs/promises").then((fs) => fs.readFile("scripts/run-with-local-db.mjs", "utf8"));
   assert.match(launcherSource, /entryOrigin = .*`http:\/\/localhost:\$\{port\}`/);
-  const config = (await import("@/../next.config.ts")).default;
+  const config = (await import("@/../next.config.ts")).default(PHASE_DEVELOPMENT_SERVER);
   assert.deepEqual(config.allowedDevOrigins?.sort(), ["127.0.0.1", "[::1]"]);
 });
 

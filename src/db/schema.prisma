@@ -248,6 +248,8 @@ model SubagentRun {
   background  Boolean  @default(false)
   /// Whether this launch draws on automatic-task limits. Null for legacy reports.
   scheduled   Boolean?
+  /// Requested and effective parent context modes and any fallback reason. No inherited content.
+  contextInfo Json?
   /// running, done, failed, stopped or interrupted.
   status      String   @default("running")
   report      String?
@@ -432,6 +434,14 @@ model KnowledgeDocument {
   @@map("knowledge_documents")
 }
 
+/// A row exists only inside the transaction publishing a vector batch.
+/// Removing it bumps the owning document's revision once for the whole batch.
+model DocumentVectorBatch {
+  documentId String @id
+
+  @@map("document_vector_batches")
+}
+
 model DocumentChunk {
   id         String @id @default(cuid())
   documentId String
@@ -582,6 +592,9 @@ model ScheduledJob {
   // every occurrence it slept through.
   // Null for a task that runs only when started by hand.
   nextRunAt  DateTime?
+  // A run claims nextRunAt until the time changes. A used one-time date
+  // stays claimed while disabled. Null means new or from an older build.
+  scheduleClaimed Boolean?
   lastRunAt  DateTime?
   // "running" while a run is in flight. A task left running by a process that
   // went away is released on the next start rather than waiting forever.

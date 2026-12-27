@@ -1,0 +1,188 @@
+* {
+  @apply border-border;
+}
+
+html {
+  -webkit-text-size-adjust: 100%;
+}
+
+body {
+  @apply bg-background text-foreground;
+
+  font-feature-settings: "liga";
+  font-variation-settings: "ss01";
+  /* A hair of space where Chinese meets Latin letters or digits ("共 12 条", "MCP 服务"),
+     added by the browser so the copy never has to carry manual spaces. */
+  text-autospace: normal;
+  -webkit-font-smoothing: antialiased;
+  -moz-osx-font-smoothing: grayscale;
+}
+
+/* Light text on a dark ground reads heavier than the same weight in dark ink on white, so in the dark theme
+   running text steps down a little (both fonts are variable). Bold and headings keep their weights. */
+.dark body {
+  font-weight: 360;
+}
+
+/* One checkbox everywhere, native or not: a rounded square that fills and ticks with a small spring.
+   The input stays a real checkbox, so labels, keyboard and form state keep working. */
+input[type="checkbox"] {
+  appearance: none;
+  display: inline-grid;
+  place-content: center;
+  width: 16px;
+  height: 16px;
+  flex-shrink: 0;
+  margin: 0;
+  border: 1px solid hsl(var(--input));
+  border-radius: 5px;
+  background: transparent;
+  cursor: pointer;
+  transition: background-color var(--dur-fast) var(--ease-out), border-color var(--dur-fast) var(--ease-out);
+}
+
+input[type="checkbox"]::before {
+  content: "";
+  width: 10px;
+  height: 10px;
+  background: hsl(var(--primary-foreground));
+  clip-path: polygon(14% 44%, 0 65%, 50% 100%, 100% 16%, 80% 0%, 43% 62%);
+  transform: scale(0);
+  transition: transform var(--dur-fast) var(--ease-spring);
+}
+
+input[type="checkbox"]:checked {
+  border-color: hsl(var(--primary));
+  background: hsl(var(--primary));
+}
+
+input[type="checkbox"]:checked::before {
+  transform: scale(1);
+}
+
+input[type="checkbox"]:hover:not(:disabled):not(:checked) {
+  border-color: hsl(var(--muted-foreground));
+}
+
+input[type="checkbox"]:focus-visible {
+  outline: 2px solid hsl(var(--ring));
+  outline-offset: 2px;
+}
+
+input[type="checkbox"]:disabled {
+  cursor: default;
+  opacity: .5;
+}
+
+/* Number fields drop the spinner arrows; arrow keys still step the value. */
+input[type="number"] {
+  appearance: textfield;
+  -moz-appearance: textfield;
+}
+
+input[type="number"]::-webkit-inner-spin-button,
+input[type="number"]::-webkit-outer-spin-button {
+  -webkit-appearance: none;
+  margin: 0;
+}
+
+/* Counts, sizes, dates and limits line up from row to row, and a number changing in place keeps its width. */
+.item-row, .data-row, .stat-grid, .selection-bar, .setting-row, time, output, [aria-live] {
+  font-variant-numeric: tabular-nums;
+}
+
+::selection {
+  background-color: hsl(var(--selection));
+}
+
+/* Geist has no visible autofill wash on the achromatic canvas, and the browser
+   default is the one place where a stray blue would survive the palette. */
+input:-webkit-autofill,
+input:-webkit-autofill:hover,
+input:-webkit-autofill:focus {
+  -webkit-text-fill-color: hsl(var(--foreground));
+  -webkit-box-shadow: 0 0 0 1000px hsl(var(--card)) inset;
+  caret-color: hsl(var(--foreground));
+}
+
+@layer components {
+  /* Vercel's signature: a border drawn in the shadow layer, so corners stay
+     round, transitions stay smooth, and the line reads lighter than a real
+     border would. */
+  .ring-border {
+    box-shadow: 0 0 0 1px hsl(var(--border));
+  }
+
+  /* An empty result is one quiet line where the rows would be, not a block. */
+  .empty-state {
+    @apply py-4 text-left text-[13px] leading-6 text-muted-foreground;
+  }
+
+  /* Rows that open something lift on hover; the tint is a paint-only change, so
+     it never reflows the list. */
+  .row-interactive {
+    @apply transition-colors duration-[--dur-fast] ease-[--ease-out];
+  }
+
+  .row-interactive:hover {
+    @apply bg-accent/60;
+  }
+
+  .card-surface {
+    box-shadow:
+      0 0 0 1px hsl(var(--border)),
+      0 1px 2px hsl(var(--shadow) / 0.05),
+      0 12px 32px -16px hsl(var(--shadow) / 0.16);
+  }
+
+  .card-surface-raised {
+    box-shadow:
+      0 0 0 1px hsl(var(--border)),
+      0 2px 4px hsl(var(--shadow) / 0.06),
+      0 24px 48px -24px hsl(var(--shadow) / 0.24);
+  }
+
+  .focus-ring {
+    @apply outline-none ring-offset-0 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring/70;
+  }
+
+  /* Technical labels speak in mono uppercase, the way a console does. */
+  .label-mono {
+    @apply font-mono text-[11px] font-medium uppercase tracking-wider text-muted-foreground;
+  }
+}
+
+@layer utilities {
+  .surface-subtle {
+    background-color: hsl(var(--surface));
+  }
+}
+
+* {
+  scrollbar-width: thin;
+  scrollbar-color: hsl(var(--foreground) / .22) transparent;
+}
+
+*::-webkit-scrollbar {
+  width: 8px;
+  height: 8px;
+}
+
+*::-webkit-scrollbar-track {
+  background: transparent;
+}
+
+*::-webkit-scrollbar-thumb {
+  background: hsl(var(--foreground) / .22);
+  border: 2px solid transparent;
+  background-clip: padding-box;
+  border-radius: 20px;
+}
+
+*::-webkit-scrollbar-thumb:hover {
+  background-color: hsl(var(--foreground) / .4);
+}
+
+button:not(:disabled), summary, [role="tab"] {
+  cursor: pointer;
+}

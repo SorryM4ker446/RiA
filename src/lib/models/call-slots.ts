@@ -1,5 +1,8 @@
-import { AsyncLocalStorage } from "node:async_hooks";
+import { notifyObserver } from "@/lib/agent/observer";
+import { currentTurn } from "@/lib/agent/turn-context";
 import { DEFAULT_MAX_CONCURRENT } from "@/lib/models/preferences-schema";
+
+export { currentTurn, runInTurn, type SlotNotice, type TurnContext } from "@/lib/agent/turn-context";
 
 /*
  * Places for model calls in flight, shared by the whole service.
@@ -18,13 +21,9 @@ import { DEFAULT_MAX_CONCURRENT } from "@/lib/models/preferences-schema";
  */
 
 export type SlotPriority = "foreground" | "background";
-/** What a turn may be told while its calls wait or work: their place in the queue, or a retry under way. */
-export type SlotNotice = { state: "queued"; ahead: number } | { state: "running" } | { state: "retrying"; attempt: number; seconds: number }
-  // An Auto approval review of a tool call is under way.
-  | { state: "reviewing" };
 
 type Waiter = { priority: SlotPriority; grant: () => void; onWait?: (ahead: number) => void };
-type Slots = { inUse: number; queue: Waiter[]; capacity: () => Promise<number> };
+type Slots = { inUse: number; queue: Waiter[]; capacity: () => Promise<number>; reading?: Promise<number> };
 
 const slots: Slots = ((globalThis as { __riaCallSlots?: Slots }).__riaCallSlots ??= {
   inUse: 0,
@@ -43,22 +42,27 @@ export function slotUsage() { return { inUse: slots.inUse, waiting: slots.queue.
 const rank = (priority: SlotPriority) => (priority === "foreground" ? 0 : 1);
 
 function tellPositions() {
-  slots.queue.forEach((waiter, index) => waiter.onWait?.(index));
+  slots.queue.forEach(({ onWait }, index) => {
+    if (onWait) void notifyObserver("model.slot.notify_failed", () => onWait(index));
+  });
 }
 
 /** Gives free places to the work waiting longest at the highest priority. */
 async function grant() {
-  // Nobody waiting: nothing to give, and no need to read the setting.
-  if (!slots.queue.length) return;
-  const capacity = Math.max(1, await slots.capacity().catch(() => FALLBACK_CAPACITY));
-  let moved = false;
+  // Everyone waiting during a settings read shares its result. Decide who
+  // gets a place from the queue at completion, including arrivals and exits.
+  if (!slots.queue.length || slots.reading) return;
+  const reading = slots.reading = slots.capacity().catch(() => FALLBACK_CAPACITY);
+  const capacity = Math.max(1, await reading);
+  if (slots.reading !== reading) return;
+  slots.reading = undefined;
   while (slots.inUse < capacity && slots.queue.length) {
     const next = slots.queue.shift()!;
     slots.inUse++;
-    moved = true;
     next.grant();
   }
-  if (moved) tellPositions();
+  // Calls with an immediately available place never report a wait.
+  tellPositions();
 }
 
 /**
@@ -82,28 +86,22 @@ export async function acquireSlot(options: { priority: SlotPriority; signal?: Ab
     slots.inUse++;
     return release;
   }
-  const capacity = Math.max(1, await slots.capacity().catch(() => FALLBACK_CAPACITY));
-  options.signal?.throwIfAborted();
-  // Free, and nobody of the same or higher priority is waiting for it.
-  if (slots.inUse < capacity && !slots.queue.some(waiter => rank(waiter.priority) <= rank(options.priority))) {
-    slots.inUse++;
-    return release;
-  }
+  // Register before awaiting any I/O. A slow read must not let a later
+  // request or a scheduled call take the place of an interactive one.
   return new Promise<() => void>((resolve, reject) => {
     const waiter: Waiter = { priority: options.priority, onWait: options.onWait, grant: () => { options.signal?.removeEventListener("abort", abort); resolve(release); } };
     const abort = () => {
       const index = slots.queue.indexOf(waiter);
       if (index < 0) return;
       slots.queue.splice(index, 1);
-      tellPositions();
+      if (!slots.queue.length) slots.reading = undefined;
+      else if (!slots.reading) tellPositions();
       reject(options.signal!.reason ?? new DOMException("Aborted", "AbortError"));
     };
     // After every waiter of the same or higher priority, before any lower one.
     const at = slots.queue.findIndex(other => rank(other.priority) > rank(options.priority));
     if (at < 0) slots.queue.push(waiter); else slots.queue.splice(at, 0, waiter);
     options.signal?.addEventListener("abort", abort, { once: true });
-    tellPositions();
-    // A place may have come free while this was being queued.
     void grant();
   });
 }
@@ -128,29 +126,6 @@ export function releaseForAttempt(attemptId: string | undefined) {
 
 export function activeAttemptIds() { return new Set(attemptSlots.keys()); }
 
-/** A turn under way, which the calls it makes tell when they wait for a place or retry. */
-export type TurnContext = {
-  steering?: import("@/lib/chat/steering").TurnSteering;
-  beginSettlement?: () => void;
-  notify: (notice: SlotNotice) => void;
-  ended: boolean;
-  /** The specific scheduled invocation, including a task started manually. */
-  taskRunId?: string;
-  /** Calls of this turn waiting for a place now; the turn reads as queued while there are any. */
-  waiting?: number;
-};
-const shared = globalThis as typeof globalThis & { modelTurnContext?: AsyncLocalStorage<TurnContext> };
-const turns = shared.modelTurnContext ??= new AsyncLocalStorage<TurnContext>();
-
-/** Runs `work` as part of a turn, so the calls it makes, now or later in its course, tell that turn. */
-export function runInTurn<T>(turn: TurnContext, work: () => T): T { return turns.run(turn, work); }
-
-/** The turn the current work belongs to, while it runs. */
-export function currentTurn(): TurnContext | null {
-  const turn = turns.getStore();
-  return turn && !turn.ended ? turn : null;
-}
-
 /**
  * A place for one model call, waited for when all are taken. `release` gives
  * it back; the caller holds it while the call is in flight (see holdForAttempt).
@@ -162,13 +137,14 @@ export async function slotForCall(priority: SlotPriority, signal?: AbortSignal):
   let waited = false;
   try {
     return { release: await acquireSlot({ priority, signal, ...(turn ? { onWait: (ahead: number) => {
+      if (turn.ended) return;
       if (!waited) { waited = true; turn.waiting = (turn.waiting ?? 0) + 1; }
-      turn.notify({ state: "queued", ahead });
+      return turn.notify({ state: "queued", ahead });
     } } : {}) }) };
   } finally {
     if (turn && waited) {
       turn.waiting = Math.max(0, (turn.waiting ?? 1) - 1);
-      if (turn.waiting === 0 && !turn.ended) turn.notify({ state: "running" });
+      if (turn.waiting === 0 && !turn.ended) void notifyObserver("model.slot.notify_failed", () => turn.notify({ state: "running" }));
     }
   }
 }

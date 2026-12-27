@@ -1,0 +1,570 @@
+/* The task checklist in an answer: a quiet card, its rows one line each. */
+.task-plan {
+  margin: 12px 0 14px;
+  border-radius: 14px;
+  padding: 4px 6px 6px;
+  background: hsl(var(--foreground) / .025);
+  box-shadow: 0 0 0 1px hsl(var(--foreground) / .07);
+}
+
+.task-plan-head {
+  display: flex;
+  width: 100%;
+  align-items: center;
+  gap: 8px;
+  padding: 6px 8px 4px;
+  border-radius: 10px;
+  text-align: left;
+}
+
+.task-plan-head:focus-visible {
+  outline: none;
+  box-shadow: 0 0 0 2px hsl(var(--ring) / .3);
+}
+
+.task-plan-title {
+  font-size: 13px;
+  font-weight: 500;
+}
+
+.task-plan-count {
+  font-size: 12px;
+  color: hsl(var(--muted-foreground));
+  font-variant-numeric: tabular-nums;
+}
+
+.task-plan-chevron {
+  margin-left: auto;
+  width: 14px;
+  height: 14px;
+  color: hsl(var(--muted-foreground));
+  transition: transform var(--dur-fast) var(--ease-out);
+}
+
+.task-plan-bar {
+  display: block;
+  height: 2px;
+  margin: 2px 8px 4px;
+  border-radius: 999px;
+  background: hsl(var(--foreground) / .07);
+  overflow: hidden;
+}
+
+.task-plan-bar > span {
+  display: block;
+  height: 100%;
+  border-radius: inherit;
+  background: hsl(var(--foreground) / .55);
+  transition: width var(--dur-base) var(--ease-out);
+}
+
+.task-plan-list {
+  display: flex;
+  flex-direction: column;
+  padding: 2px 0 2px;
+}
+
+.task-plan-item {
+  display: flex;
+  align-items: flex-start;
+  gap: 9px;
+  padding: 4px 8px;
+  font-size: 13px;
+  line-height: 20px;
+}
+
+.task-plan-item[data-status="completed"] .task-plan-text {
+  color: hsl(var(--muted-foreground));
+}
+
+.task-plan-item[data-status="pending"] .task-plan-text {
+  color: hsl(var(--foreground) / .8);
+}
+
+.task-plan-item[data-status="in_progress"] .task-plan-text {
+  font-weight: 500;
+}
+
+.task-plan-mark {
+  flex: none;
+  display: grid;
+  place-items: center;
+  width: 14px;
+  height: 14px;
+  margin-top: 3px;
+  border-radius: 999px;
+  box-shadow: inset 0 0 0 1.5px hsl(var(--muted-foreground) / .55);
+  transition: background-color var(--dur-fast) var(--ease-out), box-shadow var(--dur-fast) var(--ease-out);
+}
+
+.task-plan-mark svg {
+  width: 9px;
+  height: 9px;
+  color: hsl(var(--background));
+}
+
+.task-plan-mark[data-status="completed"] {
+  background: hsl(var(--foreground) / .7);
+  box-shadow: none;
+}
+
+.task-plan-mark[data-status="in_progress"] {
+  box-shadow: none;
+  border: 1.5px solid hsl(var(--foreground) / .18);
+  border-top-color: hsl(var(--foreground));
+  animation: spinner-turn var(--dur-spin) var(--ease-linear) infinite;
+}
+
+/* A question from the model, where approvals appear: compact rows, one line each, one primary action. */
+.question-card {
+  display: flex;
+  flex-direction: column;
+  gap: 2px;
+  padding: 8px 6px 6px;
+  border-radius: 14px;
+  background: hsl(var(--card));
+  box-shadow: 0 0 0 1px hsl(var(--foreground) / .08), 0 6px 18px -10px hsl(var(--shadow) / .3);
+  animation: content-in var(--dur-base) var(--ease-out);
+}
+
+.question-card:focus {
+  outline: none;
+}
+
+.question-head {
+  display: flex;
+  align-items: center;
+  gap: 7px;
+  min-width: 0;
+  padding: 0 4px 3px 8px;
+}
+
+.question-chip {
+  flex: none;
+  padding: 0 6px;
+  border-radius: 6px;
+  font-size: 11px;
+  font-weight: 500;
+  line-height: 18px;
+  color: hsl(var(--muted-foreground));
+  background: hsl(var(--foreground) / .06);
+}
+
+.question-text {
+  min-width: 0;
+  flex: 1;
+  font-size: 13px;
+  font-weight: 600;
+  line-height: 20px;
+  letter-spacing: -.004em;
+}
+
+.question-step {
+  flex: none;
+  font-size: 11px;
+  color: hsl(var(--muted-foreground));
+  font-variant-numeric: tabular-nums;
+}
+
+.question-skip {
+  flex: none;
+  height: 22px;
+  padding: 0 6px;
+  border-radius: 6px;
+  font-size: 12px;
+  color: hsl(var(--muted-foreground));
+  transition: color var(--dur-fast) var(--ease-out), background-color var(--dur-fast) var(--ease-out);
+}
+
+.question-skip:hover:not(:disabled) {
+  color: hsl(var(--foreground));
+  background: hsl(var(--foreground) / .05);
+}
+
+.question-skip:focus-visible {
+  outline: none;
+  box-shadow: 0 0 0 2px hsl(var(--ring) / .35);
+}
+
+.question-options {
+  display: flex;
+  flex-direction: column;
+}
+
+.question-option {
+  display: flex;
+  align-items: center;
+  gap: 9px;
+  width: 100%;
+  min-width: 0;
+  height: 30px;
+  padding: 0 8px;
+  border-radius: 8px;
+  text-align: left;
+  transition: background-color var(--dur-fast) var(--ease-out), box-shadow var(--dur-fast) var(--ease-out);
+}
+
+.question-option:hover:not(:disabled) {
+  background: hsl(var(--foreground) / .045);
+}
+
+.question-option:focus-visible {
+  outline: none;
+  box-shadow: inset 0 0 0 1.5px hsl(var(--ring) / .45);
+}
+
+.question-option[data-on] {
+  background: hsl(var(--foreground) / .06);
+}
+
+.question-option:disabled {
+  opacity: .6;
+}
+
+.question-label {
+  flex: none;
+  max-width: 60%;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+  font-size: 13px;
+  line-height: 20px;
+}
+
+.question-option[data-on] .question-label {
+  font-weight: 500;
+}
+
+.question-hint {
+  min-width: 0;
+  flex: 1;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+  font-size: 12px;
+  color: hsl(var(--muted-foreground));
+}
+
+.question-key {
+  flex: none;
+  margin-left: auto;
+  min-width: 16px;
+  padding: 0 4px;
+  border-radius: 5px;
+  font: 500 10.5px/16px var(--font-sans, inherit);
+  text-align: center;
+  color: hsl(var(--muted-foreground));
+  box-shadow: inset 0 0 0 1px hsl(var(--foreground) / .1);
+  opacity: 0;
+  transition: opacity var(--dur-fast) var(--ease-out);
+}
+
+.question-options:hover .question-key, .question-options:focus-within .question-key {
+  opacity: 1;
+}
+
+.question-mark {
+  flex: none;
+  display: grid;
+  place-items: center;
+  width: 14px;
+  height: 14px;
+  border-radius: 999px;
+  box-shadow: inset 0 0 0 1.5px hsl(var(--muted-foreground) / .55);
+  transition: box-shadow var(--dur-fast) var(--ease-out), background-color var(--dur-fast) var(--ease-out);
+}
+
+.question-mark[data-kind="check"] {
+  border-radius: 4px;
+}
+
+.question-mark[data-kind="other"] {
+  box-shadow: inset 0 0 0 1.5px hsl(var(--muted-foreground) / .3);
+}
+
+.question-mark svg {
+  width: 9px;
+  height: 9px;
+  color: hsl(var(--background));
+}
+
+.question-option[data-on] .question-mark[data-kind="radio"] {
+  box-shadow: inset 0 0 0 4.5px hsl(var(--foreground));
+}
+
+.question-option[data-on] .question-mark[data-kind="check"] {
+  background: hsl(var(--foreground));
+  box-shadow: none;
+}
+
+.question-option[data-on] .question-mark[data-kind="other"] {
+  box-shadow: inset 0 0 0 1.5px hsl(var(--foreground));
+}
+
+.question-other-row {
+  cursor: text;
+}
+
+.question-other {
+  min-width: 0;
+  flex: 1;
+  height: 100%;
+  font-size: 13px;
+  background: transparent;
+  outline: none;
+}
+
+.question-other::placeholder {
+  color: hsl(var(--muted-foreground));
+}
+
+.question-foot {
+  display: flex;
+  align-items: center;
+  gap: 4px;
+  padding: 4px 2px 0;
+}
+
+/* What was asked and answered, kept quietly in the answer. */
+.question-records {
+  display: flex;
+  flex-direction: column;
+  gap: 6px;
+  margin-top: 12px;
+}
+
+.question-record {
+  display: flex;
+  flex-direction: column;
+  gap: 1px;
+  padding-left: 10px;
+  border-left: 2px solid hsl(var(--foreground) / .1);
+  font-size: 12.5px;
+  line-height: 19px;
+}
+
+.question-record-q {
+  color: hsl(var(--muted-foreground));
+}
+
+.question-record-a {
+  font-weight: 500;
+}
+
+/* The step being worked on, above the composer while the answer runs. */
+.plan-strip {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  width: fit-content;
+  max-width: min(42rem, 100%);
+  margin: 2px auto 4px;
+  padding: 5px 12px 5px 10px;
+  border-radius: 999px;
+  font-size: 12px;
+  color: hsl(var(--foreground) / .85);
+  background: hsl(var(--popover) / .9);
+  box-shadow: 0 0 0 1px hsl(var(--foreground) / .08), 0 4px 12px -6px hsl(var(--shadow) / .25);
+  animation: content-in var(--dur-base) var(--ease-out);
+}
+
+.plan-strip:hover {
+  background: hsl(var(--popover));
+}
+
+.plan-strip .task-plan-mark {
+  margin-top: 0;
+}
+
+.plan-strip-count {
+  color: hsl(var(--muted-foreground));
+  font-variant-numeric: tabular-nums;
+}
+
+@media (prefers-reduced-motion: reduce) {
+  .task-plan-mark[data-status="in_progress"] {
+    border-color: hsl(var(--foreground));
+  }
+}
+
+/* Changed files under an answer: a row per file, its ⋯ quiet until the row is pointed at. */
+.edited-files-row {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 0 4px;
+  min-width: 0;
+}
+
+.edited-files-row > .reveal {
+  flex-basis: 100%;
+}
+
+.edited-files-more {
+  opacity: .55;
+  transition: opacity var(--dur-fast) var(--ease-out);
+}
+
+.edited-files-row:hover .edited-files-more,
+.edited-files-more:focus-visible,
+.edited-files-more[data-state="open"] {
+  opacity: 1;
+}
+
+@media (hover: none) {
+  .edited-files-more {
+    opacity: 1;
+  }
+}
+
+.edited-files-row[data-undone] [data-icon="inline-start"] {
+  opacity: .55;
+}
+
+.edited-files-dialog {
+  max-width: min(30rem, calc(100vw - 32px));
+}
+
+.edited-files-choices {
+  display: flex;
+  flex-direction: column;
+  gap: 2px;
+  max-height: 16rem;
+  overflow-y: auto;
+  margin: 0 -8px;
+}
+
+.edited-files-choice {
+  display: flex;
+  align-items: center;
+  gap: 10px;
+  min-width: 0;
+  padding: 6px 8px;
+  border-radius: 10px;
+  transition: background-color var(--dur-fast) var(--ease-out);
+}
+
+.edited-files-choice:hover:not([data-blocked]) {
+  background: hsl(var(--foreground) / .04);
+}
+
+.edited-files-choice[data-blocked] {
+  opacity: .6;
+}
+
+/* The sources an answer drew on: a quiet row of small cards under it. */
+.answer-sources {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 6px;
+  margin-top: 12px;
+}
+
+.answer-source {
+  display: inline-flex;
+  max-width: min(18rem, 100%);
+  min-height: 28px;
+  align-items: center;
+  gap: 6px;
+  border-radius: var(--radius-control);
+  padding: 4px 10px;
+  font-size: 12px;
+  color: hsl(var(--foreground));
+  background: hsl(var(--foreground) / .04);
+  box-shadow: 0 0 0 1px hsl(var(--border) / .8);
+  transition: background-color var(--dur-instant) var(--ease-out);
+}
+
+.answer-source:hover {
+  background: hsl(var(--foreground) / .08);
+}
+
+.answer-source:focus-visible {
+  outline: 2px solid hsl(var(--ring));
+  outline-offset: 2px;
+}
+
+/* A picture being made holds the room the picture will take (square, as tall as it will be at most), so it lands in place. */
+.chat-picture {
+  --chat-picture-max-height: 420px;
+}
+
+.chat-picture-pending {
+  display: flex;
+  width: min(100%, var(--chat-picture-max-height));
+  aspect-ratio: 1;
+  align-items: center;
+  justify-content: center;
+  gap: 8px;
+  border-radius: var(--radius-card);
+  background: hsl(var(--muted) / .6);
+  color: hsl(var(--muted-foreground));
+  font-size: 13px;
+}
+
+.chat-picture-frame {
+  position: relative;
+  width: min(100%, calc(var(--chat-picture-max-height) * var(--chat-picture-ratio)));
+}
+
+.chat-picture-frame > [data-chat-image-preview] {
+  aspect-ratio: var(--chat-picture-ratio);
+}
+
+.chat-picture-actions {
+  position: absolute;
+  bottom: 8px;
+  right: 8px;
+  z-index: 2;
+  display: inline-flex;
+  align-items: center;
+  gap: 2px;
+  padding: 3px;
+  border-radius: var(--radius-control);
+  background: hsl(var(--popover) / .84);
+  color: hsl(var(--popover-foreground));
+  box-shadow: 0 0 0 1px hsl(var(--border) / .75), 0 6px 20px -6px hsl(var(--shadow) / .38);
+  backdrop-filter: blur(12px) saturate(1.3);
+  opacity: 0;
+  transform: translateY(2px);
+  transition: opacity var(--dur-fast) var(--ease-out), transform var(--dur-fast) var(--ease-out);
+}
+
+.chat-picture-frame:hover .chat-picture-actions,
+.chat-picture-frame:has(:focus-visible) .chat-picture-actions {
+  opacity: 1;
+  transform: none;
+}
+
+.chat-picture-action {
+  width: 28px;
+  height: 28px;
+  border-radius: var(--radius-inner);
+  color: hsl(var(--popover-foreground));
+}
+
+.chat-picture-action svg {
+  width: 14px;
+  height: 14px;
+}
+
+.chat-picture-action:hover {
+  background: hsl(var(--foreground) / .08);
+}
+
+.chat-picture-image {
+  animation: overlay-in var(--dur-base) var(--ease-out);
+}
+
+@media (hover: none) {
+  .chat-picture-actions {
+    opacity: 1;
+    transform: none;
+  }
+}
+
+@media (prefers-reduced-motion: reduce) {
+  .chat-picture-actions {
+    transform: none;
+  }
+}

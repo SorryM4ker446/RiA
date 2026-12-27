@@ -13,7 +13,8 @@ const { db } = await import("@/db");
 const { encodePersistedAssistantToolMessage, decodePersistedAssistantToolMessage } = await import("@/lib/ai/ui-message");
 const { saveChatMessage, claimToolApproval } = await import("@/lib/chat/store");
 const { prepareChatPersistence } = await import("@/lib/chat/persistence");
-const { startRun, finishRun, checkRunAllowance, reconcileInterruptedRuns, recordStep } = await import("@/lib/agent/runs");
+const { startRun, finishRun, checkRunAllowance, recordStep } = await import("@/lib/agent/runs");
+const { reconcileInterruptedRuns } = await import("@/lib/agent/run-history");
 const { readRestartEvidence } = await import("@/lib/chat/restart-evidence");
 const { saveKnowledgeEntry } = await import("@/lib/knowledge/entries");
 const { reindexStaleEmbeddings, currentEmbeddingRef } = await import("@/lib/knowledge/entry-reindex");
@@ -83,6 +84,7 @@ test("a claim that lost the race leaves the winner's approval claimed", async ()
     messages: [decision],
     latestUserMessage: undefined,
     isApprovalResume: true,
+    conversationPolicy: { historyRevision: chat.historyRevision },
     requestedChatId: chat.id,
     modelRef: CHAT_MODEL_REF,
   } as unknown as ChatRequest;
@@ -124,6 +126,7 @@ test("a refusal before the claim reaches its write still leaves the approval pen
     messages: [decision],
     latestUserMessage: undefined,
     isApprovalResume: true,
+    conversationPolicy: { historyRevision: chat.historyRevision },
     requestedChatId: chat.id,
     modelRef: CHAT_MODEL_REF,
   } as unknown as ChatRequest;

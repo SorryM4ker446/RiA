@@ -1,8 +1,6 @@
 # Sub-agents
 
-RiA hands work to sub-agents of two kinds. They share one runner underneath
-(`src/lib/agents/`): the model a call runs on, one deadline across its attempts,
-the caller's stop, and cost recording. Their contracts are opposite.
+RiA uses internal model calls for application tasks and lets the chat model delegate independent work. Open a delegated task's card to see its status, context choice, current activity and final report. You can stop the task from its card.
 
 | | Internal sub-agents | Task sub-agents |
 | --- | --- | --- |
@@ -10,31 +8,63 @@ the caller's stop, and cost recording. Their contracts are opposite.
 | Work | Approval review under Auto, context and task summaries, long-term memory, planning a web search | Any self-contained piece of work the model hands off |
 | Model | The internal sub-agent model, or the model the work is for | The conversation's model |
 | Tools | None | Read-only by default, bounded by the parent turn and the current delegation |
-| Input | Put together by RiA; conversation content cannot steer it | A brief the model writes |
-| Usage source | `tool` or `summary`, as before | `agent` |
+| Input | RiA prepares a separate request | A task brief and optional parent context or follow-up history |
+| Usage source | `tool` or `summary` | `agent` |
 
 ## Internal sub-agents
 
-**Models → Defaults and call settings → Internal sub-agent model** picks the chat
-model for this work; unset, the model the work is for does it (stored as
-`auxiliary` in the preferences, as before). Each call runs on the chosen model and,
-if that fails, once on the model the work is for, within one deadline: a fallback
-gets no fresh time. Summaries keep no deadline of their own (their calls are bounded
-by size) and are not retried once a turn has no summary calls left. Their
-instructions are fixed and they get no tools, so text in a page, file or tool result
-cannot make them do anything.
+Choose an **Internal sub-agent model** under **Settings → Models → Defaults & call settings**. Without a separate selection, RiA uses the model associated with the task. If a different internal model fails and the caller allows fallback, RiA can try the task's model once within the remaining deadline. Summary calls have their own input and call allowances. These internal jobs receive fixed instructions and no tools.
 
 ## Task sub-agents
 
-The model calls `runSubagent` with a short `title` and a `task`: the complete brief,
-since the sub-agent sees nothing of the conversation. It suits work that takes many
-steps or much reading whose details the main answer does not need: researching
-across many documents or pages, examining a large folder, trying several approaches.
-Several calls in one step run at the same time, with no fixed limit.
+The model calls `runSubagent` with a short `title` and a complete `task` brief.
+The brief supplies the facts and decisions known only from the conversation,
+then specifies the goal, scope, corrections, permitted actions and expected
+result. For investigations, include the evidence needed to verify the findings.
+For a ready-to-use deliverable, preserve the requested format and exclusions
+when checking and relaying it. Delegation suits work such as reviewing many documents,
+examining a large folder or comparing several approaches.
+Independent tasks can run concurrently. [Model call limits](model-usage.md) and [tool scheduling](tool-trigger-unified-pipeline.md#concurrent-calls) can make some operations wait.
 
 The brief describes the goal. The runtime enforces the delegation's permissions.
 The main assistant keeps the checklist, checks the report and tells the user what
 the sub-agent found. A user can also open the run record to read the report.
+
+### Choosing context
+
+The optional `context` field applies to new foreground and background tasks.
+
+| Mode | What the child receives | Typical use |
+| --- | --- | --- |
+| `fresh` (default) | The brief and applicable workspace instructions | Independent research |
+| `summary` | A focused handoff plus the latest request and corrections | Continuing a discussion or revising a document |
+| `fork` | Eligible history from the exact parent step that delegated the task | Checking detailed decisions or comparing approaches in parallel |
+
+Children started together use the same starting point. Each child receives a
+separate view based on its tools and directory. Later messages and sibling
+reports do not flow into the running child. [Steering the parent](conversation-management.md#changing-a-task-while-it-runs) requests cancellation of children working on the old plan. The parent can reassign work with a new brief. Review any actions that had already started.
+
+The snapshot contains visible user text, eligible conversation text and paired
+file or document reads that the child can access. File paths use the delegated
+root. RiA excludes raw attachments, reasoning, approvals and application notices
+and filters recognizable credentials. Keep secrets out of briefs and messages.
+Earlier work stays compressed. A summary with mixed or unknown sources is
+excluded, with eligible user excerpts kept when available. A replayed request
+retains all applied revisions. When an interval between the summary and recent
+messages contains clipped user instructions, inheritance stops and requests a
+complete brief. A handoff may use
+the internal summary model after filtering. It shares the turn's summary call
+allowance. A child never writes its handoff into the parent's history.
+
+When a window shrinks, the child can move from a snapshot to a summary and
+then to the brief alone. If the remaining input cannot preserve required
+constraints, the child stops and asks the parent for a complete brief.
+The card and `checkSubagents` expose the requested context, the selected
+mode and any fallback reason. A task stopped during preparation can have a
+requested mode with no applied mode. A blocked handoff also records its reason.
+The run stores these fields without an extra copy of parent history.
+Context gives no extra permissions. Workspace and document access are checked
+again before model requests and tool execution.
 
 ### Choosing permissions
 
@@ -61,7 +91,8 @@ Model calls, usage records and application caches still operate. Inherited comma
 share the user's normal operating system permissions and working files. RiA does
 not create a separate process sandbox or working copy for this task.
 
-To follow up, set `previousId` to the last successful run's `id`.
+To follow up, set `previousId` to the last successful run's `id` and omit
+`context`, including `fresh`.
 Repeat any directory restriction.
 The workspace, directory identity, document scope and unattended mode must match.
 Recent briefs, reports and action names can carry over. The runtime checks the new
@@ -69,8 +100,7 @@ request against the current parent turn and applies the current approval rules.
 
 ### Execution and reporting
 
-- **Fresh context.** An independent sub-agent starts with its instructions, any
-  applicable workspace rules and the brief. Its context is compacted like
+- **Independent compaction.** Each sub-agent's context is compacted like
   the main conversation's when it grows, through the internal sub-agent, and those
   summaries draw on the turn's allowance of summary calls, shared with the main
   answer and any other sub-agents of the turn.
@@ -85,12 +115,14 @@ request against the current parent turn and applies the current approval rules.
   usual. Under Auto, the review sees the user's own messages from the conversation,
   never the brief: the brief is the model's text and cannot authorize anything. The
   same holds for every tool that checks what the user asked for.
-- **No step cap.** As for the main turn, it runs until the work is done; stopping
-  any turn of the conversation stops every sub-agent of the conversation, foreground
-  and background, also when the stop comes while that turn is still starting. Its commands are attended when the turn
-  is (a person can stop it), so they get no unattended time limit; a sub-agent in a
-  scheduled task's turn gets that limit, as the task's own commands do.
-- **Result.** `{ id, title, status, report, notRun, toolCalls }`; `status` is `failed`
+- **Stopping.** New turns have no default step cap. A child shares the launching
+  execution's recorded limits and checks them again after waiting for a model
+  slot. Stopping a turn stops its own foreground and background children,
+  including those starting up. Children of earlier turns can still be stopped
+  from their cards. Commands in unattended tasks inherit the task's time limit.
+- **Result.** Foreground results include `id`, `title`, `status`, `report`,
+  `notRun`, `toolCalls` and, when available, `contextInfo` with `requested`,
+  `actual` once a mode is applied, and an optional `reason`. The status is `failed`
   with `error` when the provider fails, which the main answer can report, and `stopped`
   when the user stopped it from its card (the turn then carries on without the report).
 - **Records and cost.** Its tool calls are steps of the turn's run, recorded under
@@ -101,19 +133,7 @@ request against the current parent turn and applies the current approval rules.
 
 ## Foreground and background
 
-By default the step that calls `runSubagent` waits for the report. With `background: true`
-the call answers at once with the sub-agent's `id` and the turn goes on, as Claude Code's
-`run_in_background` does. The tool's description says which suits what: waiting when the
-result is needed to go on, the background when there is other work meanwhile or the user
-should not wait.
-
-Whether to start one is the model's judgement, not a keyword match. The description gives
-the test (work that can be written up as a brief, and is either heavy enough to crowd the
-model's context or something the user wants done apart: split up, side by side, out of the
-way) with worked examples of both kinds, in the manner of the checklist tool. A user who wants
-work handed off is understood without saying "sub-agent"; a user asking what sub-agents are
-is answered, not handed a sub-agent. The real-model eval scores both
-(`subagent-by-intent`, `subagent-question-is-not-a-request`).
+A foreground `runSubagent` call waits for the report. With `background: true` the call returns the task ID immediately, so the parent can continue work that does not depend on the report. The user can follow progress in either case. The assistant chooses whether and how to delegate from the request and the available tools.
 
 While a sub-agent runs, both the list and detail views of `checkSubagents`
 include the number of tool calls in completed steps. This count can advance
@@ -122,7 +142,7 @@ calls, so check the report for the actual outcome.
 
 Every sub-agent has a record in `subagent_runs` (status, report, actions not run, whether
 the model has been given the report), kept by the registry in `src/lib/agents/subagents.ts`.
-A background report reaches the model by itself, once. It counts as handed over only when
+The service delivers a background report automatically. A large report can arrive as a preview with a reference to the saved evidence. It counts as handed over only when
 the conversation has saved what carries it, and it is marked in the same write; until
 then it stays waiting:
 
@@ -134,25 +154,53 @@ then it stays waiting:
   leaves them waiting: the turn that resumes from the approval takes them again. A later
   turn reads a given report again with `checkSubagents`, by id; it is not written into
   the conversation's history.
-- **After the turn.** A report that ends while the conversation is idle wakes it
-  (`src/lib/agents/subagent-continuation.ts`): a turn starts whose message is that
-  notice, saved with a `notice` marker so the conversation shows a line ("sub-agent X
-  ended; RiA carries on") rather than a message from the user. The notice and the mark
-  are one transaction; if another reader marked any of those reports first, the notice
-  is not saved and the rest go in a fresh wake. A woken turn whose notice could not be
-  saved (an approval came first, the write failed) is not retried at once: the reports
-  go with the next request or the next change that lets the conversation go on. A
-  report that comes while a turn runs is taken by its next step, or wakes the
-  conversation when that turn ends. Nothing is woken while the conversation waits for an
-  approval: answering it resumes a turn that takes the reports, and declining it wakes
-  the conversation for them. Nothing is woken after a turn the user stopped, or for a
-  sub-agent that was stopped or interrupted; those are told at the next chance. A woken
-  turn ends with the usual completion alert. In a task conversation it keeps
-  unattended tool restrictions. [Spending limits](model-usage.md#turn-usage)
-  follow the launch that produced the report, including when a manual task
-  finishes its work in a later turn.
-- **On demand.** `checkSubagents` lists the conversation's sub-agents with their status,
-  run time and current tool, and with an id gives one report. The model need not poll.
+- **After the turn.** A completed or failed background report can wake an
+  idle conversation once its parent has saved a successful reply. Older
+  reports with no link to a parent can still wake it. A stopped or interrupted
+  child, or a report linked to a failed or canceled turn, waits for a normal
+  follow-up. These reports stay out of automatic notices and their later steps.
+  You can still inspect them from the conversation.
+
+  The notice and its delivery marks are saved together. If another reader
+  already received some reports, RiA selects the remaining ones again.
+  A pending approval pauses automatic notices. Answering it resumes the
+  conversation, and declining it lets waiting reports wake the conversation.
+  A failed save leaves reports available for the next request.
+
+  A notice uses the usual completion alert and keeps unattended tool rules
+  in a task conversation. [Spending limits](model-usage.md#turn-usage)
+  follow the launch that produced the report. If a report requiring automatic
+  limits arrives during a notice using foreground limits, RiA leaves the new
+  batch for a separate notice. During automatic delivery, report lookups
+  can read the reports admitted to that notice, its own children and
+  previously delivered history.
+- **On demand.** `checkSubagents` lists status, elapsed time and current activity. With an `id` it reads the corresponding task in this conversation. Reading a report does not start another child.
+
+### Reading a long report
+
+For a specific detail, call `checkSubagents` with the task ID and a short literal `search` term. Searches cover the report body and exclude unexecuted actions. One passage may contain several hits. `literalHits` counts occurrences on this page, including overlaps. When several occurrences share an excerpt, `hitsPerPassage` gives the number of new hits in each passage, in source order. A repeated page or overlapping context does not contribute additional occurrences. Check the surrounding text before counting records or drawing conclusions.
+
+Start without offsets. To continue, pass the returned `nextSearchOffset` as `searchOffset` with the same ID and search term. RiA checks that the position came from a visible result or a saved continuation for that report and the same term. A previously issued position can be replayed while it remains available. If RiA rejects the position, restart without an offset. A search covers the whole body only after consecutive pages from the start through `more: false`. A finished report stays fixed, so reuse passages that already answer the question. When the complete search is still visible, an abbreviated background notice can include the total for that term and show the passages on either side of page breaks together. Consecutive matches may have intervening text in the source. Try other wording or read the surrounding text if evidence is missing.
+
+After compaction, RiA can restore recent unfinished search positions when the report is still available to the current task and there is room for the reader. A position helps resume a search. Recheck any evidence missing from the summary.
+
+For the complete record, use the task ID without a search. Follow `nextOffset` with `offset` and join fragments in order to reconstruct the JSON containing `report` and `notRun`. These offsets are independent of search positions. Unexecuted actions still require approval.
+
+### Checking a calculation
+
+When the request allows a full scan, the main assistant can use `analyzeReport` on a completed, successful task in the current conversation. It uses the stored report body. Pending actions are excluded and remain subject to approval.
+
+- Use `after` and `before` to set exclusive boundaries. Each must identify a single line. The sequence consists of nonblank lines in that range, optionally limited to lines containing `records`. Choose a marker shared by all records in the sequence, including records that fail the requested conditions.
+- `where` requires every term on the record being selected. `exclude` rejects a line containing any listed term. `previous` and `next` check the adjacent records **before** applying those filters. All of these terms are case-insensitive literal substrings.
+- Each qualifying line supplies one value by default. With `extract`, each nonempty, nonoverlapping whole match of a case-sensitive Rust regular expression supplies a value. `equals` compares the extracted value. A substring can still be part of a longer word. When counting finds matches joined to adjacent letters, numbers, marks or connector punctuation, the result breaks them out separately. Check the actual delimiters when the request calls for whole tokens.
+- `count` returns the number of values. `distinct` counts different values and `select` retrieves a single value. Use `nth` for an ordered selection, starting at 1 from the front or −1 from the end. An ambiguous selection or incomplete scan cannot establish an answer.
+- Use `sum` for one complete signed decimal field per qualifying line. For example, `balance=[+-]?[0-9]+(?:[.][0-9]+)?` can extract a labeled field from a pipe-delimited table. Filter rows first. `sum` does not accept `equals` or `nth`. Addition is exact. For a trailing unit such as `kg`, match the number, a space and the unit together. RiA requires the same unit throughout and reports it in the scope. An empty selection, missing or repeated fields, ambiguous boundaries, grouped digits and scientific notation cannot establish a total. Check the original lines if the result is inconclusive.
+
+For a single exact answer, the assistant can submit a candidate with `verify`. RiA returns the computed value and whether the candidate matched. A conflicting final answer is marked unverified when that check was the only tool call immediately before the reply and no new instructions or reports arrived. Stops, failures and approval blocks take precedence. Exact answers must match both the generated reply and the stored reply, which trims outer whitespace. The check does not rewrite the answer. It checks only the supplied conditions, so the assistant still needs to compare them with the request.
+
+RiA can shorten a repeated result in the model context while the complete original is still available. The report, query, position and contents must agree. A reference keeps approval information and the relevant continuation or calculation details. Repeated visits to unchanged evidence can prompt the assistant to reuse it or identify the missing condition. The assistant can still change the query, read another page or inspect the original.
+
+### Stopping and reconnecting
 
 A sub-agent still marked running when the service starts again was cut off by the restart:
 it reads as **interrupted** and is not run again. A task's run counts as done only once its
@@ -167,18 +215,13 @@ on `/api/conversations/events`; `GET /api/conversations/[id]/subagents` lists th
 
 ## Testing
 
-`tests/server/delegated-directory.test.ts` checks directory containment, scoped
-instructions, search cursors and grant changes. `tests/server/subagents.test.ts`
-covers the tools offered, read-only enforcement, follow-ups, actions held under Ask
-and run under Full access, nesting and cost, parallel runs, stopping, provider
-failures, the internal runner's fallback and deadline, the unattended time limit
-only in scheduled turns, summaries counted against the turn's allowance, and in the
-background: the id handed back at once with the report joining the next step, a late
-report waking the conversation with a notice, stopping one from its card and all of
-them with a turn, interrupted ones after a restart, a task waiting for them, a report
-held through an approval and delivered once it is declined, a notice that cannot be
-saved leaving its report for the next request, reports ending one after another each
-waking once, and two readers racing to hand over the same report.
-`tests/e2e/subagents.spec.ts` checks the card, the execution record and the background
-flow through the offline model (`OFFLINE_SUBAGENT`, `OFFLINE_SUBAGENT_BG`), and that a
-notice shows as a line.
+| Layer | Coverage |
+| --- | --- |
+| [Delegated directories](../tests/server/delegated-directory.test.ts) | Containment, workspace instructions, scoped search cursors and grant changes |
+| [Task execution](../tests/server/subagents.test.ts) | Context selection and fallback, authority, follow-ups, approval, interruption, concurrent tasks and report delivery |
+| [Reports](../tests/server/subagent-reports.test.ts) | Context metadata, task ownership, stop races, bounded previews, literal searches and pagination |
+| [Report calculations](../tests/server/report-analysis.test.ts) | Record boundaries, filters, exact matches, distinct counts, ordering, source excerpts and incomplete scans |
+| [Shared interface](../tests/e2e/subagents.spec.ts) | Foreground and background cards, execution history and automatic continuation notices |
+| [Electron window](../tests/e2e/desktop-subagent-context.spec.ts) | Context badges, handoff content, cancellation and reconnecting |
+
+The optional [real-model scenarios](testing.md#real-model-scenarios) compare context choices across reviews, revisions, lookups and deliverables. Inspect both the child report and the answer delivered to the user. A correct mode label alone cannot establish answer quality.

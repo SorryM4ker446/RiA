@@ -6,7 +6,7 @@ import { enforceRateLimit } from "@/lib/server/rate-limit";
 import { readJsonBody } from "@/lib/server/request-body";
 import { listExtensions, saveExtension } from "@/lib/extensions/store";
 import { saveExtensionSchema } from "@/lib/extensions/schema";
-import { localProcessConnectionsAllowed } from "@/lib/extensions/transport";
+import { localProcessConnectionsAllowed } from "@/lib/extensions/connection-config";
 
 import { t } from "@/lib/locale";
 export const GET = protectDataOperation(async (req: NextRequest) => {

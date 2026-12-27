@@ -12,7 +12,7 @@ import { localAccessCookie } from "../helpers/local-access";
 import { wireText } from "../helpers/wire-text";
 import { createTestDatabase } from "../helpers/database";
 import { seedTestModelPreferences, CHAT_MODEL_REF } from "../helpers/model-library";
-import { languageModel, resetProviderState } from "../helpers/model-provider";
+import { languageModel, providerState, resetProviderState } from "../helpers/model-provider";
 
 const cleanup = createTestDatabase();
 process.env.RIA_TEST_PROVIDER = "1";
@@ -84,6 +84,127 @@ test("delegated reviews inherit the saved user text and summary without model-ad
 
 const verdicts = (...items: { decision: string; reason: string }[]) => JSON.stringify({ verdicts: items.map((item, index) => ({ id: index + 1, ...item })) });
 const base = { workspace: "C:/work", messages: conversation, modelRef: CHAT_MODEL_REF };
+
+test("a failed progress notification cannot change an automatic review decision", async t => {
+  const { runInTurn } = await import("@/lib/models/call-slots");
+  const { id: chatId } = await db.chat.create({ data: { title: "Review", approvalRule: "auto" } });
+  const tools = await createChatToolSet({ toolIds: ["generateImage"], chatId, modelRef: CHAT_MODEL_REF });
+  const generate = t.mock.method(languageModel, "doGenerate", async () => reply(verdicts({ decision: "allow", reason: "ok" })));
+  const notices: string[] = [], diagnostics: unknown[][] = [];
+  t.mock.method(console, "error", (...args: unknown[]) => { diagnostics.push(args); });
+  const approve = tools.generateImage.needsApproval as Approval;
+  const needed = await runInTurn({ ended: false, notify: notice => {
+    notices.push(notice.state);
+    if (notice.state === "reviewing") throw new Error("Private review details");
+    return Promise.reject(new Error("Private result"));
+  } }, () => approve({ operation: "create", prompt: "A cat" }, { messages: [{ role: "user", content: "Draw a cat." }] }));
+  assert.equal(needed, false);
+  assert.equal(generate.mock.callCount(), 1);
+  assert.deepEqual(notices, ["reviewing", "running"]);
+  assert.deepEqual(diagnostics, [["tool.review.notify_failed"], ["tool.review.notify_failed"]]);
+});
+
+for (const change of ["revoke", "revoke child", "revoke image only", "cancel", "cost limit", "settled run"] as const) {
+  test(`a queued auto review checks access again before sending tool inputs (${change})`, async t => {
+    const { runInTurn, setSlotCapacity, slotForCall, slotUsage } = await import("@/lib/models/call-slots");
+    const { getModelPreferences } = await import("@/lib/models/preferences");
+    const { prepareDelegation } = await import("@/lib/agents/task-runtime");
+    const { observeLanguageModel } = await import("@/lib/models/observe-language");
+    providerState.chatFactory = (ref, options) => observeLanguageModel(languageModel, ref, () => languageModel, options);
+    const root = realpathSync.native(mkdtempSync(path.join(tmpdir(), "ria-auto-review-"))); roots.push(root);
+    const grant = await createGrant({ path: root });
+    const chat = await db.chat.create({ data: { title: "Waiting", workspaceGrantId: grant.id, approvalRule: "auto" } });
+    const run = await db.agentRun.create({ data: { chatId: chat.id, goal: "Check", maxCostUsd: 1 } });
+    const controller = new AbortController();
+    const imageOnly = change === "revoke image only";
+    const tool = imageOnly ? "generateImage" : "runTerminalCommand";
+    const tools = await createChatToolSet({
+      toolIds: [tool], chatId: chat.id, runId: run.id, modelRef: CHAT_MODEL_REF, signal: controller.signal,
+      subagent: change === "revoke child" ? {
+        delegation: await prepareDelegation({ chatId: chat.id, access: "inherit" }),
+        parentToolCallId: "delegate", userText: ["Inspect the workspace."],
+      } : undefined,
+    });
+    const generate = t.mock.method(languageModel, "doGenerate", async () => reply(verdicts({ decision: "allow", reason: "ok" })));
+    const needsApproval = tools[tool].needsApproval as Approval;
+    setSlotCapacity(async () => 1);
+    t.after(() => setSlotCapacity(async () => (await getModelPreferences()).callLimits.maxConcurrent));
+    const occupied = await slotForCall("foreground");
+    let signalQueued!: () => void;
+    const queued = new Promise<void>(resolve => { signalQueued = resolve; });
+    const pending = runInTurn({ ended: false, notify: notice => { if (notice.state === "queued") signalQueued(); } },
+      () => imageOnly
+        ? needsApproval({ operation: "create", prompt: "A cat" }, { messages: [{ role: "user", content: "Draw a cat." }] })
+        : needsApproval({ grantId: grant.id, command: "Get-ChildItem" }, { messages: conversation }));
+    try {
+      await Promise.race([queued, pending.then(() => assert.fail("Review never waited for a slot"))]);
+      if (change === "cancel") controller.abort();
+      else if (change === "cost limit") await db.agentRun.update({ where: { id: run.id }, data: { spentCostUsd: 1 } });
+      else if (change === "settled run") await db.agentRun.update({ where: { id: run.id }, data: { status: "failed", finishedAt: new Date() } });
+      else await revokeGrant(grant.id);
+    } finally { occupied.release(); }
+    if (change === "cancel") await assert.rejects(pending, { name: "AbortError" });
+    else assert.equal(await pending, true);
+    assert.equal(generate.mock.callCount(), 0);
+    assert.deepEqual(slotUsage(), { inUse: 0, waiting: 0 });
+  });
+}
+
+test("two children with the same evidence keep independent access checks for auto review", async t => {
+  const { observeLanguageModel } = await import("@/lib/models/observe-language");
+  const { getModelPreferences, saveModelPreferences } = await import("@/lib/models/preferences");
+  await saveModelPreferences({ ...await getModelPreferences(), auxiliary: { providerId: "openrouter", modelId: "google/gemini-3-flash-preview" } });
+  providerState.chatFactory = (ref, options) => observeLanguageModel(languageModel, ref, () => languageModel, options);
+  const generate = t.mock.method(languageModel, "doGenerate", async () => reply(verdicts({ decision: "allow", reason: "ok" })));
+  const request = { ...base, action: { kind: "command" as const, command: "Get-ChildItem", cwd: base.workspace }, chatId: randomUUID(), runId: randomUUID() };
+  let denials = 0;
+  const [permitted, revoked] = await Promise.all([
+    reviewAction({ ...request, beforeSubmit: async () => {} }),
+    reviewAction({ ...request, beforeSubmit: async () => { denials++; throw new Error("Access revoked"); } }),
+  ]);
+  assert.equal(permitted.decision, "allow");
+  assert.equal(revoked.decision, "ask");
+  assert.equal(denials, 1, "an authorization failure must not fall back from the auxiliary model to the main one");
+  const later = await reviewAction({ ...request, beforeSubmit: async () => { denials++; throw new Error("Access revoked"); } });
+  assert.equal(later.decision, "ask", "a previously allowed sibling cannot supply permission to a later child");
+  assert.equal(denials, 2);
+  const repeat = await reviewAction({ ...request, beforeSubmit: async () => {} });
+  assert.equal(repeat.decision, "allow");
+  assert.equal(generate.mock.callCount(), 1);
+});
+
+test("a failed child command is reviewed again using its own outcome and the parent's instructions", async t => {
+  const { startRun } = await import("@/lib/agent/runs");
+  const root = realpathSync.native(mkdtempSync(path.join(tmpdir(), "ria-auto-review-"))); roots.push(root);
+  const grant = await createGrant({ path: root });
+  const { id: chatId } = await db.chat.create({ data: { title: "Delegation", workspaceGrantId: grant.id, approvalRule: "auto" } });
+  const userText = "Check the exit status once.";
+  const { id: runId } = await startRun({ chatId, goal: userText });
+  const reviews: string[] = [];
+  let calls = 0;
+  t.mock.method(languageModel, "doGenerate", async options => {
+    const prompt = JSON.stringify(options.prompt);
+    if (prompt.includes("userMessages")) {
+      reviews.push(prompt);
+      return reply(verdicts({ decision: reviews.length === 1 ? "allow" : "ask", reason: "Checked." }));
+    }
+    if (calls === 2) return reply("Finished");
+    return { ...reply(""), content: [{ type: "tool-call", toolName: "runTerminalCommand", toolCallId: `check-${++calls}`,
+      input: JSON.stringify({ grantId: grant.id, command: "exit 1" }) }], finishReason: { unified: "tool-calls", raw: undefined } };
+  });
+  const tools = await createChatToolSet({ chatId, runId, modelRef: CHAT_MODEL_REF, toolIds: ["runSubagent", "runTerminalCommand"],
+    reviewMessages: () => conversation, reviewUserText: [userText] });
+  await tools.runSubagent.execute!({ title: "Inspect", task: "Delegate task description", access: "inherit" },
+    { toolCallId: "delegate", messages: [] });
+  assert.equal(reviews.length, 2);
+  assert.match(reviews[1], /runTerminalCommand.*\(failed/);
+  for (const prompt of reviews) {
+    assert.ok(prompt.includes(userText));
+    assert.doesNotMatch(prompt, /Delegate task description|notes\.txt|stdout|stderr/);
+  }
+  const steps = await db.agentStep.findMany({ where: { runId, parentToolCallId: "delegate" }, orderBy: { position: "asc" } });
+  assert.deepEqual(steps.map(step => [step.toolCallId, step.state]), [["check-1", "failed"], ["check-2", "skipped"]]);
+});
 
 test("concurrent reviews sharing a run retain the action history of their own model step", async () => {
   const prompts: string[] = [];

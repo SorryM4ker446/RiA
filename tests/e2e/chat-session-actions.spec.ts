@@ -2,18 +2,21 @@ import { createHash } from "node:crypto";
 import { expect, test, type Page } from "@playwright/test";
 import { fixtureLibraryItem, modelsRouteFixture } from "../helpers/model-fixture";
 import { testPng } from "../helpers/model-provider";
+import { openRecentConversations } from "../helpers/conversations";
 
 const now = "2026-10-03T00:00:00Z";
 const chats = Array.from({ length: 9 }, (_, index) => ({
   id: "session-" + index, title: "Session " + index, lastMessageAt: now, messageCount: 1,
 }));
-async function open(page: Page) {
+async function open(page: Page, ...additionalModels: string[]) {
   const model = "anthropic/claude-opus-4.6";
-  await page.route("**/api/models", route => route.fulfill({ json: modelsRouteFixture([fixtureLibraryItem(model, ["chat"])], { chat: model }) }));
+  const library = [fixtureLibraryItem(model, ["chat"])];
+  for (const additionalModel of additionalModels) library.push(fixtureLibraryItem(additionalModel, ["chat"]));
+  await page.route("**/api/models", route => route.fulfill({ json: modelsRouteFixture(library, { chat: model }) }));
   await page.route("**/api/conversations", route => route.fulfill({ json: { data: chats } }));
   await page.route("**/api/conversations/*/messages", route => {
     const id = new URL(route.request().url()).pathname.split("/").at(-2);
-    return route.fulfill({ json: { data: [{
+    return route.fulfill({ json: { readThrough: { lastMessageAt: now, messageCount: 1 }, data: [{
       id: "row-" + id, clientMessageId: "user-" + id, role: "user", content: "Question " + id, createdAt: now,
     }] } });
   });
@@ -62,6 +65,373 @@ for (const entry of ["notification", "palette"]) test(`a ${entry} outside the si
   await retry.click();
   expect((await posted).postDataJSON()).toMatchObject({ chatId: "outside", id: "outside" });
   await expect.poll(() => sends).toBe(1);
+});
+
+test("a queued message in a task opened outside the sidebar page leaves model selection to that task", async ({ page }) => {
+  const task = { id: "job", model: { providerId: "openrouter", modelId: "google/gemini-3-flash-preview" } };
+  const queued = { id: "queued", text: "Continue the task", attachments: [] };
+  await page.addInitScript(item => localStorage.setItem("ria.chat.queue", JSON.stringify({ outside: [item] })), queued);
+  await open(page, task.model.modelId);
+  await expect(page.getByLabel("选择要上传的附件", { exact: true })).toBeEnabled();
+  let release!: () => void;
+  const details = new Promise<void>(resolve => { release = resolve; });
+  await page.route("**/api/conversations/outside", async route => {
+    await details;
+    return route.fulfill({ json: { data: { ...chats[0], id: "outside", title: "Outside task", task } } });
+  });
+  await page.route("**/api/chat", route => route.fulfill({ status: 400, json: { error: { code: "VALIDATION_ERROR", message: "Refused" } } }));
+  const post = page.waitForRequest("**/api/chat");
+  try {
+    await page.evaluate(() => window.dispatchEvent(new CustomEvent("ria:open-conversation", { detail: "outside" })));
+    await expect(page.getByText("Question outside", { exact: true })).toBeVisible();
+  } finally { release(); }
+  const body = (await post).postDataJSON();
+  expect(body).toMatchObject({ id: "outside", chatId: "outside", mode: "chat" });
+  expect(body.messages.at(-1)).toMatchObject({ id: queued.id, parts: [{ type: "text", text: queued.text }] });
+  expect(body).not.toHaveProperty("model");
+});
+
+for (const switched of [false, true]) test(`a cross-page model command waits for the remembered conversation's details${switched ? " and expires on a switch" : ""}`, async ({ page }) => {
+  const chat = "anthropic/claude-opus-4.6", chosen = "google/gemini-3-flash-preview";
+  const image = "google/gemini-3.1-flash-image-preview";
+  const preferences = { modelMode: "image", selectedChatModel: { providerId: "openrouter", modelId: chat },
+    selectedImageModel: { providerId: "openrouter", modelId: image }, selectedVideoModel: null };
+  const outside = { ...chats[0], id: "outside", title: "Outside", modelPreferences: preferences };
+  const writes: unknown[] = [];
+  let release!: () => void;
+  const details = new Promise<void>(resolve => { release = resolve; });
+  await page.route("**/api/models", route => route.fulfill({ json: modelsRouteFixture([
+    fixtureLibraryItem(chat, ["chat"]), fixtureLibraryItem(chosen, ["chat"], { name: "Palette Gemini" }),
+    fixtureLibraryItem(image, ["image"], { name: "Image model" }),
+  ], { chat }) }));
+  await page.route("**/api/conversations", route => route.fulfill({ json: { data: chats } }));
+  await page.route("**/api/conversations/*/messages", route => {
+    const id = new URL(route.request().url()).pathname.split("/").at(-2);
+    return route.fulfill({ json: { data: [{ id: "user-" + id, role: "user", content: "Question " + id }] } });
+  });
+  await page.route(/\/api\/conversations\/(outside|session-0)$/, async route => {
+    const id = new URL(route.request().url()).pathname.split("/").at(-1);
+    const data = id === outside.id ? outside : chats[0];
+    if (route.request().method() === "PATCH") {
+      const patch = route.request().postDataJSON();
+      writes.push({ id, ...patch });
+      return route.fulfill({ json: { data: { ...data, ...patch } } });
+    }
+    if (id === outside.id) await details;
+    return route.fulfill({ json: { data } });
+  });
+  const sidebar = page.waitForResponse("**/api/conversations");
+  await page.goto("/tasks");
+  await (await sidebar).finished();
+  await page.evaluate(() => localStorage.setItem("chat:last-active-id", "outside"));
+  await page.keyboard.press("Control+K");
+  await page.getByRole("combobox", { name: "命令面板", exact: true }).fill("Palette Gemini");
+  const reading = page.waitForRequest("**/api/conversations/outside");
+  await page.getByRole("option", { name: /Palette Gemini/ }).click();
+  const picker = page.getByRole("combobox", { name: "选择模型", exact: true });
+  const read = page.waitForResponse("**/api/conversations/outside");
+  try {
+    await reading;
+    await expect(picker).toBeDisabled();
+    expect(writes).toEqual([]);
+    if (switched) await switchTo(page, 0);
+  } finally { release(); }
+  await (await read).finished();
+  if (switched) {
+    await expect(picker).toContainText(chat);
+    await page.evaluate(() => window.dispatchEvent(new CustomEvent("ria:open-conversation", { detail: "outside" })));
+    await expect(picker).toContainText("Image model");
+    expect(writes).toEqual([]);
+  } else {
+    await expect(picker).toContainText("Palette Gemini");
+    await expect.poll(() => writes).toEqual([{ id: "outside", modelPreferences: { ...preferences, modelMode: "chat", selectedChatModel: { providerId: "openrouter", modelId: chosen } } }]);
+  }
+});
+
+for (const outcome of ["saved", "refused", "superseded"] as const) test(`a task in image mode keeps its queue until a chat model change is ${outcome}`, async ({ page }) => {
+  const original = { providerId: "openrouter", modelId: "anthropic/claude-opus-4.6" };
+  const chosen = { providerId: "openrouter", modelId: "google/gemini-3-flash-preview" };
+  const replacement = { providerId: "openrouter", modelId: "anthropic/claude-sonnet-4.6" };
+  const image = { providerId: "openrouter", modelId: "google/gemini-3.1-flash-image-preview" };
+  const row = { ...chats[0], task: { id: "job", model: original, running: false },
+    modelPreferences: { modelMode: "image", selectedChatModel: original, selectedImageModel: image, selectedVideoModel: null } };
+  const queued = { id: "queued", text: "Send with the new task model", attachments: [] };
+  await page.addInitScript(item => localStorage.setItem("ria.chat.queue", JSON.stringify({ "session-0": [item] })), queued);
+  await page.route("**/api/models", route => route.fulfill({ json: modelsRouteFixture([
+    fixtureLibraryItem(original.modelId, ["chat"]), fixtureLibraryItem(chosen.modelId, ["chat"], { name: "Chosen model" }),
+    fixtureLibraryItem(replacement.modelId, ["chat"], { name: "Replacement model" }),
+    fixtureLibraryItem(image.modelId, ["image"], { name: "Image model" }),
+  ], { chat: original.modelId }) }));
+  await page.route("**/api/conversations", route => route.fulfill({ json: { data: [row] } }));
+  await page.route("**/api/conversations/*/messages", route => route.fulfill({ json: { data: [] } }));
+  const sequence: string[] = [];
+  await page.route("**/api/conversations/session-0", route => {
+    if (route.request().method() === "PATCH") {
+      Object.assign(row, route.request().postDataJSON());
+      sequence.push("mode:" + row.modelPreferences.modelMode);
+    }
+    return route.fulfill({ json: { data: row } });
+  });
+  let release!: () => void, releaseReplacement!: () => void;
+  const gate = new Promise<void>(resolve => { release = resolve; });
+  const replacementGate = new Promise<void>(resolve => { releaseReplacement = resolve; });
+  await page.route("**/api/tasks/job", async route => {
+    const model = route.request().postDataJSON().model;
+    await gate;
+    if (model.modelId === replacement.modelId) await replacementGate;
+    if (outcome === "refused") return route.fulfill({ status: 409, json: { error: { message: "Task model refused" } } });
+    row.task.model = model;
+    sequence.push("task:" + model.modelId);
+    return route.fulfill({ json: { data: { ...row.task, chatId: row.id } } });
+  });
+  await page.route("**/api/chat", route => {
+    const body = route.request().postDataJSON();
+    expect(body).not.toHaveProperty("model");
+    expect(body.messages.at(-1).id).toBe(queued.id);
+    sequence.push("sent:" + row.task.model.modelId);
+    return route.fulfill({ status: 400, json: { error: { code: "VALIDATION_ERROR", message: "End of test" } } });
+  });
+  await page.goto("/chat?conversationId=session-0");
+  const picker = page.getByRole("combobox", { name: "选择模型", exact: true });
+  await expect(picker).toContainText("Image model");
+  const taskWrite = page.waitForRequest("**/api/tasks/job");
+  try {
+    await page.keyboard.press("Control+K");
+    await page.getByRole("combobox", { name: "命令面板", exact: true }).fill("Chosen model");
+    await page.getByRole("option", { name: /Chosen model/ }).click();
+    await taskWrite;
+    await expect(picker).toBeDisabled();
+    await page.getByRole("link", { name: "首页", exact: true }).click();
+    await expect(picker).toHaveCount(0);
+    await (await openRecentConversations(page)).getByRole("button", { name: /^Session 0/ }).click();
+    await expect(picker).toBeDisabled();
+    if (outcome === "superseded") {
+      await page.keyboard.press("Control+K");
+      await page.getByRole("combobox", { name: "命令面板", exact: true }).fill("Replacement model");
+      await page.getByRole("option", { name: /Replacement model/ }).click();
+      const replacing = page.waitForRequest("**/api/tasks/job");
+      release();
+      await replacing;
+      await expect(picker).toBeDisabled();
+      await page.getByRole("link", { name: "首页", exact: true }).click();
+      await expect(picker).toHaveCount(0);
+      await (await openRecentConversations(page)).getByRole("button", { name: /^Session 0/ }).click();
+      await expect(picker).toBeDisabled();
+      expect(sequence).toEqual(["task:" + chosen.modelId, "mode:chat"]);
+    } else {
+      expect(sequence).toEqual([]);
+    }
+  } finally { release(); releaseReplacement(); }
+  if (outcome !== "refused") {
+    const superseded = outcome === "superseded";
+    await expect(picker).toContainText(superseded ? "Replacement model" : "Chosen model");
+    await expect.poll(() => sequence).toEqual(["task:" + chosen.modelId, "mode:chat",
+      ...(superseded ? ["task:" + replacement.modelId] : []), "sent:" + (superseded ? replacement : chosen).modelId]);
+  } else {
+    await expect(page.getByText("Task model refused", { exact: true })).toBeVisible();
+    await expect(picker).toContainText("Image model");
+    await expect(picker).toBeEnabled();
+    expect(sequence).toEqual([]);
+    expect(row.modelPreferences.modelMode).toBe("image");
+  }
+});
+
+test("a late task receipt cannot replace a newer task model already shown by the conversation list", async ({ page }) => {
+  const selected = { providerId: "openrouter", modelId: "google/gemini-3-flash-preview" };
+  const newer = { providerId: "openrouter", modelId: "anthropic/claude-sonnet-4.6" };
+  const row = { ...chats[0], task: { id: "job", model: { providerId: "openrouter", modelId: "anthropic/claude-opus-4.6" } } };
+  await open(page, selected.modelId, newer.modelId);
+  const sidebar = await openRecentConversations(page);
+  const picker = page.getByRole("combobox", { name: "选择模型", exact: true });
+  await page.route("**/api/conversations", route => route.fulfill({ json: { data: [row] } }));
+  await page.route("**/api/conversations/session-0", route => route.fulfill({ json: { data: row } }));
+  const refresh = async (title: string) => {
+    row.title = title;
+    await page.evaluate(() => window.dispatchEvent(new Event("focus")));
+    await expect(sidebar.getByRole("button", { name: new RegExp("^" + title) })).toBeVisible();
+  };
+  await refresh("Initial task");
+  let release!: () => void;
+  const gate = new Promise<void>(resolve => { release = resolve; });
+  await page.route("**/api/tasks/job", async route => {
+    const saved = { ...row.task, chatId: row.id, model: route.request().postDataJSON().model };
+    await gate;
+    return route.fulfill({ json: { data: saved } });
+  });
+  const saving = page.waitForRequest("**/api/tasks/job");
+  try {
+    await picker.click();
+    await page.getByRole("option", { name: new RegExp(selected.modelId) }).click();
+    await saving;
+    row.task.model = newer;
+    await refresh("Newer task");
+  } finally { release(); }
+  await expect(picker).toBeEnabled();
+  await expect(picker).toContainText(newer.modelId);
+});
+
+test("opening cached history leaves a later reply unread until its page is shown", async ({ page }) => {
+  await open(page);
+  await switchTo(page, 1);
+  const lastMessageAt = "2026-10-03T00:01:00Z";
+  const next = { ...chats[0], lastMessageAt, messageCount: 2, unread: true };
+  const positions: number[] = [];
+  await page.route("**/api/conversations", route => route.fulfill({ json: { data: [next, ...chats.slice(1)] } }));
+  await page.route("**/api/conversations/session-0", route => {
+    if (route.request().method() === "PATCH") {
+      const { readThrough } = route.request().postDataJSON();
+      positions.push(readThrough.messageCount);
+      if (readThrough.messageCount === 2) next.unread = false;
+    }
+    return route.fulfill({ json: { data: next } });
+  });
+  let available = false;
+  await page.route("**/api/conversations/session-0/messages", route => available
+    ? route.fulfill({ json: { readThrough: { lastMessageAt, messageCount: 2 }, data: [
+      { id: "row-session-0", role: "user", content: "Question session-0", createdAt: now },
+      { id: "answer", role: "assistant", content: "Reply from another window", createdAt: lastMessageAt },
+    ] } })
+    : route.fulfill({ status: 503, json: { error: { message: "Waiting for history" } } }));
+  const sidebar = await openRecentConversations(page);
+  const dot = sidebar.locator(".sidebar-chat-open").filter({ hasText: "Session 0" }).locator(".sidebar-chat-dot");
+  await page.evaluate(() => window.dispatchEvent(new Event("focus")));
+  await expect(dot).toHaveAttribute("data-state", "unread");
+  await switchTo(page, 0);
+  await expect(page.getByText(/Waiting for history/).first()).toBeVisible();
+  await switchTo(page, 1);
+  await expect(dot).toHaveAttribute("data-state", "unread");
+  expect(positions).toEqual([]);
+  expect(next.unread).toBe(true);
+  available = true;
+  await switchTo(page, 0);
+  await expect(page.getByText("Reply from another window", { exact: true })).toBeVisible();
+  await expect.poll(() => next.unread).toBe(false);
+  expect(positions).toEqual([2]);
+});
+
+test("a delayed mark-read receipt cannot undo a model selected after opening a conversation", async ({ page }) => {
+  const chosen = "google/gemini-3-flash-preview";
+  await open(page, chosen);
+  let outside = { ...chats[0], id: "outside", title: "Outside", unread: true };
+  let release!: () => void;
+  const gate = new Promise<void>(resolve => { release = resolve; });
+  await page.route("**/api/conversations/outside", async route => {
+    const patch = route.request().method() === "PATCH" ? route.request().postDataJSON() : {};
+    const saved = { ...outside, ...patch, updatedAt: patch.unread === false ? "2026-10-03T00:01:00Z" : "2026-10-03T00:02:00Z" };
+    outside = saved;
+    if (patch.unread === false) await gate;
+    return route.fulfill({ json: { data: saved } });
+  });
+  const show = () => page.evaluate(() => window.dispatchEvent(new CustomEvent("ria:open-conversation", { detail: "outside" })));
+  const reading = page.waitForRequest(request => request.url().endsWith("/outside") && request.method() === "PATCH" && request.postDataJSON().unread === false);
+  const picker = page.getByRole("combobox", { name: "选择模型", exact: true });
+  await show();
+  const read = await reading;
+  try {
+    expect(read.postDataJSON()).toEqual({ unread: false, readThrough: { lastMessageAt: now, messageCount: 1 } });
+    const changed = page.waitForResponse(response => response.url().endsWith("/outside") && response.request().method() === "PATCH");
+    await picker.click();
+    await page.getByRole("option", { name: new RegExp(chosen) }).click();
+    await (await changed).finished();
+    await expect(picker).toContainText(chosen);
+  } finally { release(); }
+  await (await read.response())!.finished();
+  await switchTo(page, 0);
+  const sidebar = await openRecentConversations(page);
+  const dot = sidebar.locator(".sidebar-chat-open").filter({ hasText: "Outside" }).locator(".sidebar-chat-dot");
+  await expect(dot).toBeAttached();
+  await expect(dot).not.toHaveAttribute("data-state", "unread");
+  await show();
+  await expect(page.getByText("Question outside", { exact: true })).toBeVisible();
+  await expect(picker).toContainText(chosen);
+});
+
+test("a read sent before switching away cannot acknowledge a reply that arrived while away", async ({ page }) => {
+  await open(page);
+  const outside = { ...chats[0], id: "outside", title: "Outside", unread: true };
+  const later = { ...outside, lastMessageAt: "2026-10-03T00:01:00Z", messageCount: 2 };
+  let release!: () => void;
+  const gate = new Promise<void>(resolve => { release = resolve; });
+  let current = outside;
+  const positions: number[] = [];
+  await page.route("**/api/conversations/outside", async route => {
+    if (route.request().method() === "PATCH") {
+      const { readThrough } = route.request().postDataJSON();
+      positions.push(readThrough.messageCount);
+      await gate;
+      if (readThrough.messageCount === current.messageCount && readThrough.lastMessageAt === current.lastMessageAt) {
+        current = { ...current, unread: false };
+      }
+    }
+    return route.fulfill({ json: { data: current } });
+  });
+  await page.route("**/api/conversations/outside/messages", route => route.fulfill({ json: { readThrough: {
+    lastMessageAt: current.lastMessageAt, messageCount: current.messageCount,
+  }, data: [
+    { id: "question", role: "user", content: "Question outside", createdAt: now },
+    ...(current.messageCount === 2 ? [{ id: "answer", role: "assistant", content: "Reply while away", createdAt: later.lastMessageAt }] : []),
+  ] } }));
+  const show = () => page.evaluate(() => window.dispatchEvent(new CustomEvent("ria:open-conversation", { detail: "outside" })));
+  const first = page.waitForResponse(response => response.url().endsWith("/outside") && response.request().method() === "PATCH");
+  try {
+    await show();
+    await expect.poll(() => positions).toEqual([1]);
+    await switchTo(page, 0);
+    current = later;
+  } finally { release(); }
+  await (await first).finished();
+  const sidebar = await openRecentConversations(page);
+  const dot = sidebar.locator(".sidebar-chat-open").filter({ hasText: "Outside" }).locator(".sidebar-chat-dot");
+  await expect(dot).toHaveAttribute("data-state", "unread");
+  expect(current.unread).toBe(true);
+  expect(positions).toEqual([1]);
+  await show();
+  await expect(page.getByText("Reply while away", { exact: true })).toBeVisible();
+  await expect.poll(() => current.unread).toBe(false);
+  expect(positions.at(-1)).toBe(2);
+});
+
+test("a queued second model selection survives a later pin receipt and reopening the conversation", async ({ page }) => {
+  const firstModel = "google/gemini-3-flash-preview";
+  const secondModel = "anthropic/claude-sonnet-4.6";
+  await open(page, firstModel, secondModel);
+  const sidebar = await openRecentConversations(page);
+  const picker = page.getByRole("combobox", { name: "选择模型", exact: true });
+  let releaseFirst!: () => void, releaseSecond!: () => void;
+  const first = new Promise<void>(resolve => { releaseFirst = resolve; });
+  const second = new Promise<void>(resolve => { releaseSecond = resolve; });
+  const choices: string[] = [];
+  await page.route("**/api/conversations/session-0", async route => {
+    const patch = route.request().method() === "PATCH" ? route.request().postDataJSON() : {};
+    const selected = patch.modelPreferences?.selectedChatModel?.modelId;
+    if (selected) {
+      choices.push(selected);
+      await (selected === firstModel ? first : second);
+    }
+    const minute = selected === firstModel ? 1 : selected === secondModel ? 2 : 3;
+    return route.fulfill({ json: { data: { ...chats[0], ...patch, updatedAt: `2026-10-03T00:0${minute}:00Z` } } });
+  });
+  const saved = page.waitForResponse(response => response.url().endsWith("/session-0") &&
+    response.request().postDataJSON()?.modelPreferences?.selectedChatModel?.modelId === secondModel);
+  try {
+    for (const model of [firstModel, secondModel]) {
+      await picker.click();
+      await page.getByRole("option", { name: new RegExp(model) }).click();
+      await expect(picker).toContainText(model);
+    }
+    await expect.poll(() => choices).toEqual([firstModel]);
+    releaseFirst();
+    await expect.poll(() => choices).toEqual([firstModel, secondModel]);
+    await sidebar.getByRole("button", { name: "会话操作：Session 0", exact: true }).click();
+    await page.getByRole("menuitem", { name: "置顶", exact: true }).click();
+    await expect(sidebar.getByRole("region", { name: "置顶", exact: true }).getByRole("button", { name: /^Session 0/ })).toBeVisible();
+  } finally { releaseFirst(); releaseSecond(); }
+  await (await saved).finished();
+  await switchTo(page, 1);
+  await expect(picker).toContainText("anthropic/claude-opus-4.6");
+  await switchTo(page, 0);
+  await expect(picker).toContainText(secondModel);
+  await expect(sidebar.getByRole("region", { name: "置顶", exact: true }).getByRole("button", { name: /^Session 0/ })).toBeVisible();
 });
 
 test("a late first page cannot strand a conversation selected outside that page", async ({ page }) => {
@@ -480,4 +850,119 @@ test("a delayed deletion failure leaves the selected conversation and the origin
   await expect(page.getByTestId("message-list")).toContainText("Question session-1");
   await switchTo(page, 0);
   await expect(page.getByText("Question session-0", { exact: true })).toBeVisible();
+});
+
+for (const result of ["verified", "offline", "newer choice"] as const) test(`a late or lost model receipt respects the reopened page's current selection (${result})`, async ({ page }) => {
+  const chosen = "google/gemini-3-flash-preview";
+  const newer = "anthropic/claude-sonnet-4.6";
+  const draft = await open(page, chosen, newer);
+  const sidebar = await openRecentConversations(page);
+  const picker = page.getByRole("combobox", { name: "选择模型", exact: true });
+  let release!: () => void;
+  const gate = new Promise<void>(resolve => { release = resolve; });
+  let row = chats[0];
+  let writes = 0;
+  await page.route("**/api/conversations", route => route.fulfill({ json: { data: [row, ...chats.slice(1)] } }));
+  await page.route("**/api/conversations/session-0", async route => {
+    if (route.request().method() !== "PATCH") return result === "offline" ? route.abort("connectionreset") : route.fulfill({ json: { data: row } });
+    writes++;
+    const payload = { ...row, ...route.request().postDataJSON(), updatedAt: "2026-10-03T00:01:00Z" };
+    row = { ...payload, title: "Saved session", ...(result === "newer choice" ? {
+      updatedAt: "2026-10-03T00:02:00Z", modelPreferences: { ...payload.modelPreferences, selectedChatModel: { providerId: "openrouter", modelId: newer } },
+    } : {}) };
+    await gate;
+    return result === "newer choice" ? route.fulfill({ json: { data: payload } }) : route.abort("connectionreset");
+  });
+  await page.route("**/api/chat", route => route.fulfill({ status: 400, json: { error: { code: "VALIDATION_ERROR", message: "End of test" } } }));
+  const settled = result === "newer choice"
+    ? page.waitForResponse(response => response.request().method() === "PATCH" && response.url().endsWith("/session-0"))
+    : page.waitForEvent("requestfailed", request =>
+      request.method() === (result === "offline" ? "GET" : "PATCH") && request.url().endsWith("/session-0"));
+  try {
+    await picker.click();
+    await page.getByRole("option", { name: new RegExp(chosen) }).click();
+    await expect.poll(() => writes).toBe(1);
+    await page.getByRole("link", { name: "首页", exact: true }).click();
+    await expect(draft).toHaveCount(0);
+    await sidebar.getByRole("button", { name: /^(Session 0|Saved session)/ }).click();
+    await expect(page.getByText("Question session-0", { exact: true })).toBeVisible();
+    const refresh = page.waitForResponse("**/api/conversations");
+    await page.evaluate(() => window.dispatchEvent(new Event("focus")));
+    await (await refresh).finished();
+    await expect(sidebar.getByRole("button", { name: /^Saved session/ })).toBeVisible();
+    await expect(picker).toContainText(chosen);
+  } finally { release(); }
+  await settled;
+  await draft.fill("Verify the actual model");
+  const sending = page.waitForRequest("**/api/chat");
+  await draft.press("Enter");
+  const expected = result === "newer choice" ? newer : chosen;
+  expect((await sending).postDataJSON().model).toEqual({ providerId: "openrouter", modelId: expected });
+  await expect(picker).toContainText(expected);
+  expect(writes).toBe(1);
+});
+
+test("model selections stay ordered across pages and a reopened conversation rolls back a refused selection", async ({ page }) => {
+  const first = "google/gemini-3-flash-preview", second = "anthropic/claude-sonnet-4.6";
+  const draft = await open(page, first, second);
+  const sidebar = await openRecentConversations(page);
+  const picker = page.getByRole("combobox", { name: "选择模型", exact: true });
+  const choose = async (model: string) => {
+    await picker.click();
+    await page.getByRole("option", { name: new RegExp(model) }).click();
+    await expect(picker).toContainText(model);
+  };
+  const reopen = async () => {
+    await page.getByRole("link", { name: "首页", exact: true }).click();
+    await expect(draft).toHaveCount(0);
+    await sidebar.getByRole("button", { name: /^Session 0/ }).click();
+    await expect(page.getByText("Question session-0", { exact: true })).toBeVisible();
+    await expect(picker).toBeEnabled();
+  };
+  let releaseFirst!: () => void, releaseFailure!: () => void;
+  const firstGate = new Promise<void>(resolve => { releaseFirst = resolve; });
+  const failureGate = new Promise<void>(resolve => { releaseFailure = resolve; });
+  const writes: string[] = [];
+  let current = chats[0];
+  await page.route("**/api/conversations", route => route.fulfill({ json: { data: [current, ...chats.slice(1)] } }));
+  await page.route("**/api/conversations/session-0", async route => {
+    if (route.request().method() === "PATCH") {
+      const patch = route.request().postDataJSON();
+      const index = writes.push(patch.modelPreferences.selectedChatModel.modelId);
+      if (index === 1) await firstGate;
+      if (index === 3) {
+        await failureGate;
+        return route.fulfill({ status: 503, json: { error: { message: "Model selection refused" } } });
+      }
+      current = { ...current, ...patch };
+    }
+    return route.fulfill({ json: { data: current } });
+  });
+  try {
+    await choose(first);
+    await expect.poll(() => writes).toEqual([first]);
+    await reopen();
+    await expect(picker).toContainText(first);
+    const saved = page.waitForResponse(response => response.url().endsWith("/session-0") &&
+      response.request().postDataJSON()?.modelPreferences?.selectedChatModel?.modelId === second);
+    await choose(second);
+    expect(writes).toEqual([first]);
+    releaseFirst();
+    await (await saved).finished();
+    expect(writes).toEqual([first, second]);
+    await expect(picker).toContainText(second);
+
+    await choose(first);
+    await expect.poll(() => writes).toEqual([first, second, first]);
+    await reopen();
+    await expect(picker).toContainText(first);
+    releaseFailure();
+    await expect(page.getByText("Model selection refused", { exact: true })).toBeVisible();
+    await expect(picker).toContainText(second);
+    await switchTo(page, 1);
+    await expect(picker).toContainText("anthropic/claude-opus-4.6");
+    await switchTo(page, 0);
+    await expect(picker).toContainText(second);
+    expect(writes).toEqual([first, second, first]);
+  } finally { releaseFirst(); releaseFailure(); }
 });

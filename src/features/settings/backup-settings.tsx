@@ -18,7 +18,7 @@ import { cn } from "@/lib/utils/cn";
 import { animateRemoval, removalKey } from "@/lib/ui/removal";
 import { settingsRequest, jsonRequest, downloadBackup, savePreferences } from "@/features/settings/api-client";
 import { formatBytes } from "@/features/media/api-client";
-import type { ModelPreferences } from "@/lib/models/preferences-schema";
+import { modelRefKey, type ModelPreferences, type ProviderId } from "@/lib/models/preferences-schema";
 import { reloadRestoredWorkspace } from "@/features/chat/workspace-restore";
 import { PreviousDrafts } from "./previous-drafts";
 import { useSettingsDirty } from "@/features/settings/settings-context";
@@ -28,7 +28,13 @@ type Retention = Pick<ModelPreferences, "backupRetentionDays" | "backupMaxCount"
 function retention({ backupRetentionDays, backupMaxCount }: Retention) {
   return { backupRetentionDays, backupMaxCount };
 }
-type ModelSummary = { providerId: string; modelId: string; name: string };
+type ModelSummary = { providerId?: ProviderId | null; modelId: string; name: string };
+function formatBackupModels(models: ModelSummary[]) {
+  return models.map(({ providerId, modelId, name }) => {
+    const reference = providerId ? modelRefKey({ providerId, modelId }) : modelId;
+    return `${name}${t("backups.divider")}${reference}`;
+  }).join(t("backups.listSeparator"));
+}
 type Detail = Backup & { counts: { assistantTemplates?: number; results?: number; chats: number; messages: number; tasks: number; memories: number; documents: number; assets: number; usage: number }; models?: { restored: ModelSummary[]; removed: ModelSummary[] } };
 /** Workspace snapshots: create, import, download, restore, and how many to keep. */
 export function BackupSettings({ active = true }: { active?: boolean }) {
@@ -163,7 +169,15 @@ export function BackupSettings({ active = true }: { active?: boolean }) {
       <Reveal>{draft ? <div className="flex justify-end gap-1 pt-1"><Button size="sm" variant="ghost" disabled={busy} onClick={() => setDraft(null)}>{t("ui.confirm.cancel")}</Button><Button size="sm" disabled={busy} onClick={saveRetention}>{t("backups.saveRetention")}</Button></div> : null}</Reveal>
     </section>
     {/* The settings overlay takes Escape for itself, so the confirmation closes on it here. */}
-    <dialog ref={dialog} onKeyDown={event => { if (event.key === "Escape") { event.preventDefault(); dialog.current?.close(); } }} aria-labelledby="backup-confirm-title" className="w-[min(34rem,92vw)] space-y-4 rounded-lg bg-background p-6 text-foreground shadow-pop backdrop:bg-foreground/30"><h2 id="backup-confirm-title" className="text-lg font-semibold tracking-title">{action === "restore" ? t("backups.confirmRestoreTitle") : t("backups.confirmDeleteTitle")}</h2><p className="break-all font-mono text-xs text-muted-foreground">{selected?.id}</p>{action === "restore" ? <><p className="text-sm">{t("backups.restoreBody")}</p><p className="text-sm">{`${t("backups.countChats")} ${selected?.counts.chats} ${t("backups.divider")} ${t("backups.countMessages")} ${selected?.counts.messages} ${t("backups.divider")} ${t("backups.countAssets")} ${selected?.counts.assets} ${t("backups.divider")} ${t("backups.countDocuments")} ${selected?.counts.documents} ${t("backups.divider")} ${t("backups.countTasks")} ${selected?.counts.tasks}`}</p><p className="text-sm">{t("ui.assistants.assistantTemplates")}{selected?.counts.assistantTemplates ?? 0} {t("ui.backups.templatesConversationTemplateSnapshotsAreRestored")}</p>{selected?.counts.results ? <p className="text-sm">{tf("ui.backups.resultsAsConversations", { count: String(selected.counts.results) })}</p> : null}{selected?.models && (selected.models.restored.length > 0 || selected.models.removed.length > 0) && <div className="space-y-1 rounded-lg bg-warning/5 p-3 text-sm text-warning shadow-hairline"><p>{t("backups.modelsRestoreNotice")}</p>{selected.models.restored.length > 0 && <p>{`${t("backups.modelsRestored")}${selected.models.restored.map(model => `${model.name}${t("backups.divider")}${model.modelId}`).join(t("backups.listSeparator"))}`}</p>}{selected.models.removed.length > 0 && <p>{`${t("backups.modelsRemoved")}${selected.models.removed.map(model => `${model.name}${t("backups.divider")}${model.modelId}`).join(t("backups.listSeparator"))}`}</p>}</div>}<label className="block text-sm">{t("backups.restoreConfirmLabel")}<Input className="mt-1.5" aria-label={t("backups.restoreConfirmFieldLabel")} value={confirmation} onChange={event => setConfirmation(event.target.value)} /></label></> : <p>{t("backups.deleteBackupBody")}</p>}<div className="flex justify-end gap-2"><Button autoFocus variant="outline" onClick={() => dialog.current?.close()}>{t("backups.cancelAction")}</Button><Button variant="destructive" disabled={busy || action === "restore" && confirmation !== t("backups.restoreConfirmWord")} onClick={confirm}>{action === "restore" ? t("backups.confirmRestore") : t("backups.confirmDeleteBackup")}</Button></div></dialog>
+    <dialog ref={dialog} onKeyDown={event => { if (event.key === "Escape") { event.preventDefault(); dialog.current?.close(); } }} aria-labelledby="backup-confirm-title" className="w-[min(34rem,92vw)] space-y-4 rounded-lg bg-background p-6 text-foreground shadow-pop backdrop:bg-foreground/30"><h2 id="backup-confirm-title" className="text-lg font-semibold tracking-title">{action === "restore" ? t("backups.confirmRestoreTitle") : t("backups.confirmDeleteTitle")}</h2><p className="break-all font-mono text-xs text-muted-foreground">{selected?.id}</p>{action === "restore" ? <><p className="text-sm">{t("backups.restoreBody")}</p><p className="text-sm">{`${t("backups.countChats")} ${selected?.counts.chats} ${t("backups.divider")} ${t("backups.countMessages")} ${selected?.counts.messages} ${t("backups.divider")} ${t("backups.countAssets")} ${selected?.counts.assets} ${t("backups.divider")} ${t("backups.countDocuments")} ${selected?.counts.documents} ${t("backups.divider")} ${t("backups.countTasks")} ${selected?.counts.tasks}`}</p><p className="text-sm">{t("ui.assistants.assistantTemplates")}{selected?.counts.assistantTemplates ?? 0} {t("ui.backups.templatesConversationTemplateSnapshotsAreRestored")}</p>{selected?.counts.results ? <p className="text-sm">{tf("ui.backups.resultsAsConversations", { count: String(selected.counts.results) })}</p> : null}
+      {selected?.models && (selected.models.restored.length > 0 || selected.models.removed.length > 0) && (
+        <div className="space-y-1 rounded-lg bg-warning/5 p-3 text-sm text-warning shadow-hairline [overflow-wrap:anywhere]">
+          <p>{t("backups.modelsRestoreNotice")}</p>
+          {selected.models.restored.length > 0 && <p>{t("backups.modelsRestored")}{formatBackupModels(selected.models.restored)}</p>}
+          {selected.models.removed.length > 0 && <p>{t("backups.modelsRemoved")}{formatBackupModels(selected.models.removed)}</p>}
+        </div>
+      )}
+      <label className="block text-sm">{t("backups.restoreConfirmLabel")}<Input className="mt-1.5" aria-label={t("backups.restoreConfirmFieldLabel")} value={confirmation} onChange={event => setConfirmation(event.target.value)} /></label></> : <p>{t("backups.deleteBackupBody")}</p>}<div className="flex justify-end gap-2"><Button autoFocus variant="outline" onClick={() => dialog.current?.close()}>{t("backups.cancelAction")}</Button><Button variant="destructive" disabled={busy || action === "restore" && confirmation !== t("backups.restoreConfirmWord")} onClick={confirm}>{action === "restore" ? t("backups.confirmRestore") : t("backups.confirmDeleteBackup")}</Button></div></dialog>
   </>;
 }
 

@@ -5,12 +5,15 @@ import { reloadRestoredWorkspace, takeRestoreNotice } from "./workspace-restore"
 import { useToast } from "@/components/ui/toast";
 import { chatApi, type ConversationWorkspace } from "@/features/chat/api-client";
 import { sidebarWorkspaces } from "@/features/chat/workspace-labels";
-import type { ChatSummary } from "@/features/chat/page-utils";
+import { mergeConversationReceipt, sameModelPreferences, type ChatSummary, type SummaryChange } from "@/features/chat/page-utils";
+import type { ChatScopedPreferences } from "@/features/chat/types";
+import { taskApi } from "@/features/tasks/task-client";
 import { lastActiveChatKey } from "@/features/chat/open-conversation";
 import { t } from "@/lib/locale";
 import { animateRemoval } from "@/lib/ui/removal";
 import { useRefreshOnReturn } from "@/lib/use-refresh-on-return";
 import type { SchedulerSource } from "@/lib/conversations/events";
+import type { SubagentEvent } from "@/lib/agents/subagents";
 
 type ChangeListener = (source: SchedulerSource | "reconnect") => void;
 
@@ -45,14 +48,25 @@ function readSidebarFolds(): Record<string, boolean> {
 }
 
 export type TurnNotice = { type: "turn-started" | "turn-finished"; chatId: string; source: "chat" | "task"; outcome?: string; title?: string | null };
+export type SubagentNotice = SubagentEvent;
+type SubagentListener = (notice: SubagentNotice | "ready") => void;
 /** What a background note-taking run did for a conversation (see announceMemoryWrite). */
-export type SubagentNotice = { chatId: string; id: string; toolCallId: string; status: "running" | "done" | "failed" | "stopped" | "interrupted"; currentStep: string | null };
 export type MemoryNotice = { chatId: string; outcome: "updated" | "unchanged" | "full" | "failed"; added: number; updated: number; removed: number; dropped: number };
 
-export type ReloadOutcome = { status: "read"; list: ChatSummary[] } | { status: "superseded" } | { status: "failed"; message: string };
-type RemovedListener = (id: string, remaining: ChatSummary[], removed: ChatSummary | undefined) => void;
+export type ReloadOutcome = { status: "read"; list: ChatSummary[]; version: number } | { status: "superseded" } | { status: "failed"; message: string };
+type ListRead = { version: number; source: "mount" | "return" | "change" };
+type RemovedListener = (id: string, remaining: ChatSummary[], removed: ChatSummary | undefined, archived?: boolean) => void;
 type RemovalPhase = "confirmed" | "after-animation";
 type ProjectPage = { cursor?: string | null; loading?: boolean; error?: string };
+export type ModelPreferenceWrite = {
+  value: ChatScopedPreferences;
+  waitsForTask: boolean;
+  settled: Promise<{ confirmed: Partial<ChatScopedPreferences> | null; error?: string }>;
+};
+type TaskSelection = Pick<NonNullable<ChatSummary["task"]>, "id" | "model"> & { switchMode: boolean };
+function sameTaskModel(a: TaskSelection["model"], b: TaskSelection["model"]) {
+  return a?.providerId === b?.providerId && a?.modelId === b?.modelId;
+}
 
 type Store = {
   chats: ChatSummary[];
@@ -71,15 +85,16 @@ type Store = {
    * aside while another read is under way instead of making it stale.
    */
   reload: (options?: { include?: string | null; background?: boolean }) => Promise<ReloadOutcome>;
-  /** Counts the reads that landed, so a page can act on each new list whoever asked for it. */
-  readVersion: number;
+  /** A page which already reads on mount and focus only needs to follow changes. */
+  lastRead: ListRead;
   loadMore: () => Promise<string | null>;
   projectPages: Record<string, ProjectPage | undefined>;
   loadProjectPage: (workspaceId: string, cursor?: string) => Promise<string | null>;
   /** Makes reads already under way stale: they started before a change and must not land after it. */
   invalidate: () => void;
-  /** Replaces one conversation with what the service returned for it. */
-  update: (chat: ChatSummary) => void;
+  update: (before: Pick<ChatSummary, "id"> & Partial<ChatSummary>, saved: ChatSummary, change: SummaryChange) => void;
+  pendingModelPreferences: (id: string) => ModelPreferenceWrite | undefined;
+  saveModelPreferences: (chat: ChatSummary, value: ChatScopedPreferences, task?: TaskSelection) => ModelPreferenceWrite;
   /** Takes a conversation out of the list (deleted or archived) and tells whoever has it open. */
   remove: <T>(ids: string | string[], commit: () => Promise<T>) => Promise<T>;
   /** `remaining` is the list without it, for a page that has to open another. */
@@ -102,7 +117,7 @@ type Store = {
   /** Hears what each background note-taking run did, until the returned function is called. */
   onMemory: (listener: (notice: MemoryNotice) => void) => () => void;
   /** Hears each sub-agent start, step and end, in any conversation. */
-  onSubagent: (listener: (notice: SubagentNotice) => void) => () => void;
+  onSubagent: (listener: SubagentListener) => () => void;
 };
 
 const ConversationStoreContext = createContext<Store | null>(null);
@@ -132,7 +147,7 @@ export function ConversationStoreProvider({ children }: { children: ReactNode })
   const setCreating = useCallback((creating: boolean, workspaceGrantId?: string) => {
     setCreation(creating ? { workspaceGrantId } : null);
   }, []);
-  const [readVersion, setReadVersion] = useState(0);
+  const [lastRead, setLastRead] = useState<ListRead>({ version: 0, source: "mount" });
   const request = useRef(0);
   const inFlight = useRef(0);
   const visibleIdRef = useRef(activeId ?? selectedId);
@@ -145,7 +160,7 @@ export function ConversationStoreProvider({ children }: { children: ReactNode })
   useEffect(() => { chatsRef.current = chats; }, [chats]);
   const turnListeners = useRef(new Set<(notice: TurnNotice) => void>());
   const memoryListeners = useRef(new Set<(notice: MemoryNotice) => void>());
-  const subagentListeners = useRef(new Set<(notice: SubagentNotice) => void>());
+  const subagentListeners = useRef(new Set<SubagentListener>());
   const changedListeners = useRef(new Set<ChangeListener>());
   // Only writes started and completed on the same ready stream can rely on
   // hearing every removal. The initial connection has no such guarantee.
@@ -160,8 +175,13 @@ export function ConversationStoreProvider({ children }: { children: ReactNode })
       if (!data || data.archived) throw new Error(t("chatState.sendContextLost"));
     };
   }, []);
-  // A change heard while a read is under way is read after it, not dropped.
-  const readAgain = useRef(false);
+  // Coalesce overlapping refreshes. A change must still reach the filtered
+  // list even if a second window return is queued after it.
+  const readAgain = useRef<"return" | "change" | null>(null);
+  // A foreground read started after a stream notice may already cover it.
+  // Keep notices separate from reads required by removals and invalidations.
+  const pendingNotice = useRef<{ due: boolean } | null>(null);
+  const pendingReadIds = useRef<Set<string> | null>(null);
 
   const invalidatePage = useCallback(() => {
     loadingMore.current = null;
@@ -171,7 +191,7 @@ export function ConversationStoreProvider({ children }: { children: ReactNode })
   const invalidate = useCallback((replace = false) => {
     // A write can invalidate the very read that would enable a conversation
     // opened from search. Keep that read scheduled unless a new one replaces it.
-    if (!replace && inFlight.current) readAgain.current = true;
+    if (!replace && inFlight.current) readAgain.current = "change";
     request.current += 1;
     // An invalidated page cannot release its own lock in finally. A local
     // preference write can invalidate it without starting a fresh list read.
@@ -202,31 +222,55 @@ export function ConversationStoreProvider({ children }: { children: ReactNode })
     try { window.localStorage.setItem(SIDEBAR_FOLDS, JSON.stringify(sidebarFolds)); } catch { /* Folding still applies in this window. */ }
   }, [sidebarFolds]);
 
-  const reload = useCallback(async ({ include = null, background = false }: { include?: string | null; background?: boolean } = {}): Promise<ReloadOutcome> => {
+  const update = useCallback<Store["update"]>((before, saved, change) => {
+    if (!removing.current.has(before.id)) setChats(current => mergeConversationReceipt(current, before, saved, change));
+  }, []);
+  const reconcileReceipts = useCallback((ids: Set<string>, rows: ChatSummary[]) => {
+    const revision = request.current;
+    for (const chat of rows) {
+      if (!chat.unread || !ids.has(chat.id)) continue;
+      void chatApi.getConversation(chat.id).then(({ data }) => {
+        if (!data || request.current !== revision) return;
+        update(chat, data, "unread");
+      }).catch(() => { /* A reconnect or a later change refreshes unread state. */ });
+    }
+  }, [update]);
+
+  const reload = useCallback(async ({ include = visibleIdRef.current, background = false }: { include?: string | null; background?: boolean } = {},
+    source: ListRead["source"] = "change"): Promise<ReloadOutcome> => {
     if (removing.current.size) {
-      readAgain.current = true;
+      readAgain.current = "change";
       return { status: "superseded" };
     }
-    if (background && inFlight.current > 0) return { status: "superseded" };
+    if (background && inFlight.current > 0) {
+      if (source === "change") readAgain.current = "change";
+      else if (source === "return") readAgain.current ??= "return";
+      return { status: "superseded" };
+    }
     invalidate(true);
     const id = request.current;
+    const notice = pendingNotice.current;
+    const receipts = new Set<string>();
+    pendingReadIds.current = receipts;
+    let committed: ChatSummary[] | undefined;
     inFlight.current += 1;
     try {
       const payload = await chatApi.listConversations();
       const list = payload.data ?? [];
-      let unavailable = false;
+      let unavailable: "archived" | "deleted" | undefined;
       if (include && !list.some(chat => chat.id === include)) {
         const kept = await chatApi.getConversation(include);
         if (kept.data && !kept.data.archived) list.push(kept.data);
         // A missing row in a paged list proves nothing. A second read can
         // confirm another window deleted or archived this known conversation.
-        else unavailable = kept.data === null || !!kept.data?.archived;
+        else if (kept.data === null) unavailable = "deleted";
+        else if (kept.data?.archived) unavailable = "archived";
       }
       if (id !== request.current) return { status: "superseded" };
       if (include && unavailable) {
         const removed = chatsRef.current.find(chat => chat.id === include);
         setSelectedId(current => current === include ? null : current);
-        for (const listener of removedListeners.current.keys()) listener(include, list, removed);
+        for (const listener of removedListeners.current.keys()) listener(include, list, removed, unavailable === "archived");
       }
       const grants = payload.workspaces;
       const commit = () => {
@@ -237,14 +281,18 @@ export function ConversationStoreProvider({ children }: { children: ReactNode })
           const known = chatsRef.current.find(chat => chat.id === current);
           if (known) {
             list.push(known);
-            readAgain.current = true;
+            readAgain.current = "change";
           }
+        } else if (notice && notice === pendingNotice.current) {
+          // Only this notice is covered. A change during the read still needs its own refresh.
+          pendingNotice.current = null;
         }
         // A page started during the refresh still belongs to the old list,
         // even if the new first page happens to return the same cursor.
         invalidatePage();
         clearProjectRequests();
         setProjectPages({});
+        committed = list;
         setChats(list);
         if (grants) {
           workspacesRef.current = grants;
@@ -253,7 +301,9 @@ export function ConversationStoreProvider({ children }: { children: ReactNode })
         cursorRef.current = payload.pageInfo?.nextCursor ?? null;
         setNextCursor(cursorRef.current);
         setIsLoading(false);
-        setReadVersion(version => version + 1);
+        // Confirming a missing selection also notified removal listeners. A
+        // filtered list may still need the archived row even on window return.
+        setLastRead({ version: id, source: unavailable ? "change" : source });
       };
       const visible = grants ? sidebarWorkspaces(grants, list) : null;
       const remainingProjects = new Set(visible?.map(workspace => workspace.id));
@@ -266,7 +316,7 @@ export function ConversationStoreProvider({ children }: { children: ReactNode })
         finally { if (workspaceExit.current === exit) workspaceExit.current = null; }
         if (exit.signal.aborted) return { status: "superseded" };
       } else commit();
-      return { status: "read", list };
+      return { status: "read", list, version: id };
     } catch (error) {
       if (id !== request.current) return { status: "superseded" };
       // A list that could not be read cannot disprove anything; it stays as it was.
@@ -274,12 +324,21 @@ export function ConversationStoreProvider({ children }: { children: ReactNode })
       return { status: "failed", message: error instanceof Error ? error.message : t("chatApi.listConversationsFailed") };
     } finally {
       inFlight.current -= 1;
+      if (pendingReadIds.current === receipts) {
+        pendingReadIds.current = null;
+        if (receipts.size) reconcileReceipts(receipts, committed ?? chatsRef.current);
+      }
+      if (!inFlight.current && pendingNotice.current?.due) {
+        pendingNotice.current = null;
+        readAgain.current = "change";
+      }
       if (inFlight.current === 0 && !removing.current.size && readAgain.current) {
-        readAgain.current = false;
-        void reloadRef.current({ include: visibleIdRef.current, background: true });
+        const next = readAgain.current;
+        readAgain.current = null;
+        void reloadRef.current({ background: true }, next);
       }
     }
-  }, [clearProjectRequests, invalidate, invalidatePage]);
+  }, [clearProjectRequests, invalidate, invalidatePage, reconcileReceipts]);
   const reloadRef = useRef(reload);
   useEffect(() => { reloadRef.current = reload; }, [reload]);
 
@@ -333,8 +392,6 @@ export function ConversationStoreProvider({ children }: { children: ReactNode })
     }
   }, []);
 
-  const update = useCallback((chat: ChatSummary) => setChats(current => current.map(item => item.id === chat.id ? chat : item)), []);
-
   const applyRemoval = useCallback(async (ids: string[]) => {
     // The service event may precede the response to the same local action.
     // Both callers must wait for the same DOM removal before restoring focus.
@@ -370,8 +427,8 @@ export function ConversationStoreProvider({ children }: { children: ReactNode })
       for (const id of targets) removing.current.delete(id);
       finish();
       if (!removing.current.size && !inFlight.current && readAgain.current) {
-        readAgain.current = false;
-        void reloadRef.current({ include: visibleIdRef.current, background: true });
+        readAgain.current = null;
+        void reloadRef.current({ background: true });
       }
     }
     await Promise.all(pending);
@@ -381,6 +438,75 @@ export function ConversationStoreProvider({ children }: { children: ReactNode })
     removedListeners.current.set(listener, phase);
     return () => { removedListeners.current.delete(listener); };
   }, []);
+
+  // The chat page can unmount and reopen between two selections. Keep each
+  // conversation's writes in order until the last one settles or the row leaves.
+  const modelWrites = useRef(new Map<string, ModelPreferenceWrite & { owner: object }>());
+  useEffect(() => {
+    const writes = modelWrites.current;
+    const off = onRemoved(id => { writes.delete(id); }, "confirmed");
+    return () => { off(); writes.clear(); };
+  }, [onRemoved]);
+  const pendingModelPreferences = useCallback((id: string) => modelWrites.current.get(id), []);
+  const saveModelPreferences = useCallback<Store["saveModelPreferences"]>(({ id, modelPreferences, task: originalTask }, value, task) => {
+    const writes = modelWrites.current;
+    const previous = writes.get(id);
+    const owner = previous?.owner ?? {};
+    const ownsWrite = () => writes.get(id)?.owner === owner;
+    // Changing a task doesn't advance the conversation timestamp. Compare
+    // the task itself so a late response cannot undo a newer list refresh.
+    const publishTask = (model: TaskSelection["model"]) => {
+      if (!task || !originalTask) return;
+      setChats(rows => rows.map(row => row.id === id && row.task?.id === task.id && sameTaskModel(row.task.model, originalTask.model)
+        ? { ...row, task: { ...row.task, model } } : row));
+    };
+    const prior = previous?.settled ?? Promise.resolve({ confirmed: modelPreferences ?? null });
+    const settled: ModelPreferenceWrite["settled"] = prior.then(async ({ confirmed }) => {
+      if (!ownsWrite()) return { confirmed };
+      try {
+        // A task turn omits the model from the request. Change its owner
+        // before enabling chat mode, even when the user leaves this page.
+        if (task) {
+          const { data } = await taskApi.update(task.id, { model: task.model });
+          if (!ownsWrite()) return { confirmed };
+          if (data?.id !== task.id || data.chatId !== id || !sameTaskModel(data.model, task.model)) throw new Error(t("tasks.saveFailed"));
+          invalidate();
+          publishTask(data.model);
+          if (!task.switchMode) return { confirmed };
+        }
+        const { data } = await chatApi.setModelPreferences(id, value);
+        if (!ownsWrite()) return { confirmed };
+        if (data?.id !== id || !data.modelPreferences) throw new Error(t("chatPrefs.saveFailed"));
+        invalidate();
+        update({ id, modelPreferences: confirmed }, data, "modelPreferences");
+        return { confirmed: data.modelPreferences };
+      } catch (error) {
+        if (!ownsWrite()) return { confirmed };
+        // A missing response can follow a committed write. Verify that
+        // conversation before rolling back a selection on a reopened page.
+        const message = error instanceof Error ? error.message : t("chatPrefs.saveFailed");
+        const latest = await chatApi.getConversation(id).catch(() => null);
+        if (!ownsWrite()) return { confirmed };
+        const saved = latest?.data;
+        if (saved?.id === id && "modelPreferences" in saved) {
+          invalidate();
+          update({ id, modelPreferences: confirmed }, saved, "modelPreferences");
+          if (task && saved.task?.id === task.id) publishTask(saved.task.model);
+          const taskSaved = !task || (saved.task?.id === task.id && sameTaskModel(saved.task.model, task.model));
+          const matched = taskSaved && ((task && !task.switchMode) || sameModelPreferences(saved.modelPreferences, value));
+          return { confirmed: saved.modelPreferences ?? null, error: matched ? undefined : message };
+        }
+        const known = chatsRef.current.find(row => row.id === id)?.modelPreferences;
+        if (!task && known && sameModelPreferences(known, value)) return { confirmed: known };
+        return { confirmed, error: message };
+      } finally {
+        if (writes.get(id)?.settled === settled) writes.delete(id);
+      }
+    });
+    const write = { value, settled, owner, waitsForTask: !!task };
+    writes.set(id, write);
+    return write;
+  }, [invalidate, update]);
 
   const remove = useCallback(async <T,>(ids: string | string[], commit: () => Promise<T>) => {
     // A removed row can already have been restored and reopened when the
@@ -399,7 +525,7 @@ export function ConversationStoreProvider({ children }: { children: ReactNode })
     return () => { changedListeners.current.delete(listener); };
   }, []);
 
-  const onSubagent = useCallback((listener: (notice: SubagentNotice) => void) => {
+  const onSubagent = useCallback((listener: SubagentListener) => {
     subagentListeners.current.add(listener);
     return () => { subagentListeners.current.delete(listener); };
   }, []);
@@ -418,9 +544,9 @@ export function ConversationStoreProvider({ children }: { children: ReactNode })
   useEffect(() => {
     const remembered = window.localStorage.getItem(lastActiveChatKey());
     if (remembered) setSelectedId(current => current ?? remembered);
-    if (request.current === 0) void reload({ include: remembered, background: true });
+    if (request.current === 0) void reload({ include: remembered, background: true }, "mount");
   }, [reload]);
-  useRefreshOnReturn(() => { void reload({ include: visibleIdRef.current, background: true }); });
+  useRefreshOnReturn(() => { void reload({ background: true }, "return"); });
   // Whatever changes the conversations elsewhere (a task, another window, the
   // service finishing an answer) is heard here and read again. The browser
   // reconnects a dropped connection by itself; `ready` on each connection reads
@@ -431,8 +557,12 @@ export function ConversationStoreProvider({ children }: { children: ReactNode })
     let timer = 0;
     const readSoon = () => {
       window.clearTimeout(timer);
+      const notice = { due: false };
+      pendingNotice.current = notice;
       timer = window.setTimeout(() => {
-        if (inFlight.current > 0) { readAgain.current = true; return; }
+        if (pendingNotice.current !== notice) return;
+        if (inFlight.current > 0) { notice.due = true; return; }
+        pendingNotice.current = null;
         void reloadRef.current({ include: visibleIdRef.current, background: true });
       }, COALESCE_MS);
     };
@@ -441,6 +571,11 @@ export function ConversationStoreProvider({ children }: { children: ReactNode })
     const tellChanged = (source: SchedulerSource | "reconnect") => {
       for (const listener of changedListeners.current) {
         try { listener(source); } catch { /* One listener failing does not keep the others from hearing it. */ }
+      }
+    };
+    const tellSubagents = (notice: SubagentNotice | "ready") => {
+      for (const listener of subagentListeners.current) {
+        try { listener(notice); } catch { /* One listener failing does not keep the others from hearing it. */ }
       }
     };
     source.addEventListener("error", () => { connection.current = null; refreshOnReady = true; });
@@ -452,6 +587,8 @@ export function ConversationStoreProvider({ children }: { children: ReactNode })
       const ready = event.data ? JSON.parse(event.data) : null;
       if (ready) reloadRestoredWorkspace(ready.version);
       connection.current = {};
+      // A background task can finish after the card's first read but before this subscription.
+      tellSubagents("ready");
       if (refreshOnReady) {
         readSoon();
         tellChanged("reconnect");
@@ -485,16 +622,11 @@ export function ConversationStoreProvider({ children }: { children: ReactNode })
         }
       } catch { /* Older notices only request a full read. */ }
       if (!Array.isArray(readIds)) { readSoon(); return; }
-      const ids = new Set(readIds);
-      const revision = request.current;
-      for (const chat of chatsRef.current) {
-        if (!chat.unread || !ids.has(chat.id)) continue;
-        void chatApi.getConversation(chat.id).then(({ data }) => {
-          if (!data || request.current !== revision) return;
-          setChats(current => current.map(item => item.id === data.id && (item.updatedAt ?? item.lastMessageAt) <= (data.updatedAt ?? data.lastMessageAt)
-            ? { ...item, unread: data.unread, updatedAt: data.updatedAt } : item));
-        }).catch(() => { /* A reconnect or a later change refreshes unread state. */ });
-      }
+      // The incoming snapshot can introduce an unread row we haven't seen yet.
+      // Recheck only affected rows without replacing either paged list.
+      if (pendingReadIds.current) {
+        for (const id of readIds) pendingReadIds.current.add(id);
+      } else reconcileReceipts(new Set(readIds), chatsRef.current);
     });
     source.addEventListener("turn", event => {
       let notice: TurnNotice;
@@ -514,18 +646,16 @@ export function ConversationStoreProvider({ children }: { children: ReactNode })
     source.addEventListener("subagent", event => {
       let notice: SubagentNotice;
       try { notice = JSON.parse((event as MessageEvent<string>).data); } catch { return; }
-      for (const listener of subagentListeners.current) {
-        try { listener(notice); } catch { /* One listener failing does not keep the others from hearing it. */ }
-      }
+      tellSubagents(notice);
     });
-    return () => { connection.current = null; window.clearTimeout(timer); source.close(); };
-  }, [applyRemoval]);
+    return () => { connection.current = null; pendingNotice.current = null; window.clearTimeout(timer); source.close(); };
+  }, [applyRemoval, reconcileReceipts]);
 
   const value = useMemo<Store>(() => ({
-    checkAfterDisconnect,
-    chats, workspaces, sidebarFolds, setSidebarFold, setChats, isLoading, nextCursor, isLoadingMore, reload, readVersion, loadMore, projectPages, loadProjectPage, invalidate, update, remove, onRemoved, onChanged,
+    checkAfterDisconnect, pendingModelPreferences, saveModelPreferences,
+    chats, workspaces, sidebarFolds, setSidebarFold, setChats, isLoading, nextCursor, isLoadingMore, reload, lastRead, loadMore, projectPages, loadProjectPage, invalidate, update, remove, onRemoved, onChanged,
     activeId, selectedId, setActiveId, workingId, setWorkingId, isCreating, creatingWorkspaceId, setCreating, onTurn, onMemory, onSubagent,
-  }), [chats, workspaces, sidebarFolds, setSidebarFold, isLoading, nextCursor, isLoadingMore, reload, readVersion, loadMore, projectPages, loadProjectPage, invalidate, update, remove, onRemoved, onChanged, checkAfterDisconnect, activeId, selectedId, setActiveId, workingId, isCreating, creatingWorkspaceId, setCreating, onTurn, onMemory, onSubagent]);
+  }), [chats, workspaces, sidebarFolds, setSidebarFold, isLoading, nextCursor, isLoadingMore, reload, lastRead, loadMore, projectPages, loadProjectPage, invalidate, update, remove, onRemoved, onChanged, checkAfterDisconnect, pendingModelPreferences, saveModelPreferences, activeId, selectedId, setActiveId, workingId, isCreating, creatingWorkspaceId, setCreating, onTurn, onMemory, onSubagent]);
   return <ConversationStoreContext.Provider value={value}>{children}</ConversationStoreContext.Provider>;
 }
 

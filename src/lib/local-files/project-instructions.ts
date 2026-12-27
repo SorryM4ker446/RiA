@@ -1,5 +1,6 @@
 import { lstat, open, stat } from "node:fs/promises";
-import { join, posix } from "node:path";
+import { join } from "node:path";
+import { PROJECT_INSTRUCTION_NAME as filename, type ProjectInstructionFile } from "./instruction-file";
 import { LOCAL_FILE_LIMITS, LocalFileRefused } from "@/lib/local-files/limits";
 import { resolveProjectFile } from "@/lib/local-files/safe-path";
 import type { ConversationWorkspace } from "@/lib/local-files/workspace";
@@ -7,17 +8,9 @@ import { contentHash } from "@/lib/project-files/text";
 import { t, tf } from "@/lib/locale";
 import { ApiError } from "@/lib/server/api-error";
 
-const filename = "AGENTS.md";
-
-export type ProjectInstructionFile = { grantId: string; path: string; hash: string };
+export { isProjectInstructionFile, type ProjectInstructionFile } from "./instruction-file";
 export type ProjectInstructions = { status: "loaded"; bytes: number; file: ProjectInstructionFile; prompt: string }
   | { status: "too-large"; bytes: number } | { status: "unreadable" } | null;
-
-export function isProjectInstructionFile(source: ProjectInstructionFile | undefined, file: { grantId: string; path: string }) {
-  if (!source || file.grantId !== source.grantId) return false;
-  const relative = posix.normalize(file.path.replaceAll("\\", "/"));
-  return relative === filename || relative === source.path;
-}
 
 export async function readProjectInstructions(workspace: ConversationWorkspace | null): Promise<ProjectInstructions> {
   if (!workspace) return null;

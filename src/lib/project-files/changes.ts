@@ -9,6 +9,8 @@ export const projectChangeItemsSchema = z.array(z.object({
   action: z.enum(["mkdir", "rmdir", "write", "remove"]).optional(),
 }));
 export type ProjectChangeItems = z.infer<typeof projectChangeItemsSchema>;
+export type SnapshotFailure = "too-large" | "snapshot-failed";
+export type EditRecovery = "tracked" | SnapshotFailure | "record-failed";
 
 export type ChangeOwner = {
   chatId?: string | null;

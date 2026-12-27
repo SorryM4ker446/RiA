@@ -22,6 +22,19 @@ export const terminalLogReferenceSchema = z.object({
   complete: z.boolean(), expiresAt: z.string(),
 });
 export type TerminalLogReference = z.infer<typeof terminalLogReferenceSchema>;
+
+export const backgroundTerminalResultSchema = z.object({
+  status: z.enum(["completed", "failed", "stopped", "timed-out"]),
+  exitCode: z.number().int().nullable(),
+  finishedAt: z.iso.datetime(),
+  stdout: z.string(),
+  stderr: z.string(),
+  outputOmitted: z.boolean(),
+  cwd: z.string().optional(),
+  log: terminalLogReferenceSchema.optional(),
+});
+
+export type BackgroundTerminalOutcome = Pick<z.infer<typeof backgroundTerminalResultSchema>, "status" | "exitCode" | "log" | "cwd"> & { command: string };
 export const terminalBindingSchema = z.strictObject({
   interactive: z.literal(true).optional(),
   sessionId: z.uuid(), grantId: z.string().min(1).max(200), revision: z.string().min(1), cwd: z.string().min(1).max(4000),
@@ -90,4 +103,9 @@ export type TerminalOutputEvidence = z.infer<typeof terminalOutputEvidenceSchema
 // The complete command belongs to the tool input and the live session view.
 // Echoing it in each result duplicates large scripts throughout chat history.
 export type TerminalCommandResult = Omit<TerminalSessionView, "command">;
+/** Only the unread output is delivered by a status check or input write. */
+export type TerminalCommandUpdate = Omit<TerminalCommandResult, "stdout" | "stderr"> & {
+  newStdout: string; newStderr: string; omittedBytes?: number;
+  modelOutputOmitted?: true; outputEvidence?: TerminalOutputEvidence;
+};
 export const terminalRuntimeAllowed = () => ["desktop", "test"].includes(process.env.APP_RUNTIME ?? "") && (process.platform === "win32" || process.env.APP_RUNTIME === "test");

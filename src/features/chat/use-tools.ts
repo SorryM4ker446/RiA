@@ -8,7 +8,7 @@ import { UIMessage } from "ai";
 import { DRAFT_CHAT, type BeginDirect, type ConversationSession } from "./conversation-session";
 import { remainingAttachments } from "./use-media-generation";
 import { useCallback, useEffect, useMemo, useRef, useState } from "react";
-import { chatApi, persistConversationMessage } from "@/features/chat/api-client";
+import { chatApi, persistConversationMessage, persistDirectResult } from "@/features/chat/api-client";
 import type { SkillCatalogItem, ToolCatalogItem, ToolDocumentSelection } from "@/features/chat/types";
 import { COMPACT_CONTEXT_TOOL } from "@/lib/chat/compact-context";
 
@@ -126,9 +126,12 @@ export function useTools({ session, beginDirect, loadChats, modelMode }: Options
       const failed = results.filter(result => "errorText" in result).length;
       const summary = failed === results.length ? t("chat.convert.failed") : failed ? tf("chat.convert.partlyDone", { done: results.length - failed, failed }) : t("chat.convert.done");
       const items: PersistedAssistantToolItem[] = results.map(result => ({ toolName: "convertDocument", toolCallId: result.call.toolCallId, input: result.call.input, ...("errorText" in result ? { state: "output-error", errorText: result.errorText } : { state: "output-available", output: result.output }) }));
-      await persistConversationMessage({ chatId, role: "assistant", content: encodePersistedAssistantToolMessage({ type: "assistant-tool-message", text: summary, tools: items }), clientMessageId: assistantMessageId, ...(failed === results.length ? { status: "error" } : {}) });
+      const metadata = await persistDirectResult({
+        chatId, promptId: userMessageId, clientMessageId: assistantMessageId, status: failed === results.length ? "error" : "success",
+        content: encodePersistedAssistantToolMessage({ type: "assistant-tool-message", text: summary, tools: items }),
+      });
       if (target.isDisposed) return { failed: true };
-      chat.messages = chat.messages.map(message => message.id === assistantMessageId ? { ...message, metadata: { createdAt: new Date().toISOString() }, parts: [{ type: "text", text: summary }, ...results.map(result => part(result.call, "errorText" in result ? { state: "output-error", errorText: result.errorText } : { state: "output-available", output: result.output }))] } : message);
+      chat.messages = chat.messages.map(message => message.id === assistantMessageId ? { ...message, metadata, parts: [{ type: "text", text: summary }, ...results.map(result => part(result.call, "errorText" in result ? { state: "output-error", errorText: result.errorText } : { state: "output-available", output: result.output }))] } : message);
       if (failed < results.length && params.files.length) {
         const sent = results.flatMap((result, index) => "errorText" in result ? [] : [params.files[index]]);
         session.setDraft(current => ({ ...current, attachments: remainingAttachments(current.attachments, sent) }));
@@ -136,7 +139,7 @@ export function useTools({ session, beginDirect, loadChats, modelMode }: Options
       await loadChats({ silent: true });
       return { failed: failed === results.length };
     } catch (error) {
-      if (!target.isDisposed) chat.messages = chat.messages.filter(message => message.id !== assistantMessageId && (persistedUser || message.id !== userMessageId));
+      if (!target.isDisposed && !persistedUser) chat.messages = chat.messages.filter(message => message.id !== assistantMessageId && message.id !== userMessageId);
       throw error;
     } finally { finish(); }
   }

@@ -1,0 +1,37 @@
+# RiA documentation
+
+[English quick start](../README.md#get-started) · [简体中文快速上手](../README.zh-CN.md#开始使用)
+
+These guides follow the current source tree. RiA runs as a Windows desktop application. For a particular installed version, use the documentation at its release tag.
+
+## Use RiA
+
+| Goal | Start here |
+| --- | --- |
+| Choose a model and understand the bill | [Model settings and usage](model-usage.md) covers defaults, fallbacks, limits and [cost per reply](model-usage.md#turn-usage). |
+| Change direction during a reply | [Conversations](conversation-management.md) covers steering, queueing, stopping, recovery, search and export. [Execution history](execution-history.md) shows which actions actually ran. |
+| Follow a multi-step task | [Plans and questions](plans-and-questions.md) explains when RiA waits for input. [Sub-agents](subagents.md) covers delegated context, scope and background reports. |
+| Control what the assistant remembers | [Context management](context-management.md) covers summaries and earlier messages in one conversation. [Long-term memory](long-term-memory.md) covers notes used across conversations. |
+| Work on local files | [Terminal and file tools](terminal-tools.md) covers [approval rules](terminal-tools.md#approval-rules), individual files, workspace instructions, PowerShell, diffs and recovery. |
+| Reuse instructions or add tools | [Assistant templates](assistant-templates.md), [available tools](tool-readiness.md), [MCP and HTTP connections](extensions.md) and [plugin packages and Skills](plugin-packages.md) |
+| Find evidence in documents or on the web | [Knowledge library](document-knowledge.md) covers import, synced folders, indexing and citations. See also [document conversion](document-processor.md) and [web search and page reading](web-search-budget-and-quality.md). |
+| Use attachments and generated media | [Media storage](media-storage.md) covers upload and cleanup. [Media library](media-library.md) covers generation, references and reuse. |
+| Schedule work | [Tasks](tasks.md) explains launch conditions, approvals and notifications. [Workspace reviews](workspace-reviews.md) describes the recorded activity a review can use. |
+
+## Maintain a workspace
+
+- [Data and cache locations](data-location.md) explains what moves to another drive and what stays on the machine.
+- [Portable backups and restore](workspace-backups.md) lists included data, exclusions and the safety copy created before replacement.
+- [Workspace upgrades](workspace-upgrade.md) covers older databases, ownership choices and recovery.
+- [Local access and security](api-security.md) documents the session boundary, request limits and error responses.
+
+## Develop and verify
+
+| Task | Guide |
+| --- | --- |
+| Run the desktop app and locate the code | [Project structure](project-structure.md) and [desktop development](desktop.md) |
+| Integrate with the local service | [Local API](local-api.md) including submission receipts, stream reconnection, steering and workspace replacement |
+| Add or change a tool | [Tool execution pipeline](tool-trigger-unified-pipeline.md) and [tool capabilities and checks](tool-readiness.md) |
+| Maintain provider metadata | [Model catalog](model-catalog.md) |
+| Choose validation for a change | [Local tests](testing.md) and [GitHub Actions](ci-validation.md) |
+| Package and check a Windows release | [Build and updates](desktop.md) and [Windows release acceptance](windows-release-acceptance.md) |

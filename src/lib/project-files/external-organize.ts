@@ -2,8 +2,7 @@ import { randomUUID } from "node:crypto";
 import { writeFile } from "node:fs/promises";
 import path from "node:path";
 import { isDeepStrictEqual } from "node:util";
-import { z } from "zod";
-import { autoReviewSchema } from "@/lib/approvals/auto-review-schema";
+import type { z } from "zod";
 import { commitFile } from "@/lib/checkpoints/commit";
 import { matchesFileRecoveryMetadata, readFileRecoveryMetadata, type FileRecoveryMetadata } from "@/lib/checkpoints/file-metadata";
 import { prepareEditCheckpoint } from "@/lib/checkpoints/record";
@@ -18,37 +17,20 @@ import { runProjectChanges } from "./changes";
 import { unifiedDiff } from "./edits";
 import { externalFileWorkspace } from "./external";
 import { externalFileEntry, externalFileId, filePathKey } from "./external-target";
-import { PROJECT_FILE_LIMITS, publishEditConflict, readBoundVersion } from "./service";
+import { PROJECT_FILE_LIMITS } from "./inputs/file";
+import { externalOrganizeInput } from "./inputs/external";
+import { publishEditConflict, readBoundVersion, verifyBoundVersion } from "./service";
 
-const absolute = z.string().min(1).max(4000).describe("Absolute path including the filename.");
-const instructions = z.string().regex(/^[a-f0-9]{16}$/).optional();
-const fields = {
-  operation: z.enum(["create", "copy", "rename", "move", "delete"]),
-  path: absolute, destination: absolute.optional(),
-  content: z.string().max(PROJECT_FILE_LIMITS.editCharacters).refine(text => !text.includes("\0") && !/[\uD800-\uDFFF]/u.test(text)).optional(),
-  reason: z.string().trim().min(1).max(500),
-  instructionsVersion: instructions, destinationInstructionsVersion: instructions,
-};
-const bindingSchema = z.strictObject({
-  scope: z.literal("single-file"), requestHash: z.string(),
-  absolutePath: absolute, parent: z.string(), version: z.string().nullable(),
-  destination: absolute.optional(), destinationParent: z.string().optional(),
-  bytes: z.number().int().nonnegative(), diff: z.string().optional(),
-  workspaceId: z.string().nullable(), workspaceRevision: z.string().nullable(),
-  sourceWorkspace: z.boolean(), destinationWorkspace: z.boolean(),
-});
-const valid = ({ operation, content, destination, destinationInstructionsVersion }: {
-  operation: string; content?: string; destination?: string; destinationInstructionsVersion?: string;
-}) => (operation === "create") === (content !== undefined)
-  && ["copy", "move", "rename"].includes(operation) === (destination !== undefined)
-  && (destination !== undefined || destinationInstructionsVersion === undefined);
+export { externalOrganizeInput, externalOrganizeModelInput } from "./inputs/external";
 
-export const externalOrganizeModelInput = z.strictObject(fields).refine(valid);
-export const externalOrganizeInput = z.strictObject({ ...fields, binding: bindingSchema.optional(), autoReview: autoReviewSchema.optional() }).refine(valid);
 type Input = z.infer<typeof externalOrganizeInput>;
 type Entry = Awaited<ReturnType<typeof externalFileEntry>>;
 type Workspace = Awaited<ReturnType<typeof externalFileWorkspace>>;
-type Owner = { chatId: string; runId: string; toolCallId?: string; recordProgress: (output: unknown) => Promise<void> };
+type Owner = {
+  chatId: string; runId: string; toolCallId?: string;
+  recordProgress: (output: unknown) => Promise<void>;
+  beforeSubmit?: () => Promise<void>;
+};
 type ChangedFile = TerminalFileChange & { grantId: string; cwd: string; external: true; workspaceId: string | null };
 
 const changed = () => new ApiError({ code: "CONFLICT", message: t("server.projectChange.targetChanged") });
@@ -98,7 +80,7 @@ async function plan(input: Input, chatId: string, signal?: AbortSignal) {
   // The original workspace is descriptive only for a wholly external operation.
   const context = input.binding && !sourceWorkspace && !destinationWorkspace ? input.binding :
     { workspaceId: workspace?.id ?? null, workspaceRevision: workspace?.revision ?? null };
-  const binding: z.infer<typeof bindingSchema> = {
+  const binding: NonNullable<Input["binding"]> = {
     scope: "single-file", workspaceId: context.workspaceId, workspaceRevision: context.workspaceRevision,
     sourceWorkspace, destinationWorkspace, absolutePath: source.absolute, parent: source.parent, version: source.identity,
     ...(destination ? { destination: destination.absolute, destinationParent: destination.parent } : {}),
@@ -180,6 +162,7 @@ export async function applyExternalOrganize(raw: Input, owner: Owner, signal?: A
         await verify(entry, null);
       };
       await verifyNew();
+      await owner.beforeSubmit?.();
       const result = await commitFile(entry.absolute, null, {
         hash, metadata, write: async temporary => {
           // On Windows, setting up the private staging directory crosses a process boundary.
@@ -187,7 +170,7 @@ export async function applyExternalOrganize(raw: Input, owner: Owner, signal?: A
           await writeFile(temporary, bytes, { flag: "wx", mode: 0o600 });
           return true;
         },
-      }, { signal, verifyBeforePublish: verifyNew }).catch(error => {
+      }, { signal, verifyBeforePublish: verifyNew, authorizePublish: owner.beforeSubmit }).catch(error => {
         if (metadata && (error as NodeJS.ErrnoException).code === "EACCES") throw metadataUnavailable();
         throw error;
       });
@@ -204,14 +187,20 @@ export async function applyExternalOrganize(raw: Input, owner: Owner, signal?: A
       using saved = await checkpoint(source, metadata!, null);
       if (saved.snapshotFailure) throw new ApiError({ code: "SERVICE_UNAVAILABLE", message: t("server.projectChange.snapshotRequired") });
       const result = await commitFile(source.absolute, hash, null, { signal, fileVersion: source.identity!, respectReadOnly: true,
-        expectedMetadata: metadata, verifyBeforeClaim: async () => {
+        expectedMetadata: metadata, authorizePublish: owner.beforeSubmit, verifyBeforeClaim: async () => {
           await verify(source, source.identity);
           if (destination) await verifyCopy(destination, copiedVersion);
+          await owner.beforeSubmit?.();
         },
       });
       await finish(source, result, async () => {
         await verify(source, null);
         if (destination) await verifyCopy(destination, copiedVersion);
+        // A deletion can still restore the claimed source. Keep an earlier
+        // copy and its checkpoint if permission expired during verification.
+        await owner.beforeSubmit?.();
+        if (destination) await verifyBoundVersion(destination.absolute, copiedVersion, changed);
+        signal?.throwIfAborted();
         return await saved.record(undefined, source.identity!) === "tracked";
       });
       return [{ ...ref(source), kind: "deleted", before: stats, after: null }];

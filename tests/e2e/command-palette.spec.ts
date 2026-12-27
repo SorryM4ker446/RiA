@@ -147,6 +147,46 @@ test("closing the palette from inside returns focus to where the user was", asyn
   await expect(composer).toBeFocused();
 });
 
+for (const key of ["Control+K", "Control+/"]) {
+  test(`${key} returns to the menu trigger after the menu item disappears`, async ({ page }) => {
+    await page.goto("/chat");
+    const title = page.locator(".chat-title");
+    const panel = key === "Control+K" ? palette(page) : page.getByRole("dialog", { name: "键盘快捷键" });
+    await title.press("ArrowDown");
+    await expect(page.getByRole("menu").locator(":focus")).toBeVisible();
+    await page.keyboard.press(key);
+    await expect(panel).toBeFocused();
+    await expect(page.getByRole("menu")).toHaveCount(0);
+    await page.keyboard.press("Escape");
+    await expect(panel).toHaveCount(0);
+    await expect(title).toBeFocused();
+  });
+
+  test(`${key} keeps the new opener when a previous panel finishes closing`, async ({ page }) => {
+    await page.goto("/chat");
+    const panel = key === "Control+K" ? palette(page) : page.getByRole("dialog", { name: "键盘快捷键" });
+    const search = page.getByRole("button", { name: /搜索会话、页面和操作/ });
+    await page.locator("textarea[data-chat-draft]").click();
+    await page.clock.install();
+    await page.clock.pauseAt(Date.now() + 1000);
+    await page.keyboard.press(key);
+    await expect(panel).toBeFocused();
+    await page.keyboard.press("Escape");
+    await expect(panel).toHaveCount(0);
+
+    // Open from a different control before the first deferred autofocus runs.
+    await search.focus();
+    await page.keyboard.press(key);
+    await expect(panel).toBeFocused();
+    await page.clock.runFor(16);
+    await expect(panel).toBeFocused();
+    await page.keyboard.press("Escape");
+    await expect(panel).toHaveCount(0);
+    await page.clock.runFor(16);
+    await expect(search).toBeFocused();
+  });
+}
+
 test("the chat title bar search opens the palette and names its shortcut", async ({ page, app }) => {
   await openWorkspace(page, app.origin);
   await page.goto(`${app.origin}/`);
@@ -203,4 +243,35 @@ test("the palette switches the chat model", async ({ page, app }) => {
   await expect(page.getByRole("option", { name: /Gemini Flash Offline/ })).toBeVisible();
   await page.keyboard.press("Enter");
   await expect(picker).toContainText("Gemini Flash Offline");
+});
+
+test("the palette changes media mode and chat model together without replacing either media selection", async ({ page, app }) => {
+  await openWorkspace(page, app.origin);
+  const models = { chat: "anthropic/claude-opus-4.6", image: "google/gemini-3.1-flash-image-preview", video: "bytedance/seedance-2.0" };
+  const ref = (modelId: string) => ({ providerId: "openrouter", modelId });
+  await configureOfflineModels(page, models);
+  for (const modelMode of ["image", "video"]) {
+    const modelPreferences = { modelMode, selectedChatModel: ref(models.chat), selectedImageModel: ref(models.image), selectedVideoModel: ref(models.video) };
+    const created = await browserApi(page, "/api/conversations", "POST", { title: "Palette " + modelMode, modelPreferences });
+    const id = created.body.data.id;
+    const endpoint = "/api/conversations/" + id;
+    const writes: unknown[] = [];
+    await page.route("**" + endpoint, route => {
+      if (route.request().method() === "PATCH") writes.push(route.request().postDataJSON());
+      return route.continue();
+    });
+    await page.goto(`${app.origin}/chat?conversationId=${id}`);
+    const picker = page.getByRole("combobox", { name: "选择模型", exact: true });
+    await expect(picker).toBeEnabled();
+    await expect(page.getByRole("combobox").filter({ hasText: modelMode === "image" ? "文生图模式" : "视频生成模式" })).toBeVisible();
+    await page.keyboard.press("Control+K");
+    await palette(page).fill("Gemini Flash Offline");
+    const saved = page.waitForResponse(response => response.url().endsWith(endpoint) && response.request().method() === "PATCH");
+    await page.getByRole("option", { name: /Gemini Flash Offline/ }).click();
+    expect((await saved).status()).toBe(200);
+    await expect(picker).toContainText("Gemini Flash Offline");
+    const expected = { ...modelPreferences, modelMode: "chat", selectedChatModel: ref("google/gemini-3-flash-preview") };
+    expect((await browserData(page, endpoint)).modelPreferences).toEqual(expected);
+    expect(writes).toEqual([{ modelPreferences: expected }]);
+  }
 });

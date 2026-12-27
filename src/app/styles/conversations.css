@@ -1,0 +1,111 @@
+.conversation-popover {
+  width: min(21rem, calc(100vw - 24px));
+  padding: 0;
+  border-radius: var(--radius-window);
+  overflow: hidden;
+}
+
+.conversation-popover > aside {
+  max-height: min(36rem, var(--radix-popover-content-available-height));
+}
+
+.conversation-popover .chat-list-scroll {
+  min-height: 4rem;
+}
+
+.conversation-more {
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  gap: 6px;
+  padding: 4px 0 2px;
+  font-size: 12px;
+  color: hsl(var(--muted-foreground));
+}
+
+.conversation-row {
+  border: 1px solid transparent;
+  border-radius: 12px;
+  transition:
+    background-color var(--dur-fast) var(--ease-out),
+    border-color var(--dur-fast) var(--ease-out),
+    box-shadow var(--dur-fast) var(--ease-out);
+}
+
+.conversation-row:hover {
+  background: hsl(var(--muted));
+}
+
+.conversation-row[data-active="true"], .conversation-row:has(.conversation-editor) {
+  background: hsl(var(--foreground) / .07);
+}
+
+.conversation-icon {
+  display: flex;
+  width: 30px;
+  height: 30px;
+  flex-shrink: 0;
+  align-items: center;
+  justify-content: center;
+  border-radius: var(--radius-control);
+  background: transparent;
+  color: hsl(var(--muted-foreground));
+  transition: background-color var(--dur-fast) var(--ease-out), color var(--dur-fast) var(--ease-out);
+}
+
+.conversation-row[data-active="true"] .conversation-icon {
+  background: hsl(var(--foreground) / .06);
+  color: hsl(var(--foreground));
+}
+
+.conversation-title {
+  font-size: 13px;
+  font-weight: 500;
+  line-height: 21px;
+}
+
+.conversation-metadata {
+  color: hsl(var(--muted-foreground));
+  font-size: 11px;
+  line-height: 16px;
+  font-variant-numeric: tabular-nums;
+}
+
+.conversation-section-label {
+  color: hsl(var(--muted-foreground));
+  font-size: 11px;
+  font-weight: 500;
+}
+
+.conversation-open:focus-visible {
+  outline: 2px solid hsl(var(--ring));
+  outline-offset: 2px;
+}
+
+.conversation-actions {
+  opacity: 0;
+  transition: opacity var(--dur-fast) var(--ease-out), background-color var(--dur-fast) var(--ease-out);
+}
+
+.conversation-row:hover .conversation-actions,
+.conversation-row:focus-within .conversation-actions,
+.conversation-row[data-active="true"] .conversation-actions,
+.conversation-actions[data-state="open"] {
+  opacity: 1;
+}
+
+.conversation-editor {
+  animation: content-in var(--dur-fast) var(--ease-out);
+}
+
+@media (min-width: 768px) {
+  .conversation-filters {
+    grid-template-columns: minmax(12rem, 1fr) minmax(7rem, 10rem) 8rem auto;
+  }
+}
+
+@media (hover: none) {
+  .conversation-actions {
+    opacity: 1;
+  }
+}

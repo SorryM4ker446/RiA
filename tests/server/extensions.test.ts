@@ -12,9 +12,9 @@ import { echoSchema, startExtensionService } from "../helpers/extension-service"
 
 const cleanup = createTestDatabase();
 const { db } = await import("@/db");
-const { saveExtension, testExtension, activateExtension, deleteExtension, listExtensions } = await import("@/lib/extensions/store");
+const { saveExtension, testExtension, activateExtension, deleteExtension, listExtensions, setExtensionToolLoading } = await import("@/lib/extensions/store");
 const { resolveToolDescriptor, listPublicToolCatalog, toolAvailability } = await import("@/tools/registry");
-const { createChatToolSet } = await import("@/tools/execution");
+const { createChatToolSet, createModelTools } = await import("@/tools/execution");
 const { chatRequestSchema } = await import("@/lib/server/request-schemas");
 const routes = await import("@/app/api/extensions/route");
 const itemRoute = await import("@/app/api/extensions/[id]/route");
@@ -106,6 +106,37 @@ test("HTTP and MCP tools require bound approval and reject malformed parameters 
   }
 });
 
+test("approval preflight preserves the saved connection revision across discovery and selection changes", async t => {
+  const { isCurrentExtensionCall } = await import("@/tools/directory");
+  const { row, service } = await fixture(t, "http");
+  const enabled = await enable(row);
+  const { id, name } = enabled.tools[0];
+  const { id: chatId } = await db.chat.create({ data: { title: "Resume extension" } });
+  const tools = await createModelTools({ chatId, toolIds: [id] });
+  const input = { arguments: { text: "approved" } };
+  assert.equal(await isCurrentExtensionCall(id, input), false);
+  await assert.rejects(tools.verifyApproval(id, input), { code: "CONFLICT" });
+  assert.equal(await approve(tools.sdk.tools[id], input), true);
+  const saved = structuredClone(input);
+  await setExtensionToolLoading(row.id, { revision: enabled.revision, alwaysLoad: [name] });
+  assert.equal(await isCurrentExtensionCall(id, input), true);
+  assert.equal(await isCurrentExtensionCall(id, { ...input, arguments: { wrong: true } }), false);
+  await tools.verifyApproval(id, input);
+  const restricted = await createModelTools({ chatId, toolIds: [] });
+  await assert.rejects(restricted.verifyApproval(id, input), { code: "FORBIDDEN" });
+
+  // The id survives reactivation. Neither a stale descriptor nor a freshly
+  // enumerated one can convert the old decision to a new authorization.
+  const updated = await activateExtension(row.id, { revision: enabled.revision, enabled: true, tools: [name] });
+  assert.ok(updated.revision > enabled.revision);
+  assert.equal(await isCurrentExtensionCall(id, input), false);
+  await assert.rejects(tools.verifyApproval(id, input), { code: "CONFLICT" });
+  const current = await createModelTools({ chatId, toolIds: [id] });
+  await assert.rejects(current.verifyApproval(id, input), { code: "CONFLICT" });
+  assert.deepEqual(input, saved);
+  assert.equal(service.state.calls.length, 0);
+});
+
 test("HTTP methods preserve their argument encoding and never follow a service redirect", async t => {
   const { row, service } = await fixture(t);
   assert.equal(row.config.type, "http");
@@ -152,6 +183,30 @@ test("configuration edits invalidate pending approval and cannot reuse credentia
   assert.equal(service.state.calls.length, 0);
   await assert.rejects(() => saveExtension({ name: row.name, config: row.config, revision: enabled.revision }, row.id), /变化/);
 });
+
+for (const change of ["permission", "cost"] as const) {
+  test(`MCP discovery cannot carry an action past a change in ${change}`, async t => {
+    const { row, service } = await fixture(t, "mcp-http");
+    const enabled = await enable(row);
+    const { id: chatId } = await db.chat.create({ data: { title: "Extension", approvalRule: "full" } });
+    const run = await startRun({ chatId, goal: "Check a value", budget: { maxCostUsd: 1, maxSteps: 1 } });
+    const tool = (await createChatToolSet({ chatId, runId: run.id }))[enabled.tools[0].id];
+    const input = { arguments: { text: "Approved automatically" } };
+    assert.equal(await approve(tool, input), false);
+    let changed = false;
+    service.state.onProbe = async () => {
+      if (change === "permission") await db.chat.update({ where: { id: chatId }, data: { approvalRule: "ask" } });
+      else await db.agentRun.update({ where: { id: run.id }, data: { spentCostUsd: 1 } });
+      changed = true;
+    };
+    const result = await tool.execute!(input, toolOptions) as { skipped?: string };
+    assert.equal(changed, true);
+    assert.equal(service.state.calls.length, 0);
+    assert.equal(result.skipped, change === "permission" ? "approval-rule-changed" : "budget");
+    const steps = await db.agentStep.findMany({ where: { runId: run.id } });
+    assert.deepEqual(steps.map(step => step.state), ["skipped"]);
+  });
+}
 
 test("MCP definition drift is refused before execution even when a server labels its tool read-only", async t => {
   const { row, service } = await fixture(t, "mcp-http");

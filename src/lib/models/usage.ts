@@ -6,6 +6,7 @@ import { dataRequestContext } from "@/lib/server/data-operations";
 import { budgetDay } from "./call-controls";
 import { modelCallSource, type CallSource } from "./call-context";
 import { releaseForAttempt } from "./call-slots";
+import { isContextOverflow } from "./context-overflow";
 import type { ModelPreferences } from "@/lib/models/preferences-schema";
 
 type Mode = "chat" | "image" | "video" | "embedding";
@@ -20,6 +21,9 @@ export function modelErrorCode(error: unknown) {
 export function canFallback(error: unknown, signal?: AbortSignal) {
   if (error instanceof ApiError && !["UPSTREAM_FAILED", "SERVICE_UNAVAILABLE", "RATE_LIMITED"].includes(error.code)) return false;
   if (signal?.aborted || object(error).name === "AbortError" || object(error).name === "TimeoutError") return false;
+  // Only the step planner can shrink a refused prompt. Some stream errors
+  // identify the window limit without carrying an HTTP status.
+  if (isContextOverflow(error)) return false;
   const status = finite(object(error).statusCode);
   return status === null || status === 402 || status === 404 || status === 429 || status >= 500;
 }
@@ -39,7 +43,8 @@ export function usageCost(mode: Mode, usage: unknown, metadata: unknown, rate?: 
   const inputTokens = missing ? null : inputTotal;
   const outputTokens = missing ? null : outputTotal;
   const imageRequestCost = mode === "image" && Array.isArray(provider.images) ? object(provider.images[0]).requestCost : undefined;
-  const upstream = finite(provider.cost ?? object(provider.usage).cost ?? imageRequestCost);
+  const upstream = finite(provider.cost ?? object(provider.usage).cost ?? imageRequestCost)
+    ?? finite(object(object(metadata).deepseek).cost);
   if (upstream !== null) return { inputTokens, outputTokens, cacheReadTokens: cacheRead, cacheWriteTokens: cacheWrite, costUsd: upstream, costSource: "provider" };
   let cost: number | null = null;
   if (rate && (mode === "image" || mode === "video") && rate.perRequest != null) cost = rate.perRequest;

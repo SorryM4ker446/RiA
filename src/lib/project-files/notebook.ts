@@ -1,10 +1,10 @@
 import { findNodeAtLocation, parseTree, type Node, type ParseError } from "jsonc-parser";
-import { z } from "zod";
+import type { z } from "zod";
 import { ApiError } from "@/lib/server/api-error";
+import { cellEdits, notebookRange } from "./inputs/file";
 
-const index = z.number().int().min(1).max(10_000);
-export const notebookRange = z.strictObject({ startCell: index.default(1), count: z.number().int().min(1).max(30).default(10) });
-export const cellEdits = z.array(z.strictObject({ cell: index, source: z.string() })).min(1).max(30);
+export { cellEdits, notebookRange };
+
 const invalid = (message: string) => new ApiError({ code: "VALIDATION_ERROR", message });
 const field = (node: Node, name: string) => {
   const keys = node.children?.filter(pair => pair.children?.[0]?.value === name);

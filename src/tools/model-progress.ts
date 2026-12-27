@@ -1,7 +1,8 @@
 import type { ModelMessage, ToolSet } from "ai";
 import { ToolProgress, type ToolStep } from "@/lib/agent/tool-progress";
-import type { TerminalCommandUpdate } from "@/lib/terminal/runtime";
-import type { CheckTerminalCommandInput } from "@/tools/terminal";
+import { operationInput } from "@/lib/chat/tool-outcome";
+import type { TerminalCommandUpdate } from "@/lib/terminal/schema";
+import type { CheckTerminalCommandInput } from "@/lib/terminal/tool-inputs";
 
 // A check may return immediately even with a timeout, e.g. when a saved
 // line already matches. Check for real waits, new output and user answers.
@@ -76,6 +77,13 @@ function evidence(call: ToolStep["toolCalls"][number], output: unknown) {
     case "findExternalProjectFiles":
       if (record.status === "not-found") return record;
       break;
+    case "analyzeReport":
+      // A different expression can yield the same observations. Compare
+      // the full receipt, including scope, source examples and verification.
+      // Only identical calls can trigger the hard stop.
+      if (record.status === "done" && record.id && !record.error && !record.skipped
+        && (record.scope && typeof record.answer === "string" || record.answer === null && typeof record.note === "string")) return record;
+      break;
     case "checkSubagents":
       // Until the report exists a search only returns the live snapshot.
       if (record.status === "running" && record.id) return record;
@@ -92,7 +100,25 @@ function evidence(call: ToolStep["toolCalls"][number], output: unknown) {
   }
 }
 
+// A completed report is immutable. Count exact revisits even if other
+// steps intervene, including repeated reads of a page that has more hits.
+function reportRevisit(call: ToolStep["toolCalls"][number], output: unknown): 2 | 3 | undefined {
+  if (call.invalid || (call.toolName !== "checkSubagents" && call.toolName !== "analyzeReport")) return;
+  const result = output as Record<string, unknown> | undefined;
+  const input = call.input as Record<string, unknown> | undefined;
+  if (result?.status !== "done" || !result.id || result.id !== input?.id || result.error || result.skipped || result.notRun === true) return;
+  if (call.toolName === "analyzeReport") {
+    if (!result.scope || typeof result.answer !== "string") return;
+    const verification = result.verification as { matches?: boolean } | undefined;
+    return verification?.matches === true && input?.verify === result.answer ? 2 : 3;
+  }
+  if ((Array.isArray(result.matches) && result.matches.length)
+    || (typeof result.report === "string" && result.report.length)
+    || (typeof result.fragment === "string" && result.fragment.length)) return 3;
+}
+
 function project(call: ToolStep["toolCalls"][number], output: unknown, failed: boolean) {
+  const input = call.invalid ? call.input : operationInput(call.toolName, call.input);
   if (failed) {
     // For invalid calls the SDK stringifies the whole input in tool-error.
     // Compare the underlying schema issues without losing the exact receipt.
@@ -100,19 +126,20 @@ function project(call: ToolStep["toolCalls"][number], output: unknown, failed: b
       let cause = call.error;
       for (let depth = 0; depth < 4 && cause instanceof Error; depth++) {
         if ("issues" in cause && Array.isArray(cause.issues) && cause.issues.length) {
-          return { value: output, evidence: { issues: cause.issues } };
+          return { input, value: output, evidence: { issues: cause.issues } };
         }
         cause = cause.cause;
       }
     }
-    return { value: output, evidence: output };
+    return { input, value: output, evidence: output };
   }
   if (breaksCycle(call, output)) return;
   const value = receiptValue(call.toolName, output);
-  return { value, evidence: evidence(call, value) };
+  return { input, value, evidence: evidence(call, value), revisitAfter: reportRevisit(call, value) };
 }
 
 const notes = {
+  revisit: "The same report calls returned the same evidence again. Check the source, scope and calculation against the request. If they suffice, answer now. Otherwise target the missing evidence. Continue a search with its nextSearchOffset for the same report and query, or start a new query without an offset.",
   replan: "Different tool inputs keep returning the same evidence or error. Change approach if this is not advancing the task. Check the source, scope or prerequisites. Continue useful exploration and verification, or explain the blocker.",
   warn: "The same tool calls and results repeated three times. Change approach or report the blocker instead of repeating these calls.",
   finish: "The same tool calls and results repeated four times without progress. Finish now with the verified findings and remaining blocker. Do not claim unverified success.",

@@ -29,11 +29,12 @@ test("old sub-agent reports survive the upgrade without acquiring a scope or a p
     const result = runDesktopMigrations(options);
     assert.ok(result.backupFile);
     assert.ok(result.applied.includes(migration));
+    assert.ok(result.applied.includes("20261226090000_subagent_context"));
     assert.deepEqual(runDesktopMigrations(options).applied, []);
     const current = new DatabaseSync(databaseFile);
     try {
-      assert.deepEqual({ ...current.prepare("SELECT report, delivered, scopeHash, previousId, scheduled FROM subagent_runs WHERE id='sa_01'").get() },
-        { report: "Reviewed", delivered: 1, scopeHash: null, previousId: null, scheduled: null });
+      assert.deepEqual({ ...current.prepare("SELECT report, delivered, scopeHash, previousId, scheduled, contextInfo FROM subagent_runs WHERE id='sa_01'").get() },
+        { report: "Reviewed", delivered: 1, scopeHash: null, previousId: null, scheduled: null, contextInfo: null });
       assert.deepEqual(current.prepare("PRAGMA foreign_key_check").all(), []);
     } finally { current.close(); }
   } finally {

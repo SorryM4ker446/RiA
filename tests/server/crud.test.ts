@@ -9,6 +9,7 @@ const cleanup = createTestDatabase();
 const { db } = await import("@/db");
 const conversations = await import("@/app/api/conversations/route");
 const conversation = await import("@/app/api/conversations/[id]/route");
+const { onConversationsChanged } = await import("@/lib/conversations/events");
 const messages = await import("@/app/api/conversations/[id]/messages/route");
 const message = await import("@/app/api/conversations/[id]/messages/[messageId]/route");
 const tasks = await import("@/app/api/tasks/route");
@@ -66,6 +67,57 @@ test("conversation and message CRUD persists edits, deduplicates retries and sco
   assert.equal((await conversation.DELETE(request("/api/conversations", "DELETE"), context(sibling.id))).status, 200);
   assert.equal(await db.message.count({ where: { chatId: sibling.id } }), 0);
   await missing(await conversation.GET(request("/api/conversations"), context(sibling.id)));
+});
+
+test("marking a conversation read checks the message position inside the write transaction", async () => {
+  const { id } = await db.chat.create({ data: { title: "Read here", unread: true, messages: { create: { role: "assistant", content: "First" } } } });
+  const path = `/api/conversations/${id}`;
+  const patch = (body: unknown) => conversation.PATCH(request(path, "PATCH", body), context(id));
+  const first = await data(await conversation.GET(request(path), context(id)));
+  const readThrough = { lastMessageAt: first.lastMessageAt, messageCount: first.messageCount };
+  const page = async (cursor = "") => {
+    const query = new URLSearchParams({ limit: "1", ...(cursor ? { cursor } : {}) });
+    const result = await messages.GET(request(`${path}/messages?${query}`), context(id));
+    assert.equal(result.status, 200);
+    return result.json();
+  };
+  assert.deepEqual((await page()).readThrough, readThrough);
+  for (const body of [{ readThrough }, { unread: false, readThrough, title: "Unrelated" },
+    { unread: false, readThrough: { ...readThrough, messageCount: -1 } },
+    { unread: false, readThrough: { ...readThrough, lastMessageAt: "invalid" } }]) {
+    assert.equal((await patch(body)).status, 400);
+  }
+  // Two writes can share a timestamp. An in-place replacement can also keep the same count.
+  await db.message.create({ data: { chatId: id, role: "assistant", content: "New reply" } });
+  const newest = await page();
+  assert.equal(newest.data.length, 1);
+  assert.deepEqual(newest.readThrough, { ...readThrough, messageCount: 2 });
+  assert.ok(newest.pageInfo.nextCursor);
+  const previous = await page(newest.pageInfo.nextCursor);
+  assert.equal(previous.data.length, 1);
+  assert.equal("readThrough" in previous, false);
+  const notices: (readonly string[] | undefined)[] = [];
+  const off = onConversationsChanged(ids => notices.push(ids));
+  try {
+    const newer = await data(await patch({ unread: false, readThrough }));
+    assert.equal(newer.messageCount, 2);
+    assert.equal(newer.unread, true);
+    assert.equal(newer.updatedAt, first.updatedAt);
+    const replaced = await db.chat.update({ where: { id }, data: { lastMessageAt: new Date(Date.parse(newer.lastMessageAt) + 1) } });
+    assert.equal((await data(await patch({ unread: false, readThrough: { ...readThrough, messageCount: 2 } }))).unread, true);
+    assert.equal((await db.chat.findUniqueOrThrow({ where: { id } })).unread, true);
+    assert.deepEqual(notices, [], "a stale request sends no read event");
+    await db.chat.update({ where: { id }, data: { pinned: true } });
+    const latest = { lastMessageAt: replaced.lastMessageAt.toISOString(), messageCount: 2 };
+    const current = await data(await patch({ unread: false, readThrough: latest }));
+    assert.equal(current.unread, false);
+    assert.equal(current.pinned, true);
+    assert.equal((await db.chat.findUniqueOrThrow({ where: { id } })).unread, false);
+    assert.equal((await data(await patch({ unread: false, readThrough: latest }))).updatedAt, current.updatedAt);
+    assert.deepEqual(notices, [[id]], "only an actual transition emits a read receipt");
+    await db.chat.update({ where: { id }, data: { unread: true } });
+    assert.equal((await data(await patch({ unread: false }))).unread, false, "older clients can still acknowledge a read");
+  } finally { off(); }
 });
 
 test("task CRUD validates atomic updates and schedules", async () => {

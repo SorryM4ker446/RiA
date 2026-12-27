@@ -1,15 +1,17 @@
 import { opendir, realpath } from "node:fs/promises";
 import { homedir } from "node:os";
 import path from "node:path";
-import { z } from "zod";
+import type { z } from "zod";
 import { isBlockedLocation, isNetworkLocation, isSameOrInside, isSensitiveProjectPath, resolveGrant } from "@/lib/local-files/safe-path";
 import { ApiError } from "@/lib/server/api-error";
 import { t } from "@/lib/locale";
 import { externalFileTarget, filePathKey } from "./external-target";
 import { ASK_LIMITS } from "@/tools/definitions/ask-user";
 import { externalFileWorkspace } from "./external";
+import { externalDiscoveryInput, places } from "./inputs/external";
 
-const places = ["desktop", "documents", "downloads"] as const;
+export { externalDiscoveryInput };
+
 const placeWords = {
   desktop: /桌面|\bdesktop\b/i, documents: /文档(?:目录|文件夹|里|中|下)|我的文档|\bdocuments\b/i,
   downloads: /下载(?:目录|文件夹|里|中|下)|\bdownloads\b/i,
@@ -18,12 +20,6 @@ const entriesLimit = 5_000, foldersLimit = 250, depthLimit = 3, resultLimit = AS
 const skipFolders = new Set(["node_modules", "__pycache__", "target", "dist", "build"]);
 const plain = (value: string) => value.normalize("NFKC").toLowerCase();
 const compact = (value: string) => plain(value).replace(/[^\p{L}\p{N}]/gu, "");
-
-export const externalDiscoveryInput = z.strictObject({
-  name: z.string().trim().min(2).max(180).describe("A filename or distinctive literal fragment in the user's message. Keep its original language and omit glob characters."),
-  location: z.enum(places).optional().describe("Use a named folder only when the user named it. Otherwise leave this out."),
-  directory: z.string().trim().max(4000).optional().describe("Exact absolute local directory only when the user supplied that directory. Omit with a named folder."),
-});
 
 function directlyNamedDirectory(message: string, directory: string) {
   // Directory names must match the user's path, even when two different

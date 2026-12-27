@@ -122,7 +122,7 @@ test("video generation preserves the asset reference and renders it after reload
     if (route.request().method() === "POST") {
       const body = route.request().postDataJSON();
       history.push({ ...storedMessage(body.clientMessageId, body.content), role: body.role });
-      await route.fulfill({ status: 201, json: { data: history.at(-1) } });
+      await route.fulfill({ status: 201, json: { data: { ...history.at(-1), status: body.status } } });
     } else await route.fulfill({ json: { data: history } });
   });
   await page.route("**/api/video", async (route) => {

@@ -8,6 +8,7 @@ import { t } from "@/lib/locale";
 import { ApiError } from "@/lib/server/api-error";
 import { db } from "@/db";
 import { DOCUMENT_LIMITS, documentPagesSchema } from "@/lib/documents/types";
+import { decodeDocumentVector } from "@/lib/documents/vectors";
 import { providerIdSchema } from "@/lib/models/preferences-schema";
 
 /*
@@ -29,13 +30,24 @@ const zip = promisify(gzip), unzip = promisify(gunzip);
 const id = z.string().regex(/^[a-zA-Z0-9_-]{1,200}$/);
 const count = z.number().int().nonnegative();
 
+const vectorSchema = z.strictObject({
+  providerId: providerIdSchema, modelId: z.string().max(200), contextHash: z.string().max(128), offset: count, length: count,
+});
+// Earlier writers copied nonempty metadata strings straight from SQLite.
+// Even an unusable vector owns its slice of the archived bytes.
+const archivedVectorSchema = vectorSchema.extend({
+  providerId: z.string().min(1), modelId: z.string().min(1), contextHash: z.string().min(1),
+});
 const chunkSchema = z.strictObject({
   id, chunkKey: z.string().max(200), ordinal: count, pageNumber: count.nullable(), text: z.string().max(2 * 1024 * 1024),
   heading: z.string().max(600).nullable(), tokenCount: count,
-  vector: z.strictObject({ providerId: providerIdSchema, modelId: z.string().max(200), contextHash: z.string().max(128), offset: count, length: count }).nullable(),
+  vector: vectorSchema.nullable(),
 });
-const payloadSchema = z.strictObject({ pages: documentPagesSchema, chunks: z.array(chunkSchema).max(DOCUMENT_LIMITS.chunks) });
-export type DocumentContent = z.infer<typeof payloadSchema> & { vectors: Buffer };
+const payloadSchema = z.strictObject({
+  pages: documentPagesSchema,
+  chunks: z.array(chunkSchema.extend({ vector: archivedVectorSchema.nullable() })).max(DOCUMENT_LIMITS.chunks),
+});
+export type DocumentContent = { pages: z.infer<typeof documentPagesSchema>; chunks: z.infer<typeof chunkSchema>[]; vectors: Buffer };
 
 type Snapshot = Omit<KnowledgeDocument, "pages"> & { _count: { chunks: number } };
 type Description = { indexVersion: number; contentHash: string; characterCount: number; chunkCount: number };
@@ -75,7 +87,7 @@ async function readBlock(tx: Prisma.TransactionClient, snapshot: Snapshot) {
   if (!row) throw new ApiError({ code: "CONFLICT", message: t("lib.backups.documentChanged") });
   const pages = documentPagesSchema.parse(row.pages);
   const chunks: z.infer<typeof chunkSchema>[] = [];
-  const vectors: Buffer[] = [];
+  const vectors: Uint8Array[] = [];
   let offset = 0;
   for (let after: string | undefined; ;) {
     const rows = await tx.documentChunk.findMany({
@@ -83,12 +95,17 @@ async function readBlock(tx: Prisma.TransactionClient, snapshot: Snapshot) {
       select: { id: true, chunkKey: true, ordinal: true, pageNumber: true, text: true, heading: true, tokenCount: true, vector: true, embeddingModelProvider: true, embeddingModelId: true, embeddingContextHash: true },
     });
     for (const row of rows) {
-      const kept = row.vector && row.embeddingModelProvider && row.embeddingModelId && row.embeddingContextHash ? Buffer.from(row.vector) : null;
+      // A damaged derived vector must not make the entire archive unreadable.
+      // Keep the passage so keyword search and a later rebuild can recover it.
+      const metadata = row.vector && row.embeddingModelId && row.embeddingContextHash && decodeDocumentVector(row.vector)
+        ? vectorSchema.safeParse({ providerId: row.embeddingModelProvider, modelId: row.embeddingModelId,
+          contextHash: row.embeddingContextHash, offset, length: row.vector.byteLength }) : null;
+      const vector = metadata?.success ? metadata.data : null;
       chunks.push({
         id: row.id, chunkKey: row.chunkKey, ordinal: row.ordinal, pageNumber: row.pageNumber, text: row.text, heading: row.heading, tokenCount: row.tokenCount,
-        vector: kept ? { providerId: row.embeddingModelProvider as z.infer<typeof providerIdSchema>, modelId: row.embeddingModelId!, contextHash: row.embeddingContextHash!, offset, length: kept.byteLength } : null,
+        vector,
       });
-      if (kept) { vectors.push(kept); offset += kept.byteLength; }
+      if (vector && row.vector) { vectors.push(row.vector); offset += vector.length; }
     }
     if (rows.length < 2000) break;
     after = rows.at(-1)!.id;
@@ -126,10 +143,17 @@ async function unpackBlock(bytes: Buffer): Promise<DocumentContent> {
   const payload = payloadSchema.parse(JSON.parse(new TextDecoder("utf-8", { fatal: true }).decode(frame.subarray(12, 12 + length))));
   const vectors = frame.subarray(12 + length);
   const ids = new Set<string>(), keys = new Set<string>();
-  for (const chunk of payload.chunks) {
+  let offset = 0;
+  const chunks = payload.chunks.map(({ vector, ...chunk }) => {
     if (ids.has(chunk.id) || keys.has(chunk.chunkKey)) throw new Error("Duplicate chunk");
     ids.add(chunk.id); keys.add(chunk.chunkKey);
-    if (chunk.vector && (chunk.vector.length % 4 || chunk.vector.offset + chunk.vector.length > vectors.length)) throw new Error("Vector out of range");
-  }
-  return { ...payload, vectors };
+    if (!vector) return { ...chunk, vector: null };
+    if (vector.offset !== offset || vector.length > vectors.length - offset) throw new Error("Invalid vector range");
+    offset += vector.length;
+    const metadata = vectorSchema.safeParse(vector);
+    // Restore checks the values and context hash before publishing a vector.
+    return { ...chunk, vector: metadata.success && vector.length && vector.length % 4 === 0 ? metadata.data : null };
+  });
+  if (offset !== vectors.length) throw new Error("Unclaimed vector bytes");
+  return { pages: payload.pages, chunks, vectors };
 }

@@ -1,4 +1,5 @@
 import { db } from "@/db";
+import { randomUUID } from "node:crypto";
 import { settingsHref } from "@/lib/settings/sections";
 import { createAccountBackup } from "@/lib/backups/archive";
 import { isArchiveExtension, listBackupFiles } from "@/lib/backups/files";
@@ -7,12 +8,9 @@ import { raiseNotice } from "@/lib/scheduler/notices";
 import { runBackgroundDataOperation } from "@/lib/server/data-operations";
 import { ApiError } from "@/lib/server/api-error";
 import { pruneScheduledHistory, scheduledErrorCode } from "@/lib/scheduler/history";
-import { createChat } from "@/lib/chat/store";
 import { isTaskTurnSettling } from "@/lib/chat/live-turns";
-import { awaitsApproval } from "@/lib/chat/unattended";
-import { runTaskWithReports } from "@/lib/agents/subagent-continuation";
+import { reconcileTaskApproval, settleAnsweredApprovals } from "./approvals";
 import { admitBackgroundRun } from "@/lib/models/call-controls";
-import { getModelPreferences } from "@/lib/models/preferences";
 import { interfaceLocale, wordTask } from "@/lib/scheduler/task-wording";
 import { announceConversationsChanged, announceSchedulerChange } from "@/lib/conversations/events";
 
@@ -68,29 +66,26 @@ async function runScheduledBackup(): Promise<TaskOutcome> {
   }
 }
 
-/**
- * The task's one conversation, started the first time it is needed or after the
- * user deleted it.
- *
- * Whether it uses long-term memory is the task's choice, off unless the user
- * turned it on: a task repeats the same instruction on its own, and what it
- * says is not something the user said about themselves.
- */
-async function taskConversation(task: ClaimedTask): Promise<string> {
-  const current = await db.scheduledJob.findUnique({ where: { id: task.id }, select: { chatId: true } });
-  if (current?.chatId) return current.chatId;
-  // While linked, the task owns this setting. Deleting it copies the latest choice.
-  const chat = await createChat({ title: task.title, ephemeral: !task.usesMemory });
-  // Kept only while the task still has none, so two runs cannot each leave one behind.
-  const kept = await db.scheduledJob.updateMany({ where: { id: task.id, chatId: null }, data: { chatId: chat.id } });
-  if (kept.count === 1) {
-    announceSchedulerChange("tasks");
-    return chat.id;
-  }
-  await db.chat.delete({ where: { id: chat.id } }).catch(() => null);
-  const winner = await db.scheduledJob.findUnique({ where: { id: task.id }, select: { chatId: true } });
-  if (!winner?.chatId) throw new ApiError({ code: "NOT_FOUND", message: t("server.tasks.notFound") });
-  return winner.chatId;
+/** Called only while holding the conversation's turn. Creating the chat,
+ * attaching it to this run's task and taking a daily place all commit together. */
+async function admitTaskPrompt(task: ClaimedTask, newChatId: string | null, signal: AbortSignal): Promise<boolean> {
+  const chat = newChatId ? await (await import("@/lib/chat/store")).newChatData({
+    chatId: newChatId, title: task.title, ephemeral: !task.usesMemory,
+  }) : null;
+  return db.$transaction(async tx => {
+    signal.throwIfAborted();
+    if (task.trigger === "scheduled" && !(await admitBackgroundRun(new Date(), tx)).admitted) return false;
+    if (chat) {
+      const created = await tx.chat.create({ data: chat, select: { id: true } });
+      const linked = await tx.scheduledJob.updateMany({
+        where: { id: task.id, chatId: null, lastStatus: "running", runs: { some: { id: task.runId, status: "running" } } },
+        data: { chatId: created.id },
+      });
+      if (!linked.count) throw new ApiError({ code: "CONFLICT", message: t("server.conversation.changed") });
+    }
+    signal.throwIfAborted();
+    return true;
+  });
 }
 
 /**
@@ -118,65 +113,31 @@ async function runPrompt(task: ClaimedTask, signal: AbortSignal): Promise<TaskOu
   if (existing && await reconcileTaskApproval(task.id, existing)) {
     return { status: "waiting_approval", chatId: existing };
   }
-  // A run that started on its own takes a place in the day's background
-  // allowance before anything is sent; one the user started is theirs to pay for.
   const background = task.trigger === "scheduled";
   signal.throwIfAborted();
-  if (background && !(await admitBackgroundRun()).admitted) {
-    return { status: "skipped", error: "BACKGROUND_LIMIT", ...(existing ? { chatId: existing } : {}) };
-  }
+  // The poller and approval reconciliation also run on an idle desktop. Load
+  // the turn executor only for a prompt, before creating its chat.
+  const { runTaskWithReports } = await import("@/lib/chat/unattended");
   signal.throwIfAborted();
-  const chatId = existing ?? await taskConversation(task);
-  const outcome = await runTaskWithReports({ chatId, taskRunId: task.runId, text: task.prompt, signal,
+  // Reserve a fresh ID before the conversation becomes visible to another
+  // sender. Only a committed conversation belongs in the run's history.
+  const target = existing ?? randomUUID();
+  let chatId = existing ?? undefined;
+  const outcome = await runTaskWithReports({ chatId: target, taskRunId: task.runId, text: task.prompt, signal,
+    admitRun: existing && !background ? undefined : async turnSignal => {
+      if (!await admitTaskPrompt(task, existing ? null : target, turnSignal)) return false;
+      if (!existing) {
+        chatId = target;
+        announceConversationsChanged();
+        announceSchedulerChange("tasks");
+      }
+      return true;
+    },
     callSource: background ? "scheduled" : "chat", ...(note ? { requestNote: note } : {}) });
+  if (outcome.status === "skipped") return { status: "skipped", error: outcome.errorCode, ...(chatId ? { chatId } : {}) };
   const status = outcome.status === "succeeded" && (outcome.delivery === "blocked" || outcome.delivery === "unverified")
     ? "unverified" : outcome.status;
   return { status, chatId, ...(status === "failed" ? { error: outcome.errorCode ?? "INTERNAL_ERROR" } : {}) };
-}
-
-/**
- * Tasks that stopped for an approval the user has since answered.
- *
- * The conversation is the record of whether a request is still open: the user
- * answers it there, or gives it up, or moves on with another message. A task
- * left saying "needs approval" after that would be describing a conversation
- * that is no longer in that state, and its notice would stay unread for nothing.
- */
-async function reconcileTaskApproval(jobId: string | null, chatId: string, lastRunAt?: Date | null): Promise<boolean> {
-  const result = await db.$transaction(async tx => {
-    if (await awaitsApproval(chatId, tx)) return { waiting: true };
-    // Claiming the next invocation already changed the job to running. Close
-    // the previous waits before this invocation can ask for a new approval.
-    const history = await tx.scheduledRun.updateMany({ where: { jobId, chatId, status: "waiting_approval" }, data: { status: "approval_closed" } });
-    const settled = jobId === null || lastRunAt === undefined ? null : await tx.scheduledJob.updateMany({
-      where: { id: jobId, chatId, lastRunAt, lastStatus: "waiting_approval" }, data: { lastStatus: "approval_closed", lastError: null },
-    });
-    if (!history.count && !settled?.count) return { waiting: false };
-    const owner = jobId === null ? { kind: "taskRun", href: `/chat?conversationId=${chatId}` } : { fingerprint: `task:${jobId}` };
-    const notices = await tx.appNotice.updateMany({ where: { ...owner, title: "task-needs-approval", readAt: null }, data: { readAt: new Date() } });
-    return { waiting: false, changed: true, notices: notices.count };
-  });
-  if (result.changed) announceSchedulerChange("tasks");
-  if (result.notices) announceSchedulerChange("notices");
-  return result.waiting;
-}
-
-export async function settleAnsweredApprovals(chatId?: string): Promise<void> {
-  const waiting = await db.scheduledJob.findMany({ where: {
-    chatId: chatId ?? { not: null },
-    OR: [{ lastStatus: "waiting_approval" }, { runs: { some: { status: "waiting_approval" } } }],
-  }, select: { id: true, chatId: true, lastRunAt: true } });
-  for (const task of waiting) {
-    if (task.chatId) await reconcileTaskApproval(task.id, task.chatId, task.lastRunAt);
-  }
-  // Deleting a task leaves its conversation and pending request answerable.
-  const detached = await db.scheduledRun.findMany({
-    where: { jobId: null, chatId: chatId ?? { not: null }, status: "waiting_approval" },
-    distinct: ["chatId"], select: { chatId: true },
-  });
-  for (const run of detached) {
-    if (run.chatId) await reconcileTaskApproval(null, run.chatId);
-  }
 }
 
 type TaskExecution = { runId: string; controller: AbortController; interruptible: boolean };

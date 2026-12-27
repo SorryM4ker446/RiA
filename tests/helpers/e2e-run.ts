@@ -35,6 +35,25 @@ export async function getE2ERun(environment: Partial<NodeJS.ProcessEnv> = proces
   };
 }
 
+// Only explicit test overrides belong here. Playwright includes the shared
+// server's configuration in its JSON report.
+export function browserWorkspaceEnvironment(directory: string) {
+  return {
+    APP_RUNTIME: "test",
+    APP_ORIGIN: "",
+    LOCAL_DATABASE_FILE: resolve(directory, "app.db"),
+    RIA_CACHE_DIRECTORY: resolve(directory, "cache"),
+    RIA_USER_DESKTOP: resolve(directory, "Desktop"),
+    RIA_USER_DOCUMENTS: resolve(directory, "Documents"),
+    RIA_USER_DOWNLOADS: resolve(directory, "Downloads"),
+    MEDIA_DIRECTORY: resolve(directory, "media"),
+    LEGACY_VIDEO_DIRECTORY: resolve(directory, "legacy-videos"),
+    RIA_REAL_API_KEY: "",
+    OPENROUTER_API_KEY: "",
+    DEEPSEEK_API_KEY: "",
+  };
+}
+
 /**
  * Removes a run's workspace (database, media, storage state). Failure evidence
  * lives in `test-results/` and `playwright-report/`, so nothing is kept here.

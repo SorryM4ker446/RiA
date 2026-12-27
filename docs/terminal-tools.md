@@ -22,8 +22,10 @@ and execution records as other chat tools. It is unavailable in the web runtime.
    example: “Run `Get-ChildItem` in the workspace, list the files and explain the result.”
 5. When a command waits for approval, review the compact approval card above the **Workspace / Execution records** toolbar. Its default view shows the operation, canonical working directory and approve/reject controls. Choose **View details** to expand the exact command in a bounded scroll area, then **Collapse details** to collapse it. Expansion follows the shared motion tokens and respects reduced motion. **Execution details** opens the corresponding execution record; full commands, inputs, outputs, status, sources and diagnostics remain there. Execution records do not open automatically. Each call needs its own decision; queued approvals are presented one at a time and each new item starts collapsed. Under **Full access** execution starts automatically and the same execution records remain available.
 6. Open **Execution details** to see live stdout, stderr and the exit code. Use
-   **Stop command** to stop a long command. Stopping the chat request, cancelling its
-   execution record or revoking the folder also stops the associated command.
+   **Stop command** to stop a long command. Stopping a reply interrupts an attached
+   foreground command. A [background command](#background-commands) can keep
+   running after the reply ends. Stop it from its own card and check its exit
+   status before repeating work.
 
 ## Approval rules
 
@@ -32,7 +34,7 @@ Whether an action waits for you is decided by the conversation's approval rule
 that changes something declares one kind of action, and one table decides it
 (`src/lib/approvals/rules.ts`):
 
-| Rule | File edits (`editProjectFile`, `editExternalProjectFile`) | Terminal commands and file organization | Extension tools (MCP, HTTP) | Creating a task, saving a knowledge entry | Pictures (`generateImage`) |
+| Rule | File edits (`editProjectFile`, `editProjectFiles`, `editExternalProjectFile`) | Terminal commands and file organization | Extension tools (MCP, HTTP) | Creating a task, saving a knowledge entry | Pictures (`generateImage`) |
 | --- | --- | --- | --- | --- | --- |
 | **Ask** (default) | Wait for approval of the shown diff | Wait for approval of the exact action | Wait for approval | Wait for approval | Made when your latest message asks for it, otherwise wait for approval |
 | **Accept edits** | Written directly | Wait for approval | Wait for approval | Wait for approval | As under Ask |
@@ -251,17 +253,22 @@ PowerShell process, execution record and saved log use the resolved directory.
 Read a subdirectory with `listProjectDirectory` and use the returned
 `instructions.instructionsVersion` when it has applicable `AGENTS.md` files.
 RiA checks the grant, directory identity and instructions again before launch.
+When a command or file change was allowed automatically, RiA rechecks the
+conversation rule and the execution's remaining permission after waiting.
+Changing the rule can prevent a queued operation from starting.
 An older pending root approval retains its saved root binding. Commands use the
 Windows user's process permissions.
 
 ### Background commands
 
-A command started with `runInBackground` returns as soon as it is under way,
-with its id, while it keeps running: a dev server, a watcher, or a long build or
-test run the model works beside. Approval is the same as for any command, and
-the approval card and result say "In the background". Stopping the answer does
-not stop it; its card stays live, with its own **Stop command**, and the call's
-summary reads "Started in the background". The model follows it with
+A command started with `runInBackground` returns its ID once the operating
+system confirms that the process started. Stopping the answer before handoff
+also stops the launch. A launch error appears as a failed command.
+
+Approval is the same as for any command. The approval card and result say
+"In the background". After handoff the command can outlive the answer. Its
+card stays live with its own **Stop command**, and the call's summary reads
+"Started in the background". The model follows it with
 `checkTerminalCommand`, which returns the status and only the output printed
 since the last check (`omittedBytes` counts what was dropped between checks,
 readable through `readTerminalLog`) and can wait up to 10 minutes for the command
@@ -521,7 +528,11 @@ tools they previously received through the terminal selection.
   Full access runs it directly. Parent folders must
   already exist, and destination names must be free unless overwrite was requested. Rename stays within the
   source directory. Rename and move verify the destination copy before removing
-  the source. File recovery uses saved contents and permission metadata. On
+  the source. Undo and redo link each moved file to its old path, including
+  moves that replace another file. A conflict at either path blocks that pair.
+  If only the copy succeeded, undo checks that the source still holds the
+  copied contents. Older workspace checkpoints without a recorded link remain
+  independent. File recovery uses saved contents and permission metadata. On
   Windows this includes the owner, group, access rules and integrity label.
   Undo and redo leave a file in place if its recorded permissions changed.
   Folder creation has no automatic undo. Windows files with named data streams
@@ -627,7 +638,8 @@ model. Workspace instructions still apply to an endpoint inside the project.
 Existing files are limited to 8 MiB. Files with named data streams are excluded.
 On Windows, a copy or move stops if the destination cannot preserve the source
 permissions, including when the two folders inherit different access rules.
-For a move or rename, RiA checks the new copy before removing the source.
+For a move or rename, RiA checks the new copy and permission to continue
+before removing the source.
 If only the copy succeeds, check both paths and the individual results before
 continuing. A completed move links the two paths for undo and redo. A changed
 file, a replaced parent or a conflict at the restoration path can block recovery.
@@ -717,7 +729,7 @@ these actions for eligible checkpoint records:
   against the files as they are now. Every file that can be undone is ticked; untick
   the ones to keep. The button says how many files it will undo. With only one file
   to undo, it is undone at once.
-- **Undo this file** in a row's ⋯ menu undoes that file alone, at once.
+- **Undo this file** in a row's ⋯ menu undoes that file and any linked moves.
 - **Undo or redo selected changes** opens a preview of the reply's text
   edits to an existing file. Select changes to undo or changes to reapply,
   one direction at a time. Each preview compares the original edit with
@@ -750,8 +762,11 @@ that is no longer as the reply (or the undo) left it is put back untouched and
 reported as changed, and its records stay as they were. New content takes the name
 only while nothing else holds it (a hard link, or an exclusive copy where the drive
 has none), so a file created under the same name in the meantime is never written
-over. The moved-aside file is removed only once the change is recorded; a change that
-cannot be recorded is taken back. RiA's own writes to one file take turns
+over. RiA removes the moved-aside file once it records the change. If recording fails,
+it tries to put the file back. When another program takes the old name or blocks
+restoration, RiA stops rollback, keeps the copies it has already restored and marks
+the affected rows as incomplete. Check both paths and any `.ria-undo-*.aside` files
+in their folders before making further changes. RiA's own writes to one file take turns
 (`src/lib/local-files/file-writes.ts`): an undo and an `editProjectFile` edit of the
 same file never interleave, and the edit's own hash check refuses an edit planned
 against content an undo replaced.
@@ -800,8 +815,12 @@ Historical standalone file-tool references remain readable in these details.
 
 ## Continuing work
 
+For new delegated work, choose a brief, a summary or a filtered snapshot.
+See [Choosing context](subagents.md#choosing-context) for the information
+each mode shares. Context cannot extend the child's tools or workspace.
+
 To follow up on a completed sub-agent task, pass its ID as `previousId` to
-`runSubagent`. Find the ID in the expanded card or through `checkSubagents`.
+`runSubagent` and omit `context`. Find the ID in the expanded card or through `checkSubagents`.
 Each follow-up gets a new ID. Continue from the most recent successful task.
 The conversation, workspace, delegated directory, document scope and unattended
 status must match. Repeat the same `directory` for a scoped task. Every call

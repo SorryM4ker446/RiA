@@ -85,6 +85,121 @@ test("delivery follows tool receipts without treating a page cursor or extension
   assert.equal(deliveryEvidence([running, done, call("checkTerminalCommand", { id: "other", status: "running" })]).delivery, "unverified");
 });
 
+test("command changes require inspection once per execution, including stopped and retried commands", () => {
+  const call = (toolName: string, output: object) => ({ toolName, state: "output-available", output });
+  const result = { id: "build", status: "completed", grantId: "project", finishedAt: "2030-02-01T00:00:00Z",
+    fileChanges: { complete: true, files: [{ path: "report.txt" }] } };
+  const checked = call("checkTerminalCommand", result);
+  const read = call("readProjectFile", { path: "report.txt", grantId: "project", status: "ok", lines: [{ text: "report" }] });
+  const stopping = call("stopTerminalCommand", { ...result, status: "stopped" });
+  assert.equal(deliveryEvidence([stopping]).delivery, "unverified");
+  assert.equal(deliveryEvidence([stopping, read]).delivery, "reported");
+  assert.equal(deliveryEvidence([checked, read, checked]).delivery, "reported");
+  assert.equal(deliveryEvidence([checked, read, call("checkTerminalCommand", { ...result, id: "rebuild" })]).delivery, "unverified");
+  const failed = call("runTerminalCommand", { ...result, status: "failed", exitCode: 1 });
+  const retried = call("runTerminalCommand", { id: "retry", status: "completed", exitCode: 0 });
+  assert.equal(deliveryEvidence([failed, retried]).delivery, "unverified");
+  assert.equal(deliveryEvidence([failed, retried, read]).delivery, "reported");
+  // A process can exit while its final file snapshot is still being captured.
+  const settling = call("checkTerminalCommand", { id: "build", status: "completed", exitCode: 0, finishedAt: null });
+  assert.equal(deliveryEvidence([settling]).delivery, "unverified");
+  assert.equal(deliveryEvidence([settling, checked, read, settling]).delivery, "reported");
+});
+
+test("checking a failed process keeps the gap with its launch through a verified retry", () => {
+  const run = (id: string, status: string, revision = "same") => ({
+    toolName: "runTerminalCommand", input: { command: "build", binding: { sessionId: id, revision, cwd: "work" } },
+    state: "output-available", output: { id, status },
+  });
+  const check = (id: string, status: string) => ({
+    toolName: "checkTerminalCommand", input: { id }, state: "output-available", output: { id, status },
+  });
+  const observed = check("a", "failed");
+  const retry = [run("b", "running"), check("b", "completed")];
+  for (const initial of ["running", "failed"]) {
+    const failed = [run("a", initial), observed];
+    assert.equal(deliveryEvidence(failed).delivery, "unverified");
+    assert.equal(deliveryEvidence([...failed, ...retry, observed]).delivery, "reported");
+    assert.equal(deliveryEvidence([...failed, run("b", "completed", "changed")]).delivery, "unverified");
+    assert.equal(deliveryEvidence([...failed, ...retry, { ...observed, state: "output-error", output: {} }]).delivery, "unverified");
+  }
+  assert.equal(deliveryEvidence([observed, ...retry]).delivery, "unverified");
+  assert.equal(deliveryEvidence([observed, observed]).delivery, "unverified");
+});
+
+for (const toolName of ["checkTerminalCommand", "stopTerminalCommand"]) {
+  test(`a stopped retry observed by ${toolName} cannot resolve an earlier failed command`, () => {
+    const launch = (id: string, revision = "v1") => ({
+      toolName: "runTerminalCommand", state: "output-available",
+      input: { command: "build", runInBackground: true, binding: { sessionId: id, revision, cwd: "work" } },
+      output: { id, status: "running", finishedAt: null },
+    });
+    const observe = (id: string, status: string) => ({
+      toolName, input: { id }, state: "output-available", output: { id, status },
+    });
+    const stopped = [launch("b"), observe("b", "stopped")];
+    assert.equal(deliveryEvidence(stopped).delivery, "reported");
+    const failed = [launch("a"), { ...observe("a", "failed"), toolName: "checkTerminalCommand" }];
+    const attempts = [...failed, ...stopped];
+    assert.equal(deliveryEvidence(attempts).delivery, "unverified");
+    assert.equal(deliveryEvidence([...attempts, launch("c", "v2"), observe("c", "completed")]).delivery, "unverified");
+    assert.equal(deliveryEvidence([...attempts, launch("c"), observe("c", "completed")]).delivery, "reported");
+  });
+}
+
+test("rechecking an earlier turn's process resolves a query error without masking a failed exit", () => {
+  const check = (status: string) => ({
+    toolName: "checkTerminalCommand", input: { id: "earlier" }, state: "output-available", output: { id: "earlier", status },
+  });
+  for (const status of ["completed", "failed"]) {
+    const query = check(status);
+    const failedCheck = { ...query, state: "output-error", output: {} };
+    assert.equal(deliveryEvidence([query, failedCheck]).delivery, "unverified");
+    assert.equal(deliveryEvidence([query, failedCheck, query]).delivery, status === "completed" ? "reported" : "unverified");
+  }
+});
+
+test("document and image reads verify terminal files within their workspace across path spellings", () => {
+  const generated = {
+    toolName: "stopTerminalCommand", state: "output-available",
+    output: { id: "one", grantId: "project", status: "stopped", cwd: "D:\\work\\sub", workspaceRoot: "D:\\work",
+      fileChanges: { complete: true, files: [{ path: "dir/report.pdf" }] } },
+  };
+  for (const receipt of [{ kind: "local-file-document", excerpts: [{ text: "report" }] }, { kind: "local-file-image", imageId: "local-1" }]) {
+    const read = (path: string, absolute = "D:\\work\\dir\\report.pdf", grantId = "project") => ({
+      toolName: "readProjectFile", state: "output-available", input: { path, grantId }, output: { ...receipt, grantId, path: absolute },
+    });
+    for (const spelling of ["dir/report.pdf", "dir\\report.pdf", "D:/work/dir/report.pdf"]) {
+      assert.equal(deliveryEvidence([generated, read(spelling)]).delivery, "reported");
+    }
+    assert.equal(deliveryEvidence([generated, read("dir/report.pdf", "D:\\elsewhere\\dir\\report.pdf")]).delivery, "unverified");
+    assert.equal(deliveryEvidence([generated, read("dir/report.pdf", undefined, "other")]).delivery, "unverified");
+  }
+});
+
+test("recovery after a refused report cursor covers the same query again without clearing unrelated errors", () => {
+  const id = "manual", search = "branch";
+  const errorText = JSON.stringify({ error: { code: "VALIDATION_ERROR", details: { reason: "unknown-report-cursor" } } });
+  const denied = { toolName: "checkSubagents", state: "output-error", input: { id, search, searchOffset: 7 }, errorText };
+  const part = (offset: number, next?: number, term = search) => ({
+    toolName: "checkSubagents", state: "output-available", input: { id, search: term, searchOffset: offset },
+    output: { id, status: "done", searchOffset: offset, matches: [{ matchStart: offset }], more: !!next, nextSearchOffset: next },
+  });
+  const first = part(0, 42), last = part(42);
+  for (const reads of [[first], [last], [part(0, undefined, "line")], [first, part(50)]]) {
+    assert.equal(deliveryEvidence([denied, ...reads]).delivery, "unverified");
+  }
+  assert.equal(deliveryEvidence([denied, first, last]).delivery, "reported");
+  const clipped = { ...first, output: { ...first.output, matches: [{ matchStart: 0 }, { matchStart: 30 }] }, shownReportMatches: 1 };
+  assert.equal(deliveryEvidence([denied, clipped, last]).delivery, "unverified");
+  assert.equal(deliveryEvidence([denied, clipped, part(30)]).delivery, "reported");
+  assert.equal(deliveryEvidence([denied, clipped, first, last]).delivery, "reported");
+  assert.equal(deliveryEvidence([denied, first, clipped, last]).delivery, "reported");
+  assert.equal(deliveryEvidence([denied, clipped, first, part(30)]).delivery, "reported");
+  assert.equal(deliveryEvidence([{ ...denied, errorText: "unavailable" }, denied, first, last]).delivery, "unverified");
+  assert.equal(deliveryEvidence([denied, first, last, { ...last, output: { ...last.output, notRunCount: 1 } }]).delivery, "blocked");
+});
+
 test("a late running check cannot reopen a finished agent or erase its failed result", () => {
   const check = (status: string, id = "child") => ({
     toolName: "checkSubagents", input: { id }, state: "output-available", output: { id, status, background: true },

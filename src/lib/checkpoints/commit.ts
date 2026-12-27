@@ -92,8 +92,10 @@ async function claim(absolute: string, respectReadOnly = false, before?: BigIntS
 /** Gives a moved-aside file its name back. If another file took the name meanwhile, both are left as they are. */
 async function putBack(aside: string, absolute: string, allowCopy: boolean) {
   try { await placeNewFile(aside, absolute, { allowCopy }); return true; } catch (error) {
-    if (error instanceof TargetExists) { console.error("checkpoints.commit.kept-aside", aside); return false; }
-    throw error;
+    // Every failed restore must stop a group rollback before it can
+    // remove a previously restored copy, including access and I/O errors.
+    console.error("checkpoints.commit.kept-aside", aside, error instanceof TargetExists ? "EEXIST" : codeOf(error));
+    return false;
   }
 }
 
@@ -106,6 +108,8 @@ export async function commitFile(absolute: string, expected: Expected, next: Nex
   expectedMetadata?: FileRecoveryMetadata;
   verifyBeforeClaim?: () => Promise<void>;
   verifyBeforePublish?: () => Promise<void>;
+  /** Check the execution after any expensive file verification, including the original's hash. */
+  authorizePublish?: () => Promise<void>;
 } = {}): Promise<CommitResult> {
   // Stage the requested contents before moving the original file aside.
   const preserve = next !== null && !next.metadata && expected !== null && options.preserveWindowsMetadata && process.platform === "win32";
@@ -118,6 +122,10 @@ export async function commitFile(absolute: string, expected: Expected, next: Nex
   const changed = async (aside?: string | null): Promise<CommitResult> => {
     if (aside && !await restore(aside)) return { status: "changed", retainedOriginal: aside };
     return { status: "changed" };
+  };
+  const interrupted = async (aside: string | null, error: unknown): Promise<CommitResult> => {
+    if (aside && !await restore(aside)) return { status: "changed", retainedOriginal: aside };
+    throw error;
   };
   if (staging) await createPrivateWindowsDirectory(staging);
   try {
@@ -176,34 +184,40 @@ export async function commitFile(absolute: string, expected: Expected, next: Nex
       // that rename, then verify which inode and content were moved aside.
       aside = await claim(absolute, options.respectReadOnly, original);
       if (!aside) return { status: "changed" };
-      if (original || options.fileId) {
-        const identity = await lstat(aside, { bigint: true }).catch(async error => { await restore(aside!); throw error; });
-        if (!identity.isFile() || identity.nlink > 1 ||
-            (original ? !sameFile(original, identity) : `${identity.dev}:${identity.ino}` !== options.fileId)) {
-          return await changed(aside);
+      try {
+        if (original || options.fileId) {
+          const identity = await lstat(aside, { bigint: true });
+          if (!identity.isFile() || identity.nlink > 1 ||
+              (original ? !sameFile(original, identity) : `${identity.dev}:${identity.ino}` !== options.fileId)) {
+            return await changed(aside);
+          }
         }
-      }
-      const current = await read(aside).catch(async error => { await restore(aside!); throw error; });
-      if (current.hash !== expected) return await changed(aside);
-      if (options.expectedMetadata && !await matchesFileRecoveryMetadata(aside, options.expectedMetadata)) return await changed(aside);
-      if (options.keep && current.bytes) {
-        try { await putBlob(current.bytes, current.hash); } catch (error) {
-          await restore(aside);
-          throw error;
-        }
-      }
+        const current = await read(aside);
+        if (current.hash !== expected) return await changed(aside);
+        if (options.expectedMetadata && !await matchesFileRecoveryMetadata(aside, options.expectedMetadata)) return await changed(aside);
+        if (options.keep && current.bytes) await putBlob(current.bytes, current.hash);
+      } catch (error) { return await interrupted(aside, error); }
     }
     // An open handle can still write to the original during snapshot storage,
     // permission checks and even while the caller records the published change.
-    const unchangedOriginal = async (file: string) => {
-      if (!original || !options.fileVersion) return true;
+    const verifyOriginal = async (file: string) => {
       const moved = await lstat(file, { bigint: true });
-      return sameFile(original, moved) && moved.nlink === 1n && moved.size === original.size &&
-        await sha256OfFile(file) === expected;
+      return original && sameFile(original, moved) && moved.nlink === 1n && moved.size === original.size &&
+        await sha256OfFile(file) === expected ? moved : null;
     };
     try {
       if (temporary) await options.verifyBeforePublish?.();
-      if (aside && !await unchangedOriginal(aside)) return await changed(aside);
+      if (aside && options.fileVersion) {
+        const checked = await verifyOriginal(aside);
+        if (!checked) return await changed(aside);
+        if (options.authorizePublish) {
+          await options.authorizePublish();
+          // A writer can still hold the claimed file. Compare with its post-rename
+          // version, since the rename itself can change ctime on Windows.
+          const latest = await lstat(aside, { bigint: true });
+          if (latest.nlink !== 1n || !sameFileVersion(checked, latest)) return await changed(aside);
+        }
+      } else await options.authorizePublish?.();
       options.signal?.throwIfAborted();
       if (temporary) {
         const copy = await placeNewFile(replacement ?? temporary, absolute, { allowCopy: !metadataSensitive });
@@ -211,8 +225,7 @@ export async function commitFile(absolute: string, expected: Expected, next: Nex
       }
     } catch (error) {
       if (error instanceof TargetExists) return await changed(aside);
-      if (aside && !await restore(aside)) return { status: "changed", retainedOriginal: aside };
-      throw error;
+      return await interrupted(aside, error);
     }
     const movedAside = aside;
     const published = next ? await lstat(absolute, { bigint: true }).catch(() => undefined) : undefined;
@@ -230,7 +243,7 @@ export async function commitFile(absolute: string, expected: Expected, next: Nex
       publishedVersion: published ? fileVersionIdentity(published) : undefined,
       finish: async () => {
         if (!movedAside) return;
-        if (!await unchangedOriginal(movedAside).catch(() => false)) { keepOriginal(); return; }
+        if (options.fileVersion && !await verifyOriginal(movedAside).catch(() => null)) { keepOriginal(); return; }
         await rm(movedAside, { force: true }).catch(keepOriginal);
       },
       revert: async () => {

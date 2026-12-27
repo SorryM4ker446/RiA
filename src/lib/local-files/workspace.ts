@@ -28,9 +28,9 @@ const workspaceSelect = { id: true, label: true, realPath: true, revokedAt: true
  * The approval rule a conversation's turns work under: the task's for a task's
  * conversation, the conversation's own otherwise. Ask when there is none.
  */
-export async function conversationApprovalRule(chatId: string | null | undefined): Promise<ApprovalRule> {
+export async function conversationApprovalRule(chatId: string | null | undefined, client: Pick<typeof db, "chat"> = db): Promise<ApprovalRule> {
   if (!chatId) return readApprovalRule(null);
-  const chat = await db.chat.findUnique({ where: { id: chatId }, select: { approvalRule: true, scheduledJobs: { select: { approvalRule: true }, take: 1 } } });
+  const chat = await client.chat.findUnique({ where: { id: chatId }, select: { approvalRule: true, scheduledJobs: { select: { approvalRule: true }, orderBy: { id: "asc" }, take: 1 } } });
   return readApprovalRule(chat?.scheduledJobs[0]?.approvalRule ?? chat?.approvalRule);
 }
 
@@ -52,11 +52,16 @@ export async function conversationWorkspace(chatId: string | null | undefined, c
   };
 }
 
-/** Refuses a folder tool call whose folder is not the conversation's current workspace. */
-export async function requireConversationWorkspace(chatId: string | null | undefined, grantId: string): Promise<void> {
-  const workspace = await conversationWorkspace(chatId);
+/** Read the selected grant and its approval rule from the same record. */
+export async function workspaceApprovalRule(chatId: string | null | undefined, grantId: string, client: Pick<typeof db, "chat"> = db) {
+  const workspace = await conversationWorkspace(chatId, client);
   if (!workspace) throw new ApiError({ code: "FORBIDDEN", message: t("server.workspace.notChosen") });
   if (workspace.id !== grantId) throw new ApiError({ code: "FORBIDDEN", message: t("server.workspace.notCurrent") });
+  return workspace.approvalRule;
+}
+
+export async function requireConversationWorkspace(chatId: string | null | undefined, grantId: string, client: Pick<typeof db, "chat"> = db): Promise<void> {
+  await workspaceApprovalRule(chatId, grantId, client);
 }
 
 /** Checks a requested choice: null clears it, anything else must be an active grant. */

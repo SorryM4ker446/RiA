@@ -8,8 +8,14 @@ checkout may contain changes that the failed run never tested.
 The current jobs use Windows runners, Node 24.9.0 and npm 11.19.1. Each Node job
 pins npm before installing dependencies or running scripts. `packageManager`
 alone does not change the npm bundled with Node. `windows-latest` is a moving
-runner image; matching Node and npm locally does not reproduce Windows Server,
+runner image. Matching Node and npm locally does not reproduce Windows Server,
 installed tools, policy, cold caches or runner performance.
+
+The **Validate application and local database** job waits for static and
+database checks, four server shards and five browser shards. **Build and
+smoke-test Windows desktop package** reports separately. Check both results.
+
+## Application and database
 
 For a local reproduction, use a disposable checkout with the candidate changes,
 close other builds and application processes, and run in PowerShell:
@@ -38,7 +44,7 @@ version range is published. Repair the affected dependency and retain the audit
 gate rather than ignoring it.
 
 Run the four server shards with the workflow's test concurrency and empty
-provider keys; check each exit status:
+provider keys. Check each exit status.
 
 ```powershell
 foreach ($shard in 1..4) {
@@ -56,30 +62,85 @@ stop the development server and avoid concurrent builds or desktop smoke tests
 in the same checkout.
 
 ```powershell
-npx --yes npm@11.19.1 exec -- playwright install chromium
+npx.cmd --yes npm@11.19.1 exec -- playwright install chromium
 npx --yes npm@11.19.1 run test:e2e:diagnostics
 npx --yes npm@11.19.1 run test:e2e
 ```
 
 The full local command covers the same cases without sharding. To reproduce
-the first CI shard, run `npm run test:e2e -- --shard=1/5`. The workflow
+the first CI shard, run `npm.cmd run test:e2e -- --shard=1/5` with npm 11.19.1.
+In PowerShell, `npm.cmd` preserves the `--` separator. Check that the printed
+Playwright command includes `--shard=1/5` before comparing results. The workflow
 gets the total shard count from the browser matrix. Keep the shard
 numbers consecutive starting at 1. After resizing the matrix, compare
-`npm run test:e2e -- --list --reporter=list` with the combined test names from
+`npm.cmd run test:e2e -- --list --reporter=list` with the combined test names from
 each shard using the same flags plus `--shard=1/5` through `--shard=5/5`.
 Every test must appear exactly once. Check elapsed times on Actions because
 test files vary in cost and every runner repeats installation and build steps.
 
-The browser harness creates a separate database/media directory for each run.
-It explicitly sets its runtime environment; the server tests use isolated
-fixtures too. Targeted browser cases are useful during repair, but do not replace
-the full browser gate. Retain traces and screenshots from the first failure.
-The desktop job has its own runtime provisioning, smoke, installer and manual
-acceptance gates; application/browser checks do not certify those results.
-The release workflow runs only when started by hand on `main`. It repeats the desktop tests,
-installer build and packaged smoke test, then signs the update manifest and
-creates a draft release. A green release run shows that a draft exists. It
-does not show that the release was accepted or published.
+The browser harness creates its own database, media, cache and user folders
+for each run. The server tests use isolated fixtures too. Keep the complete
+browser gate after running targeted cases. The on-demand Electron window,
+visual, performance and paid provider suites are outside this matrix.
+
+## Windows desktop
+
+Use a separate clean Windows checkout with the same test environment as above.
+The commands below assume `npm --version` reports `11.19.1`. Run `npm ci` and
+`npm run db:generate` first. Close other Electron runs before the caption check.
+Run each step in order and stop on failure. The installer transaction fixture
+requires an elevated shell on a disposable runner.
+
+```powershell
+node node_modules/electron/install.js
+npm run test:desktop
+npm run desktop:build
+npm run test:desktop:smoke
+npm.cmd run test:desktop:smoke -- --maximized
+npm run test:desktop:data-move
+npm run test:desktop:cache-move
+npm run test:desktop:caption
+node scripts/make-desktop.mjs --skip-build
+npm run desktop:verify
+npm run test:desktop:package
+./scripts/verify-windows-installer.ps1
+npm run desktop:setup
+./scripts/make-setup.ps1 -CheckPreview
+./scripts/test-setup-transaction.ps1 -PerMachine
+npm.cmd run desktop:acceptance -- --init
+```
+
+`--skip-build` reuses the standalone runtime built and exercised above.
+The packaged smoke run launches the unpacked executable. The preview exercises
+Setup's window states, and the transaction test installs isolated fixture MSIs.
+The last command creates a blank [Windows acceptance record](windows-release-acceptance.md).
+Testing both release installers in a VM remains a separate step.
+
+The [release workflow](../.github/workflows/release.yml) runs on request on
+`main`. It repeats desktop tests, packaging, packaged smoke and installer checks,
+signs the update manifest and creates a draft. Acceptance and publication follow
+separately.
+
+## Failure diagnostics
+
+Look for artifacts from the same run ID and attempt. Both workflows retain
+available failure diagnostics for seven days. Early failures can occur before
+any matching files exist.
+
+- `playwright-diagnostics-<run>-<attempt>-<shard>` contains `playwright-report/`
+  and `test-results/`. Match the failing test in the report to its first trace,
+  screenshot and any attached standalone server log. Each shard also runs
+  `test:e2e:diagnostics`, which deliberately fails a nested test to check that
+  the harness preserves this evidence.
+- `desktop-diagnostics-<run>-<attempt>` collects desktop logs from isolated
+  smoke, moved-data and caption runs, any transparency failure screenshot,
+  and Setup, preview and MSI transaction diagnostics.
+- `release-diagnostics-<run>-<attempt>` collects smoke logs and the Setup,
+  preview and MSI fixture diagnostics from the release job.
+
+Review paths and other sensitive details before sharing diagnostic files.
+
+## Synchronising browser checks
 
 Tests should synchronize on the contract being exercised. Attachment checks
 wait for the upload response before checking the rendered attachment. Terminal

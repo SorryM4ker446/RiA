@@ -17,6 +17,7 @@ import { sendChatCommand } from "@/features/commands/chat-commands";
 import { t, tf } from "@/lib/locale";
 import { useLocale } from "@/lib/locale/client";
 import { removalKey } from "@/lib/ui/removal";
+import { motionDurationMs } from "@/lib/ui/motion";
 import { sidebarWorkspaces, workspacePathDetails } from "./workspace-labels";
 
 /*
@@ -180,7 +181,7 @@ export function SidebarConversations() {
       }));
     if (moved && !reduced) {
       const style = getComputedStyle(document.documentElement);
-      const duration = Number.parseFloat(style.getPropertyValue("--dur-base"));
+      const duration = motionDurationMs("--dur-base", style);
       const easing = style.getPropertyValue("--ease-out").trim();
       for (const [node, position] of positions) {
         const offset = (previousPositions.current.get(node) ?? position) - position;
@@ -420,10 +421,10 @@ function Row({ chat, active, state, onOpen }: { chat: ChatSummary; active: boole
     const title = draft.trim();
     setEditing(false);
     if (!title || title === chat.title) return;
-    try { store.update((await chatApi.renameConversation(chat.id, title)).data); } catch (cause) { failed(cause); }
+    try { store.update(chat, (await chatApi.renameConversation(chat.id, title)).data, "title"); } catch (cause) { failed(cause); }
   }
   async function setPinned(pinned: boolean) {
-    try { store.update((await chatApi.setPinned(chat.id, pinned)).data); } catch (cause) { failed(cause); }
+    try { store.update(chat, (await chatApi.setPinned(chat.id, pinned)).data, "pinned"); } catch (cause) { failed(cause); }
   }
   async function archive() {
     try {

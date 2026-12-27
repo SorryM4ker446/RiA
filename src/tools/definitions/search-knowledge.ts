@@ -1,23 +1,10 @@
 import { getEntrySearchCandidates, SEARCH_ENTRY_POLICY, rankByScore } from "@/lib/knowledge/entry-retrieval";
-import { z } from "zod";
+import { DEFAULT_TOP_K, type SearchKnowledgeInput } from "./inputs";
+export type { SearchKnowledgeInput } from "./inputs";
 import { embedTextWithModel } from "@/lib/ai/embedding";
 import type { DocumentDiagnostics } from "@/lib/documents/diagnostics";
 import { documentEmbeddingQuery, retrieveDocuments } from "@/lib/documents/retrieval";
 import { documentSourceSchema, documentSourceUrl, type DocumentSource } from "@/lib/documents/types";
-
-/**
- * Results when the model does not ask for a number. A quarter of the places go to the
- * paragraphs around the best hits, so at four only three passages were ranked hits, and a
- * fourth-ranked answer was lost; six keeps five.
- */
-const DEFAULT_TOP_K = 6;
-
-export const searchKnowledgeInputSchema = z.strictObject({
-  query: z.string().trim().max(2000).min(1, "query is required"),
-  topK: z.number().int().min(1).max(8).optional().default(DEFAULT_TOP_K),
-});
-
-export type SearchKnowledgeInput = z.infer<typeof searchKnowledgeInputSchema>;
 
 /** A document result carries its text in `reference`; an entry, which has none, in `snippet`. */
 export type SearchKnowledgeItem = {
@@ -57,7 +44,7 @@ function searchNote(diagnostics: DocumentDiagnostics): string | undefined {
 
 export async function searchKnowledge(
   input: SearchKnowledgeInput,
-  options: { collections?: string[]; signal?: AbortSignal } = {},
+  options: { collections?: string[]; signal?: AbortSignal; beforeSubmit?: () => Promise<void> } = {},
 ): Promise<SearchKnowledgeOutput> {
   const query = input.query.trim();
   const topK = input.topK ?? DEFAULT_TOP_K;
@@ -65,7 +52,7 @@ export async function searchKnowledge(
   let embedded: ReturnType<typeof embedTextWithModel> | undefined;
   const embedQuery = () => {
     const timeout = AbortSignal.timeout(QUERY_EMBEDDING_TIMEOUT_MS);
-    return embedded ??= embedTextWithModel(documentEmbeddingQuery(query), options.signal ? AbortSignal.any([options.signal, timeout]) : timeout);
+    return embedded ??= embedTextWithModel(documentEmbeddingQuery(query), options.signal ? AbortSignal.any([options.signal, timeout]) : timeout, options.beforeSubmit);
   };
   // An entry belongs to no topic, so a search kept to chosen topics leaves entries out.
   const { candidates } = options.collections?.length

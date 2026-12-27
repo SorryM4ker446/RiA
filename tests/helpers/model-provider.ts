@@ -75,12 +75,15 @@ const embeddingModel = new MockEmbeddingModelV3({ doEmbed: async ({ values }) =>
   return { embeddings: values.map(value => providerState.embeddingFunction?.(value) ?? [1, 0, 0]), warnings: [] };
 } });
 export const getChatModel = (ref: ModelRef, options?: Parameters<ChatFactory>[1]) => providerState.chatFactory?.(ref, options) ?? languageModel;
-export const getEmbeddingModel = () => embeddingModel;
+export const getEmbeddingModel = (_ref?: ModelRef, beforeSubmit?: () => Promise<void>) => beforeSubmit
+  ? new MockEmbeddingModelV3({ doEmbed: async options => {
+    await beforeSubmit();
+    options.abortSignal?.throwIfAborted();
+    return embeddingModel.doEmbed(options);
+  } }) : embeddingModel;
 // Provider calls take a lease on the exact model they will reach, so the mock
 // holds the same provider-qualified reference the request carried.
 const defaultImageModelRef: ModelRef = { providerId: "openrouter", modelId: "google/gemini-2.5-flash-image" };
-let imageLeaseRef = defaultImageModelRef;
-let imageModelValidator;
 async function withProviderModelLease<T>(mode: LibraryMode, ref: ModelRef, operation: (model: ModelLibraryItem) => PromiseLike<T> | T) {
   const { withModelLease } = await import("@/lib/models/preferences");
   return withModelLease(mode, ref, operation);
@@ -89,15 +92,10 @@ function withProviderVideoLease(ref, operation) {
   return withProviderModelLease("video", ref, operation);
 }
 const imageModel = new MockImageModelV3({ doGenerate: async (options) => {
-  const ref = imageLeaseRef;
-  const validate = imageModelValidator;
-  return withProviderModelLease("image", ref, async model => {
-    validate?.(model);
-    providerState.imageEntered?.(); providerState.imageEntered = undefined;
-    if (providerState.imageGate) await providerState.imageGate;
-    providerState.imageCalls.push(options);
-    return { images: [testPng], warnings: [], response: { timestamp: new Date(), modelId: "mock-image", headers: {} } };
-  });
+  providerState.imageEntered?.(); providerState.imageEntered = undefined;
+  if (providerState.imageGate) await providerState.imageGate;
+  providerState.imageCalls.push(options);
+  return { images: [testPng], warnings: [], response: { timestamp: new Date(), modelId: "mock-image", headers: {} } };
 } });
 const defaultVideoModelRef = { providerId: "openrouter", modelId: "google/veo-3.1-fast" };
 let videoLeaseRef = defaultVideoModelRef;
@@ -108,5 +106,15 @@ const videoModel = { specificationVersion: "v3", provider: "mock-provider", mode
     return { videos: [{ type: "binary", data: testVideo, mediaType: "video/mp4" }], warnings: [], response: { timestamp: new Date(), modelId: "mock-video", headers: {} } };
   });
 } };
-export const getImageModel = (ref = defaultImageModelRef, validate = undefined) => { imageLeaseRef = ref; imageModelValidator = validate; return imageModel; };
+export const getImageModel = (ref = defaultImageModelRef, validate?: (model: ModelLibraryItem) => void, beforeSubmit?: () => Promise<void>) => {
+  // Tests can replace the provider. Each admitted request retains its own
+  // model lease and callbacks even when two requests are prepared together.
+  if (!validate && !beforeSubmit) return imageModel;
+  return new MockImageModelV3({ doGenerate: options => withProviderModelLease("image", ref, async model => {
+    validate?.(model);
+    await beforeSubmit?.();
+    options.abortSignal?.throwIfAborted();
+    return imageModel.doGenerate(options);
+  }) });
+};
 export const getVideoModel = (ref = defaultVideoModelRef) => { videoLeaseRef = ref; return videoModel; };

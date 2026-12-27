@@ -93,6 +93,9 @@ export async function indexDocument(input: DocumentInput, expected?: IndexRevisi
     const unchanged = existing?.contentHash === contentHash && existing.indexVersion === DOCUMENT_INDEX_VERSION && !expected
       && !scanChanged && (existing.collection ?? null) === (input.collection ?? null);
     const data = { filename: input.filename, collection: input.collection ?? null, format: input.format, byteSize: input.byteSize, pages, contentHash, characterCount, indexVersion: DOCUMENT_INDEX_VERSION, indexedAt: new Date() };
+    // A leading insertion can move every retained chunk. Publish one revision
+    // for the replacement, including any vector invalidations from a move.
+    if (existing && !unchanged) await tx.documentVectorBatch.create({ data: { documentId: existing.id } });
     const document = unchanged ? existing : existing
       ? await tx.knowledgeDocument.update({ where: { id: existing.id }, data })
       : await tx.knowledgeDocument.create({ data });
@@ -118,6 +121,7 @@ export async function indexDocument(input: DocumentInput, expected?: IndexRevisi
       if (previous.ordinal === chunk.ordinal && previous.heading === chunk.heading && previous.tokenCount === chunk.tokenCount) continue;
       await tx.documentChunk.update({ where: { id: previous.id }, data: { ordinal: chunk.ordinal, heading: chunk.heading, tokenCount: chunk.tokenCount } });
     }
+    if (existing) await tx.documentVectorBatch.delete({ where: { documentId: existing.id } });
     // Vectors whose contextual text changed (a new section path, a collection move) are
     // cleared by the database's own triggers as the rows above are written, whatever
     // path writes them, so no stale semantic evidence survives an update.

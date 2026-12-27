@@ -1,7 +1,8 @@
 "use client";
 
 import { storagePrefix } from "@/lib/workspace-client";
-import { useEffect, useRef } from "react";
+import { lastActiveChatKey } from "@/features/chat/open-conversation";
+import { useEffect, useEffectEvent, useState } from "react";
 
 /**
  * Things the command palette and keyboard shortcuts ask of the chat page. The
@@ -14,7 +15,7 @@ export type ChatCommand =
   | { type: "open-conversation"; id: string }
   | { type: "focus-composer" }
   | { type: "toggle-records" }
-  | { type: "select-model"; model: string }
+  | { type: "select-model"; model: string; chatId?: string }
   /** Starts a new conversation and sends this as its first message. */
   | { type: "ask"; text: string };
 
@@ -35,6 +36,12 @@ export function previousChatCommands() {
 
 export function sendChatCommand(command: ChatCommand, { onChatPage, navigate }: { onChatPage: boolean; navigate: (href: string) => void }) {
   if (onChatPage) { window.dispatchEvent(new CustomEvent<ChatCommand>(EVENT, { detail: command })); return; }
+  if (command.type === "select-model" && !command.chatId) {
+    try {
+      const chatId = window.localStorage.getItem(lastActiveChatKey());
+      if (chatId) command = { ...command, chatId };
+    } catch { /* With no remembered ID, bind the command when the page selects a conversation. */ }
+  }
   try { sessionStorage.setItem(pendingKey(), JSON.stringify(command)); } catch { /* The command is lost; the page still opens. */ }
   navigate("/chat");
 }
@@ -53,19 +60,41 @@ export function waitingChatCommand(): ChatCommand | null {
 }
 
 /** Runs chat commands on the chat page; one left by another page runs once the page is ready. */
-export function useChatCommands(run: (command: ChatCommand) => void, ready: boolean) {
-  const handler = useRef(run);
-  useEffect(() => { handler.current = run; });
+export function useChatCommands(run: (command: ChatCommand) => void, { ready, modelReady, chatId }: {
+  ready: boolean; modelReady: boolean; chatId: string | null;
+}) {
+  // Sidebar data may already be loaded on another page, before chat has
+  // restored its destination and that conversation's model preferences.
+  const [pendingModel, setPendingModel] = useState<Extract<ChatCommand, { type: "select-model" }> | null>(null);
+  const receive = useEffectEvent((command: ChatCommand) => {
+    if (command.type === "select-model") {
+      if (command.chatId && chatId && command.chatId !== chatId) { setPendingModel(null); return; }
+      if (!ready || !modelReady) {
+        setPendingModel(command.chatId || !chatId ? command : { ...command, chatId });
+        return;
+      }
+      setPendingModel(null);
+      if (command.chatId && command.chatId !== chatId) return;
+    } else if (command.type === "open-conversation" || command.type === "new-conversation" || command.type === "ask") {
+      setPendingModel(null);
+    }
+    run(command);
+  });
   useEffect(() => {
-    const listen = (event: Event) => handler.current((event as CustomEvent<ChatCommand>).detail);
+    const listen = (event: Event) => receive((event as CustomEvent<ChatCommand>).detail);
     window.addEventListener(EVENT, listen);
     return () => window.removeEventListener(EVENT, listen);
   }, []);
   useEffect(() => {
-    if (!ready) return;
-    let pending: string | null = null;
-    try { pending = sessionStorage.getItem(pendingKey()); sessionStorage.removeItem(pendingKey()); } catch { return; }
-    if (!pending) return;
-    try { handler.current(JSON.parse(pending) as ChatCommand); } catch { /* A malformed leftover is dropped. */ }
+    const pending = waitingChatCommand();
+    if (!ready && pending?.type !== "select-model") return;
+    try { sessionStorage.removeItem(pendingKey()); } catch { return; }
+    if (pending) receive(pending);
   }, [ready]);
+  useEffect(() => {
+    if (pendingModel) receive(pendingModel);
+  }, [pendingModel, chatId, ready, modelReady]);
+  // Keep the queue closed through the render that consumes a selection.
+  // The next render will see the new model or its pending task write.
+  return !!pendingModel && (!pendingModel.chatId || !chatId || pendingModel.chatId === chatId);
 }

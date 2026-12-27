@@ -9,8 +9,8 @@ export function entryVector(vector: unknown): number[] | null {
   return norm > 0 && Number.isFinite(norm) ? vector : null;
 }
 
-export async function embedEntry(key: string, value: string) {
-  const { embedding, modelRef } = await embedTextWithModel(`${key} ${value}`);
+export async function embedEntry(key: string, value: string, access?: { signal?: AbortSignal; beforeSubmit?: () => Promise<void> }) {
+  const { embedding, modelRef } = await embedTextWithModel(`${key} ${value}`, access?.signal, access?.beforeSubmit);
   return { embedding: entryVector(embedding), modelRef };
 }
 

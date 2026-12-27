@@ -2,6 +2,7 @@ import { generateText, type ModelMessage, type ToolSet } from "ai";
 import { getChatModel } from "@/lib/ai/client";
 import { withModelCallSource } from "@/lib/models/call-context";
 import { getModelPreferences, internalAgentModel, modelInLibrary } from "@/lib/models/preferences";
+import { attemptAccess } from "@/lib/models/attempt-access";
 import { runInternalAgent } from "@/lib/agents/internal";
 import { libraryModel, modelRefKey, type ModelLibraryItem, type ModelPreferences, type ModelRef } from "@/lib/models/preferences-schema";
 import { assertContextFits, contextBudget, estimateContextTokens, type ContextBudget } from "@/lib/models/context-budget";
@@ -9,6 +10,9 @@ import { contextCalibration } from "@/lib/models/context-calibration";
 import { getModelProvider } from "@/lib/models/providers";
 import { prepareToolDefinitions } from "./tool-definitions";
 import { historyTextExcerpt } from "./tool-history";
+import { takeCompactionCall, type CompactionAllowance } from "./compaction-allowance";
+
+export { createCompactionAllowance, type CompactionAllowance } from "./compaction-allowance";
 
 export const TASK_STATE_VERSION = "[Task state v1]";
 export function taskStateInstructions(handoffTokens: number) {
@@ -40,10 +44,6 @@ export function summaryCapacity(budget: ContextBudget) {
   return { outputTokens, inputTokens, stateTokens: Math.min(Math.floor(inputTokens / 2), Math.max(10_000, outputTokens * 4)) };
 }
 
-/** Summary calls one chat request may still make; shared by everything that compacts it. */
-export type CompactionAllowance = { remaining: number; exhausted: boolean };
-export const createCompactionAllowance = (calls: number): CompactionAllowance => ({ remaining: calls, exhausted: false });
-
 /** Successful batches may help the waiting request without covering the remaining evidence. */
 export class IncompleteTaskSummary extends Error {
   constructor(readonly draft: string) {
@@ -70,7 +70,16 @@ const definitionsOnly = (tools: ToolSet): ToolSet => Object.fromEntries(Object.e
   return [name, definition];
 })) as ToolSet;
 
-async function summarizeConversation(params: Pick<RecordSummary, "signal" | "allowance" | "beforeSubmit"> & { modelRef: ModelRef; conversation: ConversationForSummary }) {
+// The observer can switch providers within a single summary call. Attribute
+// the finished state to its writer without changing the next batch's budget.
+function summaryWriter(modelRef: ModelRef) {
+  return {
+    async onSwitch(next: ModelRef) { modelRef = next; return undefined; },
+    result(state: string) { return { state, modelRef }; },
+  };
+}
+
+async function summarizeConversation(params: Pick<RecordSummary, "signal" | "allowance" | "beforeSubmit" | "scheduled"> & { modelRef: ModelRef; conversation: ConversationForSummary }) {
   const preferences = await getModelPreferences();
   const model = await modelInLibrary("chat", params.modelRef);
   if (!model) throw new Error("Summary model is unavailable");
@@ -90,13 +99,12 @@ async function summarizeConversation(params: Pick<RecordSummary, "signal" | "all
     prompt = next;
   }
   params.signal?.throwIfAborted();
-  if (params.allowance) {
-    if (params.allowance.remaining <= 0) { params.allowance.exhausted = true; throw new Error("Compaction call allowance exhausted"); }
-    params.allowance.remaining--;
-  }
+  if (!takeCompactionCall(params.allowance)) throw new Error("Compaction call allowance exhausted");
   const timeoutMs = Math.max(60_000, Math.ceil(capacity.outputTokens / 2048) * 60_000);
+  const writer = summaryWriter(params.modelRef);
   const result = await withModelCallSource("summary", () => generateText({
-    model: getChatModel(params.modelRef, { reasoning: preferences.thinking, readsCachedPrefix: true, beforeSubmit: params.beforeSubmit }),
+    model: getChatModel(params.modelRef, { reasoning: preferences.thinking, readsCachedPrefix: true, beforeSubmit: params.beforeSubmit,
+      scheduled: params.scheduled, onSwitch: writer.onSwitch }),
     system, messages: [...messages, { role: "user", content: prompt }],
     ...(tools ? { tools: definitionsOnly(tools), toolChoice: "none" as const } : {}),
     maxRetries: 0,
@@ -106,7 +114,7 @@ async function summarizeConversation(params: Pick<RecordSummary, "signal" | "all
   if (!result.text.trim() || result.finishReason !== "stop") throw new Error("Task state generation did not complete");
   const state = `${TASK_STATE_VERSION}\n${result.text.trim()}`;
   if (estimateContextTokens(state, scale) > capacity.stateTokens) throw new Error("Task state exceeded its budget");
-  return state;
+  return writer.result(state);
 }
 
 /**
@@ -116,31 +124,35 @@ async function summarizeConversation(params: Pick<RecordSummary, "signal" | "all
  * conversation it just sent is the cheapest and fullest evidence; if that does not
  * work, the records do.
  */
-export async function summarizeWithInternalAgent(params: Omit<Parameters<typeof summarizeTaskState>[0], "modelRef"> & { main: ModelRef; conversation?: ConversationForSummary; previousModel?: ModelRef }) {
+export async function summarizeWithInternalAgent(params: RecordSummary & { main: ModelRef; conversation?: ConversationForSummary; previousModel?: ModelRef }) {
   const { main, conversation, previousModel, ...rest } = params;
+  const access = attemptAccess(rest.beforeSubmit);
+  rest.beforeSubmit = access.beforeSubmit;
   if (previousModel) {
     try {
-      const state = await summarizeBeforeDownshift({ ...rest, main, previousModel });
-      if (state) return { state, modelRef: previousModel };
+      const summary = await summarizeBeforeDownshift({ ...rest, main, previousModel });
+      if (summary) return summary;
     } catch (error) {
       params.signal?.throwIfAborted();
-      if (!params.allowance?.remaining) throw error;
+      if (!access.canFallback() || !params.allowance?.remaining) throw error;
     }
   }
   const chosen = await internalAgentModel(main);
   if (conversation && modelRefKey(chosen) === modelRefKey(main)) {
-    try { return { state: await summarizeConversation({ modelRef: main, conversation, signal: params.signal, allowance: params.allowance, beforeSubmit: params.beforeSubmit }), modelRef: main }; }
+    try { return await summarizeConversation({ ...rest, modelRef: main, conversation }); }
     catch (error) {
       params.signal?.throwIfAborted();
-      if (params.allowance?.exhausted) throw error;
+      if (!access.canFallback() || params.allowance?.exhausted) throw error;
     }
   }
   // A summary has no deadline of its own: its calls are bounded by their size.
-  return runInternalAgent(main, async (modelRef, signal) => ({ state: await summarizeTaskState({ ...rest, signal, modelRef }), modelRef }),
-    { timeoutMs: null, signal: params.signal, source: "summary", fallback: () => !params.allowance?.exhausted });
+  return runInternalAgent(main, (modelRef, signal) => summarizeRecordBatches({ ...rest, signal, modelRef }),
+    { timeoutMs: null, signal: params.signal, source: "summary", fallback: () => access.canFallback() && !params.allowance?.exhausted });
 }
 
 type RecordSummary = { records: string[]; previous?: string; signal?: AbortSignal; allowance?: CompactionAllowance; focus?: string;
+  /** A handoff requested by an automatic task draws on that task's spending limits. */
+  scheduled?: boolean;
   /** Each attempt, including a fallback or later batch, must still be authorized. */
   beforeSubmit?: () => Promise<void>;
   /** During a turn, what the user asked for: it stays in the conversation, so no evidence shows it. */
@@ -204,17 +216,19 @@ async function summarizeBeforeDownshift(params: RecordSummary & { main: ModelRef
   if (estimateContextTokens({ system, prompt }, previousScale) > summaryInputTokens(previousBudget, outputTokens)) return null;
 
   signal?.throwIfAborted();
-  allowance.remaining--;
+  if (!takeCompactionCall(allowance, "before-downshift")) return null;
   return generateRecordState({ modelRef: previousModel, preferences, system, prompt, signal, outputTokens, maxOutputTokens: outputTokens,
-    beforeSubmit: params.beforeSubmit, stateTokens: next.stateTokens, stateScale: currentScale });
+    beforeSubmit: params.beforeSubmit, scheduled: params.scheduled, stateTokens: next.stateTokens, stateScale: currentScale });
 }
 
-async function generateRecordState(params: Pick<RecordSummary, "beforeSubmit"> & { modelRef: ModelRef; preferences: ModelPreferences; system: string; prompt: string; signal?: AbortSignal; outputTokens: number; maxOutputTokens?: number; stateTokens: number; stateScale: number }) {
+async function generateRecordState(params: Pick<RecordSummary, "beforeSubmit" | "scheduled"> & { modelRef: ModelRef; preferences: ModelPreferences; system: string; prompt: string; signal?: AbortSignal; outputTokens: number; maxOutputTokens?: number; stateTokens: number; stateScale: number }) {
   const { signal, system, prompt, outputTokens, maxOutputTokens } = params;
   // Sixty seconds per 2,048 output tokens, the ratio the fixed bound used.
   const timeout = AbortSignal.timeout(Math.max(60_000, Math.ceil(outputTokens / 2048) * 60_000));
+  const writer = summaryWriter(params.modelRef);
   const result = await withModelCallSource("summary", () => generateText({
-    model: getChatModel(params.modelRef, { reasoning: params.preferences.thinking, beforeSubmit: params.beforeSubmit, ...(maxOutputTokens === undefined ? {} : { singleAttempt: true }) }),
+    model: getChatModel(params.modelRef, { reasoning: params.preferences.thinking, beforeSubmit: params.beforeSubmit, scheduled: params.scheduled,
+      onSwitch: writer.onSwitch, ...(maxOutputTokens === undefined ? {} : { singleAttempt: true }) }),
     system, prompt, maxOutputTokens, maxRetries: 0,
     abortSignal: signal ? AbortSignal.any([signal, timeout]) : timeout,
   }));
@@ -222,11 +236,15 @@ async function generateRecordState(params: Pick<RecordSummary, "beforeSubmit"> &
   if (!result.text.trim() || result.finishReason !== "stop") throw new Error("Task state generation did not complete");
   const state = `${TASK_STATE_VERSION}\n${result.text.trim()}`;
   if (estimateContextTokens(state, params.stateScale) > params.stateTokens) throw new Error("Task state exceeded its budget");
-  return state;
+  return writer.result(state);
+}
+
+export async function summarizeTaskState(params: RecordSummary & { modelRef: ModelRef }) {
+  return (await summarizeRecordBatches(params)).state;
 }
 
 /** Fold only new evidence; bound every summarizer request, including its previous state. */
-export async function summarizeTaskState(params: RecordSummary & { modelRef: ModelRef }) {
+async function summarizeRecordBatches(params: RecordSummary & { modelRef: ModelRef }) {
   const preferences = await getModelPreferences();
   const model = await modelInLibrary("chat", params.modelRef);
   if (!model) throw new Error("Summary model is unavailable");
@@ -236,7 +254,7 @@ export async function summarizeTaskState(params: RecordSummary & { modelRef: Mod
   const scale = await contextCalibration(params.modelRef);
   const instructions = recordInstructions(params, capacity.outputTokens);
   const estimate = (value: unknown) => estimateContextTokens(value, scale);
-  let state = params.previous ?? "";
+  let summary = { state: params.previous ?? "", modelRef: params.modelRef };
   // A small model must also have room for the growing handoff on later batches.
   const pieceLength = Math.max(32, Math.floor((summaryBudget.inputTokens - estimate(instructions)) / 16));
   const pieces = params.records.flatMap(record => {
@@ -252,6 +270,7 @@ export async function summarizeTaskState(params: RecordSummary & { modelRef: Mod
   let cursor = 0;
   while (cursor < pieces.length) {
     params.signal?.throwIfAborted();
+    const { state } = summary;
     let batch = "";
     // A sizing boundary inside a record must not insert whitespace into the evidence.
     while (cursor < pieces.length) {
@@ -264,15 +283,11 @@ export async function summarizeTaskState(params: RecordSummary & { modelRef: Mod
     if (!batch) throw new Error("Task state cannot fit the summary model's context");
     const prompt = recordPrompt(params.request, state, [batch]);
     assertContextFits(summaryBudget, { system: instructions, prompt }, scale);
-    if (params.allowance) {
-      if (params.allowance.remaining <= 0) {
-        params.allowance.exhausted = true;
-        throw new IncompleteTaskSummary(state === (params.previous ?? "") ? "" : state.slice(TASK_STATE_VERSION.length).trim());
-      }
-      params.allowance.remaining--;
+    if (!takeCompactionCall(params.allowance)) {
+      throw new IncompleteTaskSummary(state === (params.previous ?? "") ? "" : state.slice(TASK_STATE_VERSION.length).trim());
     }
-    state = await generateRecordState({ modelRef: params.modelRef, preferences, system: instructions, prompt, signal: params.signal,
-      beforeSubmit: params.beforeSubmit, outputTokens: capacity.outputTokens, stateTokens: capacity.stateTokens, stateScale: scale });
+    summary = await generateRecordState({ modelRef: params.modelRef, preferences, system: instructions, prompt, signal: params.signal,
+      beforeSubmit: params.beforeSubmit, scheduled: params.scheduled, outputTokens: capacity.outputTokens, stateTokens: capacity.stateTokens, stateScale: scale });
   }
-  return state;
+  return summary;
 }

@@ -1,6 +1,6 @@
 import assert from "node:assert/strict";
 import { spawnSync } from "node:child_process";
-import { copyFileSync, cpSync, existsSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, rmSync, writeFileSync } from "node:fs";
+import { copyFileSync, cpSync, existsSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, rmSync, symlinkSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { dirname, join, resolve } from "node:path";
 import { fileURLToPath } from "node:url";
@@ -52,20 +52,25 @@ test("runtime preparation rejects traced application data and package output bef
   }
 });
 
+function seedStandalone(root, { traceClient = true } = {}) {
+  const standalone = join(root, ".next", "standalone");
+  mkdirSync(join(root, ".next", "static"));
+  mkdirSync(join(root, "src", "db", "migrations", "0001_init"), { recursive: true });
+  writeFileSync(join(root, "src", "db", "schema.prisma"), "canonical schema");
+  writeFileSync(join(root, "src", "db", "migrations", "0001_init", "migration.sql"), "canonical migration");
+  for (const dependency of [".prisma", "@prisma"]) {
+    const client = join(dependency === ".prisma" && !traceClient ? root : standalone, "node_modules", dependency, "client");
+    mkdirSync(client, { recursive: true });
+    writeFileSync(join(client, "package.json"), "{}");
+  }
+  writeFileSync(join(root, "package.json"), "{}");
+  return standalone;
+}
+
 test("runtime preparation strips repository metadata and test diagnostics from the traced output", () => {
   fixture("prepare-desktop.mjs", (root, run) => {
-    const standalone = join(root, ".next", "standalone");
+    const standalone = seedStandalone(root);
     const runtime = join(root, ".desktop-runtime");
-    mkdirSync(join(root, ".next", "static"));
-    mkdirSync(join(root, "src", "db"), { recursive: true });
-    writeFileSync(join(root, "src", "db", "schema.prisma"), "");
-    mkdirSync(join(root, "src", "db", "migrations"));
-    for (const dependency of [".prisma", "@prisma"]) {
-      const client = join(standalone, "node_modules", dependency, "client");
-      mkdirSync(client, { recursive: true });
-      writeFileSync(join(client, "package.json"), "{}");
-    }
-    writeFileSync(join(root, "package.json"), "{}");
     writeFileSync(join(standalone, ".git"), "gitdir: elsewhere");
     for (const directory of ["test-results", "playwright-report", ".tmp-verify"]) {
       mkdirSync(join(standalone, directory));
@@ -78,6 +83,98 @@ test("runtime preparation strips repository metadata and test diagnostics from t
     }
     assert.equal(existsSync(join(runtime, "server.js")), true);
   });
+});
+
+test("runtime preparation keeps worker and dependency assets while removing traced source copies", () => {
+  fixture("prepare-desktop.mjs", (root, run) => {
+    const standalone = seedStandalone(root);
+    const runtime = join(root, ".desktop-runtime");
+    // Next can link a directory into the trace. Its destination determines what ships.
+    mkdirSync(join(standalone, "src"));
+    mkdirSync(join(root, "linked-tools"));
+    symlinkSync(join(root, "linked-tools"), join(standalone, "src", "tools"), "junction");
+    const excluded = ["src/tools/catalog.ts", "src/app/media/page.tsx", "src/db/schema.prisma", "src/db/migrations/0001_init/migration.sql"];
+    const retained = ["src/lib/project-files/typescript-worker.cjs", "src/tools/query.sql", "node_modules/typescript/lib/lib.es5.d.ts",
+      "node_modules/example/src/helper.ts", ".next/server/chunks/compiled.js"];
+    for (const entry of [...excluded, ...retained]) {
+      const file = join(standalone, entry);
+      mkdirSync(dirname(file), { recursive: true });
+      writeFileSync(file, entry);
+    }
+    const result = run();
+    assert.equal(result.status, 0, result.stderr);
+    for (const entry of excluded) assert.equal(existsSync(join(runtime, entry)), false, entry);
+    for (const entry of retained) assert.equal(readFileSync(join(runtime, entry), "utf8"), entry);
+    assert.equal(readFileSync(join(runtime, "prisma/schema.prisma"), "utf8"), "canonical schema");
+    assert.equal(readFileSync(join(runtime, "prisma/migrations/0001_init/migration.sql"), "utf8"), "canonical migration");
+  });
+});
+
+for (const traceClient of [true, false]) test(`runtime preparation omits temporary Prisma engines from the ${traceClient ? "traced" : "fallback"} client`, () => {
+  fixture("prepare-desktop.mjs", (root, run) => {
+    const standalone = seedStandalone(root, { traceClient });
+    const runtime = join(root, ".desktop-runtime");
+    const client = "node_modules/.prisma/client";
+    const engine = "query_engine-windows.dll.node";
+    const temporary = engine + ".tmp60296";
+    const source = join(traceClient ? standalone : root, client);
+    writeFileSync(join(source, engine), "native engine");
+    writeFileSync(join(source, temporary), "incomplete copy");
+    writeFileSync(join(source, engine + ".tmpdata"), "unrelated file");
+    writeFileSync(join(standalone, "node_modules/@prisma/client", temporary), "different directory");
+    const result = run();
+    assert.equal(result.status, 0, result.stderr);
+    assert.equal(existsSync(join(runtime, client, temporary)), false);
+    assert.equal(readFileSync(join(source, temporary), "utf8"), "incomplete copy");
+    assert.equal(readFileSync(join(runtime, client, engine), "utf8"), "native engine");
+    assert.equal(readFileSync(join(runtime, client, engine + ".tmpdata"), "utf8"), "unrelated file");
+    assert.equal(readFileSync(join(runtime, "node_modules/@prisma/client", temporary), "utf8"), "different directory");
+  });
+});
+
+test("only native SQLite clients omit Prisma WebAssembly payloads from both module paths", () => {
+  for (const scenario of ["native", "wasm", "no-engine", "separate-client"]) {
+    fixture("prepare-desktop.mjs", (root, run) => {
+      const standalone = seedStandalone(root);
+      const client = join(standalone, "node_modules/.prisma/client");
+      writeFileSync(join(client, "index.js"), [
+        '  "activeProvider": "sqlite",', '  "engineType": "library"', '  "copyEngine": true',
+        "config.engineWasm = undefined", scenario === "wasm" ? "config.compilerWasm = loadCompiler()" : "config.compilerWasm = undefined",
+      ].join("\n"));
+      const engine = "query_engine-windows.dll.node";
+      if (scenario !== "no-engine") writeFileSync(join(client, engine), "");
+      const nested = ".next/node_modules/.prisma/client";
+      if (scenario === "separate-client") {
+        mkdirSync(join(standalone, nested), { recursive: true });
+        writeFileSync(join(standalone, nested, engine), "separate library");
+        writeFileSync(join(standalone, nested, engine + ".tmp1000"), "");
+      }
+      const modules = join(standalone, "node_modules/@prisma/client");
+      writeFileSync(join(modules, "default.js"), "client entry");
+      const linked = ".next/node_modules/@prisma/client-a123b456";
+      mkdirSync(dirname(join(standalone, linked)), { recursive: true });
+      symlinkSync(modules, join(standalone, linked), "junction");
+      mkdirSync(join(modules, "runtime"));
+      const optional = ["query_engine_bg.mysql.wasm-base64.js", "query_compiler_bg.sqlite.wasm-base64.mjs"];
+      const required = ["library.js", "other.wasm-base64.js"];
+      for (const name of [...optional, ...required]) writeFileSync(join(modules, "runtime", name), name);
+      const result = run();
+      assert.equal(result.status, 0, result.stderr);
+      const runtime = join(root, ".desktop-runtime");
+      for (const path of ["node_modules/@prisma/client", linked]) {
+        assert.ok(existsSync(join(runtime, path, "package.json")));
+        assert.equal(readFileSync(join(runtime, path, "default.js"), "utf8"), "client entry");
+        const keep = scenario === "wasm" || scenario === "no-engine" || (scenario === "separate-client" && path === linked);
+        for (const name of optional) assert.equal(existsSync(join(runtime, path, "runtime", name)), keep);
+        for (const name of required) assert.equal(readFileSync(join(runtime, path, "runtime", name), "utf8"), name);
+      }
+      assert.equal(existsSync(join(runtime, "node_modules/.prisma/client", engine)), scenario !== "no-engine");
+      if (scenario === "separate-client") {
+        assert.equal(readFileSync(join(runtime, nested, engine), "utf8"), "separate library");
+        assert.equal(existsSync(join(runtime, nested, engine + ".tmp1000")), false);
+      }
+    });
+  }
 });
 
 test("runtime preparation refuses to discard legacy generated videos", () => {
@@ -114,7 +211,7 @@ function seedValidRuntime(root, runtime) {
   };
   write("server.js");
   write("package.json", "{}");
-  write("desktop-runtime.json", "{}");
+  write("desktop-runtime.json", JSON.stringify({ migrations: ["0001_init"] }));
   write("prisma/schema.prisma");
   write("prisma/migrations/0001_init/migration.sql");
   write("src/lib/project-files/typescript-worker.cjs");
@@ -128,7 +225,10 @@ function seedValidRuntime(root, runtime) {
     "@tesseract.js-data/eng/4.0.0_best_int/eng.traineddata.gz", "@tesseract.js-data/chi_sim/4.0.0_best_int/chi_sim.traineddata.gz"]) {
     write(`node_modules/${entry}`);
   }
-  write("node_modules/.prisma/client/query_engine.dll.node");
+  for (const entry of [".prisma/client/default.js", ".prisma/client/index.js", "@prisma/client/default.js", "@prisma/client/runtime/library.js"]) {
+    write(`node_modules/${entry}`);
+  }
+  write("node_modules/.prisma/client/query_engine-windows.dll.node");
   write("node_modules/@napi-rs/canvas-win32-x64-msvc/skia.win32-x64-msvc.node");
   if (process.platform === "win32") {
     const sharp = `node_modules/@img/sharp-win32-${process.arch}/lib`;
@@ -191,6 +291,65 @@ test("packaged navigation requires its own worker, compiler and standard library
       assert.match(result.stderr, /TypeScript navigation (worker|dependency) is missing/);
     });
   }
+});
+
+test("package verification rejects traced source and extra copies of database migrations", () => {
+  for (const entry of ["src/tools/catalog.ts", "src/db/migrations/0001_init/migration.sql"]) {
+    fixture("verify-desktop-package.mjs", (root, run) => {
+      const packageDirectory = packageFixture(root, runtime => {
+        const extra = join(runtime, entry);
+        mkdirSync(dirname(extra), { recursive: true });
+        writeFileSync(extra, "");
+      });
+      const result = run(packageDirectory);
+      assert.notEqual(result.status, 0);
+      assert.match(result.stderr, /Redundant application source/);
+    });
+  }
+});
+
+test("package verification detects a missing migration even if an earlier migration remains", () => {
+  fixture("verify-desktop-package.mjs", (root, run) => {
+    const packageDirectory = packageFixture(root, runtime => {
+      writeFileSync(join(runtime, "desktop-runtime.json"), JSON.stringify({ migrations: ["0001_init", "0002_next"] }));
+    });
+    const result = run(packageDirectory);
+    assert.notEqual(result.status, 0);
+    assert.match(result.stderr, /SQLite migrations do not match/);
+  });
+});
+
+test("packaged verification rejects temporary Prisma engines alongside the native library", () => {
+  fixture("verify-desktop-package.mjs", (root, run) => {
+    const packageDirectory = packageFixture(root, runtime => {
+      writeFileSync(join(runtime, "node_modules/.prisma/client/query_engine-windows.dll.node.tmp60296"), "");
+    });
+    const result = run(packageDirectory);
+    assert.notEqual(result.status, 0);
+    assert.match(result.stderr, /Temporary Prisma engine/);
+  });
+});
+
+test("a native engine elsewhere cannot replace the generated client's engine", () => {
+  fixture("verify-desktop-package.mjs", (root, run) => {
+    const runtime = seedValidRuntime(root, join(root, ".desktop-runtime"));
+    rmSync(join(runtime, "node_modules/.prisma/client/query_engine-windows.dll.node"));
+    writeFileSync(join(runtime, "query_engine-windows.dll.node"), "");
+    const result = run();
+    assert.notEqual(result.status, 0);
+    assert.match(result.stderr, /Prisma's native query engine is missing/);
+  });
+});
+
+test("an unrelated SQL file cannot replace a missing runtime migration", () => {
+  fixture("verify-desktop-package.mjs", (root, run) => {
+    const runtime = seedValidRuntime(root, join(root, ".desktop-runtime"));
+    rmSync(join(runtime, "prisma/migrations/0001_init/migration.sql"));
+    writeFileSync(join(runtime, "migration.sql"), "");
+    const result = run();
+    assert.notEqual(result.status, 0);
+    assert.match(result.stderr, /No SQLite migration/);
+  });
 });
 
 test("packaged verification rejects paths that overflow the reserved installation prefix", () => {

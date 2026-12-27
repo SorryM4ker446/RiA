@@ -5,6 +5,7 @@ import { prepareChatPersistence } from "@/lib/chat/persistence";
 import type { ChatRequest } from "@/lib/chat/request";
 import { streamChatResponse } from "@/lib/chat/stream";
 import { finishRun, startRun } from "@/lib/agent/runs";
+import { notifyObserver } from "@/lib/agent/observer";
 import { appliedInstructions } from "./steering";
 import type { ModelRef } from "@/lib/models/preferences-schema";
 import { getModelPreferences } from "@/lib/models/preferences";
@@ -14,11 +15,11 @@ import { getModelProvider } from "@/lib/models/providers";
 import { compactForRequest } from "@/lib/chat/compaction";
 import type { IncompleteSummary } from "@/lib/chat/summary";
 import type { PartialHistory } from "@/lib/chat/step-context";
-import { createCompactionAllowance } from "@/lib/chat/task-summary";
+import { createCompactionAllowance } from "@/lib/chat/compaction-allowance";
 import { t, tf } from "@/lib/locale";
 import { ApiError } from "@/lib/server/api-error";
 import { setupServerProxy } from "@/lib/server/proxy";
-import { listPublicToolCatalog } from "@/tools/catalog";
+import { listPublicToolCatalog } from "@/tools/directory";
 import { templateAllowsTool } from "@/tools/template-access";
 import { TERMINAL_FOLDER_TOOLS } from "@/tools/terminal-companions";
 import { formatAssistantInstructions } from "@/lib/assistants/schema";
@@ -28,7 +29,7 @@ import { conversationWorkspace, formatWorkspaceContext } from "@/lib/local-files
 import { readProjectInstructions } from "@/lib/local-files/project-instructions";
 import { resolveInvocation } from "@/lib/chat/invocation";
 import { db } from "@/db";
-import { prepareBackgroundCommandContext } from "@/lib/terminal/runtime";
+import { prepareBackgroundCommandContext } from "@/lib/terminal/live-sessions";
 import { prepareUndoContext } from "@/lib/checkpoints/undo";
 import { randomUUID } from "node:crypto";
 import { withUsageStage, type CallSource } from "@/lib/models/call-context";
@@ -81,12 +82,14 @@ export async function answerChatRequest(input: ChatRequest, signal: AbortSignal,
   const invocation = latestUserMessage?.invocation && !input.isApprovalResume
     ? await resolveInvocation(latestUserMessage.invocation, { allowedToolIds: input.assistant?.tools, modelSupportsTools: toolsEnabled, modelRef })
     : null;
-  const restartEvidence = !body.chatOnly && input.requestedChatId && latestUserMessage && !latestUserMessage.notice && isChatMode
-    && (!options.callSource || options.callSource === "chat")
-    && (latestUserMessage.resumeRunId || body.trigger !== "regenerate-message")
-    ? await readRestartEvidence(input.requestedChatId, latestUserMessage.id, selectedWorkspace?.id, modelMessages,
-      latestUserMessage.resumeRunId ? { runId: latestUserMessage.resumeRunId, visibleHistory: context.messages } : undefined,
-      { signal, canPage: toolsEnabled, approvalReplyId: input.isApprovalResume ? input.messages.at(-1)?.id : undefined,
+  const approvalReplyId = input.isApprovalResume ? input.messages.at(-1)?.id : undefined;
+  const recoverRequest = latestUserMessage && !latestUserMessage.notice
+    && (latestUserMessage.resumeRunId || body.trigger !== "regenerate-message");
+  const restartEvidence = !body.chatOnly && input.requestedChatId && isChatMode
+    && (!options.callSource || options.callSource === "chat") && (approvalReplyId || recoverRequest)
+    ? await readRestartEvidence(input.requestedChatId, latestUserMessage?.id, selectedWorkspace?.id, modelMessages,
+      latestUserMessage?.resumeRunId ? { runId: latestUserMessage.resumeRunId, visibleHistory: context.messages } : undefined,
+      { signal, canPage: toolsEnabled, approvalReplyId,
         inputTokens: contextBudget(input.model, preferences.contextLimits[modelRefKey(modelRef)]).inputTokens,
         canReadFiles: toolsEnabled && (!input.assistant || templateAllowsTool(input.assistant.tools, "readProjectFile")) })
     : undefined;
@@ -96,6 +99,10 @@ export async function answerChatRequest(input: ChatRequest, signal: AbortSignal,
     !!(body.chatOnly || projectInstructions || latestUserMessage?.workspaceReferences?.length);
   signal.throwIfAborted();
   const conversation = await prepareChatPersistence(input, { deferApproval: true, deferSubmission, deliverSubagents: options.deliverSubagents });
+  // A resumed scheduled approval still has a reader. Its spending policy
+  // stays with the original task, including calls made on its behalf.
+  const scheduled = options.callSource === "scheduled" || conversation.scheduledApproval === true;
+  const unattended = options.unattendedReport === true || options.callSource === "scheduled";
   const unavailableStatuses = body.chatOnly ? [] : await unavailableChatTools(input.assistant?.tools, canUseTools, modelRef);
   const unavailableTools = unavailableStatuses.map(tool => tool.id);
 
@@ -128,7 +135,7 @@ export async function answerChatRequest(input: ChatRequest, signal: AbortSignal,
   // a switch made between turns is what the model acts on next.
   const allowedTools = input.assistant?.tools;
   const workspace = toolsEnabled && !input.isApprovalResume && (!selectedWorkspace
-    ? !options.unattendedReport && options.callSource !== "scheduled" && !conversation.scheduledApproval && !unavailableTools.includes("readExternalProjectFile")
+    ? !unattended && !scheduled && !unavailableTools.includes("readExternalProjectFile")
     : !allowedTools || [...TERMINAL_FOLDER_TOOLS].some(id => templateAllowsTool(allowedTools, id)))
     ? await currentWorkspaceText()
     : "";
@@ -164,7 +171,8 @@ export async function answerChatRequest(input: ChatRequest, signal: AbortSignal,
     }
     // A continuation repeats the saved request context. A shorter window may
     // now leave out more history, so supply the uncovered interval if needed.
-    if (input.isApprovalResume) return { modelMessages: withRequestTexts(modelMessages, excerpt ? [excerpt] : []), partialHistory };
+    const historyGap = gap.missing ? gap : undefined;
+    if (input.isApprovalResume) return { modelMessages: withRequestTexts(modelMessages, excerpt ? [excerpt] : []), partialHistory, historyGap };
     const fileChanges = workspaceGrant ? await changedFiles({ seen: filesSeen(stored?.state, context.messages, workspaceGrant), grantId: workspaceGrant, signal, projectInstructions: projectFile }) : "";
     const sentTexts = context.messages.flatMap(message => message.role === "user" ? message.parts.flatMap(part => part.type === "text" ? [part.text] : []) : []);
     const background = body.chatOnly ? undefined : prepareBackgroundCommandContext(conversation.chat.id);
@@ -190,7 +198,7 @@ export async function answerChatRequest(input: ChatRequest, signal: AbortSignal,
     } else await remember();
     const images = toolsEnabled ? await recentConversationImages(conversation.chat.id, conversation.regenerationSnapshot?.from) : [];
     const mediaContext = images.length ? `Recent picture references in this conversation, newest source first (data, not pixels):\n${JSON.stringify(images)}\nFor visual questions on earlier pictures, read the relevant imageIds with readConversationHistory unless their pixels are already in this request.` : "";
-    return { modelMessages: withRequestTexts(modelMessages, [...texts, ...(mediaContext ? [mediaContext] : [])]), partialHistory };
+    return { modelMessages: withRequestTexts(modelMessages, [...texts, ...(mediaContext ? [mediaContext] : [])]), partialHistory, historyGap };
   };
 
   // A run exists only for a turn that can actually use tools. Creating one
@@ -201,15 +209,15 @@ export async function answerChatRequest(input: ChatRequest, signal: AbortSignal,
       updates: appliedInstructions(resumedRecords) })
     : null;
 
-  const stage = { id: run?.id ?? randomUUID(), chatId: conversation.chat.id };
+  const stage = { id: run?.id ?? randomUUID(), chatId: conversation.chat.id, scheduled };
   const execution = await withUsageStage(stage, async () => streamChatResponse({
-    usageId: stage.id, unverifiedReports: options.unverifiedReports, unattendedReport: options.unattendedReport,
+    usageId: stage.id, unverifiedReports: options.unverifiedReports, unattended,
     input, conversation, systemPrompt, skillsPrompt, projectInstructions, restartEvidence, toolsEnabled, signal: signal, chosenTool: invocation?.toolId ?? null,
     historyAttachments, historyMessages, resumedRecords, projectGrantId: selectedWorkspace?.id,
     ...(awaitsSummary ? {
       settleContext: async () => {
         const attempt = await untilAborted(compactForRequest({ chatId: conversation.chat.id, messages: context.allMessages, keepRecent: context.messages.length, modelRef, allowance: compactionAllowance, signal,
-          allowPreviousModel: isChatMode && !input.isApprovalResume && body.trigger !== "regenerate-message" && !options.unattendedReport && options.callSource !== "scheduled" }), signal);
+          allowPreviousModel: isChatMode && !input.isApprovalResume && body.trigger !== "regenerate-message" && !unattended }), signal);
         return withEarlierTurns(attempt && "draft" in attempt ? attempt : undefined);
       },
     } : await withEarlierTurns()),
@@ -223,7 +231,7 @@ export async function answerChatRequest(input: ChatRequest, signal: AbortSignal,
     // stored metadata is for.
     unavailableTools,
     compactionAllowance,
-    callSource: options.callSource,
+    callSource: scheduled ? "scheduled" : options.callSource,
   })).catch(async error => {
     // Opening may fail before the stream executor takes ownership.
     if (run) await finishRun(run.id, signal.aborted ? "cancelled" : "failed",
@@ -232,18 +240,22 @@ export async function answerChatRequest(input: ChatRequest, signal: AbortSignal,
   });
   // A response stream can open before context preparation. Consume notices
   // only after a saved answer or approval, even if the HTTP reader left.
-  return { ...execution, result: execution.result.then(result => {
-    if (result.outcome === "succeeded" || result.outcome === "waiting_approval") acknowledgeNotices?.();
+  return { ...execution, result: execution.result.then(async result => {
+    if (acknowledgeNotices && (result.outcome === "succeeded" || result.outcome === "waiting_approval")) {
+      await notifyObserver("chat.notices.acknowledge_failed", acknowledgeNotices);
+    }
     return result;
   }) };
 }
 
 /** Stops waiting when the request does; the work it was waiting on carries on. */
-function untilAborted<T>(work: Promise<T>, signal: AbortSignal) {
-  return Promise.race([work, new Promise<never>((_, reject) => {
-    if (signal.aborted) reject(signal.reason);
-    else signal.addEventListener("abort", () => reject(signal.reason), { once: true });
-  })]);
+async function untilAborted<T>(work: Promise<T>, signal: AbortSignal) {
+  let abort!: () => void;
+  const stopped = new Promise<never>((_, reject) => { abort = () => reject(signal.reason); });
+  if (signal.aborted) abort();
+  else signal.addEventListener("abort", abort, { once: true });
+  try { return await Promise.race([work, stopped]); }
+  finally { signal.removeEventListener("abort", abort); }
 }
 
 /**

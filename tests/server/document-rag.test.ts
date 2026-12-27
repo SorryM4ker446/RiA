@@ -15,6 +15,7 @@ const { defaultModelPreferences } = await import("@/lib/models/preferences-schem
 const { indexDocument, deleteDocument } = await import("@/lib/documents/store");
 const { indexDocumentEmbeddings, semanticCoverage, validDocumentVector } = await import("@/lib/documents/semantic");
 const { encodeDocumentVector } = await import("@/lib/documents/vectors");
+const { clearDocumentVectorIndex, searchDocumentVectors } = await import("@/lib/documents/vector-index");
 const { searchDocuments, formatDocumentContext } = await import("@/lib/documents/retrieval");
 const { buildSystemPrompt } = await import("@/lib/chat/model-context");
 const { markDocumentCitations } = await import("@/lib/documents/references");
@@ -93,6 +94,136 @@ test("semantic retrieval reaches older chunks across multiple bounded vector bat
   assert.ok(result[0].snippet.includes("十个工作日"));
 });
 
+test("batch progress, equal-score search and repair agree across a cold restart", async () => {
+  const doc = await document("clauses.md", "initial");
+  await db.documentChunk.deleteMany({ where: { documentId: doc.id } });
+  const chunks = Array.from({ length: 300 }, (_, ordinal) => ({
+    documentId: doc.id, ordinal, id: String(300 - ordinal).padStart(3, "0"), chunkKey: String(ordinal), text: `费用核销 ${ordinal}`,
+  }));
+  await db.documentChunk.createMany({ data: chunks });
+  const build = () => indexDocumentEmbeddings(doc.id, doc.contentHash, modelRef);
+  const search = () => searchDocumentVectors({ model: modelRef, query: new Float32Array([1, 0, 0]) });
+  for (let done = 0; done < chunks.length;) {
+    const result = await build();
+    done = Math.min(chunks.length, done + 32);
+    assert.deepEqual([result.indexed, result.total, result.remaining], [done, 300, 300 - done]);
+    assert.equal((await semanticCoverage([doc.id])).counts.get(doc.id), done);
+    if (done === 64) clearDocumentVectorIndex();
+  }
+  assert.deepEqual(providerState.embeddingCalls.flat(), chunks.map(chunk => `clauses.md 工作 ${chunk.text}`));
+  const hot = await search();
+  assert.equal(hot.results[0].id, "001");
+  clearDocumentVectorIndex();
+  assert.deepEqual(await search(), hot);
+  await db.documentChunk.update({ where: { id: "001" }, data: { vector: encodeDocumentVector([1, 0]) } });
+  await db.documentChunk.update({ where: { id: "150" }, data: { embeddingContextHash: "obsolete" } });
+  await db.documentChunk.update({ where: { id: "299" }, data: { vector: new Uint8Array(12) } });
+  const coverage = await semanticCoverage([doc.id]);
+  assert.deepEqual(coverage.details.get(doc.id), { stale: 1, invalid: 2, differentModel: 0 });
+  assert.equal((await build()).indexed, 300);
+  assert.deepEqual(providerState.embeddingCalls.flat().slice(300), [1, 150, 299].map(i => `clauses.md 工作 费用核销 ${i}`));
+  assert.deepEqual(await search(), hot);
+  assert.equal((await build()).remaining, 0);
+  assert.equal(providerState.embeddingCalls.flat().length, 303);
+});
+
+test("inserting before a saved batch reuses moved vectors and indexes new gaps in order", async () => {
+  const text = Array.from({ length: 40 }, (_, i) => `第${i}条 ${"说明".repeat(400)}`).join("\n\n");
+  const doc = await document("changes.md", text);
+  assert.equal((await indexDocumentEmbeddings(doc.id, doc.contentHash, modelRef)).indexed, 32);
+  const revision = async () => (await db.knowledgeDocument.findUniqueOrThrow({ where: { id: doc.id }, select: { vectorRevision: true } })).vectorRevision;
+  const before = await revision();
+  const edited = await document("changes.md", `新增 ${"说明".repeat(400)}\n\n${text}`);
+  assert.equal(await revision(), before + 1);
+  assert.equal((await semanticCoverage([doc.id])).counts.get(doc.id), 32);
+  assert.equal((await indexDocumentEmbeddings(doc.id, edited.contentHash, modelRef)).indexed, 41);
+  const inputs = providerState.embeddingCalls.flat();
+  assert.equal(new Set(inputs).size, 41);
+  assert.equal(inputs.length, 41);
+  assert.match(inputs[32], /新增/u);
+  assert.match(inputs[33], /第32条/u);
+});
+
+test("an unexpected response matching a damaged minority cannot erase working vectors", async () => {
+  const doc = await document("minority.md", ["甲", "乙", "丙", "丁"].map(text => text.repeat(801)).join("\n\n"));
+  const build = () => indexDocumentEmbeddings(doc.id, doc.contentHash, modelRef);
+  await build();
+  await db.documentChunk.updateMany({ where: { documentId: doc.id, ordinal: 1 }, data: { vector: encodeDocumentVector([1, 0]) } });
+  const snapshot = () => db.knowledgeDocument.findUniqueOrThrow({ where: { id: doc.id }, select: {
+    vectorRevision: true, chunks: { orderBy: { ordinal: "asc" }, select: { id: true, vector: true, embeddingContextHash: true } },
+  } });
+  const before = await snapshot();
+  providerState.embeddingFunction = () => [1, 0];
+  await assert.rejects(build(), { code: "UPSTREAM_FAILED" });
+  assert.deepEqual(await snapshot(), before);
+  clearDocumentVectorIndex();
+  assert.equal((await semanticCoverage([doc.id])).counts.get(doc.id), 3);
+  const sent = providerState.embeddingCalls.length;
+  providerState.embeddingFunction = () => [0, 0, 1];
+  assert.equal((await build()).indexed, 4);
+  assert.equal(providerState.embeddingCalls.slice(sent).flat().length, 1);
+});
+
+test("mixed dimensions recover even when the first vector wins a tie with the actual model", async () => {
+  const doc = await document("mixed.md", ["甲", "乙"].map(text => text.repeat(801)).join("\n\n"));
+  const build = () => indexDocumentEmbeddings(doc.id, doc.contentHash, modelRef);
+  await build();
+  const first = await db.documentChunk.findFirstOrThrow({ where: { documentId: doc.id }, orderBy: { id: "asc" } });
+  await db.documentChunk.update({ where: { id: first.id }, data: { vector: encodeDocumentVector([1, 0]) } });
+  providerState.embeddingFunction = () => [1, 0, 0, 0];
+  await assert.rejects(build(), { code: "UPSTREAM_FAILED" });
+  assert.equal(await db.documentChunk.count({ where: { vector: { not: null } } }), 2);
+  providerState.embeddingFunction = () => [1, 0, 0];
+  assert.equal((await build()).remaining, 1);
+  assert.equal((await semanticCoverage([doc.id])).counts.get(doc.id), 1);
+  assert.equal((await build()).remaining, 0);
+  clearDocumentVectorIndex();
+  assert.equal((await semanticCoverage([doc.id])).counts.get(doc.id), 2);
+  assert.equal((await searchDocumentVectors({ model: modelRef, query: new Float32Array([1, 0, 0]) })).compatible, 2);
+});
+
+test("publishing a batch advances one revision and a partial write rolls back completely", async () => {
+  const doc = await document("atomic.md", ["甲", "乙", "丙"].map(text => text.repeat(801)).join("\n\n"));
+  const version = async () => (await db.knowledgeDocument.findUniqueOrThrow({ where: { id: doc.id }, select: { vectorRevision: true } })).vectorRevision;
+  const start = await version();
+  const build = () => indexDocumentEmbeddings(doc.id, doc.contentHash, modelRef);
+  await db.$executeRawUnsafe(`CREATE TRIGGER reject_second BEFORE UPDATE OF vector ON document_chunks
+    WHEN NEW.ordinal = 1 AND EXISTS (SELECT 1 FROM document_chunks WHERE ordinal = 0 AND vector IS NOT NULL)
+    BEGIN SELECT RAISE(IGNORE); END`);
+  try {
+    await assert.rejects(build(), { code: "CONFLICT" });
+    assert.equal(await db.documentVectorBatch.count(), 0);
+    assert.equal(await version(), start);
+    assert.equal(await db.documentChunk.count({ where: { vector: { not: null } } }), 0);
+  } finally { await db.$executeRawUnsafe("DROP TRIGGER reject_second"); }
+  assert.equal((await build()).indexed, 3);
+  assert.equal(await version(), start + 1);
+  assert.equal(await db.documentVectorBatch.count(), 0);
+});
+
+test("a changed embedding selection or vector revision supersedes a pending batch", async () => {
+  const doc = await document("batch.md", Array.from({ length: 40 }, (_, i) => `费用核销 ${i} ${"说明".repeat(400)}`).join("\n\n"));
+  const build = () => indexDocumentEmbeddings(doc.id, doc.contentHash, modelRef);
+  assert.equal((await build()).indexed, 32);
+  async function interrupt(mutate: () => Promise<unknown>) {
+    let release!: () => void;
+    const entered = new Promise<void>(resolve => { providerState.embeddingEntered = resolve; });
+    providerState.embeddingGate = new Promise<void>(resolve => { release = resolve; });
+    const rejected = assert.rejects(build(), { code: "CONFLICT" });
+    try { await entered; await mutate(); } finally { release(); }
+    await rejected;
+  }
+  await interrupt(() => preference("other/embedding"));
+  await preference();
+  await interrupt(() => db.documentChunk.updateMany({ where: { documentId: doc.id, ordinal: 0 }, data: { vector: null } }));
+  assert.equal((await semanticCoverage([doc.id])).counts.get(doc.id), 31);
+  const before = providerState.embeddingCalls.length;
+  assert.equal((await build()).indexed, 40);
+  const recovered = providerState.embeddingCalls.slice(before).flat();
+  assert.equal(recovered.length, 9);
+  assert.match(recovered[0], /费用核销 0 /u);
+});
+
 test("fixed paraphrase corpus measures lexical recall, hybrid recall, evidence coverage and irrelevant results", async t => {
   const corpus = JSON.parse(readFileSync(new URL("../fixtures/document-rag-evaluation.json", import.meta.url), "utf8"));
   providerState.embeddingFunction = text => {
@@ -161,7 +292,11 @@ test("editing document context invalidates vectors while unchanged imports retai
   await document("差旅规程.md", text, "财务");
   await indexDocumentEmbeddings(target.id, target.contentHash, modelRef);
   assert.equal(providerState.embeddingCalls.length, calls, "unchanged chunks are not charged again");
+  const revision = async () => (await db.knowledgeDocument.findUniqueOrThrow({ where: { id: target.id }, select: { vectorRevision: true } })).vectorRevision;
+  const beforeMove = await revision();
   await document("差旅规程.md", text, "其他");
+  assert.equal(await revision(), beforeMove + 1);
+  assert.equal(await db.documentChunk.count({ where: { documentId: target.id, vector: { not: null } } }), 0);
   assert.equal(await db.documentChunk.count({ where: { documentId: target.id, embedding: { not: Prisma.AnyNull } } }), 0);
   assert.deepEqual(await searchDocuments("出门办事的钱怎样领回来"), []);
 });

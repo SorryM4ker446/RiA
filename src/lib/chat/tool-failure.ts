@@ -2,6 +2,7 @@ import { InvalidToolInputError, NoSuchToolError } from "ai";
 import { TypeValidationError } from "@ai-sdk/provider";
 import { t, tf } from "@/lib/locale";
 import { ApiError } from "@/lib/server/api-error";
+import { isContextOverflow } from "@/lib/models/context-overflow";
 import { describeProviderStatus, providerStatusOf } from "@/lib/models/provider-errors";
 
 export { describeProviderStatus };
@@ -48,6 +49,7 @@ export function describeTurnFailure(error: unknown, providerName?: string): ApiE
   }
   if (NoSuchToolError.isInstance(error)) return new ApiError({ code: "VALIDATION_ERROR", message: tf("chat.toolFailure.noSuchTool", { name: error.toolName }) });
   if (error instanceof ToolRunError) return new ApiError({ code: "INTERNAL_ERROR", message: t("chatState.toolRunFailed") });
+  if (isContextOverflow(error)) return new ApiError({ code: "CONTEXT_LIMIT", message: t("errors.contextLimit") });
   return describeProviderStatus(providerStatusOf(error), providerName);
 }
 

@@ -13,7 +13,7 @@ import { localAccessCookie } from "../helpers/local-access";
 const cleanup = createTestDatabase();
 const { db } = await import("@/db");
 const { createGrant, listGrants, revokeGrant } = await import("@/lib/local-files/grants");
-const { bindTerminalApproval, runTerminalCommand, checkTerminalCommand, stopTerminalCommand } = await import("@/lib/terminal/runtime");
+const { bindTerminalApproval, runTerminalCommand, getTerminalSession, checkTerminalCommand, stopTerminalCommand } = await import("@/lib/terminal/runtime");
 const { captureFileSnapshot, compareFileSnapshots, FILE_SNAPSHOT_LIMITS } = await import("@/lib/terminal/file-changes");
 const { applyProjectEdit, bindProjectEdit } = await import("@/lib/project-files/service");
 const { contentHash } = await import("@/lib/project-files/text");
@@ -23,7 +23,7 @@ const { pruneCheckpoints } = await import("@/lib/checkpoints/prune");
 const { prepareEditCheckpoint } = await import("@/lib/checkpoints/record");
 const { commitFile } = await import("@/lib/checkpoints/commit");
 const { readFileRecoveryMetadata } = await import("@/lib/checkpoints/file-metadata");
-const { readWindowsFileMetadata } = await import("@/lib/local-files/windows-file-security");
+const { createPrivateWindowsDirectory, readWindowsFileMetadata } = await import("@/lib/local-files/windows-file-security");
 const { withFileWriteLock } = await import("@/lib/local-files/file-writes");
 const { fileVersionIdentity } = await import("@/lib/local-files/safe-path");
 const { hasBlob, putBlob, readBlob, sha256, checkpointRoot } = await import("@/lib/checkpoints/store");
@@ -237,20 +237,17 @@ test("concurrent terminal observations cannot undo a manual edit or another tool
       const bound = await bindTerminalApproval({ grantId: where.grantId, command: text, runInBackground: true, timeoutSeconds: 15 });
       const command = await runTerminalCommand(bound, undefined, runId, { chatId: where.chatId });
       ids.push(command.id);
-    }
-    for (const id of ids) {
-      const deadline = Date.now() + 5_000;
-      while (!(await checkTerminalCommand(id, where.chatId)).newStdout.includes("ready")) {
-        assert.ok(Date.now() < deadline, "command started after its first snapshot");
-        await new Promise(resolve => setTimeout(resolve, 20));
-      }
+      // A background launch returns after the first snapshot and the child's spawn event.
+      assert.equal(command.status, "running", command.stderr);
     }
     writeFileSync(path.join(where.root, "manual.txt"), "my changes");
     await editWithTool({ ...where, runId: editing.id }, "tool.txt", "tool output");
+    for (const id of ids) assert.equal(getTerminalSession(id).status, "running");
     writeFileSync(resume, "finish");
     for (const id of ids) {
       const ended = await checkTerminalCommand(id, where.chatId, 10);
       assert.equal(ended.status, "completed", ended.newStderr);
+      assert.match(ended.newStdout, /ready/);
       assert.deepEqual(ended.fileChanges?.files.map(file => file.path).sort(), ["manual.txt", "tool.txt"]);
     }
     const toolOnly = [where.runId, sibling.id];
@@ -543,7 +540,8 @@ test("Windows external edits, undo and redo keep access rules, integrity labels 
   // The target is short enough for ordinary file tools, but the protected staging directory's
   // random suffix makes it longer than the legacy Windows directory limit.
   const directory = path.join(outside.root, "nested-" + "x".repeat(Math.max(1, 215 - outside.root.length - 8)));
-  mkdirSync(directory);
+  // A custom TEMP may allow ordinary writes but not setting integrity labels.
+  await createPrivateWindowsDirectory(directory);
   const file = path.join(directory, "外部 notes.txt");
   const stream = `${file}:ria-属性`;
   const original = "original content\n", edited = "edited\n", metadata = "stream contents";
@@ -1049,6 +1047,23 @@ test("an outside save during a workspace edit's final checks is preserved", asyn
   assert.deepEqual(leftovers(where.root), []);
 });
 
+test("a save through the original handle during final authorization prevents publication", async () => {
+  const { root } = await workspace();
+  const target = path.join(root, "note.txt");
+  writeFileSync(target, "updated");
+  const editor = await fs.open(target, "r+");
+  try {
+    const result = await commitFile(target, sha256(Buffer.from("updated")), {
+      hash: sha256(Buffer.from("initial")),
+      write: async temporary => { await fs.writeFile(temporary, "initial", { flag: "wx" }); return true; },
+    }, { fileVersion: fileVersionIdentity(await editor.stat({ bigint: true })),
+      authorizePublish: async () => { await editor.write("newsave", 0); await editor.sync(); } });
+    assert.equal(result.status, "changed");
+    assert.equal(readFileSync(target, "utf8"), "newsave");
+    assert.deepEqual(leftovers(root), []);
+  } finally { await editor.close(); }
+});
+
 test("a save through the original handle after publication survives checkpoint cleanup", async () => {
   const { root } = await workspace();
   const target = path.join(root, "note.txt");
@@ -1078,9 +1093,11 @@ test("when a newer file takes the target name, publication preserves it and iden
   const target = path.join(where.root, "notes.txt");
   writeFileSync(target, "base version");
   const planned = await bindProjectEdit({ grantId: where.grantId, path: "notes.txt", expectedHash: contentHash(readFileSync(target)), content: "approved edit" });
-  let checks = 0;
+  let saves = 0;
   const verifyWorkspaceTarget = async () => {
-    if (++checks === 2) writeFileSync(target, "newer version", { flag: "wx" });
+    if (existsSync(target)) return;
+    writeFileSync(target, "newer version", { flag: "wx" });
+    saves++;
   };
   const owner = { ...where, verifyWorkspaceTarget };
   await assert.rejects(applyProjectEdit(planned, undefined, owner), error => {
@@ -1090,8 +1107,42 @@ test("when a newer file takes the target name, publication preserves it and iden
     assert.equal(readFileSync(path.join(where.root, retained), "utf8"), "base version");
     return true;
   });
+  assert.equal(saves, 1);
   assert.equal(readFileSync(target, "utf8"), "newer version");
   assert.equal(await db.fileCheckpoint.count({ where: { runId: where.runId } }), 0);
+});
+
+for (const conflict of [false, true]) test(`a failed read of a claimed file reports whether the original was put back (conflict ${conflict})`, async () => {
+  const { root } = await workspace();
+  const target = path.join(root, "notes.txt");
+  writeFileSync(target, "original");
+  const { readFile } = fs;
+  const interrupted = new Error("read interrupted");
+  try {
+    fs.readFile = (async (...args: Parameters<typeof readFile>) => {
+      if (String(args[0]).endsWith(".aside")) {
+        if (conflict) writeFileSync(target, "outside save", { flag: "wx" });
+        throw interrupted;
+      }
+      return readFile(...args);
+    }) as typeof readFile;
+    syncBuiltinESMExports();
+    const pending = commitFile(target, sha256(Buffer.from("original")), null);
+    if (!conflict) {
+      await assert.rejects(pending, interrupted);
+      assert.equal(readFileSync(target, "utf8"), "original");
+      assert.deepEqual(leftovers(root), []);
+    } else {
+      const result = await pending;
+      assert.equal(result.status, "changed");
+      assert.ok(result.retainedOriginal);
+      assert.equal(readFileSync(result.retainedOriginal, "utf8"), "original");
+      assert.equal(readFileSync(target, "utf8"), "outside save");
+    }
+  } finally {
+    fs.readFile = readFile;
+    syncBuiltinESMExports();
+  }
 });
 
 for (const preserve of [false, true]) test(`a concurrent same-content replacement never becomes the published version (metadata ${preserve})`, async () => {

@@ -64,27 +64,32 @@ export async function getChat(chatId: string) {
  * replace, "manual" for a name someone gave. A conversation with no title of its own yet ("New Chat" or
  * its template's name) is "auto"; any other given title is kept ("named").
  */
-export async function createChat(params: { chatId?: string; title?: string; assistantTemplateId?: string; ephemeral?: boolean; titleSource?: "auto" | "manual"; modelPreferences?: ChatModelPreferences; workspaceGrantId?: string }) {
-  const { chatId, title, workspaceGrantId } = params;
+type ChatOptions = { chatId?: string; title?: string; assistantTemplateId?: string; ephemeral?: boolean; titleSource?: "auto" | "manual"; modelPreferences?: ChatModelPreferences; workspaceGrantId?: string };
+
+/** Resolve conversation defaults before the caller opens its write transaction. */
+export async function newChatData(params: Omit<ChatOptions, "workspaceGrantId">): Promise<Prisma.ChatUncheckedCreateInput> {
+  const { chatId, title } = params;
+  const assistant = params.assistantTemplateId ? await resolveAssistant(params.assistantTemplateId) : null;
+  return {
+    approvalRule: await defaultApprovalRule(),
+    ...(assistant ? { assistantConfig: assistant, ephemeral: !assistant.usesMemory } : {}),
+    modelPreferences: params.modelPreferences,
+    ...(chatId ? { id: chatId } : {}),
+    ...(params.ephemeral === undefined ? {} : { ephemeral: params.ephemeral }),
+    title: truncateTitle(title ?? assistant?.name ?? "New Chat"),
+    titleSource: params.titleSource ?? (title === undefined ? "auto" : "named"),
+    lastMessageAt: new Date(),
+  };
+}
+
+export async function createChat(params: ChatOptions) {
+  const { chatId, workspaceGrantId } = params;
   const findExisting = async (client: Pick<typeof db, "chat">) => chatId ? client.chat.findUnique({ where: { id: chatId } }) : null;
   if (!workspaceGrantId) {
     const existing = await findExisting(db);
     if (existing) return existing;
   }
-
-  const assistant = params.assistantTemplateId ? await resolveAssistant(params.assistantTemplateId) : null;
-  const data: Prisma.ChatUncheckedCreateInput = {
-      // A new conversation starts from the default approval rule; changing the default later leaves it as it is.
-      approvalRule: await defaultApprovalRule(),
-      ...(assistant ? { assistantConfig: assistant, ephemeral: !assistant.usesMemory } : {}),
-      modelPreferences: params.modelPreferences,
-      ...(chatId ? { id: chatId } : {}),
-      ...(params.ephemeral === undefined ? {} : { ephemeral: params.ephemeral }),
-      title: truncateTitle(title ?? assistant?.name ?? "New Chat"),
-      titleSource: params.titleSource ?? (title === undefined ? "auto" : "named"),
-      lastMessageAt: new Date(),
-      workspaceGrantId,
-  };
+  const data = { ...await newChatData(params), workspaceGrantId };
   const created = workspaceGrantId ? await db.$transaction(async tx => {
     await assertSelectableWorkspace(workspaceGrantId, tx);
     const existing = await findExisting(tx);
@@ -107,20 +112,29 @@ export async function deleteChat(chatId: string) {
 }
 
 export async function listChatMessagePage(chatId: string, options: PageOptions) {
-  if (!await getChat(chatId)) return null;
   const cursor = options.cursor;
-  const rows = await db.message.findMany({
-    where: { chatId, ...(cursor ? { OR: [
-      { createdAt: { lt: cursor.date } },
-      { createdAt: cursor.date, id: { lt: cursor.id } },
-    ] } : {}) },
-    orderBy: [{ createdAt: "desc" }, { id: "desc" }],
-    take: options.limit + 1,
-  });
+  // Only the newest page can acknowledge a reply. Its position must come
+  // from the same database snapshot as the messages the window receives.
+  const [chat, rows] = await db.$transaction([
+    cursor
+      ? db.chat.findUnique({ where: { id: chatId }, select: { id: true } })
+      : db.chat.findUnique({ where: { id: chatId }, select: { lastMessageAt: true, _count: { select: { messages: true } } } }),
+    db.message.findMany({
+      where: { chatId, ...(cursor ? { OR: [
+        { createdAt: { lt: cursor.date } },
+        { createdAt: cursor.date, id: { lt: cursor.id } },
+      ] } : {}) },
+      orderBy: [{ createdAt: "desc" }, { id: "desc" }],
+      take: options.limit + 1,
+    }),
+  ]);
+  if (!chat) return null;
   const page = pageResult(rows, options, `messages:${chatId}`, (row) => row.createdAt);
   const data = [];
   for (const message of page.data.reverse()) data.push(await migrateMessageMedia(message));
-  return { ...page, data };
+  return { ...page, data, ...("_count" in chat ? {
+    readThrough: { lastMessageAt: chat.lastMessageAt.toISOString(), messageCount: chat._count.messages },
+  } : {}) };
 }
 
 type CompletedRun = { id: string; reason?: string };
@@ -148,6 +162,8 @@ export async function saveChatMessage(params: {
   requireMatchingSubmission?: boolean;
   /** Other writes that stand or fall with this message, in the same transaction. */
   alongside?: (client: Prisma.TransactionClient) => Promise<unknown>;
+  /** A receipt with no dependent reads can join the engine-side batch. */
+  reportReceipt?: (client: Prisma.TransactionClient) => Prisma.PrismaPromise<unknown> | undefined;
 }) {
   const { chatId, role, content, status = "success", clientMessageId, updateExisting = false, alongside } = params;
   const normalizedClientMessageId = clientMessageId?.trim() ? clientMessageId.trim() : undefined;
@@ -177,9 +193,11 @@ export async function saveChatMessage(params: {
       ? { chatId, clientMessageId: normalizedClientMessageId }
       : { id: { in: [] as string[] } };
     const rewrite = normalizedClientMessageId ? rewriteStatements(db, chatId, normalizedClientMessageId) : [];
+    const receipt = params.reportReceipt?.(db);
     const saved = (await db.$transaction([
       ...rewrite,
       ...(params.completedRun ? [commitAnswerRun(db, chatId, params.completedRun)] : []),
+      ...(receipt ? [receipt] : []),
       db.mediaAsset.updateMany({ where: { references: { some: { message } } }, data: { lastUsedAt: new Date() } }),
       db.messageMedia.deleteMany({ where: { message } }),
       normalizedClientMessageId
@@ -212,6 +230,7 @@ export async function saveChatMessage(params: {
     if (params.requireMatchingSubmission) assertSameSubmission(message, message.content === prepared.content, clientMessageId);
     if (message.content === prepared.content) await replaceMessageMedia(tx, message.id, prepared);
     if (params.completedRun) await commitAnswerRun(tx, chatId, params.completedRun);
+    await params.reportReceipt?.(tx);
     await alongside?.(tx);
     await tx.chat.update({ where: { id: chatId }, data: { lastMessageAt: new Date() } });
     return message;
@@ -292,7 +311,8 @@ function approvalMessage(chatId: string, messageId: string) {
 export async function approvalIsScheduled(chatId: string, messageId: string) {
   const row = await approvalMessage(chatId, messageId);
   if (!row) return false;
-  if (decodePersistedAssistantToolMessage(row.content)?.scheduled) return true;
+  const scheduled = decodePersistedAssistantToolMessage(row.content)?.scheduled;
+  if (scheduled !== undefined) return scheduled;
   // An approval already waiting when the app was updated can still be linked
   // to the scheduled run that saved it.
   return Boolean(await db.scheduledRun.findFirst({ where: {
@@ -302,12 +322,13 @@ export async function approvalIsScheduled(chatId: string, messageId: string) {
 }
 
 /** Claim a persisted pending approval once, before any side effect is executed. */
-export async function claimToolApproval(chatId: string, message: UIMessage, historyRevision?: number) {
+export async function claimToolApproval(chatId: string, message: UIMessage, historyRevision?: number, approvalTail?: Pick<Message, "id" | "createdAt">) {
   const existing = await approvalMessage(chatId, message.id);
   const persisted = existing ? decodePersistedAssistantToolMessage(existing.content) : null;
   if (!existing || !persisted) {
     throw new ApiError({ code: "NOT_FOUND", message: t("server.approval.notFound") });
   }
+  const previous = persisted.completion;
   const decisions = message.parts.filter((part) => "state" in part && part.state === "approval-responded");
   if (decisions.length === 0) throw new ApiError({ code: "VALIDATION_ERROR", message: t("server.approval.decisionRequired") });
   for (const part of decisions) {
@@ -318,7 +339,8 @@ export async function claimToolApproval(chatId: string, message: UIMessage, hist
     if (!stored || stored.state !== "approval-requested" || stored.approval?.id !== part.approval.id) {
       throw new ApiError({ code: "CONFLICT", message: t("server.approval.noLongerPending") });
     }
-    if (part.type !== `tool-${stored.toolName}` || JSON.stringify(part.input) !== JSON.stringify(stored.input)) {
+    // Local approvals cannot be handed off to the provider by a client flag.
+    if (part.providerExecuted || part.type !== `tool-${stored.toolName}` || JSON.stringify(part.input) !== JSON.stringify(stored.input)) {
       throw new ApiError({ code: "VALIDATION_ERROR", message: t("server.approval.inputMismatch") });
     }
     if (stored.toolName === "askUser" && part.approval.approved && !readAnswer(stored.input, part.approval.reason)) {
@@ -329,19 +351,23 @@ export async function claimToolApproval(chatId: string, message: UIMessage, hist
   }
   if (!persisted.tools.some(tool => tool.state === "approval-requested")) {
     const denied = persisted.tools.some(tool => tool.approval?.approved === false);
-    persisted.completion = { ...persisted.completion, delivery: denied ? "blocked" : "unverified",
+    persisted.completion = { ...previous, missingEvidence: undefined, delivery: denied ? "blocked" : "unverified",
       reason: denied ? "operation-denied" : "awaiting-verification" };
   }
   // Preflight can outlive the history it checked. Rewrites change the revision,
   // while an append only advances the tail. Require both in the claim itself.
+  const tail = approvalTail ?? existing;
   const claimed = await db.message.updateMany({
     where: {
       id: existing.id, content: existing.content,
       ...(historyRevision === undefined ? {} : { chat: {
-        historyRevision, messages: { none: { OR: [
-          { createdAt: { gt: existing.createdAt } },
-          { createdAt: existing.createdAt, id: { gt: existing.id } },
-        ] } },
+        historyRevision, messages: {
+          ...(approvalTail ? { some: { id: tail.id, createdAt: tail.createdAt } } : {}),
+          none: { OR: [
+            { createdAt: { gt: tail.createdAt } },
+            { createdAt: tail.createdAt, id: { gt: tail.id } },
+          ] },
+        },
       } }),
     },
     data: { content: encodePersistedAssistantToolMessage(persisted) },
@@ -349,7 +375,13 @@ export async function claimToolApproval(chatId: string, message: UIMessage, hist
   if (claimed.count !== 1) {
     throw new ApiError({ code: "CONFLICT", message: t(historyRevision === undefined ? "server.approval.alreadyProcessed" : "server.approval.noLongerPending") });
   }
-  return [...new Set([...(persisted.runIds ?? []), ...(persisted.runId ? [persisted.runId] : [])])];
+  // Resume from the same saved snapshot whose approval we just claimed.
+  return {
+    runIds: [...new Set([...(persisted.runIds ?? []), ...(persisted.runId ? [persisted.runId] : [])])],
+    ...(previous?.missingEvidence ? { missingEvidence: previous.missingEvidence } : {}),
+    ...(previous?.offeredTools ? { offeredTools: previous.offeredTools } : {}),
+    ...(persisted.skippedTool ? { skippedTool: persisted.skippedTool } : {}),
+  };
 }
 
 /**
@@ -375,7 +407,7 @@ export async function declineToolApprovals(chatId: string, messageId: string, re
     tool.state = "output-denied";
     tool.approval = { ...tool.approval!, approved: false, reason };
   }
-  persisted.completion = { ...persisted.completion, delivery: "blocked", reason: "operation-denied" };
+  persisted.completion = { ...persisted.completion, missingEvidence: undefined, delivery: "blocked", reason: "operation-denied" };
   // Guarded on the content read, so a decision made at the same moment elsewhere wins once.
   const declined = await db.message.updateMany({
     where: { id: existing.id, content: existing.content },
@@ -384,33 +416,6 @@ export async function declineToolApprovals(chatId: string, messageId: string, re
   if (declined.count !== 1) throw new ApiError({ code: "CONFLICT", message: t("server.approval.alreadyProcessed") });
   if (decision?.revising) stopReplySubagents(chatId, [...(persisted.runIds ?? []), ...(persisted.runId ? [persisted.runId] : [])]);
   return pending.map(tool => tool.toolCallId);
-}
-
-/**
- * Restores an approval that was claimed but never reached tool execution, so
- * the user can retry the same decision after a failed preparation step. The
- * restore only applies while the row still holds this claim's decision.
- */
-export async function releaseUnclaimedToolApproval(chatId: string, message: UIMessage) {
-  const existing = await db.message.findFirst({ where: {
-    chatId, role: "assistant",
-    OR: [{ id: message.id }, { clientMessageId: message.id }],
-  } });
-  const persisted = existing ? decodePersistedAssistantToolMessage(existing.content) : null;
-  if (!existing || !persisted) return;
-  const decisions = message.parts.filter((part) => "state" in part && part.state === "approval-responded");
-  const claimed = persisted.tools.filter((tool) => decisions.some((part) => "toolCallId" in part && part.toolCallId === tool.toolCallId));
-  if (claimed.length === 0) return;
-  for (const tool of claimed) {
-    if (tool.state !== "approval-responded") return;
-    if (!tool.approval || typeof tool.approval.approved !== "boolean") return;
-    tool.state = "approval-requested";
-  }
-  persisted.completion = { ...persisted.completion, delivery: "waiting_approval", reason: "awaiting-approval" };
-  await db.message.updateMany({
-    where: { id: existing.id, content: existing.content },
-    data: { content: encodePersistedAssistantToolMessage(persisted) },
-  });
 }
 
 /** Only a background launch receipt links an answer to a pending report.

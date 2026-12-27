@@ -23,17 +23,21 @@ export function keepMovedFocus(handler?: (event: Event) => void) {
 
 const closingLayer = ":is([role=dialog], [role=alertdialog])[data-state=closed]";
 
+/** A menu item disappears when another surface takes focus. Its trigger stays. */
+export function focusReturnOrigin(active: Element | null = document.activeElement) {
+  const element = active instanceof HTMLElement && active !== document.body ? active : null;
+  const trigger = element?.closest('[role="menu"]')?.getAttribute("aria-labelledby");
+  const target = (trigger && document.getElementById(trigger)) || element;
+  return { target, parent: target?.closest<HTMLElement>('[role="dialog"], [role="alertdialog"]') ?? null };
+}
+
 /** Controlled dialogs often have no Radix Trigger. Capture the opener when
  * the scrim mounts, before a form field's React autoFocus can replace it. */
 export function useDialogFocus(onCloseAutoFocus?: (event: Event) => void) {
-  const origin = useRef<{ scrim: HTMLElement; target: HTMLElement | null; parent: HTMLElement | null } | null>(null);
+  const origin = useRef<({ scrim: HTMLElement } & ReturnType<typeof focusReturnOrigin>) | null>(null);
   const capture = useCallback((scrim: HTMLElement | null, from?: HTMLElement | null) => {
     if (!scrim || origin.current?.scrim === scrim) return;
-    const active = from ?? document.activeElement;
-    const target = active instanceof HTMLElement && active !== document.body ? active : null;
-    const trigger = target?.closest('[role="menu"]')?.getAttribute("aria-labelledby");
-    const opener = (trigger && document.getElementById(trigger)) || target;
-    origin.current = { scrim, target: opener, parent: opener?.closest<HTMLElement>('[role="dialog"]') ?? null };
+    origin.current = { scrim, ...focusReturnOrigin(from ?? document.activeElement) };
   }, []);
 
   function restore(event: Event, alternative?: () => HTMLElement | null) {

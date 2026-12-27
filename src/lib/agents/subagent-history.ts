@@ -5,7 +5,7 @@ import { prepareDelegation, type TaskRequest } from "./task-runtime";
 import { t } from "@/lib/locale";
 import { ApiError } from "@/lib/server/api-error";
 
-export async function subagentScope(params: Pick<TaskRequest, "documentCollections" | "unattended" | "directory" | "access" | "tools" | "parentCapabilities"> & { chatId: string }) {
+export async function subagentScope(params: Pick<TaskRequest, "documentCollections" | "unattended" | "directory" | "access" | "tools" | "parentCapabilities" | "context" | "toolIds"> & { chatId: string }) {
   const delegation = await prepareDelegation(params);
   const grantId = delegation.workspace?.id ?? null;
   const directory = delegation.directoryScope;

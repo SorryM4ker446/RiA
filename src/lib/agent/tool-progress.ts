@@ -7,7 +7,7 @@ export type ToolStep = { toolCalls: readonly { toolName: string; toolCallId: str
   content?: readonly { type: string; toolCallId?: string; error?: unknown }[] };
 
 type Projection = (call: ToolStep["toolCalls"][number], output: unknown, failed: boolean) =>
-  { value: unknown; evidence?: unknown } | undefined;
+  { input: unknown; value: unknown; evidence?: unknown; revisitAfter?: 2 | 3 } | undefined;
 
 function canonical(_key: string, value: unknown) {
   if (!value || typeof value !== "object" || Object.getPrototypeOf(value) !== Object.prototype) return value;
@@ -19,6 +19,7 @@ function fingerprint(step: ToolStep, project: Projection) {
   const outputs = new Map<string, { failed: boolean; value: unknown }>();
   const hash = createHash("sha256");
   let outcomes: ReturnType<typeof createHash> | undefined = createHash("sha256");
+  let revisitAfter: 2 | 3 | undefined = 2;
   try {
     for (const result of step.toolResults) {
       if (result.preliminary || outputs.has(result.toolCallId)) return;
@@ -43,22 +44,25 @@ function fingerprint(step: ToolStep, project: Projection) {
       outputs.delete(call.toolCallId);
       const projected = project(call, output.value, output.failed);
       if (!projected) return;
+      // All calls must opt in. Use the strictest threshold in the batch.
+      if (!projected.revisitAfter) revisitAfter = undefined;
+      else if (revisitAfter === 2) revisitAfter = projected.revisitAfter;
       const { value: result, evidence: signal } = projected;
       const receipt = JSON.stringify([call.toolName, output.failed, result], canonical);
-      hash.update(JSON.stringify([call.input], canonical)).update(receipt);
+      hash.update(JSON.stringify([projected.input], canonical)).update(receipt);
       if (outcomes) {
         if (signal === undefined) outcomes = undefined;
         else outcomes.update(signal === result ? receipt : JSON.stringify([call.toolName, output.failed, signal], canonical));
       }
     }
-    return { exact: hash.digest("hex"), evidence: outcomes?.digest("hex") };
+    return { exact: hash.digest("hex"), evidence: outcomes?.digest("hex"), revisitAfter };
   } catch { return; }
 }
 
 const maxPeriod = 4;
 type Stamp = NonNullable<ReturnType<typeof fingerprint>>;
 
-function cycles(recent: readonly Stamp[], key: keyof Stamp) {
+function cycles(recent: readonly Stamp[], key: "exact" | "evidence") {
   let repeated = 0;
   for (let period = 1; period <= maxPeriod && period * 3 <= recent.length; period++) {
     let matched = period;
@@ -88,6 +92,15 @@ export class ToolProgress {
     if (this.recent.length > 4 * maxPeriod) this.recent.pop();
     const repeated = cycles(this.recent, "exact");
     if (repeated) return repeated === 4 ? "finish" : "warn";
+    // Revisiting immutable evidence between other steps can be useful.
+    // Remind once per group of identical visits without disrupting cycles.
+    if (stamp.revisitAfter && this.recent.slice(1, stamp.revisitAfter).some(s => s.exact !== stamp.exact)) {
+      const visits = this.recent.filter(s => s.revisitAfter && s.exact === stamp.exact);
+      if (visits.length >= stamp.revisitAfter) {
+        for (const visit of visits) visit.revisitAfter = undefined;
+        return "revisit";
+      }
+    }
     // Different attempts can be legitimate exploration. Suggest a new
     // approach at most once per three inconclusive steps, never revoke tools.
     if (stamp.evidence && cycles(this.recent, "evidence")) {

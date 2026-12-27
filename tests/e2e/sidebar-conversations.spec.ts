@@ -29,16 +29,28 @@ async function service(page: Page, chats: Summary[]) {
     if (route.request().method() === "PATCH") {
       const body = route.request().postDataJSON();
       patches.push({ id, body });
-      Object.assign(chat, body);
+      const { readThrough, ...changes } = body;
+      if (!readThrough || (readThrough.lastMessageAt === chat.lastMessageAt && readThrough.messageCount === chat.messageCount)) {
+        Object.assign(chat, changes);
+      }
     }
     await route.fulfill({ json: { data: chat } });
   });
-  await page.route("**/api/conversations/*/messages", route => route.fulfill({ json: { data: [] } }));
+  await page.route("**/api/conversations/*/messages", route => {
+    const id = new URL(route.request().url()).pathname.split("/").at(-2);
+    const chat = chats.find(item => item.id === id);
+    if (!chat) return route.fulfill({ status: 404, json: { error: "NOT_FOUND" } });
+    const { lastMessageAt, messageCount } = chat;
+    return route.fulfill({ json: { readThrough: { lastMessageAt, messageCount }, data: [{
+      id: "row-" + id, clientMessageId: "reply-" + id, role: "assistant", content: "Reply in " + id, createdAt: lastMessageAt,
+    }] } });
+  });
   return patches;
 }
 
 test("conversations sort into pinned, scheduled tasks and the rest, and say which need attention", async ({ page }) => {
   await panels(page);
+  const unseen = summary("unseen", "没看过的回答", { unread: true, lastMessageAt: new Date(Date.now() - 3 * 60_000).toISOString() });
   const patches = await service(page, [
     summary("pinned", "置顶的会话", { pinned: true }),
     summary("brief", "每日简报", { task: { id: "t1", model: null, running: true } }),
@@ -46,7 +58,7 @@ test("conversations sort into pinned, scheduled tasks and the rest, and say whic
     summary("waiting", "等着批准的会话", { awaitingApproval: true }),
     summary("plain", "普通会话"),
     summary("elsewhere", "别处在回答", { answering: true, lastMessageAt: new Date(Date.now() - 2 * 60_000).toISOString() }),
-    summary("unseen", "没看过的回答", { unread: true, lastMessageAt: new Date(Date.now() - 3 * 60_000).toISOString() }),
+    unseen,
     // Last in what the service returns (a conversation kept from beyond its first page), yet the latest.
     summary("latest", "刚刚回答的会话", { lastMessageAt: new Date(Date.now() + 60_000).toISOString() }),
   ]);
@@ -78,8 +90,11 @@ test("conversations sort into pinned, scheduled tasks and the rest, and say whic
   // Opened, it is read: the dot goes, and the service is told.
   await row("没看过的回答").click();
   await expect(chatTitle(page)).toHaveText("没看过的回答");
+  await expect(page.getByText("Reply in unseen", { exact: true })).toBeVisible();
   await expect(row("没看过的回答").locator(".sidebar-chat-dot")).not.toHaveAttribute("data-state", /.+/);
-  await expect.poll(() => patches.some(patch => patch.id === "unseen" && patch.body.unread === false)).toBe(true);
+  await expect.poll(() => patches.filter(patch => patch.id === unseen.id)).toEqual([{
+    id: unseen.id, body: { unread: false, readThrough: { lastMessageAt: unseen.lastMessageAt, messageCount: unseen.messageCount } },
+  }]);
   await expect(row("普通会话").locator(".sidebar-chat-dot")).not.toHaveAttribute("data-state", /.+/);
 
   // A section folds away, and stays folded the next time the app opens.
@@ -461,4 +476,62 @@ test("the conversation answering in this window shows it, and stops when the ans
   release();
   await expect(page.getByText("Done", { exact: true })).toBeVisible();
   await expect(row.locator(".sidebar-chat-dot")).not.toHaveAttribute("data-state", /.+/);
+});
+
+test("a slow sidebar refresh cannot restore an unread dot after another window read the new reply", async ({ page }) => {
+  await page.clock.install();
+  await page.addInitScript(() => {
+    class Notices extends EventTarget {
+      constructor(url: string) {
+        super();
+        if (url === "/api/conversations/events") Reflect.set(window, "notices", this);
+      }
+      close() {}
+    }
+    Reflect.set(window, "EventSource", Notices);
+  });
+  await panels(page);
+  const current = summary("current", "当前会话");
+  const other = summary("other", "另一会话", { unread: false });
+  const patches = await service(page, [current, other]);
+  await page.goto("/chat");
+  const sidebar = await openRecentConversations(page);
+  await expect(chatTitle(page)).toHaveText(current.title);
+  await expect(sidebar.getByRole("button", { name: other.title, exact: true })).toBeVisible();
+  await page.clock.pauseAt(Date.now() + 1000);
+
+  // The first page sees a new reply. This window still has the previous, read row.
+  Object.assign(other, { title: "更新后的会话", messageCount: 2, unread: true });
+  const snapshot = [current, { ...other }];
+  let listReads = 0;
+  page.on("request", request => {
+    if (request.method() === "GET" && new URL(request.url()).pathname === "/api/conversations") listReads++;
+  });
+  let release!: () => void;
+  const held = new Promise<void>(resolve => { release = resolve; });
+  await page.route("**/api/conversations", async route => {
+    await held;
+    await route.fulfill({ json: { data: snapshot, pageInfo: { nextCursor: null } } });
+  }, { times: 1 });
+  try {
+    const refresh = page.waitForRequest("**/api/conversations");
+    await page.evaluate(() => {
+      Reflect.get(window, "notices").dispatchEvent(new MessageEvent("changed", { data: "{}" }));
+      window.dispatchEvent(new Event("focus"));
+    });
+    await refresh;
+    other.unread = false;
+    await page.evaluate(id => {
+      Reflect.get(window, "notices").dispatchEvent(new MessageEvent("changed", { data: JSON.stringify({ readIds: [id] }) }));
+    }, other.id);
+    await page.clock.runFor(200);
+  } finally { release(); await page.clock.resume(); }
+
+  // Wait for the new title so the initially absent dot cannot satisfy the check.
+  const updated = sidebar.getByRole("button", { name: /^更新后的会话/ });
+  await expect(updated).toHaveAccessibleName(other.title);
+  await expect(updated.locator(".sidebar-chat-dot")).not.toHaveAttribute("data-state", "unread");
+  expect(listReads).toBe(1);
+  await expect(chatTitle(page)).toHaveText(current.title);
+  expect(patches).toEqual([]);
 });

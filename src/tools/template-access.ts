@@ -1,4 +1,4 @@
-import { getToolDescriptor } from "./builtins";
+import { getBuiltinSpec } from "./specs";
 
 /**
  * Whether an assistant template permits a tool. Offering a tool, describing it to
@@ -6,6 +6,6 @@ import { getToolDescriptor } from "./builtins";
  */
 export function templateAllowsTool(allowed: readonly string[], toolId: string) {
   if (allowed.includes(toolId)) return true;
-  const rule = getToolDescriptor(toolId)?.surface.template;
+  const rule = getBuiltinSpec(toolId)?.surface.template;
   return rule === "always" || (rule === "with-any" && allowed.length > 0) || (typeof rule === "object" && allowed.includes(rule.follows));
 }

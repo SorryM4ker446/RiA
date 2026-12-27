@@ -37,7 +37,7 @@ export function parentCapabilities(grantId: string | null, tools: readonly ToolI
 
 const mainOnly = new Set([
   EXTERNAL_FILE_DISCOVERY, ...EXTERNAL_FILE_TOOLS,
-  "askUser", "createTask", "readWorkspaceActivity", "updatePlan", "runSubagent", "checkSubagents",
+  "askUser", "createTask", "readWorkspaceActivity", "updatePlan", "runSubagent", "checkSubagents", "analyzeReport",
   "extractMemory", "readConversationHistory", "generateImage",
 ]);
 

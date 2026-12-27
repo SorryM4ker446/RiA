@@ -400,6 +400,41 @@ export async function reconcileUpdateDirectory(input: { directory: string; curre
 
 type Fetch = (url: string, init?: RequestInit) => Promise<Response>;
 
+/** Stop an in-flight read even when the response stream outlives its request.
+ * Closing the reader on an early exit also covers size limits and disk errors. */
+async function* updateChunks(body: ReadableStream<Uint8Array>, signal: AbortSignal) {
+  const reader = body.getReader();
+  const cancel = () => { void reader.cancel().catch(() => {}); };
+  signal.addEventListener("abort", cancel, { once: true });
+  let complete = false;
+  try {
+    for (;;) {
+      signal.throwIfAborted();
+      const { done, value } = await reader.read();
+      signal.throwIfAborted();
+      if (done) { complete = true; return; }
+      yield value;
+    }
+  } finally {
+    signal.removeEventListener("abort", cancel);
+    if (!complete) cancel();
+    reader.releaseLock();
+  }
+}
+
+async function readManifest(response: Response, signal: AbortSignal): Promise<unknown> {
+  if (!response.body) throw new VerificationError("The update manifest is empty.");
+  const bytes = new Uint8Array(MAX_MANIFEST_BYTES);
+  let length = 0;
+  for await (const chunk of updateChunks(response.body, signal)) {
+    if (chunk.byteLength > bytes.length - length) throw new VerificationError("The update manifest is too large.");
+    bytes.set(chunk, length);
+    length += chunk.byteLength;
+  }
+  try { return JSON.parse(new TextDecoder().decode(bytes.subarray(0, length))); }
+  catch { throw new VerificationError("The update manifest is not JSON."); }
+}
+
 /**
  * Finds, downloads and hands over one update at a time.
  *
@@ -468,7 +503,9 @@ export class UpdateService {
     const before = this.state.phase;
     this.update({ phase: "checking", failure: null });
     try {
-      const response = await this.options.fetch(this.options.manifestUrl ?? UPDATE_MANIFEST_URL, { signal: AbortSignal.timeout(20_000), cache: "no-store", redirect: "follow" });
+      const signal = AbortSignal.timeout(20_000);
+      const response = await this.options.fetch(this.options.manifestUrl ?? UPDATE_MANIFEST_URL, { signal, cache: "no-store", redirect: "follow" });
+      if (!response.ok) void response.body?.cancel().catch(() => {});
       // No published release, or one without a manifest, offers nothing.
       if (response.status === 404) {
         this.manifest = null;
@@ -477,11 +514,7 @@ export class UpdateService {
         return this.getState();
       }
       if (!response.ok) throw new Error(`Update manifest request failed (${response.status})`);
-      const text = await response.text();
-      if (Buffer.byteLength(text) > MAX_MANIFEST_BYTES) throw new VerificationError("The update manifest is too large.");
-      let document: unknown;
-      try { document = JSON.parse(text); } catch { throw new VerificationError("The update manifest is not JSON."); }
-      const manifest = verifyManifest(document, this.options.publicKey);
+      const manifest = verifyManifest(await readManifest(response, signal), this.options.publicKey);
       const newer = compareVersions(manifest.version, this.options.currentVersion) > 0;
       this.manifest = newer ? manifest : null;
       this.options.logger.info(newer ? "Update available" : "Update check: up to date", { current: this.options.currentVersion, latest: manifest.version });
@@ -551,19 +584,21 @@ export class UpdateService {
       await this.ensureSpace(manifest, false);
       if (this.download !== controller) throw new Error("The download was superseded.");
       await mkdir(this.options.directory, { recursive: true });
+      controller.signal.throwIfAborted();
       const started = Date.now();
       this.options.logger.info("Downloading update", { version: manifest.version, bytes: artifact.bytes, file: final });
       armStall();
-      const response = await this.options.fetch((this.options.installerUrl ?? installerUrl)({ ...manifest, ...artifact }), { signal: controller.signal, redirect: "follow" });
-      if (!response.ok || !response.body) throw new Error(`Installer request failed (${response.status})`);
       const hash = createHash("sha256");
       const file = await open(partial, "w");
       let received = 0, reported = -1;
       try {
-        const reader = response.body.getReader();
-        for (;;) {
-          const { done, value } = await reader.read();
-          if (done) break;
+        controller.signal.throwIfAborted();
+        const response = await this.options.fetch((this.options.installerUrl ?? installerUrl)({ ...manifest, ...artifact }), { signal: controller.signal, redirect: "follow" });
+        if (!response.ok || !response.body) {
+          void response.body?.cancel().catch(() => {});
+          throw new Error(`Installer request failed (${response.status})`);
+        }
+        for await (const value of updateChunks(response.body, controller.signal)) {
           armStall();
           received += value.byteLength;
           if (received > artifact.bytes) throw new VerificationError("The installer is larger than its manifest says.");
@@ -575,6 +610,7 @@ export class UpdateService {
       } finally {
         await file.close();
       }
+      controller.signal.throwIfAborted();
       if (received !== artifact.bytes || hash.digest("hex") !== artifact.sha256) throw new VerificationError("The installer does not match its manifest.");
       if (this.download !== controller) throw new Error("The download was superseded.");
       // Publish without yielding between the ownership check and the rename.

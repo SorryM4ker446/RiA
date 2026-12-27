@@ -1,6 +1,34 @@
 import assert from "node:assert/strict";
 import type { IncomingMessage, ServerResponse } from "node:http";
 import { test } from "node:test";
+import { PHASE_DEVELOPMENT_SERVER, PHASE_PRODUCTION_BUILD } from "next/constants.js";
+import nextConfig from "../../next.config.ts";
+
+test("only desktop development defers dynamic compilation and standalone builds keep document workers", t => {
+  const previous = process.env.APP_RUNTIME;
+  t.after(() => {
+    if (previous === undefined) delete process.env.APP_RUNTIME;
+    else process.env.APP_RUNTIME = previous;
+  });
+  process.env.APP_RUNTIME = "desktop";
+  const desktop = nextConfig(PHASE_DEVELOPMENT_SERVER);
+  assert.equal(desktop.experimental?.turbopackLazyDynamicImports, true);
+  assert.equal(desktop.experimental?.turbopackLazyDynamicImportsSSR, true);
+  assert.equal(desktop.experimental?.turbopackFileSystemCacheForDev, false);
+  assert.equal(desktop.outputFileTracingIncludes?.["/api/documents"], undefined);
+
+  const build = nextConfig(PHASE_PRODUCTION_BUILD);
+  const files = build.outputFileTracingIncludes?.["/api/documents"] ?? [];
+  for (const name of ["pdfjs-dist", "mammoth", "tesseract.js-core"]) {
+    assert.ok(files.some(path => path.includes(`/${name}/`)), name);
+  }
+  process.env.APP_RUNTIME = "web";
+  for (const config of [build, nextConfig(PHASE_DEVELOPMENT_SERVER)]) {
+    assert.equal(config.experimental?.turbopackLazyDynamicImports, undefined);
+    assert.equal(config.experimental?.turbopackLazyDynamicImportsSSR, undefined);
+    assert.equal(config.experimental?.turbopackFileSystemCacheForDev, undefined);
+  }
+});
 
 /**
  * The printed entry and the dev asset fence must agree on the loopback host
@@ -12,7 +40,7 @@ test("development launcher entry, asset allowlist and Next config stay aligned",
   const launcherSource = await readFile("scripts/run-with-local-db.mjs", "utf8");
   assert.match(launcherSource, /entryOrigin = .*`http:\/\/localhost:\$\{port\}`/, "the printed entry must use localhost, the host the dev server initializes");
 
-  const config = (await import("@/../next.config.ts")).default;
+  const config = nextConfig(PHASE_DEVELOPMENT_SERVER);
   assert.deepEqual([...config.allowedDevOrigins ?? []].sort(), ["127.0.0.1", "[::1]"]);
 
   // The fence allows the init hostname plus this list; a loopback IP missing

@@ -1,7 +1,9 @@
 import { t } from "@/lib/locale";
+import { isBudgetRefusal } from "@/lib/agent/run-budget";
 
 // Shared recovery guidance contains no provider messages or submitted values.
 export function executionGuidance(code: string | null): string {
+  if (isBudgetRefusal(code)) return t("execution.guidance.budget");
   switch (code) {
     case "CONTEXT_LIMIT": case "context-limit": return t("errors.contextLimit");
     case "BACKGROUND_LIMIT": return t("tasks.error.backgroundLimit");
@@ -12,7 +14,6 @@ export function executionGuidance(code: string | null): string {
     case "TIMEOUT": case "ABORTED": return t("execution.guidance.timeout");
     case "SERVICE_UNAVAILABLE": return t("execution.guidance.serviceUnavailable");
     case "INTERRUPTED": case "OUTCOME_UNKNOWN": case "interrupted-by-restart": return t("execution.guidance.interrupted");
-    case "step-budget": case "failure-budget": case "cost-budget": case "deadline-exceeded": return t("execution.guidance.budget");
     case "UNSUPPORTED_KIND": return t("execution.guidance.unsupportedKind");
     default: return t("execution.guidance.other");
   }

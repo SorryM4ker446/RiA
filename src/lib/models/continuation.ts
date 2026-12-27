@@ -1,8 +1,7 @@
 import type { LanguageModelV3CallOptions, LanguageModelV3Prompt, LanguageModelV3StreamPart, LanguageModelV3Usage } from "@ai-sdk/provider";
+import { completedGeneration, CONTINUE_INSTRUCTION, MAX_CONTINUATIONS } from "./response-finish";
 
-/** Follow-up requests one cut-off answer may chain; each gets a full output cap. */
-export const MAX_CONTINUATIONS = 3;
-export const CONTINUE_INSTRUCTION = "Your previous reply was cut off by the output limit. Continue exactly where it stopped. Do not repeat, restate or summarize anything you already wrote.";
+export { CONTINUE_INSTRUCTION, MAX_CONTINUATIONS };
 
 type Part = LanguageModelV3StreamPart;
 type Continue = (params: LanguageModelV3CallOptions) => PromiseLike<{ stream: ReadableStream<Part> }>;
@@ -32,23 +31,76 @@ function addUsage(first: LanguageModelV3Usage, next: LanguageModelV3Usage): Lang
  * so it keeps its `length` finish and is reported as incomplete.
  */
 export function continueTruncated(stream: ReadableStream<Part>, params: LanguageModelV3CallOptions, next: Continue,
-  yieldTextLimit?: () => boolean): ReadableStream<Part> {
+  yieldTextLimit?: () => boolean, tools?: { readonly receivedOutput: boolean; readonly callOrder?: readonly number[] }): ReadableStream<Part> {
   let reader = stream.getReader();
+  let opening: AbortController | undefined;
+  let cancelled = false;
   let text = "", textId: string | null = null, heldEnd: Extract<Part, { type: "text-end" }> | null = null;
-  let sawTool = false, splicing = false, first: Extract<Part, { type: "finish" }> | null = null;
+  let sawToolOrError = false, splicing = false, first: Extract<Part, { type: "finish" }> | null = null;
+  // Adapters can publish a syntactically complete argument before a
+  // truncation, error or disconnect. Keep previews live and hold only the
+  // local calls until their stream has a single, successful terminal receipt.
+  const queued: Extract<Part, { type: "tool-call" }>[] = [];
+  let invalid = false, ended = false;
   // The open text part the continuation's text joins; null once that part was
   // closed, when the continuation's text becomes a part of its own.
   let mergeId: string | null = null;
-  const suffix = `-continued-${continuationDepth(params.prompt) + 1}`;
+  const depth = continuationDepth(params.prompt);
+  const suffix = `-continued-${depth + 1}`;
   const flush = (controller: ReadableStreamDefaultController<Part>) => { if (heldEnd) { controller.enqueue(heldEnd); heldEnd = null; } };
-  const continuable = (part: Extract<Part, { type: "finish" }>) => part.finishReason.unified === "length" && !sawTool && text.length > 0
-    && !params.abortSignal?.aborted && !yieldTextLimit?.() && continuationDepth(params.prompt) < MAX_CONTINUATIONS;
+  const continuable = () => !invalid && !sawToolOrError && !tools?.receivedOutput && text.length > 0
+    && !params.abortSignal?.aborted && !yieldTextLimit?.() && depth < MAX_CONTINUATIONS;
   return new ReadableStream<Part>({
     async pull(controller) {
       for (;;) {
-        const item = await reader.read();
-        if (item.done) { flush(controller); controller.close(); return; }
+        let item: ReadableStreamReadResult<Part>;
+        try { item = await reader.read(); }
+        catch (error) { reader.releaseLock(); throw error; }
+        if (cancelled) return;
+        if (item.done) {
+          reader.releaseLock();
+          if (!splicing && first?.finishReason.unified === "length" && continuable()) {
+            mergeId = heldEnd ? textId : null;
+            const prompt: LanguageModelV3Prompt = [...params.prompt,
+              { role: "assistant", content: [{ type: "text", text }] },
+              { role: "user", content: [{ type: "text", text: CONTINUE_INSTRUCTION }] }];
+            // Between streams there is no reader to cancel. Stop admission
+            // immediately and also dispose of a late response from the provider.
+            opening = new AbortController();
+            const abortSignal = params.abortSignal ? AbortSignal.any([params.abortSignal, opening.signal]) : opening.signal;
+            const continued = await next({ ...params, prompt, abortSignal });
+            if (abortSignal.aborted) {
+              await continued.stream.cancel(abortSignal.reason).catch(() => console.error("model.continuation.cancel_failed"));
+              if (!cancelled) throw abortSignal.reason;
+              return;
+            }
+            reader = continued.stream.getReader();
+            opening = undefined;
+            splicing = true;
+            continue;
+          }
+          flush(controller);
+          if (!splicing && first) {
+            if (!invalid && !params.abortSignal?.aborted && completedGeneration(first.finishReason.unified)) {
+              const order = tools?.callOrder;
+              if (order) for (const index of order) controller.enqueue(queued[index]);
+              else for (const call of queued) controller.enqueue(call);
+            }
+            controller.enqueue(invalid ? { ...first, finishReason: { unified: "error", raw: "invalid-stream-trailer" } } : first);
+          }
+          controller.close();
+          return;
+        }
         const part = item.value;
+        if (first && !splicing) {
+          // Only transport metadata may follow a terminal receipt.
+          if (part.type !== "raw" && part.type !== "response-metadata") {
+            invalid = true;
+            if (part.type !== "error") continue;
+          }
+          controller.enqueue(part);
+          return;
+        }
         if (splicing) {
           // The continuation's own framing is already sent; its text joins the held part.
           if (part.type === "stream-start" || part.type === "response-metadata") continue;
@@ -65,21 +117,34 @@ export function continueTruncated(stream: ReadableStream<Part>, params: Language
         if (part.type === "text-start") { flush(controller); textId = part.id; controller.enqueue(part); return; }
         if (part.type === "text-delta") { text += part.delta; controller.enqueue(part); return; }
         if (part.type === "text-end") { flush(controller); heldEnd = part; continue; }
-        if (part.type === "tool-input-start" || part.type === "tool-call") sawTool = true;
-        if (part.type === "finish" && !splicing && continuable(part)) {
-          first = part; mergeId = heldEnd ? textId : null;
-          const prompt: LanguageModelV3Prompt = [...params.prompt,
-            { role: "assistant", content: [{ type: "text", text }] },
-            { role: "user", content: [{ type: "text", text: CONTINUE_INSTRUCTION }] }];
-          const continued = await next({ ...params, prompt });
-          reader.releaseLock();
-          reader = continued.stream.getReader();
-          splicing = true;
-          continue;
+        if (part.type === "tool-input-start" || part.type === "tool-call" || part.type === "error") sawToolOrError = true;
+        // A spliced stream has already passed this check in its own wrapper.
+        if (!splicing) {
+          if (part.type === "error") invalid = true;
+          if (part.type === "tool-call" && !part.providerExecuted) {
+            if (ended) invalid = true;
+            queued.push(part);
+            continue;
+          }
+          if (part.type === "finish") {
+            if (ended) invalid = true;
+            ended = true;
+            // Drain through usage settlement before another request can
+            // compete for the same slot, including a tool's own model calls.
+            if (queued.length || part.finishReason.unified === "length") {
+              first = part;
+              continue;
+            }
+          }
         }
         flush(controller); controller.enqueue(part); return;
       }
     },
-    async cancel(reason) { await reader.cancel(reason); },
+    async cancel(reason) {
+      cancelled = true;
+      if (opening) { opening.abort(reason); return; }
+      try { await reader.cancel(reason); }
+      finally { reader.releaseLock(); }
+    },
   });
 }

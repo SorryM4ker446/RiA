@@ -41,7 +41,8 @@ test("a real desktop window presents its first frame once and preload reloads ca
     const env = { ...process.env }; delete env.ELECTRON_RUN_AS_NODE;
     // This checks real visibility; STARTF_USESHOWWINDOW/SW_HIDE would override
     // the application's first ShowWindow call on Windows.
-    const result = spawnSync(resolveInstalledElectron(), [script], { env, windowsHide: false, encoding: "utf8", timeout: 20_000 });
+    // Select the fixture profile before Chromium initializes its caches.
+    const result = spawnSync(resolveInstalledElectron(), [script, "--user-data-dir=" + join(root, "profile")], { env, windowsHide: false, encoding: "utf8", timeout: 20_000 });
     assert.ifError(result.error);
     const report = JSON.parse(readFileSync(resultFile, "utf8"));
     assert.equal(report.ok, true, report.error);

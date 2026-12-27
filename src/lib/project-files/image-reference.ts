@@ -3,7 +3,7 @@ import { t } from "@/lib/locale";
 import { resolveProjectFile } from "@/lib/local-files/safe-path";
 import { requireConversationWorkspace } from "@/lib/local-files/workspace";
 import { ApiError } from "@/lib/server/api-error";
-import { terminalGrant } from "@/lib/terminal/runtime";
+import { terminalGrant } from "@/lib/terminal/grant";
 import { renderPdfPageImage } from "@/lib/documents/pdf-page-image";
 import { decodeLocalImage, localFileContentKind } from "./content";
 import { verifyExternalFileApproval } from "./external";

@@ -14,21 +14,6 @@ function listMigrationNames(migrationsDirectory: string): string[] {
     .sort();
 }
 
-/** Highest migration applied, so a caller can report exactly what this run did. */
-function highestAppliedMigration(database: DatabaseSync): string | null {
-  const row = database
-    .prepare('SELECT "name" FROM "desktop_migrations" ORDER BY "name" DESC LIMIT 1')
-    .get() as MigrationRecord | undefined;
-  return row?.name ?? null;
-}
-
-function tableExists(database: DatabaseSync, tableName: string): boolean {
-  const row = database
-    .prepare("SELECT name FROM sqlite_master WHERE type = 'table' AND name = ?")
-    .get(tableName) as { name?: string } | undefined;
-  return row?.name === tableName;
-}
-
 function createBackup(database: DatabaseSync, databaseFile: string, backupsDirectory: string): string | null {
   if (!existsSync(databaseFile) || statSync(databaseFile).size === 0) return null;
   mkdirSync(backupsDirectory, { recursive: true });
@@ -42,7 +27,7 @@ function createBackup(database: DatabaseSync, databaseFile: string, backupsDirec
 /**
  * SQLite ignores `PRAGMA foreign_keys` inside a transaction, so a migration
  * that rebuilds tables has to be applied with enforcement disabled around the
- * transaction and checked again afterwards. Dropping "users" or "chats" while
+ * transaction and checked explicitly before commit. Dropping "users" or "chats" while
  * enforcement is on would cascade and delete the user's content.
  *
  * The chain this reads is also the test corpus the workspace fixtures and the
@@ -50,33 +35,34 @@ function createBackup(database: DatabaseSync, databaseFile: string, backupsDirec
  * migration names are referenced by name in code. See
  * src/db/migrations/README.md before renaming or merging one.
  */
-/** Applies one migration and returns how many rows its statements wrote. */
-function applyMigrationSql(database: DatabaseSync, sql: string, migrationName: string): number {
+function applyMigrationBatch(database: DatabaseSync, directory: string, names: string[]) {
   const totalChanges = () => Number((database.prepare("SELECT total_changes() AS count").get() as { count: number }).count);
+  const changes: { migrationName: string; rowsChanged: number }[] = [];
   database.exec("PRAGMA foreign_keys = OFF;");
-  database.exec("BEGIN IMMEDIATE;");
-  let rowsChanged = 0;
   try {
-    const before = totalChanges();
-    database.exec(sql);
-    // Data SQL cannot convert, in the same transaction as the migration's SQL.
-    migrationDataSteps[migrationName]?.(database);
-    rowsChanged = totalChanges() - before;
-    // The ledger row is part of the same transaction, so a failure can never
-    // mark an incomplete migration as applied.
-    database.prepare('INSERT INTO "desktop_migrations" ("name") VALUES (?)').run(migrationName);
+    database.exec("BEGIN IMMEDIATE;");
+    const recorded = database.prepare('SELECT 1 FROM "desktop_migrations" WHERE "name" = ?');
+    for (const migrationName of names) {
+      // A second process may have finished initialization while we waited.
+      if (recorded.get(migrationName)) continue;
+      const sql = readFileSync(join(directory, migrationName, "migration.sql"), "utf8");
+      const before = totalChanges();
+      database.exec(sql);
+      migrationDataSteps[migrationName]?.(database);
+      const rowsChanged = totalChanges() - before;
+      const violation = database.prepare("PRAGMA foreign_key_check").get();
+      if (violation) throw new Error(`Migration ${migrationName} left a foreign key violation: ${JSON.stringify(violation)}`);
+      database.prepare('INSERT INTO "desktop_migrations" ("name") VALUES (?)').run(migrationName);
+      changes.push({ migrationName, rowsChanged });
+    }
     database.exec("COMMIT;");
+    return changes;
   } catch (error) {
-    database.exec("ROLLBACK;");
+    if (database.isTransaction) database.exec("ROLLBACK;");
     throw error;
   } finally {
     database.exec("PRAGMA foreign_keys = ON;");
   }
-
-  for (const violation of database.prepare("PRAGMA foreign_key_check").all()) {
-    throw new Error(`Migration left a foreign key violation: ${JSON.stringify(violation)}`);
-  }
-  return rowsChanged;
 }
 
 export function runDesktopMigrations(input: {
@@ -114,20 +100,23 @@ export function runDesktopMigrations(input: {
       ),
     );
 
-    for (const migrationName of migrationNames) {
-      if (known.has(migrationName)) continue;
-
-      if (!backupFile && (tableExists(database, "users") || tableExists(database, "chats"))) {
+    const pending = migrationNames.filter(name => !known.has(name));
+    if (pending.length) {
+      // Initialize an empty workspace atomically so each step can share
+      // one commit and no backup captures a partly initialized schema.
+      const fresh = !known.size && !database.prepare(
+        "SELECT 1 FROM sqlite_master WHERE type = 'table' AND name <> 'desktop_migrations' AND name NOT GLOB 'sqlite_*' LIMIT 1",
+      ).get();
+      if (!fresh) {
         backupFile = createBackup(database, input.databaseFile, input.backupsDirectory);
         if (backupFile) input.logger.info("Created database backup before migration", { backupFile });
       }
-
-      const sql = readFileSync(join(input.migrationsDirectory, migrationName, "migration.sql"), "utf8");
-      const rowsChanged = applyMigrationSql(database, sql, migrationName);
-
-      known.add(migrationName);
-      applied.push(migrationName);
-      input.logger.info("Applied desktop database migration", { migrationName, rowsChanged });
+      for (const batch of fresh ? [pending] : pending.map(name => [name])) {
+        for (const change of applyMigrationBatch(database, input.migrationsDirectory, batch)) {
+          applied.push(change.migrationName);
+          input.logger.info("Applied desktop database migration", change);
+        }
+      }
     }
 
     const integrity = database.prepare("PRAGMA integrity_check").get() as { integrity_check?: string } | undefined;

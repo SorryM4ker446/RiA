@@ -42,6 +42,63 @@ export type ChatSummary = {
   unread?: boolean;
 };
 
+export type SummaryChange = "unread" | "readThrough" | "title" | "pinned" | "modelPreferences" | "workspaceGrantId" | "assistantConfig";
+
+export type MessagePosition = Pick<ChatSummary, "lastMessageAt" | "messageCount">;
+
+export function sameMessagePosition(chat: MessagePosition & { id: string }, other: Partial<ChatSummary>) {
+  return chat.id === other.id && chat.lastMessageAt === other.lastMessageAt && chat.messageCount === other.messageCount;
+}
+
+export function sameModelPreferences(left: ChatSummary["modelPreferences"], right: ChatSummary["modelPreferences"]) {
+  if (!left || !right) return !left && !right;
+  return left.modelMode === right.modelMode && (["selectedChatModel", "selectedImageModel", "selectedVideoModel"] as const).every(field => {
+    const a = left[field], b = right[field];
+    return a === b || (a && b && a.providerId === b.providerId && a.modelId === b.modelId);
+  });
+}
+
+function sameAssistantConfig(left: ChatSummary["assistantConfig"], right: ChatSummary["assistantConfig"]) {
+  if (!left || !right) return !left && !right;
+  return left.templateId === right.templateId && left.templateRevision === right.templateRevision &&
+    left.name === right.name && left.description === right.description && left.instructions === right.instructions &&
+    left.model?.providerId === right.model?.providerId && left.model?.modelId === right.model?.modelId &&
+    left.usesMemory === right.usesMemory && left.workspaceFileToolsExplicit === right.workspaceFileToolsExplicit &&
+    left.tools.length === right.tools.length && left.tools.every((tool, index) => tool === right.tools[index]) &&
+    left.collections.length === right.collections.length && left.collections.every((name, index) => name === right.collections[index]);
+}
+
+/** A PATCH returns the whole conversation, including unrelated settings as
+ * they were at commit time. Only accept the fields that operation owned. */
+export function mergeConversationReceipt(current: ChatSummary[], before: Pick<ChatSummary, "id"> & Partial<ChatSummary>, saved: ChatSummary, change: SummaryChange) {
+  if (saved?.id !== before.id || saved.archived) return current;
+  const fields = change === "assistantConfig" ? ["assistantConfig", "documentScope", "ephemeral", "title"] as const :
+    [change === "readThrough" ? "unread" as const : change];
+  return current.map(chat => {
+    if (chat.id !== before.id) return chat;
+    const older = chat.updatedAt && saved.updatedAt && chat.updatedAt > saved.updatedAt;
+    // A matching conditional PATCH confirms this exact position, even if a
+    // different setting has since advanced updatedAt. A general event cannot.
+    if (change === "readThrough" && (saved.unread !== false || !sameMessagePosition(saved, before) || !sameMessagePosition(chat, before))) return chat;
+    if (change === "unread" && (typeof saved.unread !== "boolean" || older || chat.lastMessageAt > saved.lastMessageAt ||
+      (chat.lastMessageAt === saved.lastMessageAt && chat.messageCount > saved.messageCount))) return chat;
+    // A list refresh recreates the snapshot. Only a different template
+    // supersedes the whole receipt, including its scope and memory defaults.
+    if (older && change === "assistantConfig" && !sameAssistantConfig(chat.assistantConfig, before.assistantConfig)) return chat;
+    const next = { ...chat };
+    for (const field of fields) {
+      // Another field may have a newer receipt. It cannot disprove this
+      // change unless the field itself has also changed since submission.
+      if (!(field in saved)) continue;
+      if (older && field !== "assistantConfig" &&
+        (field === "modelPreferences" ? !sameModelPreferences(chat[field], before[field]) : chat[field] !== before[field])) continue;
+      Object.assign(next, { [field]: saved[field] });
+    }
+    if (!older && saved.updatedAt) next.updatedAt = saved.updatedAt;
+    return next;
+  });
+}
+
 /**
  * A message as the browser receives it, so the fields are the serialised ones.
  *
@@ -63,6 +120,11 @@ export type ToolPart = Extract<UIMessage["parts"][number], { type: `tool-${strin
 export type FilePart = Extract<UIMessage["parts"][number], { type: "file" }>;
 export type ModelMode = "chat" | "image" | "video";
 export type MessageStatus = "pending" | "success" | "error";
+
+/** A direct result shown locally while its history write is unconfirmed. */
+export function unconfirmedResultFor(message: UIMessage) {
+  return (message.metadata as { unconfirmedResultFor?: string } | undefined)?.unconfirmedResultFor;
+}
 
 export type StoredImageMessagePayload = StoredMediaMessage & { type: "image-result" };
 

@@ -2,6 +2,7 @@ import assert from "node:assert/strict";
 import { test } from "node:test";
 import { encodePersistedUserMessage } from "@/lib/ai/ui-message";
 import { chatApi, createChatTransport, filesToUploadParts, persistConversationMessage } from "@/features/chat/api-client";
+import { mergeConversationReceipt, type ChatSummary } from "@/features/chat/page-utils";
 import type { UIMessage } from "ai";
 
 test("chat API client preserves actionable API errors and handles non-JSON failures", async (t) => {
@@ -19,9 +20,12 @@ test("chat transport bounds loaded history while retaining the active turn and r
     return new Response("data: [DONE]\n\n", { headers: { "Content-Type": "text/event-stream" } });
   });
   const messages: UIMessage[] = Array.from({ length: 125 }, (_, i) => ({ id: `message-${i}`, role: i % 2 ? "assistant" : "user", parts: [{ type: "text", text: `text-${i}` }] }));
-  const transport = createChatTransport("chat", { selectedChatModel: { providerId: "openrouter", modelId: "anthropic/claude-opus-4.6" }, modelMode: "chat" });
-  await transport.sendMessages({ chatId: "sdk-chat", messages, trigger: "regenerate-message", messageId: "message-124", abortSignal: undefined });
+  messages[121].metadata = { unconfirmedResultFor: "message-120" };
+  const transport = createChatTransport("chat");
+  await transport.sendMessages({ chatId: "sdk-chat", messages, trigger: "regenerate-message", messageId: "message-124", abortSignal: undefined,
+    body: { model: { providerId: "openrouter", modelId: "anthropic/claude-opus-4.6" }, mode: "chat" } });
   assert.equal(sent.messages.length, 100);
+  assert.equal(sent.messages.some(row => row.id === "message-121"), false);
   assert.equal(sent.messages.at(-1).id, "message-124");
   assert.equal(sent.messageId, "message-124");
   assert.equal(sent.trigger, "regenerate-message");
@@ -31,6 +35,7 @@ test("chat transport bounds loaded history while retaining the active turn and r
   // The transport names the model by provider as well as id; a bare id is not
   // a model the server would accept.
   assert.deepEqual(sent.model, { providerId: "openrouter", modelId: "anthropic/claude-opus-4.6" });
+  assert.equal(sent.mode, "chat");
   assert.equal(messages.length, 125);
 });
 
@@ -41,12 +46,104 @@ test("conversation detail lookup distinguishes missing records from transient fa
   await assert.rejects(chatApi.getConversation("existing"), /读取会话失败/);
 });
 
+test("late rename, pin and workspace receipts apply only their fields to an existing conversation", () => {
+  const before: ChatSummary = { id: "A", title: "Original", pinned: false, lastMessageAt: "2026-09-01T00:00:00Z", messageCount: 1,
+    workspaceGrantId: "old", modelPreferences: { modelMode: "image" } };
+  const latest: ChatSummary = { ...before, updatedAt: "2026-09-01T00:04:00Z", modelPreferences: { modelMode: "chat" }, answering: true };
+  const other = { ...before, id: "B" };
+  let rows = mergeConversationReceipt([latest, other], before, { ...before, title: "New title", updatedAt: "2026-09-01T00:03:00Z" }, "title");
+  rows = mergeConversationReceipt(rows, before, { ...before, pinned: true, updatedAt: "2026-09-01T00:02:00Z" }, "pinned");
+  rows = mergeConversationReceipt(rows, before, { ...before, workspaceGrantId: "new", updatedAt: "2026-09-01T00:01:00Z" }, "workspaceGrantId");
+  assert.deepEqual(rows, [{ ...latest, title: "New title", pinned: true, workspaceGrantId: "new" }, other]);
+  const stale = { ...before, title: "Stale title", updatedAt: "2026-09-01T00:01:00Z" };
+  assert.deepEqual(mergeConversationReceipt(rows, before, stale, "title"), rows);
+  assert.deepEqual(mergeConversationReceipt([other], before, stale, "title"), [other]);
+  assert.deepEqual(mergeConversationReceipt(rows, before, { ...stale, id: "B" }, "title"), rows);
+});
+
+const originalAssistant = {
+  templateId: "writer", templateRevision: 1, name: "Writer", description: "", instructions: "Write",
+  model: { providerId: "openrouter" as const, modelId: "first" }, tools: ["readProjectFile"], collections: ["notes"], usesMemory: true,
+};
+const templatedChat: ChatSummary = { id: "A", title: "Writer", assistantConfig: originalAssistant, ephemeral: false,
+  documentScope: "notes", lastMessageAt: "2026-09-01T00:00:00Z", messageCount: 1 };
+const applied: ChatSummary = { ...templatedChat, updatedAt: "2026-09-01T00:01:00Z", title: "Reviewer", ephemeral: true, documentScope: "reviews",
+  assistantConfig: { ...originalAssistant, templateId: "reviewer", name: "Reviewer", usesMemory: false, collections: ["reviews"],
+    model: { providerId: "openrouter", modelId: "second" } } };
+
+for (const clear of [false, true]) test(`a late assistant ${clear ? "removal" : "selection"} survives a fresh list and a newer pin`, () => {
+  const reloaded: ChatSummary = JSON.parse(JSON.stringify(templatedChat));
+  reloaded.assistantConfig!.model = { modelId: "first", providerId: "openrouter" };
+  const saved = clear ? { ...templatedChat, assistantConfig: null, documentScope: "", title: "New Chat", updatedAt: applied.updatedAt } : applied;
+  const pin = { ...saved, pinned: true, updatedAt: "2026-09-01T00:02:00Z" };
+  const rows = mergeConversationReceipt([reloaded], reloaded, pin, "pinned");
+  assert.deepEqual(mergeConversationReceipt(rows, templatedChat, saved, "assistantConfig"), [pin]);
+  const current = { ...rows[0], title: "Manual title", unread: true };
+  assert.deepEqual(mergeConversationReceipt([current], templatedChat, saved, "assistantConfig"),
+    [{ ...pin, title: current.title, unread: true }]);
+});
+
+test("a superseded assistant selection cannot mix its scope and memory settings into a newer template", () => {
+  for (const assistantConfig of [
+    { ...originalAssistant, templateId: "other", templateRevision: 2 },
+    { ...originalAssistant, instructions: "Revised", tools: [] },
+    { ...originalAssistant, model: { ...originalAssistant.model, modelId: "revised" } },
+    null,
+  ]) {
+    const current = { ...templatedChat, assistantConfig, updatedAt: "2026-09-01T00:02:00Z" };
+    assert.deepEqual(mergeConversationReceipt([current], templatedChat, applied, "assistantConfig"), [current]);
+  }
+});
+
+test("read acknowledgments never clear newer messages or roll back model choices", () => {
+  const before: ChatSummary = { id: "A", title: "Chat", lastMessageAt: "2026-09-01T00:00:00Z", messageCount: 2,
+    unread: true, modelPreferences: { modelMode: "image" } };
+  const saved = { ...before, unread: false, updatedAt: "2026-09-01T00:01:00Z" };
+  const selected: ChatSummary = { ...before, modelPreferences: { modelMode: "chat" } };
+  assert.deepEqual(mergeConversationReceipt([selected], before, saved, "unread"), [{ ...selected, unread: false, updatedAt: saved.updatedAt }]);
+  for (const arrival of [{ updatedAt: "2026-09-01T00:02:00Z" }, { lastMessageAt: "2026-09-01T00:02:00Z" }, { messageCount: 3 }]) {
+    const unread = { ...selected, ...arrival };
+    assert.deepEqual(mergeConversationReceipt([unread], before, saved, "unread"), [unread]);
+  }
+});
+
+test("a conditional read receipt survives later preference updates only at the acknowledged position", async t => {
+  const before: ChatSummary = { id: "A", title: "Chat", lastMessageAt: "2026-09-01T00:00:00Z", messageCount: 2, unread: true };
+  const saved = { ...before, unread: false, updatedAt: "2026-09-01T00:01:00Z" };
+  t.mock.method(globalThis, "fetch", async (url, options) => {
+    assert.equal(url, "/api/conversations/A");
+    assert.deepEqual(JSON.parse(options.body), { unread: false, readThrough: { lastMessageAt: before.lastMessageAt, messageCount: 2 } });
+    return Response.json({ data: saved });
+  });
+  const { data } = await chatApi.markRead(before);
+  const selected: ChatSummary = { ...before, modelPreferences: { modelMode: "chat" }, updatedAt: "2026-09-01T00:02:00Z" };
+  assert.deepEqual(mergeConversationReceipt([selected], before, data, "readThrough"), [{ ...selected, unread: false }]);
+  for (const arrival of [{ lastMessageAt: "2026-09-01T00:03:00Z" }, { messageCount: 3 }, { messageCount: 1 }]) {
+    const newer = { ...selected, ...arrival };
+    assert.deepEqual(mergeConversationReceipt([newer], before, data, "readThrough"), [newer]);
+    assert.deepEqual(mergeConversationReceipt([newer], before, { ...data, ...arrival }, "readThrough"), [newer]);
+    assert.deepEqual(mergeConversationReceipt([selected], before, newer, "readThrough"), [selected]);
+  }
+});
+
+test("a later pin receipt does not discard a queued model change after its predecessor was saved", () => {
+  const first: ChatSummary = { id: "A", title: "Chat", lastMessageAt: "2026-09-01T00:00:00Z", messageCount: 1,
+    modelPreferences: { modelMode: "chat", selectedChatModel: { providerId: "openrouter", modelId: "first" } } };
+  const next: ChatSummary = { ...first, updatedAt: "2026-09-01T00:02:00Z",
+    modelPreferences: { modelMode: "chat", selectedChatModel: { providerId: "openrouter", modelId: "second" } } };
+  const pinned: ChatSummary = { ...first, updatedAt: "2026-09-01T00:03:00Z", pinned: true,
+    modelPreferences: { selectedChatModel: { modelId: "first", providerId: "openrouter" }, modelMode: "chat" } };
+  assert.deepEqual(mergeConversationReceipt([pinned], first, next, "modelPreferences"), [{ ...pinned, modelPreferences: next.modelPreferences }]);
+  const changed: ChatSummary = { ...pinned, modelPreferences: { ...first.modelPreferences, selectedVideoModel: { providerId: "openrouter", modelId: "clip" } } };
+  assert.deepEqual(mergeConversationReceipt([changed], first, next, "modelPreferences"), [changed]);
+});
+
 test("media generation and message persistence send private references without embedded bytes", async (t) => {
   const calls = [];
   const asset = { assetId: "asset-id", relativePath: "private/image.png", url: "/api/media/asset-id", mediaType: "image/png" };
   t.mock.method(globalThis, "fetch", async (url, options) => {
     calls.push({ url, body: JSON.parse(options.body) });
-    return Response.json({ asset, modelId: "model", data: {} });
+    return Response.json({ asset, modelId: "model", data: JSON.parse(options.body) });
   });
   const files = [{ type: "file" as const, url: asset.url, mediaType: asset.mediaType }];
   const model = { providerId: "openrouter", modelId: "google/gemini-2.5-flash-image" } as const;
@@ -79,6 +176,24 @@ test("direct messages accept normalized attachments after a lost response but re
     await assert.rejects(persistConversationMessage(input), /No response/);
   }
   assert.equal(calls.mock.callCount(), 12);
+});
+
+test("a direct write cannot acknowledge different content already saved under its ID", async t => {
+  const input = { chatId: "chat", clientMessageId: "result", role: "assistant" as const, content: "Finished", status: "success" as const };
+  const calls = t.mock.method(globalThis, "fetch", async () => Response.json({ data: { ...input, content: "Other result" } }, { status: 201 }));
+  await assert.rejects(persistConversationMessage(input));
+  assert.equal(calls.mock.callCount(), 1);
+});
+
+test("a malformed successful write response still requires a matching saved message", async t => {
+  const input = { chatId: "chat", clientMessageId: "result", role: "assistant" as const, content: "Finished", status: "success" as const };
+  const calls = t.mock.method(globalThis, "fetch", async (url, options) => {
+    if (options.method === "POST") return Response.json({ data: {} }, { status: 201 });
+    assert.equal(url, "/api/conversations/chat/messages/result");
+    return Response.json({ data: input });
+  });
+  await persistConversationMessage(input);
+  assert.equal(calls.mock.callCount(), 2);
 });
 
 test("attachment upload rejects invalid files before HTTP and uses multipart for valid files", async (t) => {

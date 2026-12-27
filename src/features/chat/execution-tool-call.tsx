@@ -8,7 +8,7 @@ import { useLocale } from "@/lib/locale/client";
 import { Button } from "@/components/ui/button";
 import { useSubagentViews } from "./subagent-card";
 import { reportWarning, subagentOutcome, subagentView, type SubagentOutcome } from "./turn-outcomes";
-import { toolStepState } from "@/lib/chat/finish-reason";
+import { toolStepState } from "@/lib/chat/tool-outcome";
 import { TerminalResult, terminalStatusLabels } from "./terminal-result";
 import { DiffText } from "./diff-text";
 import { formatToolState, safeJson } from "./page-utils";
@@ -34,9 +34,10 @@ function TerminalOutputMatch({ output }: { output: unknown }) {
 /** A sub-agent's result as it reads: its report, what it could not do, and how it ended. */
 function SubagentResult({ output }: { output: SubagentOutcome }) {
   const { report, notRun } = output;
+  const warning = reportWarning(output.error ?? undefined) ?? localizeMessage(output.error ?? "");
   return <div className="flex min-w-0 flex-col gap-2">
-    {output.status === "failed" ? <p className="break-words leading-5 text-destructive">{tf("ui.chat.subagent.failed", { error: output.error ?? "" })}</p>
-      : output.error ? <p className="break-words leading-5 text-warning">{reportWarning(output.error) ?? output.error}</p> : null}
+    {output.status === "failed" ? <p className="break-words leading-5 text-destructive">{tf("ui.chat.subagent.failed", { error: warning })}</p>
+      : output.error ? <p className="break-words leading-5 text-warning">{warning}</p> : null}
     {report ? <div className="flex min-w-0 flex-col gap-1">
       <p className="text-[11px] text-muted-foreground">{t("ui.chat.subagent.report")}</p>
       <p className="whitespace-pre-wrap break-words font-normal leading-5">{report}</p>

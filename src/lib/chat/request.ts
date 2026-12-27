@@ -7,14 +7,13 @@ import { ApiError } from "@/lib/server/api-error";
 import { readJsonBody } from "@/lib/server/request-body";
 import { validateChatHistory } from "./history-validation";
 import { preferredModel, modelInLibrary, getModelPreferences } from "@/lib/models/preferences";
-import { externalInputSchema, externalToolIdPattern } from "@/lib/extensions/schema";
-import { resolveToolDescriptor, toolAvailability } from "@/tools/registry";
+import { externalToolIdPattern } from "@/lib/extensions/tool-input";
+import { isCurrentExtensionCall } from "@/tools/directory";
 import { templateAllowsTool } from "@/tools/template-access";
 import { conversationModel, conversationModelSelect } from "@/lib/chat/conversation-model";
 import { requireConversationWorkspace } from "@/lib/local-files/workspace";
 import { terminalInputSchema } from "@/lib/terminal/schema";
 import { TERMINAL_FOLDER_TOOLS } from "@/tools/terminal-companions";
-import { bindWorkspaceReference } from "@/lib/project-files/references";
 import { getRegenerationSnapshot } from "@/lib/chat/store";
 import { mapStoredMessagesToUI } from "@/features/chat/page-utils";
 
@@ -60,6 +59,12 @@ export async function resolveChatRequest(submission: ChatSubmission) {
   if (requestedChatId && !existing) {
     throw new ApiError({ code: "NOT_FOUND", message: t("server.conversation.notFound") });
   }
+  // Full-history clients can continue an explicitly named earlier proposal.
+  // Remember which messages already existed before preparing that decision.
+  const approvalTail = isApprovalResume && existing ? await db.message.findFirst({
+    where: { chatId: existing.id }, orderBy: [{ createdAt: "desc" }, { id: "desc" }],
+    select: { id: true, clientMessageId: true, role: true, createdAt: true },
+  }) : null;
   // A regeneration made by the app references an existing branch. Capture it
   // before preparing the model request so a stale window cannot recreate a
   // deleted question or replace a newer branch with an obsolete answer.
@@ -107,12 +112,8 @@ export async function resolveChatRequest(submission: ChatSubmission) {
   if (body.storedHistory && isApprovalResume && existing) {
     // Only the current reply may continue. An older one could otherwise skip
     // instructions received after it, even if its tool decision was still pending.
-    const tail = await db.message.findFirst({
-      where: { chatId: existing.id }, orderBy: [{ createdAt: "desc" }, { id: "desc" }],
-      select: { id: true, clientMessageId: true, role: true },
-    });
     const decisionId = messages.at(-1)!.id;
-    if (tail?.role !== "assistant" || (tail.id !== decisionId && tail.clientMessageId !== decisionId)) {
+    if (approvalTail?.role !== "assistant" || (approvalTail.id !== decisionId && approvalTail.clientMessageId !== decisionId)) {
       throw new ApiError({ code: "CONFLICT", message: t("server.approval.noLongerPending") });
     }
     // The saved user message is restored alongside the rest of this branch in answerChatRequest.
@@ -152,9 +153,7 @@ export async function resolveChatRequest(submission: ChatSubmission) {
         if (typeof grantId === "string") await requireConversationWorkspace(existing.id, grantId);
       }
       if (!externalToolIdPattern.test(id)) continue;
-      const tool = await resolveToolDescriptor(id);
-      const parsed = "input" in part ? externalInputSchema.safeParse(part.input) : null;
-      if (!tool || !(await toolAvailability(id)).available || !parsed?.success || parsed.data.binding?.revision !== tool.extensionRevision || parsed.data.binding?.extensionId !== tool.extensionId || !tool.inputSchema.safeParse(parsed.data).success) {
+      if (!("input" in part) || !await isCurrentExtensionCall(id, part.input)) {
         throw new ApiError({ code: "CONFLICT", message: t("errors.extensionDisabledDeletedOrReconfiguredStartAndConfirm") });
       }
     }
@@ -165,6 +164,7 @@ export async function resolveChatRequest(submission: ChatSubmission) {
   if (!isApprovalResume && latestUserMessage?.files.length) await resolveChatAttachments(latestUserMessage.files);
   if (!isApprovalResume && body.trigger !== "regenerate-message" && latestUserMessage?.workspaceReferences?.length) {
     if (!existing) throw new ApiError({ code: "FORBIDDEN", message: t("server.workspace.notChosen") });
+    const { bindWorkspaceReference } = await import("@/lib/project-files/references");
     // Keep the path the user typed so the saved reference still matches the
     // citation in the message. Reads resolve it again against the pinned version.
     latestUserMessage.workspaceReferences = await Promise.all(latestUserMessage.workspaceReferences.map(async reference => {
@@ -188,6 +188,7 @@ export async function resolveChatRequest(submission: ChatSubmission) {
 
   // The memory switch the turn honours is the task's for a task's conversation.
   const conversationPolicy = existing ? { ...existing, ephemeral: memoryOff ?? existing.ephemeral } : null;
-  return { ...submission, messages, latestUserMessage, regenerationSnapshot, modelRef, model, reasoning, assistant, conversationPolicy };
+  return { ...submission, messages, latestUserMessage, regenerationSnapshot, modelRef, model, reasoning, assistant, conversationPolicy,
+    ...(approvalTail && !body.storedHistory ? { approvalTail: { id: approvalTail.id, createdAt: approvalTail.createdAt } } : {}) };
 }
 export type ChatRequest = Awaited<ReturnType<typeof parseChatRequest>>;

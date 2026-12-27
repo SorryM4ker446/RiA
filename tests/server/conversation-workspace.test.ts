@@ -259,6 +259,35 @@ test("a preflight decision cannot run under a changed rule even if the execution
   assert.equal(result.skipped, "approval-rule-changed");
 });
 
+test("a rule changed during tool preparation stops the automatic write and its dependent read", async () => {
+  const { prepareDelegation } = await import("@/lib/agents/task-runtime");
+  const { startRun } = await import("@/lib/agent/runs");
+  const { id: chatId } = await db.chat.create({ data: { title: "Recheck", approvalRule: "full" } });
+  const { id: runId } = await startRun({ chatId, goal: "Save the entry." });
+  const toolIds = ["saveKnowledgeEntry", "searchKnowledge"];
+  const delegation = await prepareDelegation({ chatId, access: "inherit", tools: toolIds });
+  const tools = await createChatToolSet({ chatId, runId, toolIds,
+    subagent: { delegation, parentToolCallId: "delegate", userText: ["Save the entry."] } });
+  const input = { key: "Pending entry", value: "Unconfirmed" };
+  const call = { messages: [], toolCallId: "save" };
+  assert.equal(await (tools.saveKnowledgeEntry.needsApproval as Approval)(input, call as never), false);
+
+  // Let the conversation change after queue admission and step reservation.
+  const verify = delegation.scope.verifyTarget;
+  delegation.scope.verifyTarget = async () => {
+    delegation.scope.verifyTarget = verify;
+    assert.equal((await patch(chatId, { approvalRule: "ask" })).status, 200);
+    await verify?.();
+  };
+  const write = tools.saveKnowledgeEntry.execute!(input, call);
+  const read = tools.searchKnowledge.execute!({ query: input.key }, { ...call, toolCallId: "lookup" });
+  const receipts = await Promise.all([write, read]) as { skipped?: string }[];
+  assert.deepEqual(receipts.map(result => result.skipped), ["approval-rule-changed", "dependency-unmet"]);
+  assert.equal(await db.memory.count({ where: { key: input.key } }), 0);
+  const steps = await db.agentStep.findMany({ where: { runId }, orderBy: { position: "asc" } });
+  assert.deepEqual(steps.map(step => [step.toolCallId, step.state]), [["save", "skipped"], ["lookup", "skipped"]]);
+});
+
 for (const change of ["approval", "instructions", "cancel"] as const) {
   test(`a queued workspace call rechecks ${change} before starting`, async () => {
     const { ToolSchedule } = await import("@/lib/agent/tool-schedule");

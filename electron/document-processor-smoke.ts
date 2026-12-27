@@ -2,12 +2,11 @@ import { mkdirSync, readFileSync } from "node:fs";
 import { dirname, resolve } from "node:path";
 import type { BrowserWindow, DownloadItem, Event, WebContents } from "electron";
 
-export async function verifyDocumentProcessorSmoke(window: BrowserWindow, origin: string, cookie: string, documentId: string, dataDirectory: string) {
+export async function verifyDocumentProcessorSmoke(window: BrowserWindow, origin: string, cookie: string, dataDirectory: string) {
   if (process.env.DESKTOP_SMOKE_TEST !== "1") throw new Error("Document processing fixtures require desktop smoke mode");
   const folder = resolve(dataDirectory, "smoke-document-exports"), destination = resolve(folder, "release.docx");
   if (dirname(destination) !== folder) throw new Error("Invalid document smoke download path");
   mkdirSync(folder, { recursive: true });
-  await window.loadURL(`${origin}/knowledge/documents/${encodeURIComponent(documentId)}`);
   let timer: ReturnType<typeof setTimeout> | undefined;
   let listener: (event: Event, item: DownloadItem, webContents: WebContents) => void = () => {};
   const downloaded = new Promise<void>((resolveDownload, reject) => {

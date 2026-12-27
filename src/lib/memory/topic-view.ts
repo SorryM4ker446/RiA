@@ -9,13 +9,16 @@ import { z } from "zod";
  */
 
 export type MemoryNote = { line: number; text: string };
-export type StoredTopic = { id: string; title: string; summary: string; notes: string[]; updatedAt: string };
+export type StoredTopic = { id: string; title: string; summary: string; notes: string[]; lines?: number[]; updatedAt: string };
 export type MemoryTopic = { id: string; title: string; summary: string; updatedAt: string; notes: MemoryNote[] };
 export type TopicReply = { id?: string; title: string; summary: string; lines: number[] };
 
 export const MAX_TOPIC_TITLE = 60, MAX_TOPIC_SUMMARY = 300;
 
-const storedSchema = z.array(z.object({ id: z.string(), title: z.string(), summary: z.string(), notes: z.array(z.string()), updatedAt: z.string() }));
+const storedSchema = z.array(z.object({
+  id: z.string(), title: z.string(), summary: z.string(), notes: z.array(z.string()),
+  lines: z.array(z.number().int().positive()).optional(), updatedAt: z.string(),
+}));
 
 export function readStoredTopics(raw: string | null | undefined): StoredTopic[] {
   try { return storedSchema.parse(JSON.parse(raw ?? "[]")); } catch { return []; }
@@ -26,50 +29,43 @@ export function readStoredTopics(raw: string | null | undefined): StoredTopic[] 
  * blank, is not settled: its summary may speak of what has gone, so it is not shown.
  */
 export function viewTopics(notes: MemoryNote[], stored: StoredTopic[]) {
-  const free = new Map<string, MemoryNote[]>();
-  for (const note of notes) free.set(note.text, [...(free.get(note.text) ?? []), note]);
+  const free = new Map(notes.map(note => [note.line, note]));
   let settled = true;
   const topics = stored.flatMap((topic): MemoryTopic[] => {
-    const held = topic.notes.flatMap(text => {
-      const note = free.get(text)?.shift();
-      return note ? [note] : [];
+    const held = topic.notes.flatMap((text, index) => {
+      // Older groups only stored text. Preserve their displayed occurrence
+      // order until the next write records the exact lines.
+      const note = topic.lines ? free.get(topic.lines[index]) : notes.find(item => item.text === text && free.has(item.line));
+      if (!note || note.text !== text) return [];
+      free.delete(note.line);
+      return [note];
     });
     if (held.length !== topic.notes.length) settled = false;
     if (!held.length) return [];
-    const summary = held.length === topic.notes.length ? topic.summary : "";
+    const title = held.length === topic.notes.length ? topic.title : "";
+    const summary = title ? topic.summary : "";
     if (!summary) settled = false;
-    return [{ id: topic.id, title: topic.title, summary, updatedAt: topic.updatedAt, notes: held }];
+    return [{ id: topic.id, title, summary, updatedAt: topic.updatedAt, notes: held }];
   });
-  const unsorted = [...free.values()].flat().sort((a, b) => a.line - b.line);
+  const unsorted = [...free.values()].sort((a, b) => a.line - b.line);
   return { topics, unsorted, settled: settled && !unsorted.length };
 }
 
-/**
- * The topics once a document holds only these notes. What a person deleted leaves here
- * at the same moment it leaves the document, along with any summary that may mention it.
- */
-export function pruneStoredTopics(stored: StoredTopic[], noteTexts: string[]): StoredTopic[] {
-  const free = new Map<string, number>();
-  for (const text of noteTexts) free.set(text, (free.get(text) ?? 0) + 1);
-  return stored.flatMap(topic => {
-    const notes = topic.notes.filter(text => {
-      const left = free.get(text) ?? 0;
-      if (!left) return false;
-      free.set(text, left - 1);
-      return true;
-    });
-    if (!notes.length) return [];
-    return [notes.length === topic.notes.length ? topic : { ...topic, notes, summary: "" }];
-  });
+function storeTopic(topic: MemoryTopic): StoredTopic {
+  return { ...topic, notes: topic.notes.map(note => note.text), lines: topic.notes.map(note => note.line) };
 }
 
-/** A note reworded by a person stays in its topic. The summary is written again, since it may say the old thing. */
-export function renameStoredNote(stored: StoredTopic[], from: string, to: string): StoredTopic[] {
-  let done = false;
-  return stored.map(topic => {
-    if (done || !topic.notes.includes(from)) return topic;
-    done = true;
-    return { ...topic, summary: "", notes: topic.notes.map(text => text === from ? to : text) };
+/** Follow each surviving line through the write, even when two notes say
+ * the same thing. A manual edit keeps its group, but invalidates both labels. */
+export function topicsAfterWrite(topics: MemoryTopic[], retained: ReadonlyMap<number, MemoryNote>, keepEdits: boolean): StoredTopic[] {
+  return topics.flatMap(topic => {
+    const notes = topic.notes.flatMap(note => {
+      const next = retained.get(note.line);
+      return next && (keepEdits || next.text === note.text) ? [next] : [];
+    });
+    if (!notes.length) return [];
+    const unchanged = notes.length === topic.notes.length && notes.every((note, index) => note.text === topic.notes[index].text);
+    return [storeTopic({ ...topic, notes, ...(!unchanged && { title: "", summary: "" }) })];
   });
 }
 
@@ -82,20 +78,26 @@ export function topicsFromReply(reply: TopicReply[], notes: MemoryNote[], previo
   const byLine = new Map(notes.map(note => [note.line, note]));
   const placed = new Set<number>();
   const ids = new Set<string>();
-  return reply.flatMap(item => {
+  const current = viewTopics(notes, previous).topics;
+  const result = reply.flatMap(item => {
+    const title = item.title.replace(/\s+/g, " ").trim().slice(0, MAX_TOPIC_TITLE);
+    if (!title) return [];
     const held = item.lines.flatMap(line => {
       const note = byLine.get(line);
       if (!note || placed.has(line)) return [];
       placed.add(line);
-      return [note.text];
+      return [note];
     });
-    const title = item.title.replace(/\s+/g, " ").trim().slice(0, MAX_TOPIC_TITLE);
-    if (!held.length || !title) return [];
-    const earlier = item.id && !ids.has(item.id) ? previous.find(topic => topic.id === item.id) : undefined;
+    if (!held.length) return [];
+    const earlier = item.id && !ids.has(item.id) ? current.find(topic => topic.id === item.id) : undefined;
     const id = earlier?.id ?? randomUUID();
     ids.add(id);
     const summary = item.summary.replace(/\s+/g, " ").trim().slice(0, MAX_TOPIC_SUMMARY);
-    const same = earlier && earlier.title === title && earlier.summary === summary && earlier.notes.length === held.length && earlier.notes.every(text => held.includes(text));
-    return [{ id, title, summary, notes: held, updatedAt: same ? earlier.updatedAt : now.toISOString() }];
+    const same = earlier && earlier.title === title && earlier.summary === summary && earlier.notes.length === held.length && earlier.notes.every(note => held.includes(note));
+    return [storeTopic({ id, title, summary, notes: held, updatedAt: same ? earlier.updatedAt : now.toISOString() })];
   });
+  // A partial response can omit whole groups. Keep only those whose identity
+  // and complete membership are still available.
+  const omitted = current.filter(topic => !ids.has(topic.id) && topic.notes.every(note => !placed.has(note.line)));
+  return [...result, ...omitted.map(storeTopic)];
 }

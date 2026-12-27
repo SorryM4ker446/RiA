@@ -2,7 +2,8 @@ import { db } from "@/db";
 import { CHECKPOINT_LIMITS, pinBlobs, putBlob, sha256 } from "./store";
 import { pruneCheckpointsSoon } from "./prune";
 import type { z } from "zod";
-import { recoveryVersion, organizedVersions, type organization, type FileRecoveryMetadata } from "./file-metadata";
+import type { EditRecovery, SnapshotFailure } from "@/lib/project-files/changes";
+import { recoveryVersion, organizedVersions, type organization, type checkpointMetadata } from "./file-metadata";
 
 /*
  * Checkpoints describe writes performed by the file tools and keep the bytes
@@ -10,12 +11,10 @@ import { recoveryVersion, organizedVersions, type organization, type FileRecover
  */
 
 type Owner = { chatId: string; runId?: string | null; grantId: string; root: string; source?: "external-edit" | "organize" | "external-organize" };
-type SnapshotFailure = "too-large" | "snapshot-failed";
-export type EditRecovery = "tracked" | SnapshotFailure | "record-failed";
 
 /** Bind with `using` before writing. Recording or leaving the scope releases the reserved content. */
 export async function prepareEditCheckpoint(owner: Owner, change: { path: string; before: Buffer | null; after: Buffer | null;
-  organization?: z.infer<typeof organization>; metadata?: { before: FileRecoveryMetadata | null; after: FileRecoveryMetadata | null } }) {
+  organization?: z.infer<typeof organization>; metadata?: z.infer<typeof checkpointMetadata> }) {
   const beforeHash = change.before ? sha256(change.before) : null;
   const afterHash = change.after ? sha256(change.after) : null;
   const keepEndpoint = (!owner.source || owner.source === "external-edit") && change.before && change.after &&

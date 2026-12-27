@@ -1,7 +1,7 @@
 import { t } from "@/lib/locale";
 import { ApiError } from "@/lib/server/api-error";
 import { activeSkillPackages } from "@/lib/plugins/store";
-import { resolveToolDescriptor, toolAvailability } from "@/tools/registry";
+import { resolveToolListing, toolAvailability } from "@/tools/directory";
 import { templateAllowsTool } from "@/tools/template-access";
 import type { ModelRef } from "@/lib/models/preferences-schema";
 import type { MessageInvocation } from "./invocation-schema";
@@ -23,7 +23,7 @@ export async function resolveInvocation(invocation: MessageInvocation, context: 
   const lines: string[] = [];
   let toolId: string | null = null;
   if (invocation.tool) {
-    const tool = await resolveToolDescriptor(invocation.tool.id);
+    const tool = await resolveToolListing(invocation.tool.id);
     if (!tool?.surface.user) throw new ApiError({ code: "VALIDATION_ERROR", message: t("lib.chat.invocation.toolNotCallable") });
     if (context.allowedToolIds && !templateAllowsTool(context.allowedToolIds, tool.id)) throw new ApiError({ code: "VALIDATION_ERROR", message: t("lib.chat.invocation.toolNotInTemplate") });
     if (!context.modelSupportsTools) throw new ApiError({ code: "VALIDATION_ERROR", message: t("lib.chat.invocation.modelCannotCallTools") });

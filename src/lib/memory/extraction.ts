@@ -8,7 +8,6 @@ import { normalizeApiError } from "@/lib/server/api-error";
 import { applyMemoryChangesCounted, MAX_MEMORY_LINES, parseMemoryDocument, readMemoryDocument, writeMemoryDocument, type MemoryChange } from "./document";
 import { announceMemoryWrite, type MemoryWriteEvent } from "@/lib/conversations/events";
 import { askInternalAgent, readJsonReply } from "@/lib/agents/internal";
-import { memoryTopicsRunning, memoryTopicsSettled, scheduleMemoryTopics } from "./topics";
 
 /**
  * Judging and extracting are separate. The chat model judges, by calling a tool whose
@@ -67,14 +66,24 @@ async function extract(chatId: string, main: ModelRef, hint: string, retries = R
   // Based on the revision it read, so a person's deletion during the call is not undone.
   const document = await readMemoryDocument();
   const prompt = `Today is ${new Date().toISOString().slice(0, 10)}.\n\nCurrent MEMORY.md:\n${numbered(document.content)}\n\nHint from the assistant (not evidence): ${JSON.stringify(hint.slice(0, 500))}\n\nConversation:\n${await evidence(chatId)}`;
-  const changes: MemoryChange[] = await askInternalAgent(main, { system: MEMORY_EXTRACTION_INSTRUCTIONS, prompt, read: text => changesSchema.parse(readJsonReply(text)).changes });
+  const changes: MemoryChange[] = await askInternalAgent(main, {
+    system: MEMORY_EXTRACTION_INSTRUCTIONS, prompt, read: text => changesSchema.parse(readJsonReply(text)).changes,
+  }, {
+    source: "memory-extraction",
+    beforeSubmit: async () => {
+      const current = await readMemoryDocument();
+      if (current.deletedRevision !== document.deletedRevision || await conversationMemoryOff(chatId) !== false) {
+        throw new DOMException("Memory withdrawn before extraction", "AbortError");
+      }
+    },
+  });
   if (!changes.length) return NOTHING;
-  const { content: next, added, updated, removed, dropped } = applyMemoryChangesCounted(document.content, changes);
+  const { content: next, added, updated, removed, dropped, retained } = applyMemoryChangesCounted(document.content, changes);
   // A note that would have been kept but did not fit is the one thing worth saying even when nothing changed.
   const counts = { added, updated, removed, dropped };
   // Written from the numbers as they were read; if the document moved, these may not fit it.
   if (next === document.content) return { outcome: dropped ? "full" : "unchanged", ...counts };
-  if (await writeMemoryDocument(next, document.revision)) { scheduleMemoryTopics(main); return { outcome: dropped ? "full" : "updated", ...counts }; }
+  if (await writeMemoryDocument(next, document.revision, { retained, deletion: removed > 0 })) return { outcome: dropped ? "full" : "updated", ...counts };
   const moved = await readMemoryDocument();
   if (retries > 0 && moved.deletedRevision === document.deletedRevision) return extract(chatId, main, hint, retries - 1);
   console.error("memory.extraction.conflict");
@@ -117,5 +126,5 @@ export async function scheduleMemoryExtraction(params: { chatId?: string | null;
 
 /** Settles once no extraction is running; lets a caller that shuts down, or a test, wait them out. */
 export async function memoryExtractionsSettled() {
-  while (jobs.size || memoryTopicsRunning()) await Promise.all([...jobs.values(), memoryTopicsSettled()]);
+  while (jobs.size) await Promise.all(jobs.values());
 }

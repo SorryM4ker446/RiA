@@ -1,3 +1,5 @@
+import { motionDurationMs } from "./motion";
+
 /**
  * Removing items from a list without the rest of the page jumping.
  *
@@ -15,13 +17,12 @@
 // lurching in the first frame, as a strongly decelerating curve would make it.
 // Read from the motion tokens when the removal runs, since the Web Animations
 // API takes numbers rather than CSS variables.
-function token(name: string, fallback: string) {
-  if (typeof document === "undefined") return fallback;
-  return getComputedStyle(document.documentElement).getPropertyValue(name).trim() || fallback;
-}
 function removalTiming() {
-  const duration = token("--dur-base", "240ms");
-  return { duration: duration.endsWith("ms") ? parseFloat(duration) : parseFloat(duration) * 1000, easing: token("--ease-in-out", "") || undefined };
+  const style = getComputedStyle(document.documentElement);
+  return {
+    duration: motionDurationMs("--dur-base", style, 240),
+    easing: style.getPropertyValue("--ease-in-out").trim() || undefined,
+  };
 }
 
 export function removalKey(key: string) {
@@ -73,8 +74,9 @@ function collapse(item: HTMLElement): Animation {
 }
 
 function fadeOut(item: HTMLElement): Animation {
+  const { duration, easing } = removalTiming();
   return item.animate([{ opacity: 1, transform: "scale(1)" }, { opacity: 0, transform: "scale(0.95)" }],
-    { duration: removalTiming().duration * 0.75, easing: removalTiming().easing, fill: "forwards" });
+    { duration: duration * 0.75, easing, fill: "forwards" });
 }
 
 const nextFrame = () => new Promise<void>(resolve => requestAnimationFrame(() => resolve()));

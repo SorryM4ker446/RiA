@@ -3,7 +3,7 @@ import { useLocale } from "@/lib/locale/client";
 
 import { t } from "@/lib/locale";
 
-import { Fragment, Suspense, useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState, type ReactNode } from "react";
+import { Fragment, Suspense, useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState, type ReactNode, type RefObject } from "react";
 import { useRouter, useSearchParams } from "next/navigation";
 import * as Dialog from "@radix-ui/react-dialog";
 import { Archive, BarChart3, BellRing, Cpu, FolderLock, HardDrive, KeyRound, Puzzle, SlidersHorizontal, Sparkles, X } from "lucide-react";
@@ -105,10 +105,10 @@ export function settingsSections(): { id: SettingsSectionId; label: string }[] {
   return NAV_GROUPS().flatMap(group => group.items.map(({ id, label }) => ({ id, label })));
 }
 
-function SectionContent({ id, active }: { id: SettingsSectionId; active: boolean }) {
+function SectionContent({ id, active, sortAttempt }: { id: SettingsSectionId; active: boolean; sortAttempt: RefObject<number | null> }) {
   useLocale();
   switch (id) {
-    case "ria": return <YourRia />;
+    case "ria": return <YourRia active={active} attempted={sortAttempt} />;
     case "services": return <ServiceSettings />;
     case "application": return <><PageHeader level={2} title={t("ui.settings.application")} /><div className="settings-panel flex flex-col"><LanguageSettings /><ThemeSettings /><CloseBehaviourSettings /><HotkeySettings /><UpdateSettings /><DiagnosticsSettings /></div></>;
     case "automation": return <><PageHeader level={2} title={t("ui.settings.automationNotifications")} /><div className="settings-panel flex flex-col"><TaskNotificationSettings /><BackgroundTaskRules /><NoticeCenter /><WorkspaceReviewPreview /></div></>;
@@ -265,6 +265,8 @@ function SettingsWindow({ open, section, kept, desktop, anchor, onAnchorShown, o
   const { saving } = useSettingsContext();
   const root = useRef<HTMLDivElement>(null);
   const groups = NAV_GROUPS();
+  // Checking another tab and returning must not automatically pay for a retry.
+  const sortAttempt = useRef<number | null>(null);
   const order = groups.flatMap(group => group.items.map(item => item.id));
   // The open section, plus any section left with unsaved edits: those stay
   // mounted out of sight so their edits are still there on return. Every other
@@ -314,7 +316,7 @@ function SettingsWindow({ open, section, kept, desktop, anchor, onAnchorShown, o
     </Dialog.Close>
     {/* Each section scrolls on its own, so one kept in the background is still where it was left. */}
     {mounted.map(id => <TabsContent key={id} value={id} forceMount className="settings-window-panel data-[state=inactive]:hidden">
-      <SettingsSectionContext.Provider value={id}><div className="settings-window-page" data-direction={id === section ? arrival.direction : undefined}><SectionContent id={id} active={open && id === section} /></div></SettingsSectionContext.Provider>
+      <SettingsSectionContext.Provider value={id}><div className="settings-window-page" data-direction={id === section ? arrival.direction : undefined}><SectionContent id={id} active={open && id === section} sortAttempt={sortAttempt} /></div></SettingsSectionContext.Provider>
     </TabsContent>)}
   </Tabs>;
 }

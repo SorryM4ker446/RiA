@@ -1,7 +1,7 @@
 {
   "name": "ria",
   "productName": "RiA",
-  "version": "0.1.28",
+  "version": "0.1.29",
   "packageManager": "npm@11.19.1",
   "description": "A local-first AI agent for Windows",
   "author": "RiA",
@@ -41,7 +41,7 @@
     "desktop:update-manifest": "node scripts/update-manifest.mjs",
     "desktop:acceptance": "node scripts/desktop-release-acceptance.mjs",
     "desktop:verify": "node scripts/verify-desktop-package.mjs",
-    "test:desktop": "npm run desktop:compile && node --import ./tests/helpers/register-typescript.ts --test tests/desktop/*.test.ts",
+    "test:desktop": "npm run desktop:compile && node --import ./tests/helpers/register-typescript.ts --test --test-concurrency=1 \"tests/desktop/@(*-window|settings-store|chat-storage-worker).test.ts\" && node --import ./tests/helpers/register-typescript.ts --test --test-concurrency=2 \"tests/desktop/!(*-window|settings-store|chat-storage-worker).test.ts\"",
     "test:desktop:smoke": "node scripts/smoke-desktop.mjs",
     "test:desktop:dev": "npm run desktop:compile && node scripts/smoke-desktop.mjs --development",
     "test:desktop:package": "node scripts/smoke-desktop.mjs --packaged",
@@ -133,6 +133,7 @@
     "eslint-config-next": "16.3.8",
     "plist": "file:scripts/forge-plist",
     "postcss": "8.5.26",
+    "postcss-import": "15.1.0",
     "prisma": "^6.15.0",
     "tailwindcss": "^3.4.17"
   },

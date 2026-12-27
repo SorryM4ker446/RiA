@@ -8,10 +8,23 @@ import type { FullConfig, Suite, TestCase, TestResult } from "@playwright/test/r
 import { encodePersistedAssistantToolMessage } from "../../src/lib/ai/ui-message";
 import { createTestDatabase } from "../helpers/database";
 import { measure, submittedTurn, trackSubmission } from "../helpers/eval-attempt";
-import { pendingBackgroundReports, readTurn } from "../helpers/eval-trace";
+import { pendingBackgroundReports, readTurn, reportSearchMetrics } from "../helpers/eval-trace";
 import { appendEval, attemptId, groupId, plan } from "../helpers/eval-records";
 import EvalReporter from "../helpers/eval-reporter";
 import { realBudget } from "../helpers/real-budget";
+
+test("report pagination counts only previously issued positions for the same report and term", () => {
+  const page = (id: string, search: string, searchOffset: number) => ({
+    id, query: { search, searchOffset }, matches: [{ matchStart: searchOffset }], more: false,
+  });
+  const first = { ...page("a", "word", 0), more: true, nextSearchOffset: 123 };
+  const second = page("a", "word", 123);
+  const shortened = { ...page("c", "other", 0), matches: [{ matchStart: 2 }, { matchStart: 15 }], shownReportMatches: 1 };
+  assert.deepEqual(reportSearchMetrics([
+    first, page("b", "word", 123), page("a", "different", 123), second, second,
+    page("a", "word", 17), shortened, page("c", "other", 15),
+  ]), { continuedSearches: 2, repeatedContinuations: 1, unsupportedOffsets: 3, repeatedSearches: 1 });
+});
 
 const dispose = createTestDatabase();
 const database = resolve(process.env.MEDIA_DIRECTORY!, "../app.db");

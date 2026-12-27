@@ -208,6 +208,299 @@ test("a damaged legacy record does not prevent importing other messages or resur
   assert.equal(store.getItem(pending), null);
 });
 
+test("a damaged native receipt cannot retire a recoverable legacy submission", t => {
+  const { store } = fixture(t);
+  const receipt = { id: "pending", text: "Unconfirmed", held: "unconfirmed", attachments: [] };
+  const pending = { key: SUBMISSIONS + receipt.id, value: JSON.stringify(receipt) };
+  const other = { key: OTHER_SUBMISSIONS + receipt.id, value: pending.value };
+  for (const damaged of ["{", "null", JSON.stringify({ ...receipt, id: "another" }),
+    JSON.stringify({ ...receipt, workspaceReferences: [null] }), JSON.stringify({ ...receipt, steeringId: crypto.randomUUID() }),
+    JSON.stringify({ ...receipt, steeringTarget: crypto.randomUUID() }),
+    JSON.stringify({ ...receipt, held: "failed" }), JSON.stringify({ ...receipt, attachments: [null] })]) {
+    store.setItem(pending.key, damaged);
+    assert.equal(store.importLegacy("old", [pending, other]), false);
+    assert.equal(store.getItem(pending.key), damaged);
+    assert.equal(store.getItem(other.key), other.value);
+  }
+  store.removeItem(pending.key);
+  store.removeItem(other.key);
+  assert.equal(store.importLegacy("old", [pending, other]), true);
+  assert.equal(store.getItem(pending.key), pending.value);
+  assert.equal(store.getItem(other.key), null);
+  const newer = JSON.stringify({ ...receipt, text: "Newer" });
+  store.setItem(pending.key, newer);
+  assert.equal(store.importLegacy("another-origin", [pending]), true);
+  assert.equal(store.getItem(pending.key), newer);
+});
+
+async function recoverySession(t: TestContext, store: ReturnType<typeof fixture>["store"], saved: boolean) {
+  const scope = globalThis as { window?: unknown };
+  const previous = scope.window;
+  scope.window = { riaDesktop: { chatStorage: {
+    getItem: store.getItem.bind(store), keys: store.keys.bind(store), compareAndSet: store.compareAndSet.bind(store),
+  } } };
+  t.after(() => { if (previous === undefined) delete scope.window; else scope.window = previous; });
+  const { ConversationSession } = await import("@/features/chat/conversation-session");
+  const checked: string[] = [];
+  const open = () => {
+    const session = new ConversationSession("chat-1", {
+      async sendMessages() { throw new Error("A recovered edit must not be submitted"); },
+      async reconnectToStream() { return null; },
+    }, { readHistory: async () => ({ data: [] }), isSaved: async (_, id) => { checked.push(id); return saved; } });
+    session.hydrate();
+    return session;
+  };
+  return { open, checked };
+}
+
+for (const legacy of ["submission", "queue"] as const) for (const saved of [false, true])
+test(`recovering a legacy ${legacy} preserves a distinct queued version with the same id (saved=${saved})`, async t => {
+  const { store } = fixture(t);
+  const { open, checked } = await recoverySession(t, store, saved);
+  const receipt = { id: "shared", text: "Submitted", attachments: [], held: "unconfirmed", recoverTo: "queue" };
+  const queued = { id: receipt.id, text: "Different version", attachments: [], ...(legacy === "submission" && { held: "failed" }) };
+  const submission = { key: SUBMISSIONS + receipt.id, value: JSON.stringify(receipt) };
+  const queue = { key: QUEUE, value: JSON.stringify({ "chat-1": [queued] }) };
+  const [native, incoming] = legacy === "submission" ? [queue, submission] : [submission, queue];
+  store.setItem(native.key, native.value);
+  assert.equal(store.importLegacy("old", [incoming]), true);
+  const session = open();
+  await session.loadHistory();
+  assert.deepEqual(checked, [receipt.id]);
+  assert.equal(store.getItem(submission.key), null);
+  assert.equal(store.importLegacy("old", [incoming]), true);
+  const recovered = open().getSnapshot().queue;
+  assert.deepEqual(recovered.map(item => item.text).sort(), saved ? [queued.text] : [queued.text, receipt.text]);
+  assert.ok(recovered.every(item => item.held === "failed"));
+  assert.notEqual(recovered.find(item => item.text === queued.text)?.id, receipt.id);
+});
+
+for (const queueFirst of [false, true]) for (const distinct of [false, true]) for (const saved of [false, true])
+test(`overlapping queue snapshots preserve each revision once (queue first=${queueFirst}, distinct=${distinct}, saved=${saved})`, async t => {
+  const { store } = fixture(t);
+  const { open, checked } = await recoverySession(t, store, saved);
+  const id = crypto.randomUUID();
+  const file = { type: "file", url: "/api/media/reference", mediaType: "image/png" };
+  const ref = { kind: "file", path: "notes.md", grantId: "project", revision: "2024-02-29T12:30:00.000Z", version: "native" };
+  const native = { id, text: "Check notes.md", attachments: [file], workspaceReferences: [ref], held: "failed" };
+  const other = { id: crypto.randomUUID(), text: "Unrelated", attachments: [] };
+  const newer = { key: QUEUE, value: JSON.stringify({ "chat-1": [native] }) };
+  assert.equal(store.importLegacy("http://127.0.0.1:41001", [newer]), true);
+
+  const edit = { id, text: native.text, attachments: [{ url: file.url, mediaType: file.mediaType, type: file.type }],
+    workspaceReferences: [{ ...ref, version: distinct ? "older" : "native" }] };
+  const receipt = { ...native, attachments: [{ ...file, url: "/api/media/submitted" }], held: "unconfirmed", recoverTo: "queue" };
+  const queued = { key: QUEUE, value: JSON.stringify({ "chat-1": [edit], "chat-2": [other] }) };
+  const pending = { key: SUBMISSIONS + id, value: JSON.stringify(receipt) };
+  const entries = queueFirst ? [queued, pending] : [pending, queued];
+  const origin = "http://127.0.0.1:41000";
+  assert.equal(store.importLegacy(origin, entries), true);
+  assert.equal(store.getItem(pending.key), pending.value);
+  const raw = store.getItem(QUEUE);
+  assert.deepEqual(JSON.parse(raw)["chat-2"], [other]);
+  assert.equal(store.importLegacy(origin, [...entries].reverse()), true);
+  assert.equal(store.getItem(QUEUE), raw);
+  const session = open();
+  await session.loadHistory();
+  assert.deepEqual(checked, [id]);
+  assert.equal(store.getItem(pending.key), null);
+  store.close();
+  assert.equal(store.importLegacy(origin, entries), true);
+  const recovered = open().getSnapshot().queue;
+  const revisions = recovered.map(item => item.attachments[0].url + "#" + item.workspaceReferences?.[0].version);
+  assert.deepEqual(revisions.sort(), [file.url + "#native", ...(distinct ? [file.url + "#older"] : []),
+    ...(saved ? [] : [receipt.attachments[0].url + "#native"])].sort());
+  assert.ok(recovered.every(item => item.held === "failed" && (item.id !== id || item.attachments[0].url === receipt.attachments[0].url)));
+  assert.equal(new Set(recovered.map(item => item.id)).size, recovered.length);
+  assert.equal(store.getItem(pending.key), null);
+});
+
+for (const saved of [false, true]) for (const version of ["receipt only", "same edit", "distinct edit"])
+test(`a native receipt alone checks its id while older submissions remain editable (${version}, saved=${saved})`, async t => {
+  const { store } = fixture(t);
+  const { open, checked } = await recoverySession(t, store, saved);
+  const id = crypto.randomUUID();
+  const file = { type: "file", url: "/api/media/latest", mediaType: "image/png" };
+  const current = { id, text: "Review", attachments: [file], held: "unconfirmed", recoverTo: "queue" };
+  const older = { ...current, attachments: [{ ...file, url: "/api/media/older" }] };
+  const pending = { key: SUBMISSIONS + id, value: JSON.stringify(older) };
+  const edit = { id, text: version === "distinct edit" ? "Revised" : older.text, attachments: older.attachments };
+  const entries = [pending];
+  if (version !== "receipt only") entries.unshift({ key: QUEUE, value: JSON.stringify({ "chat-1": [edit] }) });
+  store.setItem(pending.key, JSON.stringify(current));
+  assert.equal(store.importLegacy("older", entries), true);
+  assert.deepEqual(JSON.parse(store.getItem(pending.key)), current);
+  const session = open();
+  await session.loadHistory();
+  assert.deepEqual(checked, [id]);
+  assert.equal(store.importLegacy("older", [...entries].reverse()), true);
+  const queue = open().getSnapshot().queue;
+  assert.deepEqual(queue.map(item => item.text + item.attachments[0].url).sort(), [
+    older.text + older.attachments[0].url,
+    ...(version === "distinct edit" ? [edit.text + edit.attachments[0].url] : []),
+    ...(saved ? [] : [current.text + file.url]),
+  ].sort());
+  assert.ok(queue.every(item => item.held === "failed" && (item.id !== id || item.attachments[0].url === file.url)));
+  assert.equal(store.getItem(pending.key), null);
+});
+
+test("a conflicting submission stays at its source until the native queue can hold it", t => {
+  const { store } = fixture(t);
+  const current = { id: "same", text: "Newer", attachments: [], held: "unconfirmed" };
+  const older = { ...current, text: "Earlier" };
+  const pending = { key: SUBMISSIONS + current.id, value: JSON.stringify(older) };
+  store.setItem(pending.key, JSON.stringify(current));
+  for (const damaged of ["{", JSON.stringify({ "chat-1": 42 })]) {
+    store.setItem(QUEUE, damaged);
+    assert.equal(store.importLegacy("older", [pending]), false);
+    assert.equal(store.getItem(QUEUE), damaged);
+    assert.deepEqual(JSON.parse(store.getItem(pending.key)), current);
+  }
+  store.removeItem(QUEUE);
+  assert.equal(store.importLegacy("older", [pending]), true);
+  const [recovered] = JSON.parse(store.getItem(QUEUE))["chat-1"];
+  assert.deepEqual(recovered, { ...older, id: recovered.id, held: "failed" });
+  assert.notEqual(recovered.id, current.id);
+});
+
+test("retrying an oversized queue import after its receipt committed cannot duplicate a recovered edit", t => {
+  const { store } = fixture(t);
+  const edit = { id: crypto.randomUUID(), text: "Unsent changes", attachments: [], held: "failed" };
+  const other = { id: crypto.randomUUID(), text: "q".repeat(4096), attachments: [] };
+  const queued = { key: QUEUE, value: JSON.stringify({ "chat-1": [edit], "chat-2": [other] }) };
+  const pending = { key: SUBMISSIONS + edit.id, value: JSON.stringify({ ...edit, text: "Submitted", held: "unconfirmed" }) };
+  store.setItem(QUEUE, JSON.stringify({ "chat-1": [edit] }));
+  store.setItem(DRAFT, "q".repeat(5 * 1024 * 1024 / 2 - 2048));
+  assert.equal(store.importLegacy("old", [queued, pending]), false);
+  assert.equal(store.getItem(pending.key), pending.value);
+  const held = JSON.parse(store.getItem(QUEUE))["chat-1"];
+  assert.deepEqual(held, [{ ...edit, id: held[0].id }]);
+  assert.notEqual(held[0].id, edit.id);
+  store.removeItem(DRAFT);
+  store.close();
+  assert.equal(store.importLegacy("old", [pending, queued]), true);
+  assert.deepEqual(JSON.parse(store.getItem(QUEUE)), { "chat-1": held, "chat-2": [other] });
+});
+
+for (const queueFirst of [false, true])
+test(`receipt recovery distinguishes identical remnants from separate edits regardless of source order (queue first=${queueFirst})`, t => {
+  const { store } = fixture(t);
+  const draft = { text: "Check this", attachments: [] };
+  const reference = { kind: "file", path: "notes.md", grantId: "project", revision: "2024-02-29T12:30:00.000Z" };
+  const steering = { steeringTarget: crypto.randomUUID(), steeringId: crypto.randomUUID() };
+  const items = [
+    { ...draft, id: "duplicate" },
+    { ...draft, id: "retry", held: "failed" },
+    { ...draft, id: "reference", workspaceReferences: [reference] },
+    { ...draft, id: "attachment", attachments: [{ type: "file", mediaType: "text/plain", url: "/notes" }] },
+    { ...draft, id: "steering", held: "failed", ...steering },
+    { ...draft, id: "transfer", held: "failed", queueTransfer: crypto.randomUUID() },
+  ];
+  const receipts = items.map(({ id }) => ({ key: SUBMISSIONS + id, value: JSON.stringify({ ...draft, id, held: "unconfirmed" }) }));
+  const queued = { key: QUEUE, value: JSON.stringify({ "chat-1": items }) };
+  const entries = queueFirst ? [queued, ...receipts] : [...receipts, queued];
+  assert.equal(store.importLegacy("old", entries), true);
+  for (const receipt of receipts) assert.equal(store.getItem(receipt.key), receipt.value);
+  const raw = store.getItem(QUEUE);
+  const recovered = JSON.parse(raw)["chat-1"];
+  assert.equal(recovered.length, 4);
+  for (const [index, item] of recovered.entries()) {
+    assert.deepEqual(item, { ...items[index + 2], id: item.id, held: "failed" });
+    assert.ok(!items.some(previous => previous.id === item.id));
+  }
+  assert.equal(store.importLegacy("old", entries), true);
+  assert.equal(store.getItem(QUEUE), raw);
+});
+
+test("an imported inline receipt stops a native queue row with the same id from being submitted again", async t => {
+  const { store } = fixture(t);
+  const { open, checked } = await recoverySession(t, store, true);
+  const native = { id: "shared", text: "Later edit", attachments: [] };
+  const pending = { ...native, text: "Submitted", held: "unconfirmed" };
+  store.setItem(QUEUE, JSON.stringify({ "chat-1": [native] }));
+  const source = { key: QUEUE, value: JSON.stringify({ "chat-1": [pending] }) };
+  assert.equal(store.importLegacy("older", [source]), true);
+  const session = open();
+  await session.loadHistory();
+  assert.deepEqual(checked, [pending.id]);
+  assert.equal(store.importLegacy("older", [source]), true);
+  const [edit] = open().getSnapshot().queue;
+  assert.deepEqual(edit, { ...native, id: edit.id, held: "failed" });
+  assert.notEqual(edit.id, pending.id);
+});
+
+test("a native inline receipt keeps its identity separately from the unbound composer", t => {
+  const { store } = fixture(t);
+  const current = { id: "shared", text: "Current", held: "unconfirmed", attachments: [] };
+  const unbound = { id: current.id, text: "Unbound", attachments: [] };
+  const incoming = { ...current, text: "Earlier" };
+  const receipt = { key: "ria.chat.submission.draft/shared", value: JSON.stringify(incoming) };
+  store.setItem(QUEUE, JSON.stringify({ draft: [unbound], ":draft": [current] }));
+  assert.equal(store.importLegacy("old", [receipt]), true);
+  const queues = JSON.parse(store.getItem(QUEUE));
+  assert.deepEqual(queues.draft, [unbound]);
+  const [checked, copy] = queues[":draft"];
+  assert.deepEqual(checked, current);
+  assert.deepEqual(copy, { ...incoming, held: "failed", id: copy.id });
+  assert.notEqual(copy.id, current.id);
+  assert.equal(store.getItem(receipt.key), null);
+});
+
+test("a damaged pending receipt cannot turn its matching queue item into an automatic send", t => {
+  const { store } = fixture(t);
+  const item = { id: "submitted", text: "Check", attachments: [] };
+  const other = { ...item, id: "other" };
+  const queued = { key: QUEUE, value: JSON.stringify({ "chat-1": [item, other] }) };
+  const pending = { key: SUBMISSIONS + item.id, value: "{" };
+  assert.equal(store.importLegacy("old", [queued, pending]), false);
+  assert.deepEqual(JSON.parse(store.getItem(QUEUE)), { "chat-1": [other] });
+  store.removeItem(QUEUE);
+  pending.value = JSON.stringify({ ...item, held: "unconfirmed" });
+  assert.equal(store.importLegacy("old", [queued, pending]), true);
+  assert.equal(store.getItem(QUEUE), null);
+  assert.equal(store.getItem(pending.key), pending.value);
+});
+
+test("a native queue collision can replace a legacy entry only if the composer can read it", async t => {
+  const { workspaceReferencesSchema } = await import("@/lib/project-files/reference-schema");
+  const { steeringRequest } = await import("@/lib/chat/steering");
+  const { store } = fixture(t);
+  const old = { id: "old", text: "old", attachments: [] };
+  const item = { ...old, text: "new", held: "failed" };
+  const queue = (value: unknown) => JSON.stringify({ chat: [value] });
+  const ref = { kind: "file", path: "notes.md", grantId: "project", revision: "2024-02-29T12:30:00.000Z" };
+  const target = crypto.randomUUID(), id = crypto.randomUUID();
+  let index = 0;
+  for (const workspaceReferences of [[ref], [null], [{ ...ref, revision: "2023-02-29T12:30:00Z" }],
+    [{ ...ref, version: "" }], [{ ...ref, extra: 1 }], Array(5).fill(ref)]) {
+    const native = queue({ ...item, workspaceReferences });
+    store.setItem(QUEUE, native);
+    assert.equal(store.importLegacy(String(index++), [{ key: QUEUE, value: queue(old) }]), workspaceReferencesSchema.safeParse(workspaceReferences).success);
+    assert.equal(store.getItem(QUEUE), native);
+  }
+  for (const request of [{ target, id, text: "new" }, { target, id: "bad", text: "new" }, { target, id, text: " " }]) {
+    const native = queue({ ...item, text: request.text, steeringTarget: request.target, steeringId: request.id });
+    store.setItem(QUEUE, native);
+    assert.equal(store.importLegacy(String(index++), [{ key: QUEUE, value: queue(old) }]), steeringRequest.safeParse(request).success);
+    assert.equal(store.getItem(QUEUE), native);
+  }
+});
+
+test("recovering a distinct draft as an editable entry keeps its pending steering receipt", t => {
+  const { store } = fixture(t);
+  const draft = { text: "Check the change", attachments: [], updatedAt: Date.now() };
+  const pendingUpdate = { target: crypto.randomUUID(), id: crypto.randomUUID() };
+  store.setItem(DRAFT, JSON.stringify(draft));
+  const entry = { key: DRAFT, value: JSON.stringify({ ...draft, pendingUpdate }) };
+  assert.equal(store.importLegacy("older", [entry]), true);
+  const queues = JSON.parse(store.getItem(QUEUE));
+  const [queued] = queues[":new"] ?? queues.draft;
+  assert.equal(queued.held, "failed");
+  assert.equal(queued.steeringTarget, pendingUpdate.target);
+  assert.equal(queued.steeringId, pendingUpdate.id);
+  assert.equal(store.getItem(DRAFT), JSON.stringify(draft));
+});
+
 test("a draft alias from the same origin stays superseded across partial source cleanup", t => {
   const { store } = fixture(t);
   const current = { key: "ria.chat.draft.chat-1", value: JSON.stringify({ text: "Current", attachments: [], updatedAt: Date.now() }) };

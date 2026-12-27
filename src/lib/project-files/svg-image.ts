@@ -1,7 +1,9 @@
+import { addAbortListener } from "node:events";
 import { XMLSerializer, type Element } from "@xmldom/xmldom";
+import type { SharpConstructor } from "sharp";
 import { t } from "@/lib/locale";
 import { MEDIA_LIMITS } from "@/lib/media/limits-constants";
-import { ApiError } from "@/lib/server/api-error";
+import { ApiError, failComponentLoad } from "@/lib/server/api-error";
 import { decodeProjectText } from "./text";
 import { createSvgStyleFilter } from "./svg-styles";
 import { parseFileXml } from "./xml";
@@ -33,9 +35,11 @@ function staticSvg(original: Buffer) {
     const pending: { element: Element; depth: number }[] = [{ element: root, depth: 0 }];
     const filterStyle = createSvgStyleFilter();
     let count = 0;
+    let hasText = false;
     while (pending.length) {
       const { element, depth } = pending.pop()!;
       if (++count > 2000 || depth > 64 || element.namespaceURI !== namespace || !elements.has(element.localName ?? "")) throw unsupported();
+      if (element.localName === "text") hasText = true;
       const sheet = element.localName === "style";
       if (sheet) {
         // Reject markup inside a sheet. Check the decoded XML, including CDATA.
@@ -67,16 +71,36 @@ function staticSvg(original: Buffer) {
         else if (child.nodeType !== 3 && child.nodeType !== 4 && child.nodeType !== 8) throw unsupported();
       }
     }
-    return Buffer.from(new XMLSerializer().serializeToString(root));
+    return { bytes: Buffer.from(new XMLSerializer().serializeToString(root)), hasText };
   } catch { throw unsupported(); }
+}
+
+let fontsReady: Promise<void> | undefined;
+
+function prepareSvgFonts(sharp: SharpConstructor, signal?: AbortSignal) {
+  // Measuring a fixed glyph builds the system font index before any user SVG
+  // starts its timed render. A cancelled reader can leave the shared scan running.
+  const ready = fontsReady ??= sharp({ text: { text: "M" } }).metadata().then(() => undefined, () => {
+    fontsReady = undefined;
+    failComponentLoad();
+  });
+  if (!signal) return ready;
+  return new Promise<void>((resolve, reject) => {
+    const listener = addAbortListener(signal, () => reject(signal.reason));
+    void ready.then(resolve, reject).finally(() => listener[Symbol.dispose]());
+  });
 }
 
 export async function renderWorkspaceSvg(original: Buffer, signal?: AbortSignal) {
   signal?.throwIfAborted();
   if (original.length > 512 * 1024) throw oversized();
-  const bytes = staticSvg(original);
-  const { default: sharp } = await import("sharp");
+  const { bytes, hasText } = staticSvg(original);
+  const { default: sharp } = await import("sharp").catch(failComponentLoad);
   signal?.throwIfAborted();
+  if (hasText) {
+    await prepareSvgFonts(sharp, signal);
+    signal?.throwIfAborted();
+  }
   const svg = sharp(bytes, { failOn: "warning", limitInputPixels: 16_000_000 });
   const result = await svg.resize({ width: 2048, height: 2048, fit: "inside", withoutEnlargement: true })
     .timeout({ seconds: 5 }).png().toBuffer({ resolveWithObject: true }).catch(error => {

@@ -1,5 +1,6 @@
-import type { TurnNotice } from "@/features/chat/page-utils";
+import { sameMessagePosition, unconfirmedResultFor, type TurnNotice } from "@/features/chat/page-utils";
 import { localizeMessage, t, tf } from "@/lib/locale";
+import { useChatCommands, waitingChatCommand } from "@/features/commands/chat-commands";
 import { workspaceFetch } from "@/lib/workspace-client";
 import type { ModelMode, UploadableFilePart } from "@/features/chat/page-utils";
 import { isDocumentAttachment } from "@/lib/media/limits";
@@ -18,11 +19,7 @@ import { useToast } from "@/components/ui/toast";
 import { COMPACT_CONTEXT_TOOL } from "@/lib/chat/compact-context";
 import { workspaceReferenceLimit, workspaceReferenceText, type WorkspaceReference } from "@/lib/project-files/reference-schema";
 import { OPEN_CONVERSATION_EVENT } from "@/features/chat/open-conversation";
-import { waitingChatCommand } from "@/features/commands/chat-commands";
 import { useRefreshOnReturn } from "@/lib/use-refresh-on-return";
-import { taskApi } from "@/features/tasks/task-client";
-import { parseModelRefValue } from "@/features/chat/preferences";
-import { TASK_DEFAULT_MODEL } from "@/features/chat/types";
 import { useConversationStore, type MemoryNotice } from "@/features/chat/conversation-store";
 import {
   ConversationSession, DRAFT_CHAT, forgetSession, HistoryUnavailableError, isAnswering as chatIsAnswering, keptSession, sessionFor,
@@ -50,7 +47,7 @@ function usePageVisible() {
  * session of the conversation that is open, and holds only what belongs to the
  * page: which conversation is open, the model and mode, errors and dialogs.
  */
-export function useChatState() {
+export function useChatState(toggleRecords: (chatId: string | null) => void) {
   const [activeChatId, setActiveChatId] = useState<string | null>(null);
   const [sentMessage, setSentMessage] = useState<{ chatId: string; id: string } | null>(null);
   const activeChatIdRef = useRef(activeChatId);
@@ -69,12 +66,11 @@ export function useChatState() {
   // kept as a message key so it follows a language switch.
   const [inputNotice, setInputNotice] = useState<InputNotice | null>(null);
   const [isModelMenuOpen, setIsModelMenuOpen] = useState(false);
-  function onModelSelect(value: string) {
+  function onModelSelect(value: string, mode: ModelMode = modelMode) {
+    if (!value || (mode === "chat" && activeChat?.assistantConfig?.model)) return;
     setSentWithoutModel(false);
     setInputNotice(null);
-    // In a task's conversation the model is the task's: choosing one changes the task.
-    if (activeChat?.task && modelMode === "chat") { void setTaskModel(activeChat.task.id, value); return; }
-    selectPreferredModel(value);
+    selectPreferredModel(value, mode);
   }
   /** Nothing of the page is left over from the conversation that was open. */
   function resetConversation() { setInputNotice(null); }
@@ -92,27 +88,31 @@ export function useChatState() {
   const taskOfChat = activeChat?.task ?? null;
   const selectedChatModel = taskOfChat ? taskOfChat.model ?? defaultChatModel : activeChat?.assistantConfig?.model ?? preferredChatModel;
   const sentChatModel = taskOfChat ? null : selectedChatModel;
-  async function setTaskModel(taskId: string, value: string) {
-    if (!value) return;
-    setPageError(null);
-    try {
-      await taskApi.update(taskId, { model: value === TASK_DEFAULT_MODEL ? null : parseModelRefValue(value) });
-    } catch (cause) {
-      setPageError(cause instanceof Error ? cause.message : t("tasks.saveFailed"));
-    }
-    await loadChats({ silent: true });
-  }
   const toast = useToast();
+  const selectingModel = useChatCommands(command => {
+    if (command.type === "new-conversation") void createNewChat(command.workspaceGrantId);
+    else if (command.type === "ask") void askInNewChat(command.text);
+    else if (command.type === "open-conversation") void switchActiveChat(command.id);
+    else if (command.type === "focus-composer") {
+      const input = textareaRef.current;
+      if (input && !input.closest('[inert], [aria-hidden="true"]')) input.focus();
+    } else if (command.type === "select-model") onModelSelect(command.model, "chat");
+    else if (command.type === "toggle-records") toggleRecords(activeChatId);
+  }, {
+    ready: !isLoadingChats,
+    chatId: activeChatId,
+    modelReady: !isLoadingPreferences && activeChatId === confirmedChatId && (!!activeChatId || !chats.length),
+  });
 
   // --- the open conversation's session ---------------------------------------------------------
 
-  const transportFor = (chatId: string) => createChatTransport(chatId === DRAFT_CHAT ? null : chatId, { selectedChatModel: sentChatModel, modelMode });
+  const transportFor = (chatId: string) => createChatTransport(chatId === DRAFT_CHAT ? null : chatId);
   const makeSession = (chatId: string, fresh = false) => new ConversationSession(chatId, transportFor(chatId), fresh ? { history: "ready" } : {});
-  const { session, state, draftRecovery, messages, addToolApprovalResponse: respondToApproval, status, error, clearError } = useActiveSession(confirmedChatId, chatId => transportFor(chatId));
+  const { session, state, draftRecovery, messages, addToolApprovalResponse: respondToApproval, status, error, clearError } = useActiveSession(confirmedChatId, transportFor);
   // Confirm both the conversation and the last submission before starting another turn.
   const { unconfirmed, fullHeldQueue } = state;
   const replanning = state.startingSend === "replan";
-  const isConversationReady = !replanning && !unconfirmed && !fullHeldQueue && !isLoadingPreferences && restoringChatId === null && !isWorkspaceSaving && !isApprovalSaving && (activeChatId !== null || !isLoadingChats);
+  const isConversationReady = !replanning && !unconfirmed && !fullHeldQueue && !selectingModel && !isLoadingPreferences && restoringChatId === null && !isWorkspaceSaving && !isApprovalSaving && (activeChatId !== null || !isLoadingChats);
   // The session's transport was created when this conversation opened. A decision
   // continues with the model selected when the user gives it.
   const [decision, setDecision] = useState<{ session: ConversationSession; id?: string } | null>(null);
@@ -133,9 +133,13 @@ export function useChatState() {
   const turnNotice: TurnNotice | null = state.notice ?? (state.organizing && (status === "submitted" || status === "streaming")
     ? { state: "organizing" } : null);
 
+  const openingHistory = useRef<{ target: ConversationSession; read: ReturnType<ConversationSession["loadHistory"]> } | null>(null);
   /** Reads a session's history, saying why it could not be read when it is the one on screen. */
   async function readHistoryOf(target: ConversationSession, options: { quiet?: boolean } = {}) {
-    const { error: readError } = await target.loadHistory(options);
+    const read = target.loadHistory(options);
+    openingHistory.current = { target, read };
+    const { error: readError } = await read;
+    if (openingHistory.current?.read === read) openingHistory.current = null;
     if (!readError || (sessionRef.current !== target && !isRestoringChat(target.id))) return;
     // A remembered conversation deleted since the last visit is not an error
     // to report: the list is about to replace it with another one.
@@ -154,9 +158,12 @@ export function useChatState() {
     // new-chat storage until the list confirms the destination still exists.
     const target = session.id === activeChatId ? session : sessionFor(activeChatId, () => makeSession(activeChatId)).session;
     target.hydrate();
-    const history = target.getSnapshot().history;
+    const { history, queue } = target.getSnapshot();
     if (history === "idle" || history === "error") void readHistoryOf(target);
-    else if (history === "ready" && (target.historyRead || target.getSnapshot().queue.some(item => item.held === "unconfirmed"))) void readHistoryOf(target, { quiet: true });
+    // A new conversation can have a local preview before its first history
+    // read. Reopening it checks for the saved result without resubmitting.
+    else if (history === "ready" && (target.historyRead || queue.some(item => item.held === "unconfirmed")
+      || target.chat.messages.some(message => unconfirmedResultFor(message)))) void readHistoryOf(target, { quiet: true });
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [activeChatId]);
 
@@ -589,16 +596,49 @@ export function useChatState() {
   }), [onMemory]);
   // Open and in view, what arrived in it has been read.
   const pageVisible = usePageVisible();
-  const markingRead = useRef<string | null>(null);
-  const { update: updateSummary } = useConversationStore();
+  const checkingRead = useRef<typeof activeChat>(null);
+  const markingRead = useRef<typeof activeChat>(null);
+  const { update: updateSummary, reload: reloadSummaries } = useConversationStore();
   const historyShown = Boolean(confirmedChatId) && isHistoryReady;
   useEffect(() => {
-    if (!historyShown || !confirmedChatId || !activeChat?.unread || !pageVisible || markingRead.current === confirmedChatId) return;
-    const chatId = confirmedChatId;
-    markingRead.current = chatId;
-    void chatApi.markRead(chatId).then(saved => updateSummary(saved.data)).catch(() => { /* Still unread; tried again on the next change. */ })
-      .finally(() => { if (markingRead.current === chatId) markingRead.current = null; });
-  }, [historyShown, confirmedChatId, activeChat?.unread, pageVisible, updateSummary]);
+    if (!historyShown || !confirmedChatId || !activeChat?.unread || !pageVisible || isWorking || state.savingEditId) {
+      checkingRead.current = null;
+      return;
+    }
+    // A sidebar refresh can precede a cached page's refresh. A live stream
+    // can also finish without reading a saved page. Reconcile once per new
+    // position, sharing the open request and leaving a failed read unread.
+    if (!state.readThrough || !sameMessagePosition(activeChat, { ...state.readThrough, id: session.id })) {
+      if (checkingRead.current && sameMessagePosition(activeChat, checkingRead.current)) return;
+      checkingRead.current = activeChat;
+      const opening = openingHistory.current;
+      const read = opening?.target === session ? opening.read : session.addNewTurns();
+      void read.then(() => {
+        if (checkingRead.current !== activeChat || confirmedRef.current !== confirmedChatId) return;
+        const displayed = session.getSnapshot().readThrough;
+        if (displayed && displayed !== state.readThrough && !sameMessagePosition(activeChat, { ...displayed, id: session.id })) {
+          void reloadSummaries({ include: confirmedChatId, background: true });
+        }
+      });
+      return;
+    }
+    checkingRead.current = null;
+    const pending = markingRead.current;
+    if (pending && sameMessagePosition(pending, activeChat)) return;
+    markingRead.current = activeChat;
+    void chatApi.markRead(activeChat).then(async ({ data }) => {
+      if (data.id !== confirmedChatId) return;
+      if (sameMessagePosition(data, activeChat)) {
+        updateSummary(activeChat, data, "readThrough");
+      } else if (markingRead.current === activeChat && confirmedRef.current === confirmedChatId) {
+        await session.addNewTurns();
+        if (markingRead.current === activeChat && confirmedRef.current === confirmedChatId) {
+          await reloadSummaries({ include: confirmedChatId, background: true });
+        }
+      }
+    }).catch(() => { /* Still unread; tried again on the next change. */ })
+      .finally(() => { if (markingRead.current === activeChat) markingRead.current = null; });
+  }, [historyShown, confirmedChatId, activeChat, pageVisible, isWorking, state.savingEditId, state.readThrough, updateSummary, reloadSummaries, session]);
 
   /*
    * Leaving a conversation while it answers leaves the answer to the service,

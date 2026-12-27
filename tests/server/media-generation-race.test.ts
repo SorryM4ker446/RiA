@@ -1,7 +1,9 @@
 import assert from "node:assert/strict";
 import { test } from "node:test";
 import { runMediaGeneration } from "@/features/chat/use-media-generation";
-import { ConversationSession, DRAFT_CHAT } from "@/features/chat/conversation-session";
+import { unconfirmedResultFor } from "@/features/chat/page-utils";
+import { ConversationSession, DRAFT_CHAT, type HistorySource } from "@/features/chat/conversation-session";
+import { encodePersistedAssistantToolMessage } from "@/lib/ai/ui-message";
 import type { ChatTransport, UIMessage } from "ai";
 
 function deferred<T = any>() {
@@ -19,18 +21,19 @@ const json = (body) => Response.json(body);
 
 type EnsureActiveChatId = (title: string, shouldActivate?: () => boolean) => Promise<string>;
 
-function setup(t, kind: "image" | "video", { initialChatId = "A", ensure, loseReceipts }: {
-  initialChatId?: string | null; ensure?: EnsureActiveChatId; loseReceipts?: boolean;
+function setup(t, kind: "image" | "video", { initialChatId = "A", ensure, loseReceipts, loseResultLookup, rejectWrite, transport, readHistory }: {
+  initialChatId?: string | null; ensure?: EnsureActiveChatId; loseReceipts?: boolean; loseResultLookup?: boolean; rejectWrite?: "user" | "assistant";
+  transport?: ChatTransport<UIMessage>; readHistory?: HistorySource;
 } = {}) {
   const persisted = [];
   const reloaded = [];
   const initialHistory = deferred();
   function make(id: string) {
-    return new ConversationSession(id, {} as ChatTransport<UIMessage>, {
+    return new ConversationSession(id, transport ?? {} as ChatTransport<UIMessage>, {
       history: id === "A" && !initialChatId ? "idle" : "ready",
       readHistory: async chatId => {
         reloaded.push(chatId);
-        return initialHistory.promise;
+        return readHistory ? readHistory(chatId) : initialHistory.promise;
       },
     });
   }
@@ -65,12 +68,14 @@ function setup(t, kind: "image" | "video", { initialChatId = "A", ensure, loseRe
     if (loseReceipts && !options.method) {
       const row = persisted.find(entry => url === "/api/conversations/A/messages/" + entry.clientMessageId);
       assert.ok(row);
+      if (loseResultLookup && row.role === "assistant") throw new TypeError("Lookup unavailable");
       return json({ data: row });
     }
     assert.match(String(url), /^\/api\/conversations\/A\/messages$/);
     persisted.push({ ...JSON.parse(options.body), chatId: "A" });
+    if (rejectWrite === persisted.at(-1).role) return Response.json({ error: { message: "Write refused" } }, { status: 400 });
     if (loseReceipts) throw new TypeError("Receipt lost");
-    return json({ data: {} });
+    return json({ data: persisted.at(-1) });
   });
   const options = {
     kind, content: "draw the sea", model: { providerId: "openrouter" as const, modelId: "test-model" },
@@ -96,6 +101,63 @@ function setup(t, kind: "image" | "video", { initialChatId = "A", ensure, loseRe
   };
 }
 
+test("retrying approval history keeps an earlier local image while resetting older pages", async t => {
+  const page = { data: [] as unknown[], pageInfo: { nextCursor: "older" } };
+  let offline = false;
+  const run = setup(t, "image", {
+    rejectWrite: "assistant",
+    transport: {
+      async sendMessages() { throw new Error(JSON.stringify({ error: { code: "CONFLICT", details: { approvalRetained: true } } })); },
+      async reconnectToStream() { return null; },
+    },
+    async readHistory() {
+      if (offline) throw new TypeError("History unavailable");
+      return page;
+    },
+  });
+  run.succeed();
+  await runMediaGeneration(run.options);
+  const [prompt, result] = run.persisted.map(row => ({ ...row, id: row.clientMessageId }));
+  page.data.push(prompt, { id: "edit", role: "user", content: "Edit" }, {
+    id: "answer", role: "assistant", content: encodePersistedAssistantToolMessage({
+      type: "assistant-tool-message", text: "Review changes", tools: [{
+        toolCallId: "change", toolName: "editProjectFile", input: {}, state: "approval-requested", approval: { id: "review" },
+      }],
+    }),
+  });
+  await run.target.addNewTurns();
+  assert.deepEqual(run.state.messages.map(row => row.id), ["A-history", prompt.id, result.id, "edit", "answer"]);
+  offline = true;
+  const failed = new Promise<void>(resolve => {
+    const off = run.target.subscribe(() => { if (run.target.getSnapshot().history === "error") { off(); resolve(); } });
+  });
+  await run.target.chat.addToolApprovalResponse({ id: "review", approved: true });
+  await failed;
+  assert.equal(run.target.getSnapshot().recoveringApprovalId, "answer");
+  offline = false;
+  run.target.chat.clearError();
+  await run.target.loadHistory();
+  assert.equal(run.target.getSnapshot().recoveringApprovalId, undefined);
+  assert.equal(run.target.getSnapshot().olderCursor, "older");
+  assert.deepEqual(run.state.messages.map(row => row.id), [prompt.id, result.id, "edit", "answer"]);
+  assert.equal(unconfirmedResultFor(run.state.messages[1]), prompt.id);
+  assert.equal(run.state.assets[result.id], "/api/media/asset-A");
+  assert.equal(run.persisted.length, 2);
+});
+
+for (const change of ["edited", "deleted"]) test(`reloading history drops a local video when its prompt was ${change}`, async t => {
+  const run = setup(t, "video", { rejectWrite: "assistant" });
+  run.succeed();
+  await runMediaGeneration(run.options);
+  const [prompt, result] = run.persisted;
+  assert.equal(run.state.assets[result.clientMessageId], "/api/media/asset-A");
+  const data = change === "edited" ? [{ ...prompt, content: "Revised request" }] : [];
+  run.initialHistory.resolve({ data });
+  await run.target.loadHistory();
+  assert.deepEqual(run.state.messages.map(textOf), data.map(row => row.content));
+  assert.deepEqual(run.state.assets, {});
+});
+
 for (const kind of ["image", "video"] as const) {
   test(`${kind} checks committed prompt and result after lost POST receipts without repeating writes`, async t => {
     const run = setup(t, kind, { loseReceipts: true });
@@ -103,7 +165,68 @@ for (const kind of ["image", "video"] as const) {
     await runMediaGeneration(run.options);
     assert.deepEqual(run.persisted.map(row => [row.role, row.status]), [["user", "success"], ["assistant", "success"]]);
     assert.equal(run.state.assets[run.persisted[1].clientMessageId], "/api/media/asset-A");
+    assert.equal(unconfirmedResultFor(run.state.messages.at(-1)!), undefined);
     assert.deepEqual(run.state.attachments, []);
+  });
+
+  test(`${kind} keeps its output when both the receipt and lookup fail, then reconciles a late history row`, async t => {
+    const run = setup(t, kind, { loseReceipts: true, loseResultLookup: true });
+    run.succeed();
+    await runMediaGeneration(run.options);
+    assert.deepEqual(run.persisted.map(row => [row.role, row.status]), [["user", "success"], ["assistant", "success"]]);
+    const [prompt, result] = run.persisted.map(row => ({ ...row, id: row.clientMessageId }));
+    assert.match(textOf(run.state.messages.at(-1)!), /生成完成/);
+    assert.deepEqual(run.state.attachments, []);
+    const history = [prompt];
+    run.initialHistory.resolve({ data: history });
+    await run.target.addNewTurns();
+    assert.equal(unconfirmedResultFor(run.state.messages.at(-1)!), prompt.id);
+    assert.equal(run.state.assets[result.id], "/api/media/asset-A");
+    history.push(result);
+    await run.target.loadHistory({ quiet: true });
+    assert.deepEqual(run.state.messages.map(row => row.id), [prompt.id, result.id]);
+    assert.equal(unconfirmedResultFor(run.state.messages.at(-1)!), undefined);
+    assert.equal(run.state.assets[result.id], "/api/media/asset-A");
+    assert.equal(run.persisted.length, 2);
+  });
+
+  test(`${kind} shows a real provider failure even when its error receipt cannot be verified`, async t => {
+    const run = setup(t, kind, { loseReceipts: true, loseResultLookup: true });
+    run.options.setPageError(null);
+    const pending = runMediaGeneration(run.options);
+    await run.mediaStarted.promise;
+    run.fail();
+    await pending;
+    assert.deepEqual(run.persisted.map(row => [row.role, row.status]), [["user", "success"], ["assistant", "error"]]);
+    assert.match(textOf(run.state.messages.at(-1)!), /生成失败/);
+    assert.equal(unconfirmedResultFor(run.state.messages.at(-1)!), run.persisted[0].clientMessageId);
+    assert.equal(run.state.error, "provider A failed");
+    assert.deepEqual(run.state.assets, {});
+    assert.deepEqual(run.state.attachments, ["A-reference"]);
+  });
+
+  test(`${kind} retains a refused result locally only while the original prompt still owns that turn`, async t => {
+    const run = setup(t, kind, { rejectWrite: "assistant" });
+    run.succeed();
+    await runMediaGeneration(run.options);
+    const [prompt, result] = run.persisted;
+    assert.equal(unconfirmedResultFor(run.state.messages.at(-1)!), prompt.clientMessageId);
+    assert.equal(run.state.assets[result.clientMessageId], "/api/media/asset-A");
+    run.initialHistory.resolve({ data: [prompt, { ...result, clientMessageId: "replacement", content: "New answer" }] });
+    await run.target.addNewTurns();
+    assert.deepEqual(run.state.messages.map(row => row.id), [prompt.clientMessageId, "replacement"]);
+    assert.deepEqual(run.state.assets, {});
+    assert.equal(run.persisted.length, 2);
+  });
+
+  test(`${kind} removes both placeholders when the prompt is rejected and never starts generation`, async t => {
+    const run = setup(t, kind, { rejectWrite: "user" });
+    run.succeed();
+    await runMediaGeneration(run.options);
+    assert.deepEqual(run.persisted.map(row => row.role), ["user"]);
+    assert.deepEqual(run.state.messages, [message("A-history")]);
+    assert.deepEqual(run.state.attachments, ["A-reference"]);
+    assert.deepEqual(run.state.assets, {});
   });
 
   test(`${kind} survives a quiet history request that started before generation`, async t => {

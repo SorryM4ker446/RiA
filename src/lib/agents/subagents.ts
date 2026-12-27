@@ -1,15 +1,18 @@
+import { notifyObserver } from "@/lib/agent/observer";
 import { retainDataOperation } from "@/lib/server/data-operations";
 import { randomBytes } from "node:crypto";
 import { Prisma } from "@prisma/client";
 import { db } from "@/db";
-import { runTaskAgent, type NotRun } from "@/lib/agents/task";
-import { currentTurn } from "@/lib/models/call-slots";
+import { checkedWrite, type WriteAccess } from "@/db/checked-write";
+import { currentTurn } from "@/lib/agent/turn-context";
 import { liveSubagents, stopLiveSubagent, type LiveSubagent } from "./live-subagents";
-import { subagentHistory, subagentScope } from "./subagent-history";
+import type { subagentHistory } from "./subagent-history";
 import type { TaskRequest, Delegation } from "./task-runtime";
-import { ApiError } from "@/lib/server/api-error";
+import { readTaskContextInfo, type TaskContextRecord } from "./context-info";
+import { ApiError, failComponentLoad } from "@/lib/server/api-error";
 import { t } from "@/lib/locale";
-import { receiptCount, reportNotice, reportPreview, type ReportPreview } from "./report-context";
+import { receiptCount, reportNotice, reportPreview, type NotRun, type ReportPreview, type SubagentReport, type SubagentStatus } from "./report-context";
+export type { SubagentStatus } from "./report-context";
 export { formatReports } from "./report-context";
 
 /*
@@ -33,15 +36,14 @@ export { formatReports } from "./report-context";
  * is not run again.
  */
 
-export type SubagentStatus = "running" | "done" | "failed" | "stopped" | "interrupted";
-export type SubagentView = {
+export type SubagentView = SubagentReport & {
   previousId?: string;
-  id: string; chatId: string; runId: string | null; toolCallId: string; title: string; background: boolean; status: SubagentStatus;
+  contextInfo?: TaskContextRecord;
+  chatId: string; runId: string | null; toolCallId: string; background: boolean;
   startedAt: string; finishedAt: string | null; currentStep: string | null; toolCalls: number;
-  report: string | null; notRun: NotRun[]; error: string | null;
 };
-export type SubagentEvent = { chatId: string; id: string; toolCallId: string; status: SubagentStatus; currentStep: string | null };
-export type SubagentOutcome = { status: "done" | "failed" | "stopped"; report: string; notRun: NotRun[]; toolCalls: number; error?: string };
+export type SubagentEvent = { chatId: string; id: string; toolCallId: string; status: SubagentStatus; currentStep: string | null; contextInfo?: TaskContextRecord };
+export type SubagentOutcome = { status: "done" | "failed" | "stopped"; report: string; notRun: NotRun[]; toolCalls: number; error?: string; contextInfo?: TaskContextRecord };
 
 type Registry = {
   listeners: Set<(event: SubagentEvent) => void>;
@@ -62,9 +64,7 @@ export function onSubagentFinished(listener: (chatId: string, outcome: SubagentO
   return () => { registry.finished.delete(listener); };
 }
 function emit(event: SubagentEvent) {
-  for (const listener of registry.listeners) {
-    try { listener(event); } catch { /* One listener failing does not keep the others from hearing it. */ }
-  }
+  for (const listener of registry.listeners) void notifyObserver("subagent.listener_failed", () => listener(event));
 }
 
 const newId = () => `sa_${randomBytes(6).toString("hex")}`;
@@ -75,6 +75,8 @@ export type StartSubagent = TaskRequest & {
   chatId: string; title: string; background: boolean;
   /** An explicit stop applies only to children of the turn that received it. */
   turnSignal?: AbortSignal;
+  /** Only the handoff requires the launching tool's reservation. */
+  writeRefusal?: WriteAccess["writeRefusal"];
 };
 
 /**
@@ -83,6 +85,9 @@ export type StartSubagent = TaskRequest & {
  * turn, is an outcome like the others.
  */
 export async function startSubagent(params: StartSubagent): Promise<{ id: string; outcome: Promise<SubagentOutcome> }> {
+  if (params.previousId !== undefined && params.context !== undefined) {
+    throw new ApiError({ code: "VALIDATION_ERROR", message: t("server.subagent.contextConflict") });
+  }
   const id = newId();
   const controller = new AbortController();
   const live: LiveSubagent = { id, chatId: params.chatId, runId: params.runId, taskRunId: currentTurn()?.taskRunId,
@@ -100,7 +105,14 @@ export async function startSubagent(params: StartSubagent): Promise<{ id: string
   else params.turnSignal?.addEventListener("abort", stopWithTurn, { once: true });
   let history: Awaited<ReturnType<typeof subagentHistory>> | undefined;
   let delegation: Delegation;
+  // A brief alone needs no model-specific fitting. Other decisions are made
+  // when the child knows its window, and can change if the model switches.
+  const requested = params.context ?? "fresh";
+  let contextInfo: TaskContextRecord | undefined = params.previousId ? undefined
+    : requested === "fresh" ? { requested, actual: requested } : { requested };
   try {
+    const { subagentScope, subagentHistory } = await import("./subagent-history").catch(failComponentLoad);
+    controller.signal.throwIfAborted();
     const scope = await subagentScope(params);
     delegation = scope.delegation;
     if (params.previousId) {
@@ -108,9 +120,14 @@ export async function startSubagent(params: StartSubagent): Promise<{ id: string
       history = await subagentHistory(params.chatId, params.previousId, scope.scopeHash, visibleToTurn);
     }
     controller.signal.throwIfAborted();
-    await db.subagentRun.create({ data: { id, previousId: params.previousId, scopeHash: scope.scopeHash,
-      scheduled: params.scheduled ?? params.unattended ?? false,
-      chatId: params.chatId, runId: params.runId ?? null, toolCallId: params.parentToolCallId, title: params.title, task: params.task, background: params.background } });
+    await checkedWrite({ signal: controller.signal, writeRefusal: params.writeRefusal }, delegation.scope.verifyStoredAccess,
+      tx => tx.subagentRun.create({ data: {
+        id, previousId: params.previousId, scopeHash: scope.scopeHash, contextInfo,
+        scheduled: params.scheduled ?? params.unattended ?? false,
+        chatId: params.chatId, runId: params.runId ?? null, toolCallId: params.parentToolCallId,
+        title: params.title, task: params.task, background: params.background,
+      } }));
+    if (params.background) currentTurn()?.noticeReports?.add(id);
   } catch (error) {
     release();
     liveSubagents.delete(id);
@@ -127,8 +144,24 @@ export async function startSubagent(params: StartSubagent): Promise<{ id: string
   const outcome = (async (): Promise<SubagentOutcome> => {
     let result: SubagentOutcome;
     try {
-      const { title: _title, background: _background, turnSignal: _turnSignal, ...task } = params;
+      const { title: _title, background: _background, turnSignal: _turnSignal, writeRefusal: _writeRefusal, ...task } = params;
+      const { runTaskAgent } = await import("./task").catch(failComponentLoad);
+      controller.signal.throwIfAborted();
       const ran = await runTaskAgent({ ...task, subagentId: id, history, chatId: params.chatId, signal: controller.signal,
+        onContext: params.previousId || requested === "fresh" ? undefined : async info => {
+          controller.signal.throwIfAborted();
+          const decision = readTaskContextInfo(info);
+          if (!decision || decision.requested !== requested) {
+            throw new ApiError({ code: "VALIDATION_ERROR", message: t("server.subagent.contextRequired") });
+          }
+          try {
+            await db.subagentRun.update({ where: { id, status: "running" }, data: { contextInfo: decision } });
+          } catch (cause) {
+            throw new Error("persistence-error", { cause });
+          }
+          contextInfo = decision;
+          emit({ chatId: params.chatId, id, toolCallId: live.toolCallId, status: "running", currentStep: live.currentStep, contextInfo });
+        },
         onToolCount: count => { live.toolCalls = count; },
         onStep: tool => {
           live.currentStep = tool;
@@ -144,6 +177,7 @@ export async function startSubagent(params: StartSubagent): Promise<{ id: string
       live.settling = true;
       params.turnSignal?.removeEventListener("abort", stopWithTurn);
     }
+    if (contextInfo) result = { ...result, contextInfo };
     // A foreground report goes straight back to the step waiting for it, so it is delivered as it ends.
     try {
       await db.subagentRun.update({ where: { id }, data: {
@@ -161,10 +195,8 @@ export async function startSubagent(params: StartSubagent): Promise<{ id: string
     // Out of the registry only once the record says how it ended: a record still "running" that the
     // registry does not hold reads as cut off by a restart, and its report would be lost.
     liveSubagents.delete(id);
-    emit({ chatId: params.chatId, id, toolCallId: live.toolCallId, status: result.status, currentStep: null });
-    for (const listener of registry.finished) {
-      try { listener(params.chatId, result, params.background); } catch { /* One listener failing does not keep the others from hearing it. */ }
-    }
+    emit({ chatId: params.chatId, id, toolCallId: live.toolCallId, status: result.status, currentStep: null, contextInfo });
+    for (const listener of registry.finished) void notifyObserver("subagent.listener_failed", () => listener(params.chatId, result, params.background));
     return result;
   })().finally(() => { finishTaskReport?.(); release(); });
   return { id, outcome };
@@ -211,11 +243,6 @@ async function retireTaskReports(ids: string[]) {
   await db.subagentRun.updateMany({ where: { id: { in: ids }, delivered: false }, data: { delivered: true } });
 }
 
-/** Whether any sub-agent of the conversation runs in the background now. */
-export function hasRunningBackgroundSubagents(chatId: string): boolean {
-  return [...liveSubagents.values()].some(live => live.chatId === chatId && live.background);
-}
-
 /** Records this process is not running cannot still be running: a restart cut them off. */
 async function settleInterrupted(chatId?: string) {
   const retiring = [...registry.taskReports].filter(([, report]) => report.retirementFailed).map(([id]) => id);
@@ -234,8 +261,10 @@ type Row = Awaited<ReturnType<typeof db.subagentRun.findMany>>[number];
 const notRunOf = (value: unknown): NotRun[] => Array.isArray(value) ? value as NotRun[] : [];
 function view(row: Row): SubagentView {
   const live = row.status === "running" ? liveSubagents.get(row.id) : undefined;
+  const contextInfo = !row.previousId && readTaskContextInfo(row.contextInfo);
   return {
     ...(row.previousId ? { previousId: row.previousId } : {}),
+    ...(contextInfo && { contextInfo }),
     id: row.id, chatId: row.chatId, runId: row.runId, toolCallId: row.toolCallId, title: row.title, background: row.background, status: row.status as SubagentStatus,
     startedAt: row.startedAt.toISOString(), finishedAt: row.finishedAt?.toISOString() ?? null, currentStep: live?.currentStep ?? null,
     toolCalls: live?.toolCalls ?? row.toolCalls, report: row.report, notRun: notRunOf(row.notRun), error: row.error,
@@ -244,9 +273,22 @@ function view(row: Row): SubagentView {
 
 /** While a task is active, only its own model calls may read its outstanding
  * reports. The desktop cards and already delivered history stay visible. */
-function visibleToTurn(row: Pick<Row, "id" | "background" | "delivered">) {
+function canReceiveReport(id: string) {
   const turn = currentTurn();
-  return !turn || !row.background || row.delivered || registry.taskReports.get(row.id)?.taskRunId === turn.taskRunId;
+  return registry.taskReports.get(id)?.taskRunId === turn?.taskRunId && (!turn?.noticeReports || turn.noticeReports.has(id));
+}
+
+function visibleToTurn(row: Pick<Row, "id" | "background" | "delivered">) {
+  return !currentTurn() || !row.background || row.delivered || canReceiveReport(row.id);
+}
+
+/** Check a summary's references without loading report bodies or marking delivery. */
+export async function visibleReportIds(chatId: string, ids: string[]) {
+  const rows = await db.subagentRun.findMany({
+    where: { chatId, id: { in: ids }, status: "done", error: null, report: { not: null } },
+    select: { id: true, background: true, delivered: true },
+  });
+  return new Set(rows.filter(visibleToTurn).map(row => row.id));
 }
 
 /** The conversation's sub-agents, newest last. */
@@ -263,28 +305,65 @@ export async function readSubagent(chatId: string, id: string): Promise<Subagent
   return view(row);
 }
 
-/** Whether a finished background sub-agent of the conversation has a report the model has not had, one it should be woken for. */
+type ActiveNotice = { runId: string | null; noticeReports: ReadonlySet<string>; scheduled: boolean; task: boolean };
+
+/** A late report can start a turn only if its parent saved a successful
+ * answer. Check both records together: a stop can race the child's write.
+ * Older reports without a run link retain their original wake behavior.
+ * A notice already running can also receive its own children. */
+function wakeCandidates(chatId: string, activeRunId?: string | null) {
+  const active = activeRunId ? Prisma.sql`OR (parent.id = ${activeRunId} AND parent.status = 'running' AND parent.finishedAt IS NULL)` : Prisma.empty;
+  return db.$queryRaw<Array<Pick<Row, "id" | "runId" | "status" | "scheduled">>>(Prisma.sql`
+    SELECT child.id, child.runId, child.status, child.scheduled FROM subagent_runs AS child
+    WHERE child.chatId = ${chatId} AND child.background = 1 AND child.delivered = 0
+      AND child.status IN ('done', 'failed')
+      AND (child.runId IS NULL OR EXISTS (
+        SELECT 1 FROM agent_runs AS parent
+        WHERE parent.id = child.runId AND parent.chatId = child.chatId
+          AND ((parent.status = 'succeeded' AND parent.finishedAt IS NOT NULL) ${active})
+      ))
+    ORDER BY child.finishedAt, child.id
+  `);
+}
+
 export async function hasReportToContinue(chatId: string): Promise<boolean> {
-  const ready = await db.subagentRun.findMany({ where: { chatId, background: true, delivered: false, status: { in: ["done", "failed"] } }, select: { id: true } });
-  return ready.some(row => !registry.taskReports.has(row.id));
+  return (await wakeCandidates(chatId)).some(row => !registry.taskReports.has(row.id));
 }
 
 export type PendingReports = { scheduled?: boolean | null; ids: string[]; text: string; titles: string[]; unverified: boolean; previews: ReportPreview[]; running: number };
+
+/** Legacy rows only record the conversation. Its task association
+ * determines the spending limits until an explicit launch source is known. */
+export function scheduledReportBatch(reports: Pick<PendingReports, "scheduled">, task: boolean) {
+  return reports.scheduled ?? task;
+}
 
 /**
  * The reports of the conversation's background sub-agents that have ended since
  * the model last heard, without taking them: they count as given only once the
  * conversation has saved what carries them (deliverSubagentReports), so a turn
  * that fails, is stopped or stops for an approval leaves them for the next one.
- * except: reports this turn already holds. Empty when there are none.
+ * Filter by ownership and spending limits before allocating preview space.
+ * A normal turn can still read all reports available to that task.
  */
-export async function pendingSubagentReports(chatId: string, except: Iterable<string> = [], taskRunId: string | null = currentTurn()?.taskRunId ?? null, prior: ReportPreview[] = []): Promise<PendingReports> {
-  await settleInterrupted(chatId);
+export async function pendingSubagentReports(chatId: string, except: Iterable<string> = [], taskRunId: string | null = currentTurn()?.taskRunId ?? null,
+  prior: ReportPreview[] = [], mode: "pending" | "wake" | ActiveNotice = "pending"): Promise<PendingReports> {
+  if (mode === "pending") await settleInterrupted(chatId);
+  const notice = typeof mode === "object" ? mode : undefined;
   const held = new Set(except);
   const where = { chatId, background: true, delivered: false, status: { not: "running" } };
   const orderBy = [{ finishedAt: "asc" }, { id: "asc" }] satisfies Prisma.SubagentRunOrderByWithRelationInput[];
-  const visible = ({ id }: { id: string }) => !held.has(id) && (registry.taskReports.get(id)?.taskRunId ?? null) === taskRunId;
-  const rows = (await db.subagentRun.findMany({ where, orderBy, select: { id: true, status: true, scheduled: true } })).filter(visible);
+  const visible = ({ id, runId }: Pick<Row, "id" | "runId">) => !held.has(id)
+    && (registry.taskReports.get(id)?.taskRunId ?? null) === taskRunId
+    && (!notice?.runId || runId !== notice.runId || notice.noticeReports.has(id));
+  let rows = (mode === "pending"
+    ? await db.subagentRun.findMany({ where, orderBy, select: { id: true, runId: true, status: true, scheduled: true } })
+    : await wakeCandidates(chatId, notice?.runId)).filter(visible);
+  // A stricter incoming batch waits for its own notice. Children already
+  // started under this notice's budget can still finish the current answer.
+  if (notice && !notice.scheduled && rows.some(row => scheduledReportBatch(row, notice.task))) {
+    rows = rows.filter(row => notice.runId && row.runId === notice.runId && !scheduledReportBatch(row, notice.task));
+  }
   const count = receiptCount(rows.map(row => `${row.id}: ${row.status}`), prior);
   const ids = rows.slice(0, count).map(row => row.id);
   const candidates = ids.length ? (await db.subagentRun.findMany({ where: { ...where, id: { in: ids } }, orderBy })).filter(visible) : [];
@@ -295,7 +374,7 @@ export async function pendingSubagentReports(chatId: string, except: Iterable<st
   // A mixed batch retains the stricter budget. For older reports only the
   // conversation is known, so keep the original task-based fallback.
   const scheduled = rows.some(row => row.scheduled) ? true : rows.some(row => row.scheduled === null) ? null : false;
-  const unverified = batch.some(row => row.status !== "done" || !!row.error || notRunOf(row.notRun).length > 0);
+  const unverified = batch.some(row => row.status !== "done" || !row.report?.trim() || !!row.error || notRunOf(row.notRun).length > 0);
   return { scheduled, unverified, ids: batch.map(row => row.id), previews, running,
     get text() { return reportNotice(previews, running); }, titles: batch.map(row => row.title) };
 }
@@ -311,17 +390,20 @@ export class ReportsAlreadyDelivered extends Error {
  * first, nothing is marked and the save is refused, so a report is never
  * delivered twice.
  */
-export async function deliverSubagentReports(client: Pick<Prisma.TransactionClient, "subagentRun">, ids: string[]) {
+export async function deliverSubagentReports(client: Pick<Prisma.TransactionClient, "subagentRun">, ids: string[], chatId: string) {
   if (!ids.length) return;
-  const marked = await client.subagentRun.updateMany({ where: { id: { in: ids }, delivered: false }, data: { delivered: true } });
+  const marked = await client.subagentRun.updateMany({
+    where: { chatId, id: { in: ids }, background: true, status: { not: "running" }, delivered: false },
+    data: { delivered: true },
+  });
   if (marked.count !== new Set(ids).size) throw new ReportsAlreadyDelivered();
 }
 
-/** Marks reports a turn held as given, once its answer is saved; ones another reader saved first stay theirs. */
-export async function settleHeldSubagentReports(ids: string[], client: Pick<Prisma.TransactionClient, "subagentRun"> = db) {
-  const taskRunId = currentTurn()?.taskRunId;
-  const owned = ids.filter(id => registry.taskReports.get(id)?.taskRunId === taskRunId);
-  if (owned.length) await client.subagentRun.updateMany({ where: { id: { in: owned }, delivered: false }, data: { delivered: true } });
+/** Return the deferred Prisma statement so it can commit in the answer's batch.
+ * Reports already saved by another reader stay theirs. */
+export function settleHeldSubagentReports(ids: string[], client: Pick<Prisma.TransactionClient, "subagentRun"> = db, chatId?: string) {
+  const owned = ids.filter(canReceiveReport);
+  if (owned.length) return client.subagentRun.updateMany({ where: { chatId, id: { in: owned }, delivered: false }, data: { delivered: true } });
 }
 
 /** How many of these reports the model has not been given yet. */

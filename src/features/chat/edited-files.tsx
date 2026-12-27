@@ -51,7 +51,7 @@ function blockedLine(item: UndoItem): string | null {
   }
   if (item.status === "changed") return t(item.undone ? "ui.chat.edited-files.redoChanged" : "ui.chat.edited-files.undoChanged");
   if (item.status === "folder-unavailable") return t("ui.chat.edited-files.undoFolderUnavailable");
-  if (item.status === "failed") return t("ui.chat.edited-files.undoFileFailed");
+  if (item.status === "failed") return t(item.reason === "incomplete" ? "ui.chat.edited-files.undoIncomplete" : "ui.chat.edited-files.undoFileFailed");
   return null;
 }
 

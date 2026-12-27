@@ -63,7 +63,7 @@ export function useConversations({ activeChatId, setActiveChatId, preferences, a
     };
   }, [activeChatId]);
   // The sidebar marks the conversation this page has open.
-  const { setActiveId: publishActive, setCreating: publishCreating, onRemoved, readVersion } = store;
+  const { setActiveId: publishActive, setCreating: publishCreating, onRemoved, lastRead: { version: readVersion } } = store;
   useEffect(() => { publishActive(activeChatId); }, [activeChatId, publishActive]);
   useEffect(() => () => publishActive(null), [publishActive]);
   useEffect(() => { publishCreating(creation !== null, creation?.workspaceGrantId); }, [creation, publishCreating]);
@@ -357,7 +357,7 @@ export function useConversations({ activeChatId, setActiveChatId, preferences, a
       target ??= await ensureActiveChatId(t("chatState.defaultChatTitle"));
       const payload = await chatApi.setWorkspace(target, grantId);
       invalidateChatReads();
-      setChats(previous => previous.map(item => item.id === target ? payload.data : item));
+      store.update(activeChat ?? { id: target }, payload.data, "workspaceGrantId");
       return true;
     } catch (workspaceError) {
       failure = workspaceError instanceof Error ? workspaceError.message : t("ui.chat.workspace.failed");
@@ -383,7 +383,7 @@ export function useConversations({ activeChatId, setActiveChatId, preferences, a
     try {
       if (activeChat) {
         const payload = await chatApi.setAssistant(activeChat.id, templateId);
-        setChats(previous => previous.map(item => item.id === activeChat.id ? payload.data : item));
+        store.update(activeChat, payload.data, "assistantConfig");
       } else if (templateId !== null) {
         // Choosing a template on the draft starts a conversation named after it.
         await ensureActiveChatId("", undefined, undefined, templateId);

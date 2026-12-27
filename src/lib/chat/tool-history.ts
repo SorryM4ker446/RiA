@@ -1,4 +1,5 @@
 import type { UIMessage } from "ai";
+import { analyzeReportInput } from "@/tools/definitions/analyze-report";
 import { terminalLogReferenceSchema } from "@/lib/terminal/schema";
 import { isTerminalOutputTool } from "@/lib/terminal/model-output";
 import { isTerminalDiagnosticLine } from "@/lib/terminal/diagnostic-lines";
@@ -150,7 +151,8 @@ export function unexecutedReceipt(output: unknown) {
 }
 
 /** Historical evidence only; active calls and persisted messages are untouched. */
-export function historicalToolText(part: UIMessage["parts"][number], limit = TOOL_HISTORY_CHARACTERS): string {
+export function historicalToolText(part: UIMessage["parts"][number], limit = TOOL_HISTORY_CHARACTERS,
+  onShortenedSearch?: (matches: number) => void): string {
   const tool = part.type === "dynamic-tool" ? (typeof part.toolName === "string" ? part.toolName : part.type) : part.type.slice(5);
   const output = "output" in part ? part.output : undefined;
   const result = record(output);
@@ -193,21 +195,60 @@ export function historicalToolText(part: UIMessage["parts"][number], limit = TOO
     text += prefix + historyTextExcerpt(describe(value, scale > 1), available);
   }
   add("error", "errorText" in part ? part.errorText : undefined, 400);
+  if (tool === "analyzeReport" && result && typeof result.id === "string") {
+    const { id, status, notRunCount, operation, answer, verification, scope, note } = result;
+    const criteria = analyzeReportInput.safeParse("input" in part ? part.input : undefined).data;
+    // An example is never the full result. Omit it before dropping the
+    // calculation and never clip an exact answer into a different value.
+    const full = criteria?.id === id && criteria.operation === operation
+      ? { id, status, notRunCount, operation, criteria, answer, verification, scope, note: answer === null ? note : undefined } : null;
+    for (const receipt of [full,
+      { id, status, notRunCount, operation, answerOmitted: true }, { notRunCount, answerOmitted: true }]) {
+      if (!receipt) continue;
+      const entry = text + "\n" + JSON.stringify(receipt);
+      if (entry.length <= limit) return entry;
+    }
+    return historyTextExcerpt(text, limit);
+  }
   if (tool === "checkSubagents" && typeof result?.id === "string" && Array.isArray(result.matches)) {
     // Disjoint matches are not a page. Keep whole passages with their original
     // positions, and distinguish omitted evidence from a search with no hits.
-    const { id, status, notRunCount, error } = result;
-    const search = record("input" in part ? part.input : undefined)?.search;
+    const { id, status, notRunCount, error, literalHits, firstMatchStart, lastMatchStart, hitsPerPassage } = result;
+    const input = record("input" in part ? part.input : undefined);
+    const searchOffset = result.searchOffset ?? input?.searchOffset;
     const matches = result.matches.slice();
     for (;;) {
       // A passage can start before its first hit. Resume at the first
       // omitted hit, never past it. Legacy records may lack this anchor.
       const omitted = matches.length < result.matches.length;
       const nextSearchOffset = omitted ? record(result.matches[matches.length])?.matchStart : result.nextSearchOffset;
-      const summary = JSON.stringify({ id, status, notRunCount, error: !!error, search,
-        more: !!result.more || omitted, nextSearchOffset, matches });
-      if (text.length + 1 + summary.length <= limit) return text + "\n" + summary;
-      if (!matches.length) return historyTextExcerpt(text, limit);
+      const summary = { id, status, notRunCount, error: !!error, search: input?.search, searchOffset,
+        more: !!result.more || omitted, nextSearchOffset, matches };
+      // Page counts describe all of the original passages together. Drop
+      // them before dropping evidence, never copy them onto a shorter page.
+      if (!omitted && typeof literalHits === "number") {
+        const counts = { literalHits, firstMatchStart, lastMatchStart };
+        if (Array.isArray(hitsPerPassage) && hitsPerPassage.length === matches.length) {
+          const detailed = JSON.stringify({ ...counts, hitsPerPassage, ...summary });
+          if (text.length + 1 + detailed.length <= limit) return text + "\n" + detailed;
+        }
+        const full = JSON.stringify({ ...counts, ...summary });
+        if (text.length + 1 + full.length <= limit) return text + "\n" + full;
+      }
+      let excerpt = JSON.stringify(summary);
+      // In paired history the tool call retains the literal. A heavily
+      // escaped copy must not displace the only passage and stall the cursor.
+      if (matches.length === 1 && onShortenedSearch && text.length + 1 + excerpt.length > limit) {
+        excerpt = JSON.stringify({ ...summary, search: undefined });
+      }
+      if (text.length + 1 + excerpt.length <= limit) {
+        if (omitted) onShortenedSearch?.(matches.length);
+        return text + "\n" + excerpt;
+      }
+      if (!matches.length) {
+        onShortenedSearch?.(0);
+        return historyTextExcerpt(text, limit);
+      }
       matches.pop();
     }
   }

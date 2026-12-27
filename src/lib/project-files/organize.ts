@@ -1,8 +1,8 @@
+import { randomUUID } from "node:crypto";
 import { lstat, mkdir, opendir, rmdir, writeFile } from "node:fs/promises";
 import path from "node:path";
 import { isDeepStrictEqual } from "node:util";
-import { z } from "zod";
-import { autoReviewSchema } from "@/lib/approvals/auto-review-schema";
+import type { z } from "zod";
 import { commitFile } from "@/lib/checkpoints/commit";
 import { matchesFileRecoveryMetadata, readFileRecoveryMetadata, type FileRecoveryMetadata } from "@/lib/checkpoints/file-metadata";
 import { prepareEditCheckpoint } from "@/lib/checkpoints/record";
@@ -13,44 +13,13 @@ import { readScopedProjectInstructions } from "@/lib/local-files/project-instruc
 import { fileVersionIdentity, projectRelativeName, resolveProjectDirectory, resolveProjectFile } from "@/lib/local-files/safe-path";
 import { t } from "@/lib/locale";
 import { ApiError } from "@/lib/server/api-error";
-import { terminalGrant } from "@/lib/terminal/runtime";
+import { terminalGrant } from "@/lib/terminal/grant";
 import { runProjectChanges, type ChangeOwner } from "./changes";
-import { projectGrantId, projectPath, publishEditConflict, readBoundVersion } from "./service";
+import { publishEditConflict, readBoundVersion, verifyBoundVersion } from "./service";
+import { MAX_ENTRIES, organizeInput, type OrganizeItem as Item, type OrganizeEntry as Entry } from "./inputs/changes";
 
-const operation = z.enum(["mkdir", "copy", "rename", "move", "delete"]);
-const item = {
-  operation, path: projectPath, destination: projectPath.optional(),
-  instructionsVersion: z.string().regex(/^[a-f0-9]{16}$/).optional(),
-  destinationInstructionsVersion: z.string().regex(/^[a-f0-9]{16}$/).optional(),
-  recursive: z.boolean().optional(), overwrite: z.boolean().optional(),
-};
-const actionSchema = z.strictObject(item);
-type Item = z.infer<typeof actionSchema>;
-const valid = (value: Item) => {
-  const usesDestination = ["copy", "move", "rename"].includes(value.operation);
-  return usesDestination === (value.destination !== undefined) &&
-    !(value.recursive && value.operation === "mkdir") &&
-    !(value.overwrite && (value.recursive || !usesDestination));
-};
-const fields = { grantId: projectGrantId, ...item, additional: z.array(actionSchema.refine(valid)).min(1).max(7).optional() };
-const entrySchema = z.strictObject({
-  operation, directory: z.boolean(), path: z.string(), destination: z.string().optional(),
-  parent: z.string(), destinationParent: z.string().optional(), version: z.string().optional(),
-  bytes: z.number(), contentHash: z.string().optional(), metadataVersion: z.string().optional(),
-  replaces: z.strictObject({ bytes: z.number(), hash: z.string(), version: z.string(), metadataVersion: z.string() }).optional(),
-  instructions: z.string().nullable(), destinationInstructions: z.string().nullable(),
-});
-const MAX_ENTRIES = 48;
-const bindingSchema = z.strictObject({
-  cwd: z.string(), revision: z.string(), path: z.string(), destination: z.string().optional(), bytes: z.number(),
-  entries: z.array(entrySchema).min(1).max(MAX_ENTRIES),
-});
-// Keep in-flight single-file approvals readable across an upgrade. The old
-// binding cannot authorize a batch, a tree or a replacement.
-const previousBinding = entrySchema.omit({ operation: true, directory: true, replaces: true })
-  .extend({ cwd: z.string(), revision: z.string(), entries: z.undefined().optional() });
-export const modelOrganize = z.strictObject(fields).refine(valid);
-export const organizeInput = z.strictObject({ ...fields, binding: z.union([bindingSchema, previousBinding]).optional(), autoReview: autoReviewSchema.optional() }).refine(valid);
+export { modelOrganize, organizeInput } from "./inputs/changes";
+
 type Input = z.infer<typeof organizeInput>;
 type Grant = Awaited<ReturnType<typeof terminalGrant>>;
 const changed = () => new ApiError({ code: "CONFLICT", message: t("server.projectChange.targetChanged") });
@@ -111,7 +80,6 @@ const tooLarge = () => new ApiError({ code: "PAYLOAD_TOO_LARGE", message: t("ser
 const metadataVersion = (attributes: FileRecoveryMetadata) => sha256(Buffer.from(JSON.stringify(attributes)));
 const parentOf = path.posix.dirname;
 const key = (name: string) => process.platform === "win32" ? name.toLowerCase() : name;
-type Entry = z.infer<typeof entrySchema>;
 type Target = Awaited<ReturnType<typeof target>>;
 type Prepared = { source: Target; destination: Target | null; binding: Entry; bytes: Buffer | null;
   sourceRules: RuleFiles; destinationRules: RuleFiles;
@@ -220,8 +188,11 @@ export async function applyOrganize(input: Input, owner: ChangeOwner, signal?: A
   const { grant, entries, binding: manifest } = await plan(input, signal);
   const folders = new Map<string, string>();
   const parentId = (entry: Target) => entry.parent || folders.get(parentOf(entry.relativePath));
-  const verifyGrant = async () => {
+  const authorizeChange = async () => {
     await owner.verifyWorkspaceTarget?.();
+    signal?.throwIfAborted();
+  };
+  const verifyGrant = async () => {
     const current = await terminalGrant(grant.id);
     if (current.realPath !== grant.realPath || current.updatedAt.toISOString() !== manifest.revision) throw changed();
     signal?.throwIfAborted();
@@ -247,17 +218,22 @@ export async function applyOrganize(input: Input, owner: ChangeOwner, signal?: A
         apply: async () => {
           if (destination) await verifyEntry(source, binding.instructions);
           await verifyEntry(entry, destination ? binding.destinationInstructions : binding.instructions);
+          await authorizeChange();
+          // The parent of a new directory may have been replaced while waiting.
+          if (await identity(path.dirname(entry.absolutePath)) !== parentId(entry)) throw changed();
+          signal?.throwIfAborted();
           await mkdir(entry.absolutePath);
           folders.set(entry.relativePath, await identity(entry.absolutePath));
           return [];
         } });
       if (binding.directory && binding.operation !== "copy") emptyFolders.unshift({ path: source.relativePath, action: "rmdir",
         apply: async () => {
-          if (destination) {
-            await rules(grant, destination.relativePath, binding.destinationInstructions, signal);
-            if ((await sourceDirectory(grant, destination.relativePath)).expectedIdentity !== folders.get(destination.relativePath)) throw changed();
-          }
+          if (destination) await rules(grant, destination.relativePath, binding.destinationInstructions, signal);
           await verifyEntry(source, binding.instructions);
+          await authorizeChange();
+          if (destination && (await sourceDirectory(grant, destination.relativePath)).expectedIdentity !== folders.get(destination.relativePath)) throw changed();
+          if (await identity(source.absolutePath) !== source.expectedIdentity) throw changed();
+          signal?.throwIfAborted();
           // Non-recursive by design. A new file must stop cleanup.
           await rmdir(source.absolutePath);
           return [];
@@ -280,14 +256,20 @@ export async function applyOrganize(input: Input, owner: ChangeOwner, signal?: A
         changedRules.size ? { approved, paths: changedRules } : undefined);
     };
     let copiedVersion: string | undefined;
+    // Each file in a directory move has its own pair, even if the files have identical contents.
+    const moveId = destination && binding.operation !== "copy" ? randomUUID() : null;
     const checkpoint = (entry: Target, before: Buffer | null, after: Buffer | null, saved: { before: FileRecoveryMetadata | null; after: FileRecoveryMetadata | null }) => prepareEditCheckpoint(
       { chatId: owner.chatId!, runId: owner.runId, grantId: grant.id, root: grant.realPath, source: "organize" },
-      { path: entry.relativePath, before, after, metadata: saved });
+      { path: entry.relativePath, before, after, metadata: moveId ? { ...saved, move: {
+        moveId, ...(entry === destination ? { moveSource: source.absolutePath, moveSourceParent: source.parent } : {}),
+      } } : saved });
     const finish = async (name: string, result: Awaited<ReturnType<typeof commitFile>>, saved: Awaited<ReturnType<typeof checkpoint>>,
       verify: (version?: string) => Promise<void>) => {
       if (result.status !== "done") throw publishEditConflict({ path: name, readTool: "readProjectFile" }, result);
       try {
         await verify(result.publishedVersion);
+        await authorizeChange();
+        if (destination) await verifyBoundVersion(destination.absolutePath, result.publishedVersion ?? copiedVersion, changed);
         signal?.throwIfAborted();
         if (await saved.record() !== "tracked") throw new ApiError({ code: "SERVICE_UNAVAILABLE", message: t("server.projectChange.restored") });
       } catch (error) {
@@ -315,6 +297,7 @@ export async function applyOrganize(input: Input, owner: ChangeOwner, signal?: A
         await verifyFile(destination, claimed);
         if (!await matchesFileRecoveryMetadata(source.absolutePath, fileMetadata) ||
             sha256(await readBoundVersion(source.absolutePath, source.expectedIdentity!, signal, changed)) !== hash) throw changed();
+        if (!claimed) await authorizeChange();
       };
       await verify();
       const result = await commitFile(destination.absolutePath, binding.replaces?.hash ?? null, { hash, metadata: publishedMetadata,
@@ -323,7 +306,8 @@ export async function applyOrganize(input: Input, owner: ChangeOwner, signal?: A
           await writeFile(temporary, fileBytes, { flag: "wx" });
           return true;
         } }, { signal, fileVersion: destination.expectedIdentity, respectReadOnly: true,
-        expectedMetadata: beforeMetadata ?? undefined, verifyBeforeClaim: verify, verifyBeforePublish: () => verify(true) });
+        expectedMetadata: beforeMetadata ?? undefined, verifyBeforeClaim: verify, verifyBeforePublish: () => verify(true),
+        authorizePublish: authorizeChange });
       copiedVersion = await finish(destination.relativePath, result, saved, verifyCopy);
       return [{ path: destination.relativePath, kind: before ? "modified" as const : "created" as const,
         before: before ? { bytes: before.length } : null, after: stats }];
@@ -332,10 +316,11 @@ export async function applyOrganize(input: Input, owner: ChangeOwner, signal?: A
       using saved = await checkpoint(source, fileBytes, null, { before: fileMetadata, after: null });
       if (saved.snapshotFailure) throw new ApiError({ code: "SERVICE_UNAVAILABLE", message: t("server.projectChange.snapshotRequired") });
       const result = await commitFile(source.absolutePath, hash, null, { signal, fileVersion: source.expectedIdentity, respectReadOnly: true,
-        expectedMetadata: fileMetadata,
+        expectedMetadata: fileMetadata, authorizePublish: authorizeChange,
         verifyBeforeClaim: async () => {
           await verifyFile(source);
           await verifyCopy(copiedVersion);
+          await authorizeChange();
         },
       });
       await finish(source.relativePath, result, saved, async () => {

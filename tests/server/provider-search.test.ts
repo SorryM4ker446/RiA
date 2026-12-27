@@ -1,7 +1,8 @@
 import assert from "node:assert/strict";
 import { after, beforeEach, test } from "node:test";
 import { createTestDatabase } from "../helpers/database";
-import { seedTestModelPreferences, CHAT_MODEL_REF } from "../helpers/model-library";
+import { seedTestModelPreferences, CHAT_MODEL_REF, SEARCH_MODEL_REF } from "../helpers/model-library";
+import { modelRefKey } from "@/lib/models/preferences-schema";
 import { executeProviderSearch, resolveSearchRoute, searchConfigured } from "@/tools/definitions/provider-search";
 
 
@@ -150,6 +151,44 @@ test("OpenRouter gateway search is bounded, returns source excerpts and records 
   assert.equal(request.inputTokens, 40);
   assert.equal(await db.modelRequest.count({ where: { status: "pending" } }), 0);
 });
+
+for (const [label, ref, quote, expected] of [
+  ["OpenRouter without a quote", CHAT_MODEL_REF, undefined, 0.00025],
+  ["DeepSeek Pro without a quote", deepseek, undefined, 0.00025],
+  ["DeepSeek Pro with a quote", deepseek, 0.004, 0.004],
+  ["DeepSeek Pro with an invalid quote", deepseek, -1, 0.00025],
+  ["DeepSeek Search with an explicit zero", SEARCH_MODEL_REF, 0, 0],
+] as const) {
+  test(`search accounting uses the submitted request and admission rates for ${label}`, async t => {
+    const { estimatedCallCost } = await import("@/lib/models/call-controls");
+    const { runWebSearch } = await import("@/tools/definitions/web-search");
+    const prefs = await seedTestModelPreferences(db);
+    if (ref.providerId === "deepseek") prefs.library = [...prefs.library, { ...prefs.library[0], ...ref, modes: ["chat"] }];
+    const rate = { inputPerMillion: 1, outputPerMillion: 10, perRequest: null };
+    prefs.rates[modelRefKey(ref)] = rate;
+    await db.workspacePreference.update({ where: { id: "local" }, data: { settings: prefs } });
+    const payload = ref.providerId === "openrouter"
+      ? { choices: [{ message: { content: "Summary" } }], usage: { prompt_tokens: 50, completion_tokens: 20, server_tool_use: { web_search_requests: 1 } } }
+      : ref === deepseek
+        ? { output: [{ type: "web_search_call", status: "completed" }], usage: { input_tokens: 50, output_tokens: 20, cost: quote } }
+        : { results: [row], usage: { cost: quote } };
+    let estimate: number | null = null;
+    t.mock.method(globalThis, "fetch", fixture(payload, (_url, body) => {
+      estimate = estimatedCallCost(body.messages ?? body.input ?? body.query, body.max_tokens ?? body.max_output_tokens ?? 2048, rate, body.tools);
+    }));
+    const output = await runWebSearch(input, undefined, ref, { async beforeSubmit() {
+      // A later settings change must not change the rate of the admitted attempt.
+      await db.workspacePreference.update({ where: { id: "local" }, data: { settings: { ...prefs, rates: {} } } });
+    } });
+    const request = await db.modelRequest.findFirstOrThrow();
+    const reported = quote !== undefined && quote >= 0;
+    assert.equal(output.usage?.costUsd, reported ? quote : null);
+    assert.equal(request.costUsd, expected);
+    assert.equal(request.costSource, reported ? "provider" : "configured");
+    assert.ok(estimate !== null);
+    assert.equal(request.estimatedUsd, estimate);
+  });
+}
 
 test("no search call, empty results and malformed or failed output remain distinct", async () => {
   const noSearch = await executeProviderSearch("openrouter", input, CHAT_MODEL_REF, undefined, fixture({ choices: [{ message: { content: "I know this already" } }] }));

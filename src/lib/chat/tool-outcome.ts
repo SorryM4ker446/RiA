@@ -4,6 +4,33 @@ const failures = new Set(["failed", "conflict", "partial", "incomplete", "cancel
 const record = (value: unknown): Record<string, unknown> =>
   value && typeof value === "object" && !Array.isArray(value) ? value as Record<string, unknown> : {};
 
+/** Identity for receipts, retries and progress checks. Never change the
+ * submitted arguments or infer equivalence from a shared answer. */
+export function operationInput(tool: string, input: unknown) {
+  if (!input || typeof input !== "object" || Array.isArray(input)) return input;
+  if (tool === "checkSubagents" || tool === "analyzeReport") {
+    const query = record(input);
+    const keys = Object.keys(query).sort();
+    return Object.fromEntries(keys.flatMap<[string, unknown]>(key => {
+      const value = query[key];
+      if (tool === "checkSubagents" && value === 0 && query.id
+        && (key === "offset" && query.search === undefined || key === "searchOffset" && query.search)) return [];
+      // Each list is a conjunction (or a set of exclusions). Its position
+      // in the query matters but ordering terms within the list does not.
+      if (tool === "analyzeReport" && ["where", "exclude", "previous", "next"].includes(key)
+        && Array.isArray(value) && value.length <= 8 && value.every(term => typeof term === "string")) {
+        return [[key, [...new Set(value)].sort()]];
+      }
+      return [[key, value]];
+    }));
+  }
+  if (tool !== "runTerminalCommand") return input;
+  // Retries have their own session and approval verdict.
+  const { binding, autoReview: _review, ...request } = record(input);
+  const { sessionId: _session, ...target } = record(binding);
+  return { ...request, binding: target };
+}
+
 export function skippedToolCall(part: { state: string; approval?: { approved?: boolean }; output?: unknown }) {
   const output = record(part.output);
   return part.state === "output-denied" || part.approval?.approved === false || output.status === "skipped"
@@ -57,6 +84,24 @@ export function reportedOutcome(tool: string, output: Record<string, unknown>): 
   // output. Its nested result can contain domain-specific statuses and flags.
   if (typeof output.extension === "string" && typeof output.tool === "string" && Object.hasOwn(output, "result")
     && output.truncated === true) return "partial";
+}
+
+/** A check can successfully observe a failed process. Only the call
+ * that actually ran it inherits its failure in the step log. */
+export function toolStepState(name: string, output: unknown) {
+  const value = record(output);
+  if (typeof value.skipped === "string" || value.skipped === true || value.status === "skipped" || value.notRun === true) return "skipped";
+  if (reportedOutcome(name, value) === "failed") return "failed";
+  if (["editProjectFiles", "organizeProjectFile", "organizeExternalProjectFile"].includes(name)) {
+    if (value.status === "cancelled") return "cancelled";
+    if (value.status === "partial") return "failed";
+  }
+  if (name === "runTerminalCommand" || name === "runSubagent") {
+    if (value.status === "stopped") return "cancelled";
+    if (value.status === "failed" || value.status === "timed-out"
+      || (name === "runTerminalCommand" && typeof value.exitCode === "number" && value.exitCode !== 0)) return "failed";
+  }
+  return "done";
 }
 
 /** A stopped command is a valid receipt when the user asked to stop it. */

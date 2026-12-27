@@ -1,7 +1,6 @@
 import { z } from "zod";
 import { db } from "@/db";
-import { preferredModel } from "@/lib/models/preferences";
-import type { ModelRef } from "@/lib/models/preferences-schema";
+import { getModelPreferences, preferredModel } from "@/lib/models/preferences";
 import { normalizeApiError } from "@/lib/server/api-error";
 import { runBackgroundDataOperation } from "@/lib/server/data-operations";
 import { memoryNotes, readMemoryDocument } from "./document";
@@ -9,9 +8,8 @@ import { askInternalAgent, readJsonReply } from "@/lib/agents/internal";
 import { readStoredTopics, topicsFromReply, viewTopics } from "./topic-view";
 
 /**
- * Sorting MEMORY.md into topics, so a person can look through it. It runs in the
- * background after the notes change. It reads the notes and arranges them; it cannot add
- * to them, and nothing it writes goes to a model as memory.
+ * Settings requests topics for browsing. A conversation only uses the notes,
+ * so writing MEMORY.md does not require generating these summaries.
  */
 export const MEMORY_TOPICS_INSTRUCTIONS = [
   "You sort a person's memory notes into topics, so they can look through what is kept about them. You receive the notes with line numbers and the current topics. Reply with JSON only.",
@@ -29,51 +27,70 @@ const replySchema = z.object({ topics: z.array(z.object({
   lines: z.array(z.number().int().positive()).min(1),
 })).max(200) });
 
-const ATTEMPTS = 3;
-const state = globalThis as typeof globalThis & { memoryTopics?: { running: Promise<void> | null; again: boolean; main?: ModelRef } };
-const work = state.memoryTopics ??= { running: null, again: false };
+const state = globalThis as typeof globalThis & { memoryTopics?: { running: Promise<void> | null; requestedRevision: number } };
+const work = state.memoryTopics ??= { running: null, requestedRevision: 0 };
 
-/** Sorts the notes if they need it. True when the document moved meanwhile, so the result did not apply. */
-async function organize(main: ModelRef | undefined) {
-  const document = await readMemoryDocument();
+/** Only a revision requested in Settings may be sent or receive the result. */
+async function organize(document: Awaited<ReturnType<typeof readMemoryDocument>>) {
   const notes = memoryNotes(document.content);
+  if (!notes.length) return;
   const stored = readStoredTopics(document.topics);
   const view = viewTopics(notes, stored);
-  if (view.settled) return false;
-  const current = view.topics.map(topic => ({ id: topic.id, title: topic.title, summary: topic.summary, lines: topic.notes.map(note => note.line) }));
-  const reply = await askInternalAgent(main ?? await preferredModel("chat"), {
+  if (view.settled) return;
+  // An invalidated summary means the old title may also refer to a removed note.
+  const current = view.topics.map(topic => ({
+    id: topic.id, lines: topic.notes.map(note => note.line),
+    ...(topic.summary && { title: topic.title, summary: topic.summary }),
+  }));
+  const { chat, auxiliary } = await getModelPreferences();
+  const main = await preferredModel("chat", chat.model ?? auxiliary);
+  const reply = await askInternalAgent(main, {
     system: MEMORY_TOPICS_INSTRUCTIONS,
     prompt: `Notes:\n${notes.map(note => `${note.line}. ${note.text}`).join("\n")}\n\nCurrent topics:\n${JSON.stringify(current)}`,
     read: text => replySchema.parse(readJsonReply(text)).topics,
+  }, {
+    source: "memory-topics",
+    // A queued request or a fallback must not send a note removed while it waited.
+    beforeSubmit: async () => {
+      const current = await db.memoryDocument.findUnique({ where: { id: "local" }, select: { revision: true } });
+      if (current?.revision !== document.revision) throw new DOMException("Memory changed before sorting", "AbortError");
+    },
   });
   // Based on the revision it read: over a newer document these line numbers mean something else.
-  const written = await db.memoryDocument.updateMany({ where: { id: "local", revision: document.revision }, data: { topics: JSON.stringify(topicsFromReply(reply, notes, stored)), updatedAt: document.updatedAt ?? undefined } });
-  return written.count === 0;
+  await db.memoryDocument.updateMany({ where: { id: "local", revision: document.revision }, data: { topics: JSON.stringify(topicsFromReply(reply, notes, stored)), updatedAt: document.updatedAt ?? undefined } });
 }
 
 /**
- * Sorts the notes if they need it. One runs at a time; a request during a run gets a
- * further one, since the notes it saw may be gone. Nothing waits on this, and a failure
- * leaves the notes readable, as not yet sorted.
+ * Concurrent readers share one attempt even if the model returns only some
+ * topics. A later edit still gets a turn, including when the old call failed.
  */
-export function scheduleMemoryTopics(main?: ModelRef) {
-  if (main) work.main = main;
-  if (work.running) { work.again = true; return; }
+export function scheduleMemoryTopics(revision: number) {
+  if (work.running) {
+    work.requestedRevision = Math.max(work.requestedRevision, revision);
+    return;
+  }
+  work.requestedRevision = revision;
   work.running = (async () => {
     try {
-      for (let attempt = 0; attempt < ATTEMPTS; attempt++) {
-        work.again = false;
-        const moved = await runBackgroundDataOperation(() => organize(work.main));
-        if (!moved && !work.again) break;
+      // There is one pending slot. Only a newer explicit request can extend
+      // the loop, never a failure or an incomplete reply for the same notes.
+      for (;;) {
+        const requested = work.requestedRevision;
+        try {
+          await runBackgroundDataOperation(async () => {
+            const document = await readMemoryDocument();
+            if (document.revision === requested) await organize(document);
+          });
+        } catch (error) {
+          if (!(error instanceof DOMException && error.name === "AbortError")) {
+            try { console.error("memory.topics.failed", normalizeApiError(error).code); } catch { /* already harmless */ }
+          }
+        }
+        if (work.requestedRevision <= requested) break;
       }
-    } catch (error) {
-      try { console.error("memory.topics.failed", normalizeApiError(error).code); } catch { /* already harmless */ }
-    } finally {
-      work.running = null;
-      work.main = undefined;
-    }
+    } finally { work.running = null; }
   })();
 }
 
-export const memoryTopicsRunning = () => Boolean(work.running);
+export const memoryTopicsRunning = (revision: number) => !!work.running && work.requestedRevision === revision;
 export const memoryTopicsSettled = () => work.running ?? Promise.resolve();

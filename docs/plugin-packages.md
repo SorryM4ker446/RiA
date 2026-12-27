@@ -31,13 +31,16 @@ immediately. Combined packages require configuration, successful connection
 detection and explicit tool selection before package activation. Credentials
 remain in the existing encrypted connection store, outside the package manifest.
 
-When the chat model can call tools, enabled skills contribute only a compact index
+When tool calls are enabled for a chat request, enabled skills contribute only a compact index
 (name, purpose, package ID and, for community skills, snapshot identity) to
 subsequent chat requests. The internal `readPluginSkill` tool returns a package's
 skill instructions on demand, and for community skills also loads `SKILL.md` and
 selected references with 12,000-character pages and explicit continuation
-offsets. Without tool calling, bundled skill instructions are included in full. Choosing skills in the composer's slash menu sends their instructions with that message. The reader itself is absent from the slash menu and template capability list;
-reading enabled guidance cannot bypass assistant tool restrictions. The complete
+offsets. Without tool calling, RiA can include the inline instructions but cannot
+load additional files. Chat-only turns omit the automatic skill index and guidance.
+Choosing skills in the composer's slash menu sends their inline instructions
+with that message. The reader itself is absent from the slash menu and template
+capability list. Reading guidance grants no extra tool permissions. The complete
 downloaded files are saved in the package manifest in the local SQLite database,
 not truncated to the inline instruction limit or written to executable folders.
 Reading installed files works offline and rechecks package enablement each call.
@@ -52,8 +55,9 @@ missing capabilities. Installing a Skill does not install an MCP connection or
 arbitrary Claude/DSH plugin runtime. A model without tool support cannot load these
 on-demand files.
 The model applies relevant skills without gaining any additional permissions.
-Tool allowlists, directory grants, schema checks, budgets and per-call external
-approval remain enforced. Image/video modes do not load these chat skills.
+Tool allowlists, directory grants, schema checks, budgets and the conversation's
+[approval rule for external tools](extensions.md#add-and-use-a-connection)
+still apply. Image/video modes do not load these chat skills.
 This adds guidance, not a guarantee of model instruction-following quality.
 
 **Disable plugin** blocks its tools, cancels active operations, invalidates approvals and
@@ -90,13 +94,17 @@ archive extraction, remote URL import, SKILL.md directory import, arbitrary
 JavaScript/hooks or third-party plugin-runtime execution. Adapt skill instructions
 to this format; bundled scripts are not executable plugin components.
 
-Limits: 2 MiB normalized package/request (plus the install envelope allowance),
-256 snapshot files, 500,000 characters per file, 12 installed packages,
-8 skills/4 connections per package,
-6,000 instruction characters per skill, 12,000 per package, 24,000 across enabled
-packages. Existing bounds remain: 20 connections, 32 selected tools, 64 tools per
-connection. Duplicate package IDs/versions are rejected; uninstall to replace a
-version. Automatic upgrades/rollback are not implemented.
+The normalized package is limited to 2 MiB, with an additional allowance for the
+install envelope. Snapshots can include 256 files of up to 500,000 characters
+each within that size. RiA accepts up to 12 installed packages, each with up to
+8 skills and 4 connections. Inline instructions have limits of 6,000 characters
+per skill, 12,000 per package and 24,000 across enabled packages.
+
+Plugin connections share the [extension limits](extensions.md#bounds-and-protocol-limits)
+with standalone connections. RiA allows 20 connections, up to 256 discovered
+tools per connection and 256 enabled external tools in total. Up to 32 enabled
+tools can use **Always load**. Uninstall a package before installing another
+version with the same ID. Upgrades and rollback are manual.
 
 ## Persistence and API
 

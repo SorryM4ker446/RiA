@@ -43,6 +43,13 @@ export async function setWorkspaceAccessCookie(page: Page, origin: string) {
   }]);
 }
 
+/** Seed data before mounting chat so partial lists cannot select or remember a conversation. */
+export async function openWorkspaceForSeeding(page: Page, origin: string) {
+  const local = localHostOrigin(origin);
+  await setWorkspaceAccessCookie(page, local);
+  expect((await page.goto(`${local}/api/health`))?.ok()).toBe(true);
+}
+
 /**
  * Opens the local workspace and establishes the run's access credential.
  *

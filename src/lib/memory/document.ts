@@ -1,7 +1,7 @@
 import { db } from "@/db";
 import { ApiError } from "@/lib/server/api-error";
 import { t } from "@/lib/locale";
-import { pruneStoredTopics, readStoredTopics, renameStoredNote } from "./topic-view";
+import { readStoredTopics, topicsAfterWrite, viewTopics } from "./topic-view";
 
 /**
  * MEMORY.md: what the model has noted across conversations, one line per memory, under
@@ -57,7 +57,7 @@ export function applyMemoryChanges(content: string, changes: MemoryChange[]) {
 }
 
 /** What a set of changes did: the document after them, and how many notes each kind of change touched. `dropped` were new notes left out because the document is full. */
-export type MemoryChangeCounts = { content: string; added: number; updated: number; removed: number; dropped: number };
+export type MemoryChangeCounts = { content: string; added: number; updated: number; removed: number; dropped: number; retained: Map<number, MemoryLine> };
 
 export function applyMemoryChangesCounted(content: string, changes: MemoryChange[]): MemoryChangeCounts {
   const sections = parseMemoryDocument(content).map(section => ({ key: section.key, lines: section.lines.map(item => ({ ...item, text: item.text as string | null })) }));
@@ -71,7 +71,7 @@ export function applyMemoryChangesCounted(content: string, changes: MemoryChange
     const text = clean(change.text);
     if (text && text !== target.text) { target.text = text; updated++; }
   }
-  const kept = sections.map(section => ({ key: section.key, lines: section.lines.filter(item => item.text !== null).map(item => ({ text: item.text! })) }));
+  const kept = sections.map(section => ({ key: section.key, lines: section.lines.filter(item => item.text !== null).map(item => ({ from: item.line, text: item.text! })) }));
   let total = kept.flatMap(section => section.lines).length;
   for (const change of changes) {
     if (change.op !== "add") continue;
@@ -80,10 +80,15 @@ export function applyMemoryChangesCounted(content: string, changes: MemoryChange
     const section = kept.find(item => item.key === change.section);
     if (!section) continue;
     if (total >= MAX_MEMORY_LINES || renderMemoryDocument(kept).length + text.length + 3 > MAX_MEMORY_CHARACTERS) { dropped++; continue; }
-    section.lines.push({ text });
+    section.lines.push({ from: 0, text });
     total++; added++;
   }
-  return { content: renderMemoryDocument(kept), added, updated, removed, dropped };
+  // Inserting into an earlier section also moves later notes, even without a deletion.
+  const retained = new Map<number, MemoryLine>();
+  kept.flatMap(section => section.lines).forEach(({ from, text }, index) => {
+    if (from) retained.set(from, { line: index + 1, text });
+  });
+  return { content: renderMemoryDocument(kept), added, updated, removed, dropped, retained };
 }
 
 /**
@@ -111,11 +116,14 @@ export async function readMemoryDocument() {
  * Writes only over the revision it was based on; says whether it did. What left the
  * document leaves its topics in the same write, so a deleted note is gone from both.
  */
-export async function writeMemoryDocument(content: string, revision: number, options: { deletion?: boolean; rename?: { from: string; to: string } } = {}) {
+export async function writeMemoryDocument(content: string, revision: number, options: { deletion?: boolean; retained?: ReadonlyMap<number, MemoryLine>; keepEdits?: boolean } = {}) {
   const next = revision + 1;
-  const stored = readStoredTopics((await db.memoryDocument.findUnique({ where: { id: LOCAL }, select: { topics: true } }))?.topics);
-  const renamed = options.rename ? renameStoredNote(stored, options.rename.from, options.rename.to) : stored;
-  const data = { content, revision: next, topics: JSON.stringify(pruneStoredTopics(renamed, memoryNotes(content).map(note => note.text))), ...(options.deletion ? { deletedRevision: next } : {}) };
+  const current = await readMemoryDocument();
+  if (current.revision !== revision) return false;
+  const { topics } = viewTopics(memoryNotes(current.content), readStoredTopics(current.topics));
+  const retained = options.retained ?? new Map(memoryNotes(content).map(note => [note.line, note]));
+  const updated = topicsAfterWrite(topics, retained, !!options.keepEdits);
+  const data = { content, revision: next, topics: JSON.stringify(updated), ...(options.deletion ? { deletedRevision: next } : {}) };
   if (revision === 0) {
     const created = await db.memoryDocument.createMany({ data: [{ id: LOCAL, ...data }] }).then(() => true).catch(() => false);
     if (created) return true;
@@ -129,7 +137,9 @@ const stale = () => new ApiError({ code: "CONFLICT", message: t("settings.yourRi
 export async function deleteMemoryLines(revision: number, lines: number[]) {
   const current = await readMemoryDocument();
   if (current.revision !== revision) throw stale();
-  if (!(await writeMemoryDocument(applyMemoryChanges(current.content, lines.map(line => ({ op: "remove" as const, line }))), revision, { deletion: true }))) throw stale();
+  const { content, removed, retained } = applyMemoryChangesCounted(current.content, lines.map(line => ({ op: "remove" as const, line })));
+  if (!removed) return current;
+  if (!(await writeMemoryDocument(content, revision, { deletion: true, retained }))) throw stale();
   return readMemoryDocument();
 }
 
@@ -139,10 +149,9 @@ export async function replaceMemoryLine(revision: number, line: number, text: st
   if (current.revision !== revision) throw stale();
   const from = memoryNotes(current.content).find(note => note.line === line);
   if (!from) throw stale();
-  const content = applyMemoryChanges(current.content, [{ op: "replace", line, text }]);
-  const to = memoryNotes(content).find(note => note.line === line)!;
-  if (to.text === from.text) return current;
-  if (!(await writeMemoryDocument(content, revision, { deletion: true, rename: { from: from.text, to: to.text } }))) throw stale();
+  const { content, updated, retained } = applyMemoryChangesCounted(current.content, [{ op: "replace", line, text }]);
+  if (!updated) return current;
+  if (!(await writeMemoryDocument(content, revision, { deletion: true, retained, keepEdits: true }))) throw stale();
   return readMemoryDocument();
 }
 

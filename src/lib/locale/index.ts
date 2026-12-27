@@ -53,20 +53,32 @@ export function tf(key: MessageKey, vars: Record<string, string | number>, local
 // interface uses, so the cache stays small.
 const dateTimeFormats = new Map<string, Intl.DateTimeFormat>();
 const dateTimeComponents = ["weekday", "year", "month", "day", "dayPeriod", "hour", "minute", "second", "fractionalSecondDigits", "dateStyle", "timeStyle"] as const;
+function offsetZone(offset: number) {
+  const minutes = Math.abs(offset);
+  return `${offset > 0 ? "-" : "+"}${String(Math.floor(minutes / 60)).padStart(2, "0")}:${String(minutes % 60).padStart(2, "0")}`;
+}
 /** The same text as `Date#toLocaleString(locale, options)`, from a reused formatter. */
 export function formatDateTime(value: string | number | Date, options: Intl.DateTimeFormatOptions = {}, locale: Locale = getLocale()): string {
   const date = new Date(value);
   if (Number.isNaN(date.getTime())) return date.toLocaleString(locale, options);
-  const key = `${locale}|${JSON.stringify(options)}`;
+  // Intl captures the system zone at construction. Use this instant's local
+  // offset across zone and DST changes, except for names and historical seconds.
+  const offset = options.timeZone === undefined ? date.getTimezoneOffset() : null;
+  if (offset !== null && (options.timeZoneName || options.timeStyle === "long" || options.timeStyle === "full" || date.getSeconds() !== date.getUTCSeconds())) {
+    return date.toLocaleString(locale, options);
+  }
+  const key = `${locale}|${offset}|${JSON.stringify(options)}`;
   let formatter = dateTimeFormats.get(key);
   if (!formatter) {
     // With no date or time field named, `toLocaleString` shows both; a formatter alone shows only the date.
     const named = dateTimeComponents.some(name => options[name] !== undefined);
-    formatter = new Intl.DateTimeFormat(locale, named ? options : { ...options, year: "numeric", month: "numeric", day: "numeric", hour: "numeric", minute: "numeric", second: "numeric" });
+    const fields: Intl.DateTimeFormatOptions = named ? options : { ...options, year: "numeric", month: "numeric", day: "numeric", hour: "numeric", minute: "numeric", second: "numeric" };
+    formatter = new Intl.DateTimeFormat(locale, offset === null ? fields : { ...fields, timeZone: offsetZone(offset) });
     dateTimeFormats.set(key, formatter);
   }
   return formatter.format(date);
 }
+const relativeTimeFormats = new Map<Locale, Intl.RelativeTimeFormat>();
 /**
  * Recent moments read relative ("刚刚", "5 分钟前", "昨天"); anything older than a week reads as a
  * date, with the year only when it differs from now's. Under an hour counts minutes; past that, days
@@ -77,7 +89,11 @@ export function formatRelativeTime(value: string | number | Date, now: number = 
   const time = date.getTime();
   if (Number.isNaN(time)) return String(value);
   const seconds = Math.round((time - now) / 1000);
-  const relative = new Intl.RelativeTimeFormat(locale, { numeric: "auto" });
+  let relative = relativeTimeFormats.get(locale);
+  if (!relative) {
+    relative = new Intl.RelativeTimeFormat(locale, { numeric: "auto" });
+    relativeTimeFormats.set(locale, relative);
+  }
   if (Math.abs(seconds) < 45) return relative.format(0, "second");
   if (Math.abs(seconds) < 3600) return relative.format(Math.round(seconds / 60), "minute");
   const startOfDay = (moment: number) => { const day = new Date(moment); day.setHours(0, 0, 0, 0); return day.getTime(); };
@@ -85,7 +101,7 @@ export function formatRelativeTime(value: string | number | Date, now: number = 
   if (days === 0) return relative.format(Math.round(seconds / 3600), "hour");
   if (Math.abs(days) < 7) return relative.format(days, "day");
   const sameYear = date.getFullYear() === new Date(now).getFullYear();
-  return date.toLocaleDateString(locale, sameYear ? { month: "short", day: "numeric" } : { year: "numeric", month: "short", day: "numeric" });
+  return formatDateTime(date, sameYear ? { month: "short", day: "numeric" } : { year: "numeric", month: "short", day: "numeric" }, locale);
 }
 export function formatNumber(value: number, options: Intl.NumberFormatOptions = {}): string {
   return value.toLocaleString(getLocale(), options);

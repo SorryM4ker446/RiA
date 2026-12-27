@@ -10,7 +10,7 @@ import {
 import { basename, dirname, join, relative, resolve } from "node:path";
 import { fileURLToPath } from "node:url";
 
-import { copyStandaloneDirectory } from "./desktop-copy.mjs";
+import { copyStandaloneDirectory, isRedundantDesktopSource, prismaRuntimeFilter } from "./desktop-copy.mjs";
 
 const repositoryRoot = resolve(dirname(fileURLToPath(import.meta.url)), "..");
 const standaloneDirectory = join(repositoryRoot, ".next", "standalone");
@@ -38,6 +38,7 @@ const developmentEntries = new Set([
   "playwright-report", "test-results",
 ]);
 
+const includeEngine = prismaRuntimeFilter(standaloneDirectory, repositoryRoot);
 const legacyVideos = join(runtimeDirectory, "public", "generated-videos");
 if (existsSync(legacyVideos) && readdirSync(legacyVideos).length > 0) {
   throw new Error("Legacy generated videos exist in .desktop-runtime/public/generated-videos. Back them up outside the runtime and configure LEGACY_VIDEO_DIRECTORY before rebuilding; refusing to discard them.");
@@ -45,10 +46,12 @@ if (existsSync(legacyVideos) && readdirSync(legacyVideos).length > 0) {
 rmSync(runtimeDirectory, { recursive: true, force: true });
 mkdirSync(runtimeDirectory, { recursive: true });
 copyStandaloneDirectory(standaloneDirectory, runtimeDirectory, {
-  filter: (source) => {
+  filter: (source, entry, target) => {
     const name = basename(source);
+    const path = relative(runtimeDirectory, target);
     return !/^\.env(?:\.|$)/i.test(name) && name !== "generated-videos" &&
-      !(dirname(source) === standaloneDirectory && developmentEntries.has(name));
+      !(dirname(source) === standaloneDirectory && developmentEntries.has(name)) &&
+      (entry.isDirectory() || (!isRedundantDesktopSource(path) && includeEngine(path)));
   },
 });
 
@@ -72,12 +75,12 @@ for (const prismaDirectory of [".prisma/client", "@prisma/client"]) {
   const target = join(runtimeDirectory, "node_modules", ...prismaDirectory.split("/"));
   if (!existsSync(target)) {
     mkdirSync(dirname(target), { recursive: true });
-    cpSync(source, target, { recursive: true });
+    cpSync(source, target, { recursive: true, filter: (_source, destination) => includeEngine(relative(runtimeDirectory, destination)) });
   }
 }
 
 const packageJson = JSON.parse(readFileSync(join(repositoryRoot, "package.json"), "utf8"));
-const migrations = readdirSync(join(prismaRuntimeDirectory, "migrations"), { withFileTypes: true })
+const migrations = readdirSync(join(repositoryRoot, "src", "db", "migrations"), { withFileTypes: true })
   .filter((entry) => entry.isDirectory())
   .map((entry) => entry.name)
   .sort();

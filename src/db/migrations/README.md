@@ -1,5 +1,33 @@
 # Database migrations
 
+`20261226110000_scheduled_claim_time` records whether a run claimed the
+scheduled time. A consumed one-time date stays claimed until a new time is
+chosen, even after a clock correction. A schedule change detaches the old
+time across restarts. Older runs leave this field null. Recovery checks the recorded
+occurrence or the time the run began. If both start times are missing, it
+settles an already due occurrence to avoid replaying an interrupted action.
+Earlier builds cannot distinguish every schedule edit after a clock change.
+Restore the matching pre-upgrade backup when reverting.
+
+`20261226100000_repair_entry_vectors` clears unusable knowledge entry vectors
+and their model references. It preserves each entry's text, timestamps and
+confirmation status. Keyword search remains available. If an embedding model
+is selected, rebuilding the missing vectors may incur provider charges.
+The schema stays compatible with earlier builds. The pre-upgrade database
+backup retains the original values.
+
+`20261226090000_subagent_context` adds the requested and effective parent
+context modes and an optional reason for a change of mode to sub-agent runs.
+The column holds no conversation content. Earlier records and follow-ups
+keep a null value. Older builds ignore the additional column.
+
+`20261225090000_document_vector_batches` advances the search revision once per
+committed embedding batch or chunk replacement. A transaction inserts and removes a row in
+`document_vector_batches` around its writes. Rollback discards all three
+operations together. Individual writes from older builds still advance the
+revision. Changing a chunk's ID, document or position also invalidates the
+index. No existing vector or backup needs conversion.
+
 `20261223090000_subagent_budget_source` records whether each new sub-agent
 was launched under automatic spending limits. Existing reports have a null
 source and keep their previous task-based handling.
@@ -180,12 +208,14 @@ Each subdirectory is one migration, named `YYYYMMDDHHMMSS_description`, and the
 name is the whole of its metadata: it is the primary key in the `desktop_migrations`
 ledger and its sort order is the order the migrations run in.
 
-`electron/migrations.ts` applies them at every service start. For each one it has
-not already recorded, it reads the file, runs it inside `BEGIN IMMEDIATE`, and
-writes the ledger row in the same transaction, so a failure cannot leave a
-half-applied migration marked as done. A rebuild of a table runs with
-`PRAGMA foreign_keys = OFF` around the transaction, because SQLite ignores that
-pragma inside one, and re-checks `PRAGMA foreign_key_check` afterwards.
+`electron/migrations.ts` checks the ledger at each service start. An empty database
+receives the entire chain in one transaction. An existing workspace gets a
+pre-upgrade backup followed by a separate transaction for each pending migration.
+Each transaction takes a write lock with `BEGIN IMMEDIATE` and checks the ledger
+again before executing SQL and data conversions. Table rebuilds require
+`PRAGMA foreign_keys = OFF` outside the transaction. Each step runs
+`PRAGMA foreign_key_check` before recording its name. A failed step rolls back
+with its transaction and cannot leave a successful ledger entry.
 
 ## The chain is also the test corpus
 

@@ -10,6 +10,13 @@ the notes sorted by the model into topics, and **MEMORY.md**, the text itself.
 Knowledge entries are a different thing: part of the [knowledge base](document-knowledge.md),
 saved on request and found by matching. The switch does not touch them.
 
+A [prompt task](tasks.md#what-a-task-decides) starts with long-term memory off. Its
+switch applies to scheduled runs and to messages you type in the task's conversation.
+Changing it in either place updates the task. Deleting the task leaves the
+conversation with the last setting you chose. A [portable backup](workspace-backups.md)
+also captures the setting in effect at backup time. The restored conversation
+keeps that choice even though the task itself stays on the original device.
+
 ## How a note gets written
 
 Judging and extracting are separate, so neither can stand in for the other.
@@ -52,31 +59,49 @@ and is not evidence. "No changes" is the usual outcome.
 
 It answers with changes by line number: add, replace or remove. They are applied
 mechanically, so one bad reply cannot lose the rest; a reply that cannot be read changes
-nothing. A write checks the revision it read, so a person's deletion during the call
-stands. If another extraction moved the document instead, it reads the document again and
-tries once more, so two conversations noting at once both get written. The document holds at most 200 lines and 25,000 characters, the amount Claude Code
-loads, each note up to 500 characters. Once full, new notes stay out until the model
+nothing. Before sending queued requests, RiA checks that the notes have not been withdrawn.
+A write checks the revision it read, so a deletion during the call stands. If another
+extraction moved the document without removing notes, RiA reads the document again and
+tries once more. The document holds up to 200 lines and 25,000 characters, with
+up to 500 characters per note. Once full, new notes stay out until the model
 replaces or removes old ones.
 
 ## Topics
 
-Topics are for a person to look through the notes. After an extraction writes, a further
-background call reads the notes and the current topics, and replies with which lines belong
-to which topic, a title and a one-sentence summary. It runs on the internal sub-agent model
-when one is chosen, and on the conversation's model if there is none or it fails. From Settings,
-where there is no conversation, the default chat model stands in.
+Topics help you browse the notes. Saving a note, opening **Your RiA** or reading
+**MEMORY.md** leaves sorting until you choose **Manage** under **Memory**. A saved note
+is available to conversations with memory enabled immediately, even across a restart.
+Several changes can be sorted together. If the topics are up to date, opening the list
+requires no model call.
+
+You can read and edit the notes while sorting runs. When a new grouping is ready,
+the list stays in its current order until you choose **View sorted topics**. Opening
+the result uses the data already received. If you are reading a topic, it stays open.
+Going back to **Memory** shows the latest grouping and focuses the group containing
+the first note you were reading.
+
+When sorting is needed, RiA sends the notes and current groupings to the internal
+sub-agent model. The default chat model can handle the work if no internal model is
+selected or it fails. A configured fallback can also receive the notes. These settings
+may differ from the model that extracted the notes. The model returns line numbers,
+titles and short summaries. Sorting can incur charges. **Settings → Usage** lists
+**Memory extraction** and **Memory topic sorting** separately.
 
 MEMORY.md stays the only source. Topics are joined to it when read, so they cannot show a
 note that is not there or hide one: a line the reply did not know or already placed is
-ignored, and a note no topic holds appears under **Not sorted**. A result is written only
-over the revision it read; if the document moved during the call, it runs again. A failure
-or an unreadable reply leaves the notes readable as not sorted, with **Sort again**. Opening
-the page tries once if anything is unsorted. Topics are never sent to a model as memory.
+ignored, and a note no topic holds appears under **Not sorted**. RiA discards results for
+an older revision. A partial reply keeps unaffected groups and leaves every note readable. Use **Sort again**
+to retry. Returning to the list in the same settings session does not automatically retry
+that revision. Topics are never sent to a model as memory.
 
 A person can open a topic to read its summary and notes, reword or delete one note, or
-delete the topic and all its notes. What they delete leaves the stored topics in the same
-write as the document, along with any summary that may mention it; that summary is then
-written again in the background. Titles and summaries are the model's and cannot be edited.
+delete the topic and all its notes. The confirmation applies to the notes in the displayed
+group, even if a new grouping is available. Identical notes are distinguished by their
+line numbers. Editing or removing a note clears the affected title and summary in the
+same write. A numbered placeholder identifies the remaining group
+until a new title is available. If the document changes elsewhere during an edit,
+copy the draft before canceling and reviewing the latest version. Titles and summaries are
+the model's and cannot be edited.
 
 ## How it reaches the model
 
@@ -85,6 +110,7 @@ needs that revision, and is then repeated exactly with that message, so a provid
 cache keeps matching. A later revision is added beside it, labelled as replacing the earlier
 copy, and a fold that takes the copy away brings it back on the next request.
 
-When a person deletes a note, earlier copies are no longer sent, which misses the cache once.
+When a note is deleted in Settings or removed by extraction, RiA stops sending earlier
+copies of MEMORY.md, which misses the cache once. Original conversation messages remain.
 With memory off the document does not go to the model, including copies in earlier messages,
 and the tool is not offered. The rest of each message's block stays as it was.

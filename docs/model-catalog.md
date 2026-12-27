@@ -1,11 +1,8 @@
 # Maintaining the model catalog
 
-Model names are no longer compiled into the application. `src/config/model.ts` is a legacy list kept only for the offline consistency script and the test fixtures; nothing under `src/` imports it at runtime, and `npm run models:check` validates that file rather than any user-visible catalog.
+Open **Settings → Models** to browse a provider's official catalog. Add an entry to **My models** before selecting or calling it. A new installation starts with an empty library. The first model you add for chat, image generation or video generation fills that mode's empty default. Embedding requires a separate choice because selecting a model can start [background indexing](model-usage.md#call-attribution-and-admission).
 
-What a user sees comes from two places, and they are deliberately separate:
-
-- **Official catalog** — rows discovered from the provider's own endpoints, cached locally and refreshable. Discovering a model grants no right to call it.
-- **My models** — the entries the user explicitly added. Only these can be selected, and only these pass the server-side check before any provider call.
+A model's identity includes its provider. Adding the same model through two providers creates two entries with independent credentials, availability and [configured rates](model-usage.md#usage-and-estimates). The legacy `src/config/model.ts` list is used by the offline consistency script and fixtures. The running app reads provider catalogs and the local library.
 
 Each provider has one adapter under `src/lib/models/providers/`; `index.ts` is the registry and `types.ts` the contract they all satisfy. An adapter owns that provider's conventions and nothing else: how to read its catalog, what shape a model id has there, how to build a chat/image/video/embedding model, and whether this instance holds its credentials. Everything above that file — the library, the defaults, the fallbacks, the leases, the usage log — identifies a model by `{ providerId, modelId }` and never reads a provider's protocol. To add a provider: write the adapter, register it in `src/lib/models/providers/index.ts`, add its id to `providerIds` in `src/lib/models/preferences-schema.ts`, and add the credential to the desktop settings store. A test fails the build if a registered adapter's id is not in that list, because otherwise a library row could name a provider the application cannot call.
 
@@ -15,11 +12,15 @@ Adding a provider is therefore not a change to any call site. It is also not fre
 
 ## Caching and failure
 
-Each provider and category is cached for 24 hours. A failed refresh keeps the last good snapshot, marks it stale, and records why: rejected credentials, HTTP status, timeout, oversized or malformed body, unreachable host. These are distinguished on purpose — a rejected credential needs a settings change, an unreachable host usually does not. A category that fails never clears the others, and a catalog that parses with a few bad rows keeps the rows that validated and reports the skipped count.
+RiA caches each provider and category for 24 hours. A failed refresh keeps the last successful snapshot and marks it stale. Check the reason before changing credentials. A rejected key, an unreachable host and a malformed response need different remedies. A failure in one category leaves the others intact. If only some rows are invalid, RiA keeps the valid rows and reports the skipped count.
+
+A catalog refresh can update reasoning capabilities and correct generation modes for saved chat models. It need not replace the context window and output limit saved when a model was added. Check [context settings](context-management.md) before relying on a larger window. Removing a model clears matching defaults, fallbacks and internal or embedding model choices.
+
+Catalog prices are displayed for comparison. Refreshing prices leaves the rates used for cost estimates unchanged.
 
 ## Availability is not routing
 
-Library entries are annotated with what the catalogs currently say about them, and the page shows it. None of these states changes which model a call uses: a delisted model keeps its entry, its media recipes and its history, and is never silently replaced. A catalog that could not be read is reported as unavailable rather than as having delisted everything, because the absence of a row is a fact about the read, not about the model.
+A missing row in a successful catalog response can mark a saved model as delisted. A failed catalog read can only establish that the catalog is unavailable. Neither status replaces the saved model. Its entry, media recipes and history remain. A call may still fail at the provider, where the configured [fallback rules](model-usage.md#optional-fallback) apply.
 
 ## Offline check
 
@@ -28,7 +29,7 @@ Library entries are annotated with what the catalogs currently say about them, a
 To review a provider's own catalog without spending anything, save a model-list response outside the repository and compare it:
 
 ```powershell
-npm run models:check -- --snapshot "D:\model-review\models.json"
+npm.cmd run models:check -- --snapshot "D:\model-review\models.json"
 ```
 
 The comparison uses `data[].id` and `architecture.input_modalities` / `output_modalities` from the [OpenRouter model-list contract](https://openrouter.ai/docs/api/api-reference/models/list-all-models-and-their-endpoints). It flags missing entries, unavailable capability metadata and modality changes, and exits nonzero when review is needed. A partial or modality-specific snapshot can report missing items that still exist elsewhere; review them rather than deleting them automatically.

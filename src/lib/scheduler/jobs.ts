@@ -2,6 +2,7 @@ import { z } from "zod";
 import { randomUUID } from "node:crypto";
 import type { Prisma } from "@prisma/client";
 import { db } from "@/db";
+import { checkedWrite, type WriteAccess } from "@/db/checked-write";
 import { ApiError } from "@/lib/server/api-error";
 import { dataRequestContext } from "@/lib/server/data-operations";
 import { LATE_AFTER_MS, pruneScheduledHistory } from "@/lib/scheduler/history";
@@ -122,6 +123,8 @@ export type TaskView = {
   chatId: string | null;
   /** Null for a task that runs only when started by hand. */
   nextRunAt: string | null;
+  /** A completed one-time occurrence keeps its date for display. */
+  timeConsumed?: true;
   lastRunAt: string | null;
   lastStatus: string | null;
   runningRunId?: string;
@@ -141,7 +144,7 @@ export type TaskView = {
 const taskSelect = {
   runs: { where: { status: "running" }, select: { id: true }, take: 1 },
   id: true, kind: true, title: true, prompt: true, template: true, enabled: true, cron: true, timeZone: true, chatId: true, catchUp: true,
-  nextRunAt: true, lastRunAt: true, lastStatus: true, lastError: true, modelProvider: true, modelId: true, workspaceGrantId: true,
+  nextRunAt: true, scheduleClaimed: true, lastRunAt: true, lastStatus: true, lastError: true, modelProvider: true, modelId: true, workspaceGrantId: true,
   approvalRule: true, usesMemory: true, notify: true, reasoningEffort: true,
 } as const;
 
@@ -153,8 +156,15 @@ export function taskModel(row: { modelProvider: string | null; modelId: string |
   return parsed?.success ? parsed.data : null;
 }
 
-function toView({ modelProvider, modelId, runs, ...row }: TaskRow): TaskView {
+function usedOneTime(task: Pick<TaskRow, "enabled" | "cron" | "nextRunAt" | "scheduleClaimed" | "lastRunAt">) {
+  return !task.enabled && !task.cron && task.nextRunAt !== null
+    && (task.scheduleClaimed ?? (task.lastRunAt !== null && task.nextRunAt <= task.lastRunAt));
+}
+
+function toView(task: TaskRow): TaskView {
+  const { modelProvider, modelId, runs, scheduleClaimed: _claimed, ...row } = task;
   return {
+    ...(usedOneTime(task) ? { timeConsumed: true } : {}),
     ...(row.lastStatus === "running" && runs.length ? { runningRunId: runs[0].id } : {}),
     ...row, model: taskModel({ modelProvider, modelId }), nextRunAt: row.nextRunAt?.toISOString() ?? null, lastRunAt: row.lastRunAt?.toISOString() ?? null,
     approvalRule: readApprovalRule(row.approvalRule), notify: readTaskNotify(row.notify), reasoningEffort: readTaskEffort(row.reasoningEffort),
@@ -223,7 +233,7 @@ export async function getTask(id: string): Promise<TaskView | null> {
   return row ? toView(row) : null;
 }
 
-export async function createTask(raw: TaskInput, now = new Date()): Promise<TaskView> {
+export async function createTask(raw: TaskInput, now = new Date(), access?: WriteAccess): Promise<TaskView> {
   const input = taskInputSchema.parse(raw);
   const template = input.kind === "prompt" && input.template ? input.template : null;
   if (input.kind !== "prompt" && input.template) throw invalid("Only a prompt task is made from a wording template");
@@ -238,16 +248,15 @@ export async function createTask(raw: TaskInput, now = new Date()): Promise<Task
   // what choosing a time means.
   if (!input.cron && nextRunAt && nextRunAt.getTime() < now.getTime()) throw invalid("The time to run has already passed");
   const settings = await turnSettings(input.kind, input);
-  const row = await db.$transaction(async tx => {
+  const row = await checkedWrite(access, async tx => {
     if (await tx.scheduledJob.count() >= TASK_LIMITS.tasks) throw invalid(t("tasks.error.tooMany"));
-    return tx.scheduledJob.create({
-      data: {
-        kind: input.kind, title: input.title, template, prompt: input.kind === "prompt" ? input.prompt ?? null : null,
-        enabled: input.enabled, cron: input.cron ?? null, timeZone: input.timeZone, nextRunAt, catchUp: input.catchUp, ...settings,
-      },
-      select: taskSelect,
-    });
-  });
+  }, tx => tx.scheduledJob.create({
+    data: {
+      kind: input.kind, title: input.title, template, prompt: input.kind === "prompt" ? input.prompt ?? null : null,
+      enabled: input.enabled, cron: input.cron ?? null, timeZone: input.timeZone, nextRunAt, catchUp: input.catchUp, ...settings,
+    },
+    select: taskSelect,
+  }));
   announceConversationsChanged();
   announceSchedulerChange("tasks");
   return toView(row);
@@ -280,7 +289,8 @@ export async function updateTask(id: string, patch: TaskPatch, now = new Date())
   }
   // A task that already ran once has no time left to run at. Switching it back
   // on without choosing one would run it at once, unasked.
-  if (patch.enabled === true && !existing.enabled && !cron && nextRunAt && nextRunAt.getTime() < now.getTime()) {
+  const resumeTime = patch.enabled === true && !existing.enabled && !cron ? nextRunAt : null;
+  if (resumeTime && (resumeTime < now || (!movedInTime && usedOneTime(existing)))) {
     throw invalid("Choose a new time before switching this task on");
   }
   const settings = await turnSettings(existing.kind, patch);
@@ -298,6 +308,7 @@ export async function updateTask(id: string, patch: TaskPatch, now = new Date())
         ...(rescheduled || toggled ? {
           cron: existing.cron, timeZone: existing.timeZone, nextRunAt: existing.nextRunAt, enabled: existing.enabled,
         } : {}),
+        ...(resumeTime && !movedInTime ? { scheduleClaimed: existing.scheduleClaimed } : {}),
       },
       data: {
         ...(patch.title === undefined ? {} : { title: patch.title }),
@@ -306,6 +317,9 @@ export async function updateTask(id: string, patch: TaskPatch, now = new Date())
         ...(patch.catchUp === undefined ? {} : { catchUp: patch.catchUp }),
         ...settings,
         ...(rescheduled ? { cron, timeZone, nextRunAt } : {}),
+        // A new time belongs to the next invocation, including if a run
+        // started after this form read its snapshot.
+        ...(movedInTime ? { scheduleClaimed: false } : {}),
       },
     });
     const current = await tx.scheduledJob.findUnique({ where: { id }, select: taskSelect });
@@ -412,7 +426,7 @@ export async function claimDueTask(now = new Date(), options: { prompts?: boolea
     if (!due) return null;
     const claimed = await tx.scheduledJob.updateMany({
       where: { id: due.id, enabled: true, nextRunAt: { lte: now }, ...notRunning },
-      data: { lastStatus: "running", lastRunAt: now, lastError: null },
+      data: { lastStatus: "running", lastRunAt: now, lastError: null, scheduleClaimed: true },
     });
     return claimed.count === 1 ? openRun(tx, due, "scheduled", now) : null;
   });
@@ -421,9 +435,12 @@ export async function claimDueTask(now = new Date(), options: { prompts?: boolea
 /** Start a task now because the user asked, whether or not it is switched on. */
 export async function claimTaskNow(id: string, now = new Date()): Promise<ClaimedTask> {
   return db.$transaction(async tx => {
-    const task = await tx.scheduledJob.findUnique({ where: { id }, select: claimSelect });
+    const task = await tx.scheduledJob.findUnique({ where: { id }, select: {
+      ...claimSelect, enabled: true, scheduleClaimed: true, lastRunAt: true,
+    } });
     if (!task) throw new ApiError({ code: "NOT_FOUND", message: t("server.tasks.notFound") });
-    const claimed = await tx.scheduledJob.updateMany({ where: { id, ...notRunning }, data: { lastStatus: "running", lastRunAt: now, lastError: null } });
+    const scheduleClaimed = usedOneTime(task) || (task.nextRunAt !== null && task.nextRunAt <= now);
+    const claimed = await tx.scheduledJob.updateMany({ where: { id, ...notRunning }, data: { lastStatus: "running", lastRunAt: now, lastError: null, scheduleClaimed } });
     if (claimed.count !== 1) throw new ApiError({ code: "CONFLICT", message: t("tasks.error.alreadyRunning") });
     return openRun(tx, task, "manual", now);
   });
@@ -455,6 +472,16 @@ export function taskNotice(task: Pick<ClaimedTask, "id" | "kind" | "title" | "no
   };
 }
 
+const settlementSchedule = { cron: true, timeZone: true, nextRunAt: true, lastRunAt: true, scheduleClaimed: true } as const;
+
+function ownsOccurrence(task: { nextRunAt: Date | null; scheduleClaimed: boolean | null }, startedAt: Date, scheduledFor?: Date | null) {
+  if (!task.nextRunAt || task.scheduleClaimed === false) return false;
+  if (scheduledFor) return task.nextRunAt.getTime() === scheduledFor.getTime();
+  // Older builds left no explicit decision. Only settle a time already due
+  // when the run began, using the recovery time if neither start survived.
+  return task.scheduleClaimed ?? task.nextRunAt <= startedAt;
+}
+
 /**
  * Record what happened and what the task now owes.
  *
@@ -465,23 +492,32 @@ export function taskNotice(task: Pick<ClaimedTask, "id" | "kind" | "title" | "no
 export async function completeTask(id: string, outcome: Settlement, now: Date, runId: string, notice?: Parameters<typeof raiseNotice>[0]): Promise<boolean> {
   if (!runId) return false;
   const completed = await db.$transaction(async tx => {
-    const task = await tx.scheduledJob.findUnique({ where: { id }, select: { cron: true, timeZone: true, nextRunAt: true } });
+    const task = await tx.scheduledJob.findUnique({ where: { id }, select: settlementSchedule });
     const run = await tx.scheduledRun.findUnique({ where: { id: runId }, select: { scheduledFor: true, startedAt: true } });
     if (!run || !task) return null;
-    // Times that passed while this run waited or ran have no run of their own; they are counted on this one.
-    const missedCount = run.scheduledFor ? countOccurrences(task.cron, task.timeZone, run.scheduledFor, now) : undefined;
+    // An edit can replace the schedule while a prompt is running. Its new
+    // occurrences belong to the next claim, even if recovery happens much later.
+    const ownsTime = ownsOccurrence(task, run.startedAt, run.scheduledFor);
+    // A clock correction during a run or restart must not reopen a time
+    // that the scheduler already claimed.
+    const finishedAt = now < run.startedAt ? run.startedAt : now;
+    const missedCount = ownsTime && run.scheduledFor ? countOccurrences(task.cron, task.timeZone, run.scheduledFor, finishedAt) : undefined;
     const closed = await tx.scheduledRun.updateMany({ where: { id: runId, jobId: id, status: "running" }, data: {
       status: outcome.status, errorCode: outcome.error ?? (outcome.status === "failed" ? "INTERNAL_ERROR" : null),
-      chatId: outcome.chatId ?? null, backupId: outcome.backupId ?? null, finishedAt: now,
+      chatId: outcome.chatId ?? null, backupId: outcome.backupId ?? null, finishedAt,
       ...(missedCount === undefined ? {} : { missedCount }),
     } });
     if (!closed.count) return null;
+    // The run history can be the only surviving start time on an older
+    // workspace. Still require the original running row and no newer claim.
+    const missingStart = outcome.status === "interrupted" && task.lastRunAt === null;
     const settled = await tx.scheduledJob.updateMany({ where: {
-      id, lastStatus: "running", lastRunAt: run.startedAt, runs: { none: { status: "running" } },
+      id, lastStatus: "running", lastRunAt: missingStart ? null : run.startedAt, runs: { none: { status: "running" } },
     }, data: {
       lastStatus: LAST_STATUS[outcome.status],
+      ...(missingStart ? { lastRunAt: run.startedAt } : {}),
       lastError: outcome.error?.slice(0, 500) ?? (outcome.status === "failed" ? "INTERNAL_ERROR" : null),
-      ...afterRun(task, now),
+      ...afterRun(task, finishedAt, ownsTime),
     } });
     await pruneScheduledHistory(tx, now);
     // Publish the notice with this result. A later invocation cannot
@@ -500,16 +536,14 @@ export async function completeTask(id: string, outcome: Settlement, now: Date, r
  * What a task owes after a run.
  *
  * A repeating task's next run is strictly after this one: a run finishing
- * exactly on its minute must not leave that occurrence due again. A task that
- * runs once is used up only once its own time has come; running it by hand
- * before then leaves the time it was set for still to come.
+ * exactly on its minute must not leave that occurrence due again.
  */
-function afterRun(task: { cron: string | null; timeZone: string; nextRunAt: Date | null }, now: Date) {
-  // A task run only by hand owes nothing afterwards.
-  if (!task.nextRunAt) return {};
-  if (!task.cron) return task.nextRunAt.getTime() > now.getTime() ? {} : { enabled: false };
+function afterRun(task: { cron: string | null; timeZone: string }, now: Date, ownsTime: boolean) {
+  if (!ownsTime) return { scheduleClaimed: false };
+  // A clock correction must not make a used time available again.
+  if (!task.cron) return { enabled: false, scheduleClaimed: true };
   const next = nextCronOccurrence(task.cron, task.timeZone, new Date(now.getTime() + 1));
-  return next ? { nextRunAt: next } : { enabled: false };
+  return { scheduleClaimed: false, ...(next ? { nextRunAt: next } : { enabled: false }) };
 }
 
 // The request owns its claim even between the transaction committing and the
@@ -537,7 +571,7 @@ export function noteUnrecordedRun(runId: string, jobId: string, backupId?: strin
 export async function releaseInterruptedTasks(now = new Date(), jobId?: string): Promise<number> {
   const before = [...unrecorded].filter(([, pending]) => !jobId || pending.jobId === jobId);
   const runs = await db.scheduledRun.findMany({ where: { status: "running", jobId }, select: {
-    id: true, requestId: true, job: { select: { id: true, chatId: true, kind: true, title: true, template: true, prompt: true, notify: true } },
+    id: true, requestId: true, startedAt: true, job: { select: { id: true, chatId: true, kind: true, title: true, template: true, prompt: true, notify: true } },
   } });
   // A commit can be acknowledged late, or a restore can remove the record.
   // Only forget entries already present when this scan began.
@@ -550,7 +584,7 @@ export async function releaseInterruptedTasks(now = new Date(), jobId?: string):
     try {
       if (!job) {
         const closed = await db.scheduledRun.updateMany({ where: { id: run.id, jobId: null, status: "running" },
-          data: { status: "interrupted", errorCode: "INTERRUPTED", finishedAt: now } });
+          data: { status: "interrupted", errorCode: "INTERRUPTED", finishedAt: now < run.startedAt ? run.startedAt : now } });
         if (closed.count) announceSchedulerChange("tasks");
         continue;
       }
@@ -579,10 +613,12 @@ export async function releaseInterruptedTasks(now = new Date(), jobId?: string):
     // schedule and settle the interrupted occurrence in one transaction.
     released += await db.$transaction(async tx => {
       const where = { id: job.id, lastStatus: "running", lastRunAt: job.lastRunAt, runs: { none: { status: "running" } } };
-      const current = await tx.scheduledJob.findFirst({ where, select: { cron: true, timeZone: true, nextRunAt: true } });
+      const current = await tx.scheduledJob.findFirst({ where, select: settlementSchedule });
       if (!current) return 0;
+      const startedAt = job.lastRunAt ?? now;
       const result = await tx.scheduledJob.updateMany({ where,
-        data: { lastStatus: "interrupted", lastError: "INTERRUPTED", ...afterRun(current, now) } });
+        data: { lastStatus: "interrupted", lastError: "INTERRUPTED",
+          ...afterRun(current, now < startedAt ? startedAt : now, ownsOccurrence(current, startedAt)) } });
       return result.count;
     });
   }

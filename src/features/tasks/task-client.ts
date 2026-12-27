@@ -91,6 +91,11 @@ export function weekdayName(day: number): string {
 /** Whether a task runs only when started by hand: no repeat and no time. */
 export const isManualTask = (task: Pick<TaskView, "cron" | "nextRunAt">) => !task.cron && !task.nextRunAt;
 
+export function needsNewTaskTime(task: TaskView) {
+  return !task.enabled && !task.cron && task.nextRunAt !== null
+    && (task.timeConsumed === true || new Date(task.nextRunAt).getTime() <= Date.now());
+}
+
 /** When a task runs, in words: "每天 09:00", "每周一 09:00", the one time it is set for, or only by hand. */
 export function describeSchedule(task: Pick<TaskView, "cron" | "nextRunAt" | "timeZone">): string {
   if (!task.nextRunAt && !task.cron) return t("tasks.schedule.manual");
@@ -118,7 +123,7 @@ export function taskState(task: TaskView): TaskState {
   if (isManualTask(task)) return task.lastStatus === "failed" || task.lastStatus === "interrupted" ? "failed" : "manual";
   // A one-off whose time has come and gone is off because it is finished, not because
   // someone paused it. One run by hand before its time and then switched off is paused.
-  if (!task.enabled) return !task.cron && task.lastStatus === "done" && new Date(task.nextRunAt!).getTime() <= Date.now() ? "finished" : "paused";
+  if (!task.enabled) return task.lastStatus === "done" && needsNewTaskTime(task) ? "finished" : "paused";
   if (task.lastStatus === "skipped") return "skipped";
   if (task.lastStatus === "missed") return "missed";
   return task.lastStatus === "failed" || task.lastStatus === "interrupted" ? "failed" : "scheduled";
