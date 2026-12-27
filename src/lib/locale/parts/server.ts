@@ -206,6 +206,7 @@ export const serverMessages = {
   // --- tasks ---------------------------------------------------------------
 
   // --- chat plumbing -------------------------------------------------------
+  "lib.chat.emptyReportMatch": "请使用不会匹配空字符串的提取表达式。",
   "lib.chat.saveFailed": "回答保存失败，请重新加载会话后重试。",
   "lib.chat.generateFailed": "聊天生成或保存失败，请重试或重新加载会话。",
   "lib.chat.providerUnavailable": "模型服务暂时不可用，请稍后重试。",
@@ -305,6 +306,7 @@ export const serverMessages = {
   "server.approval.notFound": "找不到待审批的工具调用。",
   "server.approval.decisionRequired": "需要给出审批结果。",
   "server.approval.invalidDecision": "审批结果无效。",
+  "server.approval.interrupted": "本轮在审批前中断，操作未执行。",
   "server.approval.noLongerPending": "这项审批已不再等待处理，请刷新会话。",
   "server.approval.inputMismatch": "审批的工具输入与待处理的请求不一致。",
   "server.approval.alreadyProcessed": "这项审批已经处理过。",

@@ -1,4 +1,4 @@
-import type { JSONArray, LanguageModelV3Prompt, LanguageModelV3StreamPart, SharedV3ProviderOptions } from "@ai-sdk/provider";
+import type { JSONArray, LanguageModelV3Content, LanguageModelV3GenerateResult, LanguageModelV3Prompt, LanguageModelV3StreamPart, SharedV3ProviderOptions } from "@ai-sdk/provider";
 import type { ModelMessage } from "ai";
 import { z } from "zod";
 import { modelRefSchema, type ModelRef } from "./preferences-schema";
@@ -46,10 +46,27 @@ export function reasoningOrigin(ref: ModelRef, responseModelId: string, response
 }
 
 /** Record the model reported by the provider for this response. */
-export function tagReasoningPart(part: LanguageModelV3StreamPart, origin?: ReasoningOrigin): LanguageModelV3StreamPart {
-  if (part.type !== "reasoning-start" && part.type !== "reasoning-delta" && part.type !== "reasoning-end"
+export function tagReasoningPart<T extends LanguageModelV3StreamPart | LanguageModelV3Content>(part: T, origin?: ReasoningOrigin): T {
+  if (part.type !== "reasoning" && part.type !== "reasoning-start" && part.type !== "reasoning-delta" && part.type !== "reasoning-end"
     && !(part.type === "tool-call" && part.providerMetadata?.openrouter?.reasoning_details)) return part;
   return { ...part, providerMetadata: origin ? { ...part.providerMetadata, riaReasoning: origin } : withoutReasoningReplay(part.providerMetadata) };
+}
+
+/** Generated OpenRouter reasoning parts each carry one visible block. Give the
+ * final part the full response snapshot, including encrypted blocks, just as
+ * the stream does. A response with only encrypted blocks can use its tool call. */
+export function tagGeneratedReasoning(result: LanguageModelV3GenerateResult, origin?: ReasoningOrigin) {
+  const details = origin?.providerId === "openrouter" ? result.providerMetadata?.openrouter?.reasoning_details : undefined;
+  const snapshot = Array.isArray(details) && details.length
+    ? result.content.filter(part => part.type === "reasoning").at(-1) ?? result.content.find(part => part.type === "tool-call")
+    : undefined;
+  return result.content.map(part => {
+    if (part === snapshot) {
+      const metadata = part.providerMetadata;
+      part = { ...part, providerMetadata: { ...metadata, openrouter: { ...metadata?.openrouter, reasoning_details: details } } };
+    }
+    return tagReasoningPart(part, origin);
+  });
 }
 
 export function withoutReasoningReplay(options?: SharedV3ProviderOptions, keepDetails = false): SharedV3ProviderOptions | undefined {

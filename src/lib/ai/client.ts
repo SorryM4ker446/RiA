@@ -37,23 +37,25 @@ export function getChatModel(ref: ModelRef, options?: ObserveOptions) {
   );
 }
 
-export function getEmbeddingModel(ref: ModelRef) {
+export function getEmbeddingModel(ref: ModelRef, beforeSubmit?: () => Promise<void>) {
   const provider = getModelProvider(ref.providerId);
   return observeEmbeddingModel(
     requireResult(provider.createEmbeddingModel?.(ref.modelId), "embedding"),
-    ref,
+    ref, beforeSubmit,
   );
 }
 
-export function getImageModel(ref: ModelRef, validate?: ModelValidator) {
+export function getImageModel(ref: ModelRef, validate?: ModelValidator, beforeSubmit?: () => Promise<void>) {
   const provider = getModelProvider(ref.providerId);
   return wrapImageModel({
     model: requireResult(provider.createImageModel?.(ref.modelId), "image"),
     middleware: {
       specificationVersion: "v3",
-      async wrapGenerate({ doGenerate }) {
-        return withModelLease("image", ref, model => {
+      async wrapGenerate({ doGenerate, params }) {
+        return withModelLease("image", ref, async model => {
           validate?.(model);
+          await beforeSubmit?.();
+          params.abortSignal?.throwIfAborted();
           return doGenerate();
         });
       },

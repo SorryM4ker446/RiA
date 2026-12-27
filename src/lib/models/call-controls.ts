@@ -1,4 +1,4 @@
-import { estimateAdmissionInput } from "./context-budget";
+import { estimateAdmissionInput } from "./input-size";
 import { randomUUID } from "node:crypto";
 import type { Prisma } from "@prisma/client";
 import { db } from "@/db";
@@ -6,7 +6,7 @@ import { ApiError } from "@/lib/server/api-error";
 import { dataRequestContext } from "@/lib/server/data-operations";
 import { getModelPreferences } from "@/lib/models/preferences";
 import { modelRefKey, defaultModelPreferences, upgradeModelPreferences, type LibraryMode, type ModelRef } from "@/lib/models/preferences-schema";
-import { currentUsageStage, modelCallSource, type CallSource } from "./call-context";
+import { currentUsageStage, isBackgroundCall, modelCallSource, type CallSource } from "./call-context";
 import { holdForAttempt, slotForCall } from "./call-slots";
 
 import { t } from "@/lib/locale";
@@ -23,7 +23,7 @@ export function estimatedCallCost(prompt: unknown, maxOutputTokens: number | und
 export async function beginModelAttempt(input: { mode: LibraryMode; ref: ModelRef; prompt?: unknown; tools?: readonly unknown[]; maxOutputTokens?: number; fallback?: boolean; source?: CallSource; background?: boolean; signal?: AbortSignal }) {
   input.signal?.throwIfAborted();
   const source = input.source ?? modelCallSource();
-  const background = input.background === true || source === "scheduled";
+  const background = isBackgroundCall(source, input.background);
   // A place for the call: the turn's own when it is part of one, otherwise one
   // of its own, waited for when all are taken. Given back when the attempt is
   // recorded (recordModelAttempt), or here when it is not admitted.
@@ -51,10 +51,17 @@ async function admit(input: { mode: LibraryMode; ref: ModelRef; prompt?: unknown
     const limits = preferences.callLimits;
     const rate = preferences.rates[modelRefKey(input.ref)];
     const isMedia = input.mode === "image" || input.mode === "video";
-    const estimate = isMedia ? rate?.perRequest ?? null : estimatedCallCost(input.prompt, input.maxOutputTokens, rate, input.tools);
+    let estimate: number | null;
+    if (isMedia) estimate = rate?.perRequest ?? null;
+    else if (input.mode === "embedding") estimate = rate?.inputPerMillion == null
+      ? null : estimateAdmissionInput(input.prompt) * rate.inputPerMillion / 1_000_000;
+    else estimate = estimatedCallCost(input.prompt, input.maxOutputTokens, rate, input.tools);
     if (background) {
       if ((limits.backgroundMaxEstimatedUsd !== null || limits.backgroundDailyEstimatedUsd !== null) && estimate === null) {
-        throw new ApiError({ code: "BACKGROUND_LIMIT", message: t(isMedia ? "errors.backgroundCostLimitsConfigureMediaRate" : "errors.backgroundCostLimitsAreEnabledConfigureModelInput") });
+        const key = isMedia ? "errors.backgroundCostLimitsConfigureMediaRate"
+          : input.mode === "embedding" ? "errors.backgroundCostLimitsConfigureEmbeddingRate"
+          : "errors.backgroundCostLimitsAreEnabledConfigureModelInput";
+        throw new ApiError({ code: "BACKGROUND_LIMIT", message: t(key) });
       }
       if (limits.backgroundMaxEstimatedUsd !== null && estimate! > limits.backgroundMaxEstimatedUsd) {
         throw new ApiError({ code: "BACKGROUND_LIMIT", message: t("errors.estimatedBackgroundCallCostExceedsThePerCall") });

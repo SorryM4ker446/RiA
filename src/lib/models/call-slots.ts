@@ -1,5 +1,8 @@
-import { AsyncLocalStorage } from "node:async_hooks";
+import { notifyObserver } from "@/lib/agent/observer";
+import { currentTurn } from "@/lib/agent/turn-context";
 import { DEFAULT_MAX_CONCURRENT } from "@/lib/models/preferences-schema";
+
+export { currentTurn, runInTurn, type SlotNotice, type TurnContext } from "@/lib/agent/turn-context";
 
 /*
  * Places for model calls in flight, shared by the whole service.
@@ -18,10 +21,6 @@ import { DEFAULT_MAX_CONCURRENT } from "@/lib/models/preferences-schema";
  */
 
 export type SlotPriority = "foreground" | "background";
-/** What a turn may be told while its calls wait or work: their place in the queue, or a retry under way. */
-export type SlotNotice = { state: "queued"; ahead: number } | { state: "running" } | { state: "retrying"; attempt: number; seconds: number }
-  // An Auto approval review of a tool call is under way.
-  | { state: "reviewing" };
 
 type Waiter = { priority: SlotPriority; grant: () => void; onWait?: (ahead: number) => void };
 type Slots = { inUse: number; queue: Waiter[]; capacity: () => Promise<number>; reading?: Promise<number> };
@@ -43,7 +42,9 @@ export function slotUsage() { return { inUse: slots.inUse, waiting: slots.queue.
 const rank = (priority: SlotPriority) => (priority === "foreground" ? 0 : 1);
 
 function tellPositions() {
-  slots.queue.forEach((waiter, index) => waiter.onWait?.(index));
+  slots.queue.forEach(({ onWait }, index) => {
+    if (onWait) void notifyObserver("model.slot.notify_failed", () => onWait(index));
+  });
 }
 
 /** Gives free places to the work waiting longest at the highest priority. */
@@ -125,29 +126,6 @@ export function releaseForAttempt(attemptId: string | undefined) {
 
 export function activeAttemptIds() { return new Set(attemptSlots.keys()); }
 
-/** A turn under way, which the calls it makes tell when they wait for a place or retry. */
-export type TurnContext = {
-  steering?: import("@/lib/chat/steering").TurnSteering;
-  beginSettlement?: () => void;
-  notify: (notice: SlotNotice) => void;
-  ended: boolean;
-  /** The specific scheduled invocation, including a task started manually. */
-  taskRunId?: string;
-  /** Calls of this turn waiting for a place now; the turn reads as queued while there are any. */
-  waiting?: number;
-};
-const shared = globalThis as typeof globalThis & { modelTurnContext?: AsyncLocalStorage<TurnContext> };
-const turns = shared.modelTurnContext ??= new AsyncLocalStorage<TurnContext>();
-
-/** Runs `work` as part of a turn, so the calls it makes, now or later in its course, tell that turn. */
-export function runInTurn<T>(turn: TurnContext, work: () => T): T { return turns.run(turn, work); }
-
-/** The turn the current work belongs to, while it runs. */
-export function currentTurn(): TurnContext | null {
-  const turn = turns.getStore();
-  return turn && !turn.ended ? turn : null;
-}
-
 /**
  * A place for one model call, waited for when all are taken. `release` gives
  * it back; the caller holds it while the call is in flight (see holdForAttempt).
@@ -159,13 +137,14 @@ export async function slotForCall(priority: SlotPriority, signal?: AbortSignal):
   let waited = false;
   try {
     return { release: await acquireSlot({ priority, signal, ...(turn ? { onWait: (ahead: number) => {
+      if (turn.ended) return;
       if (!waited) { waited = true; turn.waiting = (turn.waiting ?? 0) + 1; }
-      turn.notify({ state: "queued", ahead });
+      return turn.notify({ state: "queued", ahead });
     } } : {}) }) };
   } finally {
     if (turn && waited) {
       turn.waiting = Math.max(0, (turn.waiting ?? 1) - 1);
-      if (turn.waiting === 0 && !turn.ended) turn.notify({ state: "running" });
+      if (turn.waiting === 0 && !turn.ended) void notifyObserver("model.slot.notify_failed", () => turn.notify({ state: "running" }));
     }
   }
 }

@@ -1,6 +1,7 @@
 import assert from "node:assert/strict";
 import { createServer } from "node:http";
 import type { AddressInfo } from "node:net";
+import { setImmediate as nextTurn } from "node:timers/promises";
 import type { LanguageModelV3FunctionTool, LanguageModelV3ToolResultOutput } from "@ai-sdk/provider";
 import { after, before, beforeEach, test } from "node:test";
 
@@ -28,7 +29,7 @@ const server = createServer(async (request, response) => {
   if ("sse" in result) {
     response.writeHead(200, { "Content-Type": "text/event-stream" });
     for (const chunk of result.sse) response.write(`data: ${JSON.stringify(chunk)}\n\n`);
-    response.write("data: [DONE]\n\n");
+    if (!result.truncate) response.write("data: [DONE]\n\n");
     response.end();
     return;
   }
@@ -228,7 +229,7 @@ test("a tool call is streamed as tool input and reported as a tool finish", asyn
   assert.equal(parts.at(-1).finishReason.unified, "tool-calls");
 });
 
-test("interleaved tool arguments produce one complete call per provider index", async () => {
+test("interleaved tool previews follow arrival while complete calls follow the provider index", async () => {
   handler = () => ({ sse: [
     { choices: [{ index: 0, delta: { tool_calls: [
       { index: 2, id: "call_b", function: { name: "second", arguments: '{"b":' } },
@@ -242,9 +243,10 @@ test("interleaved tool arguments produce one complete call per provider index", 
   ] });
   const model = createDeepSeekChatModel({ modelId: "deepseek-v4-pro", getApiKey: () => "test-key", baseURL: deepSeekBaseURL() });
   const parts = await collect((await model.doStream({ prompt: [{ role: "user", content: [{ type: "text", text: "two tools" }] }] })).stream);
+  assert.deepEqual(parts.filter(part => part.type === "tool-input-start").map(part => part.id), ["call_b", "call_a"]);
   assert.deepEqual(parts.filter(part => part.type === "tool-call"), [
-    { type: "tool-call", toolCallId: "call_b", toolName: "second", input: '{"b":2}' },
     { type: "tool-call", toolCallId: "call_a", toolName: "first", input: '{"a":1}' },
+    { type: "tool-call", toolCallId: "call_b", toolName: "second", input: '{"b":2}' },
   ]);
   assert.equal(parts.filter(part => part.type === "tool-input-end").length, 2);
 });
@@ -278,6 +280,196 @@ test("a truncated tool stream emits no executable call even if its arguments par
   const parts = await collect((await model.doStream({ prompt: [{ role: "user", content: [{ type: "text", text: "create task" }] }] })).stream);
   assert.equal(parts.filter(part => part.type === "tool-call").length, 0);
   assert.equal(parts.at(-1).finishReason.unified, "error");
+});
+
+function toolResponse(reason: string | null) {
+  const tool_calls = ["a", "b"].map((id, index) => ({
+    index, id, type: "function", function: { name: "save", arguments: JSON.stringify({ id }) },
+  }));
+  const usage = { prompt_tokens: 12, completion_tokens: 7 };
+  const message = { role: "assistant", reasoning_content: "Checking", content: "Working", tool_calls };
+  handler = (_request, entry) => (entry as { body: { stream: boolean } }).body.stream ? { sse: [
+    { choices: [{ index: 0, delta: message }] },
+    { choices: [{ index: 0, delta: {}, finish_reason: reason }], usage },
+  ] } : { status: 200, json: { choices: [{ index: 0, message, finish_reason: reason }], usage } };
+}
+
+for (const [reason, expected] of [
+  ["length", "length"], ["content_filter", "content-filter"], ["insufficient_system_resource", "error"],
+  ["aborted", "error"], [null, "error"], ["unknown-end", "other"],
+  ["tool_calls", "tool-calls"], ["stop", "tool-calls"],
+] as const) {
+  test(`DeepSeek tool execution requires a completed reply when the finish reason is ${reason}`, async () => {
+    toolResponse(reason);
+    const model = createDeepSeekChatModel({ modelId: "deepseek-v4-pro", getApiKey: () => "test-key" });
+    const generated = await model.doGenerate({ prompt: [] });
+    const parts = await collect((await model.doStream({ prompt: [] })).stream);
+    const allowed = expected === "tool-calls" ? ["a", "b"] : [];
+    assert.deepEqual(generated.content.filter(part => part.type === "tool-call").map(part => part.toolCallId), allowed);
+    assert.deepEqual(parts.filter(part => part.type === "tool-call").map(part => part.toolCallId), allowed);
+    assert.deepEqual(parts.filter(part => part.type === "tool-input-end").map(part => part.id), ["a", "b"]);
+    assert.deepEqual(generated.content.slice(0, 2).map(part => part.type), ["reasoning", "text"]);
+    assert.equal(parts.find(part => part.type === "reasoning-delta").delta, "Checking");
+    for (const result of [generated, parts.at(-1)]) {
+      assert.equal(result.finishReason.unified, expected);
+      assert.equal(result.usage.outputTokens.total, 7);
+    }
+    assert.equal(requests.length, 2);
+  });
+}
+
+test("a conflicting trailer cannot turn a cut-off tool request into a completed one", async () => {
+  handler = () => ({ sse: [
+    { choices: [{ index: 0, delta: { tool_calls: [{ index: 0, id: "a", function: { name: "save", arguments: "{}" } }] }, finish_reason: "length" }] },
+    { choices: [{ index: 0, delta: {}, finish_reason: "tool_calls" }] },
+  ] });
+  const model = createDeepSeekChatModel({ modelId: "deepseek-v4-pro", getApiKey: () => "test-key" });
+  const parts = await collect((await model.doStream({ prompt: [] })).stream);
+  assert.equal(parts.some(part => part.type === "tool-call"), false);
+  assert.equal(parts.at(-1).finishReason.unified, "error");
+});
+
+test("raw chunks expose a truncated action before the tool name without fabricating a preview", async () => {
+  handler = () => ({ sse: [
+    { choices: [{ index: 0, delta: { content: "Saving", tool_calls: [{ index: 0, id: "partial" }] } }] },
+    { choices: [{ index: 0, delta: {}, finish_reason: "length" }] },
+  ] });
+  const model = createDeepSeekChatModel({ modelId: "deepseek-v4-pro", getApiKey: () => "test-key" });
+  const { stream } = await model.doStream({ prompt: [], includeRawChunks: true });
+  const parts = await collect(stream);
+  assert.equal(requests.length, 1);
+  assert.equal(parts.some(part => part.type === "tool-call" || part.type === "tool-input-start"), false);
+  assert.equal(parts.find(part => part.type === "raw").rawValue.choices[0].delta.tool_calls[0].id, "partial");
+  assert.equal(parts.at(-1).finishReason.unified, "length");
+});
+
+test("an index cannot concatenate argument fragments from different upstream call ids", async () => {
+  handler = () => ({ sse: [
+    { choices: [{ index: 0, delta: { tool_calls: [
+      { index: 0, id: "other", function: { name: "save", arguments: "{}" } },
+      { index: 1, id: "first", function: { name: "save", arguments: '{"n":' } },
+    ] } }] },
+    { choices: [{ index: 0, delta: { tool_calls: [{ index: 1, id: "second", function: { arguments: "2}" } }] }, finish_reason: "tool_calls" }] },
+  ] });
+  const model = createDeepSeekChatModel({ modelId: "deepseek-v4-pro", getApiKey: () => "test-key" });
+  const parts = await collect((await model.doStream({ prompt: [] })).stream);
+  assert.equal(parts.some(part => part.type === "tool-call" || part.type === "raw"), false);
+  assert.equal(parts.at(-1).finishReason.unified, "error");
+});
+
+test("an HTTP refusal closes an unread body before returning its status and retry headers", async () => {
+  for (const status of [401, 429, 503]) {
+    let cancelled = 0;
+    const model = createDeepSeekChatModel({ modelId: "deepseek-v4-pro", getApiKey: () => "test-key",
+      fetch: async () => new Response(new ReadableStream({ cancel() { cancelled++; } }), {
+        status, headers: { "Retry-After": "2" },
+      }),
+    });
+    await assert.rejects(async () => model.doStream({ prompt: [] }), { statusCode: status, responseHeaders: { "retry-after": "2" } });
+    assert.equal(cancelled, 1);
+    await assert.rejects(async () => model.doGenerate({ prompt: [] }), { statusCode: status, responseHeaders: { "retry-after": "2" } });
+    assert.equal(cancelled, 2);
+  }
+});
+
+test("a length limit cannot make the SDK run a complete-looking write or start another step", async () => {
+  const { generateText, stepCountIs, streamText, tool } = await import("ai");
+  const { z } = await import("zod");
+  toolResponse("length");
+  const writes: string[] = [];
+  const save = tool({ inputSchema: z.object({ id: z.string() }), execute: async ({ id }) => writes.push(id) });
+  const options = {
+    model: createDeepSeekChatModel({ modelId: "deepseek-v4-pro", getApiKey: () => "test-key" }),
+    prompt: "Save both records", tools: { save }, maxRetries: 0, stopWhen: stepCountIs(2),
+  };
+  const generated = await generateText(options);
+  const streamed = streamText(options);
+  await streamed.consumeStream();
+  assert.equal(generated.finishReason, "length");
+  assert.equal(await streamed.finishReason, "length");
+  assert.deepEqual(writes, []);
+  assert.equal(requests.length, 2);
+});
+
+async function openEventStream(tools?: LanguageModelV3FunctionTool[]) {
+  const cancelled: unknown[] = [];
+  let source!: ReadableStreamDefaultController<Uint8Array>;
+  const body = new ReadableStream<Uint8Array>({
+    start(controller) { source = controller; },
+    cancel(reason) { cancelled.push(reason); },
+  });
+  const model = createDeepSeekChatModel({
+    modelId: "deepseek-v4-pro", getApiKey: () => "test-key",
+    fetch: async () => new Response(body, { headers: { "content-type": "text/event-stream" } }),
+  });
+  const reader = (await model.doStream({ prompt: [], tools })).stream.getReader();
+  assert.equal((await reader.read()).value.type, "stream-start");
+  const send = (data: string) => source.enqueue(new TextEncoder().encode(`data: ${data}\n\n`));
+  return { body, reader, source, send, cancelled };
+}
+
+test("one fragmented tool name cannot delay a sibling preview or rename a published call", async () => {
+  const tools = ["read", "readFile"].map(name => ({ type: "function" as const, name, inputSchema: { type: "object" as const } }));
+  const { reader, source, send } = await openEventStream(tools);
+  send(JSON.stringify({ choices: [{ index: 0, delta: { tool_calls: [
+    { index: 0, id: "first", function: { name: "read", arguments: '{"path":' } },
+    { index: 1, id: "next", function: { name: "readFile", arguments: '{"path":"second"}' } },
+  ] } }] }));
+  assert.deepEqual((await reader.read()).value, { type: "tool-input-start", id: "next", toolName: "readFile" });
+  assert.deepEqual((await reader.read()).value, { type: "tool-input-delta", id: "next", delta: '{"path":"second"}' });
+  send(JSON.stringify({ choices: [{ index: 0, delta: { tool_calls: [
+    { index: 0, function: { name: "File", arguments: '"first"}' } },
+  ] } }] }));
+  assert.deepEqual((await reader.read()).value, { type: "tool-input-start", id: "first", toolName: "readFile" });
+  assert.deepEqual((await reader.read()).value, { type: "tool-input-delta", id: "first", delta: '{"path":' });
+  assert.deepEqual((await reader.read()).value, { type: "tool-input-delta", id: "first", delta: '"first"}' });
+  send(JSON.stringify({ choices: [{ index: 0, finish_reason: "tool_calls",
+    delta: { tool_calls: [{ index: 1, function: { name: "Changed" } }] } }] }));
+  source.close();
+  const tail = [];
+  for (;;) {
+    const item = await reader.read();
+    if (item.done) break;
+    tail.push(item.value);
+  }
+  assert.deepEqual(tail.map(part => part.type), ["tool-input-end", "tool-input-end", "finish"]);
+  const end = tail.at(-1);
+  assert.ok(end?.type === "finish" && end.finishReason.unified === "error");
+});
+
+test("cancelling a pending DeepSeek read closes its response body exactly once", async () => {
+  const { body, reader, cancelled } = await openEventStream();
+  const pending = reader.read();
+  const reason = new DOMException("Stop", "AbortError");
+  await Promise.all([reader.cancel(reason), reader.cancel()]);
+  assert.equal((await pending).done, true);
+  await nextTurn(); // Let the SDK's SSE pipe propagate cancellation to the HTTP body.
+  assert.deepEqual(cancelled, [reason]);
+  assert.equal(body.locked, false);
+});
+
+test("an invalid event closes the HTTP body and preserves the parsing error", async () => {
+  const { body, reader, send, cancelled } = await openEventStream();
+  send("{not valid JSON}");
+  const failure = await reader.read().then(() => assert.fail("Malformed event accepted"), error => error);
+  assert.equal(failure.name, "AI_JSONParseError");
+  await nextTurn();
+  assert.deepEqual(cancelled, [failure]);
+  assert.equal(body.locked, false);
+});
+
+test("a normally completed DeepSeek response releases the body without cancelling it", async () => {
+  const { body, reader, source, send, cancelled } = await openEventStream();
+  send(JSON.stringify({ choices: [{ index: 0, delta: {}, finish_reason: "stop" }] }));
+  send("[DONE]");
+  source.close();
+  const { value } = await reader.read();
+  assert.ok(value?.type === "finish");
+  assert.equal(value.finishReason.unified, "stop");
+  assert.equal((await reader.read()).done, true);
+  await reader.cancel();
+  assert.deepEqual(cancelled, []);
+  assert.equal(body.locked, false);
 });
 
 test("reasoning produced in a turn is sent back with the next request that carries tools", async () => {

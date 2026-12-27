@@ -708,7 +708,7 @@ export const pageMessages = {
   "tasks.rules.note": "你手动点“立即运行”的任务不计入这些上限。",
   "tasks.rules.helpTitle": "这些规则怎么算",
   "tasks.rules.helpRuns": "每次自动运行算一次，不论模型在这次运行里调用了几次工具。超过次数的运行会被跳过并通知你，下一次按计划照常进行。",
-  "tasks.rules.helpMoney": "费用上限按每次模型调用的预估计算，需要先在模型设置里填好价格；留空表示不限制。达到上限时，运行会在那一步停止。",
+  "tasks.rules.helpMoney": "请先在模型设置里填写价格。每次调用前会预估费用，缺少价格或超出额度时会阻止该次调用。留空表示不限制。",
   "tasks.rules.helpDay": "“每日”按预算时区计算，",
   "tasks.rules.helpDayLink": "在模型设置里修改。",
   "tasks.rules.helpRunning": "任务只在应用运行时执行。如果关闭窗口就退出应用，到点的任务不会运行，",

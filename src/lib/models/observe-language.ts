@@ -1,6 +1,5 @@
-import { identifierSchema } from "@/lib/server/identifier";
+import { notifyObserver } from "@/lib/agent/observer";
 import { randomUUID } from "node:crypto";
-import type { LanguageModelV3Content } from "@ai-sdk/provider";
 import { wrapLanguageModel, wrapEmbeddingModel, type LanguageModel, type EmbeddingModel } from "ai";
 import { t } from "@/lib/locale";
 import { dataRequestContext } from "@/lib/server/data-operations";
@@ -8,17 +7,20 @@ import { ApiError } from "@/lib/server/api-error";
 import { acquireModelLease, getModelPreferences, modelInLibrary, withModelLease } from "@/lib/models/preferences";
 import { getModelProvider, type ReasoningPreference } from "@/lib/models/providers";
 import { canFallback, recordModelAttempt } from "@/lib/models/usage";
-import { modelCallSource } from "./call-context";
+import { isBackgroundCall, modelCallSource } from "./call-context";
 import { beginModelAttempt } from "./call-controls";
-import { currentTurn } from "./call-slots";
+import { currentTurn } from "@/lib/agent/turn-context";
 import { type ModelPreferences, type ModelRef } from "@/lib/models/preferences-schema";
 import { modelRefKey } from "@/lib/models/preferences-schema";
 import { assertContextFits, contextBudget, estimateContextTokens, MIN_CALIBRATION, requestOutputCap, type ContextBudget } from "./context-budget";
 import { contextCalibration } from "./context-calibration";
 import { MODEL_RETRIES, QUICK_RETRIES, retryDelay, waitForRetry } from "./model-retry";
 import { continueTruncated } from "./continuation";
+import { completedGeneration, generationFailure, responseFinish } from "./response-finish";
+import { distinguishToolCalls, inspectToolBatch, reserveToolIds, type LocalToolBatch } from "./response-tools";
+import { toolStreamGuard } from "./providers/tool-stream";
 import { needsCacheBreakpoints, withCacheBreakpoints } from "./prompt-cache";
-import { projectReasoning, reasoningOrigin, tagReasoningPart } from "./reasoning-replay";
+import { projectReasoning, reasoningOrigin, tagGeneratedReasoning, tagReasoningPart } from "./reasoning-replay";
 import { projectTerminalInputs, sanitizeTerminalToolCall } from "@/lib/terminal/model-input";
 
 type Model = Extract<LanguageModel, { specificationVersion: "v3" }>;
@@ -61,62 +63,6 @@ const hasImages = (prompt: Prompt) => prompt.some(message => {
     && part.output.value.some(item => item.type === "image-data" || item.type === "image-url"));
 });
 
-function reserveToolIds(prompt: Prompt, used: Set<string>) {
-  for (const message of prompt) if (message.role === "assistant" || message.role === "tool") {
-    for (const part of message.content) if ("toolCallId" in part) used.add(part.toolCallId);
-  }
-}
-
-function distinguishToolCalls(used: Set<string>) {
-  type Call = { stable: string; toolName?: string; ended?: boolean; called: boolean; resolved: boolean };
-  const responseIds = new Map<string, Call[]>();
-  const start = (id: string, toolName?: string): Call => {
-    let stable = identifierSchema.safeParse(id).success ? id : `call_${randomUUID()}`;
-    while (used.has(stable)) stable = `call_${randomUUID()}`;
-    used.add(stable);
-    const calls = responseIds.get(id) ?? [];
-    const call = { stable, toolName, called: false, resolved: false };
-    calls.push(call);
-    responseIds.set(id, calls);
-    return call;
-  };
-  return <T extends Part | LanguageModelV3Content>(part: T): T => {
-    switch (part.type) {
-      case "tool-input-start":
-        return { ...part, id: start(part.id, part.toolName).stable };
-      case "tool-input-delta":
-        return { ...part, id: (responseIds.get(part.id)?.at(-1) ?? start(part.id)).stable };
-      case "tool-input-end": {
-        const call = responseIds.get(part.id)?.find(item => !item.ended) ?? start(part.id);
-        call.ended = true;
-        return { ...part, id: call.stable };
-      }
-      case "tool-call": {
-        // An adapter may emit every input before its batch of calls. If it
-        // reuses an id, match by name and then in emission order.
-        const calls = responseIds.get(part.toolCallId);
-        const call = calls?.find(item => !item.called && item.toolName === part.toolName)
-          // A streamed preview may have only the first fragment of the name.
-          ?? calls?.find(item => !item.called)
-          ?? start(part.toolCallId, part.toolName);
-        call.called = true;
-        call.toolName = part.toolName;
-        return { ...part, toolCallId: call.stable };
-      }
-      case "tool-result":
-      case "tool-approval-request": {
-        const calls = responseIds.get(part.toolCallId);
-        const call = calls?.find(item => item.called && !item.resolved && (part.type === "tool-approval-request" || item.toolName === part.toolName))
-          ?? calls?.at(-1) ?? start(part.toolCallId);
-        if (part.type !== "tool-result" || !part.preliminary) call.resolved = true;
-        return { ...part, toolCallId: call.stable };
-      }
-      default:
-        return part;
-    }
-  };
-}
-
 /**
  * How long a chat model that failed stays degraded. Within the window its calls
  * go to the fallback first, instead of every request waiting on the same
@@ -147,7 +93,7 @@ export function observeLanguageModel(model: Model, ref: ModelRef, alternate: (re
   // The SDK uses one ID namespace for all tool parts in an assistant message.
   const usedToolIds = new Set(options.reservedToolCallIds);
   const callSource = modelCallSource();
-  const background = callSource === "scheduled" || options.scheduled === true;
+  const background = isBackgroundCall(callSource, options.scheduled);
   // An unattended call under a money ceiling spends its allowance on every
   // attempt, so it is not retried; without one it is, like any other.
   const retriable = async () => {
@@ -157,7 +103,10 @@ export function observeLanguageModel(model: Model, ref: ModelRef, alternate: (re
     return limits.backgroundMaxEstimatedUsd === null && limits.backgroundDailyEstimatedUsd === null;
   };
   /** The wait before trying again, said on the turn's stream so the page can show it. */
-  const announceRetry = (attempt: number, delay: number) => currentTurn()?.notify({ state: "retrying", attempt, seconds: Math.max(1, Math.round(delay / 1000)) });
+  const announceRetry = (attempt: number, delay: number) => {
+    const turn = currentTurn();
+    if (turn) void notifyObserver("model.retry.notify_failed", () => turn.notify({ state: "retrying", attempt, seconds: Math.max(1, Math.round(delay / 1000)) }));
+  };
   // A background call under a monetary ceiling is priced from its output cap, so
   // one with no known limit, which otherwise sends none, is bounded by the
   // planning reservation: it needs a figure to be priced at all.
@@ -211,6 +160,37 @@ export function observeLanguageModel(model: Model, ref: ModelRef, alternate: (re
     return own ? { ...params, providerOptions: { ...params.providerOptions, ...own } } : params;
   };
 
+  // Generation and streaming use the same prompt projection, admission
+  // estimate and retry policy. Only a provider failure can change models.
+  const prepareRequest = async (selected: ModelRef, params: StreamParams, cachePrefix: boolean) => {
+    const projected = { ...params, prompt: projectTerminalInputs(projectReasoning(params.prompt, selected, true)) };
+    return withReasoning(selected, { ...projected, maxOutputTokens: await plannedCap(selected, projected),
+      ...(cachePrefix && needsCacheBreakpoints(selected) ? { prompt: withCacheBreakpoints(projected.prompt) } : {}) });
+  };
+  const admit = (ref: ModelRef, params: StreamParams, fallback: boolean) =>
+    beginModelAttempt({ mode: "chat", ref, source: callSource, background, prompt: params.prompt, tools: params.tools,
+      maxOutputTokens: params.maxOutputTokens, fallback, signal: params.abortSignal });
+  function attempts(candidates: ModelRef[], signal?: AbortSignal) {
+    let index = 0, retries = 0;
+    return {
+      get selected() { return candidates[index]; },
+      async recover(error: unknown) {
+        if (signal?.aborted) throw error;
+        const next = candidates[index + 1];
+        const delay = await retriable() ? retryDelay(error, retries, signal, next ? QUICK_RETRIES : MODEL_RETRIES) : null;
+        if (delay !== null) {
+          announceRetry(++retries, delay);
+          await waitForRetry(delay, signal);
+          return;
+        }
+        if (!next || !canFallback(error, signal)) throw error;
+        noteFallingBack(candidates[index], next);
+        index++;
+        retries = 0;
+      },
+    };
+  }
+
   return wrapLanguageModel({ model, middleware: {
     specificationVersion: "v3",
     async wrapGenerate({ params }) {
@@ -220,41 +200,41 @@ export function observeLanguageModel(model: Model, ref: ModelRef, alternate: (re
       // A generated result is delivered whole, so any failure precedes output:
       // a transient one is retried as its own admitted, recorded attempt, and
       // one the fallback may answer moves on to it.
-      for (let attempt = 0, retries = 0; ;) {
-        const selected = candidates[attempt], started = Date.now();
+      const plan = attempts(candidates, params.abortSignal);
+      for (;;) {
+        const selected = plan.selected, started = Date.now();
         const isFallback = !sameRef(selected, modelRef);
         let admission: Awaited<ReturnType<typeof beginModelAttempt>> | undefined;
-        let submitted = false;
+        let awaitingProvider = false;
         try {
           if (!sameRef(selected, current)) base = await switchTo(selected, params);
-          const projected = { ...base, prompt: projectTerminalInputs(projectReasoning(base.prompt, selected, true)) };
-          const selectedParams = await withReasoning(selected, { ...projected, maxOutputTokens: await plannedCap(selected, projected),
-            ...(options?.readsCachedPrefix && needsCacheBreakpoints(selected) ? { prompt: withCacheBreakpoints(projected.prompt) } : {}) });
+          const selectedParams = await prepareRequest(selected, base, options.readsCachedPrefix === true);
           const result = await withModelLease("chat", selected, async () => {
-            admission = await beginModelAttempt({ mode: "chat", ref: selected, source: callSource, background, prompt: selectedParams.prompt, tools: selectedParams.tools, maxOutputTokens: selectedParams.maxOutputTokens, fallback: isFallback, signal: params.abortSignal });
-            if (options.beforeSubmit) {
-              await options.beforeSubmit();
-              params.abortSignal?.throwIfAborted();
-            }
-            submitted = true;
-            return (isFallback ? alternate(selected) : model).doGenerate(selectedParams);
+            admission = await admit(selected, selectedParams, isFallback);
+            const provider = isFallback ? alternate(selected) : model;
+            await options.beforeSubmit?.();
+            params.abortSignal?.throwIfAborted();
+            awaitingProvider = true;
+            const result = await provider.doGenerate(selectedParams);
+            awaitingProvider = false;
+            const batch = result.content.reduce<LocalToolBatch>(inspectToolBatch, "none");
+            return { ...result, finishReason: responseFinish(provider.provider, result.finishReason, batch) };
           });
-          if (admission) await recordModelAttempt({ attemptId: admission.id, requestId: context?.requestId, mode: "chat", modelId: selected.modelId, modelProvider: selected.providerId, started, usage: result.usage, metadata: result.providerMetadata, fallback: isFallback, rate: admission.rate });
-          noteAnswered(selected);
+          const failure = generationFailure(result.finishReason);
+          const receipt = admission;
+          admission = undefined;
+          if (receipt) await recordModelAttempt({ attemptId: receipt.id, requestId: context?.requestId, mode: "chat", modelId: selected.modelId, modelProvider: selected.providerId, started, usage: result.usage, metadata: result.providerMetadata, error: failure, fallback: isFallback, rate: receipt.rate });
+          if (!failure) noteAnswered(selected);
           reserveToolIds(selectedParams.prompt, usedToolIds);
           const distinguish = distinguishToolCalls(usedToolIds);
-          return { ...result, content: result.content.map(part => distinguish(part.type === "tool-call" ? sanitizeTerminalToolCall(part) : part)) };
+          const origin = result.response?.modelId ? reasoningOrigin(selected, result.response.modelId, randomUUID()) : undefined;
+          const content = tagGeneratedReasoning(result, origin).filter(part =>
+            part.type !== "tool-call" || part.providerExecuted || completedGeneration(result.finishReason.unified));
+          return { ...result, content: content.map(part => distinguish(part.type === "tool-call" ? sanitizeTerminalToolCall(part) : part)) };
         } catch (error) {
           if (admission) await recordModelAttempt({ attemptId: admission.id, requestId: context?.requestId, mode: "chat", modelId: selected.modelId, modelProvider: selected.providerId, started, error, fallback: isFallback });
-          // Local authorization can stop the call after admission. Retrying
-          // or degrading the model would charge more attempts for that stop.
-          if (admission && !submitted) throw error;
-          // The fallback, when there is one left to try, takes over quickly; the last model is waited for.
-          const delay = admission && await retriable() ? retryDelay(error, retries, params.abortSignal, attempt + 1 < candidates.length ? QUICK_RETRIES : MODEL_RETRIES) : null;
-          if (delay !== null) { retries++; announceRetry(retries, delay); await waitForRetry(delay, params.abortSignal); continue; }
-          if (attempt + 1 >= candidates.length || !canFallback(error, params.abortSignal)) throw error;
-          noteFallingBack(selected, candidates[attempt + 1]);
-          attempt++; retries = 0;
+          if (!awaitingProvider) throw error;
+          await plan.recover(error);
         }
       }
     },
@@ -274,23 +254,53 @@ export function observeLanguageModel(model: Model, ref: ModelRef, alternate: (re
       reserveToolIds(params.prompt, usedToolIds);
       // Each candidate is retried after a transient failure before the next is
       // tried. Only failures before any part reaches the caller get here.
-      for (let attempt = 0, retries = 0; ;) {
-        const selected = candidates[attempt], started = Date.now();
+      const plan = attempts(candidates, params.abortSignal);
+      for (;;) {
+        const selected = plan.selected, started = Date.now();
         const isFallback = !sameRef(selected, modelRef);
         let reader: ReadableStreamDefaultReader<Part> | undefined;
+        let guard: ReturnType<typeof toolStreamGuard>;
         let finished: Extract<Part, { type: "finish" }> | undefined;
         let streamError: unknown;
-        let recorded = false;
-        let submitted = false;
+        let settlement: Promise<void> | undefined;
+        const signal = params.abortSignal;
+        let cancelled = false;
+        let output: ReadableStreamDefaultController<Part> | undefined;
+        let awaitingProvider = false;
         let admission: Awaited<ReturnType<typeof beginModelAttempt>> | undefined;
         let releaseLease: (() => Promise<void>) | undefined;
         const context = dataRequestContext();
         const record = async (error?: unknown) => {
-          if (recorded) return; recorded = true;
           try {
             if (!admission) return;
             await recordModelAttempt({ attemptId: admission.id, requestId: context?.requestId, mode: "chat", modelId: selected.modelId, modelProvider: selected.providerId, started, usage: finished?.usage, metadata: finished?.providerMetadata, error, fallback: isFallback, rate: admission.rate });
           } finally { await releaseLease?.(); }
+        };
+        // EOF, failure and cancellation can overlap while usage is being saved.
+        // The first outcome owns the reader and lease until settlement completes.
+        const settle = (outcome: "ended" | "failed" | "cancelled", reason?: unknown) => {
+          if (settlement) return settlement;
+          signal?.removeEventListener("abort", stop);
+          // Publish the shared promise before calling a provider that may re-enter cancellation.
+          return settlement = Promise.resolve().then(async () => {
+            try {
+              if (outcome !== "ended") await reader?.cancel(reason);
+            } catch (error) {
+              // Preserve an existing provider failure or stop when closing its stream.
+              if (outcome === "cancelled") throw error;
+              if (error !== reason) console.error("model.stream.cancel_failed");
+            } finally {
+              reader?.releaseLock();
+              await record(outcome === "cancelled" ? new DOMException("Cancelled", "AbortError") : reason);
+            }
+          });
+        };
+        const stop = () => {
+          cancelled = true;
+          void settle("failed", signal?.reason).then(
+            () => output?.error(signal?.reason),
+            error => { console.error("model.stream.settle_failed"); output?.error(error); },
+          );
         };
         try {
           if (!continuing && !sameRef(selected, current)) {
@@ -299,33 +309,44 @@ export function observeLanguageModel(model: Model, ref: ModelRef, alternate: (re
           }
           const lease = await acquireModelLease("chat", selected);
           releaseLease = lease.release;
-          const projected = { ...base, prompt: projectTerminalInputs(projectReasoning(base.prompt, selected, true)) };
-          const selectedParams = await withReasoning(selected, { ...projected, maxOutputTokens: await plannedCap(selected, projected),
-            // Chat steps repeat their prefix across turns and tool steps, so a
-            // cache write is read back; one-off generated calls are not marked.
-            ...(needsCacheBreakpoints(selected) ? { prompt: withCacheBreakpoints(projected.prompt) } : {}) });
-          admission = await beginModelAttempt({ mode: "chat", ref: selected, source: callSource, background, prompt: selectedParams.prompt, tools: selectedParams.tools, maxOutputTokens: selectedParams.maxOutputTokens, fallback: isFallback, signal: params.abortSignal });
-          if (options.beforeSubmit) {
-            await options.beforeSubmit();
-            params.abortSignal?.throwIfAborted();
-          }
-          submitted = true;
-          const result = await (isFallback ? alternate(selected) : model).doStream(selectedParams);
-          reader = result.stream.getReader();
+          const selectedParams = await prepareRequest(selected, base, true);
+          admission = await admit(selected, selectedParams, isFallback);
+          const provider = isFallback ? alternate(selected) : model;
+          guard = toolStreamGuard(provider.provider, selectedParams.includeRawChunks);
+          await options.beforeSubmit?.();
+          params.abortSignal?.throwIfAborted();
+          awaitingProvider = true;
+          const result = await provider.doStream(guard ? { ...selectedParams, includeRawChunks: true } : selectedParams);
+          const source = result.stream.getReader();
+          reader = source;
+          const read = async (): Promise<ReadableStreamReadResult<Part>> => {
+            for (;;) {
+              const item = await source.read();
+              if (item.done || cancelled) return item;
+              const part = guard ? guard.accept(item.value) : item.value;
+              if (part) return { done: false, value: part };
+            }
+          };
           const buffered: Part[] = [];
+          // The SDK may stop consuming without cancelling the provider. Keep
+          // the reader interruptible from the first read through transport EOF.
+          signal?.throwIfAborted();
+          signal?.addEventListener("abort", stop, { once: true });
           for (;;) {
-            const item = await reader.read();
+            const item = await read();
+            signal?.throwIfAborted();
             if (item.done) throw new Error("Provider ended without a result");
             if (item.value.type === "error") throw item.value.error;
             if (item.value.type === "finish") {
               finished = item.value;
-              if (item.value.finishReason.unified === "error") throw new Error("Provider failed before output");
+              const failure = generationFailure(item.value.finishReason);
+              // A gateway can withhold encrypted reasoning or a partial
+              // action from its visible stream. Neither can be replayed.
+              if (failure && !guard?.preventsRetry) throw failure;
             }
             buffered.push(item.value);
             if (!["stream-start", "response-metadata", "text-start", "reasoning-start"].includes(item.value.type) || buffered.length >= 32) break;
           }
-          const source = reader;
-          let cancelled = false;
           const responseId = randomUUID();
           // Some adapters publish the response ID and model as separate events.
           const metadataOrigin = (part: Part) => part.type === "response-metadata" && part.modelId
@@ -333,7 +354,13 @@ export function observeLanguageModel(model: Model, ref: ModelRef, alternate: (re
           let origin = buffered.map(metadataOrigin).find(value => value !== undefined);
           let capturedDetails: string | undefined;
           const distinguish = distinguishToolCalls(usedToolIds);
+          let batch: LocalToolBatch = "none";
           const emit = (controller: ReadableStreamDefaultController<Part>, part: Part) => {
+            batch = inspectToolBatch(batch, part);
+            if (part.type === "finish") {
+              finished = { ...part, finishReason: responseFinish(provider.provider, part.finishReason, batch) };
+              part = finished;
+            }
             origin ??= metadataOrigin(part);
             const details = "providerMetadata" in part ? part.providerMetadata?.openrouter?.reasoning_details : undefined;
             if (origin?.providerId === "openrouter" && Array.isArray(details) && details.length) {
@@ -350,46 +377,45 @@ export function observeLanguageModel(model: Model, ref: ModelRef, alternate: (re
             controller.enqueue(tagReasoningPart(distinct.type === "tool-call" ? sanitizeTerminalToolCall(distinct) : distinct, origin));
           };
           const observed = new ReadableStream<Part>({
-            start(controller) { for (const part of buffered) emit(controller, part); },
+            start(controller) {
+              output = controller;
+              for (const part of buffered) emit(controller, part);
+            },
             async pull(controller) {
               try {
-                const item = await source.read();
+                const item = await read();
                 if (cancelled) return;
-                if (item.done) { source.releaseLock(); await record(streamError ?? (finished?.finishReason.unified === "error" || !finished ? new Error("Incomplete model stream") : undefined)); controller.close(); return; }
-                if (item.value.type === "finish") finished = item.value;
+                if (item.done) {
+                  await settle("ended", streamError ?? (finished ? generationFailure(finished.finishReason) : new Error("Incomplete model stream")));
+                  if (!cancelled) controller.close();
+                  return;
+                }
+                if (finished && item.value.type !== "raw" && item.value.type !== "response-metadata") streamError = new Error("Conflicting stream ending");
                 if (item.value.type === "error") streamError = item.value.error ?? new Error("Model stream failed");
                 emit(controller, item.value);
               } catch (error) {
                 if (cancelled) return;
-                await source.cancel(error).catch(() => undefined);
-                source.releaseLock();
-                await record(error); controller.error(error);
+                await settle("failed", error);
+                if (!cancelled) controller.error(error);
               }
             },
-            async cancel(reason) { cancelled = true; try { await source.cancel(reason); } finally { source.releaseLock(); await record(new DOMException("Cancelled", "AbortError")); } },
+            cancel(reason) { cancelled = true; return settle("cancelled", reason); },
           });
           noteAnswered(selected);
           // A continuation is a call of its own through this same wrapper:
           // admitted, recorded, retried and context-checked like any other.
-          return { ...result, stream: continueTruncated(observed, base, next => stream({ params: next, continuing: selected }), options.yieldTextLimit) };
+          return { ...result, stream: continueTruncated(observed, base, next => stream({ params: next, continuing: selected }), options.yieldTextLimit, guard) };
         } catch (error) {
-          try { await reader?.cancel(); } catch { /* Preserve the original provider failure. */ }
-          reader?.releaseLock();
-          await record(error);
-          if (admission && !submitted) throw error;
-          // The fallback, when there is one left to try, takes over quickly; the last model is waited for.
-          const delay = admission && await retriable() ? retryDelay(error, retries, params.abortSignal, attempt + 1 < candidates.length ? QUICK_RETRIES : MODEL_RETRIES) : null;
-          if (delay !== null) { retries++; announceRetry(retries, delay); await waitForRetry(delay, params.abortSignal); continue; }
-          if (attempt + 1 >= candidates.length || !canFallback(error, params.abortSignal)) throw error;
-          noteFallingBack(selected, candidates[attempt + 1]);
-          attempt++; retries = 0;
+          await settle("failed", error);
+          if (!awaitingProvider || guard?.preventsRetry) throw error;
+          await plan.recover(error);
         }
       }
     },
   } });
 }
 
-export function observeEmbeddingModel(model: Embed, ref: ModelRef) {
+export function observeEmbeddingModel(model: Embed, ref: ModelRef, beforeSubmit?: () => Promise<void>) {
   const modelRef = ref;
   return wrapEmbeddingModel({ model, middleware: { specificationVersion: "v3", async wrapEmbed({ doEmbed, params }) {
    const context = dataRequestContext();
@@ -397,6 +423,8 @@ export function observeEmbeddingModel(model: Embed, ref: ModelRef) {
    let admission: Awaited<ReturnType<typeof beginModelAttempt>> | undefined;
    return withModelLease("embedding", modelRef, async () => {
      admission = await beginModelAttempt({ mode: "embedding", ref: modelRef, prompt: params.values, source: "embedding", signal: params.abortSignal });
+     await beforeSubmit?.();
+     params.abortSignal?.throwIfAborted();
      return doEmbed();
    }).then(async result => {
      if (admission) await recordModelAttempt({ attemptId: admission.id, source: "embedding", requestId: context?.requestId, mode: "embedding", modelId: modelRef.modelId, modelProvider: modelRef.providerId, started, usage: result.usage, metadata: result.providerMetadata, rate: admission!.rate });

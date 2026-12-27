@@ -17,8 +17,8 @@ process.env.APP_RUNTIME = "test";
 const FLASH = { providerId: "deepseek" as const, modelId: "deepseek-flash" };
 const PRO = { providerId: "deepseek" as const, modelId: "deepseek-v4-pro" };
 type NativeDetail = { type: "reasoning.text"; text: string; signature: string; format: string } | { type: "reasoning.encrypted"; data: string; format: string };
-type Step = { reasoning?: string; details?: NativeDetail[]; text?: string; status?: number; responseModel?: string | null;
-  finish?: "length"; call?: { id: string; name: string; args: unknown }; beforeReply?: () => Promise<void> };
+type Step = { reasoning?: string; details?: NativeDetail[]; text?: string; status?: number; responseModel?: string | null; toolDeltas?: unknown[][];
+  finish?: "length" | "stop"; call?: { id: string; name: string; args: unknown }; beforeReply?: () => Promise<void> };
 type WireMessage = { role: string; content?: string; reasoning_content?: string; reasoning_details?: NativeDetail[];
   tool_call_id?: string; tool_calls?: { id: string; function: { name: string; arguments: string } }[] };
 const bodies: { model: string; messages: WireMessage[]; tools: unknown }[] = [];
@@ -37,7 +37,9 @@ globalThis.fetch = async (input, init) => {
   const model = step.responseModel === null ? undefined : step.responseModel ?? body.model;
   // The model's own spacing in its arguments is not what later requests repeat.
   const calls = step.call && [{ id: step.call.id, type: "function", function: { name: step.call.name, arguments: JSON.stringify(step.call.args, null, 1) } }];
-  if (!body.stream) return Response.json({ id: "x", model, choices: [{ index: 0, message: { role: "assistant", content: step.text ?? null, tool_calls: calls }, finish_reason: calls ? "tool_calls" : "stop" }],
+  if (!body.stream) return Response.json({ id: "x", model, choices: [{ index: 0, message: { role: "assistant", content: step.text ?? null, tool_calls: calls,
+    ...(url.includes("openrouter.ai") ? { reasoning: step.reasoning, reasoning_details: step.details } : { reasoning_content: step.reasoning }),
+  }, finish_reason: step.finish ?? (calls ? "tool_calls" : "stop") }],
     usage: { prompt_tokens: 100, completion_tokens: 5, total_tokens: 105 } });
   const chunk = (delta: unknown, finish: string | null = null, usage?: unknown) => `data: ${JSON.stringify({ id: "x", model, choices: [{ index: 0, delta, finish_reason: finish }], ...(usage ? { usage } : {}) })}\n\n`;
   return new Response([
@@ -45,7 +47,8 @@ globalThis.fetch = async (input, init) => {
     ...(step.details ? [chunk({ reasoning_details: step.details })] : []),
     ...(step.text ? [chunk({ content: step.text })] : []),
     ...(calls ? [chunk({ tool_calls: [{ index: 0, ...calls[0] }] })] : []),
-    chunk({}, step.finish ?? (step.call ? "tool_calls" : "stop"), { prompt_tokens: 100, completion_tokens: 5, total_tokens: 105, prompt_cache_hit_tokens: 0 }),
+    ...(step.toolDeltas ?? []).map(tool_calls => chunk({ tool_calls })),
+    chunk({}, step.finish ?? (step.call || step.toolDeltas ? "tool_calls" : "stop"), { prompt_tokens: 100, completion_tokens: 5, total_tokens: 105, prompt_cache_hit_tokens: 0 }),
     "data: [DONE]\n\n",
   ].join(""), { status: 200, headers: { "content-type": "text/event-stream" } });
 };
@@ -267,6 +270,90 @@ test("continuing a stopped verification gives a new command its own terminal ses
     assert.equal(args.autoReview, undefined);
   }
 });
+
+test("split tool names keep the same identity in the live preview, persisted approval and actual execution", async () => {
+  await configureHistoryModels();
+  const { id } = await db.chat.create({ data: { title: "Split names", approvalRule: "ask" } });
+  const task = { title: "Weekly status", prompt: "Review the report.", cron: "0 9 * * 1", timeZone: "UTC" };
+  const args = JSON.stringify(task);
+  script = [{ toolDeltas: [
+    [{ index: 0, id: "same", function: { name: "create", arguments: args.slice(0, 9) } },
+      { index: 1, id: "same", function: { name: "readConversationHistory", arguments: '{"query":' } }],
+    [{ index: 1, function: { arguments: '"fixture"}' } }, { index: 0, function: { name: "Task", arguments: args.slice(9) } }],
+  ] }];
+  const response = await postChat(id, FLASH, [user("two", "Read the history and schedule a weekly review.")]);
+  assert.equal(response.status, 200);
+  const events = (await response.text()).split("\n").filter(line => line.startsWith("data: {")).map(line => JSON.parse(line.slice(6)));
+  const previews = events.filter(part => part.type === "tool-input-start");
+  assert.equal(new Set(previews.map(part => part.toolCallId)).size, 2);
+  const history = await loadHistory(id);
+  const pending = history.at(-1)?.parts.find(part => "state" in part && part.state === "approval-requested");
+  assert.ok(pending && "toolCallId" in pending && "approval" in pending && pending.approval);
+  assert.equal(pending.type, "tool-createTask");
+  for (const part of previews) {
+    const complete = events.find(event => event.type === "tool-input-available" && event.toolCallId === part.toolCallId);
+    assert.equal(part.toolName, complete.toolName);
+    assert.equal(events.filter(event => event.type === "tool-input-delta" && event.toolCallId === part.toolCallId)
+      .map(event => event.inputTextDelta).join(""), part.toolCallId === pending.toolCallId ? args : '{"query":"fixture"}');
+  }
+  assert.equal(await db.scheduledJob.count({ where: { title: task.title } }), 0);
+  Object.assign(pending, { state: "approval-responded", approval: { ...pending.approval, approved: true } });
+  const [resumed] = await answer(id, FLASH, history, [{ text: "Scheduled." }]);
+  const original = paired(resumed, pending.toolCallId).tool_calls!.find(call => call.id === pending.toolCallId);
+  assert.equal(original?.function.name, "createTask");
+  assert.equal(await db.scheduledJob.count({ where: { title: task.title } }), 1);
+});
+
+test("tool name fragments distinguish an offered prefix from a zero-argument call", async () => {
+  const { streamText, tool } = await import("ai");
+  const { z } = await import("zod");
+  const { createDeepSeekChatModel } = await import("@/lib/models/providers/deepseek-chat");
+  const executed: string[] = [];
+  const read = tool({ inputSchema: z.object({}), execute: async () => executed.push("read") });
+  const readFile = tool({ inputSchema: z.object({ path: z.string() }), execute: async ({ path }) => executed.push(path) });
+  script = [{ toolDeltas: [
+    [{ index: 0, id: "detail", function: { name: "read", arguments: '{"path":' } },
+      { index: 1, id: "empty", function: { name: "read", arguments: "" } }],
+    [{ index: 0, function: { name: "File", arguments: '"report"}' } }],
+  ] }];
+  const result = streamText({ model: createDeepSeekChatModel({ modelId: FLASH.modelId, getApiKey: () => "offline" }),
+    prompt: "Read", tools: { read, readFile }, maxRetries: 0 });
+  const previews = new Map<string, string>();
+  for await (const part of result.fullStream) {
+    if (part.type === "tool-input-start") previews.set(part.id, part.toolName);
+    if (part.type === "tool-call") assert.equal(previews.get(part.toolCallId), part.toolName);
+  }
+  assert.equal(previews.get("detail"), "readFile");
+  assert.equal(previews.get("empty"), "read");
+  assert.deepEqual(executed.sort(), ["read", "report"]);
+});
+
+for (const approvalRule of ["full", "ask"] as const) {
+  test(`a broken argument across DeepSeek fragments prevents execution and approval of the entire batch under ${approvalRule} access`, async () => {
+    await configureHistoryModels();
+    const { id } = await db.chat.create({ data: { title: "Interrupted tool batch", approvalRule } });
+    const task = { title: "Unconfirmed " + approvalRule, prompt: "Check progress.", cron: "0 9 * * 1", timeZone: "UTC" };
+    const before = bodies.length;
+    script = [{ toolDeltas: [
+      [{ index: 0, id: "write", function: { name: "create", arguments: "" } },
+        { index: 1, id: "read", function: { name: "readConversationHistory", arguments: '{"query":' } }],
+      [{ index: 0, function: { name: "Task", arguments: JSON.stringify(task) } },
+        { index: 1, function: { arguments: '"unfinished' } }],
+    ] }];
+    const response = await postChat(id, FLASH, [user("batch", "Schedule a review and look up the previous report.")]);
+    assert.equal(response.status, 200);
+    const wire = await response.text();
+    assert.match(wire, /"type":"tool-input-start"/);
+    assert.doesNotMatch(wire, /"type":"tool-approval-request"/);
+    assert.equal(await db.scheduledJob.count({ where: { title: task.title } }), 0);
+    assert.equal(await db.agentStep.count({ where: { run: { chatId: id }, kind: "tool" } }), 0);
+    const reply = await db.message.findFirstOrThrow({ where: { chatId: id, role: "assistant" } });
+    const saved = decodePersistedAssistantToolMessage(reply.content)!;
+    assert.equal(saved.completion?.delivery, "incomplete");
+    assert.ok(!saved.tools.some(item => item.state === "approval-requested"));
+    assert.equal(bodies.length, before + 1);
+  });
+}
 
 test("an approved terminal command keeps its original session and cannot execute twice", async () => {
   await configureHistoryModels();
@@ -519,6 +606,78 @@ test("revoking a workspace while the model is answering blocks a later request w
   await compactionsSettled();
   assert.equal(bodies.length - before, 1);
   assert.match(JSON.stringify(bodies[before]), /REVOKE-PROJECT-GUIDANCE/);
+});
+
+const searchKnowledge = (id: string, query: string) => ({ id, name: "searchKnowledge", args: { query } });
+
+async function delegatedSearch(modelRef: ModelRef, steps: Step[]) {
+  const { runTaskAgent } = await import("@/lib/agents/task");
+  const before = bodies.length;
+  script = steps;
+  const expectedCalls = steps.filter(step => step.call).length;
+  const result = await runTaskAgent({ task: "Look up the records.", modelRef, parentToolCallId: "delegated",
+    userText: ["Look up the records."], tools: ["searchKnowledge"] });
+  assert.equal(result.status, "done", result.error);
+  assert.equal(result.toolCalls, expectedCalls);
+  assert.equal(script.length, 0);
+  assert.doesNotMatch(JSON.stringify(result), /PRIVATE|ROUTER-NATIVE|offline-signature|offline-opaque/);
+  return bodies.slice(before);
+}
+
+test("a task agent replays only the answering model's native reasoning across tool steps and fallback", async t => {
+  t.after(clearChatDegradations);
+  await configureHistoryModels(CHAT_MODEL_REF);
+  const second = { ...signed, text: "SECOND ", signature: "offline-signature-2" };
+  const opaque = { ...encrypted, data: "offline-opaque-2" };
+  const requests = await delegatedSearch(FLASH, [
+    { reasoning: "PRIMARY-PRIVATE", call: searchKnowledge("lookup", "first") },
+    { status: 402 },
+    { details: [signed, encrypted, second], call: searchKnowledge("lookup", "second") },
+    { details: [opaque], call: searchKnowledge("third", "third") },
+    { text: "Checked." },
+  ]);
+  assert.deepEqual(requests.map(request => request.model), [FLASH.modelId, FLASH.modelId, ...Array(3).fill(CHAT_MODEL_REF.modelId)]);
+  assert.equal(paired(requests[1], "lookup").reasoning_content, "PRIMARY-PRIVATE");
+  assert.ok(paired(requests[2], "lookup"));
+  assert.doesNotMatch(JSON.stringify(requests.slice(2)), /PRIMARY-PRIVATE/);
+  const calls = requests[4].messages.flatMap(message => message.tool_calls ?? []);
+  assert.equal(calls.length, 3);
+  assert.notEqual(calls[1].id, "lookup");
+  for (const request of requests.slice(3)) {
+    assert.deepEqual(paired(request, calls[1].id).reasoning_details, [signed, encrypted, second]);
+    assert.doesNotMatch(JSON.stringify(request), /riaReasoning/);
+  }
+  assert.deepEqual(paired(requests[4], "third").reasoning_details, [opaque]);
+});
+
+test("a task agent withholds reasoning from unknown sources, other models and mutable routes", async () => {
+  const alias = { providerId: "openrouter", modelId: "~anthropic/claude-opus-latest" } as const;
+  await configureHistoryModels(null, [alias]);
+  for (const model of [FLASH, CHAT_MODEL_REF, alias]) {
+    const requests = await delegatedSearch(model, [
+      { responseModel: model === alias ? alias.modelId : null, reasoning: "PRIVATE", details: [signed], call: searchKnowledge("unknown", "first") },
+      { responseModel: PRO.modelId, reasoning: "PRIVATE", details: [encrypted], call: searchKnowledge("other", "second") },
+      { text: "Checked." },
+    ]);
+    assert.equal(requests.length, 3);
+    assert.ok(paired(requests[2], "unknown"));
+    assert.ok(paired(requests[2], "other"));
+    assert.doesNotMatch(JSON.stringify(requests), /PRIVATE|ROUTER-NATIVE|offline-signature|offline-opaque/);
+  }
+});
+
+test("an internal agent rejects a generated tool request without offering tools or continuing", async () => {
+  await configureHistoryModels();
+  const { askInternalAgent } = await import("@/lib/agents/internal");
+  for (const step of [{ details: [signed, encrypted] }, { text: "Plausible summary.", finish: "stop" as const }]) {
+    const before = bodies.length;
+    script = [{ ...step, call: searchKnowledge("unexpected", "unrequested") }];
+    await assert.rejects(askInternalAgent(CHAT_MODEL_REF, {
+      system: "Summarize the given evidence.", prompt: "One record.", read: () => assert.fail("Unexpected completed reply"),
+    }), /did not complete/);
+    assert.equal(bodies.length, before + 1);
+    assert.equal(bodies[before].tools, undefined);
+  }
 });
 
 test("model switching keeps signed and encrypted reasoning on the original OpenRouter model only", async () => {

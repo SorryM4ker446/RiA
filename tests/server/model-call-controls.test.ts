@@ -1,4 +1,5 @@
 import assert from "node:assert/strict";
+import { getEventListeners } from "node:events";
 import { after, beforeEach, test, type TestContext } from "node:test";
 import { MockLanguageModelV3 } from "ai/test";
 import type { LanguageModelV3StreamPart } from "@ai-sdk/provider";
@@ -157,6 +158,44 @@ test("a cancelled settings read cannot admit work from a later queue", async t =
   assert.deepEqual(slotUsage(), { inUse: 0, waiting: 0 });
 });
 
+for (const outcome of ["granted", "cancelled"]) {
+  test(`failing queue observers preserve a ${outcome} call and the position of the next waiter`, async t => {
+    const { acquireSlot, runInTurn, setSlotCapacity, slotForCall, slotUsage } = await import("@/lib/models/call-slots");
+    setSlotCapacity(async () => 1);
+    t.after(() => setSlotCapacity(async () => (await getModelPreferences()).callLimits.maxConcurrent));
+    const diagnostics: unknown[][] = [];
+    t.mock.method(console, "error", (...args: unknown[]) => diagnostics.push(args));
+    const occupied = await acquireSlot({ priority: "foreground" });
+    let queued!: () => void;
+    const waiting = new Promise<void>(resolve => { queued = resolve; });
+    const stop = new AbortController();
+    const call = runInTurn({
+      ended: false, notify(notice) {
+        if (notice.state === "queued") {
+          queued();
+          return Promise.reject(new Error("queue observer details"));
+        }
+        throw new Error("resume observer details");
+      },
+    }, () => slotForCall("foreground", stop.signal));
+    const positions: number[] = [];
+    const next = acquireSlot({ priority: "foreground", onWait: ahead => positions.push(ahead) });
+    await waiting;
+    if (outcome === "cancelled") {
+      stop.abort();
+      await assert.rejects(call, stop.signal.reason);
+      occupied();
+    } else {
+      occupied();
+      (await call).release();
+    }
+    (await next)();
+    assert.deepEqual(positions, [1, 0]);
+    assert.deepEqual(slotUsage(), { inUse: 0, waiting: 0 });
+    assert.deepEqual(diagnostics, [["model.slot.notify_failed"], ["model.slot.notify_failed"]]);
+  });
+}
+
 test("admission past the limit waits for a place instead of being refused, and an attempt that ends frees its place", async () => {
   const { slotUsage } = await import("@/lib/models/call-slots");
   await limits({ maxConcurrent: 1 });
@@ -238,6 +277,41 @@ test("unknown pricing and per-call or daily estimates reject before admission; f
   await settle(first.id, new Error("failed"));
   await assert.rejects(beginModelAttempt({ ...request, source: "scheduled" }), /本地日期/);
   assert.equal((await db.modelRequest.findUniqueOrThrow({ where: { id: first.id } })).costUsd, null);
+});
+
+test("a scheduled turn reserves only input costs for embeddings and leaves independent indexing outside its allowance", async () => {
+  const { withUsageStage } = await import("@/lib/models/call-context");
+  const { estimateAdmissionInput } = await import("@/lib/models/context-budget");
+  const { modelRefKey } = await import("@/lib/models/preferences-schema");
+  const { id: chatId } = await db.chat.create({ data: { title: "Embedding admission" } });
+  const ref = { providerId: "openrouter", modelId: "openai/text-embedding-3-small" } as const;
+  const prompt = ["First entry", "第二条记录"];
+  const rate = { inputPerMillion: 2, outputPerMillion: null, perRequest: null };
+  const estimated = estimateAdmissionInput(prompt) * rate.inputPerMillion / 1_000_000;
+  const embed = async () => {
+    const attempt = await beginModelAttempt({ mode: "embedding", ref, prompt, source: "embedding" });
+    await recordModelAttempt({ attemptId: attempt.id, mode: "embedding", modelId: ref.modelId, started: Date.now(), usage: { tokens: 5 }, rate: attempt.rate });
+    return db.modelRequest.findUniqueOrThrow({ where: { id: attempt.id } });
+  };
+  const stage = { id: "automatic-embeddings", chatId, scheduled: true };
+  const automatic = () => withUsageStage(stage, embed);
+  await limits({ backgroundDailyEstimatedUsd: estimated });
+  await assert.rejects(automatic(), { code: "BACKGROUND_LIMIT" });
+  const prefs = await getModelPreferences();
+  await saveModelPreferences({ ...prefs, rates: { [modelRefKey(ref)]: rate } });
+  await limits({ backgroundMaxEstimatedUsd: estimated / 2 });
+  await assert.rejects(automatic(), { code: "BACKGROUND_LIMIT" });
+  assert.equal(await db.modelRequest.count(), 0);
+  await limits({ backgroundMaxEstimatedUsd: estimated });
+  const admitted = await automatic();
+  assert.deepEqual([admitted.usageId, admitted.source, admitted.estimatedUsd], [stage.id, "embedding", estimated]);
+  await assert.rejects(automatic(), { code: "BACKGROUND_LIMIT" });
+  const index = await embed();
+  assert.deepEqual([index.usageId, index.source, index.estimatedUsd], [null, "embedding", estimated]);
+  const summary = await usageSummary("embedding");
+  assert.equal(summary.controls.estimatedUsd, estimated);
+  assert.equal(summary.totals.requests, 2);
+  assert.equal(summary.controls.active, 0);
 });
 
 test("two scheduled agent calls cannot both reserve the last daily allowance", async t => {
@@ -443,6 +517,33 @@ function streamOf(parts: unknown[]) { return { stream: new ReadableStream({ star
 const userPrompt = [{ role: "user" as const, content: [{ type: "text" as const, text: "Write the whole solution" }] }];
 type SeenPart = { type: string; id?: string; delta?: string; finishReason?: { unified: string }; usage?: ReturnType<typeof usage> };
 
+test("a failed retry notification cannot prevent a fresh, accounted attempt", async t => {
+  const { runInTurn } = await import("@/lib/models/call-slots");
+  skipRetryWaits(t);
+  const diagnostics: unknown[][] = [];
+  t.mock.method(console, "error", (...args: unknown[]) => { diagnostics.push(args); });
+  for (const rejected of [false, true]) {
+    let attempts = 0;
+    const provider = new MockLanguageModelV3({ doGenerate: async () => {
+      if (++attempts === 1) throw Object.assign(new Error("Rate limited"), { statusCode: 429 });
+      return { content: [{ type: "text", text: "Ready" }], usage: usage(10, 1), finishReason: { unified: "stop", raw: "stop" }, warnings: [] };
+    } });
+    await runInTurn({ ended: false, notify(notice) {
+      if (notice.state !== "retrying") return;
+      const error = new Error("private observer failure");
+      if (rejected) return Promise.reject(error);
+      throw error;
+    } }, async () => {
+      const model = observeLanguageModel(provider, CHAT_MODEL_REF, () => provider);
+      assert.equal((await model.doGenerate({ prompt: userPrompt })).finishReason.unified, "stop");
+    });
+    assert.equal(attempts, 2);
+  }
+  assert.deepEqual(diagnostics, [["model.retry.notify_failed"], ["model.retry.notify_failed"]]);
+  assert.equal(await db.modelRequest.count({ where: { status: "success" } }), 2);
+  assert.equal(await db.modelRequest.count({ where: { status: "error" } }), 2);
+});
+
 test("streamed and generated calls keep distinct identities when the provider reuses or omits a valid id", async () => {
   const ids = ["known", "same", "same", "provider:0"];
   const content = ids.flatMap(toolCallId => [
@@ -534,6 +635,235 @@ test("a text answer cut off by the output limit is continued into the same text 
   assert.equal(finish[0].usage!.inputTokens.total, 100, "input stays the step's own prompt");
   assert.equal(finish[0].usage!.outputTokens.total, 70);
   assert.equal(await db.modelRequest.count(), 2, "each request is admitted and recorded");
+});
+
+for (const timing of ["before the stream returns", "while waiting after headers", "during the first data read"]) {
+  test(`a stop ${timing} closes the provider before a stream is handed to the caller`, async t => {
+    const { activeAttemptIds, slotUsage } = await import("@/lib/models/call-slots");
+    const { removeModel } = await import("@/lib/models/preferences");
+    const diagnostics: unknown[][] = [];
+    t.mock.method(console, "error", (...args: unknown[]) => diagnostics.push(args));
+    const stop = new AbortController(), reason = new DOMException("Stopped", "AbortError");
+    const pending = timing === "while waiting after headers";
+    let reading!: () => void, source!: ReadableStreamDefaultController<LanguageModelV3StreamPart>;
+    const waiting = new Promise<void>(resolve => { reading = resolve; });
+    const delta = { type: "text-delta" as const, id: "t", delta: "Late" };
+    let pulls = 0;
+    const cancellations: unknown[] = [];
+    const transport = new ReadableStream<LanguageModelV3StreamPart>({
+      start(controller) { source = controller; controller.enqueue({ type: "stream-start", warnings: [] }); },
+      pull(controller) {
+        if (++pulls > 1) return;
+        if (pending) { reading(); return; }
+        controller.enqueue(delta);
+        if (timing === "during the first data read") stop.abort(reason);
+      },
+      cancel(value) {
+        cancellations.push(value);
+        if (pending) throw new Error("Transport cancellation failed");
+      },
+    }, { highWaterMark: 0 });
+    const provider = new MockLanguageModelV3({ doStream: async () => {
+      if (timing === "before the stream returns") stop.abort(reason);
+      return { stream: transport };
+    } });
+    const model = observeLanguageModel(provider, CHAT_MODEL_REF, () => provider);
+    const opening = Promise.resolve(model.doStream({ prompt: userPrompt, abortSignal: stop.signal })).then(async result => {
+      await result.stream.cancel().catch(() => undefined);
+      return undefined;
+    }, error => error);
+    let unblocked = false;
+    if (pending) {
+      await waiting;
+      stop.abort(reason);
+      await db.modelRequest.findFirstOrThrow();
+      // Unblock a broken reader so the regression fails without leaving a lease.
+      if (!cancellations.length) { unblocked = true; source.enqueue(delta); }
+    }
+    const error = await opening;
+    await removeModel(CHAT_MODEL_REF);
+    assert.equal(error, reason);
+    assert.equal(unblocked, false);
+    assert.deepEqual(cancellations, [reason]);
+    assert.equal(pulls, timing === "before the stream returns" ? 0 : 1);
+    assert.equal(transport.locked, false);
+    assert.equal(getEventListeners(stop.signal, "abort").length, 0);
+    assert.equal(provider.doStreamCalls.length, 1);
+    assert.equal((await db.modelRequest.findFirstOrThrow()).status, "aborted");
+    assert.equal(activeAttemptIds().size, 0);
+    assert.deepEqual(slotUsage(), { inUse: 0, waiting: 0 });
+    assert.deepEqual(diagnostics, pending ? [["model.stream.cancel_failed"]] : []);
+  });
+}
+
+test("a provider cancellation error reaches the reader after the attempt and lease are released", async () => {
+  const { activeAttemptIds, slotUsage } = await import("@/lib/models/call-slots");
+  const { removeModel } = await import("@/lib/models/preferences");
+  const failure = new Error("Transport cancellation failed");
+  const transport = new ReadableStream<LanguageModelV3StreamPart>({
+    start(controller) { controller.enqueue({ type: "text-delta", id: "t", delta: "First" }); },
+    cancel() { throw failure; },
+  });
+  const provider = new MockLanguageModelV3({ doStream: async () => ({ stream: transport }) });
+  const model = observeLanguageModel(provider, CHAT_MODEL_REF, () => provider);
+  const stop = new AbortController();
+  const reader = (await model.doStream({ prompt: userPrompt, abortSignal: stop.signal })).stream.getReader();
+  assert.equal(getEventListeners(stop.signal, "abort").length, 1, "the stream owns one listener until it settles");
+  await reader.read();
+  await assert.rejects(reader.cancel(), failure);
+  assert.equal(getEventListeners(stop.signal, "abort").length, 0);
+  assert.equal(transport.locked, false);
+  assert.equal(activeAttemptIds().size, 0);
+  assert.deepEqual(slotUsage(), { inUse: 0, waiting: 0 });
+  assert.equal((await db.modelRequest.findFirstOrThrow()).status, "aborted");
+  await removeModel(CHAT_MODEL_REF);
+});
+
+for (const outcome of ["success", "error"]) {
+  test(`reader cancellation joins a stream's pending ${outcome} settlement`, async () => {
+    const { activeAttemptIds, slotUsage } = await import("@/lib/models/call-slots");
+    const { removeModel } = await import("@/lib/models/preferences");
+    let source!: ReadableStreamDefaultController<LanguageModelV3StreamPart>;
+    const transport = new ReadableStream<LanguageModelV3StreamPart>({
+      start(controller) { source = controller; controller.enqueue({ type: "text-delta", id: "t", delta: "First" }); },
+    });
+    const provider = new MockLanguageModelV3({ doStream: async () => ({ stream: transport }) });
+    const model = observeLanguageModel(provider, CHAT_MODEL_REF, () => provider);
+    const stop = new AbortController();
+    const reader = (await model.doStream({ prompt: userPrompt, abortSignal: stop.signal })).stream.getReader();
+    assert.equal(getEventListeners(stop.signal, "abort").length, 1);
+    await reader.read();
+
+    let started!: () => void, resume!: () => void;
+    const recording = new Promise<void>(resolve => { started = resolve; });
+    const gate = new Promise<void>(resolve => { resume = resolve; });
+    let writes = 0;
+    const original = db.$transaction;
+    db.$transaction = (async (...args) => {
+      writes++;
+      started();
+      await gate;
+      return original.apply(db, args);
+    }) as typeof db.$transaction;
+    try {
+      if (outcome === "success") {
+        source.enqueue({ type: "finish", finishReason: { unified: "stop", raw: "stop" }, usage: usage(11, 3) });
+        source.close();
+        await reader.read();
+      } else source.error(new Error("Transport lost"));
+      const reading = reader.read();
+      await recording;
+      assert.equal(getEventListeners(stop.signal, "abort").length, 0, "a late stop cannot replace a settled transport outcome");
+      stop.abort();
+      let settled = false;
+      const cancelling = reader.cancel().finally(() => { settled = true; }).catch(error => error);
+      const row = await db.modelRequest.findFirstOrThrow();
+      const during = [settled, row.status, activeAttemptIds().size, slotUsage(), transport.locked];
+      resume();
+      const error = await cancelling;
+      db.$transaction = original;
+      await removeModel(CHAT_MODEL_REF);
+      assert.equal(error, undefined);
+      assert.deepEqual(during, [false, "pending", 1, { inUse: 0, waiting: 0 }, false]);
+      assert.equal((await reading).done, true);
+      assert.equal(writes, 1);
+      assert.equal((await db.modelRequest.findFirstOrThrow()).status, outcome);
+      assert.equal(activeAttemptIds().size, 0);
+      assert.deepEqual(slotUsage(), { inUse: 0, waiting: 0 });
+    } finally { resume(); db.$transaction = original; }
+  });
+}
+
+const cutOffText: LanguageModelV3StreamPart[] = [
+  { type: "text-start", id: "t" }, { type: "text-delta", id: "t", delta: "First" }, { type: "text-end", id: "t" },
+  { type: "finish", finishReason: { unified: "length", raw: "length" }, usage: usage(11, 3) },
+];
+
+test("a continuation drains the previous transport and settles its usage before reusing a single slot", async () => {
+  const { activeAttemptIds, runInTurn, slotUsage } = await import("@/lib/models/call-slots");
+  await limits({ maxConcurrent: 1 });
+  let calls = 0;
+  let prior: string[] = [];
+  const provider = new MockLanguageModelV3({ doStream: async () => {
+    if (++calls === 1) return streamOf([...cutOffText, { type: "raw", rawValue: "trailer" }]);
+    prior = (await db.modelRequest.findMany({ select: { status: true } })).map(row => row.status).sort();
+    return streamOf([{ type: "text-start", id: "s" }, { type: "text-delta", id: "s", delta: " last" },
+      { type: "text-end", id: "s" }, { type: "finish", finishReason: { unified: "stop" }, usage: usage(27, 2) }]);
+  } });
+  const model = observeLanguageModel(provider, CHAT_MODEL_REF, () => provider);
+  const stop = new AbortController();
+  const parts: LanguageModelV3StreamPart[] = [];
+  await runInTurn({ ended: false, notify(notice) {
+    if (notice.state === "queued") stop.abort(new Error("Continuation waited for its own previous call"));
+  } }, async () => {
+    const result = await model.doStream({ prompt: userPrompt, abortSignal: stop.signal });
+    for await (const part of result.stream) parts.push(part);
+  });
+  assert.deepEqual(prior, ["pending", "success"]);
+  assert.deepEqual(parts.flatMap(part => part.type === "text-delta" ? [[part.id, part.delta]] : []), [["t", "First"], ["t", " last"]]);
+  assert.deepEqual(parts.flatMap(part => part.type === "raw" ? [part.rawValue] : []), ["trailer"]);
+  assert.equal(await db.modelRequest.count({ where: { status: "success" } }), 2);
+  assert.deepEqual(slotUsage(), { inUse: 0, waiting: 0 });
+  assert.equal(activeAttemptIds().size, 0);
+});
+
+for (const owner of ["reader", "turn"]) {
+  test(`stopping the ${owner} while opening a continuation retires the late stream and its model lease`, async () => {
+    const { activeAttemptIds, slotUsage } = await import("@/lib/models/call-slots");
+    const { removeModel } = await import("@/lib/models/preferences");
+    await limits({ maxConcurrent: 1 });
+    let started!: () => void, resume!: () => void;
+    const submitted = new Promise<void>(resolve => { started = resolve; });
+    const pending = new Promise<void>(resolve => { resume = resolve; });
+    let calls = 0, cancellations = 0, signal: AbortSignal | undefined;
+    const provider = new MockLanguageModelV3({ doStream: async options => {
+      if (++calls === 1) return streamOf(cutOffText);
+      signal = options.abortSignal;
+      started();
+      await pending;
+      // A transport can return a stream even after receiving the stop.
+      return { stream: new ReadableStream<LanguageModelV3StreamPart>({
+        start(controller) { controller.enqueue({ type: "text-delta", id: "late", delta: "Late" }); },
+        cancel() { cancellations++; },
+      }) };
+    } });
+    const turn = new AbortController();
+    const model = observeLanguageModel(provider, CHAT_MODEL_REF, () => provider);
+    const reader = (await model.doStream({ prompt: userPrompt, abortSignal: turn.signal })).stream.getReader();
+    await reader.read();
+    await reader.read();
+    const reading = reader.read();
+    await submitted;
+    const reason = new DOMException("Stopped", "AbortError");
+    if (owner === "reader") await reader.cancel(reason);
+    else turn.abort(reason);
+    resume();
+    assert.equal(signal?.reason, reason);
+    if (owner === "reader") assert.equal((await reading).done, true);
+    else await assert.rejects(reading, reason);
+    // Removal waits for the late stream's cancellation and settlement.
+    await removeModel(CHAT_MODEL_REF);
+    assert.equal(calls, 2);
+    assert.equal(cancellations, 1);
+    assert.deepEqual(slotUsage(), { inUse: 0, waiting: 0 });
+    assert.equal(activeAttemptIds().size, 0);
+    assert.equal(await db.modelRequest.count({ where: { status: "success" } }), 1);
+    assert.equal(await db.modelRequest.count({ where: { status: "aborted" } }), 1);
+  });
+}
+
+test("a transport error after a length chunk prevents a follow-up call", async () => {
+  const { continueTruncated } = await import("@/lib/models/continuation");
+  const error = new Error("Connection lost");
+  const source = new ReadableStream<LanguageModelV3StreamPart>({
+    start(controller) { for (const part of cutOffText) controller.enqueue(part); },
+    pull(controller) { controller.error(error); },
+  }, { highWaterMark: 0 });
+  let calls = 0;
+  const result = continueTruncated(source, { prompt: userPrompt }, async () => { calls++; return streamOf([]); });
+  await assert.rejects(async () => { for await (const _part of result) { /* Read through the terminal error. */ } }, error);
+  assert.equal(calls, 0);
+  assert.equal(source.locked, false);
 });
 
 test("a failed continuation cannot restart the answer on the fallback", async t => {
@@ -642,6 +972,45 @@ test("a one-attempt summary spends one admission even with a retryable error and
 });
 
 for (const method of ["doGenerate", "doStream"] as const) {
+  test(`a local admission write failure cannot dispatch ${method} to a backup model`, async t => {
+    const { clearChatDegradations } = await import("@/lib/models/observe-language");
+    clearChatDegradations();
+    t.after(clearChatDegradations);
+    const settings = await getModelPreferences();
+    settings.chat.fallback = { providerId: "openrouter", modelId: "google/gemini-3-flash-preview" };
+    await saveModelPreferences(settings);
+    await db.$executeRawUnsafe(`CREATE TRIGGER refuse_primary BEFORE INSERT ON model_requests
+      WHEN NEW.fallback = 0 BEGIN SELECT RAISE(ABORT, 'cannot record admission'); END`);
+    t.after(async () => { await db.$executeRawUnsafe("DROP TRIGGER refuse_primary"); });
+    const fail = async () => { throw Object.assign(new Error("unexpected submission"), { statusCode: 400 }); };
+    const provider = new MockLanguageModelV3({ doStream: fail, doGenerate: fail });
+    let switches = 0;
+    const model = observeLanguageModel(provider, CHAT_MODEL_REF, () => provider, {
+      onSwitch: async () => { switches++; return undefined; },
+    });
+    await assert.rejects(async () => model[method]({ prompt: userPrompt }));
+    assert.equal(switches, 0);
+    assert.equal(provider.doStreamCalls.length + provider.doGenerateCalls.length, 0);
+    assert.equal(await db.modelRequest.count(), 0);
+  });
+
+  test(`cancellation after admission blocks ${method} without a separate access callback`, async t => {
+    const stop = new AbortController();
+    const transaction = db.$transaction;
+    t.after(() => { db.$transaction = transaction; });
+    db.$transaction = (async (...args) => {
+      const result = await transaction.apply(db, args);
+      if (await db.modelRequest.count({ where: { status: "pending" } })) stop.abort();
+      return result;
+    }) as typeof db.$transaction;
+    const fail = async () => { throw stop.signal.reason; };
+    const provider = new MockLanguageModelV3({ doStream: fail, doGenerate: fail });
+    const model = observeLanguageModel(provider, CHAT_MODEL_REF, () => provider);
+    await assert.rejects(async () => model[method]({ prompt: userPrompt, abortSignal: stop.signal }), { name: "AbortError" });
+    assert.equal(provider.doStreamCalls.length + provider.doGenerateCalls.length, 0);
+    assert.deepEqual((await db.modelRequest.findMany()).map(row => row.status), ["aborted"]);
+  });
+
   test(`a local access check failure never retries or switches the provider for ${method}`, async t => {
     skipRetryWaits(t);
     const settings = await getModelPreferences();
