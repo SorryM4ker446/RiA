@@ -1,5 +1,6 @@
 import { mkdirSync, readFileSync, writeFileSync } from "node:fs";
 import { join } from "node:path";
+import { DatabaseSync } from "node:sqlite";
 import { expect, test, type Locator } from "@playwright/test";
 import { decodePersistedAssistantToolMessage } from "../../src/lib/ai/ui-message";
 import { MAX_CONTINUATIONS } from "../../src/lib/models/continuation";
@@ -14,23 +15,28 @@ async function submitDraft(draft: Locator, text: string) {
   await draft.press("Enter");
 }
 
+async function prepareProjectEdit(session: Awaited<ReturnType<typeof startDesktopWindow>>, approvalRule: "ask" | "acceptEdits") {
+  const { page, server } = session;
+  const folder = join(server.root, "project");
+  mkdirSync(folder);
+  const file = join(folder, "README.md");
+  const original = "# 旧标题\n\n正文保持不变。\n";
+  writeFileSync(file, original);
+  await expect(page.locator(".desktop-startup")).toHaveCount(0);
+  await configureOfflineModels(page, { chat: "anthropic/claude-opus-4.6" }, ["chat"]);
+  const grant = (await browserApi(page, "/api/directory-grants", "POST", { path: folder })).body.data;
+  const chat = (await browserApi(page, "/api/conversations", "POST", { title: "回读标题" })).body.data;
+  expect((await browserApi(page, `/api/conversations/${chat.id}`, "PATCH", { workspaceGrantId: grant.id, approvalRule })).status).toBe(200);
+  const url = server.origin + "/chat?conversationId=" + chat.id;
+  await page.goto(url);
+  return { server, chat, url, original, file, grantId: grant.id, draft: page.locator("textarea[data-chat-draft]") };
+}
+
 test("desktop reads back an edit in the same model step and keeps both results after restart @desktop", async () => {
   const session = await startDesktopWindow();
   try {
-    const { page, server } = session;
-    const folder = join(server.root, "project");
-    mkdirSync(folder);
-    const file = join(folder, "README.md");
-    writeFileSync(file, "# 旧标题\n\n正文保持不变。\n");
-    await expect(page.locator(".desktop-startup")).toHaveCount(0);
-    await configureOfflineModels(page, { chat: "anthropic/claude-opus-4.6" }, ["chat"]);
-    const grant = (await browserApi(page, "/api/directory-grants", "POST", { path: folder })).body.data;
-    const chat = (await browserApi(page, "/api/conversations", "POST", { title: "回读标题" })).body.data;
-    expect((await browserApi(page, `/api/conversations/${chat.id}`, "PATCH", { workspaceGrantId: grant.id, approvalRule: "acceptEdits" })).status).toBe(200);
-    const url = server.origin + "/chat?conversationId=" + chat.id;
-    await page.goto(url);
-    const draft = page.locator("textarea[data-chat-draft]");
-    await submitDraft(draft, `OFFLINE_PROJECT_EDIT_VERIFY GRANT_ID=${grant.id}`);
+    const { server, chat, url, file, grantId, draft } = await prepareProjectEdit(session, "acceptEdits");
+    await submitDraft(draft, `OFFLINE_PROJECT_EDIT_VERIFY GRANT_ID=${grantId}`);
     const answer = () => session.page.locator('[data-message-role="assistant"]');
     await expect(answer()).toContainText("回读结果：# 新标题");
     await expect.poll(() => server.readRows("SELECT status FROM agent_runs WHERE chatId=?", chat.id)).toEqual([{ status: "succeeded" }]);
@@ -53,6 +59,38 @@ test("desktop reads back an edit in the same model step and keeps both results a
     expect(server.providerCalls.filter(call => call.stream)).toHaveLength(3);
   } finally { await session.close(); }
 });
+
+for (const approvalRule of ["ask", "acceptEdits"] as const) {
+  test(`desktop withholds a complete edit from a cut-off response across restart (${approvalRule}) @desktop`, async () => {
+    const session = await startDesktopWindow();
+    try {
+      const { server, chat, url, original, file, grantId, draft } = await prepareProjectEdit(session, approvalRule);
+      await submitDraft(draft, `OFFLINE_PROJECT_EDIT_LIMIT GRANT_ID=${grantId}`);
+      const verify = async () => {
+        const answer = session.page.locator('[data-message-role="assistant"]');
+        await expect(answer).toContainText("正在准备修改。");
+        await expect.poll(() => server.readRows("SELECT status,stopReason FROM agent_runs WHERE chatId=?", chat.id))
+          .toEqual([{ status: "failed", stopReason: "output-limit" }]);
+        expect(server.providerCalls.filter(call => call.stream)).toHaveLength(2);
+        expect(readFileSync(file, "utf8")).toBe(original);
+        expect(server.readRows("SELECT toolName,state FROM agent_steps WHERE runId IN (SELECT id FROM agent_runs WHERE chatId=?)", chat.id))
+          .toEqual([{ toolName: "readProjectFile", state: "done" }]);
+        const rows = server.readRows("SELECT content FROM messages WHERE chatId=? AND role='assistant'", chat.id);
+        expect(rows).toHaveLength(1);
+        const saved = decodePersistedAssistantToolMessage(String(rows[0].content))!;
+        expect(saved.completion).toMatchObject({ delivery: "incomplete", reason: "output-limit" });
+        expect(saved.tools.some(call => call.approval || call.state === "approval-requested")).toBe(false);
+        expect(saved.tools.filter(call => call.state === "output-available").map(call => call.toolName)).toEqual(["readProjectFile"]);
+        await expect(answer).toContainText("已达到输出上限，报告不完整。");
+        await expect(answer).toContainText("请在执行记录中核对未完成的操作");
+      };
+      await verify();
+      await session.restart();
+      await session.page.goto(url);
+      await verify();
+    } finally { await session.close(); }
+  });
+}
 
 test("desktop prompts for a change of approach after three searches make no progress and keeps tools available @desktop", async () => {
   const session = await startDesktopWindow();
@@ -292,6 +330,51 @@ test("desktop reconnects to pending instructions and applies them to the same an
     await expect(applied).toHaveCount(2);
     await expect(draft).toHaveValue("下一条草稿");
     expect(server.providerCalls.filter(call => call.stream)).toHaveLength(3);
+  } finally { await session.close(); }
+});
+
+test("desktop preserves an exhausted step budget and an unapplied instruction across restart @desktop", async () => {
+  const session = await startDesktopWindow();
+  try {
+    const { page, server } = session;
+    await expect(page.locator(".desktop-startup")).toHaveCount(0);
+    await configureOfflineModels(page, { chat: "anthropic/claude-opus-4.6" }, ["chat"]);
+    const chat = (await browserApi(page, "/api/conversations", "POST", { title: "执行上限" })).body.data;
+    const url = server.origin + "/chat?conversationId=" + chat.id;
+    await page.goto(url);
+    const draft = page.locator("textarea[data-chat-draft]");
+    const answer = () => session.page.locator('[data-message-role="assistant"]');
+    await submitDraft(draft, "OFFLINE_STREAM_GATE_limit");
+    await expect(answer()).toContainText("limitStart");
+    // Apply an explicit limit after this request has been admitted. The
+    // next decision must read it even if the first step used no tools.
+    const db = new DatabaseSync(join(server.root, "app.db"));
+    try {
+      expect(db.prepare("UPDATE agent_runs SET maxSteps=1 WHERE chatId=? AND status='running'").run(chat.id).changes).toBe(1);
+    } finally { db.close(); }
+    await draft.fill("再检查一次原件");
+    await page.getByRole("button", { name: "引导当前任务" }).click();
+    await expect(page.getByText("等待引导生效")).toBeVisible();
+    server.releaseProvider("limit");
+    const verify = async () => {
+      await expect(answer()).toContainText("limitEnd");
+      await expect(answer()).toContainText("执行已达到设置的上限");
+      await expect(answer()).toContainText("未生效");
+      expect(server.providerCalls.filter(call => call.stream)).toHaveLength(1);
+      expect(server.readRows("SELECT status,stopReason FROM agent_runs WHERE chatId=?", chat.id))
+        .toEqual([{ status: "failed", stopReason: "step-budget" }]);
+      const rows = server.readRows("SELECT status,content FROM messages WHERE chatId=? AND role='assistant'", chat.id);
+      expect(rows).toHaveLength(1);
+      expect(rows[0].status).toBe("error");
+      expect(decodePersistedAssistantToolMessage(String(rows[0].content))).toMatchObject({
+        completion: { delivery: "incomplete", reason: "step-budget" },
+        steering: [{ state: "expired", text: "再检查一次原件" }],
+      });
+    };
+    await verify();
+    await session.restart();
+    await session.page.goto(url);
+    await verify();
   } finally { await session.close(); }
 });
 

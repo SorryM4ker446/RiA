@@ -3,17 +3,38 @@ import type { ToolPart } from "./page-utils";
 import type { SubagentView } from "./subagent-card";
 import { t } from "@/lib/locale";
 import { readTaskContextInfo } from "@/lib/agents/context-info";
+import { isBudgetRefusal } from "@/lib/agent/run-budget";
+import type { Completion } from "@/lib/chat/finish-reason";
 
-export function reportWarning(reason?: string) {
+function specificWarning(reason?: string) {
+  if (isBudgetRefusal(reason)) return t("execution.guidance.budget");
   switch (reason) {
+    case "context-limit": return t("errors.contextLimit");
     case "output-limit": return t("chat.delivery.truncated");
     case "content-filter": return t("chat.delivery.filtered");
     case "empty-report": return t("chat.delivery.empty");
     case "operation-denied": return t("chat.delivery.blocked");
     case "awaiting-verification": return t("chat.delivery.unverified");
     case "persistence-error": return t("lib.chat.saveFailed");
-    case "provider-error":
-    case "unfinished-tools": return t("chat.delivery.incomplete");
+    case "run-budget-unreadable": return t("execution.guidance.other");
+    case "run-missing": case "run-mismatch": case "run-cancelled": case "run-paused":
+    case "run-failed": case "run-succeeded": case "step-closed": return t("server.conversation.changed");
+  }
+}
+
+export function reportWarning(reason?: string) {
+  if (reason === "provider-error" || reason === "unfinished-tools") return t("chat.delivery.incomplete");
+  return specificWarning(reason);
+}
+
+/** Tool feedback already explains an interruption or a pending check.
+ * A specific reason for ending early still belongs with the reply. */
+export function deliveryWarning(completion: Completion | undefined, hasToolFeedback: boolean) {
+  if (!completion) return;
+  const { delivery, reason } = completion;
+  if (hasToolFeedback) return delivery === "incomplete" ? specificWarning(reason) : undefined;
+  if (delivery === "blocked" || delivery === "incomplete" || (delivery === "unverified" && reason !== "awaiting-subagents")) {
+    return reportWarning(reason) ?? t(`chat.delivery.${delivery}`);
   }
 }
 

@@ -38,7 +38,22 @@ function isBelowViewport(panel: HTMLElement, message: HTMLElement) {
   return message.getBoundingClientRect().bottom > panel.getBoundingClientRect().bottom + 2;
 }
 
-const scrollPosition = (panel: HTMLElement) => ({ top: panel.scrollTop, end: panel.scrollHeight - panel.clientHeight });
+function scrollPosition(panel: HTMLElement) {
+  const viewport = panel.clientHeight;
+  return { top: panel.scrollTop, end: panel.scrollHeight - viewport, viewport };
+}
+
+type ScrollPosition = ReturnType<typeof scrollPosition>;
+
+function scrolledIntoHistory(previous: ScrollPosition, position: ScrollPosition) {
+  const gap = position.end - position.top;
+  if (position.top >= previous.top - 1 || gap <= 2) return false;
+  // A reply can shrink, clamp scrollTop, and grow again as the composer
+  // resizes, all before one scroll event. Preserve an existing follower
+  // through reflow. Explicit navigation and upward input stop it directly.
+  const reflow = previous.viewport !== position.viewport || previous.end !== position.end;
+  return !reflow || previous.end - previous.top > 2;
+}
 
 /** A visible summary stays put when opened. If another summary replaces it,
  * keep the first message underneath in the same place instead. */
@@ -160,8 +175,8 @@ export function MessageRenderer({
   const contentRef = useRef<HTMLDivElement>(null);
   const followingRef = useRef(true);
   const waitForSendOutput = useRef(false);
-  const lastScrollRef = useRef({ top: 0, end: 0 });
-  const wheelUp = useRef(false);
+  const lastScrollRef = useRef({ top: 0, end: 0, viewport: 0 });
+  const upwardInput = useRef(false);
   const unreadMessage = useRef<string | null>(null);
   const unreadFrame = useRef(0);
   const positionedSend = useRef<string | null>(null);
@@ -296,8 +311,8 @@ export function MessageRenderer({
     if (!panel || !scrollsTranscript(panel, event)) return;
     interruptScroll(event);
     // The wheel event can arrive before the viewport moves or before a text delta is painted.
-    wheelUp.current = event.deltaY < 0 && panel.scrollTop > 1;
-    if (wheelUp.current) followingRef.current = false;
+    upwardInput.current = event.deltaY < 0 && panel.scrollTop > 1;
+    if (upwardInput.current) followingRef.current = false;
     if (event.deltaY > 0 && panel.scrollHeight - panel.scrollTop - panel.clientHeight <= 2) {
       followingRef.current = true;
       waitForSendOutput.current = false;
@@ -307,17 +322,12 @@ export function MessageRenderer({
   const followLayout = useCallback(() => {
     const panel = scrollRef.current;
     if (!panel || submitting || !followingRef.current || waitForSendOutput.current || scrollMotion.current) return;
-    // A user scroll may already have moved before its queued scroll event runs.
-    const position = scrollPosition(panel);
-    const previous = lastScrollRef.current;
-    if (position.top < previous.top - 1 && position.end - position.top > 2) {
-      followingRef.current = false;
-      rememberReading(panel);
-      return;
-    }
+    // Respect movement before its queued event. Let the scroll handler
+    // decide intent once the browser has applied the whole layout.
+    if (scrolledIntoHistory(lastScrollRef.current, scrollPosition(panel))) return;
     panel.scrollTo({ top: panel.scrollHeight, behavior: "instant" });
     lastScrollRef.current = scrollPosition(panel);
-  }, [submitting, rememberReading]);
+  }, [submitting]);
 
   useLayoutEffect(() => {
     const panel = scrollRef.current;
@@ -329,18 +339,18 @@ export function MessageRenderer({
       const gap = position.end - position.top;
       if (scrollMotion.current?.kind === "send") scrollMotion.current.onScroll(position.top);
       if (!scrollMotion.current) {
-        if (gap <= 2 && !wheelUp.current) {
+        if (gap <= 2 && !upwardInput.current) {
           followingRef.current = true;
           waitForSendOutput.current = false;
-        } else if (position.top < previous.top - 1) followingRef.current = false;
+        } else if (scrolledIntoHistory(previous, position)) followingRef.current = false;
       }
-      if (gap > 2) wheelUp.current = false;
+      if (gap > 2) upwardInput.current = false;
       lastScrollRef.current = position;
       rememberReading(panel);
       clearVisibleUnread(panel);
     };
     const onScrollEnd = () => {
-      wheelUp.current = false;
+      upwardInput.current = false;
       const motion = scrollMotion.current;
       if (motion?.kind !== "send" || !motion.finish()) return;
       scrollMotion.current = null;
@@ -348,6 +358,11 @@ export function MessageRenderer({
     };
     const interruptWithKey = (event: KeyboardEvent) => {
       if (["ArrowUp", "ArrowDown", "PageUp", "PageDown", "Home", "End", " "].includes(event.key)) interruptScroll(event);
+      if (event.target === panel && !event.defaultPrevented && panel.scrollTop > 1
+        && (["ArrowUp", "PageUp", "Home"].includes(event.key) || (event.key === " " && event.shiftKey))) {
+        upwardInput.current = true;
+        followingRef.current = false;
+      }
     };
     panel.addEventListener("scroll", onScroll, { passive: true });
     panel.addEventListener("scrollend", onScrollEnd);
@@ -457,7 +472,7 @@ export function MessageRenderer({
       openedChatIdRef.current = activeChatId;
       cancelScrollMotion();
       waitForSendOutput.current = false;
-      wheelUp.current = false;
+      upwardInput.current = false;
       unreadMessage.current = null;
       if (!newSend) {
         panel.scrollTo({ top: panel.scrollHeight, behavior: "instant" });
@@ -496,7 +511,7 @@ export function MessageRenderer({
         && !window.matchMedia("(prefers-reduced-motion: reduce)").matches;
       followingRef.current = false;
       waitForSendOutput.current = false;
-      wheelUp.current = false;
+      upwardInput.current = false;
       unreadMessage.current = null;
       publishUnread();
       cancelScrollMotion();
@@ -533,7 +548,7 @@ export function MessageRenderer({
     if (!panel) return;
     cancelScrollMotion();
     waitForSendOutput.current = false;
-    wheelUp.current = false;
+    upwardInput.current = false;
     if (!event.detail) panel.focus({ preventScroll: true });
     const finish = () => {
       scrollMotion.current = null;

@@ -1,4 +1,4 @@
-import { CONTINUE_INSTRUCTION } from "../../src/lib/models/continuation.ts";
+import { CONTINUE_INSTRUCTION } from "../../src/lib/models/response-finish.ts";
 import { createHash } from "node:crypto";
 import { fetch as undiciFetch, MockAgent, setGlobalDispatcher } from "undici";
 import { registryFixtureEntries } from "./registry-fixture.ts";
@@ -569,6 +569,14 @@ if (process.env.RIA_HTTP_FIXTURE === "1") {
           if (name === "editProjectFile" && prompt.includes("OFFLINE_PROJECT_EDIT_VERIFY")) {
             calls.push({ index: 1, id: "project-read-back", type: "function",
               function: { name: "readProjectFile", arguments: JSON.stringify({ grantId, path: "README.md" }) } });
+          }
+          if (name === "editProjectFile" && prompt.includes("OFFLINE_PROJECT_EDIT_LIMIT")) {
+            if (!hash) throw new Error("A real read receipt is required for the edit");
+            const frames = [
+              { delta: { role: "assistant", content: "正在准备修改。", tool_calls: calls }, finish_reason: null },
+              { delta: {}, finish_reason: "length" },
+            ];
+            return frames.map(frame => "data: " + JSON.stringify({ ...base, choices: [{ index: 0, ...frame }] }) + "\n\n").join("") + "data: [DONE]\n\n";
           }
           return `data: ${JSON.stringify({ ...base, choices: [{ index: 0, delta: { role: "assistant", tool_calls: calls }, finish_reason: "tool_calls" }] })}\n\ndata: [DONE]\n\n`;
         }

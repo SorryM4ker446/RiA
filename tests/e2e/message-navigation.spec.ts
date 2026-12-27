@@ -233,7 +233,11 @@ async function delayedReply(page: Page, { holdReceipts = false } = {}) {
   }, holdReceipts);
 }
 
-test("saving a queued question never replays the previous manual send's scroll", async ({ page }) => {
+for (const [layout, restore] of [
+  ["", false],
+  [" when the reply shrinks", false],
+  [" when the reply shrinks and grows back", true],
+] as const) test(`saving a queued question never replays the previous manual send's scroll${layout}`, async ({ page }) => {
   await panels(page);
   await page.setViewportSize({ width: 1120, height: 760 });
   await page.route("**/api/conversations", route => route.fulfill({ json: { data: [summary("a")] } }));
@@ -261,8 +265,29 @@ test("saving a queued question never replays the previous manual send's scroll",
   await page.getByRole("button", { name: "发送", exact: true }).click();
   await answer("第一个问题", "first-answer", "第一段回复。");
   await draft.fill("排队的问题");
+  if (layout) await waitForLayoutAnimations(transcript);
+  // Settle the answer and open the queue in the same frame. Reading the
+  // scroll offset forces Chromium to apply the first layout before the second.
+  const movement = layout && await transcript.evaluateHandle((panel, restore) => {
+    const state = { clamped: false };
+    document.addEventListener("keydown", () => {
+      const row = panel.querySelector<HTMLElement>('[data-message-id="first-answer"]')!;
+      const before = panel.scrollTop;
+      const style = row.style.cssText;
+      row.style.height = `${row.offsetHeight - 24}px`;
+      row.style.overflow = "hidden";
+      state.clamped = panel.scrollTop < before;
+      if (restore) row.style.cssText = style;
+    }, { capture: true, once: true });
+    return state;
+  }, restore);
   await draft.press("Enter");
   await expect(page.getByRole("list", { name: "排队中的消息" })).toContainText("排队的问题");
+  if (movement) {
+    expect(await movement.evaluate(state => state.clamped)).toBe(true);
+    await movement.dispose();
+    await expect.poll(gap).toBeLessThanOrEqual(2);
+  }
   await page.evaluate(() => (window as unknown as StreamWindow).navigationStream.emit([
     { type: "text-end", id: "text" }, { type: "finish", finishReason: "stop" },
   ], true));

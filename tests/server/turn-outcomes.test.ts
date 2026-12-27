@@ -2,7 +2,33 @@ import assert from "node:assert/strict";
 import { test } from "node:test";
 import type { ToolPart } from "@/features/chat/page-utils";
 import type { SubagentView } from "@/features/chat/subagent-card";
-import { hasSubagentResult, questionRecords, subagentOutcome, subagentView } from "@/features/chat/turn-outcomes";
+import { deliveryWarning, hasSubagentResult, questionRecords, reportWarning, subagentOutcome, subagentView } from "@/features/chat/turn-outcomes";
+import { executionGuidance } from "@/lib/execution-messages";
+import { t } from "@/lib/locale";
+
+test("the conversation and execution history distinguish a spent budget from a lost permission check", () => {
+  for (const reason of ["step-budget", "failure-budget", "deadline-exceeded", "cost-budget"]) {
+    assert.equal(reportWarning(reason), t("execution.guidance.budget"));
+    assert.equal(executionGuidance(reason), reportWarning(reason));
+  }
+  assert.equal(reportWarning("run-budget-unreadable"), t("execution.guidance.other"));
+  assert.equal(reportWarning("run-mismatch"), t("server.conversation.changed"));
+  assert.equal(reportWarning("step-closed"), t("server.conversation.changed"));
+  assert.equal(reportWarning("output-limit"), t("chat.delivery.truncated"));
+});
+
+test("tool feedback preserves the specific reason for an incomplete answer without repeating generic guidance", () => {
+  for (const reason of ["output-limit", "context-limit", "step-budget", "content-filter", "persistence-error"]) {
+    const completion = { delivery: "incomplete" as const, reason };
+    assert.ok(deliveryWarning(completion, true));
+    assert.equal(deliveryWarning(completion, true), deliveryWarning(completion, false));
+  }
+  assert.equal(deliveryWarning({ delivery: "incomplete", reason: "provider-error" }, true), undefined);
+  assert.equal(deliveryWarning({ delivery: "incomplete", reason: "provider-error" }, false), t("chat.delivery.incomplete"));
+  assert.equal(deliveryWarning({ delivery: "unverified", reason: "awaiting-subagents" }, false), undefined);
+  assert.equal(deliveryWarning({ delivery: "blocked", reason: "operation-denied" }, true), undefined);
+  assert.equal(deliveryWarning({ delivery: "waiting_approval" }, false), undefined);
+});
 
 const launch = { type: "tool-runSubagent", toolCallId: "call", state: "output-available", output: { id: "third", status: "running" } };
 function task(id: string, status: SubagentView["status"], previousId?: string): SubagentView {

@@ -10,7 +10,7 @@ import { DocumentDownload } from "@/features/document-processor/document-downloa
 import { documentDownload } from "@/lib/document-processor/schema";
 import { EditedFiles } from "./edited-files";
 import { toolActivity } from "./tool-activity";
-import { hasSubagentResult, questionRecords, reportWarning } from "./turn-outcomes";
+import { deliveryWarning, hasSubagentResult, questionRecords } from "./turn-outcomes";
 import { ReplyPending } from "./message-thinking";
 import { ReplyProcess } from "./reply-process";
 import { replyResults, type ReplyPresentation, type ReplyResults } from "./reply-presentation";
@@ -349,6 +349,7 @@ export const MessageRow = memo(function MessageRow({
   const interrupted = !isLive && !!(message.metadata as { interrupted?: boolean } | undefined)?.interrupted;
   const warning = !isLive && activity && !waitingFor
     ? [interrupted ? t("chat.messages.interruptedTools") : null, activity.warning].filter(Boolean).join(" ") : null;
+  const delivery = !waitingFor && deliveryWarning(completion, Boolean(warning || skippedTool));
   // Declining without resuming ends this reply intentionally. The decision
   // below explains the outcome when no operation ran.
   const declined = completion?.delivery === "blocked" && toolParts.length > 0 && toolParts.every(part => part.state === "output-denied");
@@ -505,9 +506,7 @@ export const MessageRow = memo(function MessageRow({
         {!isUser && reply && !waitingFor && !interrupted && !warning && stages.at(-1)?.content.length
           ? <ReplyPending visible={isLive && !!notice} reasoning={alwaysReasons} notice={notice} /> : null}
         <div className="contents" data-chat-copy-ignore>
-        {!warning && !skippedTool && (completion?.delivery === "blocked" || completion?.delivery === "incomplete" ||
-          (completion?.delivery === "unverified" && completion.reason !== "awaiting-subagents")) ?
-          <p className="mt-2 text-xs text-warning">{reportWarning(completion.reason) ?? t(`chat.delivery.${completion.delivery}`)}</p> : null}
+        {delivery ? <p className="mt-2 text-xs text-warning">{delivery}</p> : null}
         {expired?.length ? <SteeringStatus records={expired} toolName={toolName} /> : null}
         {skippedTool ? <p className="answer-skipped-tool mt-2 text-xs text-muted-foreground">{tf("chat.slash.toolNotCalled", { name: skippedTool })}</p> : null}
         {memoryNote && !isUser && !isLive ? <p className="answer-memory-note mt-2 text-xs text-muted-foreground" data-outcome={memoryNote.outcome}>
