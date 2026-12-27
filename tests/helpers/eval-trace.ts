@@ -21,6 +21,33 @@ function read<T>(file: string, inspect: (database: DatabaseSync) => T) {
 
 export type Submission = { chatId: string; id: string; runId?: string; usageId?: string };
 
+/** Score returned search cursors separately from starts, replays and guesses.
+ * Both offset families are numeric, but only a search can issue a search cursor. */
+export function reportSearchMetrics(searches: {
+  id?: string; query?: { search?: string; searchOffset?: number };
+  matches?: { matchStart?: number }[]; more?: boolean; nextSearchOffset?: number; shownReportMatches?: number;
+}[]) {
+  const issued = new Set<string>(), consumed = new Set<string>(), seen = new Set<string>();
+  let repeatedContinuations = 0, unsupportedOffsets = 0;
+  for (const page of searches) {
+    const term = page.query?.search?.trim();
+    if (!page.id || !term) continue;
+    const key = (position: number) => JSON.stringify([page.id, term, position]);
+    const start = page.query?.searchOffset ?? 0;
+    const here = key(start);
+    seen.add(JSON.stringify([page.id, term.toLowerCase(), start]));
+    if (start > 0) {
+      if (!issued.has(here) || page.matches?.[0]?.matchStart !== start) unsupportedOffsets++;
+      else if (consumed.has(here)) repeatedContinuations++;
+      else consumed.add(here);
+    }
+    const omitted = page.shownReportMatches === undefined ? undefined : page.matches?.[page.shownReportMatches]?.matchStart;
+    const next = omitted ?? (page.more ? page.nextSearchOffset : undefined);
+    if (next !== undefined && next > start) issued.add(key(next));
+  }
+  return { continuedSearches: consumed.size, repeatedContinuations, unsupportedOffsets, repeatedSearches: searches.length - seen.size };
+}
+
 export function pendingBackgroundReports(file: string, chatId: string) {
   return read(file, db => Boolean(db.prepare(`SELECT 1 FROM subagent_runs WHERE chatId = ? AND background
     AND (status = 'running' OR (status IN ('done','failed') AND NOT delivered)) LIMIT 1`).get(chatId)));

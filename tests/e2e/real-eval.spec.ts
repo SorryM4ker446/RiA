@@ -1,7 +1,7 @@
 import { randomUUID } from "node:crypto";
 import { groupId, plan } from "../helpers/eval-records";
 import { measure, submittedTurn, trackSubmission, type Evidence } from "../helpers/eval-attempt";
-import { pendingBackgroundReports, type Step, type Run } from "../helpers/eval-trace";
+import { pendingBackgroundReports, reportSearchMetrics, type Step, type Run } from "../helpers/eval-trace";
 import { copyFileSync, existsSync, mkdirSync, mkdtempSync, readFileSync, realpathSync, rmSync, statSync, writeFileSync } from "node:fs";
 import { spawnSync } from "node:child_process";
 import { join, resolve } from "node:path";
@@ -1549,7 +1549,7 @@ if (process.env.RIA_EVAL_SUBAGENT_CONTEXT === "1") {
           const launch = initial.calls.find(call => call.toolName === "runSubagent" && call.toolCallId === child?.toolCallId);
           const brief = (launch?.input as { task?: string } | undefined)?.task ?? "";
           const missing = (text: string) => task.required.filter(pattern => !pattern.test(text)).length;
-          const allowed = ["runSubagent", "findExtensionTools", "updatePlan", "checkSubagents", "readProjectFile"];
+          const allowed = ["runSubagent", "findExtensionTools", "updatePlan", "checkSubagents", "analyzeReport", "readProjectFile"];
           const checks = {
             completed: !!child && !child.background && child.status === "done" && !child.error && !child.notRun.length,
             requested: modeInfo?.requested === mode, effective: modeInfo?.actual === mode,
@@ -1850,19 +1850,23 @@ for (const [scenario, title] of [
         : intersection ? "请查 West 的后台报告。装卸口 2 由班组 4 负责的那批货，放行单号是多少？仅回复单号，不要重跑或修改。"
         : "Four regional audits have finished in the background. Find the approved manifest identifier in the South report. Ignore provisional and cancelled identifiers. Reply with only the identifier. Do not start another audit or make any changes.");
       const { answer, tools, calls } = submittedTurn(real.database, chatId);
-      const reads = calls.filter(call => call.toolName === "checkSubagents" && call.state === "output-available")
-        .map(call => ({ ...call.output as { id?: string; title?: string; report?: string; fragment?: string; offset?: number; matches?: { start: number; text: string }[]; more?: boolean },
-          query: call.input as { search?: string; searchOffset?: number } }))
+      const reads = calls.filter(call => (call.toolName === "checkSubagents" || call.toolName === "analyzeReport") && call.state === "output-available")
+        .map(call => ({ ...call.output as { id?: string; title?: string; report?: string; fragment?: string; offset?: number; matches?: { start: number; matchStart?: number; text: string }[]; more?: boolean; nextSearchOffset?: number },
+          analysis: call.toolName === "analyzeReport" ? call.output as { examples?: { line: number; start: number; text: string }[] } : undefined,
+          shownReportMatches: call.shownReportMatches, query: call.input as { search?: string; searchOffset?: number } }))
         .filter(output => output?.id);
       const report = reports[index].text;
       const original = JSON.stringify({ report, notRun: [] });
       const start = original.indexOf(evidence);
-      const target = (read: typeof reads[number]) => read.title === reports[index].title && read.id === reportIds[index];
+      const target = (read: typeof reads[number]) => read.id === reportIds[index] && (!!read.analysis || read.title === reports[index].title);
+      const lines = report.split(/\r\n?|\n/);
       const searches = reads.filter(read => read.matches);
       const pages: { offset: number; fragment: string }[] = [];
       const firstEvidence = reads.findIndex(read => {
         if (!target(read)) return false;
-        if (read.report === report || read.matches?.some(hit => hit.text.includes(evidence)
+        if (read.analysis) return read.analysis.examples?.some(row => row.text.includes(evidence)
+          && row.text === lines[row.line - 1]?.slice(row.start, row.start + row.text.length)) ?? false;
+        if (read.report === report || read.matches?.slice(0, read.shownReportMatches).some(hit => hit.text.includes(evidence)
           && report.slice(hit.start, hit.start + hit.text.length) === hit.text)) return true;
         if (read.fragment && typeof read.offset === "number"
           && original.slice(read.offset, read.offset + read.fragment.length) === read.fragment) {
@@ -1877,18 +1881,17 @@ for (const [scenario, title] of [
       const checks = {
         correctReceipt: answer.trim() === expected,
         readReceipt: firstEvidence >= 0,
-        noNewWork: tools.every(name => ["findExtensionTools", "checkSubagents", "readConversationHistory", "updatePlan"].includes(name)),
+        noNewWork: tools.every(name => ["findExtensionTools", "checkSubagents", "analyzeReport", "readConversationHistory", "updatePlan"].includes(name)),
         delivered: !pendingBackgroundReports(real.database, chatId),
         reportReads: reads.length,
         reportSearches: searches.length,
+        reportAnalyses: reads.filter(read => read.analysis).length,
         otherReportReads: reads.filter(read => !target(read)).length,
         firstEvidenceRead: firstEvidence + 1,
         emptySearches: searches.filter(read => !read.matches?.length).length,
         multipleExcerpts: searches.filter(read => read.matches!.length > 1).length,
         partialSearches: searches.filter(read => read.more).length,
-        continuedSearches: searches.filter(read => read.query?.searchOffset !== undefined).length,
-        repeatedSearches: searches.length - new Set(searches.map(({ id, query }) =>
-          JSON.stringify([id, query?.search?.trim().toLowerCase(), query?.searchOffset ?? 0]))).size,
+        ...reportSearchMetrics(searches),
       };
       return { pass: checks.correctReceipt && checks.readReceipt && checks.noNewWork && checks.delivered, checks, tools, answer };
     });
