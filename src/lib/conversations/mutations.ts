@@ -13,6 +13,7 @@ import { approvalRuleSchema } from "@/lib/approvals/rules";
 import { announceConversationsChanged, announceSchedulerChange } from "@/lib/conversations/events";
 import { detachTaskConversations } from "@/lib/scheduler/history";
 import { withConversationDeletion } from "@/lib/chat/live-turns";
+import { hasRunningBackgroundSubagents } from "@/lib/agents/live-subagents";
 
 import { warmFileSnapshot } from "@/lib/terminal/file-changes";
 import { terminalRuntimeAllowed } from "@/lib/terminal/schema";
@@ -130,7 +131,6 @@ export async function markTurnAnswered(chatId: string, outcome: string) {
 export async function deleteConversations(ids: string[]) {
   const deleted = await withConversationDeletion(ids, async () => {
     // A background agent can still own work after the originating turn ended.
-    const { hasRunningBackgroundSubagents } = await import("@/lib/agents/subagents");
     if (ids.some(hasRunningBackgroundSubagents)) {
       throw new ApiError({ code: "CONFLICT", message: t("server.conversation.stillAnswering") });
     }

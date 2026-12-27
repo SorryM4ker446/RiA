@@ -79,6 +79,19 @@ test("directory reads resolve aliases concurrently without letting a later edit 
   assert.equal(events.at(-1), "edit");
 });
 
+test("a write cancelled before admission still blocks its dependents in the same batch", async () => {
+  const schedule = new ToolSchedule(), batch = {};
+  const cancelled = schedule.run(schedule.plan(batch, write(file)), AbortSignal.abort(), async () => {
+    assert.fail("Cancelled work must not start");
+  }, Boolean);
+  await assert.rejects(cancelled, { name: "AbortError" });
+  const readAfter = (path: string, step = batch) =>
+    schedule.run(schedule.plan(step, read(path)), undefined, async blocked => !blocked, Boolean);
+  assert.equal(await readAfter(file), false);
+  assert.equal(await readAfter(other), true);
+  assert.equal(await readAfter(file, {}), true);
+});
+
 test("a failed write blocks queued and late dependents only within its step", async () => {
   const schedule = new ToolSchedule(), batch = {}, hold = gate();
   const attempt = (access: ToolAccess, step = batch) => schedule.run(schedule.plan(step, access), undefined,

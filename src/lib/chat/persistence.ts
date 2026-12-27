@@ -3,6 +3,7 @@ import type { SteeringRecord } from "./steering";
 import { placeholderTitle, stepsOfMessage } from "@/lib/ai/ui-message";
 import type { Prisma } from "@prisma/client";
 import { db } from "@/db";
+import { settleAnsweredApprovals } from "@/lib/scheduler/approvals";
 import { deliverSubagentReports, settleHeldSubagentReports } from "@/lib/agents/subagents";
 import { t } from "@/lib/locale";
 import {
@@ -142,7 +143,7 @@ export async function claimChatApproval(chatId: string, input: ChatRequest) {
   // request owns a decision, so it must never put a claimed call back.
   const runIds = await claimToolApproval(chatId, message, revision, input.approvalTail);
   // Bookkeeping must not refuse an approval that has already been claimed.
-  await import("@/lib/scheduler/runner").then(runner => runner.settleAnsweredApprovals(chatId)).catch(() => console.error("task.approval.settle_failed"));
+  await settleAnsweredApprovals(chatId).catch(() => console.error("task.approval.settle_failed"));
   return runIds;
 }
 

@@ -17,10 +17,13 @@ test("polling and pending approvals leave the prompt executor unloaded, and stop
   });
   const promptModules = new Set(["lib/chat/unattended", "lib/chat/store", "lib/chat/turn", "lib/agents/subagent-continuation", "tools/execution"]
     .map(name => new URL(`../../src/${name}.ts`, import.meta.url).href));
+  const runner = new URL("../../src/lib/scheduler/runner.ts", import.meta.url).href;
+  let runnerLoaded = false;
   const loaded: string[] = [];
   let onFirstLoad: (() => void) | undefined;
   const observer = registerHooks({
     load(url, context, nextLoad) {
+      if (url === runner) runnerLoaded = true;
       if (promptModules.has(url)) {
         loaded.push(url);
         if (loaded.length === 1) onFirstLoad?.();
@@ -30,7 +33,12 @@ test("polling and pending approvals leave the prompt executor unloaded, and stop
   });
   t.after(() => observer.deregister());
 
-  const { startScheduler, startTaskNow, stopTask, settleAnsweredApprovals } = await import("@/lib/scheduler/runner");
+  const { settleAnsweredApprovals } = await import("@/lib/scheduler/approvals");
+  await import("@/app/api/tasks/route");
+  await settleAnsweredApprovals();
+  assert.equal(runnerLoaded, false);
+  const { startScheduler, startTaskNow, stopTask } = await import("@/lib/scheduler/runner");
+  assert.equal(runnerLoaded, true);
   const { createTask } = await import("@/lib/scheduler/jobs");
   const { encodePersistedAssistantToolMessage } = await import("@/lib/ai/ui-message");
   await seedTestModelPreferences(db);

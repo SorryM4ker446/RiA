@@ -5,7 +5,7 @@ import { ApiError, createApiErrorResponse } from "@/lib/server/api-error";
 import { enforceRateLimit } from "@/lib/server/rate-limit";
 import { readJsonBody } from "@/lib/server/request-body";
 import { createTask, listTasks, releaseInterruptedTasks, taskInputSchema } from "@/lib/scheduler/jobs";
-import { settleAnsweredApprovals } from "@/lib/scheduler/runner";
+import { settleAnsweredApprovals } from "@/lib/scheduler/approvals";
 
 import { t } from "@/lib/locale";
 export const GET = protectDataOperation(async (req: NextRequest) => {

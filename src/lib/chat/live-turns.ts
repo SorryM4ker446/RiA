@@ -1,8 +1,9 @@
+import { notifyObserver } from "@/lib/agent/observer";
 import { TurnSteering } from "./steering";
 import { ApiError, normalizeApiError } from "@/lib/server/api-error";
 import { compactBacklog } from "@/lib/chat/stream-backlog";
-import type { TurnExecution, TurnResult } from "@/lib/chat/finish-reason";
-import { runInTurn, type TurnContext, type SlotNotice } from "@/lib/models/call-slots";
+import type { TurnExecution, TurnResult } from "./turn-result";
+import { runInTurn, type TurnContext, type SlotNotice } from "@/lib/agent/turn-context";
 import { createUIMessageStream, createUIMessageStreamResponse } from "ai";
 
 import { t } from "@/lib/locale";
@@ -79,9 +80,7 @@ const sse = (chunk: object) => encoder.encode(`data: ${JSON.stringify(chunk)}\n\
 const endsEvent = (bytes: Uint8Array) => bytes.length >= 2 && bytes[bytes.length - 1] === 10 && bytes[bytes.length - 2] === 10;
 
 function emit(event: TurnEvent) {
-  for (const listener of registry.listeners) {
-    try { listener(event); } catch { /* One listener failing does not keep the others from hearing it. */ }
-  }
+  for (const listener of registry.listeners) void notifyObserver("chat.turn.listener_failed", () => listener(event));
 }
 
 /** Hears every turn start and end until the returned function is called. */
@@ -295,6 +294,7 @@ function notify(turn: LiveTurn, notice: Uint8Array) {
  */
 type StartTurn = (signal: AbortSignal) => Promise<Response | TurnExecution>;
 type HoldOptions = {
+  noticeReports?: readonly string[];
   allowSteering?: boolean | "after-approval";
   waitForResult?: boolean;
   source: TurnSource;
@@ -331,9 +331,22 @@ export async function holdTurn(chatId: string, start: StartTurn, options: HoldOp
   const stopWithOuter = () => { if (!turn.settling) controller.abort(options.outer?.reason); };
   options.outer?.addEventListener("abort", stopWithOuter, { once: true });
   // Its calls tell it when they wait for a place, and when none waits any more.
-  const context: TurnContext = { ended: false, beginSettlement: () => { turn.settling = true; }, taskRunId: options.taskRunId, notify: notice => {
-    if (notice.state === "queued" && !turn.queued) { turn.queued = true; emit({ type: "turn-queued", chatId: turn.chatId, source: options.source }); }
-    if (notice.state === "running" && turn.queued) { turn.queued = false; emit({ type: "turn-running", chatId: turn.chatId, source: options.source }); }
+  const context: TurnContext = { ended: false, beginSettlement: () => { turn.settling = true; }, taskRunId: options.taskRunId,
+    noticeReports: options.noticeReports ? new Set(options.noticeReports) : undefined, notify: notice => {
+    // A background call or review may finish under a later turn in this chat.
+    if (turn.done || registry.turns.get(chatId) !== turn) return;
+    // A review may end while a different call from this turn still waits.
+    if (notice.state === "running" && context.waiting) return;
+    // Before response validation the reservation is private. The start
+    // event carries the initial queue state if the turn is accepted.
+    if (notice.state === "queued" && !turn.queued) {
+      turn.queued = true;
+      if (turn.headers) emit({ type: "turn-queued", chatId: turn.chatId, source: options.source });
+    }
+    if (notice.state === "running" && turn.queued) {
+      turn.queued = false;
+      if (turn.headers) emit({ type: "turn-running", chatId: turn.chatId, source: options.source });
+    }
     notify(turn, noticeChunk(notice));
   } };
 
@@ -356,9 +369,10 @@ export async function holdTurn(chatId: string, start: StartTurn, options: HoldOp
   };
   // This is the only consumer of the wire format. It retains progress for
   // subscribers. Only the executor can say whether the answer was saved.
-  const pump = async (response: Response): Promise<TurnResult> => {
-    const reader = response.body?.getReader();
+  const drain = async (response: Response) => {
+    let reader: ReadableStreamDefaultReader<Uint8Array> | undefined;
     try {
+      reader = response.body?.getReader();
       let first = true;
       while (reader) {
         const { done, value } = await reader.read();
@@ -370,12 +384,17 @@ export async function holdTurn(chatId: string, start: StartTurn, options: HoldOp
     } catch {
       console.error("chat.turn.stream_failed");
     } finally { reader?.releaseLock(); }
-    const settled: TurnResult = result ? await result.catch(error => ({
-      outcome: "failed" as const, errorCode: normalizeApiError(error).code,
-    })) : controller.signal.aborted ? { outcome: "stopped" } : { outcome: "failed", errorCode: "INTERNAL_ERROR" };
-    // Unread state is advisory. A failed notification cannot undo an answer.
-    await options.settle?.(turn.chatId, settled.outcome).catch(() => console.error("chat.turn.settle_failed"));
-    release();
+  };
+  const pump = async (response: Response): Promise<TurnResult> => {
+    let settled: TurnResult;
+    try {
+      await drain(response);
+      settled = result ? await result
+        : controller.signal.aborted ? { outcome: "stopped" } : { outcome: "failed", errorCode: "INTERNAL_ERROR" };
+      // Unread state is advisory. A failed notification cannot undo an answer.
+      const { settle } = options;
+      if (settle) await notifyObserver("chat.turn.settle_failed", () => settle(turn.chatId, settled.outcome));
+    } finally { release(); }
     emit({ type: "turn-finished", chatId: turn.chatId, source: options.source, outcome: settled.outcome,
       ...(settled.errorCode ? { errorCode: settled.errorCode } : {}) });
     return settled;
@@ -386,7 +405,10 @@ export async function holdTurn(chatId: string, start: StartTurn, options: HoldOp
     const execution = await runInTurn(context, () => start(controller.signal));
     if ("response" in execution) {
       response = execution.response;
-      result = execution.result;
+      // The executor may fail before the stream drains or its headers validate.
+      result = execution.result.catch(error => ({
+        outcome: "failed" as const, errorCode: normalizeApiError(error).code,
+      }));
     } else response = execution;
     // The reservation is authoritative, including on a first send. A late
     // header must never replace another turn or bypass a pending deletion.
