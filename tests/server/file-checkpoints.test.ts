@@ -13,7 +13,7 @@ import { localAccessCookie } from "../helpers/local-access";
 const cleanup = createTestDatabase();
 const { db } = await import("@/db");
 const { createGrant, listGrants, revokeGrant } = await import("@/lib/local-files/grants");
-const { bindTerminalApproval, runTerminalCommand, checkTerminalCommand, stopTerminalCommand } = await import("@/lib/terminal/runtime");
+const { bindTerminalApproval, runTerminalCommand, getTerminalSession, checkTerminalCommand, stopTerminalCommand } = await import("@/lib/terminal/runtime");
 const { captureFileSnapshot, compareFileSnapshots, FILE_SNAPSHOT_LIMITS } = await import("@/lib/terminal/file-changes");
 const { applyProjectEdit, bindProjectEdit } = await import("@/lib/project-files/service");
 const { contentHash } = await import("@/lib/project-files/text");
@@ -237,20 +237,17 @@ test("concurrent terminal observations cannot undo a manual edit or another tool
       const bound = await bindTerminalApproval({ grantId: where.grantId, command: text, runInBackground: true, timeoutSeconds: 15 });
       const command = await runTerminalCommand(bound, undefined, runId, { chatId: where.chatId });
       ids.push(command.id);
-    }
-    for (const id of ids) {
-      const deadline = Date.now() + 5_000;
-      while (!(await checkTerminalCommand(id, where.chatId)).newStdout.includes("ready")) {
-        assert.ok(Date.now() < deadline, "command started after its first snapshot");
-        await new Promise(resolve => setTimeout(resolve, 20));
-      }
+      // A background launch returns after the first snapshot and the child's spawn event.
+      assert.equal(command.status, "running", command.stderr);
     }
     writeFileSync(path.join(where.root, "manual.txt"), "my changes");
     await editWithTool({ ...where, runId: editing.id }, "tool.txt", "tool output");
+    for (const id of ids) assert.equal(getTerminalSession(id).status, "running");
     writeFileSync(resume, "finish");
     for (const id of ids) {
       const ended = await checkTerminalCommand(id, where.chatId, 10);
       assert.equal(ended.status, "completed", ended.newStderr);
+      assert.match(ended.newStdout, /ready/);
       assert.deepEqual(ended.fileChanges?.files.map(file => file.path).sort(), ["manual.txt", "tool.txt"]);
     }
     const toolOnly = [where.runId, sibling.id];

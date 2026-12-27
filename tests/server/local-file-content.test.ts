@@ -4,7 +4,7 @@ import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { test } from "node:test";
 import type { ModelMessage } from "ai";
-import sharp from "sharp";
+import sharp, { type Sharp } from "sharp";
 import { scannedPdf, textPdf, wordDocument } from "../helpers/document-fixtures";
 import { createLocalFileImages, readLocalFileContent } from "@/lib/project-files/content";
 import { renderWorkspaceSvg } from "@/lib/project-files/svg-image";
@@ -170,6 +170,41 @@ test("SVG styles match equivalent presentation attributes across the entire rend
   const actual = await pixels(styled);
   assert.ok(actual.equals(await pixels(plain)));
   assert.ok(actual.some((channel, index) => index % 4 === 0 && channel === 255));
+});
+
+test("SVG font discovery is lazy, recovers after failure and survives cancellation of one reader", async t => {
+  // Start with a fresh renderer even when another test has already used text.
+  const renderer = new URL("../../src/lib/project-files/svg-image.ts?fonts", import.meta.url);
+  const render: typeof renderWorkspaceSvg = (await import(renderer.href)).renderWorkspaceSvg;
+  const label = statusSvg('<g><text y="30">Status</text></g>');
+  const controller = new AbortController();
+  let started!: () => void;
+  let release!: () => void;
+  const scanning = new Promise<void>(resolve => { started = resolve; });
+  const held = new Promise<void>(resolve => { release = resolve; });
+  const measure = sharp.prototype.metadata;
+  const discovery = t.mock.method(sharp.prototype, "metadata", async function (this: Sharp) {
+    started();
+    await held;
+    return measure.call(this);
+  });
+  discovery.mock.mockImplementationOnce(async () => { throw new Error("Font index unavailable"); });
+  await render(statusSvg('<rect width="8" height="8"/>'));
+  await assert.rejects(render(statusSvg("<text>Invalid</text><script/>")), { code: "UNSUPPORTED_MEDIA_TYPE" });
+  assert.equal(discovery.mock.callCount(), 0);
+  await assert.rejects(render(label), { code: "INTERNAL_ERROR" });
+  const budget = t.mock.method(sharp.prototype, "timeout");
+  const stopped = assert.rejects(render(label, controller.signal), { name: "AbortError" });
+  const live = render(label);
+  await scanning;
+  controller.abort();
+  await stopped;
+  release();
+  assert.equal((await live).mediaType, "image/png");
+  await render(label);
+  assert.equal(discovery.mock.callCount(), 2);
+  assert.deepEqual(budget.mock.calls.map(call => call.arguments[0]), [{ seconds: 5 }, { seconds: 5 }],
+    "only the two live reads should start a bounded render");
 });
 
 test("SVG inline paint accepts local definitions and rejects unsupported content even on unused selectors", async () => {

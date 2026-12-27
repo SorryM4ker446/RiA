@@ -1,4 +1,5 @@
 import { expect, test, type Page, type Route } from "@playwright/test";
+import { waitForLayoutAnimations } from "../helpers/layout-watch";
 
 type Note = { line: number; text: string };
 type Topic = { id: string; title: string; summary: string; updatedAt: string; notes: Note[] };
@@ -271,6 +272,7 @@ test("a partial regroup preserves the scrolled list and keyboard focus until exp
   await settings.getByRole("button", { name: "管理" }).click();
   await expect(settings.getByRole("status")).toContainText("正在整理");
   const last = settings.getByRole("button", { name: /^主题 24 / });
+  await waitForLayoutAnimations(settings);
   await last.evaluate(element => {
     element.scrollIntoView({ block: "center", behavior: "instant" });
     (element as HTMLElement).focus({ preventScroll: true });
