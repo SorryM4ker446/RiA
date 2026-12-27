@@ -7,6 +7,7 @@ import { MEDIA_LIMITS } from "@/lib/media/limits-constants";
 import { ASSET_ID_PATTERN } from "@/lib/media/message-codec";
 import { isTimeZone } from "@/lib/scheduler/cron";
 import { ASK_USER_DESCRIPTION, askUserInput } from "./definitions/ask-user";
+import { ANALYZE_REPORT_DESCRIPTION, analyzeReportInput } from "./definitions/analyze-report";
 import { FIND_EXTENSION_TOOLS_DESCRIPTION, findExtensionToolsInput } from "./definitions/find-extension-tools";
 import { GENERATE_IMAGE_DESCRIPTION, generateImageInput } from "./definitions/image-input";
 import { createTaskInputSchema, searchKnowledgeInputSchema, webSearchInput } from "./definitions/inputs";
@@ -123,6 +124,14 @@ export const builtinSpecs = {
     modeSupport: ["chat"],
     surface: { category: "agents", user: null, template: { follows: "runSubagent" }, underlying: "model" },
     inputSchema: checkSubagentsInput,
+  },
+  analyzeReport: {
+    displayName: t("tools.analyzeReport.displayName"),
+    description: t("tools.analyzeReport.description"),
+    modelDescription: ANALYZE_REPORT_DESCRIPTION,
+    modeSupport: ["chat"],
+    surface: { category: "agents", user: null, template: { follows: "runSubagent" }, underlying: "model" },
+    inputSchema: analyzeReportInput,
   },
   findExtensionTools: {
     displayName: t("tools.findExtensionTools.displayName"),

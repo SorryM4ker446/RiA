@@ -174,7 +174,27 @@ then it stays waiting:
 
 ### Reading a long report
 
-For a complete record, follow `nextOffset` with `offset` and the same task ID. When the result contains fragments, join them in order to reconstruct the JSON containing `report` and `notRun`. For a literal search, supply `search` with the task ID, then pass `nextSearchOffset` as `searchOffset` with the same query. The two cursors are independent. A search excerpt can omit surrounding evidence. Use the complete record to resolve uncertainties about a finding or a blocked action.
+For a specific detail, call `checkSubagents` with the task ID and a short literal `search` term. Searches cover the report body and exclude unexecuted actions. One passage may contain several hits. `literalHits` counts occurrences on this page, including overlaps. When several occurrences share an excerpt, `hitsPerPassage` gives the number of new hits in each passage, in source order. A repeated page or overlapping context does not contribute additional occurrences. Check the surrounding text before counting records or drawing conclusions.
+
+Start without offsets. To continue, pass the returned `nextSearchOffset` as `searchOffset` with the same ID and search term. RiA checks that the position came from a visible result or a saved continuation for that report and the same term. A previously issued position can be replayed while it remains available. If RiA rejects the position, restart without an offset. A search covers the whole body only after consecutive pages from the start through `more: false`. A finished report stays fixed, so reuse passages that already answer the question. When the complete search is still visible, an abbreviated background notice can include the total for that term and show the passages on either side of page breaks together. Consecutive matches may have intervening text in the source. Try other wording or read the surrounding text if evidence is missing.
+
+After compaction, RiA can restore recent unfinished search positions when the report is still available to the current task and there is room for the reader. A position helps resume a search. Recheck any evidence missing from the summary.
+
+For the complete record, use the task ID without a search. Follow `nextOffset` with `offset` and join fragments in order to reconstruct the JSON containing `report` and `notRun`. These offsets are independent of search positions. Unexecuted actions still require approval.
+
+### Checking a calculation
+
+When the request allows a full scan, the main assistant can use `analyzeReport` on a completed, successful task in the current conversation. It uses the stored report body. Pending actions are excluded and remain subject to approval.
+
+- Use `after` and `before` to set exclusive boundaries. Each must identify a single line. The sequence consists of nonblank lines in that range, optionally limited to lines containing `records`. Choose a marker shared by all records in the sequence, including records that fail the requested conditions.
+- `where` requires every term on the record being selected. `exclude` rejects a line containing any listed term. `previous` and `next` check the adjacent records **before** applying those filters. All of these terms are case-insensitive literal substrings.
+- Each qualifying line supplies one value by default. With `extract`, each nonempty, nonoverlapping whole match of a case-sensitive Rust regular expression supplies a value. `equals` compares the extracted value. A substring can still be part of a longer word. When counting finds matches joined to adjacent letters, numbers, marks or connector punctuation, the result breaks them out separately. Check the actual delimiters when the request calls for whole tokens.
+- `count` returns the number of values. `distinct` counts different values and `select` retrieves a single value. Use `nth` for an ordered selection, starting at 1 from the front or −1 from the end. An ambiguous selection or incomplete scan cannot establish an answer.
+- Use `sum` for one complete signed decimal field per qualifying line. For example, `balance=[+-]?[0-9]+(?:[.][0-9]+)?` can extract a labeled field from a pipe-delimited table. Filter rows first. `sum` does not accept `equals` or `nth`. Addition is exact. For a trailing unit such as `kg`, match the number, a space and the unit together. RiA requires the same unit throughout and reports it in the scope. An empty selection, missing or repeated fields, ambiguous boundaries, grouped digits and scientific notation cannot establish a total. Check the original lines if the result is inconclusive.
+
+For a single exact answer, the assistant can submit a candidate with `verify`. RiA returns the computed value and whether the candidate matched. A conflicting final answer is marked unverified when that check was the only tool call immediately before the reply and no new instructions or reports arrived. Stops, failures and approval blocks take precedence. Exact answers must match both the generated reply and the stored reply, which trims outer whitespace. The check does not rewrite the answer. It checks only the supplied conditions, so the assistant still needs to compare them with the request.
+
+RiA can shorten a repeated result in the model context while the complete original is still available. The report, query, position and contents must agree. A reference keeps approval information and the relevant continuation or calculation details. Repeated visits to unchanged evidence can prompt the assistant to reuse it or identify the missing condition. The assistant can still change the query, read another page or inspect the original.
 
 ### Stopping and reconnecting
 
@@ -196,6 +216,7 @@ on `/api/conversations/events`; `GET /api/conversations/[id]/subagents` lists th
 | [Delegated directories](../tests/server/delegated-directory.test.ts) | Containment, workspace instructions, scoped search cursors and grant changes |
 | [Task execution](../tests/server/subagents.test.ts) | Context selection and fallback, authority, follow-ups, approval, interruption, concurrent tasks and report delivery |
 | [Reports](../tests/server/subagent-reports.test.ts) | Context metadata, task ownership, stop races, bounded previews, literal searches and pagination |
+| [Report calculations](../tests/server/report-analysis.test.ts) | Record boundaries, filters, exact matches, distinct counts, ordering, source excerpts and incomplete scans |
 | [Shared interface](../tests/e2e/subagents.spec.ts) | Foreground and background cards, execution history and automatic continuation notices |
 | [Electron window](../tests/e2e/desktop-subagent-context.spec.ts) | Context badges, handoff content, cancellation and reconnecting |
 

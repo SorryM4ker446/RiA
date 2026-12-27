@@ -280,6 +280,15 @@ function visibleToTurn(row: Pick<Row, "id" | "background" | "delivered">) {
   return !turn || !row.background || row.delivered || registry.taskReports.get(row.id)?.taskRunId === turn.taskRunId;
 }
 
+/** Check a summary's references without loading report bodies or marking delivery. */
+export async function visibleReportIds(chatId: string, ids: string[]) {
+  const rows = await db.subagentRun.findMany({
+    where: { chatId, id: { in: ids }, status: "done", error: null, report: { not: null } },
+    select: { id: true, background: true, delivered: true },
+  });
+  return new Set(rows.filter(visibleToTurn).map(row => row.id));
+}
+
 /** The conversation's sub-agents, newest last. */
 export async function listSubagents(chatId: string): Promise<SubagentView[]> {
   await settleInterrupted(chatId);

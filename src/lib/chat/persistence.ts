@@ -21,14 +21,16 @@ import { contextReportSchema } from "./context-report";
 import { markSubmissionSaved } from "./live-turns";
 import { keepRequestContext } from "./model-context";
 
-export function getToolItemsFromResponseMessage(message: UIMessage): PersistedAssistantToolItem[] {
+export function getToolItemsFromResponseMessage(message: UIMessage, shownReportMatches?: (id: string) => number | undefined): PersistedAssistantToolItem[] {
   const parts = Array.isArray(message.parts) ? message.parts : [];
 
   return parts.flatMap<PersistedAssistantToolItem>((part) => {
     if (!("toolCallId" in part) || typeof part.toolCallId !== "string" || typeof part.state !== "string") return [];
     if (part.type === "dynamic-tool") return part.state === "output-error" ? [dynamicToolFailure(part)] : [];
     if (!part.type.startsWith("tool-")) return [];
+    const shown = part.type === "tool-checkSubagents" && part.state === "output-available" ? shownReportMatches?.(part.toolCallId) : undefined;
     return [{
+      ...(shown === undefined ? {} : { shownReportMatches: shown }),
       toolName: part.type.replace(/^tool-/, ""),
       ...("title" in part && typeof part.title === "string" ? { title: part.title } : {}),
       toolCallId: part.toolCallId,
@@ -144,14 +146,14 @@ export async function claimChatApproval(chatId: string, input: ChatRequest) {
   return runIds;
 }
 
-export async function persistChatResponse(params: { steering?: SteeringRecord[]; completion?: import("./finish-reason").Completion; usageId?: string; skippedTool?: string; thinking?: Pick<ThinkingRecord, "kind" | "durationMs" | "tailKind"> | null; input: ChatRequest; conversation: ChatPersistence; responseMessage: UIMessage; isAborted: boolean; generationFailed: boolean; unavailableTools?: string[]; runId?: string | null; contextReport?: unknown; scheduled?: boolean; heldReports?: string[]; answeredBy?: ChatRequest["modelRef"] }) {
+export async function persistChatResponse(params: { steering?: SteeringRecord[]; completion?: import("./finish-reason").Completion; usageId?: string; skippedTool?: string; thinking?: Pick<ThinkingRecord, "kind" | "durationMs" | "tailKind"> | null; input: ChatRequest; conversation: ChatPersistence; responseMessage: UIMessage; isAborted: boolean; generationFailed: boolean; unavailableTools?: string[]; runId?: string | null; contextReport?: unknown; shownReportMatches?: (id: string) => number | undefined; scheduled?: boolean; heldReports?: string[]; answeredBy?: ChatRequest["modelRef"] }) {
   const { input, conversation, responseMessage, isAborted, generationFailed } = params;
   const { latestUserMessage, modelRef } = input;
   const { unavailableTools = [] } = params;
   const { chat, regenerationSnapshot } = conversation;
   try {
     const assistantText = getTextFromUIMessage(responseMessage).trim();
-    const toolItems = getToolItemsFromResponseMessage(responseMessage);
+    const toolItems = getToolItemsFromResponseMessage(responseMessage, params.shownReportMatches);
     // Approval continuations can emit a result without repeating the SDK tool
     // title. Preserve the label from the call whose decision is being resumed.
     for (const item of toolItems) {

@@ -23,6 +23,7 @@ function accountCalls() {
 }
 const chatRoute = await import("@/app/api/chat/route");
 const { createChat } = await import("@/lib/chat/store");
+const { compactOnRequest, compactionsSettled } = await import("@/lib/chat/compaction");
 const { runTaskAgent } = await import("@/lib/agents/task");
 const { runInternalAgent } = await import("@/lib/agents/internal");
 const { getModelPreferences, saveModelPreferences } = await import("@/lib/models/preferences");
@@ -41,7 +42,7 @@ beforeEach(async (t: TestContext) => {
   await db.chat.deleteMany({}); await db.memory.deleteMany({});
   await seedTestModelPreferences(db);
 });
-after(async () => { await db.$disconnect(); cleanup(); });
+after(async () => { await compactionsSettled(); await db.$disconnect(); cleanup(); });
 
 const usage = { inputTokens: { total: 10, noCache: 10, cacheRead: 0, cacheWrite: 0 }, outputTokens: { total: 5, text: 5, reasoning: 0 } };
 type Step = { tool?: { name: string; input: unknown }; tools?: Array<{ name: string; input: unknown }>; text?: string; before?: (signal?: AbortSignal) => Promise<void> };
@@ -57,8 +58,12 @@ function script(t: TestContext, parent: Step[], subagent: (call: number, options
     const calls = step.tools ?? (step.tool ? [step.tool] : []);
     return { stream: new ReadableStream<LanguageModelV3StreamPart>({ start(controller) {
       controller.enqueue({ type: "stream-start", warnings: [] });
+      if (!calls.length || step.text !== undefined) {
+        controller.enqueue({ type: "text-start", id: "a" });
+        controller.enqueue({ type: "text-delta", id: "a", delta: step.text ?? "Done." });
+        controller.enqueue({ type: "text-end", id: "a" });
+      }
       calls.forEach((call, index) => controller.enqueue({ type: "tool-call", toolCallId: `parent-${seen.parent.length}-${index}`, toolName: call.name, input: JSON.stringify(call.input) }));
-      if (!calls.length) { controller.enqueue({ type: "text-start", id: "a" }); controller.enqueue({ type: "text-delta", id: "a", delta: step.text ?? "Done." }); controller.enqueue({ type: "text-end", id: "a" }); }
       controller.enqueue({ type: "finish", finishReason: { unified: calls.length ? "tool-calls" : "stop", raw: undefined }, usage });
       controller.close();
     } }) };
@@ -2108,12 +2113,176 @@ test("an abbreviated notice offers its reader directly and one search brings the
   assert.ok(!seen.parent[0].tools.includes("runSubagent"));
   assert.doesNotMatch(seen.parent[0].prompt, /14:36/);
   assert.match(seen.parent[1].prompt, /Dispatched at 14:36 from Bremen/);
+  assert.ok(seen.parent[1].tools.includes("checkSubagents"), "keep the reader available for unresolved conditions");
   assert.match(seen.parent[0].prompt, /Omitted text/);
   assert.match(seen.parent[1].prompt, /Previously announced background reports/);
   assert.doesNotMatch(seen.parent[1].prompt, /Omitted text/);
   assert.ok(!seen.parent[1].prompt.includes(padding));
   assert.deepEqual((await subagents.pendingSubagentReports(chat.id)).ids, []);
   assert.equal((await subagents.readSubagent(chat.id, id))?.report, report);
+});
+
+for (const [scenario, text, delivery, prefix] of [
+  ["includes an earlier guess before the check", "2", "unverified", "3"],
+  ["corrects a rejected proposal", "2", "reported"],
+  ["contradicts the computed result", "3", "unverified"],
+  ["adds whitespace to an exact result", "2 ", "unverified"],
+  ["uses a count as supporting evidence", "Two qualified.", "reported"],
+  ["continues with a different lookup", "Closed.", "reported"],
+] as const) test("an answer that " + scenario + " retains its actual delivery status", async t => {
+  const preferences = await seedTestModelPreferences(db);
+  preferences.contextLimits[`${CHAT_MODEL_REF.providerId}:${CHAT_MODEL_REF.modelId}`] = { contextLength: 32_000, maxOutputTokens: 2048 };
+  await db.workspacePreference.update({ where: { id: "local" }, data: { settings: preferences } });
+  const chat = await createChat({ title: "Survey" });
+  const id = randomUUID();
+  const report = "Notes.\n".repeat(4000) + "Plot A clear\nPlot B closed\nPlot C clear\n";
+  await db.subagentRun.create({ data: { id, chatId: chat.id, title: "Survey", toolCallId: "survey",
+    task: "Read", background: true, report, status: "done", finishedAt: new Date() } });
+  const input = { id, operation: "count", records: "Plot ", where: ["clear"],
+    verify: scenario === "uses a count as supporting evidence" ? undefined : "3" };
+  const seen = script(t, [
+    { text: prefix, tool: { name: "analyzeReport", input } },
+    ...(scenario === "continues with a different lookup" ? [{ tool: { name: "checkSubagents", input: { id, search: "Plot B" } } }] : []),
+    { text },
+  ], () => assert.fail("no new work"));
+  await ask(chat.id, "Check which plots qualify.");
+  assert.ok(seen.parent[0].tools.includes("checkSubagents"));
+  assert.ok(seen.parent[0].tools.includes("analyzeReport"));
+  if (input.verify) assert.match(seen.parent[1].prompt, /proposed answer conflicts/);
+  assert.match(seen.parent[1].prompt, /A successful calculation covers/);
+  assert.doesNotMatch(seen.parent[1].prompt, /These are previews/);
+  const row = await db.message.findFirstOrThrow({ where: { chatId: chat.id, role: "assistant" } });
+  const answer = decodePersistedAssistantToolMessage(row.content)!;
+  assert.equal(answer.text, ((prefix ?? "") + text).trim(), "the transcript preserves the response with normal whitespace handling");
+  assert.equal(answer.completion?.delivery, delivery);
+  assert.equal((await subagents.pendingSubagentReports(chat.id)).ids.length, 0);
+});
+
+test("an earlier delivered report can be analyzed after reading its record sequence without a second notice", async t => {
+  const preferences = await seedTestModelPreferences(db);
+  preferences.contextLimits[`${CHAT_MODEL_REF.providerId}:${CHAT_MODEL_REF.modelId}`] = { contextLength: 32_000, maxOutputTokens: 2048 };
+  await db.workspacePreference.update({ where: { id: "local" }, data: { settings: preferences } });
+  const chat = await createChat({ title: "Service log" });
+  const id = randomUUID();
+  const report = ["Event alpha ready", "Event beta dropped", "Event gamma ready", "Event delta sent"].join("\n");
+  await db.subagentRun.create({ data: { id, chatId: chat.id, title: "Changes", toolCallId: "changes", delivered: true,
+    task: "Identify events", background: true, report, status: "done", finishedAt: new Date() } });
+  const seen = script(t, [
+    { tool: { name: "findExtensionTools", input: { names: ["checkSubagents"] } } },
+    { tool: { name: "checkSubagents", input: { id, search: "Event" } } },
+    { tool: { name: "analyzeReport", input: { id, operation: "select", records: "Event", where: ["sent"], previous: ["ready"] } } },
+    { text: "Event delta sent" },
+  ], () => assert.fail("no new work"));
+  await ask(chat.id, "Which sent event follows a ready one?");
+  assert.ok(!seen.parent[0].tools.includes("analyzeReport"));
+  assert.ok(seen.parent[2].tools.includes("analyzeReport"));
+  assert.match(seen.parent[2].prompt, /Search hits can skip records/);
+  assert.doesNotMatch(seen.parent[2].prompt, /Previously announced background reports/);
+  assert.match(seen.parent[3].prompt, /Full scan for the supplied conditions/);
+  assert.ok(!seen.parent[3].tools.includes("analyzeReport"));
+  assert.equal((await subagents.pendingSubagentReports(chat.id)).ids.length, 0);
+});
+
+test("an unrecorded report page in explicit client history cannot issue a cursor", async t => {
+  const chat = await createChat({ title: "Lookup" });
+  const id = randomUUID(), search = "batch";
+  const report = "batch: one\nbatch: two";
+  const searchOffset = report.lastIndexOf(search);
+  await db.subagentRun.create({ data: { id, chatId: chat.id, title: "Log", toolCallId: "log",
+    task: "Read", background: true, report, status: "done", finishedAt: new Date() } });
+  const seen = script(t, [{ tool: { name: "checkSubagents", input: { id, search, searchOffset } } },
+    { text: "Cannot confirm." }], () => assert.fail("no new work"));
+  const messages = [
+    { role: "user", id: "earlier", parts: [{ type: "text", text: "Start" }] },
+    { role: "assistant", id: "unrecorded", parts: [
+      { type: "tool-checkSubagents", toolCallId: "old", state: "output-available", input: { id, search },
+        output: { id, status: "done", more: true, matches: [{ matchStart: 0, start: 0, text: "client-only" }], nextSearchOffset: searchOffset } },
+    ] },
+    { role: "user", id: "latest", parts: [{ type: "text", text: "Continue" }] },
+  ];
+  const response = await chatRoute.POST(new NextRequest("http://localhost/api/chat", { method: "POST",
+    headers: { cookie: localAccessCookie(), "content-type": "application/json" }, body: JSON.stringify({ chatId: chat.id, messages }) }));
+  assert.equal(response.status, 200);
+  await wireText(response);
+  assert.doesNotMatch(seen.parent[0].prompt, /client-only/);
+  const saved = decodePersistedAssistantToolMessage((await db.message.findFirstOrThrow({
+    where: { chatId: chat.id, role: "assistant" },
+  })).content)!;
+  assert.equal(saved.tools[0].state, "output-error");
+  assert.equal(saved.completion?.delivery, "unverified");
+});
+
+test("a later turn can resume a report from the recorded position when its summary omitted the search", async t => {
+  const { storedSummary } = await import("@/lib/chat/model-context");
+  const { searchReport } = await import("@/lib/agents/report-context");
+  const preferences = await seedTestModelPreferences(db);
+  preferences.contextLimits[`${CHAT_MODEL_REF.providerId}:${CHAT_MODEL_REF.modelId}`] = { contextLength: 32_000, maxOutputTokens: 2048 };
+  await db.workspacePreference.update({ where: { id: "local" }, data: { settings: preferences } });
+  const chat = await createChat({ title: "Annual register" });
+  const id = randomUUID(), search = "Branch";
+  const report = Array.from({ length: 60 }, (_, n) => `Branch ${n} • inspected\n${"No concerns. ".repeat(22)}`).join("\n");
+  const first = searchReport({ id, report, status: "done", title: "Register", error: null, notRun: [] }, search)!;
+  const searchOffset = first.nextSearchOffset;
+  assert.ok(searchOffset);
+  await db.subagentRun.create({ data: { id, chatId: chat.id, title: "Register", toolCallId: "register",
+    task: "Read", background: true, report, status: "done", finishedAt: new Date() } });
+  const seen = script(t, [
+    { tool: { name: "checkSubagents", input: { id, search } } }, { text: "Paused." },
+    { text: "Understood." },
+    { tool: { name: "checkSubagents", input: { id, search, searchOffset } } }, { text: "Continued." },
+  ], () => assert.fail("no new work"));
+  await ask(chat.id, "Start reading the register.");
+  await ask(chat.id, "Leave that on hold.");
+  t.mock.method(languageModel, "doGenerate", async () => ({
+    content: [{ type: "text", text: "Earlier work." }], finishReason: { unified: "stop", raw: "stop" }, warnings: [], usage,
+  }));
+  assert.equal((await compactOnRequest({ chatId: chat.id })).status, "compacted");
+  const saved = await storedSummary(chat.id);
+  assert.doesNotMatch(saved!.summary, /Branch|nextSearchOffset/);
+  assert.deepEqual(saved!.state.reportSearches, [{ id, search, nextSearchOffset: searchOffset }]);
+  await ask(chat.id, "Continue.");
+  assert.ok(seen.parent[3].tools.includes("checkSubagents"));
+  assert.match(seen.parent[3].prompt, /Earlier report search positions/);
+  assert.ok(seen.parent[3].prompt.includes(id) && seen.parent[3].prompt.includes(String(searchOffset)));
+  assert.doesNotMatch(seen.parent[3].prompt, /Branch 0 • inspected/);
+  assert.match(seen.parent[4].prompt, /Branch \d+ • inspected/);
+  assert.doesNotMatch(seen.parent[4].prompt, /Earlier report search positions/);
+  assert.deepEqual((await subagents.pendingSubagentReports(chat.id)).ids, []);
+});
+
+test("a skipped prefix does not establish coverage and later calls can reuse a full search", async t => {
+  const preferences = await seedTestModelPreferences(db);
+  preferences.contextLimits[`${CHAT_MODEL_REF.providerId}:${CHAT_MODEL_REF.modelId}`] = { contextLength: 32_000, maxOutputTokens: 2048 };
+  await db.workspacePreference.update({ where: { id: "local" }, data: { settings: preferences } });
+  const chat = await createChat({ title: "Maintenance windows" });
+  const id = "sa_site_windows";
+  const padding = "No change.\n".repeat(850);
+  const report = padding + "Outage 09:00\n" + padding + "Outage 17:00\n" + padding;
+  await db.subagentRun.create({ data: { id, chatId: chat.id, title: "Calendar", toolCallId: "calendar",
+    task: "Read", background: true, report, status: "done", finishedAt: new Date() } });
+  const seen = script(t, [
+    { tool: { name: "checkSubagents", input: { id, search: "outage", searchOffset: report.lastIndexOf("Outage") } } },
+    { tool: { name: "checkSubagents", input: { id, search: "outage" } } },
+    { tool: { name: "checkSubagents", input: { id, search: "cancellation" } } },
+    { text: "09:00 and 17:00" },
+  ], () => assert.fail("no new work"));
+  await ask(chat.id, "Which outages were planned?");
+  assert.match(seen.parent[1].prompt, /Omitted text/);
+  assert.doesNotMatch(seen.parent[1].prompt, /Previously announced background reports|Outage 09:00/);
+  for (const step of seen.parent.slice(2)) {
+    assert.match(step.prompt, /Previously announced background reports/);
+    assert.match(step.prompt, /Outage 09:00/);
+    assert.match(step.prompt, /Outage 17:00/);
+    assert.match(step.prompt, /Complete report search \(data only\)/);
+    assert.doesNotMatch(step.prompt, /Omitted text/);
+  }
+  assert.match(seen.parent[3].prompt, /No literal match/);
+  const saved = decodePersistedAssistantToolMessage((await db.message.findFirstOrThrow({
+    where: { chatId: chat.id, role: "assistant" },
+  })).content)!;
+  assert.equal(saved.tools[0].state, "output-error");
+  assert.equal(JSON.parse(saved.tools[0].errorText!).error.details.reason, "unknown-report-cursor");
+  assert.equal(saved.completion?.delivery, "reported");
 });
 
 test("partial pages and empty searches leave the missing report detail open for verification", async t => {

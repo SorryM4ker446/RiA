@@ -28,23 +28,92 @@ function results(messages: ModelMessage[]) {
   return { calls, sent };
 }
 
-test("only identical report passages with no pending work can point to earlier evidence", async () => {
-  function search(id: string, start: number, pending = 0): ModelMessage[] {
+test("references to identical report searches preserve the exact query, cursor and approval notice", async () => {
+  function search(id: string, start: number, pending = 0, term = "Finding"): ModelMessage[] {
     const value = { id: "review", status: "done", notRunCount: pending, more: true, nextSearchOffset: start + 900,
       matches: [{ start, matchStart: start, text: "Finding " + "details ".repeat(80) }] };
     return [
       { role: "assistant", content: [{ type: "tool-call", toolName: "checkSubagents", toolCallId: id,
-        input: { id: "review", search: "Finding", searchOffset: start } }] },
+        input: { id: "review", search: term, searchOffset: start } }] },
       { role: "tool", content: [{ type: "tool-result", toolName: "checkSubagents", toolCallId: id, output: { type: "json", value } }] },
     ];
   }
   const conversation: ModelMessage[] = [{ role: "user", content: "Review the findings" }, ...search("first", 0),
-    ...search("second", 900), ...search("again", 0), ...search("held", 0, 1), ...search("still-held", 0, 1)];
+    ...search("second", 900), ...search("again", 0), ...search("held", 0, 1), ...search("still-held", 0, 1), ...search("changed", 0, 1, "Find")];
   const { sent } = results((await manager().prepare(conversation)).messages);
   const same = JSON.parse(sent.get("again")!);
   assert.deepEqual([same.unchanged, same.id, same.toolCallId, same.more, same.nextSearchOffset], [true, "review", "first", true, 900]);
-  for (const id of ["first", "second", "held", "still-held"]) assert.match(sent.get(id)!, /Finding details/);
-  assert.match(sent.get("still-held")!, /"notRunCount":1/);
+  assert.match(same.note, /only once/);
+  for (const id of ["first", "second", "held", "changed"]) assert.match(sent.get(id)!, /Finding details/);
+  const held = JSON.parse(sent.get("still-held")!);
+  assert.deepEqual([held.unchanged, held.toolCallId, held.search, held.nextSearchOffset, held.notRunCount], [true, "held", "Finding", 900, 1]);
+  assert.match(held.note, /approval/);
+  const folded = await manager({ state: "Read", calls: ["held"] }).prepare(conversation);
+  assert.match(results(folded.messages).sent.get("still-held")!, /Finding details/);
+});
+
+test("a revised calculation with no result withdraws the answer hint only for its report", () => {
+  const context = manager();
+  function calculate(toolCallId: string, id: string, answer: string | null): ModelMessage[] {
+    const input = { id, operation: "select", where: [toolCallId] };
+    const value = { id, status: "done", notRunCount: 0, operation: "select", scope: { records: 5 }, answer };
+    return [
+      { role: "assistant", content: [{ type: "tool-call", toolName: "analyzeReport", toolCallId, input }] },
+      { role: "tool", content: [{ type: "tool-result", toolName: "analyzeReport", toolCallId, output: { type: "json", value } }] },
+    ];
+  }
+  const history = [...calculate("north", "survey", "A"), ...calculate("west", "registry", "B")];
+  const active = () => [...context.visibleReportEvidence(history, 0).calculated];
+  assert.deepEqual(active(), ["survey", "registry"]);
+  history.push(...calculate("south", "survey", null));
+  assert.deepEqual(active(), ["registry"]);
+  history.push(...calculate("east", "survey", "C"));
+  assert.deepEqual(active(), ["registry", "survey"]);
+  const [call] = calculate("bad", "registry", null);
+  history.push(call, { role: "tool", content: [{ type: "tool-result", toolName: "analyzeReport", toolCallId: "bad",
+    output: { type: "error-text", value: "invalid pattern" } }] });
+  assert.deepEqual(active(), ["survey"]);
+});
+
+test("repeated computations require the same criteria and a visible matching result", async () => {
+  function calculate(id: string, terms: string[], verify = "1", answer = "1"): ModelMessage[] {
+    const input = { id: "run", operation: "count", where: terms, verify };
+    const value = { id: "run", status: "done", notRunCount: 1, operation: "count", answer, verification: { matches: answer === verify },
+      scope: { records: 8, qualifyingLines: 1, values: 1 }, examples: [{ line: 7, text: "ABCD" }] };
+    return [
+      { role: "assistant", content: [{ type: "tool-call", toolName: "analyzeReport", toolCallId: id, input }] },
+      { role: "tool", content: [{ type: "tool-result", toolName: "analyzeReport", toolCallId: id, output: { type: "json", value } }] },
+    ];
+  }
+  const conversation: ModelMessage[] = [{ role: "user", content: "Inspect" }, ...calculate("initial", ["A", "C"]),
+    ...calculate("same", ["C", "A", "A"]), ...calculate("diff", ["B"]), ...calculate("proposal", ["A", "C"], "2"),
+    ...calculate("changed", ["A", "C"], "1", "0")];
+  const { sent } = results((await manager().prepare(conversation)).messages);
+  const ref = JSON.parse(sent.get("same")!);
+  assert.deepEqual([ref.unchanged, ref.toolCallId, ref.notRunCount, ref.answer, ref.verification.matches], [true, "initial", 1, "1", true]);
+  assert.match(ref.note, /approval/);
+  for (const id of ["initial", "diff", "proposal", "changed"]) assert.match(sent.get(id)!, /ABCD/);
+  const folded = await manager({ state: "Already counted", calls: ["initial"] }).prepare(conversation);
+  assert.match(results(folded.messages).sent.get("same")!, /ABCD/);
+});
+
+test("a repeated report fragment points only to a visible copy of that exact JSON page", async () => {
+  function page(id: string, offset: number, pending = 0): ModelMessage[] {
+    const value = { id: "archive", status: "done", notRunCount: pending, offset, nextOffset: offset + 600,
+      totalCharacters: 1800, fragment: "record".repeat(100) };
+    return [
+      { role: "assistant", content: [{ type: "tool-call", toolName: "checkSubagents", toolCallId: id, input: { id: value.id, offset } }] },
+      { role: "tool", content: [{ type: "tool-result", toolName: "checkSubagents", toolCallId: id, output: { type: "json", value } }] },
+    ];
+  }
+  const messages: ModelMessage[] = [{ role: "user", content: "Review" }, ...page("first", 0), ...page("next", 600),
+    ...page("again", 0), ...page("pending", 0, 1), ...page("still-pending", 0, 1)];
+  const { sent } = results((await manager().prepare(messages)).messages);
+  for (const id of ["first", "next", "pending", "still-pending"]) assert.match(sent.get(id)!, /recordrecord/);
+  const reference = JSON.parse(sent.get("again")!);
+  assert.deepEqual([reference.unchanged, reference.toolCallId, reference.offset, reference.nextOffset], [true, "first", 0, 600]);
+  const folded = await manager({ state: "Reviewed", calls: ["first"] }).prepare(messages);
+  assert.match(results(folded.messages).sent.get("again")!, /recordrecord/);
 });
 
 test("the same lines of the same file version read three times reach the model once; the later calls keep a result that points at it", async () => {

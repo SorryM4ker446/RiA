@@ -1814,6 +1814,8 @@ export const enUS = {
   "tools.generateImage.displayName": "Generate image",
   "tools.generateImage.description": "Writes a complete description from the conversation and draws it with the default image model; the picture appears in the conversation and can be changed further. Each picture costs money: it is made right away when your latest message asks for it, and otherwise waits for you; full access no longer asks.",
   "tools.checkSubagents.displayName": "Check sub-agents",
+  "tools.analyzeReport.displayName": "Analyze report",
+  "tools.analyzeReport.description": "Filters and counts records in a completed sub-agent report and checks a proposed answer against the source.",
   "tools.checkSubagents.description": "Shows the conversation's sub-agents and what each is doing, and reads a report again.",
   "tools.createTask.description": "Schedules something for RiA to do on its own later, once or on a repeat.",
   "tools.webSearch.displayName": "Web search",

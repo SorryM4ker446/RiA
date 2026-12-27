@@ -98,6 +98,7 @@ export function findToolsDescription(base: string, loading: ToolLoading) {
 // Keep ordinary file reads, edits, search, terminal control and history immediately
 // available. Move specialized operations together so related tools stay discoverable.
 const specialized = [
+  ["analyzeReport"],
   ["createTask", "readWorkspaceActivity", "convertDocument", "saveKnowledgeEntry", "generateImage"],
   ["editProjectFiles", "organizeProjectFile", "organizeExternalProjectFile", "navigateProjectCode"],
   ["findExternalProjectFiles", "editExternalProjectFile", "readProjectDiff", "runSubagent", "checkSubagents"],
@@ -165,9 +166,11 @@ export function activeToolIds(tools: ToolSet, messages: ModelMessage[], covered?
 
 /** Keep the SDK selection and both budget totals tied to the same surviving discoveries. */
 export function stepToolOffer(registry: ToolSet, definitions: Awaited<ReturnType<typeof prepareToolDefinitions>>,
-  messages: ModelMessage[], covered: ReadonlySet<string>, override?: string[], include?: string) {
+  messages: ModelMessage[], covered: ReadonlySet<string>, override?: string[], include?: string | string[]) {
   const activeTools = override ?? activeToolIds(registry, messages, covered);
-  if (!override && activeTools && include && Object.hasOwn(registry, include) && !activeTools.includes(include)) activeTools.push(include);
+  if (!override && activeTools && include) for (const name of typeof include === "string" ? [include] : include) {
+    if (Object.hasOwn(registry, name) && !activeTools.includes(name)) activeTools.push(name);
+  }
   const sent = activeTools ? definitions.filter(tool => activeTools.includes(tool.name)) : definitions;
   const extensions = sent.filter(tool => externalToolIdPattern.test(tool.name));
   return { activeTools, tools: sent.length ? sent : undefined, extensionTools: extensions.length ? extensions : undefined };

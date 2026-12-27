@@ -13,6 +13,11 @@ export type ToolTriggerType = "manual" | "auto";
 export type ToolExecutionState = "output-available" | "output-error";
 export type ToolApprovalRefusal = { error: ApiError } | { output: unknown };
 
+export type ReportCursors = {
+  accepts: (id: string, search: string, offset: number) => boolean;
+  issued?: (id: string, search: string, offset: number) => void;
+};
+
 type ToolExecutionContext<Input> = {
   workspaceId: string;
   input: Input;
@@ -25,6 +30,7 @@ type ToolExecutionContext<Input> = {
   recordProgress?: (output: unknown) => Promise<void>;
   imageScope?: ConversationImageScope;
   restartHistory?: import("@/lib/chat/restart-evidence").RestartHistory;
+  reportCursors?: ReportCursors;
   localFileImages?: LocalFileImages;
   localImageId?: string;
   runId?: string | null;

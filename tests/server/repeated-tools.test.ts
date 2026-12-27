@@ -101,6 +101,22 @@ test("changing inputs to the same failed call warrants replanning, changed error
   assert.equal(repetitionAdvice(steps).messages.length, 0);
 });
 
+test("matching report calculations suggest a new strategy without blocking a different query", () => {
+  const output = { id: "field", status: "done", operation: "count", answer: "2",
+    scope: { records: 10, qualifyingLines: 2, values: 2 }, examples: [{ line: 6, text: "item 30" }] };
+  const steps = ["\\d+", "[0-9]+", "([0-9]+)"].map(extract => trace({
+    name: "analyzeReport", input: { id: "field", operation: "count", extract }, output,
+  })[0]);
+  const { messages, stop } = repetitionAdvice(steps);
+  assert.equal(messages.length, 1);
+  assert.equal(stop, false);
+  for (const change of [{ id: "other" }, { answer: "3" }, { examples: [{ line: 8, text: "item 30" }] },
+    { scope: { ...output.scope, qualifyingLines: 1 } }, { verification: { matches: true } }]) {
+    steps[2].toolResults[0].output = { ...output, ...change };
+    assert.equal(repetitionAdvice(steps).messages.length, 0);
+  }
+});
+
 test("report search pages advance independently of repeated reads of the same page", () => {
   const read = (searchOffset: number) => ({
     name: "checkSubagents", input: { id: "review", search: "warning", searchOffset },
@@ -109,6 +125,89 @@ test("report search pages advance independently of repeated reads of the same pa
   const pages = [32, 81, 130, 257].map((offset, index) => trace(read(offset))[index]);
   assert.deepEqual(repetitionAdvice(pages), { stop: false, messages: [] });
   assert.equal(repetitionAdvice(trace(read(32))).stop, true);
+});
+
+const reportPage = (searchOffset: number) => ({
+  name: "checkSubagents", input: { id: "survey", search: "sample", searchOffset },
+  output: { id: "survey", status: "done", matches: [{ text: "sample" }], more: true, nextSearchOffset: searchOffset + 50 },
+});
+const calculation = {
+  name: "analyzeReport", input: { id: "survey", operation: "count", where: ["sample"] },
+  output: { id: "survey", status: "done", operation: "count", answer: "2",
+    scope: { records: 10, qualifyingLines: 2, values: 2 }, examples: [{ line: 3, text: "sample" }] },
+};
+const verified = {
+  ...calculation, input: { ...calculation.input, verify: "2" },
+  output: { ...calculation.output, verification: { matches: true } },
+};
+
+test("different calculations returning the same inconclusive receipt suggest replanning without a forced stop", () => {
+  const calls = ["one", "two", "three"].map(records => trace({
+    ...calculation, input: { ...calculation.input, records },
+    output: { id: "survey", status: "done", operation: "count", answer: null, note: "Missing record marker" },
+  })[0]);
+  const decision = repetitionAdvice(calls);
+  assert.equal(decision.messages.length, 1);
+  assert.equal(decision.stop, false);
+});
+
+test("interleaved visits to the same report evidence prompt once and preserve strict repetition limits", () => {
+  const [b] = trace(reportPage(50)), [c] = trace(reportPage(100));
+  for (const call of [reportPage(0), calculation,
+    { name: "checkSubagents", input: { id: "survey" }, output: { status: "done", id: "survey", report: "sample" } },
+    { name: "checkSubagents", input: { id: "survey", offset: 10 }, output: { status: "done", id: "survey", fragment: "sample" } }]) {
+    const [a] = trace(call);
+    const progress = createModelProgress();
+    for (const step of [a, b, a, c]) assert.deepEqual(progress.beforeStep(step), []);
+    assert.match(String(progress.beforeStep(a)[0]?.content), /same report calls/);
+    assert.equal(progress.finalAnswerOnly, false);
+    for (const step of [b, a]) assert.deepEqual(progress.beforeStep(step), []);
+    assert.deepEqual(progress.beforeStep(a), []);
+    assert.match(String(progress.beforeStep(a)[0]?.content), /three times/);
+    assert.match(String(progress.beforeStep(a)[0]?.content), /Finish now/);
+    assert.equal(progress.finalAnswerOnly, true);
+  }
+});
+
+test("only an identical verified calculation gets an early reminder, bounded by the turn and window", () => {
+  const [a] = trace(verified);
+  const pages = Array.from({ length: 15 }, (_, i) => trace(reportPage(i * 50))[0]);
+  const progress = createModelProgress();
+  assert.deepEqual(progress.beforeStep(a), []);
+  assert.deepEqual(progress.beforeStep(pages[0]), []);
+  assert.match(String(progress.beforeStep(a)[0]?.content), /same report calls/);
+  assert.equal(progress.finalAnswerOnly, false);
+  assert.equal(repetitionAdvice([a, ...pages.slice(1), a]).messages.length, 1);
+  assert.equal(repetitionAdvice([a, ...pages, a]).messages.length, 0);
+  assert.equal(repetitionAdvice([a, a]).messages.length, 0);
+  progress.beforeStep(pages[0]);
+  progress.beforeStep(a);
+  progress.beforeStep();
+  progress.beforeStep(pages[0]);
+  assert.deepEqual(progress.beforeStep(a), []);
+  for (const change of [
+    { input: { ...verified.input, exclude: ["closed"] } },
+    { input: { ...verified.input, where: ["open"] } },
+    { input: { ...verified.input, verify: "3" } },
+    { output: { ...verified.output, examples: [{ line: 4, text: "sample" }] } },
+    { output: { ...verified.output, verification: { matches: false } } },
+  ]) assert.deepEqual(repetitionAdvice([a, pages[0], trace({ ...verified, ...change })[0]]), { messages: [], stop: false });
+});
+
+test("new pages, terms, reports and incomplete or mixed batches do not count as exact report revisits", () => {
+  const first = reportPage(0);
+  const [a] = trace(first), [b] = trace(reportPage(50)), [c] = trace(reportPage(100));
+  for (const change of [
+    { input: { ...first.input, search: "other" } },
+    { input: { ...first.input, searchOffset: 150 } },
+    { input: { ...first.input, id: "second" }, output: { ...first.output, id: "second" } },
+    { output: { ...first.output, matches: [{ text: "changed" }] } },
+  ]) assert.deepEqual(repetitionAdvice([a, b, a, c, trace({ ...first, ...change })[0]]), { messages: [], stop: false });
+  for (const [step] of [
+    trace(verified, log), trace({ ...calculation, output: { ...calculation.output, answer: null } }),
+    ...[{ status: "running" }, { status: "failed" }, { error: "partial" }, { matches: [] }].map(change =>
+      trace({ ...first, output: { ...first.output, ...change } })),
+  ]) assert.deepEqual(repetitionAdvice([step, b, step, c, step]), { messages: [], stop: false });
 });
 
 test("command retries compare the operation and outcome independently of per-attempt approval metadata", () => {

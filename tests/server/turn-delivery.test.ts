@@ -177,6 +177,29 @@ test("document and image reads verify terminal files within their workspace acro
   }
 });
 
+test("recovery after a refused report cursor covers the same query again without clearing unrelated errors", () => {
+  const id = "manual", search = "branch";
+  const errorText = JSON.stringify({ error: { code: "VALIDATION_ERROR", details: { reason: "unknown-report-cursor" } } });
+  const denied = { toolName: "checkSubagents", state: "output-error", input: { id, search, searchOffset: 7 }, errorText };
+  const part = (offset: number, next?: number, term = search) => ({
+    toolName: "checkSubagents", state: "output-available", input: { id, search: term, searchOffset: offset },
+    output: { id, status: "done", searchOffset: offset, matches: [{ matchStart: offset }], more: !!next, nextSearchOffset: next },
+  });
+  const first = part(0, 42), last = part(42);
+  for (const reads of [[first], [last], [part(0, undefined, "line")], [first, part(50)]]) {
+    assert.equal(deliveryEvidence([denied, ...reads]).delivery, "unverified");
+  }
+  assert.equal(deliveryEvidence([denied, first, last]).delivery, "reported");
+  const clipped = { ...first, output: { ...first.output, matches: [{ matchStart: 0 }, { matchStart: 30 }] }, shownReportMatches: 1 };
+  assert.equal(deliveryEvidence([denied, clipped, last]).delivery, "unverified");
+  assert.equal(deliveryEvidence([denied, clipped, part(30)]).delivery, "reported");
+  assert.equal(deliveryEvidence([denied, clipped, first, last]).delivery, "reported");
+  assert.equal(deliveryEvidence([denied, first, clipped, last]).delivery, "reported");
+  assert.equal(deliveryEvidence([denied, clipped, first, part(30)]).delivery, "reported");
+  assert.equal(deliveryEvidence([{ ...denied, errorText: "unavailable" }, denied, first, last]).delivery, "unverified");
+  assert.equal(deliveryEvidence([denied, first, last, { ...last, output: { ...last.output, notRunCount: 1 } }]).delivery, "blocked");
+});
+
 test("a late running check cannot reopen a finished agent or erase its failed result", () => {
   const check = (status: string, id = "child") => ({
     toolName: "checkSubagents", input: { id }, state: "output-available", output: { id, status, background: true },

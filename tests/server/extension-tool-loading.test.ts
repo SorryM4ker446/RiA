@@ -287,11 +287,15 @@ test("discovery and repeated offers reuse the bound schema while each request va
   assert.equal((await schema.validate!({ id: "review", search: "subject", searchOffset: 123 }))?.success, true);
   const restricted = await createChatToolSet({ budget, toolIds: ["readProjectFile"] });
   assert.equal(restricted.checkSubagents, undefined);
+  assert.equal(restricted.analyzeReport, undefined);
+  assert.ok(registry.analyzeReport);
   const { stepToolOffer } = await import("@/tools/deferred");
   for (const override of [[], ["readProjectFile"]]) {
     const offer = stepToolOffer(registry, first, [], new Set(), override, "checkSubagents");
     assert.deepEqual(offer.activeTools, override);
     assert.ok(!offer.tools?.some(tool => tool.name === "checkSubagents"));
+    assert.ok(!stepToolOffer(registry, first, [], new Set(), override, ["checkSubagents", "analyzeReport"])
+      .tools?.some(tool => tool.name === "analyzeReport"));
   }
   const allowed = stepToolOffer(restricted, await prepareToolDefinitions(restricted), [], new Set(), undefined, "checkSubagents");
   assert.ok(!allowed.tools?.some(tool => tool.name === "checkSubagents"));

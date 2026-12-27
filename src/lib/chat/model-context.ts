@@ -115,7 +115,17 @@ async function storedConversation(chatId: string | undefined, messages: UIMessag
       : "callProviderMetadata" in part && part.callProviderMetadata
         ? { ...part, callProviderMetadata: withoutReasoningReplay(part.callProviderMetadata) } : part);
     const saved = content ? decodePersistedAssistantToolMessage(content) : null;
-    const restored = withSteps({ ...message, parts }, saved?.steps);
+    // Only recorded tool results can issue continuation positions or supply
+    // computed answers. An explicit-history client can have stale tool data.
+    const recorded = new Map(saved?.tools.map(item => [item.toolCallId, item]));
+    const restored = withSteps({ ...message, parts: parts.map(part => {
+      if ((part.type !== "tool-checkSubagents" && part.type !== "tool-analyzeReport") || part.state !== "output-available") return part;
+      const tool = recorded.get(part.toolCallId);
+      if (tool?.state !== "output-available" || part.type !== "tool-" + tool.toolName) {
+        return { type: "text" as const, text: "[Unconfirmed report lookup. Recheck the source if needed.]" };
+      }
+      return { ...part, input: tool.input, output: tool.output };
+    }) }, saved?.steps);
     const note = deliveryNote(saved?.completion);
     if (!note || options.approvalResume && message.id === messages.at(-1)?.id) return restored;
     return { ...restored, parts: [...restored.parts, { type: "text" as const, text: "\n" + note }] };

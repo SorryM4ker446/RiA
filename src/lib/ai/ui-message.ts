@@ -41,6 +41,8 @@ export type PersistedAssistantToolItem = {
   toolName: string;
   toolCallId: string;
   state: string;
+  /** Number of whole passages retained when the result was shown as an excerpt. */
+  shownReportMatches?: number;
   input?: unknown;
   output?: unknown;
   errorText?: string;
@@ -287,6 +289,8 @@ export function decodePersistedAssistantToolMessage(
           toolName,
           toolCallId: tool.toolCallId,
           state: tool.state,
+          ...(toolName === "checkSubagents" && Number.isSafeInteger(tool.shownReportMatches) && tool.shownReportMatches! >= 0
+            ? { shownReportMatches: tool.shownReportMatches } : {}),
           ...(tool.input !== undefined ? { input: tool.input } : {}),
           ...(output !== undefined ? { output } : {}),
           ...(typeof tool.errorText === "string" ? { errorText: tool.errorText } : {}),

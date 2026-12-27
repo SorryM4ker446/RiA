@@ -110,8 +110,40 @@ test("a task cannot claim a manual background report through a follow-up before 
   const tools = await createChatToolSet({ chatId, modelRef: CHAT_MODEL_REF });
   await assert.rejects(async () => runInTurn({ ended: false, notify() {}, taskRunId: "another-task" }, async () =>
     tools.checkSubagents.execute!({ id: child.id, search: "result" }, { toolCallId: "search", messages: [] })), { code: "NOT_FOUND" });
+  await assert.rejects(async () => runInTurn({ ended: false, notify() {}, taskRunId: "another-task" }, async () =>
+    tools.analyzeReport.execute!({ id: child.id, operation: "count" }, { toolCallId: "count", messages: [] })), { code: "NOT_FOUND" });
   await settleHeldSubagentReports([child.id]);
   assert.equal((await (await resume()).outcome).status, "done");
+});
+
+test("report analysis respects ownership and completed status and cannot count pending actions", async () => {
+  const { deliveryEvidence } = await import("@/lib/chat/finish-reason");
+  const { historicalToolText } = await import("@/lib/chat/tool-history");
+  const chat = await db.chat.create({ data: { title: "Results" } });
+  const other = await db.chat.create({ data: { title: "Other" } });
+  const row = await db.subagentRun.create({ data: { id: "scope-archive", chatId: chat.id, title: "Log", task: "Read", status: "done",
+    toolCallId: "test", report: "Row One\nRow Two", notRun: [{ tool: "writeProjectFile", input: { content: "Row Private" } }] } });
+  const input = { id: row.id, operation: "count", records: "Row", verify: "3" };
+  const read = async (chatId: string) => (await createChatToolSet({ chatId, modelRef: CHAT_MODEL_REF })).analyzeReport
+    .execute!(input, { toolCallId: "count", messages: [] });
+  await assert.rejects(read(other.id), { code: "NOT_FOUND" });
+  const output = await read(chat.id);
+  assert.equal(output.answer, "2");
+  assert.equal(output.verification.matches, false);
+  assert.doesNotMatch(JSON.stringify(output), /Private/);
+  const part = { type: "dynamic-tool", toolName: "analyzeReport", toolCallId: "analysis", state: "output-available", input, output } as const;
+  assert.equal(deliveryEvidence([part]).delivery, "blocked");
+  const receipt = JSON.parse(historicalToolText(part, 600).split("\n").at(-1)!);
+  assert.deepEqual([receipt.answer, receipt.notRunCount, receipt.verification.matches], ["2", 1, false]);
+  assert.equal(receipt.criteria.records, "Row");
+  const clipped = JSON.parse(historicalToolText({ ...part, output: { ...output, answer: "X".repeat(256) } }, 320).split("\n").at(-1)!);
+  assert.equal(clipped.answerOmitted, true);
+  assert.equal(clipped.answer, undefined);
+  assert.equal(clipped.notRunCount, 1);
+  for (const status of ["failed", "interrupted", "stopped"]) {
+    await db.subagentRun.update({ where: { id: row.id }, data: { status } });
+    await assert.rejects(read(chat.id), { code: "VALIDATION_ERROR" });
+  }
 });
 
 test("a cancelled task keeps its report isolated when retirement fails", async t => {
@@ -268,13 +300,48 @@ test("background receipts share one allowance and preserve blocked actions for e
   assert.ok(firstHits.nextSearchOffset > 0);
   const secondHits = await find(firstHits.nextSearchOffset);
   assert.equal(secondHits.matches[0].matchStart, firstHits.nextSearchOffset);
+  assert.equal(secondHits.searchOffset, firstHits.nextSearchOffset);
+  assert.equal(secondHits.firstMatchStart, secondHits.searchOffset);
   assert.equal(secondHits.notRunCount, 1);
   assert.doesNotMatch(JSON.stringify(secondHits), /私有/);
   await assert.rejects(find(report.length), { code: "VALIDATION_ERROR" });
   assert.equal(miss.notRunCount, 1);
+  assert.equal(miss.literalHits, 0);
+  assert.equal(miss.firstMatchStart, undefined);
+  assert.equal(miss.lastMatchStart, undefined);
   assert.doesNotMatch(JSON.stringify(miss), /私有/);
   assert.equal(deliveryEvidence([{ toolName: "checkSubagents", input: { id, search: "私有" }, state: "output-available", output: miss }]).delivery, "blocked");
   assert.deepEqual((await pendingSubagentReports(chatId)).ids, all.ids);
+});
+
+test("report continuations require an issued cursor for the same report and query", async () => {
+  const { id: chatId } = await db.chat.create({ data: { title: "Round trip" } });
+  const report = "Sensor reading measured.\n".repeat(600);
+  const ids = ["source-east", "source-west"];
+  await db.subagentRun.createMany({ data: ids.map(id => ({
+    id, chatId, toolCallId: id, task: "Inspect", title: id, background: true, status: "done", report, finishedAt: new Date(),
+  })) });
+  const tools = await createChatToolSet({ chatId, modelRef: CHAT_MODEL_REF });
+  const read = async (id: string, search: string, searchOffset?: number, set = tools) =>
+    set.checkSubagents.execute!({ id, search, searchOffset }, { toolCallId: "inspect", messages: [] });
+  const [a, b] = ids;
+  const first = await read(a, "Sensor");
+  const offset = first.nextSearchOffset;
+  assert.ok(offset > 0);
+  const unknown = { code: "VALIDATION_ERROR", message: /nextSearchOffset.*same id and search.*omit searchOffset/ };
+  await assert.rejects(read(a, "Sensor", report.indexOf("Sensor", 1)), unknown);
+  await assert.rejects(read(b, "Sensor", offset), unknown);
+  await assert.rejects(read(a, "Sen", offset), unknown);
+  await assert.rejects(read(a, "reading", offset), unknown);
+  await assert.rejects(read(a, "Sensor", offset, await createChatToolSet({ chatId, modelRef: CHAT_MODEL_REF })), unknown);
+  assert.equal((await read(a, "reading", 0)).searchOffset, 0);
+  assert.equal((await read(a, "Sensor", offset)).matches[0].matchStart, offset);
+  assert.equal((await read(a, "Sensor", offset)).matches[0].matchStart, offset);
+  const fitted = await createChatToolSet({ chatId, modelRef: CHAT_MODEL_REF, acceptsReportCursor: () => false });
+  assert.equal((await read(a, "Sensor", 0, fitted)).nextSearchOffset, offset);
+  await assert.rejects(read(a, "Sensor", offset, fitted), unknown, "the raw page cannot override what was actually shown");
+  await db.subagentRun.delete({ where: { id: a } });
+  await assert.rejects(read(a, "Sensor", offset), { code: "NOT_FOUND" });
 });
 
 test("report searches return bounded literal excerpts with original positions, separate from the complete JSON cursor", async () => {
@@ -296,6 +363,13 @@ test("report searches return bounded literal excerpts with original positions, s
   const preview = reportPreview(view);
   const long = prepareReportNotice([preview], 0, 24000, 400);
   assert.equal(long.offerLookup, true);
+  for (const limit of [0, 24000]) {
+    const stopped = prepareReportNotice([{ ...preview, held: 2, label: "sa_reports: done, 2 not run (approval required)" }],
+      0, limit, 400, undefined, { started: new Set([view.id]), calculated: new Set(), answerOnly: true });
+    assert.equal(stopped.offerLookup, false);
+    assert.match(stopped.text, /2 not run \(approval required\)/);
+    assert.doesNotMatch(stopped.text, /checkSubagents|analyzeReport/);
+  }
   assert.ok(estimateTextTokens(long.text) + 400 <= 3000);
   assert.equal(prepareReportNotice([preview], 0, 7000, 400).offerLookup, false);
   assert.equal(prepareReportNotice([reportPreview({ ...view, report: "Done." })], 0, 24000, 400).offerLookup, false);
@@ -306,9 +380,56 @@ test("overlapping report hits retain the evidence following each literal", async
   const { searchReport } = await import("@/lib/agents/report-context");
   const view = { id: "r", title: "Notes", report: "key" + " ".repeat(117) + "key:VALUE", notRun: [], status: "done" as const, error: null };
   const found = searchReport(view, "key");
-  assert.deepEqual(found?.matches, [{ start: 0, matchStart: 0, text: view.report }]);
+  assert.ok(found);
+  assert.deepEqual(found.matches, [{ start: 0, matchStart: 0, text: view.report }]);
+  assert.equal(found.literalHits, 2);
+  assert.deepEqual(found.hitsPerPassage, [2]);
+  assert.equal(found.firstMatchStart, 0);
+  assert.equal(found.lastMatchStart, 120);
   const overlap = { ...view, report: "ababa" + "-".repeat(119) + "!" };
-  assert.ok(searchReport(overlap, "aba")?.matches[0].text.endsWith("!"));
+  const merged = searchReport(overlap, "aba");
+  assert.ok(merged && merged.matches[0].text.endsWith("!"));
+  assert.equal(merged.literalHits, 2);
+  assert.equal(merged.lastMatchStart, 2);
+  const suffix = searchReport(overlap, "aba", 1);
+  assert.ok(suffix && !suffix.more);
+  assert.equal(suffix.searchOffset, 1);
+  assert.equal(suffix.literalHits, 1);
+  assert.equal(suffix.hitsPerPassage, undefined);
+  assert.equal(suffix.firstMatchStart, 2);
+  assert.equal(suffix.lastMatchStart, 2);
+  assert.equal(searchReport(overlap, "aba", 3)?.literalHits, 0);
+});
+
+test("dense literal counts and cursors cover each source position once across overlapping excerpts and pages", async () => {
+  const { searchReport } = await import("@/lib/agents/report-context");
+  const { estimateTextTokens } = await import("@/lib/models/context-budget");
+  const report = ("🙂" + "Aa".repeat(1000) + "\n").repeat(3);
+  const view = { id: "r", title: "Notes", report, notRun: [], status: "done" as const, error: null };
+  const positions = Array.from(report.matchAll(/(?=aa)/gi), m => m.index);
+  let cursor = 0, covered = 0;
+  do {
+    const page = searchReport(view, "aa", cursor);
+    assert.ok(page && page.literalHits > 0);
+    assert.equal(page.searchOffset, cursor);
+    assert.ok(estimateTextTokens(JSON.stringify(page.matches)) <= 1200);
+    const visible = positions.slice(covered).filter(pos => page.matches.some(hit =>
+      hit.start <= pos && pos + 2 <= hit.start + hit.text.length));
+    assert.equal(page.literalHits, visible.length);
+    const counts = page.matches.map(() => 0);
+    for (const pos of visible) counts[page.matches.findIndex(m => m.start <= pos && pos + 2 <= m.start + m.text.length)]++;
+    assert.deepEqual(page.hitsPerPassage, counts);
+    assert.equal(page.firstMatchStart, visible[0]);
+    assert.equal(page.lastMatchStart, visible.at(-1));
+    assert.deepEqual(visible, positions.slice(covered, covered + visible.length));
+    covered += visible.length;
+    assert.equal(page.nextSearchOffset, positions[covered]);
+    if (!page.more) break;
+    assert.ok(page.nextSearchOffset && page.nextSearchOffset > cursor);
+    cursor = page.nextSearchOffset;
+  } while (true);
+  assert.ok(cursor > 0);
+  assert.equal(covered, positions.length);
 });
 
 test("dense prose still has a readable passage and a forward cursor in a small history excerpt", async () => {
@@ -323,6 +444,8 @@ test("dense prose still has a readable passage and a forward cursor in a small h
   const shown = JSON.parse(stored.split("\n").at(-1)!);
   assert.ok(shown.matches.length && shown.nextSearchOffset > 0);
   assert.equal(shown.nextSearchOffset, page.matches[shown.matches.length].matchStart);
+  assert.equal(shown.literalHits, undefined);
+  assert.ok(shown.matches.every((m: { start: number; text: string }) => m.start + m.text.length < shown.nextSearchOffset + "key".length));
   const next = searchReport(view, "key", shown.nextSearchOffset);
   assert.equal(next?.matches[0].matchStart, shown.nextSearchOffset);
 });
@@ -338,6 +461,10 @@ test("report searches exhaust distant hits in order without skipping records or 
   do {
     const page = searchReport(view, "[t]", offset);
     assert.ok(page && page.matches.length);
+    assert.equal(page.searchOffset, offset);
+    assert.equal(page.literalHits, page.matches.length);
+    assert.equal(page.firstMatchStart, page.matches[0].matchStart);
+    assert.equal(page.lastMatchStart, page.matches.at(-1)?.matchStart);
     if (offset) assert.equal(page.matches[0].matchStart, offset);
     else assert.ok(page.matches.length > 3, "short matching lines share the same token allowance");
     assert.ok(estimateTextTokens(JSON.stringify(page.matches)) <= 1200);

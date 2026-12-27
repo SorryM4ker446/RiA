@@ -68,6 +68,8 @@ export const toolsMessages = {
   "tools.generateImage.displayName": "生成图片",
   "tools.generateImage.description": "按对话内容写好完整的画面描述，用默认的生图模型画出来，图片显示在对话里，可以接着修改。每次生成都会产生费用：你在这一轮里明确要它画时直接生成，否则先问你；完全访问下不再询问。",
   "tools.checkSubagents.displayName": "查看子代理",
+  "tools.analyzeReport.displayName": "核对报告",
+  "tools.analyzeReport.description": "按条件筛选、统计已完成的子代理报告，并对照原文核对候选答案。",
   "tools.checkSubagents.description": "列出这个对话的子代理和各自正在做什么，也能再次读取报告。",
   "tools.createTask.description": "安排一件让 RiA 到点自己去做的事，可以只做一次，也可以重复。",
 

@@ -49,11 +49,11 @@ import { planReminder } from "@/tools/definitions/update-plan";
 import { hasUnseenGeneratedImage } from "@/tools/definitions/generate-image";
 import { UNSEEN_IMAGE_REPLY_INSTRUCTION } from "@/lib/prompts";
 import { pendingSubagentReports } from "@/lib/agents/subagents";
-import { prepareReportNotice, type ReportPreview } from "@/lib/agents/report-context";
+import { prepareReportNotice, reportNoticeBudget, REPORT_CHECK, type ReportPreview } from "@/lib/agents/report-context";
 import { stepToolOffer, toolLoadingOf } from "@/tools/deferred";
 import { createTurnFailureReader } from "./tool-failure";
 import { projectReasoning } from "@/lib/models/reasoning-replay";
-import { classifyAnswer, type TurnResult, type TurnExecution } from "./finish-reason";
+import { classifyAnswer, reportAnswerExpectation, type TurnResult, type TurnExecution } from "./finish-reason";
 /** OpenRouter passes along reasoning it cannot show as encrypted details. */
 function hasEncryptedReasoning(metadata: unknown) {
   const details = (metadata as { openrouter?: { reasoning_details?: unknown } } | undefined)?.openrouter?.reasoning_details;
@@ -260,6 +260,7 @@ async function openChatAnswer(params: ChatAnswer & { onSettled: (result: TurnRes
   }
   let errorCode: string | undefined;
   let finalText = "";
+  let expectedReportAnswer: string | null | undefined;
   let unverified = !!params.unverifiedReports;
   const offeredTools = new Set<string>();
   let skippedTool: string | undefined;
@@ -326,6 +327,7 @@ async function openChatAnswer(params: ChatAnswer & { onSettled: (result: TurnRes
   }
   const modelTools = toolsEnabled ? await createModelTools({ onStepRecordFailure: () => { unverified = true; },
     captureParentContext: captureBatch,
+    acceptsReportCursor: (id, search, offset): boolean => stepContext.acceptsReportCursor(id, search, offset),
     signal, steering, claimedCalls, parentGrantId: params.projectGrantId ?? null, restartHistory: params.restartEvidence?.history,
     budget, modelRef, chatId: chat.id, runId, toolIds: input.assistant?.tools, usesMemory: params.usesMemory !== false, documentCollections: conversationCollections(input.conversationPolicy ?? chat), unattended, scheduled, compactionAllowance: params.compactionAllowance,
     reviewHistory,
@@ -340,12 +342,19 @@ async function openChatAnswer(params: ChatAnswer & { onSettled: (result: TurnRes
   const reader = toolLoadingOf(tools)?.deferred.has("checkSubagents")
     ? toolDefinitions?.find(tool => tool.name === "checkSubagents") : undefined;
   const readerTokens = reader ? estimateTextTokens(JSON.stringify(reader)) + 1 : 0;
+  const analysis = toolLoadingOf(tools)?.deferred.has("analyzeReport")
+    ? toolDefinitions?.find(tool => tool.name === "analyzeReport") : undefined;
+  const analysisTokens = analysis ? estimateTextTokens(JSON.stringify(analysis)) + 1 : 0;
   let offerReportLookup = false;
+  let offerAnalysis = false;
   let activeTools: string[] | null = null;
-  const selectTools = (history: ModelMessage[], step: number, stop = false) => (covered: ReadonlySet<string>, expandedNotes: boolean) => {
+  const selectTools = (history: ModelMessage[], step: number, stop = false) => (covered: ReadonlySet<string>, expandedNotes: boolean, resumingReport: boolean) => {
     if (!tools || !toolDefinitions) return {};
     const override = stop ? [] : !fittedInstructions && step === 0 && params.chosenTool ? [params.chosenTool] : undefined;
-    const offer = stepToolOffer(tools, toolDefinitions, history, covered, override, expandedNotes && offerReportLookup ? reader?.name : undefined);
+    const include: string[] = [];
+    if (reader && (resumingReport || (expandedNotes && offerReportLookup))) include.push(reader.name);
+    if (analysis && expandedNotes && offerAnalysis) include.push(analysis.name);
+    const offer = stepToolOffer(tools, toolDefinitions, history, covered, override, include);
     activeTools = offer.activeTools;
     return offer;
   };
@@ -368,6 +377,7 @@ async function openChatAnswer(params: ChatAnswer & { onSettled: (result: TurnRes
     handoff: stored ? { state: stored.summary, calls: stored.state.calls, restored: toolsEnabled ? stored.state.restored : undefined } : null,
     partialHistory: params.partialHistory,
     userHistory: () => foldState.userHistory,
+    reportSearches: tools?.checkSubagents ? { chatId: chat.id, current: () => foldState.reportSearches } : undefined,
     restartEvidence: params.restartEvidence && { ...params.restartEvidence, currentWorkspace: () => restartEvidenceWorkspace(chat.id, params.restartEvidence!) },
     recorded: async () => {
       const backgroundIds = foldState.log.flatMap(entry => typeof entry !== "string" && entry.background ? [entry.id] : []);
@@ -407,7 +417,7 @@ async function openChatAnswer(params: ChatAnswer & { onSettled: (result: TurnRes
       },
     } : {}),
     onFold: fold => {
-      const toolCalls = toolCallsIn(fold.evidence);
+      const toolCalls = toolCallsIn(fold.evidence, stepContext.shownReportMatches);
       foldState = foldIntoState(foldState, { toolCalls });
       // A later fold can build on excerpts from an earlier failed fold. Neither
       // may replace the persisted summary, even if the later model call succeeds.
@@ -568,17 +578,32 @@ async function openChatAnswer(params: ChatAnswer & { onSettled: (result: TurnRes
    * approval leaves them for the next turn (the resumed one takes them again).
    */
   const subagentReports: ReportPreview[] = [];
-  let replayReports = false;
+  let announcedAt = 0;
   let stillRunning = 0;
   let otherNotes: ModelMessage[] = [];
+  let answerOnly = false;
   function refreshStepNotes() {
-    if (!subagentReports.length) return stepContext.setStepNotes(otherNotes);
     const { budget, usageCalibration } = stepContext.report;
-    const { text: notice, offerLookup } = prepareReportNotice(subagentReports, stillRunning,
-      budget.inputTokens / Math.max(1, usageCalibration), readerTokens, replayReports);
-    offerReportLookup = offerLookup;
-    const receipts = prepareReportNotice(subagentReports, stillRunning, 0, 0, replayReports).text;
+    const inputTokens = budget.inputTokens / Math.max(1, usageCalibration);
     const withReports = (text: string): ModelMessage[] => [{ role: "user", content: [{ type: "text", text }] }, ...otherNotes];
+    const history = reviewMessages ?? [];
+    if (!subagentReports.length) {
+      // A lookup of a previously delivered report has no new background
+      // notice. Offer the calculator for the next step on the same budget.
+      const last = history.at(-1);
+      offerAnalysis = !answerOnly && !!tools?.analyzeReport && last?.role === "tool" && last.content.some(part => part.type === "tool-result"
+        && part.toolName === "checkSubagents") && estimateTextTokens(REPORT_CHECK) + analysisTokens + readerTokens <= reportNoticeBudget(inputTokens)
+        && stepContext.visibleReportEvidence(history, Math.max(announcedAt, history.length - 2)).started.size > 0;
+      return offerAnalysis ? stepContext.setStepNotes(withReports(REPORT_CHECK), otherNotes) : stepContext.setStepNotes(otherNotes);
+    }
+    const activity = { ...stepContext.visibleReportEvidence(history, announcedAt), answerOnly };
+    const { text: notice, offerLookup } = prepareReportNotice(subagentReports, stillRunning, inputTokens, readerTokens, activity.completed, activity);
+    offerReportLookup = offerLookup;
+    // Spend only room left after the reader and the actual evidence. The
+    // analyzer remains discoverable if its schema would crowd either out.
+    offerAnalysis = !answerOnly && !!analysis && estimateTextTokens(notice) + readerTokens + analysisTokens <= reportNoticeBudget(inputTokens);
+    // Condensing can precede a fold that removes the evidence itself.
+    const receipts = prepareReportNotice(subagentReports, stillRunning, 0, 0, undefined, activity).text;
     stepContext.setStepNotes(withReports(notice), estimateTextTokens(receipts) < estimateTextTokens(notice) ? withReports(receipts) : undefined);
   }
   const heldReports: string[] = [];
@@ -604,16 +629,11 @@ async function openChatAnswer(params: ChatAnswer & { onSettled: (result: TurnRes
       const priorReports = subagentReports.length;
       // Background sub-agents that ended since the last step: their reports join the turn here and stay
       // with every later step of it. A later turn reads them with checkSubagents.
-      replayReports = false;
       if (tools && "runSubagent" in tools) {
         // A check for a specific agent may have already returned its report in a tool result.
         for (const part of stepMessages.at(-1)?.content ?? []) {
           if (typeof part === "string" || part.type !== "tool-result" || part.toolName !== "checkSubagents" || part.output.type !== "json") continue;
-          const result = part.output.value as { id?: string; background?: boolean; status?: string; matches?: unknown[]; more?: boolean } | null;
-          // Reuse guidance is only appropriate when a search actually
-          // supplied evidence. A fragment or a miss can still need lookup.
-          if (result?.id && result.status === "done" && result.matches?.length && result.more === false
-            && heldReports.includes(result.id)) replayReports = true;
+          const result = part.output.value as { id?: string; background?: boolean; status?: string; matches?: unknown[] } | null;
           // A search only returned snippets, so a newly finished report
           // must still supply its own status and pending-action notice.
           if (result?.id && result.background && result.status !== "running" && !result.matches) heldReports.push(result.id);
@@ -621,7 +641,6 @@ async function openChatAnswer(params: ChatAnswer & { onSettled: (result: TurnRes
         const reports = await pendingSubagentReports(chat.id, [...heldReports, ...replacedLaunches], turn?.taskRunId ?? null, subagentReports).catch(() => null);
         unverified ||= !reports || reports.unverified;
         if (reports) {
-          if (reports.previews.length) replayReports = false;
           subagentReports.push(...reports.previews);
           stillRunning = reports.running;
           heldReports.push(...reports.ids);
@@ -632,6 +651,13 @@ async function openChatAnswer(params: ChatAnswer & { onSettled: (result: TurnRes
       const instructions = steering?.snapshot().records.slice(resumedRecords.length) ?? [];
       const updates: ModelMessage[] = instructions.map(item => ({ role: "user", content: item.text }));
       const revised = instructions.length !== fittedInstructions;
+      // A proposal concerns only the next scalar response. Never enforce an
+      // earlier guess after new instructions, evidence or a mixed tool batch.
+      const last = steps.at(-1);
+      const check = !revised && priorReports === subagentReports.length && last?.toolCalls.length === 1
+        ? last.toolResults[0] : undefined;
+      expectedReportAnswer = check?.toolName === "analyzeReport" ? reportAnswerExpectation(check.output) : undefined;
+      if (revised || subagentReports.length !== priorReports) announcedAt = stepMessages.length;
       if (revised) {
         fittedInstructions = instructions.length;
         reviewHistory.updates = [...appliedInstructions(resumedRecords), ...instructions.map(item => item.text)];
@@ -645,6 +671,7 @@ async function openChatAnswer(params: ChatAnswer & { onSettled: (result: TurnRes
       // the last action under the old instructions completed a cycle.
       const advice = progress.beforeStep(revised || subagentReports.length !== priorReports ? undefined : steps.at(-1));
       otherNotes = [...notes, ...advice, ...updates];
+      answerOnly = progress.finalAnswerOnly;
       refreshStepNotes();
       const prepared = await stepContext.prepare(projected, { selectTools: selectTools(updates.length ? [...stepMessages, ...updates] : stepMessages, completedSteps + stepNumber, progress.finalAnswerOnly) });
       for (const name of Object.keys(sentTools() ?? {})) offeredTools.add(name);
@@ -770,8 +797,12 @@ async function openChatAnswer(params: ChatAnswer & { onSettled: (result: TurnRes
       steering?.close();
       turn?.beginSettlement?.();
       const aborted = isAborted || signal.aborted;
+      // The transcript also includes text emitted before the final tool call.
+      const conflictingAnswer = expectedReportAnswer !== undefined
+        && (expectedReportAnswer !== finalText || expectedReportAnswer !== getTextFromUIMessage(responseMessage));
       const result = classifyAnswer({ stopped: aborted, errorCode, waiting: awaitsDecision(responseMessage), finishReason,
-        text: finalText, received: heldReports, operations: getToolItemsFromResponseMessage(responseMessage), unverified: unverified || !!skippedTool });
+        text: finalText, received: heldReports, operations: getToolItemsFromResponseMessage(responseMessage, stepContext.shownReportMatches),
+        unverified: unverified || !!skippedTool || conflictingAnswer });
       if (result.completion && offeredTools.size) result.completion.offeredTools = [...offeredTools];
       const success = result.outcome === "succeeded";
       const failed = result.outcome === "failed";
@@ -780,6 +811,7 @@ async function openChatAnswer(params: ChatAnswer & { onSettled: (result: TurnRes
           input, conversation, responseMessage, steering: records(), isAborted: aborted, generationFailed: failed, skippedTool, thinking: thinkingClock.report(),
           answeredBy: success ? activeRef : undefined, completion: result.completion,
           unavailableTools: params.unavailableTools, scheduled, runId: params.runId, ...usageLink,
+          shownReportMatches: stepContext.shownReportMatches,
           contextReport: contextReport(), heldReports: success ? heldReports : [],
         });
         if (aborted || failed) await closeRun(aborted ? "cancelled" : "failed", result.completion?.reason);

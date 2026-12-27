@@ -690,16 +690,48 @@ test("a shortened report search keeps whole matches and pending counts ahead of 
   assert.deepEqual(kept.matches, matches.slice(0, kept.matches.length));
   assert.equal(kept.nextSearchOffset, matches[kept.matches.length].matchStart);
   assert.equal(matches.length, 3);
-  const partial = { ...part, output: { ...output, more: true, nextSearchOffset: 3003 } };
+  const partial = { ...part, output: { ...output, searchOffset: 2, literalHits: 3, hitsPerPassage: [1, 1, 1], firstMatchStart: 3,
+    lastMatchStart: 2003, more: true, nextSearchOffset: 3003 } };
   const shortened = JSON.parse(historicalToolText(partial, 1600).split("\n").at(-1)!);
   assert.equal(shortened.search, "Line");
+  assert.equal(shortened.searchOffset, 2);
+  assert.equal(shortened.literalHits, undefined);
+  assert.equal(shortened.hitsPerPassage, undefined);
+  assert.equal(shortened.lastMatchStart, undefined);
   assert.equal(shortened.nextSearchOffset, matches[shortened.matches.length].matchStart);
   const whole = JSON.parse(historicalToolText(partial, 4000).split("\n").at(-1)!);
+  assert.equal(whole.searchOffset, 2);
+  assert.equal(whole.literalHits, 3);
+  assert.deepEqual(whole.hitsPerPassage, [1, 1, 1]);
+  assert.equal(whole.firstMatchStart, 3);
+  assert.equal(whole.lastMatchStart, 2003);
   assert.equal(whole.nextSearchOffset, 3003);
   const legacy = { ...part, output: { ...output, matches: matches.map(({ start, text }) => ({ start, text })) } };
   assert.equal(JSON.parse(historicalToolText(legacy, 1600).split("\n").at(-1)!).nextSearchOffset, undefined);
   const miss = historicalToolText({ ...part, output: { ...output, matches: [] } }, 1600);
   assert.equal(JSON.parse(miss.split("\n").at(-1)!).more, false);
+});
+
+test("escaped report queries in paired history still leave room for the first passage", async () => {
+  const { historicalToolText } = await import("@/lib/chat/tool-history");
+  const { searchReport } = await import("@/lib/agents/report-context");
+  const search = "\u0001".repeat(120);
+  const view = { id: "escaped", title: "Text", status: "done" as const, report: search.repeat(4), notRun: [], error: null };
+  const page = searchReport(view, search)!;
+  let retained: number | undefined;
+  const text = historicalToolText({ type: "dynamic-tool", toolName: "checkSubagents", state: "output-available", toolCallId: "search",
+    input: { id: view.id, search }, output: { id: view.id, status: view.status, ...page } }, 1600, count => { retained = count; });
+  const shown = JSON.parse(text.split("\n").at(-1)!);
+  assert.ok(text.length <= 1600);
+  assert.equal(shown.matches.length, 1);
+  assert.ok(shown.nextSearchOffset > 0);
+  assert.deepEqual(shown.matches[0], page.matches[0]);
+  if (page.matches.length > 1) assert.equal(retained, 1);
+  const hidden = historicalToolText({ type: "dynamic-tool", toolName: "checkSubagents", state: "output-available",
+    toolCallId: "\u0002".repeat(128), input: { id: view.id, search }, output: { id: view.id, status: view.status, ...page } },
+    1600, count => { retained = count; });
+  assert.doesNotMatch(hidden, /nextSearchOffset/);
+  assert.equal(retained, 0);
 });
 
 test("a shortened sub-agent page advances only past the fragment the model can still see", async () => {

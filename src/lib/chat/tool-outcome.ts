@@ -4,10 +4,28 @@ const failures = new Set(["failed", "conflict", "partial", "incomplete", "cancel
 const record = (value: unknown): Record<string, unknown> =>
   value && typeof value === "object" && !Array.isArray(value) ? value as Record<string, unknown> : {};
 
-/** Retries have their own session and approval verdict. The command,
- * workspace, target directory and its versions still identify the operation. */
+/** Identity for receipts, retries and progress checks. Never change the
+ * submitted arguments or infer equivalence from a shared answer. */
 export function operationInput(tool: string, input: unknown) {
-  if (tool !== "runTerminalCommand" || !input || typeof input !== "object" || Array.isArray(input)) return input;
+  if (!input || typeof input !== "object" || Array.isArray(input)) return input;
+  if (tool === "checkSubagents" || tool === "analyzeReport") {
+    const query = record(input);
+    const keys = Object.keys(query).sort();
+    return Object.fromEntries(keys.flatMap<[string, unknown]>(key => {
+      const value = query[key];
+      if (tool === "checkSubagents" && value === 0 && query.id
+        && (key === "offset" && query.search === undefined || key === "searchOffset" && query.search)) return [];
+      // Each list is a conjunction (or a set of exclusions). Its position
+      // in the query matters but ordering terms within the list does not.
+      if (tool === "analyzeReport" && ["where", "exclude", "previous", "next"].includes(key)
+        && Array.isArray(value) && value.length <= 8 && value.every(term => typeof term === "string")) {
+        return [[key, [...new Set(value)].sort()]];
+      }
+      return [[key, value]];
+    }));
+  }
+  if (tool !== "runTerminalCommand") return input;
+  // Retries have their own session and approval verdict.
   const { binding, autoReview: _review, ...request } = record(input);
   const { sessionId: _session, ...target } = record(binding);
   return { ...request, binding: target };

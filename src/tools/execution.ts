@@ -18,7 +18,7 @@ import { asSchema, jsonSchema, type JSONValue, type ModelMessage, type ToolSet }
 import { modelRefKey, type ModelRef } from "@/lib/models/preferences-schema";
 import { contextBudget, type ContextBudget } from "@/lib/models/context-budget";
 import { getModelPreferences, modelInLibrary } from "@/lib/models/preferences";
-import type { AnyToolDescriptor, ToolApprovalRefusal, ToolSkipReason, ToolTriggerType } from "./types";
+import type { AnyToolDescriptor, ReportCursors, ToolApprovalRefusal, ToolSkipReason, ToolTriggerType } from "./types";
 import type { ConversationImageScope } from "@/lib/media/conversation-images";
 import { listAvailableRegisteredTools, toolAvailability, unavailabilityError, skipReasonFor } from "./registry";
 import { EXTERNAL_FILE_DISCOVERY, EXTERNAL_FILE_TOOLS, TERMINAL_FOLDER_TOOLS } from "./terminal-companions";
@@ -42,6 +42,7 @@ const unmet = { skipped: "dependency-unmet", message: "Not executed. An earlier 
 const ruleChanged = { skipped: "approval-rule-changed", message: "Not executed. The approval rule changed before execution. Reconsider the action under the current rule." };
 type AutomaticApproval = Exclude<ApprovalDecision, "ask">;
 type ExecutionOptions = TurnConstraints & {
+  reportCursors?: ReportCursors;
   /** Only automatic decisions depend on the rule still being in effect. */
   automaticApproval?: AutomaticApproval;
   discoveryCatalog?: DeferredTool[];
@@ -346,6 +347,7 @@ export async function executeRegisteredTool(tool: AnyToolDescriptor, input: unkn
       output = await tool.execute({
         discoveryCatalog: options.discoveryCatalog,
         restartHistory: options.restartHistory,
+        reportCursors: options.reportCursors,
         workspaceId,
         input: preparedParsedInput.data,
         modelRef: options.modelRef,
@@ -457,7 +459,21 @@ async function knownContextWindow(modelRef?: ModelRef) {
   return budget.capacitySource === "unknown" ? null : budget.contextWindow;
 }
 
+/** Standalone toolsets return whole results directly. A model turn instead
+ * checks its fitted transcript, whose displayed page may have ended earlier. */
+function directReportCursors(): ReportCursors {
+  const issued = new Set<string>();
+  return {
+    accepts: (...key) => issued.has(JSON.stringify(key)),
+    issued: (...key) => {
+      issued.add(JSON.stringify(key));
+      if (issued.size > 256) issued.delete(issued.values().next().value!);
+    },
+  };
+}
+
 export async function createModelTools(options?: TurnConstraints & { budget?: ContextBudget; modelRef?: ModelRef; chatId?: string | null; toolIds?: string[]; runId?: string | null; usesMemory?: boolean; documentCollections?: string[]; unattended?: boolean; scheduled?: boolean; compactionAllowance?: CompactionAllowance;
+  acceptsReportCursor?: ReportCursors["accepts"];
   onStepRecordFailure?: () => void;
   activeModel?: () => ModelRef; reviewMessages?: () => ModelMessage[] | undefined; reviewUserText?: readonly string[]; deferImageOutput?: boolean;
   reviewHistory?: ReviewHistory;
@@ -471,6 +487,7 @@ export async function createModelTools(options?: TurnConstraints & { budget?: Co
   subagent?: { delegation?: Delegation; id?: string; parentToolCallId: string; userText: readonly string[]; beforeSubmit?: () => Promise<void>;
     onStep?: (id: string) => void; hold?: (name: string, input: unknown) => { notRun: true; reason: string } } }) {
   const resultBudgetUsed = new Map<string, number>();
+  const reportCursors = options?.acceptsReportCursor ? { accepts: options.acceptsReportCursor } : directReportCursors();
   const preflightRefusals = new WeakMap<object, ToolApprovalRefusal>();
   // Only the SDK call that passed the conversation gate may consume its decision.
   // A serialized autoReview is display data, never permission to run.
@@ -700,6 +717,7 @@ export async function createModelTools(options?: TurnConstraints & { budget?: Co
           return (await executeRegisteredTool(tool, input, { ...options, trigger: "auto", signal: callOptions?.abortSignal, toolCallId: callOptions?.toolCallId, parentToolCallId: options?.subagent?.parentToolCallId, subagentId: options?.subagent?.id, resultBudgetUsed,
             userText: pageUpdates.length ? [...(userText ?? []), ...userWords(pageUpdates.map(content => ({ role: "user", content })))] : userText,
             discoveryCatalog: tool.id === FIND_TOOLS_ID ? loading?.catalog : undefined,
+            reportCursors: tool.id === "checkSubagents" ? reportCursors : undefined,
             delegation, parentContext, parentCapabilities: tool.id === "runSubagent" ? parent : undefined,
             preflightRefusal: refusal, automaticApproval: automatic.get(input as object),
             approvalReason: tool.requiresApproval ? approvalReasonFor(callOptions?.messages ?? [], callOptions?.toolCallId) : undefined })).output;

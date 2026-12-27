@@ -156,7 +156,7 @@ const TOOL_CATALOG = {
   }),
   checkSubagents: implementBuiltin("checkSubagents", {
     access: "control",
-    execute: async ({ input, chatId, signal }) => {
+    execute: async ({ input, chatId, signal, reportCursors }) => {
       if (!chatId) return { subagents: [] };
       const { listSubagents, readSubagent } = await import("@/lib/agents/subagents").catch(failComponentLoad);
       signal?.throwIfAborted();
@@ -164,15 +164,39 @@ const TOOL_CATALOG = {
       if (input.id) {
         const view = await readSubagent(chatId, input.id);
         if (!view) throw new ApiError({ code: "NOT_FOUND", message: t("server.subagent.notFound") });
+        if (input.search && input.searchOffset && !reportCursors?.accepts(view.id, input.search, input.searchOffset)) {
+          throw new ApiError({ code: "VALIDATION_ERROR", details: { reason: "unknown-report-cursor" },
+            message: "Unknown searchOffset for this report and query. Use a returned nextSearchOffset with the same id and search, or omit searchOffset to start from the beginning." });
+        }
         const { reportPage, searchReport } = await import("@/lib/agents/report-context").catch(failComponentLoad);
         signal?.throwIfAborted();
         const page = view.status === "running" ? (input.offset === undefined && input.searchOffset === undefined ? {} : null)
           : input.search ? searchReport(view, input.search, input.searchOffset) : reportPage(view, input.offset);
         if (!page) throw new ApiError({ code: "VALIDATION_ERROR", message: t("server.tools.invalidInput") });
+        if (input.search && "nextSearchOffset" in page && typeof page.nextSearchOffset === "number") {
+          reportCursors?.issued?.(view.id, input.search, page.nextSearchOffset);
+        }
         return { id: view.id, previousId: view.previousId, contextInfo: view.contextInfo, title: view.title, status: view.status, background: view.background, seconds: seconds(view), currentStep: view.currentStep, toolCalls: view.toolCalls,
           ...(view.status === "running" ? {} : { ...page, error: view.error }) };
       }
       return { subagents: (await listSubagents(chatId)).map(view => ({ id: view.id, previousId: view.previousId, contextInfo: view.contextInfo, title: view.title, status: view.status, background: view.background, seconds: seconds(view), currentStep: view.currentStep, toolCalls: view.toolCalls })) };
+    },
+  }),
+  analyzeReport: implementBuiltin("analyzeReport", {
+    // Each extraction writes a separate input to the bounded matcher. Run
+    // one per model loop without coupling the results of independent calls.
+    access: input => input.extract ? { resource: "report-extractor", write: true, append: true } : "control",
+    execute: async ({ input, chatId, signal }) => {
+      const { readSubagent } = await import("@/lib/agents/subagents").catch(failComponentLoad);
+      signal?.throwIfAborted();
+      const view = chatId && await readSubagent(chatId, input.id);
+      if (!view) throw new ApiError({ code: "NOT_FOUND", message: t("server.subagent.notFound") });
+      if (view.status !== "done" || view.error || !view.report?.trim()) {
+        throw new ApiError({ code: "VALIDATION_ERROR", message: "Analysis requires a complete, successful report. Check its status and available evidence." });
+      }
+      const { analyzeReport } = await import("@/lib/agents/report-analysis").catch(failComponentLoad);
+      const result = await analyzeReport(view.report, input, signal);
+      return { id: view.id, status: view.status, notRunCount: view.notRun.length, ...result };
     },
   }),
   // Offered only when extension tools are deferred; each request then gives it the deferred tools of that request.

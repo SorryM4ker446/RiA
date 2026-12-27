@@ -5,6 +5,7 @@ import type { BackgroundTerminalOutcome } from "@/lib/terminal/background-record
 import { isTerminalOutputTool } from "@/lib/terminal/model-output";
 import { terminalFileChangesSchema, terminalLogReferenceSchema } from "@/lib/terminal/schema";
 import { historyTextExcerpt, unexecutedReceipt } from "./tool-history";
+import { reportSearchProgress, reportSearchesSchema } from "./compaction-report-search";
 
 const terminalObservationSchema = z.object({
   id: z.uuid(),
@@ -56,6 +57,7 @@ const summaryStateSchema = z.object({
    * A live fold may mix in private references and drops this provenance. */
   textOnly: z.literal(true).optional().catch(undefined),
   userHistory: z.array(userStatement).max(5).optional().catch(undefined),
+  reportSearches: reportSearchesSchema.optional().catch(undefined),
   calls: z.array(z.string()).default([]),
   files: z.array(z.object({ grantId: z.string(), path: z.string(), hash: z.string().optional() })).default([]),
   skills: z.array(z.string()).default([]),
@@ -80,10 +82,10 @@ export function readSummaryState(stored: string | null | undefined): SummaryStat
   try { return summaryStateSchema.parse(JSON.parse(stored)); } catch { return EMPTY_SUMMARY_STATE; }
 }
 
-type ToolCall = { toolCallId?: string; toolName: string; input?: unknown; output?: unknown };
+type ToolCall = { toolCallId?: string; toolName: string; input?: unknown; output?: unknown; state?: string; shownReportMatches?: number };
 
 /** The tool calls in model messages, in order, each with its result when it has one. */
-export function toolCallsIn(messages: ModelMessage[]): ToolCall[] {
+export function toolCallsIn(messages: ModelMessage[], shownReportMatches?: (id: string) => number | undefined): ToolCall[] {
   const calls: ToolCall[] = [];
   const pending = new Map<string, ToolCall>();
   for (const message of messages) if (typeof message.content !== "string") for (const part of message.content) {
@@ -96,6 +98,7 @@ export function toolCallsIn(messages: ModelMessage[]): ToolCall[] {
     const call = pending.get(part.toolCallId);
     if (!call || call.toolName !== part.toolName) continue;
     pending.delete(part.toolCallId);
+    if (part.toolName === "checkSubagents" && shownReportMatches) call.shownReportMatches = shownReportMatches(part.toolCallId);
     if (part.output.type === "json" || part.output.type === "text" || part.output.type === "error-text") call.output = part.output.value;
     // Projected image receipts become content parts even when the pixels
     // cannot be sent. Retain their kind without carrying any image bytes.
@@ -239,8 +242,10 @@ export function foldIntoState(state: SummaryState, change: { calls?: string[]; t
   const plan = Array.isArray(planItems)
     ? planItems.flatMap(item => typeof item?.content === "string" && typeof item?.status === "string" ? [{ content: item.content.slice(0, 200), status: item.status }] : []).slice(0, 20)
     : state.plan;
+  const { searches: reportSearches } = reportSearchProgress(state.reportSearches, change.toolCalls);
   return {
     ...(state.userHistory ? { userHistory: state.userHistory } : {}),
+    ...(reportSearches.length ? { reportSearches } : {}),
     ...(plan?.length ? { plan } : {}),
     calls: [...new Set([...state.calls, ...(change.calls ?? [])])].filter(id => !change.retiredCalls?.has(id)).slice(-MAX_CALLS),
     files: latestFirstSeen([...state.files, ...files], file => `${file.grantId}\n${file.path}`, MAX_FILES),

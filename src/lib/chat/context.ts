@@ -204,7 +204,7 @@ function toolHistorySizes(messages: UIMessage[], covered: ReadonlySet<string>, m
       const projectReference = projectInstructionReadReference(name, shown, projectInstructions);
       if (projectReference) { size += measure(JSON.stringify(projectReference)); continue; }
       const full = measure(JSON.stringify(shown) ?? "");
-      const evidence = readEvidence(name, shown);
+      const evidence = readEvidence(name, shown, part.input);
       if (!evidence) { size += full; continue; }
       const later = repeats.get(evidence.key);
       const copies = later?.copies ?? 0;

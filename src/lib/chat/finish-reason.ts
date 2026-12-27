@@ -1,3 +1,4 @@
+import { completesReportRetry } from "./compaction-report-search";
 import { failedOperation, operationInput, reportedOutcome } from "./tool-outcome";
 import { isTerminalOutputTool } from "@/lib/terminal/model-output";
 import { workspaceFileKey } from "@/lib/terminal/file-change-summary";
@@ -39,9 +40,24 @@ export function reportFailure(reason: unknown, text: string) {
   return text.trim() ? undefined : "empty-report";
 }
 
-type Operation = { toolName: string; input?: unknown; state: string; output?: unknown };
+type Operation = { toolName: string; input?: unknown; state: string; output?: unknown; errorText?: string; shownReportMatches?: number };
+function rejectedSearchCursor(errorText?: string) {
+  if (!errorText) return false;
+  try {
+    const error = JSON.parse(errorText)?.error;
+    return error?.code === "VALIDATION_ERROR" && error.details?.reason === "unknown-report-cursor";
+  } catch { return false; }
+}
 function record(value: unknown): Record<string, unknown> {
   return value && typeof value === "object" ? value as Record<string, unknown> : {};
+}
+
+/** Only an explicit exact-answer check constrains wording. A null answer
+ * means that the calculation could not establish a result. */
+export function reportAnswerExpectation(output: unknown) {
+  const value = record(output);
+  if (value.answer === null) return null;
+  if (typeof record(value.verification).matches === "boolean" && typeof value.answer === "string") return value.answer;
 }
 
 /** A check can successfully observe a failed process. Only the call
@@ -82,6 +98,7 @@ function observedContent(value: Record<string, unknown>) {
  * Reported means a report exists. Its semantic correctness needs independent evidence. */
 export function deliveryEvidence(operations: Operation[], unverified = false, received: readonly string[] = []): Completion {
   const unresolved = new Set<string>();
+  const restarted = new Map<string, Set<number>>();
   const pending = new Set<string>();
   const finishedCommands = new Set<string>();
   const launches = new Map<string, string>();
@@ -91,16 +108,33 @@ export function deliveryEvidence(operations: Operation[], unverified = false, re
   const files = new Set<string>();
   let plan: boolean | undefined;
   let evidence = received.length > 0;
-  for (const { toolName, input, state, output } of operations) {
+  for (const operation of operations) {
+    const { toolName, input, state, output, errorText } = operation;
     const value = record(output);
     if (value.skipped === "user-instruction-changed") continue;
     if (state === "output-denied" || value.notRun === true || (Array.isArray(value.notRun) && value.notRun.length)
-      || (toolName === "checkSubagents" && typeof value.notRunCount === "number" && value.notRunCount > 0)) {
+      || ((toolName === "checkSubagents" || toolName === "analyzeReport") && typeof value.notRunCount === "number" && value.notRunCount > 0)) {
       return { delivery: "blocked", reason: "operation-denied" };
     }
     let key = operationKey(toolName, input);
+    // Recovery from a rejected offset necessarily changes the input. Only
+    // a new, complete scan of that report and term closes this specific gap.
+    if (toolName === "checkSubagents" && record(input).search) {
+      const { id, search } = record(input);
+      const query = JSON.stringify([id, search]);
+      if (state === "output-error" && rejectedSearchCursor(errorText)) {
+        restarted.set(query, new Set([0]));
+        continue;
+      }
+      const retried = restarted.get(query);
+      if (retried && state === "output-available") {
+        const empty = value.id === id && value.status === "done" && !value.error && value.searchOffset === 0
+          && !record(input).searchOffset && value.more === false && value.literalHits === 0 && Array.isArray(value.matches) && !value.matches.length;
+        if (empty || completesReportRetry(retried, operation)) restarted.delete(query);
+      }
+    }
     const terminal = isTerminalOutputTool(toolName);
-    const agent = toolName === "runSubagent" || toolName === "checkSubagents";
+    const agent = toolName === "runSubagent" || toolName === "checkSubagents" || toolName === "analyzeReport";
     const id = typeof value.id === "string" ? value.id : key;
     const grant = value.grantId ?? record(input).grantId;
     const fileKey = (path: string) => JSON.stringify([grant, workspaceFileKey(roots.get(grant), path)]);
@@ -161,7 +195,7 @@ export function deliveryEvidence(operations: Operation[], unverified = false, re
       plan = typeof value.total === "number" && value.completed === value.total;
       continue;
     }
-    if (value.status === "running" || toolName === "findExtensionTools"
+    if (value.status === "running" || toolName === "findExtensionTools" || (toolName === "analyzeReport" && value.answer == null)
       || (toolName === "checkSubagents" && (!value.id || (Array.isArray(value.matches) && !value.matches.length)))) continue;
     if (toolName === "readProjectFile" && observedContent(value)) {
       const media = value.kind === "local-file-image" || value.kind === "local-file-document";
@@ -170,7 +204,8 @@ export function deliveryEvidence(operations: Operation[], unverified = false, re
     }
     evidence = true;
   }
-  if (unverified || pending.size || unresolved.size || files.size || (plan !== undefined && (!plan || !evidence))) {
+  if (unverified || pending.size || unresolved.size || files.size || (plan !== undefined && (!plan || !evidence))
+    || restarted.size) {
     return { delivery: "unverified", reason: "awaiting-verification" };
   }
   for (const id of received) agents.delete(id);
