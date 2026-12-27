@@ -8,7 +8,7 @@
 
 对话、文档、记忆和设置都保存在你的电脑上。对话模型可以接入 OpenRouter 或直连 DeepSeek。OpenRouter 还提供图片、视频和嵌入模型。[哪些内容会发给外部服务](#隐私)
 
-Windows x64 · [项目版本 0.1.28](package.json) · [开始使用](#开始使用) · [文档导航](docs/README.md) · [下载安装包](https://github.com/SorryM4ker446/RiA/releases)
+Windows x64 · [项目版本 0.1.29](package.json) · [开始使用](#开始使用) · [文档导航](docs/README.md) · [下载安装包](https://github.com/SorryM4ker446/RiA/releases)
 
 本指南按最新开发进度编写，已安装版本的功能可能有所不同。
 

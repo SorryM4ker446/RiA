@@ -8,7 +8,7 @@
 
 RiA keeps your chats, documents, memory and settings on your PC. Connect OpenRouter or DeepSeek for chat. OpenRouter also provides image, video and embedding models. [What leaves your computer](#privacy)
 
-Windows x64 · [Package version 0.1.28](package.json) · [Get started](#get-started) · [Documentation](docs/README.md) · [Releases](https://github.com/SorryM4ker446/RiA/releases)
+Windows x64 · [Package version 0.1.29](package.json) · [Get started](#get-started) · [Documentation](docs/README.md) · [Releases](https://github.com/SorryM4ker446/RiA/releases)
 
 This guide describes the current source tree. Installed versions may differ.
 
