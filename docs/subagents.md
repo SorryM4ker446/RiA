@@ -115,10 +115,11 @@ request against the current parent turn and applies the current approval rules.
   usual. Under Auto, the review sees the user's own messages from the conversation,
   never the brief: the brief is the model's text and cannot authorize anything. The
   same holds for every tool that checks what the user asked for.
-- **No step cap.** Stopping a turn stops its own foreground and background
-  children, including those starting up. Children of earlier turns can still
-  be stopped from their cards. Commands in unattended tasks inherit the
-  task's time limit.
+- **Stopping.** New turns have no default step cap. A child shares the launching
+  execution's recorded limits and checks them again after waiting for a model
+  slot. Stopping a turn stops its own foreground and background children,
+  including those starting up. Children of earlier turns can still be stopped
+  from their cards. Commands in unattended tasks inherit the task's time limit.
 - **Result.** Foreground results include `id`, `title`, `status`, `report`,
   `notRun`, `toolCalls` and, when available, `contextInfo` with `requested`,
   `actual` once a mode is applied, and an optional `reason`. The status is `failed`
@@ -153,23 +154,26 @@ then it stays waiting:
   leaves them waiting: the turn that resumes from the approval takes them again. A later
   turn reads a given report again with `checkSubagents`, by id; it is not written into
   the conversation's history.
-- **After the turn.** A report that ends while the conversation is idle wakes it
-  (`src/lib/agents/subagent-continuation.ts`): a turn starts whose message is that
-  notice, saved with a `notice` marker so the conversation shows a line ("sub-agent X
-  ended; RiA carries on") rather than a message from the user. The notice and the mark
-  are one transaction; if another reader marked any of those reports first, the notice
-  is not saved and the rest go in a fresh wake. A woken turn whose notice could not be
-  saved (an approval came first, the write failed) is not retried at once: the reports
-  go with the next request or the next change that lets the conversation go on. A
-  report that comes while a turn runs is taken by its next step, or wakes the
-  conversation when that turn ends. Nothing is woken while the conversation waits for an
-  approval: answering it resumes a turn that takes the reports, and declining it wakes
-  the conversation for them. Nothing is woken after a turn the user stopped, or for a
-  sub-agent that was stopped or interrupted; those are told at the next chance. A woken
-  turn ends with the usual completion alert. In a task conversation it keeps
-  unattended tool restrictions. [Spending limits](model-usage.md#turn-usage)
-  follow the launch that produced the report, including when a manual task
-  finishes its work in a later turn.
+- **After the turn.** A completed or failed background report can wake an
+  idle conversation once its parent has saved a successful reply. Older
+  reports with no link to a parent can still wake it. A stopped or interrupted
+  child, or a report linked to a failed or canceled turn, waits for a normal
+  follow-up. These reports stay out of automatic notices and their later steps.
+  You can still inspect them from the conversation.
+
+  The notice and its delivery marks are saved together. If another reader
+  already received some reports, RiA selects the remaining ones again.
+  A pending approval pauses automatic notices. Answering it resumes the
+  conversation, and declining it lets waiting reports wake the conversation.
+  A failed save leaves reports available for the next request.
+
+  A notice uses the usual completion alert and keeps unattended tool rules
+  in a task conversation. [Spending limits](model-usage.md#turn-usage)
+  follow the launch that produced the report. If a report requiring automatic
+  limits arrives during a notice using foreground limits, RiA leaves the new
+  batch for a separate notice. During automatic delivery, report lookups
+  can read the reports admitted to that notice, its own children and
+  previously delivered history.
 - **On demand.** `checkSubagents` lists status, elapsed time and current activity. With an `id` it reads the corresponding task in this conversation. Reading a report does not start another child.
 
 ### Reading a long report

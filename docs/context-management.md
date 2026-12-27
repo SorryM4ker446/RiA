@@ -280,9 +280,16 @@ appear as a stream error and end the run with its saved partial evidence.
 When the provider itself refuses a chat step because its input exceeds the
 model's window, the local count was too low. The step's calibration is raised
 (by at least 1.25x and at most 2x), the usage anchor is dropped, every completed
-interaction is folded as above, and the step is sent once more. A second refusal
-of the same step, or an input that still cannot fit, ends the run as before.
-RiA recognizes certain 400 or 413 errors that name the context length or window, or a `context_length_exceeded` code. The saved context report records recoveries. A [task sub-agent](subagents.md#choosing-context) can also shorten inherited context to fit its own model. A provider refusal allows a single retry only if RiA can make that step smaller without repeating completed tools.
+interaction is folded as above, and RiA compares both full inputs at the same
+scale. It retries once if the new estimate is smaller and fits the window.
+The comparison includes tools and images. A second refusal ends the attempt.
+Completed tools do not run again.
+
+RiA recognizes context length errors in HTTP 400 and 413 responses, explicit
+`context_length_exceeded` codes and equivalent stream errors without an HTTP
+status. These errors skip ordinary network retries and fallback. The saved
+context report records recoveries. A [task sub-agent](subagents.md#choosing-context)
+can also shorten inherited context to fit its own model.
 
 ### Compaction tool
 
@@ -323,8 +330,10 @@ Summaries follow the conversation language independently of the interface langua
 
 The first normal follow-up to a conversation interrupted by a restart can
 receive a bounded excerpt of saved execution evidence alongside the user
-request. It is scoped to the preceding interrupted run and the current
-workspace authorization. The excerpt is omitted from persisted summaries.
+request. The excerpt covers one execution under the current workspace
+authorization. If the preceding reply resumed after approval, the check for
+unconfirmed operations also covers earlier executions linked to that reply.
+RiA leaves the excerpt out of persisted summaries.
 See [execution history and recovery](execution-history.md#chat-tool-details).
 
 Under the summary travels an application record of the latest forty commands and file
@@ -402,7 +411,7 @@ handoff and the effort setting gives no portable bound for that share.
 The attempt requires at least two calls remaining, leaving the receiving model
 a call to write a draft if it fails. Older messages without an actual model
 record use the regular path.
-Summary calls use the `summary` source in [usage records](model-usage.md#call-attribution-and-admission) and share the concurrency limit. Ordinary history and task compaction are exempt from background spending limits. When an automatic task delegates work, generating the child's initial handoff counts against that task's spending limits.
+Summary calls use the `summary` source in [usage records](model-usage.md#call-attribution-and-admission) and share the concurrency limit. Compaction needed to answer an automatic task and the initial handoff to a child use the task's spending allowance. Independent maintenance after a turn and manual compaction have their own lifetime and do not use that allowance.
 
 If summarizing fails, times out or produces incomplete output, RiA can use labelled excerpts. The original records stay intact. Ask RiA to check a specific earlier statement or tool result. When tools are available, the model can search this conversation with `readConversationHistory` and read a matching message or tool result in pages of up to 20,000 characters. This tool is not available in the composer.
 

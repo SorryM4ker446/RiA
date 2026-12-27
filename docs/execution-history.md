@@ -23,13 +23,20 @@ After a service restart, RiA pauses unfinished chat runs and retains results
 already recorded. A step recorded as waiting for approval was interrupted
 before execution. A step that had started without a recorded result has an
 unknown outcome and may already have changed state. Older interruption records
-without that distinction are treated as unknown. Approval requests already
-saved in a conversation remain available through the usual approval flow.
+without that distinction are treated as unknown. A saved reply waiting for
+approval can still be resumed. A stopped or incomplete reply closes its
+unfinished approval requests. Check the recorded outcome before asking again.
 
 The first follow-up in the same conversation can use the interrupted run's
 saved evidence even when no assistant reply was saved. RiA checks the whole
 run for unresolved operations, including background work that outlived the
-answer. Each request shows up to eight records within the available context
+answer. If the previous reply spans several approvals, RiA also checks the
+earlier execution records linked to that reply for unconfirmed actions. A
+matching action needs approval again. **Continue this execution** keeps
+the goal and readable pages of the selected execution. Other stages of the
+same saved reply contribute only to the check for repeated actions.
+
+Each request shows up to eight records within the available context
 budget, with uncertain outcomes first. When tools are available, the model
 can use `readConversationHistory` with the supplied `restartRunId` and
 `offset` to read another page from that run. Each page replaces the previous
@@ -97,6 +104,8 @@ older application version.
 `GET /api/diagnostics` downloads the latest 100 task runs
 and 100 agent runs, with at most 32 step status/error entries per agent run.
 Identities are hashed for correlation and string categories are allowlisted.
+The export distinguishes step, failure, time and cost limits from an unavailable
+budget check. Unknown error codes appear as `other`.
 Goals, prompts, model names, messages, tool inputs/outputs, raw errors, paths,
 provider keys, access credentials and desktop log contents are excluded.
 Timestamps and statuses are still activity information.

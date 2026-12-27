@@ -253,17 +253,22 @@ PowerShell process, execution record and saved log use the resolved directory.
 Read a subdirectory with `listProjectDirectory` and use the returned
 `instructions.instructionsVersion` when it has applicable `AGENTS.md` files.
 RiA checks the grant, directory identity and instructions again before launch.
+When a command or file change was allowed automatically, RiA rechecks the
+conversation rule and the execution's remaining permission after waiting.
+Changing the rule can prevent a queued operation from starting.
 An older pending root approval retains its saved root binding. Commands use the
 Windows user's process permissions.
 
 ### Background commands
 
-A command started with `runInBackground` returns as soon as it is under way,
-with its id, while it keeps running: a dev server, a watcher, or a long build or
-test run the model works beside. Approval is the same as for any command, and
-the approval card and result say "In the background". Stopping the answer does
-not stop it; its card stays live, with its own **Stop command**, and the call's
-summary reads "Started in the background". The model follows it with
+A command started with `runInBackground` returns its ID once the operating
+system confirms that the process started. Stopping the answer before handoff
+also stops the launch. A launch error appears as a failed command.
+
+Approval is the same as for any command. The approval card and result say
+"In the background". After handoff the command can outlive the answer. Its
+card stays live with its own **Stop command**, and the call's summary reads
+"Started in the background". The model follows it with
 `checkTerminalCommand`, which returns the status and only the output printed
 since the last check (`omittedBytes` counts what was dropped between checks,
 readable through `readTerminalLog`) and can wait up to 10 minutes for the command
@@ -633,7 +638,8 @@ model. Workspace instructions still apply to an endpoint inside the project.
 Existing files are limited to 8 MiB. Files with named data streams are excluded.
 On Windows, a copy or move stops if the destination cannot preserve the source
 permissions, including when the two folders inherit different access rules.
-For a move or rename, RiA checks the new copy before removing the source.
+For a move or rename, RiA checks the new copy and permission to continue
+before removing the source.
 If only the copy succeeds, check both paths and the individual results before
 continuing. A completed move links the two paths for undo and redo. A changed
 file, a replaced parent or a conflict at the restoration path can block recovery.

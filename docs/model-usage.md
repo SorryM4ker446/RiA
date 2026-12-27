@@ -48,12 +48,18 @@ The model chooses the number of results. A manual search without a count can req
 
 Fallback is off by default. You can choose one different backup model per mode. Switching models and retrying a request can each incur additional charges. Open **Settings → Usage → View call details** to check which attempts were made.
 
-- A chat request can switch before any text, reasoning or tool call is delivered for that step. The backup must support the tools and images the request needs. RiA checks the input against its [context window](context-management.md#request-budgets) and uses that model for the remaining steps of the request.
+- A chat request can switch before the model starts returning text, reasoning or tool input. Even a tool fragment received before the first visible preview prevents a retry or switch. The backup must support the tools and images the request needs. RiA checks the input against its [context window](context-management.md#request-budgets) and uses that model for the remaining steps of the request.
 - A missing model (404), exhausted balance (402), throttling (429), server error or connection failure can trigger fallback. Cancellation, invalid parameters, denied access and invalid credentials require a different response. Check **Settings → API keys** for a missing or rejected key.
 - For transient failures before output, RiA can retry the same chat model up to three times while another model is available, or up to ten times otherwise. It honors a provider retry delay of up to a minute. Automatic calls under a spending ceiling skip these retries.
 - After a switch, the local service can try the compatible backup first for five minutes. A successful call to the selected model clears that preference early. Restarting the service clears it too.
 
-When a text answer reaches its output limit without starting a tool call, RiA can request up to three continuations and append them to the same answer. A cut-off tool call is reported as incomplete. A continuation is a separate model call.
+When a text answer reaches its output limit without starting a tool call, RiA can request up to three continuations and append them to the same answer. RiA reports a cut-off tool call as incomplete and never resumes its arguments as text. A continuation is a separate model call.
+
+A streaming tool preview shows what the model is preparing. RiA waits for a complete response before sending local actions for approval or execution. If the connection breaks, a tool argument ends midway through its JSON, or the provider sends conflicting endings, RiA withholds the batch. Once a batch is complete, each tool still checks its own input and permissions. Independent calls with the same arguments remain separate actions.
+
+RiA rechecks access and cancellation after waiting for capacity. A local failure to record a chat attempt or confirm permission stops submission to both the selected model and its backup. Image generation also stops when permission is withdrawn.
+
+Automatic web searches apply the spending limits to the planning call and the lookup separately. For chat-based search, the estimate includes the provider prompt and search tool. For DeepSeek's standalone search endpoint, RiA uses the query and a 2,048-token output allowance for the estimate. The endpoint can return a different amount.
 
 For tool-free chat, use an assistant template with an empty tool allowlist. Choosing an individual action in the tool picker leaves automatic tools available in ordinary chats.
 
@@ -118,7 +124,7 @@ The open panel refreshes while work continues. It separates provider charges fro
 
 Turn totals stay with the local conversation even after individual calls are pruned. Portable backups include retained call history but omit these counters and their links. An older or restored answer may have no totals. A partial history or the 100-stage message history boundary is flagged.
 
-Automatic tasks retain their background spending limits when an approval resumes the answer, including subsequent main model and sub-agent calls. A manual run still uses foreground controls, including a separate turn woken to deliver a late sub-agent report. A batch that includes an automatic task report uses the automatic limits. Older reports without a recorded origin fall back to the conversation’s task association. The known cost shown for an answer is independent of the estimated allowance reserved before each background call. Stopping a call cannot establish what the provider charged. There is no additional cumulative conversation or task ceiling.
+Automatic tasks retain their background spending limits when an approval resumes the answer, including subsequent main model and sub-agent calls. A manual run still uses foreground controls, including a separate turn woken to deliver a late sub-agent report. A batch that includes an automatic task report uses the automatic limits. If such a batch arrives during a foreground report notice, it waits for its own turn. Older reports without a recorded origin fall back to the conversation’s task association. The known cost shown for an answer is independent of the estimated allowance reserved before each background call. Stopping a call cannot establish what the provider charged. There is no additional cumulative conversation or task ceiling.
 
 ## Call attribution and admission
 
@@ -135,10 +141,10 @@ In **Settings → Usage**, filter by source to narrow the recent attempts and th
 | Source | Work it includes |
 | --- | --- |
 | `chat` | Interactive chat and the main model in a manually started task |
-| `scheduled` | Main model in a task that starts automatically |
+| `scheduled` | Main model and approval reviews for automatic tasks, including a resumed approval |
 | `summary` | Conversation compaction and a generated [context handoff](subagents.md#choosing-context) for a new sub-agent |
 | `agent` | Model calls made by a task sub-agent |
-| `tool` | Search planning, approval reviews and older memory calls recorded as internal tasks |
+| `tool` | Search planning and lookup, interactive approval reviews and older memory calls recorded as internal tasks |
 | `memory-extraction` | Reading conversation evidence to update [long-term memory](long-term-memory.md), including attempts that leave the notes unchanged |
 | `memory-topics` | [Sorting notes into topics](long-term-memory.md#topics) for browsing in Settings, including retries |
 | `embedding` | Indexing and semantic queries |
@@ -151,7 +157,7 @@ A summary is attributed to the model that wrote it. That may be the [internal su
 
 Under **Settings → Automation & notifications → Background task rules**, set automatic runs per day (default 1,000) and optional estimated USD limits per call and per day. A run counts once even when it makes several calls. Each eligible call consumes its own estimated amount. Setting the run limit to zero blocks new automatic prompt runs. See [background task rules](tasks.md#background-task-rules).
 
-Ordinary history and task compaction share model slots and use the `summary` source without consuming the automatic task spending allowance. An initial handoff for a new sub-agent on an automatic task uses that allowance. The source label alone cannot tell you which spending rules applied.
+An automatic turn shares its spending allowance with calls it needs for summaries, sub-agent handoffs, search, embeddings and media. Each keeps its source label. Independent history maintenance after the turn and manual compaction do not use the task allowance. An approval keeps the spending rules of the turn that requested it, even when a task starts waiting for the same conversation.
 
 Under **Settings → Models → Model call limits**, set **Image generation requests per 60 seconds** from 1 to 1,000. The default is 12. Image requests in chat, image mode and the regeneration API share one 60-second window. Changing the limit keeps the count already used in that window. Admitted requests can finish. Automatic tasks also keep their spending limits.
 

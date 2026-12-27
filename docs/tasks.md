@@ -101,7 +101,9 @@ Answering the request, declining it or sending a new message past it closes that
 - **Runs a day** accepts 0–1,000 and defaults to 1,000. Each automatic prompt takes one place, even if it needs several model calls. A task still waiting for approval sends no new prompt and uses no additional place. At the limit, RiA records **Skipped**, sends a notice and advances the schedule. A skipped one-off occurrence is used up.
 - **Estimated limit per call** and **Estimated daily limit** are optional USD limits. RiA reserves the estimate before sending each attempt. With either limit set, missing prices or an estimate above the remaining allowance can block a call with `BACKGROUND_LIMIT`. A failed attempt keeps its reservation. Concurrent calls cannot both spend the same remaining allowance.
 
-Estimates include visual input and tool definitions when present. The same spending limits cover [sub-agent](subagents.md) calls, summary handoffs and follow-ups on background reports. If the main assistant generates an image during an automatic run, each image attempt, including a fallback, needs its own rate and allowance when a money limit is set. Estimates can differ from provider charges.
+Estimates include visual input and tool definitions when present. The same spending limits cover [sub-agent](subagents.md) calls, summaries needed during the turn and follow-ups on automatic reports. Each image attempt, including a fallback, needs its own rate and allowance when a money limit is set. Estimates can differ from provider charges.
+
+Embedding calls use the configured input price. If a limit blocks an embedding, RiA can still save a knowledge entry locally and use keyword search. A blocked call can stop a task that depends on its result.
 
 A day follows the budget time zone in **Settings → Models**. Restoring an older backup leaves the device's daily counters in place. Usage lists the main conversation calls under **Automatic task runs** for scheduled work and under chat for **Run now**. Sub-agent and media calls keep their own usage labels.
 

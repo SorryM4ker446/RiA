@@ -23,7 +23,12 @@ RiA separates three decisions. Which tools are configured for this conversation?
 | Decide which eligible definitions to send to the model on this step | [deferred.ts](../src/tools/deferred.ts) and [tool-definitions.ts](../src/lib/chat/tool-definitions.ts) |
 | Prepare model calls, handle approval and execute both entry points | [execution.ts](../src/tools/execution.ts) and [approval rules](../src/lib/approvals/rules.ts) |
 | Order operations with shared effects | [model-schedule.ts](../src/tools/model-schedule.ts), [file-access.ts](../src/tools/file-access.ts) and [tool-schedule.ts](../src/lib/agent/tool-schedule.ts) |
-| Record steps and recognize repeated work | [runs.ts](../src/lib/agent/runs.ts), [model-progress.ts](../src/tools/model-progress.ts) and [tool-progress.ts](../src/lib/agent/tool-progress.ts) |
+| Choose model input, expose tools and recognize repeated work | [model-step.ts](../src/lib/agent/model-step.ts), [step-harness.ts](../src/lib/agent/step-harness.ts) and [model-progress.ts](../src/tools/model-progress.ts) |
+| Decide whether a reply has enough evidence | [answer-harness.ts](../src/lib/chat/answer-harness.ts) and [finish-reason.ts](../src/lib/chat/finish-reason.ts) |
+| Check execution scope, cancellation and budget | [run-permission.ts](../src/lib/agent/run-permission.ts), [model-runtime.ts](../src/lib/agent/model-runtime.ts) and [tool-runtime.ts](../src/lib/agent/tool-runtime.ts) |
+| Reserve and settle steps, read past executions | [runs.ts](../src/lib/agent/runs.ts) and [run-history.ts](../src/lib/agent/run-history.ts) |
+
+The chat and sub-agent entry points assemble the same step policy and execution checks. The policy receives the available tools, history, model capabilities and access to resources such as images. It can propose a smaller input or request a final answer. The runtime decides whether that request may start and owns the reservation until settlement. A successful execution can still leave the user's goal unverified.
 
 ## From the catalog to a result
 
@@ -35,9 +40,13 @@ RiA separates three decisions. Which tools are configured for this conversation?
 
 ## Concurrent calls
 
+Input previews can appear as the arguments arrive. RiA waits for a complete response before submitting local actions for approval or execution. It uses the provider's call order even if the arguments of a later call finish first. A truncated batch, a missing tool name, conflicting call identities or a missing completion receipt prevents the entire batch from running. A complete call with invalid fields still goes through the usual per-tool validation.
+
+One tool reservation covers preparation and any waiting for a provider. File checks run outside the database transaction. Immediately before dispatch, RiA checks the delegated scope, approval and run allowance against the same database snapshot. Knowledge writes, scheduled task creation and sub-agent handoff repeat the applicable checks in the transaction that records the change. A background child that has already started retains its own cancellation signal and shares the parent's budget.
+
 Independent reads can overlap. A write to a file or directory conflicts with overlapping reads and writes, including operations in other conversations in the same local service. A waiting writer takes precedence over later conflicting readers. Other resources are scoped to the model loop and can use a key to distinguish targets. Undeclared access defaults to exclusive within that loop. Control operations can still stop work.
 
-A rejected or failed write can block later dependent calls in the same model step. For example, if a move fails, a later edit that depends on the destination must not run against an unrelated file already there. A fresh step can inspect the result and choose another action. The queue tracks declared effects only. A PowerShell command still runs with the Windows user's permissions.
+A rejected, cancelled or failed write can block later dependent calls in the same model step. For example, if a move fails, a later edit that depends on the destination must not run against an unrelated file already there. A fresh step can inspect the result and choose another action. The queue tracks declared effects only. A PowerShell command still runs with the Windows user's permissions.
 
 ## Verification
 

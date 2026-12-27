@@ -180,10 +180,11 @@ The cost is an extra step when a deferred tool is first needed. The descriptions
 
 Edits require the current revision and disable the connection until detection
 succeeds again. Activation and tool selection changes invalidate pending
-approvals. The approval is bound to the connection revision and exact stored
-arguments; a client cannot substitute another input when approving. MCP tools
-are rediscovered before execution and a changed name, description or parameter
-schema refuses the call instead of spending an old approval on new behavior.
+approvals. The approval covers the connection revision and exact stored
+arguments. A client cannot substitute another input when approving.
+RiA checks the execution and any automatic permission before opening an MCP
+connection and again after rediscovering the tool. A change to its name,
+description or parameter schema also blocks the call.
 
 Unchanged successful detection preserves activation and selection. Changed tool
 definitions disable the connection and clear selections for explicit review.
