@@ -1,4 +1,5 @@
 import { db } from "@/db";
+import { checkedWrite, type WriteAccess } from "@/db/checked-write";
 import { embedEntry, entryEmbeddingFields } from "./entry-embedding";
 import { getEntrySearchCandidates, LOOKUP_ENTRY_POLICY, rankByScore } from "@/lib/knowledge/entry-retrieval";
 import { recordWorkspaceEvent } from "@/lib/activity/events";
@@ -30,7 +31,9 @@ export type GetRelevantEntriesInput = {
   signal?: AbortSignal;
 };
 
-export async function saveKnowledgeEntry(input: SaveEntryInput) {
+export type EntryAccess = WriteAccess & { beforeSubmit?: () => Promise<void> };
+
+export async function saveKnowledgeEntry(input: SaveEntryInput, access?: EntryAccess) {
   const normalizedKey = input.key.trim();
   const normalizedValue = input.value.trim();
 
@@ -39,7 +42,7 @@ export async function saveKnowledgeEntry(input: SaveEntryInput) {
   }
 
   // Best-effort embedding; falls back to null (keyword-only retrieval) on failure.
-  const embedded = await embedEntry(normalizedKey, normalizedValue);
+  const embedded = await embedEntry(normalizedKey, normalizedValue, access);
 
   const source = input.source ?? "manual";
   const confirmed = source === "manual";
@@ -49,42 +52,45 @@ export async function saveKnowledgeEntry(input: SaveEntryInput) {
   // assistant's, relabel it as inferred, and leave it confirmed — so the
   // rejected candidate would keep entering the model's context in place of the
   // memory the user agreed to.
-  return db.$transaction(async tx => {
-  let key = normalizedKey;
-  let existing = await tx.memory.findUnique({ where: { key } });
-  if (input.expected && (existing?.id !== input.expected.id || existing.value !== input.expected.value)) {
-    throw new ApiError({ code: "CONFLICT", message: `The entry "${key}" changed after this was proposed, so nothing was saved. Search for it again and propose the change anew.` });
-  }
-  if (input.onConflict === "keep-both" && existing && existing.value !== normalizedValue) {
-    for (let suffix = 2; existing && existing.value !== normalizedValue; suffix++) {
-      key = `${normalizedKey} (${suffix})`;
-      existing = await tx.memory.findUnique({ where: { key } });
+  return checkedWrite(access, async tx => {
+    let key = normalizedKey;
+    let existing = await tx.memory.findUnique({ where: { key } });
+    if (input.expected && (existing?.id !== input.expected.id || existing.value !== input.expected.value)) {
+      throw new ApiError({ code: "CONFLICT", message: `The entry "${key}" changed after this was proposed, so nothing was saved. Search for it again and propose the change anew.` });
     }
-  }
-  if (!confirmed && existing?.confirmed) return existing;
-  const fields = await entryEmbeddingFields(tx, existing, normalizedValue, embedded);
-  const saved = await tx.memory.upsert({
-    where: { key },
-    update: {
-      value: normalizedValue,
-      source,
-      // Writing an entry by hand is also how a candidate gets accepted, so an
-      // edit does not silently leave it waiting.
-      confirmed: confirmed ? true : undefined,
-      ...(input.score !== undefined ? { score: input.score } : {}),
-      ...fields,
-    },
-    create: {
-      key,
-      value: normalizedValue,
-      score: input.score ?? 0.5,
-      source,
-      confirmed,
-      ...fields,
-    },
-  });
-  if (confirmed && !existing?.confirmed) await recordWorkspaceEvent(tx, { kind: "memory.confirmed", entityId: saved.id, label: saved.key });
-  return saved;
+    if (input.onConflict === "keep-both" && existing && existing.value !== normalizedValue) {
+      for (let suffix = 2; existing && existing.value !== normalizedValue; suffix++) {
+        access?.signal?.throwIfAborted();
+        key = `${normalizedKey} (${suffix})`;
+        existing = await tx.memory.findUnique({ where: { key } });
+      }
+    }
+    const fields = !confirmed && existing?.confirmed ? {} : await entryEmbeddingFields(tx, existing, normalizedValue, embedded);
+    return { key, existing, fields };
+  }, async (tx, { key, existing, fields }) => {
+    if (!confirmed && existing?.confirmed) return existing;
+    const saved = await tx.memory.upsert({
+      where: { key },
+      update: {
+        value: normalizedValue,
+        source,
+        // Writing an entry by hand is also how a candidate gets accepted, so an
+        // edit does not silently leave it waiting.
+        confirmed: confirmed ? true : undefined,
+        ...(input.score !== undefined ? { score: input.score } : {}),
+        ...fields,
+      },
+      create: {
+        key,
+        value: normalizedValue,
+        score: input.score ?? 0.5,
+        source,
+        confirmed,
+        ...fields,
+      },
+    });
+    if (confirmed && !existing?.confirmed) await recordWorkspaceEvent(tx, { kind: "memory.confirmed", entityId: saved.id, label: saved.key });
+    return saved;
   });
 }
 

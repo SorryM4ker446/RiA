@@ -108,6 +108,8 @@ export async function commitFile(absolute: string, expected: Expected, next: Nex
   expectedMetadata?: FileRecoveryMetadata;
   verifyBeforeClaim?: () => Promise<void>;
   verifyBeforePublish?: () => Promise<void>;
+  /** Check the execution after any expensive file verification, including the original's hash. */
+  authorizePublish?: () => Promise<void>;
 } = {}): Promise<CommitResult> {
   // Stage the requested contents before moving the original file aside.
   const preserve = next !== null && !next.metadata && expected !== null && options.preserveWindowsMetadata && process.platform === "win32";
@@ -198,15 +200,24 @@ export async function commitFile(absolute: string, expected: Expected, next: Nex
     }
     // An open handle can still write to the original during snapshot storage,
     // permission checks and even while the caller records the published change.
-    const unchangedOriginal = async (file: string) => {
-      if (!original || !options.fileVersion) return true;
+    const verifyOriginal = async (file: string) => {
       const moved = await lstat(file, { bigint: true });
-      return sameFile(original, moved) && moved.nlink === 1n && moved.size === original.size &&
-        await sha256OfFile(file) === expected;
+      return original && sameFile(original, moved) && moved.nlink === 1n && moved.size === original.size &&
+        await sha256OfFile(file) === expected ? moved : null;
     };
     try {
       if (temporary) await options.verifyBeforePublish?.();
-      if (aside && !await unchangedOriginal(aside)) return await changed(aside);
+      if (aside && options.fileVersion) {
+        const checked = await verifyOriginal(aside);
+        if (!checked) return await changed(aside);
+        if (options.authorizePublish) {
+          await options.authorizePublish();
+          // A writer can still hold the claimed file. Compare with its post-rename
+          // version, since the rename itself can change ctime on Windows.
+          const latest = await lstat(aside, { bigint: true });
+          if (latest.nlink !== 1n || !sameFileVersion(checked, latest)) return await changed(aside);
+        }
+      } else await options.authorizePublish?.();
       options.signal?.throwIfAborted();
       if (temporary) {
         const copy = await placeNewFile(replacement ?? temporary, absolute, { allowCopy: !metadataSensitive });
@@ -232,7 +243,7 @@ export async function commitFile(absolute: string, expected: Expected, next: Nex
       publishedVersion: published ? fileVersionIdentity(published) : undefined,
       finish: async () => {
         if (!movedAside) return;
-        if (!await unchangedOriginal(movedAside).catch(() => false)) { keepOriginal(); return; }
+        if (options.fileVersion && !await verifyOriginal(movedAside).catch(() => null)) { keepOriginal(); return; }
         await rm(movedAside, { force: true }).catch(keepOriginal);
       },
       revert: async () => {

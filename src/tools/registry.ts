@@ -54,14 +54,14 @@ function extensionDescriptor(row: Extension, definition: ExtensionTool): AnyTool
     verifyApproval: async input => { confirmedInput(input, await ensureCurrent()); },
     reviewAction: input => ({ kind: "extension", toolId: listing.id, revision: row.revision,
       extension: row.name, tool: definition.name, arguments: input.arguments }),
-    execute: async ({ input, signal }) => {
+    execute: async ({ input, signal, beforeSubmit }) => {
       const operation = startExtensionOperation(row.id, signal);
       try {
         const current = await ensureCurrent();
         const parsed = confirmedInput(input, current);
         operation.signal.throwIfAborted();
         const credentials = decryptCredentials(row.id, current.credentials);
-        const result = await callConnection(extensionConfigSchema.parse(current.config), credentials, definition, parsed.arguments, operation.signal);
+        const result = await callConnection(extensionConfigSchema.parse(current.config), credentials, definition, parsed.arguments, operation.signal, beforeSubmit);
         operation.signal.throwIfAborted();
         const serialized = JSON.stringify(result, (_key, value) => typeof value === "string" ? Object.values(credentials).reduce((text, secret) => text.split(secret).join("[redacted]"), value) : value);
         return { extension: current.name, tool: definition.name, ...(Buffer.byteLength(serialized) > EXTENSION_LIMITS.outputBytes ? { result: serialized.slice(0, 16_000), truncated: true } : { result: JSON.parse(serialized), truncated: false }) };

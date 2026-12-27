@@ -27,7 +27,7 @@ export function hasUnseenGeneratedImage(messages: ModelMessage[]) {
 }
 
 /** Runs one generation for the conversation, through the same service the image mode uses. */
-export async function runGenerateImage(input: GenerateImageInput, context: { chatId?: string | null; signal?: AbortSignal; background?: boolean; imageScope?: ConversationImageScope; request?: string }): Promise<GenerateImageOutput | { skipped: "referenceRequired"; note: string }> {
+export async function runGenerateImage(input: GenerateImageInput, context: { chatId?: string | null; signal?: AbortSignal; background?: boolean; beforeSubmit?: () => Promise<void>; imageScope?: ConversationImageScope; request?: string }): Promise<GenerateImageOutput | { skipped: "referenceRequired"; note: string }> {
   context.signal?.throwIfAborted();
   // Rendering a saved image receipt does not require the generation service.
   const [{ generateStoredMedia }, { checkImageEdit, loadLocalEditReferences }] = await Promise.all([
@@ -44,7 +44,7 @@ export async function runGenerateImage(input: GenerateImageInput, context: { cha
     ...(context.chatId ? { chatId: context.chatId } : {}),
     inputImages: referenceImages.map(id => ({ url: mediaUrl(id) })),
     ...(input.aspectRatio ? { aspectRatio: input.aspectRatio } : {}),
-  }, context.signal ?? new AbortController().signal, { background: context.background,
+  }, context.signal ?? new AbortController().signal, { background: context.background, beforeSubmit: context.beforeSubmit,
     ...(context.chatId && input.localImageReferences?.length ? { loadLocalImages: () => loadLocalEditReferences(input, context.chatId!, context.imageScope, context.signal) } : {}) });
   context.imageScope?.generated.add(result.asset.assetId);
   return {

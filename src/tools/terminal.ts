@@ -30,8 +30,8 @@ export const terminalTool = implementBuiltin("runTerminalCommand", {
   reviewAction: input => ({ kind: "command", command: input.command, cwd: input.binding?.cwd ?? "",
     ...(input.binding?.workspaceRoot && input.binding.workspaceRoot !== input.binding.cwd ? { workspaceRoot: input.binding.workspaceRoot } : {}),
     ...(input.runInBackground || input.interactive ? { runInBackground: true } : {}), ...(input.interactive ? { interactive: true } : {}) }),
-  execute: async ({ input, signal, runId, subagentId, unattended, chatId, verifyWorkspaceTarget }) => {
-    const { command: _command, ...result } = await runTerminalCommand(input, signal, runId, { unattended, chatId, subagentId, verifyWorkspaceTarget });
+  execute: async ({ input, signal, runId, subagentId, unattended, chatId, verifyWorkspaceTarget, canStartStep }) => {
+    const { command: _command, ...result } = await runTerminalCommand(input, signal, runId, { unattended, chatId, subagentId, verifyWorkspaceTarget, canStartStep });
     return result;
   },
 });

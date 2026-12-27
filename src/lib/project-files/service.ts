@@ -1,4 +1,4 @@
-import { chmod, open, stat, writeFile } from "node:fs/promises";
+import { chmod, lstat, open, stat, writeFile } from "node:fs/promises";
 import { posix } from "node:path";
 import { readScopedProjectInstructions } from "@/lib/local-files/project-instructions";
 import { verifyDelegatedDirectory, type DelegatedDirectory } from "@/lib/local-files/delegated-directory";
@@ -51,6 +51,13 @@ export async function projectGrant(grantId: string, directoryScope?: DelegatedDi
     return verifyDelegatedDirectory(directoryScope);
   }
   return terminalGrant(grantId);
+}
+
+// A copy verified before an asynchronous permission check must still be the
+// same file and version when the move releases its source.
+export async function verifyBoundVersion(absolutePath: string, version: string | undefined, changed: () => Error) {
+  const current = await lstat(absolutePath, { bigint: true }).catch(() => { throw changed(); });
+  if (!current.isFile() || current.nlink !== 1n || fileVersionIdentity(current) !== version) throw changed();
 }
 
 export async function readBoundVersion(absolutePath: string, identity: string, signal?: AbortSignal,
@@ -369,13 +376,20 @@ export async function applyProjectEdit(input: EditProjectFileInput, signal?: Abo
         return true;
       },
     }, { signal, fileVersion: binding.fileVersion ?? undefined, respectReadOnly: process.platform === "win32", preserveWindowsMetadata: true,
-      verifyBeforeClaim: verifyInstructions, verifyBeforePublish: async () => {
-      await owner?.verifyWorkspaceTarget?.();
-      verifyGrant(await projectGrant(input.grantId));
-      const current = await resolveEditTarget(input, grant, plan.target.relativePath);
-      if (current.absolutePath !== absolutePath) throw editConflict(source, "target-changed", "server.editConflict.publishChanged");
-      if (posix.basename(binding.path).toLowerCase() !== "agents.md") await verifyInstructions();
-    } }).catch((error: NodeJS.ErrnoException) => {
+      verifyBeforeClaim: async () => {
+        // Staging may have copied Windows metadata since the last permission check.
+        await verifyInstructions();
+        await owner?.verifyWorkspaceTarget?.();
+      },
+      verifyBeforePublish: async () => {
+        await owner?.verifyWorkspaceTarget?.();
+        verifyGrant(await projectGrant(input.grantId));
+        const current = await resolveEditTarget(input, grant, plan.target.relativePath);
+        if (current.absolutePath !== absolutePath) throw editConflict(source, "target-changed", "server.editConflict.publishChanged");
+        if (posix.basename(binding.path).toLowerCase() !== "agents.md") await verifyInstructions();
+      },
+      authorizePublish: owner?.verifyWorkspaceTarget,
+    }).catch((error: NodeJS.ErrnoException) => {
       if (["EPERM", "EBUSY", "EACCES"].includes(error.code ?? "")) throw refuse(`${source.path} is locked or read-only. Check its permissions or close programs using it.`);
       throw error;
     });

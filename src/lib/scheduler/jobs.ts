@@ -2,6 +2,7 @@ import { z } from "zod";
 import { randomUUID } from "node:crypto";
 import type { Prisma } from "@prisma/client";
 import { db } from "@/db";
+import { checkedWrite, type WriteAccess } from "@/db/checked-write";
 import { ApiError } from "@/lib/server/api-error";
 import { dataRequestContext } from "@/lib/server/data-operations";
 import { LATE_AFTER_MS, pruneScheduledHistory } from "@/lib/scheduler/history";
@@ -232,7 +233,7 @@ export async function getTask(id: string): Promise<TaskView | null> {
   return row ? toView(row) : null;
 }
 
-export async function createTask(raw: TaskInput, now = new Date()): Promise<TaskView> {
+export async function createTask(raw: TaskInput, now = new Date(), access?: WriteAccess): Promise<TaskView> {
   const input = taskInputSchema.parse(raw);
   const template = input.kind === "prompt" && input.template ? input.template : null;
   if (input.kind !== "prompt" && input.template) throw invalid("Only a prompt task is made from a wording template");
@@ -247,16 +248,15 @@ export async function createTask(raw: TaskInput, now = new Date()): Promise<Task
   // what choosing a time means.
   if (!input.cron && nextRunAt && nextRunAt.getTime() < now.getTime()) throw invalid("The time to run has already passed");
   const settings = await turnSettings(input.kind, input);
-  const row = await db.$transaction(async tx => {
+  const row = await checkedWrite(access, async tx => {
     if (await tx.scheduledJob.count() >= TASK_LIMITS.tasks) throw invalid(t("tasks.error.tooMany"));
-    return tx.scheduledJob.create({
-      data: {
-        kind: input.kind, title: input.title, template, prompt: input.kind === "prompt" ? input.prompt ?? null : null,
-        enabled: input.enabled, cron: input.cron ?? null, timeZone: input.timeZone, nextRunAt, catchUp: input.catchUp, ...settings,
-      },
-      select: taskSelect,
-    });
-  });
+  }, tx => tx.scheduledJob.create({
+    data: {
+      kind: input.kind, title: input.title, template, prompt: input.kind === "prompt" ? input.prompt ?? null : null,
+      enabled: input.enabled, cron: input.cron ?? null, timeZone: input.timeZone, nextRunAt, catchUp: input.catchUp, ...settings,
+    },
+    select: taskSelect,
+  }));
   announceConversationsChanged();
   announceSchedulerChange("tasks");
   return toView(row);

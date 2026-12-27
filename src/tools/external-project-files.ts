@@ -37,9 +37,9 @@ export const organizeExternalProjectFileTool = implementBuiltin("organizeExterna
     if (!(input as { binding?: unknown } | null)?.binding) throw new ApiError({ code: "FORBIDDEN", message: t("server.approval.decisionRequired") });
     await prepareExternalOrganizeApproval(input, chatId);
   },
-  execute: ({ input, chatId, runId, toolCallId, recordProgress, signal }) => {
+  execute: ({ input, chatId, runId, toolCallId, recordProgress, beforeSubmit, signal }) => {
     if (!chatId || !runId || !toolCallId || !recordProgress) throw new ApiError({ code: "FORBIDDEN", message: t("server.approval.decisionRequired") });
-    return applyExternalOrganize(input, { chatId, runId, toolCallId, recordProgress }, signal);
+    return applyExternalOrganize(input, { chatId, runId, toolCallId, recordProgress, beforeSubmit }, signal);
   },
 });
 
@@ -48,8 +48,8 @@ export const editExternalProjectFileTool = implementBuiltin("editExternalProject
   modelInputSchema: externalEditModelInput,
   prepareModelInput: (raw, { chatId }) => prepareExternalEdit(raw, chatId),
   verifyApproval: (input, { chatId }) => verifyExternalFileApproval("editExternalProjectFile", input, chatId),
-  execute: ({ input, chatId, runId, signal }) => {
+  execute: ({ input, chatId, runId, beforeSubmit, signal }) => {
     if (!chatId || !runId) throw new ApiError({ code: "FORBIDDEN", message: t("server.approval.decisionRequired") });
-    return editApprovedExternalFile(input, { chatId, runId }, signal);
+    return editApprovedExternalFile(input, { chatId, runId, beforeSubmit }, signal);
   },
 });

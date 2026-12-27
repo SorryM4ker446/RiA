@@ -159,7 +159,8 @@ export async function readApprovedExternalFileForChat(input: ReadInput, owner: R
   return { ...result, ...(result.kind === "local-file-image" ? { grantId: target.workspaceId, grantRevision: target.workspaceRevision } : {}) };
 }
 
-export async function editApprovedExternalFile(input: EditInput, owner: { chatId: string; runId: string }, signal?: AbortSignal) {
+export async function editApprovedExternalFile(input: EditInput,
+  owner: { chatId: string; runId: string; beforeSubmit?: () => Promise<void> }, signal?: AbortSignal) {
   const target = await targetFor(owner.chatId, input.path);
   return withFileWriteLock(target.absolute, async () => {
     const onChanged = () => externalEditChanged(target.absolute);
@@ -182,12 +183,16 @@ export async function editApprovedExternalFile(input: EditInput, owner: { chatId
         return true;
       },
     }, { fileId: target.fileId, fileVersion: target.identity, respectReadOnly: true, preserveWindowsMetadata: true, signal,
-      verifyBeforeClaim: async () => requireBinding(await targetFor(owner.chatId, input.path), input, owner.chatId, onChanged),
+      verifyBeforeClaim: async () => {
+        requireBinding(await targetFor(owner.chatId, input.path), input, owner.chatId, onChanged);
+        await owner.beforeSubmit?.();
+      },
       verifyBeforePublish: async () => {
         await verifyExternalCheckpointPath(target.root, target.name, grantId);
         const workspace = await externalFileWorkspace(owner.chatId);
         requireBinding({ ...target, ...externalScope(workspace, target.absolute) }, input, owner.chatId, onChanged);
       },
+      authorizePublish: owner.beforeSubmit,
     }).catch((error: NodeJS.ErrnoException) => {
       if (["EPERM", "EBUSY", "EACCES"].includes(error.code ?? "")) throw locked();
       throw error;

@@ -15,7 +15,7 @@ import { t } from "@/lib/locale";
 import { ApiError } from "@/lib/server/api-error";
 import { terminalGrant } from "@/lib/terminal/grant";
 import { runProjectChanges, type ChangeOwner } from "./changes";
-import { publishEditConflict, readBoundVersion } from "./service";
+import { publishEditConflict, readBoundVersion, verifyBoundVersion } from "./service";
 import { MAX_ENTRIES, organizeInput, type OrganizeItem as Item, type OrganizeEntry as Entry } from "./inputs/changes";
 
 export { modelOrganize, organizeInput } from "./inputs/changes";
@@ -188,8 +188,11 @@ export async function applyOrganize(input: Input, owner: ChangeOwner, signal?: A
   const { grant, entries, binding: manifest } = await plan(input, signal);
   const folders = new Map<string, string>();
   const parentId = (entry: Target) => entry.parent || folders.get(parentOf(entry.relativePath));
-  const verifyGrant = async () => {
+  const authorizeChange = async () => {
     await owner.verifyWorkspaceTarget?.();
+    signal?.throwIfAborted();
+  };
+  const verifyGrant = async () => {
     const current = await terminalGrant(grant.id);
     if (current.realPath !== grant.realPath || current.updatedAt.toISOString() !== manifest.revision) throw changed();
     signal?.throwIfAborted();
@@ -215,17 +218,22 @@ export async function applyOrganize(input: Input, owner: ChangeOwner, signal?: A
         apply: async () => {
           if (destination) await verifyEntry(source, binding.instructions);
           await verifyEntry(entry, destination ? binding.destinationInstructions : binding.instructions);
+          await authorizeChange();
+          // The parent of a new directory may have been replaced while waiting.
+          if (await identity(path.dirname(entry.absolutePath)) !== parentId(entry)) throw changed();
+          signal?.throwIfAborted();
           await mkdir(entry.absolutePath);
           folders.set(entry.relativePath, await identity(entry.absolutePath));
           return [];
         } });
       if (binding.directory && binding.operation !== "copy") emptyFolders.unshift({ path: source.relativePath, action: "rmdir",
         apply: async () => {
-          if (destination) {
-            await rules(grant, destination.relativePath, binding.destinationInstructions, signal);
-            if ((await sourceDirectory(grant, destination.relativePath)).expectedIdentity !== folders.get(destination.relativePath)) throw changed();
-          }
+          if (destination) await rules(grant, destination.relativePath, binding.destinationInstructions, signal);
           await verifyEntry(source, binding.instructions);
+          await authorizeChange();
+          if (destination && (await sourceDirectory(grant, destination.relativePath)).expectedIdentity !== folders.get(destination.relativePath)) throw changed();
+          if (await identity(source.absolutePath) !== source.expectedIdentity) throw changed();
+          signal?.throwIfAborted();
           // Non-recursive by design. A new file must stop cleanup.
           await rmdir(source.absolutePath);
           return [];
@@ -260,6 +268,8 @@ export async function applyOrganize(input: Input, owner: ChangeOwner, signal?: A
       if (result.status !== "done") throw publishEditConflict({ path: name, readTool: "readProjectFile" }, result);
       try {
         await verify(result.publishedVersion);
+        await authorizeChange();
+        if (destination) await verifyBoundVersion(destination.absolutePath, result.publishedVersion ?? copiedVersion, changed);
         signal?.throwIfAborted();
         if (await saved.record() !== "tracked") throw new ApiError({ code: "SERVICE_UNAVAILABLE", message: t("server.projectChange.restored") });
       } catch (error) {
@@ -287,6 +297,7 @@ export async function applyOrganize(input: Input, owner: ChangeOwner, signal?: A
         await verifyFile(destination, claimed);
         if (!await matchesFileRecoveryMetadata(source.absolutePath, fileMetadata) ||
             sha256(await readBoundVersion(source.absolutePath, source.expectedIdentity!, signal, changed)) !== hash) throw changed();
+        if (!claimed) await authorizeChange();
       };
       await verify();
       const result = await commitFile(destination.absolutePath, binding.replaces?.hash ?? null, { hash, metadata: publishedMetadata,
@@ -295,7 +306,8 @@ export async function applyOrganize(input: Input, owner: ChangeOwner, signal?: A
           await writeFile(temporary, fileBytes, { flag: "wx" });
           return true;
         } }, { signal, fileVersion: destination.expectedIdentity, respectReadOnly: true,
-        expectedMetadata: beforeMetadata ?? undefined, verifyBeforeClaim: verify, verifyBeforePublish: () => verify(true) });
+        expectedMetadata: beforeMetadata ?? undefined, verifyBeforeClaim: verify, verifyBeforePublish: () => verify(true),
+        authorizePublish: authorizeChange });
       copiedVersion = await finish(destination.relativePath, result, saved, verifyCopy);
       return [{ path: destination.relativePath, kind: before ? "modified" as const : "created" as const,
         before: before ? { bytes: before.length } : null, after: stats }];
@@ -304,10 +316,11 @@ export async function applyOrganize(input: Input, owner: ChangeOwner, signal?: A
       using saved = await checkpoint(source, fileBytes, null, { before: fileMetadata, after: null });
       if (saved.snapshotFailure) throw new ApiError({ code: "SERVICE_UNAVAILABLE", message: t("server.projectChange.snapshotRequired") });
       const result = await commitFile(source.absolutePath, hash, null, { signal, fileVersion: source.expectedIdentity, respectReadOnly: true,
-        expectedMetadata: fileMetadata,
+        expectedMetadata: fileMetadata, authorizePublish: authorizeChange,
         verifyBeforeClaim: async () => {
           await verifyFile(source);
           await verifyCopy(copiedVersion);
+          await authorizeChange();
         },
       });
       await finish(source.relativePath, result, saved, async () => {

@@ -7,7 +7,7 @@ import path from "node:path";
 import { StringDecoder } from "node:string_decoder";
 import { stripVTControlCharacters } from "node:util";
 import { db } from "@/db";
-import { canExecuteForRun } from "@/lib/agents/live-subagents";
+import { executionRefusal } from "@/lib/agent/run-permission";
 import { resolveProjectDirectory } from "@/lib/local-files/safe-path";
 import { readScopedProjectInstructions } from "@/lib/local-files/project-instructions";
 import { requireConversationWorkspace } from "@/lib/local-files/workspace";
@@ -19,7 +19,7 @@ import { captureFileSnapshot, compareFileSnapshots } from "./file-changes";
 import { findTerminalOutput, openTerminalLog, type TerminalLogWriter } from "./logs";
 import { registerBackgroundCommand, recordBackgroundCommandResult, backgroundTerminalResultSchema } from "./background-records";
 import { resolveTerminalEnvironment } from "./environment";
-import { type TerminalWrite, TERMINAL_LIMITS, TERMINAL_UNATTENDED_TIMEOUT_SECONDS, terminalInputSchema, terminalRuntimeAllowed, type TerminalInput, type TerminalOutputCondition, type TerminalOutputEvidence, type TerminalSessionView } from "./schema";
+import { type TerminalWrite, TERMINAL_LIMITS, TERMINAL_UNATTENDED_TIMEOUT_SECONDS, terminalInputSchema, terminalRuntimeAllowed, type TerminalCommandUpdate, type TerminalInput, type TerminalOutputCondition, type TerminalOutputEvidence, type TerminalSessionView } from "./schema";
 
 export { terminalGrant } from "./grant";
 export {
@@ -162,7 +162,7 @@ function forgetNotice(session: Session) {
 }
 
 /** The command as it stands, with only the output printed since the last check, which this check takes. */
-function takeUpdate(session: Session, outputEvidence?: TerminalOutputEvidence) {
+function takeUpdate(session: Session, outputEvidence?: TerminalOutputEvidence): TerminalCommandUpdate {
   const { stdout, stderr, omittedBytes } = session.unread;
   session.unread = { stdout: "", stderr: "", omittedBytes: 0 };
   if (omittedBytes || Buffer.byteLength(stdout) + Buffer.byteLength(stderr) > TERMINAL_LIMITS.modelOutputBytes) session.modelOutputOmitted = true;
@@ -172,7 +172,6 @@ function takeUpdate(session: Session, outputEvidence?: TerminalOutputEvidence) {
   return { ...view, ...(log ? { log } : {}), newStdout: stdout, newStderr: stderr, ...(omittedBytes ? { omittedBytes } : {}),
     ...(session.modelOutputOmitted ? { modelOutputOmitted: true } : {}), ...(outputEvidence ? { outputEvidence } : {}) };
 }
-export type TerminalCommandUpdate = ReturnType<typeof takeUpdate>;
 
 /**
  * What a command printed since the model last looked, and whether it is still
@@ -238,7 +237,10 @@ export function terminalEnvironment(environment: NodeJS.ProcessEnv = process.env
  * scheduled task): a command that names no time of its own is stopped after
  * TERMINAL_UNATTENDED_TIMEOUT_SECONDS there, since no one can stop it by hand.
  */
-export async function runTerminalCommand(raw: TerminalInput, signal?: AbortSignal, runId?: string | null, options: { unattended?: boolean; chatId?: string | null; subagentId?: string; verifyWorkspaceTarget?: () => Promise<void> } = {}): Promise<TerminalSessionView> {
+export async function runTerminalCommand(raw: TerminalInput, signal?: AbortSignal, runId?: string | null, options: {
+  unattended?: boolean; chatId?: string | null; subagentId?: string;
+  verifyWorkspaceTarget?: () => Promise<void>; canStartStep?: () => Promise<boolean>;
+} = {}): Promise<TerminalSessionView> {
   const input = terminalInputSchema.parse(raw);
   const binding = input.binding;
   if (!binding || binding.grantId !== input.grantId) throw refuse(t("server.terminal.notConfirmed"));
@@ -297,8 +299,9 @@ export async function runTerminalCommand(raw: TerminalInput, signal?: AbortSigna
     if (signal?.aborted) return await finishBeforeLaunch();
     const { grant } = await resolveCommandDirectory(input, signal);
     if (grant.realPath !== binding.cwd) view.workspaceRoot = grant.realPath;
-    const run = runId ? await db.agentRun.findUnique({ where: { id: runId } }) : null;
-    if (runId && (!run || !canExecuteForRun(run, options.subagentId))) stopping = "stopped";
+    const canStart = options.canStartStep ?? (async () => !runId ||
+      (await executionRefusal({ runId, chatId: options.chatId, subagentId: options.subagentId })) === null);
+    if (!options.canStartStep && !await canStart()) return await finishBeforeLaunch();
     if (signal?.aborted || stopping) return await finishBeforeLaunch();
     const beforeFiles = await captureFileSnapshot(grant.realPath);
     if (signal?.aborted || stopping) return await finishBeforeLaunch();
@@ -319,14 +322,18 @@ export async function runTerminalCommand(raw: TerminalInput, signal?: AbortSigna
     await resolveCommandDirectory(input, signal);
     await options.verifyWorkspaceTarget?.();
     if (input.interactive) await requireConversationWorkspace(options.chatId, input.grantId);
+    if (!await canStart()) return await finishBeforeLaunch();
     if (signal?.aborted || stopping) return await finishBeforeLaunch();
     child = spawn(command, args, { cwd: binding.cwd, env, windowsHide: true, detached: process.platform !== "win32", stdio: ["pipe", "pipe", "pipe"] });
     // Counted from the start of the command itself, not from the folder snapshot before it.
     if (timeoutSeconds) timer = setTimeout(() => stop("timed-out"), timeoutSeconds * 1000);
-    // A background command outlives the call that started it: stopping the answer
-    // leaves it running. Its own Stop, a revoked folder or a deleted conversation end it.
-    if (background) signal?.removeEventListener("abort", abort);
-    started();
+    // A returned ChildProcess can still fail to start. Keep cancellation with
+    // the caller until the OS confirms launch, then let the command outlive it.
+    if (background) child.once("spawn", () => {
+      if (stopping) return;
+      signal?.removeEventListener("abort", abort);
+      started();
+    });
     if (process.platform !== "win32") child.once("exit", () => {
       // The test shell must not leave background children holding output pipes.
       try { process.kill(-child!.pid!, "SIGKILL"); } catch (error) { if ((error as NodeJS.ErrnoException).code !== "ESRCH") console.error("terminal.cleanup.failed"); }

@@ -34,7 +34,8 @@ function extensionFetch(endpoint: string, signal: AbortSignal): typeof fetch {
   };
 }
 
-async function withMcp<T>(config: Exclude<ExtensionConfig, { type: "http" }>, credentials: Record<string, string>, signal: AbortSignal, action: (client: Client) => Promise<T>): Promise<T> {
+async function withMcp<T>(config: Exclude<ExtensionConfig, { type: "http" }>, credentials: Record<string, string>, signal: AbortSignal,
+  action: (client: Client) => Promise<T>, beforeConnect?: () => Promise<void>): Promise<T> {
   signal.throwIfAborted();
   // Ordinary chats and HTTP connections do not need the MCP client. Load it
   // before checking the executable so validation stays close to launch.
@@ -69,6 +70,7 @@ async function withMcp<T>(config: Exclude<ExtensionConfig, { type: "http" }>, cr
   const abort = () => { void close(); };
   signal.addEventListener("abort", abort, { once: true });
   try {
+    await beforeConnect?.();
     signal.throwIfAborted();
     await client.connect(transport, { signal, timeout: EXTENSION_LIMITS.timeoutMs });
     signal.throwIfAborted();
@@ -110,17 +112,23 @@ export function canonical(value: unknown): string {
 }
 export { sameDefinition };
 
-export async function callConnection(config: ExtensionConfig, credentials: Record<string, string>, tool: ExtensionTool, args: Record<string, unknown>, signal: AbortSignal): Promise<unknown> {
+export async function callConnection(config: ExtensionConfig, credentials: Record<string, string>, tool: ExtensionTool,
+  args: Record<string, unknown>, signal: AbortSignal, beforeSubmit?: () => Promise<void>): Promise<unknown> {
   connectionCredentials(config, credentials);
   if (config.type !== "http") return withMcp(config, credentials, signal, async client => {
     const current = (await discover(client, signal)).find(item => item.name === tool.name);
     if (!current || !sameDefinition(current, tool)) throw new ApiError({ code: "CONFLICT", message: t("errors.extensionToolDefinitionsChangedTestAndConfirmTools") });
+    // Connecting and discovering tools can outlast the original decision.
+    await beforeSubmit?.();
+    signal.throwIfAborted();
     const result = await client.callTool({ name: tool.name, arguments: args }, undefined, { signal, timeout: EXTENSION_LIMITS.timeoutMs });
     if (result.isError) throw new ApiError({ code: "UPSTREAM_FAILED", message: t("errors.extensionToolExecutionFailedCheckTheService") });
     return result;
-  });
+  }, beforeSubmit);
   const url = new URL(config.url);
   if (config.method === "GET") for (const [key, value] of Object.entries(args)) url.searchParams.set(key, typeof value === "string" ? value : JSON.stringify(value));
+  await beforeSubmit?.();
+  signal.throwIfAborted();
   const response = await extensionFetch(config.url, signal)(url, { method: config.method, headers: { ...credentials, "Content-Type": "application/json" }, ...(config.method === "GET" ? {} : { body: JSON.stringify(args) }) });
   if (!response.ok) { await response.body?.cancel(); throw new ApiError({ code: "UPSTREAM_FAILED", message: tf("server.extension.http", { status: response.status }) }); }
   const text = await response.text();

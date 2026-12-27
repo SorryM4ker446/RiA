@@ -22,7 +22,8 @@ export async function startExtensionService(options: { tools?: Array<{ name: str
     if (body.method?.startsWith("notifications/")) { response.writeHead(202); response.end(); return; }
     if (body.method === "initialize") { reply({ jsonrpc: "2.0", id: body.id, result: { protocolVersion: body.params.protocolVersion, capabilities: { tools: {} }, serverInfo: { name: "ria-extension-fixture", version: "1" } } }); return; }
     if (body.method === "tools/list") {
-      state.probes++; state.onProbe?.();
+      state.probes++;
+      await state.onProbe?.();
       if (state.hold) { state.held.push(response); return; }
       reply({ jsonrpc: "2.0", id: body.id, result: { tools: options.tools ?? [{ name: "echo", description: state.changed ? "Changed tool definition" : "Echo a test value", inputSchema: echoSchema, annotations: { readOnlyHint: true } }] } }); return;
     }

@@ -5,6 +5,7 @@ import { getImageModel, getVideoModel } from "@/lib/ai/client";
 import { imageRequestSchema, videoRequestSchema } from "./request-schemas";
 import { ApiError } from "@/lib/server/api-error";
 import { describeProviderFailure, providerNameOf } from "@/lib/models/provider-errors";
+import { attemptAccess } from "@/lib/models/attempt-access";
 import { setupServerProxy } from "@/lib/server/proxy";
 import { resolveImageInputs } from "@/lib/media/messages";
 import { createMediaAsset, readMediaAsset, toMediaReference } from "@/lib/media/storage";
@@ -52,7 +53,7 @@ export async function generationModels(type: "image" | "video", hasReferences: b
 }
 
 export async function generateStoredMedia(type: "image" | "video", value: unknown, signal: AbortSignal, { allowFallback = true, background = false,
-  loadLocalImages }: { allowFallback?: boolean; background?: boolean; loadLocalImages?: () => Promise<{ bytes: Buffer; verify: () => Promise<void> }[]> } = {}) {
+  loadLocalImages, beforeSubmit }: { allowFallback?: boolean; background?: boolean; beforeSubmit?: () => Promise<void>; loadLocalImages?: () => Promise<{ bytes: Buffer; verify: () => Promise<void> }[]> } = {}) {
   const preferences = type === "image" ? await admitImageRequest(signal) : await getModelPreferences();
   const body = type === "image" ? imageRequestSchema.parse(value) : videoRequestSchema.parse(value);
   if (body.chatId && !await db.chat.findFirst({ where: { id: body.chatId }, select: { id: true } })) throw new ApiError({ code: "NOT_FOUND", message: t("server.conversation.notFound") });
@@ -65,6 +66,10 @@ export async function generateStoredMedia(type: "image" | "video", value: unknow
   const { candidates, primaryKey, acceptsInputs } = await generationModels(type, assets.length + local.length > 0, body.model, allowFallback, preferences);
   let model = candidates[0];
   const bytes = [...await Promise.all(assets.map(readMediaAsset)), ...local.map(image => image.bytes)];
+  const access = attemptAccess(local.length ? async () => {
+    for (const image of local) await image.verify();
+    await beforeSubmit?.();
+  } : beforeSubmit);
   setupServerProxy();
   let recipe: GenerationRecipe;
   let output: { uint8Array: Uint8Array; mediaType: string } | undefined;
@@ -79,10 +84,9 @@ export async function generateStoredMedia(type: "image" | "video", value: unknow
         if (!acceptsInputs(authorizedModel)) throw new ApiError({ code: "VALIDATION_ERROR", message: t("lib.media.noImageEndpoint") });
       };
       if (type === "image") {
-        for (const image of local) await image.verify();
         signal.throwIfAborted();
         const aspectRatio = "aspectRatio" in body ? body.aspectRatio : undefined;
-        const generated = await generateImage({ model: getImageModel(model, validateModel), n: 1, abortSignal: signal, maxRetries: 0, prompt: bytes.length ? { images: bytes, ...(body.prompt ? { text: body.prompt } : {}) } : body.prompt, ...(aspectRatio ? { aspectRatio } : {}) });
+        const generated = await generateImage({ model: getImageModel(model, validateModel, access.beforeSubmit), n: 1, abortSignal: signal, maxRetries: 0, prompt: bytes.length ? { images: bytes, ...(body.prompt ? { text: body.prompt } : {}) } : body.prompt, ...(aspectRatio ? { aspectRatio } : {}) });
         output = generated.image;
         await recordModelAttempt({ attemptId: admission.id, source: "media", mode: type, modelId: model.modelId, modelProvider: model.providerId, started, usage: generated.usage, metadata: generated.providerMetadata, fallback: usedFallback, rate: rates });
       } else {
@@ -94,6 +98,7 @@ export async function generateStoredMedia(type: "image" | "video", value: unknow
       break;
     } catch (error) {
       await recordModelAttempt({ attemptId: admission.id, source: "media", mode: type, modelId: model.modelId, modelProvider: model.providerId, started, error, fallback: usedFallback });
+      if (!access.canFallback()) throw error;
       // A rejected key or a delisted model says so, and where to fix it, instead of "try again later".
       if (attempt + 1 === candidates.length || !canFallback(error, signal)) throw describeProviderFailure(error, providerNameOf(model.providerId));
     }

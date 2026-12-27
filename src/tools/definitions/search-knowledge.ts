@@ -44,7 +44,7 @@ function searchNote(diagnostics: DocumentDiagnostics): string | undefined {
 
 export async function searchKnowledge(
   input: SearchKnowledgeInput,
-  options: { collections?: string[]; signal?: AbortSignal } = {},
+  options: { collections?: string[]; signal?: AbortSignal; beforeSubmit?: () => Promise<void> } = {},
 ): Promise<SearchKnowledgeOutput> {
   const query = input.query.trim();
   const topK = input.topK ?? DEFAULT_TOP_K;
@@ -52,7 +52,7 @@ export async function searchKnowledge(
   let embedded: ReturnType<typeof embedTextWithModel> | undefined;
   const embedQuery = () => {
     const timeout = AbortSignal.timeout(QUERY_EMBEDDING_TIMEOUT_MS);
-    return embedded ??= embedTextWithModel(documentEmbeddingQuery(query), options.signal ? AbortSignal.any([options.signal, timeout]) : timeout);
+    return embedded ??= embedTextWithModel(documentEmbeddingQuery(query), options.signal ? AbortSignal.any([options.signal, timeout]) : timeout, options.beforeSubmit);
   };
   // An entry belongs to no topic, so a search kept to chosen topics leaves entries out.
   const { candidates } = options.collections?.length

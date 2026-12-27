@@ -1050,6 +1050,23 @@ test("an outside save during a workspace edit's final checks is preserved", asyn
   assert.deepEqual(leftovers(where.root), []);
 });
 
+test("a save through the original handle during final authorization prevents publication", async () => {
+  const { root } = await workspace();
+  const target = path.join(root, "note.txt");
+  writeFileSync(target, "updated");
+  const editor = await fs.open(target, "r+");
+  try {
+    const result = await commitFile(target, sha256(Buffer.from("updated")), {
+      hash: sha256(Buffer.from("initial")),
+      write: async temporary => { await fs.writeFile(temporary, "initial", { flag: "wx" }); return true; },
+    }, { fileVersion: fileVersionIdentity(await editor.stat({ bigint: true })),
+      authorizePublish: async () => { await editor.write("newsave", 0); await editor.sync(); } });
+    assert.equal(result.status, "changed");
+    assert.equal(readFileSync(target, "utf8"), "newsave");
+    assert.deepEqual(leftovers(root), []);
+  } finally { await editor.close(); }
+});
+
 test("a save through the original handle after publication survives checkpoint cleanup", async () => {
   const { root } = await workspace();
   const target = path.join(root, "note.txt");
@@ -1079,9 +1096,11 @@ test("when a newer file takes the target name, publication preserves it and iden
   const target = path.join(where.root, "notes.txt");
   writeFileSync(target, "base version");
   const planned = await bindProjectEdit({ grantId: where.grantId, path: "notes.txt", expectedHash: contentHash(readFileSync(target)), content: "approved edit" });
-  let checks = 0;
+  let saves = 0;
   const verifyWorkspaceTarget = async () => {
-    if (++checks === 2) writeFileSync(target, "newer version", { flag: "wx" });
+    if (existsSync(target)) return;
+    writeFileSync(target, "newer version", { flag: "wx" });
+    saves++;
   };
   const owner = { ...where, verifyWorkspaceTarget };
   await assert.rejects(applyProjectEdit(planned, undefined, owner), error => {
@@ -1091,6 +1110,7 @@ test("when a newer file takes the target name, publication preserves it and iden
     assert.equal(readFileSync(path.join(where.root, retained), "utf8"), "base version");
     return true;
   });
+  assert.equal(saves, 1);
   assert.equal(readFileSync(target, "utf8"), "newer version");
   assert.equal(await db.fileCheckpoint.count({ where: { runId: where.runId } }), 0);
 });

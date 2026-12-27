@@ -19,14 +19,18 @@ import { externalFileWorkspace } from "./external";
 import { externalFileEntry, externalFileId, filePathKey } from "./external-target";
 import { PROJECT_FILE_LIMITS } from "./inputs/file";
 import { externalOrganizeInput } from "./inputs/external";
-import { publishEditConflict, readBoundVersion } from "./service";
+import { publishEditConflict, readBoundVersion, verifyBoundVersion } from "./service";
 
 export { externalOrganizeInput, externalOrganizeModelInput } from "./inputs/external";
 
 type Input = z.infer<typeof externalOrganizeInput>;
 type Entry = Awaited<ReturnType<typeof externalFileEntry>>;
 type Workspace = Awaited<ReturnType<typeof externalFileWorkspace>>;
-type Owner = { chatId: string; runId: string; toolCallId?: string; recordProgress: (output: unknown) => Promise<void> };
+type Owner = {
+  chatId: string; runId: string; toolCallId?: string;
+  recordProgress: (output: unknown) => Promise<void>;
+  beforeSubmit?: () => Promise<void>;
+};
 type ChangedFile = TerminalFileChange & { grantId: string; cwd: string; external: true; workspaceId: string | null };
 
 const changed = () => new ApiError({ code: "CONFLICT", message: t("server.projectChange.targetChanged") });
@@ -158,6 +162,7 @@ export async function applyExternalOrganize(raw: Input, owner: Owner, signal?: A
         await verify(entry, null);
       };
       await verifyNew();
+      await owner.beforeSubmit?.();
       const result = await commitFile(entry.absolute, null, {
         hash, metadata, write: async temporary => {
           // On Windows, setting up the private staging directory crosses a process boundary.
@@ -165,7 +170,7 @@ export async function applyExternalOrganize(raw: Input, owner: Owner, signal?: A
           await writeFile(temporary, bytes, { flag: "wx", mode: 0o600 });
           return true;
         },
-      }, { signal, verifyBeforePublish: verifyNew }).catch(error => {
+      }, { signal, verifyBeforePublish: verifyNew, authorizePublish: owner.beforeSubmit }).catch(error => {
         if (metadata && (error as NodeJS.ErrnoException).code === "EACCES") throw metadataUnavailable();
         throw error;
       });
@@ -182,14 +187,20 @@ export async function applyExternalOrganize(raw: Input, owner: Owner, signal?: A
       using saved = await checkpoint(source, metadata!, null);
       if (saved.snapshotFailure) throw new ApiError({ code: "SERVICE_UNAVAILABLE", message: t("server.projectChange.snapshotRequired") });
       const result = await commitFile(source.absolute, hash, null, { signal, fileVersion: source.identity!, respectReadOnly: true,
-        expectedMetadata: metadata, verifyBeforeClaim: async () => {
+        expectedMetadata: metadata, authorizePublish: owner.beforeSubmit, verifyBeforeClaim: async () => {
           await verify(source, source.identity);
           if (destination) await verifyCopy(destination, copiedVersion);
+          await owner.beforeSubmit?.();
         },
       });
       await finish(source, result, async () => {
         await verify(source, null);
         if (destination) await verifyCopy(destination, copiedVersion);
+        // A deletion can still restore the claimed source. Keep an earlier
+        // copy and its checkpoint if permission expired during verification.
+        await owner.beforeSubmit?.();
+        if (destination) await verifyBoundVersion(destination.absolute, copiedVersion, changed);
+        signal?.throwIfAborted();
         return await saved.record(undefined, source.identity!) === "tracked";
       });
       return [{ ...ref(source), kind: "deleted", before: stats, after: null }];
