@@ -9,7 +9,7 @@ import { NextRequest } from "next/server";
 import { createTestDatabase } from "../helpers/database";
 import { localAccessCookie } from "../helpers/local-access";
 import { seedTestModelPreferences, CHAT_MODEL_REF } from "../helpers/model-library";
-import { languageModel, resetProviderState } from "../helpers/model-provider";
+import { languageModel, providerState, resetProviderState } from "../helpers/model-provider";
 import { wireText } from "../helpers/wire-text";
 
 const cleanup = createTestDatabase();
@@ -459,11 +459,11 @@ test("output exhaustion marks partial answers and runs failed with explicit reco
 });
 
 test("a step the provider refuses as over its window is compacted and sent again once", async t => {
-  let calls = 0; const prompts: string[] = [];
+  const requests: { prompt: unknown; tools: unknown }[] = [];
   t.mock.method(languageModel, "doGenerate", async () => summaryAnswer("Earlier: the user asked about the release plan."));
   t.mock.method(languageModel, "doStream", async options => {
-    calls++; prompts.push(JSON.stringify(options.prompt));
-    if (calls === 1) throw Object.assign(new Error("This model's maximum context length is 8192 tokens. Please reduce the length of the messages."), { statusCode: 400 });
+    requests.push({ prompt: options.prompt, tools: options.tools });
+    if (requests.length === 1) throw Object.assign(new Error("This model's maximum context length is 8192 tokens. Please reduce the length of the messages."), { statusCode: 400 });
     return { stream: new ReadableStream<LanguageModelV3StreamPart>({ start(controller) {
       controller.enqueue({ type: "stream-start", warnings: [] });
       controller.enqueue({ type: "text-start", id: "a" }); controller.enqueue({ type: "text-delta", id: "a", delta: "Recovered answer" }); controller.enqueue({ type: "text-end", id: "a" });
@@ -472,7 +472,7 @@ test("a step the provider refuses as over its window is compacted and sent again
     } }) };
   });
   const response = await route.POST(request({ messages: [
-    ui("o-1", "user", "What is in the release plan?"), ui("o-2", "assistant", "OLDEST-ANSWER-MARKER"),
+    ui("o-1", "user", "What is in the release plan?"), ui("o-2", "assistant", "OLDEST-ANSWER-MARKER " + "Release checklist. ".repeat(60)),
     ui("o-3", "user", "And the schedule?"), ui("o-4", "assistant", "Schedule answer"),
     ui("o-5", "user", "Summarize both"),
   ] }));
@@ -481,7 +481,10 @@ test("a step the provider refuses as over its window is compacted and sent again
   assert.match(wire, /Recovered answer/);
   assertOrganizing(wire, 1);
   assert.ok(wire.lastIndexOf('"data-context-status"') < wire.indexOf('"text-delta"'));
-  assert.equal(calls, 2, "resent exactly once");
+  assert.equal(requests.length, 2, "resent exactly once");
+  assert.ok(estimateContextTokens(requests[1]) < estimateContextTokens(requests[0]));
+  assert.deepEqual(requests[1].tools, requests[0].tools);
+  const prompts = requests.map(request => JSON.stringify(request.prompt));
   assert.match(prompts[0], /OLDEST-ANSWER-MARKER/);
   assert.doesNotMatch(prompts[1], /OLDEST-ANSWER-MARKER/, "the resent step no longer carries the folded turn");
   assert.match(prompts[1], /Summary of earlier conversation/);
@@ -493,16 +496,68 @@ test("a step the provider refuses as over its window is compacted and sent again
   assert.doesNotMatch(JSON.stringify(saved), /data-context-status/);
 });
 
+test("a provider refusal is reported without resending a larger summary", async t => {
+  let calls = 0, summaries = 0;
+  t.mock.method(languageModel, "doGenerate", async () => { summaries++; return summaryAnswer("Earlier work. ".repeat(120)); });
+  t.mock.method(languageModel, "doStream", async () => { calls++; throw Object.assign(new Error("Prompt is too long"), { statusCode: 400 }); });
+  const response = await route.POST(request({ messages: [
+    ui("r-1", "user", "First"), ui("r-2", "assistant", "One"), ui("r-3", "user", "Continue without editing."),
+  ] }));
+  const wire = await wireText(response);
+  assertOrganizing(wire, 1);
+  assert.match(wire, /"type":"error"/);
+  assert.equal(summaries, 1);
+  assert.equal(calls, 1);
+  assert.match(wire, /CONTEXT_LIMIT/);
+  const run = await db.agentRun.findFirstOrThrow({ orderBy: { startedAt: "desc" } });
+  assert.equal(run.status, "failed");
+  assert.equal(run.stopReason, "context-limit");
+});
+
 test("a second refusal after recovery is reported instead of retried again", async t => {
-  let calls = 0;
+  const sizes: number[] = [];
   t.mock.method(languageModel, "doGenerate", async () => summaryAnswer("Earlier work."));
-  t.mock.method(languageModel, "doStream", async () => { calls++; throw Object.assign(new Error("maximum context length exceeded"), { statusCode: 400 }); });
-  const response = await route.POST(request({ messages: [ui("r-1", "user", "First"), ui("r-2", "assistant", "One"), ui("r-3", "user", "Second"), ui("r-4", "assistant", "Two"), ui("r-5", "user", "Third")] }));
+  t.mock.method(languageModel, "doStream", async options => {
+    sizes.push(estimateContextTokens({ prompt: options.prompt, tools: options.tools }));
+    throw Object.assign(new Error("maximum context length exceeded"), { statusCode: 400 });
+  });
+  const response = await route.POST(request({ messages: [ui("r-1", "user", "First"), ui("r-2", "assistant", "First findings. ".repeat(60)), ui("r-3", "user", "Second"), ui("r-4", "assistant", "Two"), ui("r-5", "user", "Third")] }));
   const wire = await wireText(response);
   assertOrganizing(wire, 1);
   assert.ok(wire.lastIndexOf('"data-context-status"') < wire.indexOf('"type":"error"'));
-  assert.equal(calls, 2);
-  assert.equal((await db.agentRun.findFirstOrThrow({ orderBy: { startedAt: "desc" } })).status, "failed");
+  assert.equal(sizes.length, 2);
+  assert.ok(sizes[1] < sizes[0]);
+  assert.match(wire, /CONTEXT_LIMIT/);
+  const run = await db.agentRun.findFirstOrThrow({ orderBy: { startedAt: "desc" } });
+  assert.equal(run.status, "failed");
+  assert.equal(run.stopReason, "context-limit");
+});
+
+test("a window error after visible text keeps the partial answer without replaying the step", async t => {
+  const { observeLanguageModel } = await import("@/lib/models/observe-language");
+  providerState.chatFactory = (ref, options) => observeLanguageModel(languageModel, ref, () => languageModel, options);
+  const calls = t.mock.method(languageModel, "doStream", async () => ({
+    stream: new ReadableStream<LanguageModelV3StreamPart>({ start(controller) {
+      controller.enqueue({ type: "stream-start", warnings: [] });
+      controller.enqueue({ type: "text-start", id: "partial" });
+      controller.enqueue({ type: "text-delta", id: "partial", delta: "First finding." });
+      controller.enqueue({ type: "text-end", id: "partial" });
+      controller.enqueue({ type: "error", error: new Error("Prompt is too long") });
+      controller.close();
+    } }),
+  }));
+  const wire = await wireText(await route.POST(request({ messages: [
+    ui("p-1", "user", "First"), ui("p-2", "assistant", "First details. ".repeat(60)), ui("p-3", "user", "Continue."),
+  ] })));
+  assert.equal(calls.mock.callCount(), 1);
+  assertOrganizing(wire, 0);
+  assert.match(wire, /"type":"text-delta"[\s\S]*"type":"text-end"[\s\S]*CONTEXT_LIMIT/);
+  assert.match(wire, /First finding\./);
+  const run = await db.agentRun.findFirstOrThrow({ orderBy: { startedAt: "desc" } });
+  assert.equal(run.stopReason, "context-limit");
+  const reply = await db.message.findFirstOrThrow({ where: { chatId: run.chatId!, role: "assistant" }, orderBy: { createdAt: "desc" } });
+  assert.equal(reply.status, "error");
+  assert.match(reply.content, /First finding/);
 });
 
 test("compacting context is listed for people and never offered to the model, whatever an assistant allows", async () => {

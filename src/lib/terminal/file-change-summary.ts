@@ -1,7 +1,7 @@
 import { z } from "zod";
 import { terminalFileChangeSchema, terminalFileChangesSchema, type TerminalFileChange } from "./schema";
 import { isTerminalOutputTool } from "./model-output";
-import type { EditRecovery } from "@/lib/checkpoints/record";
+import type { EditRecovery } from "@/lib/project-files/changes";
 
 const localChanges = terminalFileChangesSchema.extend({
   files: z.array(terminalFileChangeSchema.extend({

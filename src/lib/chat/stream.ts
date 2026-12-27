@@ -48,7 +48,7 @@ import { compactAfterTurn } from "./compaction";
 import { planReminder } from "@/tools/definitions/update-plan";
 import { hasUnseenGeneratedImage } from "@/tools/definitions/generate-image";
 import { UNSEEN_IMAGE_REPLY_INSTRUCTION } from "@/lib/prompts";
-import { pendingSubagentReports } from "@/lib/agents/subagents";
+import { pendingSubagentReports, visibleReportIds } from "@/lib/agents/subagents";
 import { prepareReportNotice, reportNoticeBudget, REPORT_CHECK, type ReportPreview } from "@/lib/agents/report-context";
 import { stepToolOffer, toolLoadingOf } from "@/tools/deferred";
 import { createTurnFailureReader } from "./tool-failure";
@@ -377,7 +377,9 @@ async function openChatAnswer(params: ChatAnswer & { onSettled: (result: TurnRes
     handoff: stored ? { state: stored.summary, calls: stored.state.calls, restored: toolsEnabled ? stored.state.restored : undefined } : null,
     partialHistory: params.partialHistory,
     userHistory: () => foldState.userHistory,
-    reportSearches: tools?.checkSubagents ? { chatId: chat.id, current: () => foldState.reportSearches } : undefined,
+    reportSearches: tools?.checkSubagents ? {
+      current: () => foldState.reportSearches, visible: ids => visibleReportIds(chat.id, ids),
+    } : undefined,
     restartEvidence: params.restartEvidence && { ...params.restartEvidence, currentWorkspace: () => restartEvidenceWorkspace(chat.id, params.restartEvidence!) },
     recorded: async () => {
       const backgroundIds = foldState.log.flatMap(entry => typeof entry !== "string" && entry.background ? [entry.id] : []);
@@ -494,7 +496,7 @@ async function openChatAnswer(params: ChatAnswer & { onSettled: (result: TurnRes
       try { response = await doStream(); }
       catch (error) {
         if (!isContextOverflow(error) || signal.aborted) throw error;
-        response = await observed.doStream({ ...call, prompt: await toPrompt(await stepContext.recoverFromOverflow()) });
+        response = await observed.doStream({ ...call, prompt: await toPrompt(await stepContext.recoverFromOverflow(error)) });
       }
       // A rejected request never applies an update. Once admitted, preserve
       // its instructions for recovery before the SDK can dispatch a tool.

@@ -1,19 +1,13 @@
 import { completesReportRetry } from "./compaction-report-search";
-import { failedOperation, operationInput, reportedOutcome } from "./tool-outcome";
+import { failedOperation, operationInput, reportedOutcome, toolStepState } from "./tool-outcome";
 import { isTerminalOutputTool } from "@/lib/terminal/model-output";
 import { workspaceFileKey } from "@/lib/terminal/file-change-summary";
+import type { Completion, TurnResult } from "./turn-result";
 
-/** The model's finish describes generation. Delivery depends on the final
- * step's content and on evidence from the operations in this turn. */
-export function completedChatFinish(reason: unknown): boolean {
-  return reason === "stop" || reason === "tool-calls";
-}
+export { toolStepState };
+export { completedGeneration as completedChatFinish } from "@/lib/models/response-finish";
+export type { Completion, TurnExecution, TurnResult } from "./turn-result";
 
-export type Completion = {
-  delivery: "reported" | "unverified" | "blocked" | "incomplete" | "waiting_approval" | "stopped";
-  reason?: string;
-  offeredTools?: string[];
-};
 /** Only persisted dispositions supply this note. Never replay free-form errors as instructions. */
 export function deliveryNote(completion?: Completion) {
   switch (completion?.delivery) {
@@ -24,13 +18,6 @@ export function deliveryNote(completion?: Completion) {
     default: return "";
   }
 }
-
-export type TurnResult = {
-  outcome: "succeeded" | "failed" | "waiting_approval" | "stopped";
-  errorCode?: string;
-  completion?: Completion;
-};
-export type TurnExecution = { response: Response; result: Promise<TurnResult> };
 
 export function reportFailure(reason: unknown, text: string) {
   if (reason === "length") return "output-limit";
@@ -58,24 +45,6 @@ export function reportAnswerExpectation(output: unknown) {
   const value = record(output);
   if (value.answer === null) return null;
   if (typeof record(value.verification).matches === "boolean" && typeof value.answer === "string") return value.answer;
-}
-
-/** A check can successfully observe a failed process. Only the call
- * that actually ran it inherits its failure in the step log. */
-export function toolStepState(name: string, output: unknown) {
-  const value = record(output);
-  if (typeof value.skipped === "string" || value.skipped === true || value.status === "skipped" || value.notRun === true) return "skipped";
-  if (reportedOutcome(name, value) === "failed") return "failed";
-  if (["editProjectFiles", "organizeProjectFile", "organizeExternalProjectFile"].includes(name)) {
-    if (value.status === "cancelled") return "cancelled";
-    if (value.status === "partial") return "failed";
-  }
-  if (name === "runTerminalCommand" || name === "runSubagent") {
-    if (value.status === "stopped") return "cancelled";
-    if (value.status === "failed" || value.status === "timed-out"
-      || (name === "runTerminalCommand" && typeof value.exitCode === "number" && value.exitCode !== 0)) return "failed";
-  }
-  return "done";
 }
 
 function operationKey(name: string, input: unknown) {
@@ -214,11 +183,14 @@ export function deliveryEvidence(operations: Operation[], unverified = false, re
 }
 
 export function classifyAnswer(input: {
-  stopped: boolean; errorCode?: string; waiting: boolean; finishReason: unknown;
+  stopped: boolean; errorCode?: string; refusal?: string | null; waiting: boolean; finishReason: unknown;
   text: string; operations: Operation[]; unverified?: boolean; received?: readonly string[];
 }): TurnResult {
   if (input.stopped) return { outcome: "stopped", completion: { delivery: "stopped", reason: "stopped-by-user" } };
-  if (!input.errorCode && input.waiting) return { outcome: "waiting_approval", completion: { delivery: "waiting_approval", reason: "awaiting-approval" } };
+  if (input.refusal) return { outcome: "failed", errorCode: input.refusal, completion: { delivery: "incomplete", reason: input.refusal } };
+  if (!input.errorCode && input.waiting) return { outcome: "waiting_approval", completion: {
+    delivery: "waiting_approval", reason: "awaiting-approval", ...(input.unverified ? { missingEvidence: true } : {}),
+  } };
   const failure = input.errorCode ? (input.errorCode === "CONTEXT_LIMIT" ? "context-limit" : "provider-error") : reportFailure(input.finishReason, input.text);
   if (failure) return { outcome: "failed", errorCode: input.errorCode ?? "UPSTREAM_FAILED", completion: { delivery: "incomplete", reason: failure } };
   return { outcome: "succeeded", completion: deliveryEvidence(input.operations, input.unverified, input.received) };

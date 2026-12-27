@@ -1,6 +1,6 @@
 import { createHash } from "node:crypto";
 import { operationInput } from "./tool-outcome";
-import { isProjectInstructionFile, type ProjectInstructionFile } from "@/lib/local-files/project-instructions";
+import { isProjectInstructionFile, type ProjectInstructionFile } from "@/lib/local-files/instruction-file";
 
 export function readEvidence(tool: string, value: unknown, input?: unknown) {
   if (!value || typeof value !== "object") return null;

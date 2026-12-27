@@ -124,4 +124,7 @@ export function reportSearchProgress(previous: Search[] = [], calls: ReportCall[
   return { searches, completed };
 }
 
-export type ReportSearchSource = { chatId: string; current: () => Search[] | undefined };
+export type ReportSearchSource = {
+  current: () => Search[] | undefined;
+  visible: (ids: string[]) => Promise<ReadonlySet<string>>;
+};

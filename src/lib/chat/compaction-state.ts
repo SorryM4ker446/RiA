@@ -1,9 +1,8 @@
 import type { ModelMessage } from "ai";
 import { z } from "zod";
 import { projectChangeItemsSchema } from "@/lib/project-files/changes";
-import type { BackgroundTerminalOutcome } from "@/lib/terminal/background-records";
 import { isTerminalOutputTool } from "@/lib/terminal/model-output";
-import { terminalFileChangesSchema, terminalLogReferenceSchema } from "@/lib/terminal/schema";
+import { terminalFileChangesSchema, terminalLogReferenceSchema, type BackgroundTerminalOutcome } from "@/lib/terminal/schema";
 import { historyTextExcerpt, unexecutedReceipt } from "./tool-history";
 import { reportSearchProgress, reportSearchesSchema } from "./compaction-report-search";
 

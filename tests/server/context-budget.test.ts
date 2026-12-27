@@ -491,6 +491,26 @@ test("an overflow recovery raises the scale and folds completed work before the 
   assert.deepEqual(resent.slice(-2), messages.slice(-2));
 });
 
+test("a changed step notice must save input tokens before a refused step is resent", async () => {
+  const refusal = new Error("Prompt is too long");
+  const note = (content: string): ModelMessage => ({ role: "user", content });
+  for (const replacement of ["23", "2"]) {
+    const manager = createStepContext({ budget: contextBudget({ contextLength: 16_000 }), system: "system", summarize: async () => "state" });
+    manager.setStepNotes([note("10")], [note(replacement)]);
+    const first = await manager.prepare([user]);
+    const size = (messages: ModelMessage[]) => estimateContextTokens({ system: "system", messages });
+    const next = [user, note(replacement)];
+    const recovery = manager.recoverFromOverflow(refusal);
+    if (replacement === "23") {
+      assert.equal(size(next), size(first.messages));
+      await assert.rejects(recovery, error => error === refusal);
+    } else {
+      assert.equal(size(next), size(first.messages) - 1);
+      assert.deepEqual(await recovery, next, "a higher calibration does not hide a real reduction");
+    }
+  }
+});
+
 test("overflow recovery keeps its count but does not pin a replacement model's calibration", async () => {
   const manager = createStepContext({ budget: contextBudget({ contextLength: 16_000 }), system: "system", summarize: async () => "state" });
   const question: ModelMessage = { role: "user", content: "1".repeat(1500) };

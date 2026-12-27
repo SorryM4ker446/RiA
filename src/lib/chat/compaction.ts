@@ -13,7 +13,7 @@ import { buildChatContext } from "./context";
 import { latestContextReport } from "./context-report";
 import { conversationWindow, storedFromSummary, storedSummary } from "./model-context";
 import { attemptOlderTurnSummary, type SummaryAttempt } from "./summary";
-import { createCompactionAllowance, type CompactionAllowance } from "./task-summary";
+import { createCompactionAllowance, type CompactionAllowance } from "./compaction-allowance";
 
 /**
  * Folding a conversation's older turns into its one summary, for whoever asks:

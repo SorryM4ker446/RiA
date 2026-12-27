@@ -1,3 +1,4 @@
+import { attemptAccess } from "@/lib/models/attempt-access";
 import { generateText } from "ai";
 import { getChatModel } from "@/lib/ai/client";
 import { withModelCallSource, type CallSource } from "@/lib/models/call-context";
@@ -52,20 +53,10 @@ export async function runInternalAgent<T>(main: ModelRef, attempt: (modelRef: Mo
   }
 }
 
-/** Alternative prompts and models still depend on the same permission. */
-export function internalAgentAccess(check?: () => Promise<void>) {
-  let refused = false;
-  const beforeSubmit = check && (async () => {
-    try { await check(); }
-    catch (error) { refused = true; throw error; }
-  });
-  return { beforeSubmit, canFallback: () => !refused };
-}
-
 /** An internal sub-agent that answers in text, read by `read`; a reply that did not complete counts as a failure. */
 export async function askInternalAgent<T>(main: ModelRef, request: { system: string; prompt: string; read: (text: string) => T },
   options: { timeoutMs?: number; source?: CallSource; signal?: AbortSignal; beforeSubmit?: () => Promise<void> } = {}): Promise<T> {
-  const access = internalAgentAccess(options.beforeSubmit);
+  const access = attemptAccess(options.beforeSubmit);
   return runInternalAgent(main, async (modelRef, signal) => {
     const preferences = await getModelPreferences();
     const model = getChatModel(modelRef, { reasoning: preferences.thinking, beforeSubmit: access.beforeSubmit });

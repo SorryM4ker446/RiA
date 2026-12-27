@@ -358,6 +358,34 @@ test("an exhausted summary restores the current contents of a named file even wh
   }
 });
 
+test("concurrent handoffs share one allowance even when the previous model can fit the full record", async t => {
+  await capacity(14_000);
+  const settings = await getModelPreferences();
+  settings.contextLimits[`${OTHER_MODEL.providerId}:${OTHER_MODEL.modelId}`] = { contextLength: 100_000, maxOutputTokens: 4096 };
+  settings.library = settings.library.map(model => model.modelId === OTHER_MODEL.modelId || model.modelId === CHAT_MODEL_REF.modelId
+    ? { ...model, contextLength: model.modelId === OTHER_MODEL.modelId ? 100_000 : 14_000,
+      reasoning: null, pricing: { prompt: "0.000001", completion: "0.000003" } } : model);
+  await db.workspacePreference.update({ where: { id: "local" }, data: { settings } });
+  const allowance = createCompactionAllowance(2);
+  const calls: string[] = [];
+  t.mock.method(languageModel, "doGenerate", async options => {
+    calls.push(JSON.stringify(options.prompt));
+    return summaryAnswer("Retained work.");
+  });
+  const records = [words("Begin", 4000), "End of the long record."];
+  const results = await Promise.allSettled(Array.from({ length: 3 }, () => summarizeWithInternalAgent({
+    main: CHAT_MODEL_REF, previousModel: OTHER_MODEL, allowance, records,
+  })));
+  assert.equal(calls.length, 2);
+  assert.equal(calls.filter(text => text.includes("End of the long record.")).length, 1);
+  assert.deepEqual(allowance, { remaining: 0, exhausted: true });
+  assert.equal(results.filter(result => result.status === "fulfilled").length, 1);
+  for (const result of results) {
+    if (result.status === "fulfilled") assert.deepEqual(result.value.modelRef, OTHER_MODEL);
+    else assert.match(result.reason.message, /allowance exhausted/);
+  }
+});
+
 test("a smaller window can use the last actual model to cover the omitted history in one call", async t => {
   for (const scenario of ["eligible", "high effort", "mandatory thinking", "high effort on a non-reasoning model", "one call left", "previous unavailable", "previous costs more", "auxiliary chosen", "legacy reply", "room for batches"] as const) {
     await t.test(scenario, async t => {
@@ -718,6 +746,88 @@ test("the internal sub-agent model does the summaries when chosen, and the conve
   assert.deepEqual(await internalAgentModel(CHAT_MODEL_REF), CHAT_MODEL_REF);
   const { auxiliary: _dropped, ...older } = await getModelPreferences();
   assert.equal(preferencesSchema.parse(older).auxiliary, null, "settings saved before this existed still read");
+});
+
+for (const source of ["records", "conversation"] as const) test(`the summary of the ${source} credits the fallback that wrote it`, async t => {
+  const { providerState } = await import("../helpers/model-provider");
+  const { clearChatDegradations, observeLanguageModel } = await import("@/lib/models/observe-language");
+  clearChatDegradations();
+  t.after(clearChatDegradations);
+  const settings = await getModelPreferences();
+  settings.chat.fallback = OTHER_MODEL;
+  await saveModelPreferences(settings);
+  await db.modelRequest.deleteMany({ where: { source: "summary" } });
+  providerState.chatFactory = (ref, options) => observeLanguageModel(languageModel, ref, () => languageModel, options);
+  const prompts: string[] = [];
+  t.mock.method(languageModel, "doGenerate", async options => {
+    prompts.push(JSON.stringify(options.prompt));
+    if (prompts.length === 1) throw Object.assign(new Error("Model unavailable"), { statusCode: 404 });
+    return summaryAnswer("The fallback wrote this handoff.");
+  });
+  let credited: string | null;
+  if (source === "records") {
+    const { chat } = await longChat(2);
+    assert.equal((await compactOnRequest({ chatId: chat.id })).status, "compacted");
+    const saved = await db.chat.findUniqueOrThrow({ where: { id: chat.id } });
+    assert.match(saved.summary!, /fallback wrote/);
+    credited = saved.summaryModelId;
+    assert.match(prompts[0], /New evidence to fold in/);
+  } else {
+    const allowance = createCompactionAllowance(1);
+    const result = await summarizeWithInternalAgent({ main: CHAT_MODEL_REF, allowance, records: ["record"],
+      conversation: { system: "Review", messages: [{ role: "user", content: "Check the current shipment." }] } });
+    assert.deepEqual(allowance, { remaining: 0, exhausted: false });
+    assert.match(prompts[0], /Check the current shipment/);
+    assert.match(result.state, /fallback wrote/);
+    credited = `${result.modelRef.providerId}:${result.modelRef.modelId}`;
+  }
+  assert.equal(prompts.length, 2);
+  const attempts = await db.modelRequest.findMany({ where: { source: "summary" }, orderBy: { fallback: "asc" },
+    select: { status: true, modelProvider: true, modelId: true, fallback: true } });
+  assert.deepEqual(attempts, [
+    { status: "error", modelProvider: CHAT_MODEL_REF.providerId, modelId: CHAT_MODEL_REF.modelId, fallback: false },
+    { status: "success", modelProvider: OTHER_MODEL.providerId, modelId: OTHER_MODEL.modelId, fallback: true },
+  ]);
+  assert.equal(credited, `${attempts[1].modelProvider}:${attempts[1].modelId}`);
+});
+
+test("a scheduled summary keeps the batch budget and credits the last writer after switching back", async t => {
+  const { providerState } = await import("../helpers/model-provider");
+  const { clearChatDegradations, observeLanguageModel } = await import("@/lib/models/observe-language");
+  clearChatDegradations();
+  t.after(clearChatDegradations);
+  await capacity(8192);
+  const settings = await getModelPreferences();
+  settings.chat.fallback = OTHER_MODEL;
+  settings.contextLimits[`openrouter:${OTHER_MODEL.modelId}`] = { contextLength: 32_000, maxOutputTokens: 1024 };
+  settings.callLimits.backgroundMaxEstimatedUsd = 1;
+  for (const ref of [CHAT_MODEL_REF, OTHER_MODEL]) {
+    settings.rates[`openrouter:${ref.modelId}`] = { inputPerMillion: 1, outputPerMillion: 2, perRequest: null };
+  }
+  await saveModelPreferences(settings);
+  await db.modelRequest.deleteMany({ where: { source: "summary" } });
+  const spent = async () => (await db.modelCallDay.aggregate({ _sum: { estimatedUsd: true } }))._sum.estimatedUsd ?? 0;
+  const before = await spent();
+  providerState.chatFactory = (ref, options) => observeLanguageModel(languageModel, ref, () => languageModel, options);
+  const limits: (number | undefined)[] = [];
+  t.mock.method(languageModel, "doGenerate", async options => {
+    limits.push(options.maxOutputTokens);
+    if (limits.length === 1 || limits.length === 3) throw Object.assign(new Error("Unavailable"), { statusCode: 404 });
+    return summaryAnswer(limits.length === 2 ? "First batch." : "Both batches.");
+  });
+  const allowance = createCompactionAllowance(2);
+  let checks = 0;
+  const result = await summarizeWithInternalAgent({ main: CHAT_MODEL_REF, allowance, scheduled: true,
+    beforeSubmit: async () => { checks++; }, records: ["1".repeat(7000)] });
+  assert.deepEqual(limits, [2048, 1024, 1024, 2048]);
+  assert.equal(checks, 4);
+  assert.deepEqual(allowance, { remaining: 0, exhausted: false });
+  assert.deepEqual(result.modelRef, CHAT_MODEL_REF);
+  assert.match(result.state, /Both batches/);
+  const attempts = await db.modelRequest.findMany({ where: { source: "summary" } });
+  assert.equal(attempts.length, 4);
+  assert.ok(attempts.every(attempt => (attempt.estimatedUsd ?? 0) > 0));
+  assert.ok(Math.abs(await spent() - before - attempts.reduce((sum, attempt) => sum + attempt.estimatedUsd!, 0)) < 1e-9);
 });
 
 test("a person can fold a conversation from the slash menu, naming what to keep, and the next request starts from it", async t => {
@@ -1809,14 +1919,15 @@ test("an instruction during compaction reaches the fallback once and is recorded
   const { providerState } = await import("../helpers/model-provider");
   const { MockLanguageModelV3 } = await import("ai/test");
   const { observeLanguageModel } = await import("@/lib/models/observe-language");
+  const { modelCallSource } = await import("@/lib/models/call-context");
   const { skipRetryWaits } = await import("../helpers/retry-waits");
   skipRetryWaits(t);
   const settings = await getModelPreferences();
   settings.chat.fallback = OTHER_MODEL;
   await db.workspacePreference.update({ where: { id: "local" }, data: { settings } });
   const unavailable = new MockLanguageModelV3({ doStream: async () => { throw Object.assign(new Error("unavailable"), { statusCode: 503 }); } });
-  providerState.chatFactory = (ref, options) => options?.onSwitch
-    ? observeLanguageModel(unavailable, ref, () => languageModel, options) : languageModel;
+  providerState.chatFactory = (ref, options) => modelCallSource() === "summary"
+    ? languageModel : observeLanguageModel(unavailable, ref, () => languageModel, options);
   t.after(() => { providerState.chatFactory = undefined; });
   const summary = gatedSummary(t), prompts = answers(t);
   const response = await post({ chatId: chat.id, messages: [...history, latest()] });
@@ -1891,7 +2002,7 @@ for (const reason of ["provider failure", "stop during admission", "goal write f
 
 test("an in-turn handoff sees accepted revisions once and excludes updates still awaiting admission", async t => {
   const { currentTurn } = await import("@/lib/models/call-slots");
-  const chat = await db.chat.create({ data: { title: "Revised scope" } });
+  const { chat, history } = await longChat(1);
   const accepted = "Keep source Q72 intact.";
   const pending = "Examine archive K92 next.";
   const folded: string[] = [], prompts: string[] = [];
@@ -1917,7 +2028,9 @@ test("an in-turn handoff sees accepted revisions once and excludes updates still
     }
     return original(options);
   });
-  await wireText(await post({ chatId: chat.id, messages: [latest("Review the shipment.")] }));
+  await wireText(await post({ chatId: chat.id, messages: [...history, latest("Review the shipment.")] }));
+  assert.match(prompts[2], /assistant turn 0 marker-0/);
+  assert.doesNotMatch(prompts[3], /assistant turn 0 marker-0/);
   assert.equal(folded.length, 1);
   assert.match(folded[0], /Review the shipment/);
   assert.equal(folded[0].split(accepted).length, 2);

@@ -1,6 +1,7 @@
 import { ApiError } from "@/lib/server/api-error";
 import type { ModelMessage, ToolResultPart } from "ai";
-import { estimateImageTokens, imagePartData } from "@/lib/models/context-budget";
+import { encodedImageBytes, scopedRulePart, stepImageStats } from "./step-parts";
+import { estimateImageTokens } from "@/lib/models/input-size";
 import type { ConversationImageScope, ImageRead } from "@/lib/media/conversation-images";
 import { MEDIA_LIMITS } from "@/lib/media/limits-constants";
 import { ASSET_ID_PATTERN } from "@/lib/media/message-codec";
@@ -11,28 +12,17 @@ import type { WorkspaceReference } from "@/lib/project-files/reference-schema";
 import { readWorkspaceReference } from "@/lib/project-files/references";
 import { conversationWorkspace } from "@/lib/local-files/workspace";
 
-type MediaStats = { count: number; encodedBytes: number; visualTokens: number };
-type ImageContentPart = Extract<ToolResultPart["output"], { type: "content" }>["value"][number];
-const encoded = (bytes: number) => 4 * Math.ceil(bytes / 3);
+export { stepImageStats };
 
-export function stepImageStats(messages: ModelMessage[]): MediaStats {
-  const stats = { count: 0, encodedBytes: 0, visualTokens: 0 };
-  const add = (part: unknown) => {
-    const data = imagePartData(part);
-    if (data === undefined) return;
-    stats.count++;
-    stats.encodedBytes += typeof data === "string" ? 4 * Math.ceil(data.length / 4) : encoded(data.byteLength);
-    stats.visualTokens += estimateImageTokens(data);
-  };
-  for (const message of messages) {
-    if (typeof message.content === "string") continue;
-    for (const part of message.content) {
-      if (part.type === "tool-result" && part.output.type === "content") part.output.value.forEach(add);
-      else add(part);
-    }
-  }
-  return stats;
-}
+type ImageContentPart = Extract<ToolResultPart["output"], { type: "content" }>["value"][number];
+
+export type StepImageSource = {
+  chatId: string; signal?: AbortSignal;
+  historyAttachments?: { count: number; bytes: number };
+  imageScope?: ConversationImageScope;
+  priorLocalImages?: LocalImageReceipt[];
+  workspaceReferences?: WorkspaceReference[];
+};
 
 function receiptImages(part: ToolResultPart): { mediaId: string; available: boolean }[] {
   if (part.output.type !== "json") return [];
@@ -55,11 +45,6 @@ function localImageReceipt(part: ToolResultPart) {
 }
 
 const scopedTools = new Set(["listProjectDirectory", "searchProjectFiles", "navigateProjectCode", "readProjectFile"]);
-
-// Only parts generated here carry project authority. A pasted prefix is ordinary user text.
-const rulePaths = new WeakMap<object, string>();
-export function scopedRulePath(part: object) { return rulePaths.get(part); }
-const scopedRulesPrefix = "Scoped workspace AGENTS.md rules. Apply only under the stated directory, subject to the user's request and tool permissions.\n";
 
 async function scopeProjectResults(messages: ModelMessage[], latestUser: number, chatId: string, rules: Map<string, unknown>) {
   let workspace: ReturnType<typeof conversationWorkspace> | undefined;
@@ -95,7 +80,9 @@ async function scopeProjectResults(messages: ModelMessage[], latestUser: number,
 }
 
 /** Attach current results and explicitly selected prior local images within the same media budget. */
-export async function prepareStepImages(messages: ModelMessage[], options: { chatId: string; supportsImages: boolean; inputTokens: number; historyAttachments?: { count: number; bytes: number }; signal?: AbortSignal; imageScope?: ConversationImageScope; localFileImages?: LocalFileImages; priorLocalImages?: LocalImageReceipt[]; workspaceReferences?: WorkspaceReference[] }) {
+export async function prepareStepImages(messages: ModelMessage[], options: StepImageSource & {
+  supportsImages: boolean; inputTokens: number; localFileImages?: LocalFileImages;
+}) {
   const latestUser = messages.map(message => message.role).lastIndexOf("user");
   const sent = new Set<string>();
   // Keep applicable instructions with the current request so folding or
@@ -130,7 +117,7 @@ export async function prepareStepImages(messages: ModelMessage[], options: { cha
     if (data.bytes.byteLength > roomForImage() || tokens > remainingPixels) return false;
     count++;
     bytes += data.bytes.byteLength;
-    encodedBytes += encoded(data.bytes.byteLength);
+    encodedBytes += encodedImageBytes(data.bytes.byteLength);
     remainingPixels -= tokens;
     return true;
   }
@@ -232,13 +219,7 @@ export async function prepareStepImages(messages: ModelMessage[], options: { cha
       }
       content.push({ type: "text", text: `Previously read local image: ${JSON.stringify({ ...receipt, imageAttached: false, note })}` });
     }
-    for (const [directory, instructions] of rules) {
-      const part = { type: "text" as const, text: scopedRulesPrefix + JSON.stringify(instructions) };
-      const files = (instructions as { files?: { path?: string }[] }).files;
-      const path = Array.isArray(files) && files.at(-1)?.path;
-      rulePaths.set(part, typeof path === "string" ? path : directory + "/AGENTS.md");
-      content.push(part);
-    }
+    for (const [directory, instructions] of rules) content.push(scopedRulePart(directory, instructions));
     result[latestUser] = { ...user, content };
   }
   return result;

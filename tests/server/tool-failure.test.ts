@@ -86,6 +86,29 @@ test("each kind of failure says what it is", () => {
   assert.equal(describeTurnFailure(new Error("socket hang up")).message, "模型服务暂时不可用，请稍后重试。");
 });
 
+test("refused context goes to compaction while ordinary provider failures keep their retry policy", async () => {
+  const { retryDelay } = await import("@/lib/models/model-retry");
+  const { canFallback } = await import("@/lib/models/usage");
+  for (const refusal of [
+    new Error("Prompt is too long"),
+    { data: { contextOverflow: true } },
+    { data: { error: { code: "context_length_exceeded" } } },
+    { statusCode: 409, data: { code: "context_length_exceeded" } },
+    { statusCode: 413, responseBody: "Maximum context length exceeded" },
+  ]) {
+    assert.equal(canFallback(refusal), false);
+    assert.equal(retryDelay(refusal, 0), null);
+    assert.equal(describeTurnFailure(refusal).code, "CONTEXT_LIMIT");
+  }
+  for (const statusCode of [408, 409, 503]) {
+    const transient = Object.assign(new Error("Prompt is too long"), { statusCode });
+    assert.equal(canFallback(transient), statusCode === 503);
+    assert.notEqual(retryDelay(transient, 0), null);
+    assert.equal(describeTurnFailure(transient).code, "UPSTREAM_FAILED");
+  }
+  assert.equal(describeTurnFailure(new ToolRunError(new Error("Prompt is too long"))).code, "INTERNAL_ERROR");
+});
+
 test("the second report of a refused call says the same as the first, and only that one is recognized", () => {
   const read = createTurnFailureReader();
   const refused = new InvalidToolInputError({ toolName: "createTask", toolInput: "{}", cause: { issues: [{ code: "custom", path: ["dueDate"], message: "日期不对" }] } });

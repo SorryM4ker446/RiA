@@ -6,16 +6,15 @@ import { ApiError, normalizeApiError } from "@/lib/server/api-error";
 import { REQUEST_CONTEXT_HEADER, type ContextReport } from "./context-report";
 import { historicalToolText, historyTextExcerpt, shownExcerptCharacters, summaryRecordCharacters, TOOL_HISTORY_CHARACTERS } from "./tool-history";
 import { projectInstructionReadReference, readEvidence, readEvidenceReference } from "./tool-read-evidence";
-import { scopedRulePath, stepImageStats } from "./step-images";
+import { scopedRulePath, stepImageStats } from "./step-parts";
 import { toolCallsIn, type RestoredContextSnapshot, type SummaryState } from "./compaction-state";
 import { issuedReportCursor, reportSearchProgress, type Search, type ReportSearchSource } from "./compaction-report-search";
-import type { ProjectInstructionFile } from "@/lib/local-files/project-instructions";
+import type { ProjectInstructionFile } from "@/lib/local-files/instruction-file";
 import type { RestartEvidence } from "./restart-evidence";
 
-async function reportSearchResume(chatId: string, searches: Search[], recorded: Search[]) {
+async function reportSearchResume(source: ReportSearchSource, searches: Search[], recorded: Search[]) {
   if (!searches.length) return;
-  const { visibleReportIds } = await import("@/lib/agents/subagents");
-  const visible = await visibleReportIds(chatId, searches.map(item => item.id)).catch(error => {
+  const visible = await source.visible(searches.map(item => item.id)).catch(error => {
     console.error("chat.compaction.report-search.failed", normalizeApiError(error).code);
     return new Set<string>();
   });
@@ -265,7 +264,7 @@ export function createStepContext(params: {
       const remaining = toolCallsIn(render(messages, "", covered, { whole: true }), shownReportMatches);
       const pending = reportSearchProgress(searches, remaining).searches
         .filter(item => item.nextSearchOffset !== null && searches.some(prev => prev.id === item.id && prev.search === item.search));
-      resume = await reportSearchResume(source.chatId, pending, searches);
+      resume = await reportSearchResume(source, pending, searches);
     }
     params.signal?.throwIfAborted();
     if (next !== recorded || requests?.block !== quotes?.block || resume?.hint !== reportResume?.hint) version++;
@@ -422,6 +421,7 @@ export function createStepContext(params: {
    */
   async function prepare(messages: ModelMessage[], options: {
     force?: boolean;
+    providerRefusal?: unknown;
     selectTools?: (covered: ReadonlySet<string>, expandedNotes: boolean, resumingReport: boolean) => { tools?: unknown; extensionTools?: unknown };
   } = {}) {
     params.signal?.throwIfAborted();
@@ -719,9 +719,15 @@ export function createStepContext(params: {
     }
     const estimatedInputTokens = measure(prepared);
     if ((projectInstructions || scopedRules.length) && estimatedInputTokens > budget.inputTokens) throw projectContextLimit(estimatedInputTokens);
-    report.estimatedInputTokens = assertInputFits(budget, estimatedInputTokens);
+    assertInputFits(budget, estimatedInputTokens);
     const sent = input(prepared);
-    unscaledEstimate = estimateContextTokens(sent);
+    const nextEstimate = estimateContextTokens(sent);
+    // Compare the full input at the same scale, even if the refusal raised
+    // calibration. A second fit (e.g. a shorter handoff) still has to beat
+    // the step this model actually rejected, including after a model switch.
+    if (options.providerRefusal && nextEstimate >= unscaledEstimate) throw options.providerRefusal;
+    report.estimatedInputTokens = estimatedInputTokens;
+    unscaledEstimate = nextEstimate;
     report.breakdown = composition(sent.messages);
     const imageInput = stepImageStats(sent.messages);
     if (imageInput.count) report.imageInput = imageInput;
@@ -803,7 +809,7 @@ export function createStepContext(params: {
      * every completed interaction before the step is sent again. Throws
      * CONTEXT_LIMIT when even that cannot fit.
      */
-    async recoverFromOverflow() {
+    async recoverFromOverflow(refusal?: unknown) {
       if (!lastMessages) throw new Error("No prepared step to recover");
       report.overflowRecoveries = (report.overflowRecoveries ?? 0) + 1;
       recoveredOnModel = true;
@@ -811,7 +817,7 @@ export function createStepContext(params: {
       // local count can have been lowered by: anything larger is not a miscount.
       report.usageCalibration *= Math.min(2, Math.max(1.25, budget.contextWindow / Math.max(1, report.estimatedInputTokens)));
       anchor = null;
-      return (await prepare(lastMessages, { force: true })).messages;
+      return (await prepare(lastMessages, { force: true, providerRefusal: refusal })).messages;
     },
     /**
      * Plan the rest of this stream for another model, with its window and its

@@ -86,6 +86,24 @@ export function reportedOutcome(tool: string, output: Record<string, unknown>): 
     && output.truncated === true) return "partial";
 }
 
+/** A check can successfully observe a failed process. Only the call
+ * that actually ran it inherits its failure in the step log. */
+export function toolStepState(name: string, output: unknown) {
+  const value = record(output);
+  if (typeof value.skipped === "string" || value.skipped === true || value.status === "skipped" || value.notRun === true) return "skipped";
+  if (reportedOutcome(name, value) === "failed") return "failed";
+  if (["editProjectFiles", "organizeProjectFile", "organizeExternalProjectFile"].includes(name)) {
+    if (value.status === "cancelled") return "cancelled";
+    if (value.status === "partial") return "failed";
+  }
+  if (name === "runTerminalCommand" || name === "runSubagent") {
+    if (value.status === "stopped") return "cancelled";
+    if (value.status === "failed" || value.status === "timed-out"
+      || (name === "runTerminalCommand" && typeof value.exitCode === "number" && value.exitCode !== 0)) return "failed";
+  }
+  return "done";
+}
+
 /** A stopped command is a valid receipt when the user asked to stop it. */
 export function failedOperation(tool: string, output: Record<string, unknown>, reported: ReturnType<typeof reportedOutcome>) {
   const stopped = (tool === "stopTerminalCommand" || tool === "checkTerminalCommand") && output.status === "stopped";

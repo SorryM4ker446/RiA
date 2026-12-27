@@ -1,7 +1,7 @@
 import type { ModelMessage, ToolSet } from "ai";
 import { ToolProgress, type ToolStep } from "@/lib/agent/tool-progress";
 import { operationInput } from "@/lib/chat/tool-outcome";
-import type { TerminalCommandUpdate } from "@/lib/terminal/runtime";
+import type { TerminalCommandUpdate } from "@/lib/terminal/schema";
 import type { CheckTerminalCommandInput } from "@/lib/terminal/tool-inputs";
 
 // A check may return immediately even with a timeout, e.g. when a saved

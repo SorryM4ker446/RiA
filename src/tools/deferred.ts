@@ -3,7 +3,7 @@ import { COMPACTED_TAIL, estimateTextTokens, type ContextBudget } from "@/lib/mo
 import { prepareToolDefinitions } from "@/lib/chat/tool-definitions";
 import { externalToolIdPattern } from "@/lib/extensions/tool-input";
 import { FIND_NAME_LIMIT, type DeferredTool } from "./definitions/find-extension-tools";
-import type { AnyToolDescriptor } from "./types";
+import type { ToolListing } from "./listing";
 
 /*
  * Extension and specialized built-in tools loaded on demand.
@@ -49,7 +49,7 @@ export const toolLoadingOf = (tools: ToolSet | undefined) => tools ? plans.get(t
 export const rememberToolLoading = (tools: ToolSet, loading: ToolLoading | null) => { if (loading) plans.set(tools, loading); return tools; };
 
 /** What one tool's definition adds to every request, in estimated tokens: its description and its parameter schema. */
-export function definitionTokens(tool: AnyToolDescriptor) {
+export function definitionTokens(tool: Pick<ToolListing, "modelDescription" | "modelInputSchema">) {
   const schema = (tool.modelInputSchema as { jsonSchema?: unknown } | undefined)?.jsonSchema ?? {};
   return estimateTextTokens(tool.modelDescription) + estimateTextTokens(JSON.stringify(schema));
 }
@@ -67,7 +67,7 @@ function summaryOf(text: string) {
 }
 
 /** Decides, from the size and number of this request's extension tools, which are deferred; null when they all fit. */
-export function planToolLoading(descriptors: AnyToolDescriptor[], contextWindow?: number | null): ToolLoading | null {
+export function planToolLoading(descriptors: readonly ToolListing[], contextWindow?: number | null): ToolLoading | null {
   const extension = descriptors.filter(tool => tool.extensionId);
   if (extension.length <= DEFERRAL_COUNT && extension.reduce((sum, tool) => sum + definitionTokens(tool), 0) <= deferralThreshold(contextWindow)) return null;
   const deferred = extension.filter(tool => !tool.alwaysLoad);
@@ -106,7 +106,8 @@ const specialized = [
 
 /** Price the initial offer, including discovery itself. Already deferred extension
  * schemas are never charged here. Later steps count the tools they actually load. */
-export async function planBuiltins(tools: ToolSet, budget: ContextBudget, extensions: ToolLoading | null, descriptors: AnyToolDescriptor[]) {
+export async function planBuiltins(tools: ToolSet, budget: ContextBudget, extensions: ToolLoading | null,
+  descriptors: readonly Pick<ToolListing, "id" | "modelDescription">[]) {
   const finder = tools[FIND_TOOLS_ID];
   if (!finder) return extensions;
   const visible = Object.fromEntries(Object.entries(tools).filter(([id]) => !extensions?.deferred.has(id)));

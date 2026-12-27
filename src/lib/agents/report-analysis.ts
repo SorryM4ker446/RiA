@@ -1,5 +1,6 @@
 import type { ReportAnalysisInput } from "@/tools/definitions/analyze-report";
 import { regexMatches } from "@/lib/project-files/ripgrep";
+import { t } from "@/lib/locale";
 import { ApiError } from "@/lib/server/api-error";
 import { historyTextExcerpt } from "@/lib/chat/tool-history";
 import { reportLiteral } from "./report-context";
@@ -128,7 +129,7 @@ export async function analyzeReport(text: string, input: ReportAnalysisInput, si
     const matches = await regexMatches(filtered, extract, 5000, signal);
     signal?.throwIfAborted();
     for (const { file, index, length } of matches) {
-      if (!length) throw new ApiError({ code: "VALIDATION_ERROR", message: "Use an extraction pattern that cannot produce empty matches." });
+      if (!length) throw new ApiError({ code: "VALIDATION_ERROR", message: t("lib.chat.emptyReportMatch") });
       const row = filtered[file];
       const value = row.text.slice(index, index + length);
       if (equals !== undefined && value !== equals) continue;

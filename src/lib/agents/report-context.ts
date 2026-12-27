@@ -1,7 +1,13 @@
 import { historyTextExcerpt, MIN_EXCERPT_CHARACTERS } from "@/lib/chat/tool-history";
 import { estimateTextTokens } from "@/lib/models/context-budget";
-import type { SubagentStatus, SubagentView } from "./subagents";
 import type { ReportSearchEvidence } from "@/lib/chat/compaction-report-search";
+
+export type SubagentStatus = "running" | "done" | "failed" | "stopped" | "interrupted";
+export type NotRun = { tool: string; input?: unknown; reason: string };
+export type SubagentReport = {
+  id: string; title: string; status: SubagentStatus;
+  report: string | null; notRun: NotRun[]; error: string | null;
+};
 
 const STATUS_LINE: Record<SubagentStatus, string> = {
   running: "still running", done: "finished", failed: "failed", stopped: "was stopped by the user", interrupted: "was cut off when RiA restarted, and was not run again",
@@ -16,11 +22,9 @@ const RUNNING = "Other sub-agents are still running. Their reports will follow."
 const MAX_NOTICE = 4096;
 const RECEIPT_BUDGET = 768;
 
-type Report = Pick<SubagentView, "id" | "title" | "status" | "error" | "report" | "notRun">;
-
 // An active turn can receive several batches. Keep bounded previews, never the
 // full arguments or reports, while the original rows stay available by id.
-export function reportPreview(item: Report) {
+export function reportPreview(item: SubagentReport) {
   const status = STATUS_LINE[item.status];
   const heading = `## ${item.title} (${item.id}): ${status}`;
   const problem = item.error ? `Incomplete or unverified work: ${item.error}\n` : "";
@@ -135,7 +139,7 @@ export function receiptCount(labels: Iterable<string>, prior: ReportPreview[]) {
   return count;
 }
 
-export function formatReports(views: Report[], stillRunning = 0, inputTokens?: number) {
+export function formatReports(views: SubagentReport[], stillRunning = 0, inputTokens?: number) {
   return reportNotice(views.map(reportPreview), stillRunning, inputTokens);
 }
 
@@ -220,7 +224,7 @@ export function reportLiteral(search: string) {
 
 /** Body offsets are independent of the full record's JSON cursor. A
  * lookahead includes overlapping literals, advancing by Unicode code point. */
-export function searchReport(view: Report, search: string, searchOffset = 0) {
+export function searchReport(view: SubagentReport, search: string, searchOffset = 0) {
   const text = view.report ?? "";
   if (searchOffset && (searchOffset >= text.length || /[\uDC00-\uDFFF]/.test(text.charAt(searchOffset)))) return null;
   const literal = reportLiteral(search);
@@ -243,7 +247,7 @@ export function searchReport(view: Report, search: string, searchOffset = 0) {
 /** A cursor is relative to one immutable, finished record. Keep the usual
  * structured result for short reports. Long reports and pending arguments
  * can be reconstructed exactly without presenting a partial input as valid. */
-export function reportPage(view: Report, offset = 0) {
+export function reportPage(view: SubagentReport, offset = 0) {
   const data = { report: view.report, notRun: view.notRun };
   const text = JSON.stringify(data);
   const pageTokens = 1600;

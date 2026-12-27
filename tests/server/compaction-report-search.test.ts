@@ -8,6 +8,7 @@ import { languageModel } from "../helpers/model-provider";
 const cleanup = createTestDatabase();
 process.env.RIA_TEST_PROVIDER = "1";
 const { db } = await import("@/db");
+const { visibleReportIds } = await import("@/lib/agents/subagents");
 const { searchReport, prepareReportNotice, reportPreview } = await import("@/lib/agents/report-context");
 const { reportSearchProgress } = await import("@/lib/chat/compaction-report-search");
 const { foldIntoState, readSummaryState, EMPTY_SUMMARY_STATE, toolCallsIn } = await import("@/lib/chat/compaction-state");
@@ -157,7 +158,7 @@ test("an in-turn fold restores a visible report cursor only while the current re
   const messages: ModelMessage[] = [{ role: "user", content: "Find the entry" }, ...exchange(first), { role: "assistant", content: "Paused." }];
   let state = EMPTY_SUMMARY_STATE;
   const settings = { system: "system", budget: contextBudget({ contextLength: 32000 }), summarize: async () => "Earlier work." };
-  const source = { chatId, current: () => state.reportSearches };
+  const source = { current: () => state.reportSearches, visible: (ids: string[]) => visibleReportIds(chatId, ids) };
   const manager = createStepContext({ ...settings, reportSearches: source,
     onFold: fold => { state = foldIntoState(state, { toolCalls: toolCallsIn(fold.evidence, manager.shownReportMatches) }); } });
   const offered: boolean[] = [];
@@ -191,7 +192,7 @@ test("an in-turn fold restores a visible report cursor only while the current re
   const render = async (reportSearches?: typeof source) => String((await createStepContext({ ...settings, handoff, reportSearches })
     .prepare([{ role: "user", content: "Continue" }])).messages[0].content);
   assert.ok(!(await render()).includes(hint));
-  assert.ok(!(await render({ ...source, chatId: "other" })).includes(hint));
+  assert.ok(!(await render({ ...source, visible: ids => visibleReportIds("other", ids) })).includes(hint));
   const small = createStepContext({ ...settings, handoff, reportSearches: source });
   const pressure = await small.prepare([{ role: "user", content: "Continue" }], { selectTools: (_, __, resume) => ({
     tools: resume ? [{ name: toolName, description: "1".repeat(settings.budget.inputTokens) }] : undefined,
@@ -223,7 +224,7 @@ test("a fold after excerpting a search resumes at the first unseen passage", asy
   messages[0].content = "1".repeat(budget.triggerTokens - estimateContextTokens({ system: "system", messages }) + 5);
   let state = EMPTY_SUMMARY_STATE;
   const manager = createStepContext({ budget, system: "system", summarize: async () => "Earlier work.",
-    reportSearches: { chatId, current: () => state.reportSearches },
+    reportSearches: { current: () => state.reportSearches, visible: ids => visibleReportIds(chatId, ids) },
     onFold: fold => { state = foldIntoState(state, { toolCalls: toolCallsIn(fold.evidence, manager.shownReportMatches) }); } });
   const shown = (await manager.prepare(messages)).messages[2];
   const result = shown.role === "tool" && shown.content[0];
