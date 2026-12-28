@@ -1,7 +1,8 @@
 import { DatabaseSync } from "node:sqlite";
-import { decodePersistedAssistantToolMessage } from "../../src/lib/ai/ui-message";
+import { ASSISTANT_TOOL_MESSAGE_PREFIX, decodePersistedAssistantToolMessage } from "../../src/lib/ai/ui-message";
+import { backgroundTerminalResultSchema } from "../../src/lib/terminal/schema";
 
-export type Step = { toolName: string | null; state: string; input?: unknown; output?: unknown; errorCode?: string };
+export type Step = { toolName: string | null; toolCallId?: string; state: string; input?: unknown; output?: unknown; errorCode?: string };
 export type Run = { id: string; status: string; steps: Step[]; stopReason?: string };
 
 const reasons = new Set([
@@ -53,8 +54,29 @@ export function pendingBackgroundReports(file: string, chatId: string) {
     AND (status = 'running' OR (status IN ('done','failed') AND NOT delivered)) LIMIT 1`).get(chatId)));
 }
 
+export function reportsDelivered(file: string, chatId: string, ids: string[]) {
+  return read(file, db => {
+    const rows = db.prepare("SELECT id, status, delivered FROM subagent_runs WHERE chatId = ? AND background").all(chatId);
+    const delivered = new Set(rows.filter(row => row.status === "done" && row.delivered === 1).map(row => row.id));
+    return ids.length > 0 && new Set(ids).size === ids.length && rows.length === ids.length && ids.every(id => delivered.has(id));
+  });
+}
+
+export function backgroundResults(file: string, chatId: string, ids: string[]) {
+  return read(file, db => {
+    const query = db.prepare(`SELECT b.result FROM background_terminal_commands b
+      JOIN agent_runs r ON r.id = b.runId WHERE r.chatId = ? AND b.id = ?`);
+    return ids.map(id => {
+      const result = query.get(chatId, id)?.result;
+      if (typeof result !== "string") return null;
+      const saved = backgroundTerminalResultSchema.parse(JSON.parse(result));
+      return { status: saved.status, exitCode: saved.exitCode, finishedAt: saved.finishedAt, logId: saved.log?.id };
+    });
+  });
+}
+
 // A later report can wake another turn before the evaluator reads the record.
-function savedReply(db: DatabaseSync, { chatId, id }: Submission) {
+function savedReply(db: DatabaseSync, { chatId, id, runId, usageId }: Submission) {
   const row = db.prepare(`SELECT role, content, status FROM messages WHERE chatId = ? AND rowid > (
     SELECT rowid FROM messages WHERE chatId = ? AND role = 'user' AND clientMessageId = ?
   ) AND role IN ('user','assistant') ORDER BY rowid LIMIT 1`).get(chatId, chatId, id);
@@ -62,28 +84,35 @@ function savedReply(db: DatabaseSync, { chatId, id }: Submission) {
   const savedContent = String(row.content);
   const reply = decodePersistedAssistantToolMessage(savedContent);
   const runIds = new Set([...(reply?.runIds ?? []), ...(reply?.runId ? [reply.runId] : [])]);
-  return { savedContent, reply, runIds, status: row.status };
+  // A continuation can replace the original reply while retaining its run.
+  // An adjacent notice or a damaged envelope cannot supply this answer.
+  if ((!reply && savedContent.startsWith(ASSISTANT_TOOL_MESSAGE_PREFIX))
+    || (runId && !runIds.has(runId)) || (usageId && reply?.usageId !== usageId)) return;
+  const answer = reply?.text ?? savedContent;
+  const last = reply?.steps?.at(-1);
+  return { savedContent, reply, runIds, status: row.status, answer, finalAnswer: last ? last.text ?? "" : answer };
 }
 
-export function readTurn(file: string, chatId: string, submittedId: string) {
+export function readTurn(file: string, submission: Submission, before?: ReturnType<typeof beginTrace>) {
   return read(file, db => {
-    const row = savedReply(db, { chatId, id: submittedId });
+    const row = savedReply(db, submission);
     if (!row) throw new Error("No saved answer for the evaluation request");
     const { savedContent, reply, runIds } = row;
     const calls = reply?.tools ?? [];
     const steps: Step[] = [];
     for (const id of runIds) {
-      if (!db.prepare("SELECT 1 FROM agent_runs WHERE chatId = ? AND id = ?").get(chatId, id)) {
+      if (!db.prepare("SELECT 1 FROM agent_runs WHERE chatId = ? AND id = ? AND rowid > ?")
+        .get(submission.chatId, id, before?.run ?? 0)) {
         throw new Error("Saved answer links a missing execution");
       }
-      for (const step of db.prepare(`SELECT toolName, state, input, output, errorCode FROM agent_steps
+      for (const step of db.prepare(`SELECT toolName, toolCallId, state, input, output, errorCode FROM agent_steps
         WHERE runId = ? AND toolName IS NOT NULL ORDER BY position`).all(id)) {
-        steps.push({ toolName: String(step.toolName), state: String(step.state), errorCode: step.errorCode as string,
+        steps.push({ toolName: String(step.toolName), toolCallId: step.toolCallId as string, state: String(step.state), errorCode: step.errorCode as string,
           input: JSON.parse(String(step.input)), output: JSON.parse(String(step.output)) });
       }
     }
     const pending = calls.filter(call => call.state === "approval-requested").map(call => call.toolName);
-    return { answer: reply?.text ?? savedContent, calls, steps, savedContent, runIds,
+    return { answer: row.answer, finalAnswer: row.finalAnswer, calls, steps, savedContent, runIds,
       tools: [...steps.map(step => step.toolName!), ...pending] };
   });
 }
@@ -96,7 +125,7 @@ export function beginTrace(file: string) {
     COALESCE((SELECT max(rowid) FROM model_requests), 0) AS request`).get()!);
 }
 
-export function executionTrace(file: string, before: ReturnType<typeof beginTrace>, submissions: Submission[]) {
+export function executionTrace(file: string, before: ReturnType<typeof beginTrace>, submissions: Submission[], retainReportAnswer = false) {
   return read(file, db => {
     const records = submissions.map(item => savedReply(db, item));
     const linked = submissions.flatMap(({ chatId, runId }, index) => {
@@ -114,9 +143,11 @@ export function executionTrace(file: string, before: ReturnType<typeof beginTrac
           FROM agent_steps WHERE runId = ? ORDER BY position`).all(run.id),
         agents: db.prepare(`SELECT background, status, delivered, toolCalls FROM subagent_runs WHERE runId = ? ORDER BY rowid`).all(run.id),
       }));
+    const current = new Set(runs.map(run => run.id));
     const replies = records.map((row, index) => {
         const reply = row?.reply;
         if (!reply) return { status: row?.status ?? "missing", runId: submissions[index].runId, usageId: submissions[index].usageId };
+        if (reply.runId && !current.has(reply.runId)) return { status: "missing", runId: reply.runId };
         const budget = reply.contextBudget;
         return {
           runId: reply.runId, usageId: reply.usageId, status: row.status,
@@ -141,10 +172,12 @@ export function executionTrace(file: string, before: ReturnType<typeof beginTrac
     const requests = observed.filter(row => row.usageId != null && stages.has(String(row.usageId)));
     // Calls without a usage link cannot be attributed by time alone.
     const unattributedRequests = observed.filter(row => row.usageId == null).length;
-    const missingUsageLink = replies.some(reply => !reply.runId && !reply.usageId);
+    const missingUsageLink = replies.some(reply => reply.runId ? !current.has(reply.runId) : !reply.usageId);
     const totalTokens = (field: "inputTokens" | "outputTokens") => !missingUsageLink && requests.every(row => Number.isFinite(row[field]))
       ? requests.reduce((sum, row) => sum + Number(row[field]), 0) : null;
+    const last = replies.at(-1)?.status === "missing" ? undefined : records.at(-1);
     return {
+      reportAnswer: retainReportAnswer && last ? { answer: last.answer, finalAnswer: last.finalAnswer } : undefined,
       trace: { runs, replies, requests }, unattributedRequests, missingUsageLink,
       requests: requests.length, unknownCostRequests: requests.filter(row => row.costUsd === null).length,
       costUsd: requests.reduce((sum, row) => sum + Number(row.costUsd), 0),

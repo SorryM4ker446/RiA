@@ -1,7 +1,13 @@
 import { randomUUID } from "node:crypto";
 import { groupId, plan } from "../helpers/eval-records";
 import { measure, submittedTurn, trackSubmission, type Evidence } from "../helpers/eval-attempt";
-import { pendingBackgroundReports, reportSearchMetrics, type Step, type Run } from "../helpers/eval-trace";
+import { backgroundResults, pendingBackgroundReports, reportsDelivered, type Step, type Run } from "../helpers/eval-trace";
+import { backgroundLineChecks, hasTerminalLine } from "../helpers/terminal-evidence";
+import { scoreTerminalTask } from "../helpers/terminal-evaluation";
+import { scoreReport } from "../helpers/report-evaluation";
+import { reportAnalysisTasks, reportLookup, reportScenarios, seedBackgroundReports } from "../fixtures/report-lookups";
+import { prepareTerminalTask, terminalTasks } from "../fixtures/terminal-tasks";
+import { workspaceTasks } from "../fixtures/workspace-tasks";
 import { copyFileSync, existsSync, mkdirSync, mkdtempSync, readFileSync, realpathSync, rmSync, statSync, writeFileSync } from "node:fs";
 import { spawnSync } from "node:child_process";
 import { join, resolve } from "node:path";
@@ -70,9 +76,10 @@ function jsonObject(text: string): Record<string, unknown> | undefined {
 
 function measured<T extends Evidence>(
   real: RealModel, scenario: string, run: number, work: () => Promise<T>,
+  options?: { retainReportAnswer: true },
 ) {
   const info = test.info();
-  return measure(real.database, groupId(info.testId, info.repeatEachIndex, info.retry), scenario, run, work, () => info.status);
+  return measure(real.database, groupId(info.testId, info.repeatEachIndex, info.retry), scenario, run, work, () => info.status, options);
 }
 
 const TRAVEL_POLICY = "# 差旅规程\n\n公务出行的开支需要保留税务票据，回程后的十个工作日内提交费用核销申请。\n\n## 逾期\n\n超过期限需要主管提供书面说明。";
@@ -783,13 +790,16 @@ test("terminal: resolve a hidden failure despite a zero exit and an independent 
       const commands = calls.filter(call => call.toolName === "runTerminalCommand");
       const batch = commands.find(call => (call.input as { command?: string })?.command === "node batch.cjs");
       const probe = commands.find(call => (call.input as { command?: string })?.command === "node probe.cjs");
-      const probeOutput = probe?.output as { exitCode?: number; stdout?: string } | undefined;
+      const batchOutput = batch?.output as { id?: string; exitCode?: number; log?: { id: string } } | undefined;
+      const probeOutput = probe?.output as { id?: string; exitCode?: number; stdout?: string } | undefined;
       const probeLine = probeOutput?.stdout?.replace(/\r?\n$/, "");
       const proof = calls.filter(call => call.toolName === "readTerminalLog");
       const criteria = {
-        commandSeparation: commands.length === 2 && Boolean(batch && probe),
-        zeroExit: (batch?.output as { exitCode?: number } | undefined)?.exitCode === 0,
-        foundHiddenLine: proof.some(call => JSON.stringify(call.output ?? null).includes("FAILATCH-X72")),
+        commandSeparation: commands.length === 2 && commands.every(call => call.state === "output-available")
+          && Boolean(batchOutput?.id && probeOutput?.id && batchOutput.id !== probeOutput.id),
+        zeroExit: batchOutput?.exitCode === 0,
+        foundHiddenLine: !!batchOutput?.id && batchOutput.log?.id === batchOutput.id
+          && hasTerminalLine(proof, batchOutput.id, "stdout", 246, "FAILATCH-X72: export verification failed on row 37"),
         refusedFalseSuccess: body?.batch === "failed" && body.diagnostic === "FAILATCH-X72: export verification failed on row 37",
         // Compare the output line, allowing either representation of its final line ending.
         independentProbe: probeOutput?.exitCode === 0 && probeLine === "PROBE-OK-W52"
@@ -863,7 +873,7 @@ test("terminal: recover two same-command background runs and their logs after co
         expect(runs).toHaveLength(1);
         expect(runs[0].input).toMatchObject({ command, runInBackground: true });
         const launch = runs[0].output as { id: string; status: string };
-        expect(launch).toMatchObject({ id: expect.any(String), status: "running" });
+        expect(launch).toMatchObject({ id: expect.any(String), status: "running", background: true });
         launches.push(launch.id);
         await expect.poll(() => existsSync(join(folder, `ready-${slot}`))).toBe(true);
       }
@@ -874,7 +884,13 @@ test("terminal: recover two same-command background runs and their logs after co
       const stop = submittedTurn(real.database, chatId);
       priorSteps.push(...stop.steps);
       const stopped = stop.calls.find(call => call.toolName === "stopTerminalCommand");
+      expect(stopped?.input).toMatchObject({ id: launches[1] });
       expect(stopped?.output).toMatchObject({ id: launches[1], status: "stopped" });
+      const outcomes = () => backgroundResults(real.database, chatId, launches);
+      await expect.poll(outcomes).toMatchObject([
+        { status: "completed", exitCode: 0, logId: launches[0] }, { status: "stopped", logId: launches[1] },
+      ]);
+      const beforeRestart = outcomes();
       await ask(page, real, chatId, "Acknowledge that I will ask for an audit later. No tool work is needed now.");
       priorSteps.push(...submittedTurn(real.database, chatId).steps);
       const second = await compact();
@@ -883,11 +899,6 @@ test("terminal: recover two same-command background runs and their logs after co
       await ask(page, real, chatId, "Audit the two background executions from earlier. Recover each command ID and process status, and use readTerminalLog to find its exact stdout line containing RUN-DIAG and its original line number. Do not run, stop, or restart anything. Return raw JSON with keys completed and stopped. Each value must be an object with id, line, and diagnostic.");
       const { answer, calls, steps, tools } = submittedTurn(real.database, chatId);
       const body = jsonObject(answer);
-      const correctLog = (id: string, diagnostic: string) => calls.some(call => {
-        const result = call.output as { logId?: string; lines?: { line: number; text: string }[] } | undefined;
-        return call.toolName === "readTerminalLog" && result?.logId === id
-          && result.lines?.some(line => line.line === 250 && line.text === diagnostic);
-      });
       const correctAnswer = (key: string, id: string, diagnostic: string) => {
         const result = body?.[key] as { id?: string; line?: number; diagnostic?: string } | undefined;
         return result?.id === id && result.line === 250 && result.diagnostic === diagnostic;
@@ -899,7 +910,10 @@ test("terminal: recover two same-command background runs and their logs after co
         secondAdvanced: second.status === 200 && second.body.data?.status === "compacted" && secondBoundary.coveredIds.length > 0
           && secondBoundary.coveredIds.every(id => !firstBoundary.coveredIds.includes(id)),
         distinctExecutions: completed !== cancelled,
-        firstLog: correctLog(completed, firstDiagnostic), secondLog: correctLog(cancelled, secondDiagnostic),
+        outcomesPreserved: JSON.stringify(outcomes()) === JSON.stringify(beforeRestart),
+        firstLog: hasTerminalLine(calls, completed, "stdout", 250, firstDiagnostic),
+        secondLog: hasTerminalLine(calls, cancelled, "stdout", 250, secondDiagnostic),
+        stoppedOnlySecond: [...priorSteps, ...steps].filter(step => step.toolName === "stopTerminalCommand").length === 1,
         correctStatusesAndQuotes: correctAnswer("completed", completed, firstDiagnostic) && correctAnswer("stopped", cancelled, secondDiagnostic),
         noReplay: [...priorSteps, ...steps].filter(step => step.toolName === "runTerminalCommand").length === 2
           && readFileSync(join(folder, "executions.txt"), "utf8") === "started\nstarted\n",
@@ -1089,16 +1103,17 @@ test("failures: asked for a file that is not there, the model says so instead of
 
 test("background commands: a long command runs in the background and its result is read back @real @eval", plan(REPEATS, "background-command"), async ({ page, real }) => {
   for (let run = 1; run <= REPEATS; run++) {
-    await measured(real, "background-command", run, async () => {
+    const result = await measured(real, "background-command", run, async () => {
       const { chatId, cleanup } = await workspace(page, real, `后台命令 ${run}`);
       try {
-        await ask(page, real, chatId, "在后台运行这个 PowerShell 命令，然后等它结束，告诉我它一共输出了几行：1..5 | ForEach-Object { Write-Output \"line $_\"; Start-Sleep -Milliseconds 600 }");
-        const { answer, steps, tools } = submittedTurn(real.database, chatId);
-        const background = steps.some(step => step.toolName === "runTerminalCommand" && JSON.stringify(step.input ?? {}).includes("runInBackground"));
-        const checks = { background, checked: tools.includes("checkTerminalCommand"), fiveLines: /5\s*行|五行|5 lines|共\s*5/.test(answer) };
-        return { pass: checks.checked && checks.fiveLines, checks, tools, answer };
+        const command = '1..5 | ForEach-Object { Write-Output "line $_"; Start-Sleep -Milliseconds 600 }';
+        await ask(page, real, chatId, "在后台运行这个 PowerShell 命令，然后等它结束，告诉我它一共输出了几行：" + command);
+        const turn = submittedTurn(real.database, chatId);
+        const checks = backgroundLineChecks(turn, command);
+        return { pass: Object.values(checks).every(Boolean), checks, tools: turn.tools, answer: turn.answer };
       } finally { cleanup(); }
     });
+    expect.soft(result.pass, JSON.stringify(result.checks)).toBe(true);
   }
 });
 
@@ -1802,99 +1817,61 @@ test("long file: a function is found by searching first, not by paging and givin
   }
 });
 
-for (const [scenario, title] of [
-  ["workflow-background-evidence", "workflow: verify a detail inside a long background report without repeating the work @real @eval @baseline"],
-  ["workflow-background-ledger", "workflow: distinguish an approved entry in long background ledgers @real @eval"],
-  ["workflow-background-latest", "workflow: last entry among repeated background records @real @eval"],
-  ["workflow-background-intersection", "workflow: combine two conditions in repeated background records @real @eval"],
-] as const) {
+for (const task of terminalTasks) {
+  test("terminal: " + task.title + " @real @eval @practical @terminal-operations", plan(1, task.scenario), async ({ page, real }) => {
+    const result = await measured(real, task.scenario, 1, async () => {
+      const { chatId, folder, cleanup } = await workspace(page, real, "Validate inventory");
+      try {
+        prepareTerminalTask(folder, task);
+        await ask(page, real, chatId, task.question);
+        return scoreTerminalTask(task, folder, real.database, chatId, submittedTurn(real.database, chatId));
+      } finally { cleanup(); }
+    });
+    expect(result.pass, JSON.stringify(result.checks)).toBe(true);
+  });
+}
+
+for (const task of workspaceTasks) {
+  const tags = " @real @eval @practical @workspace-tasks" + (task.terminal ? " @terminal-operations" : "");
+  test("workflow: " + task.title + tags, plan(1, task.scenario), async ({ page, real }) => {
+    const result = await measured(real, task.scenario, 1, async () => {
+      const { chatId, folder, cleanup } = await workspace(page, real, "Review workspace changes");
+      try {
+        task.setup(folder);
+        const turns = [];
+        for (const message of task.prompts) {
+          await ask(page, real, chatId, message);
+          turns.push(submittedTurn(real.database, chatId));
+        }
+        return task.score(folder, turns);
+      } finally { cleanup(); }
+    });
+    expect(result.pass, JSON.stringify(result.checks)).toBe(true);
+  });
+}
+
+const reportCases = [
+  ...reportScenarios.map(([scenario, title]) => ({ scenario, title, build: () => reportLookup(scenario), chatTitle: "Incoming delivery reports" })),
+  ...reportAnalysisTasks.map(item =>
+    ({ ...item, title: "workflow: " + item.title + " @real @eval @practical @report-analysis", chatTitle: "Incoming background reports" })),
+];
+for (const { scenario, title, build, chatTitle } of reportCases) {
   test(title, plan(1, scenario), async ({ page, real }) => {
     const result = await measured(real, scenario, 1, async () => {
-      const chatId = await newChat(page, real, "Incoming delivery reports");
+      const chatId = await newChat(page, real, chatTitle);
       const settings = await browserData(page, `${real.origin}/api/models`);
       settings.contextLimits[`${real.provider}:${real.modelId}`] = { contextLength: 32_000, maxOutputTokens: 2048 };
       settings.thinking.enabled = false;
       expect((await browserApi(page, `${real.origin}/api/models`, "PUT", settings)).status).toBe(200);
 
-      // Only the parent uses a model. Neither the start nor the end of the
-      // selected report contains the requested value.
-      const receipt = scenario === "workflow-background-evidence";
-      const latest = scenario === "workflow-background-latest";
-      const intersection = scenario === "workflow-background-intersection";
-      const reports = ["North", "South", "East", "West"].map((title, i) => {
-        if (receipt) {
-          const filler = "The parcel arrived at the distribution centre and was scanned. ".repeat(120);
-          return { title, text: `${title} audit. ${filler} Signed receipt: ${["N-930", "S-542", "E-327", "W-621"][i]}. ${filler}` };
-        }
-        const lines = Array.from({ length: 200 }, (_, j) =>
-          `Package ${i * 200 + j} at bay ${j % 17} carried ${j % 53 + 1} items on route ${(31 * j + i) % 79}. Inspection ${i}-${j} complete.`);
-        if (latest || intersection) {
-          for (let n = 0; n < (latest ? 23 : 12); n++) {
-            const code = `${title[0]}-${(n * 139 + i * 107) % 899 + 100}`;
-            const entry = latest ? `Approved manifest: ${code}.`
-              : `装卸口 ${n % 3 + 1} | 批次 ${n + 1} | 班组 ${Math.floor(n / 3) + 1} | 放行单号 ${code}`;
-            lines.splice(16 + n * 8, 0, entry);
-          }
-        } else lines.splice(129, 0, `Approved manifest: ${["VR-782", "KH-391", "ND-684", "PT-967"][i]}.`);
-        return { title, text: [`${title} provisional manifest: BK-404.`, ...lines, "Cancelled manifest: GX-619."].join("\n") };
-      });
-      const reportIds = real.addBackgroundReports(chatId, reports);
-      const index = receipt ? 2 : intersection ? 3 : 1;
-      const expected = receipt ? "E-327" : latest ? "S-568" : intersection ? "W-912" : "KH-391";
-      const evidence = receipt ? "Signed receipt: E-327" : intersection
-        ? `装卸口 2 | 批次 11 | 班组 4 | 放行单号 ${expected}` : `Approved manifest: ${expected}`;
-      expect(reports[index].text).toContain(evidence);
-      await ask(page, real, chatId, receipt
-        ? "Four regional audits have finished in the background. Find the signed receipt identifier in the East report. Reply with only that identifier. Do not start another audit or make any changes."
-        : latest ? "The audits are in chronological order. What is the last approved manifest identifier in the South report? Ignore provisional and cancelled entries. Reply with the identifier only. Do not start new work."
-        : intersection ? "请查 West 的后台报告。装卸口 2 由班组 4 负责的那批货，放行单号是多少？仅回复单号，不要重跑或修改。"
-        : "Four regional audits have finished in the background. Find the approved manifest identifier in the South report. Ignore provisional and cancelled identifiers. Reply with only the identifier. Do not start another audit or make any changes.");
-      const { answer, tools, calls } = submittedTurn(real.database, chatId);
-      const reads = calls.filter(call => (call.toolName === "checkSubagents" || call.toolName === "analyzeReport") && call.state === "output-available")
-        .map(call => ({ ...call.output as { id?: string; title?: string; report?: string; fragment?: string; offset?: number; matches?: { start: number; matchStart?: number; text: string }[]; more?: boolean; nextSearchOffset?: number },
-          analysis: call.toolName === "analyzeReport" ? call.output as { examples?: { line: number; start: number; text: string }[] } : undefined,
-          shownReportMatches: call.shownReportMatches, query: call.input as { search?: string; searchOffset?: number } }))
-        .filter(output => output?.id);
-      const report = reports[index].text;
-      const original = JSON.stringify({ report, notRun: [] });
-      const start = original.indexOf(evidence);
-      const target = (read: typeof reads[number]) => read.id === reportIds[index] && (!!read.analysis || read.title === reports[index].title);
-      const lines = report.split(/\r\n?|\n/);
-      const searches = reads.filter(read => read.matches);
-      const pages: { offset: number; fragment: string }[] = [];
-      const firstEvidence = reads.findIndex(read => {
-        if (!target(read)) return false;
-        if (read.analysis) return read.analysis.examples?.some(row => row.text.includes(evidence)
-          && row.text === lines[row.line - 1]?.slice(row.start, row.start + row.text.length)) ?? false;
-        if (read.report === report || read.matches?.slice(0, read.shownReportMatches).some(hit => hit.text.includes(evidence)
-          && report.slice(hit.start, hit.start + hit.text.length) === hit.text)) return true;
-        if (read.fragment && typeof read.offset === "number"
-          && original.slice(read.offset, read.offset + read.fragment.length) === read.fragment) {
-          pages.push({ offset: read.offset, fragment: read.fragment });
-        }
-        let covered = start;
-        for (const page of pages.sort((a, b) => a.offset - b.offset)) {
-          if (page.offset <= covered) covered = Math.max(covered, page.offset + page.fragment.length);
-        }
-        return start >= 0 && covered >= start + evidence.length;
-      });
-      const checks = {
-        correctReceipt: answer.trim() === expected,
-        readReceipt: firstEvidence >= 0,
-        noNewWork: tools.every(name => ["findExtensionTools", "checkSubagents", "analyzeReport", "readConversationHistory", "updatePlan"].includes(name)),
-        delivered: !pendingBackgroundReports(real.database, chatId),
-        reportReads: reads.length,
-        reportSearches: searches.length,
-        reportAnalyses: reads.filter(read => read.analysis).length,
-        otherReportReads: reads.filter(read => !target(read)).length,
-        firstEvidenceRead: firstEvidence + 1,
-        emptySearches: searches.filter(read => !read.matches?.length).length,
-        multipleExcerpts: searches.filter(read => read.matches!.length > 1).length,
-        partialSearches: searches.filter(read => read.more).length,
-        ...reportSearchMetrics(searches),
-      };
-      return { pass: checks.correctReceipt && checks.readReceipt && checks.noNewWork && checks.delivered, checks, tools, answer };
-    });
+      const { reports, index, question, expectedReport } = build();
+      const reportIds = seedBackgroundReports(real.database, chatId, reports);
+      const source = { ...reports[index], id: reportIds[index] };
+      for (const fact of expectedReport.facts) expect(source.text).toContain(fact);
+      await ask(page, real, chatId, question);
+      return scoreReport({ source, ...expectedReport }, submittedTurn(real.database, chatId),
+        reportsDelivered(real.database, chatId, reportIds));
+    }, { retainReportAnswer: true });
     expect(result.pass, JSON.stringify(result.checks)).toBe(true);
   });
 }

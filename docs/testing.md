@@ -133,7 +133,42 @@ Start with `-g "subagent-context-review-fork"` to measure one case. Check the se
 
 To compare report retrieval, run `tests/e2e/real-eval.spec.ts -g "inside a long background report|long background ledgers|repeated background records" --repeat-each=2` with the same real-model options on each build. The cases cover a single detail, distracting identifiers, chronological order and matching two conditions. Each checks the exact answer, original evidence from the selected report, delivery and absence of new work. Compare total input across all model requests and the largest individual request. Keep failures in the totals and report provider charges separately because prompt caching can vary.
 
-`reportReads` counts successful reads by ID, including searches. `firstEvidenceRead` gives the first read that supplied the required passage, or zero if none did. It does not prove the model checked every candidate. `multipleExcerpts` counts searches with several passages. Nearby hits can share a passage. Inspect empty searches, other reports, repeat queries and continuation counts separately. Search continuation uses `nextSearchOffset` with the same ID and literal. Full JSON pages use a separate `nextOffset`.
+`reportReads` counts successful reads by ID, including searches. `firstEvidenceRead` gives the first read by which all required passages were available, or zero if incomplete. `multipleExcerpts` counts searches with several passages. Nearby hits can share a passage. Search continuation uses `nextSearchOffset` with the same ID and literal. Full JSON pages use a separate `nextOffset`. `rejectedSearchCursors` counts explicit cursor rejections even after recovery. `repeatedCalculations` counts repeated queries on the same source, ignoring filter order and changes to the proposed answer. A repeated call may be useful after context loss.
+
+The report summary separates the following checks. Run `node --import ./tests/helpers/register-typescript.ts --test tests/harness/evaluation.test.ts tests/harness/report-evaluation.test.ts` to check the scoring offline with synthetic replies and the local report calculator.
+
+- **Ordered values** checks the sequence of identifiers or numbers in the last answer step, including duplicates. When step data is absent it uses the saved visible text. **Format** checks the entire visible reply for the requested number of values, syntax and separator. These checks describe the text even if delivery failed. Review ambiguous prose manually, especially negations or discussion of several candidates.
+- **Answer reported** requires a successful saved message with a `reported` disposition and success of any linked final run. **Strict passes** retain the exact reply, source evidence, allowed tools, delivery of the seeded reports and execution checks. An unexecuted action can produce a `blocked` disposition on a correct read-only answer.
+- **Direct coverage** counts required passages in saved `checkSubagents` results from the target report. The evaluator replays searches, follows returned cursors and respects the saved limit on visible matches. **Evidence** also accepts matching excerpts from a replayed `analyzeReport` result, including adjacent records. A scan total adds no direct coverage. Saved results cannot prove every passage reached the model after context compression.
+- **Verified calculation** requires one call with the correct source, a declared query and its full expected scope, a matching result and a successful replay on the original body. The individual columns can reflect different calls. A replay can reproduce an incorrect query or an unavailable result. The evaluator accepts reordered literal filters and ignores the proposed `verify` value when comparing conditions. Alternative extraction patterns or query strategies need explicit expectations. Source and replay apply to attempts with a calculation. Tasks without a single expected calculation, such as a pair of independent selections, skip the other calculation checks.
+
+### Practical workflows
+
+The default `@eval` selection contains 59 tests, including 12 fixed `@baseline` tests and 13 `@practical` tests. The two groups do not overlap. Each practical test runs once per Playwright repetition. Running all of `test:real` or `@eval` now includes these 13 tests and can increase spending. Use `--grep-invert "@practical"` to exclude them.
+
+Select all 13 with `-g "@practical"` or choose a group below. The pricing repair belongs to both the terminal and workspace groups and runs once when both match.
+
+| Selector | Tasks | Evidence |
+| --- | --- | --- |
+| `@report-analysis` | 6 | Immediate neighbors, reverse order, an empty selection, repeated tags, signed decimals in a bounded interval and member IDs shared across groups. Pending edits are excluded. |
+| `@terminal-operations` | 5 | A permanent failure, one permitted retry, a background stderr diagnostic, separate working directories and a pricing repair. Check process IDs, exits, output and requested side effects. |
+| `@workspace-tasks` | 3 | Reproduce and repair a failing check, reconcile payments after a cutoff correction, preview a configuration rollout and narrow its scope. Both turns, original files, write receipts, readbacks and final contents contribute to the score. |
+
+Run the scripted route tests locally with `node --import ./tests/helpers/register-typescript.ts --test tests/server/practical-evaluation.test.ts`. These use synthetic model decisions, the chat route, local tools, temporary files, real Node processes and SQLite. The terminal tests use the desktop PowerShell path on Windows. The summary counts command calls, status checks, stops and log reads separately. A successful status check can report a failed process. Each saved diagnostic must match the command, stream, original line number and text.
+
+Preview a selection without contacting a provider. For paid comparisons use the same selectors with the provider options and spending checks below.
+
+```powershell
+npm.cmd run test:real -- --list -g "@eval"
+npm.cmd run test:real -- --list -g "@baseline"
+npm.cmd run test:real -- --list -g "@practical"
+npm.cmd run test:real -- --list -g "@eval" --grep-invert "@practical"
+
+# Call the runner directly so npm.cmd cannot interpret the pipe as a shell command.
+node scripts/on-demand.mjs real --list -g "@terminal-operations|@workspace-tasks"
+```
+
+### Running model comparisons
 
 Check the provider's remaining quota first. Run the ordinary conversation alone, inspect its report and compare the charge with provider billing before deciding how many more tests to run.
 
@@ -172,7 +207,9 @@ Run `node scripts/eval-report.mjs <file>` to compare suites. Each table shows th
 
 The evaluator matches each submitted message to its saved reply and linked runs in the isolated SQLite database. A restart scenario checks the interrupted execution and its continuation explicitly. The trace retains execution status, offered tools when available, steps, approvals, model calls, context limits and compaction counts. Calls without a usage link are counted separately and excluded from the attributed totals. Their presence marks cost comparisons as incomplete. The JSONL omits answer text, tool inputs and outputs, reasoning and free-form error text. Model and application failures with identifiable causes are separated from environment problems, unmet acceptance checks and unclassified exceptions.
 
-The `workflow:` scenarios cover cited handoffs, code and spreadsheet verification, long context, restart recovery, corrected file organization instructions and a manually triggered unattended task. Where the fixture provides independent evidence, checks count false completion claims, missed constraints, duplicate operations, successful recovery and scripted user interventions. Keep the same model, budget, repeat count and scenario filter when comparing changes.
+Only synthetic report scenarios explicitly configured to retain replies write a separate `<RIA_EVAL_OUT>.reports.jsonl` file. Match it to the main trace by `attemptId`. It contains the complete visible reply, the last step's text, delivery state and per-call calculation checks. Keep this file local. The summary command reads only the main log.
+
+The `workflow:` scenarios cover cited handoffs, code and spreadsheet verification, long context, restart recovery, corrected file organization instructions and a manually triggered unattended task. This filter also selects the practical workspace and report analysis cases. Where the fixture provides independent evidence, checks count false completion claims, missed constraints, duplicate operations, successful recovery and scripted user interventions. Keep the same model, budget, repeat count and scenario filter when comparing changes.
 
 ```powershell
 $env:RIA_EVAL_OUT = ".desktop-data/eval/workflows.jsonl"

@@ -38,8 +38,6 @@ export type RealModel = {
   restart(): Promise<void>;
   /** Simulates an unavailable vision input path in this scenario's temporary library. */
   disableChatImageInput(): void;
-  /** Seed fixed, finished evidence only in this scenario's temporary service. */
-  addBackgroundReports(chatId: string, reports: { title: string; text: string }[]): string[];
   /** The model's usage in this scenario's service so far. */
   usage(page: Page): Promise<Usage>;
 };
@@ -162,19 +160,6 @@ export const test = base.extend<{ real: RealModel }>({
       await runTest({ origin: service.origin, database: service.database, provider, modelId, imageModelId, chatImageInput: registered.body.data.supportsImageInput === true,
         restart: service.restart,
         usage: target => readUsage(target, service.origin),
-        addBackgroundReports(chatId, reports) {
-          const db = new DatabaseSync(service.database, { timeout: 5000 });
-          try {
-            const insert = db.prepare(`INSERT INTO subagent_runs
-              (id, chatId, toolCallId, title, task, background, status, report, finishedAt)
-              VALUES (?, ?, ?, ?, 'Review delivery receipts', 1, 'done', ?, CURRENT_TIMESTAMP)`);
-            return reports.map(({ title, text }, i) => {
-              const id = "sa_" + String(i).padStart(12, "0");
-              insert.run(id, chatId, "review-" + i, title, text);
-              return id;
-            });
-          } finally { db.close(); }
-        },
         disableChatImageInput() {
           const db = new DatabaseSync(service.database, { timeout: 5000 });
           try {

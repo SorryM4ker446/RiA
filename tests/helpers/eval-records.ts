@@ -15,8 +15,16 @@ export function attemptId(group: string, scenario: string, run: number) {
   return `${group}/${scenario}/${run}`;
 }
 
-export function appendEval(event: Record<string, unknown>) {
-  const file = resolve(process.env.RIA_EVAL_OUT ?? ".desktop-data/eval/latest.jsonl");
+function appendRecord(event: Record<string, unknown>, suffix: string) {
+  const file = resolve(process.env.RIA_EVAL_OUT ?? ".desktop-data/eval/latest.jsonl") + suffix;
   mkdirSync(dirname(file), { recursive: true });
   appendFileSync(file, JSON.stringify({ ...event, at: new Date().toISOString() }) + "\n");
+}
+
+export function appendEval(event: Record<string, unknown>) {
+  appendRecord(event, "");
+}
+
+export function appendReportAnswer(event: Record<string, unknown>) {
+  appendRecord(event, ".reports.jsonl");
 }

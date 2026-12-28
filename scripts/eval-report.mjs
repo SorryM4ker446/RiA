@@ -72,6 +72,7 @@ function contextMetrics(started) {
     metric(replies.map(reply => reply?.toolDefinitionTokens), true),
     calls("findExtensionTools"), calls("readConversationHistory"), calls("readTerminalLog"), calls("checkSubagents"),
     metric(steps.map(items => items?.filter(step => step.state === "failed").length)),
+    calls("runTerminalCommand"), calls("checkTerminalCommand"), calls("stopTerminalCommand"),
   ];
 }
 
@@ -122,9 +123,22 @@ for (const [id, rows] of sessions) {
   }
   const failures = Map.groupBy(rows.filter(row => row.failureType), row => row.failureType);
   if (failures.size) console.log("\nReasons " + [...failures].map(([key, group]) => `${key} ${group.length}`).join(", "));
+  const reports = rows.filter(row => row.report === true && row.started);
+  if (reports.length) {
+    const ratio = key => {
+      const values = reports.map(row => row.checks?.[key]).filter(value => typeof value === "boolean");
+      return values.length ? `${values.filter(Boolean).length}/${values.length}` : "-";
+    };
+    console.log("\nReport checks use measured attempts. Strict passes include all starts. Source and replay require a calculation. Query checks also require a declared expectation.");
+    console.log("\n| Strict passes | Answer reported | Ordered values | Format | Direct coverage | Evidence | Source | Conditions | Scope | Replay | Result | Verified calculation |");
+    console.log("| --- | --- | --- | --- | --- | --- | --- | --- | --- | --- | --- | --- |");
+    console.log("| " + [`${reports.filter(row => row.status === "passed").length}/${reports.length}`,
+      ...["answerReported", "answerValuesMatch", "formatCorrect", "directCoverage", "readReceipt", "calculationSource",
+        "calculationConditions", "calculationScope", "calculationReplay", "calculationResult", "calculationVerified"].map(ratio)].join(" | ") + " |");
+  }
   console.log("\nUsage includes linked requests only. Folds count in-turn compactions. Tool definitions are estimated tokens averaged over the last step of each saved reply. A dash indicates missing data.");
-  console.log("\n| Scenario | Input tokens | Output tokens | Summary calls | Folds | Mean tool definitions | Discovery calls | History reads | Log reads | Agent checks | Failed tools |");
-  console.log("| --- | --- | --- | --- | --- | --- | --- | --- | --- | --- | --- |");
+  console.log("\n| Scenario | Input tokens | Output tokens | Summary calls | Folds | Mean tool definitions | Discovery calls | History reads | Log reads | Agent checks | Failed tools | Terminal runs | Status checks | Stop calls |");
+  console.log("| --- | --- | --- | --- | --- | --- | --- | --- | --- | --- | --- | --- | --- | --- |");
   for (const [name, entries] of scenarios) {
     console.log("| " + [name, ...contextMetrics(entries.filter(row => row.started))].join(" | ") + " |");
   }

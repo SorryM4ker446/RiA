@@ -58,14 +58,30 @@ test("browser suites that own their servers build once without starting a shared
   } finally { remove(); }
 });
 
-test("listing real model scenarios never requests a key or launches a service", () => {
-  const listed = spawnSync(process.execPath, ["scripts/on-demand.mjs", "real", "--list", "--reporter=list"], {
-    encoding: "utf8", windowsHide: true,
-    env: { ...process.env, RIA_REAL_PROVIDER: "", RIA_REAL_MODEL: "", RIA_REAL_API_KEY: "" },
-  });
-  assert.equal(listed.status, 0, listed.stderr);
-  assert.match(listed.stdout, /@real/);
-  assert.doesNotMatch(listed.stdout, /Real-model scenarios with|Creating an optimized production build/);
+test("real model listings include practical evaluations by tag without a key or service", () => {
+  function list(tag?: string) {
+    const extra = tag ? ["-g", tag] : [];
+    const listed = spawnSync(process.execPath, ["scripts/on-demand.mjs", "real", "--list", "--reporter=list", ...extra], {
+      encoding: "utf8", windowsHide: true,
+      env: { ...process.env, RIA_REAL_PROVIDER: "", RIA_REAL_MODEL: "", RIA_REAL_API_KEY: "" },
+    });
+    assert.equal(listed.status, 0, listed.stderr);
+    assert.match(listed.stdout, /@real/);
+    assert.doesNotMatch(listed.stdout, /Real-model scenarios with|Creating an optimized production build/);
+    return listed.stdout.split(/\r?\n/).filter(line => line.includes("@real"));
+  }
+  const evaluations = list().filter(line => line.includes("@eval"));
+  const practical = evaluations.filter(line => line.includes("@practical"));
+  assert.equal(practical.length, 13);
+  assert.deepEqual(list("@practical"), practical);
+  assert.ok(practical.every(line => !line.includes("@baseline")));
+  assert.equal(evaluations.filter(line => line.includes("@baseline")).length, 12);
+  assert.equal(practical.filter(line => line.includes("@terminal-operations")).length, 5);
+  assert.equal(practical.filter(line => line.includes("@workspace-tasks")).length, 3);
+  assert.equal(practical.filter(line => line.includes("@report-analysis")).length, 6);
+  const combined = list("@terminal-operations|@workspace-tasks");
+  assert.equal(combined.length, 7, "the pricing repair belongs to both groups and must run only once");
+  assert.deepEqual(combined, practical.filter(line => line.includes("@terminal-operations") || line.includes("@workspace-tasks")));
 });
 
 test("a first browser failure preserves a trace, screenshot and reports without retrying", { timeout: 45_000 }, async () => {

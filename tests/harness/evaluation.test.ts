@@ -1,14 +1,15 @@
 import assert from "node:assert/strict";
 import { execFileSync } from "node:child_process";
-import { readFileSync, writeFileSync } from "node:fs";
+import { existsSync, mkdirSync, readFileSync, writeFileSync } from "node:fs";
 import { resolve } from "node:path";
 import { DatabaseSync } from "node:sqlite";
 import { test, after } from "node:test";
 import type { FullConfig, Suite, TestCase, TestResult } from "@playwright/test/reporter";
-import { encodePersistedAssistantToolMessage } from "../../src/lib/ai/ui-message";
+import { ASSISTANT_TOOL_MESSAGE_PREFIX, encodePersistedAssistantToolMessage } from "../../src/lib/ai/ui-message";
 import { createTestDatabase } from "../helpers/database";
 import { measure, submittedTurn, trackSubmission } from "../helpers/eval-attempt";
-import { pendingBackgroundReports, readTurn, reportSearchMetrics } from "../helpers/eval-trace";
+import { pendingBackgroundReports, readTurn, reportsDelivered, reportSearchMetrics } from "../helpers/eval-trace";
+import { scoreReport } from "../helpers/report-evaluation";
 import { appendEval, attemptId, groupId, plan } from "../helpers/eval-records";
 import EvalReporter from "../helpers/eval-reporter";
 import { realBudget } from "../helpers/real-budget";
@@ -70,18 +71,18 @@ test("a submitted answer uses only its linked runs, even past the latest run pag
   for (let i = 0; i < 55; i++) run.run("later" + i, "chat", "succeeded", null);
   message.run("notice", "notice", "user", "late report");
   answer("late", ["later54"]);
-  const current = readTurn(database, "chat", "request");
+  const current = readTurn(database, { chatId: "chat", id: "request", runId: "first" });
   assert.deepEqual(current.tools, ["first-call", "second-call", "editProjectFile"]);
   assert.deepEqual(current.steps[0].input, { file: "private-input" });
   message.run("missing", "missing", "user", "no reply");
   message.run("next", "next", "user", "next");
   answer("next-reply", ["later54"]);
-  assert.throws(() => readTurn(database, "chat", "missing"), /No saved answer/);
-  assert.throws(() => readTurn(database, "chat", "not-submitted"), /No saved answer/);
+  assert.throws(() => readTurn(database, { chatId: "chat", id: "missing" }), /No saved answer/);
+  assert.throws(() => readTurn(database, { chatId: "chat", id: "not-submitted" }), /No saved answer/);
   run.run("wrong", "other", "succeeded", null);
   message.run("mismatched", "mismatched", "user", "mismatched");
   answer("wrong-reply", ["wrong"]);
-  assert.throws(() => readTurn(database, "chat", "mismatched"), /missing execution/);
+  assert.throws(() => readTurn(database, { chatId: "chat", id: "mismatched" }), /missing execution/);
 });
 
 test("a missing answer cannot borrow another failure or its cost from the same chat", async () => {
@@ -103,6 +104,68 @@ test("a missing answer cannot borrow another failure or its cost from the same c
   assert.equal(record.missingUsageLink, true);
   assert.equal(record.inputTokens, null);
   assert.equal(record.outputTokens, null);
+});
+
+test("a conflicting or corrupt reply cannot replace the submitted run, text or provider charge", async () => {
+  const file = process.env.RIA_EVAL_OUT = resolve(database, "../identity.jsonl");
+  const request = db.prepare(`INSERT INTO model_requests
+    (id, requestId, usageId, source, mode, modelId, status, durationMs, costUsd, costSource)
+    VALUES (?, 'request', ?, 'chat', 'chat', 'model', 'failed', 10, ?, 'provider')`);
+  for (const id of ["conflict", "damaged", "usage-conflict", "stale"]) {
+    if (id === "stale") run.run(id, "chat", "failed", "output-limit");
+    const result = await measure(database, "sample/identity/0/0", id, 1, async () => {
+      const submitted = trackSubmission("chat", id);
+      message.run(id, id, "user", "request");
+      if (id === "stale") {
+        answer(id + "-answer", [id]);
+        assert.throws(() => submittedTurn(database, "chat"), /missing execution/);
+      } else {
+        if (id === "usage-conflict") submitted.usageId = id;
+        else {
+          submitted.runId = id;
+          run.run(id, "chat", "failed", "output-limit");
+        }
+        request.run(id, id, 0.04);
+        const other = id + "-other";
+        run.run(other, "chat", "succeeded", null);
+        request.run(other, other, 0.70);
+        if (id === "damaged") message.run(other, other, "assistant", ASSISTANT_TOOL_MESSAGE_PREFIX + "private-broken");
+        else if (id === "usage-conflict") message.run(other, other, "assistant", encodePersistedAssistantToolMessage({
+          type: "assistant-tool-message", text: "private-notice", usageId: other, tools: [], completion: { delivery: "reported" },
+        }));
+        else answer(other, [other]);
+        assert.throws(() => submittedTurn(database, "chat"), /No saved answer/);
+      }
+      return { pass: true, checks: {}, tools: [], answer: "guessed" };
+    }, undefined, { retainReportAnswer: true });
+    assert.equal(result.pass, false);
+  }
+  const records = readFileSync(file, "utf8").trim().split("\n").map(line => JSON.parse(line)).filter(row => row.event === "finished");
+  assert.deepEqual(records.map(r => [r.costUsd, r.missingUsageLink]), [[0.04, false], [0.04, false], [0.04, false], [0, true]]);
+  assert.equal(records[0].failureType, "model");
+  const details = readFileSync(file + ".reports.jsonl", "utf8");
+  assert.doesNotMatch(details, /private-|guessed/);
+  assert.ok(details.trim().split("\n").every(line => JSON.parse(line).answer === null));
+});
+
+test("runner cancellation and text-only output limits cannot return a passing attempt", async () => {
+  const file = process.env.RIA_EVAL_OUT = resolve(database, "../termination.jsonl");
+  for (const runner of ["timedOut", "interrupted", "passed"]) {
+    const id = "runner-" + runner;
+    const result = await measure(database, "sample/runner/0/0", id, 1, async () => {
+      trackSubmission("chat", id).usageId = id;
+      message.run(id, id, "user", "request");
+      message.run(id + "-reply", id + "-reply", "assistant", encodePersistedAssistantToolMessage({
+        type: "assistant-tool-message", text: "partial", usageId: id, tools: [],
+        completion: runner === "passed" ? { delivery: "incomplete", reason: "output-limit" } : { delivery: "reported" },
+      }));
+      return { pass: true, checks: {}, tools: [], answer: "partial" };
+    }, () => runner);
+    assert.equal(result.pass, false);
+  }
+  const records = readFileSync(file, "utf8").trim().split("\n").map(line => JSON.parse(line)).filter(row => row.event === "finished");
+  assert.deepEqual(records.map(row => row.status), ["timedOut", "interrupted", "failed"]);
+  assert.equal(records[2].failureType, "model");
 });
 
 test("the plan survives worker loss, timeouts and thrown work; the report counts each attempt exactly once", async () => {
@@ -136,6 +199,7 @@ test("the plan survives worker loss, timeouts and thrown work; the report counts
   }
   const log = readFileSync(file, "utf8");
   assert.doesNotMatch(log, /private-/);
+  assert.equal(existsSync(file + ".reports.jsonl"), false);
   assert.match(log, /"offeredTools":\["readProjectFile"\]/);
   const summary = report(file);
   assert.match(summary, /\| Total \| 8 \| 7 \| 1\/7 \| 3 \| 1 \| 1 \| 1 \| 1 \|/);
@@ -152,7 +216,7 @@ test("historical files keep all observed repetitions, unknown costs and raw smal
   assert.match(summary, /Historical results only/);
   assert.match(summary, /1\/2/);
   assert.match(summary, /0\.020000 \(1 incomplete\) \| - \| 100, 101/);
-  assert.match(summary, /\| legacy \|(?: - \|){10}/);
+  assert.match(summary, /\| legacy \|(?: - \|){13}/);
 });
 
 test("context metrics separate linked requests, per-reply estimates and executed tools", async () => {
@@ -184,7 +248,11 @@ test("context metrics separate linked requests, per-reply estimates and executed
     }
     db.exec(`INSERT INTO agent_steps(id, runId, position, kind, toolName, parentToolCallId, state)
       VALUES ('child', 'first-reply', 2, 'tool', 'readTerminalLog', 'parent', 'failed'),
-             ('approval', 'first-reply', 3, 'approval', 'checkSubagents', NULL, 'done')`);
+             ('approval', 'first-reply', 3, 'approval', 'checkSubagents', NULL, 'done'),
+             ('proposal', 'last-reply', 2, 'approval', 'runTerminalCommand', NULL, 'done'),
+             ('launched', 'last-reply', 3, 'tool', 'runTerminalCommand', NULL, 'done'),
+             ('poll', 'last-reply', 4, 'tool', 'checkTerminalCommand', NULL, 'done'),
+             ('finish', 'last-reply', 5, 'tool', 'checkTerminalCommand', NULL, 'done')`);
     request.run("summary", "first-reply", "summary", 300, null);
     request.run("unrelated", "outside", "summary", 999, 999);
     return { pass: true, checks: {}, tools: ["findExtensionTools"], answer: "private-text" };
@@ -198,7 +266,7 @@ test("context metrics separate linked requests, per-reply estimates and executed
   assert.equal(record.trace.replies[0].toolDefinitionTokens, 150);
   assert.equal(record.trace.replies[1].toolDefinitionTokens, 0);
   const summary = report(file);
-  assert.match(summary, /\| context \| 1250 \| 40 \(2\/3 known\) \| 1 \| 2 \| 75\.0 \| 1 \| 1 \| 1 \| 0 \| 1 \|/);
+  assert.match(summary, /\| context \| 1250 \| 40 \(2\/3 known\) \| 1 \| 2 \| 75\.0 \| 1 \| 1 \| 1 \| 0 \| 1 \| 1 \| 2 \| 0 \|/);
 });
 
 test("a late unrelated failure and model call cannot change the submitted answer's score or charge", async () => {
@@ -231,4 +299,107 @@ test("a late unrelated failure and model call cannot change the submitted answer
   assert.equal(record.costUsd, 0.02);
   assert.equal(record.trace.runs.length, 1);
   assert.equal(record.trace.runs[0].agents[0].delivered, 1);
+});
+
+test("report delivery requires every seeded report to be present, finished and received", () => {
+  const received = () => reportsDelivered(database, "other", ["east", "west"]);
+  assert.equal(received(), false);
+  db.exec(`INSERT INTO subagent_runs(id, chatId, toolCallId, title, task, background, status, delivered)
+    VALUES ('east', 'other', 'e', 'East', 'read', 1, 'done', 1), ('west', 'other', 'w', 'West', 'read', 1, 'done', 0)`);
+  assert.equal(received(), false);
+  db.exec("UPDATE subagent_runs SET delivered = 1 WHERE id = 'west'");
+  assert.equal(received(), true);
+  assert.equal(reportsDelivered(database, "other", ["east", "east"]), false);
+  db.exec("UPDATE subagent_runs SET status = 'failed' WHERE id = 'east'");
+  assert.equal(received(), false);
+});
+
+test("synthetic reports retain only their own visible answers and dispositions outside the shared log", async () => {
+  const file = process.env.RIA_EVAL_OUT = resolve(database, "../synthetic.jsonl");
+  const group = "sample/reports/0/0";
+  appendEval({ event: "suite", suiteId: "sample" });
+  const prefix = "Checking the other entry T-28. ".repeat(6);
+  const text = "Selected T-94";
+  for (const [i, delivery] of (["reported", "incomplete", "blocked"] as const).entries()) {
+    const id = "synthetic-" + i;
+    appendEval({ event: "planned", group, attemptId: attemptId(group, "lookup", i), scenario: "lookup", run: i });
+    const result = await measure(database, group, "lookup", i, async () => {
+      trackSubmission("chat", id);
+      message.run(id, id, "user", "private-request");
+      run.run(id, "chat", i === 1 ? "failed" : "succeeded", i === 1 ? "output-limit" : null);
+      tool.run(id, id, "checkSubagents");
+      const before = i === 0 ? prefix : "";
+      message.run(id + "-answer", id + "-answer", "assistant", encodePersistedAssistantToolMessage({
+        type: "assistant-tool-message", text: before + "T-94", reasoning: "private-reasoning", runId: id,
+        completion: { delivery, reason: i === 1 ? "output-limit" : undefined },
+        steps: [{ calls: ["lookup"], text: before, reasoning: "private-step" }, { calls: [], text: "T-94" }],
+        tools: [{ toolName: "checkSubagents", toolCallId: "lookup", state: "output-available",
+          input: { id: "east" }, output: { id: "east", status: "done", title: "East", report: text } }],
+      }));
+      message.run(id + "-late", id + "-late", "user", "private-notice");
+      answer(id + "-other", [id]);
+      return scoreReport({ source: { id: "east", title: "East", text }, facts: [text],
+        answer: { values: ["T-94"], token: /T-\d+/ }, calculations: [] }, submittedTurn(database, "chat"), true);
+    }, undefined, { retainReportAnswer: true });
+    assert.equal(result.checks.answerValuesMatch, true);
+    assert.equal(result.checks.formatCorrect, i !== 0);
+    assert.equal(result.pass, i === 2);
+  }
+  const log = readFileSync(file, "utf8");
+  const details = readFileSync(file + ".reports.jsonl", "utf8");
+  assert.doesNotMatch(log, /T-94|T-28|private-/);
+  assert.doesNotMatch(details, /private-|Selected T-94/);
+  const records = details.trim().split("\n").map(line => JSON.parse(line));
+  assert.equal(records[0].attemptId, attemptId(group, "lookup", 0));
+  assert.equal(records[0].answer, prefix + "T-94");
+  assert.equal(records[0].finalAnswer, "T-94");
+  assert.deepEqual(records.map(r => [r.delivery, r.runStatus, r.status]), [
+    ["reported", "succeeded", "failed"], ["incomplete", "failed", "failed"], ["blocked", "succeeded", "passed"],
+  ]);
+  assert.equal(records[1].reason, "output-limit");
+  const summary = report(file);
+  assert.match(summary, /\| Strict passes \| Answer reported \| Ordered values \| Format \|/);
+  assert.match(summary, /\| 1\/3 \| 1\/3 \| 3\/3 \| 2\/3 \| 3\/3 \| 3\/3 \|(?: - \|){6}/);
+  assert.doesNotMatch(summary, /T-94|T-28|private-/);
+});
+
+test("report summaries keep ungraded calculations and lost workers out of measured query checks", () => {
+  const file = process.env.RIA_EVAL_OUT = resolve(database, "../denominator.jsonl");
+  appendEval({ event: "suite", suiteId: "sample" });
+  for (const scenario of ["count", "pair", "interrupted"]) {
+    const group = "sample/" + scenario + "/0/0";
+    const row = { scenario, group, run: 1, report: true, attemptId: attemptId(group, scenario, 1) };
+    appendEval({ ...row, event: "planned" });
+    appendEval({ ...row, event: "started" });
+    if (scenario !== "interrupted") appendEval({ ...row, event: "finished", status: "passed", checks: {
+      calculationSource: true, calculationReplay: true, ...(scenario === "count" && {
+        calculationConditions: true, calculationScope: true, calculationResult: true, calculationVerified: true,
+      }),
+    } });
+  }
+  assert.match(report(file), /\| 2\/3 \|(?: - \|){5} 2\/2 \| 1\/1 \| 1\/1 \| 2\/2 \| 1\/1 \| 1\/1 \|/);
+});
+
+test("an answer with only a usage ID is reported and a failed detail write still accounts for the attempt", async () => {
+  const file = process.env.RIA_EVAL_OUT = resolve(database, "../write-error.jsonl");
+  mkdirSync(file + ".reports.jsonl");
+  await assert.rejects(measure(database, "sample/text/0/0", "text", 1, async () => {
+    trackSubmission("chat", "plain");
+    message.run("plain", "plain", "user", "private-question");
+    message.run("plain-answer", "plain-answer", "assistant", encodePersistedAssistantToolMessage({
+      type: "assistant-tool-message", text: "private-answer", usageId: "plain", tools: [], completion: { delivery: "reported" },
+    }));
+    db.exec(`INSERT INTO model_requests
+      (id, requestId, usageId, source, mode, modelId, status, durationMs, costUsd, costSource)
+      VALUES ('plain', 'plain', 'plain', 'chat', 'chat', 'model', 'success', 10, 0.01, 'provider')`);
+    return { pass: true, checks: {}, answer: "private-answer", tools: [] };
+  }, undefined, { retainReportAnswer: true }), { code: "EISDIR" });
+  const log = readFileSync(file, "utf8");
+  assert.doesNotMatch(log, /private-/);
+  const record = JSON.parse(log.trim().split("\n").at(-1)!);
+  assert.equal(record.checks.answerReported, true);
+  assert.equal(record.checks.reportRecordFailed, true);
+  assert.equal(record.status, "failed");
+  assert.equal(record.failureType, "environment");
+  assert.equal(record.costUsd, 0.01);
 });
