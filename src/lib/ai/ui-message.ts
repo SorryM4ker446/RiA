@@ -63,8 +63,15 @@ const completionSchema = z.object({
   missingEvidence: z.literal(true).optional(),
 });
 
+// The first comparable tool on approval resume follows any new report or
+// legacy update with no known position. Keep no report contents here.
+const progressBoundarySchema = z.object({
+  afterTools: z.int().nonnegative(), reportIds: z.array(z.string().min(1).max(128)).max(256),
+});
+
 export type PersistedAssistantToolMessagePayload = {
   completion?: z.infer<typeof completionSchema>;
+  progressBoundary?: z.infer<typeof progressBoundarySchema>;
   type: "assistant-tool-message";
   text: string;
   tools: PersistedAssistantToolItem[];
@@ -326,6 +333,7 @@ export function decodePersistedAssistantToolMessage(
 
     const steering = steeringRecords.safeParse(parsed.steering);
     const completion = completionSchema.safeParse(parsed.completion);
+    const progressBoundary = parsed.progressBoundary && progressBoundarySchema.safeParse(parsed.progressBoundary);
     const answeredBy = modelRefSchema.safeParse(parsed.answeredBy);
     const report = contextReportSchema.safeParse(parsed.contextBudget);
     if (report.success && answeredBy.success) report.data.modelLabel ??= `${answeredBy.data.providerId}/${answeredBy.data.modelId}`;
@@ -334,6 +342,7 @@ export function decodePersistedAssistantToolMessage(
       text: parsed.text,
       ...(steering.success ? { steering: steering.data } : {}),
       ...(completion.success ? { completion: completion.data } : {}),
+      ...(progressBoundary?.success ? { progressBoundary: progressBoundary.data } : {}),
       ...(typeof parsed.scheduled === "boolean" ? { scheduled: parsed.scheduled } : {}),
       ...(typeof parsed.usageId === "string" && /^[a-zA-Z0-9_-]{1,128}$/.test(parsed.usageId) ? { usageId: parsed.usageId } : {}),
       ...(typeof parsed.runId === "string" && /^[a-zA-Z0-9_-]{1,128}$/.test(parsed.runId) ? { runId: parsed.runId } : {}),

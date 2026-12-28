@@ -33,6 +33,8 @@ test("a corrected operation resolves only its own gap and a process exit cannot 
   const bound = (sessionId: string, revision: string) => ({ command: "test", binding: { sessionId, revision, cwd: "project" }, autoReview: { id: sessionId } });
   const retry = { ...cmd("test", ok), input: bound("new", "v1") };
   assert.equal(deliveryEvidence([{ ...error, input: bound("old", "v1") }, retry]).delivery, "reported");
+  const reordered = { binding: { cwd: "project", revision: "v1", sessionId: "another" }, command: "test" };
+  assert.equal(deliveryEvidence([{ ...error, input: bound("old", "v1") }, { ...retry, input: reordered }]).delivery, "reported");
   assert.equal(deliveryEvidence([{ ...error, input: bound("old", "v0") }, retry]).delivery, "unverified");
   for (const toolName of ["editProjectFiles", "organizeProjectFile", "organizeExternalProjectFile"]) {
     assert.equal(toolStepState(toolName, { status: "partial" }), "failed");
@@ -125,6 +127,28 @@ test("checking a failed process keeps the gap with its launch through a verified
   }
   assert.equal(deliveryEvidence([observed, ...retry]).delivery, "unverified");
   assert.equal(deliveryEvidence([observed, observed]).delivery, "unverified");
+});
+
+test("observing an older launch or a missing exit does not prove recovery of another process", () => {
+  const first = { toolName: "runTerminalCommand", state: "output-available", output: { id: "one", status: "running" } };
+  const failed = { ...first, output: { id: "two", status: "failed", exitCode: 1 } };
+  const done = { toolName: "checkTerminalCommand", state: "output-available", output: { id: "one", status: "completed", exitCode: 0 } };
+  assert.equal(deliveryEvidence([first, failed, done]).delivery, "unverified");
+  assert.equal(deliveryEvidence([first, { ...done, output: { id: "one" } }]).delivery, "unverified");
+  assert.equal(deliveryEvidence([first, { ...done, output: { ...done.output, exitCode: 7 } }]).delivery, "unverified");
+});
+
+test("a successful retry can use an equivalent working directory but must keep the same binding", () => {
+  const run = (id: string, status: string, cwd?: string, identity = "root") => ({
+    toolName: "runTerminalCommand", state: "output-available", output: { id, status },
+    input: { command: "build", ...(cwd ? { cwd } : {}), binding: { sessionId: id, cwd: "/work", directoryIdentity: identity } },
+  });
+  const failed = run("one", "failed", ".\\");
+  for (const cwd of [undefined, ".", "././"]) {
+    assert.equal(deliveryEvidence([failed, run("two", "completed", cwd)]).delivery, "reported");
+  }
+  assert.equal(deliveryEvidence([failed, run("two", "completed", "./", "new")]).delivery, "unverified");
+  assert.equal(deliveryEvidence([failed, run("two", "completed", "work/../")]).delivery, "unverified");
 });
 
 for (const toolName of ["checkTerminalCommand", "stopTerminalCommand"]) {

@@ -592,12 +592,12 @@ test("a rejected preflight keeps background completion and undo notices for the 
   assert.equal(refused.status, 413);
   assert.equal(calls.mock.calls.length, 0);
   assert.match(prepareUndoContext(chatId)!.text, /reverted.txt/);
-  assert.ok(prepareBackgroundCommandContext(chatId)?.text.includes(input.binding.sessionId));
+  assert.ok((await prepareBackgroundCommandContext(chatId))?.text.includes(input.binding.sessionId));
   writeFileSync(join(root, "AGENTS.md"), "Use complete sentences.");
   assert.match(await wireText(await send(chatId, user("retry"))), /Generated answer/);
   const prompt = JSON.stringify(calls.mock.calls[0].arguments[0].prompt);
   assert.match(prompt, /reverted.txt/);
   assert.ok(prompt.includes(input.binding.sessionId));
   assert.equal(prepareUndoContext(chatId), undefined);
-  assert.equal(prepareBackgroundCommandContext(chatId), undefined);
+  assert.equal(await prepareBackgroundCommandContext(chatId), undefined);
 });

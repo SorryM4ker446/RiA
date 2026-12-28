@@ -112,14 +112,20 @@ function summarizeToolResult(toolId: string, output: unknown) {
     if ("encoding" in output && typeof output.encoding === "string") summary.encoding = output.encoding;
   }
   if (!isTerminalOutputTool(toolId) || !output || typeof output !== "object" || Array.isArray(output)) return summary;
-  const { status, exitCode, log } = output as Record<string, unknown>;
+  const { status, exitCode, id, grantId, historical, modelOutputOmitted, truncated, log } = output as Record<string, unknown>;
   const reference = terminalLogReferenceSchema.safeParse(log).data;
-  const { status: _status, exitCode: _exitCode, log: _log, ...rest } = summary;
-  // These values must survive when the run record is the only saved evidence.
+  // A check's input has no grantId. Recovery needs both identifiers and
+  // the excerpt flags even if the reply was interrupted before storage.
+  for (const key of ["status", "exitCode", "id", "grantId", "historical", "modelOutputOmitted", "truncated", "log"]) delete summary[key];
   return {
     ...(typeof status === "string" ? { status } : {}),
     ...(typeof exitCode === "number" || exitCode === null ? { exitCode } : {}),
-    ...rest,
+    ...(historical === true ? { historical } : {}),
+    ...(modelOutputOmitted === true ? { modelOutputOmitted } : {}),
+    ...(typeof truncated === "boolean" ? { truncated } : {}),
+    ...(typeof id === "string" ? { id } : {}),
+    ...(typeof grantId === "string" ? { grantId } : {}),
+    ...summary,
     ...(reference ? { log: reference } : {}),
   };
 }

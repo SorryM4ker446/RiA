@@ -1,10 +1,10 @@
 import assert from "node:assert/strict";
 import { test } from "node:test";
-import { jsonSchema, type ModelMessage, type ToolSet } from "ai";
+import { jsonSchema, type ModelMessage, type ToolSet, type UIMessage } from "ai";
 import { createStepHarness } from "@/lib/agent/step-harness";
 import { analyzeReport } from "@/lib/agents/report-analysis";
 import { reportPreview, searchReport } from "@/lib/agents/report-context";
-import { checkedReports, createAnswerHarness } from "@/lib/chat/answer-harness";
+import { approvalProgress, checkedReports, createAnswerHarness } from "@/lib/chat/answer-harness";
 import { createStepContext } from "@/lib/chat/step-context";
 import { contextBudget } from "@/lib/models/context-budget";
 import { rememberToolLoading } from "@/tools/deferred";
@@ -86,6 +86,30 @@ test("updated instructions clear stale answer expectations and repeated-call his
   const mismatched = { ...calculation, toolResults: [{ ...calculation.toolResults[0], toolCallId: "other" }] };
   answer.beforeStep(loop, lookup, { ...prior, previous: mismatched })(new Set());
   assert.equal(answer.conflictsWithAnswer("13", "13"), false);
+});
+
+test("approval recovery restores only complete, distinct batches after the latest task change", () => {
+  const reply: UIMessage = { id: "pending", role: "assistant", parts: [] };
+  const done = (id: string): UIMessage["parts"][number] => ({
+    type: "tool-readProjectFile", toolCallId: id, input: { path: "ready" }, state: "output-available", output: { hash: id },
+  });
+  for (let i = 0; i < 20; i++) reply.parts.push({ type: "step-start" }, done("file-" + i));
+  const approval = { type: "tool-runTerminalCommand" as const, toolCallId: "command", input: { command: "build" },
+    state: "approval-responded" as const, approval: { id: "approve", approved: true } };
+  reply.parts.push({ type: "step-start" }, done("peer"), approval);
+  const outputs = new Map([["command", { status: "failed" }]]);
+  assert.equal(approvalProgress(reply, outputs, 0)?.length, 16);
+  const suffix = approvalProgress(reply, outputs, 19)!;
+  assert.deepEqual(suffix.map(step => step.toolCalls.map(call => call.toolCallId)), [["file-19"], ["peer", "command"]]);
+  assert.deepEqual(suffix.at(-1)?.toolResults.at(-1)?.output, { status: "failed" });
+  assert.equal(approvalProgress(reply, outputs, 21), undefined, "the boundary cuts through a batch");
+  assert.equal(approvalProgress(reply, new Map(), 0), undefined);
+  assert.equal(approvalProgress(reply, new Map([["command", { skipped: "budget" }]]), 0), undefined);
+  reply.parts.push(done("file-19"));
+  assert.equal(approvalProgress(reply, outputs, 0), undefined, "duplicated tool ID");
+  reply.parts.pop();
+  reply.parts.push({ type: "tool-readProjectFile", toolCallId: "late", input: {}, state: "input-available" });
+  assert.equal(approvalProgress(reply, outputs, 0), undefined, "a missing receipt invalidates the whole batch");
 });
 
 test("only a finished answer, yielded text or fully rejected final batch can start a revision", async () => {

@@ -8,7 +8,7 @@ import { useEffect, useState } from "react";
 import { Square, Terminal } from "lucide-react";
 import { Spinner } from "@/components/ui/spinner";
 import { Input } from "@/components/ui/input";
-import { terminalLineLimit } from "@/lib/terminal/schema";
+import { terminalExcerptCharacters, terminalLineLimit } from "@/lib/terminal/schema";
 import { Button } from "@/components/ui/button";
 import { Badge } from "@/components/ui/badge";
 import { Alert, AlertDescription } from "@/components/ui/alert";
@@ -23,6 +23,17 @@ export function terminalLimitLabel(seconds: unknown): string | null {
   if (seconds < 120) return tf("ui.chat.terminal-result.limitSeconds", { count: Math.round(seconds) });
   if (seconds < 7200) return tf("ui.chat.terminal-result.limitMinutes", { count: Math.round(seconds / 60) });
   return tf("ui.chat.terminal-result.limitHours", { count: Math.round(seconds / 360) / 10 });
+}
+
+function outputNote(result: TerminalCommandResult) {
+  if (result.historical) {
+    if (!result.truncated) return t("ui.chat.terminal-result.historical");
+    const note = tf("ui.chat.terminal-result.historicalExcerpt", { count: terminalExcerptCharacters });
+    return note + (result.log ? t(result.log.complete ? "ui.chat.terminal-result.historicalLog" : "ui.chat.terminal-result.historicalLogPartial") : "");
+  }
+  if (!result.truncated) return "";
+  if (!result.log) return t("ui.chat.terminal-result.outputTruncatedUpTo64KiB");
+  return t(result.log.complete ? "ui.chat.terminal-result.outputSavedToLog" : "ui.chat.terminal-result.outputPartlySavedToLog");
 }
 
 function TerminalLine({ id, stdin, refresh }: { id: string; stdin: NonNullable<TerminalSessionView["stdin"]>; refresh: () => void }) {
@@ -128,7 +139,7 @@ export function TerminalResult({ input, output, active }: { input: unknown; outp
       {result.stderr ? <pre aria-label={t("ui.chat.terminal-result.terminalErrorOutput")} className="chat-list-scroll max-h-48 overflow-auto whitespace-pre-wrap break-words rounded-md border p-3 font-mono text-xs text-destructive">{result.stderr}</pre> : null}
       {sessionId && live?.id === sessionId && live.stdin && result.status === "running" && !stopping && !error
         ? <TerminalLine key={sessionId} id={sessionId} stdin={live.stdin} refresh={() => setRetry(value => value + 1)} /> : null}
-      <p className="text-muted-foreground">{t("ui.chat.terminal-result.exitCode")}{result.exitCode ?? "—"}{result.truncated ? t(result.log ? (result.log.complete ? "ui.chat.terminal-result.outputSavedToLog" : "ui.chat.terminal-result.outputPartlySavedToLog") : "ui.chat.terminal-result.outputTruncatedUpTo64KiB") : ""}</p>
+      <p className="text-muted-foreground">{t("ui.chat.terminal-result.exitCode")}{result.exitCode ?? "—"}{outputNote(result)}</p>
     </> : null}
     {error && (!final || (final.background && final.status === "running")) ? <Alert variant="destructive"><AlertDescription className="flex flex-wrap items-center gap-2">{localizeMessage(error)}<Button size="sm" variant="outline" onClick={() => setRetry(value => value + 1)}>{t("ui.chat.terminal-result.retryLoading")}</Button></AlertDescription></Alert> : null}
   </section>;

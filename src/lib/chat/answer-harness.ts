@@ -1,14 +1,57 @@
-import type { ModelMessage, ToolSet } from "ai";
+import type { ModelMessage, ToolSet, UIMessage } from "ai";
 import type { StepHarness } from "@/lib/agent/step-harness";
-import type { ToolStep } from "@/lib/agent/tool-progress";
+import { progressWindow, type ToolStep } from "@/lib/agent/tool-progress";
 import { calculationReminder, prepareReportNotice, reportFollowUp, reportNoticeBudget, type ReportPreview } from "@/lib/agents/report-context";
 import { estimateTextTokens } from "@/lib/models/input-size";
 import { toolLoadingOf } from "@/tools/deferred";
 import { planReminder } from "@/tools/definitions/update-plan";
 import { reportAnswerExpectation } from "./finish-reason";
+import { completedToolName, skippedToolCall } from "./tool-outcome";
 import type { createStepContext } from "./step-context";
 
 type Context = Pick<ReturnType<typeof createStepContext>, "report" | "visibleReportEvidence" | "setStepNotes">;
+
+/** Rebuild only the completed suffix of this server-restored reply. The SDK
+ * executes approved calls before step zero, outside the normal step list.
+ * Preserve batch boundaries and discard partial, denied or ambiguous batches. */
+export function approvalProgress(message: UIMessage, outputs: ReadonlyMap<string, unknown>, afterTools: number) {
+  if (message.role !== "assistant" || !outputs.size) return;
+  const steps: ToolStep[] = [];
+  const seen = new Set<string>();
+  let toolCalls: ToolStep["toolCalls"][number][] = [], toolResults: ToolStep["toolResults"][number][] = [];
+  let index = 0, resumed = false;
+  const flush = () => {
+    if (!toolCalls.length || toolCalls.length !== toolResults.length) {
+      steps.length = 0;
+      resumed = false;
+    } else {
+      steps.push({ toolCalls, toolResults });
+      if (steps.length > progressWindow) steps.shift();
+    }
+    toolCalls = [];
+    toolResults = [];
+  };
+  for (const part of message.parts) {
+    if (part.type === "step-start") { flush(); continue; }
+    if (!("toolCallId" in part)) continue;
+    const { toolCallId, input } = part;
+    if (seen.has(toolCallId)) return;
+    seen.add(toolCallId);
+    const toolName = part.type === "dynamic-tool" ? part.toolName : part.type.slice(5);
+    toolCalls.push({ toolCallId, toolName, input });
+    if (++index <= afterTools) continue;
+    if (part.state === "approval-responded" && part.approval.approved && outputs.has(toolCallId)) {
+      const output = outputs.get(toolCallId);
+      if (output === undefined || skippedToolCall({ state: "output-available", output })) continue;
+      toolResults.push({ toolCallId, output });
+      resumed = true;
+    } else if (part.state === "output-available" && completedToolName(part) && part.output !== undefined) {
+      toolResults.push({ toolCallId, output: part.output });
+    }
+  }
+  flush();
+  return resumed && steps.length ? steps : undefined;
+}
 
 /** Only a full lookup delivers both the report and its pending actions.
  * Search results and JSON fragments still need the background notice. */
@@ -91,11 +134,11 @@ export function createAnswerHarness(harness: StepHarness, stepContext: Context, 
 
   let expectedAnswer: string | null | undefined;
   function beforeStep(progress: ReturnType<StepHarness["startLoop"]>, stepMessages: ModelMessage[], input: {
-    first: boolean; previous?: ToolStep; revised: boolean; instructions: string[];
-    reports?: { previews: ReportPreview[]; running: number } | null;
+    first: boolean; previous?: ToolStep; resumed?: readonly ToolStep[]; revised: boolean; instructions: string[];
+    reports?: { previews: ReportPreview[]; running: number; replayed?: boolean } | null;
   }) {
     const { previous, reports } = input;
-    const changed = input.revised || !!reports?.previews.length;
+    const changed = input.revised || (!!reports?.previews.length && !reports.replayed);
     if (reports) {
       subagentReports.push(...reports.previews);
       stillRunning = reports.running;
@@ -111,7 +154,8 @@ export function createAnswerHarness(harness: StepHarness, stepContext: Context, 
     const notes: ModelMessage[] = reminder ? [{ role: "user", content: [{ type: "text", text: reminder }] }] : [];
     if (updates.length) notes.push({ role: "user", content: [{ type: "text", text:
       "[RiA: The user updated this task while it ran. The following messages are in order. Reconsider the plan, pending actions, approvals and delegated work. Check effects already started before proceeding. Do not reuse earlier approvals or repeat completed actions.]" }] });
-    const advice = progress.beforeStep(changed ? undefined : previous);
+    const resumed = !changed && !previous ? input.resumed : undefined;
+    const advice = progress.beforeStep(changed ? undefined : previous ?? resumed?.at(-1), resumed?.slice(0, -1));
     otherNotes = [...notes, ...advice, ...updates];
     answerOnly = progress.finalAnswerOnly;
     refreshStepNotes(stepMessages);

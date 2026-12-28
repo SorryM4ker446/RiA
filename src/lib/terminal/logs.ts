@@ -27,6 +27,19 @@ async function readMeta(id: string): Promise<Meta | null> {
   try { return metaSchema.parse(JSON.parse(await readFile(join(logDirectory(id), "meta.json"), "utf8"))); } catch { return null; }
 }
 
+/** An exit can outlive its cached log. Never recommend another run's log. */
+export async function retainedTerminalLog(reference: TerminalLogReference, command: { id: string; grantId: string; runId: string | null }) {
+  if (reference.id !== command.id || !(Date.parse(reference.expiresAt) > Date.now())) return;
+  const meta = await readMeta(reference.id);
+  if (!meta || meta.id !== command.id || meta.grantId !== command.grantId || meta.runId !== command.runId
+      || !(Date.parse(meta.expiresAt) > Date.now())) return;
+  for (const stream of ["stdout", "stderr"] as const) {
+    const file = await stat(join(logDirectory(reference.id), `${stream}.log`)).catch(() => null);
+    if (!file?.isFile() || file.size !== reference[`${stream}Bytes`]) return;
+  }
+  return reference;
+}
+
 /**
  * Background commands start a log before launch. Longer foreground commands
  * start one with the output captured so far. Write failures, including a full disk,

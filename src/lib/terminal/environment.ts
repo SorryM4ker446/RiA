@@ -1,4 +1,5 @@
 import { execFile } from "node:child_process";
+import { stat } from "node:fs/promises";
 import path from "node:path";
 import { promisify } from "node:util";
 
@@ -110,8 +111,38 @@ export function mergeConfiguredTerminalEnvironment(launch: Readonly<Record<strin
   return { env, search };
 }
 
+// When pwsh launches an intermediary (Electron or Node), Windows PowerShell
+// inherits pwsh's own modules ahead of its built-ins. Detect the host beside
+// Modules even for portable installations. Preserve custom module locations.
+async function windowsPowerShellEnvironment(shell: string, launch: NodeJS.ProcessEnv) {
+  const key = Object.keys(launch).find(name => name.toUpperCase() === "PSMODULEPATH");
+  if (!key || !launch[key]) return launch;
+  const entries = launch[key].split(";");
+  const keep: string[] = [];
+  for (const entry of entries) {
+    const dir = unquotePath(entry);
+    if (/^[a-z]:[\\/]/i.test(dir) && path.win32.basename(dir).toLowerCase() === "modules") {
+      const host = path.win32.dirname(dir);
+      if ((await stat(path.win32.join(host, "pwsh.exe")).catch(() => null))?.isFile()
+        && (await stat(path.win32.join(host, "pwsh.dll")).catch(() => null))?.isFile()) continue;
+    }
+    keep.push(entry);
+  }
+  if (keep.length === entries.length) return launch;
+  const env = { ...launch };
+  if (!keep.length) delete env[key];
+  else {
+    const native = path.win32.join(path.win32.dirname(shell), "Modules");
+    if (!keep.some(entry => pathKey(entry) === pathKey(native))) keep.push(native);
+    env[key] = keep.join(";");
+  }
+  return env;
+}
+
 /** Windows settings are inherited independently of the command and working directory. */
 export async function resolveTerminalEnvironment(shell: string, launch: NodeJS.ProcessEnv, signal?: AbortSignal) {
+  signal?.throwIfAborted();
+  launch = await windowsPowerShellEnvironment(shell, launch);
   signal?.throwIfAborted();
   const configured = await configuredEnvironment(shell, launch, signal).catch(() => {
     signal?.throwIfAborted();

@@ -1,5 +1,6 @@
 import { completesReportRetry } from "./compaction-report-search";
-import { failedOperation, operationInput, reportedOutcome, toolStepState } from "./tool-outcome";
+import { failedOperation, operationKey, reportedOutcome, toolStepState } from "./tool-outcome";
+import { TerminalOutcomes } from "./terminal-outcomes";
 import { isTerminalOutputTool } from "@/lib/terminal/model-output";
 import { workspaceFileKey } from "@/lib/terminal/file-change-summary";
 import type { Completion, TurnResult } from "./turn-result";
@@ -47,10 +48,6 @@ export function reportAnswerExpectation(output: unknown) {
   if (typeof record(value.verification).matches === "boolean" && typeof value.answer === "string") return value.answer;
 }
 
-function operationKey(name: string, input: unknown) {
-  return name + "/" + JSON.stringify(operationInput(name, input));
-}
-
 // A read receipt can show that content was inspected, never that it met the user's requirements.
 function observedContent(value: Record<string, unknown>) {
   if (value.status === "ok") return !!value.notebook || (Array.isArray(value.lines)
@@ -69,9 +66,7 @@ export function deliveryEvidence(operations: Operation[], unverified = false, re
   const unresolved = new Set<string>();
   const linkedPages = new Map<string, Set<number>>();
   const rejectedQueries = new Set<string>();
-  const pending = new Set<string>();
-  const finishedCommands = new Set<string>();
-  const launches = new Map<string, string>();
+  const commands = new TerminalOutcomes();
   const roots = new Map<unknown, string>();
   const agents = new Set<string>();
   const finishedAgents = new Set<string>();
@@ -86,7 +81,6 @@ export function deliveryEvidence(operations: Operation[], unverified = false, re
       || ((toolName === "checkSubagents" || toolName === "analyzeReport") && typeof value.notRunCount === "number" && value.notRunCount > 0)) {
       return { delivery: "blocked", reason: "operation-denied" };
     }
-    let key = operationKey(toolName, input);
     // A rejected offset does not invalidate earlier pages of the same
     // immutable report. Require a linked end page after the rejection.
     if (toolName === "checkSubagents" && record(input).search) {
@@ -105,60 +99,42 @@ export function deliveryEvidence(operations: Operation[], unverified = false, re
         if (empty || completesReportRetry(positions, operation)) rejectedQueries.delete(query);
       }
     }
-    const terminal = isTerminalOutputTool(toolName);
-    const agent = toolName === "runSubagent" || toolName === "checkSubagents" || toolName === "analyzeReport";
-    const id = typeof value.id === "string" ? value.id : key;
     const grant = value.grantId ?? record(input).grantId;
     const fileKey = (path: string) => JSON.stringify([grant, workspaceFileKey(roots.get(grant), path)]);
-    if (toolName === "runTerminalCommand" && typeof value.id === "string") launches.set(id, key);
-    if (terminal || agent) {
+    if (isTerminalOutputTool(toolName)) {
+      const outcome = commands.observe(toolName, input, value, state === "output-available");
+      // A repeated check must not invalidate a later read. Failed and
+      // stopped commands can leave files even if another attempt succeeds.
+      if (outcome !== "completed" && outcome !== "failed") continue;
+      if (outcome === "completed") evidence = true;
+      const root = value.workspaceRoot ?? value.cwd;
+      if (typeof root === "string") roots.set(grant, root);
+      const changes = record(value.fileChanges);
+      if (changes.complete === false) unverified = true;
+      if (Array.isArray(changes.files)) for (const file of changes.files) {
+        const path = record(file).path;
+        if (typeof path === "string") files.add(fileKey(path));
+      }
+      continue;
+    }
+    const key = operationKey(toolName, input);
+    const agent = toolName === "runSubagent" || toolName === "checkSubagents" || toolName === "analyzeReport";
+    if (agent) {
+      const id = typeof value.id === "string" ? value.id : key;
       // Concurrent checks can finish out of order. A stale running
       // observation must not replace a final result, including a failure.
-      const active = agent ? agents : pending;
-      const finished = agent ? finishedAgents : finishedCommands;
-      // Exit can precede the final directory snapshot. Older receipts may
-      // omit finishedAt entirely, but an explicit null means still settling.
-      if (value.status === "running" || (terminal && value.finishedAt === null)) {
-        if (finished.has(id)) continue;
-        active.add(id);
-        if (terminal && state === "output-available" && !value.error) {
-          if (toolName !== "runTerminalCommand") unresolved.delete(key);
-          continue;
-        }
+      if (value.status === "running") {
+        if (finishedAgents.has(id)) continue;
+        agents.add(id);
       } else if (["done", "completed", "failed", "timed-out", "stopped", "interrupted"].includes(String(value.status))) {
-        // A successful query resolves its own error, even for a process
-        // launched in an earlier turn. Track the exit separately so observing
-        // it again cannot clear a failed command or reopen a verified one.
-        if (terminal && state === "output-available" && typeof value.id === "string") {
-          if (toolName !== "runTerminalCommand") {
-            unresolved.delete(key);
-            // Stopping a retry completes the stop request. Only a successful
-            // execution can resolve the previous attempt's failure.
-            if (value.status !== "stopped") key = launches.get(id) ?? `terminal/${id}`;
-          }
-          if (finished.has(id)) continue;
-        }
-        // Check and stop return the same snapshot as the command. Observing
-        // it again does not invalidate a later read. Failed commands can also
-        // leave files behind, even when the next attempt succeeds.
-        if (terminal) {
-          const root = value.workspaceRoot ?? value.cwd;
-          if (typeof root === "string") roots.set(grant, root);
-          const changes = record(value.fileChanges);
-          if (changes.complete === false) unverified = true;
-          if (Array.isArray(changes.files)) for (const file of changes.files) {
-            const path = record(file).path;
-            if (typeof path === "string") files.add(fileKey(path));
-          }
-        }
-        finished.add(id);
-        active.delete(id);
+        finishedAgents.add(id);
+        agents.delete(id);
       }
     }
     const receipt = reportedOutcome(toolName, value);
     if (state !== "output-available" || toolStepState(toolName, output) !== "done"
       || receipt === "partial" || receipt === "scheduled" || failedOperation(toolName, value, receipt)
-      || ((terminal || agent) && (value.error || value.status === "interrupted"))) {
+      || (agent && (value.error || value.status === "interrupted"))) {
       unresolved.add(key);
       continue;
     }
@@ -176,7 +152,7 @@ export function deliveryEvidence(operations: Operation[], unverified = false, re
     }
     evidence = true;
   }
-  if (unverified || pending.size || unresolved.size || files.size || (plan !== undefined && (!plan || !evidence))
+  if (unverified || commands.pending.size || commands.failures.size || unresolved.size || files.size || (plan !== undefined && (!plan || !evidence))
     || rejectedQueries.size) {
     return { delivery: "unverified", reason: "awaiting-verification" };
   }

@@ -211,7 +211,22 @@ provider credentials and variables with sensitive names are
 excluded. A command can still read resources available to the Windows user and
 anything it explicitly prints becomes terminal output.
 
-Each command starts a fresh Windows PowerShell process without a profile.
+Each command starts a fresh Windows PowerShell 5.1 process without a profile.
+When the launch environment includes another PowerShell installation's own
+`Modules` directory beside `pwsh.exe` and `pwsh.dll`, RiA excludes that directory
+from the child process's `PSModulePath`. Custom module directories retain their
+order. This avoids loading incompatible versions of built-in modules when
+[PowerShell 7 starts an intermediary process](https://learn.microsoft.com/en-us/powershell/module/microsoft.powershell.core/about/about_psmodulepath#starting-windows-powershell-from-powershell-7).
+
+RiA captures stdout and stderr separately. A script that merges them with
+`2>&1` can trigger `NativeCommandError` under Windows PowerShell 5.1's
+[error handling rules](https://learn.microsoft.com/en-us/powershell/module/microsoft.powershell.core/about/about_preference_variables#erroractionpreference)
+and RiA's `$ErrorActionPreference = 'Stop'`. This can interrupt the script
+even when the native program would have exited successfully. The wrapper
+reports the stage (startup, parsing or execution) and error type on stderr.
+Review the output and any effects before retrying. RiA preserves the approved
+script and its redirections.
+
 Shell variables and directory changes do not persist between calls. Standard
 input is closed by default. With `interactive: true`, the command runs in the
 background. Its card lets you send lines, close input or stop the process.
@@ -349,16 +364,30 @@ or ends. A parent-process watcher ends the shell when the local service exits.
 This is process cleanup, not a security sandbox; processes created indirectly by
 external services are outside that ordinary descendant relationship.
 
-Live session records are process-local, limited to 24 and retained for up to
-30 minutes after completion. A finished terminal step's execution record
+The process-local session table retains finished records for up to 30 minutes
+and evicts finished entries to keep the table within 32 records. Running
+commands remain active even when their count exceeds 32. A finished terminal step's execution record
 keeps its process status, numeric exit code and saved log reference so a resumed
 turn can use them even if the reply was interrupted before it was saved.
-After restart, RiA can also recover the final result of a background command
-from its durable record, including when it ended after the chat turn. A launch
+After expiry, eviction or restart, `checkTerminalCommand` can read the saved exit
+of a background command in its original conversation. RiA checks the current
+workspace and authorization revision before suggesting a saved result or
+retained log in an expired command's notice. The card labels the historical
+result. With `historical: true`, `stdout` and `stderr` hold up to the last
+440 characters of each stream. `newStdout` and
+`newStderr` are empty. A retained log can supply more output through
+`readTerminalLog`. The saved result cannot resume a wait, accept input or
+stop a process. A launch
 without a saved result has an unknown outcome. Use **Continue this execution** in [execution records](execution-history.md#chat-tool-details)
 to resume the original task after other turns. Restoring a portable
 backup revokes directory permissions, including terminal permission, so old
 approvals cannot execute against restored grants.
+
+A successful status check can report a failed process. Chat and delivery
+track that exit once per command ID. A successful retry of the same command
+with the same options and authorization clears the unresolved command warning.
+Earlier attempts stay visible. A stopped retry leaves the failure unresolved,
+and files changed during any attempt still need verification.
 
 The isolated test runtime uses PowerShell on Windows and a non-interactive `sh`
 process group on other platforms to exercise CI contracts. This does not enable
@@ -845,6 +874,16 @@ results, RiA prompts the model to change approach. A fourth identical cycle
 requests a final answer with tools disabled for that stream. An immediate
 status check counts, even if the elapsed time has changed. A real command
 wait, newly printed output or an answer from the user breaks the cycle.
+
+For repeated foreground failures, RiA checks the approved script, directory,
+permission revision, options, exit code and both output streams. Each retry
+gets a new command ID and its own approval decision. The comparison ignores
+those attempt IDs, timestamps and log expiry. The fourth-cycle limit applies
+when the command ended, output is complete and a complete workspace snapshot
+shows no changes. Similar failures after a parameter change, possible writes
+or truncated output prompt the model to check the log and actual effects.
+After approval RiA resumes progress tracking from confirmed results in the
+same unfinished reply. Earlier approvals never authorize another launch.
 
 Changing the search terms can still return the same evidence. After three
 cycles of equivalent search results, errors or blocked actions, RiA suggests

@@ -381,6 +381,7 @@ export async function claimToolApproval(chatId: string, message: UIMessage, hist
     ...(previous?.missingEvidence ? { missingEvidence: previous.missingEvidence } : {}),
     ...(previous?.offeredTools ? { offeredTools: previous.offeredTools } : {}),
     ...(persisted.skippedTool ? { skippedTool: persisted.skippedTool } : {}),
+    ...(persisted.progressBoundary ? { progressBoundary: persisted.progressBoundary } : {}),
   };
 }
 

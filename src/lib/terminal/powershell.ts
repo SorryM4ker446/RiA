@@ -68,18 +68,30 @@ export function encodedPowerShellCommand(scriptBytes?: number) {
   return Buffer.from(`
 $ErrorActionPreference = 'Stop'
 $ProgressPreference = 'SilentlyContinue'
-$OutputEncoding = [Console]::OutputEncoding = New-Object System.Text.UTF8Encoding($false)
-[Console]::InputEncoding = New-Object System.Text.UTF8Encoding($false)
+$riaStage = 'startup'
 try {
+  $OutputEncoding = [Console]::OutputEncoding = New-Object System.Text.UTF8Encoding($false)
+  [Console]::InputEncoding = New-Object System.Text.UTF8Encoding($false)
   Add-Type -TypeDefinition ([Text.Encoding]::UTF8.GetString([Convert]::FromBase64String('${source}')))
   [RiATerminalJob]::Attach(${process.pid})
   ${script}
+  $riaStage = 'parse'
+  $riaScript = [ScriptBlock]::Create($command)
+  $riaStage = 'execute'
   $global:LASTEXITCODE = 0
   # Formatted here, inside the statement: left to the host, a table of objects (Select-Object Name,Length)
   # was still waiting to be written when the script exited, and the command printed nothing.
-  & { & ([ScriptBlock]::Create($command)); $global:RiACommandSucceeded = $? } | Out-Default
+  & { & $riaScript; $global:RiACommandSucceeded = $? } | Out-Default
   if (-not $global:RiACommandSucceeded) { exit 1 }
   exit $global:LASTEXITCODE
-} catch { [Console]::Error.WriteLine($_.ToString()); exit 1 }
+} catch {
+  $kind = $_.Exception.GetType().Name
+  if ($_.FullyQualifiedErrorId -eq 'NativeCommandError') {
+    $kind = 'NativeCommandError: redirected native stderr can stop Windows PowerShell 5.1. Later statements may not have run. Both streams are already captured separately.'
+  }
+  [Console]::Error.WriteLine(('[Windows PowerShell 5.1 / {0} / {1}]' -f $riaStage, $kind))
+  [Console]::Error.WriteLine($_.ToString())
+  exit 1
+}
 `, "utf16le").toString("base64");
 }

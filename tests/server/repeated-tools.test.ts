@@ -5,6 +5,7 @@ import { join } from "node:path";
 import { test } from "node:test";
 import type { LanguageModelV3CallOptions, LanguageModelV3GenerateResult, LanguageModelV3StreamPart } from "@ai-sdk/provider";
 import { NextRequest } from "next/server";
+import { ToolRunError } from "@/lib/chat/tool-failure";
 import { createModelProgress } from "@/tools/model-progress";
 import { repetitionAdvice } from "../helpers/tool-progress";
 import { createTestDatabase } from "../helpers/database";
@@ -258,6 +259,75 @@ test("command retries compare the operation and outcome independently of per-att
   const completed = retries();
   completed[3].toolResults[0].output = { status: "completed", exitCode: 0 };
   assert.equal(repetitionAdvice(completed).stop, false);
+});
+
+function failure(attempt: number, change: { input?: object; binding?: object; output?: object } = {}): Interaction {
+  const binding = { grantId: "folder", sessionId: "session-" + attempt, revision: "1", cwd: "/root", ...change.binding };
+  return { name: "runTerminalCommand", input: {
+    command: "build", grantId: binding.grantId, binding, autoReview: { reason: "Allowed " + attempt }, ...change.input,
+  }, output: {
+    id: binding.sessionId, grantId: binding.grantId, cwd: binding.cwd, shell: "sh", status: "failed", exitCode: 7,
+    startedAt: "start-" + attempt, finishedAt: "end-" + attempt, stdout: "out", stderr: "err", truncated: false,
+    fileChanges: { complete: true, files: [] },
+    log: { id: "log-" + attempt, expiresAt: "expires-" + attempt, complete: true, stdoutBytes: 3, stderrBytes: 3 },
+    ...change.output,
+  } };
+}
+
+test("foreground failures compare full inputs and both streams across one to four steps without editing receipts", () => {
+  const aliases = [undefined, ".", "./", ".\\"].map((cwd, i) => trace(failure(i, { input: cwd ? { cwd } : {} }))[0]);
+  assert.equal(repetitionAdvice(aliases).stop, true);
+  assert.equal(repetitionAdvice([...aliases.slice(0, 3), trace(failure(4, { input: { cwd: "./src" } }))[0]]).stop, false);
+  for (let period = 1; period <= 4; period++) {
+    const cycle = Array.from({ length: period * 4 }, (_, i) => trace(failure(i, { input: { command: "build-" + (i % period) } }), log)[0]);
+    const original = structuredClone(cycle);
+    const warning = repetitionAdvice(cycle.slice(0, period * 3));
+    assert.match(String(warning.messages[0]?.content), /three times/);
+    assert.equal(warning.stop, false);
+    assert.equal(repetitionAdvice(cycle.slice(0, -1)).stop, false);
+    assert.equal(repetitionAdvice(cycle).stop, true);
+    assert.deepEqual(cycle, original);
+  }
+  const prior = [1, 2, 3].map(i => trace(failure(i))[0]);
+  for (const change of [
+    { input: { command: "build tests" } }, { input: { timeoutSeconds: 10 } }, { binding: { revision: "2" } },
+    { binding: { cwd: "/other" } }, { binding: { grantId: "other" } }, { binding: { directoryIdentity: "v2" } },
+    { output: { status: "completed", exitCode: 0 } }, { output: { exitCode: 1 } }, { output: { stdout: "out!" } },
+    { output: { stderr: "earlier\nnew\nlater" } }, { output: { shell: "different" } },
+  ]) assert.equal(repetitionAdvice([...prior, trace(failure(4, change))[0]]).stop, false);
+});
+
+test("changed commands and uncertain side effects prompt verification while keeping tools available", () => {
+  for (const change of [
+    (i: number) => ({ input: { command: "build " + i } }),
+    ...[{ truncated: true }, { modelOutputOmitted: true }, { log: { complete: false } }, { fileChanges: undefined },
+      { fileChanges: { complete: false, files: [] } }, { fileChanges: { complete: true, files: [{ path: "out" }] } },
+    ].map(output => () => ({ output })),
+  ]) {
+    const cycle = [1, 2, 3, 4].map(i => trace(failure(i, change(i)))[0]);
+    const warning = repetitionAdvice(cycle.slice(0, 3));
+    assert.match(String(warning.messages[0]?.content), /log.*effects/);
+    assert.equal(repetitionAdvice(cycle).stop, false);
+  }
+  const middle = [1, 2, 3, 4].map(i => trace(failure(i, { output: { stderr: "a".repeat(20000) + i + "z".repeat(20000) } }))[0]);
+  assert.deepEqual(repetitionAdvice(middle), { messages: [], stop: false });
+  for (const output of [{ background: true }, { status: "running" }, { finishedAt: null }, { status: "stopped" }]) {
+    assert.deepEqual(repetitionAdvice([1, 2, 3].map(i => trace(failure(i, { output }))[0])), { messages: [], stop: false });
+  }
+});
+
+test("a terminal exception can follow side effects, while invalid inputs never start a process", () => {
+  const errors = (invalid = false) => [1, 2, 3, 4].map(attempt => {
+    const toolCallId = "call-" + attempt;
+    const input = invalid ? { command: "" } : failure(attempt).input;
+    const error = invalid ? new Error("Invalid command") : new ToolRunError(new Error("Pipe closed"));
+    return { toolCalls: [{ toolName: "runTerminalCommand", input, toolCallId, invalid }],
+      toolResults: [], content: [{ type: "tool-error", toolCallId, error }] };
+  });
+  const uncertain = errors();
+  assert.equal(repetitionAdvice(uncertain).stop, false);
+  assert.match(String(repetitionAdvice(uncertain.slice(0, 3)).messages[0]?.content), /log.*effects/);
+  assert.equal(repetitionAdvice(errors(true)).stop, true);
 });
 
 test("only an outstanding bounded terminal wait interrupts a repeated check, even with parallel log reads", () => {

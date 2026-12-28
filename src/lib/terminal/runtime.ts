@@ -2,7 +2,7 @@ import { retainDataOperation } from "@/lib/server/data-operations";
 import { spawn, type ChildProcess } from "node:child_process";
 import { randomUUID } from "node:crypto";
 import { terminalGrant } from "./grant";
-import { activeTerminalSessionIds, notices, sessions, type Session } from "./live-sessions";
+import { activeTerminalSessionIds, backgroundNotice, notices, pruneSessions, sessions, type Session } from "./live-sessions";
 import path from "node:path";
 import { StringDecoder } from "node:string_decoder";
 import { stripVTControlCharacters } from "node:util";
@@ -16,7 +16,7 @@ import { ApiError } from "@/lib/server/api-error";
 import { t, tf } from "@/lib/locale";
 import { encodedPowerShellCommand } from "./powershell";
 import { captureFileSnapshot, compareFileSnapshots } from "./file-changes";
-import { findTerminalOutput, openTerminalLog, type TerminalLogWriter } from "./logs";
+import { findTerminalOutput, openTerminalLog, retainedTerminalLog, type TerminalLogWriter } from "./logs";
 import { registerBackgroundCommand, recordBackgroundCommandResult, backgroundTerminalResultSchema } from "./background-records";
 import { resolveTerminalEnvironment } from "./environment";
 import { type TerminalWrite, TERMINAL_LIMITS, TERMINAL_UNATTENDED_TIMEOUT_SECONDS, terminalInputSchema, terminalRuntimeAllowed, type TerminalCommandUpdate, type TerminalInput, type TerminalOutputCondition, type TerminalOutputEvidence, type TerminalSessionView } from "./schema";
@@ -68,17 +68,6 @@ export async function verifyTerminalApproval(raw: unknown, signal?: AbortSignal)
   await resolveCommandDirectory(input, signal);
 }
 
-function pruneSessions(reserveSlot = false) {
-  for (const [id, session] of sessions()) {
-    if (session.view.finishedAt && Date.now() - Date.parse(session.view.finishedAt) > TERMINAL_LIMITS.retentionMs) sessions().delete(id);
-  }
-  while (sessions().size > TERMINAL_LIMITS.retainedSessions - Number(reserveSlot)) {
-    const oldest = [...sessions()].find(([, value]) => value.view.finishedAt);
-    if (!oldest) break;
-    sessions().delete(oldest[0]);
-  }
-}
-
 export function getTerminalSession(id: string): TerminalSessionView {
   if (!terminalRuntimeAllowed()) throw refuse(t("server.terminal.desktopOnly"));
   pruneSessions();
@@ -87,22 +76,30 @@ export function getTerminalSession(id: string): TerminalSessionView {
   return { ...session.view };
 }
 
-/** After a service restart, a recorded exit can still be displayed. An
- * unfinished launch is never presented as a writable or running process. */
+/** The local card can look up the original chat. A tool must supply its own.
+ * A saved exit never recreates a session, its input pipe or a stop handle. */
+async function recordedExit(id: string, missing: ApiError, source: "card" | { chatId: string }): Promise<TerminalSessionView> {
+  const record = await db.backgroundTerminalCommand.findUnique({ where: { id }, include: { run: { select: { chatId: true } } } });
+  if (!record) throw missing;
+  if (source !== "card" && source.chatId !== record.run.chatId) throw refuse(tf("lib.terminal.notThisConversation", { id }));
+  const saved = backgroundTerminalResultSchema.safeParse(record.result).data;
+  if (!saved) throw missing;
+  const { outputOmitted, log: reference, ...result } = saved;
+  const log = reference && await retainedTerminalLog(reference, record);
+  const grant = await terminalGrant(record.grantId);
+  if (grant.updatedAt.toISOString() !== record.grantRevision) throw refuse(t("server.terminal.bindingChanged"));
+  await requireConversationWorkspace(record.run.chatId, grant.id);
+  return { ...result, historical: true, exitCode: saved.exitCode, id, grantId: grant.id, cwd: saved.cwd ?? grant.realPath, command: record.command,
+    ...(saved.cwd && saved.cwd !== grant.realPath ? { workspaceRoot: grant.realPath } : {}), ...(log ? { log } : {}),
+    startedAt: record.startedAt.toISOString(), truncated: outputOmitted, background: true,
+    shell: process.platform === "win32" ? "Windows PowerShell" : "sh (test)" };
+}
+
 export async function terminalCardStatus(id: string): Promise<TerminalSessionView> {
   try { return getTerminalSession(id); }
   catch (error) {
     if (!(error instanceof ApiError) || error.code !== "NOT_FOUND") throw error;
-    const record = await db.backgroundTerminalCommand.findUnique({ where: { id }, include: { run: { select: { chatId: true } } } });
-    const saved = backgroundTerminalResultSchema.safeParse(record?.result).data;
-    if (!record || !saved) throw error;
-    const grant = await terminalGrant(record.grantId);
-    if (grant.updatedAt.toISOString() !== record.grantRevision) throw refuse(t("server.terminal.bindingChanged"));
-    await requireConversationWorkspace(record.run.chatId, grant.id);
-    const { outputOmitted, ...result } = saved;
-    return { ...result, exitCode: saved.exitCode, id, grantId: grant.id, cwd: saved.cwd ?? grant.realPath, command: record.command,
-      startedAt: record.startedAt.toISOString(), truncated: outputOmitted, background: true,
-      shell: process.platform === "win32" ? "Windows PowerShell" : "sh (test)" };
+    return recordedExit(id, error, "card");
   }
 }
 
@@ -155,10 +152,10 @@ async function waitUntilFinished(session: Session, signal: AbortSignal) {
   while (!session.view.finishedAt && !signal.aborted) await waitForProgress(session, session.outputRevision, signal);
 }
 
-function forgetNotice(session: Session) {
-  if (!session.chatId) return;
-  const left = (notices().get(session.chatId) ?? []).filter(notice => notice.id !== session.view.id);
-  if (left.length) notices().set(session.chatId, left); else notices().delete(session.chatId);
+function forgetNotice(id: string, chatId?: string | null) {
+  if (!chatId) return;
+  const left = (notices().get(chatId) ?? []).filter(notice => notice.id !== id);
+  if (left.length) notices().set(chatId, left); else notices().delete(chatId);
 }
 
 /** The command as it stands, with only the output printed since the last check, which this check takes. */
@@ -166,7 +163,7 @@ function takeUpdate(session: Session, outputEvidence?: TerminalOutputEvidence): 
   const { stdout, stderr, omittedBytes } = session.unread;
   session.unread = { stdout: "", stderr: "", omittedBytes: 0 };
   if (omittedBytes || Buffer.byteLength(stdout) + Buffer.byteLength(stderr) > TERMINAL_LIMITS.modelOutputBytes) session.modelOutputOmitted = true;
-  if (session.view.status !== "running") { session.noticeTaken = true; forgetNotice(session); }
+  if (session.view.status !== "running") { session.noticeTaken = true; forgetNotice(session.view.id, session.chatId); }
   const { command: _command, stdout: _stdout, stderr: _stderr, ...view } = session.view;
   const log = session.logReference();
   return { ...view, ...(log ? { log } : {}), newStdout: stdout, newStderr: stderr, ...(omittedBytes ? { omittedBytes } : {}),
@@ -178,9 +175,20 @@ function takeUpdate(session: Session, outputEvidence?: TerminalOutputEvidence): 
  * running. With `waitSeconds`, waits for it to end first, up to that long, so
  * the model need not poll a build it is waiting on.
  */
-export async function checkTerminalCommand(id: string, chatId: string | null | undefined, waitSeconds = 0, signal?: AbortSignal, condition?: TerminalOutputCondition) {
+export async function checkTerminalCommand(id: string, chatId: string | null | undefined, waitSeconds = 0, signal?: AbortSignal, condition?: TerminalOutputCondition): Promise<TerminalCommandUpdate> {
   signal?.throwIfAborted();
-  const session = ownSession(id, chatId);
+  let session: Session;
+  try { session = ownSession(id, chatId); }
+  catch (error) {
+    if (!chatId || !(error instanceof ApiError) || error.code !== "NOT_FOUND") throw error;
+    const { command: _command, ...exit } = await recordedExit(id, error, { chatId });
+    signal?.throwIfAborted();
+    forgetNotice(id, chatId);
+    return { ...exit, newStdout: "", newStderr: "",
+      fileChanges: exit.fileChanges ?? { files: [], complete: false },
+      ...(exit.truncated ? { modelOutputOmitted: true } : {}),
+      ...(condition ? { outputEvidence: { outcome: "unavailable" } } : {}) };
+  }
   await verifySessionGrant(session);
   const timeout = waitSeconds > 0 ? AbortSignal.timeout(waitSeconds * 1000) : undefined;
   const active = AbortSignal.any([signal, timeout].filter((item): item is AbortSignal => Boolean(item)));
@@ -475,7 +483,9 @@ export async function runTerminalCommand(raw: TerminalInput, signal?: AbortSigna
     view.finishedAt ??= new Date().toISOString();
     notifyProgress();
     if (backgroundRecorded) {
-      await recordBackgroundCommandResult(view).catch(() => console.error("terminal.background.result.save.failed"));
+      await recordBackgroundCommandResult(view).catch(() => {
+        console.error("terminal.background.result.save.failed");
+      });
     }
   } };
   const finished = execute().finally(release);
@@ -488,7 +498,7 @@ export async function runTerminalCommand(raw: TerminalInput, signal?: AbortSigna
   // unless it checks the command before then.
   void session.done.then(() => {
     if (sessions().get(view.id) !== session || !session.chatId || session.noticeTaken) return;
-    const list = [...(notices().get(session.chatId) ?? []), { id: view.id, command: view.command, cwd: view.cwd, status: view.status, exitCode: view.exitCode, startedAt: view.startedAt, finishedAt: view.finishedAt, modelOutputOmitted: session.modelOutputOmitted || Boolean(view.log) || view.truncated }];
+    const list = [...(notices().get(session.chatId) ?? []), backgroundNotice(session)];
     notices().set(session.chatId, list.slice(-MAX_NOTICES_PER_CHAT));
   });
   const log = session.logReference();

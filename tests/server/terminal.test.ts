@@ -132,6 +132,8 @@ test("a restarted terminal card retrieves only recorded exits and never reopens 
   } } });
   const { data } = await (await sessionsRoute.GET(request(url), ctx(id))).json();
   assert.equal(data.status, "completed");
+  assert.equal(data.historical, true);
+  assert.equal(data.truncated, false);
   assert.equal(data.stdin, undefined);
   assert.equal((await sessionsRoute.PATCH(request(url, "PATCH", { revision: 0, line: "more" }), ctx(id))).status, 404);
   await db.chat.update({ where: { id: chatId }, data: { workspaceGrantId: null } });
@@ -882,6 +884,67 @@ test("an explicit missing executable fails visibly without loading a same-named 
   } finally {
     if (previousModules === undefined) delete process.env.PSModulePath; else process.env.PSModulePath = previousModules;
   }
+});
+
+test("Windows PowerShell isolates incompatible host modules without removing custom modules", { skip: !win }, async () => {
+  const grant = await folder();
+  const previous = process.env.PSModulePath;
+  const builtin = path.join(process.env.SystemRoot!, "System32", "WindowsPowerShell", "v1.0", "Modules");
+  const host = path.join(grant.realPath, "PowerShell 7");
+  const modules = path.join(host, "Modules");
+  const custom = path.join(grant.realPath, "custom", "Modules");
+  mkdirSync(path.join(modules, "Microsoft.PowerShell.Utility"), { recursive: true });
+  mkdirSync(path.join(custom, "FixtureModule"), { recursive: true });
+  writeFileSync(path.join(host, "pwsh.exe"), "");
+  writeFileSync(path.join(host, "pwsh.dll"), "");
+  writeFileSync(path.join(modules, "Microsoft.PowerShell.Utility", "Microsoft.PowerShell.Utility.psm1"),
+    "function Get-FileHash { throw 'loaded incompatible host module' }");
+  writeFileSync(path.join(custom, "FixtureModule", "FixtureModule.psm1"), "function Get-FixtureResult { 'custom loaded' }");
+  writeFileSync(path.join(grant.realPath, "data.txt"), "probe");
+  try {
+    process.env.PSModulePath = [modules, custom, builtin].join(";");
+    const run = await runTerminalCommand(await prepared(grant.id,
+      "(Get-FileHash ./data.txt).Algorithm; Get-ExecutionPolicy; Get-FixtureResult; $env:PSModulePath"));
+    assert.equal(run.status, "completed", run.stderr);
+    assert.match(run.stdout, /SHA256/);
+    assert.match(run.stdout, /custom loaded/);
+    assert.ok(!run.stdout.includes(modules));
+    assert.equal(process.env.PSModulePath, [modules, custom, builtin].join(";"));
+    delete process.env.PSModulePath;
+    const ordinary = await runTerminalCommand(await prepared(grant.id, "(Get-FileHash ./data.txt).Algorithm; Get-ExecutionPolicy"));
+    assert.equal(ordinary.status, "completed", ordinary.stderr);
+    assert.match(ordinary.stdout, /SHA256/);
+  } finally {
+    if (previous === undefined) delete process.env.PSModulePath;
+    else process.env.PSModulePath = previous;
+  }
+});
+
+test("Windows PowerShell reports where the script stopped without rewriting native stream redirection", { skip: !win }, async () => {
+  const grant = await folder();
+  const run = async (command: string) => runTerminalCommand(await prepared(grant.id, command));
+  writeFileSync(path.join(grant.realPath, "streams.cjs"), "console.log('out');console.error('warning');");
+  const native = `& '${process.execPath.replaceAll("'", "''")}' ./streams.cjs`;
+  const separate = await run(`${native}; 'continued'`);
+  assert.equal(separate.exitCode, 0, separate.stderr);
+  assert.match(separate.stdout, /continued/);
+  assert.match(separate.stderr, /warning/);
+  const redirected = await run(`${native} 2>&1; 'continued'`);
+  assert.equal(redirected.status, "failed");
+  assert.equal(redirected.exitCode, 1);
+  assert.match(redirected.stderr, /execute.*NativeCommandError/);
+  assert.match(redirected.stderr, /warning/);
+  assert.doesNotMatch(redirected.stdout, /continued/);
+  const merged = await run(`$ErrorActionPreference = 'Continue'; ${native} 2>&1; 'continued'`);
+  assert.equal(merged.exitCode, 0, merged.stderr);
+  assert.match(merged.stdout, /continued/);
+  const invalid = await run("if (");
+  assert.equal(invalid.exitCode, 1);
+  assert.match(invalid.stderr, /parse.*Exception/);
+  const thrown = await run("throw 'failure'");
+  assert.equal(thrown.exitCode, 1);
+  assert.match(thrown.stderr, /execute.*Exception/);
+  assert.doesNotMatch(thrown.stderr, /NativeCommandError/);
 });
 
 test("objects a command prints as a table reach its output, and exit status and errors read as before", { skip: !win && "PowerShell formatting is Windows-only" }, async () => {

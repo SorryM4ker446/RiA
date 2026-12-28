@@ -8,6 +8,7 @@ import { autoReviewSchema } from "@/lib/approvals/auto-review-schema";
 // with a real model on a test log whose one failure sat in the middle, 16 KiB found it every time and used about
 // a quarter of the input, while 64 KiB hid the gap and the model reported no failure; the rest is in the log.
 export const TERMINAL_LIMITS = { outputBytes: 64 * 1024, tailBytes: 8 * 1024, modelOutputBytes: 16 * 1024, retainedSessions: 32, retentionMs: 30 * 60_000 } as const;
+export const terminalExcerptCharacters = 440;
 /**
  * The longest a command may be given, and what a command in a run nobody is
  * watching gets when it names no time of its own. In a conversation the person
@@ -23,18 +24,6 @@ export const terminalLogReferenceSchema = z.object({
 });
 export type TerminalLogReference = z.infer<typeof terminalLogReferenceSchema>;
 
-export const backgroundTerminalResultSchema = z.object({
-  status: z.enum(["completed", "failed", "stopped", "timed-out"]),
-  exitCode: z.number().int().nullable(),
-  finishedAt: z.iso.datetime(),
-  stdout: z.string(),
-  stderr: z.string(),
-  outputOmitted: z.boolean(),
-  cwd: z.string().optional(),
-  log: terminalLogReferenceSchema.optional(),
-});
-
-export type BackgroundTerminalOutcome = Pick<z.infer<typeof backgroundTerminalResultSchema>, "status" | "exitCode" | "log" | "cwd"> & { command: string };
 export const terminalBindingSchema = z.strictObject({
   interactive: z.literal(true).optional(),
   sessionId: z.uuid(), grantId: z.string().min(1).max(200), revision: z.string().min(1), cwd: z.string().min(1).max(4000),
@@ -72,6 +61,18 @@ export const terminalFileChangeSchema = z.object({
 export type TerminalFileChange = z.infer<typeof terminalFileChangeSchema>;
 export const terminalFileChangesSchema = z.object({ files: z.array(terminalFileChangeSchema).max(100), complete: z.boolean() });
 export type TerminalFileChanges = z.infer<typeof terminalFileChangesSchema>;
+export const backgroundTerminalResultSchema = z.object({
+  status: z.enum(["completed", "failed", "stopped", "timed-out"]),
+  exitCode: z.number().int().nullable(),
+  finishedAt: z.iso.datetime(),
+  stdout: z.string(),
+  stderr: z.string(),
+  outputOmitted: z.boolean(),
+  cwd: z.string().optional(),
+  log: terminalLogReferenceSchema.optional(),
+  fileChanges: terminalFileChangesSchema.optional(),
+});
+export type BackgroundTerminalOutcome = Pick<z.infer<typeof backgroundTerminalResultSchema>, "status" | "exitCode" | "log" | "cwd"> & { command: string };
 export type TerminalSessionView = {
   id: string; grantId: string; command: string; cwd: string; shell: string;
   /** Paths in fileChanges are relative to this folder, or to cwd for old records. */
@@ -84,6 +85,8 @@ export type TerminalSessionView = {
   timeoutSeconds?: number;
   /** Started in the background: the call returned while the command kept running. */
   background?: true;
+  /** A saved result without a live terminal session. */
+  historical?: true;
   /** A single-use revision guards against retries and simultaneous sends. */
   stdin?: { revision: number; state: "open" | "sending" | "closed" };
   /** Present when a saved log is available. */
@@ -106,6 +109,8 @@ export type TerminalCommandResult = Omit<TerminalSessionView, "command">;
 /** Only the unread output is delivered by a status check or input write. */
 export type TerminalCommandUpdate = Omit<TerminalCommandResult, "stdout" | "stderr"> & {
   newStdout: string; newStderr: string; omittedBytes?: number;
+  /** Durable excerpts are never counted as new process output. */
+  stdout?: string; stderr?: string;
   modelOutputOmitted?: true; outputEvidence?: TerminalOutputEvidence;
 };
 export const terminalRuntimeAllowed = () => ["desktop", "test"].includes(process.env.APP_RUNTIME ?? "") && (process.platform === "win32" || process.env.APP_RUNTIME === "test");

@@ -181,6 +181,41 @@ test("a terminal check settles only its command, never a sibling failure", () =>
   assert.deepEqual(toolActivity([background, done, stale], label), toolActivity([background, done], label));
 });
 
+test("the activity warning follows the authorized command while individual attempts keep their outcomes", () => {
+  const launch = (id: string, status: string, revision = "original") =>
+    result("runTerminalCommand", id, { id, status }, { command: "build", binding: { sessionId: id, cwd: "app", revision }, autoReview: { id } });
+  const check = (call: string, id: string, status: string, exitCode: number | null) =>
+    result("checkTerminalCommand", call, { id, status, exitCode }, { id });
+  const failure = launch("a", "failed");
+  const checks = [check("one", "a", "failed", 7), check("two", "a", "failed", 7)];
+  const pending = [launch("a", "running"), ...checks];
+  const observed = toolActivity(pending, label);
+  assert.equal(observed.warning, "runTerminalCommand · 未完成");
+  for (const line of observed.lines.slice(1)) {
+    assert.match(line.text, /已查到.*退出.*7/);
+    assert.equal(line.tone, undefined);
+  }
+  const retry = [launch("b", "running"), check("done", "b", "completed", 0)];
+  for (const first of [[failure], pending]) {
+    const parts = [...first, ...retry, check("late", "a", "failed", 7), check("stale", "b", "running", null)];
+    assert.equal(toolActivity(parts, label).warning, null);
+    assert.equal(toolActivity(JSON.parse(JSON.stringify(parts)), label).warning, null);
+    assert.equal(toolActivity([...first, launch("c", "completed", "new")], label).warning, observed.warning);
+    assert.equal(toolActivity([...first, launch("d", "running"), check("stop", "d", "stopped", null)], label).warning, observed.warning);
+    assert.equal(toolActivity([...first, launch("e", "completed"), result("editProjectFiles", "edits", {
+      status: "partial", items: [{ outcome: "needs-check" }],
+    })], label).warning, "1 项待核验");
+  }
+  assert.equal(stageReceipts([failure, ...retry], label, {})[0].tone, "error");
+  const reused = [failure, { ...launch("b", "running"), toolCallId: "a" } as Part,
+    check("c", "b", "running", null), check("c", "b", "completed", 0), check("c", "b", "running", null)];
+  assert.equal(toolActivity(reused, label).warning, null);
+  assert.equal(stageReceipts(reused, label, {}).length, 3);
+  assert.equal(toolActivity([check("one", "a", "completed", 0)], label).warning, null);
+  assert.equal(toolActivity([result("checkTerminalCommand", "settling", { id: "a", status: "completed", finishedAt: null })], label).warning,
+    "本次回复结束前未确认后台命令结果");
+});
+
 test("stopping a background command clears its pending state and preserves sibling failures", () => {
   const background = result("runTerminalCommand", "1", { id: "watcher", status: "running" });
   const stopped = result("stopTerminalCommand", "2", { id: "watcher", status: "stopped" });
@@ -189,6 +224,51 @@ test("stopping a background command clears its pending state and preserves sibli
   assert.equal(toolActivity([background, stopped, checked], label).warning, null);
   assert.match(toolActivity([background, stopped], label).lines.at(-1)!.text, /已停止/);
   assert.equal(toolActivity([background, failed, stopped], label).warning, "runTerminalCommand · 未完成");
+});
+
+test("an exited command awaits the file snapshot without appearing to be running", () => {
+  const check = (status: string, exitCode: number | null, finishedAt: string | null = null) =>
+    result("checkTerminalCommand", "lookup", { id: "job", status, exitCode, finishedAt }, { id: "job" });
+  const running = check("running", null);
+  assert.match(toolActivity([running], label).lines[0].text, /后台运行中/);
+  for (const [status, code] of [["completed", 0], ["failed", 7], ["stopped", null], ["timed-out", null]] as const) {
+    const settling = check(status, code);
+    const parts = [running, settling, running];
+    const activity = toolActivity(parts, label);
+    assert.equal(activity.warning, "本次回复结束前未确认后台命令结果");
+    assert.equal(activity.lines.length, 1);
+    assert.match(activity.lines[0].text, /核对文件变更/);
+    assert.doesNotMatch(activity.lines[0].text, /后台运行中/);
+    if (code !== null) assert.ok(activity.lines[0].text.includes(String(code)));
+    assert.deepEqual(stageReceipts(parts, label, {}), activity.lines);
+    assert.match(stageReceipts(parts, label, { locale: "en-US" })[0].text, /checking file changes/i);
+    const final = check(status, code, "2030-01-01T00:00:00Z");
+    assert.deepEqual(toolActivity([...parts, final, settling], label), toolActivity([final], label));
+  }
+});
+
+test("terminal failures without output retain their own session when a provider reuses a call ID", () => {
+  const first = crypto.randomUUID(), next = crypto.randomUUID();
+  for (const tool of ["runTerminalCommand", "checkTerminalCommand", "stopTerminalCommand"]) {
+    const identity = (id: string) => tool === "runTerminalCommand"
+      ? { command: "private", binding: { sessionId: id, cwd: "folder", grantId: "grant", revision: "same" } } : { id };
+    const failure = (id: string): Part => ({ type: `tool-${tool}`, toolCallId: "same", input: identity(id), state: "output-error", errorText: "private" });
+    const done = result(tool, "same", { id: first, status: "completed", exitCode: 0 }, identity(first));
+    const pending: Part = { type: `tool-${tool}`, toolCallId: "same", input: identity(next), state: "input-available" };
+    const parts = [done, pending, failure(next), pending, done, failure(next)];
+    const activity = toolActivity(parts, label);
+    assert.equal(activity.warning, tool + " · 未完成");
+    assert.deepEqual(activity.lines.map(line => line.tone), [undefined, "error"]);
+    assert.deepEqual(stageReceipts(parts, label, {}), activity.lines);
+    assert.doesNotMatch(JSON.stringify(activity), /private/);
+    // Without a valid session the same call does not gain a second identity.
+    assert.deepEqual(toolActivity([done, failure("fragment")], label), toolActivity([done], label));
+    if (tool === "runTerminalCommand") {
+      const retry = [failure(next), done];
+      assert.equal(toolActivity(retry, label).warning, null);
+      assert.deepEqual(stageReceipts(retry, label, {}).map(line => line.tone), ["error", undefined]);
+    }
+  }
 });
 
 test("a closed stage keeps individual tool outcomes and excludes pending or duplicate calls", () => {

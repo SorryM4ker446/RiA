@@ -46,7 +46,7 @@ import { compactAfterTurn } from "./compaction";
 import { hasUnseenGeneratedImage } from "@/tools/definitions/generate-image";
 import { UNSEEN_IMAGE_REPLY_INSTRUCTION } from "@/lib/prompts";
 import { pendingSubagentReports, visibleReportIds } from "@/lib/agents/subagents";
-import { createAnswerHarness, checkedReports } from "./answer-harness";
+import { approvalProgress, createAnswerHarness, checkedReports } from "./answer-harness";
 import { createTurnFailureReader } from "./tool-failure";
 import { projectReasoning } from "@/lib/models/reasoning-replay";
 import { classifyAnswer } from "./finish-reason";
@@ -266,6 +266,7 @@ async function openChatAnswer(params: ChatAnswer & { onSettled: (result: TurnRes
   let finalText = "";
   let unverified = !!params.unverifiedReports || !!conversation.previousEvidence?.missingEvidence;
   const offeredTools = new Set(conversation.previousEvidence?.offeredTools);
+  let progressBoundary = conversation.previousEvidence?.progressBoundary;
   let skippedTool = conversation.previousEvidence?.skippedTool;
   // An approval resume continues the same turn, so its reasoning time adds up.
   const earlierThinking = input.isApprovalResume ? thinkingRecordSchema.safeParse((messages.at(-1)?.metadata as { thinking?: unknown } | undefined)?.thinking) : null;
@@ -534,6 +535,7 @@ async function openChatAnswer(params: ChatAnswer & { onSettled: (result: TurnRes
       }
       signal.throwIfAborted();
       const { runIds: previous, ...evidence } = await claimChatApproval(chat.id, input);
+      progressBoundary = evidence.progressBoundary;
       unverified ||= !!evidence.missingEvidence;
       skippedTool ??= evidence.skippedTool;
       for (const name of evidence.offeredTools ?? []) offeredTools.add(name);
@@ -565,6 +567,12 @@ async function openChatAnswer(params: ChatAnswer & { onSettled: (result: TurnRes
    * approval leaves them for the next turn (the resumed one takes them again).
    */
   const heldReports: string[] = [];
+  const lastRevision = resumedRecords.filter(item => item.state === "applied").at(-1);
+  // An older update may have no tool position. Skip the existing calls
+  // once, without inventing a position in the saved conversation display.
+  if (lastRevision && lastRevision.toolCount === undefined) progressBoundary ??= { afterTools: toolCount, reportIds: [] };
+  // Capture unabridged approval results until the first prepareStep.
+  let approvedOutputs = continued && params.historyMessages ? new Map<string, unknown>() : undefined;
   // Exclude reports from the branch being replaced, but leave them pending
   // until the replacement actually commits.
   const replacedLaunches = conversation.regenerationSnapshot ? backgroundLaunchIds(conversation.regenerationSnapshot.messages) : [];
@@ -573,6 +581,9 @@ async function openChatAnswer(params: ChatAnswer & { onSettled: (result: TurnRes
     maxRetries: 0,
     system: systemPrompt,
     messages: history,
+    experimental_onToolCallFinish: approvedOutputs ? event => {
+      if (event.success) approvedOutputs?.set(event.toolCall.toolCallId, event.output);
+    } : undefined,
     // Each step's output cap is set where every call is admitted, from that
     // step's own input; see requestOutputCap.
     // The tool the user chose is the only one on offer at first, which needs no
@@ -593,7 +604,11 @@ async function openChatAnswer(params: ChatAnswer & { onSettled: (result: TurnRes
         if (!batch) unverified = true;
         else {
           for (const id of batch.ids) noticeReports?.add(id);
-          reports = batch;
+          // The same pending previews can return after every approval.
+          // Keep showing them, but reset progress only for new evidence.
+          const replayed = batch.ids.every(id => progressBoundary?.reportIds.includes(id));
+          if (!replayed) progressBoundary = { afterTools: toolCount, reportIds: [...answer.subagentReports.map(item => item.id), ...batch.ids] };
+          reports = { previews: batch.previews, running: batch.running, replayed };
           unverified ||= batch.unverified;
           heldReports.push(...batch.ids);
         }
@@ -607,8 +622,11 @@ async function openChatAnswer(params: ChatAnswer & { onSettled: (result: TurnRes
         reviewHistory.updates = [...appliedInstructions(resumedRecords), ...instructions.map(item => item.text)];
         refreshToolRequest();
       }
+      const resumed = approvedOutputs && continued
+        ? approvalProgress(continued, approvedOutputs, Math.max(progressBoundary?.afterTools ?? 0, lastRevision?.toolCount ?? 0)) : undefined;
+      approvedOutputs = undefined;
       const selectTools = answer.beforeStep(progress, stepMessages, {
-        first: runtime.completedSteps === 0, previous: steps.at(-1), revised, reports,
+        first: runtime.completedSteps === 0, previous: steps.at(-1), resumed, revised, reports,
         instructions: instructions.map(item => item.text),
       });
       const prepared = await stepContext.prepare(projected, { selectTools });
@@ -749,6 +767,7 @@ async function openChatAnswer(params: ChatAnswer & { onSettled: (result: TurnRes
           unavailableTools: params.unavailableTools, scheduled, runId: params.runId, ...usageLink,
           toolItems,
           contextReport: contextReport(), heldReports: success ? heldReports : [],
+          progressBoundary,
         });
         if (aborted || failed) await closeRun(aborted ? "cancelled" : "failed", result.completion?.reason);
       } catch (error) {

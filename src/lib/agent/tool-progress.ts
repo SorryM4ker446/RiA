@@ -7,7 +7,7 @@ export type ToolStep = { toolCalls: readonly { toolName: string; toolCallId: str
   content?: readonly { type: string; toolCallId?: string; error?: unknown }[] };
 
 type Projection = (call: ToolStep["toolCalls"][number], output: unknown, failed: boolean) =>
-  { input: unknown; value: unknown; evidence?: unknown; revisitAfter?: 2 | 3 } | undefined;
+  { input: unknown; value: unknown; evidence?: unknown; advisoryOnly?: boolean; revisitAfter?: 2 | 3 } | undefined;
 
 function canonical(_key: string, value: unknown) {
   if (!value || typeof value !== "object" || Object.getPrototypeOf(value) !== Object.prototype) return value;
@@ -18,6 +18,7 @@ function fingerprint(step: ToolStep, project: Projection) {
   if (!step.toolCalls.length) return;
   const outputs = new Map<string, { failed: boolean; value: unknown }>();
   const hash = createHash("sha256");
+  let advisoryOnly = false;
   let outcomes: ReturnType<typeof createHash> | undefined = createHash("sha256");
   let revisitAfter: 2 | 3 | undefined = 2;
   try {
@@ -44,6 +45,7 @@ function fingerprint(step: ToolStep, project: Projection) {
       outputs.delete(call.toolCallId);
       const projected = project(call, output.value, output.failed);
       if (!projected) return;
+      if (projected.advisoryOnly) advisoryOnly = true;
       // All calls must opt in. Use the strictest threshold in the batch.
       if (!projected.revisitAfter) revisitAfter = undefined;
       else if (revisitAfter === 2) revisitAfter = projected.revisitAfter;
@@ -55,11 +57,12 @@ function fingerprint(step: ToolStep, project: Projection) {
         else outcomes.update(signal === result ? receipt : JSON.stringify([call.toolName, output.failed, signal], canonical));
       }
     }
-    return { exact: hash.digest("hex"), evidence: outcomes?.digest("hex"), revisitAfter };
+    return { exact: advisoryOnly ? undefined : hash.digest("hex"), evidence: outcomes?.digest("hex"), revisitAfter };
   } catch { return; }
 }
 
 const maxPeriod = 4;
+export const progressWindow = 4 * maxPeriod;
 type Stamp = NonNullable<ReturnType<typeof fingerprint>>;
 
 function cycles(recent: readonly Stamp[], key: "exact" | "evidence") {
@@ -89,7 +92,7 @@ export class ToolProgress {
       return;
     }
     this.recent.unshift(stamp);
-    if (this.recent.length > 4 * maxPeriod) this.recent.pop();
+    if (this.recent.length > progressWindow) this.recent.pop();
     const repeated = cycles(this.recent, "exact");
     if (repeated) return repeated === 4 ? "finish" : "warn";
     // Revisiting immutable evidence between other steps can be useful.
