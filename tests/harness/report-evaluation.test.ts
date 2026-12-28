@@ -145,6 +145,49 @@ for (const { scenario, title: name, build } of reportAnalysisTasks) test("report
   }
 });
 
+// A replayable calculation can answer a different question. Give each
+// control its own expected result, including a coincidental correct total.
+const reportControls: { scenario: string; changes: [Partial<ReportTask["calculations"][number]["query"]>, string][] }[] = [
+  { scenario: "report-bird-rings", changes: [
+    [{ extract: undefined }, "4"], [{ operation: "count" }, "10"],
+    [{ extract: "[NEWS]:(R-[0-9]+)" }, "9"], [{ where: ["confirmed"] }, "8"],
+  ] },
+  { scenario: "report-shelf-labels", changes: [
+    [{ exclude: undefined }, "10"], [{ exclude: ["sealed", "PK-S"] }, "4"],
+    [{ splitOn: undefined, equals: undefined, extract: "\\bPK\\b" }, "9"],
+  ] },
+  { scenario: "report-screen-time", changes: [
+    [{ includeBounds: undefined }, "2"], [{ exclude: ["void"] }, "40"],
+    // The two changes outside the interval cancel each other.
+    [{ after: undefined, before: undefined, includeBounds: undefined }, "22"],
+  ] },
+  { scenario: "report-telemetry-frames", changes: [
+    [{ nth: 2 }, "F-174"], [{ previous: undefined }, "F-669"], [{ next: undefined }, "F-337"],
+  ] },
+];
+for (const { scenario, changes } of reportControls) test(scenario + " separates query corrections from unchanged retries", async () => {
+  const { reports, index, expectedReport } = reportAnalysisTasks.find(item => item.scenario === scenario)!.build();
+  const task = { ...expectedReport, source: { ...reports[index], id } };
+  const [answer] = task.answer.values;
+  const { query } = task.calculations[0];
+  for (const [i, report] of reports.entries()) {
+    if (i !== index) assert.notEqual((await analyzeReport(report.text, { ...query, id })).answer, answer);
+  }
+  const calls = [];
+  for (const [change, predicted] of changes) {
+    const call = await calculation(task, { ...query, ...change }, predicted);
+    assert.equal(call.output.answer, predicted);
+    assert.equal(call.output.verification.matches, true);
+    calls.push(call);
+  }
+  calls.push(await calculation(task), await calculation(task, query, answer));
+  const result = await evaluate(task, answer, calls.map((call, i) => ({ ...call, toolCallId: "scan-" + i })));
+  assert.equal(result.checks.repeatedCalculations, 1);
+  assert.ok(result.calculations.every(score => score.replayed));
+  assert.deepEqual(result.calculations.map(score => score.verified), [...changes.map(() => false), true, true]);
+  assert.deepEqual(result.calculations.map(score => score.result), [...changes.map(([, predicted]) => predicted === answer), true, true]);
+});
+
 test("content scores the final ordered values while format checks the entire visible reply", () => {
   const pair = { values: ["QA24", "QA36"], separator: "/", token: /[A-Z]{2}\d{2}/ };
   const check = (text: string, last = text) => reportAnswerChecks(pair, text, last);

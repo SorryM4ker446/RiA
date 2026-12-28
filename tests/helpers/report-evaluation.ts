@@ -1,6 +1,6 @@
 import { isDeepStrictEqual } from "node:util";
 import { analyzeReport } from "../../src/lib/agents/report-analysis";
-import { reportLiteral, searchReport, type NotRun } from "../../src/lib/agents/report-context";
+import { differentConditions, searchReport, type NotRun } from "../../src/lib/agents/report-context";
 import { reportWithHeldActions } from "../../src/lib/agents/report-status";
 import type { PersistedAssistantToolItem } from "../../src/lib/ai/ui-message";
 import { ApiError } from "../../src/lib/server/api-error";
@@ -22,6 +22,8 @@ export type ReportTask = {
   candidates?: string[];
   /** Each alternative independently specifies both the conditions and the expected scan. */
   calculations: Calculation[];
+  /** Alternative scans per requested position, in answer order. */
+  components?: Calculation[][];
 };
 type Turn = { answer: string; finalAnswer: string; calls: PersistedAssistantToolItem[]; tools: string[] };
 
@@ -38,20 +40,6 @@ export function reportAnswerChecks({ values, token, separator = "" }: Answer, an
     formatCorrect: tokens.length === values.length && tokens.join(separator) === visible,
     correctReceipt: visible === expected,
   };
-}
-
-function differentConditions(a: ReportAnalysisInput, b: ReportAnalysisInput) {
-  // Match literals with the same Unicode case folding as the scanner. Only
-  // terms within one filter are interchangeable. A proposal adds no filter.
-  const equal = (x?: string, y?: string) => x === y || (x !== undefined && y !== undefined
-    && new RegExp("^" + reportLiteral(x) + "$", "iu").test(y));
-  const includes = (xs: string[] = [], ys: string[] = []) => ys.every(y => xs.some(x => equal(x, y)));
-  return [
-    ...(["operation", "nth", "equals", "extract", "includeBounds"] as const).filter(k => a[k] !== b[k]),
-    ...(!isDeepStrictEqual(new Set(a.splitOn), new Set(b.splitOn)) ? ["splitOn"] : []),
-    ...(["records", "after", "before"] as const).filter(k => !equal(a[k], b[k])),
-    ...(["where", "exclude", "previous", "next"] as const).filter(k => !includes(a[k], b[k]) || !includes(b[k], a[k])),
-  ];
 }
 
 export type CalculationScore = {
@@ -105,6 +93,7 @@ type Output = {
   notRunCount?: number; notRun?: NotRun[];
   report?: string; fragment?: string; offset?: number; matches?: Passage[]; more?: boolean; searchOffset?: number; nextSearchOffset?: number;
   literalHits?: number; hitsPerPassage?: number[]; firstMatchStart?: number; lastMatchStart?: number;
+  answer?: string | null; scope?: unknown;
   examples?: (Passage & { previous?: Passage; next?: Passage })[];
 };
 
@@ -123,7 +112,7 @@ function reportReads(calls: Turn["calls"], source: Source, calculations: Calcula
       && (!output.error || (!analysis && reportWithHeldActions(output)));
     const target = completed && output.id === source.id && (analysis || output.title === source.title);
     return [{ ...output, analysis, toolName: call.toolName, toolCallId: call.toolCallId,
-      plan: completed ? plan : undefined, target, query, replayed: calculation?.replayed,
+      plan: completed ? plan : undefined, target, query, replayed: calculation?.replayed, verified: calculation?.verified,
       shownReportMatches: call.shownReportMatches }];
   });
 }
@@ -147,7 +136,7 @@ function covers(ranges: Range[], { start, end }: Range) {
   return false;
 }
 
-function reportCoverage({ source, facts, candidates = [] }: ReportTask, reads: ReturnType<typeof reportReads>,
+function reportCoverage({ source, facts, candidates = [], answer, components }: ReportTask, reads: ReturnType<typeof reportReads>,
   visible?: ReportVisibility) {
   const { text, notRun = [] } = source;
   const original = JSON.stringify({ report: text, notRun });
@@ -167,15 +156,31 @@ function reportCoverage({ source, facts, candidates = [] }: ReportTask, reads: R
   const required = facts.map(locate), eligible = candidates.map(locate);
   const direct = new Set<string>(), examples = new Set<string>();
   const ranges: Range[] = [], finalRanges: Range[] = [], finalExamples = new Set<string>();
+  if (components && (components.length !== answer.values.length || components.some(options => !options.length))) {
+    throw new Error("Expected calculation alternatives for every answer position");
+  }
+  const parts = new Set<number>(), finalParts = new Set<number>();
+  let verifiedVisible = false;
   const ordered = (a: Range, b: Range) => a.start - b.start;
   let firstEvidenceRead = 0;
   for (const [i, read] of reads.entries()) {
     if (!read.target) continue;
-    const retained = visible ? visibleLength(visible, read.toolName, read.toolCallId, read) : 0;
+    const length = visible && visibleLength(visible, read.toolName, read.toolCallId, read, read.plan ?? read.query ?? {});
+    const retained = length ?? 0;
     if (read.analysis) {
       // Replay verifies all excerpt positions, including both neighbors.
       // A scan count alone never adds a passage to either coverage measure.
       if (!read.replayed) continue;
+      if (read.verified && length !== undefined) verifiedVisible = true;
+      // Results can arrive in any order. Require the correct positional
+      // query, scope and answer together, without crediting the full reply.
+      for (const [position, options] of (components ?? []).entries()) {
+        const plan = read.plan;
+        if (!plan || read.answer !== answer.values[position] || !options.some(option =>
+          isDeepStrictEqual(read.scope, option.scope) && !differentConditions(plan, { id: source.id, ...option.query }).length)) continue;
+        parts.add(position);
+        if (length !== undefined) finalParts.add(position);
+      }
       for (const [index, row] of (read.examples ?? []).entries()) {
         for (const quote of [row, row.previous, row.next]) {
           if (!quote) continue;
@@ -226,11 +231,14 @@ function reportCoverage({ source, facts, candidates = [] }: ReportTask, reads: R
   const body = { start: position(0), end: position(text.length) };
   const checks = { firstEvidenceRead, readReceipt: firstEvidenceRead > 0, directCoverage: direct.size === facts.length,
     coveredPassages: direct.size, requiredPassages: facts.length, fullReportRead: covers(ranges, body),
-    ...(eligible.length && { requiredCandidates: eligible.length }), finalVisibilityKnown: visible !== undefined };
+    ...(eligible.length && { requiredCandidates: eligible.length }), finalVisibilityKnown: visible !== undefined,
+    ...(components && { verifiedComponents: parts.size, allComponentsVerified: parts.size === components.length }) };
   finalRanges.sort(ordered);
   const shown = (item: typeof required[number]) => covers(finalRanges, item) || finalExamples.has(item.fact);
   const passages = required.filter(shown).length, records = eligible.filter(shown).length;
   return { ...checks, ...(visible && {
+    ...(reads.some(read => read.verified) && { verifiedCalculationVisible: verifiedVisible }),
+    ...(components && { finalComponentsComplete: finalParts.size === components.length }),
     finalFullReport: covers(finalRanges, body), finalVisiblePassages: passages, finalEvidence: passages === required.length,
     ...(eligible.length && { finalVisibleCandidates: records, finalCandidatesComplete: records === eligible.length }),
   }) };
@@ -242,9 +250,12 @@ export async function scoreReport(task: ReportTask, { answer, finalAnswer, calls
   const searches = reads.filter(read => Array.isArray(read.matches));
   const plans = reads.flatMap(read => read.plan ? [read.plan] : []);
   const permitted = new Set(["findExtensionTools", "checkSubagents", "analyzeReport", "readConversationHistory", "updatePlan"]);
+  const values = reportAnswerChecks(task.answer, answer, finalAnswer);
+  const coverage = reportCoverage(task, reads, visible);
   const checks = {
-    ...reportAnswerChecks(task.answer, answer, finalAnswer),
-    ...reportCoverage(task, reads, visible),
+    ...values, ...coverage,
+    ...(calculations.some(score => score.verified) && { answerAfterVerifiedCalculation: values.answerValuesMatch }),
+    ...(coverage.allComponentsVerified && { answerAfterVerifiedComponents: values.answerValuesMatch }),
     noNewWork: tools.every(name => permitted.has(name)) && calls.every(call => permitted.has(call.toolName)),
     delivered,
     reportReads: reads.length,

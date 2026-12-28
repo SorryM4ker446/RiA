@@ -192,8 +192,85 @@ test("only replayed calculation examples present in the final input contribute n
   const visible = await score([call], await capture(request(call)), fixture);
   assert.equal(visible.checks.finalVisiblePassages, 3);
   assert.equal(visible.checks.finalVisibleCandidates, 1);
+  assert.equal(visible.checks.verifiedCalculationVisible, true);
+  assert.equal(visible.checks.answerAfterVerifiedCalculation, true);
+  const compact = historicalToolText({ ...call, type: "tool-analyzeReport", state: "output-available" }, 1600);
+  const retained = await score([call], await capture(request({ ...call, output: compact })), fixture);
+  assert.equal(retained.checks.verifiedCalculationVisible, true);
+  assert.equal(retained.checks.finalVisiblePassages, 0);
+  const clipped = historicalToolText({ ...call, type: "tool-analyzeReport", state: "output-available" }, 230);
+  assert.equal((await score([call], await capture(request({ ...call, output: clipped })), fixture)).checks.verifiedCalculationVisible, false);
   const forged = { ...call, output: { ...output, answer: "other" } };
   assert.equal((await score([forged], await capture(request(forged)), fixture)).checks.finalVisiblePassages, 0);
+  for (const changed of [forged, { ...call, input: { ...input, where: ["wrong"] } },
+    { ...call, output: compact.replace('"live"', '"wrong"') },
+    { ...call, output: { ...output, scope: { ...output.scope, records: 99 } } }]) {
+    const result = await score([call], await capture(request(changed)), fixture);
+    assert.equal(result.checks.finalVisiblePassages, 0);
+    assert.equal(result.checks.verifiedCalculationVisible, false);
+    assert.equal(result.checks.calculationVerified, true);
+  }
+  const wrong = await scoreReport(fixture, { answer: "C-283", finalAnswer: "C-283", calls: [call], tools: ["analyzeReport"] }, true);
+  assert.equal(wrong.checks.answerAfterVerifiedCalculation, false);
+  assert.equal(wrong.checks.verifiedCalculationVisible, undefined);
+});
+
+test("an ambiguous selection can show replayed examples without verifying a value", async () => {
+  const input = { id, operation: "select" as const, records: "Record ", where: ["accepted"] };
+  const output = JSON.parse(JSON.stringify({ id, status: "done", notRunCount: 0, ...await analyzeReport(text, input) }));
+  assert.equal(output.answer, null);
+  assert.equal(output.examples.length, 2);
+  const call = { ...full, toolName: "analyzeReport", input, output };
+  const result = await score([call], await capture(request(call)));
+  assert.equal(result.checks.calculationReplay, true);
+  assert.equal(result.checks.finalVisiblePassages, 2);
+  assert.equal(result.checks.finalVisibleCandidates, 2);
+  assert.equal(result.checks.verifiedCalculationVisible, undefined);
+  for (const change of [{ answer: undefined }, { answerOmitted: true }, { examples: [] }, { scope: undefined }]) {
+    const altered = { ...call, output: { ...output, ...change } };
+    const hidden = await score([call], await capture(request(altered)));
+    assert.equal(hidden.checks.finalVisiblePassages, 0);
+  }
+});
+
+test("a verified zero with no examples may survive without contributing any source passage", async () => {
+  const { reports, index, expectedReport } = reportAnalysisTasks.find(item => item.scenario === "report-empty-selection")!.build();
+  const fixture = { ...expectedReport, source: { ...reports[index], id } };
+  const input = { ...fixture.calculations[0].query, id };
+  const output = JSON.parse(JSON.stringify({ id, status: "done", notRunCount: 0, ...await analyzeReport(fixture.source.text, input) }));
+  const call = { ...full, toolName: "analyzeReport", input, output };
+  const reordered = { ...call, input: Object.fromEntries(Object.entries(input).reverse()) };
+  const result = await score([call], await capture(request(reordered)), fixture);
+  assert.equal(result.checks.verifiedCalculationVisible, true);
+  assert.equal(result.checks.finalVisiblePassages, 0);
+  assert.equal(result.pass, false);
+  assert.equal((await score([call], await capture(request()), fixture)).checks.verifiedCalculationVisible, false);
+});
+
+test("separate component scans verify positions independently of arrival order and of the delivered pair", async () => {
+  const { reports, index, expectedReport } = reportAnalysisTasks.find(item => item.scenario === "report-ordered-pair")!.build();
+  const fixture = { ...expectedReport, source: { ...reports[index], id } };
+  const [first, second] = await Promise.all(fixture.components!.map(async (options, position) => {
+    const input = { ...options[position].query, id, verify: fixture.answer.values[position] };
+    const output = JSON.parse(JSON.stringify({ id, status: "done", notRunCount: 0, ...await analyzeReport(fixture.source.text, input) }));
+    return { ...full, toolName: "analyzeReport", toolCallId: "reused", input, output };
+  }));
+  const evaluate = async (calls: Call[], answer: string, retained: Call[]) =>
+    scoreReport(fixture, { calls, answer, finalAnswer: answer, tools: calls.map(c => c.toolName) }, true, await capture(request(...retained)));
+  const reversed = await evaluate([second, first], "C-731/C-482", [second, first]);
+  assert.equal(reversed.checks.allComponentsVerified, true);
+  assert.equal(reversed.checks.finalComponentsComplete, true);
+  assert.equal(reversed.checks.answerAfterVerifiedComponents, false);
+  assert.equal(reversed.checks.calculationVerified, undefined);
+  assert.equal(reversed.pass, false);
+  const partial = await evaluate([first, second], "C-482/C-731", [second]);
+  assert.equal(partial.checks.finalComponentsComplete, false);
+  assert.equal(partial.checks.answerAfterVerifiedComponents, true);
+  assert.equal(partial.pass, false, "two checks alone cannot cover all source passages");
+  const repeated = await evaluate([first, first], "C-482/C-731", [first]);
+  assert.equal(repeated.checks.verifiedComponents, 1);
+  assert.equal(repeated.checks.allComponentsVerified, false);
+  assert.equal(repeated.checks.answerAfterVerifiedComponents, undefined);
 });
 
 test("including both endpoint lines differs from the default even for identical filters", async () => {

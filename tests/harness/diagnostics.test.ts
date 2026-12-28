@@ -107,13 +107,13 @@ test("real model listings expose all evaluation groups by tag without a key or s
         assert.ok(Array.isArray(scenarios) && scenarios.length && scenarios.every(id => typeof id === "string" && id.trim()), spec.title);
         return scenarios;
       }));
-      assert.equal(ids.length, 114);
+      assert.equal(ids.length, 118);
       assert.equal(new Set(ids).size, ids.length, "a scenario may only appear in one test");
     }
     return selected.map(spec => spec.title);
   }
   const evaluations = list().filter(line => line.includes("@eval"));
-  assert.equal(evaluations.length, 90);
+  assert.equal(evaluations.length, 94);
   assert.equal(new Set(evaluations).size, evaluations.length);
   assert.equal(evaluations.filter(line => line.includes("@baseline")).length, 12);
   for (const line of evaluations) {
@@ -147,11 +147,11 @@ test("real model listings expose all evaluation groups by tag without a key or s
   assert.match(review[0], /subagent-context-review-fork /);
 
   const practical = evaluations.filter(line => line.includes("@practical"));
-  assert.equal(practical.length, 29);
+  assert.equal(practical.length, 33);
   assert.deepEqual(list("@practical"), practical);
   assert.ok(practical.every(line => !line.includes("@baseline")));
   for (const [tag, count] of Object.entries({
-    "@terminal-operations": 14, "@workspace-tasks": 8, "@report-analysis": 10, "@build-diagnostics": 4,
+    "@terminal-operations": 14, "@workspace-tasks": 8, "@report-analysis": 14, "@build-diagnostics": 4,
     "@project-verification": 2, "@edit-conflict": 2, "@document-revision": 1, "@toolchain": 1, "@handoff-verification": 2,
   })) assert.equal(practical.filter(line => line.includes(tag)).length, count, tag);
   assert.equal(practical.filter(line => line.includes("@delegation") && line.includes("@terminal-evidence")).length, 1);

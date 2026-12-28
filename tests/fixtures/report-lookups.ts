@@ -129,6 +129,29 @@ const circuits = [
   "Heat 2 | finish | X-910", "Heat 2 | finish | X-993", "Heat 3 | finish | X-784",
   "Heat 3 | penalty | X-411", "Heat 4 | finish | X-227", "Heat 4 | finish | X-910",
 ];
+const sightings = [
+  "Survey A | confirmed | N:R-511 N:R-511 N:R-628", "Survey A | unconfirmed | N:R-900 N:R-801",
+  "Survey B | confirmed | W:R-717 W:R-628", "Survey C | confirmed | S:R-342 S:R-900 S:R-511",
+  "Survey D | unconfirmed | W:R-608", "Survey E | confirmed | E:R-224 E:R-342",
+];
+const shelves = [
+  "Rack 10 | PK,PK,PK-S;PK", "Rack 20 | PK/PK_2;pk,PK", "Rack 30 | sealed | PK/PK,PK",
+  "Rack 40 | XPK,PK,PK", "Rack 50 | PKG/PK-S",
+];
+const reels = [
+  "Reel T0 | main | +46 min", "Reel T1 | main | +21 min", "Reel T2 | main | -3 min",
+  "Subtotal | main | +18 min", "Reel T3 | preview | +8 min", "Reel T4 | main | void | +12 min",
+  "Reel T5 | main | +5 min", "Reel T6 | main | -1 min", "Reel T7 | main | -46 min",
+];
+const frames = [
+  "Frame 01 | lock", "Frame 02 | payload F-802", "Frame 03 | ack",
+  "Frame 04 | lock", "Frame 05 | payload F-174", "Frame 06 | ack",
+  "Frame 07 | lock", "Frame 08 | payload F-458", "Frame 09 | ack",
+  "Frame 10 | lock", "Frame 11 | payload F-337", "Frame 12 | drop",
+  "Frame 13 | lock", "Frame 14 | warmup", "Frame 15 | payload F-669", "Frame 16 | ack",
+  "Frame 17 | lock", "Frame 18 | payload F-931", "Frame 19 | ack",
+  "Frame 20 | payload F-202", "Frame 21 | drop",
+];
 
 export const reportAnalysisTasks: { scenario: string; title: string; build: () => Fixture }[] = [
   {
@@ -153,6 +176,10 @@ export const reportAnalysisTasks: { scenario: string; title: string; build: () =
       expectedReport: {
         facts: cues, candidates: [cues[1], cues[11]],
         answer: { values: ["C-482", "C-731"], token: /C-\d{3}/, separator: "/" }, calculations: [],
+        components: [[-1, 2], [-2, 1]].map(positions => positions.map(nth => ({
+          query: { operation: "select" as const, records: "Cue ", where: ["live"], previous: ["Deck A", "cleared"], extract: "C-[0-9]+", nth },
+          scope: { records: 13, qualifyingLines: 2, values: 2 },
+        }))),
       },
     }),
   },
@@ -270,6 +297,69 @@ export const reportAnalysisTasks: { scenario: string; title: string; build: () =
         calculations: [{
           query: { operation: "distinct", records: "Heat ", where: ["finish"], extract: "X-[0-9]+" },
           scope: { records: 9, qualifyingLines: 7, values: 7 },
+        }],
+      },
+    }),
+  },
+  {
+    scenario: "report-bird-rings", title: "deduplicate bird rings from confirmed surveys across stations",
+    build: () => ({
+      ...archive("bird census", 1, sightings, row => row.replace("R-224", "R-511")),
+      question: "In the existing Birch bird census, how many distinct ring IDs had a confirmed sighting? Each sighting lists the station followed by a colon and the R-number. Count each R-number once across all stations and surveys. Ignore unconfirmed rows. Reply with the number only.",
+      expectedReport: {
+        facts: sightings, candidates: [sightings[0], sightings[2], sightings[3], sightings[5]],
+        answer: { values: ["6"], token: /\d+/ },
+        calculations: [{
+          query: { operation: "distinct", records: "Survey ", where: ["| confirmed |"], extract: "R-[0-9]+" },
+          scope: { records: 6, qualifyingLines: 4, values: 10 },
+        }],
+      },
+    }),
+  },
+  {
+    scenario: "report-shelf-labels", title: "count exact shelf labels while excluding sealed racks",
+    build: () => ({
+      ...archive("library", 2, shelves, row => row.replace("XPK", "PK")),
+      question: "只查 Cedar library 的已有报告。整架标为 sealed 的跳过，其他架子共出现多少次独立的大写标签 PK？同架重复也计入。标签由竖线、逗号、分号或斜杠分隔，连字符和下划线属于标签。只回复数字。",
+      expectedReport: {
+        facts: shelves, candidates: [shelves[0], shelves[1], shelves[3]], answer: { values: ["7"], token: /\d+/ },
+        calculations: [{
+          query: { operation: "count", records: "Rack ", exclude: ["sealed"], splitOn: "|,;/", equals: "PK" },
+          scope: { records: 5, qualifyingLines: 4, values: 7 },
+        }, {
+          query: { operation: "count", records: "Rack ", exclude: ["sealed"], extract: "[A-Za-z0-9_-]+", equals: "PK" },
+          scope: { records: 5, qualifyingLines: 4, values: 7 },
+        }],
+      },
+    }),
+  },
+  {
+    scenario: "report-screen-time", title: "sum signed changes to screen time between two included reels",
+    build: () => ({
+      ...archive("cinema", 0, reels, row => row.replace("+5 min", "+10 min")),
+      question: "In the saved Alder cinema report, what is the net change in main screen time in minutes from Reel T1 through Reel T6, including both reels? Skip voids, previews and subtotals. Reply with just the number, omitting any leading plus sign.",
+      expectedReport: {
+        facts: reels.slice(1, 8), candidates: [reels[1], reels[2], reels[6], reels[7]],
+        answer: { values: ["22"], token: /-?\d+/ },
+        calculations: [{
+          query: { operation: "sum", after: "Reel T1", before: "Reel T6", includeBounds: "both",
+            where: ["main"], exclude: ["void", "Subtotal"], extract: "[+-][0-9]+ min" },
+          scope: { afterLine: side + 2, beforeLine: side + 8, includeBounds: "both", records: 7, qualifyingLines: 4, values: 4, unit: "min" },
+        }],
+      },
+    }),
+  },
+  {
+    scenario: "report-telemetry-frames", title: "select the penultimate payload after checking adjacent telemetry frames",
+    build: () => ({
+      ...archive("telemetry", 1, frames, row => row.replace("F-458", "F-759")),
+      question: "查看 Birch telemetry 已有报告。在原始 Frame 序列中，只保留前一帧为 lock 且后一帧为 ack 的 payload。中间不能跳过任何帧，包括 warmup。按记录顺序，符合条件的倒数第二个 payload 的 F 编号是什么？只回复编号。",
+      expectedReport: {
+        facts: frames, candidates: [frames[1], frames[4], frames[7], frames[17]], answer: { values: ["F-458"], token: /F-\d{3}/ },
+        calculations: [{
+          query: { operation: "select", records: "Frame ", where: ["payload"], previous: ["lock"], next: ["ack"],
+            nth: -2, extract: "F-[0-9]+" },
+          scope: { records: 21, qualifyingLines: 4, values: 4 },
         }],
       },
     }),

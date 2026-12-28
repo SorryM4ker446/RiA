@@ -146,6 +146,8 @@ Each test starts an isolated service with a temporary database and the selected 
 
 The service records requests and receipts in `test-results/e2e-*/real-*.requests.jsonl`. It releases unused reservations on settlement and stops sending on missing charges, invalid receipts, rate limiting or a charge above the reservation. A restart with an open reservation also stops dispatch. At teardown the runner checks the ledger against SQLite and cumulative OpenRouter key usage. A delayed balance leaves the full recorded spend in the budget. Unexpected extra usage stops further tests. Keep the key dedicated to the run and check the final balance before starting another run.
 
+A local budget refusal records the estimate and available amount and prevents network retries and model fallback. A refusal linked to an application attempt is classified as `dispatch-stopped`. The trace retains the attempt. Call counts, token totals and unknown charges exclude confirmed local refusals with no outbound request or reported cost. The runner stops the isolated service before checking its committed usage so SQLite can recover an interrupted transaction.
+
 DeepSeek's catalogue provides no rate. Set both `RIA_REAL_INPUT_PER_MILLION` and `RIA_REAL_OUTPUT_PER_MILLION` in USD per million tokens to allow estimates from token receipts. These retain the configured cost source. Without prices or reported USD usage the first unknown charge stops the run.
 
 `real-conversations.spec.ts` checks message identities and saved replies across four simultaneous conversations, reload, stop and follow-up. `real-steering.spec.ts` holds a local extension's response while the user revises the request. It checks that the same turn uses the revised instruction, calls the extension once and restores the correct answer on reload. In delegation scenarios the evaluator waits for background reports and includes the resulting parent replies before removing the workspace.
@@ -154,20 +156,22 @@ DeepSeek's catalogue provides no rate. Set both `RIA_REAL_INPUT_PER_MILLION` and
 
 For interrupted evaluations, use a new `RIA_EVAL_OUT` and pass `--resume-from <prior.jsonl>` with the same model, provider, selection and repeat count. The previous file must contain one suite. The runner rejects a nonempty output file. Only planned rounds with no start or result are eligible. A budget stop leaves subsequent rounds unstarted even within the same test. Completed, failed and interrupted attempts stay in the original log. For another interruption, resume from the latest run. Check prior spend and set the remaining budget explicitly. A resume starts a new budget.
 
+For ordinary knowledge questions, `sourceReturned` records whether the search supplied a passage from the requested document. `sourceLinked` checks for its exact URL in the reply. `cited` also requires the filename as the Markdown label. The structured output cases check their requested format separately, including schemas that have no place for a source.
+
 ### Selecting evaluations
 
-All 90 scored tests are registered by default. They cover 114 distinct scenarios. Select them with `-g "@eval"` or narrow the run by tag. Both `@eval` and unfiltered `test:real` include the 29 practical tests and 15 sub-agent context comparisons. A full run can incur additional charges, especially for multi-turn work. Use `-g "@eval" --grep-invert "@context-modes"` for the 75 tests outside the context comparisons.
+All 94 scored tests are registered by default. They cover 118 distinct scenarios. Select them with `-g "@eval"` or narrow the run by tag. Both `@eval` and unfiltered `test:real` include the 33 practical tests and 15 sub-agent context comparisons. A full run can incur additional charges, especially for multi-turn work. Use `-g "@eval" --grep-invert "@context-modes"` for the 79 tests outside the context comparisons.
 
 The counts below refer to Playwright tests. A test can score multiple scenarios and carry several tags. Matching more than one tag in the same run selects the test once.
 
 | Area | Tags and test counts |
 | --- | --- |
-| Fixed comparisons and practical work | `@baseline` (12), `@practical` (29), `@workflow` (36) |
+| Fixed comparisons and practical work | `@baseline` (12), `@practical` (33), `@workflow` (40) |
 | Conversation and sources | `@conversation` (3), `@quick-chat` (1), `@research` (2), `@knowledge` (3), `@memory` (3) |
 | Files and terminal | `@workspace-files` (7), `@workspace-tasks` (8), `@terminal-evidence` (9), `@terminal-operations` (14) |
 | Builds and revisions | `@build-diagnostics` (4), `@toolchain` (1), `@project-verification` (2), `@edit-conflict` (2), `@document-revision` (1) |
 | Tool use and longer tasks | `@tool-selection` (2), `@approvals` (4), `@checklist` (4), `@scheduled-tasks` (2), `@compaction` (4), `@recovery` (9) |
-| Delegation and background reports | `@delegation` (21), `@handoff-verification` (2), `@context-modes` (15), `@report-retrieval` (4), `@report-analysis` (10) |
+| Delegation and background reports | `@delegation` (21), `@handoff-verification` (2), `@context-modes` (15), `@report-retrieval` (4), `@report-analysis` (14) |
 | Image requirements | `@image-model` (3) needs an image model. `@vision` (2) needs a chat model with image input. `@image-inspection` (2) compares inspection with and without image input. |
 
 Preview the selection without contacting a provider. Use the runner directly for expressions containing shell metacharacters on Windows.
@@ -216,13 +220,17 @@ The report summary separates the following checks. Run `node --import ./tests/he
 - **Direct coverage** counts required passages in saved `checkSubagents` results from the target report. The evaluator replays searches, follows returned cursors and respects the saved limit on visible matches. **Evidence** also accepts matching excerpts from a replayed `analyzeReport` result, including adjacent records. A scan total adds no direct coverage. Saved results cannot prove every passage reached the model after context compression.
 - **Verified calculation** requires one call with the correct source, a declared query and its full expected scope, a matching result and a successful replay on the original body. The individual columns can reflect different calls. A replay can reproduce an incorrect query or an unavailable result. The evaluator accepts reordered literal filters and ignores the proposed `verify` value when comparing conditions. Alternative extraction patterns or query strategies need explicit expectations. Source and replay apply to attempts with a calculation. Tasks without a single expected calculation, such as a pair of independent selections, skip the other calculation checks.
 
+- **Component checks** match each requested position against a replayed calculation with the expected conditions, scope and value. The order in which the calls finish is irrelevant. The summary separately checks the order of values in the final answer. Correct values after verification show agreement and do not establish how the model arrived at the answer.
+- **Final request** checks that the query and result survived together. A compact calculation can retain its result without retaining any example passages. A zero count can also have no examples. A missing final request leaves visibility unknown.
+- **Repeated calls and stops** count repeated scans, searches, repeated continuations and rejected cursors separately. Changed conditions can justify another scan. Recovery can justify a repeated read. A saved empty final step can coincide with an output limit or provider failure. Missing replies and unrecorded stop data stay outside the corresponding measurements.
+
 ### Practical workflows
 
-Select all 29 with `-g "@practical"` or choose a group below. Each practical test runs once per Playwright repetition. These cases are separate from `@baseline`. The terminal and workspace groups share three repair tests, so their union selects 19 tests.
+Select all 33 with `-g "@practical"` or choose a group below. Each practical test runs once per Playwright repetition. These cases are separate from `@baseline`. The terminal and workspace groups share three repair tests, so their union selects 19 tests.
 
 | Selector | Tasks | Evidence |
 | --- | --- | --- |
-| `@report-analysis` | 10 | Immediate neighbors, reverse and filtered order, empty selections, repeated and compound tags, signed totals with exclusive and inclusive endpoints, and IDs shared across groups. Proposed edits stay outside the evidence. |
+| `@report-analysis` | 14 | Immediate neighbors, reverse and filtered order, empty selections, repeated and compound tags, signed totals with exclusive and inclusive endpoints, and IDs shared across groups. Includes several IDs per row, whole-row exceptions, cancelling amounts outside an interval and reverse selection after checking neighbors. Proposed edits stay outside the evidence. |
 | `@terminal-operations` | 14 | A permanent failure, one permitted retry, a background stderr diagnostic, separate working directories, a pricing repair, build diagnostics, two project repairs, a delegated log audit and two decisions about rerunning incomplete work. |
 | `@handoff-verification` | 2 | Inspect two saved background results by ID. The same success text appears in a completed report and a truncated one. Reuse completed work and rerun only the incomplete check. |
 | `@build-diagnostics` | 4 | Three Node fixtures simulate compiler diagnostics inside real child processes. Distinguish a masked failure from a warning, then trace a first error and a distant result on the same stderr log. The fourth test runs the local toolchain. |

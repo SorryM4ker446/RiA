@@ -1,6 +1,7 @@
 import { createHash } from "node:crypto";
 import { existsSync, readFileSync, rmSync, writeFileSync } from "node:fs";
 import { DatabaseSync } from "node:sqlite";
+import { isDeepStrictEqual } from "node:util";
 import { reportWithHeldActions } from "../../src/lib/agents/report-status.ts";
 
 // Loaded directly by the isolated server's Node preload as well as Playwright.
@@ -11,25 +12,35 @@ type Proof = { key: string; length: number; hash: string };
 type Watch = { hash: string; length: number };
 export type ReportVisibility = Proof[];
 
-function evidence(tool: string, call: string, result: Record<string, unknown>) {
+function evidence(tool: string, call: string, result: Record<string, unknown>, input: Record<string, unknown>) {
   const kind = tool === "analyzeReport" ? "examples"
     : Array.isArray(result.matches) ? "matches" : typeof result.fragment === "string" ? "fragment" : "report";
-  const raw = result[kind];
-  if ((!Array.isArray(raw) && typeof raw !== "string") || !raw.length) return;
-  return { key: digest([tool, call, result.id, kind, result.offset, result.error || null, result.notRunCount, result.notRun]), raw };
+  const compact = kind === "examples" && result.examples === undefined && isDeepStrictEqual(result.criteria, input);
+  if (kind === "examples") {
+    // An ambiguous selection or invalid sum can still show source passages.
+    // A missing answer must not match the explicit null from that replay.
+    const examplesOnly = result.answer === null && Array.isArray(result.examples) && result.examples.length > 0;
+    if (result.answerOmitted || !result.scope || (typeof result.answer !== "string" && !examplesOnly)) return;
+  }
+  const raw = compact ? [] : result[kind];
+  if ((!Array.isArray(raw) && typeof raw !== "string") || (!raw.length && kind !== "examples")) return;
+  // Reused call IDs and identical examples cannot establish which calculation
+  // survived. Bind the query and its scalar receipt even for zero matches.
+  const calculation = kind === "examples" ? [Object.fromEntries(Object.keys(input).sort().map(key => [key, input[key]])),
+    result.operation, result.answer, result.scope, result.verification] : undefined;
+  return { key: digest([tool, call, result.id, kind, result.offset, result.error || null, result.notRunCount, result.notRun, calculation]), raw };
 }
 
 // Shortened pages contain a prefix of the original fragment or matches.
 // Reconcile with the exact read before crediting any of its visible passages.
-export function visibleLength(visible: ReportVisibility, tool: string, call: string, result: Record<string, unknown>) {
-  const item = evidence(tool, call, result);
-  if (!item) return 0;
+export function visibleLength(visible: ReportVisibility, tool: string, call: string, result: Record<string, unknown>, input: Record<string, unknown>) {
+  const item = evidence(tool, call, result, input);
+  if (!item) return;
   for (const entry of visible) {
     if (item.key === entry.key && item.raw.length >= entry.length && digest(item.raw.slice(0, entry.length)) === entry.hash) {
       return entry.length;
     }
   }
-  return 0;
 }
 
 function parse(text: string) {
@@ -51,7 +62,7 @@ function receipts(body: unknown, question: Watch): ReportVisibility | undefined 
   }
   if (index < 0) return;
   const result: Proof[] = [];
-  const pending = new Map<string, { name: string; id: string }>();
+  const pending = new Map<string, { name: string; input: Record<string, unknown> }>();
   for (const message of messages.slice(index + 1)) {
     if (message?.role === "assistant") {
       pending.clear();
@@ -59,10 +70,10 @@ function receipts(body: unknown, question: Watch): ReportVisibility | undefined 
       for (const call of message.tool_calls ?? []) {
         const name = call?.function?.name;
         if (name !== "checkSubagents" && name !== "analyzeReport") continue;
-        const id = parse(call.function.arguments)?.id;
-        if (typeof id !== "string") continue;
+        const input = parse(call.function.arguments);
+        if (typeof input?.id !== "string") continue;
         if (typeof call.id !== "string" || !call.id || pending.has(call.id)) return;
-        pending.set(call.id, { name, id });
+        pending.set(call.id, { name, input });
       }
     }
     if (message?.role !== "tool") continue;
@@ -74,9 +85,9 @@ function receipts(body: unknown, question: Watch): ReportVisibility | undefined 
     if (typeof content !== "string") return;
     // Historical tool records end with one JSON line of retained evidence.
     const output = parse(content.startsWith("[Historical tool record;") ? content.split("\n").at(-1)! : content);
-    if (output?.id !== request.id || output.status !== "done" ||
+    if (output?.id !== request.input.id || output.status !== "done" ||
       (output.error && !(request.name === "checkSubagents" && reportWithHeldActions(output)))) continue;
-    const entry = evidence(request.name, key, output);
+    const entry = evidence(request.name, key, output, request.input);
     if (entry) result.push({ key: entry.key, length: entry.raw.length, hash: digest(entry.raw) });
   }
   return result;
@@ -101,7 +112,7 @@ export async function captureReportVisibility(database: string, question: string
     if (!existsSync(latest) || !existsSync(database)) return;
     const observed = parse(readFileSync(latest, "utf8"));
     if (!Array.isArray(observed?.proofs) || !observed.proofs.every(p => typeof p?.key === "string" && typeof p.hash === "string"
-      && Number.isSafeInteger(p.length) && p.length > 0)) return;
+      && Number.isSafeInteger(p.length) && p.length >= 0)) return;
     // A later refusal may never reach fetch. Only accept a matching final
     // chat request, after the isolated service has settled it successfully.
     const db = new DatabaseSync(database, { readOnly: true, timeout: 5000 });
