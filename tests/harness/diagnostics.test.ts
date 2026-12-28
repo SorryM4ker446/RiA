@@ -58,7 +58,7 @@ test("browser suites that own their servers build once without starting a shared
   } finally { remove(); }
 });
 
-test("real model listings include practical evaluations by tag without a key or service", () => {
+test("real model listings expose all evaluation groups by tag without a key or service", () => {
   function list(tag?: string) {
     const extra = tag ? ["-g", tag] : [];
     const listed = spawnSync(process.execPath, ["scripts/on-demand.mjs", "real", "--list", "--reporter=list", ...extra], {
@@ -71,11 +71,41 @@ test("real model listings include practical evaluations by tag without a key or 
     return listed.stdout.split(/\r?\n/).filter(line => line.includes("@real"));
   }
   const evaluations = list().filter(line => line.includes("@eval"));
+  assert.equal(evaluations.length, 74);
+  assert.equal(evaluations.filter(line => line.includes("@baseline")).length, 12);
+  for (const line of evaluations) {
+    const tags = line.split(" ").filter(word => word.startsWith("@"));
+    assert.ok(tags.some(tag => !["@real", "@eval", "@baseline", "@practical"].includes(tag)), line);
+    assert.equal(new Set(tags).size, tags.length, line);
+  }
+  assert.deepEqual(evaluations.filter(line => line.includes("@workflow")), evaluations.filter(line => line.includes("workflow: ")));
+
+  const comparisons = evaluations.filter(line => /@subagent-context|@handoff-transfer/.test(line));
+  assert.equal(comparisons.length, 15);
+  assert.deepEqual(list("@context-modes"), comparisons);
+  const modes = ["fresh", "summary", "fork"];
+  for (const [group, tasks] of [
+    ["subagent-context", ["review", "revision", "lookup"]],
+    ["handoff-transfer", ["catalog", "comparison"]],
+  ] as const) {
+    const cases = comparisons.filter(line => line.includes("@" + group));
+    assert.equal(cases.length, tasks.length * modes.length);
+    for (const task of tasks) for (const mode of modes) {
+      const matches = cases.filter(line => line.includes("@task-" + task) && line.includes("@mode-" + mode));
+      assert.equal(matches.length, 1, `${group} ${task} ${mode}`);
+      assert.ok(matches[0].includes(`${group}-${task}-${mode} `));
+      assert.ok(matches[0].includes("@delegation"));
+      assert.doesNotMatch(matches[0], /@baseline|@practical/);
+    }
+  }
+  const review = list("(?=.*@task-review)(?=.*@mode-fork)");
+  assert.equal(review.length, 1);
+  assert.match(review[0], /subagent-context-review-fork /);
+
   const practical = evaluations.filter(line => line.includes("@practical"));
   assert.equal(practical.length, 13);
   assert.deepEqual(list("@practical"), practical);
   assert.ok(practical.every(line => !line.includes("@baseline")));
-  assert.equal(evaluations.filter(line => line.includes("@baseline")).length, 12);
   assert.equal(practical.filter(line => line.includes("@terminal-operations")).length, 5);
   assert.equal(practical.filter(line => line.includes("@workspace-tasks")).length, 3);
   assert.equal(practical.filter(line => line.includes("@report-analysis")).length, 6);

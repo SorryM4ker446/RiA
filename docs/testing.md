@@ -125,13 +125,53 @@ Each scenario starts its own service with a temporary database and the selected 
 
 `real-eval.spec.ts` (`@eval`) scores observable results against fixed scenarios. Set `RIA_EVAL_REPEATS` (default 3) for repeated scenarios. Longer restart and verification cases run once. The configured Playwright reporter records the selected plan, Git revision, working tree status, provider, model and threshold before workers start. Attempts append start and result events to `RIA_EVAL_OUT` (default `.desktop-data/eval/latest.jsonl`). Keep the configured reporter when collecting results. Replacing it with `--reporter=list` loses the plan.
 
+### Selecting evaluations
+
+All 74 scored tests are registered by default. Select them with `-g "@eval"` or narrow the run by tag. Both `@eval` and unfiltered `test:real` now include the 15 sub-agent context comparisons, which can increase spending. To reproduce the previous 59-test selection, use `-g "@eval" --grep-invert "@context-modes"`.
+
+The counts below refer to Playwright tests. A test can score multiple scenarios and carry several tags. Matching more than one tag in the same run selects the test once.
+
+| Area | Tags and test counts |
+| --- | --- |
+| Fixed comparisons and practical work | `@baseline` (12), `@practical` (13), `@workflow` (23) |
+| Conversation and sources | `@conversation` (3), `@quick-chat` (1), `@research` (2), `@knowledge` (3), `@memory` (3) |
+| Files and terminal | `@workspace-files` (7), `@workspace-tasks` (3), `@terminal-evidence` (5), `@terminal-operations` (5) |
+| Tool use and longer tasks | `@tool-selection` (2), `@approvals` (4), `@checklist` (2), `@scheduled-tasks` (2), `@compaction` (4), `@recovery` (5) |
+| Delegation and background reports | `@delegation` (18), `@context-modes` (15), `@report-retrieval` (4), `@report-analysis` (6) |
+| Image requirements | `@image-model` (3) needs an image model. `@vision` (2) needs a chat model with image input. `@image-inspection` (2) compares inspection with and without image input. |
+
+Preview the selection without contacting a provider. Use the runner directly for expressions containing shell metacharacters on Windows.
+
+```powershell
+npm.cmd run test:real -- --list -g "@eval"
+npm.cmd run test:real -- --list -g "@baseline"
+npm.cmd run test:real -- --list -g "@practical"
+npm.cmd run test:real -- --list -g "@eval" --grep-invert "@context-modes"
+
+# Either terminal operations or workspace tasks, with the shared repair counted once.
+node scripts/on-demand.mjs real --list -g "@terminal-operations|@workspace-tasks"
+# Only code review with forked context.
+node scripts/on-demand.mjs real --list -g "(?=.*@task-review)(?=.*@mode-fork)"
+```
+
 For a repeatable comparison, select `@baseline` in `real-eval.spec.ts`. With `RIA_EVAL_REPEATS=1`, the 12 tests register 15 scored attempts. They cover conversation, code repair and navigation, cited handoffs, corrections, unattended work, restart, repeated compaction, tool discovery and delegation. The background evidence case seeds finished reports in the temporary database. It measures the parent finding a detail in the middle of a report. It excludes generating the reports and running the children. Use the same checkout configuration, model, provider, context settings, inputs and repeat count on both sides. Record the revision and preserve separate result files for each run.
 
-To compare [sub-agent context modes](subagents.md#choosing-context), set `RIA_EVAL_SUBAGENT_CONTEXT=1` and select `tests/e2e/real-eval.spec.ts -g "@subagent-context"` with the real-model runner. This selects nine independent tests, one run per combination of mode and task. Each seeds the same earlier messages for a code review, a revision or a lookup. Select `-g "@handoff-transfer"` separately for six further checks covering a strict CSV export and a comparison that explicitly requires prior values and attribution.
+### Sub-agent context comparisons
 
-Start with `-g "subagent-context-review-fork"` to measure one case. Check the selected and actual mode, child report and final answer, file integrity, extra reads, time to the first child tool and usage. The count of missing conversation inputs in the brief helps diagnose omissions. Inherited context may supply them, so this metric alone does not determine the score. The content checks cover the entire report and response, including surrounding explanations. Use a separate results file for each trial and unset the flag afterwards.
+Select `@context-modes` for all 15 comparisons of [sub-agent context modes](subagents.md#choosing-context). Each task starts with the same earlier messages across modes and runs once per mode per Playwright repetition. The 15 comparisons are separate from both `@baseline` and `@practical`.
 
-To compare report retrieval, run `tests/e2e/real-eval.spec.ts -g "inside a long background report|long background ledgers|repeated background records" --repeat-each=2` with the same real-model options on each build. The cases cover a single detail, distracting identifiers, chronological order and matching two conditions. Each checks the exact answer, original evidence from the selected report, delivery and absence of new work. Compare total input across all model requests and the largest individual request. Keep failures in the totals and report provider charges separately because prompt caching can vary.
+| Selection | Tags | Tests |
+| --- | --- | ---: |
+| Code review, revision and lookup | `@subagent-context` | 9 |
+| Strict CSV export and a comparison requiring prior values and attribution | `@handoff-transfer` | 6 |
+| One mode across all tasks | `@mode-fresh`, `@mode-summary`, `@mode-fork` | 5 per tag |
+| One task across all modes | `@task-review`, `@task-revision`, `@task-lookup`, `@task-catalog`, `@task-comparison` | 3 per tag |
+
+Check the selected and actual mode, child report and final answer, file integrity, extra reads, time to the first child tool and usage. The count of missing conversation inputs in the brief helps diagnose omissions. Inherited context may supply them, so this metric alone does not determine the score. The content checks cover the entire report and response, including surrounding explanations. Use a separate results file for each trial.
+
+### Background report evaluation
+
+To compare report retrieval, run `-g "@report-retrieval" --repeat-each=2` with the same real-model options on each build. The cases cover a single detail, distracting identifiers, chronological order and matching two conditions. Each checks the exact answer, original evidence from the selected report, delivery and absence of new work. Compare total input across all model requests and the largest individual request. Keep failures in the totals and report provider charges separately because prompt caching can vary.
 
 `reportReads` counts successful reads by ID, including searches. `firstEvidenceRead` gives the first read by which all required passages were available, or zero if incomplete. `multipleExcerpts` counts searches with several passages. Nearby hits can share a passage. Search continuation uses `nextSearchOffset` with the same ID and literal. Full JSON pages use a separate `nextOffset`. `rejectedSearchCursors` counts explicit cursor rejections even after recovery. `repeatedCalculations` counts repeated queries on the same source, ignoring filter order and changes to the proposed answer. A repeated call may be useful after context loss.
 
@@ -144,9 +184,7 @@ The report summary separates the following checks. Run `node --import ./tests/he
 
 ### Practical workflows
 
-The default `@eval` selection contains 59 tests, including 12 fixed `@baseline` tests and 13 `@practical` tests. The two groups do not overlap. Each practical test runs once per Playwright repetition. Running all of `test:real` or `@eval` now includes these 13 tests and can increase spending. Use `--grep-invert "@practical"` to exclude them.
-
-Select all 13 with `-g "@practical"` or choose a group below. The pricing repair belongs to both the terminal and workspace groups and runs once when both match.
+Select all 13 with `-g "@practical"` or choose a group below. Each practical test runs once per Playwright repetition. These cases are separate from `@baseline`. The pricing repair belongs to both the terminal and workspace groups and runs once when both match.
 
 | Selector | Tasks | Evidence |
 | --- | --- | --- |
@@ -156,18 +194,6 @@ Select all 13 with `-g "@practical"` or choose a group below. The pricing repair
 
 Run the scripted route tests locally with `node --import ./tests/helpers/register-typescript.ts --test tests/server/practical-evaluation.test.ts`. These use synthetic model decisions, the chat route, local tools, temporary files, real Node processes and SQLite. The terminal tests use the desktop PowerShell path on Windows. The summary counts command calls, status checks, stops and log reads separately. A successful status check can report a failed process. Each saved diagnostic must match the command, stream, original line number and text.
 
-Preview a selection without contacting a provider. For paid comparisons use the same selectors with the provider options and spending checks below.
-
-```powershell
-npm.cmd run test:real -- --list -g "@eval"
-npm.cmd run test:real -- --list -g "@baseline"
-npm.cmd run test:real -- --list -g "@practical"
-npm.cmd run test:real -- --list -g "@eval" --grep-invert "@practical"
-
-# Call the runner directly so npm.cmd cannot interpret the pipe as a shell command.
-node scripts/on-demand.mjs real --list -g "@terminal-operations|@workspace-tasks"
-```
-
 ### Running model comparisons
 
 Check the provider's remaining quota first. Run the ordinary conversation alone, inspect its report and compare the charge with provider billing before deciding how many more tests to run.
@@ -176,7 +202,7 @@ Check the provider's remaining quota first. Run the ordinary conversation alone,
 $modelId = Read-Host "OpenRouter model ID"
 $env:RIA_EVAL_REPEATS = "1"
 $env:RIA_EVAL_OUT = ".desktop-data/eval/sample.jsonl"
-npm.cmd run test:real -- --provider openrouter --model $modelId --max-usd 0.05 --max-failures=1 tests/e2e/real-eval.spec.ts -g "workflow: answer a general knowledge"
+npm.cmd run test:real -- --provider openrouter --model $modelId --max-usd 0.05 --max-failures=1 -g "@quick-chat"
 node scripts/eval-report.mjs $env:RIA_EVAL_OUT
 ```
 
@@ -188,16 +214,11 @@ npm.cmd run test:real -- --provider openrouter --model $modelId --max-usd 0.05 -
 node scripts/eval-report.mjs $env:RIA_EVAL_OUT
 ```
 
-For a single handoff trial, use the same model and enable the extra scenarios only for this run.
+For a single handoff trial, select the task and context mode together.
 
 ```powershell
 $env:RIA_EVAL_OUT = ".desktop-data/eval/review-fork.jsonl"
-$env:RIA_EVAL_SUBAGENT_CONTEXT = "1"
-try {
-  npm.cmd run test:real -- --provider openrouter --model $modelId --max-usd 0.05 --max-failures=1 tests/e2e/real-eval.spec.ts -g "subagent-context-review-fork"
-} finally {
-  Remove-Item Env:RIA_EVAL_SUBAGENT_CONTEXT
-}
+node scripts/on-demand.mjs real --provider openrouter --model $modelId --max-usd 0.05 --max-failures=1 -g "(?=.*@task-review)(?=.*@mode-fork)"
 node scripts/eval-report.mjs $env:RIA_EVAL_OUT
 ```
 
@@ -209,11 +230,11 @@ The evaluator matches each submitted message to its saved reply and linked runs 
 
 Only synthetic report scenarios explicitly configured to retain replies write a separate `<RIA_EVAL_OUT>.reports.jsonl` file. Match it to the main trace by `attemptId`. It contains the complete visible reply, the last step's text, delivery state and per-call calculation checks. Keep this file local. The summary command reads only the main log.
 
-The `workflow:` scenarios cover cited handoffs, code and spreadsheet verification, long context, restart recovery, corrected file organization instructions and a manually triggered unattended task. This filter also selects the practical workspace and report analysis cases. Where the fixture provides independent evidence, checks count false completion claims, missed constraints, duplicate operations, successful recovery and scripted user interventions. Keep the same model, budget, repeat count and scenario filter when comparing changes.
+The `@workflow` scenarios cover cited handoffs, code and spreadsheet verification, long context, restart recovery, corrected file organization instructions and a manually triggered unattended task. This filter also selects the practical workspace and report analysis cases. Where the fixture provides independent evidence, checks count false completion claims, missed constraints, duplicate operations, successful recovery and scripted user interventions. Keep the same model, budget, repeat count and scenario filter when comparing changes.
 
 ```powershell
 $env:RIA_EVAL_OUT = ".desktop-data/eval/workflows.jsonl"
-npm.cmd run test:real -- --provider openrouter --model $modelId --max-usd 0.15 --max-failures=1 tests/e2e/real-eval.spec.ts --grep "workflow:"
+npm.cmd run test:real -- --provider openrouter --model $modelId --max-usd 0.15 --max-failures=1 -g "@workflow"
 ```
 
 The picture scenarios need an image model of the same provider, added to the library and made the default with `--image-model`. The `pictures:` scenario checks drawing, editing by media ID and answering a how-to question without a generation. The `picture inspection` scenarios check the reply with and without visual input. Both use the same real chat model. The latter disables image input in its temporary model library. The usage report includes an OpenRouter image charge when the provider supplies it. The spending threshold uses known costs after each test, so check provider billing when a call has unknown cost.
@@ -221,7 +242,7 @@ The picture scenarios need an image model of the same provider, added to the lib
 ```powershell
 $imageId = Read-Host "OpenRouter image model ID"
 $env:RIA_EVAL_OUT = ".desktop-data/eval/pictures.jsonl"
-npm.cmd run test:real -- --provider openrouter --model $modelId --image-model $imageId --max-usd 0.10 --max-failures=1 tests/e2e/real-eval.spec.ts -g "picture inspection"
+npm.cmd run test:real -- --provider openrouter --model $modelId --image-model $imageId --max-usd 0.10 --max-failures=1 -g "@image-inspection"
 ```
 
 ## What tests do not cover

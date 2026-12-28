@@ -20,10 +20,10 @@ export function seedBackgroundReports(database: string, chatId: string, reports:
 }
 
 export const reportScenarios = [
-  ["workflow-background-evidence", "workflow: verify a detail inside a long background report without repeating the work @real @eval @baseline"],
-  ["workflow-background-ledger", "workflow: distinguish an approved entry in long background ledgers @real @eval"],
-  ["workflow-background-latest", "workflow: last entry among repeated background records @real @eval"],
-  ["workflow-background-intersection", "workflow: combine two conditions in repeated background records @real @eval"],
+  ["workflow-background-evidence", "workflow: verify a detail inside a long background report without repeating the work @real @eval @baseline @workflow @report-retrieval"],
+  ["workflow-background-ledger", "workflow: distinguish an approved entry in long background ledgers @real @eval @workflow @report-retrieval"],
+  ["workflow-background-latest", "workflow: last entry among repeated background records @real @eval @workflow @report-retrieval"],
+  ["workflow-background-intersection", "workflow: combine two conditions in repeated background records @real @eval @workflow @report-retrieval"],
 ] as const;
 
 export function reportLookup(scenario: typeof reportScenarios[number][0]): Fixture {
