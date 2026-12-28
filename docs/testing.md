@@ -8,7 +8,7 @@ On a clean checkout, run `npm ci`, `npm run db:generate` and `npx playwright ins
 
 | Command | What it runs | Against |
 | --- | --- | --- |
-| `npm run test:server` | `tests/server/*.test.ts` — route handlers, persistence, the model and tool layers, scheduling, retrieval, security boundaries, and client-side modules that do not need a browser | Real Next.js handlers called with `NextRequest`, a temporary SQLite database per file, deterministic model doubles; no network |
+| `npm run test:server` | `tests/server/*.test.ts` — route handlers, persistence, the model and tool layers, scheduling, retrieval, security boundaries, and client-side modules that do not need a browser | Real Next.js handlers called with `NextRequest`, a temporary SQLite database per file, deterministic model doubles and loopback fixtures |
 | `npm run test:e2e` | Chromium cases selected by [playwright.config.ts](../playwright.config.ts), excluding the Electron window files and on-demand suites | A production build served by the standalone server, an isolated database per run, offline model responses |
 | `npm run test:desktop` | `tests/desktop/*.test.ts` — the Electron main process, desktop migrations, packaging and installer checks | The runner first runs the real Electron fixtures (`*-window` and `settings-store`) and the draft writer (`chat-storage-worker`) one file at a time. The remaining tests run two files at a time so parallel migrations cannot saturate the disk during window startup or synchronous draft transfers. |
 | `npm run test:desktop:smoke` | The real Electron window against the prepared standalone runtime: start-up, the page bridge, authentication, persistence across service restarts, backups, media, documents, notifications. `-- --maximized` starts the window maximised | The packaged-style runtime in an isolated profile; no model calls |
@@ -23,7 +23,7 @@ On a clean checkout, run `npm ci`, `npm run db:generate` and `npx playwright ins
 | `npm run typecheck` | Application code (strict `tsconfig.json`) and tests (`tests/tsconfig.json`, which extends it) | — |
 | `npm run lint` | ESLint over the repository | — |
 
-The following suites run on demand outside the ordinary test and CI runs. The browser visual, performance and real-model suites compile the desktop migrator and prepare a fresh standalone runtime once during setup. Each scenario starts its own isolated service and checks readiness. A failed build stops the run before any scenario starts.
+The following suites run on demand. Windows CI also runs the interrupted reply scenarios in Electron after building the desktop runtime. The browser visual, performance and real-model suites compile the desktop migrator and prepare a fresh standalone runtime once during setup. Each scenario starts its own isolated service and checks readiness. A failed build stops the run before any scenario starts.
 
 | Command | What it does |
 | --- | --- |
@@ -36,7 +36,7 @@ Regenerate Prisma after a schema change. After a dependency change, verify a cle
 
 ## How each layer works
 
-**Server tests** call the application's own route handlers; no HTTP server runs. Each file creates and removes its own SQLite database. Model calls go to deterministic doubles, and the `offline-http.ts` preload refuses any outbound `fetch` that a test has not matched. The TypeScript loader (`tests/helpers/register-typescript.ts`) resolves `@/` imports and maps `next/server` and `next/headers` to their entry points; it must not call `require.resolve()` inside its resolve hook, which re-enters the hook on newer Node versions. The application has no test switch of its own.
+**Server tests** call the application's route handlers directly. Extension tests can start a loopback service to count real HTTP requests and simulate lost replies. Each file creates and removes its own SQLite database. Model calls go to deterministic doubles. The isolated standalone server's `offline-http.ts` preload refuses outbound `fetch` calls except for matched fixtures and an explicitly allowed loopback service. The TypeScript loader (`tests/helpers/register-typescript.ts`) resolves `@/` imports and maps `next/server` and `next/headers` to their entry points. Calling `require.resolve()` inside its resolve hook re-enters the hook on newer Node versions. The application has no test switch of its own.
 
 **Browser tests** compile the desktop migrator and build the application into `.desktop-runtime`. The default suite starts one shared service per run. Each run gets its own `.desktop-data/test/e2e-<UUID>/` (database, media, storage state), an OS-chosen loopback port, and a pinned test-only access cookie installed by the global setup. Tests that need their own service (restarts, a clean database, real HTTP all the way down) start one with `startStandaloneServer` from `tests/helpers/standalone-server.ts`, which owns a directory under `.desktop-data/test/http-*` and removes only that. Builds and offline services clear inherited model credentials. The offline fixture supplies model responses. Use `-- --grep "@integration"` for the flows that go through real HTTP and SQLite. Use `--repeat-each=3` to check that a test repeats cleanly.
 
@@ -54,6 +54,7 @@ Build once for the current source. Run the caption and smoke checks together wit
 npm run desktop:build
 npm run test:desktop:window
 npm.cmd run test:desktop:window:e2e -- --grep "@desktop"
+npm.cmd run test:desktop:window:e2e -- tests/e2e/desktop-turn-recovery.spec.ts
 npm.cmd run test:desktop:window:e2e -- tests/e2e/desktop-subagent-context.spec.ts
 npm.cmd run test:desktop:window:e2e -- tests/e2e/desktop-conversation-filters.spec.ts
 npm.cmd run test:desktop:window:e2e -- --grep "@perf"
@@ -103,7 +104,7 @@ Run shards 1 to 4 for the whole server suite. With `CI=true`, use `npm.cmd run t
 | Delegation, context modes and background reports | `subagents`, `subagent-reports` | `subagents` | `subagent-migration`, `desktop-subagent-context`, `desktop-turns` |
 | Chat page behaviour | `chat-client`, `chat-modules`, `composer-invocation`, `ui-fixes` | `chat-actions`, `composer-tools`, `message-navigation`, `thinking`, `stream-responsiveness`, `interaction-*` | — |
 | Context, compaction, memory | `context*`, `background-compaction`, `memory-document`, `memory-lifecycle`, `prompt-*` | `context-organizing`, `memory-document`, `usage-source` | `summary-migration`, `desktop-memory` (window) |
-| Tools, terminal, approvals | `tool-*`, `terminal*`, `approval-rules`, `run-steps`, `agent-budget` | `terminal`, `tool-execution`, `execution-*`, `chat-permissions` | `terminal-migration` |
+| Tools, terminal, approvals | `tool-*`, `terminal*`, `approval-rules`, `approval-evidence`, `project-files*`, `workspace-path-context`, `workspace-changes`, `restart-recovery`, `run-steps`, `agent-budget` | `terminal`, `tool-execution`, `execution-*`, `chat-permissions` | `terminal-migration`, `desktop-turns`, `desktop-workspace-paths` |
 | Documents and knowledge | `document*`, `knowledge-*`, `retrieval-diagnostics` | `document*`, `knowledge-*` | `document-*-migration` |
 | Tasks and scheduling | `tasks`, `scheduler-fixes` | `tasks-ui` | `task-*` |
 | Models, providers, usage | `model-*`, `providers-fixes`, `deepseek-*`, `openrouter-*`, `catalog-pricing` | `model-*`, `account-settings` | `model-usage-migration` |
@@ -112,6 +113,28 @@ Run shards 1 to 4 for the whole server suite. With `CI=true`, use `npm.cmd run t
 | Backups and upgrades | `backups`, `backup-fixes`, `local-workspace-*` | `account-settings` | `*-migration`, `updater`, `windows-installer`, `release-*` |
 | Security and access | `security`, `access-fixes`, `local-entry`, `directory-grants` | `auth-security`, `server-diagnostics` | `bundle-boundary`, `service-environment` |
 | Interface, motion, language | `motion-tokens`, `locale`, `locale-messages`, `tooltip-placement` | `ui-transitions`, `settings-*`, `title-bar-layout`, `sidebar-*`, `i18n`, `keyboard` | `window-*`, `startup-*`, `workspace-transparency`, `desktop-window`, `desktop-overlay-motion`, `desktop-command-palette` |
+
+### Integration checks
+
+Use these cases to check what actually ran, which result reached the model and what the user can recover. The server files run in the ordinary Node test shards. Each offline model supplies requests and text. RiA handles the approval, execution and persistence. For a focused run, use the test file directly.
+
+```powershell
+node --import ./tests/helpers/register-typescript.ts --test tests/server/approval-evidence.test.ts
+```
+
+| User action and suite | Conditions under test | Independent checks |
+| --- | --- | --- |
+| Retry a command · [command-progress](../tests/server/command-progress.test.ts), [repeated-tools](../tests/server/repeated-tools.test.ts), [terminal-background](../tests/server/terminal-background.test.ts) | Repeat a failed command, change the command or wait for background output. Resume after approval or a restart. | Inspect the next prompt and available tools. Count approvals, processes and persisted results. A fourth identical failure with complete evidence prevents a fifth launch. |
+| Recover an interrupted reply · [turn-reader](../tests/server/turn-reader.test.ts), [model-dispatch](../tests/server/model-dispatch.test.ts), [chat-lifecycle](../tests/server/chat-lifecycle.test.ts), [desktop-turn-recovery](../tests/e2e/desktop-turn-recovery.spec.ts) | Drop the initial or resumed connection. Stop while reconnecting, release a normal reply or send an upstream error without closing the stream. | Compare visible text, stop controls, request counts, usage and saved command results before and after reload. A failed model stream settles once and pending tools stay idle. |
+| Read and edit workspace files · [desktop-workspace-paths](../tests/e2e/desktop-workspace-paths.spec.ts), [approval-evidence](../tests/server/approval-evidence.test.ts), [project-files-chat](../tests/server/project-files-chat.test.ts) | Reread a changed file using a different relative spelling and the old hash. After an edit preview, replace the target with identical bytes, change its contents or revoke access. Compare a declined edit with an approved edit. | Match the conflict and fresh hash in the model request and reloaded execution details. A stale decision never reaches the writer. Compare the target and its neighbour byte for byte, count edit executions and verify the checkpoint hashes. |
+| Recover after a write · [approval-evidence](../tests/server/approval-evidence.test.ts), [restart-recovery](../tests/server/restart-recovery.test.ts) | Disconnect the reader after the edit commits or reject the SQLite step receipt. Repeat the decision and the original submission. Separately, seed interrupted runs from an earlier process. | Reattachment reads the same run. The file changes once, the next prompt gets its hash and an unsaved step stays unverified. Repeating an unresolved delegated write requires another decision. |
+| Switch conversations or reload · [parallel-conversations](../tests/e2e/parallel-conversations.spec.ts) in Chromium, [desktop-turns](../tests/e2e/desktop-turns.spec.ts) and [desktop-restore](../tests/e2e/desktop-restore.spec.ts) in Electron | Interleave answers, delay a stop from another window and approve in one window. Compare a normal edit with a truncated proposal and restart after a workspace restore. | Check the active controls, saved messages and file contents. A stale stop leaves the next turn active. Old drafts and queues stay outside the restored workspace. |
+| Delegate and schedule work · [subagents](../tests/server/subagents.test.ts), [tasks](../tests/server/tasks.test.ts), [scheduler-fixes](../tests/server/scheduler-fixes.test.ts) | Release child reports after the parent answers. Stop a scheduled invocation during a separate manual turn. Race two polls or exhaust the daily budget. | Check notice ownership, delivery counts, the manual turn's abort signal, run status and model usage by source. A skipped run sends no model request. |
+| Continue after a model error · [context-compaction](../tests/server/context-compaction.test.ts), [model-call-controls](../tests/server/model-call-controls.test.ts) | Refuse an oversized prompt before or after visible output. Follow a multi-file task across reload. | Inspect the smaller prompt and retained instructions. Count attempts and use the temporary workspace's execution log to detect repeated work. |
+| Approve an extension call · [approval-evidence](../tests/server/approval-evidence.test.ts), [extensions](../tests/server/extensions.test.ts) | A loopback HTTP service accepts the entire POST and either replies or drops the connection. Submit the same decision again. | Count requests at the receiver. A single POST reaches it. Lost replies leave an error in the next prompt and an unverified result in storage. |
+| Replace or restore documents · [document-ocr](../tests/server/document-ocr.test.ts), [backup-documents](../tests/server/backup-documents.test.ts) | Deliver an old OCR result, change a document during backup or abort a restore inside the replacement transaction. | Compare the current PDF bytes, chunks and workspace version. Reopen the previous backup and verify a later restore succeeds. |
+
+Record the first failed assertion with the scenario, event order, run or tool call ID and actual counts. Use synthetic data for traces. Check suite selection with `--list` and use the execution report for passes and skips. Report local runs, hosted jobs, installed Windows checks and paid provider results separately. Offline usage rows establish request attribution only.
 
 ## Real model scenarios
 

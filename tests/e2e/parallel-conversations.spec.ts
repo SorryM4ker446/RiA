@@ -1,4 +1,5 @@
 import { test as base, expect, type Page } from "@playwright/test";
+import { decodePersistedAssistantToolMessage } from "../../src/lib/ai/ui-message";
 import { chatTitle } from "../helpers/chat-header";
 import { startStandaloneServer } from "../helpers/standalone-server";
 import { openWorkspace } from "../helpers/workspace-entry";
@@ -24,6 +25,12 @@ test.describe.configure({ timeout: 90_000 });
 const LONG = Array.from({ length: 300 }, (_, i) => `w${i}`).join(" ");
 const LAST_WORD = "w299";
 type Message = { role: string; content: string; status?: string };
+
+declare global {
+  interface Window {
+    replyProbe: { posts: string[]; resumes: string[]; cut?: () => void };
+  }
+}
 
 async function conversation(page: Page, origin: string, title: string): Promise<string> {
   return (await browserApi(page, `${origin}/api/conversations`, "POST", { title })).body.data.id;
@@ -181,6 +188,80 @@ test("stopping asks the service to stop, and what was written is kept once", asy
   // A stopped answer was watched; it is not left unread.
   expect((await summaryOf(page, app.origin, id)).unread).toBe(false);
 });
+
+for (const interrupt of [false, true]) {
+  test(`the original reply finishes once ${interrupt ? "after a truncated POST and a manual reconnect" : "on an uninterrupted connection"}`, async ({ page, app }) => {
+    await openWorkspace(page, app.origin);
+    await configureOfflineModels(page, { chat: "anthropic/claude-opus-4.6" }, ["chat"]);
+    const id = await conversation(page, app.origin, "接收回复");
+    await page.addInitScript(drop => {
+      const request = window.fetch.bind(window);
+      window.replyProbe = { posts: [], resumes: [] };
+      const probe = window.replyProbe;
+      window.fetch = async (input, init) => {
+        const headers = new Headers(init?.headers);
+        const resume = headers.get("x-ria-resume-turn-id");
+        if (resume) {
+          probe.resumes.push(resume);
+          if (drop && probe.resumes.length === 1) throw new TypeError("Failed to fetch");
+        }
+        const turn = headers.get("x-ria-turn-id");
+        if (init?.method !== "POST" || !turn) return request(input, init);
+        probe.posts.push(turn);
+        const response = await request(input, init);
+        if (!drop || probe.posts.length !== 1 || !response.body) return response;
+        // Present a clean EOF to the SDK while the service is still answering.
+        const body = response.body.pipeThrough(new TransformStream<Uint8Array, Uint8Array>({
+          start(controller) { probe.cut = () => controller.terminate(); },
+        }));
+        return new Response(body, { headers: response.headers, status: response.status });
+      };
+    }, interrupt);
+    await page.goto(`${app.origin}/chat?conversationId=${id}`);
+    await expect(title(page)).toHaveText("接收回复");
+    const stop = page.getByRole("button", { name: "停止", exact: true });
+    const retry = page.getByRole("button", { name: "重新连接", exact: true });
+    const connection = page.getByText(/暂时无法接收回复|正在重新接收本轮回复/);
+    const runs = () => app.readRows("SELECT id,status FROM agent_runs WHERE chatId=?", id);
+    const reply = transcript(page).locator('[data-message-role="assistant"]');
+    await send(page, "OFFLINE_STREAM_GATE_reply");
+    await expect(reply).toContainText("replyStart");
+    await expect(stop).toBeEnabled();
+    const [run] = runs();
+    expect(run.status).toBe("running");
+    const [turn] = await page.evaluate(() => window.replyProbe.posts);
+    expect(turn).toBeTruthy();
+    if (interrupt) {
+      await page.evaluate(() => window.replyProbe.cut!());
+      await expect(page.getByText(/暂时无法接收回复/)).toBeVisible();
+      await expect(retry).toBeEnabled();
+      await expect(reply).toContainText("replyStart");
+      await expect(stop).toBeEnabled();
+      expect(runs()).toEqual([run]);
+      expect(await page.evaluate(() => window.replyProbe.resumes)).toEqual([turn]);
+      await retry.click();
+      await expect.poll(() => page.evaluate(() => window.replyProbe.resumes)).toEqual([turn, turn]);
+    }
+    await expect(connection).toHaveCount(0);
+    await expect(retry).toHaveCount(0);
+    await expect(stop).toBeEnabled();
+    await expect(reply).toContainText("replyStart");
+    app.releaseProvider("reply");
+    await expect(reply).toContainText("replyStart replyEnd");
+    await expect(reply).toHaveCount(1);
+    expect((await reply.innerText()).match(/replyStart/g)).toHaveLength(1);
+    await expect(stop).toHaveCount(0);
+    await expect(page.getByRole("button", { name: "发送", exact: true })).toBeVisible();
+    await expect(page.locator(".chat-error")).toHaveCount(0);
+    await expect.poll(runs).toEqual([{ ...run, status: "succeeded" }]);
+    expect(await page.evaluate(() => window.replyProbe.posts)).toEqual([turn]);
+    expect(await page.evaluate(() => window.replyProbe.resumes)).toEqual(interrupt ? [turn, turn] : []);
+    expect(app.providerCalls.filter(call => call.stream)).toHaveLength(1);
+    const saved = app.readRows("SELECT role,content FROM messages WHERE chatId=? ORDER BY rowid", id);
+    expect(saved.map(row => row.role)).toEqual(["user", "assistant"]);
+    expect(decodePersistedAssistantToolMessage(String(saved[1].content))?.text.trim()).toBe("replyStart replyEnd");
+  });
+}
 
 test("a reload mid-answer picks the answer up again, without writing it twice", async ({ page, app }) => {
   await openWorkspace(page, app.origin);

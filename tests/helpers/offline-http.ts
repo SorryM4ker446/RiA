@@ -51,7 +51,10 @@ globalThis.fetch = async (input, options) => {
       return Response.json({ id: held, model: body.model, choices: [{ index: 0, message: { role: "assistant", content }, finish_reason: "stop" }],
         usage: { prompt_tokens: 10, completion_tokens: 5, total_tokens: 15 } });
     }
-    const gate = body.stream && /OFFLINE_STREAM_GATE_(\w+)/.exec(JSON.stringify(last))?.[1];
+    const instruction = JSON.stringify(last ?? "");
+    const awaitingTools = instruction.includes("OFFLINE_TERMINAL_COMMAND")
+      && body.messages.filter(message => message.role === "tool").length < (instruction.includes("TERMINAL_TWICE") ? 2 : 1);
+    const gate = body.stream && !awaitingTools && /OFFLINE_STREAM_GATE_(\w+)/.exec(instruction)?.[1];
     if (gate) {
       process.send?.({ type: "provider-call", stream: true, messages: body.messages, toolCount: body.tools?.length ?? 0 });
       const encoder = new TextEncoder();
@@ -64,6 +67,11 @@ globalThis.fetch = async (input, options) => {
           const abort = () => { cleanup(); controller.error(request.signal.reason); };
           const release = (message: unknown) => {
             if (message !== "release:" + gate) return;
+            if (instruction.includes("OFFLINE_FATAL_STREAM")) {
+              // Report the failure but keep the connection open until the application cancels it.
+              controller.enqueue(encoder.encode('data: {"error":{"code":500,"message":"stream ended unexpectedly"}}\n\n'));
+              return;
+            }
             cleanup();
             controller.enqueue(chunk(gate + "End", true));
             controller.close();
@@ -531,6 +539,19 @@ if (process.env.RIA_HTTP_FIXTURE === "1") {
           }
           content = "价格定义在 lib/price.ts，app.ts 第 2 行存在 TS2322。";
         }
+        if (prompt.includes("OFFLINE_WORKSPACE_QUEUE")) {
+          const grantId = /GRANT_ID=([\w-]+)/.exec(prompt)?.[1];
+          const expectedHash = /EXPECTED_HASH=([0-9a-f]{16})/.exec(prompt)?.[1];
+          const results = sinceRequest.filter(message => message.role === "tool");
+          if (!results.length || (expectedHash && results.length === 1)) {
+            const input = { grantId, path: expectedHash ? "./queue.json" : "queue.json", expectedHash: results.length ? undefined : expectedHash };
+            const id = !expectedHash ? "queue-initial" : results.length ? "queue-fresh" : "queue-checked";
+            const call = { index: 0, id, type: "function", function: { name: "readProjectFile", arguments: JSON.stringify(input) } };
+            const delta = { role: "assistant", tool_calls: [call] };
+            return "data: " + JSON.stringify({ ...base, choices: [{ index: 0, delta, finish_reason: "tool_calls" }] }) + "\n\ndata: [DONE]\n\n";
+          }
+          content = "队列内容为 " + JSON.parse(results.at(-1).content).lines[0].text;
+        }
         if (prompt.includes("OFFLINE_PROJECT_BROWSE")) {
           if (body.tools?.some(tool => tool.function?.name === "runTerminalCommand")) throw new Error("The workspace file template offered a terminal command");
           const grantId = /GRANT_ID=([\w-]+)/.exec(prompt)?.[1];
@@ -723,6 +744,7 @@ if (process.env.RIA_HTTP_FIXTURE === "1") {
           if (interactive) command += process.platform === "win32"
             ? "; while ($null -ne ($line = [Console]::ReadLine())) { [Console]::WriteLine('received') }; [Console]::WriteLine('finished')"
             : "; while IFS= read -r line; do echo received; done; echo finished";
+          if (prompt.includes("TERMINAL_EXIT_FAILURE")) command = "exit 7";
           const args = { grantId: fileEditRequest || toolEditRequest ? folders[0]?.id : /GRANT_ID=([a-zA-Z0-9_-]+)/.exec(prompt)?.[1], command,
             ...(interactive ? { interactive: true } : {}), ...(prompt.includes("TERMINAL_BACKGROUND") ? { runInBackground: true } : {}) };
           const reasoning = prompt.includes("TERMINAL_REASONING_LARGE") ? `data: ${JSON.stringify({ ...base, choices: [{ index: 0, delta: { role: "assistant", reasoning: "r".repeat(141_815) }, finish_reason: null }] })}\n\n` : "";

@@ -242,6 +242,9 @@ jobs:
       - name: Verify the drawn window controls answer a real click
         run: npm run test:desktop:caption
 
+      - name: Verify interrupted replies and terminal receipts in Electron
+        run: npm.cmd run test:desktop:window:e2e -- tests/e2e/desktop-turn-recovery.spec.ts
+
       - name: Create Windows installer
         run: node scripts/make-desktop.mjs --skip-build
 
@@ -279,6 +282,7 @@ jobs:
             .desktop-data/test/electron-smoke-*/data/logs/transparency-failure.png
             .desktop-data/test/electron-smoke-*/moved-data/logs/desktop.log*
             .desktop-data/test/caption-click-*/data/logs/desktop.log*
+            test-results/e2e-*/results.json
           include-hidden-files: true
           if-no-files-found: ignore
           retention-days: 7

@@ -80,8 +80,9 @@ test files vary in cost and every runner repeats installation and build steps.
 
 The browser harness creates its own database, media, cache and user folders
 for each run. The server tests use isolated fixtures too. Keep the complete
-browser gate after running targeted cases. The on-demand Electron window,
-visual, performance and paid provider suites are outside this matrix.
+browser gate after running targeted cases. The desktop job runs the interrupted
+reply scenarios in Electron. The rest of the window suite, visual checks,
+performance checks and paid provider scenarios run on demand.
 
 ## Windows desktop
 
@@ -100,6 +101,7 @@ npm.cmd run test:desktop:smoke -- --maximized
 npm run test:desktop:data-move
 npm run test:desktop:cache-move
 npm run test:desktop:caption
+npm.cmd run test:desktop:window:e2e -- tests/e2e/desktop-turn-recovery.spec.ts
 node scripts/make-desktop.mjs --skip-build
 npm run desktop:verify
 npm run test:desktop:package

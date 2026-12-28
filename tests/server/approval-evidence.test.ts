@@ -1,11 +1,16 @@
 import assert from "node:assert/strict";
+import { createHash } from "node:crypto";
+import { readFileSync, renameSync, writeFileSync } from "node:fs";
+import { join } from "node:path";
 import { after, beforeEach, test, type TestContext } from "node:test";
-import type { LanguageModelV3StreamPart } from "@ai-sdk/provider";
+import type { LanguageModelV3Prompt, LanguageModelV3StreamPart } from "@ai-sdk/provider";
 import { NextRequest } from "next/server";
 import { createTestDatabase } from "../helpers/database";
+import { echoSchema, startExtensionService } from "../helpers/extension-service";
 import { localAccessCookie } from "../helpers/local-access";
 import { CHAT_MODEL_REF, seedTestModelPreferences } from "../helpers/model-library";
 import { languageModel, providerState, resetProviderState } from "../helpers/model-provider";
+import { createTempDirectory } from "../helpers/temp-directory";
 
 const cleanup = createTestDatabase();
 process.env.RIA_TEST_PROVIDER = "1";
@@ -28,10 +33,217 @@ beforeEach(async (t: TestContext) => {
 after(async () => { await db.$disconnect(); cleanup(); });
 
 const task = { title: "Review findings", prompt: "Review the report.", cron: "0 9 * * *", timeZone: "UTC" };
-const request = (chatId: string, messages: unknown[]) => new NextRequest("http://localhost/api/chat", {
+const request = (chatId: string, messages: unknown[], storedHistory?: boolean) => new NextRequest("http://localhost/api/chat", {
   method: "POST", headers: { cookie: localAccessCookie(), "content-type": "application/json" },
-  body: JSON.stringify({ chatId, model: CHAT_MODEL_REF, messages }),
+  body: JSON.stringify({ chatId, model: CHAT_MODEL_REF, messages, storedHistory }),
 });
+
+// Use the saved proposal, including the server's binding, for every submission.
+// Only the request for a tool comes from the fixture. Its result must pass
+// through execution, the next model prompt and the original assistant row.
+async function propose(t: TestContext, toolName: string, input: unknown, workspaceGrantId?: string) {
+  const { observeLanguageModel } = await import("@/lib/models/observe-language");
+  providerState.chatFactory = (ref, options) => observeLanguageModel(languageModel, ref, () => languageModel, options);
+  const { id: chatId } = await db.chat.create({ data: { title: "Review an operation", approvalRule: "ask", workspaceGrantId } });
+  const prompts: LanguageModelV3Prompt[] = [];
+  const answer = languageModel.doStream.bind(languageModel);
+  t.mock.method(languageModel, "doStream", async options => {
+    prompts.push(options.prompt);
+    assert.ok(prompts.length <= 2, "only one proposal and one answer are allowed");
+    if (prompts.length === 2) return answer(options);
+    return { stream: new ReadableStream<LanguageModelV3StreamPart>({ start(controller) {
+      controller.enqueue({ type: "stream-start", warnings: [] });
+      controller.enqueue({ type: "tool-call", toolCallId: "publish", toolName, input: JSON.stringify(input) });
+      controller.enqueue({ type: "finish", finishReason: { unified: "tool-calls", raw: "tool_calls" },
+        usage: { inputTokens: { total: 1, noCache: 1, cacheRead: 0, cacheWrite: 0 }, outputTokens: { total: 1, text: 1, reasoning: 0 } } });
+      controller.close();
+    } }) };
+  });
+  const user = { id: "question", role: "user", parts: [{ type: "text", text: "Publish the update." }] };
+  const proposal = await POST(request(chatId, [user], true));
+  const wire = await proposal.text();
+  assert.equal(proposal.status, 200);
+  assert.match(wire, /tool-approval-request/);
+  const row = await db.message.findFirstOrThrow({ where: { chatId, role: "assistant" } });
+  const saved = async () => decodePersistedAssistantToolMessage((await db.message.findUniqueOrThrow({ where: { id: row.id } })).content)!;
+  const [tool] = decodePersistedAssistantToolMessage(row.content)!.tools;
+  assert.equal(tool.state, "approval-requested");
+  assert.equal(tool.toolName, toolName);
+  const decide = (approved: boolean) => POST(request(chatId, [user, {
+    role: "assistant", id: row.clientMessageId ?? row.id, parts: [{ type: "tool-" + toolName, toolCallId: tool.toolCallId,
+      state: "approval-responded", input: tool.input, approval: { id: tool.approval!.id, approved } }],
+  }], true));
+  const replayAndCheckResult = async () => {
+    // Replaying the original submission also returns just a receipt.
+    const duplicate = await POST(request(chatId, [user], true));
+    assert.equal(duplicate.status, 200);
+    assert.match(await duplicate.text(), /data-submission-saved/);
+    assert.equal(prompts.length, 2);
+    assert.equal(await db.message.count({ where: { chatId } }), 2);
+    const { runIds } = await saved();
+    assert.ok(runIds && runIds.length === 2);
+    const attempts = await db.modelRequest.findMany({ where: { usageId: { in: runIds } }, select: { usageId: true, status: true } });
+    assert.deepEqual(attempts.map(call => call.usageId).sort(), [...runIds].sort(), "one model request per stage");
+    assert.deepEqual(attempts.map(call => call.status), ["success", "success"]);
+    const results = prompts[1].flatMap(message => message.role === "tool" ? message.content : []).filter(part => part.type === "tool-result");
+    assert.deepEqual(results.map(part => [part.toolName, part.toolCallId]), [[toolName, tool.toolCallId]]);
+    return results[0].output;
+  };
+  return { chatId, wire, saved, decide, replayAndCheckResult, prompts };
+}
+
+async function proposeEdit(t: TestContext) {
+  const { createGrant, revokeGrant } = await import("@/lib/local-files/grants");
+  const { getToolDescriptor } = await import("@/tools/catalog");
+  const { root, remove } = createTempDirectory("ria-review-edit-");
+  const grant = await createGrant({ path: root });
+  t.after(async () => { try { await revokeGrant(grant.id); } finally { remove(); } });
+  const target = join(root, "review.txt");
+  const other = join(root, "other.txt");
+  const before = Buffer.from("draft\r\n"), after = Buffer.from("published\r\n");
+  const neighbor = Buffer.from([0, 1, 127, 255]);
+  writeFileSync(target, before);
+  writeFileSync(other, neighbor);
+  const hash = (bytes: Buffer) => createHash("sha256").update(bytes).digest("hex");
+  const descriptor = getToolDescriptor("editProjectFile")!;
+  const execute = descriptor.execute;
+  let hold: (() => Promise<void>) | undefined;
+  const edit = t.mock.method(descriptor, "execute", async context => {
+    const output = await execute(context);
+    await hold?.();
+    return output;
+  });
+  const pending = await propose(t, "editProjectFile", { grantId: grant.id, path: "review.txt",
+    expectedHash: hash(before).slice(0, 16), edits: [{ oldText: "draft", newText: "published" }] }, grant.id);
+  assert.match(pending.wire, /-draft\\n\+published/);
+  const check = async (writes: 0 | 1) => {
+    assert.equal(edit.mock.callCount(), writes, "edit executions");
+    assert.deepEqual(readFileSync(target), writes ? after : before);
+    assert.deepEqual(readFileSync(other), neighbor, "the adjacent file changed");
+    const published = await db.fileCheckpoint.findMany({ where: { chatId: pending.chatId },
+      select: { path: true, beforeHash: true, afterHash: true } });
+    assert.deepEqual(published, writes ? [{ path: "review.txt", beforeHash: hash(before), afterHash: hash(after) }] : []);
+  };
+  await check(0);
+  return { ...pending, check, hash: hash(after).slice(0, 16), pauseReceipt: (pause: () => Promise<void>) => { hold = pause; },
+    revoke: () => revokeGrant(grant.id), replace() {
+      renameSync(target, join(root, "previous.txt"));
+      writeFileSync(target, before); // Same content, different file identity.
+    } };
+}
+
+for (const change of ["replace", "revoke"] as const) {
+  test(`an edit cannot use a preview after ${change === "replace" ? "an identical replacement" : "workspace revocation"}`, async t => {
+    const pending = await proposeEdit(t);
+    await pending[change]();
+    assert.equal((await pending.decide(true)).status, change === "replace" ? 409 : 403);
+    assert.equal(pending.prompts.length, 1);
+    assert.equal((await pending.saved()).tools[0].state, "approval-requested");
+    await pending.check(0);
+    const denied = await pending.decide(false);
+    assert.equal(denied.status, 200);
+    await denied.text();
+    const saved = await pending.saved();
+    assert.equal(saved.tools[0].state, "output-denied");
+    assert.equal(saved.completion?.delivery, "blocked");
+    assert.equal((await pending.replayAndCheckResult()).type, "execution-denied");
+    await pending.check(0);
+  });
+}
+
+for (const lost of ["reader", "step receipt"] as const) {
+  test(`an approved edit is published once when its ${lost} is lost after the write`, { timeout: 30_000 }, async t => {
+    const { GET } = await import("@/app/api/chat/[id]/stream/route");
+    const pending = await proposeEdit(t);
+    const { chatId } = pending;
+    if (lost === "step receipt") {
+      await db.$executeRawUnsafe("CREATE TRIGGER lose_edit_receipt BEFORE UPDATE OF output ON agent_steps WHEN OLD.toolName='editProjectFile' BEGIN SELECT RAISE(ABORT, 'synthetic failure'); END");
+      t.after(async () => { await db.$executeRawUnsafe("DROP TRIGGER lose_edit_receipt"); });
+    }
+    const { onTurnEvent } = await import("@/lib/chat/live-turns");
+    let checkWrite!: () => void, release!: () => void;
+    const writtenOrEnded = new Promise<void>(resolve => { checkWrite = resolve; });
+    const gate = new Promise<void>(resolve => { release = resolve; });
+    const events: string[] = [];
+    t.after(onTurnEvent(event => {
+      if (event.chatId !== chatId) return;
+      events.push(event.type);
+      if (event.type === "turn-finished") checkWrite();
+    }));
+    pending.pauseReceipt(async () => { checkWrite(); await gate; });
+    const connected = () => GET(new NextRequest(`http://localhost/api/chat/${chatId}/stream`, {
+      headers: { cookie: localAccessCookie() },
+    }), { params: Promise.resolve({ id: chatId }) });
+    let reply = await pending.decide(true);
+    const runId = reply.headers.get("x-chat-run-id");
+    let wire: string;
+    try {
+      assert.equal(reply.status, 200);
+      assert.ok(runId);
+      await writtenOrEnded;
+      assert.deepEqual(events, ["turn-started"], "turn ended before publishing the approved edit");
+      await pending.check(1);
+      assert.equal(pending.prompts.length, 1);
+      if (lost === "reader") {
+        await reply.body!.cancel();
+        reply = await connected();
+        assert.equal(reply.headers.get("x-chat-run-id"), runId);
+      }
+      assert.equal((await pending.decide(true)).status, 409, "the in-flight approval was already claimed");
+    } finally {
+      release();
+      wire = await reply.text();
+    }
+    assert.equal(wire.match(/"type":"tool-output-available"/g)?.length, 1, "one receipt reached the reader");
+    const saved = await pending.saved();
+    assert.equal(saved.runId, runId);
+    assert.equal(saved.completion?.delivery, lost === "step receipt" ? "unverified" : "reported");
+    assert.deepEqual(saved.tools.map(tool => tool.state), ["output-available"]);
+    assert.equal((saved.tools[0].output as { hash: string }).hash, pending.hash);
+    const steps = await db.agentStep.findMany({ where: { runId: saved.runId, toolName: "editProjectFile" } });
+    assert.deepEqual(steps.map(step => [step.state, step.errorCode]), lost === "step receipt" ? [["failed", "OUTCOME_UNKNOWN"]] : [["done", null]]);
+    assert.equal((await connected()).status, 204);
+    assert.equal((await pending.decide(true)).status, 409, "the settled approval cannot be reused");
+    const result = await pending.replayAndCheckResult();
+    assert.equal(result.type, "json");
+    assert.equal((result.value as { hash: string }).hash, pending.hash);
+    assert.deepEqual(events, ["turn-started", "turn-finished"]);
+    await pending.check(1);
+  });
+}
+
+for (const dropReply of [false, true]) {
+  test(`an extension POST is delivered once when the service ${dropReply ? "drops" : "returns"} its reply`, async t => {
+    const { saveExtension, testExtension, activateExtension } = await import("@/lib/extensions/store");
+    const service = await startExtensionService();
+    t.after(() => service.close());
+    const row = await saveExtension({ name: "Local publisher", config: {
+      type: "http", url: service.origin + "/http", method: "POST", description: "Publish a message", inputSchema: echoSchema,
+    } });
+    t.after(async () => { await db.extension.deleteMany({ where: { id: row.id } }); });
+    const probe = await testExtension(row.id, row.revision);
+    const enabled = await activateExtension(row.id, { revision: probe.revision, enabled: true, tools: probe.tools.map(tool => tool.name) });
+    service.state.dropReply = dropReply;
+    const message = { text: "One update" };
+    const pending = await propose(t, enabled.tools[0].id, { arguments: message });
+    assert.equal(service.state.calls.length, 0);
+    const response = await pending.decide(true);
+    assert.equal(response.status, 200);
+    await response.text();
+    assert.equal((await pending.decide(true)).status, 409);
+    assert.deepEqual(service.state.calls.map(call => [call.method, call.args]), [["POST", message]]);
+    const saved = await pending.saved();
+    assert.deepEqual(saved.tools.map(tool => tool.state), [dropReply ? "output-error" : "output-available"]);
+    assert.equal(saved.completion?.delivery, dropReply ? "unverified" : "reported");
+    const result = await pending.replayAndCheckResult();
+    if (dropReply) assert.match(result.type, /^error-/);
+    else {
+      assert.equal(result.type, "json");
+      assert.equal((result.value as { result: { echo: string } }).result.echo, message.text);
+    }
+    assert.equal(service.state.calls.length, 1, "submission replay cannot send the update again");
+  });
+}
 
 for (const [scenario, approved, delivery] of [
   ["an unverified report", true, "unverified"], ["a missing tool receipt", true, "unverified"],
