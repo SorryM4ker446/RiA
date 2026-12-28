@@ -46,6 +46,53 @@ async function calculation(task: ReportTask, query = task.calculations[0].query,
   return { toolName: "analyzeReport", toolCallId: "calculation", state: "output-available", input, output };
 }
 
+test("calculation replay distinguishes case-sensitive delimiter sets even when totals coincide", async () => {
+  const source = { id, title, text: "N|N/NN" };
+  const query = { operation: "count" as const, splitOn: "|/X", equals: "N" };
+  const task: ReportTask = { source, answer: { token: /\d+/, values: ["2"] }, facts: [source.text],
+    calculations: [{ query, scope: { records: 1, qualifyingLines: 1, values: 2 } }] };
+  const calls = await Promise.all(["/|x", "/X||", "|/X"].map(splitOn => calculation(task, { ...query, splitOn })));
+  const result = await evaluate(task, "2", calls);
+  assert.deepEqual(result.calculations.map(item => item.verified), [false, true, true]);
+  assert.equal(result.checks.repeatedCalculations, 1);
+});
+
+test("the empty selection is specific to the requested report under the same neighbor conditions", async () => {
+  const { reports, index, expectedReport } = reportAnalysisTasks.find(item => item.scenario === "report-empty-selection")!.build();
+  for (const [i, report] of reports.entries()) {
+    const result = await analyzeReport(report.text, { ...expectedReport.calculations[0].query, id: String(i) });
+    assert.equal(result.answer, i === index ? "0" : "1", report.title);
+  }
+});
+
+test("the exact tag count accepts splitting at the source separators and still requires the original passages", async () => {
+  const { reports, index, expectedReport } = reportAnalysisTasks.find(item => item.scenario === "report-token-count")!.build();
+  const task = { ...expectedReport, source: { ...reports[index], id } };
+  const call = await calculation(task, { operation: "count", records: "Clip ", exclude: ["practice"], splitOn: "/;|, ", equals: "GO" });
+  const counted = await evaluate(task, "5", [call]);
+  assert.equal(counted.checks.calculationVerified, true);
+  assert.equal(counted.pass, false);
+  assert.equal((await evaluate(task, "5", [searchCall(task, "Clip"), call])).pass, true);
+});
+
+test("repeated calculations require completed receipts for the requested source, including other reports", async () => {
+  const task: ReportTask = {
+    source: { id, title, text: "Ready" }, facts: ["Ready"], answer: { values: ["1"], token: /\d+/ },
+    calculations: [{ query: { operation: "count" }, scope: { records: 1, qualifyingLines: 1, values: 1 } }],
+  };
+  const first = await calculation(task);
+  const proposal = await calculation(task, task.calculations[0].query, "3");
+  const other = { ...first, input: { ...first.input, id: "other" }, output: { ...first.output, id: "other" } };
+  const calls = [
+    { ...first, output: other.output }, { ...first, output: { ...first.output, status: "failed" } },
+    { ...first, state: "output-error", output: undefined },
+    { ...first, output: { ...first.output, note: "Earlier wording" } }, other, proposal, other,
+  ];
+  const result = await evaluate(task, "1", calls.map((call, i) => ({ ...call, toolCallId: String(i) })));
+  assert.equal(result.checks.repeatedCalculations, 2);
+  assert.deepEqual(result.calculations.map(item => item.verified), [false, false, false, true, false, true, false]);
+});
+
 test("the background report fixtures support both direct lookup and independent calculation replay", async () => {
   for (const [scenario] of reportScenarios) {
     const { reports, index, expectedReport } = reportLookup(scenario);
@@ -213,6 +260,29 @@ test("evidence needs a valid search, a final answer and no unrecorded extra work
   assert.equal(recovered.checks.rejectedSearchCursors, 1);
   assert.equal(recovered.checks.reportReads, 1);
   assert.equal(recovered.pass, true);
+});
+
+test("saved report counters must agree with the source when present, including pending actions", async () => {
+  const text = "Entry A, Entry B";
+  const notRun = [{ tool: "editProjectFile", reason: "pending" }];
+  const task: ReportTask = {
+    source: { id, title, text, notRun }, facts: [text], answer: { values: ["2"], token: /\d+/ }, calculations: [],
+  };
+  const read = searchCall(task, "Entry");
+  assert.deepEqual(read.output.hitsPerPassage, [2]);
+  const legacy = { id, title, status: "done", matches: read.output.matches, more: false, searchOffset: 0, note: "Earlier wording" };
+  assert.equal((await evaluate(task, "2", [{ ...read, output: legacy }])).pass, true);
+  for (const changed of [
+    { notRunCount: 0 }, { literalHits: 1 }, { hitsPerPassage: [1] }, { firstMatchStart: 1 }, { lastMatchStart: 0 },
+  ]) {
+    const bad = { ...read, output: { ...read.output, ...changed } };
+    assert.equal((await evaluate(task, "2", [bad])).pass, false, JSON.stringify(changed));
+    assert.equal((await evaluate(task, "2", [bad, read])).checks.firstEvidenceRead, 2);
+  }
+  const fragment = JSON.stringify({ report: text, notRun });
+  const page = { ...full(text), output: { id, title, status: "done", offset: 0, fragment, notRunCount: 0 } };
+  assert.equal((await evaluate(task, "2", [full(text), page])).pass, false);
+  assert.equal((await evaluate(task, "2", allPages(task))).pass, true);
 });
 
 test("a verified distinct count over all records leaves partial direct coverage and strict failure intact", async () => {

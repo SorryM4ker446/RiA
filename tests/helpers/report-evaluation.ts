@@ -43,6 +43,7 @@ function sameConditions(a: ReportAnalysisInput, b: ReportAnalysisInput) {
     && new RegExp("^" + reportLiteral(x) + "$", "iu").test(y));
   const includes = (xs: string[] = [], ys: string[] = []) => ys.every(y => xs.some(x => equal(x, y)));
   return a.operation === b.operation && a.nth === b.nth && a.equals === b.equals && a.extract === b.extract
+    && isDeepStrictEqual(new Set(a.splitOn), new Set(b.splitOn))
     && equal(a.records, b.records) && equal(a.after, b.after) && equal(a.before, b.before)
     && (["where", "exclude", "previous", "next"] as const).every(k => includes(a[k], b[k]) && includes(b[k], a[k]));
 }
@@ -91,7 +92,9 @@ export async function reportCalculations({ source, answer, calculations }: Repor
 type Passage = { start: number; text: string; matchStart?: number };
 type Output = {
   id: string; title?: string; status: string; error?: unknown;
+  notRunCount?: number; notRun?: NotRun[];
   report?: string; fragment?: string; offset?: number; matches?: Passage[]; more?: boolean; searchOffset?: number; nextSearchOffset?: number;
+  literalHits?: number; hitsPerPassage?: number[]; firstMatchStart?: number; lastMatchStart?: number;
   examples?: (Passage & { previous?: Passage; next?: Passage })[];
 };
 
@@ -106,9 +109,9 @@ function reportReads(calls: Turn["calls"], source: Source, calculations: Calcula
     if (!output?.id) return [];
     const query = analysis ? undefined : checkSubagentsInput.safeParse(call.input).data;
     const plan = analysis ? analyzeReportInput.safeParse(call.input).data : undefined;
-    const target = output.id === source.id && (plan ?? query)?.id === source.id && output.status === "done" && !output.error
-      && (analysis || output.title === source.title);
-    return [{ ...output, analysis, plan, target, query, replayed: calculation?.replayed,
+    const completed = output.id === (plan ?? query)?.id && output.status === "done" && !output.error;
+    const target = completed && output.id === source.id && (analysis || output.title === source.title);
+    return [{ ...output, analysis, plan: completed ? plan : undefined, target, query, replayed: calculation?.replayed,
       shownReportMatches: call.shownReportMatches }];
   });
 }
@@ -150,6 +153,10 @@ function reportCoverage({ source, facts }: ReportTask, reads: ReturnType<typeof 
         }
       }
     } else if (direct.size < facts.length) {
+      // Older receipts may lack counters. Any recorded counters describe the
+      // original page, before the model's visible passages were shortened.
+      if (read.notRunCount !== undefined && read.notRunCount !== notRun.length) continue;
+      if (read.notRun !== undefined && !isDeepStrictEqual(read.notRun, notRun)) continue;
       if (read.query?.search) {
         const { search, searchOffset = 0 } = read.query;
         const issued = cursors.get(search) ?? new Set([0]);
@@ -157,6 +164,8 @@ function reportCoverage({ source, facts }: ReportTask, reads: ReturnType<typeof 
         const page = searchReport(view, search, searchOffset);
         if (!page?.matches.length || !isDeepStrictEqual(page.matches, read.matches)
           || page.more !== read.more || page.nextSearchOffset !== read.nextSearchOffset) continue;
+        if ((["literalHits", "hitsPerPassage", "firstMatchStart", "lastMatchStart"] as const)
+          .some(key => read[key] !== undefined && !isDeepStrictEqual(read[key], page[key]))) continue;
         const shown = read.shownReportMatches ?? page.matches.length;
         if (!Number.isSafeInteger(shown) || shown <= 0 || shown > page.matches.length) continue;
         const next = page.matches[shown]?.matchStart ?? page.nextSearchOffset;

@@ -95,7 +95,8 @@ const cues = [
   "Cue 07 | Deck A cleared", "Cue 08 | inspection", "Cue 09 | live C-610", "Cue 10 | locked",
   "Cue 11 | Deck A cleared", "Cue 12 | live C-482", "Cue 13 | locked",
 ];
-const stage = () => archive("stage log", 1, cues, row => row.replace("Deck A", "Deck C"));
+const otherDeck = (row: string) => row.replace("Deck A", "Deck C");
+const stage = (distractor = otherDeck) => archive("stage log", 1, cues, distractor);
 const clips = [
   "Clip A | GO GO GOAL", "Clip B | NO_GO,GO;go", "Clip C | GO-2 / GO / GO",
   "Clip D | practice | GO", "Clip E | GOING / GO-3",
@@ -139,7 +140,7 @@ export const reportAnalysisTasks: { scenario: string; title: string; build: () =
   {
     scenario: "report-empty-selection", title: "distinguish zero qualifying records from an unavailable result",
     build: () => ({
-      ...stage(),
+      ...stage(row => otherDeck(row).replace("Cue 10 | locked", "Cue 10 | hold")),
       question: "In the Birch stage log, how many live cues immediately follow an inspection and are immediately followed by hold? Use all cues in their original order. Reply with the number only. No changes.",
       expectedReport: {
         facts: cues, answer: { values: ["0"], token: /\d+/ },
@@ -159,6 +160,9 @@ export const reportAnalysisTasks: { scenario: string; title: string; build: () =
         facts: clips, answer: { values: ["5"], token: /\d+/ },
         calculations: [{
           query: { operation: "count", records: "Clip ", exclude: ["practice"], extract: "[A-Za-z0-9_-]+", equals: "GO" },
+          scope: { records: 5, qualifyingLines: 4, values: 5 },
+        }, {
+          query: { operation: "count", records: "Clip ", exclude: ["practice"], splitOn: " |,;/", equals: "GO" },
           scope: { records: 5, qualifyingLines: 4, values: 5 },
         }],
       },
