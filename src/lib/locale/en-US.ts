@@ -1536,6 +1536,7 @@ export const enUS = {
   "lib.documents.encryptedPdf": "Encrypted PDFs are not supported. Decrypt the file first.",
   "lib.documents.corrupt": "Document is damaged or its format is unsupported.",
   "lib.chat.emptyReportMatch": "Use an extraction pattern that cannot produce empty matches.",
+  "lib.chat.invalidReportPattern": "Invalid or unsupported report pattern. Use Rust regex without lookaround. To count complete items, use splitOn with literal separators instead of extract, then compare with equals.",
   "lib.chat.saveFailed": "Could not save answer. Reload the conversation and try again.",
   "lib.chat.generateFailed": "Could not generate or save chat response. Retry or reload the conversation.",
   "lib.chat.providerUnavailable": "Model service is temporarily unavailable. Try again later.",

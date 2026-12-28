@@ -21,6 +21,10 @@ export function operationInput(tool: string, input: unknown) {
         && Array.isArray(value) && value.length <= 8 && value.every(term => typeof term === "string")) {
         return [[key, [...new Set(value)].sort()]];
       }
+      if (tool === "analyzeReport" && key === "splitOn" && typeof value === "string" && value.length <= 32) {
+        // Each code point splits independently. Preserve whitespace and case.
+        return [[key, [...new Set(value)].sort().join("")]];
+      }
       return [[key, value]];
     }));
   }

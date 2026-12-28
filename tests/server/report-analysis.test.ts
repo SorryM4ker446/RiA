@@ -19,8 +19,57 @@ test("record filters require all literals on one line, apply every exclusion and
   assert.equal(checked.answer, "2");
   assert.equal(checked.verification?.matches, true);
   assert.equal((await analyze(text, { operation: "count" })).answer, "8");
-  assert.equal((await analyze(text, { operation: "count", where: ["unlisted"] })).answer, "0");
+  const noRows = await analyze(text, { operation: "count", where: ["unlisted"] });
+  assert.equal(noRows.answer, "0");
+  assert.match(noRows.note, /same row/);
   assert.equal((await analyze("Alpha\nAlpha\nalpha\n\n", { operation: "distinct" })).answer, "2");
+});
+
+test("count receipts distinguish rows, repeated list items and regex matches on the same source", async () => {
+  const source = "湖 / 湖 / 湖畔\n湖 / 沿湖";
+  const count = { operation: "count" as const, where: ["湖"] };
+  const rows = await analyze(source, { ...count, verify: "2" });
+  const items = await analyze(source, { ...count, splitOn: "/", equals: "湖" });
+  const matches = await analyze(source, { ...count, extract: "湖" });
+  const exact = await analyze(source, { ...count, extract: "[^ /]+", equals: "湖" });
+  assert.deepEqual([rows.answer, items.answer, matches.answer, exact.answer], ["2", "3", "5", "3"]);
+  assert.equal(rows.verification?.matches, true);
+  assert.match(rows.note, /each qualifying row once.*matches the result text.*conditions separately/);
+  assert.match(items.note, /each exact trimmed item, including repeats/);
+  assert.match(matches.note, /each regex match.*inside words/);
+  assert.match(exact.note, /each full regex match satisfying equals/);
+  for (const result of [rows, items, matches, exact]) assert.doesNotMatch(result.note, /湖/);
+});
+
+test("a zero count identifies the stage with no matches without relaxing any condition", async () => {
+  const source = "Zone|amber|violet";
+  const count = { operation: "count", equals: "Amber" } as const;
+  const absent = await analyze(source, { ...count, extract: "[a-z]+", where: ["missing"] });
+  const pattern = await analyze(source, { ...count, extract: "[0-9]+" });
+  const equality = await analyze(source, { ...count, extract: "[a-z]+" });
+  const item = await analyze(source, { ...count, splitOn: "|" });
+  for (const result of [absent, pattern, equality, item]) {
+    assert.equal(result.answer, "0");
+    assert.doesNotMatch(result.note, /amber|violet/i);
+  }
+  assert.match(absent.note, /same row/);
+  assert.doesNotMatch(absent.note, /Regex found no match|Regex matched/);
+  assert.match(pattern.note, /Regex found no match/);
+  assert.match(equality.note, /Regex matched, but no full match satisfied equals/);
+  assert.match(item.note, /No trimmed item matched equals/);
+});
+
+test("selection reports the ordinal in the filtered stream of rows or matches", async () => {
+  const source = "draft 7\nposted 5 8\nposted 3";
+  const query = { operation: "select" as const, where: ["posted"] };
+  const row = await analyze(source, { ...query, nth: 2 });
+  const match = await analyze(source, { ...query, nth: -2, extract: "[0-9]" });
+  assert.equal(row.answer, "posted 3");
+  assert.match(row.note, /row 2 of 2 in source order after filtering/);
+  assert.equal(match.answer, "8");
+  assert.match(match.note, /match 2 of 3 in source order after filtering/);
+  assert.doesNotMatch(match.note, /posted/);
+  assert.equal((await analyze(source, { ...query, nth: -3 })).answer, null);
 });
 
 test("sum extracts a single labelled field per selected record and preserves decimal precision", async () => {
@@ -159,6 +208,74 @@ test("whole extracted values preserve Unicode, case, and repeated occurrences wi
   assert.equal((await analyze("aaaaa AA", { operation: "count", extract: "aa" })).answer, "2");
 });
 
+test("literal separators preserve compound items, repetitions, source columns and significant internal spaces", async () => {
+  const text = "group=  🦋 A  🟡🦋 A||🦋 A-2|x🦋 A|🦋 a\r\nignore=🦋 A\ngroup=🦋 A|   |";
+  const query = { where: ["group="], splitOn: "=🟡|", equals: "🦋 A" };
+  const count = await analyze(text, { ...query, operation: "count", verify: "3" });
+  assert.equal(count.answer, "3");
+  assert.equal(count.verification?.matches, true);
+  assert.ok("examples" in count);
+  assert.deepEqual(count.examples.map(hit => hit.column), [text.indexOf("🦋 A") + 1, text.indexOf("🦋 A", 10) + 1]);
+  assert.doesNotMatch(count.note, /word boundary|inside words/);
+  const dropped = await analyze(text, { ...query, operation: "count", exclude: ["A-2"] });
+  assert.ok("examples" in dropped);
+  assert.equal(dropped.answer, "1");
+  assert.equal(dropped.examples[0].line, 3);
+  assert.match(dropped.note, /dropped rows contain exact items/);
+  assert.doesNotMatch(dropped.note, /🦋/);
+  const different = await analyze(text, { ...query, operation: "count", equals: "🦋 a" });
+  assert.equal(different.answer, "1");
+});
+
+test("list separators are literal, bounded and independent of record adjacency", async () => {
+  const splitOn = "].*-^\t";
+  const text = "open\ncolors.松*松]檀-桦^柏\t松\nopen\nclosed\ncolors.松";
+  const query = { operation: "count" as const, where: ["colors"], previous: ["open"], splitOn, equals: "松" };
+  assert.equal((await analyze(text, query)).answer, "3");
+  assert.equal((await analyze("a a\ta aa", { operation: "count", splitOn: " \t", equals: "a" })).answer, "3");
+  assert.equal((await analyze("K-K/K|K", { operation: "count", splitOn: "|/", equals: "K" })).answer, "2");
+  assert.equal((await analyze("|||", { operation: "count", splitOn: "|", equals: "K" })).answer, "0");
+  for (const source of ["x|".repeat(50_001), "x|x\0", "x|\uD800"]) {
+    const result = await analyze(source, { operation: "count", splitOn: "|", equals: "x", verify: "1" });
+    assert.equal(result.answer, null);
+    assert.equal(result.verification?.matches, false);
+  }
+  await assert.rejects(analyze(text, query, AbortSignal.abort()), { name: "AbortError" });
+});
+
+test("exact counts flag attached labels and trailers without inferring new separators", async () => {
+  const source = "header\n🧰≔玉/玉/玉±end\n🎒≔玉/玉/JADE\n玉/黒/玉";
+  const count = { operation: "count" as const, splitOn: "/", equals: "玉" };
+  const partial = await analyze(source, count);
+  assert.equal(partial.answer, "4");
+  assert.match(partial.note, /Longer first or last items.*source lines: 2, 3/);
+  assert.doesNotMatch(partial.note, /玉|🧰|🎒|JADE/);
+  const full = await analyze(source, { ...count, splitOn: "≔/±" });
+  assert.equal(full.answer, "7");
+  assert.doesNotMatch(full.note, /Longer first or last items/);
+  const compound = await analyze("X-玉/玉/玉-X", count);
+  assert.equal(compound.answer, "1");
+  assert.match(compound.note, /Keep compound items intact/);
+  const limited = await analyze("skip\na≔玉/玉\n".repeat(10), count);
+  assert.equal(limited.answer, "10");
+  assert.match(limited.note, /source lines: 2, 4, 6\)/);
+  assert.doesNotMatch((await analyze(source, { ...count, where: ["黒"] })).note, /Longer first or last items/);
+});
+
+test("selection distinguishes an identifier supplied as a condition from one found independently", async () => {
+  const text = "Stage start green\nStage PT-603 complete\nStage closed";
+  const plan = { operation: "select" as const, previous: ["start", "green"], next: ["closed"], extract: "PT-[0-9]+" };
+  const selected = await analyze(text, { ...plan, where: ["complete"] });
+  const proposed = await analyze(text, { ...plan, where: ["Stage PT-603"] });
+  assert.equal(selected.answer, "PT-603");
+  assert.equal(proposed.answer, selected.answer);
+  assert.doesNotMatch(selected.note, /tests a candidate/);
+  assert.match(proposed.note, /tests a candidate/);
+  assert.doesNotMatch(proposed.note, /PT-603/);
+  assert.match((await analyze(text, { ...plan, where: ["stage pt-603"] })).note, /tests a candidate/);
+  assert.match((await analyze(text, { operation: "select", records: "pt-603", extract: plan.extract })).note, /tests a candidate/);
+});
+
 test("substring counts surface word edges without imposing a delimiter on exact extracted values", async () => {
   const text = "jet jetpack 𐐀jet jet_9 🔵jet💠 jet\u0301\njet";
   const query = { operation: "count" as const, extract: "jet", equals: "jet" };
@@ -172,6 +289,164 @@ test("substring counts surface word edges without imposing a delimiter on exact 
   assert.ok("scope" in words);
   assert.equal(words.scope.embeddedInWord, undefined);
   assert.equal(words.verification?.matches, true);
+});
+
+test("selection checks both sides of each original record and reports ambiguity when a condition is missing", async () => {
+  const text = [
+    "Job upstream ready green", "Job J-10 staged", "Job end signed",
+    "Job upstream ready green", "Job stopped", "Job J-20 sent", "Job end signed",
+    "Job upstream ready green", "Note about the previous step", "Job J-30 sent", "Job end signed",
+    "Job upstream ready amber", "Job J-40 sent", "Job end signed",
+  ].join("\n");
+  const query = { operation: "select" as const, records: "Job ", previous: ["ready", "green"], next: ["end", "signed"], extract: "J-[0-9]+" };
+  const incomplete = await analyze(text, query);
+  assert.equal(incomplete.answer, null);
+  assert.match(incomplete.note, /No where conditions/);
+  const current = { ...query, where: ["sent"] };
+  const result = await analyze(text, current);
+  assert.equal(result.answer, "J-30");
+  assert.match(result.note, /kept 1 of 3 candidate rows/);
+  const wrongSide = await analyze(text, { ...current, extract: "upstream" });
+  assert.equal(wrongSide.answer, null);
+  assert.match(wrongSide.note, /Extraction uses the current row only/);
+  assert.ok("examples" in result);
+  const [hit] = result.examples;
+  assert.deepEqual([hit.previous?.line, hit.line, hit.next?.line], [8, 10, 11]);
+  assert.equal((await analyze(text, { ...current, next: ["pending"] })).answer, null);
+  assert.equal((await analyze(text, { ...current, previous: ["ready"] })).answer, null);
+});
+
+test("a whole-row exclusion can verify the wrong count for mixed tokens", async () => {
+  const text = "List | Elm Elm-2,Elm\nList | Elm2/Elm;elm\nList | Elm\nOther | Elm";
+  const query = { operation: "count" as const, where: ["List |"], extract: "[a-zA-Z0-9-]+", equals: "Elm" };
+  const dropped = await analyze(text, { ...query, exclude: ["Elm2", "Elm-2"], verify: "1" });
+  assert.equal(dropped.verification?.matches, true);
+  assert.match(dropped.note, /dropped 2 of 3 whole rows/);
+  assert.match(dropped.note, /individual tokens/);
+  assert.doesNotMatch(dropped.note, /Elm/);
+  const all = await analyze(text, query);
+  assert.equal(all.answer, "4");
+  assert.doesNotMatch(all.note, /dropped/);
+  const partial = await analyze(text, { ...query, extract: "Elm" });
+  assert.equal(partial.answer, "6");
+  assert.match(partial.note, /inside words/);
+  assert.match(partial.note, /actual delimiters/);
+});
+
+test("a zero adjacency result distinguishes empty sides from conditions met by different rows", async () => {
+  const source = "marker X\ncandidate A\nother\ncandidate B\nmarker Y";
+  const plan = { operation: "count" as const, where: ["candidate"], previous: ["marker X"], next: ["marker Y"] };
+  const separate = await analyze(source, plan);
+  assert.equal(separate.answer, "0");
+  assert.match(separate.note, /previous matched 1, next matched 1.*different rows/);
+  const missing = await analyze(source, { ...plan, previous: ["missing"] });
+  assert.match(missing.note, /previous matched 0, next matched 1/);
+  assert.doesNotMatch(missing.note, /different rows|marker Y|missing/);
+  const selected = await analyze(source, { operation: "select", where: ["candidate"], nth: -3 });
+  assert.equal(selected.answer, null);
+  assert.match(selected.note, /ordinal.*outside.*2 filtered rows/i);
+});
+
+test("exact item counts identify mixed exclusions by source line without copying dropped data", async () => {
+  const source = "panel:green,red\n\npanel:yellow,red\npanel:red,green,green\npanel:green";
+  const plan = { operation: "count" as const, splitOn: ":,", equals: "green", exclude: ["red"] };
+  const excluded = await analyze(source, plan);
+  assert.equal(excluded.answer, "1");
+  assert.match(excluded.note, /dropped rows contain exact items.*source lines: 1, 4/);
+  assert.doesNotMatch(excluded.note, /green|yellow/);
+  const whole = await analyze(source, { ...plan, exclude: ["yellow"] });
+  assert.equal(whole.answer, "4");
+  assert.doesNotMatch(whole.note, /dropped rows contain exact items/);
+});
+
+test("sum boundaries identify excluded rows that also pass the row conditions without including them", async () => {
+  const source = "opening\nLog | active | 4 m\nLog | active | 5 m\nLog | active | -1 m\nclosing";
+  const plan = { operation: "sum" as const, records: "Log", where: ["active"], extract: "-?[0-9]+ m" };
+  const clipped = await analyze(source, { ...plan, after: "4 m", before: "-1 m" });
+  assert.equal(clipped.answer, "5");
+  assert.match(clipped.note, /boundary lines 2, 4.*row filters/i);
+  const normal = await analyze(source, { ...plan, after: "opening", before: "closing" });
+  assert.equal(normal.answer, "8");
+  assert.doesNotMatch(normal.note, /matched the row filters/);
+  const omitted = await analyze(source, { ...plan, after: "4 m", before: "-1 m", exclude: ["4 m"] });
+  assert.match(omitted.note, /boundary line 4.*row filters/i);
+  assert.doesNotMatch(omitted.note, /active|4 m/);
+});
+
+test("distinct evidence shows a cross-row duplicate even after repetitions within one row", async () => {
+  const source = "batch: tau tau\n\nbatch: rho\nvoid: rho\nbatch: rho";
+  const plan = { operation: "distinct" as const, where: ["batch"], extract: "tau|rho" };
+  const all = await analyze(source, plan);
+  assert.equal(all.answer, "2");
+  assert.match(all.note, /same value on source lines 3 and 5/i);
+  assert.doesNotMatch(all.note, /tau|rho/);
+  const distinctRows = await analyze(source, { ...plan, where: ["tau"] });
+  assert.equal(distinctRows.answer, "1");
+  assert.doesNotMatch(distinctRows.note, /same value on source lines/i);
+});
+
+test("word boundaries inside compound codes preserve the submitted count and point to full item matching", async () => {
+  const text = "AM M C-M-D M-F M.V B.M M M";
+  const whole = await analyze(text, { operation: "count", extract: "\\bM\\b" });
+  const literal = await analyze(text, { operation: "count", extract: "M" });
+  assert.equal(whole.answer, "7");
+  assert.equal(literal.answer, "8");
+  for (const result of [whole, literal]) {
+    assert.match(result.note, /Punctuation between word characters/);
+    assert.match(result.note, /entire item between them and set equals/);
+    assert.doesNotMatch(result.note, /C-M-D|M-F/);
+  }
+  const exact = await analyze(text, { operation: "count", extract: "[A-Z.-]+", equals: "M" });
+  assert.equal(exact.answer, "3");
+  assert.doesNotMatch(exact.note, /Punctuation between word characters/);
+  const symbols = await analyze("甲🟣乙 甲", { operation: "count", extract: "甲" });
+  assert.match(symbols.note, /Punctuation between word characters/);
+  assert.doesNotMatch(symbols.note, /🟣/);
+  const list = await analyze("M M-A|M|M.X", { operation: "count", extract: "[^|\\s]+", equals: "M" });
+  assert.equal(list.answer, "2");
+});
+
+test("a sum identifies included source lines, exclusive markers, exceptions and missing values", async () => {
+  const text = ["Start", "R | posted | 2 kg", "R | posted | 20 kg | reversed", "",
+    "R | posted | -1 kg", "R | unposted | 100 kg", "R | posted | 5 kg", "End", "R | posted | 9 kg"].join("\r\n");
+  const query = { operation: "sum" as const, after: "Start", before: "End", where: ["| posted |"],
+    exclude: ["reversed"], extract: "-?[0-9]+ kg" };
+  const all = await analyze(text, query);
+  assert.equal(all.answer, "6");
+  assert.match(all.note, /Summed source lines 2, 5, 7\./);
+  assert.match(all.note, /dropped 1 of 4 whole rows/);
+  assert.match(all.note, /marker lines are excluded/);
+  const narrow = await analyze(text.replace("R | posted | 5", "S | posted | 5"), { ...query, records: "R |" });
+  assert.equal(narrow.answer, "1", "the marker is still authoritative");
+  assert.match(narrow.note, /marker omitted 1 other in-range line/);
+  assert.match(narrow.note, /first omitted: 7/);
+  assert.doesNotMatch(all.note, /marker omitted/);
+  const shorter = await analyze(text, { ...query, before: "5 kg" });
+  assert.equal(shorter.answer, "1");
+  assert.match(shorter.note, /Summed source lines 2, 5\./);
+  const missing = await analyze(text.replace("-1 kg", "unknown"), query);
+  assert.equal(missing.answer, null);
+  assert.match(missing.note, /from 2 of 3 qualifying rows/);
+  assert.doesNotMatch(missing.note, /Summed/);
+  const many = await analyze("1\n".repeat(500), { operation: "sum" });
+  assert.equal(many.answer, "500");
+  assert.match(many.note, /First and last summed lines are 1 and 500/);
+  assert.ok(many.note.length < 300);
+});
+
+test("distinct totals count each qualifying identifier across groups and reveal incomplete extraction", async () => {
+  const text = ["North | active | XX1", "South | inactive | XX2", "West | active | XX1",
+    "East | active | YY4", "West | inactive | YY4", "North | active | YY4"].join("\n");
+  const query = { operation: "distinct" as const, where: ["| active |"], extract: "[A-Z]{2}[0-9]+" };
+  const ids = await analyze(text, query);
+  assert.equal(ids.answer, "2");
+  assert.match(ids.note, /2 of 4 values were duplicates/);
+  const partial = await analyze(text, { ...query, extract: "XX[0-9]+" });
+  assert.equal(partial.answer, "1");
+  assert.match(partial.note, /from 2 of 4 qualifying rows/);
+  const lines = await analyze(text, { ...query, extract: undefined });
+  assert.equal(lines.answer, "4");
+  assert.match(lines.note, /0 of 4 whole lines were duplicates/);
 });
 
 test("distinct values cover the whole source even when examples would not fit", async () => {
@@ -216,6 +491,10 @@ test("unscannable or oversized sources leave the answer unavailable instead of v
 });
 
 test("invalid patterns, empty matches and cancellation cannot produce a verified count", async () => {
+  await assert.rejects(analyze("letters", { operation: "count", extract: "letters(?!s)" }),
+    { code: "VALIDATION_ERROR", message: /Rust.*count.*extract.*equals/ });
+  await assert.rejects(analyze("a|桃", { operation: "count", extract: "(?-u:.)", verify: "2" }),
+    { code: "VALIDATION_ERROR", message: /Rust.*splitOn/ });
   for (const extract of ["[", "^"]) {
     await assert.rejects(analyze("letters", { operation: "count", extract, verify: "0" }), { code: "VALIDATION_ERROR" });
   }
@@ -226,6 +505,11 @@ test("report analysis rejects unsupported and ambiguous argument combinations", 
   for (const invalid of [
     { id: "" }, { operation: "eval" }, { records: " " }, { where: [""] }, { exclude: ["  "] },
     { operation: "sum", extract: "x", equals: "x" },
+    { splitOn: "", equals: "a" }, { splitOn: "\n", equals: "a" }, { splitOn: "x".repeat(33), equals: "a" },
+    { splitOn: "\uDC00", equals: "a" }, { splitOn: " ", extract: "x", equals: "a" },
+    { splitOn: "|", equals: "a\0" }, { splitOn: "|", equals: "\uD800" }, { extract: "a", equals: "a\uDC00" },
+    { splitOn: "|" }, { splitOn: "|", equals: "a|b" }, { splitOn: "|", equals: "a " },
+    ...["select", "distinct", "sum"].map(operation => ({ operation, splitOn: "|", equals: "a" })),
     { extract: "" }, { equals: "x" }, { nth: 1 }, { operation: "distinct", nth: -1 },
     { operation: "select", nth: 0 }, { operation: "select", nth: 1.5 }, { searchOffset: 12 }, { verify: "  " },
   ]) {
