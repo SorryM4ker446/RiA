@@ -1,9 +1,11 @@
 import type { ModelMessage } from "ai";
 import { z } from "zod";
 import { projectChangeItemsSchema } from "@/lib/project-files/changes";
+import { workspacePathKey } from "@/lib/project-files/relative-name";
 import { isTerminalOutputTool } from "@/lib/terminal/model-output";
 import { terminalFileChangesSchema, terminalLogReferenceSchema, type BackgroundTerminalOutcome } from "@/lib/terminal/schema";
 import { historyTextExcerpt, unexecutedReceipt } from "./tool-history";
+import { failedOperation, reportedOutcome } from "./tool-outcome";
 import { reportSearchProgress, reportSearchesSchema } from "./compaction-report-search";
 
 const terminalObservationSchema = z.object({
@@ -82,6 +84,22 @@ export function readSummaryState(stored: string | null | undefined): SummaryStat
 }
 
 type ToolCall = { toolCallId?: string; toolName: string; input?: unknown; output?: unknown; state?: string; shownReportMatches?: number };
+
+/** Only a completed file operation puts a file in view. Older summary
+ * references without a call ID or state can still name a file to restore. */
+export function workspaceFileObservation(call: ToolCall) {
+  if (call.toolName !== "readProjectFile" && call.toolName !== "editProjectFile") return;
+  const input = call.input as { grantId?: unknown; path?: unknown } | undefined;
+  if (typeof input?.path !== "string" || (call.state && call.state !== "output-available")) return;
+  const result = call.output as Record<string, unknown> | undefined;
+  if (result === undefined) {
+    if (call.toolCallId !== undefined || call.state !== undefined) return;
+  } else if (!result || typeof result !== "object" || Array.isArray(result) || unexecutedReceipt(result)
+    || failedOperation(call.toolName, result, reportedOutcome(call.toolName, result))
+    || (result.grantId !== undefined && result.grantId !== input.grantId)
+    || result.kind === "local-file-image" || result.kind === "local-file-document" || result.kind === "local-file-table") return;
+  return { grantId: input.grantId, requested: workspacePathKey(input.path), result };
+}
 
 /** The tool calls in model messages, in order, each with its result when it has one. */
 export function toolCallsIn(messages: ModelMessage[], shownReportMatches?: (id: string) => number | undefined): ToolCall[] {
@@ -202,12 +220,12 @@ export function foldIntoState(state: SummaryState, change: { calls?: string[]; t
       continue;
     }
     if (call.toolName === "updatePlan") planCall = call;
-    const fields = (call.input ?? {}) as { grantId?: unknown; path?: unknown; packageId?: unknown };
-    const result = call.output as { path?: unknown; hash?: unknown; kind?: unknown } | undefined;
-    const textRead = call.toolName === "readProjectFile" && result?.kind !== "local-file-image" && result?.kind !== "local-file-document" && result?.kind !== "local-file-table";
-    if ((textRead || call.toolName === "editProjectFile") && typeof fields.grantId === "string" && typeof fields.path === "string") {
-      const path = typeof result?.path === "string" ? result.path : fields.path;
-      files.push({ grantId: fields.grantId, path, ...(typeof result?.hash === "string" ? { hash: result.hash } : {}) });
+    const fields = (call.input ?? {}) as { packageId?: unknown };
+    const observation = workspaceFileObservation(call);
+    if (observation && typeof observation.grantId === "string") {
+      const { result, requested, grantId } = observation;
+      const path = typeof result?.path === "string" ? result.path : requested;
+      files.push({ grantId, path, ...(typeof result?.hash === "string" ? { hash: result.hash } : {}) });
     }
     if (call.toolName === "readPluginSkill" && typeof fields.packageId === "string") skills.push(fields.packageId);
     const terminal = terminalRecord(call);

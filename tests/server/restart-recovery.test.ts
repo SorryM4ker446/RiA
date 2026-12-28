@@ -457,6 +457,19 @@ test("visible parent results do not hide a delegated action with the same call I
   assert.doesNotMatch(evidence!.text, /Step 1 /);
 });
 
+test("unconfirmed file writes require a fresh decision across equivalent relative paths", async () => {
+  const { chatId, runId, grantId } = await workspace();
+  for (const [index, path] of ["./docs/first.txt/", "docs/second.txt"].entries()) {
+    await recordStep({ runId, position: index + 1, kind: "tool", toolName: "editProjectFile", input: { grantId, path } });
+  }
+  const evidence = await readRestartEvidence(chatId, undefined, grantId, [], { runId, visibleHistory: [] });
+  const matches = (path: string) => matchesUnconfirmedOperation(evidence?.history, "editProjectFile", { grantId, path });
+  assert.equal(await matches("docs/first.txt"), true);
+  assert.equal(await matches(".\\docs\\second.txt\\"), true);
+  assert.equal(await matches("./docs/second.txt "), true);
+  assert.equal(await matches("./docs/third.txt"), false);
+});
+
 test("a shortened path or a command cut off at a space still matches the unresolved operation", async () => {
   const { chatId, runId, grantId } = await workspace();
   const { summarizeForRecord } = await import("@/tools/execution");

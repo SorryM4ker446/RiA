@@ -16,6 +16,9 @@ import { executionGuidance } from "@/lib/execution-messages";
 import type { ExecutionCall } from "./execution-calls";
 import { ProjectChangeResult, ProjectDiffResult } from "./project-change-result";
 import { terminalOutputEvidenceSchema } from "@/lib/terminal/schema";
+import { WORKSPACE_FILE_TOOLS } from "@/tools/terminal-companions";
+
+const fileRefusals = new Set(["CONFLICT", "VALIDATION_ERROR", "FORBIDDEN", "NOT_FOUND", "PAYLOAD_TOO_LARGE", "UNSUPPORTED_MEDIA_TYPE"]);
 
 function TerminalOutputMatch({ output }: { output: unknown }) {
   const result = output as { outputEvidence?: unknown; status?: keyof ReturnType<typeof terminalStatusLabels>; exitCode?: unknown } | null;
@@ -54,8 +57,10 @@ export function ExecutionToolCall({ runId, call, isLatest, waiting, onReviewAppr
 }) {
   useLocale();
   const { part, step } = call;
+  const toolError = part?.state === "output-error" && part.errorText ? readToolError(part.errorText) : null;
   const terminal = part?.type === "tool-runTerminalCommand";
   const toolId = part?.type.replace(/^tool-/, "") ?? step?.toolName;
+  const fileGuidance = toolError && toolId && WORKSPACE_FILE_TOOLS.has(toolId) && step?.errorCode && fileRefusals.has(step.errorCode);
   const subagent = toolId === "runSubagent";
   const views = useSubagentViews(subagent);
   const launch = part ?? (step?.toolCallId ? { toolCallId: step.toolCallId, state: step.state, output: step.output } : null);
@@ -141,7 +146,7 @@ export function ExecutionToolCall({ runId, call, isLatest, waiting, onReviewAppr
           {projectDiff ? <ProjectDiffResult output={part.output} />
             : <pre className="execution-code chat-list-scroll">{safeJson(part.output)}</pre>}
         </div> : null}
-        {part.state === "output-error" && part.errorText ? <p className="break-words leading-5 text-destructive">{readToolError(part.errorText)}</p> : null}
+        {toolError ? <p className="break-words leading-5 text-destructive">{toolError}</p> : null}
       </> : <>
         {/* A sub-agent's own call is only ever recorded as a step; there are no fuller details to wait for. */}
         {nested ? null : <p role="status" className="leading-5 text-muted-foreground">{t(waiting ? "ui.chat.run-records.waitingForDetails" : "ui.chat.run-records.detailsUnavailable")}</p>}
@@ -150,7 +155,7 @@ export function ExecutionToolCall({ runId, call, isLatest, waiting, onReviewAppr
           <pre className="execution-code chat-list-scroll">{safeJson({ input: step?.input, output: step?.output })}</pre>
         </> : null}
       </>}
-      {step?.errorCode ? <p className="break-words leading-5 text-destructive">{step.errorCode === "OUTCOME_UNKNOWN"
+      {step?.errorCode && !fileGuidance ? <p className="break-words leading-5 text-destructive">{step.errorCode === "OUTCOME_UNKNOWN"
         ? t("runs.step.outcomeUnknownGuidance") : executionGuidance(step.errorCode)}</p> : null}
       {call.children?.length ? <section className="execution-subagent-steps flex min-w-0 flex-col gap-1 border-l border-border pl-3" aria-label={t("ui.chat.subagent.steps")}>
         <p className="text-[11px] text-muted-foreground">{tf("ui.chat.subagent.stepCount", { count: call.children.length })}</p>

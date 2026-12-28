@@ -7,7 +7,7 @@ import { REQUEST_CONTEXT_HEADER, type ContextReport } from "./context-report";
 import { historicalToolText, historyTextExcerpt, shownExcerptCharacters, summaryRecordCharacters, TOOL_HISTORY_CHARACTERS } from "./tool-history";
 import { projectInstructionReadReference, readEvidence, readEvidenceReference } from "./tool-read-evidence";
 import { scopedRulePath, stepImageStats } from "./step-parts";
-import { toolCallsIn, type RestoredContextSnapshot, type SummaryState } from "./compaction-state";
+import { toolCallsIn, workspaceFileObservation, type RestoredContextSnapshot, type SummaryState } from "./compaction-state";
 import { issuedReportCursor, reportSearchProgress, type Search, type ReportSearchSource } from "./compaction-report-search";
 import type { VisibleCalculation } from "@/lib/agents/report-context";
 import { analyzeReportInput } from "@/tools/definitions/analyze-report";
@@ -211,9 +211,9 @@ export function createStepContext(params: {
     if (!folded && restored?.workspaceId === workspaceId && restored.projectInstructionsPath === projectInstructionsPath
       && restored.inputTokens === budget.inputTokens) return;
     const inUse = new Set<string>();
-    for (const message of render(messages, "")) {
-      if (typeof message.content === "string") continue;
-      for (const part of message.content) if (part.type === "tool-call" && typeof (part.input as { path?: unknown } | undefined)?.path === "string") inUse.add((part.input as { path: string }).path);
+    for (const call of toolCallsIn(render(messages, ""))) {
+      const observation = workspaceFileObservation(call);
+      if (observation && (!workspaceId || observation.grantId === workspaceId)) inUse.add(observation.requested);
     }
     const text = await params.restoreAfterFold(inUse, workspaceId, budget.inputTokens).catch(() => { params.signal?.throwIfAborted(); return undefined; });
     const current = workspaceId === null || await restoreWorkspace() === workspaceId;

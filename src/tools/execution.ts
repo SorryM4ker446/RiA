@@ -27,6 +27,7 @@ import type { ConversationImageScope } from "@/lib/media/conversation-images";
 import { listAvailableRegisteredTools, toolAvailability, unavailabilityError, skipReasonFor } from "./registry";
 import { EXTERNAL_FILE_DISCOVERY, EXTERNAL_FILE_TOOLS, TERMINAL_FOLDER_TOOLS } from "./terminal-companions";
 import type { LocalFileImages } from "@/lib/project-files/content";
+import { workspaceRefusal } from "@/lib/project-files/refusal";
 import { localImageReceiptSchema } from "@/lib/project-files/image-receipt";
 import { templateAllowsTool } from "./template-access";
 import { conversationApprovalRule, conversationWorkspace, requireConversationWorkspace, workspaceApprovalRule } from "@/lib/local-files/workspace";
@@ -443,7 +444,8 @@ export async function executeRegisteredTool(tool: AnyToolDescriptor, input: unkn
       await settleStep({ state: "skipped", ...(changed ? { output } : { errorCode: error.reason }) });
       return { output, input };
     }
-    const errorCode = error instanceof ApiError ? error.code : "INTERNAL_ERROR";
+    const failure = folderTool ? workspaceRefusal(error) ?? error : error;
+    const errorCode = failure instanceof ApiError ? failure.code : "INTERNAL_ERROR";
     logToolExecution({
       toolId: tool.id,
       trigger,
@@ -452,7 +454,7 @@ export async function executeRegisteredTool(tool: AnyToolDescriptor, input: unkn
       errorCode,
     });
     await settleStep({ state: "failed", errorCode });
-    throw error;
+    throw failure;
   } finally {
     // Reached by every early return above that has not already settled the
     // step. Those returns are all refusals to execute the tool, so this
@@ -556,7 +558,8 @@ export async function createModelTools(options?: TurnConstraints & { budget?: Co
     if (!tool || !options?.chatId) {
       throw new ApiError({ code: "FORBIDDEN", message: t(EXTERNAL_FILE_TOOLS.has(id) ? "server.externalFile.unavailable" : "lib.chat.invocation.toolUnavailable") });
     }
-    await tool.verifyApproval?.(input, { chatId: options.chatId, signal: options.signal, authorizeFolder });
+    try { await tool.verifyApproval?.(input, { chatId: options.chatId, signal: options.signal, authorizeFolder }); }
+    catch (error) { throw TERMINAL_FOLDER_TOOLS.has(id) ? workspaceRefusal(error) ?? error : error; }
   }
 
   function consumeClaim(id: string, callId: string | undefined) {
@@ -592,7 +595,12 @@ export async function createModelTools(options?: TurnConstraints & { budget?: Co
         try { await authorizeFolder(grantId); }
         catch (error) { return { success: false, error: error instanceof Error ? error : new Error(String(error)) }; }
       }
-      return await schema.validate?.(value) ?? { success: true, value };
+      try { return await schema.validate?.(value) ?? { success: true, value }; }
+      catch (error) {
+        const refusal = workspaceRefusal(error);
+        if (!refusal) throw error;
+        return { success: false, error: refusal };
+      }
     } });
   };
   const tools: ToolSet = Object.fromEntries(descriptors.map(tool => [tool.id, {
@@ -669,7 +677,14 @@ export async function createModelTools(options?: TurnConstraints & { budget?: Co
         preflightRefusals.set(input as object, { error: folderMismatch() });
         return false;
       }
-      const refusal = await tool.bindForApproval?.(input, { chatId: options?.chatId, imageScope: options?.imageScope, request: options?.reviewUserText?.at(-1) });
+      let refusal: void | ToolApprovalRefusal;
+      try {
+        refusal = await tool.bindForApproval?.(input, { chatId: options?.chatId, imageScope: options?.imageScope, request: options?.reviewUserText?.at(-1) });
+      } catch (error) {
+        const failure = TERMINAL_FOLDER_TOOLS.has(tool.id) && workspaceRefusal(error);
+        if (!failure) throw error;
+        refusal = { error: failure };
+      }
       if (refusal) {
         // The SDK executes with this same parsed input when no approval is requested.
         // Carry the refusal through that path without re-admitting the call.

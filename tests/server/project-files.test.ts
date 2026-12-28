@@ -67,8 +67,10 @@ test("CSV ranges preserve record boundaries, literal values and raw text access"
   const { root, grant } = await folder();
   const pathName = "report.csv";
   writeFileSync(path.join(root, pathName), 'id,notes,formula\r\n1,"first\r\nsecond, with ""quotes""",=A1\r\n2,final,\r\n');
-  const read = (table?: unknown) => readProjectFileForChat(readProjectFileToolInput.parse({ grantId: grant.id, path: pathName, table }));
-  const result = await read({ startRow: 2, startColumn: 2, rowCount: 2, columnCount: 2 });
+  const read = (table?: unknown, name = pathName) => readProjectFileForChat(readProjectFileToolInput.parse({ grantId: grant.id, path: name, table }));
+  const range = { startRow: 2, startColumn: 2, rowCount: 2, columnCount: 2 };
+  const result = await read(range);
+  assert.deepEqual(await read(range, " .\\report.csv "), result);
   assert.ok("kind" in result && result.kind === "local-file-table");
   assert.equal(result.path, pathName);
   assert.equal(result.range, "B2:C3");
@@ -406,7 +408,8 @@ test("a search cursor stays with its conversation and can resume exact columns w
   await assert.rejects(search({ cursor: first.nextCursor }, "another chat"), { code: "CONFLICT" });
   await assert.rejects(search({ cursor: first.nextCursor }, "owner", other.grant.id), { code: "CONFLICT" });
   await assert.rejects(search({ cursor: first.nextCursor, literal }), /no filters/);
-  const attempts = await Promise.allSettled([search({ cursor: first.nextCursor }), search({ cursor: first.nextCursor })]);
+  await assert.rejects(search({ cursor: first.nextCursor, directory: "./nested" }), /no filters/);
+  const attempts = await Promise.allSettled([search({ cursor: first.nextCursor, directory: "./" }), search({ cursor: first.nextCursor })]);
   const successes = attempts.filter(attempt => attempt.status === "fulfilled");
   const refusals = attempts.filter(attempt => attempt.status === "rejected");
   assert.equal(successes.length, 1);
@@ -414,7 +417,7 @@ test("a search cursor stays with its conversation and can resume exact columns w
   assert.equal(refusals[0].reason.code, "CONFLICT");
   const second = successes[0].value;
   assert.ok(second.nextCursor);
-  const last = await search({ cursor: second.nextCursor });
+  const last = await search({ cursor: second.nextCursor, directory: ".\\" });
   assert.equal(last.nextCursor, null);
   const hits = [...first.matches, ...second.matches, ...last.matches];
   assert.deepEqual(hits.map(hit => [hit.line, hit.column, hit.hash]), [[1, 4, contentHash(content)], [1, 11, contentHash(content)], [2, 1, contentHash(content)]]);
@@ -431,6 +434,74 @@ test("a search cursor stays with its conversation and can resume exact columns w
   assert.ok(revoked.nextCursor);
   await revokeGrant(grant.id);
   await assert.rejects(search({ cursor: revoked.nextCursor }), { code: "FORBIDDEN" });
+});
+
+test("workspace prefixes identify the same file in listings, previews, edits and version checks", async () => {
+  const { resolveProjectFile } = await import("@/lib/local-files/safe-path");
+  const { bindBatchEdit } = await import("@/lib/project-files/batch-edit");
+  const { root, grant } = await folder();
+  const grantId = grant.id;
+  const file = path.join(root, "notes", "draft.txt");
+  mkdirSync(path.dirname(file));
+  writeFileSync(file, "first\n");
+  const read = (name: string, expectedHash?: string) => readProjectFile({ grantId, path: name, startLine: 1, lineCount: 10, expectedHash });
+  const list = (directory: string) => listProjectDirectory(listProjectDirectoryInput.parse({ grantId, directory }));
+  const target = await resolveProjectFile(grant, "notes/draft.txt", "read");
+  const initial = await read("notes/draft.txt");
+  for (const name of ["./notes/draft.txt", ".\\notes\\draft.txt", "./.\\notes/draft.txt", file]) {
+    assert.deepEqual(await resolveProjectFile(grant, name, "read"), target);
+    assert.deepEqual(await read(name), initial);
+  }
+  assert.deepEqual(await list("./"), await list("."));
+  assert.deepEqual(await list(".\\notes"), await list("notes"));
+  const change = { path: ".\\notes\\draft.txt", expectedHash: initial.hash, content: "approved\n" };
+  await assert.rejects(bindBatchEdit({ grantId, changes: [change, { ...change, path: "notes/draft.txt" }] }), { code: "VALIDATION_ERROR" });
+  const preview = await edit({ grantId, ...change });
+  assert.equal(preview.bound.binding.path, target.relativePath);
+  assert.equal(preview.bound.binding.fileVersion, target.expectedIdentity);
+  assert.equal(readFileSync(file, "utf8"), "first\n");
+  writeFileSync(file, "new\n");
+  await assert.rejects(preview.run(), { code: "CONFLICT" });
+  await assert.rejects(edit({ grantId, ...change }), { code: "CONFLICT" });
+  await assert.rejects(read("./notes/draft.txt", initial.hash), (error: Error) => {
+    assert.match(error.message, /expectedHash/);
+    assert.doesNotMatch(error.message, /生成新的编辑/);
+    return true;
+  });
+  assert.equal(readFileSync(file, "utf8"), "new\n");
+  const latest = await read("./notes/draft.txt");
+  const updated = await (await edit({ grantId, ...change, expectedHash: latest.hash })).run();
+  assert.equal(updated.path, "notes/draft.txt");
+  assert.equal(readFileSync(file, "utf8"), "approved\n");
+  assert.equal(updated.hash, hashOf(file));
+});
+
+test("a workspace prefix cannot hide a forbidden path or revive permission for a prepared edit", async () => {
+  const { root, grant } = await folder();
+  const outside = await folder();
+  const grantId = grant.id;
+  const file = path.join(root, "entry.txt"), other = path.join(outside.root, "entry.txt");
+  writeFileSync(file, "local\n");
+  writeFileSync(other, "other\n");
+  mkdirSync(path.join(root, "nested"));
+  symlinkSync(outside.root, path.join(root, "link"), "junction");
+  const read = (name: string) => readProjectFile({ grantId, path: name, startLine: 1, lineCount: 3 });
+  for (const [name, reason] of [
+    ["./nested/../entry.txt", "traversal"], [".\\..\\entry.txt", "traversal"], ["nested/./entry.txt", "traversal"],
+    [".//entry.txt", "traversal"], ["./C:/entry.txt", "traversal"], ["./entry.txt:stream", "traversal"],
+    ["entry\0.txt", "traversal"], ["./entry\0.txt", "traversal"], [file + "\0", "traversal"],
+    ["./.git/config", "sensitive"], [".\\.env", "sensitive"], ["./link/entry.txt", "symlink-escape"],
+    [other, "outside-grant"], ["//server/share/entry.txt", "network-location"],
+  ]) {
+    await assert.rejects(read(name), { reason });
+    await assert.rejects(edit({ grantId, path: name, content: "unapproved\n" }), { reason });
+  }
+  const prepared = await edit({ grantId, path: "./entry.txt", content: "changed\n", expectedHash: hashOf(file) });
+  await revokeGrant(grantId);
+  await assert.rejects(read(".\\entry.txt"), { code: "FORBIDDEN" });
+  await assert.rejects(prepared.run(), { code: "FORBIDDEN" });
+  assert.equal(readFileSync(file, "utf8"), "local\n");
+  assert.equal(readFileSync(other, "utf8"), "other\n");
 });
 
 test("project paths allow configuration dot-files but refuse internals, credentials, escapes and non-text files", async () => {

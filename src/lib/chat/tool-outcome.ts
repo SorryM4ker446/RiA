@@ -1,13 +1,35 @@
 import type { UIMessage } from "ai";
+import { workspacePathKey } from "@/lib/project-files/relative-name";
 
 const failures = new Set(["failed", "conflict", "partial", "incomplete", "cancelled", "stopped", "timed-out", "error", "unavailable"]);
 const record = (value: unknown): Record<string, unknown> =>
   value && typeof value === "object" && !Array.isArray(value) ? value as Record<string, unknown> : {};
 
+function workspaceTarget(value: unknown) {
+  const item = record(value);
+  if (typeof item.path !== "string") return value;
+  return { ...item, path: workspacePathKey(item.path),
+    ...(typeof item.destination === "string" ? { destination: workspacePathKey(item.destination) } : {}) };
+}
+
 /** Identity for receipts, retries and progress checks. Never change the
  * submitted arguments or infer equivalence from a shared answer. */
 export function operationInput(tool: string, input: unknown) {
   if (!input || typeof input !== "object" || Array.isArray(input)) return input;
+  if (tool === "readProjectFile" || tool === "editProjectFile" || tool === "readProjectDiff" || tool === "navigateProjectCode") {
+    return workspaceTarget(input);
+  }
+  if ((tool === "listProjectDirectory" || tool === "searchProjectFiles") && "directory" in input && typeof input.directory === "string") {
+    return { ...input, directory: workspacePathKey(input.directory) };
+  }
+  if (tool === "editProjectFiles" && "changes" in input && Array.isArray(input.changes)) {
+    return { ...input, changes: input.changes.map(workspaceTarget) };
+  }
+  if (tool === "organizeProjectFile") {
+    const changes = "additional" in input && Array.isArray(input.additional)
+      ? { ...input, additional: input.additional.map(workspaceTarget) } : input;
+    return workspaceTarget(changes);
+  }
   if (tool === "checkSubagents" || tool === "analyzeReport") {
     const query = record(input);
     const keys = Object.keys(query).sort();
@@ -32,7 +54,20 @@ export function operationInput(tool: string, input: unknown) {
   // Retries have their own session and approval verdict.
   const { binding, autoReview: _review, ...request } = record(input);
   const { sessionId: _session, ...target } = record(binding);
-  return { ...request, binding: target };
+  // Omitted cwd means the workspace root. Keep the command and the
+  // authorized directory identity intact, including on approval resume.
+  if (typeof request.cwd === "string") {
+    const cwd = workspacePathKey(request.cwd);
+    if (cwd === ".") delete request.cwd;
+    else request.cwd = cwd;
+  }
+  // Stored and streamed arguments may order the same fields differently.
+  const ordered = (value: Record<string, unknown>) => Object.fromEntries(Object.keys(value).sort().map(key => [key, value[key]]));
+  return { ...ordered(request), binding: ordered(target) };
+}
+
+export function operationKey(name: string, input: unknown) {
+  return name + "/" + JSON.stringify(operationInput(name, input));
 }
 
 export function skippedToolCall(part: { state: string; approval?: { approved?: boolean }; output?: unknown }) {

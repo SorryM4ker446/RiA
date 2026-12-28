@@ -372,6 +372,12 @@ file** to write under the conversation's approval rule. Terminal commands have
 their own selection. Older templates and conversation snapshots keep the file
 tools they previously received through the terminal selection.
 
+Workspace file tools accept `src/main.ts`, `./src/main.ts` and
+`.\src\main.ts` for the same file. Directory tools also accept `.`, `./`
+and `.\` for the workspace root. Use `.` segments only at the start.
+Parent segments (`..`), paths outside the workspace, links that escape it
+and protected files remain unavailable.
+
 - `listProjectDirectory` lists one directory level and labels files, directories,
   and links. Continue with `nextOffset` and the directory `version`. Restart at
   the first page if the directory changes.
@@ -444,7 +450,9 @@ tools they previously received through the terminal selection.
   numbered lines, the encoding, line-ending style, BOM and a 16-hex-digit content hash.
   Pass `startLine` and `startColumn` to open one line at a search match or resume
   at its `nextColumn`. Supply `expectedHash` to keep the continuation on the
-  same version. Empty files and positions outside the file are reported separately.
+  same version. If the file changes, the read returns a conflict. To use the new
+  version, reread without the old hash and use the returned hash for subsequent
+  ranges or edits. Empty files and positions outside the file are reported separately.
 - In an authorized workspace, ask to read a PDF page as embedded text, a page image,
   or locally recognized OCR text. Page images require a model that accepts images.
   OCR results include the page number and a confidence score. Ask for an SVG as

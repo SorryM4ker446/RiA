@@ -6,6 +6,7 @@ import { resolveRunMessage } from "@/lib/agent/run-messages";
 import { decodePersistedAssistantToolMessage, decodePersistedUserMessage } from "@/lib/ai/ui-message";
 import { conversationWorkspace, requireConversationWorkspace } from "@/lib/local-files/workspace";
 import { readProjectFile } from "@/lib/project-files/service";
+import { workspacePathKey } from "@/lib/project-files/relative-name";
 import { estimateTextTokens } from "@/lib/models/input-size";
 import { projectChangeItemsSchema } from "@/lib/project-files/changes";
 import { backgroundLaunchId, backgroundTerminalResultSchema } from "@/lib/terminal/background-records";
@@ -14,7 +15,7 @@ import { isTerminalOutputTool, stripLegacyTerminalFields } from "@/lib/terminal/
 import { terminalLogReferenceSchema } from "@/lib/terminal/schema";
 import { ApiError } from "@/lib/server/api-error";
 import { t } from "@/lib/locale";
-import { EXTERNAL_FILE_TOOLS, TERMINAL_COMPANION_TOOLS, TERMINAL_FOLDER_TOOLS } from "@/tools/terminal-companions";
+import { EXTERNAL_FILE_TOOLS, TERMINAL_COMPANION_TOOLS, TERMINAL_FOLDER_TOOLS, WORKSPACE_FILE_TOOLS } from "@/tools/terminal-companions";
 import { REQUEST_CONTEXT_HEADER } from "./context-report";
 import { historyTextExcerpt } from "./tool-history";
 
@@ -382,8 +383,11 @@ async function matchesRun(history: RunIndex, toolName: string, input: unknown, s
     // Its last component cannot distinguish the target from another file.
     const priorValue = prior[field];
     if (field === "path" && priorValue.length === 200) return true;
-    const key = (value: string) => field === "path" ? value.replaceAll("\\", "/").split("/").at(-1)!.toLowerCase()
-      : value.trimStart().slice(0, 200).trimEnd();
+    const key = (value: string) => {
+      if (field !== "path") return value.trimStart().slice(0, 200).trimEnd();
+      const name = WORKSPACE_FILE_TOOLS.has(toolName) ? workspacePathKey(value) : value.replaceAll("\\", "/");
+      return name.split("/").at(-1)!.toLowerCase();
+    };
     return key(priorValue) === key(request[field]);
   };
   const where = { runId: history.runId, run: { chatId: history.chatId } };

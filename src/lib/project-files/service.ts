@@ -20,6 +20,7 @@ import { t } from "@/lib/locale";
 import { checkDocumentRead, localFileContentKind, readLocalFileContent, type LocalFileImages } from "./content";
 import { isSvgPath } from "./svg-image";
 import { readTable, tableFormat } from "./table";
+import { workspacePathKey } from "./relative-name";
 import {
   editProjectFileInputSchema, PROJECT_FILE_LIMITS, tableRange,
   type EditProjectFileInput, type notebookRange, type ProjectEditBinding, type ReadProjectFileInput, type readProjectFileToolInput,
@@ -115,8 +116,9 @@ type TextColumns = { startColumn?: number; expectedHash?: string; encoding?: Pro
 export async function readProjectFileForChat(input: z.infer<typeof readProjectFileToolInput>, images?: LocalFileImages,
   verifyWorkspace?: () => Promise<void>, signal?: AbortSignal, imageId?: string, directoryScope?: DelegatedDirectory) {
   const formatFor = (name: string) => input.svgView && isSvgPath(name) ? "svg" as const : localFileContentKind(name);
-  const format = formatFor(input.path);
-  const structured = tableFormat(input.path, input.table !== undefined);
+  const name = workspacePathKey(input.path);
+  const format = formatFor(name);
+  const structured = tableFormat(name, input.table !== undefined);
   if (input.table && !structured) throw invalid(t("server.localContent.invalidTableRange"));
   checkDocumentRead(format, input);
   if (!format && !structured) return readProjectFile(input, signal, verifyWorkspace, directoryScope);
@@ -162,10 +164,11 @@ export async function readProjectText(target: Pick<Awaited<ReturnType<typeof res
   input: Pick<ReadProjectFileInput, "startLine" | "lineCount"> & TextColumns, signal?: AbortSignal,
   source: EditSource = { path: target.relativePath, readTool: "readProjectFile" }) {
   signal?.throwIfAborted();
-  const current = await readCurrent(target.absolutePath, target.expectedIdentity, signal, () => changedEdit(source, "server.projectBrowse.fileChanged"), input.encoding);
+  const current = await readCurrent(target.absolutePath, target.expectedIdentity, signal,
+    () => editConflict(source, "version-changed", "server.projectBrowse.fileChanged", { reading: true }), input.encoding);
   if (!current) throw new LocalFileRefused("not-found", "That file does not exist.");
   if (input.expectedHash && input.expectedHash !== current.hash) {
-    throw changedEdit(source, "server.editConflict.versionChanged", { values: { hash: current.hash } });
+    throw editConflict(source, "version-changed", "server.editConflict.versionChanged", { reading: true, values: { hash: current.hash } });
   }
   const textContent = current.file.text;
   if (input.notebook && (input.startColumn !== undefined || input.startLine !== 1)) throw invalid(t("server.localContent.invalidRange"));
