@@ -9,7 +9,7 @@ import { projectInstructionReadReference, readEvidence, readEvidenceReference } 
 import { scopedRulePath, stepImageStats } from "./step-parts";
 import { toolCallsIn, workspaceFileObservation, type RestoredContextSnapshot, type SummaryState } from "./compaction-state";
 import { issuedReportCursor, reportSearchProgress, type Search, type ReportSearchSource } from "./compaction-report-search";
-import type { VisibleCalculation } from "@/lib/agents/report-context";
+import { differentConditions, type VisibleCalculation } from "@/lib/agents/report-context";
 import { reportWithHeldActions } from "@/lib/agents/report-status";
 import { analyzeReportInput } from "@/tools/definitions/analyze-report";
 import type { ProjectInstructionFile } from "@/lib/local-files/instruction-file";
@@ -785,7 +785,10 @@ export function createStepContext(params: {
       // An arbitrary tail or a page now hidden behind a fold or an excerpt
       // cannot stand in for a complete search in the current prompt.
       const visible = messages.filter((_, index) => index >= since && !covered.has(index));
-      const started = new Set<string>(), calculated = new Map<string, VisibleCalculation>();
+      const started = new Set<string>(), calculated = new Map<string, VisibleCalculation | undefined>();
+      const lastBatch = new Map<string, number>();
+      let firstVerified: VisibleCalculation["query"] | undefined;
+      let separate = false, multipleChecks = false;
       let hasFragment = false;
       const calls: ReturnType<typeof toolCallsIn> = [];
       const last = messages.at(-1), requestMessage = messages.at(-2);
@@ -806,12 +809,18 @@ export function createStepContext(params: {
         const request = call.input as { id?: string; operation?: string } | undefined;
         const id = request?.id;
         const earlier = id && call === latest ? calculated.get(id) : undefined;
-        if (id && call.toolName === "analyzeReport") calculated.delete(id);
+        const parallel = id && lastBatch.get(id) === call.batch;
+        if (id && call.toolName === "analyzeReport") {
+          lastBatch.set(id, call.batch);
+          if (parallel && calculated.has(id)) calculated.set(id, undefined);
+          else calculated.delete(id);
+        }
         if (!call.toolCallId || coveredCalls.has(call.toolCallId)
           || excerpts.has(call.toolCallId) || inputExcerpts.has(call.toolCallId)) continue;
         calls.push(call);
         const output = call.output as { id?: string; status?: string; error?: unknown; skipped?: unknown;
-          matches?: unknown[]; report?: unknown; fragment?: unknown; operation?: string; answer?: unknown; scope?: unknown } | undefined;
+          matches?: unknown[]; report?: unknown; fragment?: unknown; operation?: string; answer?: unknown; scope?: unknown;
+          verification?: { matches?: boolean } } | undefined;
         if (output?.id && output.status === "done" && (!output.error || (call.toolName === "checkSubagents" && reportWithHeldActions(output)))
           && !output.skipped && id === output.id) {
           if (call.toolName === "checkSubagents") {
@@ -831,7 +840,14 @@ export function createStepContext(params: {
             if (output.answer === null) started.add(id);
             if (!output.scope || typeof output.answer !== "string" || !output.answer.trim() || output.answer.length > 256) continue;
             const current = { query, answer: output.answer };
-            calculated.set(id, current);
+            // Parallel calculations have no latest member. Keep the source
+            // marked as scanned without promoting one component on a reread.
+            calculated.set(id, parallel ? undefined : current);
+            if (query.verify === output.answer && output.verification?.matches === true) {
+              if (!firstVerified) firstVerified = query;
+              else separate ||= firstVerified.id !== id || differentConditions(firstVerified, query).length > 0;
+              if (call === latest) multipleChecks = separate;
+            }
             if (earlier) comparison = { earlier, current };
             // Compare the last single result with complete evidence in this
             // turn, including a return to an earlier query after other work.
@@ -843,7 +859,7 @@ export function createStepContext(params: {
           }
         }
       }
-      return { completed: reportSearchProgress([], calls).completed, started, hasFragment, calculated, repeatedId, revisited, comparison };
+      return { completed: reportSearchProgress([], calls).completed, started, hasFragment, calculated, repeatedId, revisited, comparison, multipleChecks };
     },
     setStepNotes(notes: ModelMessage[], condensed?: ModelMessage[]) {
       if (!isDeepStrictEqual(notes, stepNotes)) version++;

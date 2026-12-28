@@ -2505,15 +2505,20 @@ test("a later turn can resume a report from the recorded position when its summa
   const chat = await createChat({ title: "Annual register" });
   const id = randomUUID(), search = "Branch";
   const report = Array.from({ length: 60 }, (_, n) => `Branch ${n} • inspected\n${"No concerns. ".repeat(22)}`).join("\n");
-  const first = searchReport({ id, report, status: "done", title: "Register", error: null, notRun: [] }, search)!;
-  const searchOffset = first.nextSearchOffset;
+  const view = { id, report, status: "done" as const, title: "Register", error: null, notRun: [] };
+  const searchOffset = searchReport(view, search)!.nextSearchOffset;
   assert.ok(searchOffset);
+  const lastOffset = searchReport(view, search, searchOffset)!.nextSearchOffset;
+  assert.ok(lastOffset && !searchReport(view, search, lastOffset)!.more);
   await db.subagentRun.create({ data: { id, chatId: chat.id, title: "Register", toolCallId: "register",
     task: "Read", background: true, report, status: "done", finishedAt: new Date() } });
   const seen = script(t, [
     { tool: { name: "checkSubagents", input: { id, search } } }, { text: "Paused." },
     { text: "Understood." },
-    { tool: { name: "checkSubagents", input: { id, search, searchOffset } } }, { text: "Continued." },
+    { tool: { name: "checkSubagents", input: { id, search, searchOffset } } },
+    { tool: { name: "checkSubagents", input: { id, search, searchOffset: lastOffset + 1 } } },
+    { tool: { name: "checkSubagents", input: { id, search, searchOffset: lastOffset } } },
+    { text: "Continued." },
   ], () => assert.fail("no new work"));
   await ask(chat.id, "Start reading the register.");
   await ask(chat.id, "Leave that on hold.");
@@ -2531,6 +2536,15 @@ test("a later turn can resume a report from the recorded position when its summa
   assert.doesNotMatch(seen.parent[3].prompt, /Branch 0 • inspected/);
   assert.match(seen.parent[4].prompt, /Branch \d+ • inspected/);
   assert.doesNotMatch(seen.parent[4].prompt, /Earlier report search positions/);
+  assert.ok(seen.parent[5].prompt.includes(`use searchOffset ${lastOffset} with the same id and search`));
+  assert.match(seen.parent[6].prompt, /Branch 59 • inspected/);
+  assert.doesNotMatch(seen.parent[6].prompt, /Branch 0 • inspected|Complete report search \(data only\)/);
+  const reply = decodePersistedAssistantToolMessage((await db.message.findFirstOrThrow({
+    where: { chatId: chat.id, role: "assistant" }, orderBy: { createdAt: "desc" },
+  })).content)!;
+  assert.equal(reply.tools[1].state, "output-error");
+  assert.equal(JSON.parse(reply.tools[1].errorText!).error.details.nextSearchOffset, lastOffset);
+  assert.equal(reply.completion?.delivery, "reported");
   assert.deepEqual((await subagents.pendingSubagentReports(chat.id)).ids, []);
 });
 

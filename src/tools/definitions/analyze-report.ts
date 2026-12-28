@@ -15,7 +15,7 @@ export const analyzeReportInput = z.strictObject({
   exclude: conditions,
   previous: conditions,
   next: conditions,
-  extract: z.string().min(1).max(240).optional().describe("Case-sensitive Rust regex, no lookaround. Full matches even with captures. Default whole lines."),
+  extract: z.string().min(1).max(240).optional().describe("Case-sensitive Rust regex, no lookaround. Each non-overlapping full match supplies a value, even with captures. Default whole lines."),
   nth: z.number().int().min(-50000).max(50000).optional(),
   equals: literal.refine(singleLineText).optional(),
   splitOn: z.string().min(1).max(32).refine(singleLineText).optional()
@@ -34,7 +34,7 @@ export const analyzeReportInput = z.strictObject({
 export type ReportAnalysisInput = z.infer<typeof analyzeReportInput>;
 
 export const ANALYZE_REPORT_DESCRIPTION = [
-  "Scan a finished report if allowed. Inspect unfamiliar records. Use all requested conditions, never a guessed answer.",
-  "after and before exclude unique marker lines unless includeBounds selects them. Filters use literal case-insensitive substrings. where requires all on one row. exclude drops it on any match. previous/next test immediate neighbors before filtering.",
-  "count rows or matches. For exact items use equals with splitOn. equals compares exact values including case. distinct counts unique values. For distinct across groups extract the shared key in one scan. select one value or nth in filtered order (1 first, -1 last). sum one signed decimal per row with consistent units.",
+  "Scan a finished report if allowed. Inspect unfamiliar rows. Use all requested conditions, never a guess.",
+  "after and before exclude unique marker lines unless includeBounds selects them. Filters use case-insensitive literal substrings. where requires all on the target row. exclude drops entire rows on any match. previous/next test immediate neighbors before filtering.",
+  "count rows or matches including repeats. For exact list items use splitOn with case-sensitive equals. For distinct values extract only the shared key across all groups. select one value or nth after filtering and extraction (1 first, -1 last). sum one signed decimal per row in the same unit.",
 ].join(" ");

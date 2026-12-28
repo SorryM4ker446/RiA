@@ -1,13 +1,12 @@
-import { isDeepStrictEqual } from "node:util";
 import type { ModelMessage, ToolSet, UIMessage } from "ai";
 import type { StepHarness } from "@/lib/agent/step-harness";
 import { progressWindow, type ToolStep } from "@/lib/agent/tool-progress";
-import { calculationReminder, prepareReportNotice, reportFollowUp, reportNoticeBudget, type ReportPreview } from "@/lib/agents/report-context";
+import { calculationReminder, differentConditions, prepareReportNotice, reportFollowUp, reportNoticeBudget, type ReportPreview } from "@/lib/agents/report-context";
 import { estimateTextTokens } from "@/lib/models/input-size";
 import { toolLoadingOf } from "@/tools/deferred";
 import { planReminder } from "@/tools/definitions/update-plan";
 import { reportAnswerExpectation } from "./finish-reason";
-import { completedToolName, operationInput, skippedToolCall } from "./tool-outcome";
+import { completedToolName, skippedToolCall } from "./tool-outcome";
 import type { createStepContext } from "./step-context";
 
 type Context = Pick<ReturnType<typeof createStepContext>, "report" | "visibleReportEvidence" | "setStepNotes">;
@@ -30,9 +29,7 @@ function comparisonNote(activity: ReturnType<Context["visibleReportEvidence"]>, 
   if (activity.repeatedId) return "";
   if (activity.comparison) {
     const { earlier, current } = activity.comparison;
-    const criteria = (query: typeof current.query) => operationInput("analyzeReport", query) as Record<string, unknown>;
-    const a = criteria(earlier.query), b = criteria(current.query);
-    const fields = [...new Set([...Object.keys(a), ...Object.keys(b)])].filter(key => key !== "verify" && !isDeepStrictEqual(a[key], b[key]));
+    const fields = differentConditions(earlier.query, current.query);
     if (fields.length) {
       const result = earlier.answer === current.answer ? "The values agree" : "The values differ";
       return `[RiA: ${result} across scans with different ${fields.join(", ")}. Check which conditions apply to each requested part. A component alone cannot verify a combined answer.]`;
@@ -177,6 +174,7 @@ export function createAnswerHarness(harness: StepHarness, stepContext: Context, 
   }
 
   let expectedAnswer: string | null | undefined;
+  let checkHistory: ModelMessage[] | undefined;
   function beforeStep(progress: ReturnType<StepHarness["startLoop"]>, stepMessages: ModelMessage[], input: {
     first: boolean; previous?: ToolStep; resumed?: readonly ToolStep[]; revised: boolean; instructions: string[];
     reports?: { previews: ReportPreview[]; running: number; replayed?: boolean } | null;
@@ -190,6 +188,9 @@ export function createAnswerHarness(harness: StepHarness, stepContext: Context, 
     if (input.first || changed) announcedAt = stepMessages.length;
     // Only a single, matched calculation constrains the next scalar answer.
     expectedAnswer = changed ? undefined : singleReportExpectation(previous);
+    // Preparation and provider recovery can still fold earlier checks.
+    // Keep the step boundary, then evaluate visibility at settlement.
+    checkHistory = typeof expectedAnswer === "string" ? stepMessages.slice() : undefined;
     const updates: ModelMessage[] = input.instructions.map(content => ({ role: "user", content }));
     const reminder = tools && "updatePlan" in tools ? planReminder(stepMessages) : null;
     const notes: ModelMessage[] = reminder ? [{ role: "user", content: [{ type: "text", text: reminder }] }] : [];
@@ -213,7 +214,8 @@ export function createAnswerHarness(harness: StepHarness, stepContext: Context, 
         && calls.every(call => call.invalid && !call.providerExecuted);
     },
     conflictsWithAnswer(text: string, transcript: string) {
-      return expectedAnswer !== undefined && (expectedAnswer !== text || expectedAnswer !== transcript);
+      if (expectedAnswer === undefined || (expectedAnswer === text && expectedAnswer === transcript)) return false;
+      return !checkHistory || !stepContext.visibleReportEvidence(checkHistory, announcedAt).multipleChecks;
     },
   };
 }

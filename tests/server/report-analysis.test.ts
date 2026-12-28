@@ -35,10 +35,75 @@ test("count receipts distinguish rows, repeated list items and regex matches on 
   assert.deepEqual([rows.answer, items.answer, matches.answer, exact.answer], ["2", "3", "5", "3"]);
   assert.equal(rows.verification?.matches, true);
   assert.match(rows.note, /each qualifying row once.*matches the result text.*conditions separately/);
+  assert.match(rows.note, /where term repeats within a row/);
   assert.match(items.note, /each exact trimmed item, including repeats/);
+  assert.doesNotMatch(items.note, /where term repeats/);
   assert.match(matches.note, /each regex match.*inside words/);
   assert.match(exact.note, /each full regex match satisfying equals/);
   for (const result of [rows, items, matches, exact]) assert.doesNotMatch(result.note, /湖/);
+});
+
+test("non-overlapping matches can consume the separator needed by the next list item", async () => {
+  const query = { operation: "count" as const, extract: "(^|🪷)MX(🪷|$)" };
+  const source = "MX🪷MX🪷MX";
+  const skipped = await analyze(source, { ...query, verify: "2" });
+  assert.equal(skipped.answer, "2");
+  assert.equal(skipped.verification?.matches, true);
+  assert.match(skipped.note, /skip adjacent items.*splitOn/);
+  assert.doesNotMatch(skipped.note, /MX|🪷/);
+  const complete = await analyze(source, { operation: "count", splitOn: "🪷", equals: "MX" });
+  assert.equal(complete.answer, "3");
+  assert.doesNotMatch(complete.note, /skip adjacent items/);
+  const apart = await analyze("MX🪷MX-Q🪷Z🪷Q-MX🪷MX", query);
+  assert.equal(apart.answer, "2");
+  assert.doesNotMatch(apart.note, /skip adjacent items/);
+});
+
+test("shared separator hints allow padding inside and outside the match without counting it twice", async () => {
+  for (const [text, extract, count] of [
+    ["X, X, X", "(?:^|,\\s*)X(?:,|$)", "2"],
+    ["X, X, X", "(?:^|,\\s*)X(?:,\\s*|$)", "2"],
+    ["| X | X |", "\\|\\s*X\\s*\\|", "1"],
+    ["X \t🪷 X  🪷", "\\s*🪷\\s*X\\s*🪷", "1"],
+    ["X X X", "(?:^| )X(?: |$)", "2"],
+  ]) {
+    const result = await analyze(text, { operation: "count", extract });
+    assert.equal(result.answer, count);
+    assert.match(result.note, /skip adjacent items.*splitOn/);
+    assert.doesNotMatch(result.note, /🪷|X/);
+  }
+  for (const [text, extract] of [
+    ["X, X, X", "X,?"], ["X, X-Q, X", "(?:^|,\\s*)X(?:,|$)"],
+    ["X  🪷  X", "X\\s*🪷?"], ["| X | X-1 |", "\\|\\s*X\\s*\\|"],
+  ]) {
+    const result = await analyze(text, { operation: "count", extract });
+    assert.doesNotMatch(result.note, /skip adjacent items/);
+  }
+});
+
+test("separator hints only identify repeated text outside the neighboring matches on that row", async () => {
+  for (const [text, extract] of [
+    ["PK/PK/", "PK/"], ["/PK/PK", "/PK"], ["PK🪷PK", "PK🪷?"],
+    ["🪷PK🪷PK", "🪷PK"], ["PK/PK", "PK/|PK"],
+  ]) {
+    const complete = await analyze(text, { operation: "count", extract });
+    assert.equal(complete.answer, "2");
+    assert.doesNotMatch(complete.note, /skip adjacent items/);
+  }
+  const missed = await analyze("PK/PK/\nPK/PK", { operation: "count", extract: "PK/" });
+  assert.equal(missed.answer, "3");
+  assert.match(missed.note, /skip adjacent items/);
+});
+
+test("repeated literals on filtered-out rows do not make the row count ambiguous", async () => {
+  const query = { operation: "count" as const, where: ["X+"], exclude: ["dropped"] };
+  const single = await analyze("dropped X+ X+\nkept X+", query);
+  assert.equal(single.answer, "1");
+  assert.doesNotMatch(single.note, /where term repeats/);
+  const repeats = await analyze("kept x+ X+", query);
+  assert.equal(repeats.answer, "1");
+  assert.match(repeats.note, /where term repeats/);
+  assert.doesNotMatch(repeats.note, /kept|X\+/);
 });
 
 test("a zero count identifies the stage with no matches without relaxing any condition", async () => {
@@ -68,8 +133,20 @@ test("selection reports the ordinal in the filtered stream of rows or matches", 
   assert.match(row.note, /row 2 of 2 in source order after filtering/);
   assert.equal(match.answer, "8");
   assert.match(match.note, /match 2 of 3 in source order after filtering/);
+  assert.match(match.note, /line 2 supplied multiple matches.*nth ranks each match/i);
+  assert.doesNotMatch(row.note, /multiple matches/);
   assert.doesNotMatch(match.note, /posted/);
   assert.equal((await analyze(source, { ...query, nth: -3 })).answer, null);
+});
+
+test("sums identify multiple values on one row even if the number of values equals the row count", async () => {
+  const result = await analyze("booked | 4 m | 7 m\nbooked | pending", {
+    operation: "sum", where: ["booked"], extract: "[0-9]+ m", verify: "11",
+  });
+  assert.equal(result.answer, null);
+  assert.equal(result.verification?.matches, false);
+  assert.match(result.note, /from 1 of 2 qualifying rows.*line 1 supplied multiple matches/);
+  assert.doesNotMatch(result.note, /booked|pending|4 m|7 m/);
 });
 
 test("sum extracts a single labelled field per selected record and preserves decimal precision", async () => {
@@ -417,7 +494,11 @@ test("the same matching records support different row, occurrence and shared fie
   assert.deepEqual([rows.answer, occurrences.answer, fields.answer, compound.answer], ["3", "3", "2", "3"]);
   assert.match(rows.note, /entire line.*extract only that field/);
   assert.match(occurrences.note, /Repeated keys count separately/);
+  assert.match(occurrences.note, /Identical matches occur on source lines 1 and 2/);
+  assert.doesNotMatch(occurrences.note, /B12|Region/);
   assert.match(compound.note, /Every full match was different/);
+  assert.match(compound.note, /key is the entire line/);
+  assert.doesNotMatch(fields.note, /key is the entire line/);
   assert.doesNotMatch(fields.note, /Every full match was different/);
 });
 
@@ -519,6 +600,11 @@ test("field boundaries are advisory for positive and negative row filters, inclu
   assert.equal(broad.verification?.matches, true);
   assert.match(broad.note, /where.*inside longer words.*field delimiters/);
   assert.doesNotMatch(broad.note, /inactive/);
+  const marker = await analyze(source, { operation: "count", records: "active" });
+  assert.equal(marker.answer, "3");
+  assert.match(marker.note, /records.*inside longer words/);
+  const prefix = await analyze(source, { operation: "count", records: "R" });
+  assert.doesNotMatch(prefix.note, /records.*inside longer words/);
   const narrow = await analyze(source, { ...query, where: ["|active|"] });
   assert.equal(narrow.answer, "2");
   assert.doesNotMatch(narrow.note, /inside longer words/);

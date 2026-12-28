@@ -61,6 +61,42 @@ function touchesPunctuation(text: string, start: number, value: string) {
       && /^[\p{P}\p{S}][\p{L}\p{N}\p{M}\p{Pc}]/u.test(text.slice(end, end + 4)));
 }
 
+// A consumed delimiter may prevent another match. Check only the gaps
+// between retained matches on the same row, using their UTF-16 offsets.
+function sharesSeparator(rows: Row[], values: Value[]) {
+  return values.some(({ record, column, value }, i) => {
+    const body = value.trim();
+    const left = /^[\p{P}\p{S}]/u.exec(body)?.[0];
+    const right = /[\p{P}\p{S}]$/u.exec(body)?.[0];
+    if (!left && !right && body === value) return false;
+    const item = body.slice(left?.length ?? 0, body.length - (right?.length ?? 0)).trim();
+    if (!item) return false;
+    const text = rows[record].text, start = column - 1, end = start + value.length;
+    const previous = values[i - 1], next = values[i + 1];
+    const from = previous?.record === record ? previous.column - 1 + previous.value.length : 0;
+    const to = next?.record === record ? next.column - 1 : text.length;
+    // Padding can be inside the regex match or in the gap. When whitespace
+    // itself is the delimiter, keep it for the outer boundary check.
+    if (left || /^\s/.test(value)) {
+      const gap = text.slice(from, start).trimEnd();
+      if (gap.endsWith(item)) {
+        let before = from + gap.length - item.length;
+        if (left) while (before > 0 && /\s/.test(text[before - 1])) before--;
+        if (before === 0 || text.endsWith(left ?? value[0], before)) return true;
+      }
+    }
+    if (right || /\s$/.test(value)) {
+      const gap = text.slice(end, to).trimStart();
+      if (gap.startsWith(item)) {
+        let after = to - gap.length + item.length;
+        if (right) while (after < text.length && /\s/.test(text[after])) after++;
+        if (after === text.length || text.startsWith(right ?? value.at(-1)!, after)) return true;
+      }
+    }
+    return false;
+  });
+}
+
 // A match may include the column label. Check its original field too: a
 // numeric substring can silently drop a sign, exponent or thousands separator.
 function decimalField(row: string, column: number, value: string) {
@@ -120,6 +156,14 @@ function uniqueAnchor(lines: Row[], term: string) {
 function includesAll(terms?: string[]) {
   const keys = terms?.map(literal);
   return (row?: Row) => !keys || (!!row && keys.every(pattern => pattern.test(row.text)));
+}
+
+function repeatedTerm(rows: { text: string }[], term: string) {
+  const pattern = literal(term);
+  return rows.some(({ text }) => {
+    const hit = pattern.exec(text);
+    return hit && pattern.test(text.slice(hit.index + hit[0].length));
+  });
 }
 
 // Recheck a retained (or excluded) row with word edges on just the ends
@@ -216,6 +260,7 @@ export async function analyzeReport(text: string, input: ReportAnalysisInput, si
   let values: Value[] = [];
   let embedded = 0, rowsWithValues = 0;
   let punctuation = false, rejectedValue = false;
+  let multipleMatchLine: number | undefined;
   const edges = new Set<number>();
   if (extract || splitOn) {
     try {
@@ -236,6 +281,7 @@ export async function analyzeReport(text: string, input: ReportAnalysisInput, si
           else punctuation ||= touchesPunctuation(row.text, index, value);
         }
         if (values.at(-1)?.record !== row.record) rowsWithValues++;
+        else multipleMatchLine ??= sequence[row.record].line;
         values.push({ value, record: row.record, column: index + 1 });
       }
     } catch (error) {
@@ -263,6 +309,10 @@ export async function analyzeReport(text: string, input: ReportAnalysisInput, si
   if (includeBounds) {
     const markers = [...new Set([...(includeStart ? [start] : []), ...(includeEnd ? [end] : [])])];
     checks.push(`Range includes marker ${markers.length === 1 ? "line" : "lines"} ${markers.join(", ")} before filtering.`);
+  }
+  if (records) {
+    const wholeMarker = wholeTerms([records]);
+    if (sequence.some(wholeMarker) && sequence.some(row => !wholeMarker(row))) embeddedFilters.add("records");
   }
   if (embeddedFilters.size) {
     checks.push(`Some ${[...embeddedFilters].join(", ")} conditions matched only inside longer words. For exact fields include the field delimiters.`);
@@ -294,6 +344,9 @@ export async function analyzeReport(text: string, input: ReportAnalysisInput, si
   } else if ((extract || splitOn) && rowsWithValues < filtered.length) {
     checks.push(`Retained values from ${rowsWithValues} of ${filtered.length} qualifying rows.`);
   }
+  if (multipleMatchLine && (operation === "select" || operation === "sum")) {
+    checks.push(`Source line ${multipleMatchLine} supplied multiple matches.` + (operation === "select" ? " nth ranks each match separately." : ""));
+  }
   if (edges.size) {
     const lines = Array.from(edges).map(file => sequence[filtered[file].record].line);
     checks.push(`Longer first or last items containing the target were excluded (examples on source lines: ${lines.join(", ")}). Check whether splitOn separates the list from a label or trailer. Keep compound items intact.`);
@@ -321,26 +374,38 @@ export async function analyzeReport(text: string, input: ReportAnalysisInput, si
       scope, examples: values.slice(0, 2).map(witness) };
   }
   let distinct: number | undefined;
-  if (operation === "distinct") {
+  let repeatedLines: string | undefined;
+  if (operation === "distinct" || (operation === "count" && extract && equals === undefined)) {
     const firstLine = new Map<string, number>();
-    let example = "";
     for (const { value, record } of values) {
       const line = sequence[record].line, first = firstLine.get(value);
       if (first === undefined) firstLine.set(value, line);
-      else if (!example && first !== line) example = ` Counted the same value on source lines ${first} and ${line} once.`;
+      else if (!repeatedLines && first !== line) {
+        repeatedLines = `source lines ${first} and ${line}`;
+        if (operation === "count") break;
+      }
     }
-    distinct = firstLine.size;
-    if (!extract) checks.push("The key is the entire line, including group and record labels. To deduplicate one field across groups, extract only that field.");
-    else if (values.length > 1 && distinct === values.length) {
-      checks.push("Every full match was different. Check that the key excludes varying row labels and surrounding fields.");
+    if (operation === "distinct") distinct = firstLine.size;
+  }
+  if (distinct !== undefined) {
+    const example = repeatedLines ? ` Counted the same value on ${repeatedLines} once.` : "";
+    const wholeRows = !extract || (values.length > 0 && values.every(v => v.value === sequence[v.record].text));
+    if (extract && values.length > 1 && distinct === values.length) {
+      checks.push("Every full match was different." + (wholeRows ? "" : " Check for varying labels in the key."));
     }
+    if (wholeRows) checks.push("The key is the entire line, including labels. For a shared field extract only that field.");
     checks.push(`Across all qualifying rows, ${values.length - distinct} of ${values.length} ${extract ? "values" : "whole lines"} were duplicates.` + example);
     if (values.length > 1 && values[0].value === values[1].value) checks.push("The first examples repeat one key. The answer counts all unique keys.");
   }
   const answer = sum?.answer ?? selected?.value ?? String(distinct ?? values.length);
   if (operation === "count") {
     checks.push(countUnitNote(input));
-    if (!splitOn && values.length > 1) checks.push("Repeated keys count separately. For unique keys use distinct and extract only the key.");
+    if (!extract && !splitOn && where?.some(term => repeatedTerm(filtered, term))) {
+      checks.push("A where term repeats within a row. For individual items use splitOn and equals.");
+    } else if (!splitOn && values.length > 1) {
+      if (repeatedLines) checks.push(`Identical matches occur on ${repeatedLines}.`);
+      checks.push("Repeated keys count separately. For unique keys use distinct and extract only the key.");
+    }
   }
   if (selected) {
     checks.push(`Selected ${extract ? "match" : "row"} ${index + 1} of ${values.length} in source order after filtering.`
@@ -358,9 +423,11 @@ export async function analyzeReport(text: string, input: ReportAnalysisInput, si
   }
   if (embedded) checks.push("Count includes matches inside words.");
   if (punctuation) checks.push("Punctuation between word characters can be part of a code even at a regex word boundary.");
+  const sharedSeparator = operation === "count" && extract && sharesSeparator(sequence, values);
+  if (sharedSeparator) checks.push("Non-overlapping matches may skip adjacent items sharing a separator.");
   if (embedded || punctuation) {
     checks.push("For standalone items use the actual delimiters in splitOn instead of extract, or match each entire item between them and set equals to the requested value. Word boundaries alone may overcount.");
-  }
+  } else if (sharedSeparator) checks.push("For exact items use splitOn and equals.");
   const note = verify !== undefined && verify !== answer
     ? "The proposed answer conflicts with this calculation."
     : "Full scan for the supplied conditions.";

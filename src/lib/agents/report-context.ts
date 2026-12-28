@@ -48,6 +48,22 @@ export function reportPreview(item: SubagentReport) {
 export type ReportPreview = ReturnType<typeof reportPreview>;
 export type VisibleCalculation = { query: ReportAnalysisInput; answer: string };
 
+// Compare conditions within one source. Literal filters follow the scanner's
+// Unicode case folding. Extraction, exact items and separators preserve case.
+// A proposed answer is never a filter.
+export function differentConditions(a: ReportAnalysisInput, b: ReportAnalysisInput) {
+  const equal = (x?: string, y?: string) => x === y || (x !== undefined && y !== undefined
+    && new RegExp("^" + reportLiteral(x) + "$", "iu").test(y));
+  const includes = (xs: string[] = [], ys: string[] = []) => ys.every(y => xs.some(x => equal(x, y)));
+  const separators = (value?: string) => [...new Set(value)].sort().join("");
+  return [
+    ...(["operation", "nth", "equals", "extract", "includeBounds"] as const).filter(k => a[k] !== b[k]),
+    ...(separators(a.splitOn) !== separators(b.splitOn) ? ["splitOn"] : []),
+    ...(["records", "after", "before"] as const).filter(k => !equal(a[k], b[k])),
+    ...(["where", "exclude", "previous", "next"] as const).filter(k => !includes(a[k], b[k]) || !includes(b[k], a[k])),
+  ];
+}
+
 export function countUnitNote({ splitOn, extract, equals }: ReportAnalysisInput) {
   if (splitOn) return "Counted each exact trimmed item, including repeats.";
   if (extract) return equals === undefined ? "Counted each regex match." : "Counted each full regex match satisfying equals.";
@@ -89,7 +105,7 @@ export function reportNoticeBudget(inputTokens: number) {
  * Delivery receipts (id, status and missing actions) always take precedence. */
 export function prepareReportNotice(items: ReportPreview[], running: number, inputTokens: number, lookupTokens = 0,
   searched?: ReadonlyMap<string, ReportSearchEvidence[]>, activity?: {
-    started: ReadonlySet<string>; calculated: ReadonlyMap<string, VisibleCalculation>;
+    started: ReadonlySet<string>; calculated: ReadonlyMap<string, VisibleCalculation | undefined>;
     repeatedId?: string; revisited?: VisibleCalculation; answerOnly?: boolean; noticeLimitWithAnalysis?: number;
   }) {
   if (!items.length) return { text: "", offerLookup: false };
@@ -157,10 +173,10 @@ export function prepareReportNotice(items: ReportPreview[], running: number, inp
     // A later lookup can put a raw hit count next to a filtered total.
     // Keep the exact query and answer together or omit both under pressure.
     const calculation = activity?.calculated.get(item.id);
-    if (calculation && !activity?.answerOnly) {
+    if (activity?.calculated.has(item.id) && !activity.answerOnly) {
       // The fresh result is already in view. Avoid putting raw search
       // totals back in front of it just as the model is about to answer.
-      if (calculation !== activity?.revisited) continue;
+      if (!calculation || calculation !== activity.revisited) continue;
       const line = calculationReminder(calculation, spare);
       if (line) {
         details.push(line);

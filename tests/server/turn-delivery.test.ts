@@ -236,6 +236,29 @@ test("recovery after a refused report cursor covers the same query again without
   assert.equal(deliveryEvidence([denied, held]).delivery, "unverified");
 });
 
+test("an issued recovery offset can resume a previous turn but still requires a linked final page", () => {
+  const id = "register", search = "Branch", toolName = "checkSubagents";
+  const rejected = (nextSearchOffset: unknown, reason = "unknown-report-cursor") => ({
+    toolName, state: "output-error", input: { id, search, searchOffset: 99 },
+    errorText: JSON.stringify({ error: { code: "VALIDATION_ERROR", details: { reason, nextSearchOffset } } }),
+  });
+  const page = (searchOffset: number, nextSearchOffset?: number) => ({
+    toolName, state: "output-available", input: { id, search, searchOffset },
+    output: { id, status: "done", searchOffset, matches: [{ matchStart: searchOffset }], more: !!nextSearchOffset, nextSearchOffset },
+  });
+  const denied = rejected(42), middle = page(42, 80), last = page(80);
+  const clipped = { ...middle, output: { ...middle.output, matches: [{ matchStart: 42 }, { matchStart: 60 }] }, shownReportMatches: 1 };
+  assert.equal(deliveryEvidence([denied, page(42)]).delivery, "reported");
+  assert.equal(deliveryEvidence([denied, middle, last]).delivery, "reported");
+  assert.equal(deliveryEvidence([denied, clipped, page(60)]).delivery, "reported");
+  for (const reads of [
+    [denied], [denied, middle], [denied, last], [last, denied], [denied, clipped, last],
+    [denied, { ...middle, input: { ...middle.input, search: "other" } }, last],
+    [denied, { ...middle, output: { ...middle.output, id: "other" } }, last],
+    [rejected("42"), page(42)], [rejected(42, "other"), page(42)], [rejected(99), page(99)],
+  ]) assert.equal(deliveryEvidence(reads).delivery, "unverified");
+});
+
 test("reading earlier held actions cannot authorize, deny or verify an operation in the current turn", () => {
   const id = "report", state = "output-available";
   const check = { toolName: "checkSubagents", state, input: { id },

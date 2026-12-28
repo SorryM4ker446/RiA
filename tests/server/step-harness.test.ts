@@ -211,12 +211,12 @@ test("report guidance leaves room for lookup and calculation and follows the vis
   assert.ok(analysis?.type === "function" && analysis.description);
   assert.match(analysis.description, /all requested conditions/i);
   assert.match(analysis.description, /after and before exclude unique marker lines/);
-  assert.match(analysis.description, /case-insensitive substrings.*where requires all on one row.*exclude drops it on any match/);
+  assert.match(analysis.description, /case-insensitive literal substrings.*where requires all on the target row.*exclude drops entire rows on any match/);
   assert.match(analysis.description, /previous\/next test immediate neighbors before filtering/);
-  assert.match(analysis.description, /equals compares exact values including case/);
-  assert.match(analysis.description, /count rows.*exact items.*equals.*splitOn/i);
-  assert.match(analysis.description, /distinct across groups.*shared key/i);
-  assert.match(analysis.description, /nth in filtered order/i);
+  assert.match(analysis.description, /splitOn with case-sensitive equals/);
+  assert.match(analysis.description, /count rows or matches including repeats.*exact list items.*splitOn/i);
+  assert.match(analysis.description, /distinct.*extract only the shared key across all groups/i);
+  assert.match(analysis.description, /nth after filtering and extraction/i);
 
   // A later turn can read an already delivered source, with no new preview.
   const smaller = createStepContext({ system: "", budget: contextBudget({ contextLength: 20_480, maxOutputTokens: 4096 }), summarize: async () => "" });
@@ -308,6 +308,95 @@ test("parallel report checks have per-source receipts but no implied order or co
   assert.match(prompt, /own source and conditions.*cannot verify a combined answer.*requested order/);
   assert.equal(answer.conflictsWithAnswer("3", "3"), false);
   assert.equal(answer.conflictsWithAnswer("2\/1", "2\/1"), false);
+});
+
+test("parallel calculations on one report cannot arbitrarily become the latest answer on a later lookup", async () => {
+  const tools = reportTools(), harness = await createStepHarness(tools);
+  const id = "audit", report = "A\nB\nB";
+  const calls = ["A", "B"].map(term => ({ toolName: "analyzeReport", toolCallId: term,
+    input: { id, operation: "count" as const, where: [term] } }));
+  const results = await Promise.all(calls.map(async ({ input, toolName, toolCallId }) => ({
+    type: "tool-result" as const, toolName, toolCallId, output: { type: "json" as const,
+      value: { id, status: "done", notRunCount: 0, ...await analyzeReport(report, input) } },
+  })));
+  for (const ordered of [calls, [...calls].reverse()]) {
+    const context = createStepContext({ system: "", budget: contextBudget({ contextLength: 32_000 }), summarize: async () => "" });
+    const answer = createAnswerHarness(harness, context, tools);
+    const history: ModelMessage[] = [
+      { role: "user", content: "Compare the totals." },
+      { role: "assistant", content: ordered.map(call => ({ type: "tool-call" as const, ...call })) },
+      { role: "tool", content: results },
+    ];
+    const read: ModelMessage[] = [
+      { role: "assistant", content: [{ type: "tool-call", toolName: "checkSubagents", toolCallId: "read", input: { id } }] },
+      { role: "tool", content: [{ type: "tool-result", toolName: "checkSubagents", toolCallId: "read",
+        output: { type: "json", value: { id, status: "done", report, notRun: [] } } }] },
+    ];
+    history.push(...read);
+    const activity = context.visibleReportEvidence(history, 0);
+    assert.ok(activity.calculated.has(id));
+    assert.equal(activity.revisited, undefined);
+    const incomplete = results.map(result => result.toolCallId === "B" ? { ...result,
+      output: { type: "json" as const, value: { id, status: "done", operation: "count", answer: null } },
+    } : result);
+    const mixed = context.visibleReportEvidence([...history.slice(0, 2), { role: "tool", content: incomplete }, ...read], 0);
+    assert.ok(mixed.calculated.has(id));
+    assert.equal(mixed.revisited, undefined);
+    const selectTools = answer.beforeStep(harness.startLoop(), history, { first: false, revised: false, instructions: [] });
+    assert.doesNotMatch(JSON.stringify((await context.prepare(history, { selectTools })).messages), /Latest calculation/);
+    history.push({ role: "assistant", content: [{ type: "tool-call", ...calls[1] }] }, { role: "tool", content: [results[1]] }, ...read);
+    assert.equal(context.visibleReportEvidence(history, 0).revisited?.answer, "2");
+  }
+});
+
+test("separate successful checks do not constrain a combined answer to the last component", async () => {
+  const tools = reportTools(), harness = await createStepHarness(tools);
+  for (const second of ["east", "west"]) {
+    const context = createStepContext({ system: "", budget: contextBudget({ contextLength: 32_000 }), summarize: async () => "" });
+    const answer = createAnswerHarness(harness, context, tools), loop = harness.startLoop();
+    const history: ModelMessage[] = [{ role: "user", content: "Give both counts in order." }];
+    const step = async (id: string, where: string[], verify: string) => {
+      const input = { id, operation: "count" as const, where, verify };
+      const call = { toolCallId: "reused", toolName: "analyzeReport" };
+      const output = { id, status: "done", notRunCount: 0, ...await analyzeReport("A opens\nB open\nB open", input) };
+      history.push({ role: "assistant", content: [{ type: "tool-call", ...call, input }] },
+        { role: "tool", content: [{ type: "tool-result", ...call, output: { type: "json", value: output } }] });
+      answer.beforeStep(loop, history, { first: false, revised: false, instructions: [],
+        previous: { toolCalls: [{ ...call, input }], toolResults: [{ ...call, output }] } });
+    };
+    await step("east", ["A", "opens"], "1");
+    await step("east", ["OPENſ", "a", "A"], "1");
+    assert.equal(answer.conflictsWithAnswer("3", "3"), true);
+    await step(second, ["B", "open"], "2");
+    assert.equal(answer.conflictsWithAnswer("1/2", "1/2"), false);
+    assert.equal(answer.conflictsWithAnswer("3", "3"), false);
+  }
+});
+
+test("a forced fold before the final request removes the earlier check from the answer comparison", async () => {
+  const tools = reportTools(), harness = await createStepHarness(tools);
+  const context = createStepContext({ system: "", budget: contextBudget({ contextLength: 32_000 }), summarize: async () => "Counted earlier rows." });
+  const answer = createAnswerHarness(harness, context, tools), loop = harness.startLoop();
+  const history: ModelMessage[] = [{ role: "user", content: "Check the counts." }];
+  answer.beforeStep(loop, history, { first: true, revised: false, instructions: [] });
+  for (const [term, verify] of [["A", "1"], ["B", "2"]]) {
+    const input = { id: "audit", operation: "count" as const, where: [term], verify };
+    const call = { toolCallId: term, toolName: "analyzeReport" };
+    const output = { id: input.id, status: "done", notRunCount: 0, ...await analyzeReport("A\nB\nB", input) };
+    history.push({ role: "assistant", content: [{ type: "tool-call", ...call, input }] },
+      { role: "tool", content: [{ type: "tool-result", ...call, output: { type: "json", value: output } }] });
+    const selectTools = answer.beforeStep(loop, history, { first: false, revised: false, instructions: [],
+      previous: { toolCalls: [{ ...call, input }], toolResults: [{ ...call, output }] } });
+    await context.prepare(history, { selectTools });
+    if (term === "B") {
+      assert.equal(answer.conflictsWithAnswer("1/2", "1/2"), false);
+      const sent = await context.prepare(history, { selectTools, force: true });
+      assert.deepEqual(sent.messages.flatMap(message => message.role === "tool"
+        ? message.content.flatMap(item => item.type === "tool-result" ? [item.toolCallId] : []) : []), ["B"]);
+      assert.equal(answer.conflictsWithAnswer("99", "99"), true);
+      assert.equal(answer.conflictsWithAnswer("2", "2"), false);
+    }
+  }
 });
 
 test("a delivered report supports analysis after a full read and a retry after an ambiguous selection", async () => {

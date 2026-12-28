@@ -31,11 +31,13 @@ export function reportFailure(reason: unknown, text: string) {
 
 type Operation = { toolName: string; input?: unknown; state: string; output?: unknown; errorText?: string; shownReportMatches?: number };
 function rejectedSearchCursor(errorText?: string) {
-  if (!errorText) return false;
+  if (!errorText) return;
   try {
     const error = JSON.parse(errorText)?.error;
-    return error?.code === "VALIDATION_ERROR" && error.details?.reason === "unknown-report-cursor";
-  } catch { return false; }
+    if (error?.code !== "VALIDATION_ERROR" || error.details?.reason !== "unknown-report-cursor") return;
+    const next = error.details.nextSearchOffset;
+    return { next: typeof next === "number" && Number.isSafeInteger(next) && next > 0 ? next : undefined };
+  } catch { return; }
 }
 function record(value: unknown): Record<string, unknown> {
   return value && typeof value === "object" ? value as Record<string, unknown> : {};
@@ -92,18 +94,24 @@ export function deliveryEvidence(operations: Operation[], unverified = false, re
     // A rejected offset does not invalidate earlier pages of the same
     // immutable report. Require a linked end page after the rejection.
     if (toolName === "checkSubagents" && record(input).search) {
-      const { id, search } = record(input);
+      const { id, search, searchOffset } = record(input);
       const query = JSON.stringify([id, search]);
-      if (state === "output-error" && rejectedSearchCursor(errorText)) {
+      const positions = linkedPages.get(query) ?? new Set([0]);
+      linkedPages.set(query, positions);
+      const rejected = state === "output-error" && rejectedSearchCursor(errorText);
+      if (rejected) {
         rejectedQueries.add(query);
+        // A prior turn can own the prefix. The reader revalidates a suggested
+        // cursor against that exact search. It can start a retry chain, but
+        // supplies neither a page nor evidence of the earlier contents.
+        if (rejected.next && typeof searchOffset === "number" && Number.isSafeInteger(searchOffset)
+          && searchOffset > 0 && searchOffset !== rejected.next) positions.add(rejected.next);
         continue;
       }
       if (state === "output-available") {
-        const positions = linkedPages.get(query) ?? new Set([0]);
-        linkedPages.set(query, positions);
         const empty = value.id === id && value.status === "done" && (!value.error || previousHold) && value.searchOffset === 0
           && (value.search === undefined || value.search === search) && value.nextSearchOffset === undefined
-          && !record(input).searchOffset && value.more === false && value.literalHits === 0 && Array.isArray(value.matches) && !value.matches.length;
+          && !searchOffset && value.more === false && value.literalHits === 0 && Array.isArray(value.matches) && !value.matches.length;
         if (empty || completesReportRetry(positions, operation)) rejectedQueries.delete(query);
       }
     }

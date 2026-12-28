@@ -102,12 +102,12 @@ export function workspaceFileObservation(call: ToolCall) {
 }
 
 /** The tool calls in model messages, in order, each with its result when it has one. */
-export function toolCallsIn(messages: ModelMessage[], shownReportMatches?: (id: string) => number | undefined): ToolCall[] {
-  const calls: ToolCall[] = [];
+export function toolCallsIn(messages: ModelMessage[], shownReportMatches?: (id: string) => number | undefined) {
+  const calls: (ToolCall & { batch: number })[] = [];
   const pending = new Map<string, ToolCall>();
-  for (const message of messages) if (typeof message.content !== "string") for (const part of message.content) {
+  for (const [batch, message] of messages.entries()) if (typeof message.content !== "string") for (const part of message.content) {
     if (part.type === "tool-call") {
-      const call = { toolCallId: part.toolCallId, toolName: part.toolName, input: part.input };
+      const call = { batch, toolCallId: part.toolCallId, toolName: part.toolName, input: part.input };
       calls.push(call);
       pending.set(part.toolCallId, call);
     }
