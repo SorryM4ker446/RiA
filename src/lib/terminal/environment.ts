@@ -111,18 +111,22 @@ export function mergeConfiguredTerminalEnvironment(launch: Readonly<Record<strin
   return { env, search };
 }
 
-// When pwsh launches an intermediary (Electron or Node), Windows PowerShell
-// inherits pwsh's own modules ahead of its built-ins. Detect the host beside
-// Modules even for portable installations. Preserve custom module locations.
-async function windowsPowerShellEnvironment(shell: string, launch: NodeJS.ProcessEnv) {
+// Electron or Node may inherit built-ins from a different PowerShell host.
+// Keep this installation's modules and user paths in their original order.
+async function windowsPowerShellEnvironment(shell: string, launch: NodeJS.ProcessEnv, signal?: AbortSignal) {
   const key = Object.keys(launch).find(name => name.toUpperCase() === "PSMODULEPATH");
   if (!key || !launch[key]) return launch;
+  const native = path.win32.join(path.win32.dirname(shell), "Modules");
+  const own = pathKey(native);
+  const desktop = pathKey(path.win32.join(process.env.SystemRoot || "C:/Windows", "System32/WindowsPowerShell/v1.0/Modules"));
   const entries = launch[key].split(";");
   const keep: string[] = [];
   for (const entry of entries) {
-    const dir = unquotePath(entry);
-    if (/^[a-z]:[\\/]/i.test(dir) && path.win32.basename(dir).toLowerCase() === "modules") {
-      const host = path.win32.dirname(dir);
+    signal?.throwIfAborted();
+    const dir = pathKey(entry);
+    if (dir !== own && /^[a-z]:[\\/]/i.test(dir) && path.win32.basename(dir) === "modules") {
+      if (dir === desktop) continue;
+      const host = path.win32.dirname(unquotePath(entry));
       if ((await stat(path.win32.join(host, "pwsh.exe")).catch(() => null))?.isFile()
         && (await stat(path.win32.join(host, "pwsh.dll")).catch(() => null))?.isFile()) continue;
     }
@@ -132,8 +136,7 @@ async function windowsPowerShellEnvironment(shell: string, launch: NodeJS.Proces
   const env = { ...launch };
   if (!keep.length) delete env[key];
   else {
-    const native = path.win32.join(path.win32.dirname(shell), "Modules");
-    if (!keep.some(entry => pathKey(entry) === pathKey(native))) keep.push(native);
+    if (!keep.some(entry => pathKey(entry) === own)) keep.push(native);
     env[key] = keep.join(";");
   }
   return env;
@@ -142,7 +145,7 @@ async function windowsPowerShellEnvironment(shell: string, launch: NodeJS.Proces
 /** Windows settings are inherited independently of the command and working directory. */
 export async function resolveTerminalEnvironment(shell: string, launch: NodeJS.ProcessEnv, signal?: AbortSignal) {
   signal?.throwIfAborted();
-  launch = await windowsPowerShellEnvironment(shell, launch);
+  launch = await windowsPowerShellEnvironment(shell, launch, signal);
   signal?.throwIfAborted();
   const configured = await configuredEnvironment(shell, launch, signal).catch(() => {
     signal?.throwIfAborted();

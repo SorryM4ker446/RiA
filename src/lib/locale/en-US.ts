@@ -1571,6 +1571,8 @@ export const enUS = {
   "server.terminal.bindingChanged": "The terminal's authorization or working folder changed. Ask for the command again.",
   "server.terminal.notConfirmed": "The terminal command has not been confirmed.",
   "server.terminal.bindingChangedConfirm": "The terminal's authorization or working folder changed. Ask for the command again and confirm it.",
+  "server.terminal.shellUnavailable": "No usable PowerShell was found. Check its installation and launch permissions on Windows.",
+  "server.terminal.shellChanged": "The original PowerShell version or installation could not be verified. Request and confirm the command again.",
   "server.fallback.terminalSession": "Could not read or stop the terminal command.",
   "server.fallback.openFile": "Could not open the file. Check the file and folder permissions.",
   "server.fallback.review": "Could not read the review.",

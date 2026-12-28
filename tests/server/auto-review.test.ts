@@ -277,6 +277,11 @@ test("a changed middle instruction, history revision or summary invalidates an a
   await reviewAction({ ...request, history: { ...history, summary: "Another project" } });
   assert.equal(calls.mock.callCount(), 4);
   assert.match(JSON.stringify(calls.mock.calls[0].arguments[0].prompt), /Earlier project/);
+  const action = { ...request.action, shell: { label: "PowerShell 8.0.0", id: "first" } };
+  await reviewAction({ ...request, action });
+  await reviewAction({ ...request, action });
+  await reviewAction({ ...request, action: { ...action, shell: { ...action.shell, id: "replaced" } } });
+  assert.equal(calls.mock.callCount(), 6);
 });
 
 for (const mode of ["follow-up", "regenerate", "resume", "superseded approval"] as const) test(`auto review and chat use the saved user instructions on ${mode}`, async t => {

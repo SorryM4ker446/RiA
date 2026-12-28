@@ -26,6 +26,7 @@ import type { AnyToolDescriptor, ReportCursors, ToolApprovalRefusal, ToolSkipRea
 import type { ConversationImageScope } from "@/lib/media/conversation-images";
 import { listAvailableRegisteredTools, toolAvailability, unavailabilityError, skipReasonFor } from "./registry";
 import { EXTERNAL_FILE_DISCOVERY, EXTERNAL_FILE_TOOLS, TERMINAL_FOLDER_TOOLS } from "./terminal-companions";
+import { terminalForTurn } from "./terminal";
 import type { LocalFileImages } from "@/lib/project-files/content";
 import { workspaceRefusal } from "@/lib/project-files/refusal";
 import { localImageReceiptSchema } from "@/lib/project-files/image-receipt";
@@ -526,16 +527,17 @@ export async function createModelTools(options?: TurnConstraints & { budget?: Co
     && !((EXTERNAL_FILE_TOOLS.has(tool.id) || tool.id === EXTERNAL_FILE_DISCOVERY) && (!options?.chatId || options.scheduled || options.unattended)));
   const ownWords = (messages: ModelMessage[]) => options?.subagent ? options.subagent.userText : userWords(messages);
 
-  const window = options?.budget?.contextWindow ?? (descriptors.some(tool => tool.extensionId) ? await knownContextWindow(options?.modelRef) : null);
-  // Without discovery in an exact allowlist, offer the approved tools directly.
-  const extensions = descriptors.some(tool => tool.id === FIND_TOOLS_ID) ? planToolLoading(descriptors, window) : null;
-
   // Folder tools are told about the conversation's one workspace, never every
   // granted folder, so the model cannot pick a folder the user did not choose.
   const canDelegate = descriptors.some(tool => tool.id === "runSubagent");
   const workspace = delegation ? delegation.workspace
     : canDelegate || descriptors.some(tool => tool.reviewAction || TERMINAL_FOLDER_TOOLS.has(tool.id))
       ? await conversationWorkspace(options?.chatId) : null;
+  const terminal = descriptors.findIndex(tool => tool.id === "runTerminalCommand");
+  if (workspace && terminal >= 0 && process.platform === "win32") descriptors[terminal] = await terminalForTurn(options?.signal);
+  const window = options?.budget?.contextWindow ?? (descriptors.some(tool => tool.extensionId) ? await knownContextWindow(options?.modelRef) : null);
+  // Without discovery in an exact allowlist, offer the approved tools directly.
+  const extensions = descriptors.some(tool => tool.id === FIND_TOOLS_ID) ? planToolLoading(descriptors, window) : null;
   // A review can wait for other reviews and for model capacity. Keep the
   // guard stable for tools in this batch and check it at provider dispatch.
   const checkReview = options?.beforeReview ?? createModelRuntime({

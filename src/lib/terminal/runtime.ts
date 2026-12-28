@@ -3,7 +3,6 @@ import { spawn, type ChildProcess } from "node:child_process";
 import { randomUUID } from "node:crypto";
 import { terminalGrant } from "./grant";
 import { activeTerminalSessionIds, backgroundNotice, notices, pruneSessions, sessions, type Session } from "./live-sessions";
-import path from "node:path";
 import { StringDecoder } from "node:string_decoder";
 import { stripVTControlCharacters } from "node:util";
 import { db } from "@/db";
@@ -14,7 +13,8 @@ import { requireConversationWorkspace } from "@/lib/local-files/workspace";
 import { LocalFileRefused } from "@/lib/local-files/limits";
 import { ApiError } from "@/lib/server/api-error";
 import { t, tf } from "@/lib/locale";
-import { encodedPowerShellCommand } from "./powershell";
+import { spawnPowerShell } from "./powershell";
+import { resolveTerminalShell, verifyTerminalShell, type TerminalShell } from "./shell";
 import { captureFileSnapshot, compareFileSnapshots } from "./file-changes";
 import { findTerminalOutput, openTerminalLog, retainedTerminalLog, type TerminalLogWriter } from "./logs";
 import { registerBackgroundCommand, recordBackgroundCommandResult, backgroundTerminalResultSchema } from "./background-records";
@@ -53,11 +53,22 @@ async function resolveCommandDirectory(input: TerminalInput, signal?: AbortSigna
   return { grant, binding };
 }
 
-export async function bindTerminalApproval(input: unknown, signal?: AbortSignal) {
+async function commandShell(input: TerminalInput, signal?: AbortSignal, expected?: TerminalShell) {
+  if (process.platform !== "win32") return;
+  const shell = expected ?? await resolveTerminalShell(signal);
+  if (input.binding && (input.binding.shell?.id !== shell.id || input.binding.shell.label !== shell.label)) {
+    throw refuse(t("server.terminal.shellChanged"));
+  }
+  await verifyTerminalShell(shell, signal);
+  return shell;
+}
+
+export async function bindTerminalApproval(input: unknown, signal?: AbortSignal, expected?: TerminalShell) {
   const parsed = terminalInputSchema.parse(input);
   const resolved = await resolveCommandDirectory(parsed, signal);
+  const shell = await commandShell(parsed, signal, expected);
   // Pending approvals from before scoped directories retain their original root binding.
-  const binding = parsed.binding ?? resolved.binding;
+  const binding = parsed.binding ?? { ...resolved.binding, ...(shell ? { shell: { id: shell.id, label: shell.label } } : {}) };
   Object.assign(input as object, { ...parsed, binding });
   return { ...parsed, binding };
 }
@@ -66,6 +77,7 @@ export async function verifyTerminalApproval(raw: unknown, signal?: AbortSignal)
   const input = terminalInputSchema.parse(raw);
   if (!input.binding) throw refuse(t("server.terminal.notConfirmed"));
   await resolveCommandDirectory(input, signal);
+  await commandShell(input, signal);
 }
 
 export function getTerminalSession(id: string): TerminalSessionView {
@@ -92,7 +104,7 @@ async function recordedExit(id: string, missing: ApiError, source: "card" | { ch
   return { ...result, historical: true, exitCode: saved.exitCode, id, grantId: grant.id, cwd: saved.cwd ?? grant.realPath, command: record.command,
     ...(saved.cwd && saved.cwd !== grant.realPath ? { workspaceRoot: grant.realPath } : {}), ...(log ? { log } : {}),
     startedAt: record.startedAt.toISOString(), truncated: outputOmitted, background: true,
-    shell: process.platform === "win32" ? "Windows PowerShell" : "sh (test)" };
+    shell: saved.shell ?? (process.platform === "win32" ? "Windows PowerShell" : "sh (test)") };
 }
 
 export async function terminalCardStatus(id: string): Promise<TerminalSessionView> {
@@ -255,6 +267,7 @@ export async function runTerminalCommand(raw: TerminalInput, signal?: AbortSigna
   pruneSessions(true);
   if (sessions().has(binding.sessionId)) throw new ApiError({ code: "CONFLICT", message: t("errors.thisTerminalCommandAlreadyRanSubmitANew") });
   let child: ChildProcess | undefined;
+  let stopPowerShell: (() => void) | undefined;
   let stopping: "stopped" | "timed-out" | null = null;
   const timeoutSeconds = input.timeoutSeconds ?? (options.unattended ? TERMINAL_UNATTENDED_TIMEOUT_SECONDS : undefined);
   let timer: ReturnType<typeof setTimeout> | undefined;
@@ -267,7 +280,7 @@ export async function runTerminalCommand(raw: TerminalInput, signal?: AbortSigna
   if (input.interactive && (options.unattended || !options.chatId)) throw refuse(t("server.terminal.interactiveChat"));
   const background = input.runInBackground === true || !!input.interactive;
   let backgroundRecorded = false;
-  const view: TerminalSessionView = { id: binding.sessionId, grantId: input.grantId, command: input.command, cwd: binding.cwd, shell: process.platform === "win32" ? "Windows PowerShell" : "sh (test)", status: "running", stdout: "", stderr: "", truncated: false, exitCode: null, startedAt: new Date().toISOString(), finishedAt: null, ...(timeoutSeconds ? { timeoutSeconds } : {}), ...(background ? { background: true as const } : {}) };
+  const view: TerminalSessionView = { id: binding.sessionId, grantId: input.grantId, command: input.command, cwd: binding.cwd, shell: process.platform === "win32" ? binding.shell?.label ?? "PowerShell" : "sh (test)", status: "running", stdout: "", stderr: "", truncated: false, exitCode: null, startedAt: new Date().toISOString(), finishedAt: null, ...(timeoutSeconds ? { timeoutSeconds } : {}), ...(background ? { background: true as const } : {}) };
   const finishBeforeLaunch = async () => {
     await closeLog(false);
     view.status = stopping ?? "stopped";
@@ -286,7 +299,7 @@ export async function runTerminalCommand(raw: TerminalInput, signal?: AbortSigna
     stopping = reason;
     closeInput();
     if (!child?.pid) return;
-    if (process.platform === "win32") { if (child.exitCode === null && child.signalCode === null) child.kill(); }
+    if (stopPowerShell) stopPowerShell();
     else { try { process.kill(-child.pid, "SIGKILL"); } catch (error) { if ((error as NodeJS.ErrnoException).code !== "ESRCH") throw error; } }
   };
   const session: Session = { view, stop, runId, chatId: options.chatId ?? null, done: Promise.resolve(), unread: { stdout: "", stderr: "", omittedBytes: 0 },
@@ -306,6 +319,7 @@ export async function runTerminalCommand(raw: TerminalInput, signal?: AbortSigna
   const execute = async (): Promise<TerminalSessionView> => { try {
     if (signal?.aborted) return await finishBeforeLaunch();
     const { grant } = await resolveCommandDirectory(input, signal);
+    const shell = await commandShell(input, signal);
     if (grant.realPath !== binding.cwd) view.workspaceRoot = grant.realPath;
     const canStart = options.canStartStep ?? (async () => !runId ||
       (await executionRefusal({ runId, chatId: options.chatId, subagentId: options.subagentId })) === null);
@@ -317,11 +331,11 @@ export async function runTerminalCommand(raw: TerminalInput, signal?: AbortSigna
       await registerBackgroundCommand(runId, binding.revision, view);
       backgroundRecorded = true;
     }
-    const command = process.platform === "win32" ? path.join(process.env.SystemRoot || "C:/Windows", "System32/WindowsPowerShell/v1.0/powershell.exe") : "/bin/sh";
-    const args = process.platform === "win32" ? ["-NoLogo", "-NoProfile", "-NonInteractive", "-EncodedCommand", encodedPowerShellCommand(input.interactive ? Buffer.byteLength(input.command) : undefined)]
-      : input.interactive ? ["-c", input.command] : ["-s"];
     let env = terminalEnvironment();
-    if (process.platform === "win32") env = await resolveTerminalEnvironment(command, env, signal);
+    if (shell) {
+      await verifyTerminalShell(shell, signal);
+      env = await resolveTerminalEnvironment(shell.path, env, signal);
+    }
     if (signal?.aborted || stopping) return await finishBeforeLaunch();
     if (background) logWriter = await openLog("", "").catch(() => null);
     if (signal?.aborted || stopping) return await finishBeforeLaunch();
@@ -330,9 +344,18 @@ export async function runTerminalCommand(raw: TerminalInput, signal?: AbortSigna
     await resolveCommandDirectory(input, signal);
     await options.verifyWorkspaceTarget?.();
     if (input.interactive) await requireConversationWorkspace(options.chatId, input.grantId);
+    if (shell) await verifyTerminalShell(shell, signal);
     if (!await canStart()) return await finishBeforeLaunch();
     if (signal?.aborted || stopping) return await finishBeforeLaunch();
-    child = spawn(command, args, { cwd: binding.cwd, env, windowsHide: true, detached: process.platform !== "win32", stdio: ["pipe", "pipe", "pipe"] });
+    if (shell) {
+      const launched = spawnPowerShell(shell.path, { cwd: binding.cwd, env },
+        input.interactive ? Buffer.byteLength(input.command) : undefined, shell);
+      child = launched.child;
+      stopPowerShell = launched.stop;
+    } else {
+      child = spawn("/bin/sh", input.interactive ? ["-c", input.command] : ["-s"],
+        { cwd: binding.cwd, env, detached: true, stdio: ["pipe", "pipe", "pipe"] });
+    }
     // Counted from the start of the command itself, not from the folder snapshot before it.
     if (timeoutSeconds) timer = setTimeout(() => stop("timed-out"), timeoutSeconds * 1000);
     // A returned ChildProcess can still fail to start. Keep cancellation with

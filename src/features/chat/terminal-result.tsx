@@ -127,7 +127,7 @@ export function TerminalResult({ input, output, active }: { input: unknown; outp
   return <section aria-label={t("ui.chat.terminal-result.terminalCommand")} className="mt-2 flex min-w-0 flex-col gap-2">
     <div className="flex flex-wrap items-center gap-2">
       <Terminal aria-hidden="true" className="size-4 text-muted-foreground" />
-      <span className="text-muted-foreground">{["PowerShell", proposal?.interactive ? t("ui.chat.terminal-result.interactive") : (final?.background ?? live?.background ?? proposal?.runInBackground) ? t("ui.chat.terminal-result.background") : null, terminalLimitLabel(final?.timeoutSeconds ?? live?.timeoutSeconds ?? proposal?.timeoutSeconds)].filter(Boolean).join(" · ")}</span>
+      <span className="text-muted-foreground">{[result?.shell ?? proposal?.binding?.shell?.label ?? "PowerShell", proposal?.interactive ? t("ui.chat.terminal-result.interactive") : (final?.background ?? live?.background ?? proposal?.runInBackground) ? t("ui.chat.terminal-result.background") : null, terminalLimitLabel(final?.timeoutSeconds ?? live?.timeoutSeconds ?? proposal?.timeoutSeconds)].filter(Boolean).join(" · ")}</span>
       {result ? <Badge variant="outline">{terminalStatusLabels()[result.status]}</Badge> : null}
       {result?.status === "running" ? <Button size="sm" variant="outline" disabled={stopping} onClick={() => void stop()}>
         {stopping ? <Spinner data-icon="inline-start" /> : <Square data-icon="inline-start" />}{t("ui.chat.terminal-result.stopCommand")}</Button> : null}

@@ -296,6 +296,8 @@ for (const loss of ["expiry", "capacity", "restart"]) {
     }
     const checked = await checkTerminalCommand(id, chatId, 60, undefined, { stream: "stdout", text: "result" });
     assert.equal(checked.historical, true);
+    assert.equal(checked.shell, session.view.shell);
+    if (win) assert.equal(checked.shell, input.binding.shell?.label);
     assert.equal(checked.exitCode, 7);
     assert.equal(checked.modelOutputOmitted, true);
     assert.match(checked.stdout!, /result/);
@@ -305,6 +307,7 @@ for (const loss of ["expiry", "capacity", "restart"]) {
     assert.equal(checked.fileChanges?.files[0].path, "effect.txt");
     assert.equal(checked.outputEvidence?.outcome, "unavailable");
     const card = await terminalCardStatus(id);
+    assert.equal(card.shell, checked.shell);
     assert.equal(card.stdout, checked.stdout);
     assert.equal(card.historical, true);
     assert.equal(card.truncated, true);

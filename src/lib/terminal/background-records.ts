@@ -39,7 +39,7 @@ export async function recordBackgroundCommandResult(command: TerminalSessionView
   const stderr = command.stderr.slice(-terminalExcerptCharacters);
   const changes = terminalFileChangesSchema.safeParse(command.fileChanges).data;
   const result: z.infer<typeof backgroundTerminalResultSchema> = {
-    status: command.status, exitCode: command.exitCode, finishedAt: command.finishedAt, cwd: command.cwd,
+    status: command.status, exitCode: command.exitCode, finishedAt: command.finishedAt, cwd: command.cwd, shell: command.shell,
     stdout, stderr, outputOmitted: command.truncated || stdout !== command.stdout || stderr !== command.stderr,
     ...(command.log ? { log: command.log } : {}),
     ...(changes ? { fileChanges: changes } : {}),

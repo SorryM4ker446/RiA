@@ -26,6 +26,8 @@ export type TerminalLogReference = z.infer<typeof terminalLogReferenceSchema>;
 
 export const terminalBindingSchema = z.strictObject({
   interactive: z.literal(true).optional(),
+  // Absent on pre-versioned history. The executable path stays server-side.
+  shell: z.strictObject({ id: z.string().regex(/^[a-f0-9]{64}$/), label: z.string().min(1).max(100) }).optional(),
   sessionId: z.uuid(), grantId: z.string().min(1).max(200), revision: z.string().min(1), cwd: z.string().min(1).max(4000),
   workspaceRoot: z.string().min(1).max(4000).optional(), directoryIdentity: z.string().optional(),
   instructionsVersion: z.string().regex(/^[a-f0-9]{16}$/).nullable().optional(),
@@ -35,7 +37,7 @@ export const terminalInputSchema = z.strictObject({
   cwd: z.string().trim().min(1).max(4000).optional().describe("Initial directory inside the workspace, as a relative or absolute path. Defaults to the workspace root."),
   instructionsVersion: z.string().regex(/^[a-f0-9]{16}$/).optional()
     .describe("Version from listProjectDirectory when the terminal directory has applicable scoped AGENTS.md instructions. Read and follow those instructions before running the command."),
-  command: z.string().trim().min(1).refine(value => !value.includes("\0"), "NUL is not allowed").describe("Complete Windows PowerShell command or script. Approval follows the conversation's approval rule."),
+  command: z.string().trim().min(1).refine(value => !value.includes("\0"), "NUL is not allowed").describe("Complete PowerShell command or script. Approval follows the conversation's approval rule."),
   timeoutSeconds: z.number().int().min(1).max(TERMINAL_MAX_TIMEOUT_SECONDS).optional()
     .describe("Optional. Stop the command after this many seconds and return what it printed so far with status timed-out. Set it for a command that may not exit on its own or may hang: a server, a watcher, a network call. Leave it out for builds and tests that end by themselves; in a conversation there is no limit, and a scheduled task stops a command after an hour."),
   interactive: z.boolean().optional()
@@ -68,6 +70,7 @@ export const backgroundTerminalResultSchema = z.object({
   stdout: z.string(),
   stderr: z.string(),
   outputOmitted: z.boolean(),
+  shell: z.string().max(100).optional(),
   cwd: z.string().optional(),
   log: terminalLogReferenceSchema.optional(),
   fileChanges: terminalFileChangesSchema.optional(),

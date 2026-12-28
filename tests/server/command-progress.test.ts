@@ -147,6 +147,7 @@ for (const mode of ["full", "auto", "ask", "scheduled", "child", "ask after repo
       assert.ok(!saved.tools.some(tool => tool.state === "approval-requested"));
     }
     const sessions = new Set<string>();
+    const terminal = calls[0].tools?.find(tool => tool.name === "runTerminalCommand");
     for (const step of steps) {
       assert.equal(step.state, "failed");
       const result = step.output as { id: string; exitCode: number };
@@ -154,6 +155,10 @@ for (const mode of ["full", "auto", "ask", "scheduled", "child", "ask after repo
       const session = saved ? saved.tools.find(tool => tool.toolCallId === step.toolCallId)!.output as ReturnType<typeof getTerminalSession>
         : getTerminalSession(result.id);
       assert.equal(session.id, result.id);
+      if (process.platform === "win32") {
+        assert.match(session.shell, /^(?:Windows )?PowerShell \d+\.\d+\.\d+/);
+        assert.ok(terminal?.type === "function" && terminal.description?.includes(session.shell));
+      }
       assert.ok(session.startedAt && session.finishedAt);
       assert.equal(session.exitCode, 7);
       assert.deepEqual(session.fileChanges, { complete: true, files: [] });

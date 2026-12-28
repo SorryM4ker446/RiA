@@ -239,6 +239,8 @@ export const serverMessages = {
   "server.terminal.bindingChanged": "终端授权或工作目录已变化，请重新提出命令。",
   "server.terminal.notConfirmed": "终端命令尚未确认。",
   "server.terminal.bindingChangedConfirm": "终端授权或工作目录已变化，请重新提出并确认命令。",
+  "server.terminal.shellUnavailable": "找不到可用的 PowerShell，请检查 Windows 上的安装和启动权限。",
+  "server.terminal.shellChanged": "无法确认原来的 PowerShell 版本或安装位置。请重新提出并确认命令。",
   "server.fallback.terminalSession": "无法读取或停止终端命令。",
   "server.fallback.openFile": "无法打开文件，请检查文件与目录权限。",
   "server.fallback.review": "无法读取事实回顾。",

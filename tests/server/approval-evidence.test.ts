@@ -69,9 +69,9 @@ async function propose(t: TestContext, toolName: string, input: unknown, workspa
   const [tool] = decodePersistedAssistantToolMessage(row.content)!.tools;
   assert.equal(tool.state, "approval-requested");
   assert.equal(tool.toolName, toolName);
-  const decide = (approved: boolean) => POST(request(chatId, [user, {
+  const decide = (approved: boolean, savedInput = tool.input) => POST(request(chatId, [user, {
     role: "assistant", id: row.clientMessageId ?? row.id, parts: [{ type: "tool-" + toolName, toolCallId: tool.toolCallId,
-      state: "approval-responded", input: tool.input, approval: { id: tool.approval!.id, approved } }],
+      state: "approval-responded", input: savedInput, approval: { id: tool.approval!.id, approved } }],
   }], true));
   const replayAndCheckResult = async () => {
     // Replaying the original submission also returns just a receipt.
@@ -91,6 +91,31 @@ async function propose(t: TestContext, toolName: string, input: unknown, workspa
   };
   return { chatId, wire, saved, decide, replayAndCheckResult, prompts };
 }
+
+test("resuming a saved approval after PowerShell changes leaves it unclaimed and allows rejection",
+  { skip: process.platform !== "win32" }, async t => {
+    const { createGrant, revokeGrant } = await import("@/lib/local-files/grants");
+    const { root, remove } = createTempDirectory("ria-review-shell-");
+    const grant = await createGrant({ path: root });
+    t.after(async () => { try { await revokeGrant(grant.id); } finally { remove(); } });
+    const { chatId, saved, decide, prompts } = await propose(t, "runTerminalCommand",
+      { grantId: grant.id, command: "Set-Content marker.txt once" }, grant.id);
+    const offer = await saved();
+    const shell = (offer.tools[0].input as { binding: { shell: { id: string } } }).binding.shell;
+    shell.id = shell.id.replace(/^./, c => c === "0" ? "1" : "0");
+    await db.message.updateMany({ where: { chatId, role: "assistant" }, data: { content: encodePersistedAssistantToolMessage(offer) } });
+    const stale = await decide(true, offer.tools[0].input);
+    const body = await stale.json();
+    assert.equal(stale.status, 403, JSON.stringify(body));
+    assert.equal(body.error.details.approvalRetained, true);
+    assert.equal(prompts.length, 1);
+    assert.equal((await saved()).tools[0].state, "approval-requested");
+    const declined = await decide(false, offer.tools[0].input);
+    assert.equal(declined.status, 200, await declined.text());
+    assert.equal((await saved()).tools[0].state, "output-denied");
+    assert.equal(await db.agentStep.count({ where: { run: { chatId }, toolName: "runTerminalCommand" } }), 0);
+    assert.throws(() => readFileSync(join(root, "marker.txt")), { code: "ENOENT" });
+  });
 
 async function proposeEdit(t: TestContext) {
   const { createGrant, revokeGrant } = await import("@/lib/local-files/grants");

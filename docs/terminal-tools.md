@@ -1,6 +1,6 @@
 # Desktop terminal tool
 
-RiA provides `runTerminalCommand` for Windows PowerShell and dedicated tools for reading and editing project text. The model receives the ID and canonical path of the conversation's primary workspace and chooses tools for the request. PowerShell supports file operations and installed development tools subject to the conversation's approval rule and the Windows user's permissions.
+RiA provides `runTerminalCommand` for [PowerShell on Windows](#powershell-selection) and dedicated tools for reading and editing project text. The model receives the ID and canonical path of the conversation's primary workspace and chooses tools for the request. PowerShell supports file operations and installed development tools subject to the conversation's approval rule and the Windows user's permissions.
 It uses the same tool registry, assistant tool restrictions, approval workflow
 and execution records as other chat tools. It is unavailable in the web runtime.
 
@@ -20,12 +20,43 @@ and execution records as other chat tools. It is unavailable in the web runtime.
    approval covers the whole call rather than individual script statements.
 4. In a conversation with a model that supports tools, ask for a command, for
    example: “Run `Get-ChildItem` in the workspace, list the files and explain the result.”
-5. When a command waits for approval, review the compact approval card above the **Workspace / Execution records** toolbar. Its default view shows the operation, canonical working directory and approve/reject controls. Choose **View details** to expand the exact command in a bounded scroll area, then **Collapse details** to collapse it. Expansion follows the shared motion tokens and respects reduced motion. **Execution details** opens the corresponding execution record; full commands, inputs, outputs, status, sources and diagnostics remain there. Execution records do not open automatically. Each call needs its own decision; queued approvals are presented one at a time and each new item starts collapsed. Under **Full access** execution starts automatically and the same execution records remain available.
-6. Open **Execution details** to see live stdout, stderr and the exit code. Use
+5. When a command waits for approval, check the PowerShell version and canonical
+   working directory on the card above the **Workspace / Execution records**
+   toolbar. The scrollable preview opens with the exact command. Choose
+   **Collapse details** to close it and **View details** to reopen it.
+   Queued approvals appear one at a time and each needs its own decision. Under
+   **Full access** commands start automatically.
+6. Choose **Execution details** to open the record for the command. Records stay
+   closed until you open them and remain available under **Full access**. They
+   show the PowerShell version, inputs, live stdout and stderr, exit code,
+   status, sources and diagnostics. Use
    **Stop command** to stop a long command. Stopping a reply interrupts an attached
    foreground command. A [background command](#background-commands) can keep
    running after the reply ends. Stop it from its own card and check its exit
    status before repeating work.
+
+## PowerShell selection
+
+The first time the desktop service prepares the terminal tool for a workspace,
+it selects the newest usable stable PowerShell (`pwsh.exe`) it can find.
+RiA checks the machine's PowerShell installation records, numbered directories
+under `Program Files\PowerShell` and the current user's registered Microsoft
+PowerShell Store packages under `WindowsApps`. A name in the workspace, a
+`PATH` entry or a Windows execution alias alone cannot select the interpreter.
+
+RiA runs a short startup check without a profile or a user command. It checks
+the reported edition, version and installation directory, skips unavailable
+and prerelease builds, and compares versions numerically. If no stable
+`pwsh.exe` passes, it checks the system's Windows PowerShell 5.1. If that
+also fails, RiA reports that PowerShell is unavailable. Other workspace tools
+remain available.
+
+The model sees the selected version before it writes a command. The desktop
+service caches a successful selection across conversations. Foreground,
+background and interactive commands, sub-agents with terminal access and
+scheduled tasks use the same interpreter. Restart the desktop service after
+installing, upgrading or removing PowerShell to refresh the selection. RiA
+leaves your system's default terminal unchanged.
 
 ## Approval rules
 
@@ -79,8 +110,9 @@ the chosen one fails). That call starts from a fresh context and sees only:
   review judges each action together with the others of its step and with these, so
   steps that are harmless one by one but add up (copying credentials into the
   workspace, then pushing) are caught;
-- the command and working directory, the file operation with its paths and any
-  proposed new text, or the extension, tool and arguments.
+- the command, PowerShell version and installation ID, and working directory,
+  the file operation with its paths and any proposed new text, or the extension,
+  tool and arguments.
 
 Text from a web page, file, command output or tool result therefore cannot argue
 for its own action. The review answers **allow** only for work that plainly serves
@@ -211,21 +243,23 @@ provider credentials and variables with sensitive names are
 excluded. A command can still read resources available to the Windows user and
 anything it explicitly prints becomes terminal output.
 
-Each command starts a fresh Windows PowerShell 5.1 process without a profile.
-When the launch environment includes another PowerShell installation's own
-`Modules` directory beside `pwsh.exe` and `pwsh.dll`, RiA excludes that directory
-from the child process's `PSModulePath`. Custom module directories retain their
-order. This avoids loading incompatible versions of built-in modules when
+Each command starts a fresh process of the selected PowerShell without a
+profile. RiA filters other PowerShell installations' built-in `Modules`
+directories from the inherited `PSModulePath`. It keeps the selected
+installation's modules and preserves the order of custom module directories.
+This also lets Windows PowerShell 5.1 load its own built-ins when
 [PowerShell 7 starts an intermediary process](https://learn.microsoft.com/en-us/powershell/module/microsoft.powershell.core/about/about_psmodulepath#starting-windows-powershell-from-powershell-7).
 
 RiA captures stdout and stderr separately. A script that merges them with
 `2>&1` can trigger `NativeCommandError` under Windows PowerShell 5.1's
 [error handling rules](https://learn.microsoft.com/en-us/powershell/module/microsoft.powershell.core/about/about_preference_variables#erroractionpreference)
 and RiA's `$ErrorActionPreference = 'Stop'`. This can interrupt the script
-even when the native program would have exited successfully. The wrapper
-reports the stage (startup, parsing or execution) and error type on stderr.
-Review the output and any effects before retrying. RiA preserves the approved
-script and its redirections.
+even when the native program would have exited successfully. For errors the
+wrapper catches, stderr identifies the PowerShell version, the stage
+(`startup`, `parse` or `execute`) and the error type. RiA preserves the approved
+script and its redirections. It never switches interpreters to replay a failed,
+cancelled or timed-out command, or a command whose outcome is unknown. Check
+the output and any effects before requesting another attempt.
 
 Shell variables and directory changes do not persist between calls. Standard
 input is closed by default. With `interactive: true`, the command runs in the
@@ -248,7 +282,7 @@ terminal command has no time limit unless one is named. The model may give a
 command `timeoutSeconds` (up to 24 hours), meant for servers, watchers and calls
 that may hang; at that limit the command and its ordinary child processes are
 stopped and the result says `timed-out`, with the output so far. The limit is
-part of what is approved and is shown next to "PowerShell" on the approval card
+part of what is approved and is shown with the PowerShell version on the approval card
 and the result. In a conversation a command without one runs until it exits or
 the user stops it. In a scheduled task, where nobody can stop it, a command
 without one is stopped after an hour. A command also ends when the request is
@@ -259,8 +293,13 @@ included.
 
 Each new command gets its own terminal session, including commands issued after
 stopping an answer and continuing the task. Terminal call arguments replayed to
-the model omit their saved approval binding. When the user approves a pending
-command, RiA executes it once using the original binding.
+the model omit their saved approval binding. A pending approval covers one
+launch with the original PowerShell installation and version. RiA checks that
+identity when resuming an approval and again before launch. If the installation
+has changed or disappeared, RiA stops the launch and checks for an available
+interpreter on a new request. An older approval with no recorded interpreter
+cannot authorize a launch. Reject a stale approval and request the command
+again. Historical results retain their recorded version, if any.
 
 `runTerminalCommand` defaults to the workspace root. For a package or test suite
 with its own directory, pass `cwd` as a workspace-relative path. The approval,
@@ -271,8 +310,7 @@ RiA checks the grant, directory identity and instructions again before launch.
 When a command or file change was allowed automatically, RiA rechecks the
 conversation rule and the execution's remaining permission after waiting.
 Changing the rule can prevent a queued operation from starting.
-An older pending root approval retains its saved root binding. Commands use the
-Windows user's process permissions.
+Commands use the Windows user's process permissions.
 
 ### Background commands
 
@@ -359,10 +397,15 @@ commands in every saved message and continuation request. Live session responses
 still include the command, and older chat results containing it remain readable.
 Terminal results are not automatically saved as knowledge or memory.
 
-A Windows Job Object stops ordinary child processes when the shell is stopped
-or ends. A parent-process watcher ends the shell when the local service exits.
-This is process cleanup, not a security sandbox; processes created indirectly by
-external services are outside that ordinary descendant relationship.
+A Windows Job Object stops its member processes when the shell ends. The
+Microsoft Store host also checks for direct children launched outside the job.
+It adds observed children to the job so their descendants can inherit it and
+checks for live child process trees again during exit. A short-lived launcher
+that exits before detection can leave a detached process running.
+A parent-process watcher or, for
+the Store host, a dedicated pipe signals when the local service exits. The
+pipe leaves standard input available for interactive commands. Processes
+launched indirectly by external services can outlive the shell.
 
 The process-local session table retains finished records for up to 30 minutes
 and evicts finished entries to keep the table within 32 records. Running
