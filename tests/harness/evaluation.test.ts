@@ -5,10 +5,10 @@ import { resolve } from "node:path";
 import { DatabaseSync } from "node:sqlite";
 import { test, after } from "node:test";
 import type { FullConfig, Suite, TestCase, TestResult } from "@playwright/test/reporter";
-import { ASSISTANT_TOOL_MESSAGE_PREFIX, encodePersistedAssistantToolMessage } from "../../src/lib/ai/ui-message";
+import { ASSISTANT_TOOL_MESSAGE_PREFIX, encodePersistedAssistantToolMessage, encodePersistedUserMessage } from "../../src/lib/ai/ui-message";
 import { createTestDatabase } from "../helpers/database";
 import { measure, submittedTurn, trackSubmission } from "../helpers/eval-attempt";
-import { pendingBackgroundReports, readTurn, reportsDelivered, reportSearchMetrics } from "../helpers/eval-trace";
+import { pendingBackgroundReports, readTurn, reportsDelivered, reportSearchMetrics, taskPromptId } from "../helpers/eval-trace";
 import { scoreReport } from "../helpers/report-evaluation";
 import { appendEval, attemptId, groupId, plan } from "../helpers/eval-records";
 import EvalReporter from "../helpers/eval-reporter";
@@ -146,6 +146,79 @@ test("a conflicting or corrupt reply cannot replace the submitted run, text or p
   const details = readFileSync(file + ".reports.jsonl", "utf8");
   assert.doesNotMatch(details, /private-|guessed/);
   assert.ok(details.trim().split("\n").every(line => JSON.parse(line).answer === null));
+});
+
+test("scoring and settlement reject mixed identities and invalid continuation runs together", async () => {
+  const file = process.env.RIA_EVAL_OUT = resolve(database, "../mixed.jsonl");
+  const request = db.prepare(`INSERT INTO model_requests
+    (id, requestId, usageId, source, mode, modelId, status, durationMs, costUsd, costSource)
+    VALUES (?, 'request', ?, 'chat', 'chat', 'model', 'success', 10, ?, 'provider')`);
+  run.run("prior-stage", "chat", "succeeded", null);
+  const invalid = ["stale-chain", "foreign-chain", "mixed-stage", "mixed-usage", "missing-final", "wrong-final", "reversed-chain"];
+  for (const scenario of [...invalid, "valid-chain"]) {
+    const result = await measure(database, "sample/mixed/0/0", scenario, 1, async () => {
+      const original = trackSubmission("chat", scenario);
+      const other = scenario + "-other";
+      message.run(scenario, scenario, "user", "request");
+      if (scenario === "mixed-usage") original.usageId = scenario;
+      else {
+        original.runId = scenario;
+        run.run(scenario, "chat", "succeeded", null);
+      }
+      run.run(other, scenario === "foreign-chain" ? "other" : "chat", "succeeded", null);
+      request.run(scenario, scenario, 0.04);
+      request.run(other, other, 0.70);
+      const valid = scenario === "valid-chain";
+      const runId = valid || scenario === "mixed-usage" || scenario === "foreign-chain" ? other : scenario;
+      const runIds = valid || scenario === "wrong-final" || scenario === "foreign-chain" ? [scenario, other]
+        : scenario === "stale-chain" ? ["prior-stage", scenario] : scenario === "reversed-chain" ? [other, scenario] : [runId];
+      const usageId = scenario === "mixed-stage" ? other : scenario === "mixed-usage" ? scenario : undefined;
+      message.run(scenario + "-reply", scenario + "-reply", "assistant", encodePersistedAssistantToolMessage({
+        type: "assistant-tool-message", text: valid ? "continued" : "untrusted", tools: [],
+        runId: scenario === "missing-final" ? undefined : runId, runIds, usageId,
+        completion: { delivery: "reported" },
+      }));
+      if (valid) assert.equal(submittedTurn(database, "chat").answer, "continued");
+      else assert.throws(() => submittedTurn(database, "chat"), /No saved answer|missing execution/);
+      return { pass: true, checks: {}, tools: [], answer: "ignored" };
+    }, undefined, { retainReportAnswer: true });
+    assert.equal(result.pass, scenario === "valid-chain");
+  }
+  const records = readFileSync(file, "utf8").trim().split("\n").map(line => JSON.parse(line)).filter(row => row.event === "finished");
+  assert.deepEqual(records.map(row => row.trace.requests.map((request: { usageId: string }) => request.usageId)),
+    [...invalid.map(id => [id]), ["valid-chain", "valid-chain-other"]]);
+  assert.deepEqual(records.map(row => row.costUsd), [...invalid.map(() => 0.04), 0.74]);
+  const replies = readFileSync(file + ".reports.jsonl", "utf8").trim().split("\n").map(line => JSON.parse(line));
+  assert.deepEqual(replies.map(row => row.answer), [...invalid.map(() => null), "continued"]);
+});
+
+test("a scheduled prompt can be identified beside extra notices but not by guessing between duplicates", () => {
+  const text = "Count items";
+  const prompt = { role: "user", clientMessageId: "prompt", content: text };
+  const automatic = { ...prompt, clientMessageId: "notice", content: encodePersistedUserMessage({
+    type: "user-message", files: [], text, notice: { kind: "subagents", titles: ["Inventory"] },
+  }) };
+  assert.equal(taskPromptId([automatic, { ...prompt, role: "assistant" }], text), undefined);
+  assert.equal(taskPromptId([prompt, automatic], text), "prompt");
+  assert.equal(taskPromptId([prompt, { ...prompt, clientMessageId: "duplicate" }], text), undefined);
+});
+
+test("interrupted work before submission discovery leaves new charges unassigned and totals incomplete", async () => {
+  const file = process.env.RIA_EVAL_OUT = resolve(database, "../unidentified.jsonl");
+  const group = "sample/unidentified/0/0";
+  appendEval({ event: "suite", suiteId: "sample" });
+  appendEval({ event: "planned", group, attemptId: attemptId(group, "unidentified", 1), scenario: "unidentified", run: 1 });
+  await assert.rejects(measure(database, group, "unidentified", 1, async () => {
+    db.exec(`INSERT INTO model_requests
+      (id, requestId, usageId, source, mode, modelId, status, durationMs, costUsd, costSource)
+      VALUES ('unidentified', 'request', 'unconfirmed-stage', 'chat', 'chat', 'model', 'success', 10, 0.42, 'provider')`);
+    throw new Error("Timed out waiting for task history");
+  }), /Timed out/);
+  const record = JSON.parse(readFileSync(file, "utf8").trim().split("\n").at(-1)!);
+  assert.equal(record.status, "timedOut");
+  assert.equal(record.missingUsageLink, true);
+  assert.deepEqual([record.requests, record.costUsd, record.inputTokens, record.outputTokens], [0, 0, null, null]);
+  assert.match(report(file), /0\.000000 \(1 incomplete\)/);
 });
 
 test("runner cancellation and text-only output limits cannot return a passing attempt", async () => {

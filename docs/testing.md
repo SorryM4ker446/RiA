@@ -205,9 +205,13 @@ Select all 25 with `-g "@practical"` or choose a group below. Each practical tes
 
 The delegated log audit links one foreground child to its saved command and two searches in the original stdout. The parent must read the release policy and apply it to the difference between the two readings. The separate long PowerShell output test under `@terminal-evidence` requires the failing test and the adjacent assertion from the same log.
 
+Search steps record the returned line numbers in `matchedLines`. An echoed term alone cannot prove a hit. Older child records without these positions cannot verify the delegated searches. For a retry, the next command must come from a later model step after the temporary failure. Calls requested together can execute in sequence while the model still lacks the first result. A background line count needs an affirmative answer and complete output from the same command. Source CSV files can be read as cells. After a write, verification requires reading back the exact saved CSV text.
+
 Run the scripted route tests locally with `node --import ./tests/helpers/register-typescript.ts --test tests/server/practical-evaluation.test.ts`. These use synthetic model decisions, the chat route, local tools, temporary files, real processes and SQLite. On Windows the terminal uses the desktop PowerShell path. The toolchain test uses installed tools only. The long PowerShell script integration test runs on Windows. The summary counts command calls, status checks, stops and log reads separately. A successful status check can report a failed process. Each saved diagnostic must match the command, stream, original line number and text.
 
 ### Running model comparisons
+
+Real-model scenarios keep thinking enabled and leave reasoning effort at the selected model's default. Check for overrides before reusing an older evaluation script.
 
 Check the provider's remaining quota first. Run the ordinary conversation alone, inspect its report and compare the charge with provider billing before deciding how many more tests to run.
 
@@ -236,6 +240,8 @@ node scripts/eval-report.mjs $env:RIA_EVAL_OUT
 ```
 
 The usage table shows provider input and output totals from linked requests, linked summary calls, folds within turns, discovery calls, reads of earlier evidence, agent checks and failed tools. A fold may use several calls. Independent background summaries may lack a usage link. Tool definition size is an estimate averaged across the last step of each saved reply. It includes extension definitions once and never adds to billed tokens. Missing measurements appear as a dash or a count of available samples.
+
+Scoring and usage accounting follow the same saved reply and its linked executions in the conversation. A scheduled prompt must match a single saved user message. If the submission cannot be linked and new charges exist, the evaluator marks the cost incomplete. It never assigns unrelated charges to the attempt.
 
 Run `node scripts/eval-report.mjs <file>` to compare suites. Each table shows the planned count and the actual starts. The pass denominator includes failures, timeouts, interruptions and attempts that never settled. Unstarted cases remain visible separately, including skips and setup failures. Historical one-line results have an unknown planned count. Individual checks count the values actually measured. Small samples show raw elapsed milliseconds. P50 and P95 appear at 20 measured durations. Cost per success divides the cost of all attempts by passes and is omitted if any cost is unknown.
 

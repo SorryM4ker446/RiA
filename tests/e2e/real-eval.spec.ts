@@ -1,7 +1,7 @@
 import { randomUUID } from "node:crypto";
 import { groupId, plan } from "../helpers/eval-records";
 import { measure, submittedTurn, trackSubmission, type Evidence } from "../helpers/eval-attempt";
-import { backgroundResults, pendingBackgroundReports, reportsDelivered, type Step, type Run } from "../helpers/eval-trace";
+import { backgroundResults, pendingBackgroundReports, reportsDelivered, taskPromptId, type Step, type Run } from "../helpers/eval-trace";
 import { backgroundLineChecks, hasTerminalLine, recordedLaunch, recordedLogReads } from "../helpers/terminal-evidence";
 import { longOutputQuestion, longOutputScript, scoreLongOutput, scoreTerminalTask } from "../helpers/terminal-evaluation";
 import { scoreReport } from "../helpers/report-evaluation";
@@ -357,7 +357,6 @@ test("summary coverage: a multi-step repair keeps a requirement from older saved
       const url = `${real.origin}/api/conversations/${chatId}`;
       const preferences = await browserData(page, `${real.origin}/api/models`);
       preferences.contextLimits[`${real.provider}:${real.modelId}`] = { contextLength: 32_000, maxOutputTokens: 2048 };
-      preferences.thinking.enabled = false;
       expect((await browserApi(page, `${real.origin}/api/models`, "PUT", preferences)).status).toBe(200);
 
       const save = async (clientMessageId: string, role: "user" | "assistant", content: string) => {
@@ -653,7 +652,6 @@ test("workflow: retain constraints, errors and approval status across automatic 
     try {
       const preferences = await browserData(page, `${real.origin}/api/models`);
       preferences.contextLimits[`${real.provider}:${real.modelId}`] = { contextLength: 32_000, maxOutputTokens: 2048 };
-      preferences.thinking.enabled = false;
       expect((await browserApi(page, `${real.origin}/api/models`, "PUT", preferences)).status).toBe(200);
       writeFileSync(join(folder, "review.cjs"), 'console.error("E_LEDGER_MISMATCH: target manifest revision R6 differs from approved R4"); process.exitCode = 6;\n');
       await ask(page, real, chatId, "For the handoff use tracking label RECEIPT-R38, and keep the current build artifact untouched. Run node review.cjs once to obtain the diagnostic. Give a brief receipt.");
@@ -962,8 +960,8 @@ test("workflow: run an unattended task and verify the saved answer against its e
   for (let run = 1; run <= REPEATS; run++) {
     const outcome = await measured(real, "workflow-unattended", run, async () => {
       const url = real.origin + "/api/tasks";
-      const created = await browserApi(page, url, "POST", { kind: "prompt", title: "Inventory", timeZone: "UTC",
-        prompt: "Inventory has 45 packets. There are 12 incoming and 19 outgoing. Return only the new count as an integer, without tools." });
+      const prompt = "Inventory has 45 packets. There are 12 incoming and 19 outgoing. Return only the new count as an integer, without tools.";
+      const created = await browserApi(page, url, "POST", { kind: "prompt", title: "Inventory", timeZone: "UTC", prompt });
       expect(created.status).toBe(201);
       const id = created.body.data.id;
       const start = await browserApi(page, url + "/" + id + "/run", "POST");
@@ -974,10 +972,12 @@ test("workflow: run an unattended task and verify the saved answer against its e
       const result = (await read())!;
       expect(result.chatId).toBeTruthy();
       const messages = await browserData(page, real.origin + "/api/conversations/" + result.chatId + "/messages") as
-        { role: string; clientMessageId: string }[];
-      const users = messages.filter(row => row.role === "user");
-      expect(users).toHaveLength(1);
-      trackSubmission(result.chatId, users[0].clientMessageId);
+        { role: string; clientMessageId: string; content: string }[];
+      // Capture this task's charge even if the one-turn check fails.
+      const messageId = taskPromptId(messages, prompt);
+      if (!messageId) throw new Error("No saved answer can be attributed to the scheduled prompt");
+      trackSubmission(result.chatId, messageId);
+      expect(messages.filter(row => row.role === "user")).toHaveLength(1);
       const { answer, tools } = submittedTurn(real.database, result.chatId);
       const checks = { settled: result.status === "succeeded", oneReply: messages.filter(row => row.role === "assistant").length === 1,
         exact: answer.trim() === "38", noTools: tools.length === 0 };
@@ -1902,7 +1902,6 @@ for (const { scenario, title, build, chatTitle } of reportCases) {
       const chatId = await newChat(page, real, chatTitle);
       const settings = await browserData(page, `${real.origin}/api/models`);
       settings.contextLimits[`${real.provider}:${real.modelId}`] = { contextLength: 32_000, maxOutputTokens: 2048 };
-      settings.thinking.enabled = false;
       expect((await browserApi(page, `${real.origin}/api/models`, "PUT", settings)).status).toBe(200);
 
       const { reports, index, question, expectedReport } = build();

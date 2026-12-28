@@ -1,5 +1,5 @@
 import { DatabaseSync } from "node:sqlite";
-import { ASSISTANT_TOOL_MESSAGE_PREFIX, decodePersistedAssistantToolMessage } from "../../src/lib/ai/ui-message";
+import { ASSISTANT_TOOL_MESSAGE_PREFIX, decodePersistedAssistantToolMessage, decodePersistedUserMessage } from "../../src/lib/ai/ui-message";
 import { backgroundTerminalResultSchema } from "../../src/lib/terminal/schema";
 
 export type Step = { toolName: string | null; toolCallId?: string; state: string; input?: unknown; output?: unknown; errorCode?: string };
@@ -21,6 +21,17 @@ function read<T>(file: string, inspect: (database: DatabaseSync) => T) {
 }
 
 export type Submission = { chatId: string; id: string; runId?: string; usageId?: string };
+
+// A scheduled task creates its own message ID. Do not mistake an automatic
+// notice or another submission in the same history for that prompt.
+export function taskPromptId(messages: { role: string; content: string; clientMessageId: string }[], prompt: string) {
+  const matches = messages.filter(message => {
+    if (message.role !== "user") return false;
+    const saved = decodePersistedUserMessage(message.content);
+    return !saved?.notice && (saved?.text ?? message.content) === prompt;
+  });
+  return matches.length === 1 ? matches[0].clientMessageId : undefined;
+}
 
 // Workspace locks can serialize tools the model requested together. Only a
 // later model step could have used the result of an earlier call.
@@ -82,19 +93,33 @@ export function backgroundResults(file: string, chatId: string, ids: string[]) {
   });
 }
 
-// A later report can wake another turn before the evaluator reads the record.
-function savedReply(db: DatabaseSync, { chatId, id, runId, usageId }: Submission) {
+// Scoring and accounting must accept the same reply, including every run
+// that contributed to a continuation. A later report can start another turn.
+function savedReply(db: DatabaseSync, { chatId, id, runId, usageId }: Submission, before?: ReturnType<typeof beginTrace>) {
+  const missing = { error: "No saved answer for the evaluation request" };
   const row = db.prepare(`SELECT role, content, status FROM messages WHERE chatId = ? AND rowid > (
     SELECT rowid FROM messages WHERE chatId = ? AND role = 'user' AND clientMessageId = ?
   ) AND role IN ('user','assistant') ORDER BY rowid LIMIT 1`).get(chatId, chatId, id);
-  if (row?.role !== "assistant") return;
+  if (row?.role !== "assistant") return missing;
   const savedContent = String(row.content);
   const reply = decodePersistedAssistantToolMessage(savedContent);
-  const runIds = new Set([...(reply?.runIds ?? []), ...(reply?.runId ? [reply.runId] : [])]);
-  // A continuation can replace the original reply while retaining its run.
-  // An adjacent notice or a damaged envelope cannot supply this answer.
+  const runIds = new Set(reply?.runIds?.length ? reply.runIds : reply?.runId ? [reply.runId] : []);
+  // Only a tool-free turn has a separate usage ID. Never combine a saved
+  // run with a second charge identity supplied by a damaged envelope.
   if ((!reply && savedContent.startsWith(ASSISTANT_TOOL_MESSAGE_PREFIX))
-    || (runId && !runIds.has(runId)) || (usageId && reply?.usageId !== usageId)) return;
+    || (reply?.runIds?.length && reply.runIds.at(-1) !== reply.runId)
+    || (runIds.size && reply?.usageId) || (runId && !runIds.has(runId)) || (usageId && reply?.usageId !== usageId)) return missing;
+  if (runIds.size) {
+    // Each continuation appends a newly created run. A reversed chain would
+    // attribute the final disposition and cost to the wrong execution.
+    const linked = db.prepare("SELECT rowid FROM agent_runs WHERE chatId = ? AND id = ? AND rowid > ?");
+    let previous = before?.run ?? 0;
+    for (const linkedId of runIds) {
+      const run = linked.get(chatId, linkedId, previous);
+      if (!run) return { error: "Saved answer links a missing execution or an out-of-order continuation" };
+      previous = run.rowid;
+    }
+  }
   const answer = reply?.text ?? savedContent;
   const last = reply?.steps?.at(-1);
   return { savedContent, reply, runIds, status: row.status, answer, finalAnswer: last ? last.text ?? "" : answer };
@@ -102,16 +127,12 @@ function savedReply(db: DatabaseSync, { chatId, id, runId, usageId }: Submission
 
 export function readTurn(file: string, submission: Submission, before?: ReturnType<typeof beginTrace>) {
   return read(file, db => {
-    const row = savedReply(db, submission);
-    if (!row) throw new Error("No saved answer for the evaluation request");
+    const row = savedReply(db, submission, before);
+    if ("error" in row) throw new Error(row.error);
     const { savedContent, reply, runIds } = row;
     const calls = reply?.tools ?? [];
     const steps: Step[] = [];
     for (const id of runIds) {
-      if (!db.prepare("SELECT 1 FROM agent_runs WHERE chatId = ? AND id = ? AND rowid > ?")
-        .get(submission.chatId, id, before?.run ?? 0)) {
-        throw new Error("Saved answer links a missing execution");
-      }
       for (const step of db.prepare(`SELECT toolName, toolCallId, state, input, output, errorCode FROM agent_steps
         WHERE runId = ? AND toolName IS NOT NULL ORDER BY position`).all(id)) {
         steps.push({ toolName: String(step.toolName), toolCallId: step.toolCallId as string, state: String(step.state), errorCode: step.errorCode as string,
@@ -134,7 +155,10 @@ export function beginTrace(file: string) {
 
 export function executionTrace(file: string, before: ReturnType<typeof beginTrace>, submissions: Submission[], retainReportAnswer = false) {
   return read(file, db => {
-    const records = submissions.map(item => savedReply(db, item));
+    const records = submissions.map(item => {
+      const row = savedReply(db, item, before);
+      return "error" in row ? undefined : row;
+    });
     const linked = submissions.flatMap(({ chatId, runId }, index) => {
       const ids = records[index]?.runIds ?? (runId ? [runId] : []);
       return [...ids].map(id => ({ chatId, id }));
@@ -153,8 +177,10 @@ export function executionTrace(file: string, before: ReturnType<typeof beginTrac
     const current = new Set(runs.map(run => run.id));
     const replies = records.map((row, index) => {
         const reply = row?.reply;
-        if (!reply) return { status: row?.status ?? "missing", runId: submissions[index].runId, usageId: submissions[index].usageId };
-        if (reply.runId && !current.has(reply.runId)) return { status: "missing", runId: reply.runId };
+        if (!reply) {
+          const { runId, usageId } = submissions[index];
+          return { status: row?.status ?? "missing", runId, usageId: runId ? undefined : usageId };
+        }
         const budget = reply.contextBudget;
         return {
           runId: reply.runId, usageId: reply.usageId, status: row.status,
@@ -179,7 +205,10 @@ export function executionTrace(file: string, before: ReturnType<typeof beginTrac
     const requests = observed.filter(row => row.usageId != null && stages.has(String(row.usageId)));
     // Calls without a usage link cannot be attributed by time alone.
     const unattributedRequests = observed.filter(row => row.usageId == null).length;
-    const missingUsageLink = replies.some(reply => reply.runId ? !current.has(reply.runId) : !reply.usageId);
+    // A task can time out before its conversation or prompt ID is known.
+    // Flag the incomplete measurement without claiming other stages' bills.
+    const missingUsageLink = (!submissions.length && observed.length > 0)
+      || replies.some(reply => reply.runId ? !current.has(reply.runId) : !reply.usageId);
     const totalTokens = (field: "inputTokens" | "outputTokens") => !missingUsageLink && requests.every(row => Number.isFinite(row[field]))
       ? requests.reduce((sum, row) => sum + Number(row[field]), 0) : null;
     const last = replies.at(-1)?.status === "missing" ? undefined : records.at(-1);
