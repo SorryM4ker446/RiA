@@ -3,12 +3,13 @@ import { execFileSync, spawn, type ChildProcess } from "node:child_process";
 import { mkdirSync, mkdtempSync, rmSync } from "node:fs";
 import { createServer } from "node:net";
 import { randomBytes } from "node:crypto";
-import { join, resolve } from "node:path";
+import { dirname, join, resolve } from "node:path";
 import { DatabaseSync } from "node:sqlite";
 import { TEST_ACCESS_TOKEN, openWorkspace } from "./workspace-entry";
 import { browserApi, browserData } from "./browser-api";
 import { browserWorkspaceEnvironment, getE2ERun } from "./e2e-run";
-import { realBudget } from "./real-budget";
+import { charges, checkEvaluationBudget, realBudget, reconcile, requestLog } from "./real-budget";
+import { EVAL_PLAN, remainingEvaluations } from "./eval-records";
 
 /*
  * Scenarios against a real model provider (`npm run test:real`).
@@ -16,9 +17,9 @@ import { realBudget } from "./real-budget";
  * The provider, model and key come with each run (scripts/on-demand.mjs); none
  * of them is kept in the repository. Each scenario gets its own service with
  * its own database, the key in that service's environment only, and the model
- * added to its library and chosen for chat. What each scenario spent is read
- * from the application's own usage records, so it works for any provider; once
- * the run has spent more than its cap the remaining scenarios are skipped.
+ * added to its library and chosen for chat. Each outbound request reserves
+ * funds before dispatch. Reconcile against the application's usage records
+ * and, where available, the provider's key-level usage before the next test.
  */
 
 const KEY_VARIABLES = { openrouter: "OPENROUTER_API_KEY", deepseek: "DEEPSEEK_API_KEY" } as const;
@@ -26,6 +27,7 @@ type Provider = keyof typeof KEY_VARIABLES;
 
 export type Usage = { requests: number; inputTokens: number; outputTokens: number; costUsd: number; unknownCostRequests: number };
 export type RealModel = {
+  shouldEvaluate(scenario: string, run: number): boolean;
   origin: string;
   /** The isolated service's SQLite file for read-only execution evidence. */
   database: string;
@@ -49,14 +51,17 @@ function settings() {
   const maxUsd = Number(process.env.RIA_REAL_MAX_USD ?? "0.05");
   const imageModelId = process.env.RIA_REAL_IMAGE_MODEL?.trim() || null;
   if (!provider || !(provider in KEY_VARIABLES) || !modelId || !key) throw new Error("Run real-model scenarios with `npm run test:real -- --provider <id> --model <id>`, which asks for the key.");
+  if (!(maxUsd > 0) || !Number.isFinite(maxUsd)) throw new Error("Invalid real-model budget");
   return { provider, modelId, imageModelId, key, maxUsd };
 }
 
-async function startService(provider: Provider, key: string) {
+async function startService(provider: Provider, key: string, limit: number) {
   const parent = resolve(".desktop-data/test");
   mkdirSync(parent, { recursive: true });
   const root = mkdtempSync(join(parent, "real-"));
   const database = join(root, "app.db");
+  const log = requestLog(database);
+  mkdirSync(dirname(log), { recursive: true });
   const listener = createServer();
   await new Promise<void>(done => listener.listen(0, "127.0.0.1", done));
   const port = (listener.address() as { port: number }).port;
@@ -66,13 +71,14 @@ async function startService(provider: Provider, key: string) {
     ...process.env, ...browserWorkspaceEnvironment(root), NODE_ENV: "production", NODE_OPTIONS: "",
     LOCAL_ACCESS_TOKEN: TEST_ACCESS_TOKEN, DESKTOP_SERVER_HOST: "", DESKTOP_SESSION_TOKEN: "",
     HOSTNAME: "127.0.0.1", PORT: String(port), DATABASE_URL: `file:${database.replaceAll("\\", "/")}`,
-    RIA_HTTP_FIXTURE: "0", RIA_EXTENSION_KEY: randomBytes(32).toString("base64"),
+    RIA_HTTP_FIXTURE: "0", DEEPSEEK_BASE_URL: "", RIA_EXTENSION_KEY: randomBytes(32).toString("base64"),
   };
   const origin = `http://localhost:${port}`;
   let server: ChildProcess | undefined;
   async function start() {
-    const child = spawn(process.execPath, [".desktop-runtime/server.js"], {
-      env: { ...env, [KEY_VARIABLES[provider]]: key }, windowsHide: true, stdio: "ignore",
+    const child = spawn(process.execPath, ["--require", resolve("tests/helpers/real-preload.ts"), ".desktop-runtime/server.js"], {
+      env: { ...env, [KEY_VARIABLES[provider]]: key, RIA_REQUEST_LOG: log, RIA_REQUEST_LIMIT_USD: String(limit) },
+      windowsHide: true, stdio: "ignore",
     });
     server = child;
     let launchError: Error | undefined;
@@ -101,7 +107,7 @@ async function startService(provider: Provider, key: string) {
     throw error;
   }
   return {
-    origin, database,
+    origin, database, stop, log,
     async restart() { await stop(); await start(); },
     async close() {
       await stop();
@@ -115,22 +121,51 @@ async function readUsage(page: Page, origin: string): Promise<Usage> {
   return { requests: totals.requests, inputTokens: totals.inputTokens ?? 0, outputTokens: totals.outputTokens ?? 0, costUsd: totals.costUsd ?? 0, unknownCostRequests: totals.unknownCostRequests };
 }
 
+function settledUsage(database: string) {
+  const db = new DatabaseSync(database, { readOnly: true, timeout: 5000 });
+  try {
+    const totals = db.prepare(`SELECT count(*) AS requests, total(inputTokens) AS inputTokens,
+      total(outputTokens) AS outputTokens, total(costUsd) AS costUsd,
+      count(*) - count(costUsd) AS unknownCostRequests FROM model_requests`).get() as Usage;
+    const rows = db.prepare("SELECT id, costUsd FROM model_requests").all();
+    return { ...totals, costs: new Map(rows.map(row => [String(row.id), row.costUsd as number | null])) };
+  } finally { db.close(); }
+}
+
+async function quota(key: string) {
+  const status = await fetch("https://openrouter.ai/api/v1/key", {
+    headers: { Authorization: `Bearer ${key}` }, cache: "no-store", redirect: "error", signal: AbortSignal.timeout(12_000),
+  });
+  expect(status.status, "OpenRouter key status").toBe(200);
+  const { data } = await status.json();
+  if (!Number.isFinite(data.usage) || data.usage < 0) throw new Error("OpenRouter key usage unavailable");
+  return { usage: Number(data.usage), left: typeof data.limit_remaining === "number" ? data.limit_remaining : Infinity };
+}
+
 export const test = base.extend<{ real: RealModel }>({
   real: async ({ page }, runTest, info) => {
     const { provider, modelId, imageModelId, key, maxUsd } = settings();
+    const pending = remainingEvaluations();
+    const remaining = pending && ((scenario: string, run: number) => pending(info.testId, info.repeatEachIndex, scenario, run));
+    if (remaining) {
+      const entry = info.annotations.find(a => a.type === EVAL_PLAN);
+      const plan = entry?.description && JSON.parse(entry.description);
+      test.skip(info.retry > 0 || !plan || !plan.scenarios.some((scenario: string) => {
+        for (let run = 1; run <= plan.repeats; run++) if (remaining(scenario, run)) return true;
+        return false;
+      }), "No unstarted evaluations for this test");
+    }
     const budget = realBudget((await getE2ERun()).directory, info.config.workers);
     test.skip(budget.usd >= maxUsd, `The run has spent $${budget.usd.toFixed(4)}, at or over its $${maxUsd} cap.`);
-    if (provider === "openrouter") {
-      const status = await fetch("https://openrouter.ai/api/v1/key", {
-        headers: { Authorization: `Bearer ${key}` }, redirect: "error", signal: AbortSignal.timeout(12_000),
-      });
-      expect(status.status, "OpenRouter key status before model calls").toBe(200);
-      const { data } = await status.json();
-      if (typeof data.limit_remaining === "number") {
-        expect(data.limit_remaining, "OpenRouter key has remaining quota").toBeGreaterThan(0);
-      }
-    }
-    const service = await startService(provider, key);
+    test.skip(Boolean(budget.stopped || budget.unknown), "Check the previous request ledger before sending more calls.");
+    const initial = provider === "openrouter" ? await quota(key) : undefined;
+    const opening = budget.opening ?? initial?.usage;
+    const lag = initial ? budget.usd - (initial.usage - opening!) : 0;
+    if (lag < -1e-8 || lag > budget.usd + 1e-8) throw new Error("Check unexpected changes to the provider's usage counter");
+    const limit = Math.min(maxUsd - budget.usd, (initial?.left ?? Infinity) - Math.max(0, lag));
+    expect(limit, "Provider and run have remaining quota").toBeGreaterThan(0);
+    budget.begin();
+    const service = await startService(provider, key, limit);
     try {
       await openWorkspace(page, service.origin);
       const model = { providerId: provider, modelId };
@@ -146,6 +181,16 @@ export const test = base.extend<{ real: RealModel }>({
       expect(registered.status, `${modelId} is offered by ${provider}`).toBe(200);
       const preferences = (await browserApi(page, `${service.origin}/api/models`)).body.data;
       preferences.chat.model = model;
+      if (provider === "deepseek" && (process.env.RIA_REAL_INPUT_PER_MILLION || process.env.RIA_REAL_OUTPUT_PER_MILLION)) {
+        // DeepSeek's model list has no quote. Use explicit rates for token
+        // receipts, never treat these estimates as upstream charges.
+        const inputPerMillion = Number(process.env.RIA_REAL_INPUT_PER_MILLION);
+        const outputPerMillion = Number(process.env.RIA_REAL_OUTPUT_PER_MILLION);
+        if (![inputPerMillion, outputPerMillion].every(n => Number.isFinite(n) && n > 0)) {
+          throw new Error("Set RIA_REAL_INPUT_PER_MILLION and RIA_REAL_OUTPUT_PER_MILLION for DeepSeek spending estimates");
+        }
+        preferences.rates[`${provider}:${modelId}`] = { inputPerMillion, outputPerMillion, perRequest: null };
+      }
       if (imageModelId) {
         const image = { providerId: provider, modelId: imageModelId };
         expect((await browserApi(page, `${service.origin}/api/models/catalog`, "POST", { providerId: provider, mode: "image" })).status, "the provider's image catalog could be read").toBe(200);
@@ -156,9 +201,13 @@ export const test = base.extend<{ real: RealModel }>({
         preferences.image.model = image;
       }
       expect((await browserApi(page, `${service.origin}/api/models`, "PUT", preferences)).status).toBe(200);
-      budget.begin();
       await runTest({ origin: service.origin, database: service.database, provider, modelId, imageModelId, chatImageInput: registered.body.data.supportsImageInput === true,
         restart: service.restart,
+        shouldEvaluate(scenario, run) {
+          if (remaining && !remaining(scenario, run)) return false;
+          checkEvaluationBudget(service.log, limit);
+          return true;
+        },
         usage: target => readUsage(target, service.origin),
         disableChatImageInput() {
           const db = new DatabaseSync(service.database, { timeout: 5000 });
@@ -174,11 +223,20 @@ export const test = base.extend<{ real: RealModel }>({
       });
     } finally {
       try {
-        const usage = await readUsage(page, service.origin);
-        const spent = budget.settle(usage);
+        await service.stop();
+        const usage = settledUsage(service.database);
+        const wire = charges(service.log);
+        const final = initial && wire.requests.size ? await quota(key).catch(() => null) : initial;
+        const billed = final ? final.usage - opening! : undefined;
+        const accounting = reconcile(usage, wire, budget.usd, billed);
+        if (final === null) accounting.stopped ??= "balance-unavailable";
+        const spent = budget.settle(accounting, opening);
+        await info.attach("accounting", { body: JSON.stringify({ ...accounting, billed, observedUsd: wire.usd,
+          observedRequests: wire.requests.size, ledger: service.log }), contentType: "application/json" });
         const line = `${usage.requests} calls, ${usage.inputTokens} tokens in / ${usage.outputTokens} out, $${usage.costUsd.toFixed(5)}${usage.unknownCostRequests ? ` (+${usage.unknownCostRequests} calls of unknown cost)` : ""}; run so far $${spent.usd.toFixed(5)}${spent.unknown ? ` (+${spent.unknown} unknown)` : ""}`;
         console.log(`[${info.title}] ${line}`);
         await info.attach("usage", { body: line, contentType: "text/plain" });
+        expect(accounting.stopped, "Check request receipts and provider billing before resuming").toBeUndefined();
       } finally { await service.close(); }
     }
   },

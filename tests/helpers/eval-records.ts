@@ -1,4 +1,4 @@
-import { appendFileSync, mkdirSync } from "node:fs";
+import { appendFileSync, mkdirSync, readFileSync } from "node:fs";
 import { dirname, resolve } from "node:path";
 
 export const EVAL_PLAN = "eval-plan";
@@ -13,6 +13,41 @@ export function groupId(testId: string, index: number, retry: number) {
 
 export function attemptId(group: string, scenario: string, run: number) {
   return `${group}/${scenario}/${run}`;
+}
+
+// Only a planned attempt without a start is safe to run after interruption.
+// A new suite and retry have different IDs, but they must not spend again
+// for the same Playwright repetition, scenario and round.
+export function remainingEvaluations(env: NodeJS.ProcessEnv = process.env) {
+  const source = env.RIA_EVAL_RESUME_FROM;
+  if (!source) return;
+  const target = resolve(env.RIA_EVAL_OUT ?? ".desktop-data/eval/latest.jsonl");
+  if (resolve(source).toLowerCase() === target.toLowerCase()) throw new Error("Keep the earlier evaluation log separate from the new results");
+  const planned = new Set<string>(), started = new Set<string>();
+  let suite: string | undefined;
+  for (const line of readFileSync(source, "utf8").split("\n")) {
+    if (!line.trim()) continue;
+    const item = JSON.parse(line);
+    if (item.event === "suite") {
+      if (suite || !item.suiteId || item.provider !== env.RIA_REAL_PROVIDER || item.model !== env.RIA_REAL_MODEL
+        || (item.imageModel ?? "") !== (env.RIA_REAL_IMAGE_MODEL ?? "")) throw new Error("Resume from one matching provider and model suite");
+      suite = item.suiteId;
+      continue;
+    }
+    if (item.event === "test-end") continue;
+    const [owner, test, index, retry] = String(item.group).split("/");
+    if (!suite || owner !== suite || !test || !/^\d+$/.test(index) || !/^\d+$/.test(retry)
+      || !item.scenario || !Number.isSafeInteger(item.run) || item.run < 1
+      || item.attemptId !== attemptId(item.group, item.scenario, item.run)
+      || !["planned", "started", "finished"].includes(item.event)) throw new Error("Invalid evaluation history");
+    const key = JSON.stringify([test, Number(index), item.scenario, item.run]);
+    (item.event === "planned" ? planned : started).add(key);
+  }
+  if (!planned.size) throw new Error("No planned evaluations to resume");
+  return (test: string, index: number, scenario: string, run: number) => {
+    const key = JSON.stringify([test, index, scenario, run]);
+    return planned.has(key) && !started.has(key);
+  };
 }
 
 function appendRecord(event: Record<string, unknown>, suffix: string) {

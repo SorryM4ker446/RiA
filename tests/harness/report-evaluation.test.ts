@@ -117,7 +117,7 @@ test("the background report fixtures support both direct lookup and independent 
   }
 });
 
-for (const { title: name, build } of reportAnalysisTasks) test("report evidence can " + name, async () => {
+for (const { scenario, title: name, build } of reportAnalysisTasks) test("report evidence can " + name, async () => {
   const { reports, index, expectedReport } = build();
   const task = { ...expectedReport, source: { ...reports[index], id } };
   const expected = task.answer.values.join(task.answer.separator ?? "");
@@ -138,7 +138,10 @@ for (const { title: name, build } of reportAnalysisTasks) test("report evidence 
     const replay = await evaluate(task, expected, [call]);
     assert.equal(replay.checks.calculationVerified, true);
     assert.equal(replay.checks.directCoverage, false);
-    assert.equal(replay.pass, query.operation === "select");
+    // Only the adjacency question has all its required evidence in one
+    // selection and its two neighbors. An ordinal needs the wider sequence.
+    assert.equal(replay.checks.readReceipt, scenario === "report-neighbors");
+    assert.equal(replay.pass, scenario === "report-neighbors");
   }
 });
 
@@ -333,6 +336,24 @@ const sum: ReportTask = {
   }],
 };
 
+test("seven qualifying rows can contain four unique keys and the trace distinguishes the cause", async () => {
+  const { reports, index, expectedReport } = reportAnalysisTasks.find(t => t.scenario === "report-finishers")!.build();
+  const task = { ...expectedReport, source: { ...reports[index], id } };
+  const { query } = task.calculations[0];
+  const counted = await calculation(task, { ...query, operation: "count" });
+  const rows = await calculation(task, { ...query, extract: undefined });
+  const correct = await calculation(task);
+  assert.deepEqual([counted.output.answer, rows.output.answer, correct.output.answer], ["7", "7", "4"]);
+  const scores = await reportCalculations(task, [counted, rows, correct]);
+  assert.deepEqual(scores.map(s => s.differences), [
+    { operation: "count", unit: "match", alternatives: [["operation"]] },
+    { operation: "distinct", unit: "row", alternatives: [["extract"]] },
+    undefined,
+  ]);
+  assert.deepEqual(scores.map(s => s.verified), [false, false, true]);
+  assert.doesNotMatch(JSON.stringify(scores), /Heat|X-784|pending\.txt/);
+});
+
 test("a reproducible answer and a positive verify flag cannot supply an omitted condition or range", async () => {
   const query = sum.calculations[0].query;
   const missing = await calculation(sum, { ...query, exclude: undefined }, "13");
@@ -340,8 +361,10 @@ test("a reproducible answer and a positive verify flag cannot supply an omitted 
   const partial = await calculation(sum, { ...query, before: "west" });
   const correct = await calculation(sum);
   assert.deepEqual(await reportCalculations(sum, [missing, partial, correct]), [
-    { source: true, conditions: false, scope: true, replayed: true, result: true, verified: false },
-    { source: true, conditions: false, scope: false, replayed: true, result: false, verified: false },
+    { source: true, conditions: false, scope: true, replayed: true, result: true, verified: false,
+      differences: { operation: "sum", unit: "match", alternatives: [["exclude"]] } },
+    { source: true, conditions: false, scope: false, replayed: true, result: false, verified: false,
+      differences: { operation: "sum", unit: "match", alternatives: [["before"]] } },
     { source: true, conditions: true, scope: true, replayed: true, result: true, verified: true },
   ]);
   const wrong = await evaluate(sum, "8", [missing, correct]);

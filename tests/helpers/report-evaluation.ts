@@ -1,21 +1,25 @@
 import { isDeepStrictEqual } from "node:util";
 import { analyzeReport } from "../../src/lib/agents/report-analysis";
 import { reportLiteral, searchReport, type NotRun } from "../../src/lib/agents/report-context";
+import { reportWithHeldActions } from "../../src/lib/agents/report-status";
 import type { PersistedAssistantToolItem } from "../../src/lib/ai/ui-message";
 import { ApiError } from "../../src/lib/server/api-error";
 import { analyzeReportInput, type ReportAnalysisInput } from "../../src/tools/definitions/analyze-report";
 import { checkSubagentsInput } from "../../src/tools/definitions/run-subagent";
 import { reportSearchMetrics } from "./eval-trace";
+import { visibleLength, type ReportVisibility } from "./report-visibility";
 
 type Source = { id: string; title: string; text: string; notRun?: NotRun[] };
 type Answer = { values: string[]; token: RegExp; separator?: string };
 type Calculation = {
   query: Omit<ReportAnalysisInput, "id" | "verify">;
   scope: { records: number; qualifyingLines: number; values: number; afterLine?: number; beforeLine?: number;
-    unit?: string; embeddedInWord?: number; separate?: number };
+    includeBounds?: ReportAnalysisInput["includeBounds"]; unit?: string; embeddedInWord?: number; separate?: number };
 };
 export type ReportTask = {
   source: Source; answer: Answer; facts: string[];
+  /** Independently specified eligible records, before ordering or deduplication. */
+  candidates?: string[];
   /** Each alternative independently specifies both the conditions and the expected scan. */
   calculations: Calculation[];
 };
@@ -36,20 +40,23 @@ export function reportAnswerChecks({ values, token, separator = "" }: Answer, an
   };
 }
 
-function sameConditions(a: ReportAnalysisInput, b: ReportAnalysisInput) {
+function differentConditions(a: ReportAnalysisInput, b: ReportAnalysisInput) {
   // Match literals with the same Unicode case folding as the scanner. Only
   // terms within one filter are interchangeable. A proposal adds no filter.
   const equal = (x?: string, y?: string) => x === y || (x !== undefined && y !== undefined
     && new RegExp("^" + reportLiteral(x) + "$", "iu").test(y));
   const includes = (xs: string[] = [], ys: string[] = []) => ys.every(y => xs.some(x => equal(x, y)));
-  return a.operation === b.operation && a.nth === b.nth && a.equals === b.equals && a.extract === b.extract
-    && isDeepStrictEqual(new Set(a.splitOn), new Set(b.splitOn))
-    && equal(a.records, b.records) && equal(a.after, b.after) && equal(a.before, b.before)
-    && (["where", "exclude", "previous", "next"] as const).every(k => includes(a[k], b[k]) && includes(b[k], a[k]));
+  return [
+    ...(["operation", "nth", "equals", "extract", "includeBounds"] as const).filter(k => a[k] !== b[k]),
+    ...(!isDeepStrictEqual(new Set(a.splitOn), new Set(b.splitOn)) ? ["splitOn"] : []),
+    ...(["records", "after", "before"] as const).filter(k => !equal(a[k], b[k])),
+    ...(["where", "exclude", "previous", "next"] as const).filter(k => !includes(a[k], b[k]) || !includes(b[k], a[k])),
+  ];
 }
 
 export type CalculationScore = {
   source: boolean; replayed: boolean; conditions?: boolean; scope?: boolean; result?: boolean; verified?: boolean;
+  differences?: { operation: ReportAnalysisInput["operation"]; unit: "item" | "match" | "row"; alternatives: string[][] };
 };
 
 export async function reportCalculations({ source, answer, calculations }: ReportTask, calls: Turn["calls"]) {
@@ -63,7 +70,8 @@ export async function reportCalculations({ source, answer, calculations }: Repor
     const output = call.output as Record<string, unknown> | undefined;
     const fromSource = input?.id === source.id && output?.id === source.id && call.state === "output-available"
       && output.status === "done" && output.notRunCount === (source.notRun?.length ?? 0);
-    const matches = approved.filter(plan => input && sameConditions(plan.query, input));
+    const alternatives = input ? approved.map(plan => differentConditions(plan.query, input)) : [];
+    const matches = approved.filter((_, i) => alternatives[i]?.length === 0);
     const scopeMatches = (plan: typeof approved[number]) => isDeepStrictEqual(plan.scope, output?.scope);
     let replayed = false;
     if (fromSource && input) {
@@ -84,6 +92,8 @@ export async function reportCalculations({ source, answer, calculations }: Repor
     }
     const result = output?.answer === answer.values.join(answer.separator ?? "");
     scores.push({ source: fromSource, conditions: matches.length > 0, scope: approved.some(scopeMatches), replayed, result,
+      ...(input && !matches.length && { differences: { operation: input.operation,
+        unit: input.splitOn ? "item" : input.extract ? "match" : "row", alternatives } }),
       verified: fromSource && replayed && result && matches.some(scopeMatches) });
   }
   return scores;
@@ -109,9 +119,11 @@ function reportReads(calls: Turn["calls"], source: Source, calculations: Calcula
     if (!output?.id) return [];
     const query = analysis ? undefined : checkSubagentsInput.safeParse(call.input).data;
     const plan = analysis ? analyzeReportInput.safeParse(call.input).data : undefined;
-    const completed = output.id === (plan ?? query)?.id && output.status === "done" && !output.error;
+    const completed = output.id === (plan ?? query)?.id && output.status === "done"
+      && (!output.error || (!analysis && reportWithHeldActions(output)));
     const target = completed && output.id === source.id && (analysis || output.title === source.title);
-    return [{ ...output, analysis, plan: completed ? plan : undefined, target, query, replayed: calculation?.replayed,
+    return [{ ...output, analysis, toolName: call.toolName, toolCallId: call.toolCallId,
+      plan: completed ? plan : undefined, target, query, replayed: calculation?.replayed,
       shownReportMatches: call.shownReportMatches }];
   });
 }
@@ -124,7 +136,19 @@ function rejectedSearchCursor(call: PersistedAssistantToolItem) {
   } catch { return false; }
 }
 
-function reportCoverage({ source, facts }: ReportTask, reads: ReturnType<typeof reportReads>) {
+type Range = { start: number; end: number };
+function covers(ranges: Range[], { start, end }: Range) {
+  let covered = start;
+  for (const range of ranges) {
+    if (range.start > covered) break;
+    covered = Math.max(covered, range.end);
+    if (covered >= end) return true;
+  }
+  return false;
+}
+
+function reportCoverage({ source, facts, candidates = [] }: ReportTask, reads: ReturnType<typeof reportReads>,
+  visible?: ReportVisibility) {
   const { text, notRun = [] } = source;
   const original = JSON.stringify({ report: text, notRun });
   const view = { id: source.id, title: source.title, report: text, notRun, status: "done" as const, error: null };
@@ -132,27 +156,36 @@ function reportCoverage({ source, facts }: ReportTask, reads: ReturnType<typeof 
   // Map body positions to the serialized record so a search and a page can
   // supply adjacent parts of a passage. Never include pending actions.
   const position = (index: number) => '{"report":"'.length + JSON.stringify(text.slice(0, index)).length - 2;
-  if (!facts.length || new Set(facts).size !== facts.length) throw new Error("Expected distinct report passages");
-  const required = facts.map(fact => {
+  if (!facts.length || new Set(facts).size !== facts.length || new Set(candidates).size !== candidates.length) {
+    throw new Error("Expected distinct report passages");
+  }
+  const locate = (fact: string) => {
     const index = text.indexOf(fact);
     if (!fact || index < 0 || index !== text.lastIndexOf(fact)) throw new Error("Report passage must identify one location");
     return { fact, start: position(index), end: position(index + fact.length) };
-  });
+  };
+  const required = facts.map(locate), eligible = candidates.map(locate);
   const direct = new Set<string>(), examples = new Set<string>();
-  const ranges: { start: number; end: number }[] = [];
+  const ranges: Range[] = [], finalRanges: Range[] = [], finalExamples = new Set<string>();
+  const ordered = (a: Range, b: Range) => a.start - b.start;
   let firstEvidenceRead = 0;
   for (const [i, read] of reads.entries()) {
     if (!read.target) continue;
+    const retained = visible ? visibleLength(visible, read.toolName, read.toolCallId, read) : 0;
     if (read.analysis) {
       // Replay verifies all excerpt positions, including both neighbors.
       // A scan count alone never adds a passage to either coverage measure.
       if (!read.replayed) continue;
-      for (const row of read.examples ?? []) {
+      for (const [index, row] of (read.examples ?? []).entries()) {
         for (const quote of [row, row.previous, row.next]) {
-          if (quote) for (const fact of facts) if (quote.text.includes(fact)) examples.add(fact);
+          if (!quote) continue;
+          for (const fact of facts) if (quote.text.includes(fact)) examples.add(fact);
+          if (index < retained) {
+            for (const fact of [...facts, ...candidates]) if (quote.text.includes(fact)) finalExamples.add(fact);
+          }
         }
       }
-    } else if (direct.size < facts.length) {
+    } else {
       // Older receipts may lack counters. Any recorded counters describe the
       // original page, before the model's visible passages were shortened.
       if (read.notRunCount !== undefined && read.notRunCount !== notRun.length) continue;
@@ -171,32 +204,39 @@ function reportCoverage({ source, facts }: ReportTask, reads: ReturnType<typeof 
         const next = page.matches[shown]?.matchStart ?? page.nextSearchOffset;
         if (next !== undefined) issued.add(next);
         cursors.set(search, issued);
-        for (const hit of page.matches.slice(0, shown)) {
-          ranges.push({ start: position(hit.start), end: position(hit.start + hit.text.length) });
+        for (const [index, hit] of page.matches.slice(0, shown).entries()) {
+          const range = { start: position(hit.start), end: position(hit.start + hit.text.length) };
+          ranges.push(range);
+          if (index < retained) finalRanges.push(range);
         }
       } else if (read.report === text && !read.query?.offset) {
-        ranges.push({ start: 0, end: position(text.length) });
+        const range = { start: position(0), end: position(text.length) };
+        ranges.push(range);
+        if (retained === text.length) finalRanges.push(range);
       } else if (typeof read.fragment === "string" && read.fragment && read.offset === (read.query?.offset ?? 0)
         && original.slice(read.offset, read.offset + read.fragment.length) === read.fragment) {
         ranges.push({ start: read.offset, end: read.offset + read.fragment.length });
+        if (retained) finalRanges.push({ start: read.offset, end: read.offset + retained });
       }
-      ranges.sort((a, b) => a.start - b.start);
-      for (const { fact, start, end } of required) {
-        let covered = start;
-        for (const range of ranges) {
-          if (range.start > covered) break;
-          covered = Math.max(covered, range.end);
-        }
-        if (covered >= end) direct.add(fact);
-      }
+      ranges.sort(ordered);
+      for (const item of required) if (covers(ranges, item)) direct.add(item.fact);
     }
     if (!firstEvidenceRead && facts.every(fact => direct.has(fact) || examples.has(fact))) firstEvidenceRead = i + 1;
   }
-  return { firstEvidenceRead, readReceipt: firstEvidenceRead > 0, directCoverage: direct.size === facts.length,
-    coveredPassages: direct.size, requiredPassages: facts.length };
+  const body = { start: position(0), end: position(text.length) };
+  const checks = { firstEvidenceRead, readReceipt: firstEvidenceRead > 0, directCoverage: direct.size === facts.length,
+    coveredPassages: direct.size, requiredPassages: facts.length, fullReportRead: covers(ranges, body),
+    ...(eligible.length && { requiredCandidates: eligible.length }), finalVisibilityKnown: visible !== undefined };
+  finalRanges.sort(ordered);
+  const shown = (item: typeof required[number]) => covers(finalRanges, item) || finalExamples.has(item.fact);
+  const passages = required.filter(shown).length, records = eligible.filter(shown).length;
+  return { ...checks, ...(visible && {
+    finalFullReport: covers(finalRanges, body), finalVisiblePassages: passages, finalEvidence: passages === required.length,
+    ...(eligible.length && { finalVisibleCandidates: records, finalCandidatesComplete: records === eligible.length }),
+  }) };
 }
 
-export async function scoreReport(task: ReportTask, { answer, finalAnswer, calls, tools }: Turn, delivered: boolean) {
+export async function scoreReport(task: ReportTask, { answer, finalAnswer, calls, tools }: Turn, delivered: boolean, visible?: ReportVisibility) {
   const calculations = await reportCalculations(task, calls);
   const reads = reportReads(calls, task.source, calculations);
   const searches = reads.filter(read => Array.isArray(read.matches));
@@ -204,14 +244,14 @@ export async function scoreReport(task: ReportTask, { answer, finalAnswer, calls
   const permitted = new Set(["findExtensionTools", "checkSubagents", "analyzeReport", "readConversationHistory", "updatePlan"]);
   const checks = {
     ...reportAnswerChecks(task.answer, answer, finalAnswer),
-    ...reportCoverage(task, reads),
+    ...reportCoverage(task, reads, visible),
     noNewWork: tools.every(name => permitted.has(name)) && calls.every(call => permitted.has(call.toolName)),
     delivered,
     reportReads: reads.length,
     reportSearches: searches.length,
     reportAnalyses: reads.filter(read => read.analysis).length,
     repeatedCalculations: plans.filter((plan, i) => plans.slice(0, i).some(prior =>
-      plan.id === prior.id && sameConditions(plan, prior))).length,
+      plan.id === prior.id && !differentConditions(plan, prior).length)).length,
     rejectedSearchCursors: calls.filter(rejectedSearchCursor).length,
     otherReportReads: reads.filter(read => !read.target).length,
     emptySearches: searches.filter(read => !read.matches?.length).length,

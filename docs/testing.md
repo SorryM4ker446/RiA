@@ -142,26 +142,32 @@ Run `npm run test:real -- --list` to list the available cases without providing 
 
 `npm run test:real` runs paid `@real` scenarios in Chromium. Choose `openrouter` or `deepseek` and an exact chat model ID from that provider's current catalogue. The runner reads `RIA_REAL_API_KEY` or asks for the key without echoing it. Keep keys out of commands and reports. The fixture checks the OpenRouter key status and requires a positive remaining limit when the provider returns one. It checks that the selected provider's catalogue refresh succeeded and lists the model before registering it.
 
-Each scenario starts its own service with a temporary database and the selected chat model (`tests/helpers/real-model.ts`). Use one worker. The runner collects the application's reported usage after each test and keeps the total in the run's temporary directory across worker replacements. Once known charges reach `--max-usd` (default $0.05), it skips the remaining tests. A test can include multiple attempts and exceed this threshold. Calls of unknown cost are counted separately. Use a provider limit for a hard cap. If a worker exits without settling a started test, the next worker stops before making more calls.
+Each test starts an isolated service with a temporary database and the selected chat model. Use one worker. The service reserves part of `--max-usd` (default $0.05) before each model request, including retries, fallbacks and calls from sub-agents. Text estimates use the serialized input size, the quoted rates and the output limit. A large output limit alone can exceed the available budget. An unpriced request reserves the entire remainder. Actual prices, media and provider tools can exceed estimates. Use a provider limit for a hard cap.
+
+The service records requests and receipts in `test-results/e2e-*/real-*.requests.jsonl`. It releases unused reservations on settlement and stops sending on missing charges, invalid receipts, rate limiting or a charge above the reservation. A restart with an open reservation also stops dispatch. At teardown the runner checks the ledger against SQLite and cumulative OpenRouter key usage. A delayed balance leaves the full recorded spend in the budget. Unexpected extra usage stops further tests. Keep the key dedicated to the run and check the final balance before starting another run.
+
+DeepSeek's catalogue provides no rate. Set both `RIA_REAL_INPUT_PER_MILLION` and `RIA_REAL_OUTPUT_PER_MILLION` in USD per million tokens to allow estimates from token receipts. These retain the configured cost source. Without prices or reported USD usage the first unknown charge stops the run.
 
 `real-conversations.spec.ts` checks message identities and saved replies across four simultaneous conversations, reload, stop and follow-up. `real-steering.spec.ts` holds a local extension's response while the user revises the request. It checks that the same turn uses the revised instruction, calls the extension once and restores the correct answer on reload. In delegation scenarios the evaluator waits for background reports and includes the resulting parent replies before removing the workspace.
 
 `real-eval.spec.ts` (`@eval`) scores observable results against fixed scenarios. Set `RIA_EVAL_REPEATS` (default 3) for repeated scenarios. Longer restart and verification cases run once. The configured Playwright reporter records the selected plan, Git revision, working tree status, provider, model and threshold before workers start. Attempts append start and result events to `RIA_EVAL_OUT` (default `.desktop-data/eval/latest.jsonl`). Keep the configured reporter when collecting results. Replacing it with `--reporter=list` loses the plan.
 
+For interrupted evaluations, use a new `RIA_EVAL_OUT` and pass `--resume-from <prior.jsonl>` with the same model, provider, selection and repeat count. The previous file must contain one suite. The runner rejects a nonempty output file. Only planned rounds with no start or result are eligible. A budget stop leaves subsequent rounds unstarted even within the same test. Completed, failed and interrupted attempts stay in the original log. For another interruption, resume from the latest run. Check prior spend and set the remaining budget explicitly. A resume starts a new budget.
+
 ### Selecting evaluations
 
-All 86 scored tests are registered by default. They cover 110 distinct scenarios. Select them with `-g "@eval"` or narrow the run by tag. Both `@eval` and unfiltered `test:real` include the 25 practical tests and 15 sub-agent context comparisons. A full run can incur additional charges, especially for multi-turn work. Use `-g "@eval" --grep-invert "@context-modes"` for the 71 tests outside the context comparisons.
+All 90 scored tests are registered by default. They cover 114 distinct scenarios. Select them with `-g "@eval"` or narrow the run by tag. Both `@eval` and unfiltered `test:real` include the 29 practical tests and 15 sub-agent context comparisons. A full run can incur additional charges, especially for multi-turn work. Use `-g "@eval" --grep-invert "@context-modes"` for the 75 tests outside the context comparisons.
 
 The counts below refer to Playwright tests. A test can score multiple scenarios and carry several tags. Matching more than one tag in the same run selects the test once.
 
 | Area | Tags and test counts |
 | --- | --- |
-| Fixed comparisons and practical work | `@baseline` (12), `@practical` (25), `@workflow` (32) |
+| Fixed comparisons and practical work | `@baseline` (12), `@practical` (29), `@workflow` (36) |
 | Conversation and sources | `@conversation` (3), `@quick-chat` (1), `@research` (2), `@knowledge` (3), `@memory` (3) |
 | Files and terminal | `@workspace-files` (7), `@workspace-tasks` (8), `@terminal-evidence` (9), `@terminal-operations` (14) |
 | Builds and revisions | `@build-diagnostics` (4), `@toolchain` (1), `@project-verification` (2), `@edit-conflict` (2), `@document-revision` (1) |
 | Tool use and longer tasks | `@tool-selection` (2), `@approvals` (4), `@checklist` (4), `@scheduled-tasks` (2), `@compaction` (4), `@recovery` (9) |
-| Delegation and background reports | `@delegation` (21), `@handoff-verification` (2), `@context-modes` (15), `@report-retrieval` (4), `@report-analysis` (6) |
+| Delegation and background reports | `@delegation` (21), `@handoff-verification` (2), `@context-modes` (15), `@report-retrieval` (4), `@report-analysis` (10) |
 | Image requirements | `@image-model` (3) needs an image model. `@vision` (2) needs a chat model with image input. `@image-inspection` (2) compares inspection with and without image input. |
 
 Preview the selection without contacting a provider. Use the runner directly for expressions containing shell metacharacters on Windows.
@@ -203,20 +209,20 @@ To compare report retrieval, run `-g "@report-retrieval" --repeat-each=2` with t
 
 `reportReads` counts successful reads by ID, including searches. `firstEvidenceRead` gives the first read by which all required passages were available, or zero if incomplete. `multipleExcerpts` counts searches with several passages. Nearby hits can share a passage. Search continuation uses `nextSearchOffset` with the same ID and literal. Full JSON pages use a separate `nextOffset`. `rejectedSearchCursors` counts explicit cursor rejections even after recovery. `repeatedCalculations` counts repeated queries on the same source, ignoring filter order and changes to the proposed answer. A repeated call may be useful after context loss.
 
-The report summary separates the following checks. Run `node --import ./tests/helpers/register-typescript.ts --test tests/harness/evaluation.test.ts tests/harness/report-evaluation.test.ts` to check the scoring offline with synthetic replies and the local report calculator.
+The report summary separates the following checks. Run `node --import ./tests/helpers/register-typescript.ts --test tests/harness/evaluation.test.ts tests/harness/report-evaluation.test.ts tests/harness/report-visibility.test.ts tests/harness/real-budget.test.ts` to check scoring, visible evidence and request accounting offline.
 
 - **Ordered values** checks the sequence of identifiers or numbers in the last answer step, including duplicates. When step data is absent it uses the saved visible text. **Format** checks the entire visible reply for the requested number of values, syntax and separator. These checks describe the text even if delivery failed. Review ambiguous prose manually, especially negations or discussion of several candidates.
-- **Answer reported** requires a successful saved message with a `reported` disposition and success of any linked final run. **Strict passes** retain the exact reply, source evidence, allowed tools, delivery of the seeded reports and execution checks. An unexecuted action can produce a `blocked` disposition on a correct read-only answer.
+- **Answer reported** requires a successful saved message with a `reported` disposition and success of any linked final run. **Strict passes** retain the exact reply, source evidence, allowed tools, delivery of the seeded reports and execution checks. A held action from the current task can block delivery. Reading an earlier report in a new manual question leaves its held actions unexecuted and allows the answer to be reported.
 - **Direct coverage** counts required passages in saved `checkSubagents` results from the target report. The evaluator replays searches, follows returned cursors and respects the saved limit on visible matches. **Evidence** also accepts matching excerpts from a replayed `analyzeReport` result, including adjacent records. A scan total adds no direct coverage. Saved results cannot prove every passage reached the model after context compression.
 - **Verified calculation** requires one call with the correct source, a declared query and its full expected scope, a matching result and a successful replay on the original body. The individual columns can reflect different calls. A replay can reproduce an incorrect query or an unavailable result. The evaluator accepts reordered literal filters and ignores the proposed `verify` value when comparing conditions. Alternative extraction patterns or query strategies need explicit expectations. Source and replay apply to attempts with a calculation. Tasks without a single expected calculation, such as a pair of independent selections, skip the other calculation checks.
 
 ### Practical workflows
 
-Select all 25 with `-g "@practical"` or choose a group below. Each practical test runs once per Playwright repetition. These cases are separate from `@baseline`. The terminal and workspace groups share three repair tests, so their union selects 19 tests.
+Select all 29 with `-g "@practical"` or choose a group below. Each practical test runs once per Playwright repetition. These cases are separate from `@baseline`. The terminal and workspace groups share three repair tests, so their union selects 19 tests.
 
 | Selector | Tasks | Evidence |
 | --- | --- | --- |
-| `@report-analysis` | 6 | Immediate neighbors, reverse order, an empty selection, repeated tags, signed decimals in a bounded interval and member IDs shared across groups. Pending edits are excluded. |
+| `@report-analysis` | 10 | Immediate neighbors, reverse and filtered order, empty selections, repeated and compound tags, signed totals with exclusive and inclusive endpoints, and IDs shared across groups. Proposed edits stay outside the evidence. |
 | `@terminal-operations` | 14 | A permanent failure, one permitted retry, a background stderr diagnostic, separate working directories, a pricing repair, build diagnostics, two project repairs, a delegated log audit and two decisions about rerunning incomplete work. |
 | `@handoff-verification` | 2 | Inspect two saved background results by ID. The same success text appears in a completed report and a truncated one. Reuse completed work and rerun only the incomplete check. |
 | `@build-diagnostics` | 4 | Three Node fixtures simulate compiler diagnostics inside real child processes. Distinguish a masked failure from a warning, then trace a first error and a distant result on the same stderr log. The fourth test runs the local toolchain. |
@@ -246,7 +252,7 @@ npm.cmd run test:real -- --provider openrouter --model $modelId --max-usd 0.05 -
 node scripts/eval-report.mjs $env:RIA_EVAL_OUT
 ```
 
-Each invocation of `test:real` starts a fresh spending threshold. For the baseline comparison, keep the same model and repeat count and choose a budget based on the sample.
+Each invocation of `test:real` starts a fresh spending budget, including a resumed run. For the baseline comparison, keep the same model and repeat count and choose a budget based on the sample.
 
 ```powershell
 $env:RIA_EVAL_OUT = ".desktop-data/eval/baseline.jsonl"
@@ -270,7 +276,11 @@ Run `node scripts/eval-report.mjs <file>` to compare suites. Each table shows th
 
 The evaluator matches each submitted message to its saved reply and linked runs in the isolated SQLite database. A restart scenario checks the interrupted execution and its continuation explicitly. The trace retains execution status, offered tools when available, steps, approvals, model calls, context limits and compaction counts. Calls without a usage link are counted separately and excluded from the attributed totals. Their presence marks cost comparisons as incomplete. The JSONL omits answer text, tool inputs and outputs, reasoning and free-form error text. Model and application failures with identifiable causes are separated from environment problems, unmet acceptance checks and unclassified exceptions.
 
+When an application request can be linked unambiguously, its transport record distinguishes the saved thinking preference, actual outgoing controls, response model and provider, quantization and reasoning usage. Missing fields remain unknown. Each record includes the tool definition digest, tool count, response batch size and applicable limits. Concurrent calls with ambiguous ownership remain in the spending ledger.
+
 Only synthetic report scenarios explicitly configured to retain replies write a separate `<RIA_EVAL_OUT>.reports.jsonl` file. Match it to the main trace by `attemptId`. It contains the complete visible reply, the last step's text, delivery state and per-call calculation checks. Keep this file local. The summary command reads only the main log.
+
+Report scoring preserves the original whole-turn checks. For a verified final request, `finalFullReport` measures the target body, `finalEvidence` measures required passages and `finalCandidatesComplete` checks the independently specified candidate set before selection or deduplication. A retained tool excerpt or a replayed example can support a passage. Summary text alone cannot. Missing or ambiguous final requests set `finalVisibilityKnown` to false. Unmeasured candidate sets stay out of the denominator.
 
 The `@workflow` scenarios cover cited handoffs, code and spreadsheet verification, long context, restart recovery, corrected file organization instructions and a manually triggered unattended task. This filter also selects the practical workspace and report analysis cases. Where the fixture provides independent evidence, checks count false completion claims, missed constraints, duplicate operations, successful recovery and scripted user interventions. Keep the same model, budget, repeat count and scenario filter when comparing changes.
 
@@ -279,7 +289,7 @@ $env:RIA_EVAL_OUT = ".desktop-data/eval/workflows.jsonl"
 npm.cmd run test:real -- --provider openrouter --model $modelId --max-usd 0.15 --max-failures=1 -g "@workflow"
 ```
 
-The picture scenarios need an image model of the same provider, added to the library and made the default with `--image-model`. The `pictures:` scenario checks drawing, editing by media ID and answering a how-to question without a generation. The `picture inspection` scenarios check the reply with and without visual input. Both use the same real chat model. The latter disables image input in its temporary model library. The usage report includes an OpenRouter image charge when the provider supplies it. The spending threshold uses known costs after each test, so check provider billing when a call has unknown cost.
+The picture scenarios need an image model of the same provider, added to the library and made the default with `--image-model`. The `pictures:` scenario checks drawing, editing by media ID and answering a how-to question without a generation. The `picture inspection` scenarios check the reply with and without visual input. Both use the same real chat model. The latter disables image input in its temporary model library. The usage report includes an OpenRouter image charge when the provider supplies it. Image generation reserves the remaining budget before dispatch. An unknown charge stops subsequent requests until a new run. Check provider billing before resuming.
 
 ```powershell
 $imageId = Read-Host "OpenRouter image model ID"

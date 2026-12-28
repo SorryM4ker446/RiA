@@ -1,4 +1,5 @@
 import { DatabaseSync } from "node:sqlite";
+import { charges, requestLog } from "./real-budget";
 import { ASSISTANT_TOOL_MESSAGE_PREFIX, decodePersistedAssistantToolMessage, decodePersistedUserMessage } from "../../src/lib/ai/ui-message";
 import { backgroundTerminalResultSchema } from "../../src/lib/terminal/schema";
 
@@ -199,10 +200,14 @@ export function executionTrace(file: string, before: ReturnType<typeof beginTrac
         };
       });
     const stages = new Set([...runs.map(run => run.id), ...replies.map(reply => reply.usageId)].filter(Boolean));
-    const observed = db.prepare(`SELECT usageId, modelProvider, modelId, source, status, fallback, errorCode, costSource,
+    const observed = db.prepare(`SELECT id, usageId, modelProvider, modelId, source, status, fallback, errorCode, costSource,
       inputTokens, outputTokens, durationMs, costUsd FROM model_requests WHERE rowid > ? ORDER BY rowid`)
       .all(before.request);
-    const requests = observed.filter(row => row.usageId != null && stages.has(String(row.usageId)));
+    const ledger = charges(requestLog(file));
+    const requests = observed.filter(row => row.usageId != null && stages.has(String(row.usageId))).map(row => {
+      const sent = [...ledger.requests.values()].filter(item => item.requestId === row.id);
+      return Object.assign(row, { transport: sent.length ? sent : undefined });
+    });
     // Calls without a usage link cannot be attributed by time alone.
     const unattributedRequests = observed.filter(row => row.usageId == null).length;
     // A task can time out before its conversation or prompt ID is known.

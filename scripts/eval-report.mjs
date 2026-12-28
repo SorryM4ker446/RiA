@@ -135,6 +135,12 @@ for (const [id, rows] of sessions) {
     console.log("| " + [`${reports.filter(row => row.status === "passed").length}/${reports.length}`,
       ...["answerReported", "answerValuesMatch", "formatCorrect", "directCoverage", "readReceipt", "calculationSource",
         "calculationConditions", "calculationScope", "calculationReplay", "calculationResult", "calculationVerified"].map(ratio)].join(" | ") + " |");
+    const unknown = reports.filter(row => !row.checks?.finalVisibilityKnown).length;
+    console.log("\nFinal request coverage counts retained tool passages and replayed examples. Candidate checks require an explicit nonempty set.");
+    console.log("\n| Full body read during turn | Full body in final request | Required passages in final request | All candidates in final request | Unknown final visibility |");
+    console.log("| --- | --- | --- | --- | --- |");
+    console.log("| " + [...["fullReportRead", "finalFullReport", "finalEvidence", "finalCandidatesComplete"].map(ratio),
+      `${unknown}/${reports.length}`].join(" | ") + " |");
   }
   console.log("\nUsage includes linked requests only. Folds count in-turn compactions. Tool definitions are estimated tokens averaged over the last step of each saved reply. A dash indicates missing data.");
   console.log("\n| Scenario | Input tokens | Output tokens | Summary calls | Folds | Mean tool definitions | Discovery calls | History reads | Log reads | Agent checks | Failed tools | Terminal runs | Status checks | Stop calls |");

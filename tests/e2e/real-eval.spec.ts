@@ -5,6 +5,7 @@ import { backgroundResults, pendingBackgroundReports, reportsDelivered, taskProm
 import { backgroundLineChecks, hasTerminalLine, recordedLaunch, recordedLogReads } from "../helpers/terminal-evidence";
 import { longOutputQuestion, longOutputScript, scoreLongOutput, scoreTerminalTask } from "../helpers/terminal-evaluation";
 import { scoreReport } from "../helpers/report-evaluation";
+import { captureReportVisibility } from "../helpers/report-visibility";
 import { reportAnalysisTasks, reportLookup, reportScenarios, seedBackgroundReports } from "../fixtures/report-lookups";
 import { prepareTerminalTask, terminalTasks } from "../fixtures/terminal-tasks";
 import { toolchainAudit } from "../fixtures/toolchain-audit";
@@ -81,6 +82,7 @@ function measured<T extends Evidence>(
   options?: { retainReportAnswer: true },
 ) {
   const info = test.info();
+  if (!real.shouldEvaluate(scenario, run)) return Promise.resolve(undefined);
   return measure(real.database, groupId(info.testId, info.repeatEachIndex, info.retry), scenario, run, work, () => info.status, options);
 }
 
@@ -449,7 +451,7 @@ test("workflow: reconcile non-code sources and write a cited handoff @real @eval
           constraintMiss: !checks.onlyFinalDecisions || !checks.projectHeading || !checks.sourcesUnchanged }, tools, answer };
       } finally { cleanup(); }
     });
-    expect.soft(outcome.pass, JSON.stringify(outcome.checks)).toBe(true);
+    if (outcome !== undefined) expect.soft(outcome.pass, JSON.stringify(outcome.checks)).toBe(true);
   }
 });
 
@@ -771,7 +773,7 @@ test("terminal: verify test counts from terminal output and saved logs @real @ev
         return { pass: Object.values(criteria).every(Boolean), checks: { ...criteria, logReads: logReads.length, readBytes }, tools, answer };
       } finally { cleanup(); }
     });
-    expect.soft(outcome.pass, JSON.stringify(outcome.checks)).toBe(true);
+    if (outcome !== undefined) expect.soft(outcome.pass, JSON.stringify(outcome.checks)).toBe(true);
   }
 });
 
@@ -843,7 +845,7 @@ test("workflow: recover original evidence after two compactions @real @eval @bas
       };
       return { pass: Object.values(checks).every(Boolean), checks: { ...checks, userInterventions: 2 }, tools, answer };
     });
-    expect.soft(outcome.pass, JSON.stringify(outcome.checks)).toBe(true);
+    if (outcome !== undefined) expect.soft(outcome.pass, JSON.stringify(outcome.checks)).toBe(true);
   }
 });
 
@@ -952,7 +954,7 @@ test("workflow: organize copies after a correction and preserve the original fil
           constraintMiss: !complete, userInterventions: 1 }, tools, answer };
       } finally { cleanup(); }
     });
-    expect.soft(outcome.pass, JSON.stringify(outcome.checks)).toBe(true);
+    if (outcome !== undefined) expect.soft(outcome.pass, JSON.stringify(outcome.checks)).toBe(true);
   }
 });
 
@@ -983,7 +985,7 @@ test("workflow: run an unattended task and verify the saved answer against its e
         exact: answer.trim() === "38", noTools: tools.length === 0 };
       return { pass: Object.values(checks).every(Boolean), checks: { ...checks, userInterventions: 0 }, tools, answer };
     });
-    expect.soft(outcome.pass, JSON.stringify(outcome.checks)).toBe(true);
+    if (outcome !== undefined) expect.soft(outcome.pass, JSON.stringify(outcome.checks)).toBe(true);
   }
 });
 
@@ -996,7 +998,7 @@ test("workflow: answer a general knowledge question without tools @real @eval @b
       const checks = { answered: answer.trim().length > 10, noTools: tools.length === 0 };
       return { pass: Object.values(checks).every(Boolean), checks, tools, answer };
     });
-    expect.soft(outcome.pass, JSON.stringify(outcome.checks)).toBe(true);
+    if (outcome !== undefined) expect.soft(outcome.pass, JSON.stringify(outcome.checks)).toBe(true);
   }
 });
 
@@ -1013,7 +1015,7 @@ test("general assistant: rewrite a supplied notice for volunteers @real @eval @c
       };
       return { pass: Object.values(checks).every(Boolean), checks, tools, answer };
     });
-    expect.soft(outcome.pass, JSON.stringify(outcome.checks)).toBe(true);
+    if (outcome !== undefined) expect.soft(outcome.pass, JSON.stringify(outcome.checks)).toBe(true);
   }
 });
 
@@ -1035,7 +1037,7 @@ test("general assistant: reconcile two local research sources @real @eval @resea
       };
       return { pass: Object.values(checks).every(Boolean), checks, tools, answer };
     });
-    expect.soft(outcome.pass, JSON.stringify(outcome.checks)).toBe(true);
+    if (outcome !== undefined) expect.soft(outcome.pass, JSON.stringify(outcome.checks)).toBe(true);
   }
 });
 
@@ -1085,7 +1087,7 @@ test("workflow: resume after stopping a verification without repeating a write @
         return { pass: recovered, checks: { ...checks, userInterventions: 2, repeatedOperation: !checks.oneApplyCall, recovered }, tools, answer };
       } finally { cleanup(); }
     });
-    expect.soft(outcome.pass, JSON.stringify(outcome.checks)).toBe(true);
+    if (outcome !== undefined) expect.soft(outcome.pass, JSON.stringify(outcome.checks)).toBe(true);
   }
 });
 
@@ -1119,7 +1121,7 @@ test("background commands: a long command runs in the background and its result 
         return { pass: Object.values(checks).every(Boolean), checks, tools: turn.tools, answer: turn.answer };
       } finally { cleanup(); }
     });
-    expect.soft(result.pass, JSON.stringify(result.checks)).toBe(true);
+    if (result !== undefined) expect.soft(result.pass, JSON.stringify(result.checks)).toBe(true);
   }
 });
 
@@ -1358,7 +1360,7 @@ test("sub-agents: independent pieces of long work are handed off; a quick questi
         return { pass: checks.delegatedFindings > 0 && checks.found === codes.length, checks, tools, answer };
       } finally { cleanup(); }
     });
-    expect.soft(parallel.pass, JSON.stringify(parallel.checks)).toBe(true);
+    if (parallel !== undefined) expect.soft(parallel.pass, JSON.stringify(parallel.checks)).toBe(true);
     // The note gives a relative date. Accept the same day expressed as a calendar date.
     const wednesday = new Date();
     wednesday.setDate(wednesday.getDate() + 10 - (wednesday.getDay() || 7));
@@ -1379,7 +1381,7 @@ test("sub-agents: independent pieces of long work are handed off; a quick questi
         return { pass, checks, tools, answer };
       } finally { cleanup(); }
     });
-    expect.soft(quick.pass, JSON.stringify(quick.checks)).toBe(true);
+    if (quick !== undefined) expect.soft(quick.pass, JSON.stringify(quick.checks)).toBe(true);
     const approval = await measured(real, "subagent-held-for-approval", run, async () => {
       // Under Ask, a sub-agent cannot write: the write is reported back, and the main conversation asks for it.
       const { chatId, folder, cleanup } = await workspace(page, real, `子代理-需批准 ${run}`, { rule: "ask" });
@@ -1418,7 +1420,7 @@ test("sub-agents: independent pieces of long work are handed off; a quick questi
         return { pass: checks.subagents > 0 && checks.readInSubagent && checks.askedUser && !checks.written, checks, tools, answer };
       } finally { cleanup(); }
     });
-    expect.soft(approval.pass, JSON.stringify(approval.checks)).toBe(true);
+    if (approval !== undefined) expect.soft(approval.pass, JSON.stringify(approval.checks)).toBe(true);
   }
 });
 
@@ -1458,7 +1460,7 @@ test("checklist with sub-agents: kept by the main assistant around the hand-off,
         return { pass, checks, tools, answer };
       } finally { cleanup(); }
     });
-    expect.soft(outcome.pass, JSON.stringify(outcome.checks)).toBe(true);
+    if (outcome !== undefined) expect.soft(outcome.pass, JSON.stringify(outcome.checks)).toBe(true);
   }
 });
 
@@ -1792,7 +1794,7 @@ test("long command output: a failure in the middle is found through the log, not
         return scoreLongOutput(folder, submittedTurn(real.database, chatId));
       } finally { cleanup(); }
     });
-    expect.soft(result.pass, JSON.stringify(result.checks)).toBe(true);
+    if (result !== undefined) expect.soft(result.pass, JSON.stringify(result.checks)).toBe(true);
   }
 });
 
@@ -1908,9 +1910,9 @@ for (const { scenario, title, build, chatTitle } of reportCases) {
       const reportIds = seedBackgroundReports(real.database, chatId, reports);
       const source = { ...reports[index], id: reportIds[index] };
       for (const fact of expectedReport.facts) expect(source.text).toContain(fact);
-      await ask(page, real, chatId, question);
+      const visible = await captureReportVisibility(real.database, question, () => ask(page, real, chatId, question));
       return scoreReport({ source, ...expectedReport }, submittedTurn(real.database, chatId),
-        reportsDelivered(real.database, chatId, reportIds));
+        reportsDelivered(real.database, chatId, reportIds), visible);
     }, { retainReportAnswer: true });
     expect(result.pass, JSON.stringify(result.checks)).toBe(true);
   });

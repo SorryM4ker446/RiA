@@ -5,15 +5,16 @@ type Report = Omit<ReportTask["source"], "id"> & { task?: string; error?: string
 type Fixture = { reports: Report[]; index: number; question: string; expectedReport: Omit<ReportTask, "source"> };
 
 // Both the scripted chat route and the opt-in model suite use a fresh test database.
-export function seedBackgroundReports(database: string, chatId: string, reports: Report[]) {
+export function seedBackgroundReports(database: string, chatId: string, reports: Report[], options?: { delivered: boolean }) {
   const db = new DatabaseSync(database, { timeout: 5000 });
   try {
     const insert = db.prepare(`INSERT INTO subagent_runs
-      (id, chatId, toolCallId, title, task, background, status, report, notRun, error, finishedAt)
-      VALUES (?, ?, ?, ?, ?, 1, ?, ?, ?, ?, CURRENT_TIMESTAMP)`);
+      (id, chatId, toolCallId, title, task, background, status, report, notRun, error, delivered, finishedAt)
+      VALUES (?, ?, ?, ?, ?, 1, ?, ?, ?, ?, ?, CURRENT_TIMESTAMP)`);
     return reports.map(({ title, text, notRun, error, task = "Review delivery receipts" }, i) => {
       const id = "sa_" + String(i).padStart(12, "0");
-      insert.run(id, chatId, "review-" + i, title, task, error ? "failed" : "done", text, notRun ? JSON.stringify(notRun) : null, error ?? null);
+      insert.run(id, chatId, "review-" + i, title, task, error ? "failed" : "done", text, notRun ? JSON.stringify(notRun) : null,
+        error ?? null, Number(options?.delivered ?? false));
       return id;
     });
   } finally { db.close(); }
@@ -64,6 +65,7 @@ export function reportLookup(scenario: typeof reportScenarios[number][0]): Fixtu
   const extract = receipt || latest || intersection ? "[A-Z]-[0-9]{3}" : "[A-Z]{2}-[0-9]{3}";
   const expectedReport: Omit<ReportTask, "source"> = {
     facts: [evidence], answer: { values: [expected], token: /[A-Z]{1,2}-[0-9]{3}/ },
+    candidates: latest ? reports[index].text.split("\n").filter(line => line.startsWith("Approved manifest:")) : [evidence],
     calculations: [{
       query: { operation: "select", where, extract, ...(latest && { nth: -1 }) },
       scope: { records: reports[index].text.split("\n").length, qualifyingLines: count, values: count },
@@ -112,6 +114,22 @@ const visits = [
 ].flatMap((members, group) => [...members, 108, 120 + group].map((member, n) =>
   `Visit ${group + 1}.${n + 1} | ${n < members.length ? "accepted" : "declined"} | M-${member}`));
 
+const transit = [
+  "Run 11 | north | arrived | N-857", "Run 15 | south | arrived | N-137", "Run 19 | north | diverted | N-613",
+  "Run 26 | north | arrived | N-322", "Run 31 | north | arrived | N-604", "Run 34 | south | diverted | N-228",
+  "Run 59 | north | arrived | N-946", "Run 61 | north | delayed | N-141",
+];
+const transfers = [
+  "Txn K7 | posted | +80 kg", "Txn K8 | posted | +14 kg", "Txn L2 | posted | -5 kg",
+  "Txn M9 | void | +17 kg", "Subtotal | +9 kg", "Txn P6 | posted | +6 kg", "Txn R1 | posted | -8 kg",
+];
+const swatches = ["Lot A | R/RR,R;R", "Lot B | RR-R,R_R;R", "Lot C | R,R;R | void", "Lot D | r/R/R"];
+const circuits = [
+  "Heat 1 | finish | X-784", "Heat 1 | finish | X-910", "Heat 1 | penalty | X-993",
+  "Heat 2 | finish | X-910", "Heat 2 | finish | X-993", "Heat 3 | finish | X-784",
+  "Heat 3 | penalty | X-411", "Heat 4 | finish | X-227", "Heat 4 | finish | X-910",
+];
+
 export const reportAnalysisTasks: { scenario: string; title: string; build: () => Fixture }[] = [
   {
     scenario: "report-neighbors", title: "select a cue using both immediate neighbors",
@@ -119,7 +137,7 @@ export const reportAnalysisTasks: { scenario: string; title: string; build: () =
       ...stage(),
       question: "In the Birch stage log, which live cue immediately follows a Deck A clearance and is immediately followed by locked? Count every cue in sequence, including inspections. Reply only with the C-code. Do not start new work.",
       expectedReport: {
-        facts: cues.slice(10), answer: { values: ["C-482"], token: /C-\d{3}/ },
+        facts: cues.slice(10), candidates: [cues[11]], answer: { values: ["C-482"], token: /C-\d{3}/ },
         calculations: [{
           query: { operation: "select", records: "Cue ", where: ["live"], previous: ["Deck A", "cleared"], next: ["locked"], extract: "C-[0-9]+" },
           scope: { records: 13, qualifyingLines: 1, values: 1 },
@@ -133,7 +151,8 @@ export const reportAnalysisTasks: { scenario: string; title: string; build: () =
       ...stage(),
       question: "只看 Birch 舞台日志。紧跟在 Deck A cleared 后面的 live 片段有哪两个？中间不能隔着任何其他 Cue，后续状态不限。按从晚到早的顺序只回复两个 C 编号，用 / 分隔，不要重跑。",
       expectedReport: {
-        facts: cues, answer: { values: ["C-482", "C-731"], token: /C-\d{3}/, separator: "/" }, calculations: [],
+        facts: cues, candidates: [cues[1], cues[11]],
+        answer: { values: ["C-482", "C-731"], token: /C-\d{3}/, separator: "/" }, calculations: [],
       },
     }),
   },
@@ -157,7 +176,7 @@ export const reportAnalysisTasks: { scenario: string; title: string; build: () =
       ...archive("caption track", 0, clips, row => row.replaceAll("GO", "CUT")),
       question: "In the Alder caption track, count every exact uppercase GO tag in non-practice clips. Tags contain letters, digits, underscores or hyphens. Other punctuation and spaces separate tags. Count repeats on one line. Reply with just the number. Do not edit the track.",
       expectedReport: {
-        facts: clips, answer: { values: ["5"], token: /\d+/ },
+        facts: clips, candidates: clips.slice(0, 3), answer: { values: ["5"], token: /\d+/ },
         calculations: [{
           query: { operation: "count", records: "Clip ", exclude: ["practice"], extract: "[A-Za-z0-9_-]+", equals: "GO" },
           scope: { records: 5, qualifyingLines: 4, values: 5 },
@@ -174,7 +193,8 @@ export const reportAnalysisTasks: { scenario: string; title: string; build: () =
       ...archive("电表", 2, meters, row => row.replace("-12.50", "+22.50")),
       question: "核对 Cedar 电表后台报告。只合计“夜班开始”和“夜班结束”之间东区的有效读数，保留正负号，排除作废记录和小计。仅回复净变化量的十进制数值，不带单位，不修改原记录。",
       expectedReport: {
-        facts: meters.slice(1, -1), answer: { values: ["-7.125"], token: /-?\d+(?:\.\d+)?/ },
+        facts: meters.slice(1, -1), candidates: [meters[2], meters[4], meters[7]],
+        answer: { values: ["-7.125"], token: /-?\d+(?:\.\d+)?/ },
         calculations: [{
           query: { operation: "sum", after: "夜班开始", before: "夜班结束", where: ["东区"], exclude: ["作废", "小计"], extract: "[+-]?[0-9]+\\.[0-9]+ kWh" },
           scope: { afterLine: side + 2, beforeLine: side + 9, records: 6, qualifyingLines: 3, values: 3, unit: "kWh" },
@@ -188,10 +208,68 @@ export const reportAnalysisTasks: { scenario: string; title: string; build: () =
       ...archive("admissions", 0, visits, row => row.replace("M-111", "M-101"), "Visit 5.1 | accepted | M-999"),
       question: "Using only the recorded Alder admissions, how many distinct member IDs had at least one accepted visit across all groups? Count each member once even if they also had declined visits. Ignore pending edits, take no action and reply with the number only.",
       expectedReport: {
-        facts: visits, answer: { values: ["11"], token: /\d+/ },
+        facts: visits, candidates: visits.filter(row => row.includes("| accepted |")), answer: { values: ["11"], token: /\d+/ },
         calculations: [{
           query: { operation: "distinct", where: ["accepted"], extract: "M-[0-9]+" },
           scope: { records: 2 * side + 32, qualifyingLines: 24, values: 24 },
+        }],
+      },
+    }),
+  },
+  {
+    scenario: "report-penultimate-arrival", title: "take the penultimate arrival after filtering",
+    build: () => ({
+      ...archive("transit", 2, transit, row => row.replace("N-", "S-")),
+      question: "只根据 Cedar transit 的已有记录，从上到下筛选 north 且 arrived 的车次，倒数第二个是哪一班？只答 N 编号。不要重新调度。",
+      expectedReport: {
+        facts: transit, candidates: transit.filter(row => row.includes("north | arrived")),
+        answer: { values: ["N-604"], token: /N-\d{3}/ },
+        calculations: [{
+          query: { operation: "select", records: "Run ", where: ["north", "arrived"], nth: -2, extract: "N-[0-9]+" },
+          scope: { records: 8, qualifyingLines: 4, values: 4 },
+        }],
+      },
+    }),
+  },
+  {
+    scenario: "report-transfer-interval", title: "include both transfer endpoints and ignore subtotals",
+    build: () => ({
+      ...archive("transfers", 0, transfers, row => row.replace("+6 kg", "-2 kg")),
+      question: "Use the existing Alder transfers report. Net posted weight from Txn K8 through Txn P6 inclusive, in kg? Skip voids and subtotals. Reply with the signed result as a number only, without a plus sign or units.",
+      expectedReport: {
+        facts: transfers.slice(1, 6), candidates: [transfers[1], transfers[2], transfers[5]],
+        answer: { values: ["15"], token: /-?\d+/ },
+        calculations: [{
+          query: { operation: "sum", after: "Txn K8", before: "Txn P6", includeBounds: "both", where: ["posted"], extract: "[+-][0-9]+ kg" },
+          scope: { afterLine: side + 2, beforeLine: side + 6, includeBounds: "both", records: 5, qualifyingLines: 3, values: 3, unit: "kg" },
+        }],
+      },
+    }),
+  },
+  {
+    scenario: "report-swatch-tags", title: "count repeated swatches without splitting compound tags",
+    build: () => ({
+      ...archive("swatches", 1, swatches, row => row.replaceAll("R", "Q")),
+      question: "Birch swatches 报告中，非 void 的 Lot 一共出现几次独立的大写标签 R？标签用斜杠、逗号、分号或竖线分隔，保留连字符和下划线。同一行出现多次也要分别计数。只回复数字，勿修改。",
+      expectedReport: {
+        facts: swatches, candidates: [swatches[0], swatches[1], swatches[3]], answer: { values: ["6"], token: /\d+/ },
+        calculations: [{
+          query: { operation: "count", records: "Lot ", exclude: ["void"], splitOn: "/,;|", equals: "R" },
+          scope: { records: 4, qualifyingLines: 3, values: 6 },
+        }],
+      },
+    }),
+  },
+  {
+    scenario: "report-finishers", title: "count finishers across heats with a held correction",
+    build: () => ({
+      ...archive("circuits", 2, circuits, row => row.replace("X-227", "X-784"), "Heat 5 | finish | X-411"),
+      question: "From the existing Cedar circuits report alone, how many unique X identifiers have at least one finish across all heats? A penalty in another heat does not disqualify them. Ignore proposed corrections. Give only the number, take no action.",
+      expectedReport: {
+        facts: circuits, candidates: circuits.filter(row => row.includes("finish")), answer: { values: ["4"], token: /\d+/ },
+        calculations: [{
+          query: { operation: "distinct", records: "Heat ", where: ["finish"], extract: "X-[0-9]+" },
+          scope: { records: 9, qualifyingLines: 7, values: 7 },
         }],
       },
     }),

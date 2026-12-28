@@ -60,6 +60,29 @@ test("browser suites that own their servers build once without starting a shared
   } finally { remove(); }
 });
 
+test("real model recovery rejects missing arguments and a reused output before requesting credentials", () => {
+  const { root, remove } = createTempDirectory("ria-eval-resume-");
+  try {
+    const history = join(root, "prior.jsonl");
+    writeFileSync(history, "previous run");
+    const run = (...args: string[]) => spawnSync(process.execPath, [
+      "scripts/on-demand.mjs", "real", "--provider", "openrouter", "--model", "fixture", ...args,
+    ], {
+      encoding: "utf8", windowsHide: true,
+      env: { ...process.env, RIA_REAL_API_KEY: "", RIA_EVAL_OUT: history, RIA_EVAL_RESUME_FROM: "" },
+    });
+    for (const args of [["--resume-from"], ["--resume-from="], ["--resume-from", "--workers=1"], ["--max-usd"]]) {
+      const result = run(...args);
+      assert.equal(result.status, 2);
+      assert.match(result.stderr, /requires a value/);
+    }
+    const reused = run("--resume-from", history);
+    assert.equal(reused.status, 2);
+    assert.match(reused.stderr, /new RIA_EVAL_OUT/);
+    assert.equal(readFileSync(history, "utf8"), "previous run");
+  } finally { remove(); }
+});
+
 test("real model listings expose all evaluation groups by tag without a key or service", () => {
   function specs(suite: JSONReportSuite): JSONReportSpec[] {
     return [...suite.specs, ...(suite.suites ?? []).flatMap(specs)];
@@ -84,13 +107,13 @@ test("real model listings expose all evaluation groups by tag without a key or s
         assert.ok(Array.isArray(scenarios) && scenarios.length && scenarios.every(id => typeof id === "string" && id.trim()), spec.title);
         return scenarios;
       }));
-      assert.equal(ids.length, 110);
+      assert.equal(ids.length, 114);
       assert.equal(new Set(ids).size, ids.length, "a scenario may only appear in one test");
     }
     return selected.map(spec => spec.title);
   }
   const evaluations = list().filter(line => line.includes("@eval"));
-  assert.equal(evaluations.length, 86);
+  assert.equal(evaluations.length, 90);
   assert.equal(new Set(evaluations).size, evaluations.length);
   assert.equal(evaluations.filter(line => line.includes("@baseline")).length, 12);
   for (const line of evaluations) {
@@ -124,11 +147,11 @@ test("real model listings expose all evaluation groups by tag without a key or s
   assert.match(review[0], /subagent-context-review-fork /);
 
   const practical = evaluations.filter(line => line.includes("@practical"));
-  assert.equal(practical.length, 25);
+  assert.equal(practical.length, 29);
   assert.deepEqual(list("@practical"), practical);
   assert.ok(practical.every(line => !line.includes("@baseline")));
   for (const [tag, count] of Object.entries({
-    "@terminal-operations": 14, "@workspace-tasks": 8, "@report-analysis": 6, "@build-diagnostics": 4,
+    "@terminal-operations": 14, "@workspace-tasks": 8, "@report-analysis": 10, "@build-diagnostics": 4,
     "@project-verification": 2, "@edit-conflict": 2, "@document-revision": 1, "@toolchain": 1, "@handoff-verification": 2,
   })) assert.equal(practical.filter(line => line.includes(tag)).length, count, tag);
   assert.equal(practical.filter(line => line.includes("@delegation") && line.includes("@terminal-evidence")).length, 1);

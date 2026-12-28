@@ -1,10 +1,11 @@
 import type { FullConfig, Reporter, Suite, TestCase, TestResult } from "@playwright/test/reporter";
 import { spawnSync } from "node:child_process";
-import { appendEval, attemptId, EVAL_PLAN, groupId } from "./eval-records";
+import { appendEval, attemptId, EVAL_PLAN, groupId, remainingEvaluations } from "./eval-records";
 
 // Register the filtered suite before the first worker starts. Even a killed worker
 // cannot lose the unstarted repetitions or the attempt it had already opened.
 export default class EvalReporter implements Reporter {
+  private remaining?: ReturnType<typeof remainingEvaluations>;
   private register(test: TestCase, retry: number) {
     const description = test.annotations.find(item => item.type === EVAL_PLAN)?.description;
     if (!description) return;
@@ -12,6 +13,7 @@ export default class EvalReporter implements Reporter {
     const { repeats, scenarios } = JSON.parse(description) as { repeats: number; scenarios: string[] };
     for (let run = 1; run <= repeats; run++) {
       for (const scenario of scenarios) {
+        if (this.remaining && (retry || !this.remaining(test.id, test.repeatEachIndex, scenario, run))) continue;
         appendEval({ event: "planned", group, scenario, run, attemptId: attemptId(group, scenario, run) });
       }
     }
@@ -20,6 +22,7 @@ export default class EvalReporter implements Reporter {
   onBegin(_config: FullConfig, suite: Suite) {
     const tests = suite.allTests().filter(test => test.annotations.some(item => item.type === EVAL_PLAN));
     if (!tests.length || process.argv.includes("--list")) return;
+    this.remaining = remainingEvaluations();
     const git = (...args: string[]) => spawnSync("git", args, { encoding: "utf8", windowsHide: true });
     const revision = git("rev-parse", "HEAD");
     const changes = git("status", "--porcelain");

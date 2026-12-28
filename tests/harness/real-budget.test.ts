@@ -1,0 +1,332 @@
+import assert from "node:assert/strict";
+import { mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
+import { tmpdir } from "node:os";
+import { join } from "node:path";
+import { DatabaseSync } from "node:sqlite";
+import { test, type TestContext } from "node:test";
+import { charges, checkEvaluationBudget, realBudget, reconcile, requestBudget } from "../helpers/real-budget";
+import { meteredFetch, requestDetails } from "../helpers/real-transport";
+import { attemptId, remainingEvaluations } from "../helpers/eval-records";
+
+function ledger(t: TestContext) {
+  const root = mkdtempSync(join(tmpdir(), "ria-request-test-"));
+  t.after(() => rmSync(root, { recursive: true, force: true }));
+  return { root, file: join(root, "requests.jsonl") };
+}
+
+test("recovery selects only unstarted planned rounds with matching model, scenario and repetition", t => {
+  const { file } = ledger(t);
+  const env = { ...process.env, RIA_EVAL_RESUME_FROM: file, RIA_REAL_PROVIDER: "openrouter", RIA_REAL_MODEL: "fixture", RIA_REAL_IMAGE_MODEL: "" };
+  const suite = { event: "suite", suiteId: "previous", provider: "openrouter", model: "fixture" };
+  const row = (event: string, scenario: string, run: number, retry = 0) => {
+    const group = "previous/selected/0/" + retry;
+    return { event, group, scenario, run, attemptId: attemptId(group, scenario, run) };
+  };
+  writeFileSync(file, [suite, row("planned", "first", 1), row("planned", "second", 1), row("planned", "first", 2),
+    row("started", "first", 1), { ...row("finished", "first", 1), status: "failed" },
+    row("planned", "first", 1, 1), row("started", "second", 1)].map(item => JSON.stringify(item)).join("\n"));
+  const remaining = remainingEvaluations(env)!;
+  assert.equal(remaining("selected", 0, "first", 1), false);
+  assert.equal(remaining("selected", 0, "second", 1), false);
+  assert.equal(remaining("selected", 0, "first", 2), true);
+  assert.equal(remaining("selected", 1, "first", 2), false);
+  assert.equal(remaining("different", 0, "first", 2), false);
+  assert.equal(remaining("selected", 0, "first", 3), false);
+  assert.throws(() => remainingEvaluations({ ...env, RIA_EVAL_OUT: file }), /separate/);
+  assert.throws(() => remainingEvaluations({ ...env, RIA_REAL_MODEL: "other" }), /matching/);
+  writeFileSync(file, "{");
+  assert.throws(() => remainingEvaluations(env));
+});
+
+test("a refusal or a fully spent limit leaves subsequent rounds available for recovery", t => {
+  const { file } = ledger(t);
+  const reserve = requestBudget(file, 1);
+  checkEvaluationBudget(file, 1);
+  reserve("first", 1, {})({ status: 200, costUsd: 1, response: {} });
+  assert.throws(() => checkEvaluationBudget(file, 1), /before the next round: budget/);
+  const second = ledger(t).file;
+  requestBudget(second, 1)("limited", 0.1, {})({ status: 429, costUsd: 0, response: {} });
+  assert.throws(() => checkEvaluationBudget(second, 1), /before the next round: rate-limited/);
+});
+
+test("concurrent admissions count open reservations and settle once even out of order", t => {
+  const { file } = ledger(t);
+  const reserve = requestBudget(file, 1);
+  const first = reserve("first", 0.5, {});
+  const second = reserve("second", 0.5, {});
+  assert.equal(charges(file).unknown, 2);
+  second({ status: 200, costUsd: 0.25, response: {} });
+  second({ status: 200, costUsd: 0, response: {} });
+  const third = reserve("third", 0.25, {});
+  assert.throws(() => reserve("fourth", 0.01, {}), /budget/);
+  third({ status: 200, costUsd: 0.125, response: {} });
+  first({ status: 200, costUsd: 0.5, response: {} });
+  const result = charges(file);
+  assert.deepEqual([result.requests.size, result.unknown, result.usd, result.stopped], [3, 0, 0.875, "budget"]);
+  assert.equal(result.requests.get(2)?.receipt?.costUsd, 0.25);
+  assert.throws(() => requestBudget(file, 1)("retry", 0.01, {}), /budget/);
+});
+
+test("restart restores known costs and an interrupted request prevents another dispatch", t => {
+  const { file } = ledger(t);
+  requestBudget(file, 1)("completed", 0.75, {})({ status: 200, costUsd: 0.5, response: {} });
+  requestBudget(file, 1)("interrupted", null, {});
+  const interrupted = charges(file);
+  assert.deepEqual([interrupted.usd, interrupted.unknown, interrupted.requests.get(2)?.reservedUsd], [0.5, 1, 0.5]);
+  assert.throws(() => requestBudget(file, 1)("retry", 0.01, {}), /unsettled-request/);
+  assert.equal(charges(file).requests.size, 2);
+});
+
+test("key usage can lag across workers, but excess billing or application disagreement stops the run", t => {
+  const { root, file } = ledger(t);
+  requestBudget(file, 1)("one", 0.5, {})({ status: 200, costUsd: 0.25, response: {} });
+  const wire = charges(file);
+  const usage = { requests: 1, costUsd: 0.25, unknownCostRequests: 0 };
+  const previous = 0.5;
+  const delayed = reconcile(usage, wire, previous, 0);
+  assert.deepEqual([delayed.stopped, delayed.costUsd, delayed.balancePending], [undefined, 0.25, true]);
+  const caughtUp = reconcile(usage, wire, previous, 0.75);
+  assert.deepEqual([caughtUp.stopped, caughtUp.balancePending], [undefined, false]);
+  for (const billed of [-0.01, 0.76]) assert.equal(reconcile(usage, wire, previous, billed).stopped, "accounting-mismatch");
+  assert.equal(reconcile({ ...usage, requests: 2 }, wire).stopped, "accounting-mismatch");
+  assert.equal(reconcile({ ...usage, unknownCostRequests: 1 }, wire).stopped, "unknown-cost");
+  const mismatch = reconcile({ ...usage, costUsd: 0.5 }, wire);
+  assert.equal(mismatch.stopped, "accounting-mismatch");
+  assert.equal(reconcile({ ...usage, costUsd: 0 }, wire).costUsd, 0.25);
+  const worker = realBudget(root, 1);
+  worker.begin();
+  worker.settle(mismatch, 7);
+  const replacement = realBudget(root, 1);
+  assert.deepEqual([replacement.usd, replacement.opening, replacement.stopped], [0.5, 7, "accounting-mismatch"]);
+});
+
+test("equal scenario totals cannot conceal swapped request charges", t => {
+  const { file } = ledger(t);
+  const reserve = requestBudget(file, 1);
+  reserve("a", 0.5, {})({ costUsd: 0.125, response: {}, status: 200 });
+  reserve("b", 0.5, {})({ costUsd: 0.25, response: {}, status: 200 });
+  const usage = { costUsd: 0.375, unknownCostRequests: 0, requests: 2, costs: new Map([["a", 0.25], ["b", 0.125]]) };
+  assert.equal(reconcile(usage, charges(file)).stopped, "accounting-mismatch");
+});
+
+test("request quotes use the highest input rate and effective limit, preserving unknown pricing", () => {
+  const rates = { prompt: "0.001", input_cache_write: "0.003", input_cache_read: "0.002", completion: "0.004", request: "0.01" };
+  const body = { model: "fixture", max_completion_tokens: 10 };
+  const priced = requestDetails(body, 20, rates, 100);
+  assert.ok(Math.abs(priced.estimate! - 0.11) < 1e-10);
+  assert.deepEqual([priced.configuration.sentLimit, priced.configuration.modelLimit], [10, 100]);
+  assert.ok(Math.abs(requestDetails({}, 20, rates, 100).estimate! - 0.47) < 1e-10);
+  assert.equal(requestDetails(body, 20, { ...rates, prompt: "unknown" }, 100).estimate, null);
+  assert.equal(requestDetails({}, 20, rates, null).estimate, null);
+  assert.equal(requestDetails({ ...body, modalities: ["text", "image"] }, 20, rates, 100).estimate, null);
+});
+
+const endpoint = "https://openrouter.ai/api/v1/chat/completions";
+const post = (extra: Record<string, unknown> = {}) => ({
+  method: "POST", body: JSON.stringify({ model: "fixture", max_tokens: 5, ...extra }),
+});
+
+function transport(t: TestContext, fetch: typeof globalThis.fetch, limit = 1) {
+  const { file, root } = ledger(t);
+  const database = join(root, "app.db");
+  const db = new DatabaseSync(database);
+  try {
+    db.exec(`CREATE TABLE model_requests (id TEXT, status TEXT, modelProvider TEXT, modelId TEXT);
+      CREATE TABLE account_preferences (id TEXT PRIMARY KEY, settings TEXT);
+      INSERT INTO model_requests VALUES ('chat-1', 'pending', 'openrouter', 'fixture');`);
+    const library = ["openrouter", "deepseek"].map(providerId => ({
+      providerId, modelId: "fixture", maxOutputTokens: 100, pricing: { prompt: "0", completion: "0.01" },
+    }));
+    db.prepare("INSERT INTO account_preferences VALUES ('local', ?)").run(JSON.stringify({
+      thinking: { enabled: true, effort: null }, library,
+    }));
+  } finally { db.close(); }
+  function update(sql: string) {
+    const writer = new DatabaseSync(database);
+    try { writer.exec(sql); } finally { writer.close(); }
+  }
+  return { file, update, send: meteredFetch(fetch, database, file, limit) };
+}
+
+test("a standalone DeepSeek search reserves unpriced usage against its tool request without storing the query", async t => {
+  const { send, file, update } = transport(t, async () => Response.json({ results: [], usage: { cost: 0.03 } }));
+  update(`ALTER TABLE model_requests ADD COLUMN source TEXT;
+    INSERT INTO model_requests VALUES ('search', 'pending', 'deepseek', 'fixture', 'tool');`);
+  const input = { method: "POST", body: JSON.stringify({ query: "private query", count: 1, need_content: false }) };
+  await assert.rejects(send("https://api.deepseek.com/chat/completions", input), /No model/);
+  await (await send("https://api.deepseek.com/v1/tools/search", input)).json();
+  const { requests, usd } = charges(file);
+  assert.deepEqual([requests.size, requests.get(1)?.requestId, requests.get(1)?.reservedUsd, usd], [1, "search", 1, 0.03]);
+  assert.doesNotMatch(readFileSync(file, "utf8"), /private query/);
+});
+
+test("DeepSeek token receipts can settle against explicit rates without inventing an upstream bill", async t => {
+  const { send, file, update } = transport(t, async () => Response.json({ usage: { prompt_tokens: 10, completion_tokens: 2 } }));
+  update(`UPDATE account_preferences SET settings = json_set(settings, '$.rates',
+    json('{"deepseek:fixture":{"inputPerMillion":1,"outputPerMillion":4}}'))`);
+  await (await send("https://api.deepseek.com/chat/completions", post())).json();
+  const { receipt } = charges(file).requests.get(1)!;
+  assert.equal(receipt?.costUsd, 18 / 1e6);
+  assert.equal(receipt?.response.costSource, "configured");
+});
+
+test("a pending fetch reserves its share before any concurrent or unpriced call can dispatch", async t => {
+  let calls = 0;
+  let finish!: (value: Response) => void;
+  const pending = new Promise<Response>(resolve => { finish = resolve; });
+  const { send, file } = transport(t, async () => { calls++; return pending; }, 0.08);
+  const first = send(endpoint, post());
+  await assert.rejects(send(endpoint, post({ modalities: ["image"] })), /budget/);
+  assert.equal(calls, 1);
+  finish(Response.json({ usage: { cost: 0.02 } }));
+  await (await first).json();
+  assert.equal(charges(file).usd, 0.02);
+});
+
+function events(...parts: string[]) {
+  return new Response(new ReadableStream({
+    start(controller) {
+      for (const part of parts) controller.enqueue(new TextEncoder().encode(part));
+      controller.close();
+    },
+  }), { headers: { "Content-Type": "text/event-stream; charset=utf-8" } });
+}
+
+test("streaming keeps request preferences, sent parameters, provider usage and unique tool calls separate", async t => {
+  const parts = [
+    ': comment\r\ndata: {"provider":"via/router","model":"fixture-v2","quantization":"fp16","choices":[{"delta":{"tool_calls":[{"index":0}]}}]}\r\n\r\n',
+    'data: {"choices":[{"delta":{"tool_calls":[{"index":0},{"index":1}],"content":"private-output"}}]}\n\n',
+    'data: {"usage":{"cost":0.02,"completion_tokens_details":{"reasoning_',
+    'tokens":17}}}\n\ndata: [DONE]\n\n',
+  ];
+  const { send, file } = transport(t, async () => events(...parts));
+  const response = await send(endpoint, { ...post({
+    stream: true, messages: [{ role: "user", content: "private-input" }], parallel_tool_calls: true,
+    tools: [{ type: "function", function: { name: "private-tool", description: "private-schema" } }],
+  }), headers: { "X-Fixture": "private-header" } });
+  assert.equal(await response.text(), parts.join(""));
+  const request = charges(file).requests.get(1)!;
+  const config = request.configuration;
+  assert.equal(request.requestId, "chat-1");
+  assert.deepEqual(config.preference, { enabled: true, effort: null });
+  assert.deepEqual([config.model, config.reasoningEnabled, config.reasoningEffort, config.tools, config.parallelTools],
+    ["fixture", null, null, 1, true]);
+  assert.match(String(config.toolDigest), /^[0-9a-f]{64}$/);
+  assert.equal(request.receipt?.costUsd, 0.02);
+  const observed = request.receipt!.response;
+  assert.deepEqual([observed.provider, observed.model, observed.quantization, observed.reasoningTokens, observed.toolCalls],
+    ["via/router", "fixture-v2", "fp16", 17, 2]);
+  assert.doesNotMatch(readFileSync(file, "utf8"), /private-/);
+});
+
+test("fallback requests refresh preferences, rates and attribution, leaving concurrent identities unknown", async t => {
+  const { send, file, update } = transport(t, async () => Response.json({ usage: { cost: 0.02 } }));
+  update(`INSERT INTO model_requests VALUES ('chat-2', 'pending', 'openrouter', 'fixture');
+    UPDATE account_preferences SET settings = json_set(settings, '$.thinking.enabled', json('false'));`);
+  await (await send(endpoint, post({ reasoning: { enabled: false } }))).json();
+  update(`INSERT INTO model_requests VALUES ('fallback', 'pending', 'deepseek', 'fixture');
+    UPDATE account_preferences SET settings = json_set(settings, '$.thinking.enabled', json('true'),
+      '$.thinking.effort', 'high', '$.library[1].pricing.completion', '0.02');`);
+  const request = new Request("https://api.deepseek.com/chat/completions", post({ thinking: { type: "enabled" }, reasoning_effort: "high" }));
+  await (await send(request)).json();
+  const [first, fallback] = charges(file).requests.values();
+  assert.equal(first.requestId, null);
+  assert.deepEqual(first.configuration.preference, { enabled: false, effort: null });
+  assert.equal(first.configuration.reasoningEnabled, false);
+  assert.deepEqual([fallback.requestId, fallback.configuration.provider, fallback.reservedUsd], ["fallback", "deepseek", 0.1]);
+  assert.deepEqual(fallback.configuration.preference, { enabled: true, effort: "high" });
+  assert.deepEqual([fallback.configuration.reasoningEnabled, fallback.configuration.reasoningEffort], [true, "high"]);
+  assert.equal(fallback.receipt?.response.reasoningTokens, null);
+});
+
+for (const [name, reason, reply, cost] of [
+  ["HTTP 429", "rate-limited", () => Response.json({ error: { message: "private-error" }, usage: { cost: 0 } }, { status: 429 }), 0],
+  ["a negative charge", "unknown-cost", () => Response.json({ usage: { cost: -1 } }), null],
+  ["an unexpected price increase", "quote-exceeded", () => Response.json({ usage: { cost: 0.08 } }), 0.08],
+  ["a malformed event", "unreadable-receipt", () => events("data: malformed\n\n", 'data: {"usage":{"cost":0.03}}\n\n'), 0.03],
+  ["conflicting receipts", "unreadable-receipt", () => events('data: {"usage":{"cost":0.04}}\n\n', 'data: {"usage":{"cost":0}}\n\n'), 0.04],
+] as const) test(`retain observed spend and block retry after ${name}`, async t => {
+  let calls = 0;
+  const { send, file } = transport(t, async () => { calls++; return reply(); });
+  await (await send(endpoint, post())).text();
+  const wire = charges(file);
+  assert.equal(wire.requests.get(1)?.receipt?.costUsd, cost);
+  assert.equal(wire.stopped, reason);
+  await assert.rejects(send(endpoint, post()), new RegExp(reason));
+  assert.equal(calls, 1);
+  assert.doesNotMatch(readFileSync(file, "utf8"), /private-error/);
+});
+
+test("a failed fetch records the attempt without retaining the provider's exception text", async t => {
+  const { send, file } = transport(t, async () => { throw new Error("private-transport-detail"); });
+  await assert.rejects(send(endpoint, post()), /private-transport-detail/);
+  const wire = charges(file);
+  assert.deepEqual([wire.requests.size, wire.unknown, wire.stopped], [1, 1, "unknown-cost"]);
+  assert.equal(wire.requests.get(1)?.receipt?.failure, "transport");
+  assert.doesNotMatch(readFileSync(file, "utf8"), /private-transport-detail/);
+  await assert.rejects(send(endpoint, post()), /unknown-cost/);
+});
+
+test("cancelling a metered response cancels its source and retains an unknown charge", async t => {
+  let cancelled = 0;
+  const { send, file } = transport(t, async () => new Response(new ReadableStream({
+    start(controller) { controller.enqueue(new TextEncoder().encode("data: {}\n\n")); },
+    cancel() { cancelled++; },
+  }), { headers: { "Content-Type": "text/event-stream" } }));
+  const response = await send(endpoint, post({ stream: true }));
+  const reader = response.body!.getReader();
+  assert.equal((await reader.read()).done, false);
+  await reader.cancel();
+  assert.equal(cancelled, 1);
+  const wire = charges(file);
+  assert.deepEqual([wire.unknown, wire.stopped, wire.requests.get(1)?.receipt?.failure], [1, "unknown-cost", "cancelled"]);
+  await assert.rejects(send(endpoint, post()), /unknown-cost/);
+});
+
+for (const code of [429, "429"]) test(`a streamed ${typeof code} rate limit blocks retry even with a zero charge`, async t => {
+  const { send, file } = transport(t, async () => events(
+    "data: " + JSON.stringify({ error: { code, message: "private-error" }, usage: { cost: 0 } }) + "\n\n",
+    "data: [DONE]\n\n",
+  ));
+  await (await send(endpoint, post({ stream: true }))).text();
+  const wire = charges(file);
+  assert.deepEqual([wire.stopped, wire.requests.get(1)?.receipt?.status, wire.usd], ["rate-limited", 200, 0]);
+  await assert.rejects(send(endpoint, post()), /rate-limited/);
+  assert.doesNotMatch(readFileSync(file, "utf8"), /private-error/);
+});
+
+test("an invalid charge cannot be hidden by another receipt or configured token prices", async t => {
+  const observed = transport(t, async () => events('data: {"usage":{"cost":0.03}}\n\n', 'data: {"usage":{"cost":-1}}\n\n'));
+  await (await observed.send(endpoint, post({ stream: true }))).text();
+  assert.equal(charges(observed.file).usd, 0.03);
+  await assert.rejects(observed.send(endpoint, post()), /unreadable-receipt/);
+
+  const configured = transport(t, async () => Response.json({ usage: { cost: -1, prompt_tokens: 10, completion_tokens: 2 } }));
+  configured.update(`UPDATE account_preferences SET settings = json_set(settings, '$.rates',
+    json('{"deepseek:fixture":{"inputPerMillion":1,"outputPerMillion":4}}'))`);
+  const url = "https://api.deepseek.com/chat/completions";
+  await (await configured.send(url, post())).text();
+  assert.equal(charges(configured.file).unknown, 1);
+  await assert.rejects(configured.send(url, post()), /unknown-cost/);
+});
+
+for (const end of ["cancelled", "interrupted", "done"]) test(`stream ${end} after a charge releases budget only at completion`, async t => {
+  let source!: ReadableStreamDefaultController<Uint8Array>;
+  const { send, file } = transport(t, async () => new Response(new ReadableStream<Uint8Array>({
+    start(controller) {
+      source = controller;
+      const trailer = end === "done" ? "data: [DONE]\n\n" : "";
+      controller.enqueue(new TextEncoder().encode('data: {"usage":{"cost":0.02}}\n\n' + trailer));
+    },
+  }), { headers: { "Content-Type": "text/event-stream" } }));
+  const reader = (await send(endpoint, post({ stream: true }))).body!.getReader();
+  await reader.read();
+  if (end === "interrupted") {
+    source.error(new Error("stream disconnected"));
+    await assert.rejects(reader.read(), /disconnected/);
+  } else await reader.cancel();
+  const wire = charges(file);
+  assert.equal(wire.usd, 0.02);
+  assert.equal(wire.stopped, end === "done" ? undefined : "incomplete-receipt");
+  if (end !== "done") await assert.rejects(send(endpoint, post()), /incomplete-receipt/);
+});
