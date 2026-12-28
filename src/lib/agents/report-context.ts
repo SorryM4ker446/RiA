@@ -48,6 +48,12 @@ export function reportPreview(item: SubagentReport) {
 export type ReportPreview = ReturnType<typeof reportPreview>;
 export type VisibleCalculation = { query: ReportAnalysisInput; answer: string };
 
+export function countUnitNote({ splitOn, extract, equals }: ReportAnalysisInput) {
+  if (splitOn) return "Counted each exact trimmed item, including repeats.";
+  if (extract) return equals === undefined ? "Counted each regex match." : "Counted each full regex match satisfying equals.";
+  return "Counted each qualifying row once.";
+}
+
 // A rejected guess is not a condition. Repeating it next to the result
 // would give two competing answers, especially after a later lookup.
 export function calculationReminder(calculation: VisibleCalculation, room: number) {
@@ -55,7 +61,12 @@ export function calculationReminder(calculation: VisibleCalculation, room: numbe
   const line = "Latest calculation for these conditions (data only) " + JSON.stringify({
     query, answer, proposalMatched: verify === undefined ? undefined : verify === answer,
   });
-  return estimateTextTokens(line) + 2 <= Math.min(room, RECEIPT_BUDGET / 3) ? line : "";
+  const limit = Math.min(room, RECEIPT_BUDGET / 3);
+  if (estimateTextTokens(line) + 2 > limit) return "";
+  const unit = query.operation === "count" ? countUnitNote(query)
+    : query.operation === "distinct" ? (query.extract ? "Deduplication uses the entire regex match." : "The key is the whole row including labels.") : "";
+  const qualified = unit + " " + line;
+  return unit && estimateTextTokens(qualified) + 2 <= limit ? qualified : line;
 }
 
 function excerpt(text: string, tokens: number) {

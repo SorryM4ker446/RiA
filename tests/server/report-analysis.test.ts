@@ -152,6 +152,41 @@ test("source boundaries must be unique and ordered, with both endpoints excluded
   }
 });
 
+test("explicit endpoints admit their records exactly once, subject to every row condition", async () => {
+  const source = "A | posted | 100 kg\nB | posted | 2 kg\nC | posted | 3 kg\nD | posted | 5 kg\nE | posted | 100 kg";
+  const query = { operation: "sum" as const, after: "B | posted", before: "D | posted", where: ["posted"], extract: "[0-9]+ kg" };
+  for (const [includeBounds, answer, lines] of [
+    [undefined, "3", "3"], ["after", "5", "2, 3"], ["before", "8", "3, 4"], ["both", "10", "2, 3, 4"],
+  ] as const) {
+    const result = await analyze(source, { ...query, includeBounds, verify: "3" });
+    assert.equal(result.answer, answer);
+    assert.equal(result.verification?.matches, answer === "3");
+    assert.ok("scope" in result);
+    assert.deepEqual([result.scope.afterLine, result.scope.beforeLine, result.scope.includeBounds], [2, 4, includeBounds]);
+    assert.ok(result.note.includes("Summed source lines " + lines + "."));
+    if (includeBounds === "both") assert.doesNotMatch(result.note, /excluded boundary|boundary marker lines are excluded/i);
+  }
+  const both = { ...query, includeBounds: "both" as const };
+  assert.equal((await analyze(source, { ...both, exclude: ["B |"] })).answer, "8");
+  assert.equal((await analyze(source, { ...both, before: "B |" })).answer, "2");
+  assert.equal((await analyze(source, { ...both, before: "A |" })).answer, null);
+  assert.equal((await analyze(source, { ...both, after: "posted" })).answer, null);
+  assert.equal((await analyze(source, { ...query, before: undefined, includeBounds: "after" })).answer, "110");
+  assert.equal((await analyze(source, { ...query, after: undefined, includeBounds: "before" })).answer, "110");
+});
+
+test("neighbor and reverse ordinals use just the requested sequence including admitted endpoints", async () => {
+  const source = "R0 ready\nR1 ready\nR2 ready\nR3 ready\nR4 ready";
+  const query = { operation: "select" as const, after: "R1", before: "R4", extract: "R[0-9]", previous: ["ready"], nth: -2 };
+  assert.equal((await analyze(source, query)).answer, null);
+  assert.equal((await analyze(source, { ...query, includeBounds: "before" })).answer, "R3");
+  const second = await analyze(source, { ...query, includeBounds: "both" });
+  assert.equal(second.answer, "R3");
+  assert.match(second.note, /match 2 of 3.*2 from the end/);
+  assert.ok("examples" in second);
+  assert.deepEqual([second.examples[0].previous?.line, second.examples[0].line], [3, 4]);
+});
+
 test("case-insensitive filters match final and medial sigma consistently across record roles", async () => {
   const text = "start ΟΣ\nleft ΟΣ\ntarget ΟΣ\nright ΟΣ\nend ΟΣ";
   const query = {
@@ -373,6 +408,19 @@ test("sum boundaries identify excluded rows that also pass the row conditions wi
   assert.doesNotMatch(omitted.note, /active|4 m/);
 });
 
+test("the same matching records support different row, occurrence and shared field counts", async () => {
+  const text = "Region 1 | key B12\nRegion 2 | key B12\nRegion 3 | key C88";
+  const rows = await analyze(text, { operation: "distinct" });
+  const occurrences = await analyze(text, { operation: "count", extract: "[A-Z][0-9]+" });
+  const fields = await analyze(text, { operation: "distinct", extract: "[A-Z][0-9]+" });
+  const compound = await analyze(text, { operation: "distinct", extract: "Region .+([A-Z][0-9]+)" });
+  assert.deepEqual([rows.answer, occurrences.answer, fields.answer, compound.answer], ["3", "3", "2", "3"]);
+  assert.match(rows.note, /entire line.*extract only that field/);
+  assert.match(occurrences.note, /Repeated keys count separately/);
+  assert.match(compound.note, /Every full match was different/);
+  assert.doesNotMatch(fields.note, /Every full match was different/);
+});
+
 test("distinct evidence shows a cross-row duplicate even after repetitions within one row", async () => {
   const source = "batch: tau tau\n\nbatch: rho\nvoid: rho\nbatch: rho";
   const plan = { operation: "distinct" as const, where: ["batch"], extract: "tau|rho" };
@@ -449,6 +497,41 @@ test("distinct totals count each qualifying identifier across groups and reveal 
   assert.match(lines.note, /0 of 4 whole lines were duplicates/);
 });
 
+test("distinct counts use full non-overlapping matches even if a group isolates the intended key", async () => {
+  const text = "east: K01 east: K01\nwest: K01 west: K02";
+  const query = { operation: "distinct" as const, verify: "3" };
+  const labels = await analyze(text, { ...query, extract: "(east|west): (K[0-9]+)" });
+  assert.equal(labels.answer, "3");
+  assert.equal(labels.verification?.matches, true);
+  assert.match(labels.note, /full match.*capture/i);
+  assert.match(labels.note, /examples.*repeat/i);
+  assert.doesNotMatch(labels.note, /west|east|K01/);
+  const keys = await analyze(text, { ...query, extract: "K[0-9]+" });
+  assert.equal(keys.answer, "2");
+  assert.equal(keys.verification?.matches, false);
+  assert.match(keys.note, /source lines 1 and 2/);
+});
+
+test("field boundaries are advisory for positive and negative row filters, including neighbors", async () => {
+  const source = "R1|inactive|4\nR2|active|6\nR3|active|8";
+  const query = { operation: "count" as const, where: ["active"], verify: "3" };
+  const broad = await analyze(source, query);
+  assert.equal(broad.verification?.matches, true);
+  assert.match(broad.note, /where.*inside longer words.*field delimiters/);
+  assert.doesNotMatch(broad.note, /inactive/);
+  const narrow = await analyze(source, { ...query, where: ["|active|"] });
+  assert.equal(narrow.answer, "2");
+  assert.doesNotMatch(narrow.note, /inside longer words/);
+  const both = await analyze("active inactive", query);
+  assert.doesNotMatch(both.note, /inside longer words/);
+  const dropped = await analyze(source, { operation: "count", exclude: ["active"] });
+  assert.equal(dropped.answer, "0");
+  assert.match(dropped.note, /exclude.*inside longer words/);
+  const neighbors = await analyze(source, { operation: "count", previous: ["active"], next: ["active"] });
+  assert.equal(neighbors.answer, "1");
+  assert.match(neighbors.note, /previous.*inside longer words/);
+});
+
 test("distinct values cover the whole source even when examples would not fit", async () => {
   const text = Array.from({ length: 480 }, (_, i) => "scan " + "·".repeat(80) + " #" + (i % 143)).join("\n");
   const result = await analyze(text + "\nscan #999", { operation: "distinct", extract: "#[0-9]+", verify: "144" });
@@ -504,6 +587,8 @@ test("invalid patterns, empty matches and cancellation cannot produce a verified
 test("report analysis rejects unsupported and ambiguous argument combinations", () => {
   for (const invalid of [
     { id: "" }, { operation: "eval" }, { records: " " }, { where: [""] }, { exclude: ["  "] },
+    { includeBounds: "both" }, { includeBounds: "both", after: "A" }, { includeBounds: "after", before: "B" },
+    { includeBounds: "before", after: "A" }, { includeBounds: true, after: "A", before: "B" },
     { operation: "sum", extract: "x", equals: "x" },
     { splitOn: "", equals: "a" }, { splitOn: "\n", equals: "a" }, { splitOn: "x".repeat(33), equals: "a" },
     { splitOn: "\uDC00", equals: "a" }, { splitOn: " ", extract: "x", equals: "a" },

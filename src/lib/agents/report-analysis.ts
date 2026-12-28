@@ -3,7 +3,7 @@ import { InvalidRegexError, regexMatches } from "@/lib/project-files/ripgrep";
 import { t } from "@/lib/locale";
 import { ApiError } from "@/lib/server/api-error";
 import { historyTextExcerpt } from "@/lib/chat/tool-history";
-import { reportLiteral } from "./report-context";
+import { countUnitNote, reportLiteral } from "./report-context";
 
 type Row = { line: number; text: string };
 type Value = { record: number; value: string; column: number };
@@ -122,11 +122,25 @@ function includesAll(terms?: string[]) {
   return (row?: Row) => !keys || (!!row && keys.every(pattern => pattern.test(row.text)));
 }
 
+// Recheck a retained (or excluded) row with word edges on just the ends
+// that are word characters. A separate whole occurrence already supports
+// the filter, even if an embedded substring also appears on this line.
+function wholeTerms(terms?: string[], any = false) {
+  const word = /[\p{L}\p{N}\p{M}\p{Pc}]/u;
+  const patterns = terms?.map(term => {
+    const points = [...term];
+    const left = word.test(points[0]) ? `(?<!${word.source})` : "";
+    const right = word.test(points.at(-1)!) ? `(?!${word.source})` : "";
+    return new RegExp(left + reportLiteral(term) + right, "iu");
+  });
+  return (row: Row) => !patterns || (any ? patterns.some(pattern => pattern.test(row.text)) : patterns.every(pattern => pattern.test(row.text)));
+}
+
 /** Compute over the authorized immutable body. No preview, search cursor,
  * pending action or model-provided copy of the source participates. */
 export async function analyzeReport(text: string, input: ReportAnalysisInput, signal?: AbortSignal) {
   signal?.throwIfAborted();
-  const { operation, records, after, before, where, exclude, previous, next, extract, splitOn, equals, nth, verify } = input;
+  const { operation, records, after, before, includeBounds, where, exclude, previous, next, extract, splitOn, equals, nth, verify } = input;
   const result = (answer: string | null, note: string) => ({
     operation, answer, note,
     verification: verify === undefined ? undefined : { matches: answer !== null && answer === verify },
@@ -143,7 +157,9 @@ export async function analyzeReport(text: string, input: ReportAnalysisInput, si
   }
   const start = after ? uniqueAnchor(lines, after) : 0;
   const end = before ? uniqueAnchor(lines, before) : Infinity;
-  if (start === null || end === null || start >= end) {
+  const includeStart = includeBounds === "after" || includeBounds === "both";
+  const includeEnd = includeBounds === "before" || includeBounds === "both";
+  if (start === null || end === null || start > end || (start === end && includeBounds !== "both")) {
     return unavailable("Anchors must each identify one line, in order. Omit after and before for the full body. Copy unique literal markers only for an explicit section.");
   }
   const key = records && literal(records);
@@ -154,9 +170,10 @@ export async function analyzeReport(text: string, input: ReportAnalysisInput, si
   const omittedLines: number[] = [];
   const matchingBoundaries: number[] = [];
   const sequence = lines.filter(row => {
-    if (operation === "sum" && (row.line === start || row.line === end) && (key || where)
+    const atExcludedMarker = (row.line === start && !includeStart) || (row.line === end && !includeEnd);
+    if (operation === "sum" && atExcludedMarker && (key || where)
       && (!key || key.test(row.text)) && current(row) && !rejected(row)) matchingBoundaries.push(row.line);
-    if (row.line <= start || row.line >= end) return false;
+    if (row.line < start || row.line > end || atExcludedMarker) return false;
     if (!key || key.test(row.text)) return true;
     // A narrow record marker can omit whole groups or endpoints. Leave
     // the sequence unchanged and report only the independent row filters.
@@ -172,11 +189,17 @@ export async function analyzeReport(text: string, input: ReportAnalysisInput, si
   // Resolve neighbours in the original sequence, before skipping a row
   // for the current candidate's filters or for a missing extracted value.
   let excluded = 0, candidates = 0, previousMatches = 0, nextMatches = 0;
+  const whole = { where: wholeTerms(where), previous: wholeTerms(previous), next: wholeTerms(next), exclude: wholeTerms(exclude, true) };
+  const embeddedFilters = new Set<string>();
+  const checkEdges = (field: keyof typeof whole, row: Row) => {
+    if (!embeddedFilters.has(field) && !whole[field](row)) embeddedFilters.add(field);
+  };
   const rejectedLists: Row[] = [];
   const filtered = sequence.flatMap((row, record) => {
     if (!current(row)) return [];
     if (rejected(row)) {
       excluded++;
+      checkEdges("exclude", row);
       if (splitOn) rejectedLists.push(row);
       return [];
     }
@@ -184,7 +207,11 @@ export async function analyzeReport(text: string, input: ReportAnalysisInput, si
     const left = preceding(sequence[record - 1]), right = following(sequence[record + 1]);
     if (left) previousMatches++;
     if (right) nextMatches++;
-    return left && right ? [{ record, text: row.text }] : [];
+    if (!left || !right) return [];
+    if (where) checkEdges("where", row);
+    if (previous) checkEdges("previous", sequence[record - 1]);
+    if (next) checkEdges("next", sequence[record + 1]);
+    return [{ record, text: row.text }];
   });
   let values: Value[] = [];
   let embedded = 0, rowsWithValues = 0;
@@ -218,7 +245,7 @@ export async function analyzeReport(text: string, input: ReportAnalysisInput, si
   } else {
     values = filtered.map(({ record, text }) => ({ record, value: text, column: 1 }));
   }
-  const scope = { afterLine: start || undefined, beforeLine: before ? end : undefined, records: sequence.length,
+  const scope = { afterLine: start || undefined, beforeLine: before ? end : undefined, ...(includeBounds && { includeBounds }), records: sequence.length,
     qualifyingLines: filtered.length, values: values.length,
     ...(embedded && { embeddedInWord: embedded, separate: values.length - embedded }) };
   // Explain the operations actually applied, even when a proposed number
@@ -233,6 +260,14 @@ export async function analyzeReport(text: string, input: ReportAnalysisInput, si
   if (matchingBoundaries.length) {
     checks.push(`Excluded boundary ${matchingBoundaries.length === 1 ? "line" : "lines"} ${matchingBoundaries.join(", ")} also matched the row filters. Check whether the requested range includes its endpoints.`);
   }
+  if (includeBounds) {
+    const markers = [...new Set([...(includeStart ? [start] : []), ...(includeEnd ? [end] : [])])];
+    checks.push(`Range includes marker ${markers.length === 1 ? "line" : "lines"} ${markers.join(", ")} before filtering.`);
+  }
+  if (embeddedFilters.size) {
+    checks.push(`Some ${[...embeddedFilters].join(", ")} conditions matched only inside longer words. For exact fields include the field delimiters.`);
+  }
+  if (extract?.includes("(")) checks.push("Each non-overlapping full match supplies a value, including text outside capture groups.");
   if (excluded) {
     checks.push(`After where, exclude dropped ${excluded} of ${candidates + excluded} whole rows.`);
     if (splitOn) {
@@ -295,16 +330,21 @@ export async function analyzeReport(text: string, input: ReportAnalysisInput, si
       else if (!example && first !== line) example = ` Counted the same value on source lines ${first} and ${line} once.`;
     }
     distinct = firstLine.size;
+    if (!extract) checks.push("The key is the entire line, including group and record labels. To deduplicate one field across groups, extract only that field.");
+    else if (values.length > 1 && distinct === values.length) {
+      checks.push("Every full match was different. Check that the key excludes varying row labels and surrounding fields.");
+    }
     checks.push(`Across all qualifying rows, ${values.length - distinct} of ${values.length} ${extract ? "values" : "whole lines"} were duplicates.` + example);
+    if (values.length > 1 && values[0].value === values[1].value) checks.push("The first examples repeat one key. The answer counts all unique keys.");
   }
   const answer = sum?.answer ?? selected?.value ?? String(distinct ?? values.length);
   if (operation === "count") {
-    if (splitOn) checks.push("Counted each exact trimmed item, including repeats.");
-    else if (extract) checks.push(equals === undefined ? "Counted each regex match." : "Counted each full regex match satisfying equals.");
-    else checks.push("Counted each qualifying row once.");
+    checks.push(countUnitNote(input));
+    if (!splitOn && values.length > 1) checks.push("Repeated keys count separately. For unique keys use distinct and extract only the key.");
   }
   if (selected) {
-    checks.push(`Selected ${extract ? "match" : "row"} ${index + 1} of ${values.length} in source order after filtering.`);
+    checks.push(`Selected ${extract ? "match" : "row"} ${index + 1} of ${values.length} in source order after filtering.`
+      + (nth && nth < 0 ? ` Position ${-nth} from the end.` : ""));
     const candidate = literal(answer);
     if (equals || (records && candidate.test(records)) || where?.some(term => candidate.test(term))) {
       checks.push("The selected value was already in the filters. This tests a candidate. To find an unknown value, filter by the requested properties.");
@@ -314,7 +354,7 @@ export async function analyzeReport(text: string, input: ReportAnalysisInput, si
     const line = (value: Value) => sequence[value.record].line;
     checks.push(values.length <= 8 ? `Summed source lines ${values.map(line).join(", ")}.`
       : `First and last summed lines are ${line(values[0])} and ${line(values.at(-1)!)}.`);
-    if (after || before) checks.push("Boundary marker lines are excluded. Check both ends and exceptions.");
+    if ((after || before) && !includeBounds) checks.push("Boundary marker lines are excluded. For inclusive endpoints use includeBounds.");
   }
   if (embedded) checks.push("Count includes matches inside words.");
   if (punctuation) checks.push("Punctuation between word characters can be part of a code even at a regex word boundary.");
