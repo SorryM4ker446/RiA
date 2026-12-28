@@ -188,22 +188,32 @@ export async function streamChatResponse(params: Omit<ChatAnswer, "modelMessages
         approvals.length = 0;
       };
       let finish: Extract<UIMessageChunk, { type: "finish" }> | undefined;
+      let failure: Extract<UIMessageChunk, { type: "error" }> | undefined;
       for (;;) {
         const item = await reader.read();
         if (item.done) break;
         if (item.value.type === "finish") finish = item.value;
+        else if (item.value.type === "error") failure ??= item.value;
         else if (item.value.type === "tool-approval-request") approvals.push(item.value);
         else {
-          if (item.value.type === "abort" || item.value.type === "error") publishApprovals(false);
+          if (item.value.type === "abort") publishApprovals(false);
           writer.write(item.value);
         }
       }
-      publishApprovals(settled?.outcome === "waiting_approval");
-      if (settled?.completion?.reason === "empty-report") {
+      publishApprovals(!failure && settled?.outcome === "waiting_approval");
+      // Like finish, the SDK's error ends the client reader immediately.
+      // Only publish it after persistence has settled the partial answer.
+      if (failure) writer.write(failure);
+      else if (settled?.completion?.reason === "empty-report") {
         writer.write({ type: "error", errorText: streamError(new ApiError({ code: "UPSTREAM_FAILED", message: t("chat.delivery.empty") })) });
       } else if (finish && settled) {
         const metadata = { ...finish.messageMetadata as object, completion: settled.completion };
-        writer.write({ ...finish, messageMetadata: metadata });
+        // Some adapters signal failure only in finishReason. The SDK treats
+        // a finish chunk as a normal close, even when no answer survived.
+        if (settled.completion?.reason === "provider-error") {
+          writer.write({ type: "message-metadata", messageMetadata: metadata });
+          writer.write({ type: "error", errorText: streamError(new ApiError({ code: "UPSTREAM_FAILED", message: t("server.model.failed") })) });
+        } else writer.write({ ...finish, messageMetadata: metadata });
       }
     }
     finally { reader.releaseLock(); }

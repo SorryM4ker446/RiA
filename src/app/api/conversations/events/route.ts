@@ -27,7 +27,7 @@ const KEEPALIVE_MS = 25_000;
  * connection stays open:
  *
  *   ready    — once, on connecting: the conversations answering now.
- *   turn     — a turn started or finished somewhere ({ type, chatId, source,
+ *   turn     — a turn started or finished somewhere ({ type, chatId, turnId, source,
  *              outcome?, title? }); a finished one names its conversation, for
  *              a notification about it.
  *   changed  — read the list again, or refresh the named read receipts.

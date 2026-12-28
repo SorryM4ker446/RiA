@@ -1,6 +1,7 @@
 import { canSteerText, steeringRequest, type SteeringSnapshot } from "@/lib/chat/steering";
 import { workspaceFetch } from "@/lib/workspace-client";
 import { Chat } from "@ai-sdk/react";
+import { readTurn, type ReadConnection, type TurnTransport } from "./turn-reader";
 import { chatQueueKey, NEW_CONVERSATION_DRAFT } from "../../../electron/chat-draft-policy";
 import { lastAssistantMessageIsCompleteWithApprovalResponses, type ChatTransport, type UIMessage } from "ai";
 import { chatApi, isConflictError, isNotFoundError, isSubmissionSaved } from "@/features/chat/api-client";
@@ -75,6 +76,9 @@ export function createUploadLock(changed: (busy: boolean, imageKey?: string) => 
 }
 
 export type SessionState = {
+  attaching?: boolean;
+  connection?: ReadConnection;
+  readFailure?: string;
   steering?: SteeringSnapshot & { ownerMessageId?: string };
   sendingUpdate?: boolean;
   sendingQueuedId?: string;
@@ -419,11 +423,17 @@ export class ConversationSession {
   private requestMessageId: string | null = null;
   private turnId: string | null = null;
   private readSequence = 0;
+  private reader?: AbortController;
+  private retryReader?: () => void;
+  private nextTurn?: string;
+  private serviceEnd?: { outcome?: string; errorCode?: string };
+  private earlyEnd?: { turnId: string; outcome?: string; errorCode?: string };
+  private missingResult = false;
   private opening?: Promise<boolean>;
   private updateRequest?: { target: string; draft: ComposerDraft; id: string };
   private queuedPost?: { item: QueuedMessage; resolve: (accepted: boolean) => void };
 
-  constructor(id: string, transport: ChatTransport<UIMessage>, options: { history?: HistoryState; readHistory?: HistorySource; isSaved?: typeof isSubmissionSaved } = {}) {
+  constructor(id: string, transport: TurnTransport, options: { history?: HistoryState; readHistory?: HistorySource; isSaved?: typeof isSubmissionSaved } = {}) {
     this.id = id;
     this.readHistory = options.readHistory ?? ((chatId, cursor, turnId, signal) => chatApi.listMessages(chatId, cursor, turnId, signal));
     this.isSaved = options.isSaved ?? isSubmissionSaved;
@@ -433,11 +443,27 @@ export class ConversationSession {
       draft: EMPTY_DRAFT, queue: [], submitting: null, regenerating: false, images: {}, videos: {},
     };
     const reading = (messageId: string | null, turnId: string | null) => {
+      this.retryReader = undefined;
+      this.nextTurn = undefined;
+      this.serviceEnd = undefined;
+      this.missingResult = false;
       this.requestMessageId = messageId;
       this.turnId = turnId;
       this.readSequence++;
       // Reattaching the reader does not cancel a POST already in flight.
-      this.set({ steering: undefined, ...(!this.updateRequest && { sendingUpdate: !!this.state.sendingQueuedId, updateError: false }) });
+      this.set({ connection: undefined, readFailure: undefined, steering: undefined, ...(!this.updateRequest && { sendingUpdate: !!this.state.sendingQueuedId, updateError: false }) });
+    };
+    const subscribe = (stream: Awaited<ReturnType<ChatTransport<UIMessage>["sendMessages"]>>) => {
+      if (!transport.resumeTurn) return stream;
+      const sequence = this.readSequence;
+      this.reader = new AbortController();
+      if (this.disposed) this.reader.abort();
+      return readTurn(stream, this.turnId, transport.resumeTurn.bind(transport, id), (connection, retry) => {
+        if (this.disposed || sequence !== this.readSequence) return;
+        this.retryReader = retry;
+        this.set({ connection });
+        if (connection && this.serviceEnd) this.reader?.abort();
+      }, this.reader.signal);
     };
     this.chat = new Chat<UIMessage>({
       id,
@@ -454,7 +480,7 @@ export class ConversationSession {
           }
           const sentRequest = transport.sendMessages({ ...request, headers });
           const opening = this.opening = sentRequest.then(() => true, () => false);
-          try { return await sentRequest; }
+          try { return subscribe(await sentRequest); }
           catch (error) {
             // Only an entry-point validation error establishes refusal without
             // an id. A stream error with the same code can come after a write.
@@ -467,29 +493,62 @@ export class ConversationSession {
         reconnectToStream: async request => {
           reading(null, null);
           const stream = await transport.reconnectToStream(request);
-          if (!stream || this.chat.lastMessage?.role !== "assistant") return stream;
-          // The SDK snapshots the last assistant *before* consuming the first
-          // event. A replacement must start at the question, while an approval
-          // continues the stored answer. Peek only at the reconnect preamble.
-          const [probe, replay] = stream.tee();
+          if (!stream) return null;
+          if (!transport.resumeTurn && this.chat.lastMessage?.role !== "assistant") return stream;
+          // The SDK snapshots the last assistant before reading the stream.
+          // A new question can commit after the initial history read, while
+          // an approval should continue the saved assistant unchanged.
+          const [probe, replay] = subscribe(stream).tee();
           const reader = probe.getReader();
-          const { value } = await reader.read();
-          void reader.cancel();
-          if (value?.type === "data-turn-replacement" && !this.disposed) {
-            const previous = this.chat.messages;
-            const index = previous.findIndex(message => message.role === "user" && message.id === value.data);
-            if (index < 0) { await replay.cancel(); return null; }
-            this.replacedOnReconnect = previous;
-            this.set({ regenerating: true });
-            this.chat.messages = previous.slice(0, index + 1);
+          let attached = false;
+          try {
+            while (!this.disposed) {
+              const { value } = await reader.read();
+              if (!value) {
+                this.missingResult = true;
+                this.reconcileFailure();
+                return null;
+              }
+              if (value.type === "data-turn-replacement") {
+                const previous = this.chat.messages;
+                const index = previous.findIndex(message => message.role === "user" && message.id === value.data);
+                if (index < 0) return null;
+                this.replacedOnReconnect = previous;
+                this.set({ regenerating: true });
+                this.chat.messages = previous.slice(0, index + 1);
+              } else if (value.type === "data-turn-identity" && typeof value.data === "string") {
+                this.identifyTurn(value.data);
+                this.set({ attaching: true });
+                continue;
+              } else if (this.turnId && (value.type === "data-context-status" || value.type === "data-turn-status" || value.type === "data-turn-steering")) {
+                continue;
+              } else if (value.type === "data-submission-saved" && typeof value.data === "string") {
+                const questionId = value.data;
+                const atQuestion = () => this.chat.lastMessage?.role === "user" && this.chat.lastMessage.id === questionId;
+                if (!atQuestion()) await this.readNewTurns(true);
+                if (!atQuestion()) {
+                  // A saved answer can overtake its reader during that read.
+                  if (this.chat.messages.some(message => message.role === "user" && message.id === questionId)) return null;
+                  throw new HistoryUnavailableError();
+                }
+              }
+              attached = true;
+              return replay;
+            }
+            return null;
+          } finally {
+            void reader.cancel().catch(() => {});
+            if (!attached) void replay.cancel().catch(() => {});
           }
-          return replay;
         },
       },
       sendAutomaticallyWhen: options => !this.state.recoveringApprovalId && lastAssistantMessageIsCompleteWithApprovalResponses(options),
       onData: part => {
         if (part.type === "data-submission-saved" && this.submission && part.data === this.submission.id) this.submission.confirm();
-        if (part.type === "data-turn-identity" && typeof part.data === "string") this.turnId = part.data;
+        if (part.type === "data-turn-identity" && typeof part.data === "string") {
+          this.identifyTurn(part.data);
+          this.set({ attaching: false });
+        }
         if (part.type === "data-turn-steering") {
           const snapshot = part.data as SteeringSnapshot;
           this.set({ steering: snapshot });
@@ -505,7 +564,9 @@ export class ConversationSession {
         let last = messages.at(-1);
         // A receipt confirms the question only. A stream may close cleanly
         // before the reply, or halfway through it, without a finish reason.
-        const endedAfterReceipt = this.state.submitting === null && !isAbort && !isError && finishReason === undefined;
+        this.missingResult = !isAbort && !isError && finishReason === undefined;
+        this.reconcileFailure();
+        const endedAfterReceipt = this.state.submitting === null && this.missingResult;
         if (this.submission && (isDisconnect || endedAfterReceipt)) this.submission.needsCatchUp = true;
         this.noteNotice({ state: "running" });
         // A disconnected reader can leave HTTP unresolved. The durable hold
@@ -535,6 +596,16 @@ export class ConversationSession {
           this.set({ recoveringApprovalId: last?.id });
           void this.loadHistory({ quiet: true });
           return;
+        }
+        // Approval continuations are submitted directly by the SDK. Wait for
+        // its reader and our last message edits to finish before reconciling.
+        if (!this.submission && !this.reconnecting && !this.state.regenerating) {
+          const sequence = this.readSequence;
+          queueMicrotask(() => {
+            if (this.disposed || this.readSequence !== sequence) return;
+            if (this.nextTurn) this.followNext();
+            else if (endedAfterReceipt && transport.resumeTurn) void this.addNewTurns();
+          });
         }
         if (!last || last.id !== message.id || last.role !== "assistant") return;
         if (!emptyAssistant(last)) {
@@ -1180,6 +1251,7 @@ export class ConversationSession {
       this.readOnce = true;
       if (unchangedHere && unsettled === this.unsettledRegeneration) this.unsettledRegeneration = undefined;
       this.set({ history: "ready", recoveringApprovalId: undefined });
+      this.followNext();
       return {};
     } catch (error) {
       if (!currentPage()) return {};
@@ -1342,6 +1414,7 @@ export class ConversationSession {
     } finally {
       if (!this.disposed) {
         await this.reconcileRegeneration(previous, this.readSequence !== reading ? this.turnId : null);
+        this.followNext();
       }
     }
   }
@@ -1514,6 +1587,7 @@ export class ConversationSession {
       this.submission = undefined;
       this.set({ submitting: null });
       if (catchUp) await this.addNewTurns();
+      this.followNext();
     }
   }
 
@@ -1528,9 +1602,11 @@ export class ConversationSession {
     if (this.state.submitting || this.state.savingEditId || this.state.regenerating || this.state.recoveringApprovalId) return;
     if (isAnswering(this.chat)) { this.following = true; return; }
     if (!answering) { this.following = false; return; }
-    if (this.state.history !== "ready" || this.following || this.reconnecting) return;
+    if (this.state.history !== "ready" || this.following || this.reconnecting || this.state.connection) return;
     this.following = true;
     this.reconnecting = true;
+    this.earlyEnd = undefined;
+    const previousError = this.chat.error;
     // A turn this window did not start began with a message of its own (a task's prompt, RiA's notice
     // that sub-agents ended), saved before it answers. Read first, so the answer follows that message
     // instead of being added to the last answer shown.
@@ -1540,6 +1616,21 @@ export class ConversationSession {
       })
       .finally(() => {
         this.reconnecting = false;
+        this.earlyEnd = undefined;
+        this.set({ attaching: false });
+        // The GET itself or its identity preamble can fail before a bound
+        // reader exists. Offer a fresh attachment without looping on errors.
+        if (!this.disposed && (!this.turnId || this.chat.error instanceof HistoryUnavailableError) && this.chat.error && this.chat.error !== previousError) {
+          this.turnId = null;
+          this.chat.clearError();
+          this.following = false;
+          this.retryReader = () => {
+            this.retryReader = undefined;
+            this.set({ connection: undefined });
+            this.follow(true);
+          };
+          this.set({ connection: "disconnected" });
+        }
         const previous = this.replacedOnReconnect;
         this.replacedOnReconnect = undefined;
         if (previous && !this.disposed) {
@@ -1550,7 +1641,8 @@ export class ConversationSession {
         // The turn can finish during the reconnect, before this window could read it.
         return this.addNewTurns();
       })
-      .catch(() => { /* The next history read can recover an interrupted reconnect. */ });
+      .catch(() => { /* The next history read can recover an interrupted reconnect. */ })
+      .finally(() => this.followNext());
   }
 
   private checkUpdateReceipt(records: SteeringSnapshot["records"], target?: string) {
@@ -1682,6 +1774,37 @@ export class ConversationSession {
     }
   }
 
+  retryRead() { this.retryReader?.(); }
+
+  clearReadFailure() { this.set({ readFailure: undefined }); }
+
+  // A failed turn with no output has no assistant row to rediscover. The
+  // notice can precede the disconnect, interrupt a GET or follow its 204.
+  private reconcileFailure() {
+    if (this.missingResult && this.serviceEnd?.outcome === "failed") {
+      this.set({ readFailure: this.serviceEnd.errorCode ?? "INTERNAL_ERROR" });
+    }
+  }
+
+  private identifyTurn(turnId: string) {
+    this.turnId = turnId;
+    if (this.nextTurn === turnId) this.nextTurn = undefined;
+    if (this.earlyEnd?.turnId === turnId) this.turnFinished(turnId, this.earlyEnd);
+    this.earlyEnd = undefined;
+  }
+
+  turnFinished(turnId?: string, result: { outcome?: string; errorCode?: string } = {}) {
+    if (!this.turnId) {
+      if (turnId && this.reconnecting) this.earlyEnd = { turnId, outcome: result.outcome, errorCode: result.errorCode };
+      this.retryRead();
+      return;
+    }
+    if (turnId !== this.turnId || this.disposed || this.serviceEnd) return;
+    this.serviceEnd = { outcome: result.outcome, errorCode: result.errorCode };
+    this.reconcileFailure();
+    if (this.state.connection) this.reader?.abort();
+  }
+
   /** Names the turn this reader can stop, including the message that started it. */
   turnBinding() {
     return { turnId: this.turnId, messageId: this.requestMessageId, readSequence: this.readSequence };
@@ -1693,14 +1816,26 @@ export class ConversationSession {
   async requestStop(binding: ReturnType<ConversationSession["turnBinding"]>) {
     if (!binding.turnId || this.readSequence !== binding.readSequence) return false;
     const opening = this.opening;
-    if (await chatApi.stopTurn(this.id, binding)) return true;
+    if (await chatApi.stopTurn(this.id, binding)) {
+      if (binding.readSequence === this.readSequence) this.retryRead();
+      return true;
+    }
     if (!opening || !await opening || this.readSequence !== binding.readSequence || !isAnswering(this.chat)) return false;
     return chatApi.stopTurn(this.id, binding);
   }
 
-  /** A turn someone else started here, heard while this window was not reading one: it is new, so it can be followed. */
-  othersTurnStarted() {
-    if (!isAnswering(this.chat)) this.following = false;
+  /** The previous reader may still be draining when the service starts the next turn. */
+  othersTurnStarted(turnId?: string) {
+    if (isAnswering(this.chat) || this.reconnecting || this.state.regenerating || this.state.recoveringApprovalId || this.submission) {
+      if (turnId && turnId !== this.turnId) this.nextTurn = turnId;
+    } else this.following = false;
+  }
+
+  private followNext() {
+    if (!this.nextTurn || this.disposed || isAnswering(this.chat) || this.reconnecting) return;
+    this.nextTurn = undefined;
+    this.following = false;
+    this.follow(true);
   }
 
   /** Stops reading here (the service goes on with the answer) and lets go of timers. */
@@ -1709,6 +1844,7 @@ export class ConversationSession {
     // The evicted reader must never write its older queue back over it.
     this.leaveComposer();
     this.disposed = true;
+    this.reader?.abort();
     if (this.queuedPost) this.finishQueuedUpdate(this.queuedPost.item, false);
     this.regenerationRead?.abort();
     this.historyRequest++;

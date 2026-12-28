@@ -20,7 +20,8 @@ export async function GET(req: NextRequest, context: Params) {
   try {
     await requireLocalWorkspace(req);
     const { id } = await context.params;
-    return attachTurn(id, req.headers.get("x-ria-seen-run-id")) ?? new Response(null, { status: 204, headers: { "Cache-Control": "no-store" } });
+    return attachTurn(id, req.headers.get("x-ria-seen-run-id"), req.headers.get("x-ria-resume-turn-id"))
+      ?? new Response(null, { status: 204, headers: { "Cache-Control": "no-store" } });
   } catch (error) {
     console.error("/api/chat/[id]/stream GET error", normalizeApiError(error).code);
     return createApiErrorResponse(error, "Failed to read the answer");

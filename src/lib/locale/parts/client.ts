@@ -68,6 +68,9 @@ export const clientMessages = {
 
   // --- chat state hook ------------------------------------------------------
   "chatState.requestFailed": "聊天请求失败，请稍后重试。",
+  "chatState.reconnecting": "连接中断，正在重新接收本轮回复。任务可能仍在后台执行。",
+  "chatState.disconnected": "暂时无法接收回复。任务可能仍在后台执行，可尝试重新连接或停止任务。",
+  "chatState.resumeRead": "重新连接",
   "chatState.loadOlderFailed": "读取更早消息失败",
   "chatState.deleteFailed": "删除失败",
   // Saved as the assistant message body when a stream is cut off, so the text

@@ -74,6 +74,17 @@ export default function ChatPage() {
 
                 <InputGuidance chat={chat} />
 
+                {chat.connection ? (
+                  <Alert role="status" className="mx-auto w-full max-w-[42rem]">
+                    <AlertDescription>{t(chat.connection === "reconnecting" ? "chatState.reconnecting" : "chatState.disconnected")}</AlertDescription>
+                    {chat.connection === "disconnected" ? (
+                      <Button className="mt-2" size="sm" variant="outline" type="button" onClick={() => chat.session.retryRead()}>
+                        {t("chatState.resumeRead")}
+                      </Button>
+                    ) : null}
+                  </Alert>
+                ) : null}
+
                 {chat.draftRecovery ? (
                   <Alert variant={chat.draftRecovery.failed ? "destructive" : "default"} className="mx-auto w-full max-w-[42rem]">
                     <AlertDescription>{t(chat.draftRecovery.failed ? "chatState.draftTransferFailed" : "chatState.draftAvailable")}</AlertDescription>

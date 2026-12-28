@@ -68,7 +68,7 @@ test("a held turn keeps running when its reader leaves, and anyone attaching rea
   const events: unknown[] = [];
   const off = onTurnEvent(event => events.push(event));
   const turn = scriptedTurn({ "x-chat-run-id": "held-run" });
-  const first = await holdTurn("held", turn.start, { source: "chat" });
+  const first = await holdTurn("held", turn.start, { source: "chat", turnId: "held-turn" });
   turn.push({ type: "start", messageId: "a" });
   turn.push({ type: "text-delta", id: "t", delta: "Hel" });
   // The page that sent the message goes away mid-answer.
@@ -91,8 +91,8 @@ test("a held turn keeps running when its reader leaves, and anyone attaching rea
   assert.equal(isTurnLive("held"), false);
   assert.equal(attachTurn("held"), null, "nothing to attach to once it ended");
   assert.deepEqual(events, [
-    { type: "turn-started", chatId: "held", source: "chat", queued: false },
-    { type: "turn-finished", chatId: "held", source: "chat", outcome: "succeeded" },
+    { type: "turn-started", chatId: "held", turnId: "held-turn", source: "chat", queued: false },
+    { type: "turn-finished", chatId: "held", turnId: "held-turn", source: "chat", outcome: "succeeded" },
   ]);
   off();
 });
@@ -101,7 +101,7 @@ test("stopping ends the turn through its signal, and a second turn in the same c
   const events: unknown[] = [];
   const off = onTurnEvent(event => events.push(event));
   const turn = scriptedTurn();
-  const response = await holdTurn("busy", turn.start, { source: "task" });
+  const response = await holdTurn("busy", turn.start, { source: "task", turnId: "busy-turn" });
   const reading = readAll(response);
   let started = false;
   await assert.rejects(holdTurn("busy", async () => { started = true; return new Response(""); }, { source: "chat" }), (error: { code?: string }) => error.code === "CONFLICT");
@@ -112,7 +112,7 @@ test("stopping ends the turn through its signal, and a second turn in the same c
   await reading;
   await settle();
   assert.equal(stopTurn("busy"), false, "nothing left to stop");
-  assert.deepEqual(events.at(-1), { type: "turn-finished", chatId: "busy", source: "task", outcome: "stopped" });
+  assert.deepEqual(events.at(-1), { type: "turn-finished", chatId: "busy", turnId: "busy-turn", source: "task", outcome: "stopped" });
   off();
 });
 
@@ -181,12 +181,12 @@ test("a throwing settlement observer cannot keep a saved turn busy", async t => 
   t.after(onTurnEvent(event => events.push(event)));
   const result = await holdTurn("notify", async () => ({
     response: new Response("done"), result: Promise.resolve({ outcome: "succeeded" as const }),
-  }), { source: "task", waitForResult: true, settle() { throw new Error("private notification"); } });
+  }), { source: "task", turnId: "notify-turn", waitForResult: true, settle() { throw new Error("private notification"); } });
   assert.deepEqual(result, { outcome: "succeeded" });
   assert.equal(isTurnLive("notify"), false);
   assert.deepEqual(events, [
-    { type: "turn-started", chatId: "notify", source: "task", queued: false },
-    { type: "turn-finished", chatId: "notify", source: "task", outcome: "succeeded" },
+    { type: "turn-started", chatId: "notify", turnId: "notify-turn", source: "task", queued: false },
+    { type: "turn-finished", chatId: "notify", turnId: "notify-turn", source: "task", outcome: "succeeded" },
   ]);
   assert.deepEqual(errors.mock.calls.map(call => call.arguments), [["chat.turn.settle_failed"]]);
 });
@@ -464,6 +464,7 @@ test("a window attaching to a tool-free answer learns the turn's identity withou
   assert.doesNotMatch(await original, /data-turn-identity/);
   const second = scriptedTurn({ "x-vercel-ai-ui-message-stream": "v1" });
   const replacement = readAll(await holdTurn("attached", second.start, { source: "chat", turnId: "attached-second" }));
+  assert.equal(attachTurn("attached", null, "attached-first"), null, "a reconnect never follows the replacement turn");
   assert.equal(stopTurn("attached", { turnId: "attached-first" }), false);
   assert.equal(stopTurn("attached", { turnId: "attached-second" }), true);
   await replacement;

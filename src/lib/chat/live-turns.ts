@@ -35,10 +35,10 @@ import { t } from "@/lib/locale";
 export type TurnSource = "chat" | "task";
 export type TurnOutcome = TurnResult["outcome"];
 export type TurnEvent =
-  | { type: "turn-started"; chatId: string; source: TurnSource; queued: boolean }
+  | { type: "turn-started"; chatId: string; turnId: string; source: TurnSource; queued: boolean }
   | { type: "turn-queued"; chatId: string; source: TurnSource }
   | { type: "turn-running"; chatId: string; source: TurnSource }
-  | { type: "turn-finished"; chatId: string; source: TurnSource; outcome: TurnOutcome; errorCode?: string };
+  | { type: "turn-finished"; chatId: string; turnId: string; source: TurnSource; outcome: TurnOutcome; errorCode?: string };
 
 type LiveTurn = {
   id: string;
@@ -395,7 +395,7 @@ export async function holdTurn(chatId: string, start: StartTurn, options: HoldOp
       const { settle } = options;
       if (settle) await notifyObserver("chat.turn.settle_failed", () => settle(turn.chatId, settled.outcome));
     } finally { release(); }
-    emit({ type: "turn-finished", chatId: turn.chatId, source: options.source, outcome: settled.outcome,
+    emit({ type: "turn-finished", chatId: turn.chatId, turnId: turn.id, source: options.source, outcome: settled.outcome,
       ...(settled.errorCode ? { errorCode: settled.errorCode } : {}) });
     return settled;
   };
@@ -430,7 +430,7 @@ export async function holdTurn(chatId: string, start: StartTurn, options: HoldOp
     return response;
   }
   turn.headers = new Headers(response.headers);
-  emit({ type: "turn-started", chatId: turn.chatId, source: options.source, queued: turn.queued });
+  emit({ type: "turn-started", chatId: turn.chatId, turnId: turn.id, source: options.source, queued: turn.queued });
   const finished = runInTurn(context, () => pump(response));
   if (options.waitForResult) return finished;
   return new Response(follow(turn), { status: response.status, headers: turn.headers });
@@ -445,9 +445,10 @@ export function steerTurn(chatId: string, input: Parameters<TurnSteering["submit
 }
 
 /** Attaches to the turn running in a conversation, from its start; null when none is. */
-export function attachTurn(chatId: string, seenRunId?: string | null): Response | null {
+export function attachTurn(chatId: string, seenRunId?: string | null, expectedTurnId?: string | null): Response | null {
   const turn = registry.turns.get(chatId);
   if (!turn || turn.done || !turn.headers) return null;
+  if (expectedTurnId != null && turn.id !== expectedTurnId) return null;
   if (seenRunId && turn.headers.get("x-chat-run-id") === seenRunId) return null;
   return new Response(follow(turn, true), { status: 200, headers: turn.headers });
 }

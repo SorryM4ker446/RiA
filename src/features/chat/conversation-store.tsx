@@ -47,7 +47,7 @@ function readSidebarFolds(): Record<string, boolean> {
   return {};
 }
 
-export type TurnNotice = { type: "turn-started" | "turn-finished"; chatId: string; source: "chat" | "task"; outcome?: string; title?: string | null };
+export type TurnNotice = { type: "turn-started" | "turn-finished"; chatId: string; turnId?: string; source: "chat" | "task"; outcome?: string; errorCode?: string; title?: string | null };
 export type SubagentNotice = SubagentEvent;
 type SubagentListener = (notice: SubagentNotice | "ready") => void;
 /** What a background note-taking run did for a conversation (see announceMemoryWrite). */

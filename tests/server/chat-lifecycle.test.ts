@@ -169,6 +169,72 @@ for (const status of [402, 429]) test(`a first-step ${status} keeps the submitte
   assert.equal(await db.message.count({ where: { chatId, role: "assistant" } }), 1);
 });
 
+for (const [action, finishOnly] of [[false, false], [true, false], [false, true], [true, true]] as const)
+test(`a provider error${finishOnly ? " in a finish event" : ""} without EOF settles once after ${action ? "a proposed tool" : "partial text"}`, async t => {
+  const { observeLanguageModel } = await import("@/lib/models/observe-language");
+  providerState.chatFactory = (ref, options) => observeLanguageModel(languageModel, ref, () => languageModel, options);
+  t.after(() => { providerState.chatFactory = undefined; });
+  const { id: chatId } = await db.chat.create({ data: { title: "Open transport" } });
+  const outcomes = [];
+  t.after(onTurnEvent(event => {
+    if (event.chatId === chatId && event.type === "turn-finished") outcomes.push(event.outcome);
+  }));
+  let cancels = 0, extraReads = 0;
+  const parts: LanguageModelV3StreamPart[] = [{ type: "stream-start", warnings: [] }];
+  if (action) {
+    parts.push({ type: "tool-call", toolName: "saveKnowledgeEntry", toolCallId: "pending",
+      input: JSON.stringify({ key: "Alias", value: "Not submitted" }) });
+  } else {
+    parts.push({ type: "text-start", id: "t" }, { type: "text-delta", id: "t", delta: "First finding." });
+  }
+  const contextLimit = action && !finishOnly;
+  const usage = { inputTokens: { total: 11, noCache: 11, cacheRead: 0, cacheWrite: 0 }, outputTokens: { total: 5, text: 5, reasoning: 0 } };
+  parts.push(finishOnly ? { type: "finish", finishReason: { unified: "error", raw: "error" }, usage }
+    : { type: "error", error: new Error(contextLimit ? "Prompt is too long" : "Provider failed") });
+  // Only a final usage receipt can still be useful. A proposed action
+  // arriving in the same position must never reach the executor.
+  if (!finishOnly) parts.push(action
+    ? { type: "tool-call", toolName: "saveKnowledgeEntry", toolCallId: "late", input: JSON.stringify({ key: "Alias", value: "Too late" }) }
+    : { type: "finish", finishReason: { unified: "stop", raw: "stop" }, usage });
+  const calls = t.mock.method(languageModel, "doStream", async () => ({
+    stream: new ReadableStream<LanguageModelV3StreamPart>({
+      pull(controller) {
+        const next = parts.shift();
+        if (next) controller.enqueue(next);
+        else { extraReads++; controller.close(); }
+      },
+      cancel() { cancels++; },
+    }, { highWaterMark: 0 }),
+  }));
+  const response = await chat.POST(request({ chatId, messages: [ui("user", "user", "Take notes")] }));
+  const wire = await wireText(response);
+  assert.equal(calls.mock.callCount(), 1);
+  assert.equal(extraReads, 0);
+  assert.equal(cancels, 1);
+  assert.equal(isTurnLive(chatId), false);
+  assert.deepEqual(outcomes, ["failed"]);
+  assert.equal(wire.match(/"type":"error"/g)?.length, 1);
+  assert.doesNotMatch(wire, /"type":"finish"/);
+  assert.match(wire, contextLimit ? /CONTEXT_LIMIT/ : /UPSTREAM_FAILED/);
+  const [run] = await db.agentRun.findMany({ where: { chatId }, include: { steps: true } });
+  assert.equal(run.status, "failed");
+  assert.equal(run.stopReason, contextLimit ? "context-limit" : "provider-error");
+  assert.ok(run.finishedAt);
+  assert.deepEqual(run.steps, []);
+  const attempts = await db.modelRequest.findMany({ where: { usageId: run.id }, select: { status: true, inputTokens: true, outputTokens: true } });
+  assert.deepEqual(attempts.map(item => item.status), ["error"]);
+  if (finishOnly || !action) assert.deepEqual([attempts[0].inputTokens, attempts[0].outputTokens], [11, 5]);
+  const saved = await db.message.findMany({ where: { chatId, role: "assistant" } });
+  // An uncommitted tool proposal alone must not create an empty assistant reply.
+  if (action) { assert.deepEqual(saved, []); return; }
+  assert.equal(saved.length, 1);
+  const reply = decodePersistedAssistantToolMessage(saved[0].content)!;
+  assert.equal(reply.text, "First finding.");
+  assert.equal(reply.tools.length, 0);
+  assert.equal(reply.completion?.delivery, "incomplete");
+  assert.ok(reply.contextBudget);
+});
+
 test("replaying a completed submission does not open another turn or generate another reply", async t => {
   const stream = t.mock.method(languageModel, "doStream");
   const { id: chatId } = await db.chat.create({ data: { title: "Retry completed turn", titleSource: "manual" } });
@@ -462,7 +528,7 @@ test("dynamic calls cannot create or claim approvals even when named like regist
   ] }), { code: "CONFLICT" });
 });
 
-for (const reason of ["stop", "length", "content-filter", "other"] as const) {
+for (const reason of ["stop", "length", "content-filter", "other", "error"] as const) {
   test(`a tool reply ending with ${reason} is consistent in the live reader, saved conversation and run record`, async t => {
     const { id: chatId } = await db.chat.create({ data: { title: "Finish status" } });
     let calls = 0;
@@ -502,6 +568,10 @@ for (const reason of ["stop", "length", "content-filter", "other"] as const) {
       assert.equal(await turnOutcome, failed ? "failed" : "succeeded");
       assert.equal(calls, 2);
       const live = session.chat.lastMessage!;
+      if (reason === "error") {
+        assert.match(session.chat.error?.message ?? "", /UPSTREAM_FAILED/);
+        assert.equal((live.metadata as { completion?: { delivery: string } })?.completion?.delivery, "incomplete");
+      }
       const row = await db.message.findFirstOrThrow({ where: { chatId, role: "assistant" } });
       const restored = mapStoredMessagesToUI([row]).uiMessages[0];
       for (const message of [live, restored]) {

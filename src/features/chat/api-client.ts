@@ -5,7 +5,7 @@ import { t } from "@/lib/locale";
 import { getApiErrorMessage } from "@/lib/api-error-message";
 import { attachmentValidationError } from "@/lib/media/limits";
 import { decodeMediaMessage, type MediaReference } from "@/lib/media/message-codec";
-import { DefaultChatTransport } from "ai";
+import { DefaultChatTransport, type UIMessage } from "ai";
 import type { ModelRef } from "@/lib/models/preferences-schema";
 import type { AssistantTemplate } from "@/lib/assistants/schema";
 import { unconfirmedResultFor, type ChatSummary, type MessagePosition, type MessageStatus, type StoredMessage, type UploadableFilePart } from "@/features/chat/page-utils";
@@ -194,11 +194,22 @@ export async function filesToUploadParts(files: File[]): Promise<UploadableFileP
   return payload.data.map((asset) => ({ type: "file", url: asset.url, mediaType: asset.mediaType, filename: asset.filename }));
 }
 
+class ConversationTransport extends DefaultChatTransport<UIMessage> {
+  async resumeTurn(chatId: string, turnId: string, signal: AbortSignal) {
+    const response = await workspaceFetch(`/api/chat/${encodeURIComponent(chatId)}/stream`, {
+      method: "GET", cache: "no-store", signal, headers: { "x-ria-resume-turn-id": turnId },
+    });
+    if (response.status === 204) return null;
+    if (!response.ok || !response.body) throw new Error(t("chatState.requestFailed"));
+    return this.processResponseStream(response.body);
+  }
+}
+
 /** The session can open before its conversation settings arrive. Only the
  * conversation id is stable. Each request supplies its mode and, unless the
  * task owns that choice, its current model. */
 export function createChatTransport(activeChatId: string | null) {
-  return new DefaultChatTransport({
+  return new ConversationTransport({
     api: "/api/chat",
     headers: () => workspaceHeaders(),
     body: activeChatId ? { chatId: activeChatId } : {},

@@ -210,7 +210,7 @@ export function useChatState(toggleRecords: (chatId: string | null) => void) {
   // A send between leaving the message box and reaching its conversation's client
   // (creating the conversation, waiting for its history to be read).
   const startingSend = !!state.startingSend;
-  const canStop = chatIsAnswering(session.chat) || status === "submitted" || status === "streaming";
+  const canStop = !!state.attaching || chatIsAnswering(session.chat) || status === "submitted" || status === "streaming";
   const answeringNow = startingSend || !!state.submitting || canStop;
   // Uploads, reading history and compacting can block sending independently
   // of a turn. Only an active chat stream can accept a stop request.
@@ -274,7 +274,9 @@ export function useChatState(toggleRecords: (chatId: string | null) => void) {
     return loadChats({ include: activeChatId });
   } : null);
   const effectiveError = retryApprovalHistory ? t("chatState.approvalRecovery") : unconfirmed ? t("chatState.unconfirmed") : pageError ?? draftError ?? preferencesError
-    ?? (error ? readApiErrorMessage(error.message, t("chatState.requestFailed")) : state.damagedQueue ? t("chatState.damagedQueue") : null);
+    ?? (error ? readApiErrorMessage(error.message, t("chatState.requestFailed"))
+      : state.readFailure ? `${t("lib.chat.generateFailed")} (${state.readFailure})`
+      : state.damagedQueue ? t("chatState.damagedQueue") : null);
 
   /**
    * One failure, one message.
@@ -327,11 +329,11 @@ export function useChatState(toggleRecords: (chatId: string | null) => void) {
     if (!canStop || sessionRef.current !== session) return;
     const chatId = activeChatIdRef.current;
     const target = sessionRef.current;
-    if (chatId && (chatIsAnswering(target.chat) || target.getSnapshot().regenerating)) {
+    if (chatId && (chatIsAnswering(target.chat) || target.getSnapshot().attaching || target.getSnapshot().regenerating)) {
       const binding = target.turnBinding();
       void target.requestStop(binding).catch(() => false).then(stopped => {
         if (!stopped && sessionRef.current === target && target.turnBinding().readSequence === binding.readSequence
-          && chatIsAnswering(target.chat)) toast(t("runs.error.stop"));
+          && (chatIsAnswering(target.chat) || target.getSnapshot().attaching)) toast(t("runs.error.stop"));
       });
     }
   }, [canStop, session, toast]);
@@ -565,6 +567,7 @@ export function useChatState(toggleRecords: (chatId: string | null) => void) {
   /** Adds what was written to the open conversation since it was read: a task's run, another window. */
   const addNewTurns = useCallback(() => {
     const current = sessionRef.current;
+    current.retryRead();
     if (!confirmedRef.current || current.id !== confirmedRef.current || isWorkingRef.current) return;
     void current.addNewTurns();
   }, []);
@@ -573,14 +576,15 @@ export function useChatState(toggleRecords: (chatId: string | null) => void) {
   // at all) has its answer read from what was saved.
   const { onTurn, onMemory } = useConversationStore();
   useEffect(() => onTurn(notice => {
+    if (notice.type === "turn-finished") keptSession(notice.chatId)?.turnFinished(notice.turnId, notice);
     const current = sessionRef.current;
     if (notice.chatId !== confirmedRef.current || notice.chatId !== current.id) {
       const owner = keptSession(notice.chatId);
       if (notice.type === "turn-finished" && owner?.getSnapshot().directOperation) void owner.addNewTurns();
       return;
     }
+    if (notice.type === "turn-started") { current.othersTurnStarted(notice.turnId); setOthersTurn(count => count + 1); return; }
     if (chatIsAnswering(current.chat)) return;
-    if (notice.type === "turn-started") { current.othersTurnStarted(); setOthersTurn(count => count + 1); return; }
     if (notice.type === "turn-finished") void current.addNewTurns();
   }), [onTurn]);
   // The model's "I'll remember that" only asks for a note; what was actually kept is said
@@ -802,7 +806,8 @@ export function useChatState(toggleRecords: (chatId: string | null) => void) {
     textareaRef, session, reply, onAttachmentInputChange, fileInputRef, attachments,
     clearAttachments, attachmentNames, selectedImageModel, selectedVideoModel,
     selectedChatModel, pendingDelete: actions.pendingDelete, isDeleting: actions.isDeleting, closeDeleteDialog: actions.closeDeleteDialog, confirmDelete: actions.confirmDelete,
-    effectiveError, errorFix, openProjectRules, retryChatOnly, retryConversation, draftRecovery, memoryNoteByMessageId, setPageError, clearError, clearPreferencesError, modelLibrary,
+    connection: state.connection, effectiveError, errorFix, openProjectRules, retryChatOnly, retryConversation, draftRecovery, memoryNoteByMessageId, setPageError,
+    clearError: () => { clearError(); session.clearReadFailure(); }, clearPreferencesError, modelLibrary,
     panelVisibility, togglePanel,
   };
 }
