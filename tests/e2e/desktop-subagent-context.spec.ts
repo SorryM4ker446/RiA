@@ -20,6 +20,35 @@ async function waitForParent(server: Session["server"], id: string) {
   await expect.poll(() => server.readRows("SELECT id FROM agent_runs WHERE chatId=? AND status='running'", id)).toEqual([]);
 }
 
+test("desktop preserves an ordered answer from separate report checks across reload @desktop", async () => {
+  const session = await startDesktopWindow();
+  const { page, server } = session;
+  try {
+    await expect(page.locator(".desktop-startup")).toHaveCount(0);
+    await configureOfflineModels(page, { chat: "anthropic/claude-opus-4.6" }, ["chat"]);
+    const { id } = (await browserApi(page, "/api/conversations", "POST", { title: "舞台记录" })).body.data;
+    await page.goto(server.origin + "/chat?conversationId=" + id);
+    const draft = page.locator("textarea[data-chat-draft]");
+    await expect(draft).toBeVisible();
+    const { reports, index, question } = reportAnalysisTasks.find(task => task.scenario === "report-ordered-pair")!.build();
+    const report = seedBackgroundReports(join(server.root, "app.db"), id, reports)[index];
+    await draft.fill(`OFFLINE_REPORT_PAIR ${report} ${question}`);
+    await page.getByRole("button", { name: "发送", exact: true }).click();
+    const answer = page.locator('[data-message-role="assistant"]');
+    await expect(answer).toContainText("C-482/C-731");
+    await waitForParent(server, id);
+    await page.reload();
+    await expect(answer).toContainText("C-482/C-731");
+    const rows = server.readRows("SELECT content FROM messages WHERE chatId=? AND role='assistant'", id);
+    expect(rows).toHaveLength(1);
+    const reply = decodePersistedAssistantToolMessage(String(rows[0].content));
+    expect(reply?.completion?.delivery).toBe("reported");
+    expect(reply?.text).toBe("C-482/C-731");
+    expect(reply?.tools.map(item => item.output)).toMatchObject(["C-482", "C-731"].map(answer =>
+      ({ id: report, answer, verification: { matches: true } })));
+  } finally { await session.close(); }
+});
+
 test("desktop reports an existing result after reload while the proposed write stays unexecuted @desktop", async () => {
   const session = await startDesktopWindow();
   const { page, server } = session;

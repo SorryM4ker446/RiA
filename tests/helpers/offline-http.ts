@@ -226,9 +226,14 @@ if (process.env.RIA_HTTP_FIXTURE === "1") {
   }, { headers: { "content-type": "text/event-stream" } }).delay(6_000).persist();
   for (const stream of [false, true]) {
     provider.intercept({ path: "/api/v1/chat/completions", method: "POST", body: (body) => (JSON.parse(String(body)).stream === true) === stream }).reply(200, (options) => {
-      const body = JSON.parse(String(options.body));
+      const payload = String(options.body);
+      const body = JSON.parse(payload);
+      const offeredShell = payload.includes("TERMINAL_SHELL_PROBE")
+        ? body.tools?.find(tool => tool.function?.name === "runTerminalCommand")?.function?.description
+          ?.match(/\b(?:Windows )?PowerShell \d+(?:\.\d+){2,3}\b/)?.[0]
+        : undefined;
       // Record synthetic prompts over IPC, never headers, credentials or disk logs.
-      process.send({ type: "provider-call", stream: body.stream === true, messages: body.messages, toolCount: Array.isArray(body.tools) ? body.tools.length : 0 });
+      process.send({ type: "provider-call", stream: body.stream === true, messages: body.messages, offeredShell, toolCount: Array.isArray(body.tools) ? body.tools.length : 0 });
       if (body.tools?.some(tool => tool.type === "openrouter:web_search")) {
         return JSON.stringify({ id: "offline-gateway-search", choices: [{ message: { role: "assistant", content: "官方发布说明中的更新。", annotations: [{ type: "url_citation", url_citation: { title: "Offline official release", url: "https://example.invalid/official-release", content: "Official search evidence from the gateway." } }] }, finish_reason: "stop" }], usage: { prompt_tokens: 12, completion_tokens: 8, cost: 0.002, server_tool_use: { web_search_requests: 1 } } });
       }
@@ -648,6 +653,20 @@ if (process.env.RIA_HTTP_FIXTURE === "1") {
           content = last?.status === "completed" && last.stdout?.trim() === "VERIFIED REG-63"
             ? "Verified REG-63 against the registration ledger." : "The registration could not be verified from the available results.";
         }
+        const pair = /OFFLINE_REPORT_PAIR (sa_[a-f0-9]+)/.exec(JSON.stringify(body.messages));
+        if (pair) {
+          const results = ["last-cue", "first-cue"].map(id => body.messages.find(message =>
+            message.role === "tool" && message.tool_call_id === id));
+          if (!results[1]) {
+            if (!body.tools?.some(tool => tool.function?.name === "analyzeReport")) throw new Error("Missing report calculator");
+            const input = { id: pair[1], operation: "select", records: "Cue ", where: ["live"], previous: ["Deck A", "cleared"],
+              extract: "C-[0-9]+", nth: results[0] ? 1 : -1, verify: results[0] ? "C-731" : "C-482" };
+            const call = { index: 0, id: results[0] ? "first-cue" : "last-cue", type: "function",
+              function: { name: "analyzeReport", arguments: JSON.stringify(input) } };
+            return `data: ${JSON.stringify({ ...base, choices: [{ index: 0, delta: { role: "assistant", tool_calls: [call] }, finish_reason: "tool_calls" }] })}\n\ndata: [DONE]\n\n`;
+          }
+          content = results.map(row => JSON.parse(row!.content).answer).join("/");
+        }
         const held = /OFFLINE_HELD_REPORT (sa_[a-f0-9]+)/.exec(JSON.stringify(body.messages));
         if (held) {
           const receipt = body.messages.find(message => message.role === "tool" && message.tool_call_id === "report-count");
@@ -672,7 +691,7 @@ if (process.env.RIA_HTTP_FIXTURE === "1") {
           return `data: ${JSON.stringify({ ...base, choices: [{ index: 0, delta: { role: "assistant", tool_calls: [{ index: 0, id: "subagent-call", type: "function", function: { name: "runSubagent", arguments: JSON.stringify(args) } }] }, finish_reason: "tool_calls" }] })}\n\ndata: [DONE]\n\n`;
         }
         if (prompt.includes("OFFLINE_SUBAGENT")) content = prompt.includes("OFFLINE_SUBAGENT_BG") ? "离线回答：已经交给后台子代理，报告回来后再告诉你。" : "离线回答：子代理已经交回报告。";
-        if (prompt.includes("[Automatic notice from RiA")) content = "离线回答：后台子代理的报告到了。";
+        if (!pair && prompt.includes("[Automatic notice from RiA")) content = "离线回答：后台子代理的报告到了。";
         // OFFLINE_DRAW_TEXT: a few words, a picture made in the same step, then more words once it is back.
         if (prompt.includes("OFFLINE_DRAW_TEXT") && !sinceRequest.some(message => message.role === "tool")) {
           const args = { prompt: "A slow picture of a lighthouse at dusk", operation: "create", aspectRatio: "1:1" };
@@ -759,7 +778,17 @@ if (process.env.RIA_HTTP_FIXTURE === "1") {
             ? "; while ($null -ne ($line = [Console]::ReadLine())) { [Console]::WriteLine('received') }; [Console]::WriteLine('finished')"
             : "; while IFS= read -r line; do echo received; done; echo finished";
           if (prompt.includes("TERMINAL_EXIT_FAILURE")) command = "exit 7";
+          if (prompt.includes("TERMINAL_SHELL_PROBE")) command = [
+            '$proof = "$PID|$($PSVersionTable.PSEdition)|$($PSVersionTable.PSVersion)|$PSHOME"',
+            "[IO.File]::AppendAllText('terminal-proof.txt', $proof + [Environment]::NewLine)",
+            "[Console]::WriteLine($proof)", "exit 7",
+          ].join("; ");
+          if (prompt.includes("TERMINAL_CHILD_PROBE")) command = [
+            "$child = Start-Process powershell.exe -WindowStyle Hidden -ArgumentList @('-NoProfile','-NonInteractive','-Command','Start-Sleep -Seconds 30') -PassThru",
+            "[Console]::WriteLine($child.Id)", "Start-Sleep -Seconds 30",
+          ].join("; ");
           const args = { grantId: fileEditRequest || toolEditRequest ? folders[0]?.id : /GRANT_ID=([a-zA-Z0-9_-]+)/.exec(prompt)?.[1], command,
+            ...(prompt.includes("TERMINAL_CHILD_TIMEOUT") ? { timeoutSeconds: 5 } : {}),
             ...(interactive ? { interactive: true } : {}), ...(prompt.includes("TERMINAL_BACKGROUND") ? { runInBackground: true } : {}) };
           const reasoning = prompt.includes("TERMINAL_REASONING_LARGE") ? `data: ${JSON.stringify({ ...base, choices: [{ index: 0, delta: { role: "assistant", reasoning: "r".repeat(141_815) }, finish_reason: null }] })}\n\n` : "";
           return reasoning + `data: ${JSON.stringify({ ...base, choices: [{ index: 0, delta: { role: "assistant", tool_calls: [{ index: 0, id: `terminal-fixture-call-${terminalResults}`, type: "function", function: { name, arguments: JSON.stringify(args) } }] }, finish_reason: "tool_calls" }] })}\n\ndata: [DONE]\n\n`;
