@@ -2,6 +2,9 @@ import { expect, test, type Page } from "@playwright/test";
 import { browserApi, browserData } from "../helpers/browser-api";
 import { startDesktopWindow } from "../helpers/desktop-window";
 import { configureOfflineModels } from "../helpers/model-fixture";
+import { join } from "node:path";
+import { reportAnalysisTasks, seedBackgroundReports } from "../fixtures/report-lookups";
+import { decodePersistedAssistantToolMessage } from "../../src/lib/ai/ui-message";
 
 type Session = Awaited<ReturnType<typeof startDesktopWindow>>;
 const parentOnly = "请按华南分部的口径核对，只采用已确认的报销期限。";
@@ -16,6 +19,34 @@ function requests(server: Session["server"], system: string) {
 async function waitForParent(server: Session["server"], id: string) {
   await expect.poll(() => server.readRows("SELECT id FROM agent_runs WHERE chatId=? AND status='running'", id)).toEqual([]);
 }
+
+test("desktop reports an existing result after reload while the proposed write stays unexecuted @desktop", async () => {
+  const session = await startDesktopWindow();
+  const { page, server } = session;
+  try {
+    await expect(page.locator(".desktop-startup")).toHaveCount(0);
+    await configureOfflineModels(page, { chat: "anthropic/claude-opus-4.6" }, ["chat"]);
+    const { id } = (await browserApi(page, "/api/conversations", "POST", { title: "赛事报告" })).body.data;
+    const { reports, index } = reportAnalysisTasks.find(task => task.scenario === "report-finishers")!.build();
+    await page.goto(server.origin + "/chat?conversationId=" + id);
+    const draft = page.locator("textarea[data-chat-draft]");
+    await expect(draft).toBeVisible();
+    const report = seedBackgroundReports(join(server.root, "app.db"), id, reports, { delivered: true })[index];
+    await draft.fill(`OFFLINE_HELD_REPORT ${report} 只核对已保存的报告，不执行提议的修改。`);
+    await page.getByRole("button", { name: "发送", exact: true }).click();
+    const answer = page.locator('[data-message-role="assistant"]');
+    await expect(answer).toContainText("已完赛人数 4");
+    await waitForParent(server, id);
+    await page.reload();
+    await expect(answer).toContainText("已完赛人数 4");
+    const rows = server.readRows("SELECT content FROM messages WHERE chatId=? AND role='assistant'", id);
+    expect(rows).toHaveLength(1);
+    const reply = decodePersistedAssistantToolMessage(String(rows[0].content));
+    expect(reply?.completion?.delivery).toBe("reported");
+    expect(reply?.tools.map(item => item.toolName)).toEqual(["checkSubagents", "analyzeReport"]);
+    expect(reply?.tools[1].output).toMatchObject({ id: report, answer: "4", notRunCount: 1 });
+  } finally { await session.close(); }
+});
 
 async function delegate(session: Session, mode: "fresh" | "summary" | "fork", scenario?: "empty" | "stop" | "pending") {
   const { page, server } = session;
