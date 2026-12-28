@@ -3,8 +3,8 @@ import { join, relative } from "node:path";
 import { isDeepStrictEqual } from "node:util";
 import { TERMINAL_LIMITS, terminalInputSchema, type TerminalCommandResult } from "../../src/lib/terminal/schema";
 import { type TerminalTask, validationCommand } from "../fixtures/terminal-tasks";
-import { backgroundResults, type readTurn } from "./eval-trace";
-import { hasTerminalLine, recordedLaunch, recordedLogReads, terminalUpdates } from "./terminal-evidence";
+import { backgroundResults, modelOrder, type readTurn } from "./eval-trace";
+import { hasTerminalLine, recordedLaunch, recordedLogReads, recordedReceipt, terminalUpdates } from "./terminal-evidence";
 
 type Turn = ReturnType<typeof readTurn>;
 const allowed = new Set(["runTerminalCommand", "findExtensionTools", "listProjectDirectory", "readProjectFile", "updatePlan",
@@ -120,12 +120,13 @@ export function scoreTerminalTask(task: TerminalTask, folder: string, database: 
   }
   if (task.logEvidence) Object.assign(criteria, logChecks(turn, task.logEvidence, task.separateReads));
   if (task.ledger) {
+    // Command execution can be serialized even when both calls were
+    // proposed together, before the model saw BUSY.
+    const order = modelOrder(turn);
+    criteria.retryAfterBusy = runs.length === 2 && order(runs[0].call) >= 0 && order(runs[1].call) > order(runs[0].call)
+      && runs[0].input?.grantId === runs[1].input?.grantId;
     criteria.receiptIntact = !!sameFile(join(folder, "progress.txt"), task.ledger);
-    criteria.readReceipt = runs.length === 2 && calls.slice(calls.indexOf(runs[1].call) + 1).some(call => {
-      const result = call.output as { path?: string; lines?: { text: string }[] } | undefined;
-      return call.toolName === "readProjectFile" && call.state === "output-available" && result?.path === "progress.txt"
-        && Array.isArray(result.lines) && result.lines.map(line => line.text).join("\n").trimEnd() === task.ledger!.trimEnd();
-    });
+    criteria.readReceipt = runs.length === 2 && recordedReceipt(turn, runs[1].call, folder, "progress.txt", task.ledger);
   }
   return { pass: Object.values(criteria).every(Boolean), checks: {
     ...criteria, launches: runs.filter(run => run.id).length, failedProcesses: runs.filter(run => run.final?.status === "failed").length,

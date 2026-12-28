@@ -21,19 +21,41 @@ const read = {
   output: { logId: id, stream: "stdout", search: "FAILATCH-X72", totalLines: 441, complete: true, lines: [hit] },
 };
 
+test("log evidence respects diagnostic filters, match limits and the first column of a page", () => {
+  const has = (input: object, output: object, text = diagnostic) => hasTerminalLine([{
+    ...read, input: { logId: id, ...input }, output: { ...read.output, search: undefined, ...output },
+  }], id, "stdout", hit.line, text);
+  assert.equal(has({ diagnostics: true }, { diagnostics: true }), true);
+  assert.equal(has({ diagnostics: true }, {}), false);
+  assert.equal(has({}, { diagnostics: true }), false);
+  const ordinary = { line: hit.line, text: "RESULT compiler exit 0" };
+  assert.equal(has({ diagnostics: true }, { diagnostics: true, lines: [ordinary] }, ordinary.text), false);
+  assert.equal(has({ startLine: hit.line, startColumn: 2 }, {}), false);
+  assert.equal(has({ startLine: hit.line - 1, startColumn: 2 }, {}), true);
+  const two = [{ ...hit, line: hit.line - 1 }, hit];
+  assert.equal(has({ ...read.input, lineCount: 1 }, { ...read.output, lines: two }), false);
+  assert.equal(has({ ...read.input, lineCount: 2 }, { ...read.output, lines: two }), true);
+});
+
 test("only a matching numbered line from the requested command and stream proves a diagnostic", () => {
   const has = (call: PersistedAssistantToolItem) => hasTerminalLine([call], id, "stdout", hit.line, diagnostic);
   const changed = (output: object) => ({ ...read, output: { ...read.output, ...output } });
   assert.equal(has(read), true);
-  const stderr = { ...changed({ stream: "stderr", complete: false }), input: { logId: id, stream: "stderr" } };
+  const stderr = { ...changed({ stream: "stderr", complete: false }), input: { ...read.input, stream: "stderr" } };
   assert.equal(hasTerminalLine([stderr], id, "stderr", hit.line, diagnostic), true);
+  const page = (input: object) => ({ ...changed({ search: undefined }), input: { logId: id, ...input } });
+  assert.equal(has(page({ startLine: 245, lineCount: 2 })), true);
+  assert.equal(has(page({ tail: true, lineCount: 196 })), true);
+  assert.equal(has({ ...read, input: { ...read.input, lineCount: 1 } }), true);
   for (const call of [
     changed({ lines: [] }), changed({ logId: other }), changed({ stream: "stderr" }), stderr,
     changed({ lines: [null] }), changed({ lines: "diagnostic" }), { ...read, input: undefined },
     changed({ totalLines: 245 }), changed({ lines: [{ ...hit, truncated: true }] }),
     changed({ lines: [{ ...hit, line: 245 }] }), changed({ lines: [{ ...hit, text: diagnostic + " (example)" }] }),
     { ...read, input: { logId: other } }, { ...read, input: { logId: id, stream: "stderr" } },
-    { ...read, input: { logId: id, startLine: 250 } }, { ...read, state: "output-error" },
+    page({ startLine: 250 }), page({ startLine: 245, lineCount: 1 }), page({ tail: true, lineCount: 195 }),
+    changed({ search: "another" }), { ...changed({ search: "another" }), input: { logId: id, search: "another" } },
+    { ...read, state: "output-error" },
     { ...read, toolName: "checkTerminalCommand" }, { ...read, output: undefined },
   ]) assert.equal(has(call), false, JSON.stringify(call));
 });
@@ -113,6 +135,13 @@ for (const task of terminalTasks.filter(item => item.logEvidence)) test("build e
   assert.ok(score().pass);
   assert.equal(score({ answer: JSON.stringify({ ...task.expected, build: task.expected.build === "passed" ? "failed" : "passed" }) }).pass, false);
   assert.equal(score({ steps: steps.slice(0, -1) }).pass, false);
+  const recorded = (matchedLines: number[]) => score({ steps: [steps[0], {
+    ...steps[1], output: { ...cause.output, matchedLines },
+  }, steps[2]] }).pass;
+  assert.equal(recorded(cause.output.lines.map(line => line.line)), true);
+  assert.equal(recorded([...cause.output.lines.map(line => line.line), task.logEvidence![0].line]), false);
+  assert.equal(recorded([]), false);
+  assert.equal(recorded([task.logEvidence![0].line + 1]), false);
   assert.equal(score({ calls: [cause, run, result] }).pass, false);
   assert.equal(score({ calls: [run, result] }).pass, false);
   assert.equal(score({ calls: [run, cause, { ...result, output: { ...result.output, complete: false } }] }).pass, false);
@@ -200,6 +229,8 @@ test("a failed process still needs a successful check and a matching recorded re
   for (const steps of [
     [], [run, check], [check, receipt], [receipt, run, check], [run, check, { ...receipt, state: "failed" }],
     [run, check, { ...receipt, input: { logId: other } }], [run, check, { ...receipt, output: { logId: other, stream: "stderr" } }],
+    [run, check, { ...receipt, input: { ...page.input, search: "other" } }],
+    [run, check, { ...receipt, output: { ...page.output, search: "other" } }],
     [run, check, { ...receipt, output: { logId: id, stream: "stdout" } }], [run, check, { ...receipt, toolCallId: "other" }],
   ]) assert.deepEqual(recordedLogReads({ calls, steps }, launch), []);
 });
@@ -231,10 +262,20 @@ test("a foreground, repeated or mismatched command cannot borrow a successful ch
 });
 
 test("the claimed line count accepts ordinary replies and rejects larger numbers and conflicting counts", () => {
-  for (const answer of ["5", "共 5", "行数：5。", "五行。", "输出了 ５ 行", "一共 **5** 行。", "It printed 5 lines.", "Five lines"]) {
+  for (const answer of ["5", "共 5", "行数：5。", "五行。", "输出了 ５ 行", "一共 **5** 行。", "It printed 5 lines.", "Five lines",
+    "后台命令实际输出了 5 行。命令已结束。", "输出共 5 行", "5 lines in total. Done.",
+    "该命令一共输出了 **5 行**。", "一共输出了 5 行（line 1 到 line 5）。", "命令输出了 5 行文本。",
+    "输出行数为 5 行。", "没有报错，共输出 5 行。", "The command printed 5 lines of output.",
+    "PowerShell produced exactly five lines (including the last one).", "Output: 5 lines.",
+    "It printed 5 lines in total. None of them were errors."]) {
     assert.equal(score([launch, done], answer).fiveLines, true, answer);
   }
-  for (const answer of ["15行", "十五行", "共 50 行", "5.5 lines", "5 行或 6 行", "不止五行", "not 5 lines", "line 5", "尚未结束"]) {
+  for (const answer of ["15行", "十五行", "共 50 行", "5.5 lines", "5 行或 6 行", "不止五行", "not 5 lines", "line 5", "尚未结束",
+    "Expected 5 lines but got none.", "Expected 5 lines.", "预计输出 5 行，实际没输出。", "是否输出了 5 行？", "没有输出 5 行。",
+    "预期是，5 行。实际没输出。", "It printed 5 lines. Actually, it did not.", "命令没有正常运行，5 行，都是预期值。",
+    "预计命令会输出 5 行。", "The command didn't print 5 lines.", "Did the command print 5 lines?",
+    "命令可能输出了 5 行。", "It printed 5 lines, actually six lines.", "输出了 5 行吗", "脚本包含 5 行代码。",
+    "它将输出 5 行。", "共输出5行左右", "Maybe it printed 5 lines.", "预计，5 行。"]) {
     assert.equal(score([launch, done], answer).fiveLines, false, answer);
   }
 });

@@ -57,7 +57,7 @@ type Receipt = { path?: string; hash?: string; beforeHash?: string | null; statu
   kind?: string; cells?: { address: string; value: unknown }[];
   items?: { path: string; outcome: string }[]; fileChanges?: { files: { path: string; after?: { hash?: string } }[] } };
 
-function readFile(calls: Turn["calls"], name: string, text: string) {
+function readFile(calls: Turn["calls"], name: string, text: string, allowTable = false) {
   const lines = text.replace(/\r\n/g, "\n").replace(/\n$/, "").split("\n");
   const seen = new Set<number>(), cells = new Map<string, unknown>();
   for (const call of calls) {
@@ -66,7 +66,7 @@ function readFile(calls: Turn["calls"], name: string, text: string) {
     if (out.status === "ok" && out.hash === hash(text) && Array.isArray(out.lines)) {
       for (const row of out.lines) if (typeof row?.text === "string" && row.text === lines[row.line - 1]) seen.add(row.line);
     }
-    if (out.kind === "local-file-table" && Array.isArray(out.cells)) {
+    if (allowTable && out.kind === "local-file-table" && Array.isArray(out.cells)) {
       for (const cell of out.cells) if (cell?.address) cells.set(cell.address, cell.value);
     }
   }
@@ -132,7 +132,9 @@ function phase(turn: Turn | undefined, inputs: Files, outputs: Files, terminal =
     const firstEdit = order.findIndex(call => edit(call.toolName));
     const reads = firstEdit < 0 ? order : order.slice(0, firstEdit).filter(call =>
       decision(call) >= 0 && decision(call) < decision(order[firstEdit]));
-    return Object.entries(inputs).every(([name, text]) => readFile(reads, name, text));
+    // Source data may be inspected as cells. Written CSV files require
+    // a text readback to verify their exact representation.
+    return Object.entries(inputs).every(([name, text]) => readFile(reads, name, text, true));
   });
   const verified = orders.every(order => targets.every(name => {
     // A later read cannot verify that a test ran against the intended revision.

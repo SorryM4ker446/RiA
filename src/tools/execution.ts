@@ -17,6 +17,7 @@ import { logToolExecution } from "@/lib/server/tool-log";
 import { LOCAL_WORKSPACE_ID } from "@/lib/local/workspace";
 import { isTerminalOutputTool } from "@/lib/terminal/model-output";
 import { terminalLogReferenceSchema } from "@/lib/terminal/schema";
+import { TERMINAL_LOG_LIMITS } from "@/lib/terminal/tool-inputs";
 import { asSchema, jsonSchema, type JSONValue, type ModelMessage, type ToolSet } from "ai";
 import { modelRefKey, type ModelRef } from "@/lib/models/preferences-schema";
 import { contextBudget, type ContextBudget } from "@/lib/models/context-budget";
@@ -94,6 +95,14 @@ function summarizeToolResult(toolId: string, output: unknown) {
     if (image) return image;
   }
   const summary = summarizeForRecord(output);
+  // A log search echoes the query even when it found nothing. Keep the
+  // returned positions in the run record without copying the log text.
+  if (toolId === "readTerminalLog" && output && typeof output === "object"
+    && "search" in output && typeof output.search === "string" && "lines" in output
+    && Array.isArray(output.lines) && output.lines.length <= TERMINAL_LOG_LIMITS.searchMatches) {
+    const matchedLines = output.lines.map(row => row?.line);
+    if (matchedLines.every(line => Number.isSafeInteger(line) && line > 0)) return { ...summary, matchedLines };
+  }
   // A later edit verifies the recorded read using this receipt, even if the
   // result grows beyond the fields retained by the generic summary.
   if (toolId === "readExternalProjectFile" && output && typeof output === "object" && "fileProof" in output

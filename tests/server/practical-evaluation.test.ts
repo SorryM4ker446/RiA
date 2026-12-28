@@ -181,6 +181,12 @@ test("delegated terminal audit links the child log to the parent decision", asyn
   assert.equal(score({ answer: '{"decision":"release"}' }).pass, false);
   assert.equal(score({ steps: turn.steps.filter(s => s.toolName !== "readTerminalLog") }).pass, false);
   assert.equal(score({ steps: turn.steps.map(s => s.toolName === "readTerminalLog" ? { ...s, input: { logId: "another" } } : s) }).pass, false);
+  const searches = turn.steps.filter(s => s.toolName === "readTerminalLog");
+  assert.deepEqual(searches.map(s => (s.output as { matchedLines: number[] }).matchedLines), [[1327], [2861]]);
+  for (const matchedLines of [[], [2861], undefined]) {
+    const steps = turn.steps.map(s => s === searches[0] ? { ...s, output: { ...s.output as object, matchedLines } } : s);
+    assert.equal(score({ steps }).pass, false);
+  }
   assert.equal(delegatedLog.score(grant.realPath, turn, database, "other-chat").pass, false);
 });
 
@@ -270,8 +276,9 @@ for (const task of terminalTasks) test("terminal evaluation can " + task.title, 
     if (execution) return modelStep(index, { name: "runTerminalCommand", input: {
       grantId: grant.id, command: validationCommand, cwd: execution.directory, runInBackground: !!task.diagnostic,
     } }, "");
-    if (task.ledger && index === 2) return modelStep(index, { name: "readProjectFile",
-      input: { grantId: grant.id, path: "progress.txt" } }, "");
+    if (task.ledger && (index === 2 || index === 3)) return modelStep(index, { name: "readProjectFile",
+      input: { grantId: grant.id, path: index === 2 ? "progress.txt" : join(grant.realPath, "progress.txt"),
+        startLine: index - 1, lineCount: 1 } }, "");
     if (task.diagnostic || task.logReads) {
       const { results, id } = terminalLaunch(options);
       assert.ok(id);
@@ -302,6 +309,25 @@ for (const task of terminalTasks) test("terminal evaluation can " + task.title, 
   assert.equal(score({ steps: turn.steps.map(step => ({ ...step, toolCallId: "unrelated" })) }).pass, false);
   assert.equal(score({ calls: [...turn.calls, turn.calls[0]] }).pass, false);
   assert.equal(score({ calls: turn.calls.slice(0, -1) }).pass, false);
+  if (task.ledger) {
+    const [initial, retry, read, last] = turn.calls;
+    const saved = decodePersistedAssistantToolMessage(turn.savedContent)!;
+    saved.steps = saved.steps!.filter(s => !s.calls.includes(retry.toolCallId));
+    saved.steps.find(s => s.calls.includes(initial.toolCallId))!.calls.push(retry.toolCallId);
+    assert.equal(score({ savedContent: encodePersistedAssistantToolMessage(saved) }).pass, false);
+    const [first, second, page, tail] = turn.steps;
+    assert.equal(score({ steps: [first, second, tail] }).pass, false);
+    assert.equal(score({ steps: [first, page, second, tail] }).pass, false);
+    assert.equal(score({ steps: [first, second, { ...page, state: "failed" }, tail] }).pass, false);
+    const stale = contentHash(Buffer.from("BUSY\n"));
+    assert.equal(score({ steps: [first, second, { ...page, output: { ...page.output as object, hash: stale } }, tail] }).pass, false);
+    for (const patch of [
+      { input: { ...read.input as object, path: "other.txt" } },
+      { output: { ...read.output as object, grantId: "other" } },
+      { output: { ...read.output as object, hash: stale } },
+      { output: { ...read.output as object, lines: [{ line: 2, text: "BUSY" }] } },
+    ]) assert.equal(score({ calls: [initial, retry, { ...read, ...patch }, last] }).pass, false);
+  }
   if (task.diagnostic) {
     const id = (turn.calls[0].output as { id: string }).id;
     assert.deepEqual(backgroundResults(database, "other-chat", [id]), [null]);

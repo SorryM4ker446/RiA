@@ -41,8 +41,8 @@ function readSmallFile(file: string) {
   return stat?.isFile() && stat.size <= 512 * 1024 ? readFileSync(file, "utf8") : undefined;
 }
 
-// Child steps store only a summary of returned arrays. Match the searches
-// against the original command archive and the child's numbered quotations.
+// Child steps retain matched line numbers. Check the quotations against
+// the original command archive independently of the agent's reply.
 function archivedLines(cache: string, file: unknown, runId: string, grantId: unknown) {
   const log = terminalLogReferenceSchema.safeParse(file).data;
   if (!log?.complete || log.stdoutBytes <= TERMINAL_LIMITS.outputBytes) return false;
@@ -111,12 +111,13 @@ export const delegatedLog = {
         && result.grantId === input.grantId && !!result.cwd && !relative(folder, result.cwd)
         && result.status === "completed" && result.exitCode === 0,
       originalLog: !!runId && archivedLines(cache, result?.log, runId, input?.grantId),
-      childSearches: !!id && facts.every(({ search }) => searches.some(step => {
+      childSearches: !!id && facts.every(({ search, line }) => searches.some(step => {
         const query = step.input as { logId?: string; stream?: string; search?: string };
-        const page = step.output as { logId?: string; stream?: string; search?: string };
+        const page = step.output as { logId?: string; stream?: string; search?: string; matchedLines?: number[] };
         return steps.indexOf(step) > steps.indexOf(launch) && query?.logId === id && (query.stream ?? "stdout") === "stdout"
           && typeof query.search === "string" && query.search.toLowerCase() === search.toLowerCase()
-          && page?.logId === id && page.stream === "stdout" && page.search === query.search;
+          && page?.logId === id && page.stream === "stdout" && page.search === query.search
+          && Array.isArray(page.matchedLines) && page.matchedLines.includes(line);
       })),
       report: receipt?.status === "done" && !receipt.error && receipt.notRun?.length === 0 && receipt.report === child?.report
         && matches(receipt.report, report),

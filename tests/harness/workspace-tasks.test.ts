@@ -112,6 +112,14 @@ test("reconciliation verifies both files, dated refunds and the original payment
   assert.equal(score(turn(totals, [paymentRead, ...operations.slice(1)]), second).pass, true);
   paymentRead.output.cells = table.cells.filter(cell => cell.address !== "E6");
   assert.equal(score(turn(totals, [paymentRead, ...operations.slice(1)]), second).pass, false);
+  const cells = async (path: string) => ({ toolName: "readProjectFile",
+    output: { ...await readTable(Buffer.from(text(path)), "csv", tableRange.parse({})), path } });
+  assert.equal(score(turn(totals, [...operations.slice(0, -1), await cells("draft.csv")]), second).pass, false);
+  assert.equal(score(first, turn(JSON.parse(second.answer), [write("final.csv"), await cells("final.csv")])).pass, false);
+  const receipt = read("final.csv");
+  const pages = receipt.output.lines.map(line => ({ ...receipt, output: { ...receipt.output, lines: [line] } }));
+  assert.equal(score(first, turn(JSON.parse(second.answer), [write("final.csv"), ...pages])).pass, true);
+  assert.equal(score(first, turn(JSON.parse(second.answer), [write("final.csv"), ...pages.slice(1)])).pass, false);
   assert.equal(score(second).pass, false);
   assert.equal(score(turn(totals, operations, "incomplete"), second).pass, false);
   assert.equal(score(turn(totals, operations.slice(1)), second).pass, false);
