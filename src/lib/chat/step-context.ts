@@ -10,6 +10,7 @@ import { scopedRulePath, stepImageStats } from "./step-parts";
 import { toolCallsIn, workspaceFileObservation, type RestoredContextSnapshot, type SummaryState } from "./compaction-state";
 import { issuedReportCursor, reportSearchProgress, type Search, type ReportSearchSource } from "./compaction-report-search";
 import type { VisibleCalculation } from "@/lib/agents/report-context";
+import { reportWithHeldActions } from "@/lib/agents/report-status";
 import { analyzeReportInput } from "@/tools/definitions/analyze-report";
 import type { ProjectInstructionFile } from "@/lib/local-files/instruction-file";
 
@@ -798,18 +799,21 @@ export function createStepContext(params: {
         && batch.length === 1 && batch[0].toolName === part.toolName && batch[0].toolCallId === part.toolCallId
         && visible.at(-2) === requestMessage && visible.at(-1) === last ? history.at(-1) : undefined;
       let repeatedId: string | undefined, revisited: VisibleCalculation | undefined;
+      let comparison: { earlier: VisibleCalculation; current: VisibleCalculation } | undefined;
       for (const call of history) {
         // A revised calculation supersedes the earlier hint even if its
         // receipt is inconclusive, failed or no longer fully visible.
         const request = call.input as { id?: string; operation?: string } | undefined;
         const id = request?.id;
+        const earlier = id && call === latest ? calculated.get(id) : undefined;
         if (id && call.toolName === "analyzeReport") calculated.delete(id);
         if (!call.toolCallId || coveredCalls.has(call.toolCallId)
           || excerpts.has(call.toolCallId) || inputExcerpts.has(call.toolCallId)) continue;
         calls.push(call);
         const output = call.output as { id?: string; status?: string; error?: unknown; skipped?: unknown;
           matches?: unknown[]; report?: unknown; fragment?: unknown; operation?: string; answer?: unknown; scope?: unknown } | undefined;
-        if (output?.id && output.status === "done" && !output.error && !output.skipped && id === output.id) {
+        if (output?.id && output.status === "done" && (!output.error || (call.toolName === "checkSubagents" && reportWithHeldActions(output)))
+          && !output.skipped && id === output.id) {
           if (call.toolName === "checkSubagents") {
             // A JSON fragment makes a full scan useful, but still needs
             // the preview warning until the requested evidence is visible.
@@ -826,7 +830,9 @@ export function createStepContext(params: {
             // selection or filters, even on an already delivered report.
             if (output.answer === null) started.add(id);
             if (!output.scope || typeof output.answer !== "string" || !output.answer.trim() || output.answer.length > 256) continue;
-            calculated.set(id, { query, answer: output.answer });
+            const current = { query, answer: output.answer };
+            calculated.set(id, current);
+            if (earlier) comparison = { earlier, current };
             // Compare the last single result with complete evidence in this
             // turn, including a return to an earlier query after other work.
             if (call === latest) {
@@ -837,7 +843,7 @@ export function createStepContext(params: {
           }
         }
       }
-      return { completed: reportSearchProgress([], calls).completed, started, hasFragment, calculated, repeatedId, revisited };
+      return { completed: reportSearchProgress([], calls).completed, started, hasFragment, calculated, repeatedId, revisited, comparison };
     },
     setStepNotes(notes: ModelMessage[], condensed?: ModelMessage[]) {
       if (!isDeepStrictEqual(notes, stepNotes)) version++;

@@ -186,6 +186,7 @@ test("different calculations returning the same inconclusive receipt suggest rep
 test("interleaved visits to the same report evidence prompt once and preserve strict repetition limits", () => {
   const [b] = trace(reportPage(50)), [c] = trace(reportPage(100));
   for (const call of [reportPage(0), calculation,
+    { ...reportPage(0), output: { ...reportPage(0).output, error: "operation-denied", notRunCount: 1 } },
     { name: "checkSubagents", input: { id: "survey" }, output: { status: "done", id: "survey", report: "sample" } },
     { name: "checkSubagents", input: { id: "survey", offset: 10 }, output: { status: "done", id: "survey", fragment: "sample" } }]) {
     const [a] = trace(call);
@@ -237,7 +238,8 @@ test("new pages, terms, reports and incomplete or mixed batches do not count as 
   ]) assert.deepEqual(repetitionAdvice([a, b, a, c, trace({ ...first, ...change })[0]]), { messages: [], stop: false });
   for (const [step] of [
     trace(verified, log), trace({ ...calculation, output: { ...calculation.output, answer: null } }),
-    ...[{ status: "running" }, { status: "failed" }, { error: "partial" }, { matches: [] }].map(change =>
+    ...[{ status: "running" }, { status: "failed" }, { error: "partial" }, { matches: [] },
+      { error: "operation-denied", notRunCount: 0 }, { error: "persistence-error", notRunCount: 1 }].map(change =>
       trace({ ...first, output: { ...first.output, ...change } })),
   ]) assert.deepEqual(repetitionAdvice([step, b, step, c, step]), { messages: [], stop: false });
 });

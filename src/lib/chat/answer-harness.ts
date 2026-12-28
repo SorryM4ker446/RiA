@@ -1,3 +1,4 @@
+import { isDeepStrictEqual } from "node:util";
 import type { ModelMessage, ToolSet, UIMessage } from "ai";
 import type { StepHarness } from "@/lib/agent/step-harness";
 import { progressWindow, type ToolStep } from "@/lib/agent/tool-progress";
@@ -6,10 +7,42 @@ import { estimateTextTokens } from "@/lib/models/input-size";
 import { toolLoadingOf } from "@/tools/deferred";
 import { planReminder } from "@/tools/definitions/update-plan";
 import { reportAnswerExpectation } from "./finish-reason";
-import { completedToolName, skippedToolCall } from "./tool-outcome";
+import { completedToolName, operationInput, skippedToolCall } from "./tool-outcome";
 import type { createStepContext } from "./step-context";
 
 type Context = Pick<ReturnType<typeof createStepContext>, "report" | "visibleReportEvidence" | "setStepNotes">;
+
+function singleReportExpectation(step?: ToolStep) {
+  const call = step?.toolCalls.length === 1 ? step.toolCalls[0] : undefined;
+  if (!step || !call || call.invalid || call.toolName !== "analyzeReport") return;
+  const final = step.toolResults.filter(item => !item.preliminary);
+  if (final.length !== 1 || final[0].toolCallId !== call.toolCallId) return;
+  const input = call.input as { id?: string; operation?: string; verify?: string } | undefined;
+  const output = final[0].output as { id?: string; operation?: string; status?: string; answer?: unknown; error?: unknown; skipped?: unknown } | undefined;
+  if (!input?.id || !input.operation || output?.id !== input.id || output.operation !== input.operation
+    || output.status !== "done" || output.error || output.skipped) return;
+  if (output.answer === null || typeof input.verify === "string") return reportAnswerExpectation(output);
+}
+
+// Compare only complete visible receipts. Field names come from the strict
+// tool schema. Do not replay old answers or present a query change as a fault.
+function comparisonNote(activity: ReturnType<Context["visibleReportEvidence"]>, parallel: boolean) {
+  if (activity.repeatedId) return "";
+  if (activity.comparison) {
+    const { earlier, current } = activity.comparison;
+    const criteria = (query: typeof current.query) => operationInput("analyzeReport", query) as Record<string, unknown>;
+    const a = criteria(earlier.query), b = criteria(current.query);
+    const fields = [...new Set([...Object.keys(a), ...Object.keys(b)])].filter(key => key !== "verify" && !isDeepStrictEqual(a[key], b[key]));
+    if (fields.length) {
+      const result = earlier.answer === current.answer ? "The values agree" : "The values differ";
+      return `[RiA: ${result} across scans with different ${fields.join(", ")}. Check which conditions apply to each requested part. A component alone cannot verify a combined answer.]`;
+    }
+  }
+  if (parallel || activity.calculated.size > 1) {
+    return "[RiA: Check each result against its own source and conditions. Separate matches cannot verify a combined answer. Preserve the requested order and check for gaps or overlap.]";
+  }
+  return "";
+}
 
 /** Rebuild only the completed suffix of this server-restored reply. The SDK
  * executes approved calls before step zero, outside the normal step list.
@@ -94,10 +127,17 @@ export function createAnswerHarness(harness: StepHarness, stepContext: Context, 
     const { budget, usageCalibration } = stepContext.report;
     const inputTokens = budget.inputTokens / Math.max(1, usageCalibration);
     const withReports = (text: string): ModelMessage[] => [{ role: "user", content: [{ type: "text", text }] }, ...otherNotes];
+    const last = history.at(-1);
+    const scans = last?.role === "tool" ? last.content.filter(part => part.type === "tool-result" && part.toolName === "analyzeReport").length : 0;
+    const reviewed = (text: string, budget: number, activity: ReturnType<Context["visibleReportEvidence"]>) => {
+      if (!scans || answerOnly || !activity.calculated.size) return text;
+      const note = comparisonNote(activity, scans > 1);
+      const combined = text + "\n" + note;
+      return note && estimateTextTokens(combined) <= budget ? combined : text;
+    };
     if (!subagentReports.length) {
       // A previously delivered report has no new notice. Give the same
       // guidance only while the latest complete receipt is still visible.
-      const last = history.at(-1);
       offerAnalysis = false;
       if (answerOnly || last?.role !== "tool" || !last.content.some(part => part.type === "tool-result"
         && (part.toolName === "checkSubagents" || part.toolName === "analyzeReport"))) return stepContext.setStepNotes(otherNotes);
@@ -114,8 +154,10 @@ export function createAnswerHarness(harness: StepHarness, stepContext: Context, 
       if (!detail && !lookup && !recent.hasFragment && !recent.calculated.size) return stepContext.setStepNotes(otherNotes);
       if (detail) hint += "\n" + detail;
       else if (lookup && !recent.hasFragment) hint = reportFollowUp("read");
-      else if (part?.type === "tool-result" && part.toolName === "analyzeReport"
-        && stepContext.visibleReportEvidence(history, announcedAt).repeatedId) hint = reportFollowUp("repeated");
+      else if (recent.calculated.size) {
+        const activity = stepContext.visibleReportEvidence(history, announcedAt);
+        hint = activity.repeatedId ? reportFollowUp("repeated") : reviewed(hint, budget, activity);
+      }
       if (estimateTextTokens(hint) > budget) return stepContext.setStepNotes(otherNotes);
       offerAnalysis = lookup;
       return stepContext.setStepNotes(withReports(hint), otherNotes);
@@ -127,9 +169,11 @@ export function createAnswerHarness(harness: StepHarness, stepContext: Context, 
     // Spend only room left after the reader and the actual evidence. The
     // analyzer remains discoverable if its schema would crowd either out.
     offerAnalysis = noticeLimitWithAnalysis !== undefined && estimateTextTokens(notice) <= noticeLimitWithAnalysis;
+    const reviewLimit = offerAnalysis ? noticeLimitWithAnalysis! : reportNoticeBudget(inputTokens) - (offerLookup ? readerTokens : 0);
+    const guidance = reviewed(notice, reviewLimit, activity);
     // Condensing can precede a fold that removes the evidence itself.
     const receipts = prepareReportNotice(subagentReports, stillRunning, 0, 0, undefined, activity).text;
-    stepContext.setStepNotes(withReports(notice), estimateTextTokens(receipts) < estimateTextTokens(notice) ? withReports(receipts) : undefined);
+    stepContext.setStepNotes(withReports(guidance), estimateTextTokens(receipts) < estimateTextTokens(guidance) ? withReports(receipts) : undefined);
   }
 
   let expectedAnswer: string | null | undefined;
@@ -145,10 +189,7 @@ export function createAnswerHarness(harness: StepHarness, stepContext: Context, 
     }
     if (input.first || changed) announcedAt = stepMessages.length;
     // Only a single, matched calculation constrains the next scalar answer.
-    const call = !changed && previous?.toolCalls.length === 1 ? previous.toolCalls[0] : undefined;
-    const result = call?.toolName === "analyzeReport"
-      ? previous?.toolResults.find(item => !item.preliminary && item.toolCallId === call.toolCallId) : undefined;
-    expectedAnswer = result ? reportAnswerExpectation(result.output) : undefined;
+    expectedAnswer = changed ? undefined : singleReportExpectation(previous);
     const updates: ModelMessage[] = input.instructions.map(content => ({ role: "user", content }));
     const reminder = tools && "updatePlan" in tools ? planReminder(stepMessages) : null;
     const notes: ModelMessage[] = reminder ? [{ role: "user", content: [{ type: "text", text: reminder }] }] : [];

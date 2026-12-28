@@ -610,7 +610,8 @@ async function openChatAnswer(params: ChatAnswer & { onSettled: (result: TurnRes
         const noticeReports = turn?.noticeReports;
         const batch = await pendingSubagentReports(chat.id, [...heldReports, ...replacedLaunches],
           turn?.taskRunId ?? null, answer.subagentReports,
-          noticeReports ? { runId, noticeReports, scheduled, task: unattended } : "pending").catch(() => null);
+          noticeReports ? { runId, noticeReports, scheduled, task: unattended }
+            : scheduled || unattended || input.latestUserMessage?.notice ? "pending" : { manualRunIds: runIds }).catch(() => null);
         if (!batch) unverified = true;
         else {
           for (const id of batch.ids) noticeReports?.add(id);

@@ -142,6 +142,34 @@ async function setup(id: string) {
   return chat.id;
 }
 
+test("held work stays outside the report search while its cursor survives clipping and compaction", async () => {
+  const { historicalToolText } = await import("@/lib/chat/tool-history");
+  const { completesReportRetry } = await import("@/lib/chat/compaction-report-search");
+  const id = "pending-search", chatId = await setup(id);
+  const error = "operation-denied";
+  const notRun = [{ tool: "save", input: { body: "unexecuted content" }, reason: "approval" }];
+  await db.subagentRun.update({ where: { id }, data: { error, notRun } });
+  assert.ok((await visibleReportIds(chatId, [id])).has(id));
+  const first = read(id);
+  const call = { ...first, output: { ...first.output, error, notRunCount: 1 } };
+  const clipped = historicalToolText({ ...call, state: "output-available", type: "dynamic-tool" }, 1600);
+  const output = JSON.parse(clipped.split("\n").at(-1)!);
+  assert.equal(output.error, error);
+  assert.equal(output.notRunCount, 1);
+  assert.ok(output.matches.length && output.nextSearchOffset);
+  const state = foldIntoState(EMPTY_SUMMARY_STATE, { toolCalls: [{ ...call, output }] });
+  assert.deepEqual(state.reportSearches, [{ id, search, nextSearchOffset: output.nextSearchOffset }]);
+  const positions = new Set([0]);
+  assert.equal(completesReportRetry(positions, { ...call, output }), false);
+  assert.ok(positions.has(output.nextSearchOffset));
+  for (const problem of [{ error: "persistence-error", notRunCount: 1 }, { error, notRunCount: 0 }]) {
+    const invalid = { ...call, output: { ...call.output, ...problem } };
+    assert.deepEqual(reportSearchProgress([], [invalid]).searches, []);
+    await db.subagentRun.update({ where: { id }, data: { error: problem.error, notRun: problem.notRunCount ? notRun : [] } });
+    assert.equal((await visibleReportIds(chatId, [id])).size, 0);
+  }
+});
+
 test("manual and request compaction retain exact search arguments when the generated summary omits them", async t => {
   await seedTestModelPreferences(db);
   t.mock.method(languageModel, "doGenerate", async () => ({

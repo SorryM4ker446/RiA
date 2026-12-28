@@ -1,5 +1,6 @@
 import type { UIMessage } from "ai";
 import { analyzeReportInput } from "@/tools/definitions/analyze-report";
+import { reportWithHeldActions } from "@/lib/agents/report-status";
 import { terminalLogReferenceSchema } from "@/lib/terminal/schema";
 import { isTerminalOutputTool } from "@/lib/terminal/model-output";
 import { isTerminalDiagnosticLine } from "@/lib/terminal/diagnostic-lines";
@@ -222,7 +223,7 @@ export function historicalToolText(part: UIMessage["parts"][number], limit = TOO
       // omitted hit, never past it. Legacy records may lack this anchor.
       const omitted = matches.length < result.matches.length;
       const nextSearchOffset = omitted ? record(result.matches[matches.length])?.matchStart : result.nextSearchOffset;
-      const summary = { id, status, notRunCount, error: !!error, search: input?.search, searchOffset,
+      const summary = { id, status, notRunCount, error: error && reportWithHeldActions(result) ? error : !!error, search: input?.search, searchOffset,
         more: !!result.more || omitted, nextSearchOffset, matches };
       // Page counts describe all of the original passages together. Drop
       // them before dropping evidence, never copy them onto a shorter page.
@@ -260,7 +261,7 @@ export function historicalToolText(part: UIMessage["parts"][number], limit = TOO
     let length = Math.min(result.fragment.length, Math.floor(limit / 2));
     while (length > 0) {
       if (/[\uD800-\uDBFF]/.test(result.fragment.charAt(length - 1))) length--;
-      const page = JSON.stringify({ id, status, offset, totalCharacters, notRunCount, error: !!error,
+      const page = JSON.stringify({ id, status, offset, totalCharacters, notRunCount, error: error && reportWithHeldActions(result) ? error : !!error,
         nextOffset: offset + length < totalCharacters ? offset + length : undefined, fragment: result.fragment.slice(0, length) });
       if (text.length + 1 + page.length <= limit) return text + "\n" + page;
       length = Math.floor(length / 2);

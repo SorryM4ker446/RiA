@@ -24,8 +24,8 @@ const lookup: ModelMessage[] = [
     output: { type: "json", value: { loaded: ["analyzeReport"] } } }] },
 ];
 const calculation = {
-  toolCalls: [{ toolName: "analyzeReport", toolCallId: "a", input: { id: "report" } }],
-  toolResults: [{ toolCallId: "a", output: { answer: "12", verification: { matches: true } } }],
+  toolCalls: [{ toolName: "analyzeReport", toolCallId: "a", input: { id: "report", operation: "count", verify: "12" } }],
+  toolResults: [{ toolCallId: "a", output: { id: "report", operation: "count", status: "done", answer: "12", verification: { matches: true } } }],
 };
 
 test("a fold changes the tool offer, SDK selection and summary prefix together", async () => {
@@ -86,6 +86,27 @@ test("updated instructions clear stale answer expectations and repeated-call his
   const mismatched = { ...calculation, toolResults: [{ ...calculation.toolResults[0], toolCallId: "other" }] };
   answer.beforeStep(loop, lookup, { ...prior, previous: mismatched })(new Set());
   assert.equal(answer.conflictsWithAnswer("13", "13"), false);
+});
+
+test("only one final result bound to the requested source and operation constrains an exact reply", async () => {
+  const tools = registry(), harness = await createStepHarness(tools);
+  const context = createStepContext({ system: "", budget: contextBudget(), summarize: async () => "" });
+  const answer = createAnswerHarness(harness, context, tools);
+  const call = calculation.toolCalls[0], result = calculation.toolResults[0];
+  const changed = (output: Partial<typeof result.output>) => ({ ...calculation, toolResults: [{ ...result, output: { ...result.output, ...output } }] });
+  for (const previous of [
+    changed({ id: "other" }), changed({ operation: "sum" }), changed({ status: "failed" }),
+    { ...calculation, toolCalls: [{ ...call, invalid: true }] },
+    { ...calculation, toolResults: [result, result] },
+    { ...calculation, toolResults: [{ ...result, preliminary: true }] },
+    { ...calculation, toolCalls: [{ ...call, input: { id: "report", operation: "count" } }] },
+  ]) {
+    answer.beforeStep(harness.startLoop(), lookup, { first: false, revised: false, instructions: [], previous });
+    assert.equal(answer.conflictsWithAnswer("13", "13"), false);
+  }
+  const previous = { ...calculation, toolResults: [{ ...result, preliminary: true }, result] };
+  answer.beforeStep(harness.startLoop(), lookup, { first: false, revised: false, instructions: [], previous });
+  assert.equal(answer.conflictsWithAnswer("13", "13"), true);
 });
 
 test("approval recovery restores only complete, distinct batches after the latest task change", () => {
@@ -228,11 +249,65 @@ test("report guidance leaves room for lookup and calculation and follows the vis
     assert.match(prompt, /without recalculating/);
     assert.match(prompt, /only the requested values in order with the specified separators/);
     assert.doesNotMatch(prompt, /Previously announced background reports/);
+    if (nth === 1) assert.match(prompt, /values differ across scans with different nth.*component alone cannot verify/);
     assert.equal(answer.conflictsWithAnswer("B/A", "B/A"), false, "one component cannot constrain the entire reply");
   }
   const revised = await smaller.prepare(history, { selectTools: answer.beforeStep(loop, history,
     { ...settings, revised: true, instructions: ["Explain the exceptions instead."] }) });
   assert.doesNotMatch(JSON.stringify(revised.messages), /without recalculating/);
+});
+
+test("equal values under different filters remain separate and a later corrected scan supersedes the guess", async () => {
+  const tools = reportTools(), harness = await createStepHarness(tools);
+  const context = createStepContext({ system: "", budget: contextBudget({ contextLength: 32_000 }), summarize: async () => "" });
+  const answer = createAnswerHarness(harness, context, tools), loop = harness.startLoop();
+  const id = "counts", report = "A paid\nB paid\nB unpaid";
+  const previews = [reportPreview({ id, title: "Ledger", status: "done", error: null, notRun: [], report })];
+  const history: ModelMessage[] = [{ role: "user", content: "Report only the number of paid B entries." }];
+  const step = { first: false, revised: false, instructions: [] };
+  answer.beforeStep(loop, history, { ...step, first: true, reports: { previews, running: 0 } });
+  async function compute(where: string[], revised = false) {
+    const input = { id, operation: "count" as const, where, verify: "2" };
+    const output = { id, status: "done", notRunCount: 0, ...await analyzeReport(report, input) };
+    const call = { toolCallId: "reused", toolName: "analyzeReport" };
+    history.push(
+      { role: "assistant", content: [{ type: "tool-call", ...call, input }] },
+      { role: "tool", content: [{ type: "tool-result", ...call, output: { type: "json", value: output } }] },
+    );
+    const previous = { toolCalls: [{ ...call, input }], toolResults: [{ ...call, output }] };
+    const selectTools = answer.beforeStep(loop, history, { ...step, previous, revised });
+    return JSON.stringify((await context.prepare(history, { selectTools })).messages.filter(message => message.role === "user"));
+  }
+  assert.doesNotMatch(await compute([" paid"]), /across scans/);
+  assert.match(await compute(["B "]), /values agree across scans with different where/);
+  assert.match(await compute(["B ", " paid"]), /values differ across scans with different where/);
+  assert.equal(answer.conflictsWithAnswer("1", "1"), false);
+  assert.equal(answer.conflictsWithAnswer("2", "2"), true);
+  assert.doesNotMatch(await compute(["A "], true), /across scans/);
+  assert.equal(answer.conflictsWithAnswer("2", "2"), false);
+});
+
+test("parallel report checks have per-source receipts but no implied order or combined total", async () => {
+  const tools = reportTools(), harness = await createStepHarness(tools);
+  const context = createStepContext({ system: "", budget: contextBudget({ contextLength: 32_000 }), summarize: async () => "" });
+  const answer = createAnswerHarness(harness, context, tools);
+  const calls = ["one", "two"].map((id, index) => ({ toolName: "analyzeReport", toolCallId: id,
+    input: { id, operation: "sum" as const, verify: String(index + 1) } }));
+  const results = (await Promise.all(calls.map(async ({ input, toolCallId, toolName }) => ({
+    toolName, toolCallId, output: { id: input.id, status: "done", notRunCount: 0, ...await analyzeReport(input.verify, input) },
+  })))).reverse();
+  const history: ModelMessage[] = [
+    { role: "user", content: "Combine the two totals." },
+    { role: "assistant", content: calls.map(call => ({ type: "tool-call" as const, ...call })) },
+    { role: "tool", content: results.map(({ toolName, toolCallId, output }) => ({ type: "tool-result" as const,
+      toolName, toolCallId, output: { type: "json" as const, value: output } })) },
+  ];
+  const selectTools = answer.beforeStep(harness.startLoop(), history, { first: false, revised: false, instructions: [],
+    previous: { toolCalls: calls, toolResults: results } });
+  const prompt = JSON.stringify((await context.prepare(history, { selectTools })).messages);
+  assert.match(prompt, /own source and conditions.*cannot verify a combined answer.*requested order/);
+  assert.equal(answer.conflictsWithAnswer("3", "3"), false);
+  assert.equal(answer.conflictsWithAnswer("2\/1", "2\/1"), false);
 });
 
 test("a delivered report supports analysis after a full read and a retry after an ambiguous selection", async () => {

@@ -1,5 +1,6 @@
 import type { ModelMessage, ToolSet } from "ai";
 import { ToolProgress, type ToolStep } from "@/lib/agent/tool-progress";
+import { reportWithHeldActions } from "@/lib/agents/report-status";
 import { operationInput } from "@/lib/chat/tool-outcome";
 import type { TerminalCommandResult, TerminalCommandUpdate, TerminalInput } from "@/lib/terminal/schema";
 import type { CheckTerminalCommandInput } from "@/lib/terminal/tool-inputs";
@@ -128,7 +129,9 @@ function reportRevisit(call: ToolStep["toolCalls"][number], output: unknown): 2 
   if (call.invalid || (call.toolName !== "checkSubagents" && call.toolName !== "analyzeReport")) return;
   const result = output as Record<string, unknown> | undefined;
   const input = call.input as Record<string, unknown> | undefined;
-  if (result?.status !== "done" || !result.id || result.id !== input?.id || result.error || result.skipped || result.notRun === true) return;
+  if (result?.status !== "done" || !result.id || result.id !== input?.id || result.skipped || result.notRun === true) return;
+  if (result.error && !(call.toolName === "checkSubagents" && typeof input?.search === "string"
+    && Array.isArray(result.matches) && result.matches.length && reportWithHeldActions(result))) return;
   if (call.toolName === "analyzeReport") {
     if (!result.scope || typeof result.answer !== "string") return;
     const verification = result.verification as { matches?: boolean } | undefined;

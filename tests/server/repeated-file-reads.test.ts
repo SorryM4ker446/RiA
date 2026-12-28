@@ -30,8 +30,9 @@ function results(messages: ModelMessage[]) {
 }
 
 test("references to identical report searches preserve the exact query, cursor and approval notice", async () => {
-  function search(id: string, start: number, pending = 0, term = "Finding"): ModelMessage[] {
+  function search(id: string, start: number, pending = 0, term = "Finding", error?: string): ModelMessage[] {
     const value = { id: "review", status: "done", notRunCount: pending, more: true, nextSearchOffset: start + 900,
+      ...(error ? { error } : {}),
       matches: [{ start, matchStart: start, text: "Finding " + "details ".repeat(80) }] };
     return [
       { role: "assistant", content: [{ type: "tool-call", toolName: "checkSubagents", toolCallId: id,
@@ -40,7 +41,10 @@ test("references to identical report searches preserve the exact query, cursor a
     ];
   }
   const conversation: ModelMessage[] = [{ role: "user", content: "Review the findings" }, ...search("first", 0),
-    ...search("second", 900), ...search("again", 0), ...search("held", 0, 1), ...search("still-held", 0, 1), ...search("changed", 0, 1, "Find")];
+    ...search("second", 900), ...search("again", 0), ...search("held", 0, 1), ...search("still-held", 0, 1), ...search("changed", 0, 1, "Find"),
+    ...search("denied", 0, 1, "Finding", "operation-denied"), ...search("still-denied", 0, 1, "Finding", "operation-denied"),
+    ...search("error", 0, 1, "Finding", "persistence-error"), ...search("error-again", 0, 1, "Finding", "persistence-error"),
+    ...search("no-hold", 0, 0, "Finding", "operation-denied"), ...search("no-hold-again", 0, 0, "Finding", "operation-denied")];
   const { sent } = results((await manager().prepare(conversation)).messages);
   const same = JSON.parse(sent.get("again")!);
   assert.deepEqual([same.unchanged, same.id, same.toolCallId, same.more, same.nextSearchOffset], [true, "review", "first", true, 900]);
@@ -49,6 +53,10 @@ test("references to identical report searches preserve the exact query, cursor a
   const held = JSON.parse(sent.get("still-held")!);
   assert.deepEqual([held.unchanged, held.toolCallId, held.search, held.nextSearchOffset, held.notRunCount], [true, "held", "Finding", 900, 1]);
   assert.match(held.note, /approval/);
+  const denied = JSON.parse(sent.get("still-denied")!);
+  assert.deepEqual([denied.unchanged, denied.error, denied.toolCallId, denied.notRunCount], [true, "operation-denied", "denied", 1]);
+  assert.match(denied.note, /approval/);
+  for (const id of ["denied", "error-again", "no-hold-again"]) assert.match(sent.get(id)!, /Finding details/);
   const folded = await manager({ state: "Read", calls: ["held"] }).prepare(conversation);
   assert.match(results(folded.messages).sent.get("still-held")!, /Finding details/);
 });
@@ -171,6 +179,10 @@ test("a calculation reminder keeps the answer and conditions together without re
   const long = { ...query, where: Array(8).fill("A".repeat(120)) };
   assert.equal(calculationReminder({ ...result, query: long }, 4000), "");
   const line = calculationReminder(result, 500);
+  assert.match(line, /each exact trimmed item, including repeats/);
+  const rows = { id: "log", operation: "count" as const, where: ["x"] };
+  assert.match(calculationReminder({ query: rows, answer: "1" }, 500), /each qualifying row once/);
+  assert.match(calculationReminder({ query: { ...rows, extract: "x" }, answer: "3" }, 500), /each regex match/);
   assert.deepEqual(JSON.parse(line.slice(line.indexOf("{"))), {
     query: { id: "log", operation: "count", splitOn: "; ", equals: "a" }, answer: "2", proposalMatched: false,
   });

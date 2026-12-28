@@ -1,6 +1,7 @@
 import { completesReportRetry } from "./compaction-report-search";
 import { failedOperation, operationKey, reportedOutcome, toolStepState } from "./tool-outcome";
 import { TerminalOutcomes } from "./terminal-outcomes";
+import { reportWithHeldActions } from "@/lib/agents/report-status";
 import { isTerminalOutputTool } from "@/lib/terminal/model-output";
 import { workspaceFileKey } from "@/lib/terminal/file-change-summary";
 import type { Completion, TurnResult } from "./turn-result";
@@ -70,6 +71,9 @@ export function deliveryEvidence(operations: Operation[], unverified = false, re
   const roots = new Map<unknown, string>();
   const agents = new Set<string>();
   const finishedAgents = new Set<string>();
+  // Include the launch in a resumed reply even if the corresponding check
+  // was delivered out of order. Reading a prior report is a separate task.
+  const launched = new Set(operations.filter(op => op.toolName === "runSubagent").map(op => record(op.output).id));
   const files = new Set<string>();
   let plan: boolean | undefined;
   let evidence = received.length > 0;
@@ -77,8 +81,12 @@ export function deliveryEvidence(operations: Operation[], unverified = false, re
     const { toolName, input, state, output, errorText } = operation;
     const value = record(output);
     if (value.skipped === "user-instruction-changed") continue;
-    if (state === "output-denied" || value.notRun === true || (Array.isArray(value.notRun) && value.notRun.length)
-      || ((toolName === "checkSubagents" || toolName === "analyzeReport") && typeof value.notRunCount === "number" && value.notRunCount > 0)) {
+    const reading = toolName === "checkSubagents" || toolName === "analyzeReport";
+    const previousHold = reading && state === "output-available" && typeof value.id === "string" && value.id.length > 0
+      && value.id === record(input).id && !launched.has(value.id) && reportWithHeldActions(value);
+    const held = (Array.isArray(value.notRun) && value.notRun.length)
+      || (reading && typeof value.notRunCount === "number" && value.notRunCount > 0);
+    if (state === "output-denied" || value.notRun === true || (held && !previousHold)) {
       return { delivery: "blocked", reason: "operation-denied" };
     }
     // A rejected offset does not invalidate earlier pages of the same
@@ -93,7 +101,7 @@ export function deliveryEvidence(operations: Operation[], unverified = false, re
       if (state === "output-available") {
         const positions = linkedPages.get(query) ?? new Set([0]);
         linkedPages.set(query, positions);
-        const empty = value.id === id && value.status === "done" && !value.error && value.searchOffset === 0
+        const empty = value.id === id && value.status === "done" && (!value.error || previousHold) && value.searchOffset === 0
           && (value.search === undefined || value.search === search) && value.nextSearchOffset === undefined
           && !record(input).searchOffset && value.more === false && value.literalHits === 0 && Array.isArray(value.matches) && !value.matches.length;
         if (empty || completesReportRetry(positions, operation)) rejectedQueries.delete(query);
@@ -118,7 +126,7 @@ export function deliveryEvidence(operations: Operation[], unverified = false, re
       continue;
     }
     const key = operationKey(toolName, input);
-    const agent = toolName === "runSubagent" || toolName === "checkSubagents" || toolName === "analyzeReport";
+    const agent = toolName === "runSubagent" || reading;
     if (agent) {
       const id = typeof value.id === "string" ? value.id : key;
       // Concurrent checks can finish out of order. A stale running
@@ -134,7 +142,7 @@ export function deliveryEvidence(operations: Operation[], unverified = false, re
     const receipt = reportedOutcome(toolName, value);
     if (state !== "output-available" || toolStepState(toolName, output) !== "done"
       || receipt === "partial" || receipt === "scheduled" || failedOperation(toolName, value, receipt)
-      || (agent && (value.error || value.status === "interrupted"))) {
+      || (agent && ((value.error && !previousHold) || value.status === "interrupted"))) {
       unresolved.add(key);
       continue;
     }

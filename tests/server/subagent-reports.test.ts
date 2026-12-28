@@ -132,7 +132,10 @@ test("report analysis respects ownership and completed status and cannot count p
   assert.equal(output.verification.matches, false);
   assert.doesNotMatch(JSON.stringify(output), /Private/);
   const part = { type: "dynamic-tool", toolName: "analyzeReport", toolCallId: "analysis", state: "output-available", input, output } as const;
-  assert.equal(deliveryEvidence([part]).delivery, "blocked");
+  assert.equal(deliveryEvidence([part]).delivery, "reported");
+  assert.match(output.note, /held for approval did not run/);
+  const current = { toolName: "runSubagent", state: "output-available", output: { id: row.id, status: "running" } };
+  assert.equal(deliveryEvidence([current, part]).delivery, "blocked");
   const receipt = JSON.parse(historicalToolText(part, 600).split("\n").at(-1)!);
   assert.deepEqual([receipt.answer, receipt.notRunCount, receipt.verification.matches], ["2", 1, false]);
   assert.equal(receipt.criteria.records, "Row");
@@ -140,9 +143,38 @@ test("report analysis respects ownership and completed status and cannot count p
   assert.equal(clipped.answerOmitted, true);
   assert.equal(clipped.answer, undefined);
   assert.equal(clipped.notRunCount, 1);
+  await db.subagentRun.update({ where: { id: row.id }, data: { error: "operation-denied" } });
+  assert.deepEqual(await read(chat.id), output);
+  await db.subagentRun.update({ where: { id: row.id }, data: { error: "persistence-error" } });
+  await assert.rejects(read(chat.id), { code: "VALIDATION_ERROR" });
+  await db.subagentRun.update({ where: { id: row.id }, data: { error: "operation-denied", notRun: [] } });
+  await assert.rejects(read(chat.id), { code: "VALIDATION_ERROR" });
+  await db.subagentRun.update({ where: { id: row.id }, data: { error: null } });
   for (const status of ["failed", "interrupted", "stopped"]) {
     await db.subagentRun.update({ where: { id: row.id }, data: { status } });
     await assert.rejects(read(chat.id), { code: "VALIDATION_ERROR" });
+  }
+});
+
+test("the current reply owns pending actions from all its approval stages, while a later manual turn can read the report", async () => {
+  const { pendingSubagentReports } = await import("@/lib/agents/subagents");
+  const { id: chatId } = await db.chat.create({ data: { title: "Earlier report" } });
+  const first = await startRun({ chatId, goal: "Prepare findings" });
+  const row = await db.subagentRun.create({ data: { id: "held-background-report", chatId, runId: first.id,
+    title: "Results", task: "Report", toolCallId: "first", background: true, status: "done", report: "Results",
+    notRun: [{ tool: "save", reason: "needs approval" }], error: "operation-denied", finishedAt: new Date() } });
+  const batch = (manualRunIds: string[]) => pendingSubagentReports(chatId, [], null, [], { manualRunIds });
+  assert.equal((await pendingSubagentReports(chatId)).unverified, true);
+  assert.equal((await batch([first.id])).unverified, true);
+  assert.equal((await batch([first.id, "continued"])).unverified, true);
+  assert.equal((await batch([])).unverified, true);
+  const later = await batch(["later"]);
+  assert.equal(later.unverified, false);
+  assert.match(later.text, /Not run, needs the user's approval/);
+  assert.equal((await db.subagentRun.findUniqueOrThrow({ where: { id: row.id } })).delivered, false);
+  for (const change of [{ error: "persistence-error" }, { error: null, report: "  " }, { status: "failed", report: "Results" }]) {
+    await db.subagentRun.update({ where: { id: row.id }, data: change });
+    assert.equal((await batch(["later"])).unverified, true);
   }
 });
 
@@ -271,6 +303,7 @@ test("background receipts share one allowance and preserve blocked actions for e
   }
   const tools = await createChatToolSet({ chatId, modelRef: CHAT_MODEL_REF });
   const id = rows[0].id;
+  const launch = { toolName: "runSubagent", state: "output-available", output: { id, status: "running", background: true } };
   const read = (offset?: number) => tools.checkSubagents.execute!({ id, offset }, { toolCallId: "read-" + offset, messages: [] }) as Promise<{
     offset: number; nextOffset?: number; fragment: string; notRunCount: number }>;
   let offset: number | undefined, json = "";
@@ -281,7 +314,9 @@ test("background receipts share one allowance and preserve blocked actions for e
     assert.ok(estimateTextTokens(JSON.stringify(page.fragment)) <= 1600);
     assert.equal(page.notRunCount, 1);
     assert.equal(toolStepState("checkSubagents", page), "done");
-    assert.equal(deliveryEvidence([{ toolName: "checkSubagents", input: { id, offset }, state: "output-available", output: page }]).delivery, "blocked");
+    const readPage = { toolName: "checkSubagents", input: { id, offset }, state: "output-available", output: page };
+    assert.equal(deliveryEvidence([launch, readPage]).delivery, "blocked");
+    assert.equal(deliveryEvidence([readPage]).delivery, "reported");
     json += page.fragment;
     offset = page.nextOffset;
   } while (offset !== undefined);
@@ -310,7 +345,9 @@ test("background receipts share one allowance and preserve blocked actions for e
   assert.equal(miss.firstMatchStart, undefined);
   assert.equal(miss.lastMatchStart, undefined);
   assert.doesNotMatch(JSON.stringify(miss), /私有/);
-  assert.equal(deliveryEvidence([{ toolName: "checkSubagents", input: { id, search: "私有" }, state: "output-available", output: miss }]).delivery, "blocked");
+  const lookup = { toolName: "checkSubagents", input: { id, search: "私有" }, state: "output-available", output: miss };
+  assert.equal(deliveryEvidence([launch, lookup]).delivery, "blocked");
+  assert.equal(deliveryEvidence([lookup]).delivery, "reported");
   assert.deepEqual((await pendingSubagentReports(chatId)).ids, all.ids);
 });
 

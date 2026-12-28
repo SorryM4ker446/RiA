@@ -234,7 +234,7 @@ const reportEvaluations = [
     delivery: "reported", direct: true, correct: false, pass: false },
   { name: "calculate despite a pending edit", scenario: "report-distinct-members", marker: "M-101",
     steps: (id: string) => [{ tool: { name: "analyzeReport", input: { id, operation: "distinct", where: ["accepted"], extract: "M-[0-9]+" } } }, { text: "11" }],
-    delivery: "blocked", direct: false, correct: true, pass: false },
+    delivery: "reported", direct: false, correct: true, pass: false },
 ];
 for (const item of reportEvaluations) {
   test("report evaluation follows the saved chat and tool results when asked to " + item.name, async t => {
@@ -257,6 +257,11 @@ for (const item of reportEvaluations) {
     const trace = executionTrace(database, before, [submission], true);
     assert.equal(trace.reportAnswer?.finalAnswer, steps.at(-1)!.text);
     assert.equal(trace.trace.replies[0].completion?.delivery, item.delivery);
+    if (reports[index].notRun?.length) {
+      assert.deepEqual(turn.tools, ["analyzeReport"]);
+      assert.equal((turn.calls[0].output as { notRunCount: number }).notRunCount, reports[index].notRun.length);
+      assert.equal(result.checks.readReceipt, false);
+    }
     assert.equal(result.checks.delivered, true);
     assert.equal(result.checks.directCoverage, item.direct);
     assert.equal(result.checks.rejectedSearchCursors, item.scenario ? 0 : 1);

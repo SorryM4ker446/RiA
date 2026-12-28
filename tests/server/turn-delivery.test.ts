@@ -229,7 +229,33 @@ test("recovery after a refused report cursor covers the same query again without
   assert.equal(deliveryEvidence([denied, first, clipped, last]).delivery, "reported");
   assert.equal(deliveryEvidence([denied, clipped, first, part(30)]).delivery, "reported");
   assert.equal(deliveryEvidence([{ ...denied, errorText: "unavailable" }, denied, first, last]).delivery, "unverified");
-  assert.equal(deliveryEvidence([denied, first, last, { ...last, output: { ...last.output, notRunCount: 1 } }]).delivery, "blocked");
+  const held = { ...last, output: { ...last.output, notRunCount: 1 } };
+  const launch = { toolName: "runSubagent", state: "output-available", output: { id, status: "running", background: true } };
+  assert.equal(deliveryEvidence([launch, denied, first, last, held]).delivery, "blocked");
+  assert.equal(deliveryEvidence([denied, first, last, held]).delivery, "reported");
+  assert.equal(deliveryEvidence([denied, held]).delivery, "unverified");
+});
+
+test("reading earlier held actions cannot authorize, deny or verify an operation in the current turn", () => {
+  const id = "report", state = "output-available";
+  const check = { toolName: "checkSubagents", state, input: { id },
+    output: { id, status: "done", report: "Notes", notRun: [{ tool: "save" }], error: "operation-denied" } };
+  const analysis = { toolName: "analyzeReport", state, input: { id },
+    output: { id, status: "done", answer: "1", notRunCount: 1 } };
+  const launch = { toolName: "runSubagent", state, output: { id, status: "running", background: true } };
+  const write = { toolName: "saveKnowledgeEntry", state, output: { status: "saved" } };
+  for (const read of [check, analysis]) {
+    assert.equal(deliveryEvidence([read]).delivery, "reported");
+    assert.equal(deliveryEvidence([read, write]).delivery, "reported");
+    assert.equal(deliveryEvidence([read, { ...write, state: "output-denied" }]).delivery, "blocked");
+    assert.equal(deliveryEvidence([{ ...write, output: { notRun: true } }, read]).delivery, "blocked");
+    assert.equal(deliveryEvidence([read, { ...write, state: "output-error" }]).delivery, "unverified");
+    assert.equal(deliveryEvidence([read, launch], false, [id]).delivery, "blocked");
+    assert.equal(deliveryEvidence([launch, read]).delivery, "blocked");
+    assert.equal(deliveryEvidence([{ ...read, input: { id: "other" } }]).delivery, "blocked");
+    assert.equal(deliveryEvidence([{ ...read, output: { ...read.output, error: "persistence-error" } }]).delivery, "blocked");
+    assert.equal(deliveryEvidence([read], true, [id]).delivery, "unverified");
+  }
 });
 
 test("a late running check cannot reopen a finished agent or erase its failed result", () => {
