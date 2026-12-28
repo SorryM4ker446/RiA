@@ -1,10 +1,14 @@
 import assert from "node:assert/strict";
+import { execFileSync } from "node:child_process";
 import { mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { DatabaseSync } from "node:sqlite";
 import { test, type TestContext } from "node:test";
-import { charges, checkEvaluationBudget, realBudget, reconcile, requestBudget } from "../helpers/real-budget";
+import { createOpenRouter } from "@openrouter/ai-sdk-provider";
+import { retryDelay } from "../../src/lib/models/model-retry";
+import { canFallback } from "../../src/lib/models/usage";
+import { charges, checkEvaluationBudget, realBudget, reconcile, requestBudget, settledUsage } from "../helpers/real-budget";
 import { meteredFetch, requestDetails } from "../helpers/real-transport";
 import { attemptId, remainingEvaluations } from "../helpers/eval-records";
 
@@ -13,6 +17,35 @@ function ledger(t: TestContext) {
   t.after(() => rmSync(root, { recursive: true, force: true }));
   return { root, file: join(root, "requests.jsonl") };
 }
+
+test("usage after service exit recovers the last committed charges from an interrupted transaction", t => {
+  const { root, file } = ledger(t);
+  const database = join(root, "app.db");
+  assert.throws(() => settledUsage(database, new Set()), /Missing/);
+  execFileSync(process.execPath, ["-e", `
+    const db = new (require("node:sqlite").DatabaseSync)(process.argv[1]);
+    db.exec("PRAGMA journal_mode = DELETE; PRAGMA cache_size = 2;" +
+      "CREATE TABLE model_requests (id TEXT, costUsd REAL, inputTokens INTEGER, outputTokens INTEGER);" +
+      "INSERT INTO model_requests VALUES ('committed', 0.02, 10, 20);" +
+      "INSERT INTO model_requests VALUES ('local', null, null, null);" +
+      "BEGIN; UPDATE model_requests SET costUsd = 1;" +
+      "CREATE TABLE other (x); INSERT INTO other VALUES (zeroblob(262144));");
+    process.exit(0);
+  `, database], { windowsHide: true });
+  const reserve = requestBudget(file, 0.05);
+  reserve("committed", 0.02, {})({ status: 200, costUsd: 0.02, response: {} });
+  assert.throws(() => reserve("local", 0.1, {}), /budget/);
+  assert.throws(() => reserve("committed", 0.1, {}), /budget/);
+  const wire = charges(file);
+  assert.deepEqual(wire.refused, new Set(["local"]));
+  const usage = settledUsage(database, wire.refused);
+  assert.deepEqual(usage, {
+    attempts: 2, requests: 1, costUsd: 0.02, inputTokens: 10, outputTokens: 20,
+    unknownCostRequests: 0, costs: new Map([["committed", 0.02]]),
+  });
+  assert.equal(reconcile(usage, wire).stopped, "budget");
+  assert.equal(settledUsage(database, new Set()).unknownCostRequests, 1);
+});
 
 test("recovery selects only unstarted planned rounds with matching model, scenario and repetition", t => {
   const { file } = ledger(t);
@@ -168,6 +201,25 @@ test("DeepSeek token receipts can settle against explicit rates without inventin
   const { receipt } = charges(file).requests.get(1)!;
   assert.equal(receipt?.costUsd, 18 / 1e6);
   assert.equal(receipt?.response.costSource, "configured");
+});
+
+test("a local budget refusal survives the provider adapter without network retries or model fallback", async t => {
+  let sent = 0;
+  const { send, file } = transport(t, async () => { sent++; return Response.json({}); }, 0.01);
+  const model = createOpenRouter({ apiKey: "offline", fetch: send }).chat("fixture");
+  await assert.rejects(model.doStream({
+    maxOutputTokens: 5, prompt: [{ role: "user", content: [{ type: "text", text: "private request" }] }],
+  }), error => {
+    assert.match(String(error), /stopped: budget/);
+    assert.equal(canFallback(error), false);
+    assert.equal(retryDelay(error, 0), null);
+    return true;
+  });
+  assert.equal(sent, 0);
+  assert.deepEqual([...charges(file).refused], ["chat-1"]);
+  const raw = readFileSync(file, "utf8");
+  assert.doesNotMatch(raw, /private request/);
+  assert.deepEqual(JSON.parse(raw), { event: "refused", requestId: "chat-1", reason: "budget", estimateUsd: 0.05, availableUsd: 0.01 });
 });
 
 test("a pending fetch reserves its share before any concurrent or unpriced call can dispatch", async t => {

@@ -1,7 +1,7 @@
 import { randomUUID } from "node:crypto";
 import { groupId, plan } from "../helpers/eval-records";
 import { measure, submittedTurn, trackSubmission, type Evidence } from "../helpers/eval-attempt";
-import { backgroundResults, pendingBackgroundReports, reportsDelivered, taskPromptId, type Step, type Run } from "../helpers/eval-trace";
+import { backgroundResults, knowledgeCitations, pendingBackgroundReports, reportsDelivered, taskPromptId, type Step, type Run } from "../helpers/eval-trace";
 import { backgroundLineChecks, hasTerminalLine, recordedLaunch, recordedLogReads } from "../helpers/terminal-evidence";
 import { longOutputQuestion, longOutputScript, scoreLongOutput, scoreTerminalTask } from "../helpers/terminal-evaluation";
 import { scoreReport } from "../helpers/report-evaluation";
@@ -19,7 +19,6 @@ import { test, expect, type RealModel } from "../helpers/real-model";
 import { browserApi, browserData } from "../helpers/browser-api";
 import { ASSISTANT_TOOL_MESSAGE_PREFIX, decodePersistedUserMessage, type PersistedAssistantToolMessagePayload } from "../../src/lib/ai/ui-message";
 import { taskContextModes } from "../../src/lib/agents/context-info";
-import type { SearchKnowledgeOutput } from "../../src/tools/definitions/search-knowledge";
 import { startExtensionService } from "../helpers/extension-service";
 
 /*
@@ -103,8 +102,9 @@ test("knowledge: a question about the user's documents is searched and cited; ge
     await measured(real, "knowledge-needed", run, async () => {
       const chatId = await newChat(page, real, `知识 ${run}`);
       await ask(page, real, chatId, "按公司规定，差旅费用要在回程后几天内申请核销？超过期限怎么办？");
-      const { answer, tools } = submittedTurn(real.database, chatId);
-      const checks = { searched: tools.includes("searchKnowledge"), deadline: /十个工作日|10 ?个工作日/.test(answer), exception: /书面说明/.test(answer), cited: /\[差旅规程\.md\]\(\/knowledge\/documents\/[^)]+\)/.test(answer) };
+      const { answer, calls, tools } = submittedTurn(real.database, chatId);
+      const checks = { searched: tools.includes("searchKnowledge"), deadline: /十个工作日|10 ?个工作日/.test(answer),
+        exception: /书面说明/.test(answer), ...knowledgeCitations(calls, "差旅规程.md", answer).checks };
       return { pass: Object.values(checks).every(Boolean), checks, tools, answer };
     });
     await measured(real, "knowledge-not-needed", run, async () => {
@@ -139,11 +139,7 @@ test("knowledge: exact source references fit the requested delivery format @real
         const chatId = await newChat(page, real, `差旅核销 ${format.name} ${run}`);
         await ask(page, real, chatId, `查知识库里的差旅规程，回程后几天内申报核销？${format.request}`);
         const { answer, calls, tools } = submittedTurn(real.database, chatId);
-        const urls = calls.flatMap(call => {
-          if (call.toolName !== "searchKnowledge") return [];
-          const output = call.output as SearchKnowledgeOutput | undefined;
-          return (output?.results ?? []).flatMap(hit => hit.title === "差旅规程.md" && hit.url ? [hit.url] : []);
-        });
+        const { urls } = knowledgeCitations(calls, "差旅规程.md", answer);
         const checks = { searched: urls.length > 0, formatAndSource: format.check(answer, urls) };
         return { pass: Object.values(checks).every(Boolean), checks, tools, answer };
       });

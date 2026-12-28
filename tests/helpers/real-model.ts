@@ -8,7 +8,7 @@ import { DatabaseSync } from "node:sqlite";
 import { TEST_ACCESS_TOKEN, openWorkspace } from "./workspace-entry";
 import { browserApi, browserData } from "./browser-api";
 import { browserWorkspaceEnvironment, getE2ERun } from "./e2e-run";
-import { charges, checkEvaluationBudget, realBudget, reconcile, requestLog } from "./real-budget";
+import { charges, checkEvaluationBudget, realBudget, reconcile, requestLog, settledUsage } from "./real-budget";
 import { EVAL_PLAN, remainingEvaluations } from "./eval-records";
 
 /*
@@ -121,17 +121,6 @@ async function readUsage(page: Page, origin: string): Promise<Usage> {
   return { requests: totals.requests, inputTokens: totals.inputTokens ?? 0, outputTokens: totals.outputTokens ?? 0, costUsd: totals.costUsd ?? 0, unknownCostRequests: totals.unknownCostRequests };
 }
 
-function settledUsage(database: string) {
-  const db = new DatabaseSync(database, { readOnly: true, timeout: 5000 });
-  try {
-    const totals = db.prepare(`SELECT count(*) AS requests, total(inputTokens) AS inputTokens,
-      total(outputTokens) AS outputTokens, total(costUsd) AS costUsd,
-      count(*) - count(costUsd) AS unknownCostRequests FROM model_requests`).get() as Usage;
-    const rows = db.prepare("SELECT id, costUsd FROM model_requests").all();
-    return { ...totals, costs: new Map(rows.map(row => [String(row.id), row.costUsd as number | null])) };
-  } finally { db.close(); }
-}
-
 async function quota(key: string) {
   const status = await fetch("https://openrouter.ai/api/v1/key", {
     headers: { Authorization: `Bearer ${key}` }, cache: "no-store", redirect: "error", signal: AbortSignal.timeout(12_000),
@@ -224,8 +213,8 @@ export const test = base.extend<{ real: RealModel }>({
     } finally {
       try {
         await service.stop();
-        const usage = settledUsage(service.database);
         const wire = charges(service.log);
+        const usage = settledUsage(service.database, wire.refused);
         const final = initial && wire.requests.size ? await quota(key).catch(() => null) : initial;
         const billed = final ? final.usage - opening! : undefined;
         const accounting = reconcile(usage, wire, budget.usd, billed);
@@ -233,7 +222,7 @@ export const test = base.extend<{ real: RealModel }>({
         const spent = budget.settle(accounting, opening);
         await info.attach("accounting", { body: JSON.stringify({ ...accounting, billed, observedUsd: wire.usd,
           observedRequests: wire.requests.size, ledger: service.log }), contentType: "application/json" });
-        const line = `${usage.requests} calls, ${usage.inputTokens} tokens in / ${usage.outputTokens} out, $${usage.costUsd.toFixed(5)}${usage.unknownCostRequests ? ` (+${usage.unknownCostRequests} calls of unknown cost)` : ""}; run so far $${spent.usd.toFixed(5)}${spent.unknown ? ` (+${spent.unknown} unknown)` : ""}`;
+        const line = `${usage.attempts} attempts, ${wire.requests.size} outbound requests, ${usage.inputTokens} tokens in / ${usage.outputTokens} out, $${usage.costUsd.toFixed(5)}${usage.unknownCostRequests ? ` (+${usage.unknownCostRequests} attempts of unknown cost)` : ""}; run so far $${spent.usd.toFixed(5)}${spent.unknown ? ` (+${spent.unknown} unknown)` : ""}`;
         console.log(`[${info.title}] ${line}`);
         await info.attach("usage", { body: line, contentType: "text/plain" });
         expect(accounting.stopped, "Check request receipts and provider billing before resuming").toBeUndefined();

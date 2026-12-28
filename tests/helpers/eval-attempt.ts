@@ -29,6 +29,7 @@ function lastRun(trace: Execution["trace"]) {
 }
 
 function failureType(error: unknown, evidence?: Execution) {
+  if (evidence?.trace.requests.some(row => row.refusedBeforeDispatch)) return "dispatch-stopped";
   const reason = evidence && (lastRun(evidence.trace)?.stopReason ?? evidence.trace.replies.at(-1)?.completion?.reason);
   if (["output-limit", "content-filter", "provider-error", "empty-report", "context-limit", "unfinished-tools"].includes(reason)) return "model";
   if (reason === "persistence-error" || error instanceof Error && /^(No saved answer|Saved answer links|Expected authenticated browser response|the message was accepted)/.test(error.message)) return "application";
@@ -62,7 +63,8 @@ export async function measure<T extends Evidence>(
     // execution still failed. A request for approval can itself be expected.
     const final = lastRun(evidence.trace);
     const reply = evidence.trace.replies.at(-1);
-    if (final && ["failed", "cancelled", "paused", "running"].includes(final.status)
+    if (evidence.trace.requests.some(row => row.refusedBeforeDispatch)
+      || final && ["failed", "cancelled", "paused", "running"].includes(final.status)
       || reply?.status !== "success" || ["incomplete", "stopped"].includes(reply?.completion?.delivery)
       || attempt.report && (reply.completion?.delivery === "waiting_approval" || (reply.runId && final?.status !== "succeeded"))) {
       outcome.pass = false;
@@ -74,6 +76,7 @@ export async function measure<T extends Evidence>(
   } finally {
     const checks = Object.fromEntries(Object.entries(outcome?.checks ?? {}).filter(([, value]) =>
       typeof value === "boolean" || typeof value === "number"));
+    if (evidence?.trace.requests.some(row => row.refusedBeforeDispatch)) checks.dispatchStopped = true;
     const runner = testStatus?.();
     const timeout = runner === "timedOut" || failure instanceof Error
       && (failure.name === "TimeoutError" || /Timed out|Timeout \d+ms exceeded/i.test(failure.message));
@@ -87,6 +90,7 @@ export async function measure<T extends Evidence>(
       const final = evidence && lastRun(evidence.trace);
       const delivery = reply?.completion?.delivery;
       if (evidence) checks.answerReported = reply?.status === "success" && delivery === "reported" && (!reply.runId || final?.status === "succeeded");
+      if (reportAnswer) checks.emptyFinalAnswer = !reportAnswer.finalAnswer.trim();
       try {
         appendReportAnswer({ attemptId: attempt.attemptId, status: result, messageStatus: reply?.status ?? "missing",
           runStatus: final?.status ?? null, delivery: delivery ?? null, reason: reply?.completion?.reason ?? final?.stopReason ?? null,

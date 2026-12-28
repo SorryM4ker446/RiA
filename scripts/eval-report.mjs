@@ -49,12 +49,12 @@ function contextMetrics(started) {
   // Old traces summed null token counts as zero. Prefer individual requests
   // whenever available and never add reply snapshots to provider totals.
   const tokens = field => metric(started.flatMap(row => {
-    const requests = row.trace?.requests;
+    const requests = row.trace?.requests?.filter(request => !request.refusedBeforeDispatch);
     if (!requests) return [row[field]];
     return requests.length ? requests.map(request => request[field]) : [row.missingUsageLink ? null : 0];
   }));
   const summaries = metric(started.map(row => {
-    const requests = row.trace?.requests;
+    const requests = row.trace?.requests?.filter(request => !request.refusedBeforeDispatch);
     if (!requests || (!requests.length && row.missingUsageLink) || requests.some(request => !request.source)) return null;
     return requests.filter(request => request.source === "summary").length;
   }));
@@ -141,6 +141,27 @@ for (const [id, rows] of sessions) {
     console.log("| --- | --- | --- | --- | --- |");
     console.log("| " + [...["fullReportRead", "finalFullReport", "finalEvidence", "finalCandidatesComplete"].map(ratio),
       `${unknown}/${reports.length}`].join(" | ") + " |");
+    console.log("\nValue comparisons require verified calculations or all requested components. Visibility also requires an observed final request.");
+    console.log("\n| Verified calculation visible | Correct values after verification | All components verified | All components in final request | Correct values after component checks | Empty final step |");
+    console.log("| --- | --- | --- | --- | --- | --- |");
+    console.log("| " + ["verifiedCalculationVisible", "answerAfterVerifiedCalculation", "allComponentsVerified",
+      "finalComponentsComplete", "answerAfterVerifiedComponents", "emptyFinalAnswer"].map(ratio).join(" | ") + " |");
+    const stops = reports.map(row => {
+      const last = row.trace?.replies?.at(-1);
+      const run = last?.runId && row.trace?.runs?.find(item => item.id === last.runId);
+      if (last?.completion || run?.stopReason) {
+        const lastChat = row.trace?.requests?.findLast(call => call.source === "chat" &&
+          call.usageId && (call.usageId === last?.runId || call.usageId === last?.usageId));
+        return [run?.stopReason, last?.completion?.reason].filter(reason =>
+          reason !== "provider-error" || !lastChat?.refusedBeforeDispatch);
+      }
+    });
+    const incidents = key => metric(reports.map(row => row.checks?.[key]));
+    console.log("\n| Repeated scans | Repeated searches | Repeated continuations | Rejected cursors | Step limit | Output limit | Provider error |");
+    console.log("| --- | --- | --- | --- | --- | --- | --- |");
+    console.log("| " + [...["repeatedCalculations", "repeatedSearches", "repeatedContinuations", "rejectedSearchCursors"].map(incidents),
+      ...["step-budget", "output-limit", "provider-error"].map(reason =>
+        metric(stops.map(reasons => reasons && Number(reasons.includes(reason)))))].join(" | ") + " |");
   }
   console.log("\nUsage includes linked requests only. Folds count in-turn compactions. Tool definitions are estimated tokens averaged over the last step of each saved reply. A dash indicates missing data.");
   console.log("\n| Scenario | Input tokens | Output tokens | Summary calls | Folds | Mean tool definitions | Discovery calls | History reads | Log reads | Agent checks | Failed tools | Terminal runs | Status checks | Stop calls |");

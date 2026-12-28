@@ -1,8 +1,31 @@
 import { appendFileSync, existsSync, readFileSync, writeFileSync } from "node:fs";
 import { basename, dirname, join, resolve } from "node:path";
+import { DatabaseSync } from "node:sqlite";
 
 export function requestLog(database: string) {
   return resolve("test-results", process.env.RIA_E2E_RUN_ID ?? "local", basename(dirname(database)) + ".requests.jsonl");
+}
+
+// Only after stopping this test's isolated service. SQLite may need to roll
+// back an interrupted transaction before the first read can see committed rows.
+export function settledUsage(database: string, refused: ReadonlySet<string>) {
+  if (!existsSync(database)) throw new Error("Missing isolated usage database");
+  const db = new DatabaseSync(database, { timeout: 5000 });
+  try {
+    db.exec("PRAGMA query_only = ON");
+    const rows = db.prepare("SELECT id, costUsd, inputTokens, outputTokens FROM model_requests").all();
+    const costs = new Map<string, number | null>();
+    let inputTokens = 0, outputTokens = 0, costUsd = 0, unknownCostRequests = 0;
+    for (const row of rows) {
+      if (row.costUsd === null && refused.has(String(row.id))) continue;
+      costs.set(String(row.id), row.costUsd as number | null);
+      inputTokens += Number(row.inputTokens);
+      outputTokens += Number(row.outputTokens);
+      if (row.costUsd === null) unknownCostRequests++;
+      else costUsd += Number(row.costUsd);
+    }
+    return { attempts: rows.length, requests: costs.size, inputTokens, outputTokens, costUsd, unknownCostRequests, costs };
+  } finally { db.close(); }
 }
 
 // The key's usage counter may still be catching up with earlier generations.
@@ -62,7 +85,7 @@ type Receipt = {
   event: "settled"; sequence: number; status: number | null; costUsd: number | null;
   response: Record<string, unknown>; failure?: string;
 };
-type Refusal = { event: "refused"; reason: string; requestId: string | null };
+type Refusal = { event: "refused"; reason: string; requestId: string | null; estimateUsd?: number | null; availableUsd?: number };
 type Entry = Reservation | Receipt | Refusal;
 
 function halt(receipt: Receipt, reserved: number) {
@@ -76,11 +99,15 @@ function halt(receipt: Receipt, reserved: number) {
 export function charges(file: string) {
   const entries: Entry[] = existsSync(file) ? readFileSync(file, "utf8").trim().split("\n").filter(Boolean).map(line => JSON.parse(line)) : [];
   const requests = new Map<number, Reservation & { receipt?: Receipt }>();
+  const refused = new Set<string>();
   let stopped: string | undefined;
   let usd = 0;
   for (const item of entries) {
-    if (item.event === "refused") stopped ??= item.reason;
-    else if (item.event === "reserved" && item.sequence === requests.size + 1 && Number.isFinite(item.reservedUsd) && item.reservedUsd >= 0) {
+    if (item.event === "refused") {
+      if (!item.reason || typeof item.reason !== "string") throw new Error("Invalid request ledger");
+      stopped ??= item.reason;
+      if (item.requestId) refused.add(item.requestId);
+    } else if (item.event === "reserved" && item.sequence === requests.size + 1 && Number.isFinite(item.reservedUsd) && item.reservedUsd >= 0) {
       requests.set(item.sequence, item);
     } else {
       const request = requests.get(item.sequence);
@@ -91,8 +118,10 @@ export function charges(file: string) {
       stopped ??= halt(item, request.reservedUsd);
     }
   }
+  // A later refusal must never erase an earlier dispatch under the same ID.
+  for (const { requestId } of requests.values()) if (requestId) refused.delete(requestId);
   const unknown = [...requests.values()].filter(r => r.receipt?.costUsd == null).length;
-  return { requests, usd, unknown, stopped };
+  return { requests, refused, usd, unknown, stopped };
 }
 
 // A Playwright test may contain several rounds. Leave the next one unstarted
@@ -116,9 +145,10 @@ export function requestBudget(file: string, maxUsd: number) {
     const reason = state.stopped ?? (left <= 0 || !Number.isFinite(reservedUsd) || reservedUsd < 0 ||
       reservedUsd > left + 1e-12 || (estimate === null && open.length) ? "budget" : null);
     if (reason) {
-      append({ event: "refused", requestId, reason });
+      append({ event: "refused", requestId, reason, estimateUsd: estimate, availableUsd: Math.max(0, left) });
       state.stopped = reason;
-      throw new Error("Real model request stopped: " + reason);
+      // A local refusal cannot recover through network backoff or fallback.
+      throw new DOMException("Real model request stopped: " + reason, "AbortError");
     }
     const sequence = state.requests.size + 1;
     const request: Reservation & { receipt?: Receipt } = { event: "reserved", sequence, requestId, reservedUsd, configuration };

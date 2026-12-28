@@ -2,6 +2,8 @@ import { DatabaseSync } from "node:sqlite";
 import { charges, requestLog } from "./real-budget";
 import { ASSISTANT_TOOL_MESSAGE_PREFIX, decodePersistedAssistantToolMessage, decodePersistedUserMessage } from "../../src/lib/ai/ui-message";
 import { backgroundTerminalResultSchema } from "../../src/lib/terminal/schema";
+import { linkDestination, parseContent, plainText, type DocumentNode } from "../../src/lib/document-processor/ast";
+import type { SearchKnowledgeOutput } from "../../src/tools/definitions/search-knowledge";
 
 export type Step = { toolName: string | null; toolCallId?: string; state: string; input?: unknown; output?: unknown; errorCode?: string };
 export type Run = { id: string; status: string; steps: Step[]; stopReason?: string };
@@ -39,6 +41,27 @@ export function taskPromptId(messages: { role: string; content: string; clientMe
 export function modelOrder(turn?: { savedContent: string }) {
   const steps = turn && decodePersistedAssistantToolMessage(turn.savedContent)?.steps;
   return (call?: { toolCallId: string }) => call ? steps?.findIndex(step => step.calls.includes(call.toolCallId)) ?? -1 : -1;
+}
+
+// Match the exact version and passage returned in this answer's tool history.
+// An ordinary chat citation also needs the original filename as its label.
+export function knowledgeCitations(calls: { toolName: string; state: string; output?: unknown }[], filename: string, answer: string) {
+  const urls = calls.flatMap(call => {
+    if (call.toolName !== "searchKnowledge" || call.state !== "output-available") return [];
+    const output = call.output as SearchKnowledgeOutput | undefined;
+    return (output?.results ?? []).flatMap(hit =>
+      hit.source === "document" && hit.title === filename && hit.url ? [hit.url] : []);
+  });
+  const tree = parseContent(answer, "markdown");
+  const labels: string[] = [];
+  function visit(node: DocumentNode) {
+    if (node.type === "link" || node.type === "linkReference") {
+      const url = linkDestination(node, tree);
+      if (url && urls.includes(url)) labels.push(node.children.map(child => plainText(child, tree)).join(""));
+    } else if ("children" in node) node.children.forEach(visit);
+  }
+  visit(tree.root);
+  return { urls, checks: { sourceReturned: urls.length > 0, sourceLinked: labels.length > 0, cited: labels.includes(filename) } };
 }
 
 /** Score returned search cursors separately from starts, replays and guesses.
@@ -206,22 +229,25 @@ export function executionTrace(file: string, before: ReturnType<typeof beginTrac
     const ledger = charges(requestLog(file));
     const requests = observed.filter(row => row.usageId != null && stages.has(String(row.usageId))).map(row => {
       const sent = [...ledger.requests.values()].filter(item => item.requestId === row.id);
-      return Object.assign(row, { transport: sent.length ? sent : undefined });
+      return Object.assign(row, { transport: sent.length ? sent : undefined,
+        refusedBeforeDispatch: row.costUsd === null && ledger.refused.has(String(row.id)) ? true : undefined });
     });
     // Calls without a usage link cannot be attributed by time alone.
-    const unattributedRequests = observed.filter(row => row.usageId == null).length;
+    const unattributedRequests = observed.filter(row => row.usageId == null &&
+      (row.costUsd !== null || !ledger.refused.has(String(row.id)))).length;
+    const dispatched = requests.filter(row => !row.refusedBeforeDispatch);
     // A task can time out before its conversation or prompt ID is known.
     // Flag the incomplete measurement without claiming other stages' bills.
     const missingUsageLink = (!submissions.length && observed.length > 0)
       || replies.some(reply => reply.runId ? !current.has(reply.runId) : !reply.usageId);
-    const totalTokens = (field: "inputTokens" | "outputTokens") => !missingUsageLink && requests.every(row => Number.isFinite(row[field]))
-      ? requests.reduce((sum, row) => sum + Number(row[field]), 0) : null;
+    const totalTokens = (field: "inputTokens" | "outputTokens") => !missingUsageLink && dispatched.every(row => Number.isFinite(row[field]))
+      ? dispatched.reduce((sum, row) => sum + Number(row[field]), 0) : null;
     const last = replies.at(-1)?.status === "missing" ? undefined : records.at(-1);
     return {
       reportAnswer: retainReportAnswer && last ? { answer: last.answer, finalAnswer: last.finalAnswer } : undefined,
       trace: { runs, replies, requests }, unattributedRequests, missingUsageLink,
-      requests: requests.length, unknownCostRequests: requests.filter(row => row.costUsd === null).length,
-      costUsd: requests.reduce((sum, row) => sum + Number(row.costUsd), 0),
+      requests: dispatched.length, unknownCostRequests: dispatched.filter(row => row.costUsd === null).length,
+      costUsd: dispatched.reduce((sum, row) => sum + Number(row.costUsd), 0),
       inputTokens: totalTokens("inputTokens"), outputTokens: totalTokens("outputTokens"),
     };
   });

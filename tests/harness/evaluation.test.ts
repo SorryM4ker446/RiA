@@ -1,18 +1,38 @@
 import assert from "node:assert/strict";
 import { execFileSync } from "node:child_process";
-import { existsSync, mkdirSync, readFileSync, writeFileSync } from "node:fs";
-import { resolve } from "node:path";
+import { existsSync, mkdirSync, readFileSync, rmSync, writeFileSync } from "node:fs";
+import { dirname, resolve } from "node:path";
 import { DatabaseSync } from "node:sqlite";
 import { test, after } from "node:test";
 import type { FullConfig, Suite, TestCase, TestResult } from "@playwright/test/reporter";
 import { ASSISTANT_TOOL_MESSAGE_PREFIX, encodePersistedAssistantToolMessage, encodePersistedUserMessage } from "../../src/lib/ai/ui-message";
 import { createTestDatabase } from "../helpers/database";
 import { measure, submittedTurn, trackSubmission } from "../helpers/eval-attempt";
-import { pendingBackgroundReports, readTurn, reportsDelivered, reportSearchMetrics, taskPromptId } from "../helpers/eval-trace";
+import { knowledgeCitations, pendingBackgroundReports, readTurn, reportsDelivered, reportSearchMetrics, taskPromptId } from "../helpers/eval-trace";
 import { scoreReport } from "../helpers/report-evaluation";
 import { appendEval, attemptId, groupId, plan } from "../helpers/eval-records";
 import EvalReporter from "../helpers/eval-reporter";
-import { realBudget } from "../helpers/real-budget";
+import { realBudget, requestBudget, requestLog } from "../helpers/real-budget";
+
+test("knowledge citations distinguish a matching label from a link to an actual returned passage", () => {
+  const url = "/knowledge/documents/policy?version=abc#details";
+  const document = { title: "Policy.md", source: "document", url };
+  const call = { toolName: "searchKnowledge", state: "output-available",
+    output: { results: [document, { ...document, title: "Other.md", url: "/knowledge/documents/other" }] } };
+  const check = (text: string) => knowledgeCitations([call], document.title, text).checks;
+  assert.deepEqual(check("[Policy.md](" + url + ")"), { sourceReturned: true, sourceLinked: true, cited: true });
+  const link = "[Policy.md](" + url + ")";
+  for (const text of ["!" + link, "\\" + link, "`" + link + "`", "```md\n" + link + "\n```"]) {
+    assert.deepEqual(check(text), { sourceReturned: true, sourceLinked: false, cited: false });
+  }
+  assert.equal(check('[Policy.md](' + url + ' "Source")').cited, true);
+  assert.equal(check("[Policy.md][policy]\n\n[policy]: " + url).cited, true);
+  assert.deepEqual(check("[Source](" + url + ")"), { sourceReturned: true, sourceLinked: true, cited: false });
+  for (const other of [url.replace("abc", "old"), url.replace("details", "other"), "/knowledge/documents/other"]) {
+    assert.deepEqual(check("[Policy.md](" + other + ")"), { sourceReturned: true, sourceLinked: false, cited: false });
+  }
+  assert.deepEqual(knowledgeCitations([{ ...call, state: "output-error" }], document.title, "").urls, []);
+});
 
 test("report pagination counts only previously issued positions for the same report and term", () => {
   const page = (id: string, search: string, searchOffset: number) => ({
@@ -374,6 +394,33 @@ test("a late unrelated failure and model call cannot change the submitted answer
   assert.equal(record.trace.runs[0].agents[0].delivered, 1);
 });
 
+test("a local admission failure is distinct from a provider call and cannot be hidden by a correct answer", async t => {
+  const file = process.env.RIA_EVAL_OUT = resolve(database, "../refused.jsonl");
+  const ledger = requestLog(database);
+  mkdirSync(dirname(ledger), { recursive: true });
+  assert.equal(existsSync(ledger), false);
+  t.after(() => rmSync(ledger, { force: true }));
+  const result = await measure(database, "sample/refused/0/0", "refused", 1, async () => {
+    trackSubmission("chat", "refused");
+    message.run("refused", "refused", "user", "request");
+    run.run("refused", "chat", "succeeded", null);
+    answer("refused-answer", ["refused"]);
+    db.exec(`INSERT INTO model_requests (id, requestId, usageId, source, mode, modelId, status, durationMs, costSource)
+      VALUES ('local-stop', 'request', 'refused', 'chat', 'chat', 'model', 'error', 0, 'unknown')`);
+    assert.throws(() => requestBudget(ledger, 0.01)("local-stop", 0.05, {}), /budget/);
+    return { pass: true, checks: {}, tools: [], answer: submittedTurn(database, "chat").answer };
+  });
+  assert.equal(result.pass, false);
+  const record = JSON.parse(readFileSync(file, "utf8").trim().split("\n").at(-1)!);
+  assert.equal(record.failureType, "dispatch-stopped");
+  assert.equal(record.checks.dispatchStopped, true);
+  assert.equal(record.requests, 0);
+  assert.equal(record.unknownCostRequests, 0);
+  assert.equal(record.inputTokens, 0);
+  assert.equal(record.trace.requests[0].transport, undefined);
+  assert.equal(record.trace.requests[0].refusedBeforeDispatch, true);
+});
+
 test("report delivery requires every seeded report to be present, finished and received", () => {
   const received = () => reportsDelivered(database, "other", ["east", "west"]);
   assert.equal(received(), false);
@@ -432,8 +479,33 @@ test("synthetic reports retain only their own visible answers and dispositions o
   assert.equal(records[1].reason, "output-limit");
   const summary = report(file);
   assert.match(summary, /\| Strict passes \| Answer reported \| Ordered values \| Format \|/);
+  assert.match(summary, /Verified calculation visible.*Empty final step.*\n.*\n\|(?: - \|){5} 0\/3 \|/);
+  assert.match(summary, /Repeated scans.*Output limit.*\n.*\n\|.* 0 \| 1 \| 0 \|/);
   assert.match(summary, /\| 1\/3 \| 1\/3 \| 3\/3 \| 2\/3 \| 3\/3 \| 3\/3 \|(?: - \|){6}/);
   assert.doesNotMatch(summary, /T-94|T-28|private-/);
+});
+
+test("a refused final chat call preserves measured usage and does not count as an upstream error", () => {
+  const file = process.env.RIA_EVAL_OUT = resolve(database, "../mixed-dispatch.jsonl");
+  appendEval({ event: "suite", suiteId: "sample" });
+  for (const scenario of ["local", "upstream"]) {
+    const group = "sample/" + scenario + "/0/0";
+    const row = { scenario, group, run: 1, report: true, attemptId: attemptId(group, scenario, 1) };
+    appendEval({ ...row, event: "planned" });
+    appendEval({ ...row, event: "started" });
+    const chat = { source: "chat", usageId: "turn" };
+    appendEval({ ...row, event: "finished", status: "failed", checks: { dispatchStopped: true },
+      trace: {
+        requests: [{ ...chat, inputTokens: 40, outputTokens: 10 },
+          { ...chat, refusedBeforeDispatch: scenario === "local", inputTokens: null, outputTokens: null },
+          { source: "summary", usageId: "turn", refusedBeforeDispatch: true }],
+        replies: [{ runId: "turn" }], runs: [{ id: "turn", stopReason: "provider-error" }],
+      } });
+  }
+  const summary = report(file);
+  assert.match(summary, /Repeated scans.*Provider error.*\n.*\n\|.* 0 \| 0 \| 1 \|/);
+  assert.match(summary, /\| local \| 40 \| 10 \| 0 \|/);
+  assert.match(summary, /\| upstream \| 40 \(1\/2 known\) \| 10 \(1\/2 known\) \| 0 \|/);
 });
 
 test("report summaries keep ungraded calculations and lost workers out of measured query checks", () => {
@@ -450,7 +522,9 @@ test("report summaries keep ungraded calculations and lost workers out of measur
       }),
     } });
   }
-  assert.match(report(file), /\| 2\/3 \|(?: - \|){5} 2\/2 \| 1\/1 \| 1\/1 \| 2\/2 \| 1\/1 \| 1\/1 \|/);
+  const summary = report(file);
+  assert.match(summary, /\| 2\/3 \|(?: - \|){5} 2\/2 \| 1\/1 \| 1\/1 \| 2\/2 \| 1\/1 \| 1\/1 \|/);
+  assert.match(summary, /Repeated scans.*Provider error.*\n.*\n\|(?: - \|){7}/);
 });
 
 test("an answer with only a usage ID is reported and a failed detail write still accounts for the attempt", async () => {
