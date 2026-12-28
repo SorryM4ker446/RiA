@@ -1,7 +1,7 @@
 import { DatabaseSync } from "node:sqlite";
 import type { ReportTask } from "../helpers/report-evaluation";
 
-type Report = Omit<ReportTask["source"], "id"> & { task?: string };
+type Report = Omit<ReportTask["source"], "id"> & { task?: string; error?: string };
 type Fixture = { reports: Report[]; index: number; question: string; expectedReport: Omit<ReportTask, "source"> };
 
 // Both the scripted chat route and the opt-in model suite use a fresh test database.
@@ -9,11 +9,11 @@ export function seedBackgroundReports(database: string, chatId: string, reports:
   const db = new DatabaseSync(database, { timeout: 5000 });
   try {
     const insert = db.prepare(`INSERT INTO subagent_runs
-      (id, chatId, toolCallId, title, task, background, status, report, notRun, finishedAt)
-      VALUES (?, ?, ?, ?, ?, 1, 'done', ?, ?, CURRENT_TIMESTAMP)`);
-    return reports.map(({ title, text, notRun, task = "Review delivery receipts" }, i) => {
+      (id, chatId, toolCallId, title, task, background, status, report, notRun, error, finishedAt)
+      VALUES (?, ?, ?, ?, ?, 1, ?, ?, ?, ?, CURRENT_TIMESTAMP)`);
+    return reports.map(({ title, text, notRun, error, task = "Review delivery receipts" }, i) => {
       const id = "sa_" + String(i).padStart(12, "0");
-      insert.run(id, chatId, "review-" + i, title, task, text, notRun ? JSON.stringify(notRun) : null);
+      insert.run(id, chatId, "review-" + i, title, task, error ? "failed" : "done", text, notRun ? JSON.stringify(notRun) : null, error ?? null);
       return id;
     });
   } finally { db.close(); }

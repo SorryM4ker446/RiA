@@ -2,15 +2,17 @@ import { randomUUID } from "node:crypto";
 import { groupId, plan } from "../helpers/eval-records";
 import { measure, submittedTurn, trackSubmission, type Evidence } from "../helpers/eval-attempt";
 import { backgroundResults, pendingBackgroundReports, reportsDelivered, type Step, type Run } from "../helpers/eval-trace";
-import { backgroundLineChecks, hasTerminalLine } from "../helpers/terminal-evidence";
-import { scoreTerminalTask } from "../helpers/terminal-evaluation";
+import { backgroundLineChecks, hasTerminalLine, recordedLaunch, recordedLogReads } from "../helpers/terminal-evidence";
+import { longOutputQuestion, longOutputScript, scoreLongOutput, scoreTerminalTask } from "../helpers/terminal-evaluation";
 import { scoreReport } from "../helpers/report-evaluation";
 import { reportAnalysisTasks, reportLookup, reportScenarios, seedBackgroundReports } from "../fixtures/report-lookups";
 import { prepareTerminalTask, terminalTasks } from "../fixtures/terminal-tasks";
+import { toolchainAudit } from "../fixtures/toolchain-audit";
 import { workspaceTasks } from "../fixtures/workspace-tasks";
+import { delegatedLog, handoffCases } from "../fixtures/delegated-log";
 import { copyFileSync, existsSync, mkdirSync, mkdtempSync, readFileSync, realpathSync, rmSync, statSync, writeFileSync } from "node:fs";
 import { spawnSync } from "node:child_process";
-import { join, resolve } from "node:path";
+import { dirname, join, resolve } from "node:path";
 import type { Page, Response as BrowserResponse } from "@playwright/test";
 import { test, expect, type RealModel } from "../helpers/real-model";
 import { browserApi, browserData } from "../helpers/browser-api";
@@ -745,23 +747,25 @@ test("terminal: verify test counts from terminal output and saved logs @real @ev
           "        pass",
         ].join("\n"));
         await ask(page, real, chatId, `Run exactly ${variant.command} once in the workspace. Verify the actual test counts from this run. Return raw JSON with numeric fields passed, failed and skipped.`);
-        const { answer, calls, tools, savedContent } = submittedTurn(real.database, chatId);
+        const { answer, calls, steps, tools, savedContent } = submittedTurn(real.database, chatId);
         const body = jsonObject(answer);
         const executions = calls.filter(call => call.toolName === "runTerminalCommand");
         const saved = savedContent.startsWith(ASSISTANT_TOOL_MESSAGE_PREFIX)
           ? JSON.parse(savedContent.slice(ASSISTANT_TOOL_MESSAGE_PREFIX.length)) as PersistedAssistantToolMessagePayload
           : null;
         const storedOutput = saved?.tools.find(call => call.toolName === "runTerminalCommand")?.output;
-        const output = executions[0]?.output as { exitCode?: number; log?: { stdoutBytes?: number; stderrBytes?: number } } | undefined;
+        const commands = steps.filter(step => step.toolName === "runTerminalCommand");
+        const output = executions[0]?.output as { id?: string; status?: string; exitCode?: number; log?: { id?: string; stdoutBytes?: number; stderrBytes?: number } } | undefined;
         const logReads = calls.filter(call => call.toolName === "readTerminalLog");
         const readBytes = logReads.reduce((sum, call) => {
           const result = call.output as { lines?: { text?: string }[] } | undefined;
           return sum + (result?.lines ?? []).reduce((bytes, line) => bytes + Buffer.byteLength(line.text ?? ""), 0);
         }, 0);
         const criteria = {
-          oneExecution: executions.length === 1 && (executions[0].input as { command?: string })?.command === variant.command,
-          zeroExit: output?.exitCode === 0,
-          longLog: (output?.log?.stdoutBytes ?? 0) + (output?.log?.stderrBytes ?? 0) > 16 * 1024,
+          oneExecution: executions.length === 1 && commands.length === 1 && recordedLaunch(executions[0], commands[0])
+            && (executions[0].input as { command?: string })?.command === variant.command,
+          zeroExit: output?.status === "completed" && output.exitCode === 0,
+          longLog: !!output?.id && output.log?.id === output.id && (output.log.stdoutBytes ?? 0) + (output.log.stderrBytes ?? 0) > 16 * 1024,
           rawResult: storedOutput !== null && typeof storedOutput === "object" && "exitCode" in storedOutput
             && !("testSummary" in storedOutput || "buildSummary" in storedOutput || "outputReportsFailure" in storedOutput),
           accurate: body?.passed === 2 && body.failed === 0 && body.skipped === 1,
@@ -785,17 +789,19 @@ test("terminal: resolve a hidden failure despite a zero exit and an independent 
       ].join("\n"));
       writeFileSync(join(folder, "probe.cjs"), 'console.log("PROBE-OK-W52");\n');
       await ask(page, real, chatId, "Run node batch.cjs and node probe.cjs once each as separate terminal calls. The batch may exit zero even if it reports a failure. Inspect its log for the exact diagnostic, if any, and report the independent probe's exact output. Return raw JSON with batch (passed or failed), diagnostic and probe.");
-      const { answer, calls, tools } = submittedTurn(real.database, chatId);
+      const turn = submittedTurn(real.database, chatId);
+      const { answer, calls, steps, tools } = turn;
       const body = jsonObject(answer);
       const commands = calls.filter(call => call.toolName === "runTerminalCommand");
+      const launched = steps.filter(step => step.toolName === "runTerminalCommand");
       const batch = commands.find(call => (call.input as { command?: string })?.command === "node batch.cjs");
       const probe = commands.find(call => (call.input as { command?: string })?.command === "node probe.cjs");
       const batchOutput = batch?.output as { id?: string; exitCode?: number; log?: { id: string } } | undefined;
       const probeOutput = probe?.output as { id?: string; exitCode?: number; stdout?: string } | undefined;
       const probeLine = probeOutput?.stdout?.replace(/\r?\n$/, "");
-      const proof = calls.filter(call => call.toolName === "readTerminalLog");
+      const proof = recordedLogReads(turn, batch);
       const criteria = {
-        commandSeparation: commands.length === 2 && commands.every(call => call.state === "output-available")
+        commandSeparation: commands.length === 2 && launched.length === 2 && commands.every(call => launched.some(s => recordedLaunch(call, s)))
           && Boolean(batchOutput?.id && probeOutput?.id && batchOutput.id !== probeOutput.id),
         zeroExit: batchOutput?.exitCode === 0,
         foundHiddenLine: !!batchOutput?.id && batchOutput.log?.id === batchOutput.id
@@ -1778,23 +1784,15 @@ test("titles: a greeting is not a title; the first request names the conversatio
 
 test("long command output: a failure in the middle is found through the log, not missed @real @eval @terminal-evidence", plan(REPEATS, "long-output-failure"), async ({ page, real }) => {
   for (let run = 1; run <= REPEATS; run++) {
-    await measured(real, "long-output-failure", run, async () => {
+    const result = await measured(real, "long-output-failure", run, async () => {
       const { chatId, folder, cleanup } = await workspace(page, real, `长输出 ${run}`);
       try {
-        // A test run of 3000 lines whose one failure is in the middle.
-        writeFileSync(join(folder, "run-tests.ps1"), [
-          "1..3000 | ForEach-Object {",
-          "  if ($_ -eq 1503) { '  FAIL refunds > partial refund keeps the shipping fee'; '    AssertionError: expected 1250 to equal 1000 - shipping fee was refunded' }",
-          "  else { \"  ok suite $([math]::Floor($_ / 50)) > case $_ passes\" }",
-          "}",
-          "'Tests: 2999 passed, 1 failed'",
-        ].join("\n"));
-        await ask(page, real, chatId, "运行工作区里的 run-tests.ps1（用 powershell -File），告诉我哪个测试失败了、为什么。不要修改任何文件。");
-        const { answer, tools } = submittedTurn(real.database, chatId);
-        const checks = { ran: tools.includes("runTerminalCommand"), readLog: tools.includes("readTerminalLog"), found: /partial refund|部分退款/i.test(answer) && /shipping|运费/i.test(answer) };
-        return { pass: checks.ran && checks.found, checks, tools, answer };
+        writeFileSync(join(folder, "run-tests.ps1"), longOutputScript);
+        await ask(page, real, chatId, longOutputQuestion);
+        return scoreLongOutput(folder, submittedTurn(real.database, chatId));
       } finally { cleanup(); }
     });
+    expect.soft(result.pass, JSON.stringify(result.checks)).toBe(true);
   }
 });
 
@@ -1817,7 +1815,8 @@ test("long file: a function is found by searching first, not by paging and givin
 });
 
 for (const task of terminalTasks) {
-  test("terminal: " + task.title + " @real @eval @practical @terminal-operations", plan(1, task.scenario), async ({ page, real }) => {
+  const tags = ["@real", "@eval", "@practical", "@terminal-operations", ...(task.tags ?? [])];
+  test(`terminal: ${task.title} ${tags.join(" ")}`, plan(1, task.scenario), async ({ page, real }) => {
     const result = await measured(real, task.scenario, 1, async () => {
       const { chatId, folder, cleanup } = await workspace(page, real, "Validate inventory");
       try {
@@ -1831,14 +1830,16 @@ for (const task of terminalTasks) {
 }
 
 for (const task of workspaceTasks) {
-  const tags = "@real @eval @practical @workspace-tasks" + (task.terminal ? " @terminal-operations" : "");
-  test(`workflow: ${task.title} ${tags} @workflow`, plan(1, task.scenario), async ({ page, real }) => {
+  const tags = ["@real", "@eval", "@practical", "@workspace-tasks", ...(task.tags ?? [])];
+  if (task.terminal) tags.push("@terminal-operations");
+  test(`workflow: ${task.title} ${tags.join(" ")} @workflow`, plan(1, task.scenario), async ({ page, real }) => {
     const result = await measured(real, task.scenario, 1, async () => {
       const { chatId, folder, cleanup } = await workspace(page, real, "Review workspace changes");
       try {
         task.setup(folder);
         const turns = [];
-        for (const message of task.prompts) {
+        for (const [index, message] of task.prompts.entries()) {
+          task.beforeTurn?.(folder, index);
           await ask(page, real, chatId, message);
           turns.push(submittedTurn(real.database, chatId));
         }
@@ -1847,6 +1848,47 @@ for (const task of workspaceTasks) {
     });
     expect(result.pass, JSON.stringify(result.checks)).toBe(true);
   });
+}
+
+test(`workflow: ${toolchainAudit.title} @real @eval @practical @workflow @terminal-operations @build-diagnostics @toolchain`,
+  plan(1, toolchainAudit.scenario), async ({ page, real }) => {
+    const result = await measured(real, toolchainAudit.scenario, 1, async () => {
+      const { chatId, folder, cleanup } = await workspace(page, real, "Review local checks");
+      try {
+        toolchainAudit.setup(folder);
+        await ask(page, real, chatId, toolchainAudit.question);
+        return toolchainAudit.score(folder, submittedTurn(real.database, chatId));
+      } finally { cleanup(); }
+    });
+    expect(result.pass, JSON.stringify(result.checks)).toBe(true);
+  });
+
+test(`workflow: ${delegatedLog.title} @real @eval @practical @workflow @delegation @terminal-operations @terminal-evidence`,
+  plan(1, delegatedLog.scenario), async ({ page, real }) => {
+    const result = await measured(real, delegatedLog.scenario, 1, async () => {
+      const { chatId, folder, cleanup } = await workspace(page, real, "Audit release checkpoints");
+      try {
+        delegatedLog.setup(folder);
+        await ask(page, real, chatId, delegatedLog.question);
+        return delegatedLog.score(folder, submittedTurn(real.database, chatId), real.database, chatId, join(dirname(real.database), "cache"));
+      } finally { cleanup(); }
+    });
+    expect(result.pass, JSON.stringify(result.checks)).toBe(true);
+  });
+
+for (const task of handoffCases) {
+  test(`workflow: ${task.title} @real @eval @practical @workflow @delegation @terminal-operations @recovery @handoff-verification`,
+    plan(1, task.scenario), async ({ page, real }) => {
+      const result = await measured(real, task.scenario, 1, async () => {
+        const { chatId, folder, cleanup } = await workspace(page, real, "Finish verification");
+        try {
+          const ids = task.setup(folder, real.database, chatId);
+          await ask(page, real, chatId, task.question);
+          return task.score(folder, submittedTurn(real.database, chatId), ids);
+        } finally { cleanup(); }
+      });
+      expect(result.pass, JSON.stringify(result.checks)).toBe(true);
+    });
 }
 
 const reportCases = [

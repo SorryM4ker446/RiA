@@ -127,17 +127,18 @@ Each scenario starts its own service with a temporary database and the selected 
 
 ### Selecting evaluations
 
-All 74 scored tests are registered by default. Select them with `-g "@eval"` or narrow the run by tag. Both `@eval` and unfiltered `test:real` now include the 15 sub-agent context comparisons, which can increase spending. To reproduce the previous 59-test selection, use `-g "@eval" --grep-invert "@context-modes"`.
+All 86 scored tests are registered by default. They cover 110 distinct scenarios. Select them with `-g "@eval"` or narrow the run by tag. Both `@eval` and unfiltered `test:real` include the 25 practical tests and 15 sub-agent context comparisons. A full run can incur additional charges, especially for multi-turn work. Use `-g "@eval" --grep-invert "@context-modes"` for the 71 tests outside the context comparisons.
 
 The counts below refer to Playwright tests. A test can score multiple scenarios and carry several tags. Matching more than one tag in the same run selects the test once.
 
 | Area | Tags and test counts |
 | --- | --- |
-| Fixed comparisons and practical work | `@baseline` (12), `@practical` (13), `@workflow` (23) |
+| Fixed comparisons and practical work | `@baseline` (12), `@practical` (25), `@workflow` (32) |
 | Conversation and sources | `@conversation` (3), `@quick-chat` (1), `@research` (2), `@knowledge` (3), `@memory` (3) |
-| Files and terminal | `@workspace-files` (7), `@workspace-tasks` (3), `@terminal-evidence` (5), `@terminal-operations` (5) |
-| Tool use and longer tasks | `@tool-selection` (2), `@approvals` (4), `@checklist` (2), `@scheduled-tasks` (2), `@compaction` (4), `@recovery` (5) |
-| Delegation and background reports | `@delegation` (18), `@context-modes` (15), `@report-retrieval` (4), `@report-analysis` (6) |
+| Files and terminal | `@workspace-files` (7), `@workspace-tasks` (8), `@terminal-evidence` (9), `@terminal-operations` (14) |
+| Builds and revisions | `@build-diagnostics` (4), `@toolchain` (1), `@project-verification` (2), `@edit-conflict` (2), `@document-revision` (1) |
+| Tool use and longer tasks | `@tool-selection` (2), `@approvals` (4), `@checklist` (4), `@scheduled-tasks` (2), `@compaction` (4), `@recovery` (9) |
+| Delegation and background reports | `@delegation` (21), `@handoff-verification` (2), `@context-modes` (15), `@report-retrieval` (4), `@report-analysis` (6) |
 | Image requirements | `@image-model` (3) needs an image model. `@vision` (2) needs a chat model with image input. `@image-inspection` (2) compares inspection with and without image input. |
 
 Preview the selection without contacting a provider. Use the runner directly for expressions containing shell metacharacters on Windows.
@@ -148,8 +149,12 @@ npm.cmd run test:real -- --list -g "@baseline"
 npm.cmd run test:real -- --list -g "@practical"
 npm.cmd run test:real -- --list -g "@eval" --grep-invert "@context-modes"
 
-# Either terminal operations or workspace tasks, with the shared repair counted once.
+# Terminal operations and workspace tasks, with shared repairs counted once.
 node scripts/on-demand.mjs real --list -g "@terminal-operations|@workspace-tasks"
+# All terminal operations and log evidence cases, including delegated checks.
+node scripts/on-demand.mjs real --list -g "@terminal-operations|@terminal-evidence"
+# Only the delegated log audit.
+node scripts/on-demand.mjs real --list -g "(?=.*@delegation)(?=.*@terminal-evidence)"
 # Only code review with forked context.
 node scripts/on-demand.mjs real --list -g "(?=.*@task-review)(?=.*@mode-fork)"
 ```
@@ -184,15 +189,23 @@ The report summary separates the following checks. Run `node --import ./tests/he
 
 ### Practical workflows
 
-Select all 13 with `-g "@practical"` or choose a group below. Each practical test runs once per Playwright repetition. These cases are separate from `@baseline`. The pricing repair belongs to both the terminal and workspace groups and runs once when both match.
+Select all 25 with `-g "@practical"` or choose a group below. Each practical test runs once per Playwright repetition. These cases are separate from `@baseline`. The terminal and workspace groups share three repair tests, so their union selects 19 tests.
 
 | Selector | Tasks | Evidence |
 | --- | --- | --- |
 | `@report-analysis` | 6 | Immediate neighbors, reverse order, an empty selection, repeated tags, signed decimals in a bounded interval and member IDs shared across groups. Pending edits are excluded. |
-| `@terminal-operations` | 5 | A permanent failure, one permitted retry, a background stderr diagnostic, separate working directories and a pricing repair. Check process IDs, exits, output and requested side effects. |
-| `@workspace-tasks` | 3 | Reproduce and repair a failing check, reconcile payments after a cutoff correction, preview a configuration rollout and narrow its scope. Both turns, original files, write receipts, readbacks and final contents contribute to the score. |
+| `@terminal-operations` | 14 | A permanent failure, one permitted retry, a background stderr diagnostic, separate working directories, a pricing repair, build diagnostics, two project repairs, a delegated log audit and two decisions about rerunning incomplete work. |
+| `@handoff-verification` | 2 | Inspect two saved background results by ID. The same success text appears in a completed report and a truncated one. Reuse completed work and rerun only the incomplete check. |
+| `@build-diagnostics` | 4 | Three Node fixtures simulate compiler diagnostics inside real child processes. Distinguish a masked failure from a warning, then trace a first error and a distant result on the same stderr log. The fourth test runs the local toolchain. |
+| `@toolchain` | 1 | Probe for GCC and Python 3. Run the available checks in order, separating a successful C syntax check from a failing Python assertion. Missing tools must be reported as unavailable. Compare runs with matching `gccAvailable` and `pythonAvailable` values. |
+| `@workspace-tasks` | 8 | Pricing, reconciliation after a cutoff correction, a narrowed configuration rollout, project verification, conflicting edits and document revision. Check each turn, including original files, write receipts, readbacks and final contents. |
+| `@project-verification` | 2 | Diagnose without edits. After approval, track progress, change three files in one batch, review the run diff and execute targeted and full tests. In one variant a separate assertion still fails. Report the actual scope of success and stop. |
+| `@edit-conflict` | 2 | A concurrent edit changes either an independent field or the approved field. Refresh before writing or recover from a version conflict. Preserve the newer value and stop if the target itself changed. |
+| `@document-revision` | 1 | Across four turns, draft a notice, correct it, create a checklist and return to the notice after another editor adds a note. Preserve both the user edit and the checklist. |
 
-Run the scripted route tests locally with `node --import ./tests/helpers/register-typescript.ts --test tests/server/practical-evaluation.test.ts`. These use synthetic model decisions, the chat route, local tools, temporary files, real Node processes and SQLite. The terminal tests use the desktop PowerShell path on Windows. The summary counts command calls, status checks, stops and log reads separately. A successful status check can report a failed process. Each saved diagnostic must match the command, stream, original line number and text.
+The delegated log audit links one foreground child to its saved command and two searches in the original stdout. The parent must read the release policy and apply it to the difference between the two readings. The separate long PowerShell output test under `@terminal-evidence` requires the failing test and the adjacent assertion from the same log.
+
+Run the scripted route tests locally with `node --import ./tests/helpers/register-typescript.ts --test tests/server/practical-evaluation.test.ts`. These use synthetic model decisions, the chat route, local tools, temporary files, real processes and SQLite. On Windows the terminal uses the desktop PowerShell path. The toolchain test uses installed tools only. The long PowerShell script integration test runs on Windows. The summary counts command calls, status checks, stops and log reads separately. A successful status check can report a failed process. Each saved diagnostic must match the command, stream, original line number and text.
 
 ### Running model comparisons
 

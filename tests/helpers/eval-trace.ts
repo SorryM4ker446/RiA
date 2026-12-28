@@ -22,6 +22,13 @@ function read<T>(file: string, inspect: (database: DatabaseSync) => T) {
 
 export type Submission = { chatId: string; id: string; runId?: string; usageId?: string };
 
+// Workspace locks can serialize tools the model requested together. Only a
+// later model step could have used the result of an earlier call.
+export function modelOrder(turn?: { savedContent: string }) {
+  const steps = turn && decodePersistedAssistantToolMessage(turn.savedContent)?.steps;
+  return (call?: { toolCallId: string }) => call ? steps?.findIndex(step => step.calls.includes(call.toolCallId)) ?? -1 : -1;
+}
+
 /** Score returned search cursors separately from starts, replays and guesses.
  * Both offset families are numeric, but only a search can issue a search cursor. */
 export function reportSearchMetrics(searches: {

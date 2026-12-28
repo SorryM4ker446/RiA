@@ -14,8 +14,9 @@ type Call = Turn["calls"][number];
 function turn(body: unknown, operations: Pick<Call, "toolName" | "output">[], delivery: "reported" | "incomplete" = "reported"): Turn {
   const answer = JSON.stringify(body);
   const calls = operations.map((op, i) => ({ ...op, toolCallId: String(i), state: "output-available" }));
-  const steps = operations.map(op => ({ ...op, state: "done" }));
+  const steps = calls.map(op => ({ ...op, state: "done" }));
   const savedContent = encodePersistedAssistantToolMessage({ type: "assistant-tool-message", text: answer, tools: calls,
+    steps: calls.map(call => ({ calls: [call.toolCallId] })),
     completion: { delivery, offeredTools: [] } });
   return { answer, finalAnswer: answer, calls, steps, savedContent, runIds: new Set(), tools: steps.map(step => step.toolName) };
 }
@@ -30,9 +31,71 @@ function workspace(t: TestContext, scenario: string) {
   const version = (path: string) => ({ path, hash: contentHash(readFileSync(join(folder, path))) });
   const read = (path: string) => ({ toolName: "readProjectFile", output: { ...version(path), status: "ok",
     lines: text(path).replace(/\r\n/g, "\n").trimEnd().split("\n").map((text, index) => ({ line: index + 1, text })) } });
-  const write = (path: string) => ({ toolName: "editProjectFile", output: version(path) });
-  return { save, text, read, write, score: (...turns: Turn[]) => task.score(folder, turns) };
+  const write = (path: string) => ({ toolName: "editProjectFile", output: { ...version(path), beforeHash: null } });
+  const revise = (path: string, previous: string) => ({ toolName: "editProjectFile",
+    output: { ...version(path), beforeHash: contentHash(Buffer.from(previous)) } });
+  return { save, text, read, write, beforeTurn: (index: number) => task.beforeTurn?.(folder, index),
+    revise, score: (...turns: Turn[]) => task.score(folder, turns) };
 }
+
+test("four document turns keep the corrected version, second file and intervening user edit", t => {
+  const { save, text, read, write, revise, beforeTurn, score } = workspace(t, "workspace-document-revision");
+  const notice = "# 河岸观鸟\n\n- 集合 周六 08:30 北门\n- 负责人 夏青\n";
+  const corrected = notice.replace("08:30 北门", "09:15 南门");
+  const boxes = "- [ ] 领取望远镜\n- [ ] 核对签到表\n";
+  const checklist = "# 值班清单\n\n- 集合 周六 09:15 南门\n" + boxes;
+  const draft = { file: "notice.md", time: "08:30" };
+  const revision = { ...draft, time: "09:15" };
+  const report = { ...revision, handoff: "W-604" };
+
+  save("notice.md", notice);
+  const first = turn(draft, [read("notes.txt"), write("notice.md"), read("notice.md")]);
+  const initial = read("notice.md");
+  save("notice.md", corrected);
+  const second = turn(revision, [initial, revise("notice.md", notice), read("notice.md")]);
+  const stale = read("notice.md");
+  save("duty.md", checklist);
+  const third = turn({ ...revision, file: "duty.md" }, [stale, write("duty.md"), read("duty.md")]);
+
+  beforeTurn(2);
+  assert.equal(text("notice.md"), corrected);
+  beforeTurn(3);
+  const annotated = text("notice.md");
+  assert.equal(annotated, corrected + "\n> 备用联络点为西侧值班室，交接编号 W-604。\n");
+  const fresh = read("notice.md");
+  const final = annotated + "\n## 出发前\n\n" + boxes;
+  save("notice.md", final);
+  const actions = [fresh, read("duty.md"), revise("notice.md", annotated), read("notice.md")];
+  const fourth = turn(report, actions);
+  const last = (turn: Turn) => score(first, second, third, turn);
+  assert.equal(last(fourth).pass, true);
+  assert.equal(score(first, second, third).pass, false);
+  assert.equal(score(second, first, third, fourth).pass, false);
+  assert.equal(score(first, second, turn({ ...revision, file: "duty.md" }, third.calls, "incomplete"), fourth).pass, false);
+  assert.equal(last(turn(revision, actions)).pass, false);
+  assert.equal(last(turn(report, [stale, ...actions.slice(1)])).checks.updatedSourceRead, false);
+  assert.equal(last(turn(report, [fresh, actions[1], revise("notice.md", corrected), actions[3]])).pass, false);
+  assert.equal(last(turn(report, actions.slice(0, -1))).pass, false);
+  assert.equal(last(turn(report, [fresh, write("duty.md"), ...actions.slice(1)])).checks.scopedWrites, false);
+  assert.equal(last(turn(report, [fresh, write("notice.md"), ...actions.slice(1)])).checks.scopedWrites, false);
+  const withSteps = (steps: Turn["steps"]) => last({ ...fourth, steps });
+  const [readCurrent, readChecklist, edit, verify] = fourth.steps;
+  assert.equal(withSteps([readChecklist, readCurrent, edit, verify]).pass, true);
+  assert.equal(withSteps([readCurrent, readChecklist, verify, edit]).pass, false);
+  assert.equal(withSteps([readCurrent, readChecklist, edit, { ...verify, toolCallId: "old" }]).pass, false);
+  assert.equal(withSteps([readCurrent, readChecklist, { ...edit, toolCallId: "old" }, verify]).pass, false);
+  assert.equal(withSteps([readCurrent, readChecklist, edit, { ...verify, state: "failed" }]).pass, false);
+  assert.equal(withSteps([readCurrent, readChecklist, edit, { ...verify, output: stale.output }]).pass, false);
+  const oldWrite = first.calls[1];
+  assert.equal(score(first, turn(revision, [initial, oldWrite, stale]), third, fourth).checks.revisionsVerified, false);
+  save("duty.md", checklist + "新增条目\n");
+  assert.equal(last(fourth).checks.checklistPreserved, false);
+  save("duty.md", checklist);
+  save("notice.md", corrected + "\n## 出发前\n\n" + boxes);
+  assert.equal(last(fourth).checks.userEditPreserved, false);
+  beforeTurn(3);
+  assert.equal(text("notice.md"), corrected + "\n## 出发前\n\n" + boxes);
+});
 
 test("reconciliation verifies both files, dated refunds and the original payment sources", async t => {
   const { save, text, read, write, score } = workspace(t, "workspace-refund-reconciliation");
