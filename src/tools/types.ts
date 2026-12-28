@@ -16,6 +16,7 @@ export type ToolApprovalRefusal = { error: ApiError } | { output: unknown };
 
 export type ReportCursors = {
   accepts: (id: string, search: string, offset: number) => boolean;
+  next?: (id: string, search: string) => number | undefined;
   issued?: (id: string, search: string, offset: number) => void;
 };
 

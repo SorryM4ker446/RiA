@@ -141,6 +141,37 @@ const verified = {
   output: { ...calculation.output, verification: { matches: true } },
 };
 
+test("the third identical successful calculation allows an evidence-based answer without changing the stop rule", () => {
+  for (const call of [calculation, verified]) {
+    const steps = trace(call);
+    const third = repetitionAdvice(steps.slice(0, 3));
+    assert.equal(third.stop, false);
+    assert.match(String(third.messages[0]?.content), /repeated three times.*visible evidence covers the request, answer now.*unsupported parts/);
+    const fourth = repetitionAdvice(steps);
+    assert.equal(fourth.stop, true);
+    assert.match(String(fourth.messages[0]?.content), /Finish now/);
+  }
+  const missing = { ...calculation, output: { ...calculation.output, answer: null } };
+  for (const batch of [[missing], [calculation, log], [reportPage(0)]]) {
+    const third = repetitionAdvice(trace(...batch).slice(0, 3));
+    assert.match(String(third.messages[0]?.content), /repeated three times.*Change approach or report the blocker/);
+    assert.equal(third.stop, false);
+  }
+});
+
+test("reordered literal separators revisit one calculation while a different boundary is a new query", () => {
+  const repeated = [" 🪁|Z", "|🪁 Z", "Z🪁| |", "🪁Z |"];
+  const steps = (delimiters: string[]) => delimiters.map((splitOn, i) => trace({
+    ...calculation, input: { ...calculation.input, splitOn, equals: "sample" },
+  })[i]);
+  const same = steps(repeated);
+  assert.equal(repetitionAdvice(same).stop, true);
+  assert.deepEqual(same.map(step => step.toolCalls[0].input), repeated.map(splitOn => ({ ...calculation.input, splitOn, equals: "sample" })));
+  for (const changed of ["🪁|Z", " 🪁|z", " 🪁/Z"]) {
+    assert.equal(repetitionAdvice(steps([...repeated.slice(0, 3), changed])).stop, false);
+  }
+});
+
 test("different calculations returning the same inconclusive receipt suggest replanning without a forced stop", () => {
   const calls = ["one", "two", "three"].map(records => trace({
     ...calculation, input: { ...calculation.input, records },

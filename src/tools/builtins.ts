@@ -170,8 +170,14 @@ const TOOL_CATALOG = {
         const view = await readSubagent(chatId, input.id);
         if (!view) throw new ApiError({ code: "NOT_FOUND", message: t("server.subagent.notFound") });
         if (input.search && input.searchOffset && !reportCursors?.accepts(view.id, input.search, input.searchOffset)) {
-          throw new ApiError({ code: "VALIDATION_ERROR", details: { reason: "unknown-report-cursor" },
-            message: "Unknown searchOffset for this report and query. Use a returned nextSearchOffset with the same id and search, or omit searchOffset to start from the beginning." });
+          const next = reportCursors?.next?.(view.id, input.search);
+          const resume = next !== undefined && next > 0 && Number.isSafeInteger(next)
+            && reportCursors?.accepts(view.id, input.search, next);
+          throw new ApiError({ code: "VALIDATION_ERROR",
+            details: { reason: "unknown-report-cursor", ...(resume && { nextSearchOffset: next }) },
+            message: resume
+              ? `Unknown searchOffset. To continue the visible pages use searchOffset ${next} with the same id and search. Omit offsets for a different query.`
+              : "Unknown searchOffset for this report and query. Use a returned nextSearchOffset with the same id and search, or omit searchOffset to start from the beginning." });
         }
         const { reportPage, searchReport } = await import("@/lib/agents/report-context").catch(failComponentLoad);
         signal?.throwIfAborted();

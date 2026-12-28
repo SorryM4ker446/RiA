@@ -2387,6 +2387,7 @@ test("an earlier delivered report can be analyzed after reading its record seque
   assert.ok(!seen.parent[0].tools.includes("analyzeReport"));
   assert.ok(seen.parent[2].tools.includes("analyzeReport"));
   assert.match(seen.parent[2].prompt, /Search hits can skip records/);
+  assert.match(seen.parent[2].prompt, /requested row in where and its immediate neighbors in previous or next/);
   assert.doesNotMatch(seen.parent[2].prompt, /Previously announced background reports/);
   assert.match(seen.parent[3].prompt, /Full scan for the supplied conditions/);
   assert.ok(!seen.parent[3].tools.includes("analyzeReport"));
@@ -2458,6 +2459,36 @@ test("a later turn can resume a report from the recorded position when its summa
   assert.match(seen.parent[4].prompt, /Branch \d+ • inspected/);
   assert.doesNotMatch(seen.parent[4].prompt, /Earlier report search positions/);
   assert.deepEqual((await subagents.pendingSubagentReports(chat.id)).ids, []);
+});
+
+test("an invalid offset returns the visible continuation and a linked final page resolves the error", async t => {
+  const { searchReport } = await import("@/lib/agents/report-context");
+  const preferences = await seedTestModelPreferences(db);
+  preferences.contextLimits[`${CHAT_MODEL_REF.providerId}:${CHAT_MODEL_REF.modelId}`] = { contextLength: 32_000, maxOutputTokens: 2048 };
+  await db.workspacePreference.update({ where: { id: "local" }, data: { settings: preferences } });
+  const chat = await createChat({ title: "Inspections" });
+  const id = randomUUID(), search = "Sensor";
+  const report = Array.from({ length: 40 }, (_, n) => `Sensor ${n} inspected\n${"No concerns. ".repeat(22)}`).join("\n");
+  const view = { id, report, status: "done" as const, title: "Equipment", error: null, notRun: [] };
+  const offset = searchReport(view, search)!.nextSearchOffset;
+  assert.ok(offset && !searchReport(view, search, offset)!.more);
+  await db.subagentRun.create({ data: { id, chatId: chat.id, title: view.title, toolCallId: "equipment",
+    task: "Read", background: true, report, status: "done", finishedAt: new Date() } });
+  const seen = script(t, [
+    { tool: { name: "checkSubagents", input: { id, search } } },
+    { tool: { name: "checkSubagents", input: { id, search, searchOffset: offset + 1 } } },
+    { tool: { name: "checkSubagents", input: { id, search, searchOffset: offset } } },
+    { text: "Inspections complete." },
+  ], () => assert.fail("no new work"));
+  await ask(chat.id, "Review the sensor inspections.");
+  assert.ok(seen.parent[2].prompt.includes(`use searchOffset ${offset} with the same id and search`));
+  assert.match(seen.parent[3].prompt, /Sensor 39 inspected/);
+  const saved = decodePersistedAssistantToolMessage((await db.message.findFirstOrThrow({
+    where: { chatId: chat.id, role: "assistant" },
+  })).content)!;
+  assert.equal(saved.tools[1].state, "output-error");
+  assert.equal(JSON.parse(saved.tools[1].errorText!).error.details.nextSearchOffset, offset);
+  assert.equal(saved.completion?.delivery, "reported");
 });
 
 test("a skipped prefix does not establish coverage and later calls can reuse a full search", async t => {

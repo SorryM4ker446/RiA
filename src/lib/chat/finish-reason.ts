@@ -67,7 +67,8 @@ function observedContent(value: Record<string, unknown>) {
  * Reported means a report exists. Its semantic correctness needs independent evidence. */
 export function deliveryEvidence(operations: Operation[], unverified = false, received: readonly string[] = []): Completion {
   const unresolved = new Set<string>();
-  const restarted = new Map<string, Set<number>>();
+  const linkedPages = new Map<string, Set<number>>();
+  const rejectedQueries = new Set<string>();
   const pending = new Set<string>();
   const finishedCommands = new Set<string>();
   const launches = new Map<string, string>();
@@ -86,20 +87,22 @@ export function deliveryEvidence(operations: Operation[], unverified = false, re
       return { delivery: "blocked", reason: "operation-denied" };
     }
     let key = operationKey(toolName, input);
-    // Recovery from a rejected offset necessarily changes the input. Only
-    // a new, complete scan of that report and term closes this specific gap.
+    // A rejected offset does not invalidate earlier pages of the same
+    // immutable report. Require a linked end page after the rejection.
     if (toolName === "checkSubagents" && record(input).search) {
       const { id, search } = record(input);
       const query = JSON.stringify([id, search]);
       if (state === "output-error" && rejectedSearchCursor(errorText)) {
-        restarted.set(query, new Set([0]));
+        rejectedQueries.add(query);
         continue;
       }
-      const retried = restarted.get(query);
-      if (retried && state === "output-available") {
+      if (state === "output-available") {
+        const positions = linkedPages.get(query) ?? new Set([0]);
+        linkedPages.set(query, positions);
         const empty = value.id === id && value.status === "done" && !value.error && value.searchOffset === 0
+          && (value.search === undefined || value.search === search) && value.nextSearchOffset === undefined
           && !record(input).searchOffset && value.more === false && value.literalHits === 0 && Array.isArray(value.matches) && !value.matches.length;
-        if (empty || completesReportRetry(retried, operation)) restarted.delete(query);
+        if (empty || completesReportRetry(positions, operation)) rejectedQueries.delete(query);
       }
     }
     const terminal = isTerminalOutputTool(toolName);
@@ -174,7 +177,7 @@ export function deliveryEvidence(operations: Operation[], unverified = false, re
     evidence = true;
   }
   if (unverified || pending.size || unresolved.size || files.size || (plan !== undefined && (!plan || !evidence))
-    || restarted.size) {
+    || rejectedQueries.size) {
     return { delivery: "unverified", reason: "awaiting-verification" };
   }
   for (const id of received) agents.delete(id);

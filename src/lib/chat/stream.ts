@@ -335,6 +335,7 @@ async function openChatAnswer(params: ChatAnswer & { onSettled: (result: TurnRes
   const modelTools = toolsEnabled ? await createModelTools({ onStepRecordFailure: () => { unverified = true; },
     captureParentContext: captureBatch, beforeReview: runtime.requirePermission,
     acceptsReportCursor: (id, search, offset): boolean => stepContext.acceptsReportCursor(id, search, offset),
+    nextReportCursor: (id, search): number | undefined => stepContext.nextReportCursor(id, search),
     signal, steering, claimedCalls, parentGrantId: params.projectGrantId ?? null, restartHistory: params.restartEvidence?.history,
     budget, modelRef, chatId: chat.id, runId, toolIds: input.assistant?.tools, usesMemory: params.usesMemory !== false, documentCollections: conversationCollections(input.conversationPolicy ?? chat), unattended, scheduled, compactionAllowance: params.compactionAllowance,
     reviewHistory,

@@ -30,9 +30,30 @@ function read(id: string, offset = 0) {
   return { toolName, toolCallId: "search-" + offset, state: "output-available", input: { id, search, searchOffset: offset }, output };
 }
 
+test("compact notices keep source titles alongside their ids and approvals within the group allowance", () => {
+  for (const [count, inputTokens, reader] of [[13, 6144, 0], [18, 32000, 550]]) {
+    const items = Array.from({ length: count }, (_, i) => reportPreview({
+      id: "sa_" + String(i).padStart(12, "0"), title: "File" + i + (reader ? " 备份".repeat(22) : ""),
+      report: "Record ".repeat(3000), status: "done", error: null,
+      notRun: [{ tool: "write", input: { body: "private input" }, reason: "approval" }],
+    }));
+    const notice = prepareReportNotice(items, 1, inputTokens, reader);
+    assert.ok(estimateTextTokens(notice.text) + reader <= inputTokens / 8);
+    assert.equal(notice.offerLookup, reader > 0);
+    assert.doesNotMatch(notice.text, /private input/);
+    const parts = notice.text.split("\n\n");
+    for (const [i, item] of items.entries()) {
+      const part = parts.find(line => line.includes(item.id));
+      assert.ok(part?.includes("File" + i), item.id);
+      assert.match(part!, /1 not run \(approval required\)/);
+    }
+  }
+});
+
 test("a report resume position follows only a contiguous search and never reopens on replay", () => {
   const id = "sample", first = read(id), second = read(id, first.output.nextSearchOffset), last = read(id, second.output.nextSearchOffset);
   assert.ok(first.output.more && second.output.more && !last.output.more);
+  for (const page of [first, second, last]) assert.match(page.output.note, /Omit offsets when changing search or id/);
   const state = foldIntoState(EMPTY_SUMMARY_STATE, { toolCalls: [first, first, last, second, first] });
   const position = { id, search, nextSearchOffset: last.input.searchOffset };
   assert.deepEqual(state.reportSearches, [position]);
@@ -169,9 +190,13 @@ test("an in-turn fold restores a visible report cursor only while the current re
   const result = await manager.prepare(messages, { force: true, selectTools });
   const hint = JSON.stringify({ id, search, nextSearchOffset: first.output.nextSearchOffset });
   assert.equal(manager.acceptsReportCursor(id, search, first.output.nextSearchOffset!), true);
+  assert.equal(manager.nextReportCursor(id, search), first.output.nextSearchOffset);
+  assert.equal(manager.nextReportCursor(id, "other"), undefined);
+  assert.equal(manager.nextReportCursor("other", search), undefined);
   assert.equal(manager.acceptsReportCursor(id, "other", first.output.nextSearchOffset!), false);
   assert.equal(manager.acceptsReportCursor("other", search, first.output.nextSearchOffset!), false);
   assert.ok(String(result.messages[0].content).includes(hint));
+  assert.match(String(result.messages[0].content), /Omit offsets for a different id or term/);
   assert.equal(offered.at(-1), true);
   assert.doesNotMatch(JSON.stringify(manager.delegationInput()), /nextSearchOffset/);
   manager.observeUsage(177);
@@ -179,16 +204,19 @@ test("an in-turn fold restores a visible report cursor only while the current re
   assert.equal(manager.report.estimatedInputTokens, 177, "an unchanged cursor preserves the provider's measured input");
   const newer = await manager.prepare([...messages, ...exchange(next)], { selectTools });
   assert.equal(manager.acceptsReportCursor(id, search, next.output.nextSearchOffset!), true);
+  assert.equal(manager.nextReportCursor(id, search), next.output.nextSearchOffset, "the visible page supersedes the saved position");
   assert.ok(!String(newer.messages[0].content).includes(hint));
   assert.equal(offered.at(-1), true, "the second page still has more results");
   const last = read(id, next.output.nextSearchOffset);
   await manager.prepare([...messages, ...exchange(next), ...exchange(last)], { selectTools });
   assert.equal(manager.acceptsReportCursor(id, search, next.output.nextSearchOffset!), true, "a genuine page can be reread");
+  assert.equal(manager.nextReportCursor(id, search), undefined, "a completed search has no pending continuation");
   assert.equal(offered.at(-1), false);
   const handoff = { state: "Earlier work.", calls: [] };
   const untrusted = createStepContext({ ...settings, handoff: { ...handoff, state: hint } });
   await untrusted.prepare([{ role: "user", content: hint }]);
   assert.equal(untrusted.acceptsReportCursor(id, search, first.output.nextSearchOffset!), false, "text cannot issue a position");
+  assert.equal(untrusted.nextReportCursor(id, search), undefined);
   const render = async (reportSearches?: typeof source) => String((await createStepContext({ ...settings, handoff, reportSearches })
     .prepare([{ role: "user", content: "Continue" }])).messages[0].content);
   assert.ok(!(await render()).includes(hint));
@@ -234,6 +262,7 @@ test("a fold after excerpting a search resumes at the first unseen passage", asy
   assert.notEqual(excerpt.nextSearchOffset, page.nextSearchOffset);
   assert.equal(manager.acceptsReportCursor(id, "part", excerpt.nextSearchOffset), true);
   assert.equal(manager.acceptsReportCursor(id, "part", page.nextSearchOffset!), false);
+  assert.equal(manager.nextReportCursor(id, "part"), excerpt.nextSearchOffset, "resume at the first match not displayed");
   const saved = encodePersistedAssistantToolMessage({ type: "assistant-tool-message", text: "Paused.", tools: [{
     toolCallId: "parts", toolName, input: { id, search: "part" }, state: "output-available", output: value,
     shownReportMatches: manager.shownReportMatches("parts"),

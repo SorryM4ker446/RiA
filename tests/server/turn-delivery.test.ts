@@ -190,8 +190,16 @@ test("recovery after a refused report cursor covers the same query again without
     assert.equal(deliveryEvidence([denied, ...reads]).delivery, "unverified");
   }
   assert.equal(deliveryEvidence([denied, first, last]).delivery, "reported");
+  assert.equal(deliveryEvidence([first, denied, last]).delivery, "reported");
+  assert.equal(deliveryEvidence([first, denied, denied, last]).delivery, "reported");
+  assert.equal(deliveryEvidence([first, last, denied]).delivery, "unverified");
+  assert.equal(deliveryEvidence([part(0, 42, "other"), denied, last]).delivery, "unverified");
+  assert.equal(deliveryEvidence([first, denied, part(49)]).delivery, "unverified");
+  assert.equal(deliveryEvidence([first, denied, { ...part(0), output: { ...part(0).output, search: "other", matches: [], literalHits: 0 } }]).delivery, "unverified");
   const clipped = { ...first, output: { ...first.output, matches: [{ matchStart: 0 }, { matchStart: 30 }] }, shownReportMatches: 1 };
   assert.equal(deliveryEvidence([denied, clipped, last]).delivery, "unverified");
+  assert.equal(deliveryEvidence([clipped, denied, last]).delivery, "unverified");
+  assert.equal(deliveryEvidence([clipped, denied, part(30)]).delivery, "reported");
   assert.equal(deliveryEvidence([denied, clipped, part(30)]).delivery, "reported");
   assert.equal(deliveryEvidence([denied, clipped, first, last]).delivery, "reported");
   assert.equal(deliveryEvidence([denied, first, clipped, last]).delivery, "reported");

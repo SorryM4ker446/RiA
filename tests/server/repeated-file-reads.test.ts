@@ -5,6 +5,7 @@ import type { UIMessage } from "ai";
 import { buildChatContext } from "@/lib/chat/context";
 
 const { createStepContext } = await import("@/lib/chat/step-context");
+const { reportPreview, prepareReportNotice, calculationReminder } = await import("@/lib/agents/report-context");
 const { contextBudget } = await import("@/lib/models/context-budget");
 
 /** A readProjectFile result as the tool returns it: about 64 KiB of the same 400 lines. */
@@ -63,7 +64,7 @@ test("a revised calculation with no result withdraws the answer hint only for it
     ];
   }
   const history = [...calculate("north", "survey", "A"), ...calculate("west", "registry", "B")];
-  const active = () => [...context.visibleReportEvidence(history, 0).calculated];
+  const active = () => [...context.visibleReportEvidence(history, 0).calculated.keys()];
   assert.deepEqual(active(), ["survey", "registry"]);
   history.push(...calculate("south", "survey", null));
   assert.deepEqual(active(), ["registry"]);
@@ -73,6 +74,127 @@ test("a revised calculation with no result withdraws the answer hint only for it
   history.push(call, { role: "tool", content: [{ type: "tool-result", toolName: "analyzeReport", toolCallId: "bad",
     output: { type: "error-text", value: "invalid pattern" } }] });
   assert.deepEqual(active(), ["survey"]);
+});
+
+test("a repeat hint requires a single current calculation with the same complete and visible evidence", () => {
+  const id = "kiln";
+  const toolName = "analyzeReport";
+  function calculate(toolCallId: string, request: { id?: string; where?: string[]; verify?: string } = {},
+    response: { answer?: string | null; status?: string; notRunCount?: number; skipped?: boolean } = {}): ModelMessage[] {
+    const input = { id, operation: "count", where: ["glaze", "shipped"], ...request };
+    const value = { id: input.id, status: "done", notRunCount: 0, operation: "count", scope: { records: 5 }, answer: "0", ...response };
+    return [
+      { role: "assistant", content: [{ type: "tool-call", toolName, toolCallId, input }] },
+      { role: "tool", content: [{ type: "tool-result", toolName, toolCallId, output: { type: "json", value } }] },
+    ];
+  }
+  const first = calculate("first");
+  const other = calculate("other", { where: ["ready"] });
+  const last = calculate("last", { where: ["shipped", "glaze"] });
+  const history = [...first, ...other, ...last];
+  const context = manager();
+  const activity = context.visibleReportEvidence(history, 0);
+  assert.equal(activity.repeatedId, id);
+  assert.equal(context.visibleReportEvidence([...history, ...calculate("last", { id: "warehouse" })], 0).repeatedId,
+    undefined, "a reused call ID must not carry a repeat hint to another report");
+  assert.equal(context.visibleReportEvidence(history, first.length).repeatedId, undefined);
+  assert.equal(manager({ state: "Folded", calls: ["first"] }).visibleReportEvidence(history, 0).repeatedId, undefined);
+  for (const candidate of [other, calculate("different", { id: "warehouse" }), calculate("verify", { verify: "0" }),
+    calculate("changed", {}, { answer: "1" }), calculate("absent", {}, { answer: null }), calculate("failed", {}, { status: "failed" }),
+    calculate("held", {}, { notRunCount: 1 }), calculate("skipped", {}, { skipped: true })]) {
+    assert.equal(context.visibleReportEvidence([...first, ...candidate], 0).repeatedId, undefined);
+  }
+  const [call, result] = last, [otherCall, otherResult] = other;
+  assert.ok(call.role === "assistant" && typeof call.content !== "string" && result.role === "tool");
+  assert.ok(otherCall.role === "assistant" && typeof otherCall.content !== "string" && otherResult.role === "tool");
+  const mixed: ModelMessage[] = [...first, { role: "assistant", content: [...otherCall.content, ...call.content] },
+    { role: "tool", content: [...otherResult.content, ...result.content] }];
+  assert.equal(context.visibleReportEvidence(mixed, 0).repeatedId, undefined);
+  const split = [...mixed.slice(0, -1), otherResult, result];
+  assert.equal(context.visibleReportEvidence(split, 0).repeatedId, undefined);
+  assert.equal(context.visibleReportEvidence([...mixed.slice(0, -1), result], 0).repeatedId, undefined);
+  const repeated = /same result again/;
+  for (const report of ["Short text", "Long text ".repeat(2000)]) {
+    const preview = reportPreview({ id, status: "done", title: "Review", report, error: null, notRun: [] });
+    const notice = (tokens: number, answerOnly = false) =>
+      prepareReportNotice([preview], 0, tokens, 0, undefined, { ...activity, answerOnly }).text;
+    assert.match(notice(32_000), repeated);
+    assert.doesNotMatch(notice(0), repeated);
+    assert.doesNotMatch(notice(32_000, true), repeated);
+    assert.doesNotMatch(prepareReportNotice([{ ...preview, id: "different" }], 0, 32_000, 0, undefined, activity).text, repeated);
+  }
+});
+
+test("a later report lookup keeps the exact visible calculation separate from literal hits", () => {
+  const id = "archive";
+  const preview = reportPreview({ id, status: "done", title: "Survey", report: "Item. ".repeat(4000),
+    error: null, notRun: [{ tool: "edit", reason: "held" }] });
+  const query = { id, operation: "distinct", where: ["checked"], extract: "Q[0-9]+" };
+  const result = { id, status: "done", notRunCount: 1, operation: "distinct", scope: { records: 10 }, answer: "4" };
+  const history: ModelMessage[] = [
+    { role: "assistant", content: [{ type: "tool-call", toolName: "analyzeReport", toolCallId: "count", input: query }] },
+    { role: "tool", content: [{ type: "tool-result", toolName: "analyzeReport", toolCallId: "count", output: { type: "json", value: result } }] },
+  ];
+  const notice = (context = manager(), budget = 32_000) => {
+    const evidence = context.visibleReportEvidence(history, 0);
+    return prepareReportNotice([preview], 0, budget, 500, evidence.completed, evidence).text;
+  };
+  function search(source: string, toolCallId = source) {
+    const match = { id: source, status: "done", matches: [{ text: "Item", matchStart: 0, start: 0 }], more: false, literalHits: 1, searchOffset: 0 };
+    history.push(
+      { role: "assistant", content: [{ type: "tool-call", toolName: "checkSubagents", toolCallId, input: { id: source, search: "Item" } }] },
+      { role: "tool", content: [{ type: "tool-result", toolName: "checkSubagents", toolCallId, output: { type: "json", value: match } }] },
+    );
+  }
+  assert.doesNotMatch(notice(), /Latest calculation/);
+  search("other");
+  assert.doesNotMatch(notice(), /Latest calculation/);
+  search(id);
+  const text = notice();
+  assert.match(text, /1 not run/);
+  const line = text.split("\n").find(row => row.includes("Latest calculation"))!;
+  assert.deepEqual(JSON.parse(line.slice(line.indexOf("{"))), { query, answer: "4" });
+  assert.doesNotMatch(notice(manager(), 0), /Latest calculation|Q\[0-9\]/);
+  assert.doesNotMatch(notice(manager({ state: "Earlier work", calls: ["count"] })), /Latest calculation|Q\[0-9\]/);
+  search("another-source");
+  assert.doesNotMatch(notice(), /Latest calculation|Q\[0-9\]/, "a lookup of a different report must not revive this answer");
+  search(id);
+  assert.match(notice(), /Latest calculation/, "the same evidence is still available on a fresh lookup");
+  search("other", id);
+  assert.doesNotMatch(notice(), /Latest calculation/, "call IDs can recur in a later step for a different report");
+});
+
+test("a calculation reminder keeps the answer and conditions together without replaying a rejected proposal", () => {
+  const query = { id: "log", operation: "count" as const, splitOn: "; ", equals: "a", verify: "77" };
+  const result = { query, answer: "2" };
+  assert.equal(calculationReminder(result, 20), "");
+  const long = { ...query, where: Array(8).fill("A".repeat(120)) };
+  assert.equal(calculationReminder({ ...result, query: long }, 4000), "");
+  const line = calculationReminder(result, 500);
+  assert.deepEqual(JSON.parse(line.slice(line.indexOf("{"))), {
+    query: { id: "log", operation: "count", splitOn: "; ", equals: "a" }, answer: "2", proposalMatched: false,
+  });
+  assert.match(calculationReminder({ ...result, query: { ...query, verify: "2" } }, 500), /"proposalMatched":true/);
+  assert.equal(query.verify, "77");
+});
+
+test("equivalent sets of list separators reuse only a complete visible receipt", async () => {
+  const history: ModelMessage[] = [{ role: "user", content: "Check the list" }];
+  for (const [toolCallId, splitOn] of [["first", "●📌A"], ["same", "A📌●●"], ["other", "A📌"]]) {
+    const name = { toolCallId, toolName: "analyzeReport" };
+    const input = { id: "list", operation: "count", splitOn, equals: "w" };
+    const value = { id: "list", status: "done", notRunCount: 0, operation: "count", answer: "2",
+      scope: { records: 1, qualifyingLines: 1, values: 2 }, examples: [{ line: 1, text: "w📌w" }] };
+    history.push(
+      { role: "assistant", content: [{ type: "tool-call", ...name, input }] },
+      { role: "tool", content: [{ type: "tool-result", ...name, output: { type: "json", value } }] },
+    );
+  }
+  const { sent } = results((await manager().prepare(history)).messages);
+  assert.equal(JSON.parse(sent.get("same")!).toolCallId, "first");
+  assert.match(sent.get("other")!, /w📌w/);
+  const folded = await manager({ state: "Summary", calls: ["first"] }).prepare(history);
+  assert.match(results(folded.messages).sent.get("same")!, /w📌w/);
 });
 
 test("repeated computations require the same criteria and a visible matching result", async () => {

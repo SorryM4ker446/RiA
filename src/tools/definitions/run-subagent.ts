@@ -25,7 +25,7 @@ export const CHECK_SUBAGENTS_DESCRIPTION = [
 export const checkSubagentsInput = z.strictObject({
   id: z.string().trim().min(1).max(40).optional().describe("Report id. Pair with search for a targeted lookup."),
   search: z.string().trim().min(1).max(120).optional().describe("Case-insensitive literal in the report body. Prefer one word over a description. Requires id. Omit both offsets to start."),
-  searchOffset: z.number().int().nonnegative().optional().describe("Only the nextSearchOffset returned for this id and search. Never a count."),
+  searchOffset: z.number().int().nonnegative().optional().describe("Omit if id or search changes. Only the nextSearchOffset for this exact query."),
   offset: z.number().int().nonnegative().optional().describe("Only nextOffset for JSON fragments of this id. Excludes search."),
 }).refine(input => (input.offset === undefined && input.search === undefined) || !!input.id,
   "An offset or search requires a sub-agent id.")

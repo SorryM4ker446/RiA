@@ -484,6 +484,7 @@ function directReportCursors(): ReportCursors {
 
 export async function createModelTools(options?: TurnConstraints & { budget?: ContextBudget; modelRef?: ModelRef; chatId?: string | null; toolIds?: string[]; runId?: string | null; usesMemory?: boolean; documentCollections?: string[]; unattended?: boolean; scheduled?: boolean; compactionAllowance?: CompactionAllowance;
   acceptsReportCursor?: ReportCursors["accepts"];
+  nextReportCursor?: ReportCursors["next"];
   beforeReview?: () => Promise<void>;
   onStepRecordFailure?: () => void;
   activeModel?: () => ModelRef; reviewMessages?: () => ModelMessage[] | undefined; reviewUserText?: readonly string[]; deferImageOutput?: boolean;
@@ -498,7 +499,8 @@ export async function createModelTools(options?: TurnConstraints & { budget?: Co
   subagent?: { delegation?: Delegation; id?: string; parentToolCallId: string; userText: readonly string[];
     onStep?: (id: string) => void; hold?: (name: string, input: unknown) => { notRun: true; reason: string } } }) {
   const resultBudgetUsed = new Map<string, number>();
-  const reportCursors = options?.acceptsReportCursor ? { accepts: options.acceptsReportCursor } : directReportCursors();
+  const reportCursors = options?.acceptsReportCursor
+    ? { accepts: options.acceptsReportCursor, next: options.nextReportCursor } : directReportCursors();
   const preflightRefusals = new WeakMap<object, ToolApprovalRefusal>();
   // Only the SDK call that passed the conversation gate may consume its decision.
   // A serialized autoReview is display data, never permission to run.

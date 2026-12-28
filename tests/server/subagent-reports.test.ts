@@ -340,6 +340,19 @@ test("report continuations require an issued cursor for the same report and quer
   const fitted = await createChatToolSet({ chatId, modelRef: CHAT_MODEL_REF, acceptsReportCursor: () => false });
   assert.equal((await read(a, "Sensor", 0, fitted)).nextSearchOffset, offset);
   await assert.rejects(read(a, "Sensor", offset, fitted), unknown, "the raw page cannot override what was actually shown");
+  const resumable = await createChatToolSet({ chatId, modelRef: CHAT_MODEL_REF,
+    acceptsReportCursor: (id, term, n) => id === a && term === "Sensor" && n === offset,
+    nextReportCursor: (id, term) => id === a && term === "Sensor" ? offset : undefined });
+  await assert.rejects(read(a, "Sensor", offset + 1, resumable), {
+    code: "VALIDATION_ERROR", details: { reason: "unknown-report-cursor", nextSearchOffset: offset },
+    message: new RegExp("searchOffset " + offset + "\\b"),
+  });
+  for (const [source, term] of [[b, "Sensor"], [a, "reading"]]) {
+    await assert.rejects(read(source, term, offset + 1, resumable), {
+      code: "VALIDATION_ERROR", details: { reason: "unknown-report-cursor" },
+    });
+  }
+  assert.equal((await read(a, "Sensor", offset, resumable)).matches[0].matchStart, offset);
   await db.subagentRun.delete({ where: { id: a } });
   await assert.rejects(read(a, "Sensor", offset), { code: "NOT_FOUND" });
 });
@@ -365,7 +378,7 @@ test("report searches return bounded literal excerpts with original positions, s
   assert.equal(long.offerLookup, true);
   for (const limit of [0, 24000]) {
     const stopped = prepareReportNotice([{ ...preview, held: 2, label: "sa_reports: done, 2 not run (approval required)" }],
-      0, limit, 400, undefined, { started: new Set([view.id]), calculated: new Set(), answerOnly: true });
+      0, limit, 400, undefined, { started: new Set([view.id]), calculated: new Map(), answerOnly: true });
     assert.equal(stopped.offerLookup, false);
     assert.match(stopped.text, /2 not run \(approval required\)/);
     assert.doesNotMatch(stopped.text, /checkSubagents|analyzeReport/);

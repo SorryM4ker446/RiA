@@ -142,6 +142,7 @@ const notes = {
   revisit: "The same report calls returned the same evidence again. Check the source, scope and calculation against the request. If they suffice, answer now. Otherwise target the missing evidence. Continue a search with its nextSearchOffset for the same report and query, or start a new query without an offset.",
   replan: "Different tool inputs keep returning the same evidence or error. Change approach if this is not advancing the task. Check the source, scope or prerequisites. Continue useful exploration and verification, or explain the blocker.",
   warn: "The same tool calls and results repeated three times. Change approach or report the blocker instead of repeating these calls.",
+  calculation: "The same tool calls and results repeated three times. If visible evidence covers the request, answer now. Change approach only for unsupported parts or explain the blocker.",
   finish: "The same tool calls and results repeated four times without progress. Finish now with the verified findings and remaining blocker. Do not claim unverified success.",
 };
 
@@ -154,6 +155,12 @@ export function createModelProgress(tools?: ToolSet) {
     get finalAnswerOnly() { return finalAnswerOnly; },
     beforeStep(previous?: ToolStep): ModelMessage[] {
       const decision = progress.observe(previous);
+      if (decision === "warn" && previous?.toolCalls.length === 1) {
+        const call = previous.toolCalls[0];
+        if (call.toolName === "analyzeReport" && reportRevisit(call, previous.toolResults[0]?.output)) {
+          return [{ role: "user", content: notes.calculation }];
+        }
+      }
       if (decision === "finish") {
         finalAnswerOnly = true;
         // A provider can ignore toolChoice. Also remove executable entries
