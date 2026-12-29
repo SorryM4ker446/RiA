@@ -92,5 +92,26 @@ test("per-conversation preferences preserve stale model references for explicit 
   assert.deepEqual(readChatPreferences("conversation"), { ...getDefaultChatPreferences(), selectedChatModel: { providerId: "openrouter", modelId: "removed-model" } });
   raw = JSON.stringify({ selectedImageModel: { providerId: "openrouter", modelId: "image/one" }, selectedVideoModel: { providerId: "openrouter" } });
   assert.deepEqual(readChatPreferences("conversation"), { ...getDefaultChatPreferences(), selectedImageModel: { providerId: "openrouter", modelId: "image/one" } });
+  const selectedChatModel = { providerId: "deepseek", modelId: "conversation" };
+  const selectedImageModel = { providerId: "openrouter", modelId: "picture" };
+  const inherited = { modelMode: "chat" as const, reviewQueue: true };
+  raw = JSON.stringify({ selectedChatModel, selectedImageModel });
+  assert.deepEqual(readChatPreferences("conversation", inherited), {
+    modelMode: "chat", selectedChatModel, selectedImageModel, queueNeedsReview: true,
+  });
+  assert.deepEqual(readChatPreferences("conversation", { modelMode: "image", reviewQueue: false }), {
+    modelMode: "image", selectedChatModel, selectedImageModel,
+  });
+  for (const modelMode of ["video", "chat", "image"]) {
+    for (const selectedVideoModel of [null, { providerId: "openrouter", modelId: "old" }]) {
+      raw = JSON.stringify({ modelMode, selectedChatModel, selectedImageModel, selectedVideoModel });
+      const expected = {
+        modelMode: modelMode === "video" ? "chat" : modelMode, selectedChatModel, selectedImageModel,
+        ...(modelMode === "video" && { queueNeedsReview: true }),
+      };
+      assert.deepEqual(readChatPreferences("conversation"), expected);
+      assert.deepEqual(readChatPreferences("conversation", inherited), expected);
+    }
+  }
 });
 

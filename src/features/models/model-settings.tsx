@@ -16,7 +16,8 @@ import { Button } from "@/components/ui/button";
 import { Input } from "@/components/ui/input";
 import { Field, FieldDescription, FieldError, FieldGroup, FieldLabel } from "@/components/ui/field";
 import { Tabs, TabsList, TabsTrigger, TabsContent } from "@/components/ui/tabs";
-import { CatalogResults } from "@/features/models/catalog-results";
+import { CatalogResults, ImageModelNotice } from "@/features/models/catalog-results";
+import { imageModelUnavailable } from "@/lib/media/limits";
 import { ContextSettings } from "@/features/models/context-settings";
 import { RefreshButton } from "@/components/ui/refresh-button";
 import { Select, SelectContent, SelectItem, SelectTrigger, SelectValue } from "@/components/ui/select";
@@ -30,7 +31,7 @@ import { announceModelPreferencesChanged } from "@/features/models/preference-ev
 import { animateRemoval, removalKey } from "@/lib/ui/removal";
 type CatalogState = { models: CatalogModel[]; fetchedAt: string | null; stale: boolean; source: "live" | "cache" | "empty"; error: string | null; failure: string | null; skipped: number; libraryChanged?: boolean };
 type ProviderSummary = { providerId: string; displayName: string; configured: boolean };
-const modeNames = (): Record<LibraryMode, string> => ({ chat: t("models.mode.chat"), image: t("models.mode.image"), video: t("models.mode.video"), embedding: t("models.mode.embedding") });
+const modeNames = (): Record<LibraryMode, string> => ({ chat: t("models.mode.chat"), image: t("models.mode.image"), embedding: t("models.mode.embedding") });
 // Radix reserves the empty string for "no selection" and throws if an item
 // declares it, so "not configured" needs a value that cannot collide with a
 // real selection. Selections carry a provider prefix, so this cannot collide
@@ -198,7 +199,7 @@ export function ModelSettings() {
     <Reveal className="-mt-7">{error ? <p role="alert" className="mt-7 rounded-lg bg-destructive/5 p-3 text-sm text-destructive shadow-hairline">{localizeMessage(error)}</p> : null}</Reveal>{warnings.map(warning => <p role="alert" key={warning} className="break-words rounded-lg bg-warning/5 p-3 text-sm text-warning shadow-hairline">{warning}</p>)}
     {settings && <>
       <section id="model-library" className="models-section page-section flex flex-col gap-4" aria-label={t("models.libraryLabel")}><div className="flex items-baseline gap-2"><h2 className="text-base font-semibold tracking-title">{t("models.libraryTitle")}</h2><span className="text-xs text-muted-foreground">{settings.library.length}</span></div>
-        {settings.library.length ? <ul className="item-list models-library-list" style={{ "--cols": "minmax(0, 1fr) 5.5rem 3.5rem", "--cols-narrow": "minmax(0, 1fr) 3.5rem" } as React.CSSProperties}>{settings.library.map(item => <li key={`${item.providerId}:${item.modelId}`} {...removalKey(`model:${modelRefKey(item)}`)} className="item-row data-row catalog-library-row min-w-0"><div className="flex min-w-0 flex-col gap-0.5"><h3 className="break-all text-sm font-medium tracking-label">{item.name}</h3><p className="flex flex-wrap items-center gap-x-2 gap-y-0.5 text-xs text-muted-foreground"><span className="break-all font-mono">{item.modelId}</span><span>· {providerName(item.providerId)}</span></p><p className="flex flex-wrap items-center gap-x-2 gap-y-0.5 text-xs text-muted-foreground">{[...item.modes.map(mode => modeNames()[mode]), ...(item.supportsImageInput ? [t("models.badge.imageInput")] : []), ...(item.modes.includes("image") ? [tf("models.badge.imageEndpoint", { status: item.endpointImageInput === null ? t("models.badge.endpointUnverified") : item.endpointImageInput ? t("models.badge.endpointCompatible") : t("models.badge.endpointIncompatible") })] : []), ...(item.supportsTools ? [t("models.badge.tools")] : [])].join(" · ")}{item.providerSearch && <Status tone="warning">{t("models.badge.providerSearch")}</Status>}</p></div>{/* A model that can be used says nothing; only one that cannot says why. */}
+        {settings.library.length ? <ul className="item-list models-library-list" style={{ "--cols": "minmax(0, 1fr) 5.5rem 3.5rem", "--cols-narrow": "minmax(0, 1fr) 3.5rem" } as React.CSSProperties}>{settings.library.map(item => <li key={`${item.providerId}:${item.modelId}`} {...removalKey(`model:${modelRefKey(item)}`)} className="item-row data-row catalog-library-row min-w-0"><div className="flex min-w-0 flex-col gap-0.5"><h3 className="break-all text-sm font-medium tracking-label">{item.name}</h3><p className="flex flex-wrap items-center gap-x-2 gap-y-0.5 text-xs text-muted-foreground"><span className="break-all font-mono">{item.modelId}</span><span>· {providerName(item.providerId)}</span></p><p className="flex flex-wrap items-center gap-x-2 gap-y-0.5 text-xs text-muted-foreground">{[...item.modes.map(mode => modeNames()[mode]), ...(item.supportsImageInput ? [t("models.badge.imageInput")] : []), ...(item.modes.includes("image") ? [tf("models.badge.imageEndpoint", { status: item.endpointImageInput === null ? t("models.badge.endpointUnverified") : item.endpointImageInput ? t("models.badge.endpointCompatible") : t("models.badge.endpointIncompatible") })] : []), ...(item.supportsTools ? [t("models.badge.tools")] : [])].join(" · ")}{item.providerSearch && <Status tone="warning">{t("models.badge.providerSearch")}</Status>}</p><ImageModelNotice model={item} /></div>{/* A model that can be used says nothing; only one that cannot says why. */}
           {(availability[modelRefKey(item)]?.state ?? "ready") === "ready" ? <span className="col-optional col-end" /> : <Status className="col-optional col-end" tone="warning">{availabilityLabel(availability[modelRefKey(item)]?.state)}</Status>}
           <DropdownMenu modal={false}>
             <DropdownMenuTrigger asChild><Button size="icon-sm" variant="ghost" className="item-row-action col-end" disabled={busy || pendingModels.has(modelRefKey(item))} aria-busy={pendingModels.has(modelRefKey(item)) || undefined} aria-label={tf("ui.assistants.moreActionsFor", { v0: item.name })}><MoreHorizontal aria-hidden="true" /></Button></DropdownMenuTrigger>
@@ -251,7 +252,7 @@ export function ModelSettings() {
               <SelectContent>
                 <SelectItem value={UNSET}>{field === "fallback" ? t("models.disableFallback") : t("models.notSet")}</SelectItem>
                 {settings[mode][field] && !models.some(item => modelRefKey(item) === modelRefKey(settings[mode][field]!)) && <SelectItem value={modelRefKey(settings[mode][field]!)}>{tf("models.removedPrefix", { value: settings[mode][field]!.modelId })}</SelectItem>}
-                {models.map(model => <SelectItem key={modelRefKey(model)} value={modelRefKey(model)}>{model.name}</SelectItem>)}
+                {models.map(model => <SelectItem key={modelRefKey(model)} value={modelRefKey(model)} disabled={mode === "image" && !!imageModelUnavailable(model.imageConstraints, model.endpointImageInput)}>{model.name}</SelectItem>)}
               </SelectContent>
             </Select>)}</div>
           </div>; })}

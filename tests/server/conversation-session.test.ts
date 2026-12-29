@@ -5,6 +5,7 @@ import { DesktopChatStorage, type ComposerEdit } from "../../electron/chat-stora
 import { createTempDirectory } from "../helpers/temp-directory";
 import type { ChatTransport, UIMessage, UIMessageChunk } from "ai";
 import type { HistorySource } from "@/features/chat/conversation-session";
+import { encodeMediaMessage } from "@/lib/media/message-codec";
 
 // The browser's storage, as the session keeps drafts and queues in it.
 const storage = new Map<string, string>();
@@ -547,7 +548,7 @@ for (const saved of [true, false]) test(`an unconfirmed result stays with its ex
     parts: [{ type: "text", text: "Result before the edit" }],
   };
   session.chat.messages = [original, preview];
-  session.setAsset("image", preview.id, "/api/media/generated");
+  session.setImage(preview.id, "/api/media/generated");
   t.mock.method(globalThis, "fetch", async (_url: unknown, init: RequestInit) => {
     if (init.method === "PATCH") return saved ? Response.json({ historyRevision: 2 })
       : Response.json({ error: { message: "Edit refused" } }, { status: 400 });
@@ -1493,11 +1494,10 @@ async function cachedHistory() {
 }
 
 test("a quiet refresh joins a page prepended while it was pending and keeps the matching local preview", async () => {
-  const { encodeMediaMessage } = await import("@/lib/media/message-codec");
   const { session, pages, cached, latest } = await cachedHistory();
   const preview: UIMessage = { id: "preview", role: "assistant", metadata: { unconfirmedResultFor: "prompt" }, parts: [] };
   session.chat.messages = [...session.chat.messages, preview];
-  session.setAsset("image", "preview", "/api/media/local");
+  session.setImage("preview", "/api/media/local");
   const refresh = session.loadHistory({ quiet: true });
   const older = session.loadOlder();
   const assetId = crypto.randomUUID();
@@ -1564,11 +1564,13 @@ for (const change of ["edit", "dispose"] as const) test(`a quiet page after a pr
 test("a late quiet read preserves the newer transcript's generated assets and pagination cursor", async () => {
   const recent = stored("recent", "user", "Question");
   const earlier = stored("earlier", "user", "Earlier");
+  const assetId = crypto.randomUUID();
+  const video = stored("video", "assistant", encodeMediaMessage({ type: "video-result", assetId, modelId: "test", text: "Movie" }));
   let release!: () => void, reads = 0;
   const gate = new Promise<void>(resolve => { release = resolve; });
   const session = new ConversationSession("quiet-media", service(answer("unused")).transport, {
     async readHistory(_id, cursor) {
-      if (cursor) return { data: [earlier], pageInfo: { nextCursor: "before-earlier" } };
+      if (cursor) return { data: [earlier, video], pageInfo: { nextCursor: "before-earlier" } };
       if (reads++) await gate;
       return { data: [recent], pageInfo: { nextCursor: "before-recent" } };
     },
@@ -1578,16 +1580,15 @@ test("a late quiet read preserves the newer transcript's generated assets and pa
   const stale = session.loadHistory({ quiet: true });
   assert.equal(session.getSnapshot().olderCursor, "before-earlier");
   const finish = session.holdDirectOperation("image");
-  session.chat.messages = [...session.chat.messages, { id: "image", role: "assistant", parts: [] }, { id: "video", role: "assistant", parts: [] }];
-  session.setAsset("image", "image", "/api/media/new-image");
-  session.setAsset("video", "video", "/api/media/new-video");
+  session.chat.messages = [...session.chat.messages, { id: "image", role: "assistant", parts: [] }];
+  session.setImage("image", "/api/media/new-image");
   finish();
   release();
   assert.deepEqual(await stale, {});
   const state = session.getSnapshot();
-  assert.deepEqual(session.chat.messages.map(row => row.id), ["earlier", "recent", "image", "video"]);
+  assert.deepEqual(session.chat.messages.map(row => row.id), ["earlier", "video", "recent", "image"]);
   assert.deepEqual(state.images, { image: "/api/media/new-image" });
-  assert.deepEqual(state.videos, { video: "/api/media/new-video" });
+  assert.deepEqual(state.videos, { video: `/api/media/${assetId}` });
   assert.equal(state.olderCursor, "before-earlier");
 });
 
@@ -2397,6 +2398,7 @@ test("a browser draft can be queued once after its removal failed", () => {
   reopened.hydrate();
   assert.equal(reopened.hasDraft, false);
   assert.deepEqual(reopened.getSnapshot().queue.map(item => [item.text, item.held]), [["preserve once", undefined]]);
+  assert.equal(reopened.getSnapshot().queue[0].queuedMode, "chat");
 });
 
 test("malformed attachments are retained for recovery without entering the send queue", () => {

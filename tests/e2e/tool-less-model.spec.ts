@@ -15,7 +15,7 @@ async function library(page: Page, chat = TOOL_LESS) {
     fixtureLibraryItem(SECOND_TOOL_LESS, ["chat"], { supportsTools: false }),
     fixtureLibraryItem(CAPABLE, ["chat"]),
     fixtureLibraryItem(IMAGE, ["image"], { supportsTools: false }),
-  ], { chat, image: IMAGE, video: null } as never) }));
+  ], { chat, image: IMAGE }) }));
 }
 const notice = (page: Page) => page.getByRole("alertdialog", { name: "当前模型的部分功能受限" });
 

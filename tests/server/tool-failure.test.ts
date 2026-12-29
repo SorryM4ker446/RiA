@@ -14,7 +14,7 @@ const { db } = await import("@/db");
 const chatRoute = await import("@/app/api/chat/route");
 const { createChat } = await import("@/lib/chat/store");
 const { decodePersistedAssistantToolMessage, readToolError } = await import("@/lib/ai/ui-message");
-const { mapStoredMessagesToUI, hasLaterUserMessage } = await import("@/features/chat/page-utils");
+const { mapStoredMessagesToUI, editRequiresResend } = await import("@/features/chat/page-utils");
 const { createTurnFailureReader, describeTurnFailure, ToolRunError } = await import("@/lib/chat/tool-failure");
 const { ApiError } = await import("@/lib/server/api-error");
 const { getApiErrorFix, getApiErrorMessage } = await import("@/lib/api-error-message");
@@ -132,12 +132,13 @@ test("a stored error reads as a sentence, and older plain text stays readable", 
   assert.equal(readToolError("null"), "null");
 });
 
-test("a message counts as moved on from only once another user message follows it", () => {
+test("editing an earlier chat prompt preserves subsequent user messages", () => {
   const message = (id: string, role: "user" | "assistant") => ({ id, role, parts: [] });
   const messages = [message("q1", "user"), message("a1", "assistant"), message("q2", "user"), message("a2", "assistant")];
-  assert.equal(hasLaterUserMessage(messages, "q1"), true);
-  assert.equal(hasLaterUserMessage(messages, "q2"), false, "its own answer does not count");
-  assert.equal(hasLaterUserMessage(messages, "missing"), false);
+  const media = { images: {}, videos: {} };
+  assert.equal(editRequiresResend(messages, "q1", "chat", media), true);
+  assert.equal(editRequiresResend(messages, "q2", "chat", media), false, "its own answer does not count");
+  assert.equal(editRequiresResend(messages, "missing", "chat", media), false);
 });
 
 test("a provider's refusal says what to fix when waiting will not help, and names where", () => {
@@ -153,6 +154,7 @@ test("a provider's refusal says what to fix when waiting will not help, and name
   assert.match(missing.message, /不再提供这个模型/);
   assert.match(status(429).message, /限制请求频率/);
   assert.match(status(402).message, /OpenRouter 账户余额不足/);
+  assert.match(status(402).message, /密钥限额/);
   // A server error is the one a later try can fix.
   assert.equal(status(503).message, "模型服务暂时不可用，请稍后重试。");
   // Without the provider's name the sentence still reads.

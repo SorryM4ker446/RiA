@@ -14,8 +14,10 @@ const path = z.union([
   z.tuple([z.literal("rates"), modelKey, z.enum(["inputPerMillion", "outputPerMillion", "perRequest", "cacheReadPerMillion", "cacheWritePerMillion"])]),
 ]);
 const value = z.union([z.string(), z.number(), z.boolean(), modelRefSchema, z.null()]);
+const mode = z.enum(modelModes);
 export const preferencePatch = z.strictObject({
-  changes: z.array(z.strictObject({ path, before: value, after: value }))
+  changes: z.array(z.strictObject({ path, before: value, after: value })
+    .refine(change => change.path[0] !== "defaultMode" || (mode.safeParse(change.before).success && mode.safeParse(change.after).success)))
     .refine(rows => new Set(rows.map(row => JSON.stringify(row.path))).size === rows.length)
     .transform(rows => rows as Change[]),
 });

@@ -2,7 +2,7 @@ import assert from "node:assert/strict";
 import { test } from "node:test";
 import { encodePersistedUserMessage } from "@/lib/ai/ui-message";
 import { chatApi, createChatTransport, filesToUploadParts, persistConversationMessage } from "@/features/chat/api-client";
-import { mergeConversationReceipt, type ChatSummary } from "@/features/chat/page-utils";
+import { canRegenerateInChat, directReplyKind, editRequiresResend, mapStoredMessagesToUI, mergeConversationReceipt, type ChatSummary } from "@/features/chat/page-utils";
 import type { UIMessage } from "ai";
 
 test("chat API client preserves actionable API errors and handles non-JSON failures", async (t) => {
@@ -134,11 +134,103 @@ test("a later pin receipt does not discard a queued model change after its prede
   const pinned: ChatSummary = { ...first, updatedAt: "2026-09-01T00:03:00Z", pinned: true,
     modelPreferences: { selectedChatModel: { modelId: "first", providerId: "openrouter" }, modelMode: "chat" } };
   assert.deepEqual(mergeConversationReceipt([pinned], first, next, "modelPreferences"), [{ ...pinned, modelPreferences: next.modelPreferences }]);
-  const changed: ChatSummary = { ...pinned, modelPreferences: { ...first.modelPreferences, selectedVideoModel: { providerId: "openrouter", modelId: "clip" } } };
+  const changed: ChatSummary = { ...pinned, modelPreferences: { ...first.modelPreferences, selectedImageModel: { providerId: "openrouter", modelId: "picture" } } };
   assert.deepEqual(mergeConversationReceipt([changed], first, next, "modelPreferences"), [changed]);
 });
 
-test("media generation and message persistence send private references without embedded bytes", async (t) => {
+test("a model selection reconciliation restores or clears the queue review flag with its preferences", () => {
+  const row: ChatSummary = { id: "A", title: "Chat", lastMessageAt: "2026-09-01T00:00:00Z", messageCount: 1,
+    modelPreferences: { modelMode: "chat" } };
+  const paused = { ...row, queueNeedsReview: true };
+  assert.deepEqual(mergeConversationReceipt([row], row, paused, "modelPreferences"), [paused]);
+  assert.deepEqual(mergeConversationReceipt([paused], paused, row, "modelPreferences"), [row]);
+  assert.deepEqual(mergeConversationReceipt([paused], paused, row, "title"), [paused]);
+});
+
+test("a historical video survives an edit of its prompt while later chat turns remain editable in place", () => {
+  const video = { type: "video-result", text: "Saved clip", modelId: "old", assetId: "clip" };
+  const { uiMessages, videoMap, imageMap } = mapStoredMessagesToUI([
+    { id: "prompt", role: "user", content: "A mountain", clientMessageId: null },
+    { id: "result", role: "assistant", content: `__VIDEO_RESULT__:${JSON.stringify(video)}`, clientMessageId: "client" },
+  ]);
+  assert.deepEqual(videoMap, { client: "/api/media/clip" });
+  assert.deepEqual(uiMessages[1].parts, [{ type: "text", text: "Saved clip" }]);
+  const media = { images: imageMap, videos: videoMap };
+  assert.equal(editRequiresResend(uiMessages, "prompt", "chat", media), true);
+  const continued: UIMessage[] = [...uiMessages, { id: "next", role: "user", parts: [] }, { id: "reply", role: "assistant", parts: [] }];
+  assert.equal(editRequiresResend(continued, "next", "chat", media), false);
+});
+
+test("an image-mode edit starts a new request and a direct picture keeps its original prompt in chat", () => {
+  const question = { id: "prompt", role: "user" as const, content: "Draw a tree", clientMessageId: null };
+  const answer = { id: "answer", role: "assistant" as const, content: "A tree", clientMessageId: null };
+  const plain = mapStoredMessagesToUI([question, answer]);
+  const media = { images: plain.imageMap, videos: plain.videoMap };
+  assert.equal(editRequiresResend(plain.uiMessages, question.id, "image", media), true);
+  assert.equal(editRequiresResend(plain.uiMessages, question.id, "chat", media), false);
+  const content = "__IMAGE_RESULT__:" + JSON.stringify({ type: "image-result", modelId: "image/model", text: "A picture", assetId: "picture" });
+  const direct = mapStoredMessagesToUI([question, { ...answer, content }]);
+  assert.equal(editRequiresResend(direct.uiMessages, question.id, "chat", { images: direct.imageMap, videos: direct.videoMap }), true);
+});
+
+test("unavailable historical videos cannot expose the stored payload or request a legacy URL", () => {
+  const question = { id: "prompt", role: "user" as const, clientMessageId: null, content: "Scene" };
+  for (const payload of ["{broken", JSON.stringify({ type: "video-result", modelId: "old", text: "Scene" }),
+    JSON.stringify({ type: "video-result", modelId: "old", text: "Scene", assetId: {}, videoUrl: "/generated-videos/missing.mp4" }),
+    JSON.stringify({ type: "video-result", modelId: "old", text: "Scene", videoUrl: "/generated-videos/missing.mp4" })]) {
+    const { uiMessages, imageMap, videoMap } = mapStoredMessagesToUI([question,
+      { id: "reply", role: "assistant", clientMessageId: null, content: "__VIDEO_RESULT__:" + payload }]);
+    assert.equal(videoMap.reply, "");
+    assert.doesNotMatch(JSON.stringify(uiMessages[1].parts), /__VIDEO_RESULT__|generated-videos/);
+    assert.equal(editRequiresResend(uiMessages, question.id, "chat", { images: imageMap, videos: videoMap }), true);
+  }
+});
+
+test("a malformed picture receipt preserves its prompt without showing the raw payload", () => {
+  const { uiMessages, imageMap, videoMap } = mapStoredMessagesToUI([
+    { id: "prompt", role: "user", clientMessageId: null, content: "Draw this" },
+    { id: "reply", role: "assistant", clientMessageId: null, content: "__IMAGE_RESULT__:{broken" },
+  ]);
+  assert.equal(imageMap.reply, "");
+  assert.doesNotMatch(JSON.stringify(uiMessages[1].parts), /__IMAGE_RESULT__|broken/);
+  assert.equal(editRequiresResend(uiMessages, "prompt", "chat", { images: imageMap, videos: videoMap }), true);
+});
+
+test("failed video replies remain text without exposing retry or replacing their question", () => {
+  const question = { id: "question", role: "user" as const, clientMessageId: null, content: "Old request" };
+  for (const failure of ["视频生成失败，请稍后重试。", "VideoGeneration failed. Please try again later."]) {
+    const reply = { id: "reply", role: "assistant" as const, clientMessageId: null, status: "error" as const, content: failure };
+    const { uiMessages, videoMap } = mapStoredMessagesToUI([question, reply]);
+    assert.deepEqual(videoMap, {});
+    assert.deepEqual(uiMessages[1].parts, [{ type: "text", text: failure }]);
+    assert.equal(directReplyKind(uiMessages[1], { videos: videoMap, images: {} }), "video");
+    assert.equal(editRequiresResend(uiMessages, question.id, "chat", { videos: videoMap, images: {} }), true);
+    for (const ordinary of [
+      { ...reply, content: `Quoted: ${failure}` }, { ...reply, status: "success" as const },
+      { ...reply, content: "Connection interrupted" },
+    ]) {
+      const mapped = mapStoredMessagesToUI([question, ordinary]);
+      assert.equal(directReplyKind(mapped.uiMessages[1], { videos: mapped.videoMap, images: mapped.imageMap }), undefined);
+      assert.equal(editRequiresResend(mapped.uiMessages, question.id, "chat", { videos: mapped.videoMap, images: mapped.imageMap }), false);
+    }
+  }
+});
+
+test("image-mode failures in both locales stay separate from retryable chat errors", () => {
+  const question = { id: "question", role: "user" as const, clientMessageId: null, content: "Old request" };
+  for (const failure of ["图片生成失败，请稍后重试。", "ImageGeneration failed. Please try again later.", "Image generation failed. Please try again later."]) {
+    const reply = { id: "reply", role: "assistant" as const, clientMessageId: null, status: "error" as const, content: failure };
+    for (const row of [reply, { ...reply, status: "success" as const }, { ...reply, content: failure + " Additional details." }]) {
+      const { uiMessages, videoMap, imageMap } = mapStoredMessagesToUI([question, row]);
+      const media = { videos: videoMap, images: imageMap };
+      assert.equal(directReplyKind(uiMessages[1], media), row === reply ? "image" : undefined);
+      assert.equal(canRegenerateInChat(uiMessages[1], "chat", media), row !== reply);
+      assert.equal(editRequiresResend(uiMessages, question.id, "chat", media), row === reply);
+    }
+  }
+});
+
+test("image generation and message persistence send private references without embedded bytes", async (t) => {
   const calls = [];
   const asset = { assetId: "asset-id", relativePath: "private/image.png", url: "/api/media/asset-id", mediaType: "image/png" };
   t.mock.method(globalThis, "fetch", async (url, options) => {
@@ -147,14 +239,13 @@ test("media generation and message persistence send private references without e
   });
   const files = [{ type: "file" as const, url: asset.url, mediaType: asset.mediaType }];
   const model = { providerId: "openrouter", modelId: "google/gemini-2.5-flash-image" } as const;
-  await chatApi.generateMedia("image", "prompt", model, files);
-  await chatApi.generateMedia("video", "prompt", model, files);
+  await chatApi.generateImage("prompt", model, files, "chat");
   await persistConversationMessage({ chatId: "chat", role: "assistant", content: "saved", clientMessageId: "message" });
-  assert.deepEqual(calls[0].body.inputImages, [{ url: asset.url, mediaType: asset.mediaType }]);
-  assert.deepEqual(calls[1].body.inputImage, calls[0].body.inputImages[0]);
-  // Both media requests select the same provider-qualified reference.
-  assert.deepEqual([calls[0].body.model, calls[1].body.model], [model, model]);
-  assert.equal(calls[2].body.status, "success");
+  assert.equal(calls.length, 2);
+  assert.deepEqual(calls[0], { url: "/api/image", body: {
+    prompt: "prompt", model, chatId: "chat", inputImages: [{ url: asset.url, mediaType: asset.mediaType }],
+  } });
+  assert.equal(calls[1].body.status, "success");
   assert.equal(JSON.stringify(calls).includes("base64"), false);
 });
 

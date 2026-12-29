@@ -108,7 +108,6 @@ export const serverMessages = {
   // names the tabs, these name the default-model sentence.
   "lib.models.modeChat": "聊天",
   "lib.models.modeImage": "图片",
-  "lib.models.modeVideo": "视频",
   "lib.models.notInCatalog": "该模型不在已获取的官方目录中。请刷新目录后重试。",
   // SuperRefine issues shown beside the offending preference field.
   "lib.models.notYetAdded": "尚未添加到“我的模型”的",
@@ -133,7 +132,6 @@ export const serverMessages = {
   // tail of a sentence: "OpenRouter 聊天目录返回 HTTP 503".
   "lib.models.catalogMode.chat": "聊天",
   "lib.models.catalogMode.image": "图片生成",
-  "lib.models.catalogMode.video": "视频生成",
   "lib.models.catalogMode.embedding": "嵌入",
   "lib.models.catalogHttpStatus": "目录返回 HTTP",
   "lib.models.catalogUnauthorized": "目录拒绝了当前凭据，请在设置中检查该服务商的密钥。",
@@ -148,12 +146,20 @@ export const serverMessages = {
   "lib.models.catalogReadFailed": "模型目录读取失败。",
 
   // --- media library and attachments ---------------------------------------
+  "lib.media.videoGenerationRemoved": "已移除视频生成功能，无法重新生成此视频。",
+  "lib.media.imageModeNewTurn": "聊天重试无法替换文生图记录。请另发一条消息。",
   "lib.media.regenerateNoRecipe": "此资源没有完整生成参数，无法重新生成。旧资源不会推测参数。",
   "lib.media.regenerateModelGone": "原模型已从“我的模型”中移除，无法按原参数重新生成。",
   "lib.media.regenerateRefsGone": "原参考图已不可用，无法按原参数重新生成。",
   "lib.media.regenerateNoEndpoint": "当前模型没有已确认兼容的参考图端点，无法按原参数重新生成。",
   "lib.media.regenerateNoRefs": "当前模型不支持参考图，无法按原参数重新生成。",
   "lib.media.noImageEndpoint": "当前模型没有已确认兼容的参考图端点。",
+  "lib.media.imageOutputUnsupported": "此模型的输出格式暂不受支持。",
+  "lib.media.imageReferenceRangeUnsupported": "此模型要求的参考图数量超出可用范围。",
+  "lib.media.imageChargeUnknown": "无法确认本次图片生成是否已计费，已停止生成。请先核对服务商的用量明细。",
+  "lib.media.chargedNoImage": "服务商已计费，但没有返回可用图片。已停止生成，请先核对用量明细。",
+  "lib.media.tooFewReferences": "此模型至少需要 {count} 张参考图。",
+  "lib.media.tooManyReferences": "此模型最多接受 {count} 张参考图。",
   "lib.media.noOutput": "模型没有返回媒体。",
   "lib.media.tooManyAttachments": "每条消息最多添加 6 个附件。",
   "lib.media.unsupportedChatAttachmentType": "支持 PNG、JPEG、WebP、GIF 图片，以及 PDF 和 Word（.docx）文档；旧版 .doc 请先转换为 .docx。",
@@ -220,8 +226,8 @@ export const serverMessages = {
   "lib.chat.saveFailed": "回答保存失败，请重新加载会话后重试。",
   "lib.chat.generateFailed": "聊天生成或保存失败，请重试或重新加载会话。",
   "lib.chat.providerUnavailable": "模型服务暂时不可用，请稍后重试。",
-  "lib.chat.providerOutOfBalance": "模型服务账户余额不足，请充值后再试，或换一个模型。",
-  "lib.chat.providerOutOfBalanceNamed": "{provider} 账户余额不足，请充值后再试，或换一个模型。",
+  "lib.chat.providerOutOfBalance": "模型服务账户余额不足或这次请求超过可用额度。请检查余额、密钥限额和待结算费用，或换一个模型。",
+  "lib.chat.providerOutOfBalanceNamed": "{provider} 账户余额不足或这次请求超过可用额度。请检查余额、密钥限额和待结算费用，或换一个模型。",
   "lib.chat.providerGeneric": "模型服务",
   "lib.chat.providerKeyMissing": "还没有配置 {provider} 的 API 密钥，请先到“设置 → API 密钥”添加。",
   "lib.chat.providerKeyRejected": "{provider} 拒绝了 API 密钥，请到“设置 → API 密钥”检查或更换。",

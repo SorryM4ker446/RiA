@@ -192,6 +192,20 @@ test("equal scenario totals cannot conceal swapped request charges", t => {
   assert.equal(reconcile(usage, charges(file)).stopped, "accounting-mismatch");
 });
 
+test("parallel receipts without IDs must still match the remaining charges including duplicates", t => {
+  const { file } = ledger(t);
+  const reserve = requestBudget(file, 2);
+  const calls = ["known", null, null, null].map(id => reserve(id, 0.5, {}));
+  for (const i of [3, 1, 0, 2]) calls[i]({ costUsd: [0.125, 0.25, 0.25, 0.375][i], response: {}, status: 200 });
+  const wire = charges(file);
+  const compare = (...prices: number[]) => reconcile({ costUsd: 1, unknownCostRequests: 0, requests: 4,
+    costs: new Map(["known", "a", "b", "c"].map((id, i) => [id, prices[i]])) }, wire).stopped;
+  assert.equal(compare(0.125, 0.375, 0.25, 0.25), undefined);
+  assert.equal(compare(0.125, 0.375, 0.1, 0.4), "accounting-mismatch");
+  assert.equal(compare(0.25, 0.375, 0.125, 0.25), "accounting-mismatch");
+  assert.deepEqual([...wire.requests.values()].map(row => row.requestId), ["known", null, null, null]);
+});
+
 test("request quotes use the highest input rate and effective limit, preserving unknown pricing", () => {
   const rates = { prompt: "0.001", input_cache_write: "0.003", input_cache_read: "0.002", completion: "0.004", request: "0.01" };
   const body = { model: "fixture", max_completion_tokens: 10 };
@@ -209,7 +223,7 @@ const post = (extra: Record<string, unknown> = {}) => ({
   method: "POST", body: JSON.stringify({ model: "fixture", max_tokens: 5, ...extra }),
 });
 
-function transport(t: TestContext, fetch: typeof globalThis.fetch, limit = 1) {
+function transport(t: TestContext, fetch: typeof globalThis.fetch, limit = 1, options?: Parameters<typeof meteredFetch>[4]) {
   const { file, root } = ledger(t);
   const database = join(root, "app.db");
   const db = new DatabaseSync(database);
@@ -228,17 +242,89 @@ function transport(t: TestContext, fetch: typeof globalThis.fetch, limit = 1) {
     const writer = new DatabaseSync(database);
     try { writer.exec(sql); } finally { writer.close(); }
   }
-  return { file, update, send: meteredFetch(fetch, database, file, limit) };
+  return { file, update, send: meteredFetch(fetch, database, file, limit, options) };
 }
+
+const imageEndpoint = "https://openrouter.ai/api/v1/images";
+const imagePost = (extra: Record<string, unknown> = {}) => ({
+  method: "POST", body: JSON.stringify({ model: "fixture", prompt: "private-image-prompt", n: 1, response_format: "b64_json", ...extra }),
+});
+
+test("OpenRouter images reserve the remainder even with text prices and report counts without image data", async t => {
+  const observed: unknown[] = [];
+  const reference = Buffer.from("private-reference").toString("base64");
+  const result = Buffer.from("private-result").toString("base64");
+  const { send, file, update } = transport(t, async () => Response.json({
+    created: 1, data: [{ b64_json: result, media_type: "image/png" }],
+    usage: { prompt_tokens: 8, completion_tokens: 12, total_tokens: 20, cost: observed.length === 1 ? 0.025 : 0 },
+  }), 0.25, { imageModel: "fixture", observeImage: call => observed.push(call) });
+  const edit = imagePost({ aspect_ratio: "16:9", input_references: [
+    { type: "image_url", image_url: { url: "data:image/png;base64," + reference } },
+  ] });
+  for (const [index, input] of [imagePost(), edit].entries()) {
+    update("UPDATE model_requests SET id = 'image-" + index + "'");
+    const response = await send(new Request(imageEndpoint, input));
+    assert.equal((await response.json()).data[0].b64_json, result);
+  }
+  assert.deepEqual(observed, [0, 1].map(imageReferences => ({
+    type: "provider-call", stream: false, messages: [], toolCount: 0, imageReferences,
+  })));
+  const wire = charges(file);
+  assert.equal(wire.stopped, undefined);
+  assert.deepEqual([...wire.requests.values()].map(item => [
+    item.requestId, item.reservedUsd, item.configuration.imageReferences, item.receipt?.costUsd, item.receipt?.response.costSource,
+  ]), [["image-0", 0.25, 0, 0.025, "provider"], ["image-1", 0.225, 1, 0, "provider"]]);
+  const raw = readFileSync(file, "utf8");
+  for (const privateData of ["private-", reference, result, "image_url"]) assert.ok(!raw.includes(privateData));
+});
+
+test("unselected models, invalid image inputs and lookalike routes never dispatch a metered generation", async t => {
+  let sent = 0;
+  const fetch = async () => { sent++; return Response.json({}); };
+  await assert.rejects(transport(t, fetch, 1, { imageModel: "" }).send(imageEndpoint, imagePost()), /Unexpected image model/);
+  const { send, file } = transport(t, fetch, 1, { imageModel: "fixture" });
+  await assert.rejects(send(imageEndpoint, imagePost({ model: "other" })), /Unexpected image model/);
+  await assert.rejects(send(endpoint, post({ modalities: ["text", "image"] })), /Unexpected image request path/);
+  for (const path of [endpoint, imageEndpoint + "/generations", "https://openrouter.ai/other/api/v1/images",
+    "https://api.deepseek.com/api/v1/images"]) await assert.rejects(send(path, imagePost()), /request path/);
+  for (const invalid of [{ n: 2 }, { response_format: "url" }, { aspect_ratio: "square" }, { prompt: "" },
+    { messages: [] }, { modalities: ["image"] }, { stream: true },
+    { input_references: [{ type: "image_url", image_url: { url: "https://outside.invalid/private" } }] },
+    { input_references: [{ type: "image_url", image_url: { url: "data:image/png;base64,???" } }] },
+  ]) await assert.rejects(send(imageEndpoint, imagePost(invalid)), /Invalid image request/);
+  await assert.rejects(send(imageEndpoint, { method: "POST", body: "private-invalid-json" }), { message: "Invalid provider request JSON" });
+  assert.equal(sent, 0);
+  assert.equal(charges(file).requests.size, 0);
+});
+
+test("a pending image blocks other requests and budget refusals are never reported as dispatches", async t => {
+  let sent = 0, observed = 0;
+  const { send, file } = transport(t, async () => { sent++; return Response.json({ usage: { cost: 0.01 } }); }, 0.25,
+    { imageModel: "fixture", observeImage: () => { observed++; } });
+  const image = await send(imageEndpoint, imagePost());
+  await assert.rejects(send(endpoint, post()), /budget/);
+  await assert.rejects(send(imageEndpoint, imagePost()), /budget/);
+  await image.json();
+  assert.deepEqual([sent, observed, charges(file).usd], [1, 1, 0.01]);
+});
+
+test("image receipts after a large base64 payload remain visible to the request budget", async t => {
+  const { send, file } = transport(t, async () => Response.json({
+    data: [{ b64_json: "A".repeat(16 * 1024 * 1024), media_type: "image/png" }], usage: { cost: 0.02 },
+  }), 0.25, { imageModel: "fixture" });
+  await (await send(imageEndpoint, imagePost())).arrayBuffer();
+  const wire = charges(file);
+  assert.deepEqual([wire.usd, wire.unknown, wire.stopped], [0.02, 0, undefined]);
+});
 
 test("decimal receipts that exhaust a cap stop the next round and unpriced image dispatch", async t => {
   let sent = 0;
-  const { send, file } = transport(t, async () => Response.json({ usage: { cost: ++sent === 1 ? 0.005 : 0.045 } }), 0.05);
-  const image = post({ modalities: ["text", "image"] });
+  const { send, file } = transport(t, async () => Response.json({ usage: { cost: ++sent === 1 ? 0.005 : 0.045 } }), 0.05,
+    { imageModel: "fixture" });
   await (await send(endpoint, post({ max_tokens: 1 }))).json();
-  await (await send(endpoint, image)).json();
+  await (await send(imageEndpoint, imagePost())).json();
   assert.throws(() => checkEvaluationBudget(file, 0.05), /before the next round: budget/);
-  await assert.rejects(send(endpoint, image), /budget/);
+  await assert.rejects(send(imageEndpoint, imagePost()), /budget/);
   assert.equal(sent, 2);
   assert.equal(charges(file).requests.size, 2);
 });
@@ -288,9 +374,9 @@ test("a pending fetch reserves its share before any concurrent or unpriced call 
   let calls = 0;
   let finish!: (value: Response) => void;
   const pending = new Promise<Response>(resolve => { finish = resolve; });
-  const { send, file } = transport(t, async () => { calls++; return pending; }, 0.08);
+  const { send, file } = transport(t, async () => { calls++; return pending; }, 0.08, { imageModel: "fixture" });
   const first = send(endpoint, post());
-  await assert.rejects(send(endpoint, post({ modalities: ["image"] })), /budget/);
+  await assert.rejects(send(imageEndpoint, imagePost()), /budget/);
   assert.equal(calls, 1);
   finish(Response.json({ usage: { cost: 0.02 } }));
   await (await first).json();

@@ -1,5 +1,5 @@
 import { t } from "@/lib/locale";
-import { dedupeAttachmentNames, encodeImageMessage, encodeVideoMessage, type ModelMode, type UploadableFilePart } from "@/features/chat/page-utils";
+import { encodeImageMessage, type ModelMode, type UploadableFilePart } from "@/features/chat/page-utils";
 import { encodePersistedUserMessage } from "@/lib/ai/ui-message";
 import { attachmentValidationError, MEDIA_LIMITS } from "@/lib/media/limits";
 import { assetIdFromUrl } from "@/lib/media/message-codec";
@@ -21,13 +21,11 @@ type Options = {
   setPageError: Dispatch<SetStateAction<string | null>>;
   modelMode: ModelMode;
   selectedImageModel: ModelRef | null;
-  selectedVideoModel: ModelRef | null;
   textareaRef: RefObject<HTMLTextAreaElement | null>;
   onUserMessage: (message: { chatId: string; id: string }) => void;
 };
 
 type GenerationOptions = Pick<Options, "session" | "beginDirect" | "loadChats" | "setPageError"> & {
-  kind: "image" | "video";
   model: ModelRef | null;
   content: string;
   uploadParts: UploadableFilePart[];
@@ -40,8 +38,7 @@ export type AttachmentUploadOptions = {
   files: File[];
   isReady?: () => boolean;
   modelMode: ModelMode;
-  /** The names already in the composer, which the limits are counted against. */
-  existingNames: string[];
+  existingCount: number;
   upload: (files: File[]) => Promise<UploadableFilePart[]>;
   setPageError: (error: string | null) => void;
   getOwner: () => ConversationSession | string | number | null;
@@ -57,15 +54,14 @@ export type AttachmentUploadOptions = {
  * interesting behaviour is what happens to a result that arrives after the
  * conversation on screen has changed, which a renderer cannot express.
  */
-export async function runAttachmentUpload({ files, isReady, modelMode, existingNames, upload, setPageError, getOwner, getModelMode, commit, holdUpload }: AttachmentUploadOptions) {
+export async function runAttachmentUpload({ files, isReady, modelMode, existingCount, upload, setPageError, getOwner, getModelMode, commit, holdUpload }: AttachmentUploadOptions) {
   // Initial history restoration can replace the draft conversation's identity.
   // File selection, paste and drop must all wait for that identity to settle.
   if (isReady && !isReady()) return;
-  const combined = dedupeAttachmentNames([...existingNames, ...files.map((file) => file.name ?? "")]);
-  const validation = attachmentValidationError(files, modelMode === "chat") || (modelMode === "video" && combined.length > 1 ? t("mediaGen.videoReferenceLimit") : null);
+  const validation = attachmentValidationError(files, modelMode === "chat");
   if (validation) { setPageError(validation); return; }
   const maxAttachments = modelMode === "chat" ? MEDIA_LIMITS.attachmentCount : MEDIA_LIMITS.referenceCount;
-  if (existingNames.length + files.length > maxAttachments) { setPageError(t(modelMode === "chat" ? "lib.media.tooManyAttachments" : "server.attachment.tooManyImages")); return; }
+  if (existingCount + files.length > maxAttachments) { setPageError(t(modelMode === "chat" ? "lib.media.tooManyAttachments" : "server.attachment.tooManyImages")); return; }
   const owner = getOwner();
   const isStillOurs = () => getOwner() === owner && (!getModelMode || getModelMode() === modelMode);
   const release = holdUpload();
@@ -82,16 +78,16 @@ export async function runAttachmentUpload({ files, isReady, modelMode, existingN
 }
 
 /** The source owns the draft. The resolved conversation owns the prompt and
- * result. Only the currently displayed session may change the page banner. */
-export async function runMediaGeneration({ kind, model, content, uploadParts, draft, session, beginDirect, isVisible, loadChats, setPageError, onUserMessage }: GenerationOptions) {
+ * result. Only the currently displayed session may change the page banner.
+ * Return whether the prompt was saved, independently of provider success. */
+export async function runMediaGeneration({ model, content, uploadParts, draft, session, beginDirect, isVisible, loadChats, setPageError, onUserMessage }: GenerationOptions) {
   if (!model) throw new Error(t("mediaGen.needModel"));
-  const label = kind === "image" ? t("mediaGen.kindImage") : t("mediaGen.kindVideo");
   let operation: Awaited<ReturnType<BeginDirect>>;
   try {
-    operation = await beginDirect(kind, content || `${label}${t("mediaGen.defaultTitleSuffix")}`);
+    operation = await beginDirect("image", content || t("models.mode.image"));
   } catch (error) {
     if (isVisible(session)) setPageError(error instanceof Error ? error.message : t("chatApi.createConversationFailed"));
-    return;
+    return false;
   }
   const { target, finish } = operation;
   const { id: chatId, chat } = target;
@@ -113,47 +109,51 @@ export async function runMediaGeneration({ kind, model, content, uploadParts, dr
   }
   let promptSaved = false;
   try {
-    if (target.isDisposed) return;
+    if (target.isDisposed) return false;
     if (isVisible(session) || isVisible(target)) onUserMessage?.({ chatId, id: userMessage.id });
-    publish(`${t("mediaGen.generatingPrefix")}${label}...`, { mediaGenerationPending: true });
+    publish(t("chat.messages.generatingImage"), { mediaGenerationPending: true });
     await persistConversationMessage({
       chatId, role: "user", clientMessageId: userMessage.id,
       content: uploadParts.length ? encodePersistedUserMessage({ type: "user-message", text: content, files: uploadParts.map(({ url, mediaType, filename }) => ({ url, mediaType, ...(filename ? { filename } : {}) })) }) : content,
     });
-    if (target.isDisposed) return;
     promptSaved = true;
-    if (draft && session.getSnapshot().draft === draft) session.setDraft({ ...draft, text: "" }, { typed: false });
+    if (target.isDisposed) return true;
+    const cleared = draft && session.getSnapshot().draft === draft ? { ...draft, text: "" } : null;
+    if (cleared) session.setDraft(cleared, { typed: false });
     let payload;
     try {
-      payload = await chatApi.generateMedia(kind, content, model, uploadParts, chatId);
+      payload = await chatApi.generateImage(content, model, uploadParts, chatId);
     } catch (error) {
-      if (!target.isDisposed && isVisible(target)) setPageError(current => current ?? (error instanceof Error ? error.message : `${label}${t("mediaGen.failedShortSuffix")}`));
+      // A retry should keep the prompt with its references. Never replace
+      // text or attachments the user changed while the provider was busy.
+      if (draft && cleared && session.getSnapshot().draft === cleared) session.setDraft(draft, { typed: false });
+      if (!target.isDisposed && isVisible(target)) setPageError(current => current ?? (error instanceof Error ? error.message : t("chatApi.imageGenerateFailed")));
     }
-    if (target.isDisposed) return;
+    if (target.isDisposed) return true;
     const modelId = payload?.modelId ?? model.modelId;
-    const text = payload ? `${label}${t("mediaGen.completedSuffix")} · ${modelId}` : `${label}${t("mediaGen.failedSuffix")}`;
+    const text = payload ? `${t("mediaGen.imageCompleted")} · ${modelId}` : t("mediaGen.imageFailed");
     let resultContent = text;
     if (payload) {
       const { assetId, relativePath, mediaType } = payload.asset;
-      const result = { assetId, relativePath, mediaType, modelId, text };
-      resultContent = kind === "image" ? encodeImageMessage({ ...result, type: "image-result" }) : encodeVideoMessage({ ...result, type: "video-result" });
+      resultContent = encodeImageMessage({ type: "image-result", assetId, relativePath, mediaType, modelId, text });
     }
     const metadata = await persistDirectResult({
       chatId, promptId: userMessage.id, clientMessageId: assistantId, content: resultContent, status: payload ? "success" : "error",
     });
-    if (target.isDisposed) return;
-    if (payload) target.setAsset(kind, assistantId, payload.asset.url);
-    publish(text, metadata);
+    if (target.isDisposed) return true;
+    if (payload) target.setImage(assistantId, payload.asset.url);
+    publish(text, payload ? metadata : { ...metadata, directMediaFailure: "image" });
     if (payload && uploadParts.length) session.setDraft(current => ({ ...current, attachments: remainingAttachments(current.attachments, uploadParts) }), { typed: false });
     await loadChats({ silent: true });
   } catch (error) {
-    if (target.isDisposed) return;
+    if (target.isDisposed) return promptSaved;
     if (!promptSaved) {
       // A refused prompt cannot own an assistant error row.
       chat.messages = chat.messages.filter(message => message.id !== userMessage.id && message.id !== assistantId);
     }
     if (isVisible(target)) setPageError(current => current ?? (error instanceof Error ? error.message : t("chatApi.persistMessageFailed")));
   } finally { finish(); }
+  return promptSaved;
 }
 
 /**
@@ -167,7 +167,7 @@ export function remainingAttachments(current: UploadableFilePart[], sent: Upload
   return current.filter((part) => !sentParts.has(part));
 }
 
-export function useMediaGeneration({ session, beginDirect, checkAfterDisconnect, isConversationReady, loadChats, setPageError, modelMode, selectedImageModel, selectedVideoModel, textareaRef, onUserMessage }: Options) {
+export function useMediaGeneration({ session, beginDirect, checkAfterDisconnect, isConversationReady, loadChats, setPageError, modelMode, selectedImageModel, textareaRef, onUserMessage }: Options) {
   // Attachments are part of the conversation's draft: stored as the reference the
   // upload returned rather than as the chosen file, since a file cannot be recovered
   // after a reload and a reference can.
@@ -183,7 +183,7 @@ export function useMediaGeneration({ session, beginDirect, checkAfterDisconnect,
   const attachmentNames = attachments.map(attachmentLabel);
   const setAttachmentsOf = (target: ConversationSession, change: (current: UploadableFilePart[]) => UploadableFilePart[]) =>
     target.setDraft(draft => ({ ...draft, attachments: change(draft.attachments) }));
-  const reuseImageActionLabel = modelMode === "image" ? t("mediaGen.reuseEdit") : modelMode === "video" ? t("mediaGen.reuseVideoRef") : null;
+  const reuseImageActionLabel = modelMode === "image" ? t("mediaGen.reuseEdit") : null;
   function clearAttachments() {
     setAttachmentsOf(session, () => []);
     if (fileInputRef.current) fileInputRef.current.value = "";
@@ -209,7 +209,7 @@ export function useMediaGeneration({ session, beginDirect, checkAfterDisconnect,
       files: nextFiles,
       isReady: () => isConversationReady,
       modelMode,
-      existingNames: origin.getSnapshot().draft.attachments.map((part) => part.filename ?? ""),
+      existingCount: origin.getSnapshot().draft.attachments.length,
       upload: async files => {
         const parts = await filesToUploadParts(files);
         if (!origin.isDisposed && origin.id !== DRAFT_CHAT) await check(origin.id);
@@ -248,7 +248,6 @@ export function useMediaGeneration({ session, beginDirect, checkAfterDisconnect,
         const current = session.getSnapshot().draft.attachments;
         const count = current.length;
         if (current.some(item => item.url === params.imageUrl)) return;
-        if (modelMode === "video" && count >= 1) { setPageError(t("mediaGen.videoReferenceLimit")); return; }
         if (modelMode === "chat" && count >= MEDIA_LIMITS.attachmentCount) { setPageError(t("lib.media.tooManyAttachments")); return; }
         if (modelMode === "image" && count >= MEDIA_LIMITS.referenceCount) { setPageError(t("server.attachment.tooManyImages")); return; }
         setAttachmentsOf(session, current => [...current, { type: "file", url: params.imageUrl, mediaType, filename }]);
@@ -266,17 +265,15 @@ export function useMediaGeneration({ session, beginDirect, checkAfterDisconnect,
     event.currentTarget.value = "";
   }
 
-  function generate(kind: "image" | "video", content: string, uploadParts: UploadableFilePart[], draft?: ComposerDraft) {
+  function generateImage(content: string, uploadParts: UploadableFilePart[], draft?: ComposerDraft) {
     return runMediaGeneration({
-      kind, content, uploadParts, draft, model: kind === "image" ? selectedImageModel : selectedVideoModel,
+      content, uploadParts, draft, model: selectedImageModel,
       session, beginDirect, loadChats, setPageError, onUserMessage,
       isVisible: owner => !owner.isDisposed && visible.current === owner,
     });
   }
   return {
     attachments, fileInputRef, attachmentNames, reuseImageActionLabel, clearAttachments, removeAttachmentAt,
-    appendAttachments, onReuseImageForEditing, onAttachmentInputChange,
-    generateImage: (content: string, uploadParts: UploadableFilePart[], draft?: ComposerDraft) => generate("image", content, uploadParts, draft),
-    generateVideo: (content: string, uploadParts: UploadableFilePart[], draft?: ComposerDraft) => generate("video", content, uploadParts, draft),
+    appendAttachments, onReuseImageForEditing, onAttachmentInputChange, generateImage,
   };
 }

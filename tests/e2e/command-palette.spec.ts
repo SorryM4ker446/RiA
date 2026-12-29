@@ -245,33 +245,31 @@ test("the palette switches the chat model", async ({ page, app }) => {
   await expect(picker).toContainText("Gemini Flash Offline");
 });
 
-test("the palette changes media mode and chat model together without replacing either media selection", async ({ page, app }) => {
+test("the palette switches from image mode to a chat model without replacing the image selection", async ({ page, app }) => {
   await openWorkspace(page, app.origin);
-  const models = { chat: "anthropic/claude-opus-4.6", image: "google/gemini-3.1-flash-image-preview", video: "bytedance/seedance-2.0" };
+  const models = { chat: "anthropic/claude-opus-4.6", image: "google/gemini-3.1-flash-image-preview" };
   const ref = (modelId: string) => ({ providerId: "openrouter", modelId });
   await configureOfflineModels(page, models);
-  for (const modelMode of ["image", "video"]) {
-    const modelPreferences = { modelMode, selectedChatModel: ref(models.chat), selectedImageModel: ref(models.image), selectedVideoModel: ref(models.video) };
-    const created = await browserApi(page, "/api/conversations", "POST", { title: "Palette " + modelMode, modelPreferences });
-    const id = created.body.data.id;
-    const endpoint = "/api/conversations/" + id;
-    const writes: unknown[] = [];
-    await page.route("**" + endpoint, route => {
-      if (route.request().method() === "PATCH") writes.push(route.request().postDataJSON());
-      return route.continue();
-    });
-    await page.goto(`${app.origin}/chat?conversationId=${id}`);
-    const picker = page.getByRole("combobox", { name: "选择模型", exact: true });
-    await expect(picker).toBeEnabled();
-    await expect(page.getByRole("combobox").filter({ hasText: modelMode === "image" ? "文生图模式" : "视频生成模式" })).toBeVisible();
-    await page.keyboard.press("Control+K");
-    await palette(page).fill("Gemini Flash Offline");
-    const saved = page.waitForResponse(response => response.url().endsWith(endpoint) && response.request().method() === "PATCH");
-    await page.getByRole("option", { name: /Gemini Flash Offline/ }).click();
-    expect((await saved).status()).toBe(200);
-    await expect(picker).toContainText("Gemini Flash Offline");
-    const expected = { ...modelPreferences, modelMode: "chat", selectedChatModel: ref("google/gemini-3-flash-preview") };
-    expect((await browserData(page, endpoint)).modelPreferences).toEqual(expected);
-    expect(writes).toEqual([{ modelPreferences: expected }]);
-  }
+  const modelPreferences = { modelMode: "image", selectedChatModel: ref(models.chat), selectedImageModel: ref(models.image) };
+  const created = await browserApi(page, "/api/conversations", "POST", { title: "Palette image", modelPreferences });
+  const id = created.body.data.id;
+  const endpoint = "/api/conversations/" + id;
+  const writes: unknown[] = [];
+  await page.route("**" + endpoint, route => {
+    if (route.request().method() === "PATCH") writes.push(route.request().postDataJSON());
+    return route.continue();
+  });
+  await page.goto(`${app.origin}/chat?conversationId=${id}`);
+  const picker = page.getByRole("combobox", { name: "选择模型", exact: true });
+  await expect(picker).toBeEnabled();
+  await expect(page.getByRole("combobox").filter({ hasText: "文生图模式" })).toBeVisible();
+  await page.keyboard.press("Control+K");
+  await palette(page).fill("Gemini Flash Offline");
+  const saved = page.waitForResponse(response => response.url().endsWith(endpoint) && response.request().method() === "PATCH");
+  await page.getByRole("option", { name: /Gemini Flash Offline/ }).click();
+  expect((await saved).status()).toBe(200);
+  await expect(picker).toContainText("Gemini Flash Offline");
+  const expected = { ...modelPreferences, modelMode: "chat", selectedChatModel: ref("google/gemini-3-flash-preview") };
+  expect((await browserData(page, endpoint)).modelPreferences).toEqual(expected);
+  expect(writes).toEqual([{ modelPreferences: expected }]);
 });

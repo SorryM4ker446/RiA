@@ -1,12 +1,12 @@
 import type { AssistantSnapshot } from "@/lib/assistants/schema";
-import type { ModelRef } from "@/lib/models/preferences-schema";
+import type { GenerationMode, ModelRef } from "@/lib/models/preferences-schema";
 import type { ChatModelPreferences } from "@/lib/chat/model-preferences";
 import type { ApprovalRule } from "@/lib/approvals/rules";
 import {
   decodePersistedAssistantToolMessage,
   decodePersistedUserMessage,
 } from "@/lib/ai/ui-message";
-import { decodeMediaMessage, encodeMediaMessage, mediaUrl, type StoredMediaMessage } from "@/lib/media/message-codec";
+import { assetIdFromUrl, decodeMediaMessage, directMediaFailure, encodeMediaMessage, IMAGE_MESSAGE_PREFIX, mediaUrl, VIDEO_MESSAGE_PREFIX, type StoredMediaMessage } from "@/lib/media/message-codec";
 import { formatDateTime } from "@/lib/locale";
 import { t } from "@/lib/locale";
 import { UIMessage } from "ai";
@@ -26,6 +26,7 @@ export type ChatSummary = {
   approvalRule?: ApprovalRule;
   assistantConfig?: AssistantSnapshot | null;
   modelPreferences?: Partial<ChatModelPreferences> | null;
+  queueNeedsReview?: boolean;
   tags?: string[];
   /**
    * The task that owns this conversation. It adds to it on its own, and decides
@@ -52,7 +53,7 @@ export function sameMessagePosition(chat: MessagePosition & { id: string }, othe
 
 export function sameModelPreferences(left: ChatSummary["modelPreferences"], right: ChatSummary["modelPreferences"]) {
   if (!left || !right) return !left && !right;
-  return left.modelMode === right.modelMode && (["selectedChatModel", "selectedImageModel", "selectedVideoModel"] as const).every(field => {
+  return left.modelMode === right.modelMode && (["selectedChatModel", "selectedImageModel"] as const).every(field => {
     const a = left[field], b = right[field];
     return a === b || (a && b && a.providerId === b.providerId && a.modelId === b.modelId);
   });
@@ -93,6 +94,10 @@ export function mergeConversationReceipt(current: ChatSummary[], before: Pick<Ch
       if (older && field !== "assistantConfig" &&
         (field === "modelPreferences" ? !sameModelPreferences(chat[field], before[field]) : chat[field] !== before[field])) continue;
       Object.assign(next, { [field]: saved[field] });
+      if (field === "modelPreferences") {
+        if (saved.queueNeedsReview) next.queueNeedsReview = true;
+        else delete next.queueNeedsReview;
+      }
     }
     if (!older && saved.updatedAt) next.updatedAt = saved.updatedAt;
     return next;
@@ -118,7 +123,7 @@ export type StoredMessage = {
 
 export type ToolPart = Extract<UIMessage["parts"][number], { type: `tool-${string}` }>;
 export type FilePart = Extract<UIMessage["parts"][number], { type: "file" }>;
-export type ModelMode = "chat" | "image" | "video";
+export type ModelMode = GenerationMode;
 export type MessageStatus = "pending" | "success" | "error";
 
 /** A direct result shown locally while its history write is unconfirmed. */
@@ -127,8 +132,6 @@ export function unconfirmedResultFor(message: UIMessage) {
 }
 
 export type StoredImageMessagePayload = StoredMediaMessage & { type: "image-result" };
-
-export type StoredVideoMessagePayload = StoredMediaMessage & { type: "video-result" };
 
 export type UploadableFilePart = {
   type: "file";
@@ -190,36 +193,30 @@ export function encodeImageMessage(payload: StoredImageMessagePayload): string {
   return encodeMediaMessage(payload);
 }
 
-function decodeImageMessage(content: string): StoredImageMessagePayload | null {
-  const parsed = decodeMediaMessage(content);
-  return parsed?.type === "image-result" ? parsed as StoredImageMessagePayload : null;
-}
-
-export function encodeVideoMessage(payload: StoredVideoMessagePayload): string {
-  return encodeMediaMessage(payload);
-}
-
-function decodeVideoMessage(content: string): StoredVideoMessagePayload | null {
-  const parsed = decodeMediaMessage(content);
-  return parsed?.type === "video-result" ? parsed as StoredVideoMessagePayload : null;
-}
-
 export function getFileParts(message: UIMessage): FilePart[] {
   return message.parts.filter((part): part is FilePart => part.type === "file");
 }
 
-/** The same name and size twice is one attachment, not two. */
-export function dedupeAttachmentNames(names: string[]): string[] {
-  return [...new Set(names.filter(Boolean))];
+type ReplyMedia = { images: Record<string, string>; videos: Record<string, string> };
+
+// A direct failure has text but no file to display or report as missing.
+export function directReplyKind(message: UIMessage, media: ReplyMedia) {
+  if (Object.hasOwn(media.videos, message.id)) return "video";
+  if (Object.hasOwn(media.images, message.id)) return "image";
+  return (message.metadata as { directMediaFailure?: "image" | "video" } | undefined)?.directMediaFailure;
 }
 
-/**
- * Whether the conversation has moved on since this message. Its own answer does not
- * count: a message with only that below it can still be answered again in place.
- */
-export function hasLaterUserMessage(messages: UIMessage[], messageId: string) {
+// The chat transport can only replace a chat answer. A picture made by a
+// chat tool belongs to that answer, while an image-mode result stands alone.
+export function canRegenerateInChat(message: UIMessage, mode: ModelMode, media: ReplyMedia) {
+  return mode === "chat" && !directReplyKind(message, media);
+}
+
+/** Sending a revision as a new turn preserves later turns and standalone media. */
+export function editRequiresResend(messages: UIMessage[], messageId: string, mode: ModelMode, media: ReplyMedia) {
   const index = messages.findIndex(message => message.id === messageId);
-  return index >= 0 && messages.slice(index + 1).some(message => message.role === "user");
+  return index >= 0 && (mode !== "chat" || messages.slice(index + 1).some(message =>
+    message.role === "user" || !canRegenerateInChat(message, mode, media)));
 }
 
 export function mapStoredMessagesToUI(messages: StoredMessage[]): {
@@ -235,26 +232,28 @@ export function mapStoredMessagesToUI(messages: StoredMessage[]): {
         ? message.clientMessageId.trim()
         : null;
     const uiMessageId = normalizedClientMessageId ?? message.id;
-    const parsedImage = decodeImageMessage(message.content);
-    const parsedVideo = decodeVideoMessage(message.content);
+    const media = decodeMediaMessage(message.content);
     const parsedAssistantToolMessage = decodePersistedAssistantToolMessage(message.content);
     const parsedUserMessage = decodePersistedUserMessage(message.content);
 
-    if (parsedImage) {
-      imageMap[uiMessageId] = parsedImage.assetId ? mediaUrl(parsedImage.assetId) : parsedImage.dataUrl || "";
+    if (media?.type === "image-result" || (message.role === "assistant" && message.content.startsWith(IMAGE_MESSAGE_PREFIX))) {
+      imageMap[uiMessageId] = media?.assetId ? mediaUrl(media.assetId) : media?.dataUrl || "";
       return {
         id: uiMessageId,
         role: message.role,
-        parts: [{ type: "text", text: parsedImage.text }],
+        parts: [{ type: "text", text: media?.text ?? t("server.media.assetUnavailable") }],
       } satisfies UIMessage;
     }
 
-    if (parsedVideo) {
-      videoMap[uiMessageId] = parsedVideo.assetId ? mediaUrl(parsedVideo.assetId) : parsedVideo.videoUrl || "";
+    if (media?.type === "video-result" || (message.role === "assistant" && message.content.startsWith(VIDEO_MESSAGE_PREFIX))) {
+      // Only a successful import can turn a legacy file into a playable URL.
+      // A damaged receipt still identifies a video and must keep its prompt.
+      const id = media?.assetId || assetIdFromUrl(media?.videoUrl ?? "");
+      videoMap[uiMessageId] = id ? mediaUrl(id) : "";
       return {
         id: uiMessageId,
         role: message.role,
-        parts: [{ type: "text", text: parsedVideo.text }],
+        parts: [{ type: "text", text: media?.text ?? "" }],
       } satisfies UIMessage;
     }
 
@@ -359,9 +358,11 @@ export function mapStoredMessagesToUI(messages: StoredMessage[]): {
     const at = saved === undefined ? null : new Date(saved);
     const createdAt = at && !Number.isNaN(at.getTime()) ? at.toISOString() : null;
     const interrupted = message.role === "assistant" && messages[index].status === "error";
+    const failure = directMediaFailure(messages[index]);
     if (!createdAt && !interrupted) return message;
     return { ...message, metadata: { ...(message.metadata as object | undefined),
-      ...(createdAt ? { createdAt } : {}), ...(interrupted ? { interrupted } : {}) } };
+      ...(createdAt ? { createdAt } : {}), ...(interrupted ? { interrupted } : {}),
+      ...(failure ? { directMediaFailure: failure } : {}) } };
   });
   return { uiMessages, imageMap, videoMap };
 }

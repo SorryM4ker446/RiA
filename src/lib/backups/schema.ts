@@ -1,12 +1,12 @@
 import { approvalRuleSchema } from "@/lib/approvals/rules";
 import { assistantConfigSchema, assistantSnapshotSchema } from "@/lib/assistants/schema";
-import { chatModelPreferencesSchema } from "@/lib/chat/model-preferences";
+import { storedChatModelPreferencesSchema } from "@/lib/chat/model-preferences";
 import { z } from "zod";
 import { generationRecipeSchema } from "@/lib/media/generation-recipe";
 import { DOCUMENT_LIMITS, documentPagesSchema } from "@/lib/documents/types";
 import { CHAT_ATTACHMENT_TYPES } from "@/lib/media/limits";
 import { callSources } from "@/lib/models/call-sources";
-import { legacyPreferencesSchema, preferencesSchema, providerAgnosticPreferencesSchema, providerIdSchema } from "@/lib/models/preferences-schema";
+import { storedModelPreferencesSchema, providerIdSchema } from "@/lib/models/preferences-schema";
 import { eventSchema, factsSchema } from "@/lib/activity/types";
 import { legacyChatFields, legacyResultsSchema, legacyTopicsConsistent, legacyTopicsSchema } from "@/lib/backups/legacy-topics";
 
@@ -20,7 +20,7 @@ const count = z.number().int().nonnegative();
 const text = z.string().max(2 * 1024 * 1024);
 const timestamps = { createdAt: date, updatedAt: date };
 const message = z.strictObject({ id, chatId: id, clientMessageId: id.nullable(), role: z.enum(["user", "assistant", "system"]), content: text, requestContext: text.nullable().optional(), status: z.enum(["pending", "success", "error"]), createdAt: date });
-const chat = z.strictObject({ id, title: z.string().max(4000), titleSource: z.enum(["auto", "named", "manual"]).optional(), pinned: z.boolean(), archived: z.boolean(), ...legacyChatFields, ephemeral: z.boolean().optional(), approvalRule: approvalRuleSchema.default("ask"), assistantConfig: assistantSnapshotSchema.nullable().default(null), modelPreferences: chatModelPreferencesSchema.partial().nullable().optional(), summary: z.string().nullable().optional(), memoryExtractedAt: date.nullable().optional(), memoryResumedAt: date.nullable().optional(), unread: z.boolean().optional(), summaryUpToMessageId: z.string().nullable().optional(), summaryModelId: z.string().nullable().optional(), summaryState: z.string().nullable().optional(), historyRevision: count.optional(), summaryRevision: count.nullable().optional(), lastMessageAt: date, ...timestamps, tags: z.array(z.strictObject({ chatId: id, label: z.string().min(1).max(40) })).max(8), messages: z.array(message).max(BACKUP_LIMITS.rows) });
+const chat = z.strictObject({ id, title: z.string().max(4000), titleSource: z.enum(["auto", "named", "manual"]).optional(), pinned: z.boolean(), archived: z.boolean(), ...legacyChatFields, ephemeral: z.boolean().optional(), approvalRule: approvalRuleSchema.default("ask"), assistantConfig: assistantSnapshotSchema.nullable().default(null), modelPreferences: storedChatModelPreferencesSchema.nullable().optional(), summary: z.string().nullable().optional(), memoryExtractedAt: date.nullable().optional(), memoryResumedAt: date.nullable().optional(), unread: z.boolean().optional(), summaryUpToMessageId: z.string().nullable().optional(), summaryModelId: z.string().nullable().optional(), summaryState: z.string().nullable().optional(), historyRevision: count.optional(), summaryRevision: count.nullable().optional(), lastMessageAt: date, ...timestamps, tags: z.array(z.strictObject({ chatId: id, label: z.string().min(1).max(40) })).max(8), messages: z.array(message).max(BACKUP_LIMITS.rows) });
 // Provenance travels with the entry: restoring a memory the user never
 // accepted must not turn it into one they are treated as having accepted.
 const memory = z.strictObject({ id, key: z.string().max(2000), value: text, score: z.number().nullable(), source: z.enum(["manual", "assistant"]).optional(), confirmed: z.boolean().optional(), lastUsedAt: date.nullable().optional(), embedding: z.array(z.number()).max(16_384).nullable(), embeddingModelId: z.string().max(200).nullable().optional(), embeddingModelProvider: providerIdSchema.nullable().optional(), ...timestamps });
@@ -53,7 +53,7 @@ export const backupManifestSchema = z.strictObject({
   chats: z.array(chat).max(BACKUP_LIMITS.rows), memories: z.array(memory).max(BACKUP_LIMITS.rows), tasks: z.array(task).max(BACKUP_LIMITS.rows), documents: z.array(z.union([legacyDocument, document])).max(DOCUMENT_LIMITS.documentsPerUser), assets: z.array(asset).max(BACKUP_LIMITS.rows), // Every shape the library has had, so an archive written before provider
   // qualified references still imports. Conversion happens on read; the archive
   // itself is never rewritten.
-  preferences: z.union([preferencesSchema, providerAgnosticPreferencesSchema, legacyPreferencesSchema]), usage: z.array(usage).max(5000),
+  preferences: storedModelPreferencesSchema, usage: z.array(usage).max(5000),
   events: z.array(eventSchema).max(10_000).default([]),
   activityCoverage: z.strictObject({ recordingStartedAt: date, completeSince: date }).nullable().default(null),
   reviews: z.array(z.strictObject({ id, period: z.enum(["daily", "weekly"]), timeZone: task.shape.timeZone,

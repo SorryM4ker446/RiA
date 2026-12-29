@@ -11,7 +11,7 @@ import type { StoredMessage } from "@/features/chat/page-utils";
 import { NextRequest } from "next/server";
 import { createTestDatabase } from "../helpers/database";
 import { localAccessCookie } from "../helpers/local-access";
-import { languageModel, providerState } from "../helpers/model-provider";
+import { languageModel, providerState, testPng, testVideo } from "../helpers/model-provider";
 import { CHAT_MODEL_REF, seedTestModelPreferences } from "../helpers/model-library";
 import { wireText } from "../helpers/wire-text";
 
@@ -305,6 +305,141 @@ test("an app regeneration rejects a deleted question or a replaced reply without
   assert.equal(received.mock.callCount(), 0);
   assert.deepEqual((await db.message.findMany({ where: { chatId }, orderBy: [{ createdAt: "asc" }, { id: "asc" }] })).map(message => message.clientMessageId), ["saved-question", "saved-answer"]);
 });
+
+async function patchMessage(chatId: string, messageId: string, body: object) {
+  const { PATCH } = await import("@/app/api/conversations/[id]/messages/[messageId]/route");
+  return PATCH(new NextRequest("http://localhost/api/messages", {
+    method: "PATCH", headers: { cookie, "content-type": "application/json" }, body: JSON.stringify(body),
+  }), { params: Promise.resolve({ id: chatId, messageId }) });
+}
+
+test("chat retries and in-place edits cannot replace a saved video, while a separate follow-up still works", async t => {
+  const { createMediaAsset, readMediaAsset } = await import("@/lib/media/storage");
+  const { encodeMediaMessage } = await import("@/lib/media/message-codec");
+  const { id: chatId } = await db.chat.create({ data: { title: "Saved clip", titleSource: "manual" } });
+  await saveChatMessage({ chatId, role: "user", clientMessageId: "earlier", content: "Earlier question" });
+  await saveChatMessage({ chatId, role: "assistant", clientMessageId: "earlier-answer", content: "Earlier answer" });
+  const user = await saveChatMessage({ chatId, role: "user", clientMessageId: "question", content: "Original prompt" });
+  const asset = await createMediaAsset({ bytes: testVideo, mediaType: "video/mp4", kind: "generated-video", sourceChatId: chatId });
+  const reply = await saveChatMessage({ chatId, role: "assistant", clientMessageId: "reply",
+    content: encodeMediaMessage({ type: "video-result", assetId: asset.id, modelId: "old/generator", text: "Original clip" }) });
+  const rows = () => db.message.findMany({ where: { chatId }, orderBy: [{ createdAt: "asc" }, { id: "asc" }] });
+  const before = await rows();
+  const { historyRevision } = await db.chat.findUniqueOrThrow({ where: { id: chatId } });
+  const received = t.mock.method(languageModel, "doStream");
+  const imageCalls = providerState.imageCalls.length;
+  assert.equal((await patchMessage(chatId, "question", { content: "Edited prompt", expectedTailId: "reply" })).status, 409);
+  assert.equal((await patchMessage(chatId, user.id, { content: "Edited prompt" })).status, 409);
+  assert.equal((await patchMessage(chatId, "reply", { content: "Replace video" })).status, 409);
+  for (const { questionId, ...options } of [
+    { questionId: "question", storedHistory: true, messageId: "reply" },
+    { questionId: "question", storedHistory: true, messageId: "question", expectedEdit: { historyRevision, tailId: "reply" } },
+    { questionId: user.id, storedHistory: false, messageId: reply.id },
+    { questionId: "stale-id", storedHistory: false, messageId: "reply" },
+    { questionId: "earlier", storedHistory: true, messageId: "earlier-answer" },
+  ]) {
+    const response = await chat.POST(request({ chatId, trigger: "regenerate-message", ...options, messages: [ui(questionId, "user", "Edited prompt")] }));
+    assert.equal(response.status, 409);
+    assert.match((await response.json()).error.message, /视频|video/i);
+  }
+  assert.equal(received.mock.callCount(), 0);
+  assert.equal(providerState.imageCalls.length, imageCalls);
+  assert.equal(await db.modelRequest.count(), 0);
+  assert.equal(await db.mediaAsset.count(), 1);
+  assert.deepEqual(await rows(), before);
+  assert.equal((await db.chat.findUniqueOrThrow({ where: { id: chatId } })).historyRevision, historyRevision);
+  assert.equal(await db.messageMedia.count({ where: { messageId: reply.id, assetId: asset.id } }), 1);
+  assert.deepEqual(await readMediaAsset(asset), testVideo);
+  const next = await chat.POST(request({ chatId, storedHistory: true, messages: [ui("follow-up", "user", "New question")] }));
+  assert.match(await wireText(next), /Generated answer/);
+  assert.equal(received.mock.callCount(), 1);
+  assert.deepEqual((await rows()).slice(0, before.length), before);
+  // Generic edits are scoped to their own exchange, even between multiple questions.
+  assert.equal((await patchMessage(chatId, "earlier", { content: "Updated first question" })).status, 200);
+  assert.equal((await patchMessage(chatId, "question", { content: "Replace prompt" })).status, 409);
+  assert.equal((await patchMessage(chatId, "follow-up", { content: "Updated follow-up" })).status, 200);
+  assert.deepEqual((await rows()).slice(2, 4), [user, reply]);
+});
+
+for (const [locale, failure] of [
+  ["zh", "视频生成失败，请稍后重试。"], ["en", "VideoGeneration failed. Please try again later."],
+]) test(`a failed video request in ${locale} cannot be retried as chat or edited in place`, async t => {
+  const { id: chatId } = await db.chat.create({ data: { title: "Video failure", titleSource: "manual" } });
+  const question = await saveChatMessage({ chatId, role: "user", content: "A mountain", clientMessageId: "question" });
+  const reply = await saveChatMessage({ chatId, role: "assistant", content: failure, status: "error", clientMessageId: "reply" });
+  const received = t.mock.method(languageModel, "doStream");
+  const images = providerState.imageCalls.length;
+  const before = await db.chat.findUniqueOrThrow({ where: { id: chatId } });
+  assert.equal((await patchMessage(chatId, "question", { content: "Edited", expectedTailId: "reply" })).status, 409);
+  assert.equal((await patchMessage(chatId, question.id, { content: "Edited" })).status, 409);
+  assert.equal((await patchMessage(chatId, reply.id, { content: "Changed answer" })).status, 409);
+  assert.equal((await patchMessage(chatId, reply.id, { status: "success" })).status, 409);
+  for (const [storedHistory, id, messageId] of [[true, "question", "reply"], [false, "question", "reply"],
+    [false, "stale", "reply"], [false, "stale", "question"]] as const) {
+    const response = await chat.POST(request({ chatId, storedHistory, trigger: "regenerate-message", messageId,
+      messages: [ui(id, "user", "Retry as chat")] }));
+    assert.equal(response.status, 409);
+    assert.match((await response.json()).error.message, /视频|video/i);
+  }
+  assert.equal(received.mock.callCount(), 0);
+  assert.equal(providerState.imageCalls.length, images);
+  assert.equal(await db.modelRequest.count(), 0);
+  assert.deepEqual(await db.chat.findUniqueOrThrow({ where: { id: chatId } }), before);
+  assert.deepEqual(await db.message.findMany({ where: { chatId }, orderBy: [{ createdAt: "asc" }, { id: "asc" }] }), [question, reply]);
+  assert.equal((await patchMessage(chatId, "question", { status: "error" })).status, 200);
+  assert.equal((await db.message.findUniqueOrThrow({ where: { id: question.id } })).content, question.content);
+});
+
+test("ordinary errors and successful replies quoting an old failure remain editable and retryable", async () => {
+  for (const [status, content] of [["error", "视频生成失败，请稍后重试。 Details"], ["success", "视频生成失败，请稍后重试。"]] as const) {
+    const { id: chatId } = await db.chat.create({ data: { title: "Ordinary chat", titleSource: "manual" } });
+    await saveChatMessage({ chatId, role: "user", clientMessageId: "q", content: "Question" });
+    await saveChatMessage({ chatId, role: "assistant", clientMessageId: "a", content, status });
+    assert.equal((await patchMessage(chatId, "q", { content: "Revised" })).status, 200);
+    const response = await chat.POST(request({ chatId, storedHistory: true, trigger: "regenerate-message", messageId: "a",
+      messages: [ui("q", "user", "Revised")] }));
+    assert.match(await wireText(response), /Generated answer/);
+  }
+});
+
+test("an older client retrying a video receives a conflict even without a configured chat model", async () => {
+  const { id: chatId } = await db.chat.create({ data: { title: "Video-only workspace" } });
+  await saveChatMessage({ chatId, role: "user", content: "A mountain", clientMessageId: "question" });
+  await saveChatMessage({ chatId, role: "assistant", content: "视频生成失败，请稍后重试。", status: "error", clientMessageId: "reply" });
+  await db.workspacePreference.deleteMany({});
+  const response = await chat.POST(request({ chatId, trigger: "regenerate-message", messageId: "reply",
+    messages: [ui("question", "user", "Retry as chat")] }));
+  assert.equal(response.status, 409);
+  assert.match((await response.json()).error.message, /视频|video/i);
+  assert.equal(await db.modelRequest.count(), 0);
+  assert.equal(await db.message.count({ where: { chatId } }), 2);
+});
+
+for (const failure of [null, "图片生成失败，请稍后重试。", "ImageGeneration failed. Please try again later.", "Image generation failed. Please try again later."]) {
+  test(`chat cannot replace an image-mode exchange (${failure ?? "saved picture"})`, async t => {
+    const { createMediaAsset } = await import("@/lib/media/storage");
+    const { encodeMediaMessage } = await import("@/lib/media/message-codec");
+    const { id: chatId } = await db.chat.create({ data: { title: "Image mode" } });
+    const user = await saveChatMessage({ chatId, role: "user", content: "A mountain", clientMessageId: "question" });
+    const content = failure ?? encodeMediaMessage({ type: "image-result", modelId: "image/model", text: "Original picture",
+      assetId: (await createMediaAsset({ bytes: testPng, mediaType: "image/png", kind: "generated-image", sourceChatId: chatId })).id });
+    const reply = await saveChatMessage({ chatId, role: "assistant", content, status: failure ? "error" : "success", clientMessageId: "reply" });
+    const calls = t.mock.method(languageModel, "doStream");
+    const imageCalls = providerState.imageCalls.length;
+    assert.equal((await patchMessage(chatId, "question", { content: "Edited prompt" })).status, 409);
+    if (failure) assert.equal((await patchMessage(chatId, reply.id, { status: "success" })).status, 409);
+    for (const storedHistory of [true, false]) {
+      const response = await chat.POST(request({ chatId, storedHistory, trigger: "regenerate-message", messageId: "reply",
+        messages: [ui("question", "user", "Try again")] }));
+      assert.equal(response.status, 409);
+      assert.match((await response.json()).error.message, /图|image/i);
+    }
+    assert.equal(calls.mock.callCount(), 0);
+    assert.equal(providerState.imageCalls.length, imageCalls);
+    assert.equal(await db.modelRequest.count(), 0);
+    assert.deepEqual(await db.message.findMany({ where: { chatId }, orderBy: [{ createdAt: "asc" }, { id: "asc" }] }), [user, reply]);
+  });
+}
 
 test("an app regeneration reconstructs the saved prefix and skips summaries of the provisional suffix", async t => {
   const { id: chatId } = await db.chat.create({ data: { title: "Replaced branch" } });

@@ -25,3 +25,6 @@ export const MEDIA_LIMITS = {
   generatedVideoBytes: 100 * 1024 * 1024,
   orphanGraceMs: 24 * 60 * 60 * 1000,
 } as const;
+
+// One base64-encoded image plus the response envelope and usage metadata.
+export const GENERATED_IMAGE_RESPONSE_BYTES = 4 * Math.ceil(MEDIA_LIMITS.generatedImageBytes / 3) + 64 * 1024;

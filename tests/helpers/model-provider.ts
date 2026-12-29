@@ -3,7 +3,7 @@ import type { LanguageModelV3GenerateResult } from "@ai-sdk/provider";
 import type { LibraryMode, ModelLibraryItem, ModelRef } from "@/lib/models/preferences-schema";
 
 type ChatFactory = (ref: ModelRef, options?: import("@/lib/models/observe-language").ObserveOptions) => import("@ai-sdk/provider").LanguageModelV3;
-export const providerState = { chatFactory: undefined as ChatFactory | undefined, streamError: false, streamGate: undefined, imageGate: undefined, imageEntered: undefined, imageCalls: [], videoCalls: [],
+export const providerState = { chatFactory: undefined as ChatFactory | undefined, streamError: false, streamGate: undefined, imageGate: undefined, imageEntered: undefined, imageCalls: [],
   embeddingFunction: undefined as ((text: string) => number[]) | undefined,
   embeddingGate: undefined as Promise<void> | undefined, embeddingEntered: undefined as (() => void) | undefined,
   embeddingError: false, embeddingCalls: [] as string[][] };
@@ -14,14 +14,13 @@ export function resetProviderState() {
   providerState.imageGate = undefined;
   providerState.imageEntered = undefined;
   providerState.imageCalls.length = 0;
-  providerState.videoCalls.length = 0;
   providerState.embeddingFunction = undefined;
   providerState.embeddingGate = undefined;
   providerState.embeddingEntered = undefined;
   providerState.embeddingError = false;
   providerState.embeddingCalls.length = 0;
 }
-export const testPng = Buffer.from("iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mP8/x8AAwMCAO+a8XcAAAAASUVORK5CYII=", "base64");
+export const testPng = Buffer.from("iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mP8/x8AAwMCAO+ip1sAAAAASUVORK5CYII=", "base64");
 /** A PNG whose bytes differ from every other `n`: the same image with a marker after its end. Attaching the same bytes twice reuses one asset. */
 export const distinctPng = (n: number) => Buffer.concat([testPng, Buffer.from(`#${n}`)]);
 export const testVideo = Buffer.from([0, 0, 0, 24, 102, 116, 121, 112, 105, 115, 111, 109, 0, 0, 0, 0, 105, 115, 111, 109]);
@@ -88,24 +87,12 @@ async function withProviderModelLease<T>(mode: LibraryMode, ref: ModelRef, opera
   const { withModelLease } = await import("@/lib/models/preferences");
   return withModelLease(mode, ref, operation);
 }
-function withProviderVideoLease(ref, operation) {
-  return withProviderModelLease("video", ref, operation);
-}
 const imageModel = new MockImageModelV3({ doGenerate: async (options) => {
   providerState.imageEntered?.(); providerState.imageEntered = undefined;
   if (providerState.imageGate) await providerState.imageGate;
   providerState.imageCalls.push(options);
   return { images: [testPng], warnings: [], response: { timestamp: new Date(), modelId: "mock-image", headers: {} } };
 } });
-const defaultVideoModelRef = { providerId: "openrouter", modelId: "google/veo-3.1-fast" };
-let videoLeaseRef = defaultVideoModelRef;
-const videoModel = { specificationVersion: "v3", provider: "mock-provider", modelId: "mock-video", maxVideosPerCall: 1, doGenerate: async (options) => {
-  const ref = videoLeaseRef;
-  return withProviderVideoLease(ref, async () => {
-    providerState.videoCalls.push(options);
-    return { videos: [{ type: "binary", data: testVideo, mediaType: "video/mp4" }], warnings: [], response: { timestamp: new Date(), modelId: "mock-video", headers: {} } };
-  });
-} };
 export const getImageModel = (ref = defaultImageModelRef, validate?: (model: ModelLibraryItem) => void, beforeSubmit?: () => Promise<void>) => {
   // Tests can replace the provider. Each admitted request retains its own
   // model lease and callbacks even when two requests are prepared together.
@@ -117,4 +104,3 @@ export const getImageModel = (ref = defaultImageModelRef, validate?: (model: Mod
     return imageModel.doGenerate(options);
   }) });
 };
-export const getVideoModel = (ref = defaultVideoModelRef) => { videoLeaseRef = ref; return videoModel; };

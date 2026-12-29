@@ -19,7 +19,7 @@ const imageRoute = await import("@/app/api/image/route");
 const regenerateRoute = await import("@/app/api/media/[id]/regenerate/route");
 const storage = await import("@/lib/media/storage");
 const { MEDIA_LIMITS } = await import("@/lib/media/limits");
-const { generateStoredMedia } = await import("@/lib/media/generation");
+const { generateStoredImage } = await import("@/lib/media/generation");
 const { createChatToolSet } = await import("@/tools/catalog");
 const { approvalFor } = await import("@/lib/approvals/rules");
 const { encodeMediaMessage, mediaUrl } = await import("@/lib/media/message-codec");
@@ -41,7 +41,7 @@ const reply = (text: string) => ({ content: [{ type: "text" as const, text }], f
 const verdict = (decision: "allow" | "ask", reason: string) => JSON.stringify({ verdicts: [{ id: 1, decision, reason }] });
 const TEXT_ONLY = { providerId: "openrouter", modelId: "deepseek/deepseek-v4-flash" };
 const FALLBACK_IMAGE_MODEL = { providerId: "openrouter", modelId: "google/gemini-3.1-flash-image-preview" } as const;
-type Approval = (input: unknown, options: { messages?: ModelMessage[] }) => Promise<boolean>;
+type Approval = (input: unknown, options: { messages?: ModelMessage[]; toolCallId?: string }) => Promise<boolean>;
 
 beforeEach(async (t: TestContext) => {
   t.mock.method(console, "error", () => {}); t.mock.method(console, "info", () => {});
@@ -313,7 +313,7 @@ test("chat, image mode and library regeneration share one configurable quota", a
 });
 
 test("an image request racing a queued lower limit cannot spend against obsolete settings", async (t: TestContext) => {
-  const draw = () => generateStoredMedia("image", { prompt: "Draw a tree" }, new AbortController().signal);
+  const draw = () => generateStoredImage({ prompt: "Draw a tree" }, new AbortController().signal);
   await draw();
   const settings = await getModelPreferences();
   const delegate = db.workspacePreference;
@@ -353,6 +353,33 @@ test("an image provider's balance refusal does not tell the model to configure a
   assert.match(prompts[1], /"skipped":"temporarilyUnavailable"/);
   assert.match(prompts[1], /OpenRouter.*(?:余额不足|balance)/);
   assert.doesNotMatch(prompts[1], /choose a default image model/);
+});
+
+test("unusable image successes retain the charge and do not submit to a fallback", async t => {
+  await db.modelRequest.deleteMany({});
+  const settings = await getModelPreferences();
+  await saveModelPreferences({ ...settings, image: { ...settings.image, fallback: FALLBACK_IMAGE_MODEL } });
+  const { ImageResponseError } = await import("@/lib/models/providers/types");
+  const measurement = {
+    usage: { inputTokens: 3, outputTokens: 90, totalTokens: 93 },
+    providerMetadata: { openrouter: { images: [{ requestCost: 0.016 }] } },
+  };
+  let calls = 0;
+  t.mock.method(getImageModel(), "doGenerate", async () => {
+    if (++calls === 1) throw new ImageResponseError(200, measurement);
+    if (calls > 2) throw new ImageResponseError(503, measurement);
+    return { ...measurement, warnings: [], response: { timestamp: new Date(), modelId: IMAGE_MODEL_REF.modelId }, images: [Buffer.from("not an image")] };
+  });
+  for (const attempt of [1, 2, 3]) {
+    await assert.rejects(generateStoredImage({ prompt: "A tree" }, new AbortController().signal), { code: "UPSTREAM_FAILED", message: /已计费/ });
+    assert.equal(calls, attempt);
+  }
+  const ledger = await db.modelRequest.findMany({ where: { mode: "image" }, select: {
+    modelId: true, fallback: true, status: true, inputTokens: true, outputTokens: true, costSource: true, costUsd: true,
+  } });
+  assert.deepEqual(ledger, Array(3).fill({ modelId: IMAGE_MODEL_REF.modelId, fallback: false, status: "error",
+    inputTokens: 3, outputTokens: 90, costSource: "provider", costUsd: 0.016 }));
+  assert.equal(await db.mediaAsset.count(), 0);
 });
 
 test("scheduled turns reserve image costs before generation and user-started turns can still draw", async (t: TestContext) => {
@@ -400,7 +427,7 @@ test("concurrent scheduled image requests cannot both spend the last daily allow
     callLimits: { ...settings.callLimits, imageRequestsPerMinute: 2, backgroundDailyEstimatedUsd: 0.03 },
     rates: { ...settings.rates, [modelRefKey(IMAGE_MODEL_REF)]: { inputPerMillion: null, outputPerMillion: null, perRequest: 0.02 } },
   });
-  const draw = () => generateStoredMedia("image", { prompt: "Draw a tree" }, new AbortController().signal, { background: true });
+  const draw = () => generateStoredImage({ prompt: "Draw a tree" }, new AbortController().signal, { background: true });
   const results = await Promise.allSettled([draw(), draw()]);
   assert.deepEqual(results.map(result => result.status).sort(), ["fulfilled", "rejected"]);
   for (const result of results) {
@@ -632,6 +659,46 @@ test("a stored approval without an operation still uses its saved reference afte
   Object.assign(pending, { state: "approval-responded", approval: { ...pending.approval, approved: true } });
   await wireText(await route.POST(request({ chatId: chat.id, messages })));
   assert.deepEqual(providerState.imageCalls.map(call => call.files.map(file => Buffer.from(file.data))), [[distinctPng(67)]]);
+});
+
+test("an edit-only model refuses text creation before review and an eligible fallback can still be reviewed", async t => {
+  const chat = await db.chat.create({ data: { title: "Text generation", approvalRule: "ask" } });
+  const settings = await getModelPreferences();
+  settings.image.fallback = null;
+  settings.library = settings.library.map(item => item.modelId === IMAGE_MODEL_REF.modelId
+    ? { ...item, imageConstraints: { minReferences: 1 } } : item);
+  await db.workspacePreference.update({ where: { id: "local" }, data: { settings } });
+  let reviews = 0;
+  t.mock.method(languageModel, "doGenerate", async () => { reviews++; return reply(verdict("ask", "Please confirm.")); });
+  const tools = await createChatToolSet({ chatId: chat.id, modelRef: CHAT_MODEL_REF });
+  const needsApproval = tools.generateImage.needsApproval as Approval;
+  const options = { messages: [{ role: "user" as const, content: "Draw a bird" }], toolCallId: "creation" };
+  const input = { prompt: "A bird", operation: "create" };
+  assert.equal(await needsApproval(input, options), false);
+  assert.equal(reviews, 0);
+  settings.image.fallback = FALLBACK_IMAGE_MODEL;
+  await db.workspacePreference.update({ where: { id: "local" }, data: { settings } });
+  await assert.rejects(tools.generateImage.execute!(input, options), { code: "VALIDATION_ERROR" });
+  assert.equal(providerState.imageCalls.length, 0);
+  assert.equal(await needsApproval({ ...input }, { ...options, toolCallId: "new-creation" }), true);
+});
+
+test("an image tool needs at least one usable reference count on the primary or fallback", async () => {
+  const { builtinToolAvailability } = await import("@/tools/directory");
+  const { MEDIA_LIMITS } = await import("@/lib/media/limits");
+  const settings = await getModelPreferences();
+  for (const [minReferences, maxReferences, endpointImageInput, available] of [
+    [1, 1, false, false], [1, 1, null, false], [1, 1, true, true], [0, 0, null, true],
+    [MEDIA_LIMITS.referenceCount + 1, 9, true, false], [2, 1, true, false],
+  ] as const) {
+    settings.library = settings.library.map(item => item.modelId === IMAGE_MODEL_REF.modelId
+      ? { ...item, endpointImageInput, imageConstraints: { minReferences, maxReferences } } : item);
+    for (const fallback of [null, FALLBACK_IMAGE_MODEL]) {
+      settings.image.fallback = fallback;
+      await db.workspacePreference.update({ where: { id: "local" }, data: { settings } });
+      assert.equal((await builtinToolAvailability("generateImage")).available, available || !!fallback);
+    }
+  }
 });
 
 test("an image call refused before approval cannot run when reference support returns", async t => {

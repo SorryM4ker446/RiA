@@ -4,6 +4,7 @@ import { test } from "node:test";
 import type { UIMessage } from "ai";
 import { runAttachmentUpload } from "@/features/chat/use-media-generation";
 import { createUploadLock } from "@/features/chat/conversation-session";
+import { MEDIA_LIMITS } from "@/lib/media/limits";
 
 function deferred<T>() {
   let resolve: (value: T) => void = () => {};
@@ -31,7 +32,7 @@ function harness() {
     options: {
       files: [png("one.png")],
       modelMode: "chat" as const,
-      existingNames: [],
+      existingCount: 0,
       upload: async (): Promise<Uploaded> => [{ type: "file", url: "/api/media/asset-1", mediaType: "image/png", filename: "one.png" }],
       setPageError: (error: string | null) => { state.error = error; },
       getOwner: () => version.current,
@@ -135,17 +136,24 @@ test("document upload results cannot enter a different generation mode", async (
   assert.deepEqual(run.state.committed, []);
 });
 
-test("a video turn still refuses a second reference", async () => {
+test("image mode accepts multiple references and counts existing attachments against the limit", async () => {
   const run = harness();
-  await runAttachmentUpload({
+  const batch = {
     ...run.options,
-    modelMode: "video",
+    modelMode: "image" as const,
     files: [png("one.png"), png("two.png")],
-    existingNames: []
-  });
+    upload: async (): Promise<Uploaded> => ["one", "two"].map(id => ({
+      type: "file", url: `/api/media/${id}`, mediaType: "image/png", filename: `${id}.png`,
+    })),
+  };
+  await runAttachmentUpload({ ...batch, existingCount: MEDIA_LIMITS.referenceCount - 1 });
   assert.ok(run.state.error);
   assert.equal(run.state.locked, false);
   assert.deepEqual(run.state.calls, []);
+  await runAttachmentUpload({ ...batch, existingCount: MEDIA_LIMITS.referenceCount - 2 });
+  assert.equal(run.state.error, null);
+  assert.deepEqual(run.state.calls, [true, false]);
+  assert.deepEqual(run.state.committed, ["/api/media/one", "/api/media/two"]);
 });
 
 function assistant(parts: unknown[], metadata?: unknown): UIMessage {

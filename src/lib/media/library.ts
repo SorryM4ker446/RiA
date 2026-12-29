@@ -9,6 +9,7 @@ import { getMediaAsset } from "@/lib/media/storage";
 import { mediaUrl } from "@/lib/media/message-codec";
 import { readGenerationRecipe, recipeModelRef } from "@/lib/media/generation-recipe";
 import { modelInLibrary } from "@/lib/models/preferences";
+import { imageConstraintError } from "./limits";
 
 const filters = z.strictObject({ type: z.enum(["all", "image", "video"]).default("all"), kind: z.enum(["all", "attachment", "generated-image", "generated-video"]).default("all"), usage: z.enum(["all", "referenced", "unused"]).default("all") });
 export async function listMediaLibrary(params: URLSearchParams) {
@@ -43,15 +44,17 @@ export async function getMediaDetail(id: string) {
     tx.mediaAsset.findUniqueOrThrow({ where: { id }, select: { _count: { select: { references: true, usedByGenerations: true } } } }),
   ]));
   let regenerationUnavailable: string | null = null;
-  if (!recipe || asset.kind !== `generated-${recipe.type}`) regenerationUnavailable = t("lib.media.regenerateNoRecipe");
+  if (asset.kind === "generated-video" || asset.mediaType.startsWith("video/") || recipe?.type === "video") {
+    regenerationUnavailable = t("lib.media.videoGenerationRemoved");
+  } else if (!recipe || asset.kind !== "generated-image" || !asset.mediaType.startsWith("image/")) regenerationUnavailable = t("lib.media.regenerateNoRecipe");
   else {
     const model = await modelInLibrary(recipe.type, recipeModelRef(recipe));
     if (!model) regenerationUnavailable = t("lib.media.regenerateModelGone");
     else {
       const ids = [...new Set(recipe.inputImages.map(image => image.assetId))];
       if (await db.mediaAsset.count({ where: { id: { in: ids }, deletedAt: null } }) !== ids.length) regenerationUnavailable = t("lib.media.regenerateRefsGone");
-      else if (recipe.type === "image" && ids.length > 0 && model.endpointImageInput !== true) regenerationUnavailable = t("lib.media.regenerateNoEndpoint");
-      else if (recipe.type === "video" && ids.length > 0 && !model.supportsImageInput) regenerationUnavailable = t("lib.media.regenerateNoRefs");
+      else if (ids.length > 0 && model.endpointImageInput !== true) regenerationUnavailable = t("lib.media.regenerateNoEndpoint");
+      else regenerationUnavailable = imageConstraintError(model.imageConstraints, recipe.inputImages.length);
     }
   }
   return { id: asset.id, url: mediaUrl(id), mediaType: asset.mediaType, byteSize: asset.byteSize, kind: asset.kind, modelId: asset.modelId, description: asset.description, createdAt: asset.createdAt, generation: recipe,

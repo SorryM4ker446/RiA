@@ -85,7 +85,7 @@ test("Escape closes shortcut help over an existing tooltip and leaves later hint
   await expect(model).not.toHaveAttribute("aria-describedby", /.+/);
   const mode = page.getByRole("combobox", { name: "聊天模式" });
   await mode.hover();
-  await expectDescription(page, mode, "切换聊天、文生图或视频生成模式");
+  await expectDescription(page, mode, "切换聊天或文生图模式");
 });
 
 test("an unbroken model identifier wraps inside a narrow viewport", async ({ page }) => {
@@ -104,7 +104,7 @@ test("short names, keyboard focus and returning from the model menu keep a singl
   const model = await openChat(page, "Mini");
   const mode = page.getByRole("combobox", { name: "聊天模式" });
   await mode.hover();
-  await expectDescription(page, mode, "切换聊天、文生图或视频生成模式");
+  await expectDescription(page, mode, "切换聊天或文生图模式");
   await model.hover();
   await expectDescription(page, model, "切换模型 · 当前为 Mini");
   const approval = page.locator(".approval-rule-picker");

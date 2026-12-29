@@ -95,7 +95,7 @@ for (const switched of [false, true]) test(`a cross-page model command waits for
   const chat = "anthropic/claude-opus-4.6", chosen = "google/gemini-3-flash-preview";
   const image = "google/gemini-3.1-flash-image-preview";
   const preferences = { modelMode: "image", selectedChatModel: { providerId: "openrouter", modelId: chat },
-    selectedImageModel: { providerId: "openrouter", modelId: image }, selectedVideoModel: null };
+    selectedImageModel: { providerId: "openrouter", modelId: image } };
   const outside = { ...chats[0], id: "outside", title: "Outside", modelPreferences: preferences };
   const writes: unknown[] = [];
   let release!: () => void;
@@ -148,17 +148,58 @@ for (const switched of [false, true]) test(`a cross-page model command waits for
   }
 });
 
-for (const outcome of ["saved", "refused", "superseded"] as const) test(`a task in image mode keeps its queue until a chat model change is ${outcome}`, async ({ page }) => {
+for (const scenario of ["inherited", "unavailable", "explicit", "new", "refresh"] as const) {
+  test(`queue recovery respects the effective mode and the time of enqueue (${scenario})`, async ({ page }) => {
+    const model = "anthropic/claude-opus-4.6", image = "google/gemini-3.1-flash-image-preview";
+    const ref = { providerId: "openrouter", modelId: model };
+    const fromVideo = scenario === "new" || scenario === "refresh";
+    const row = { ...chats[0], queueNeedsReview: fromVideo,
+      ...(scenario === "unavailable" && { task: { id: "job", model: ref, running: false } }),
+      modelPreferences: { selectedChatModel: ref, selectedImageModel: { ...ref, modelId: image },
+        ...(fromVideo || scenario === "explicit" ? { modelMode: "chat" } : {}) } };
+    const queued = { id: "saved", text: "Review this message", attachments: [], ...(scenario === "new" && { queuedMode: "chat" }) };
+    await page.addInitScript(item => localStorage.setItem("ria.chat.queue", JSON.stringify({ "session-0": [item] })), queued);
+    await page.route("**/api/models", route => scenario === "unavailable"
+      ? route.fulfill({ status: 503, json: { error: { message: "Cannot load workspace" } } })
+      : route.fulfill({ json: { ...modelsRouteFixture([
+        fixtureLibraryItem(model, ["chat"]), fixtureLibraryItem(image, ["image"], { name: "Image model" }),
+      ], { chat: model, image }), reviewInheritedQueue: true } }));
+    await page.route("**/api/conversations", route => route.fulfill({ json: { data: [row] } }));
+    await page.route("**/api/conversations/*/messages", route => route.fulfill({ json: { data: [] } }));
+    const sends: string[] = [];
+    await page.route("**/api/chat", route => {
+      sends.push(route.request().postDataJSON().messages.at(-1).id);
+      return route.fulfill({ status: 400, json: { error: { code: "VALIDATION_ERROR", message: "End of test" } } });
+    });
+    await page.goto("/chat?conversationId=session-0");
+    if (scenario === "new" || scenario === "explicit") {
+      await expect.poll(() => sends).toEqual([queued.id]);
+      return;
+    }
+    await expect(page.getByRole("button", { name: "发送第一条", exact: true })).toBeEnabled();
+    if (scenario === "refresh") {
+      row.queueNeedsReview = false;
+      row.modelPreferences.modelMode = "image";
+      await page.evaluate(() => window.dispatchEvent(new Event("focus")));
+      await expect(page.getByRole("combobox", { name: "选择模型", exact: true })).toContainText("Image model");
+    }
+    await expect(page.locator(".composer-queue-text")).toHaveText(queued.text);
+    expect(sends).toEqual([]);
+  });
+}
+
+for (const outcome of ["saved", "refused", "superseded", "reviewed", "review-refused"] as const) test(`a task keeps its queue until a chat model change is ${outcome}`, async ({ page }) => {
   const original = { providerId: "openrouter", modelId: "anthropic/claude-opus-4.6" };
   const chosen = { providerId: "openrouter", modelId: "google/gemini-3-flash-preview" };
   const replacement = { providerId: "openrouter", modelId: "anthropic/claude-sonnet-4.6" };
   const image = { providerId: "openrouter", modelId: "google/gemini-3.1-flash-image-preview" };
-  const row = { ...chats[0], task: { id: "job", model: original, running: false },
-    modelPreferences: { modelMode: "image", selectedChatModel: original, selectedImageModel: image, selectedVideoModel: null } };
+  const review = outcome === "reviewed" || outcome === "review-refused";
+  const row = { ...chats[0], task: { id: "job", model: original, running: false }, queueNeedsReview: review,
+    modelPreferences: { modelMode: review ? "chat" : "image", selectedChatModel: original, selectedImageModel: image } };
   const queued = { id: "queued", text: "Send with the new task model", attachments: [] };
   await page.addInitScript(item => localStorage.setItem("ria.chat.queue", JSON.stringify({ "session-0": [item] })), queued);
   await page.route("**/api/models", route => route.fulfill({ json: modelsRouteFixture([
-    fixtureLibraryItem(original.modelId, ["chat"]), fixtureLibraryItem(chosen.modelId, ["chat"], { name: "Chosen model" }),
+    fixtureLibraryItem(original.modelId, ["chat"], { name: "Original model" }), fixtureLibraryItem(chosen.modelId, ["chat"], { name: "Chosen model" }),
     fixtureLibraryItem(replacement.modelId, ["chat"], { name: "Replacement model" }),
     fixtureLibraryItem(image.modelId, ["image"], { name: "Image model" }),
   ], { chat: original.modelId }) }));
@@ -167,7 +208,9 @@ for (const outcome of ["saved", "refused", "superseded"] as const) test(`a task 
   const sequence: string[] = [];
   await page.route("**/api/conversations/session-0", route => {
     if (route.request().method() === "PATCH") {
+      if (outcome === "review-refused") return route.fulfill({ status: 409, json: { error: { message: "Mode refused" } } });
       Object.assign(row, route.request().postDataJSON());
+      row.queueNeedsReview = false;
       sequence.push("mode:" + row.modelPreferences.modelMode);
     }
     return route.fulfill({ json: { data: row } });
@@ -193,7 +236,8 @@ for (const outcome of ["saved", "refused", "superseded"] as const) test(`a task 
   });
   await page.goto("/chat?conversationId=session-0");
   const picker = page.getByRole("combobox", { name: "选择模型", exact: true });
-  await expect(picker).toContainText("Image model");
+  await expect(picker).toContainText(review ? "Original model" : "Image model");
+  if (review) await expect(page.locator(".composer-queue-held")).toContainText("请先检查排队消息");
   const taskWrite = page.waitForRequest("**/api/tasks/job");
   try {
     await page.keyboard.press("Control+K");
@@ -222,7 +266,11 @@ for (const outcome of ["saved", "refused", "superseded"] as const) test(`a task 
       expect(sequence).toEqual([]);
     }
   } finally { release(); releaseReplacement(); }
-  if (outcome !== "refused") {
+  if (outcome === "review-refused") {
+    await expect(page.getByText("Mode refused", { exact: true })).toBeVisible();
+    await expect(page.locator(".composer-queue-held")).toContainText("请先检查排队消息");
+    expect(sequence).toEqual(["task:" + chosen.modelId]);
+  } else if (outcome !== "refused") {
     const superseded = outcome === "superseded";
     await expect(picker).toContainText(superseded ? "Replacement model" : "Chosen model");
     await expect.poll(() => sequence).toEqual(["task:" + chosen.modelId, "mode:chat",

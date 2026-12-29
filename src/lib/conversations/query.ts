@@ -84,6 +84,10 @@ export function conversationSummary(chat: Chat & { tags: { label: string }[]; _c
     workspaceGrantId: grant && !grant.revokedAt ? grant.id : null,
     assistantConfig: task ? null : readAssistantSnapshot(chat.assistantConfig),
     modelPreferences: readChatModelPreferences(chat.modelPreferences),
+    // A queued chat message could have been paused when the owner changed modes.
+    // Keep this read-only signal outside the editable preference payload.
+    ...(chat.modelPreferences && typeof chat.modelPreferences === "object" && "modelMode" in chat.modelPreferences
+      && chat.modelPreferences.modelMode === "video" ? { queueNeedsReview: true } : {}),
     createdAt: chat.createdAt, updatedAt: chat.updatedAt, lastMessageAt: chat.lastMessageAt,
     tags: chat.tags.map(tag => tag.label), messageCount: chat._count.messages,
     // The task that owns this conversation: it writes here by itself, so an open

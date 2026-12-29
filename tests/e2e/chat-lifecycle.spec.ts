@@ -1,7 +1,8 @@
 import { conversationList, openRecentConversations } from "../helpers/conversations";
 import { expect, test, type Page } from "@playwright/test";
-import { DEFAULT_IMAGE_MODEL, DEFAULT_MODEL, DEFAULT_VIDEO_MODEL } from "../../src/config/model";
+import { DEFAULT_IMAGE_MODEL, DEFAULT_MODEL } from "../../src/config/model";
 import { fixtureLibraryItem, mockConversationModelPreferences, modelsRouteFixture } from "../helpers/model-fixture";
+import { testPng } from "../helpers/model-provider";
 
 const now = "2026-08-30T00:00:00Z";
 const summary = (id: string, title: string) => ({ id, title, lastMessageAt: now, messageCount: 1 });
@@ -9,8 +10,8 @@ const storedMessage = (id: string, content: string) => ({ id, clientMessageId: i
 
 async function emptyPanels(page: Page) {
   await page.route("**/api/models", (route) => route.fulfill({ json: modelsRouteFixture(
-    [fixtureLibraryItem(DEFAULT_MODEL, ["chat"]), fixtureLibraryItem(DEFAULT_IMAGE_MODEL, ["image"], { endpointImageInput: true, supportsTools: false }), fixtureLibraryItem(DEFAULT_VIDEO_MODEL, ["video"], { supportsTools: false })],
-    { chat: DEFAULT_MODEL, image: DEFAULT_IMAGE_MODEL, video: DEFAULT_VIDEO_MODEL },
+    [fixtureLibraryItem(DEFAULT_MODEL, ["chat"]), fixtureLibraryItem(DEFAULT_IMAGE_MODEL, ["image"], { endpointImageInput: true, supportsTools: false })],
+    { chat: DEFAULT_MODEL, image: DEFAULT_IMAGE_MODEL },
   ) }));
   await page.route("**/api/tasks**", (route) => route.fulfill({ json: { data: [] } }));
   await page.route("**/api/tools?*", (route) => route.fulfill({ json: { data: [] } }));
@@ -25,7 +26,7 @@ for (const lateFailure of [false, true]) {
       localStorage.setItem("chat:last-active-id", "a");
       localStorage.setItem("chat:prefs:a", JSON.stringify({ ...defaults, modelMode: "image" }));
       localStorage.setItem("chat:prefs:b", JSON.stringify({ ...defaults, modelMode: "image", manualToolsOnly: true }));
-    }, { selectedChatModel: DEFAULT_MODEL, selectedImageModel: DEFAULT_IMAGE_MODEL, selectedVideoModel: DEFAULT_VIDEO_MODEL, selectedManualTool: "none", manualToolsOnly: false });
+    }, { selectedChatModel: DEFAULT_MODEL, selectedImageModel: DEFAULT_IMAGE_MODEL, selectedManualTool: "none", manualToolsOnly: false });
     let release!: () => void;
     const gate = new Promise<void>((resolve) => { release = resolve; });
     await page.route("**/api/conversations/*/messages", async (route) => {
@@ -111,40 +112,143 @@ test("conversation create, rename and confirmed deletion preserve the remaining 
   expect(deletes).toBe(1);
 });
 
-test("video generation preserves the asset reference and renders it after reload", async ({ page }) => {
+test("a stored video opens in chat mode and survives reload without offering regeneration", async ({ page }) => {
   await emptyPanels(page);
-  const history: ReturnType<typeof storedMessage>[] = [];
-  const asset = { assetId: "fixture-video", relativePath: "fixture.mp4", mediaType: "video/mp4", url: "/api/media/fixture-video" };
+  const assetId = "aa52f7d3-7867-4345-bb76-f2974fae101c";
   const videoChat = { ...summary("video-chat", "Video fixture"), modelPreferences: null };
-  await page.route("**/api/conversations", (route) => route.fulfill({ json: { data: [videoChat] } }));
+  const history = [
+    { ...storedMessage("question", "A short clip"), role: "user" },
+    storedMessage("result", "__VIDEO_RESULT__:" + JSON.stringify({ type: "video-result", assetId, text: "Earlier result", modelId: "fixture-model" })),
+  ];
+  await page.route("**/api/conversations", route => route.fulfill({ json: { data: [videoChat] } }));
   await mockConversationModelPreferences(page, videoChat);
-  await page.route("**/api/conversations/video-chat/messages", async (route) => {
-    if (route.request().method() === "POST") {
-      const body = route.request().postDataJSON();
-      history.push({ ...storedMessage(body.clientMessageId, body.content), role: body.role });
-      await route.fulfill({ status: 201, json: { data: { ...history.at(-1), status: body.status } } });
-    } else await route.fulfill({ json: { data: history } });
+  await page.route("**/api/conversations/video-chat/messages", route => route.fulfill({ json: { data: history } }));
+  await page.route("**/api/media/" + assetId, route => route.fulfill({ contentType: "video/mp4", body: Buffer.from([]) }));
+  await page.addInitScript(() => {
+    localStorage.setItem("chat:last-active-id", "video-chat");
+    localStorage.setItem("ria.chat.queue", JSON.stringify({ "video-chat": [{ id: "queued", text: "Keep this pending", attachments: [] }] }));
+    localStorage.setItem("chat:prefs:video-chat", JSON.stringify({ modelMode: "video", selectedVideoModel: "retired/model" }));
   });
-  await page.route("**/api/video", async (route) => {
-    const body = route.request().postDataJSON();
-    expect(body.prompt).toBe("A short clip");
-    // Media requests select a model by provider and id, like every other call.
-    expect(body.model).toEqual({ providerId: "openrouter", modelId: DEFAULT_VIDEO_MODEL });
-    await route.fulfill({ json: { asset, modelId: "fixture-model", modelProvider: "openrouter" } });
-  });
-  await page.route("**/api/media/fixture-video", (route) => route.fulfill({ contentType: "video/mp4", body: Buffer.from([]) }));
+  const posts: string[] = [];
+  page.on("request", request => { if (request.method() === "POST" && /\/api\/(?:video|chat|image|conversations)\b/.test(request.url())) posts.push(request.url()); });
   await page.goto("/chat");
+  await expect(page.locator("video")).toHaveAttribute("src", "/api/media/" + assetId);
+  await expect(page.getByRole("button", { name: "重新生成", exact: true })).toHaveCount(0);
   await page.getByRole("combobox").filter({ hasText: "聊天模式" }).click();
-  await page.getByRole("option", { name: "视频生成模式", exact: true }).click();
-  await page.getByPlaceholder(/描述你想生成的视频/).fill("A short clip");
-  await page.getByRole("button", { name: "发送", exact: true }).click();
-  await expect(page.getByText("视频生成完成 · fixture-model", { exact: true })).toBeVisible();
-  await expect.poll(() => history.length).toBe(2);
-  expect(history[1].content).toContain(asset.assetId);
-  expect(history[1].content).not.toContain("base64");
+  await expect(page.getByRole("option", { name: "文生图模式", exact: true })).toBeVisible();
+  await expect(page.getByRole("option", { name: /视频/ })).toHaveCount(0);
   await page.reload();
-  await expect(page.locator("video")).toHaveAttribute("src", asset.url);
-  await expect(page.getByPlaceholder(/描述你想生成的视频/)).toBeVisible();
+  await expect(page.locator("video")).toHaveAttribute("src", "/api/media/" + assetId);
+  await expect(page.getByPlaceholder(/输入你的问题/)).toBeVisible();
+  await expect(page.locator(".composer-queue-held")).toContainText("请先检查排队消息");
+  await expect(page.locator(".composer-queue-text")).toHaveText("Keep this pending");
+  expect(posts).toEqual([]);
+});
+
+test("an image-mode edit appends a picture and preserves both prompts after switching to chat", async ({ page }) => {
+  await emptyPanels(page);
+  const row = { ...summary("picture", "Pictures"), modelPreferences: null };
+  const original = { ...storedMessage("question", "Original prompt"), role: "user" };
+  const history = [original, storedMessage("answer", "Original answer")];
+  const id = "ab52f7d3-7867-4345-bb76-f2974fae101c";
+  const asset = { assetId: id, mediaType: "image/png", relativePath: "private/image.png", url: "/api/media/" + id };
+  const requests: string[] = [];
+  await page.route("**/api/conversations", route => route.fulfill({ json: { data: [row] } }));
+  await mockConversationModelPreferences(page, row);
+  await page.route("**/api/conversations/picture/messages", route => {
+    if (route.request().method() !== "POST") return route.fulfill({ json: { data: history } });
+    const input = route.request().postDataJSON();
+    requests.push(input.role);
+    if (requests.length === 1) {
+      return route.fulfill({ status: 400, json: { error: { code: "VALIDATION_ERROR", message: "Prompt refused" } } });
+    }
+    history.push({ ...input, id: input.clientMessageId, createdAt: now });
+    return route.fulfill({ status: 201, json: { data: input } });
+  });
+  await page.route("**/api/conversations/picture/messages/*", route => { requests.push("rewrite"); return route.abort(); });
+  await page.route("**/api/chat", route => { requests.push("chat"); return route.abort(); });
+  await page.route("**/api/image", route => {
+    const { model, prompt } = route.request().postDataJSON();
+    requests.push(model.modelId + "/" + prompt);
+    return route.fulfill({ json: { asset, modelId: model.modelId } });
+  });
+  await page.route("**" + asset.url, route => route.fulfill({ contentType: "image/png", body: testPng }));
+  await page.goto("/chat?conversationId=picture");
+  const regenerate = page.getByRole("button", { name: "重新生成", exact: true });
+  await expect(regenerate).toBeEnabled();
+  await page.getByRole("combobox").filter({ hasText: "聊天模式" }).click();
+  await page.getByRole("option", { name: "文生图模式", exact: true }).click();
+  await expect(regenerate).toHaveCount(0);
+  await page.getByText(original.content, { exact: true }).hover();
+  await page.getByRole("button", { name: "编辑消息" }).click();
+  await page.locator("article textarea").fill("Draw a tree");
+  await page.getByRole("button", { name: "重新发送", exact: true }).click();
+  await expect(page.getByText("Prompt refused")).toBeVisible();
+  await expect(page.locator("article textarea")).toHaveValue("Draw a tree");
+  expect(requests).toEqual(["user"]);
+  await page.getByRole("button", { name: "重新发送", exact: true }).click();
+  await expect(page.getByTestId("generated-image")).toBeVisible();
+  await page.getByRole("combobox").filter({ hasText: "文生图模式" }).click();
+  await page.getByRole("option", { name: "聊天模式", exact: true }).click();
+  await expect(page.getByPlaceholder(/输入你的问题/)).toBeVisible();
+  await expect(regenerate).toHaveCount(0);
+  await expect(page.getByText(original.content, { exact: true })).toBeVisible();
+  const revised = page.locator("article").filter({ has: page.getByText("Draw a tree", { exact: true }) });
+  await revised.hover();
+  await revised.getByRole("button", { name: "编辑消息" }).click();
+  await expect(page.getByRole("button", { name: "重新发送", exact: true })).toBeVisible();
+  expect(requests).toEqual(["user", "user", DEFAULT_IMAGE_MODEL + "/Draw a tree", "assistant"]);
+});
+
+test("an inherited pause waits for the last selected model before draining a legacy queue", async ({ page }) => {
+  await emptyPanels(page);
+  const models = [DEFAULT_MODEL, "google/gemini-3-flash-preview", "anthropic/claude-sonnet-4.6"];
+  const chat = { ...summary("inherited", "Pending messages"), modelPreferences: null };
+  await page.addInitScript(model => {
+    localStorage.setItem("chat:prefs:inherited", JSON.stringify({ selectedChatModel: model }));
+    localStorage.setItem("ria.chat.queue", JSON.stringify({ inherited: [{ id: "queued", text: "Review this", attachments: [] }] }));
+  }, DEFAULT_MODEL);
+  await page.route("**/api/models", route => route.fulfill({ json: {
+    ...modelsRouteFixture(models.map(id => fixtureLibraryItem(id, ["chat"])), { chat: DEFAULT_MODEL }), reviewInheritedQueue: true,
+  } }));
+  await page.route("**/api/conversations", route => route.fulfill({ json: { data: [chat] } }));
+  await page.route("**/api/conversations/inherited/messages", route => route.fulfill({ json: { data: [] } }));
+  let releaseFirst!: () => void, releaseLast!: () => void;
+  const first = new Promise<void>(resolve => { releaseFirst = resolve; });
+  const last = new Promise<void>(resolve => { releaseLast = resolve; });
+  const events: string[] = [];
+  await page.route("**/api/conversations/inherited", async route => {
+    if (route.request().method() === "PATCH") {
+      const { modelPreferences } = route.request().postDataJSON();
+      const id = modelPreferences.selectedChatModel.modelId;
+      events.push("saving " + id);
+      await (id === models[1] ? first : last);
+      chat.modelPreferences = modelPreferences;
+      events.push("saved " + id);
+    }
+    return route.fulfill({ json: { data: chat } });
+  });
+  await page.route("**/api/chat", route => {
+    const { model, messages } = route.request().postDataJSON();
+    events.push("sent " + messages.at(-1).id + " to " + model.modelId);
+    return route.fulfill({ status: 400, json: { error: { code: "VALIDATION_ERROR", message: "End of test" } } });
+  });
+  await page.goto("/chat?conversationId=inherited");
+  const confirm = page.getByRole("button", { name: "发送第一条", exact: true });
+  const picker = page.getByRole("combobox", { name: "选择模型", exact: true });
+  try {
+    await expect(confirm).toBeEnabled();
+    for (const model of models.slice(1)) {
+      await picker.click();
+      await page.getByRole("option", { name: model, exact: true }).click();
+      await expect(picker).toContainText(model);
+    }
+    await expect(confirm).toBeDisabled();
+    releaseFirst();
+    await expect.poll(() => events).toEqual(["saving " + models[1], "saved " + models[1], "saving " + models[2]]);
+    await expect(confirm).toBeDisabled();
+  } finally { releaseFirst(); releaseLast(); }
+  await expect.poll(() => events.slice(3)).toEqual(["saved " + models[2], "sent queued to " + models[2]]);
 });
 
 for (const narrow of [false, true]) {

@@ -1,5 +1,4 @@
 import { wrapImageModel } from "ai";
-import type { Experimental_VideoModelV3 } from "@ai-sdk/provider";
 import { observeLanguageModel, observeEmbeddingModel, type ObserveOptions } from "@/lib/models/observe-language";
 import { withModelLease } from "@/lib/models/preferences";
 import { getModelProvider } from "@/lib/models/providers";
@@ -61,18 +60,4 @@ export function getImageModel(ref: ModelRef, validate?: ModelValidator, beforeSu
       },
     },
   });
-}
-
-export function getVideoModel(ref: ModelRef, validate?: ModelValidator) {
-  const provider = getModelProvider(ref.providerId);
-  const model = requireResult(provider.createVideoModel?.(ref.modelId), "video");
-  return {
-    ...model,
-    async doGenerate(options: Parameters<Experimental_VideoModelV3["doGenerate"]>[0]) {
-      return withModelLease("video", ref, authorizedModel => {
-        validate?.(authorizedModel);
-        return model.doGenerate(options);
-      });
-    },
-  };
 }

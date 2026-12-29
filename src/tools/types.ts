@@ -1,7 +1,7 @@
 import type { z } from "zod";
 import type { WriteAccess } from "@/db/checked-write";
 import type { ToolListing } from "./listing";
-import type { ModelRef } from "@/lib/models/preferences-schema";
+import type { GenerationMode, ModelRef } from "@/lib/models/preferences-schema";
 import type { ReviewedAction, ReviewHistory } from "@/lib/approvals/auto-review-schema";
 import type { ConversationImageScope } from "@/lib/media/conversation-images";
 import type { ApiError } from "@/lib/server/api-error";
@@ -9,7 +9,7 @@ import type { LocalFileImages } from "@/lib/project-files/content";
 import type { ToolAccess } from "@/lib/agent/tool-schedule";
 import type { DelegatedDirectory } from "@/lib/local-files/delegated-directory";
 
-export type ToolMode = "chat" | "image" | "video";
+export type ToolMode = GenerationMode;
 export type ToolTriggerType = "manual" | "auto";
 export type ToolExecutionState = "output-available" | "output-error";
 export type ToolApprovalRefusal = { error: ApiError } | { output: unknown };

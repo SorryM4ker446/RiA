@@ -19,7 +19,7 @@ const { db } = await import("@/db");
 const { addModel, getModelPreferences, preferredModel, saveModelPreferences, withModelLease } = await import("@/lib/models/preferences");
 const { defaultModelPreferences } = await import("@/lib/models/preferences-schema");
 const { describeProviders, resolveLibraryAvailability } = await import("@/lib/models/availability");
-const { readCachedCatalogs } = await import("@/lib/models/catalog");
+const { getCatalog, readCachedCatalogs } = await import("@/lib/models/catalog");
 const { getModelProvider } = await import("@/lib/models/providers");
 const { observeLanguageModel } = await import("@/lib/models/observe-language");
 const { ApiError } = await import("@/lib/server/api-error");
@@ -83,6 +83,40 @@ test("a catalog row from DeepSeek can be added and selected without an OpenRoute
   assert.equal(settings.library[0].contextLength, 393216);
 });
 
+test("a DeepSeek refresh retires video outputs from the library and cache while keeping text models", async t => {
+  const reader = { providerId: "deepseek", modelId: "reader" } as const;
+  const writer = { providerId: "deepseek", modelId: "writer" } as const;
+  const text = [
+    { id: reader.modelId, input_modalities: ["text", "video"], output_modalities: ["text"] },
+    { id: writer.modelId, output_modalities: ["text"] },
+  ];
+  let rows = [{ id: DEEPSEEK_REF.modelId, output_modalities: ["text"] }, ...text];
+  const fetch = t.mock.method(globalThis, "fetch", async () => Response.json({ data: rows }));
+  await getCatalog("deepseek", "chat", true);
+  for (const ref of [DEEPSEEK_REF, reader, writer]) await addModel(ref);
+  await saveModelPreferences({ ...await getModelPreferences(), chat: { model: DEEPSEEK_REF, fallback: reader }, auxiliary: DEEPSEEK_REF });
+
+  rows = [{ id: DEEPSEEK_REF.modelId, output_modalities: ["text", "video"] }, ...text];
+  const refreshed = await getCatalog("deepseek", "chat", true);
+  assert.equal(refreshed.libraryChanged, true);
+  assert.deepEqual(refreshed.models.map(item => item.modelId), [reader.modelId, writer.modelId]);
+  const settings = await getModelPreferences();
+  assert.deepEqual(settings.chat, { model: null, fallback: reader });
+  assert.equal(settings.auxiliary, null);
+  assert.deepEqual(settings.library.map(item => item.modelId), [reader.modelId, writer.modelId]);
+  await assert.rejects(preferredModel("chat", DEEPSEEK_REF), { code: "CONFIGURATION_ERROR" });
+  await assert.rejects(addModel(DEEPSEEK_REF), { code: "NOT_FOUND" });
+
+  rows = text.map(({ id }) => ({ id, output_modalities: ["video"] }));
+  const empty = await getCatalog("deepseek", "chat", true);
+  assert.equal(empty.source, "live");
+  assert.deepEqual(empty.models, []);
+  assert.deepEqual((await readCachedCatalogs()).deepseek.chat.models, []);
+  assert.deepEqual((await getModelPreferences()).library, []);
+  await assert.rejects(addModel(reader), { code: "NOT_FOUND" });
+  assert.equal(fetch.mock.callCount(), 3);
+});
+
 test("an unsupported image format is refused before the request is sent", async () => {
   const model = getModelProvider("deepseek").createChatModel("deepseek-v4-pro");
   // The provider detects the format from the file itself and accepts four of
@@ -108,12 +142,8 @@ test("the modes DeepSeek does not serve stay empty rather than failing at send t
   });
   await addModel(DEEPSEEK_REF);
   const settings = await getModelPreferences();
-  // Image, video and embedding are not offered by this provider, so no
-  // selection can point at one.
-  for (const mode of ["image", "video"] as const) {
-    await assert.rejects(() => preferredModel(mode, DEEPSEEK_REF), (error) => error instanceof ApiError && error.code === "CONFIGURATION_ERROR");
-    await assert.rejects(() => withModelLease(mode, DEEPSEEK_REF, () => "unreachable"), (error) => error instanceof ApiError && error.code === "CONFIGURATION_ERROR");
-  }
+  await assert.rejects(() => preferredModel("image", DEEPSEEK_REF), (error) => error instanceof ApiError && error.code === "CONFIGURATION_ERROR");
+  await assert.rejects(() => withModelLease("image", DEEPSEEK_REF, () => "unreachable"), (error) => error instanceof ApiError && error.code === "CONFIGURATION_ERROR");
   assert.equal(settings.embedding, null);
 });
 
@@ -293,11 +323,10 @@ test("the workspace reasoning preference is translated into the provider's own r
 
 test("the preference round-trips through the stored settings and defaults sensibly", async () => {
   const { defaultModelPreferences } = await import("@/lib/models/preferences-schema");
-  // An existing workspace that predates the setting keeps the behaviour a
-  // reasoning model has on its own, and is not required to be rewritten.
+  // When an older workspace has no thinking preference, keep the default.
   const stored = { ...defaultModelPreferences(), version: 3, chat: { model: null, fallback: null }, image: { model: null, fallback: null }, video: { model: null, fallback: null } };
   delete stored.thinking;
-  const parsed = (await import("@/lib/models/preferences-schema")).preferencesSchema.parse(stored);
+  const parsed = (await import("@/lib/models/preferences-schema")).upgradeModelPreferences(stored);
   assert.deepEqual(parsed.thinking, { enabled: true, effort: null });
 
   const settings = await getModelPreferences();

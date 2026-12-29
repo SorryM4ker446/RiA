@@ -108,11 +108,11 @@ export const chatApi = {
     if (payload.data === undefined) throw new Error(failed);
     return payload;
   },
-  async generateMedia(kind: "image" | "video", prompt: string, model: ModelRef, files: UploadableFilePart[], chatId?: string) {
+  async generateImage(prompt: string, model: ModelRef, files: UploadableFilePart[], chatId?: string) {
     const inputs = files.map(({ url, mediaType }) => ({ url, mediaType }));
-    const fallback = kind === "image" ? t("chatApi.imageGenerateFailed") : t("chatApi.videoGenerateFailed");
-    const payload = await requestJson<GeneratedMedia>(`/api/${kind}`, fallback, jsonBody("POST", {
-      prompt, model, ...(chatId ? { chatId } : {}), ...(kind === "image" ? { inputImages: inputs } : { inputImage: inputs[0] }),
+    const fallback = t("chatApi.imageGenerateFailed");
+    const payload = await requestJson<GeneratedMedia>("/api/image", fallback, jsonBody("POST", {
+      prompt, model, ...(chatId ? { chatId } : {}), inputImages: inputs,
     }));
     if (!payload.asset) throw new Error(fallback);
     return payload;

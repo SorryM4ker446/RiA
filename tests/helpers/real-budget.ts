@@ -37,6 +37,28 @@ export function settledUsage(database: string, refused: ReadonlySet<string>) {
   } finally { db.close(); }
 }
 
+function requestCostsMatch(costs: ReadonlyMap<string, number | null>, wire: ReturnType<typeof charges>) {
+  const remaining = new Map(costs);
+  const unlinked: number[] = [];
+  for (const { requestId, receipt } of wire.requests.values()) {
+    if (receipt?.costUsd == null) return false;
+    if (!requestId) {
+      unlinked.push(receipt.costUsd);
+      continue;
+    }
+    const local = remaining.get(requestId);
+    if (local == null || Math.abs(local - receipt.costUsd) > 1e-8) return false;
+    remaining.delete(requestId);
+  }
+  // Concurrent dispatch can leave the ID unknown. Match the amounts with
+  // multiplicity, without assigning any of those requests a guessed ID.
+  const local = [...remaining.values()].filter((cost): cost is number => cost !== null);
+  if (remaining.size !== unlinked.length || local.length !== unlinked.length) return false;
+  local.sort((a, b) => a - b);
+  unlinked.sort((a, b) => a - b);
+  return local.every((cost, index) => Math.abs(cost - unlinked[index]) <= 1e-8);
+}
+
 // The key's usage counter may still be catching up with earlier generations.
 // Only compare cumulative totals. Never release a per-request charge because
 // the balance has not caught up, or attribute someone else's spend to a test.
@@ -44,14 +66,7 @@ export function reconcile(usage: { costUsd: number; unknownCostRequests: number;
   wire: ReturnType<typeof charges>, previous = 0, billed?: number) {
   const costUsd = Math.max(usage.costUsd, wire.usd);
   const unknownCostRequests = Math.max(usage.unknownCostRequests, wire.unknown);
-  const linked = new Set<string>();
-  const mismatched = usage.costs && [...wire.requests.values()].some(({ requestId, receipt }) => {
-    if (!requestId) return false;
-    const local = usage.costs!.get(requestId);
-    if (linked.has(requestId) || local == null || receipt?.costUsd == null) return true;
-    linked.add(requestId);
-    return Math.abs(local - receipt.costUsd) > 1e-8;
-  });
+  const mismatched = usage.costs && !requestCostsMatch(usage.costs, wire);
   const conflict = mismatched || wire.requests.size !== usage.requests || Math.abs(usage.costUsd - wire.usd) > 1e-8
     || (billed !== undefined && (billed < -1e-8 || billed > previous + costUsd + 1e-8));
   return { costUsd, unknownCostRequests, balancePending: billed !== undefined && billed < previous + costUsd - 1e-8,

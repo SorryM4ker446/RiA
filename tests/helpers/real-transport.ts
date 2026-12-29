@@ -1,5 +1,6 @@
 import { createHash } from "node:crypto";
 import { DatabaseSync } from "node:sqlite";
+import { GENERATED_IMAGE_RESPONSE_BYTES, MEDIA_LIMITS } from "../../src/lib/media/limits-constants.ts";
 import { requestBudget } from "./real-budget.ts";
 import { observeReportRequest } from "./report-visibility.ts";
 
@@ -11,6 +12,29 @@ const effort = (value: unknown) => typeof value === "string" && /^(none|minimal|
 
 function rate(value: unknown) {
   return typeof value === "string" && value.trim() ? amount(Number(value)) : amount(value);
+}
+
+// An image submission may carry many MiB of private reference data. Check the
+// wire format locally and send only counts to desktop observers.
+export function imageProviderCall(body: Json, model: string | undefined) {
+  if (!model || body.model !== model) throw new DOMException("Unexpected image model", "AbortError");
+  const refs = body.input_references === undefined ? [] : body.input_references;
+  const ratio = body.aspect_ratio;
+  const invalid = () => new DOMException("Invalid image request", "AbortError");
+  if (body.n !== 1 || body.response_format !== "b64_json" ||
+      body.stream === true || body.messages !== undefined || body.modalities !== undefined ||
+      !Array.isArray(refs) || refs.length > MEDIA_LIMITS.referenceCount ||
+      (body.prompt === undefined ? !refs.length : typeof body.prompt !== "string" || !body.prompt.trim()) ||
+      (ratio !== undefined && (typeof ratio !== "string" || !/^[1-9]\d?:[1-9]\d?$/.test(ratio)))) throw invalid();
+  let referenceBytes = 0;
+  for (const ref of refs) {
+    const url = ref?.image_url?.url;
+    const data = typeof url === "string" && /^data:image\/(?:png|jpeg|webp|gif);base64,([A-Za-z0-9+/]+={0,2})$/.exec(url);
+    if (ref?.type !== "image_url" || !data || data[1].length % 4 !== 0) throw invalid();
+    referenceBytes += Buffer.byteLength(data[1], "base64");
+    if (referenceBytes > MEDIA_LIMITS.referenceBytes) throw invalid();
+  }
+  return { type: "provider-call", stream: false, messages: [], toolCount: 0, imageReferences: refs.length };
 }
 
 // The admission ID is local to the application. Never link concurrent calls
@@ -39,13 +63,13 @@ function context(database: string, provider: string, model: string | null) {
   } finally { db.close(); }
 }
 
-export function requestDetails(body: Json, bytes: number, pricing: Json, modelLimit: number | null) {
+export function requestDetails(body: Json, bytes: number, pricing: Json, modelLimit: number | null, imageReferences?: number) {
   const reasoning = object(body.reasoning), thinking = object(body.thinking);
   const tools = Array.isArray(body.tools) ? body.tools : [];
   const sentLimit = amount(body.max_completion_tokens) ?? amount(body.max_tokens) ?? amount(body.max_output_tokens);
   const cap = sentLimit ?? modelLimit;
   const input = rate(pricing.prompt), output = rate(pricing.completion);
-  const media = Array.isArray(body.modalities) && body.modalities.includes("image");
+  const media = imageReferences !== undefined || (Array.isArray(body.modalities) && body.modalities.includes("image"));
   // Reserve at the published rates, including cache writes, using the whole
   // serialized input in bytes as a conservative text token estimate.
   const estimate = input === null || output === null || cap === null || media ? null :
@@ -53,6 +77,7 @@ export function requestDetails(body: Json, bytes: number, pricing: Json, modelLi
     + cap * output + (rate(pricing.request) ?? 0);
   return { estimate, configuration: {
     model: label(body.model), stream: body.stream === true, sentLimit, modelLimit, bytes,
+    ...(imageReferences !== undefined && { imageReferences }),
     reasoningEnabled: typeof reasoning.enabled === "boolean" ? reasoning.enabled :
       thinking.type === "enabled" ? true : thinking.type === "disabled" ? false : null,
     reasoningEffort: effort(reasoning.effort) ?? effort(body.reasoning_effort),
@@ -64,13 +89,15 @@ export function requestDetails(body: Json, bytes: number, pricing: Json, modelLi
 
 // Observe bytes on the consumer's read path. Cloning a streaming response
 // would keep the upstream reader alive after cancellation.
-function monitor(response: Response, settle: ReturnType<ReturnType<typeof requestBudget>>, rates: ReturnType<typeof context>["rates"]) {
+function monitor(response: Response, settle: ReturnType<ReturnType<typeof requestBudget>>, rates: ReturnType<typeof context>["rates"], image: boolean) {
   const { status } = response;
   const meta: Json = { provider: null, model: null, quantization: null, reasoningTokens: null };
   const calls = new Set<number>();
   let costUsd: number | null = null, failed = !response.ok, incomplete = false;
   let rateLimited = false, streamEnded = false;
   const streaming = response.headers.get("content-type")?.includes("text/event-stream");
+  // A valid base64 image may exceed the text receipt buffer before usage arrives.
+  const limit = image && !streaming ? GENERATED_IMAGE_RESPONSE_BYTES : 16 * 1024 * 1024;
   const decoder = new TextDecoder();
   let pending = "", oversized = false;
   function consume(raw: string) {
@@ -126,7 +153,7 @@ function monitor(response: Response, settle: ReturnType<ReturnType<typeof reques
             oversized = false;
           }
         } else if (!oversized) pending += chunk;
-        if (pending.length > 16 * 1024 * 1024) {
+        if (pending.length > limit) {
           pending = "";
           oversized = incomplete = true;
         }
@@ -140,24 +167,37 @@ function monitor(response: Response, settle: ReturnType<ReturnType<typeof reques
   }), { status, statusText: response.statusText, headers: response.headers });
 }
 
-export function meteredFetch(fetch: typeof globalThis.fetch, database: string, file: string, maxUsd: number): typeof globalThis.fetch {
+export function meteredFetch(fetch: typeof globalThis.fetch, database: string, file: string, maxUsd: number, {
+  imageModel = process.env.RIA_REAL_IMAGE_MODEL?.trim(), observeImage,
+}: { imageModel?: string; observeImage?: (call: ReturnType<typeof imageProviderCall>) => void } = {}): typeof globalThis.fetch {
   const reserve = requestBudget(file, maxUsd);
   return async (input, init) => {
     const url = new URL(input instanceof Request ? input.url : input.toString());
     const provider = url.origin === "https://openrouter.ai" ? "openrouter" : url.origin === "https://api.deepseek.com" ? "deepseek" : null;
     const method = init?.method ?? (input instanceof Request ? input.method : "GET");
     if (!provider || method.toUpperCase() !== "POST") return fetch(input, init);
+    if (provider === "openrouter" && !["/api/v1/chat/completions", "/api/v1/embeddings", "/api/v1/images"].includes(url.pathname)) {
+      throw new DOMException("Unexpected OpenRouter request path", "AbortError");
+    }
     const json = typeof init?.body === "string" ? init.body : await new Request(input instanceof Request ? input.clone() : input, init).text();
-    const body = object(JSON.parse(json));
+    let body: Json;
+    try { body = object(JSON.parse(json)); }
+    catch { throw new DOMException("Invalid provider request JSON", "AbortError"); }
     const search = provider === "deepseek" && url.pathname === "/v1/tools/search";
+    const image = provider === "openrouter" && url.pathname === "/api/v1/images" ? imageProviderCall(body, imageModel) : null;
+    if (!image && (body.response_format === "b64_json" || body.input_references !== undefined ||
+        (Array.isArray(body.modalities) && body.modalities.includes("image")))) {
+      throw new DOMException("Unexpected image request path", "AbortError");
+    }
     const model = search ? null : label(body.model);
     if (!model && !search) throw new Error("No model on provider request");
     const { requestId, preference, pricing, maxOutput, rates } = context(database, provider, model);
-    const { estimate, configuration } = requestDetails(body, Buffer.byteLength(json), pricing, maxOutput);
+    const { estimate, configuration } = requestDetails(body, Buffer.byteLength(json), pricing, maxOutput, image?.imageReferences);
     const settle = reserve(requestId, estimate, { provider, preference, rates, ...configuration });
     try {
-      observeReportRequest(database, body, requestId);
-      return monitor(await fetch(input, init), settle, rates);
+      if (image) observeImage?.(image);
+      else observeReportRequest(database, body, requestId);
+      return monitor(await fetch(input, init), settle, rates, !!image);
     } catch (error) {
       settle({ status: null, costUsd: null, response: {}, failure: "transport" });
       throw error;

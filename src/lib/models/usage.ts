@@ -7,9 +7,8 @@ import { budgetDay } from "./call-controls";
 import { modelCallSource, type CallSource } from "./call-context";
 import { releaseForAttempt } from "./call-slots";
 import { isContextOverflow } from "./context-overflow";
-import type { ModelPreferences } from "@/lib/models/preferences-schema";
+import type { LibraryMode, ModelPreferences } from "@/lib/models/preferences-schema";
 
-type Mode = "chat" | "image" | "video" | "embedding";
 function finite(value: unknown): number | null { return typeof value === "number" && Number.isFinite(value) && value >= 0 ? value : null; }
 function object(value: unknown): Record<string, unknown> { return value && typeof value === "object" ? value as Record<string, unknown> : {}; }
 export function modelErrorCode(error: unknown) {
@@ -27,7 +26,7 @@ export function canFallback(error: unknown, signal?: AbortSignal) {
   const status = finite(object(error).statusCode);
   return status === null || status === 402 || status === 404 || status === 429 || status >= 500;
 }
-export function usageCost(mode: Mode, usage: unknown, metadata: unknown, rate?: ModelPreferences["rates"][string]) {
+export function usageCost(mode: LibraryMode, usage: unknown, metadata: unknown, rate?: ModelPreferences["rates"][string]) {
   const values = object(usage);
   const input = object(values.inputTokens);
   const inputTotal = finite(typeof values.inputTokens === "number" ? values.inputTokens : input.total ?? values.tokens);
@@ -47,7 +46,7 @@ export function usageCost(mode: Mode, usage: unknown, metadata: unknown, rate?: 
     ?? finite(object(object(metadata).deepseek).cost);
   if (upstream !== null) return { inputTokens, outputTokens, cacheReadTokens: cacheRead, cacheWriteTokens: cacheWrite, costUsd: upstream, costSource: "provider" };
   let cost: number | null = null;
-  if (rate && (mode === "image" || mode === "video") && rate.perRequest != null) cost = rate.perRequest;
+  if (rate && mode === "image" && rate.perRequest != null) cost = rate.perRequest;
   else if (rate && inputTokens !== null && rate.inputPerMillion != null && (mode === "embedding" || outputTokens !== null && rate.outputPerMillion != null)) {
     // OpenRouter includes writes in noCache. Derive disjoint counts from the
     // total and leave the estimate unknown if the split exceeds that total.
@@ -58,7 +57,7 @@ export function usageCost(mode: Mode, usage: unknown, metadata: unknown, rate?: 
   }
   return { inputTokens, outputTokens, cacheReadTokens: cacheRead, cacheWriteTokens: cacheWrite, costUsd: cost, costSource: cost === null ? "unknown" : "configured" };
 }
-export async function recordModelAttempt(input: { attemptId?: string; source?: CallSource; requestId?: string; mode: Mode; modelId: string; modelProvider?: string; started: number; usage?: unknown; metadata?: unknown; error?: unknown; fallback?: boolean; rate?: ModelPreferences["rates"][string] }) {
+export async function recordModelAttempt(input: { attemptId?: string; source?: CallSource; requestId?: string; mode: LibraryMode; modelId: string; modelProvider?: string; started: number; usage?: unknown; metadata?: unknown; error?: unknown; fallback?: boolean; rate?: ModelPreferences["rates"][string] }) {
   // The attempt has ended: its place is free for the next, whatever is recorded.
   const finished = releaseForAttempt(input.attemptId);
   const errorCode = input.error === undefined ? null : modelErrorCode(input.error);

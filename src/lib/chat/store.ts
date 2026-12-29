@@ -8,6 +8,7 @@ import { db } from "@/db";
 import { decodePersistedAssistantToolMessage, decodePersistedUserMessage, encodePersistedAssistantToolMessage, placeholderTitle, truncateTitle } from "@/lib/ai/ui-message";
 import { ApiError } from "@/lib/server/api-error";
 import { migrateMessageMedia, prepareMessageMedia, replaceMessageMedia } from "@/lib/media/messages";
+import { directMediaFailure, DIRECT_MEDIA_FAILURES, IMAGE_MESSAGE_PREFIX, VIDEO_MESSAGE_PREFIX } from "@/lib/media/message-codec";
 import { isDocumentAttachment } from "@/lib/media/limits";
 import { pageResult, type PageOptions } from "@/lib/server/pagination";
 import { deleteConversations } from "@/lib/conversations/mutations";
@@ -293,9 +294,69 @@ export async function getRegenerationSnapshot(chatId: string, messageId: string)
   const rows = await db.message.findMany({
     where: { chatId, ...fromMessage(from) }, orderBy: [{ createdAt: "asc" }, { id: "asc" }],
   });
+  // A successful retry replaces everything after the question. Protect the
+  // entire branch before even importing any legacy files into the library.
+  assertReplaceableReplies(rows);
   const messages = [];
   for (const message of rows) messages.push(await migrateMessageMedia(message));
   return { chatId, from, messages };
+}
+
+function assertReplaceableReplies(rows: Pick<Message, "role" | "status" | "content">[]) {
+  for (const row of rows) {
+    if (row.role !== "assistant") continue;
+    const failure = directMediaFailure(row);
+    if (failure === "video" || row.content.startsWith(VIDEO_MESSAGE_PREFIX)) {
+      throw new ApiError({ code: "CONFLICT", message: t("lib.media.videoGenerationRemoved") });
+    }
+    if (failure === "image" || row.content.startsWith(IMAGE_MESSAGE_PREFIX)) {
+      throw new ApiError({ code: "CONFLICT", message: t("lib.media.imageModeNewTurn") });
+    }
+  }
+}
+
+async function checkDirectReplies(client: Pick<Prisma.TransactionClient, "message">, chatId: string, scope: Prisma.MessageWhereInput) {
+  const replies = await client.message.findMany({
+    where: { chatId, role: "assistant", AND: scope, OR: [
+      { content: { startsWith: VIDEO_MESSAGE_PREFIX } },
+      { content: { startsWith: IMAGE_MESSAGE_PREFIX } },
+      { status: "error", content: { in: [...DIRECT_MEDIA_FAILURES.video, ...DIRECT_MEDIA_FAILURES.image] } },
+    ] },
+    select: { role: true, status: true, content: true },
+  });
+  assertReplaceableReplies(replies);
+}
+
+// An edit affects one exchange, even for clients that omit the displayed
+// tail. A later question can have a direct media result of its own.
+export async function assertEditableMessage(client: Prisma.TransactionClient, message: Message) {
+  // Explicitly replacing a picture still updates its references. Editing its
+  // question or regenerating the branch through chat would change its source.
+  if (message.role === "assistant" && message.content.startsWith(IMAGE_MESSAGE_PREFIX)) return;
+  if (message.role !== "user") return assertReplaceableReplies([message]);
+  const { chatId } = message;
+  const next = await client.message.findFirst({
+    where: { chatId, role: "user", ...fromMessage(message), id: { not: message.id } },
+    orderBy: [{ createdAt: "asc" }, { id: "asc" }], select: { id: true, createdAt: true },
+  });
+  await checkDirectReplies(client, chatId, { ...fromMessage(message), ...(next && { NOT: fromMessage(next) }) });
+}
+
+// A retry replaces the whole branch. Check it before older clients can
+// submit another question, even when they only identify the saved answer.
+export async function assertRegenerableBranch(
+  client: Pick<Prisma.TransactionClient, "message">, chatId: string,
+  question: Pick<Message, "id" | "createdAt"> | null, messageId?: string,
+) {
+  // Older clients may identify the original question instead of its reply
+  // while submitting a different client id for the edited text.
+  const named = messageId && messageId !== question?.id ? await client.message.findFirst({
+    where: { chatId, role: "user", OR: [{ id: messageId }, { clientMessageId: messageId }] },
+    select: { id: true, createdAt: true },
+  }) : null;
+  const targets = [...(question ? fromMessage(question).OR : []), ...(named ? fromMessage(named).OR : []),
+    ...(messageId ? [{ id: messageId }, { clientMessageId: messageId }] : [])];
+  if (targets.length) await checkDirectReplies(client, chatId, { OR: targets });
 }
 
 function fromMessage(from: { createdAt: Date; id: string }) {

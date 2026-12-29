@@ -19,7 +19,7 @@ import { hashDocumentContent } from "@/lib/documents/chunks";
 import { documentEmbeddingText, documentSearchText, documentTerms } from "@/lib/documents/lexical";
 import { decodeDocumentVector } from "@/lib/documents/vectors";
 import { entryVector } from "@/lib/knowledge/entry-embedding";
-import { PREFERENCE_ROW_ID, withModelSettingsLock } from "@/lib/models/preferences";
+import { INHERITED_QUEUE_REVIEW_ID, PREFERENCE_ROW_ID, withModelSettingsLock } from "@/lib/models/preferences";
 import { upgradeModelPreferences } from "@/lib/models/preferences-schema";
 import { isDefaultAssistantId } from "@/lib/assistants/schema";
 import { defaultApprovalRule } from "@/lib/approvals/preferences";
@@ -243,6 +243,7 @@ export async function restoreAccountBackup(id: string, signal?: AbortSignal) {
         facts: { ...review.facts, sources: review.facts.sources.map(event => ({ ...event, entityId: mapped(event.entityId) })) },
       })) });
       await recordWorkspaceVersion(tx, safety.id);
+      await tx.workspacePreference.deleteMany({ where: { id: INHERITED_QUEUE_REVIEW_ID } });
       await tx.workspacePreference.upsert({ where: { id: PREFERENCE_ROW_ID }, create: { id: PREFERENCE_ROW_ID, settings: restoredPreferences as Prisma.InputJsonValue }, update: { settings: restoredPreferences as Prisma.InputJsonValue } });
       /*
        * Schedules and the folders the user granted are permissions on a

@@ -7,7 +7,7 @@ import { readWorkspaceReferences } from "@/lib/project-files/reference-schema";
 import { animateRemoval } from "@/lib/ui/removal";
 import type { ModelRef } from "@/lib/models/preferences-schema";
 import { chatApi } from "@/features/chat/api-client";
-import { hasLaterUserMessage, readText, unconfirmedResultFor, type ChatSummary, type ModelMode, type UploadableFilePart } from "@/features/chat/page-utils";
+import { canRegenerateInChat, editRequiresResend, readText, unconfirmedResultFor, type ChatSummary, type ModelMode, type UploadableFilePart } from "@/features/chat/page-utils";
 import type { DeleteTarget } from "@/features/chat/types";
 import { HistoryUnavailableError, type ConversationSession } from "@/features/chat/conversation-session";
 import { isLiveTurnMessage, type ReplyPresentation } from "./reply-presentation";
@@ -22,8 +22,7 @@ type Options = {
   selectedModel: ModelRef | null;
   sentChatModel: ModelRef | null;
   modelMode: ModelMode;
-  generateImage: (content: string, uploadParts: UploadableFilePart[]) => Promise<void>;
-  generateVideo: (content: string, uploadParts: UploadableFilePart[]) => Promise<void>;
+  generateImage: (content: string, uploadParts: UploadableFilePart[]) => Promise<boolean>;
   loadChats: () => Promise<void>;
   performDeleteChat: (chatId: string) => Promise<void>;
   setPageError: Dispatch<SetStateAction<string | null>>;
@@ -104,9 +103,10 @@ export function useMessageActions(options: Options) {
     if (!editor || isPending || isDocumentScopeSaving || reply.live || !canChange(message) || message.id !== editingMessageId) return;
     const nextText = editingText.current.trim();
     if (!nextText || !activeChatId) return;
-    // Later turns were answered from the message as it was, so rewriting it would
-    // leave them answering something no longer there. It goes out again at the end.
-    if (editingQueuedId || hasLaterUserMessage(messages, message.id)) { await resendEditedMessage(message, nextText, activeChatId); return; }
+    if (editingQueuedId || editRequiresResend(messages, message.id, options.modelMode, session.getSnapshot())) {
+      await resendEditedMessage(message, nextText, activeChatId);
+      return;
+    }
 
     const workspaceReferences = readWorkspaceReferences(message.metadata, nextText);
     const revision = editRevision.current;
@@ -127,7 +127,7 @@ export function useMessageActions(options: Options) {
     // A completed PATCH belongs to its original session. A follow-up using
     // the old view's model and mode can start only while that view survives.
     if (expectedEdit && revision === editRevision.current && session.chat.messages.includes(edited)
-      && !hasLaterUserMessage(session.chat.messages, message.id)) await regenerateMessage(message.id, expectedEdit);
+      && !editRequiresResend(session.chat.messages, message.id, options.modelMode, session.getSnapshot())) await regenerateMessage(message.id, expectedEdit);
   }
 
   /** The original and everything after it stay as they are. A failure reopens the edit. */
@@ -144,8 +144,6 @@ export function useMessageActions(options: Options) {
       setEditor(null);
     };
     setPageError(null);
-    if (options.modelMode === "image") { close(); await options.generateImage(text, []); return; }
-    if (options.modelMode === "video") { close(); await options.generateVideo(text, []); return; }
     const invocation = readMessageInvocation(message.metadata);
     const workspaceReferences = readWorkspaceReferences(message.metadata, text);
     // The request is trimmed, but recovery must match the exact saved edit.
@@ -163,6 +161,21 @@ export function useMessageActions(options: Options) {
       if (activeSession.current === session) setPageError(t(persisted ? "chatState.editConflict" : "chatState.storageUnavailable"));
     };
     if (editingQueuedId && !queued) { preserveConflict(); return; }
+    if (options.modelMode === "image") {
+      if (queued && session.queuedElsewhereWasChanged(queued)) { preserveConflict(); return; }
+      close();
+      const saved = await options.generateImage(text, []);
+      if (session.isDisposed) return;
+      if (saved) {
+        if (queued && !session.setQueue(items => items.filter(item => item !== queued), undefined, queued)
+          && activeSession.current === session) setPageError(t("chatState.storageUnavailable"));
+      } else if (activeSession.current === session && editRevision.current === revision) {
+        setEditor({ ...editor, initial: draft.text });
+      } else if (!queued) {
+        session.recoverDraftToQueue(id, draft);
+      }
+      return;
+    }
     submittingEdit.current = revision;
     try {
       const result = await session.send(
@@ -196,11 +209,12 @@ export function useMessageActions(options: Options) {
   async function regenerateMessage(messageId: string, expectedEdit?: { historyRevision: number; tailId: string }) {
     const target = session.chat.messages.find(item => item.id === messageId);
     if (isPending || isDocumentScopeSaving || !activeChatId || reply.live || !target || !canChange(target)) return;
+    if (!canRegenerateInChat(target, options.modelMode, session.getSnapshot())) return;
     setPageError(null);
     try {
       // The chat client keeps the transport it was made with, so the current
       // preferences travel with the request itself.
-      await session.regenerate({ messageId, body: { chatId: activeChatId, ...(options.sentChatModel ? { model: options.sentChatModel } : {}), mode: options.modelMode, expectedEdit } });
+      await session.regenerate({ messageId, body: { chatId: activeChatId, ...(options.sentChatModel ? { model: options.sentChatModel } : {}), mode: "chat", expectedEdit } });
       await options.loadChats();
     } catch (regenerateError) {
       if (activeSession.current === session) setPageError(regenerateError instanceof Error ? regenerateError.message : t("chatState.regenerateFailed"));

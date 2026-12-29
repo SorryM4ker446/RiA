@@ -8,7 +8,7 @@ type ModelConfig = {
 // This catalog is used for offline checks and test fixtures. Live model names
 // and descriptions come from the provider or the user.
 // Revision of this curated list, not a claim that provider availability was checked.
-export const MODEL_CATALOG_REVISION = "2026-08-30";
+export const MODEL_CATALOG_REVISION = "2026-12-29";
 
 export const OPENROUTER_MODELS = [
   {
@@ -120,31 +120,6 @@ export type SupportedImageModelId = (typeof OPENROUTER_IMAGE_MODELS)[number]["id
 
 export const DEFAULT_IMAGE_MODEL: SupportedImageModelId = "google/gemini-2.5-flash-image";
 
-export const OPENROUTER_VIDEO_MODELS = [
-  {
-    id: "bytedance/seedance-2.0",
-    label: "Seedance 2.0",
-    description: "High-quality video generation",
-    supportsImageInput: true,
-  },
-  {
-    id: "bytedance/seedance-2.0-fast",
-    label: "Seedance 2.0 Fast",
-    description: "Fast video generation",
-    supportsImageInput: true,
-  },
-  {
-    id: "openai/sora-2-pro",
-    label: "Sora 2 Pro",
-    description: "High-fidelity video generation",
-    supportsImageInput: true,
-  },
-] as const satisfies readonly ModelConfig[];
-
-export type SupportedVideoModelId = (typeof OPENROUTER_VIDEO_MODELS)[number]["id"];
-
-export const DEFAULT_VIDEO_MODEL: SupportedVideoModelId = "bytedance/seedance-2.0";
-
 export function isSupportedModelId(value: string): value is SupportedModelId {
   return OPENROUTER_MODELS.some((model) => model.id === value);
 }
@@ -169,17 +144,4 @@ export function resolveImageModelId(value: string | undefined): SupportedImageMo
 
 export function imageModelSupportsImageInput(value: SupportedImageModelId): boolean {
   return OPENROUTER_IMAGE_MODELS.find((model) => model.id === value)?.supportsImageInput ?? false;
-}
-
-export function isSupportedVideoModelId(value: string): value is SupportedVideoModelId {
-  return OPENROUTER_VIDEO_MODELS.some((model) => model.id === value);
-}
-
-export function resolveVideoModelId(value: string | undefined): SupportedVideoModelId {
-  if (!value) return DEFAULT_VIDEO_MODEL;
-  return isSupportedVideoModelId(value) ? value : DEFAULT_VIDEO_MODEL;
-}
-
-export function videoModelSupportsImageInput(value: SupportedVideoModelId): boolean {
-  return OPENROUTER_VIDEO_MODELS.find((model) => model.id === value)?.supportsImageInput ?? false;
 }

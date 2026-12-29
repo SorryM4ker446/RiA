@@ -1,6 +1,6 @@
 import assert from "node:assert/strict";
 import { test } from "node:test";
-import { catalogPriceInfoSchema, openRouterImagePrices, openRouterVideoPrices } from "../../src/lib/models/catalog-prices";
+import { catalogPriceInfoSchema, openRouterImagePrices } from "../../src/lib/models/catalog-prices";
 import { formatMediaPrice, formatPriceVariant } from "../../src/features/models/catalog-pricing";
 import { openRouterProvider } from "../../src/lib/models/providers/openrouter";
 
@@ -23,20 +23,6 @@ test("image quotes preserve billing units, resolution variants and distinct prov
   assert.equal(formatted[2].amount, "$30/百万图片 Token");
   assert.equal(formatted[3].amount, "$0.014/MP");
   assert.equal(formatted[4].provider, "Provider B");
-});
-
-test("video SKUs convert cents, preserve minimum charges and describe audio, input and resolution", () => {
-  const rates = openRouterVideoPrices({
-    cents_per_image_input: "1", cents_per_video_output_second_1080p: "14",
-    duration_seconds_with_audio_4k: "0.30", reference_duration_seconds_768p: "0.07",
-    image_to_video_duration_seconds_720p: "0.10", text_to_video_duration_seconds_1080p: "0.12",
-    cents_per_second_video_continuation_2k: "31", cents_per_megapixel_second_precise: "3.5",
-    video_tokens_4k_with_video_input: "0.0000024", video_tokens_without_audio: "0.0000012",
-    minimum_cents_per_generation: "56", future_sku: "12", duration_seconds: "-1",
-  }).map(formatMediaPrice);
-  assert.deepEqual(rates.map(rate => rate.amount), ["$0.01/张", "$0.14/秒", "$0.3/秒", "$0.07/秒", "$0.1/秒", "$0.12/秒", "$0.31/秒", "$0.035/MP·秒", "$2.4/百万视频 Token", "$1.2/百万视频 Token", "最低 $0.56/次", "计费单位待确认（原始值 12）", "价格未提供"]);
-  assert.deepEqual(rates.slice(1, 10).map(rate => rate.spec), ["1080p", "含音频 · 4K", "768p", "图生视频 · 720p", "文生视频 · 1080p", "视频续接 · 2K", "精确模式", "4K · 含视频输入", "无音频"]);
-  assert.equal(rates[3].label, "参考视频输入");
   assert.equal(formatPriceVariant("future_spec_1.5k"), "future · spec · 1.5K");
 });
 
@@ -74,16 +60,6 @@ test("image catalog price discovery is bounded, uses trusted URLs and isolates e
   assert.equal(catalog.models[1].priceInfo.error, true);
   assert.equal(catalog.models[0].priceInfo.rates[0].variant, "2k");
   for (const model of catalog.models) assert.ok(catalogPriceInfoSchema.safeParse(model.priceInfo).success);
-});
-
-test("video catalogs retain every SKU even when legacy price keys are too long or pricing is empty", async t => {
-  const skus = Object.fromEntries(Array.from({ length: 15 }, (_, i) => [`future_sku_${i}`, "0.1"]));
-  skus.video_tokens_1080p_with_video_input = "0.0000047";
-  t.mock.method(globalThis, "fetch", async () => Response.json({ data: [{ id: "fixture/video", pricing: {}, pricing_skus: skus }] }));
-  const catalog = await openRouterProvider.fetchCatalog("video", new AbortController().signal);
-  assert.equal(catalog.models[0].priceInfo.rates.length, 16);
-  assert.equal(formatMediaPrice(catalog.models[0].priceInfo.rates.at(-1)).amount, "$4.7/百万视频 Token");
-  assert.ok(catalogPriceInfoSchema.safeParse(catalog.models[0].priceInfo).success);
 });
 
 test("cancelling image price discovery stops queued requests and keeps the catalog browsable", async t => {

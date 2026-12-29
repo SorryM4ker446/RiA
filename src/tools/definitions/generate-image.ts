@@ -30,7 +30,7 @@ export function hasUnseenGeneratedImage(messages: ModelMessage[]) {
 export async function runGenerateImage(input: GenerateImageInput, context: { chatId?: string | null; signal?: AbortSignal; background?: boolean; beforeSubmit?: () => Promise<void>; imageScope?: ConversationImageScope; request?: string }): Promise<GenerateImageOutput | { skipped: "referenceRequired"; note: string }> {
   context.signal?.throwIfAborted();
   // Rendering a saved image receipt does not require the generation service.
-  const [{ generateStoredMedia }, { checkImageEdit, loadLocalEditReferences }] = await Promise.all([
+  const [{ generateStoredImage }, { checkImageEdit, loadLocalEditReferences }] = await Promise.all([
     import("@/lib/media/generation"),
     import("./image-edit-binding"),
   ]).catch(failComponentLoad);
@@ -39,7 +39,7 @@ export async function runGenerateImage(input: GenerateImageInput, context: { cha
   const issue = await checkImageEdit(input, context.chatId, context.imageScope, context.request);
   if (issue && (referenceImages.length || input.localImageReferences?.length)) throw new ApiError({ code: "VALIDATION_ERROR", message: issue });
   if (issue) return { skipped: "referenceRequired", note: issue };
-  const result = await generateStoredMedia("image", {
+  const result = await generateStoredImage({
     prompt: input.prompt,
     ...(context.chatId ? { chatId: context.chatId } : {}),
     inputImages: referenceImages.map(id => ({ url: mediaUrl(id) })),

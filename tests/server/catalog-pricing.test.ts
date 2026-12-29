@@ -9,7 +9,7 @@ test("catalog token prices convert to dollars per million without rounding small
   assert.deepEqual(formatCatalogPrices({ prompt: "0", completion: "0.0" }), ["$0/百万输入 Token", "$0/百万输出 Token"]);
 });
 
-test("per-image, per-request and video prices retain their billing units", () => {
+test("per-image, per-request and duration prices retain their billing units", () => {
   assert.deepEqual(formatCatalogPrices({ image: "0.04", request: "0.003", duration_seconds: "0.08", image_output: "0.12" }), [
     "$0.04/张输入图片", "$0.003/次请求", "$0.08/秒", "$0.12/张输出图片",
   ]);

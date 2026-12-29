@@ -1,6 +1,7 @@
 import { CONTINUE_INSTRUCTION } from "../../src/lib/models/response-finish.ts";
 import { createHash } from "node:crypto";
 import { fetch as undiciFetch, MockAgent, setGlobalDispatcher } from "undici";
+import { imageProviderCall } from "./real-transport.ts";
 import { registryFixtureEntries } from "./registry-fixture.ts";
 import { marketSearchItem, marketSnapshot } from "./skill-marketplace-fixture.ts";
 
@@ -24,7 +25,7 @@ setGlobalDispatcher(agent);
 globalThis.fetch = async (input, options) => {
   const request = new Request(input, options);
   const payload = ["GET", "HEAD"].includes(request.method) ? undefined : await request.text();
-  if (process.env.RIA_HTTP_FIXTURE === "1" && request.url.endsWith("/chat/completions")
+  if (process.env.RIA_HTTP_FIXTURE === "1" && request.url === "https://openrouter.ai/api/v1/chat/completions"
     && request.method === "POST" && (payload?.includes("OFFLINE_STREAM_GATE_") || payload?.includes("OFFLINE_SUMMARY_GATE_") || payload?.includes("OFFLINE_HOLD_AFTER_SAVE"))) {
     const body = JSON.parse(payload);
     const last = body.messages?.findLast((message: { role: string }) => message.role === "user");
@@ -126,6 +127,7 @@ if (process.env.RIA_HTTP_FIXTURE === "1") {
     return { statusCode: entry ? 200 : 404, data: JSON.stringify(entry || { error: "Not found" }) };
   }).persist();
   const provider = agent.get("https://openrouter.ai");
+  const imageModel = "google/gemini-3.1-flash-image-preview";
   const catalogRow = (id, name, input, output, extra = {}) => ({
     id, name, description: `Offline fixture for ${id}`, context_length: Number(process.env.RIA_FIXTURE_CONTEXT_LENGTH ?? 200000),
     architecture: { input_modalities: input, output_modalities: output },
@@ -147,17 +149,52 @@ if (process.env.RIA_HTTP_FIXTURE === "1") {
     ],
   }, { headers: { "content-type": "application/json" } }).persist();
   provider.intercept({ path: "/api/v1/images/models", method: "GET" }).reply(200, {
-    data: [catalogRow("google/gemini-3.1-flash-image-preview", "Gemini Image Offline", ["text", "image"], ["image"])],
+    data: [catalogRow(imageModel, "Gemini Image Offline", ["text", "image"], ["image"])],
   }, { headers: { "content-type": "application/json" } }).persist();
-  provider.intercept({ path: "/api/v1/images/models/google/gemini-3.1-flash-image-preview/endpoints", method: "GET" }).reply(200, {
+  provider.intercept({ path: "/api/v1/images/models/" + imageModel + "/endpoints", method: "GET" }).reply(200, {
     endpoints: [{ supported_parameters: { input_references: { min: 0, max: 1 } } }],
-  }, { headers: { "content-type": "application/json" } }).persist();
-  provider.intercept({ path: "/api/v1/videos/models", method: "GET" }).reply(200, {
-    data: [catalogRow("bytedance/seedance-2.0", "Seedance Offline", ["text"], ["video"], { supported_parameters: [], supported_frame_images: ["first_frame"], pricing_skus: { "per-video-second": "0.08" } })],
   }, { headers: { "content-type": "application/json" } }).persist();
   provider.intercept({ path: "/api/v1/embeddings/models", method: "GET" }).reply(200, {
     data: [catalogRow("openai/text-embedding-3-small", "Embedding Offline", ["text"], ["embeddings"])],
   }, { headers: { "content-type": "application/json" } }).persist();
+  const json = { headers: { "content-type": "application/json" } };
+  const invalidImage = (statusCode: number) => {
+    process.send?.({ type: "provider-call", stream: false, messages: [], toolCount: 0 });
+    return { statusCode, data: JSON.stringify({ error: { code: statusCode, message: "Invalid offline image request" } }), responseOptions: json };
+  };
+  // Image-only catalog entries cannot be invoked through chat completions.
+  provider.intercept({ path: "/api/v1/chat/completions", method: "POST", body: raw => {
+    const body = JSON.parse(String(raw));
+    return body.model === imageModel || body.modalities?.includes("image") || body.response_format === "b64_json";
+  } }).reply(() => invalidImage(404)).persist();
+  // OFFLINE_DRAW_TEXT leaves the picture pending long enough to inspect its position in the answer.
+  for (const slow of [true, false]) {
+    const reply = provider.intercept({ path: "/api/v1/images", method: "POST",
+      body: raw => !slow || String(raw).includes("slow picture of a lighthouse"),
+    }).reply(options => {
+      let body, call;
+      try {
+        body = JSON.parse(String(options.body));
+        call = imageProviderCall(body, imageModel);
+      } catch { return invalidImage(body?.model && body.model !== imageModel ? 404 : 400); }
+      process.send?.(call);
+      if (body.prompt?.includes("OFFLINE_IMAGE_FAILURE")) {
+        return { statusCode: 503, data: JSON.stringify({ error: { code: 503, message: "Offline image outage" } }), responseOptions: json };
+      }
+      let image = "iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mP8/x8AAwMCAO+ip1sAAAAASUVORK5CYII=";
+      if (body.prompt?.includes("OFFLINE_LARGE_IMAGE")) {
+        const bytes = Buffer.alloc(8 * 1024 * 1024 + 1);
+        Buffer.from(image, "base64").copy(bytes);
+        image = bytes.toString("base64");
+      }
+      return { statusCode: 200, responseOptions: json, data: JSON.stringify({
+        created: Math.floor(Date.now() / 1000), data: [{ b64_json: image, media_type: "image/png" }],
+        usage: { prompt_tokens: 10, completion_tokens: 10, total_tokens: 20, cost: 0.0123 },
+      }) };
+    });
+    if (slow) reply.delay(2_500);
+    reply.persist();
+  }
   provider.intercept({ path: "/api/v1/chat/completions", method: "POST", body: raw => {
     const body = JSON.parse(String(raw));
     return body.model === "anthropic/claude-opus-4.6" && JSON.stringify(body.messages).includes("OFFLINE_PRIMARY_FAILURE");
@@ -201,16 +238,6 @@ if (process.env.RIA_HTTP_FIXTURE === "1") {
     const body = JSON.parse(String(options.body));
     return JSON.stringify({ id: "offline-slow-title", model: body.model, usage: { prompt_tokens: 10, completion_tokens: 5, total_tokens: 15 }, choices: [{ index: 0, message: { role: "assistant", content: JSON.stringify({ title: "迟到的离线标题" }) }, finish_reason: "stop" }] });
   }).delay(3_000).persist();
-  // A picture asked for by OFFLINE_DRAW_TEXT takes a moment to make, so its place in the answer can be seen while it is made.
-  provider.intercept({ path: "/api/v1/chat/completions", method: "POST", body: raw => {
-    const body = JSON.parse(String(raw));
-    return body.stream !== true && body.modalities?.includes("image") && JSON.stringify(body.messages).includes("slow picture of a lighthouse");
-  } }).reply(200, options => {
-    const body = JSON.parse(String(options.body));
-    process.send({ type: "provider-call", stream: false, messages: body.messages, toolCount: 0 });
-    const png = "iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mP8/x8AAwMCAO+a8XcAAAAASUVORK5CYII=";
-    return JSON.stringify({ id: "offline-slow-image", model: body.model, usage: { prompt_tokens: 10, completion_tokens: 10, total_tokens: 20, cost: 0.0123 }, choices: [{ index: 0, message: { role: "assistant", content: "", images: [{ type: "image_url", image_url: { url: `data:image/png;base64,${png}` } }] }, finish_reason: "stop" }] });
-  }).delay(2_500).persist();
   // OFFLINE_SLOW_PROVIDER: the provider takes a few seconds to answer, so the call stays in flight and holds its place meanwhile.
   provider.intercept({ path: "/api/v1/chat/completions", method: "POST", body: raw => {
     const body = JSON.parse(String(raw));
@@ -330,16 +357,6 @@ if (process.env.RIA_HTTP_FIXTURE === "1") {
         content = JSON.stringify({ verdicts: [{ id: 1, decision: allow ? "allow" : "ask", reason: allow ? "复制路径已明确。" : "请确认删除指定文件。" }] });
       }
       const base = { id: "offline-completion", model: body.model, usage: { prompt_tokens: 10, completion_tokens: 10, total_tokens: 20 } };
-      if (body.modalities?.includes("image")) {
-        const png = "iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mP8/x8AAwMCAO+a8XcAAAAASUVORK5CYII=";
-        let image = png;
-        if (prompt.includes("OFFLINE_LARGE_IMAGE")) {
-          const bytes = Buffer.alloc(8 * 1024 * 1024 + 1);
-          Buffer.from(png, "base64").copy(bytes);
-          image = bytes.toString("base64");
-        }
-        return JSON.stringify({ ...base, usage: { ...base.usage, cost: 0.0123 }, choices: [{ index: 0, message: { role: "assistant", content: "", images: [{ type: "image_url", image_url: { url: `data:image/png;base64,${image}` } }] }, finish_reason: "stop" }] });
-      }
       if (body.stream) {
         const sinceRequest = body.messages.slice(body.messages.findLastIndex(message => message.role === "user") + 1);
         if (prompt.includes("OFFLINE_MEMORY_NOTE") && !sinceRequest.some(message => message.role === "tool")) {
@@ -866,11 +883,4 @@ if (process.env.RIA_HTTP_FIXTURE === "1") {
       : /医疗|医院/u.test(text) ? [0, 1, 0] : [0, 0, 1];
     return { statusCode: 200, data: JSON.stringify({ object: "list", model: body.model, data: values.map((text: string, index: number) => ({ object: "embedding", index, embedding: vector(text) })), usage: { prompt_tokens: values.length, total_tokens: values.length } }), responseOptions: { headers: { "content-type": "application/json" } } };
   }).persist();
-  provider.intercept({ path: "/api/v1/videos", method: "POST" }).reply(200, options => {
-    const body = JSON.parse(String(options.body));
-    process.send({ type: "provider-call", stream: false, messages: [{ role: "user", content: body.prompt }] });
-    return JSON.stringify({ id: "offline-video", polling_url: "https://openrouter.ai/api/v1/videos/offline-video", status: "queued" });
-  }, { headers: { "content-type": "application/json" } }).persist();
-  provider.intercept({ path: "/api/v1/videos/offline-video", method: "GET" }).reply(200, { id: "offline-video", polling_url: "https://openrouter.ai/api/v1/videos/offline-video", status: "completed", unsigned_urls: ["https://media.example.invalid/offline.mp4"] }, { headers: { "content-type": "application/json" } }).persist();
-  agent.get("https://media.example.invalid").intercept({ path: "/offline.mp4", method: "GET" }).reply(200, Buffer.from([0, 0, 0, 24, 102, 116, 121, 112, 105, 115, 111, 109, 0, 0, 0, 0, 105, 115, 111, 109]), { headers: { "content-type": "video/mp4" } }).persist();
 }

@@ -1,4 +1,5 @@
-import { t } from "@/lib/locale";
+import { t, tf } from "@/lib/locale";
+import type { ImageConstraints } from "@/lib/models/preferences-schema";
 import { MEDIA_LIMITS } from "./limits-constants";
 
 export { MEDIA_LIMITS } from "./limits-constants";
@@ -7,6 +8,28 @@ export const IMAGE_MEDIA_TYPES = ["image/png", "image/jpeg", "image/webp", "imag
 export const DOCUMENT_ATTACHMENT_TYPES = ["application/pdf", "application/vnd.openxmlformats-officedocument.wordprocessingml.document"] as const;
 export const CHAT_ATTACHMENT_TYPES = [...IMAGE_MEDIA_TYPES, ...DOCUMENT_ATTACHMENT_TYPES] as const;
 export const CHAT_DOCUMENT_CHARACTERS = 100_000;
+
+export function imageConstraintError(limits: ImageConstraints | undefined, references: number) {
+  if (limits?.outputSupported === false) return t("lib.media.imageOutputUnsupported");
+  if ((limits?.minReferences ?? 0) > Math.min(MEDIA_LIMITS.referenceCount, limits?.maxReferences ?? MEDIA_LIMITS.referenceCount)) {
+    return t("lib.media.imageReferenceRangeUnsupported");
+  }
+  if (limits?.minReferences !== undefined && references < limits.minReferences) {
+    return tf("lib.media.tooFewReferences", { count: limits.minReferences });
+  }
+  if (limits?.maxReferences !== undefined && references > limits.maxReferences) {
+    return tf("lib.media.tooManyReferences", { count: limits.maxReferences });
+  }
+  return null;
+}
+
+/** A catalog entry has no endpoint probe yet. A saved model must have a
+ * verified endpoint if every request requires a reference. */
+export function imageModelUnavailable(limits: ImageConstraints | undefined, endpointImageInput?: boolean | null) {
+  const minimum = limits?.minReferences ?? 0;
+  return imageConstraintError(limits, minimum) ??
+    (minimum > 0 && endpointImageInput !== undefined && endpointImageInput !== true ? t("lib.media.noImageEndpoint") : null);
+}
 
 export function isDocumentAttachment(mediaType: string) {
   return (DOCUMENT_ATTACHMENT_TYPES as readonly string[]).includes(mediaType);

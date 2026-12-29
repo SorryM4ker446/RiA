@@ -8,10 +8,17 @@ import { Button } from "@/components/ui/button";
 import { Spinner } from "@/components/ui/spinner";
 import { Empty, EmptyHeader, EmptyTitle, EmptyDescription } from "@/components/ui/empty";
 import { modelRefKey } from "@/lib/models/preferences-schema";
+import { imageConstraintError, imageModelUnavailable } from "@/lib/media/limits";
 import type { CatalogModel } from "@/lib/models/providers/types";
 import { CatalogPriceDetails } from "@/features/models/catalog-price-details";
 
 const BATCH_SIZE = 8;
+
+export function ImageModelNotice({ model, catalog }: { model: Pick<CatalogModel, "imageConstraints" | "endpointImageInput">; catalog?: boolean }) {
+  const notice = imageModelUnavailable(model.imageConstraints, catalog ? undefined : model.endpointImageInput)
+    ?? imageConstraintError(model.imageConstraints, 0);
+  return notice && <p className="text-xs text-muted-foreground">{notice}</p>;
+}
 
 /**
  * pending: models being added now; only their own button waits. loading: the
@@ -72,9 +79,10 @@ export function CatalogResults({ models, added, busy, pending, loading = false, 
               <div className="flex min-w-0 flex-col gap-1">
                 <p className="break-words font-medium tracking-label">{item.name}</p>
                 <p className="break-all font-mono text-xs text-muted-foreground">{`${item.modelId}${item.contextLength ? ` · ${tf("models.catalog.contextLength", { tokens: formatNumber(item.contextLength) })}` : ""}${item.supportsImageInput ? ` · ${t("models.catalog.imageInput")}` : ""}${item.supportsTools ? ` · ${t("models.catalog.toolCall")}` : ""}`}</p>
+                <ImageModelNotice model={item} catalog />
                 <CatalogPriceDetails name={item.name} pricing={item.pricing} info={item.priceInfo} />
               </div>
-              <Button size="sm" variant={added.has(modelRefKey(item)) ? "outline" : "default"} disabled={busy || added.has(modelRefKey(item)) || pending.has(modelRefKey(item))} aria-busy={pending.has(modelRefKey(item)) || undefined} onClick={() => onAdd(item)}>{added.has(modelRefKey(item)) ? t("models.alreadyAdded") : t("models.add")}</Button>
+              <Button size="sm" variant={added.has(modelRefKey(item)) ? "outline" : "default"} disabled={busy || !!imageModelUnavailable(item.imageConstraints) || added.has(modelRefKey(item)) || pending.has(modelRefKey(item))} aria-busy={pending.has(modelRefKey(item)) || undefined} onClick={() => onAdd(item)}>{added.has(modelRefKey(item)) ? t("models.alreadyAdded") : t("models.add")}</Button>
             </li>)}</ul>
             {/* The count below already says when everything is shown; the hint only points at more. */}
             {count < models.length && <p className="catalog-scroll-hint">{t("ui.models.catalog-results.scrollDownToShowMoreModels")}</p>}

@@ -1,10 +1,14 @@
 import { createOpenRouter } from "@openrouter/ai-sdk-provider";
-import type { ImageModelV3 } from "@ai-sdk/provider";
+import { UnsupportedFunctionalityError } from "@ai-sdk/provider";
 import { z } from "zod";
+import { GENERATED_IMAGE_RESPONSE_BYTES, MEDIA_LIMITS } from "@/lib/media/limits-constants";
+import { IMAGE_MEDIA_TYPES } from "@/lib/media/limits";
 import { BodyReadError, readLimitedJson } from "@/lib/models/catalog-read";
+import { imageDimensions } from "@/lib/models/input-size";
 import { libraryModes, reasoningEfforts, type ReasoningCapability } from "@/lib/models/preferences-schema";
-import { openRouterImagePrices, openRouterVideoPrices } from "@/lib/models/catalog-prices";
-import { CatalogFetchError, type CatalogGenerator, type CatalogModel, type ModelProvider, type ReasoningPreference } from "@/lib/models/providers/types";
+import { openRouterImagePrices } from "@/lib/models/catalog-prices";
+import { openRouterCatalogCapabilities, openRouterCatalogFields } from "@/lib/models/catalog-outputs";
+import { CatalogFetchError, ImageResponseError, type CatalogGenerator, type CatalogModel, type ImageModelV3, type ModelProvider, type ReasoningPreference } from "@/lib/models/providers/types";
 
 const catalogMaxBodyBytes = 8 * 1024 * 1024;
 const openRouterSettings = {
@@ -18,32 +22,97 @@ const openRouterSettings = {
   },
 };
 const openrouter = createOpenRouter(openRouterSettings);
-const imageResponseCost = z.object({ usage: z.object({ cost: z.number().nonnegative() }) });
+const optionalCount = z.number().int().nonnegative().optional().catch(undefined);
+const imageUsage = z.object({
+  usage: z.object({
+    prompt_tokens: optionalCount, completion_tokens: optionalCount, total_tokens: optionalCount,
+    cost: z.number().nonnegative().optional().catch(undefined),
+  }).optional().catch(undefined),
+});
+const imageOutput = z.object({
+  data: z.tuple([z.object({ b64_json: z.string().min(4), media_type: z.enum(IMAGE_MEDIA_TYPES).nullish() })]),
+});
+// An explicit refusal can be retried on a compatible fallback. A partial
+// result, including a usage object without a price, is a different outcome.
+const imageRefusal = z.strictObject({
+  error: z.object({ message: z.string().trim().min(1) }),
+  openrouter_metadata: z.unknown().optional(), user_id: z.string().optional(),
+});
 
+async function decodeImageResult({ b64_json: encoded, media_type: declared }: z.infer<typeof imageOutput>["data"][0]) {
+  if (encoded.length % 4 || !/^[A-Za-z0-9+/]+={0,2}$/.test(encoded) ||
+      Buffer.byteLength(encoded, "base64") > MEDIA_LIMITS.generatedImageBytes) return null;
+  const bytes = Buffer.from(encoded, "base64");
+  // Keep non-raster input away from the native decoder. Match the pixel limit
+  // for local image reads, counting all pages of an animated result together.
+  const limitInputPixels = 25_000_000;
+  const size = imageDimensions(bytes);
+  if (!size || size.width * size.height > limitInputPixels) return null;
+  const { default: sharp } = await import("sharp");
+  const image = sharp(bytes, { failOn: "warning", limitInputPixels, pages: -1 });
+  const info = await image.metadata();
+  const mediaType = `image/${info.format}`;
+  if (!IMAGE_MEDIA_TYPES.some(type => type === mediaType) || (declared && declared !== mediaType) ||
+      info.width * info.height > limitInputPixels) return null;
+  // Metadata alone can succeed even if the pixel data is truncated or corrupt.
+  await image.stats();
+  return bytes;
+}
+
+// The dedicated image catalog includes models that cannot use chat completions.
+// Route edits and generation through the same endpoint, with one charge per call.
 function createImageModel(modelId: string): ImageModelV3 {
   return {
     specificationVersion: "v3", provider: "openrouter", modelId, maxImagesPerCall: 1,
-    async doGenerate(options) {
-      // The SDK exposes image tokens but drops the cost from the same response.
-      // Keep the metadata local to this call so concurrent generations cannot mix charges.
-      let reportedCost: Promise<number | undefined> | undefined;
-      const model = createOpenRouter({ ...openRouterSettings, fetch: async (input, init) => {
-        const response = await fetch(input, init);
-        if (response.ok) {
-          reportedCost = response.clone().json().then(
-            body => imageResponseCost.safeParse(body).data?.usage.cost,
-            () => undefined,
-          );
+    async doGenerate({ prompt, files, n, mask, headers, size, aspectRatio, seed, abortSignal }) {
+      abortSignal?.throwIfAborted();
+      const key = openRouterKey();
+      if (!key) throw new ImageResponseError(401);
+      if (mask || n !== 1) throw new UnsupportedFunctionalityError({ functionality: mask ? "image mask" : "multiple images" });
+      const references = files?.map(file => {
+        if (file.type !== "file" || !(IMAGE_MEDIA_TYPES as readonly string[]).includes(file.mediaType)) {
+          throw new UnsupportedFunctionalityError({ functionality: "non-local or unsupported image reference" });
         }
-        return response;
-      } }).imageModel(modelId);
-      const result = await model.doGenerate(options);
-      const cost = await reportedCost;
-      if (cost === undefined) return result;
-      // The image SDK forwards only the images array from provider metadata.
-      return { ...result, providerMetadata: {
-        ...result.providerMetadata, openrouter: { images: [{ requestCost: cost }] },
-      } };
+        const base64 = typeof file.data === "string" ? file.data : Buffer.from(file.data).toString("base64");
+        return { type: "image_url", image_url: { url: `data:${file.mediaType};base64,${base64}` } };
+      });
+      const requestHeaders = new Headers(openRouterSettings.headers);
+      for (const [name, value] of Object.entries(headers ?? {})) if (value !== undefined) requestHeaders.set(name, value);
+      requestHeaders.set("Content-Type", "application/json");
+      requestHeaders.set("Authorization", `Bearer ${key}`);
+      const timestamp = new Date();
+      let response: Response | undefined;
+      let body: unknown;
+      try {
+        response = await fetch(`${openRouterSettings.baseURL}/images`, {
+          method: "POST", headers: requestHeaders, signal: abortSignal, cache: "no-store", redirect: "error",
+          body: JSON.stringify({
+            model: modelId, prompt: prompt || undefined, n, response_format: "b64_json", size, aspect_ratio: aspectRatio, seed,
+            input_references: references?.length ? references : undefined,
+          }),
+        });
+        body = await readLimitedJson(response, response.ok ? GENERATED_IMAGE_RESPONSE_BYTES : 64 * 1024);
+      } catch {
+        abortSignal?.throwIfAborted();
+        // A reset can arrive after the provider accepted the entire POST, even
+        // before the first response header. Never re-submit on missing evidence.
+        throw new ImageResponseError(response?.status, {}, true);
+      }
+      const usage = imageUsage.safeParse(body).data?.usage;
+      const measurement = {
+        usage: { inputTokens: usage?.prompt_tokens, outputTokens: usage?.completion_tokens, totalTokens: usage?.total_tokens },
+        ...(usage?.cost === undefined ? {} : { providerMetadata: { openrouter: { images: [{ requestCost: usage.cost }] } } }),
+      };
+      const result = response.ok && imageOutput.safeParse(body).data?.data[0];
+      const image = result && await decodeImageResult(result).catch(() => null);
+      if (!image) {
+        // A gateway timeout can carry a complete error envelope even while
+        // generation continues at the upstream provider.
+        const timedOut = response.status === 504 || response.status === 524;
+        const uncertain = usage?.cost === undefined && (response.ok || timedOut || !imageRefusal.safeParse(body).success);
+        throw new ImageResponseError(response.status, measurement, uncertain);
+      }
+      return { images: [image], warnings: [], response: { timestamp, modelId, headers: undefined }, ...measurement };
     },
   };
 }
@@ -52,21 +121,12 @@ function openRouterKey() {
   return process.env.OPENROUTER_API_KEY?.trim() ?? "";
 }
 
-// OpenRouter ids are `author/name`. This shape lives with the adapter because it
-// is OpenRouter's convention; no other provider has to learn it.
-const openRouterModelIdSchema = z.string().max(200).regex(/^[a-zA-Z0-9][\w.-]{0,99}\/[a-zA-Z0-9][\w.:+-]{0,159}$/);
-
-const rawModel = z.object({
-  id: z.string().min(1).max(200), name: z.string().max(240).nullable().optional(), description: z.string().max(2000).nullable().optional(),
+const openRouterModelIdSchema = openRouterCatalogFields.shape.id;
+const rawModel = openRouterCatalogFields.extend({
+  name: z.string().max(240).nullable().optional(), description: z.string().max(2000).nullable().optional(),
   context_length: z.number().int().positive().nullable().optional(),
-  top_provider: z.object({ context_length: z.number().int().positive().nullish(), max_completion_tokens: z.number().int().positive().nullish() }).nullish(),
-  architecture: z.object({ modality: z.string().optional(), input_modalities: z.array(z.string()).optional(), output_modalities: z.array(z.string()).optional() }).passthrough().nullable().optional(),
   supported_parameters: z.union([z.array(z.string()), z.record(z.string(), z.unknown())]).nullable().optional(),
   reasoning: z.unknown().optional(),
-  supported_frame_images: z.array(z.string()).nullable().optional(),
-  supported_durations: z.array(z.unknown()).nullable().optional(),
-  supported_resolutions: z.array(z.unknown()).nullable().optional(),
-  supported_aspect_ratios: z.array(z.unknown()).nullable().optional(),
   pricing: z.record(z.string(), z.unknown()).nullable().optional(),
   pricing_skus: z.record(z.string(), z.unknown()).nullable().optional(),
 }).passthrough();
@@ -104,38 +164,50 @@ function closestEffort(wanted: NonNullable<ReasoningPreference["effort"]>, offer
   }, offered.find(effort => effort !== "none") ?? wanted);
 }
 
-/**
- * A chat catalog row whose model also outputs pictures or video is an image or
- * video model (Nano Banana and the like): the text catalog lists it because it
- * writes text beside what it makes. Such a model is offered for those modes,
- * from their own catalogs, never as a chat model. A model that reads images and
- * writes only text is a chat model.
- */
-const mediaOutputs = (outputs: string[]) => outputs.filter((output): output is "image" | "video" => output === "image" || output === "video");
-
 const isGenerator = (item: CatalogModel | { generator: CatalogGenerator }): item is { generator: CatalogGenerator } => "generator" in item;
+
+const referenceRange = z.object({ min: optionalCount, max: optionalCount });
+const imageFormats = z.object({ values: z.array(z.string()).min(1) });
+function imageConstraints(parameters: Record<string, unknown> | string[]) {
+  if (Array.isArray(parameters)) return {};
+  const range = referenceRange.safeParse(parameters.input_references).data;
+  const formats = imageFormats.safeParse(parameters.output_format).data?.values;
+  return {
+    ...(range?.min !== undefined && { minReferences: range.min }),
+    ...(range?.max !== undefined && { maxReferences: range.max }),
+    ...(formats && { outputSupported: formats.some(format => {
+      const type = format.trim().toLowerCase().replace(/^image\//, "");
+      return type === "jpg" || IMAGE_MEDIA_TYPES.some(mediaType => mediaType === `image/${type}`);
+    }) }),
+  };
+}
 
 function normalizeOpenRouterRow(value: unknown, mode: (typeof libraryModes)[number]): CatalogModel | { generator: CatalogGenerator } | null {
   const parsed = rawModel.safeParse(value);
-  if (!parsed.success || !openRouterModelIdSchema.safeParse(parsed.data.id).success) return null;
+  if (!parsed.success) return null;
   const row = parsed.data;
-  const modality = row.architecture?.modality?.toLowerCase().split("->");
-  const inputs = (row.architecture?.input_modalities ?? modality?.[0]?.split("+") ?? []).map(value => value.toLowerCase());
-  const outputs = (row.architecture?.output_modalities ?? modality?.at(-1)?.split("+") ?? []).map(value => value.toLowerCase());
+  const { maxOutputTokens, outputDeclarations, outputs, imageInput, supported } = openRouterCatalogCapabilities(row, mode);
+  // Any video output rules out chat, even on a row with no completion
+  // capacity. Only unanimous image declarations can add an image capability.
+  const video = outputs.includes("video");
+  if (mode === "chat" && (video || (maxOutputTokens !== 0 && outputs.includes("image")))) {
+    const media: CatalogGenerator["outputs"] = [];
+    if (maxOutputTokens !== 0 && outputDeclarations.every(types => types.includes("image"))) media.push("image");
+    if (video) media.push("video");
+    return { generator: { modelId: row.id, outputs: media } };
+  }
+  if (!supported) return null;
   const parameters = row.supported_parameters ?? [];
   const parameterNames = Array.isArray(parameters) ? parameters : Object.keys(parameters);
-  const frameImages = row.supported_frame_images ?? [];
-  if (mode === "chat" && mediaOutputs(outputs).length) return { generator: { modelId: row.id, outputs: mediaOutputs(outputs) } };
-  if (mode === "chat" && !outputs.includes("text")) return null;
   return {
     providerId: "openrouter",
     modelId: row.id,
     name: row.name?.trim() || row.id,
     description: row.description?.slice(0, 2000) ?? "",
     modes: [mode],
-    supportsImageInput: mode === "video"
-      ? frameImages.length > 0
-      : inputs.includes("image") || parameterNames.some(x => ["image", "input_image", "frame_images", "input_references"].includes(x)),
+    ...(mode === "image" ? { imageConstraints: imageConstraints(parameters) } : {}),
+    ...(imageInput !== undefined && { providerSupportsImageInput: imageInput }),
+    supportsImageInput: imageInput ?? parameterNames.some(x => x === "image" || x === "input_image" || (mode === "image" && x === "input_references")),
     endpointImageInput: null,
     supportsTools: mode === "chat" && parameterNames.some(x => ["tools", "tool_choice"].includes(x)),
     ...(mode === "chat" ? { outputs } : {}),
@@ -147,16 +219,14 @@ function normalizeOpenRouterRow(value: unknown, mode: (typeof libraryModes)[numb
     providerSearch: /:online$/.test(row.id) || Object.keys(row.pricing ?? row.pricing_skus ?? {}).some(key => key.includes("search")) || parameterNames.some(x => /web[_-]?search/i.test(x)),
     ...(mode === "chat" ? { reasoning: reasoningCapability(row.reasoning, parameterNames) } : {}),
     contextLength: row.context_length && row.top_provider?.context_length ? Math.min(row.context_length, row.top_provider.context_length) : row.context_length ?? row.top_provider?.context_length ?? null,
-    maxOutputTokens: row.top_provider?.max_completion_tokens ?? null,
+    maxOutputTokens: maxOutputTokens || null,
     pricing: Object.fromEntries(Object.entries({ ...row.pricing_skus, ...row.pricing }).filter(([k, v]) => k.length <= 40 && ["string", "number"].includes(typeof v) && String(v).length <= 80).slice(0, 12).map(([k, v]) => [k, String(v)])),
-    ...(mode === "video" ? { priceInfo: { rates: openRouterVideoPrices(row.pricing_skus ?? row.pricing ?? {}), updatedAt: new Date().toISOString(), error: false } } : {}),
   };
 }
 
 const openRouterCatalogUrls: Record<(typeof libraryModes)[number], string> = {
   chat: "https://openrouter.ai/api/v1/models?output_modalities=text",
   image: "https://openrouter.ai/api/v1/images/models",
-  video: "https://openrouter.ai/api/v1/videos/models",
   embedding: "https://openrouter.ai/api/v1/embeddings/models",
 };
 
@@ -190,7 +260,7 @@ async function fetchOpenRouterCatalog(mode: (typeof libraryModes)[number], signa
   if (!envelope.success) throw new CatalogFetchError("invalidShape");
   const seen = new Set<string>();
   const models: CatalogModel[] = [];
-  const generators: CatalogGenerator[] = [];
+  const generators = new Map<string, CatalogGenerator>();
   let invalidRows = 0;
   // A handful of malformed or duplicated rows is normal for a live third-party
   // feed and says nothing about the rows that parsed cleanly. Discarding the
@@ -201,13 +271,26 @@ async function fetchOpenRouterCatalog(mode: (typeof libraryModes)[number], signa
     const item = normalizeOpenRouterRow(value, mode);
     // Left out on purpose, not malformed: it is not counted as a skipped row.
     if (!item) { invalidRows++; continue; }
-    if (isGenerator(item)) { generators.push(item.generator); continue; }
+    if (isGenerator(item)) {
+      const { modelId, outputs } = item.generator;
+      const previous = generators.get(modelId);
+      generators.set(modelId, previous ? { modelId, outputs: [...new Set([...previous.outputs, ...outputs])] } : item.generator);
+      continue;
+    }
     const model: CatalogModel = item;
     if (seen.has(model.modelId)) { invalidRows++; continue; }
     seen.add(model.modelId);
     models.push(model);
   }
-  if (models.length === 0 && generators.length === 0) throw new CatalogFetchError("emptyCatalog", invalidRows ? String(invalidRows) : undefined);
+  if (models.length === 0 && generators.size === 0) throw new CatalogFetchError("emptyCatalog", invalidRows ? String(invalidRows) : undefined);
+  if (mode === "chat") {
+    // A separate text row can coexist with image generation, but conflicting
+    // video outputs in this response rule out chat regardless of row order.
+    for (const [id, generator] of generators) {
+      if (seen.has(id) && !generator.outputs.includes("video")) generators.delete(id);
+    }
+    return { models: models.filter(model => !generators.has(model.modelId)), invalidRows, generators: [...generators.values()] };
+  }
   if (mode === "image") {
     // Price discovery is bounded and shares the catalog's cancellation. Never
     // follow the feed's endpoint URLs: construct them on the trusted API host.
@@ -239,14 +322,14 @@ async function fetchOpenRouterCatalog(mode: (typeof libraryModes)[number], signa
       }
     }));
   }
-  return { models, invalidRows, ...(mode === "chat" ? { generators: generators.filter(generator => !seen.has(generator.modelId)) } : {}) };
+  return { models, invalidRows };
 }
 
 export const openRouterProvider: ModelProvider = {
   id: "openrouter",
   displayName: "OpenRouter",
   isTrustedModelId: (value) => openRouterModelIdSchema.safeParse(value).success,
-  offeredModes: ["chat", "image", "video", "embedding"],
+  offeredModes: ["chat", "image", "embedding"],
   isConfigured: () => Boolean(openRouterKey()),
   // With no effort chosen nothing is sent, so the model's own default stands. A
   // model that must reason rejects being turned off, and one not known to be
@@ -263,7 +346,6 @@ export const openRouterProvider: ModelProvider = {
   fetchCatalog: fetchOpenRouterCatalog,
   createChatModel: (modelId) => openrouter(modelId),
   createImageModel,
-  createVideoModel: (modelId) => openrouter.videoModel(modelId),
   createEmbeddingModel: (modelId) => openrouter.textEmbeddingModel(modelId),
   probeImageInput: async (modelId) => {
     if (!openRouterModelIdSchema.safeParse(modelId).success) return null;

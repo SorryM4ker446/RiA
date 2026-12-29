@@ -14,7 +14,7 @@ import { conversationModel, conversationModelSelect } from "@/lib/chat/conversat
 import { requireConversationWorkspace } from "@/lib/local-files/workspace";
 import { terminalInputSchema } from "@/lib/terminal/schema";
 import { TERMINAL_FOLDER_TOOLS } from "@/tools/terminal-companions";
-import { getRegenerationSnapshot } from "@/lib/chat/store";
+import { assertRegenerableBranch, getRegenerationSnapshot } from "@/lib/chat/store";
 import { mapStoredMessagesToUI } from "@/features/chat/page-utils";
 
 export async function readChatRequest(req: Request) {
@@ -97,18 +97,6 @@ export async function resolveChatRequest(submission: ChatSubmission) {
     if (!latestUserMessage) throw new ApiError({ code: "VALIDATION_ERROR", message: t("server.chat.invalidParts") });
     if (body.chatOnly) delete latestUserMessage.workspaceReferences;
   }
-  // Read once here so the chat call and every auxiliary call in the same turn
-  // reason the same way, instead of each reading it at a different moment.
-  const settings = await getModelPreferences();
-  // A task's conversation takes its model, memory switch and reasoning from the
-  // task; another, its model from a template that names one.
-  const { task, assistant, bound, memoryOff, thinking } = await conversationModel(existing, settings.thinking);
-  if (bound && body.model && (body.model.providerId !== bound.providerId || body.model.modelId !== bound.modelId)) {
-    throw new ApiError({ code: "VALIDATION_ERROR", message: task ? "This conversation belongs to a task and uses the task's model; change the model on the task." : t("errors.thisConversationUsesATemplateAssignedModelRemove") });
-  }
-  const modelRef = await preferredModel("chat", bound ?? body.model);
-  const model = await modelInLibrary("chat", modelRef);
-  const reasoning = thinking ?? settings.thinking;
   if (body.storedHistory && isApprovalResume && existing) {
     // Only the current reply may continue. An older one could otherwise skip
     // instructions received after it, even if its tool decision was still pending.
@@ -127,16 +115,29 @@ export async function resolveChatRequest(submission: ChatSubmission) {
     }) : null;
     const stored = reply ? await db.message.findFirst({
       where: { chatId, role: "user", OR: [{ createdAt: { lt: reply.createdAt } }, { createdAt: reply.createdAt, id: { lt: reply.id } }] },
-      orderBy: [{ createdAt: "desc" }, { id: "desc" }], select: { content: true },
+      orderBy: [{ createdAt: "desc" }, { id: "desc" }], select: { id: true, createdAt: true, content: true },
     }) : !isApprovalResume ? await db.message.findFirst({
-      where: { chatId, role: "user", ...identity }, select: { content: true },
+      where: { chatId, role: "user", ...identity }, select: { id: true, createdAt: true, content: true },
     }) : null;
+    if (!isApprovalResume) await assertRegenerableBranch(db, chatId, stored, body.messageId);
     const savedUser = stored ? decodePersistedUserMessage(stored.content) : null;
     const resumeRunId = savedUser?.resumeRunId;
     if (resumeRunId) latestUserMessage.resumeRunId = resumeRunId;
     else delete latestUserMessage.resumeRunId;
     latestUserMessage.workspaceReferences = savedUser?.workspaceReferences;
   }
+  // Validate the branch before resolving a model. An older workspace may
+  // have only historical media and no chat model configured.
+  const settings = await getModelPreferences();
+  // A task's conversation takes its model, memory switch and reasoning from the
+  // task; another, its model from a template that names one.
+  const { task, assistant, bound, memoryOff, thinking } = await conversationModel(existing, settings.thinking);
+  if (bound && body.model && (body.model.providerId !== bound.providerId || body.model.modelId !== bound.modelId)) {
+    throw new ApiError({ code: "VALIDATION_ERROR", message: task ? "This conversation belongs to a task and uses the task's model; change the model on the task." : t("errors.thisConversationUsesATemplateAssignedModelRemove") });
+  }
+  const modelRef = await preferredModel("chat", bound ?? body.model);
+  const model = await modelInLibrary("chat", modelRef);
+  const reasoning = thinking ?? settings.thinking;
   if (latestUserMessage?.resumeRunId && !existing) {
     throw new ApiError({ code: "NOT_FOUND", message: t("server.conversation.notFound") });
   }

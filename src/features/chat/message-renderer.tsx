@@ -10,7 +10,7 @@ import { storedUpdates } from "./steering-display";
 import { replyResults } from "./reply-presentation";
 import { Button } from "@/components/ui/button";
 import { useAwaitingFirstLoad } from "@/lib/use-awaiting-first-load";
-import { getFileParts, hasLaterUserMessage, readText } from "@/features/chat/page-utils";
+import { canRegenerateInChat, editRequiresResend, getFileParts, readText } from "@/features/chat/page-utils";
 import { writeToClipboard } from "@/lib/clipboard";
 import { motionDurationMs } from "@/lib/ui/motion";
 import { ArrowDown } from "lucide-react";
@@ -617,6 +617,7 @@ export function MessageRenderer({
     : { id: ARRIVING_ROW, role: "user", parts: [{ type: "text", text: arrivingQuestion }] }, [arrivingQuestion]);
   const shown = showsArriving && arrivingMessage ? [arrivingMessage] : messages;
   const shownStatus: typeof status = showsArriving ? "submitted" : status;
+  const media = { images: imageByMessageId, videos: videoByMessageId };
 
   const showNavigation = !awaitingFirstHistoryLoad && messages.length > 1 && messages.some(message => message.role === "user");
 
@@ -652,7 +653,6 @@ export function MessageRenderer({
       <div className="chat-welcome flex min-h-40 flex-1 flex-col items-center justify-center gap-2 text-center">
         <h1 className="chat-welcome-title">
           {modelMode === "image" ? t("ui.chat.message-renderer.bringYourImaginationIntoView")
-            : modelMode === "video" ? t("ui.chat.message-renderer.turnInspirationIntoMotion")
             : t("ui.chat.message-renderer.whatWouldYouLikeToWork")}
         </h1>
         <p className="chat-welcome-description">{t("chat.messages.empty")}</p>
@@ -665,15 +665,17 @@ export function MessageRenderer({
         const pending = pendingMessageIds.has(message.id);
         const arriving = showsArriving || (inLiveTurn && message.role === "user" && (isLast || sentMessage?.id === message.id));
         const isEditing = editingMessageId === message.id;
+        const resendsEdited = isEditing && editRequiresResend(messages, message.id, modelMode, media);
         const key = showsArriving || message.id === arrivedAs ? ARRIVING_ROW : JSON.stringify([activeChatId, message.id]);
         const note = memoryNoteByMessageId[message.id];
         return <Fragment key={key}><MessageRow message={message} previousMetadata={shown[index - 1]?.metadata}
           updates={isLast && message.role === "assistant" ? updates : undefined}
           isLast={isLast} arriving={arriving} reply={isLast && message.role === "assistant" ? reply : undefined}
+          canRegenerate={isLast && message.role === "assistant" && canRegenerateInChat(message, modelMode, media)}
           latestResults={isLast ? results : undefined} actionsLocked={regenerating || inLiveTurn || pending}
           isPending={pending || ((isLast || message.role === "user") && (isPending || reply.live || showsArriving))}
-          retainsUpdates={isEditing && !hasLaterUserMessage(messages, message.id) && storedUpdates(shown[index + 1]?.metadata)?.some(record => record.state === "applied")}
-          isEditing={isEditing} editingText={isEditing ? editingMessageText : ""} resendsEdited={isEditing && hasLaterUserMessage(messages, message.id)}
+          retainsUpdates={isEditing && !resendsEdited && storedUpdates(shown[index + 1]?.metadata)?.some(record => record.state === "applied")}
+          isEditing={isEditing} editingText={isEditing ? editingMessageText : ""} resendsEdited={resendsEdited}
           copyState={copiedMessageId === message.id ? "copied" : refusedMessageId === message.id ? "refused" : null}
           imageUrl={imageByMessageId[message.id]} videoUrl={videoByMessageId[message.id]}
           attachingImageKey={attachingImageKey} reuseImageActionLabel={reuseImageActionLabel} canAttachImage={modelMode === "chat" && Boolean(selectedModelInfo?.supportsImageInput)}

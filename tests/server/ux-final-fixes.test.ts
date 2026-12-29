@@ -39,7 +39,7 @@ function uploadHarness() {
     options: {
       files: [png("one.png")],
       modelMode: "image" as const,
-      existingNames: [] as string[],
+      existingCount: 0,
       upload: async (): Promise<UploadableFilePart[]> => [part("/api/media/asset-1", "one.png")],
       setPageError: (error: string | null) => { state.error = error; },
       getOwner: () => view.chatId,

@@ -3,7 +3,7 @@ import { t, tf } from "@/lib/locale";
 import { useChatCommands, waitingChatCommand } from "@/features/commands/chat-commands";
 import { workspaceFetch } from "@/lib/workspace-client";
 import type { ModelMode, UploadableFilePart } from "@/features/chat/page-utils";
-import { isDocumentAttachment } from "@/lib/media/limits";
+import { isDocumentAttachment, MEDIA_LIMITS } from "@/lib/media/limits";
 import { getApiErrorFix, projectInstructionPath, refusedSubmission, getApiErrorMessage as readApiErrorMessage } from "@/lib/api-error-message";
 import { replyUpdates } from "./steering-display";
 import { usePanelVisibility } from "./use-panel-visibility";
@@ -55,8 +55,8 @@ export function useChatState(toggleRecords: (chatId: string | null) => void) {
   const [pageError, setPageError] = useState<string | null>(null);
   const textareaRef = useRef<HTMLTextAreaElement>(null);
   const {
-    modelMode, setModelMode, selectedChatModel: preferredChatModel, selectedImageModel, selectedVideoModel,
-    applyChatPreferences, onModelSelect: selectPreferredModel,
+    modelMode, setModelMode, selectedChatModel: preferredChatModel, selectedImageModel,
+    applyChatPreferences, queueNeedsReview, queueSelectionPending, onModelSelect: selectPreferredModel,
     isLoadingPreferences, preferencesError, modelLibrary, clearPreferencesError, defaultChatModel,
   } = useChatPreferences(activeChatId);
   // A send with no model chosen is not an error: nothing was requested. It
@@ -80,7 +80,7 @@ export function useChatState(toggleRecords: (chatId: string | null) => void) {
     nextChatsCursor, isLoadingMoreChats, loadMoreChats, toggleEphemeral, isEphemeralSaving,
     isDocumentScopeSaving, assistants, assistantsError, loadAssistants, applyAssistant, canApplyAssistant,
     setWorkspace, isWorkspaceSaving, setApprovalRule, isApprovalSaving, restoringChatId, isRestoringChat,
-  } = useConversations({ activeChatId, setActiveChatId, preferences: { modelMode, selectedChatModel: preferredChatModel, selectedImageModel, selectedVideoModel }, applyChatPreferences, resetConversation, setPageError });
+  } = useConversations({ activeChatId, setActiveChatId, preferences: { modelMode, selectedChatModel: preferredChatModel, selectedImageModel }, applyChatPreferences, resetConversation, setPageError });
   // The open conversation once it is known to exist: what history-bound panels may show.
   const confirmedChatId = restoringChatId === null ? activeChatId : null;
   // A task's conversation uses the task's model, or the default chat model while
@@ -181,7 +181,7 @@ export function useChatState(toggleRecords: (chatId: string | null) => void) {
 
   // First sends reserve the draft until its real conversation exists. A later
   // selection cannot redirect persistence, messages or busy state to a new view.
-  async function beginDirect(kind: "conversion" | "image" | "video", title: string) {
+  async function beginDirect(kind: "conversion" | "image", title: string) {
     return session.beginDirect(kind, async () => {
       const id = await ensureActiveChatId(title, () => sessionRef.current === session,
         created => { sessionFor(created, () => makeSession(created, true)); });
@@ -192,14 +192,13 @@ export function useChatState(toggleRecords: (chatId: string | null) => void) {
   const isUploadingAttachments = !!state.uploading;
   const attachingImageKey = state.attachingImageKey ?? null;
   const isGeneratingImage = state.directOperation === "image";
-  const isGeneratingVideo = state.directOperation === "video";
   const isCompacting = state.directOperation === "compaction";
   const converting = state.directOperation === "conversion";
   const isConverting = converting || isCompacting;
   const {
     attachments, fileInputRef, attachmentNames, reuseImageActionLabel, clearAttachments, removeAttachmentAt,
-    appendAttachments, onReuseImageForEditing, onAttachmentInputChange, generateImage, generateVideo,
-  } = useMediaGeneration({ session, beginDirect, checkAfterDisconnect, isConversationReady, loadChats, setPageError, modelMode, selectedImageModel, selectedVideoModel, textareaRef, onUserMessage: setSentMessage });
+    appendAttachments, onReuseImageForEditing, onAttachmentInputChange, generateImage,
+  } = useMediaGeneration({ session, beginDirect, checkAfterDisconnect, isConversationReady, loadChats, setPageError, modelMode, selectedImageModel, textareaRef, onUserMessage: setSentMessage });
   const {
     tools, skills, toolCatalogError, loadToolCatalog, choice, chooseTool, toggleSkill, removeLastChoice, removeTool,
     setToolDocument, setToolFormat, setToolTargetLocale, clearChoice, convertDocuments, compactContext,
@@ -214,7 +213,7 @@ export function useChatState(toggleRecords: (chatId: string | null) => void) {
   const answeringNow = startingSend || !!state.submitting || canStop;
   // Uploads, reading history and compacting can block sending independently
   // of a turn. Only an active chat stream can accept a stop request.
-  const isWorking = answeringNow || state.regenerating || !!state.recoveringApprovalId || isGeneratingImage || isGeneratingVideo || converting;
+  const isWorking = answeringNow || state.regenerating || !!state.recoveringApprovalId || isGeneratingImage || converting;
   // Only the visible conversation owns the short-lived result. Running work
   // stays in the session, so switching back during a request still shows it.
   const [compactResult, setCompactResult] = useState<{ owner: ConversationSession; status: "compacted" | "nothing" } | null>(null);
@@ -230,7 +229,7 @@ export function useChatState(toggleRecords: (chatId: string | null) => void) {
   const reply = useMemo(() => replyPresentation(messages.at(-1), status, converting, continuationId),
     [messages, status, converting, continuationId]);
   // The sidebar's dot for this conversation: something is being answered or made in it.
-  const isAnsweringHere = answeringNow || isGeneratingImage || isGeneratingVideo || converting;
+  const isAnsweringHere = answeringNow || isGeneratingImage || converting;
   const { setWorkingId: publishWorking } = useConversationStore();
   useEffect(() => { publishWorking(isAnsweringHere ? activeChatId : null); }, [isAnsweringHere, activeChatId, publishWorking]);
   useEffect(() => () => publishWorking(null), [publishWorking]);
@@ -250,7 +249,7 @@ export function useChatState(toggleRecords: (chatId: string | null) => void) {
   const askArriving = arrivingQuestion !== null && (askChatId === null || activeChatId === askChatId);
   // Only until its message is there: from then on the transcript has that message to show.
   const isOpeningConversation = (askArriving && messages.length === 0) || restoringChatId !== null || (activeChatId ? state.history === "idle" : isLoadingChats);
-  const selectedModel = modelMode === "chat" ? selectedChatModel : modelMode === "image" ? selectedImageModel : selectedVideoModel;
+  const selectedModel = modelMode === "chat" ? selectedChatModel : selectedImageModel;
   const selectedModelInfo: ModelLibraryItem | undefined = selectedModel
     ? modelLibrary.find(model => model.providerId === selectedModel.providerId && model.modelId === selectedModel.modelId && model.modes.includes(modelMode))
     : undefined;
@@ -418,10 +417,14 @@ export function useChatState(toggleRecords: (chatId: string | null) => void) {
     const hasContent = content.length > 0;
     if (!hasContent && !files.length) return;
     if (!selectedModel) { setSentWithoutModel(true); return; }
-    if (modelMode === "video" && files.length > 1) { setInputNotice({ key: "mediaGen.videoReferenceLimit" }); return; }
     setPageError(null);
     if (modelMode !== "chat" && files.some(part => !part.mediaType.startsWith("image/"))) {
       setInputNotice({ key: "ui.chat.use-chat-state.pDFAndWordAttachmentsAreSupported" });
+      return;
+    }
+    // A restored draft or a switch from chat can carry more images than a new image upload.
+    if (modelMode === "image" && files.length > MEDIA_LIMITS.referenceCount) {
+      setInputNotice({ key: "server.attachment.tooManyImages" });
       return;
     }
     if (modelMode === "chat" && files.some(part => part.mediaType.startsWith("image/")) && !selectedModelInfo?.supportsImageInput) {
@@ -432,9 +435,9 @@ export function useChatState(toggleRecords: (chatId: string | null) => void) {
     // Past every refusal. The attachments are already uploaded references, so a
     // send no longer depends on reading a file that may no longer be in memory.
     const uploadParts: UploadableFilePart[] = files;
-    if (modelMode === "image" || modelMode === "video") {
-      // A picture or video keeps its attachments until it is made: a failure leaves them to try again.
-      await (modelMode === "image" ? generateImage : generateVideo)(content, uploadParts, queued ? undefined : draft);
+    if (modelMode === "image") {
+      // Keep the reference images available for retry until generation succeeds.
+      await generateImage(content, uploadParts, queued ? undefined : draft);
       return;
     }
     // What is sent leaves the message box (or the queue) now, and comes back if the request fails.
@@ -518,7 +521,7 @@ export function useChatState(toggleRecords: (chatId: string | null) => void) {
 
   const actions = useMessageActions({
     session, activeChatId, messages, reply, isPending, isDocumentScopeSaving, selectedModel, sentChatModel, modelMode,
-    generateImage, generateVideo, loadChats, performDeleteChat, setPageError, setSentWithoutModel,
+    generateImage, loadChats, performDeleteChat, setPageError, setSentWithoutModel,
   });
   const queue = useSessionQueue(session, actions.editingQueuedId);
   const pendingMessageIds = useMemo(() => {
@@ -536,7 +539,7 @@ export function useChatState(toggleRecords: (chatId: string | null) => void) {
     [lastReply, steering]);
   const queueForApproval = modelMode === "chat" && !!reply.waitingFor && !pendingQuestion(messages);
   const composer = useComposer({
-    queueForApproval, sendingQueuedId: state.sendingQueuedId,
+    queueForApproval, queueNeedsReview, queueSelectionPending, sendingQueuedId: state.sendingQueuedId,
     session, queue: queue.filter(item => item.held !== "unconfirmed"), activeChatId,
     answeringThere: Boolean(activeChat?.answering) && !reply.waitingFor, awaitingApprovalThere: !!activeChat?.awaitingApproval || reply.live, answeringHere: isAnsweringHere,
     isPending, isConversationReady, isHistoryReady: Boolean(confirmedChatId) && isHistoryReady, isDocumentScopeSaving,
@@ -759,7 +762,7 @@ export function useChatState(toggleRecords: (chatId: string | null) => void) {
     if (!ask || activeChatId !== ask.chatId || session.id !== ask.chatId || !isConversationReady) return;
     const id = crypto.randomUUID();
     const question = { text: ask.text, attachments: [] };
-    if (!session.setQueue(current => [...current, { id, ...question }])) {
+    if (!session.setQueue(current => [...current, { id, ...question, queuedMode: "chat" }])) {
       // The home command has already been consumed. Keep the question editable
       // without replacing a draft or retrying the send on the next render.
       session.recoverDraft(id, question);
@@ -797,7 +800,8 @@ export function useChatState(toggleRecords: (chatId: string | null) => void) {
     requestDeleteConversation: actions.requestDeleteConversation,
     compaction: state.compaction ?? null,
     freedByCompaction: state.freedByCompaction && state.freedByCompaction.lastMessageId === messages.at(-1)?.id ? state.freedByCompaction.tokens : 0,
-    queuedMessages: composer.queuedMessages.filter(item => item.id !== actions.editingQueuedId), queueHeldBy: composer.queueHeldBy, canQueue: composer.canQueue, queueMessage: composer.queueMessage, removeQueued: composer.removeQueued, editQueued: composer.editQueued,
+    queuedMessages: composer.queuedMessages.filter(item => item.id !== actions.editingQueuedId), queueHeldBy: composer.queueHeldBy, confirmQueued: composer.confirmQueued,
+    canQueue: composer.canQueue, queueMessage: composer.queueMessage, removeQueued: composer.removeQueued, editQueued: composer.editQueued,
     turnNotice, compactionFeedback, activeChat, isPending, isWorking, isLoadingPreferences, isOpeningConversation, arrivingQuestion: askArriving ? arrivingQuestion : null, isConversationReady, isConverting, modelMode, selectedModel, selectedModelInfo, defaultChatModel, onModeSelect,
     onModelSelect, modelHint, inputNotice, dismissInputNotice: () => setInputNotice(null), isModelMenuOpen, setIsModelMenuOpen, isHistoryReady: historyShown, isLoadingHistory, confirmedChatId, messages, sentMessage, imageByMessageId: state.images, videoByMessageId: state.videos,
     status, editingMessageId: actions.editingMessageId, startEditingMessage: actions.startEditingMessage, regenerateMessage: actions.regenerateMessage, requestDeleteMessage: actions.requestDeleteMessage,
@@ -807,7 +811,7 @@ export function useChatState(toggleRecords: (chatId: string | null) => void) {
     tools, skills, choice, chooseTool, toggleSkill, removeLastChoice, removeTool, setToolDocument, setToolFormat, setToolTargetLocale, toolCatalogError: withoutGlobalEcho(toolCatalogError), loadToolCatalog,
     setInput, insertWorkspaceReference, handleTextareaKeyDown: composer.handleTextareaKeyDown, onTextareaPaste: composer.onTextareaPaste,
     textareaRef, session, reply, onAttachmentInputChange, fileInputRef, attachments,
-    clearAttachments, attachmentNames, selectedImageModel, selectedVideoModel,
+    clearAttachments, attachmentNames, selectedImageModel,
     selectedChatModel, pendingDelete: actions.pendingDelete, isDeleting: actions.isDeleting, closeDeleteDialog: actions.closeDeleteDialog, confirmDelete: actions.confirmDelete,
     connection: state.connection, effectiveError, errorFix, openProjectRules, retryChatOnly, retryConversation, draftRecovery, memoryNoteByMessageId, setPageError,
     clearError: () => { clearError(); session.clearReadFailure(); }, clearPreferencesError, modelLibrary,

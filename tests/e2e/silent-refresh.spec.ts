@@ -210,14 +210,14 @@ test("an EMPTY list refreshes silently too, so the layout cannot jump", { tag: "
   // flashed a loading sentence on each refresh and then collapsed to the empty
   // state — two different heights, which is the jump.
   await page.goto(`${app.origin}/media`);
-  await expect(page.locator("main")).toContainText("还没有图片或视频");
+  await expect(page.locator("main")).toContainText("还没有媒体文件");
   const settled = await page.locator("main").evaluate(node => node.getBoundingClientRect().height);
 
   const result = await watchRefresh(page, "main", WINDOW_FOCUS);
   expect(result.skeleton, "an empty list flashed a placeholder on refresh").toBe(false);
   expect(result.loadingText, "an empty list was replaced by a loading sentence").toBe(false);
   expect(result.heightShift, "the empty list changed height during a refresh").toBe(0);
-  await expect(page.locator("main")).toContainText("还没有图片或视频");
+  await expect(page.locator("main")).toContainText("还没有媒体文件");
   expect(await page.locator("main").evaluate(node => node.getBoundingClientRect().height)).toBe(settled);
 });
 

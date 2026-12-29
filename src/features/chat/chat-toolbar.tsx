@@ -140,7 +140,7 @@ export function ChatHeader({
       ) : null}
       {isWorking ? <>
         <Badge className="shrink-0" variant="outline">{t("chat.toolbar.statusGenerating")}</Badge>
-        <span role="status" className="sr-only">{modelMode === "image" ? t("chat.toolbar.pendingImage") : modelMode === "video" ? t("chat.toolbar.pendingVideo") : t("chat.toolbar.pendingChat")}</span>
+        <span role="status" className="sr-only">{modelMode === "image" ? t("chat.toolbar.pendingImage") : t("chat.toolbar.pendingChat")}</span>
       </> : null}
     </div>
   );

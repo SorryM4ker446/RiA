@@ -37,6 +37,8 @@ export const DRAFT_CHAT = NEW_CONVERSATION_DRAFT;
 /** A message written while its conversation was answering, waiting to be sent. */
 export type QueuedMessage = ComposerDraft & {
   id: string; held?: "failed" | "unconfirmed"; recoverTo?: "queue"; queueTransfer?: string;
+  /** Only older queues can predate the removal of a conversation's mode. */
+  queuedMode?: "chat";
   steeringTarget?: string; steeringId?: string;
 };
 /** What the message box holds. */
@@ -56,7 +58,7 @@ type SendHooks = {
 };
 /** idle: not read yet; loading: the first read is under way; ready: read; error: could not be read. */
 export type HistoryState = "idle" | "loading" | "ready" | "error";
-export type DirectOperation = "image" | "video" | "conversion" | "compaction";
+export type DirectOperation = "image" | "conversion" | "compaction";
 export type BeginDirect = (kind: Exclude<DirectOperation, "compaction">, title: string) => Promise<{ target: ConversationSession; finish: () => void }>;
 
 /** A composer stays reserved until the last batch settles. Releasing an old
@@ -1059,7 +1061,7 @@ export class ConversationSession {
     if (this.uploading || this.isUnconfirmedUpdate(this.state.draft)) return false;
     const draft = this.state.draft;
     const release = this.draftRelease();
-    const queued = { ...draft, id: crypto.randomUUID(), text: draft.text.trim(), attachments: [...draft.attachments] };
+    const queued: QueuedMessage = { ...draft, id: crypto.randomUUID(), queuedMode: "chat", text: draft.text.trim(), attachments: [...draft.attachments] };
     if (release && !chatStorage().atomic) {
       // Until the draft is retired, no reader may treat this copy as sendable.
       const held = { ...queued, held: "failed" as const };
@@ -1259,8 +1261,8 @@ export class ConversationSession {
         this.checkSavedUpdates(suffix);
         const images = { ...this.state.images }, videos = { ...this.state.videos };
         for (const { id } of suffix) {
-          if (mapped.imageMap[id]) images[id] = mapped.imageMap[id]; else delete images[id];
-          if (mapped.videoMap[id]) videos[id] = mapped.videoMap[id]; else delete videos[id];
+          if (Object.hasOwn(mapped.imageMap, id)) images[id] = mapped.imageMap[id]; else delete images[id];
+          if (Object.hasOwn(mapped.videoMap, id)) videos[id] = mapped.videoMap[id]; else delete videos[id];
         }
         this.set({ images, videos, readThrough: payload.readThrough });
       }
@@ -1478,7 +1480,7 @@ export class ConversationSession {
   // --- media ----------------------------------------------------------------------------------
 
   private releaseAssets(ids: string[]) {
-    if (!ids.some(id => this.state.images[id] || this.state.videos[id])) return;
+    if (!ids.some(id => Object.hasOwn(this.state.images, id) || Object.hasOwn(this.state.videos, id))) return;
     const images = { ...this.state.images }, videos = { ...this.state.videos };
     for (const id of ids) { delete images[id]; delete videos[id]; }
     this.set({ images, videos });
@@ -1490,9 +1492,8 @@ export class ConversationSession {
     this.releaseAssets(removed.map(item => item.id));
   }
 
-  setAsset(kind: "image" | "video", messageId: string, url: string) {
-    if (kind === "image") this.set({ images: { ...this.state.images, [messageId]: url } });
-    else this.set({ videos: { ...this.state.videos, [messageId]: url } });
+  setImage(messageId: string, url: string) {
+    this.set({ images: { ...this.state.images, [messageId]: url } });
   }
 
   // --- sending and following ------------------------------------------------------------------

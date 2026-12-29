@@ -74,7 +74,7 @@ test("a chat without a workspace reads a PNG and document excerpts directly unde
     await expect(composer).toHaveValue(/D:\\资料\\本地样例\.png/);
     await composer.clear();
     await page.getByRole("combobox", { name: "聊天模式" }).hover();
-    await expect(tooltip).toHaveText("切换聊天、文生图或视频生成模式");
+    await expect(tooltip).toHaveText("切换聊天或文生图模式");
     await page.getByRole("combobox", { name: "选择模型" }).hover();
     await expect(tooltip).toHaveText(/切换模型 · 当前为 .*Gemini Flash Offline/);
     await page.locator(".approval-rule-picker").hover();
