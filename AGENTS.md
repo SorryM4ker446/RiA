@@ -49,7 +49,7 @@ Reuse established mechanisms when their contracts fit. Compare the state, coupli
 
 ## 4. RiA agent architecture
 
-Design RiA's agent for model autonomy and reliable execution.
+### Model autonomy and reliable execution
 
 - Let the model interpret intent, weigh evidence, and choose an approach when decisions depend on context. Provide the capabilities, context, execution environment, and feedback needed to make those decisions reliably.
 - Prefer reusable capabilities. Avoid hardcoding assumptions about user intent or task strategy in code or prompts. Use specialized implementations when they materially improve correctness, reliability, efficiency, or safety.
@@ -60,6 +60,21 @@ Design RiA's agent for model autonomy and reliable execution.
 When designing or substantially revising core agent logic, consider how Codex and Claude Code address comparable problems. Use official documentation and public implementations where available to understand their mechanisms, tradeoffs, and assumptions.
 
 Adopt approaches that fit RiA's architecture, behavior contracts, and product goals. Verify them in RiA's own workflows.
+
+### Runtime and Harness boundaries
+
+- The **model** chooses how to pursue the user's goal and adapts its approach as evidence changes.
+- The **Harness** prepares context, exposes available capabilities, and feeds results back to the model. It checks verifiable requirements and highlights missing evidence or required approvals.
+- The **Runtime** drives the agent loop and owns each run's identity and lifecycle. It enforces permissions and budgets, controls whether work may start or continue, and handles scheduling, cancellation, recovery, safe retries of the same operation, and cleanup. It records one authoritative final outcome per run.
+- **Tools** declare their prerequisites, perform authorized operations, and report observed results, failures, and any uncertainty about side effects.
+
+Entry points adapt requests and results. The Runtime loop may call stable Harness functions directly. Keep policies for interpreting evidence and assessing completion reusable across callers with the same requirements.
+
+A revised plan or approval request cannot grant permission. Recheck authorization at the point of action. Share execution facts across callers and record task fulfillment separately from execution status.
+
+Keep Harness policies testable with supplied context and evidence, without loading a database client or a concrete executor. Avoid runtime dependency cycles between the cores. Share types, utilities, and callbacks when they simplify the design.
+
+Review dependencies by what they expose, load, or execute. A type-only reference or an indirect import path alone does not establish a violation. Add abstractions only when they solve a concrete problem.
 
 ## 5. Reliability and lifecycle
 
