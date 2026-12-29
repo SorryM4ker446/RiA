@@ -25,7 +25,7 @@ try {
   ({ runDesktopMigrations } = require(resolve(repositoryRoot, "electron-dist", "migrations.js")));
 } catch (error) {
   console.error(
-    `找不到桌面迁移运行时，请先执行 npm run desktop:compile。(${error instanceof Error ? error.message : String(error)})`,
+    `Could not load the desktop migration runtime. Run npm run desktop:compile first. (${error instanceof Error ? error.message : String(error)})`,
   );
   process.exit(1);
 }
@@ -41,9 +41,9 @@ try {
       error: (message, details) => console.error(details ? `${message} ${JSON.stringify(details)}` : message),
     },
   });
-  if (result.backupFile) console.log(`迁移前备份：${result.backupFile}`);
-  console.log(result.applied.length > 0 ? `已应用迁移：${result.applied.join(", ")}` : "数据库已是最新状态。");
+  if (result.backupFile) console.log(`Pre-migration backup: ${result.backupFile}`);
+  console.log(result.applied.length > 0 ? `Applied migrations: ${result.applied.join(", ")}` : "The database is up to date.");
 } catch (error) {
-  console.error(`迁移失败：${error instanceof Error ? error.message : String(error)}`);
+  console.error(`Migration failed: ${error instanceof Error ? error.message : String(error)}`);
   process.exit(1);
 }

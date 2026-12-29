@@ -7,10 +7,8 @@ const checkoutRoot = resolve(fileURLToPath(import.meta.url), "..", "..");
 const { resolveLocalDataPaths, resolveAppRuntime } = await import("../electron/data-paths.ts");
 const { buildWorkspaceInventory } = await import("../electron/legacy-inventory.ts");
 
-const KNOWN_FLAGS = new Set(["--json", "--help", "-h"]);
-
 function fail(message) {
-  console.error(`本地数据盘点失败：${message}`);
+  console.error(`Local data inventory failed: ${message}`);
   process.exit(1);
 }
 
@@ -22,7 +20,7 @@ function parseArguments(argv) {
 
   for (const token of argv) {
     if (pending) {
-      if (token.startsWith("--")) fail(`参数 ${pending} 缺少取值`);
+      if (token.startsWith("--")) fail(`${pending} requires a value.`);
       if (pending === "--database") databases.push(token);
       else mediaDirectories.push(token);
       pending = null;
@@ -40,28 +38,28 @@ function parseArguments(argv) {
       printUsage();
       process.exit(0);
     }
-    if (token.startsWith("--")) fail(`未知参数 ${token}`);
-    if (KNOWN_FLAGS.has(token)) continue;
+    if (token.startsWith("--")) fail(`Unknown option: ${token}`);
     // A bare path is treated as another database.
     databases.push(token);
   }
-  if (pending) fail(`参数 ${pending} 缺少取值`);
+  if (pending) fail(`${pending} requires a value.`);
   if (databases.length !== mediaDirectories.length) {
-    fail("每个 --database 都需要一个对应的 --media 目录，请成对提供");
+    fail("Provide one --media directory for each --database file.");
   }
   return { databases, mediaDirectories, json };
 }
 
 function printUsage() {
   const paths = resolveLocalDataPaths(resolveAppRuntime(), checkoutRoot);
-  console.log(`用法：node scripts/inventory-local-data.mjs [--json] [--database <文件> --media <目录>]...
+  console.log(`Usage: npm run workspace:inventory -- [--json] [--database <file> --media <directory>]...
 
-不带参数时盘点本机已知的本地数据位置（只读，不修改任何文件）：
-  运行时      ${paths.runtime}
-  数据库      ${paths.databaseFile}
-  媒体目录    ${paths.mediaDirectory}
+Without arguments, scan all known local workspaces in read-only mode.
+  Active runtime    ${paths.runtime}
+  Database          ${paths.databaseFile}
+  Media directory   ${paths.mediaDirectory}
 
-显式给出 --database/--media 时只盘点这些位置，按顺序成对出现。`);
+Use --database and --media to scan only the specified locations.
+The files and directories are paired in the order supplied.`);
 }
 
 function toAbsolute(value) {
@@ -75,49 +73,49 @@ function formatBytes(bytes) {
 }
 
 const STATE_LABELS = {
-  absent: "不存在",
-  unreadable: "无法读取",
-  empty: "空数据库",
-  single: "单个旧账户",
-  multiple: "多个旧账户",
+  absent: "not found",
+  unreadable: "unreadable",
+  empty: "no legacy accounts",
+  single: "one legacy account",
+  multiple: "multiple legacy accounts",
 };
 
 const DECISION_LABELS = {
-  initialize: "直接初始化",
-  migrate: "可直接迁移",
-  choose: "需要用户选择",
-  review: "需要人工检查",
+  initialize: "initialize a local workspace",
+  migrate: "ready to migrate",
+  choose: "account selection required",
+  review: "manual review required",
 };
 
 function printReport(report) {
-  console.log(`本地数据盘点（只读，未修改任何文件）  生成时间 ${report.generatedAt}`);
+  console.log(`Local data inventory (read-only)  Generated at ${report.generatedAt}`);
   report.datasets.forEach((dataset, index) => {
     console.log(`\n[${index}] ${dataset.databaseFile}`);
-    console.log(`    状态：${STATE_LABELS[dataset.state] ?? dataset.state}  大小：${formatBytes(dataset.byteSize)}`);
-    if (dataset.unreadableReason) console.log(`    原因：${dataset.unreadableReason}`);
+    console.log(`    State: ${STATE_LABELS[dataset.state] ?? dataset.state}  Size: ${formatBytes(dataset.byteSize)}`);
+    if (dataset.unreadableReason) console.log(`    Reason: ${dataset.unreadableReason}`);
     if (dataset.state === "absent") return;
     for (const owner of dataset.owners) {
       const counts = owner.counts;
       const summary = [
-        `会话 ${counts.chats}`,
-        `消息 ${counts.messages}`,
-        `记忆 ${counts.memories}`,
-        `任务 ${counts.tasks}`,
-        `媒体 ${counts.mediaAssets}`,
-        `文档 ${counts.knowledgeDocuments}`,
-        `用量 ${counts.modelRequests}`,
-        `偏好 ${counts.preferences}`,
+        `Chats: ${counts.chats}`,
+        `Messages: ${counts.messages}`,
+        `Memories: ${counts.memories}`,
+        `Tasks: ${counts.tasks}`,
+        `Media assets: ${counts.mediaAssets}`,
+        `Documents: ${counts.knowledgeDocuments}`,
+        `Model requests: ${counts.modelRequests}`,
+        `Preferences: ${counts.preferences}`,
       ].join("  ");
-      const marker = owner.hasBusinessData ? "有内容" : "无内容（占位账户）";
-      console.log(`    - ${owner.id} <${owner.email ?? "无邮箱"}> 创建于 ${owner.createdAt ?? "未知"}  ${marker}`);
+      const marker = owner.hasBusinessData ? "has data" : "empty (placeholder account)";
+      console.log(`    - ${owner.id} <${owner.email ?? "no email"}>  Created: ${owner.createdAt ?? "unknown"}  ${marker}`);
       console.log(`      ${summary}`);
     }
-    if (dataset.owners.length === 0 && dataset.state !== "empty") console.log("    - 没有账户记录");
+    if (dataset.owners.length === 0 && dataset.state !== "empty") console.log("    - No account records available");
     if (dataset.media.directory) {
       const media = dataset.media;
       console.log(
-        `    媒体目录：${media.available ? `${media.fileCount} 个文件，共 ${formatBytes(media.totalBytes)}${media.truncated ? "（已截断统计）" : ""}` : "不可用"}${
-          media.skippedLinks ? `，跳过 ${media.skippedLinks} 个链接` : ""
+        `    Media: ${media.available ? `files: ${media.fileCount}, size: ${formatBytes(media.totalBytes)}${media.truncated ? " (partial count)" : ""}` : "unavailable"}${
+          media.skippedLinks ? `, skipped links: ${media.skippedLinks}` : ""
         }`,
       );
       console.log(`      ${media.directory}`);
@@ -125,14 +123,14 @@ function printReport(report) {
   });
 
   const decision = report.decision;
-  console.log(`\n结论：${DECISION_LABELS[decision.action] ?? decision.action}`);
+  console.log(`\nDecision: ${DECISION_LABELS[decision.action] ?? decision.action}`);
   console.log(`  ${decision.reason}`);
   if (decision.action === "migrate") {
-    console.log(`  将保留：数据集 [${decision.datasetIndex}] 的账户 ${decision.ownerId}`);
+    console.log(`  Keep account ${decision.ownerId} from dataset [${decision.datasetIndex}]`);
   }
   if (decision.action === "choose") {
     for (const candidate of decision.candidates) {
-      console.log(`  候选：数据集 [${candidate.datasetIndex}] 的账户 ${candidate.ownerId}`);
+      console.log(`  Candidate: account ${candidate.ownerId} from dataset [${candidate.datasetIndex}]`);
     }
   }
 }
@@ -176,7 +174,7 @@ if (options.databases.length > 0) {
   datasets = describeKnownWorkspaces();
 }
 
-const report = buildWorkspaceInventory({ datasets });
+const report = buildWorkspaceInventory({ datasets, locale: "en-US" });
 
 if (options.json) console.log(JSON.stringify(report, null, 2));
 else printReport(report);

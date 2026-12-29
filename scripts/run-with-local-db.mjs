@@ -119,8 +119,8 @@ if (localAccessCode) {
   // hostnames as cross-origin, so the printed entry keeps that host too.
   const entryOrigin = childEnvironment.APP_ORIGIN?.trim() || `http://localhost:${port}`;
   console.log(
-      `\n本地工作区入口（无需账户）：${entryOrigin}/api/local-access?handshake=${localAccessCode}\n` +
-      "该链接只能使用一次，服务重新启动后需要重新打开。\n",
+    `\nLocal workspace (no account required): ${entryOrigin}/api/local-access?handshake=${localAccessCode}\n` +
+      "This link works only once. Use the new link after restarting the server.\n",
   );
 }
 

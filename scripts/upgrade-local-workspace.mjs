@@ -5,41 +5,42 @@ import { fileURLToPath } from "node:url";
 const checkoutRoot = resolve(fileURLToPath(import.meta.url), "..", "..");
 
 const { resolveAppRuntime, resolveLocalDataPaths } = await import("../electron/data-paths.ts");
-const { planWorkspaceUpgrade, prepareWorkspaceUpgrade, restoreLatestWorkspaceSnapshot, writeRecordedOwner } =
+const { planWorkspaceUpgrade, prepareWorkspaceUpgrade, restoreLatestWorkspaceSnapshot } =
   await import("../electron/workspace-upgrade-core.ts");
 const { LEGACY_INVENTORY_VERSION } = await import("../electron/legacy-inventory.ts");
 
 function printUsage() {
   const runtime = resolveAppRuntime();
   const paths = resolveLocalDataPaths(runtime, checkoutRoot);
-  console.log(`用法：node --import ./tests/helpers/register-typescript.ts scripts/upgrade-local-workspace.mjs [选项]
+  console.log(`Usage: node --import ./tests/helpers/register-typescript.ts scripts/upgrade-local-workspace.mjs [options]
 
-不带选项时只报告升级计划，不修改任何文件。
+By default, report the upgrade plan without modifying the database.
 
-选项：
-  --status              只报告状态（默认行为）
-  --prepare             创建升级前快照并记录要沿用的旧账户
-  --adopt <ownerId>     指定要沿用的旧账户，然后按 --prepare 执行
-  --restore             用最新的升级前快照恢复数据库
-  --json                以 JSON 输出
+Options:
+  --status              Preview the plan without writes, including a proposed --adopt choice
+  --prepare             Create a pre-upgrade snapshot and record the account to keep
+  --adopt <ownerId>     Override the saved choice for this run and prepare unless --status is set
+  --restore             Restore the database from its latest pre-upgrade snapshot
+  --json                Print the result as JSON
 
-当前运行时：${runtime}
-数据库：${paths.databaseFile}
-备份目录：${paths.backupsDirectory}`);
+Runtime: ${runtime}
+Database: ${paths.databaseFile}
+Backup directory: ${paths.backupsDirectory}`);
 }
 
 function parseArguments(argv) {
-  const options = { mode: "status", adopt: null, json: false };
+  const options = { mode: "status", adopt: undefined, json: false };
+  let preview = false;
   for (let index = 0; index < argv.length; index += 1) {
     const token = argv[index];
-    if (token === "--status") options.mode = "status";
+    if (token === "--status") preview = true;
     else if (token === "--prepare") options.mode = "prepare";
     else if (token === "--restore") options.mode = "restore";
     else if (token === "--json") options.json = true;
     else if (token === "--adopt") {
       const next = argv[index + 1];
       if (!next || next.startsWith("--")) {
-        console.error("--adopt 需要一个旧账户 ID。");
+        console.error("--adopt requires a legacy account ID.");
         process.exit(1);
       }
       options.adopt = next;
@@ -49,10 +50,12 @@ function parseArguments(argv) {
       printUsage();
       process.exit(0);
     } else {
-      console.error(`未知参数：${token}`);
+      console.error(`Unknown option: ${token}`);
       process.exit(1);
     }
   }
+  // The status command must stay read-only regardless of argument order.
+  if (preview) options.mode = "status";
   return options;
 }
 
@@ -62,6 +65,8 @@ const paths = resolveLocalDataPaths(runtime, checkoutRoot);
 const mediaDirectory = existsSync(paths.mediaDirectory) ? paths.mediaDirectory : null;
 
 const planInput = {
+  locale: "en-US",
+  adoptOwnerId: options.adopt,
   runtime,
   checkoutRoot,
   databaseFile: paths.databaseFile,
@@ -88,19 +93,16 @@ function summarize(plan) {
 
 if (options.mode === "restore") {
   const restored = restoreLatestWorkspaceSnapshot({
+    locale: "en-US",
     databaseFile: paths.databaseFile,
     backupsDirectory: paths.backupsDirectory,
   });
   if (options.json) console.log(JSON.stringify(restored, null, 2));
   else {
-    console.log(`已从快照恢复：${restored.restoredFrom}`);
-    if (restored.replacedBackupFile) console.log(`恢复前的数据库已另存为：${restored.replacedBackupFile}`);
+    console.log(`Restored from snapshot: ${restored.restoredFrom}`);
+    if (restored.replacedBackupFile) console.log(`Saved the previous database to ${restored.replacedBackupFile}`);
   }
   process.exit(0);
-}
-
-if (options.adopt) {
-  writeRecordedOwner(`${paths.backupsDirectory}/workspace-adoption.json`, options.adopt);
 }
 
 const plan = planWorkspaceUpgrade(planInput);
@@ -108,14 +110,14 @@ const plan = planWorkspaceUpgrade(planInput);
 if (options.mode === "status") {
   if (options.json) console.log(JSON.stringify({ ...summarize(plan), inventoryVersion: LEGACY_INVENTORY_VERSION }, null, 2));
   else {
-    console.log(`本地工作区升级计划（${runtime}）`);
-    console.log(`  数据库：${plan.databaseFile}`);
-    console.log(`  状态：${plan.needsConversion ? "需要转换" : "无需转换"}`);
+    console.log(`Local workspace upgrade plan (${runtime})`);
+    console.log(`  Database: ${plan.databaseFile}`);
+    console.log(`  Status: ${plan.state === "needs-review" ? "manual review required" : plan.needsConversion ? "conversion required" : "no conversion required"}`);
     console.log(`  ${plan.message}`);
     for (const dataset of plan.inventory.datasets) {
-      console.log(`  - ${dataset.databaseFile}：${dataset.state}，${dataset.owners.length} 个旧账户`);
+      console.log(`  - ${dataset.databaseFile}: ${dataset.state}, legacy accounts: ${dataset.owners.length}`);
       for (const owner of dataset.owners) {
-        console.log(`      ${owner.id} <${owner.email ?? "无邮箱"}> ${owner.hasBusinessData ? "有内容" : "无内容"}`);
+        console.log(`      ${owner.id} <${owner.email ?? "no email"}> ${owner.hasBusinessData ? "has data" : "empty"}`);
       }
     }
   }
@@ -126,7 +128,7 @@ const prepared = prepareWorkspaceUpgrade(plan);
 if (options.json) console.log(JSON.stringify(summarize(prepared), null, 2));
 else {
   console.log(prepared.message);
-  if (prepared.snapshot) console.log(`升级前快照：${prepared.snapshot.directory}`);
-  console.log("下一步：运行迁移以完成转换。");
+  if (prepared.snapshot) console.log(`Pre-upgrade snapshot: ${prepared.snapshot.directory}`);
+  if (prepared.state === "ready") console.log("Next step: run the database migrations.");
 }
 process.exit(prepared.state === "ready" ? 0 : 2);

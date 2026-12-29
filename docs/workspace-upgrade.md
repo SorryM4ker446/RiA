@@ -28,6 +28,15 @@ Check the database and backup paths with `npm run workspace:status` before
 using a command that writes data. Close RiA and any development service
 using that database before a manual conversion or restore.
 
+Desktop upgrade messages use your saved interface language. Before you select
+one, RiA uses the system language preference. The command-line tools report
+progress in English. Both keep original paths and underlying diagnostics.
+
+If the active database cannot be read, preparation stops before migration.
+Check the reported path and error before restoring or retrying. The status
+and preparation commands return exit code 2 for either `needs-review` or
+`needs-owner-choice`. Use `--json` to distinguish them by the `state` field.
+
 The preparation step:
 
 1. Inspects the database read-only: every account and how much content it owns.
@@ -53,15 +62,30 @@ A placeholder account (the demo user with no conversations, tasks, memories or
 media) never counts as content, so an ordinary installation upgrades without
 prompting.
 
-To choose explicitly, write the account id to
-`<backups>/workspace-adoption.json`:
+To preview an account choice and then save it, replace `owner-id` with an ID
+from the status report and run the commands separately.
+
+```
+npm run workspace:status -- --adopt owner-id
+npm run workspace:prepare -- --adopt owner-id
+```
+
+An explicit `--adopt` takes precedence for that invocation. With `--status`,
+it only previews the choice. Preparing records the choice after verifying
+the snapshot and preparing the workspace files. A rejected ID or unreadable
+database leaves the saved choice untouched.
+
+Without `--adopt`, RiA first checks `<backups>/workspace-adoption.json`.
+The file has the following format.
 
 ```json
 { "version": 1, "ownerId": "cmt4aw3vg0000v1j0gkv9bhei" }
 ```
 
-or set `LOCAL_WORKSPACE_OWNER` for one run. Ids are limited to letters, digits,
-underscores and dashes; anything else is refused rather than ignored.
+RiA checks `LOCAL_WORKSPACE_OWNER` only when the file is absent. If the
+file is unreadable or names an unavailable account, correct it or move it
+aside before setting the environment variable. IDs may contain up to 100
+letters (A–Z, a–z), digits, underscores and dashes.
 
 ## Recovering from a failed upgrade
 
