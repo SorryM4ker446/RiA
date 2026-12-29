@@ -22,10 +22,12 @@ export function workspaceFileKey(root: string | undefined, path: string) {
 /** Merge observations from this reply without carrying a second persisted list. */
 export function collectEditedFiles(parts: readonly unknown[]): { files: EditedFile[]; complete: boolean } {
   const files = new Map<string, EditedFile>();
+  const observedCommands = new Set<string>();
   let complete = true;
   for (const value of parts) {
     if (!value || typeof value !== "object") continue;
-    const part = value as { type?: unknown; state?: unknown; output?: { workspaceId?: unknown; grantId?: unknown; cwd?: unknown; workspaceRoot?: unknown; fileChanges?: unknown; recovery?: unknown } };
+    const part = value as { type?: unknown; state?: unknown; output?: { id?: unknown; status?: unknown; finishedAt?: unknown;
+      workspaceId?: unknown; grantId?: unknown; cwd?: unknown; workspaceRoot?: unknown; fileChanges?: unknown; recovery?: unknown } };
     // Exact edits report their changes in the same shape as terminal commands.
     if (typeof part.type !== "string" || part.state !== "output-available" || !part.output) continue;
     const terminal = part.type.startsWith("tool-") && isTerminalOutputTool(part.type.slice(5));
@@ -34,9 +36,15 @@ export function collectEditedFiles(parts: readonly unknown[]): { files: EditedFi
     const { grantId: sharedGrant, workspaceRoot, recovery } = part.output;
     const root = terminal && typeof workspaceRoot === "string" ? workspaceRoot : part.output.cwd;
     if (!part.output.fileChanges) continue;
+    // A later check or stop returns the same exit snapshot, even after
+    // another operation has edited or removed the file.
+    if (terminal && (part.output.status === "running" || part.output.finishedAt === null)) continue;
+    const commandId = terminal && typeof part.output.id === "string" ? part.output.id : undefined;
+    if (commandId && observedCommands.has(commandId)) continue;
     const parsed = organize ? localChanges.safeParse(part.output.fileChanges)
       : terminalFileChangesSchema.safeParse(part.output.fileChanges);
     if (!parsed.success) { complete = false; continue; }
+    if (commandId) observedCommands.add(commandId);
     complete &&= parsed.data.complete;
     for (const change of parsed.data.files) {
       const grantId = "grantId" in change ? change.grantId : sharedGrant;

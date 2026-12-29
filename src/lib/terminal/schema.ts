@@ -37,7 +37,11 @@ export const terminalInputSchema = z.strictObject({
   cwd: z.string().trim().min(1).max(4000).optional().describe("Initial directory inside the workspace, as a relative or absolute path. Defaults to the workspace root."),
   instructionsVersion: z.string().regex(/^[a-f0-9]{16}$/).optional()
     .describe("Version from listProjectDirectory when the terminal directory has applicable scoped AGENTS.md instructions. Read and follow those instructions before running the command."),
-  command: z.string().trim().min(1).refine(value => !value.includes("\0"), "NUL is not allowed").describe("Complete PowerShell command or script. Approval follows the conversation's approval rule."),
+  command: z.string().trim().min(1).refine(value => !value.includes("\0"), "NUL is not allowed").describe(
+    "PowerShell for this single invocation. When asked to execute a supplied command, copy it verbatim here. " +
+    "Leave out wrappers, retry loops, output formatting and file writes unless explicitly requested. " +
+    "For a script you are asked to write, include only the authorized operations.",
+  ),
   timeoutSeconds: z.number().int().min(1).max(TERMINAL_MAX_TIMEOUT_SECONDS).optional()
     .describe("Optional. Stop the command after this many seconds and return what it printed so far with status timed-out. Set it for a command that may not exit on its own or may hang: a server, a watcher, a network call. Leave it out for builds and tests that end by themselves; in a conversation there is no limit, and a scheduled task stops a command after an hour."),
   interactive: z.boolean().optional()

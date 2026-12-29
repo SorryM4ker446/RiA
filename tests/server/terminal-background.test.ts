@@ -262,6 +262,127 @@ test("a background command is reachable only from its own conversation", async (
   await revokeGrant(grant.id);
 });
 
+test("a full notice queue still reports an earlier retained failure exactly once", async t => {
+  const { sessions, notices, finishTerminalSession, prepareBackgroundCommandContext } = await import("@/lib/terminal/live-sessions");
+  const grant = await folder();
+  const chatId = crypto.randomUUID();
+  const { id } = await runTerminalCommand(await background(grant.id, "exit 7"), undefined, null, { chatId });
+  const first = sessions().get(id)!;
+  await first.done;
+  assert.equal(first.view.exitCode, 7);
+  // Complete enough other sessions to displace two exits from the queue
+  // without launching a separate shell for every slot.
+  const later = Array.from({ length: 21 }, () => crypto.randomUUID());
+  t.after(() => {
+    for (const key of [id, ...later]) sessions().delete(key);
+    notices().delete(chatId);
+  });
+  for (const key of later) {
+    const session = { ...first, view: { ...first.view, id: key, command: "exit 0", status: "completed" as const,
+      exitCode: 0, finishedAt: null, log: undefined } };
+    sessions().set(key, session);
+    finishTerminalSession(session, first.view.finishedAt!);
+  }
+  assert.deepEqual(notices().get(chatId)?.map(item => item.id), later.slice(1));
+  assert.ok(sessions().has(id));
+  assert.ok(sessions().size <= TERMINAL_LIMITS.retainedSessions);
+  await checkTerminalCommand(later[0], chatId);
+  const preview = await prepareBackgroundCommandContext(chatId);
+  const actual = await takeBackgroundCommandContext(chatId);
+  assert.equal(preview?.text, actual);
+  assert.match(actual, new RegExp(`${id} ended .*: failed, exit code 7`));
+  const delivered = [...actual.matchAll(/^- (\S+) ended /gm)].map(match => match[1]);
+  assert.deepEqual(delivered.sort(), [id, ...later.slice(1)].sort());
+  assert.equal(await takeBackgroundCommandContext(chatId), "");
+  await revokeGrant(grant.id);
+});
+
+for (const delivery of ["unread", "during preflight", "checked", "cleared", "save failed"]) {
+  test(`a background exit stays available while saving and settles its notice once (${delivery})`, async t => {
+    const { sessions, forgetTerminalSessions, prepareBackgroundCommandContext, pruneSessions } = await import("@/lib/terminal/live-sessions");
+    const grant = await folder();
+    const { id: chatId } = await db.chat.create({ data: { title: "Background", workspaceGrantId: grant.id } });
+    const run = await db.agentRun.create({ data: { chatId, goal: "Build" } });
+    const input = await background(grant.id, print("done"));
+    const save = db.backgroundTerminalCommand.updateMany;
+    let entering!: () => void, release!: () => void;
+    const saving = new Promise<true>(resolve => { entering = () => resolve(true); });
+    const blocked = new Promise<void>(resolve => { release = resolve; });
+    assert.ok(Reflect.set(db.backgroundTerminalCommand, "updateMany", async (...args: Parameters<typeof save>) => {
+      if (args[0].where?.id === input.binding.sessionId && sessions().get(input.binding.sessionId)?.view.status === "completed") {
+        entering();
+        await blocked;
+        if (delivery === "save failed") throw new Error("Cannot save the exit");
+      }
+      return save(...args);
+    }));
+    t.after(() => {
+      release();
+      Reflect.set(db.backgroundTerminalCommand, "updateMany", save);
+      for (let i = 0; i < TERMINAL_LIMITS.retainedSessions; i++) sessions().delete(`concurrent-${i}`);
+    });
+    const { id } = await runTerminalCommand(input, undefined, run.id, { chatId });
+    const session = sessions().get(id)!;
+    try {
+      assert.ok(await Promise.race([saving, session.done]), "The result never reached storage");
+      // All the other slots belong to running processes. The only exit is still being saved.
+      for (let i = 0; i < TERMINAL_LIMITS.retainedSessions; i++) {
+        const key = `concurrent-${i}`;
+        sessions().set(key, { ...session, chatId: "other", view: { ...session.view, id: key, status: "running", finishedAt: null } });
+      }
+      pruneSessions();
+      assert.ok(sessions().has(id), "a check must still be able to find the result before the save commits");
+      if (delivery === "during preflight" || delivery === "checked" || delivery === "cleared") {
+        // The exit is still live at the start of preflight. Change its state
+        // while the original folder authorization is being checked.
+        const find = db.directoryGrant.findUnique;
+        let checked: Awaited<ReturnType<typeof checkTerminalCommand>> | undefined;
+        assert.ok(Reflect.set(db.directoryGrant, "findUnique", async (...args: Parameters<typeof find>) => {
+          Reflect.set(db.directoryGrant, "findUnique", find);
+          if (delivery === "checked") checked = await checkTerminalCommand(id, chatId);
+          else if (delivery === "cleared") forgetTerminalSessions();
+          else { release(); await session.done; }
+          return find(...args);
+        }));
+        try {
+          const preview = await prepareBackgroundCommandContext(chatId);
+          if (delivery === "during preflight") {
+            // A preflight that was never sent cannot consume the notice.
+            assert.match(preview?.text ?? "", /checkTerminalCommand reads the saved result/);
+          } else assert.equal(preview, undefined);
+          if (delivery === "checked") {
+            assert.equal(checked?.status, "completed");
+            assert.equal(checked.finishedAt, null);
+            assert.match(checked.newStdout, /done/);
+          }
+        } finally { Reflect.set(db.directoryGrant, "findUnique", find); }
+      }
+    } finally {
+      release();
+      await session.done;
+    }
+    assert.ok(session.view.finishedAt);
+    assert.ok(sessions().size <= TERMINAL_LIMITS.retainedSessions);
+    assert.equal(sessions().has(id), false);
+    const notice = await takeBackgroundCommandContext(chatId);
+    if (delivery === "unread" || delivery === "during preflight" || delivery === "save failed") {
+      assert.equal(notice.split(`${id} ended`).length, 2);
+      assert.match(notice, /completed, exit code 0/);
+      assert.equal(await takeBackgroundCommandContext(chatId), "");
+    } else assert.equal(notice, "");
+    if (delivery === "unread" || delivery === "during preflight") {
+      assert.match(notice, /checkTerminalCommand reads the saved result/);
+      const saved = await checkTerminalCommand(id, chatId);
+      assert.equal(saved.historical, true);
+      assert.equal(saved.finishedAt, session.view.finishedAt);
+    } else if (delivery === "save failed") {
+      assert.match(notice, new RegExp(`readTerminalLog with logId ${id}`));
+      await assert.rejects(checkTerminalCommand(id, chatId), { code: "NOT_FOUND" });
+    }
+    await revokeGrant(grant.id);
+  });
+}
+
 for (const loss of ["expiry", "capacity", "restart"]) {
   test(`a saved background exit remains a read-only excerpt after ${loss}`, async t => {
     const { sessions, forgetTerminalSessions } = await import("@/lib/terminal/live-sessions");
@@ -428,6 +549,7 @@ test("a background command with its own limit is stopped there, and one that fai
   const revoked = await background(grant.id, print("never"));
   await revokeGrant(grant.id);
   await assert.rejects(runTerminalCommand(revoked, undefined, null, { chatId: "chat-e" }));
+  assert.equal(await takeBackgroundCommandContext("chat-e"), "", "a failed launch was never handed off");
 });
 
 test("the terminal offers the model ways to check and stop its commands", async () => {
@@ -518,7 +640,13 @@ for (const readDiagnostic of [false, true]) {
         assert.equal(data.log.id, id);
         assert.ok(Buffer.byteLength(data.newStdout) <= TERMINAL_LIMITS.modelOutputBytes + 300);
         assert.ok(!data.newStdout.includes(diagnostic));
-        assert.match(String(options.prompt.find(message => message.role === "system")?.content), /If the requested conclusion depends on omitted output, use readTerminalLog for the same command/);
+        const instructions = String(options.prompt.find(message => message.role === "system")?.content);
+        assert.match(instructions, /If the requested conclusion depends on omitted output, use readTerminalLog for the same command/);
+        assert.match(instructions, /Preserve the original logs and files.*verification/i);
+        const terminal = options.tools?.find(tool => tool.type === "function" && tool.name === "runTerminalCommand");
+        assert.ok(terminal?.type === "function");
+        const schema = terminal.inputSchema as { properties?: { command?: { description?: string } } };
+        assert.match(schema.properties?.command?.description ?? "", /copy it verbatim.*retry loops.*file writes/i);
       }
       if (step === 2) {
         const page = results.find(part => part.type === "tool-result" && part.toolName === "readTerminalLog");

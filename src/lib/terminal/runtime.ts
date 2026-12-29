@@ -2,7 +2,7 @@ import { retainDataOperation } from "@/lib/server/data-operations";
 import { spawn, type ChildProcess } from "node:child_process";
 import { randomUUID } from "node:crypto";
 import { terminalGrant } from "./grant";
-import { activeTerminalSessionIds, backgroundNotice, notices, pruneSessions, sessions, type Session } from "./live-sessions";
+import { activeTerminalSessionIds, finishTerminalSession, notices, pruneSessions, sessions, type Session } from "./live-sessions";
 import { StringDecoder } from "node:string_decoder";
 import { stripVTControlCharacters } from "node:util";
 import { db } from "@/db";
@@ -27,7 +27,6 @@ export {
   prepareBackgroundCommandContext, takeBackgroundCommandContext, type BackgroundNotice,
 } from "./live-sessions";
 
-const MAX_NOTICES_PER_CHAT = 20;
 const refuse = (message: string) => new ApiError({ code: "FORBIDDEN", message });
 
 async function resolveCommandDirectory(input: TerminalInput, signal?: AbortSignal) {
@@ -280,12 +279,10 @@ export async function runTerminalCommand(raw: TerminalInput, signal?: AbortSigna
   if (input.interactive && (options.unattended || !options.chatId)) throw refuse(t("server.terminal.interactiveChat"));
   const background = input.runInBackground === true || !!input.interactive;
   let backgroundRecorded = false;
-  const view: TerminalSessionView = { id: binding.sessionId, grantId: input.grantId, command: input.command, cwd: binding.cwd, shell: process.platform === "win32" ? binding.shell?.label ?? "PowerShell" : "sh (test)", status: "running", stdout: "", stderr: "", truncated: false, exitCode: null, startedAt: new Date().toISOString(), finishedAt: null, ...(timeoutSeconds ? { timeoutSeconds } : {}), ...(background ? { background: true as const } : {}) };
+  const view: TerminalSessionView = { id: binding.sessionId, grantId: input.grantId, command: input.command, cwd: binding.cwd, shell: process.platform === "win32" ? binding.shell?.label ?? "PowerShell" : "sh (test)", status: "running", stdout: "", stderr: "", truncated: false, exitCode: null, startedAt: new Date().toISOString(), finishedAt: null, ...(timeoutSeconds ? { timeoutSeconds } : {}) };
   const finishBeforeLaunch = async () => {
     await closeLog(false);
     view.status = stopping ?? "stopped";
-    view.finishedAt = new Date().toISOString();
-    return { ...view };
   };
   // Resolved once the process exists: a background command is handed back from there on.
   let started!: () => void;
@@ -316,7 +313,7 @@ export async function runTerminalCommand(raw: TerminalInput, signal?: AbortSigna
   sessions().set(view.id, session);
   const abort = () => stop();
   signal?.addEventListener("abort", abort, { once: true });
-  const execute = async (): Promise<TerminalSessionView> => { try {
+  const execute = async (): Promise<void> => { try {
     if (signal?.aborted) return await finishBeforeLaunch();
     const { grant } = await resolveCommandDirectory(input, signal);
     const shell = await commandShell(input, signal);
@@ -363,6 +360,7 @@ export async function runTerminalCommand(raw: TerminalInput, signal?: AbortSigna
     if (background) child.once("spawn", () => {
       if (stopping) return;
       signal?.removeEventListener("abort", abort);
+      view.background = true;
       started();
     });
     if (process.platform !== "win32") child.once("exit", () => {
@@ -490,9 +488,6 @@ export async function runTerminalCommand(raw: TerminalInput, signal?: AbortSigna
       // Missing change observations must not overwrite the command's actual result.
       view.fileChanges = { files: [], complete: false };
     }
-    // One moment for both: the result returned and the session kept must say the same.
-    view.finishedAt = new Date().toISOString();
-    return { ...view };
   } catch (error) {
     if (!child && (signal?.aborted || stopping)) return await finishBeforeLaunch();
     view.status = stopping ?? "failed";
@@ -503,27 +498,22 @@ export async function runTerminalCommand(raw: TerminalInput, signal?: AbortSigna
     if (timer) clearTimeout(timer);
     signal?.removeEventListener("abort", abort);
     if (view.status === "running") view.status = stopping ?? "failed";
-    view.finishedAt ??= new Date().toISOString();
-    notifyProgress();
+    // Until the result is saved, checks need the live session and pruning must keep it.
+    const finishedAt = new Date().toISOString();
     if (backgroundRecorded) {
-      await recordBackgroundCommandResult(view).catch(() => {
+      await recordBackgroundCommandResult({ ...view, finishedAt }).catch(() => {
         console.error("terminal.background.result.save.failed");
       });
     }
+    finishTerminalSession(session, finishedAt);
+    notifyProgress();
   } };
-  const finished = execute().finally(release);
+  const finished = execute().finally(release).then(() => ({ ...view }));
   session.done = finished.then(() => undefined, () => undefined);
   if (!background) return finished;
   // A command that fails or ends before it is under way reports that, as a foreground one would.
   const ended = await Promise.race([spawned.then(() => null), finished]);
   if (ended) return ended;
-  // Handed back as running, so its end is told to the model on its next turn,
-  // unless it checks the command before then.
-  void session.done.then(() => {
-    if (sessions().get(view.id) !== session || !session.chatId || session.noticeTaken) return;
-    const list = [...(notices().get(session.chatId) ?? []), backgroundNotice(session)];
-    notices().set(session.chatId, list.slice(-MAX_NOTICES_PER_CHAT));
-  });
   const log = session.logReference();
   return { ...view, ...(log ? { log } : {}) };
 }

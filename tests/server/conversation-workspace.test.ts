@@ -357,6 +357,8 @@ test("folder tools see only the conversation's workspace and refuse other folder
   await assert.rejects(tools.navigateProjectCode.execute!(navigation, {} as never), /不是当前会话的工作区/);
   const switched = await createChatToolSet({ toolIds: ["runTerminalCommand"], chatId: chat.id });
   assert.ok(String(switched.runTerminalCommand.description).includes(other.id));
+  assert.match(String(switched.runTerminalCommand.description), /command as supplied/i);
+  assert.match(String(switched.runTerminalCommand.description), /conditional retry.*separate call/i);
   assert.equal((await switched.runTerminalCommand.execute!(await bindTerminalApproval({ grantId: other.id, command: echo }), {} as never) as { status: string }).status, "completed");
   // Without a chosen workspace no folder is advertised and commands cannot run.
   const none = await db.chat.create({ data: { title: "No workspace" } });

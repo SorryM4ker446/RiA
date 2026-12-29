@@ -153,3 +153,28 @@ test("a reply merges repeated edits and drops files created then deleted within 
   }
   assert.deepEqual(collectEditedFiles([{ type: "tool-runTerminalCommand", state: "output-available", output: {} }]), { files: [], complete: true });
 });
+
+test("checking a terminal exit again cannot undo a later edit or bring back a deleted file in the reply", () => {
+  const target = { grantId: "folder", cwd: "fixture" };
+  const part = (type: string, output: object) => ({ type, state: "output-available", output: { ...target, ...output } });
+  const created = { path: "result.txt", kind: "created", before: null, after: { bytes: 11 } };
+  const first = { id: "first", status: "completed", fileChanges: { complete: true, files: [created] } };
+  const observed = [
+    part("tool-runTerminalCommand", { id: first.id, status: "running", finishedAt: null }),
+    part("tool-checkTerminalCommand", { id: first.id, status: "completed", finishedAt: null }),
+    part("tool-checkTerminalCommand", first),
+  ];
+  const edited = part("tool-editProjectFile", { fileChanges: { complete: true, files: [
+    { ...created, kind: "modified", before: created.after, after: { bytes: 22 } },
+  ] } });
+  const deleted = part("tool-runTerminalCommand", { id: "second", status: "completed", fileChanges: { complete: true, files: [
+    { ...created, kind: "deleted", before: created.after, after: null },
+  ] } });
+  for (const replay of [part("tool-stopTerminalCommand", first), part("tool-checkTerminalCommand", { ...first, historical: true })]) {
+    assert.deepEqual(collectEditedFiles([...observed, edited, replay]).files,
+      [{ ...created, ...target, after: { bytes: 22 }, observed: true }]);
+    assert.deepEqual(collectEditedFiles([...observed, deleted, replay]).files, []);
+  }
+  const another = part("tool-runTerminalCommand", { ...first, id: "third" });
+  assert.deepEqual(collectEditedFiles([...observed, deleted, another]).files, [{ ...created, ...target, observed: true }]);
+});

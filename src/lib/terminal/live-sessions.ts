@@ -26,7 +26,8 @@ export type Session = {
 export type BackgroundNotice = Pick<TerminalSessionView, "id" | "grantId" | "command" | "cwd" | "status" | "exitCode" | "startedAt" | "finishedAt" | "log">
   & { modelOutputOmitted?: boolean; grantRevision: string; runId: string | null };
 
-export function backgroundNotice({ view, modelOutputOmitted, grantRevision, runId }: Session): BackgroundNotice {
+const MAX_NOTICES_PER_CHAT = 20;
+function backgroundNotice({ view, modelOutputOmitted, grantRevision, runId }: Session): BackgroundNotice {
   const { id, grantId, command, cwd, status, exitCode, startedAt, finishedAt, log } = view;
   return { id, grantId, grantRevision, runId: runId ?? null, command, cwd, status, exitCode, startedAt, finishedAt, log,
     modelOutputOmitted: modelOutputOmitted || Boolean(log) || view.truncated };
@@ -47,6 +48,18 @@ export function pruneSessions(reserveSlot = false) {
     if (!oldest) break;
     sessions().delete(oldest[0]);
   }
+}
+
+/** Once the save settles, publish the exit and its notice together before allowing eviction. */
+export function finishTerminalSession(session: Session, finishedAt: string) {
+  const { view, chatId } = session;
+  view.finishedAt = finishedAt;
+  if (sessions().get(view.id) !== session) return;
+  if (view.background && chatId && !session.noticeTaken) {
+    const list = [...(notices().get(chatId) ?? []), backgroundNotice(session)];
+    notices().set(chatId, list.slice(-MAX_NOTICES_PER_CHAT));
+  }
+  if (sessions().size > TERMINAL_LIMITS.retainedSessions) pruneSessions();
 }
 
 /** A successful exclusive restore invalidates the old conversation and grant IDs. */
@@ -80,35 +93,49 @@ export function stopTerminalCommandsForChat(chatId: string) {
  */
 export async function prepareBackgroundCommandContext(chatId: string) {
   pruneSessions();
-  const queued = notices().get(chatId) ?? [];
   const own = [...sessions().values()].filter(session => session.chatId === chatId && session.view.background);
-  // One that has ended but is still settling (its folder being walked for changes) has no notice yet; it is told now, as ended.
-  const settling = own.filter(session => session.view.status !== "running" && !session.noticeTaken && !queued.some(item => item.id === session.view.id));
-  const ended = [...queued, ...settling.map(backgroundNotice)];
+  // A retained exit can still be settling or have fallen out of the bounded
+  // notice queue. Report each unread session once across both sources.
+  const pendingExits = () => {
+    const pending = new Map((notices().get(chatId) ?? []).map(item => [item.id, item]));
+    for (const session of own) {
+      const { id, status } = session.view;
+      if (status === "running" || session.noticeTaken || pending.has(id) || sessions().get(id) !== session) continue;
+      pending.set(id, backgroundNotice(session));
+    }
+    return [...pending.values()];
+  };
+  const initial = pendingExits();
   const running = own.filter(session => session.view.status === "running").map(backgroundNotice);
-  if (!ended.length && !running.length) return;
+  if (!initial.length && !running.length) return;
   // The notice can outlive its session, workspace selection, grant or files.
   // Live checks require the original grant. A saved exit also needs the
   // current workspace and an actual result from this conversation.
-  const expired = ended.filter(item => !sessions().has(item.id));
-  const workspace = expired.length ? await conversationWorkspace(chatId) : null;
-  const grants = new Set([...ended, ...running]
-    .filter(item => sessions().has(item.id) || workspace?.id === item.grantId).map(item => item.grantId));
+  const live = (item: BackgroundNotice) => sessions().get(item.id)?.chatId === chatId;
+  let workspace = initial.some(item => !live(item)) ? await conversationWorkspace(chatId) : undefined;
+  const grants = new Set([...initial, ...running]
+    .filter(item => live(item) || workspace?.id === item.grantId).map(item => item.grantId));
   const revisions = new Map(await Promise.all([...grants].map(async id => {
     const grant = await terminalGrant(id).catch(() => null);
     return [id, grant?.updatedAt.toISOString()] as const;
   })));
+  // A check can consume the notice, or a save can put it in history while
+  // authorization is being verified. Use one snapshot for lookup and advice.
+  const initialIds = new Set(initial.map(item => item.id));
+  const ended = pendingExits().filter(item => initialIds.has(item.id));
+  if (!ended.length && !running.length) return;
+  const expired = new Set(ended.filter(item => !live(item)));
+  if (expired.size && workspace === undefined) workspace = await conversationWorkspace(chatId);
   const accessible = (item: BackgroundNotice) => !!item.grantRevision && revisions.get(item.grantId) === item.grantRevision;
   const grantRevision = workspace && revisions.get(workspace.id);
   const saved = workspace && grantRevision ? await readBackgroundTerminalOutcomes(chatId,
-    expired.filter(item => item.grantId === workspace.id && accessible(item)).map(item => item.id),
+    [...expired].filter(item => item.grantId === workspace.id && accessible(item)).map(item => item.id),
     { grantId: workspace.id, grantRevision }) : undefined;
   const quote = (command: string) => JSON.stringify(command.length > 200 ? `${command.slice(0, 200)}…` : command);
   const next = async (item: BackgroundNotice) => {
-    const session = sessions().get(item.id);
-    if (!session && workspace?.id !== item.grantId) return "session expired outside the current workspace; no further checks available";
+    if (expired.has(item) && workspace?.id !== item.grantId) return "session expired outside the current workspace; no further checks available";
     if (!accessible(item)) return "original authorization unavailable; no further checks available";
-    if (session?.chatId === chatId) return item.modelOutputOmitted
+    if (!expired.has(item)) return item.modelOutputOmitted
       ? "checkTerminalCommand reads remaining output; check the log reference for omitted output"
       : "checkTerminalCommand reads remaining output";
     if (saved?.has(item.id)) return "checkTerminalCommand reads the saved result only";

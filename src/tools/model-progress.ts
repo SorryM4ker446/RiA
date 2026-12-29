@@ -15,7 +15,10 @@ function breaksCycle(call: ToolStep["toolCalls"][number], output: unknown) {
   const result = output as TerminalCommandUpdate | undefined;
   // These are deltas. Two identical lines can be two distinct events.
   if (result?.newStdout || result?.newStderr || result?.omittedBytes) return true;
-  if (typeof input?.waitSeconds !== "number" || !(input.waitSeconds > 0) || result?.status !== "running") return false;
+  if (!result || typeof input?.waitSeconds !== "number" || !(input.waitSeconds > 0)) return false;
+  // An exit code can precede the final file snapshot. Only an explicit
+  // null keeps that wait open on a process that has already exited.
+  if (result.status !== "running" && result.finishedAt !== null) return false;
   return input.waitForOutput ? result.outputEvidence?.outcome === "wait-expired" : !result.outputEvidence;
 }
 
