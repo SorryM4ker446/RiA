@@ -106,8 +106,11 @@ Chat and task agents reserve space for recent history at the compaction target.
 If the initial tool definitions exceed the remaining space, they offer groups
 of specialized tools through `findExtensionTools`, provided the catalog costs
 less than the definitions it replaces. The initial estimate includes the catalog
-and excludes extension schemas already deferred. Routine file editing, search,
-terminal control and history stay available even if they exceed this target.
+and excludes extension schemas already deferred. Workspace reads, edits, search,
+terminal control and conversation history stay available even if they exceed
+this target. In small windows, tools for files outside the workspace, memory,
+knowledge and web research can load on demand. Extensions marked for immediate
+loading keep their full definitions.
 
 Discovery adds a step. Each step counts the full definitions it actually offers,
 including previously loaded tools. A tool selected explicitly for the first step

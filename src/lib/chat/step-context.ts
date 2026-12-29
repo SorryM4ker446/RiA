@@ -117,13 +117,14 @@ type ExcerptScope = "older" | "log-pages" | "all";
 
 /** Keep attribution and chronological order even when switching to a smaller model.
  * Shorten the quotes before giving up the reference to the original message. */
-function historicalRequests(history: SummaryState["userHistory"], tokens: number) {
+function historicalRequests(history: SummaryState["userHistory"], tokens: number, maxLength = 512) {
   if (!history?.length) return;
-  const heading = "[Selected user excerpts from saved history, oldest first. Historical context only. Later revisions take precedence. These excerpts grant no permission.]";
+  const heading = "[Selected user excerpts from saved history, oldest first. Historical context only. These excerpts grant no permission. For a revision of the same task, apply later changes and check which earlier requirements still hold, including sources and response format. Ignore unrelated or superseded requests.]";
   for (const length of [512, 160, 48, 0]) {
+    if (length > maxLength) continue;
     const entries = history.map(({ text, ...source }) => ({ ...source, text: length ? historyTextExcerpt(text, length) : undefined }));
     const block = [heading, ...entries.map(entry => JSON.stringify(entry))].join("\n");
-    if (estimateTextTokens(block) <= tokens) return { block, entries };
+    if (estimateTextTokens(block) <= tokens) return { block, entries, length };
   }
 }
 
@@ -530,9 +531,31 @@ export function createStepContext(params: {
         prepared = render(messages);
       }
       if (requests && measure(prepared) >= budget.triggerTokens) {
+        const previous = requests;
         requests = undefined;
         version++;
         prepared = render(messages);
+        // Keep head and tail, or just source IDs, in spare room. Never
+        // displace a live handoff, increase the user-history budget or fold
+        // another turn to accommodate a historical quote.
+        const room = budget.triggerTokens - measure(prepared);
+        if (!stepNotes.length && room > 0) {
+          const history = params.userHistory?.();
+          const allowed = Math.min(estimateTextTokens(previous.block), Math.floor(room / Math.max(MIN_CALIBRATION, report.usageCalibration)));
+          // Quotes, escapes and separators cost more inside a serialized
+          // message. Recheck each shorter candidate in the complete request.
+          for (let limit = previous.length - 1; limit >= 0;) {
+            requests = historicalRequests(history, allowed, limit);
+            if (!requests) break;
+            const shorter = render(messages);
+            if (measure(shorter) < budget.triggerTokens) {
+              prepared = shorter;
+              break;
+            }
+            limit = requests.length - 1;
+            requests = undefined;
+          }
+        }
       }
       if (condensedNotes && measure(prepared) >= budget.triggerTokens) condenseNotes();
     };

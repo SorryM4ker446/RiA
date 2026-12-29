@@ -88,6 +88,12 @@ test("only visible definitions affect built-in discovery and a loaded tool canno
   assert.ok((await find("diagnostics")).loaded.includes("navigateProjectCode"), "search includes details beyond the catalog summary");
   assert.deepEqual((await find(grant.id)).loaded, [], "workspace metadata is not indexed");
   assert.ok(initial.includes(big.toolId("timezone")));
+  for (const id of ["readProjectFile", "editProjectFile", "searchProjectFiles", "runTerminalCommand", "checkTerminalCommand", "stopTerminalCommand"]) {
+    assert.ok(initial.includes(id), id);
+  }
+  const sources = ["readExternalProjectFile", "searchKnowledge", "readWebPage", "webSearch", "extractMemory"];
+  const lookup = await small[FIND_TOOLS_ID].execute!({ names: sources }, { toolCallId: "sources", messages: [] }) as { loaded: string[] };
+  assert.deepEqual(new Set(lookup.loaded), new Set(sources), "specialized sources remain discoverable in a small window");
   assert.ok(!initial.includes("editProjectFiles") && !initial.includes(big.toolId("tool_7")));
   const names = ["editProjectFiles", big.toolId("tool_7")];
   const value = await small[FIND_TOOLS_ID].execute!({ names }, { toolCallId: "load", messages: [] }) as { loaded: string[] };
@@ -102,10 +108,12 @@ test("only visible definitions affect built-in discovery and a loaded tool canno
   assert.ok(names.every(name => !((activeToolIds(restricted, history) ?? Object.keys(restricted)).includes(name))));
   assert.ok(!restricted[FIND_TOOLS_ID]?.description?.includes("editProjectFiles"));
   const { createStepContext } = await import("@/lib/chat/step-context");
+  const { buildSystemPrompt } = await import("@/lib/chat/model-context");
   const { stepToolOffer } = await import("@/tools/deferred");
   const { prepareToolDefinitions } = await import("@/lib/chat/tool-definitions");
   const definitions = await prepareToolDefinitions(next);
-  const context = createStepContext({ budget: options.budget, system: "", summarize: async () => "covered",
+  const system = buildSystemPrompt(true, [], undefined, { memory: true });
+  const context = createStepContext({ budget: options.budget, system, summarize: async () => "covered",
     handoff: { state: "covered", calls: ["load"] } });
   const selected: string[][] = [];
   const selectTools = (covered: ReadonlySet<string>) => {
@@ -114,7 +122,7 @@ test("only visible definitions affect built-in discovery and a loaded tool canno
     return offer;
   };
   history.unshift({ role: "assistant", content: [{ type: "tool-call", toolName: FIND_TOOLS_ID, toolCallId: "load", input: { names } }] });
-  history.push({ role: "user", content: "Continue" });
+  history.push({ role: "user", content: "Check the project and calendar before rescheduling the review." });
   const prepared = await context.prepare(history, { selectTools });
   assert.ok(!prepared.messages.some(message => message.role === "tool"));
   assert.deepEqual(selected.at(-1), initial);
