@@ -197,6 +197,39 @@ export function summarizeMediaDirectory(
   return summary;
 }
 
+export function readLegacyOwners(database: DatabaseSync, tables = tableNames(database)): LegacyOwnerProfile[] {
+  const ownerRows = database
+    .prepare('SELECT "id", "email", "name", "createdAt" FROM "users"')
+    .all() as Array<{ id?: string; email?: string | null; name?: string | null; createdAt?: unknown }>;
+
+  return ownerRows
+    .map((row) => String(row.id ?? ""))
+    .filter((id) => id.length > 0)
+    .map((id) => {
+      const row = ownerRows.find((candidate) => String(candidate.id) === id);
+      const counts = {
+        chats: tables.has("chats") ? countForOwner(database, "chats", id) : 0,
+        messages: tables.has("messages") && tables.has("chats") ? messagesForOwner(database, id) : 0,
+        memories: tables.has("memories") ? countForOwner(database, "memories", id) : 0,
+        tasks: tables.has("tasks") ? countForOwner(database, "tasks", id) : 0,
+        mediaAssets: tables.has("media_assets") ? countForOwner(database, "media_assets", id) : 0,
+        knowledgeDocuments: tables.has("knowledge_documents")
+          ? countForOwner(database, "knowledge_documents", id)
+          : 0,
+        modelRequests: tables.has("model_requests") ? countForOwner(database, "model_requests", id) : 0,
+        preferences: tables.has("account_preferences") ? countForOwner(database, "account_preferences", id) : 0,
+      };
+      return {
+        id,
+        email: typeof row?.email === "string" ? row.email : null,
+        name: typeof row?.name === "string" ? row.name : null,
+        createdAt: normalizeTimestamp(row?.createdAt),
+        hasBusinessData: Object.values(counts).some((count) => count > 0),
+        counts,
+      };
+    });
+}
+
 export function inspectLegacyDataset(input: {
   databaseFile: string;
   mediaDirectory?: string | null;
@@ -234,36 +267,7 @@ export function inspectLegacyDataset(input: {
       };
     }
 
-    const ownerRows = database
-      .prepare('SELECT "id", "email", "name", "createdAt" FROM "users"')
-      .all() as Array<{ id?: string; email?: string | null; name?: string | null; createdAt?: unknown }>;
-
-    const owners: LegacyOwnerProfile[] = ownerRows
-      .map((row) => String(row.id ?? ""))
-      .filter((id) => id.length > 0)
-      .map((id) => {
-        const row = ownerRows.find((candidate) => String(candidate.id) === id);
-        const counts = {
-          chats: tables.has("chats") ? countForOwner(database, "chats", id) : 0,
-          messages: tables.has("messages") && tables.has("chats") ? messagesForOwner(database, id) : 0,
-          memories: tables.has("memories") ? countForOwner(database, "memories", id) : 0,
-          tasks: tables.has("tasks") ? countForOwner(database, "tasks", id) : 0,
-          mediaAssets: tables.has("media_assets") ? countForOwner(database, "media_assets", id) : 0,
-          knowledgeDocuments: tables.has("knowledge_documents")
-            ? countForOwner(database, "knowledge_documents", id)
-            : 0,
-          modelRequests: tables.has("model_requests") ? countForOwner(database, "model_requests", id) : 0,
-          preferences: tables.has("account_preferences") ? countForOwner(database, "account_preferences", id) : 0,
-        };
-        return {
-          id,
-          email: typeof row?.email === "string" ? row.email : null,
-          name: typeof row?.name === "string" ? row.name : null,
-          createdAt: normalizeTimestamp(row?.createdAt),
-          hasBusinessData: Object.values(counts).some((count) => count > 0),
-          counts,
-        };
-      });
+    const owners = readLegacyOwners(database, tables);
 
     const state: LegacyDatasetState = owners.length === 0 ? "empty" : owners.length === 1 ? "single" : "multiple";
     return {

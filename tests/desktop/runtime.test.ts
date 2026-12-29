@@ -13,6 +13,7 @@ const require = createRequire(import.meta.url);
 const repositoryRoot = resolve(dirname(fileURLToPath(import.meta.url)), "..", "..");
 const { resolveDesktopPaths, toSqliteUrl } = require("../../electron-dist/paths.js");
 const { runDesktopMigrations } = require("../../electron-dist/migrations.js");
+const { planWorkspaceUpgrade, prepareWorkspaceUpgrade } = require("../../electron-dist/workspace-upgrade-core.js");
 const logger = { info() {}, warn() {}, error() {} };
 
 test("desktop paths keep packaged data under Electron userData", () => {
@@ -121,6 +122,9 @@ test("memory uniqueness migration preserves duplicates, resolves key collisions 
     insert.run("other", "two", "preference", "other user value", "2026-08-30T00:00:00Z");
     database.close();
 
+    const plan = planWorkspaceUpgrade({ runtime: "test", checkoutRoot: root, databaseFile, mediaDirectory: null,
+      backupsDirectory: join(root, "backups"), adoptOwnerId: "one", includeOtherWorkspaces: false });
+    assert.equal(prepareWorkspaceUpgrade(plan).adoptionOwner?.id, "one");
     const result = runDesktopMigrations({ databaseFile, migrationsDirectory, backupsDirectory: join(root, "backups"), logger });
     assert.ok(result.applied.includes("20260830090000_unique_memory_keys"));
     assert.ok(result.backupFile && existsSync(result.backupFile));

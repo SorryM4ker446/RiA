@@ -1,4 +1,3 @@
-import { existsSync } from "node:fs";
 import type { DesktopLocale } from "./settings";
 import type { DesktopLogger } from "./logger";
 import type { DesktopPaths } from "./paths";
@@ -17,13 +16,12 @@ export function runWorkspaceUpgrade(input: {
   locale?: DesktopLocale;
 }): WorkspaceUpgradePlan {
   const environment = input.environment ?? process.env;
-  const mediaDirectory = existsSync(input.desktopPaths.mediaDirectory) ? input.desktopPaths.mediaDirectory : null;
   const plan = planWorkspaceUpgrade({
     runtime: "desktop",
     locale: input.locale,
     checkoutRoot: input.desktopPaths.projectRoot,
     databaseFile: input.desktopPaths.databaseFile,
-    mediaDirectory,
+    mediaDirectory: input.desktopPaths.mediaDirectory,
     backupsDirectory: input.desktopPaths.backupsDirectory,
     environment,
   });

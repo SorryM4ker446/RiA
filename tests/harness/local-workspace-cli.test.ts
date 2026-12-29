@@ -27,6 +27,70 @@ function workspace(t: TestContext) {
   return { root, database, media, backups, env, run };
 }
 
+function isolatedLauncher(root: string) {
+  const launcher = join(root, "scripts/run-with-local-db.mjs");
+  mkdirSync(join(root, "scripts"));
+  mkdirSync(join(root, "electron"));
+  copyFileSync("scripts/run-with-local-db.mjs", launcher);
+  copyFileSync("electron/data-paths.ts", join(root, "electron/data-paths.ts"));
+  return launcher;
+}
+
+test("the launcher opens the same runtime database as workspace preparation without touching another profile", t => {
+  const { root, env } = workspace(t);
+  const launcher = isolatedLauncher(root);
+  const profile = join(root, "profile");
+  const moved = join(root, "desktop data");
+  for (const [runtime, directory, override] of [
+    ["test", join(root, ".desktop-data", "test", "local-workspace"), moved],
+    ["desktop", moved, moved],
+    ["desktop", join(root, " desktop data"), " desktop data"],
+    ["desktop", join(profile, "data"), ""],
+  ]) {
+    const database = join(directory, "app.db");
+    const result = spawnSync(process.execPath, [launcher, "node", "-e",
+      'const e = process.env; if (e.DATABASE_URL !== "file:" + process.argv[1].replaceAll("\\\\", "/")) process.exit(7);',
+      database], {
+      cwd: root,
+      env: { ...env, APP_RUNTIME: runtime, DESKTOP_USER_DATA_DIR: profile, DESKTOP_DATA_DIR: override, LOCAL_DATABASE_FILE: "",
+        LOCAL_MEDIA_DIRECTORY: "", MEDIA_DIRECTORY: "", LOCAL_BACKUPS_DIRECTORY: "" },
+      encoding: "utf8", windowsHide: true,
+    });
+    assert.equal(result.status, 0, result.stderr);
+    assert.equal(existsSync(database), true);
+    if (override) assert.equal(existsSync(join(profile, "data")), false);
+    assert.equal(existsSync(join(root, ".desktop-data", "dev")), false);
+  }
+});
+
+test("a custom database keeps account selection, snapshots and media in its own workspace", t => {
+  const { root, database, env, run } = workspace(t);
+  const desktop = join(root, "unselected");
+  Object.assign(env, { APP_RUNTIME: "desktop", DESKTOP_DATA_DIR: desktop, LOCAL_BACKUPS_DIRECTORY: "", LOCAL_MEDIA_DIRECTORY: "", MEDIA_DIRECTORY: "" });
+  const db = new DatabaseSync(database);
+  try {
+    db.exec("CREATE TABLE users (id TEXT, email TEXT, name TEXT, createdAt TEXT); INSERT INTO users (id) VALUES ('a'), ('b')");
+  } finally { db.close(); }
+  const backups = join(root, "backups");
+  const media = join(root, "media");
+  mkdirSync(media);
+  mkdirSync(backups);
+  writeFileSync(join(backups, "workspace-adoption.json"), JSON.stringify({ ownerId: "b" }));
+  const plan = JSON.parse(run("upgrade-local-workspace", 0, "--status", "--json").stdout);
+  assert.equal(plan.backupDirectory, backups);
+  assert.equal(plan.adoptionOwner.id, "b");
+  const report = JSON.parse(run("inventory-local-data", 0, "--json").stdout);
+  assert.equal(report.datasets[0].media.directory, media);
+  const prepared = JSON.parse(run("upgrade-local-workspace", 0, "--prepare", "--json").stdout);
+  assert.ok(prepared.snapshot.startsWith(backups));
+  const verifyChild = "const e = process.env; if (e.MEDIA_DIRECTORY !== process.argv[1] || e.LOCAL_BACKUPS_DIRECTORY !== process.argv[2]) process.exit(8)";
+  run("run-with-local-db", 0, "node", "-e", verifyChild, media, backups);
+  const other = join(root, "custom media");
+  Object.assign(env, { MEDIA_DIRECTORY: other });
+  run("run-with-local-db", 0, "node", "-e", verifyChild, other, backups);
+  assert.equal(existsSync(desktop), false);
+});
+
 test("inventory and upgrade use English guidance without changing JSON fields, account data or Unicode paths", (t) => {
   const { database, media, backups, run } = workspace(t);
   const db = new DatabaseSync(database);
@@ -95,7 +159,7 @@ test("inventory and upgrade use English guidance without changing JSON fields, a
 });
 
 test("CLI argument errors and unreadable databases block migration with actionable diagnostics", (t) => {
-  const { database, backups, run } = workspace(t);
+  const { root, database, backups, run } = workspace(t);
   assert.match(run("inventory-local-data", 0, "--help").stdout, /Usage:.*--database.*--media/);
   assert.match(run("inventory-local-data", 1, "--media").stderr, /--media requires a value/);
   assert.match(run("upgrade-local-workspace", 1, "--adopt").stderr, /requires a legacy account ID/);
@@ -109,7 +173,10 @@ test("CLI argument errors and unreadable databases block migration with actionab
   assert.equal(readFileSync(selection, "utf8"), saved);
   const report = run("upgrade-local-workspace", 2, "--status");
   assert.match(report.stdout, /Status: manual review required/);
+  const previousEntry = join(root, ".local-access-token");
+  writeFileSync(previousEntry, "existing service marker");
   const blocked = run("run-with-local-db", 2, "--migrate", "node", "-e", "process.exit(9)");
+  assert.equal(readFileSync(previousEntry, "utf8"), "existing service marker");
   assert.doesNotMatch(blocked.stdout, /Next step: run the database migrations/);
   assert.equal(readFileSync(database, "utf8"), "invalid database");
 });
@@ -133,18 +200,19 @@ test("an error after snapshot verification leaves the saved account unchanged", 
 });
 
 test("the launcher reports migration progress in English and forwards the child exit code", (t) => {
-  const { run } = workspace(t);
+  const { root, run } = workspace(t);
+  const previousEntry = join(root, ".local-access-token");
+  writeFileSync(previousEntry, "existing service marker");
   const initial = run("run-with-local-db", 0, "--migrate", "node", "--version");
   assert.match(initial.stdout, /Applied migrations: /);
   const repeat = run("run-with-local-db", 9, "--migrate", "node", "-e", "process.exit(9)");
   assert.match(repeat.stdout, /The database is up to date/);
+  assert.equal(readFileSync(previousEntry, "utf8"), "existing service marker");
 });
 
 test("the browser launcher explains one-time access without needing a running Next.js server", (t) => {
   const { root, env } = workspace(t);
-  const launcher = join(root, "scripts/run-with-local-db.mjs");
-  mkdirSync(join(root, "scripts"));
-  copyFileSync("scripts/run-with-local-db.mjs", launcher);
+  const launcher = isolatedLauncher(root);
   mkdirSync(join(root, "node_modules/next/dist/bin"), { recursive: true });
   writeFileSync(join(root, "node_modules/next/dist/bin/next.js"), "process.exit(process.env.LOCAL_HANDSHAKE_CODE ? 0 : 1);");
   const result = spawnSync(process.execPath, [launcher, "next", "dev"], {

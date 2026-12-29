@@ -1,4 +1,3 @@
-import { existsSync } from "node:fs";
 import { resolve } from "node:path";
 import { fileURLToPath } from "node:url";
 
@@ -62,7 +61,6 @@ function parseArguments(argv) {
 const options = parseArguments(process.argv.slice(2));
 const runtime = resolveAppRuntime();
 const paths = resolveLocalDataPaths(runtime, checkoutRoot);
-const mediaDirectory = existsSync(paths.mediaDirectory) ? paths.mediaDirectory : null;
 
 const planInput = {
   locale: "en-US",
@@ -70,7 +68,7 @@ const planInput = {
   runtime,
   checkoutRoot,
   databaseFile: paths.databaseFile,
-  mediaDirectory,
+  mediaDirectory: paths.mediaDirectory,
   backupsDirectory: paths.backupsDirectory,
 };
 
@@ -112,6 +110,7 @@ if (options.mode === "status") {
   else {
     console.log(`Local workspace upgrade plan (${runtime})`);
     console.log(`  Database: ${plan.databaseFile}`);
+    console.log(`  Backups: ${plan.backupsDirectory}`);
     console.log(`  Status: ${plan.state === "needs-review" ? "manual review required" : plan.needsConversion ? "conversion required" : "no conversion required"}`);
     console.log(`  ${plan.message}`);
     for (const dataset of plan.inventory.datasets) {

@@ -45,6 +45,19 @@ function applyMigrationBatch(database: DatabaseSync, directory: string, names: s
     for (const migrationName of names) {
       // A second process may have finished initialization while we waited.
       if (recorded.get(migrationName)) continue;
+      // The account conversion deletes every other owner's rows. Check
+      // the prepared choice under the same write lock as those deletes.
+      if (migrationName === "20260901100000_single_user_workspace") {
+        const prepared = database.prepare("SELECT 1 FROM sqlite_master WHERE type='table' AND name='local_workspace_adoption'").get();
+        if (prepared) {
+          const choice = database.prepare(`SELECT (count(*) = 1 AND count(users.id) = 1)
+            OR (count(*) = 0 AND NOT EXISTS (SELECT 1 FROM users)) AS valid
+            FROM local_workspace_adoption AS choice LEFT JOIN users ON users.id = choice.ownerId`).get();
+          if (!choice?.valid) throw new Error("The selected account is unavailable. Prepare the workspace upgrade again.");
+        } else if (database.prepare("SELECT 1 FROM users LIMIT 1 OFFSET 1").get()) {
+          throw new Error("Multiple accounts without a prepared choice. Prepare the workspace upgrade again.");
+        }
+      }
       const sql = readFileSync(join(directory, migrationName, "migration.sql"), "utf8");
       const before = totalChanges();
       database.exec(sql);
