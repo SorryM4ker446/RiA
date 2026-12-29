@@ -63,10 +63,42 @@ function observedContent(value: Record<string, unknown>) {
   return false;
 }
 
+/** Project searches issue single-use cursors. Walk back from a clean end so
+ * an abandoned page, a gap or another search in the same folder stays open. */
+function completedSearchPages(operations: Operation[]) {
+  const completed = new Set<Operation>();
+  const continuations = new Map<string, "available" | "closed">();
+  for (let i = operations.length - 1; i >= 0; i--) {
+    const operation = operations[i];
+    if (operation.toolName !== "searchProjectFiles" || operation.state !== "output-available") continue;
+    const { grantId, cursor } = record(operation.input);
+    const page = record(operation.output);
+    if (typeof grantId !== "string" || !grantId || page.grantId !== grantId || typeof page.directory !== "string"
+      || page.unavailable !== 0 || page.skipped !== 0 || !Array.isArray(page.matches) || page.success === false || page.ok === false) continue;
+    const link = (token: string) => JSON.stringify([grantId, page.directory, token]);
+    const previous = typeof cursor === "string" && cursor ? link(cursor) : undefined;
+    if (previous && continuations.has(previous)) {
+      // Two stored results for a single-use cursor cannot prove which page followed.
+      continuations.set(previous, "closed");
+      continue;
+    }
+    if (page.status === "truncated") {
+      if (typeof page.nextCursor !== "string" || !page.nextCursor) continue;
+      const next = link(page.nextCursor);
+      if (continuations.get(next) !== "available") continue;
+      continuations.set(next, "closed");
+      completed.add(operation);
+    } else if ((page.status !== "found" && page.status !== "not-found") || page.nextCursor !== null) continue;
+    if (previous) continuations.set(previous, "available");
+  }
+  return completed;
+}
+
 /** A successful repeat can resolve the same operation, never a different one.
  * Reported means a report exists. Its semantic correctness needs independent evidence. */
 export function deliveryEvidence(operations: Operation[], unverified = false, received: readonly string[] = []): Completion {
   const unresolved = new Set<string>();
+  const completedPages = completedSearchPages(operations);
   const linkedPages = new Map<string, Set<number>>();
   const rejectedQueries = new Set<string>();
   const commands = new TerminalOutcomes();
@@ -147,7 +179,13 @@ export function deliveryEvidence(operations: Operation[], unverified = false, re
         agents.delete(id);
       }
     }
-    const receipt = reportedOutcome(toolName, value);
+    // Identical filters can start independent walks. A fresh search cannot
+    // discharge another walk's open cursor through its shared operation key.
+    if (toolName === "searchProjectFiles" && state === "output-available" && value.status === "truncated" && !completedPages.has(operation)) {
+      unverified = true;
+      continue;
+    }
+    const receipt = completedPages.has(operation) ? undefined : reportedOutcome(toolName, value);
     if (state !== "output-available" || toolStepState(toolName, output) !== "done"
       || receipt === "partial" || receipt === "scheduled" || failedOperation(toolName, value, receipt)
       || (agent && ((value.error && !previousHold) || value.status === "interrupted"))) {
