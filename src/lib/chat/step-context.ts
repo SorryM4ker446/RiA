@@ -798,11 +798,19 @@ export function createStepContext(params: {
       // A provider may reuse call IDs across steps. Only the actual pair
       // at the visible end of the turn can trigger a reminder.
       const history = toolCallsIn(visible);
-      const latest = part?.type === "tool-result" && part.output.type === "json"
+      const paired = part?.type === "tool-result"
         && batch.length === 1 && batch[0].toolName === part.toolName && batch[0].toolCallId === part.toolCallId
         && visible.at(-2) === requestMessage && visible.at(-1) === last ? history.at(-1) : undefined;
+      const latest = part?.type === "tool-result" && part.output.type === "json" ? paired : undefined;
+      // Only the first scan after a visible read can use that read to correct
+      // a rejection. An inconclusive calculation alone is not a source read.
+      const reads = paired?.toolName === "analyzeReport" && part?.type === "tool-result" && part.output.type.startsWith("error")
+        ? new Map<string, number>() : undefined;
+      let rejectedAfterRead: { id: string; toolCallId: string } | undefined;
       let repeatedId: string | undefined, revisited: VisibleCalculation | undefined, revisitedSearch: string | undefined;
       let comparison: { earlier: VisibleCalculation; current: VisibleCalculation } | undefined;
+      let inconclusive: { query: VisibleCalculation["query"]; rows: number } | undefined;
+      let changedSelection: { fields: string[]; before: number; after: number } | undefined;
       for (const call of history) {
         // A revised calculation supersedes the earlier hint even if its
         // receipt is inconclusive, failed or no longer fully visible.
@@ -810,6 +818,10 @@ export function createStepContext(params: {
         const id = request?.id;
         const earlier = id && call === latest ? calculated.get(id) : undefined;
         const parallel = id && lastBatch.get(id) === call.batch;
+        // Parallel calls cannot have used each other's results. A read from
+        // this batch stays available to the next scan in either call order.
+        const afterRead = id && call.toolName === "analyzeReport" && reads
+          && reads.get(id) !== call.batch && reads.delete(id);
         if (id && call.toolName === "analyzeReport") {
           lastBatch.set(id, call.batch);
           if (parallel && calculated.has(id)) calculated.set(id, undefined);
@@ -817,6 +829,7 @@ export function createStepContext(params: {
         }
         if (!call.toolCallId || coveredCalls.has(call.toolCallId)
           || excerpts.has(call.toolCallId) || inputExcerpts.has(call.toolCallId)) continue;
+        if (id && afterRead && call === paired) rejectedAfterRead = { id, toolCallId: call.toolCallId };
         calls.push(call);
         const output = call.output as { id?: string; status?: string; error?: unknown; skipped?: unknown;
           matches?: unknown[]; report?: unknown; fragment?: unknown; operation?: string; answer?: unknown; scope?: unknown;
@@ -831,6 +844,7 @@ export function createStepContext(params: {
             // or a fragment may refer to a different part of the task.
             if (!output.matches?.length && !(typeof output.report === "string" && output.report.trim())) continue;
             started.add(id);
+            reads?.set(id, call.batch);
             if (call === latest) {
               revisited = calculated.get(id);
               if (revisited && output.matches?.length) revisitedSearch = request?.search;
@@ -841,8 +855,25 @@ export function createStepContext(params: {
             if (!query) continue;
             // An inconclusive scan still needs the analyzer to correct its
             // selection or filters, even on an already delivered report.
-            if (output.answer === null) started.add(id);
+            const rows = (output.scope as { qualifyingLines?: number } | undefined)?.qualifyingLines;
+            if (output.answer === null) {
+              started.add(id);
+              // Only compare consecutive, visible, single-call steps. A
+              // failed extraction is evidence of the selection, not a value.
+              const receipt = visible.at(-3);
+              if (call === history.at(-2) && history.at(-3)?.batch !== call.batch && call.batch === visible.length - 4
+                && visible.at(-4) === messages.at(-4) && receipt?.role === "tool" && receipt.content.length === 1
+                && typeof rows === "number" && Number.isSafeInteger(rows)) {
+                inconclusive = { query, rows };
+              }
+            }
             if (!output.scope || typeof output.answer !== "string" || !output.answer.trim() || output.answer.length > 256) continue;
+            if (call === latest && inconclusive?.query.id === query.id && inconclusive.query.operation === query.operation
+              && inconclusive.query.extract !== query.extract && typeof rows === "number" && Number.isSafeInteger(rows)) {
+              const fields = differentConditions(inconclusive.query, query)
+                .filter(key => !["extract", "splitOn", "equals", "nth"].includes(key));
+              if (fields.length) changedSelection = { fields, before: inconclusive.rows, after: rows };
+            }
             const current = { query, answer: output.answer };
             // Parallel calculations have no latest member. Keep the source
             // marked as scanned without promoting one component on a reread.
@@ -867,7 +898,8 @@ export function createStepContext(params: {
           }
         }
       }
-      return { completed: reportSearchProgress([], calls).completed, started, hasFragment, calculated, repeatedId, revisited, revisitedSearch, comparison, multipleChecks };
+      return { completed: reportSearchProgress([], calls).completed, started, hasFragment, calculated, repeatedId, revisited, revisitedSearch,
+        comparison, changedSelection, multipleChecks, rejectedAfterRead };
     },
     setStepNotes(notes: ModelMessage[], condensed?: ModelMessage[]) {
       if (!isDeepStrictEqual(notes, stepNotes)) version++;

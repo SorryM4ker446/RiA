@@ -1,12 +1,14 @@
 import assert from "node:assert/strict";
 import { test } from "node:test";
-import { jsonSchema, type ModelMessage, type ToolSet, type UIMessage } from "ai";
+import { InvalidToolInputError, jsonSchema, type ModelMessage, type ToolSet, type UIMessage } from "ai";
 import { createStepHarness } from "@/lib/agent/step-harness";
+import type { ToolStep } from "@/lib/agent/tool-progress";
 import { analyzeReport } from "@/lib/agents/report-analysis";
 import { reportPreview, searchReport } from "@/lib/agents/report-context";
 import { approvalProgress, checkedReports, createAnswerHarness } from "@/lib/chat/answer-harness";
 import { createStepContext } from "@/lib/chat/step-context";
-import { contextBudget } from "@/lib/models/context-budget";
+import { contextBudget, estimateContextTokens, estimateTextTokens } from "@/lib/models/context-budget";
+import { ApiError } from "@/lib/server/api-error";
 import { rememberToolLoading } from "@/tools/deferred";
 import { ANALYZE_REPORT_DESCRIPTION, analyzeReportInput } from "@/tools/definitions/analyze-report";
 import { CHECK_SUBAGENTS_DESCRIPTION, checkSubagentsInput } from "@/tools/definitions/run-subagent";
@@ -161,6 +163,55 @@ function reportTools() {
   }, { catalog: [], deferred: new Set(["checkSubagents", "analyzeReport"]) });
 }
 
+test("a short complete report can lose the optional scan tool under pressure without losing its body", async () => {
+  const tools = reportTools(), harness = await createStepHarness(tools);
+  const budget = contextBudget({ contextLength: 32_000 });
+  const report = "red\nred\nblue";
+  const previews = [reportPreview({ id: "colors", title: "Log", status: "done", report, error: null, notRun: [] })];
+  const prepare = async (padding: number) => {
+    const context = createStepContext({ system: "", budget, summarize: async () => assert.fail("no fold required") });
+    const answer = createAnswerHarness(harness, context, tools), loop = harness.startLoop();
+    const history: ModelMessage[] = [{ role: "user", content: "Count the red rows.\n" + "1".repeat(padding) }];
+    const selectTools = answer.beforeStep(loop, history, { first: true, revised: false, instructions: [],
+      reports: { previews, running: 0 } });
+    const { messages } = await context.prepare(history, { selectTools });
+    assert.ok(JSON.stringify(messages.at(-1)).includes(JSON.stringify(report).slice(1, -1)));
+    assert.equal(context.report.estimatedInputTokens, estimateContextTokens({ system: "", messages, tools: harness.offered }));
+    assert.equal(context.report.breakdown?.tools, harness.offered ? estimateTextTokens(JSON.stringify(harness.offered)) : 0);
+    assert.deepEqual(loop.selection().activeTools, padding ? [] : ["analyzeReport"]);
+    return context.report.estimatedInputTokens;
+  };
+  const regular = await prepare(0);
+  assert.ok(await prepare(budget.triggerTokens - regular + 1) < budget.triggerTokens);
+});
+
+test("a fold keeps a short report but drops reminders based on the calculation it removed", async () => {
+  const tools = reportTools(), harness = await createStepHarness(tools), loop = harness.startLoop();
+  const context = createStepContext({ system: "", budget: contextBudget({ contextLength: 32_000 }), summarize: async () => "Read the log." });
+  const answer = createAnswerHarness(harness, context, tools);
+  const id = "colors", report = "red\nred\nblue", status = "done" as const;
+  const history: ModelMessage[] = [{ role: "user", content: "Check the count and the log." }];
+  const settings = { first: false, revised: false, instructions: [] };
+  answer.beforeStep(loop, history, { ...settings, first: true, reports: {
+    previews: [reportPreview({ id, title: "Log", status, report, error: null, notRun: [] })], running: 0 } });
+  const input = { id, operation: "count" as const, where: ["red"] };
+  const scan = { toolName: "analyzeReport", toolCallId: "scan" }, read = { toolName: "checkSubagents", toolCallId: "read" };
+  history.push(
+    { role: "assistant", content: [{ type: "tool-call", ...scan, input }] },
+    { role: "tool", content: [{ type: "tool-result", ...scan, output: { type: "json",
+      value: { id, status, notRunCount: 0, ...await analyzeReport(report, input) } } }] },
+    { role: "assistant", content: [{ type: "tool-call", ...read, input: { id } }] },
+    { role: "tool", content: [{ type: "tool-result", ...read, output: { type: "json", value: { id, status, report, notRun: [] } } }] },
+  );
+  const selectTools = answer.beforeStep(loop, history, settings);
+  const initial = await context.prepare(history, { selectTools });
+  assert.match(JSON.stringify(initial.messages.at(-1)), /Latest calculation/);
+  const folded = await context.prepare(history, { selectTools, force: true });
+  assert.doesNotMatch(JSON.stringify(folded.messages), /Latest calculation|analyzeReport/);
+  assert.ok(JSON.stringify(folded.messages.at(-1)).includes(JSON.stringify(report).slice(1, -1)));
+  assert.deepEqual(loop.selection().activeTools, []);
+});
+
 for (const rows of [15, 80]) test(`a repeat reminder preserves the full ${rows}-row report and its calculation tool`, async () => {
   const tools = reportTools();
   const harness = await createStepHarness(tools);
@@ -196,8 +247,10 @@ test("preview guidance recommends a scan only for an available tool and an eligi
   const held = { ...source, error: "operation-denied", notRun: [{ tool: "edit", reason: "held" }] };
   const reader = reportTools().checkSubagents;
   const readOnly = rememberToolLoading({ checkSubagents: reader }, { catalog: [], deferred: new Set(["checkSubagents"]) });
+  const permanentReader = rememberToolLoading({ ...reportTools() }, { catalog: [], deferred: new Set(["analyzeReport"]) });
   for (const [tools, report, available] of [
     [reportTools(), held, true],
+    [permanentReader, source, true],
     [readOnly, source, false],
     [reportTools(), { ...source, status: "failed" as const, error: "interrupted" }, false],
     [reportTools(), { ...held, error: "interrupted" }, false],
@@ -264,6 +317,7 @@ test("report guidance leaves room for lookup and calculation and follows the vis
   const initial = await context.prepare(history, { selectTools });
   assert.deepEqual(loop.selection().activeTools, ["checkSubagents", "analyzeReport"]);
   assert.match(JSON.stringify(initial.messages), /specified separators/);
+  for (const preview of previews) assert.ok(JSON.stringify(initial.messages).includes(preview.heading + "\\nNotes."));
   const analysis = harness.definitions.find(tool => tool.name === "analyzeReport");
   assert.ok(analysis?.type === "function" && analysis.description);
   assert.match(analysis.description, /all requested conditions/i);
@@ -290,6 +344,7 @@ test("report guidance leaves room for lookup and calculation and follows the vis
   assert.ok(loop.selection().activeTools?.includes("analyzeReport"));
   assert.match(JSON.stringify(read.messages), /Literal totals include substrings.*Search hits can skip records/);
   assert.match(JSON.stringify(read.messages), /analyzeReport scans the saved body directly without paging/);
+  assert.match(JSON.stringify(read.messages), /direct facts.*[Pp]refer .*totals.*repeated items/);
   assert.match(JSON.stringify(read.messages), /requested unit, range, filters and exceptions/);
   assert.match(JSON.stringify(read.messages), /requested row in where and its immediate neighbors/);
   for (const nth of [-1, 1]) {
@@ -315,6 +370,67 @@ test("report guidance leaves room for lookup and calculation and follows the vis
   const revised = await smaller.prepare(history, { selectTools: answer.beforeStep(loop, history,
     { ...settings, revised: true, instructions: ["Explain the exceptions instead."] }) });
   assert.doesNotMatch(JSON.stringify(revised.messages), /without recalculating/);
+});
+
+test("a corrected extraction that also changes row filters can be checked before using its total", async () => {
+  const id = "freight", report = "Bin 1 | west | posted | 3 kg\nBin 2 | east | posted | 8 kg\nBin 3 | west | posted | 4 kg";
+  const original = { id, operation: "sum" as const, where: ["west", "posted"], extract: "[0-9]+" };
+  const corrected = { ...original, extract: "[0-9]+ kg" };
+  const tools = reportTools(), harness = await createStepHarness(tools);
+  for (const scenario of ["changed", "preview", "same", "other", "revised", "parallel", "mixed-first", "mixed-last",
+    "equal-size", "folded", "discovered", "tight", "repeat", "repeat-preview"]) {
+    const preview = scenario === "preview" || scenario === "repeat-preview";
+    const small = scenario === "discovered" || scenario === "tight";
+    const budget = contextBudget({ contextLength: small ? 13_500 : 32_000, maxOutputTokens: 4096 });
+    const context = createStepContext({ system: "", budget, summarize: async () => "summary" });
+    const answer = createAnswerHarness(harness, context, tools), loop = harness.startLoop();
+    const history: ModelMessage[] = [{ role: "user", content: "Total posted freight from the west." }];
+    if (scenario === "discovered") history.push(...lookup);
+    const step = { first: false, revised: false, instructions: [] };
+    const previews = [reportPreview({ id, title: "Freight", status: "done", error: null, notRun: [], report })];
+    answer.beforeStep(loop, history, { ...step, first: true, reports: preview ? { previews, running: 0 } : undefined });
+    async function run(input: typeof original, first = false) {
+      const output = { id: input.id, status: "done", notRunCount: 0, ...await analyzeReport(report, input) };
+      const calls = [{ toolName: "analyzeReport", toolCallId: first && scenario === "folded" ? "initial" : "scan", input, output }];
+      if (first && (scenario === "parallel" || scenario.startsWith("mixed-"))) {
+        const source = scenario === "parallel" ? input.id : "other";
+        const sibling = { ...calls[0], toolCallId: "sibling", input: { ...input, id: source }, output: { ...output, id: source } };
+        if (scenario === "mixed-last") calls.push(sibling);
+        else calls.unshift(sibling);
+      }
+      history.push(
+        { role: "assistant", content: calls.map(({ output: _, ...call }) => ({ type: "tool-call", ...call })) },
+        { role: "tool", content: calls.map(({ toolName, toolCallId, output }) => ({ type: "tool-result", toolName, toolCallId, output: { type: "json", value: output } })) },
+      );
+      const previous = { toolCalls: calls, toolResults: calls };
+      const selectTools = answer.beforeStep(loop, history, { ...step, previous, revised: !first && scenario === "revised" });
+      if (!first && scenario === "folded") {
+        await context.prepare(history, { selectTools, force: true });
+        answer.refreshStepNotes(history);
+      }
+      const { messages } = await context.prepare(history, { selectTools });
+      const prompt = JSON.stringify(messages.filter(message => message.role === "user"));
+      return { output, prompt, offered: !!loop.selection().activeTools?.includes("analyzeReport") };
+    }
+    const repeated = scenario === "repeat" || scenario === "repeat-preview";
+    if (repeated) await run({ ...corrected, where: ["posted"] });
+    const bad = await run(original, true);
+    assert.equal(bad.output.answer, null);
+    assert.equal(bad.offered, scenario !== "tight", scenario);
+    const second = await run({ ...corrected, id: scenario === "other" ? "other" : id,
+      where: scenario === "same" ? original.where : scenario === "equal-size" ? ["west"] : ["posted"] });
+    const changed = small || repeated || ["changed", "preview", "equal-size"].includes(scenario);
+    if (repeated) assert.match(second.prompt, /same result again/);
+    assert.equal(second.prompt.includes("changed where as well as extract"), changed, scenario);
+    assert.equal(second.offered, changed && scenario !== "tight", scenario);
+    if (!changed) continue;
+    assert.ok(second.prompt.includes("qualifying rows: 2 → " + (scenario === "equal-size" ? 2 : 3)));
+    assert.equal(answer.conflictsWithAnswer("15", "15"), false, "a deliberate filter change remains possible");
+    const fixed = await run(corrected);
+    assert.equal(fixed.output.answer, "7");
+    assert.doesNotMatch(fixed.prompt, /as well as extract/);
+    if (!preview) assert.equal(fixed.offered, scenario === "discovered");
+  }
 });
 
 test("equal values under different filters remain separate and a later corrected scan supersedes the guess", async () => {
@@ -368,6 +484,42 @@ test("parallel report checks have per-source receipts but no implied order or co
   assert.match(prompt, /own source and conditions.*cannot verify a combined answer.*requested order/);
   assert.equal(answer.conflictsWithAnswer("3", "3"), false);
   assert.equal(answer.conflictsWithAnswer("2\/1", "2\/1"), false);
+});
+
+test("a complete batch of inconclusive report scans leaves the answer unverified until a retry or revision", async () => {
+  const tools = reportTools(), harness = await createStepHarness(tools);
+  const context = createStepContext({ system: "", budget: contextBudget(), summarize: async () => "" });
+  const answer = createAnswerHarness(harness, context, tools), loop = harness.startLoop();
+  const calls = ["one", "two"].map(id => ({ toolName: "analyzeReport", toolCallId: "scan-" + id,
+    input: { id, operation: "select" as const, verify: "C" } }));
+  const scan = async ({ input, toolCallId }: typeof calls[number]) => ({
+    toolCallId, output: { id: input.id, status: "done", notRunCount: 0, ...await analyzeReport("A\nC", input) },
+  });
+  const [a, b] = await Promise.all(calls.map(scan));
+  assert.deepEqual([a.output.answer, b.output.answer], [null, null]);
+  const conflicts = (previous: ToolStep, revised = false) => {
+    answer.beforeStep(loop, [], { first: false, previous, revised, instructions: revised ? ["Change the scope"] : [] });
+    return answer.conflictsWithAnswer("C", "C");
+  };
+  const batch = { toolCalls: calls, toolResults: [b, a] };
+  assert.equal(conflicts({ toolCalls: [calls[0]], toolResults: [a] }), true);
+  assert.equal(conflicts(batch), true);
+  const revisedCall = { ...calls[1], input: { ...calls[1].input, nth: 2 } };
+  const retry = await scan(revisedCall);
+  assert.equal(retry.output.answer, "C");
+  assert.equal(conflicts({ toolCalls: [revisedCall], toolResults: [retry] }), false);
+  assert.equal(conflicts(batch, true), false);
+  for (const previous of [
+    { toolCalls: [calls[0], revisedCall], toolResults: [a, retry] },
+    { ...batch, toolResults: [a] },
+    { ...batch, toolResults: [a, { ...b, preliminary: true }] },
+    { ...batch, toolResults: [a, a] },
+    { ...batch, toolCalls: [calls[0], calls[0]] },
+    { ...batch, toolResults: [a, { ...b, output: a.output }] },
+    { ...batch, toolResults: [a, { ...b, output: { ...b.output, status: "running" } }] },
+    { ...batch, content: [{ type: "tool-error", toolCallId: a.toolCallId }] },
+    { ...batch, toolCalls: [calls[0], { ...calls[1], toolName: "checkSubagents" }] },
+  ]) assert.equal(conflicts(previous), false);
 });
 
 test("an inconclusive parallel scan keeps both the retry tool and guidance about the supported parts", async () => {
@@ -551,6 +703,73 @@ test("a delivered report supports analysis after a full read and a retry after a
       assert.ok(loop.selection().activeTools?.includes("analyzeReport"), toolCallId);
       if (toolCallId === "fragment") assert.match(prompt, /Omitted text.*analyzeReport scans the saved body directly without paging.*Never act on a fragment/);
       assert.doesNotMatch(prompt, /successful calculation covers|Latest calculation/);
+    }
+  }
+});
+
+test("a visible read of a delivered report permits one correction of a rejected scan", async () => {
+  const id = "ledger";
+  const read = { toolName: "checkSubagents", toolCallId: "page" };
+  const settings = { first: false, revised: false, instructions: [] };
+  const query = { id, operation: "count" as const, extract: "(?<= )paid" };
+  const report = "A paid\nB paid";
+  const rejection = await analyzeReport(report, query).catch((error: unknown) => error);
+  assert.ok(rejection instanceof ApiError);
+  const countInput = { id, operation: "count" as const };
+  const count = { toolName: "analyzeReport", toolCallId: "total", input: countInput,
+    output: { id, status: "done", notRunCount: 0, ...await analyzeReport(report, countInput) } };
+  for (const scenario of ["input", "extract", "read-first", "scan-first", "other-source", "no-id", "miss", "revised", "folded",
+    "different-call", "stale-step", "unavailable", "forbidden", "unreadable", "text-only", "tight-budget"]) {
+    const tools: ToolSet = reportTools();
+    if (scenario === "unavailable") delete tools.analyzeReport;
+    const harness = await createStepHarness(tools), loop = harness.startLoop();
+    const budget = contextBudget({ contextLength: scenario === "tight-budget" ? 8_192 : 32_000, maxOutputTokens: 4096 });
+    const context = createStepContext({ system: "", budget, summarize: async () => "Read the report." });
+    const answer = createAnswerHarness(harness, context, tools);
+    const history: ModelMessage[] = [{ role: "user", content: "Count the entries in the ledger." }];
+    answer.beforeStep(loop, history, { ...settings, first: true });
+    const output = { id, status: "done", report: scenario === "miss" ? "" : report, notRun: [] };
+    const page = { ...read, input: { id }, output };
+    const batch = scenario === "read-first" ? [page, count] : scenario === "scan-first" ? [count, page] : [page];
+    const toolCalls = batch.map(({ toolName, toolCallId, input }) => ({ toolName, toolCallId, input }));
+    const toolResults = batch.map(({ toolName, toolCallId, output }) => ({ toolName, toolCallId, output })).reverse();
+    history.push(
+      { role: "assistant", content: toolCalls.map(call => ({ type: "tool-call", ...call })) },
+      { role: "tool", content: toolResults.map(({ output, ...call }) => ({ type: "tool-result", ...call, output: { type: "json", value: output } })) },
+    );
+    await context.prepare(history, { selectTools: answer.beforeStep(loop, history, { ...settings, previous: { toolCalls, toolResults } }) });
+    if (scenario === "text-only") for (let i = 0; i < 4; i++) loop.beforeStep(calculation);
+    for (let attempt = 0; attempt < 2; attempt++) {
+      const call = { toolName: "analyzeReport", toolCallId: "scan" + attempt };
+      const invalid = ["input", "no-id", "other-source"].includes(scenario);
+      const input = invalid ? { ...(scenario !== "no-id" && { id: scenario === "other-source" ? "elsewhere" : id }),
+        operation: "count", where: "paid" } : query;
+      const message = rejection.message;
+      const error = invalid ? new InvalidToolInputError({ toolName: call.toolName, toolInput: JSON.stringify(input), cause: {}, message })
+        : scenario === "forbidden" ? new ApiError({ code: "FORBIDDEN", message, details: rejection.details })
+        : scenario === "unreadable" ? new ApiError({ code: "VALIDATION_ERROR", message }) : rejection;
+      const recorded = scenario === "stale-step" ? { ...call, toolCallId: "newer" } : call;
+      history.push(
+        { role: "assistant", content: [{ type: "tool-call", ...recorded, input }] },
+        { role: "tool", content: [{ type: "tool-result", ...recorded, output: { type: "error-text", value: message } }] },
+      );
+      const previous: ToolStep = {
+        toolCalls: [{ ...call, input, ...(invalid && { invalid, error }) }], toolResults: [],
+        content: [{ type: "tool-error", toolCallId: scenario === "different-call" ? "other" : call.toolCallId, error: invalid ? message : error }],
+      };
+      const selectTools = answer.beforeStep(loop, history, { ...settings, previous, revised: scenario === "revised" });
+      if (scenario === "folded") {
+        await context.prepare(history, { selectTools, force: true });
+        answer.refreshStepNotes(history);
+      }
+      const prepared = await context.prepare(history, { selectTools });
+      const expected = attempt === 0 && ["input", "extract", "read-first", "scan-first"].includes(scenario);
+      assert.equal(loop.selection().activeTools?.includes("analyzeReport"), expected, scenario);
+      const notes = JSON.stringify(prepared.messages.filter(message => message.role === "user"));
+      assert.equal(notes.includes("rejected scan"), expected, scenario);
+      assert.equal(notes.includes(message), false);
+      assert.doesNotMatch(notes, /successful calculation covers/);
+      if (!expected) break;
     }
   }
 });

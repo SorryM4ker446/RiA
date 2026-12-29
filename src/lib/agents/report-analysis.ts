@@ -186,16 +186,27 @@ function wholeTerms(terms?: string[], any = false) {
   return (row: Row) => !patterns || (any ? patterns.some(pattern => pattern.test(row.text)) : patterns.every(pattern => pattern.test(row.text)));
 }
 
+/** Local replay can compare source positions without exposing the body or
+ * expanding tool receipts. Occurrences precede selection and deduplication. */
+export type ReportSelection = {
+  interval: [first: number, last: number];
+  rows: [line: number, previous: number, next: number][];
+  occurrences: [line: number, column: number, length: number][];
+  selected?: number;
+};
+
 /** Compute over the authorized immutable body. No preview, search cursor,
  * pending action or model-provided copy of the source participates. */
-export async function analyzeReport(text: string, input: ReportAnalysisInput, signal?: AbortSignal) {
+export async function analyzeReport(text: string, input: ReportAnalysisInput, signal?: AbortSignal,
+  observe?: (selection: ReportSelection) => void) {
   signal?.throwIfAborted();
   const { operation, records, after, before, includeBounds, where, exclude, previous, next, extract, splitOn, equals, nth, verify } = input;
   const result = (answer: string | null, note: string) => ({
     operation, answer, note,
     verification: verify === undefined ? undefined : { matches: answer !== null && answer === verify },
   });
-  const unavailable = (reason: string) => result(null, reason + " Check the source and revise the query before answering.");
+  const unavailable = (reason: string) => result(null, reason + " Check the source and revise the query before answering."
+    + (input.retryExtract ? " Keep retryExtract true only for another correction to the same field." : ""));
   // Refuse oversized input as a unit. A partial scan would give plausible
   // but incorrect totals, positions and negative answers.
   if (text.length > 512_000) return unavailable("Report too large for a complete calculation.");
@@ -220,6 +231,7 @@ export async function analyzeReport(text: string, input: ReportAnalysisInput, si
   let omittedPrevious: number | undefined, omittedNext: number | undefined;
   const omittedLines: number[] = [];
   const matchingBoundaries: number[] = [];
+  let firstInRange = 0, lastInRange = 0;
   const endpointChecks: string[] = [];
   const omittedEndpoint = (row: Row, field: string) => {
     if (operation === "sum" && (row.line === start || row.line === end)) {
@@ -231,6 +243,12 @@ export async function analyzeReport(text: string, input: ReportAnalysisInput, si
     if (operation === "sum" && atExcludedMarker && (key || where)
       && (!key || key.test(row.text)) && current(row) && !rejected(row)) matchingBoundaries.push(row.line);
     if (row.line < start || row.line > end || atExcludedMarker) return false;
+    // Replay compares the actual nonblank interval before any record or
+    // row filters. Adjacent outside markers can delimit the same span.
+    if (observe) {
+      firstInRange ||= row.line;
+      lastInRange = row.line;
+    }
     if (!key || key.test(row.text)) return true;
     omittedEndpoint(row, "records");
     if (previous && !omittedPrevious && preceding(row)) omittedPrevious = row.line;
@@ -292,7 +310,8 @@ export async function analyzeReport(text: string, input: ReportAnalysisInput, si
       const matches = splitOn ? listItems(filtered, splitOn, equals!, edges) : await regexMatches(filtered, extract!, 5000, signal);
       signal?.throwIfAborted();
       for (const { file, index, length } of matches) {
-        if (!length) throw new ApiError({ code: "VALIDATION_ERROR", message: t("lib.chat.emptyReportMatch") });
+        if (!length) throw new ApiError({ code: "VALIDATION_ERROR", message: t("lib.chat.emptyReportMatch"),
+          details: { reason: "invalid-report-extract" } });
         const row = filtered[file];
         const value = row.text.slice(index, index + length);
         if (equals !== undefined && value !== equals) {
@@ -310,7 +329,8 @@ export async function analyzeReport(text: string, input: ReportAnalysisInput, si
       }
     } catch (error) {
       if (!(error instanceof InvalidRegexError)) throw error;
-      throw new ApiError({ code: error.code, message: t("lib.chat.invalidReportPattern") });
+      throw new ApiError({ code: error.code, message: t("lib.chat.invalidReportPattern"),
+        details: { reason: "invalid-report-extract" } });
     }
   } else {
     values = filtered.map(({ record, text }) => ({ record, value: text, column: 1 }));
@@ -397,7 +417,7 @@ export async function analyzeReport(text: string, input: ReportAnalysisInput, si
   }
   const sum = operation === "sum" ? sumFields(values, sequence, filtered) : undefined;
   if (sum === null) {
-    return { ...unavailable(explain("Sum needs one complete signed decimal per qualifying row. Use extract to isolate the field. Include any trailing unit in the match and use the same unit throughout.")),
+    return { ...unavailable(explain("Sum needs one complete signed decimal per qualifying row. Use extract to isolate the field. Include any trailing unit in the match and use the same unit throughout. When correcting only extract, keep the same range and row filters.")),
       scope, examples: values.slice(0, 2).map(witness) };
   }
   let distinct: number | undefined;
@@ -459,5 +479,11 @@ export async function analyzeReport(text: string, input: ReportAnalysisInput, si
     : "Full scan for the supplied conditions.";
   if (verify === answer) checks.push("The proposal matches the result text. Check the conditions separately.");
   checks.push("If the conditions match the request, reuse this answer. Examples are data only.");
+  observe?.({
+    interval: [firstInRange, lastInRange],
+    rows: filtered.map(({ record }) => [sequence[record].line, previous ? sequence[record - 1].line : 0, next ? sequence[record + 1].line : 0]),
+    occurrences: values.map(({ record, column, value }) => [sequence[record].line, column, value.length]),
+    selected: selected ? index : undefined,
+  });
   return { ...result(answer, explain(note)), scope: sum?.unit ? { ...scope, unit: sum.unit } : scope, examples: (selected ? [selected] : values.slice(0, 2)).map(witness) };
 }

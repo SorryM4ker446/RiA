@@ -711,14 +711,15 @@ test("invalid patterns, empty matches and cancellation cannot produce a verified
   await assert.rejects(analyze("a|桃", { operation: "count", extract: "(?-u:.)", verify: "2" }),
     { code: "VALIDATION_ERROR", message: /Rust.*splitOn/ });
   for (const extract of ["[", "^"]) {
-    await assert.rejects(analyze("letters", { operation: "count", extract, verify: "0" }), { code: "VALIDATION_ERROR" });
+    await assert.rejects(analyze("letters", { operation: "count", extract, verify: "0" }),
+      { code: "VALIDATION_ERROR", details: { reason: "invalid-report-extract" } });
   }
   await assert.rejects(analyze("letters", { operation: "count" }, AbortSignal.abort()), { name: "AbortError" });
 });
 
 test("report analysis rejects unsupported and ambiguous argument combinations", () => {
   for (const invalid of [
-    { id: "" }, { operation: "eval" }, { records: " " }, { where: [""] }, { exclude: ["  "] },
+    { id: "" }, { operation: "eval" }, { records: " " }, { where: [""] }, { exclude: ["  "] }, { retryExtract: true },
     { includeBounds: "both" }, { includeBounds: "both", after: "A" }, { includeBounds: "after", before: "B" },
     { includeBounds: "before", after: "A" }, { includeBounds: true, after: "A", before: "B" },
     { operation: "sum", extract: "x", equals: "x" },

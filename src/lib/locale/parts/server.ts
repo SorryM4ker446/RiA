@@ -215,8 +215,8 @@ export const serverMessages = {
   // --- tasks ---------------------------------------------------------------
 
   // --- chat plumbing -------------------------------------------------------
-  "lib.chat.emptyReportMatch": "请使用不会匹配空字符串的提取表达式。",
-  "lib.chat.invalidReportPattern": "报告提取表达式无效或不受支持。请使用不含前瞻、后顾断言的 Rust 正则。逐项计数时选 count，可用 splitOn 指定分隔字符代替 extract，再用 equals 精确比较。",
+  "lib.chat.emptyReportMatch": "请使用不会匹配空字符串的提取表达式。若下一步修正同一字段的表达式，请设置 retryExtract 为 true。",
+  "lib.chat.invalidReportPattern": "报告提取表达式无效或不受支持。请使用不含前瞻、后顾断言的 Rust 正则。若下一步修正同一字段的表达式，请设置 retryExtract 为 true。逐项计数时选 count，可用 splitOn 指定分隔字符代替 extract，再用 equals 精确比较。",
   "lib.chat.saveFailed": "回答保存失败，请重新加载会话后重试。",
   "lib.chat.generateFailed": "聊天生成或保存失败，请重试或重新加载会话。",
   "lib.chat.providerUnavailable": "模型服务暂时不可用，请稍后重试。",

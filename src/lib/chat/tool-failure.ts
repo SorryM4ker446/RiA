@@ -20,13 +20,13 @@ export class ToolRunError extends Error {
 }
 
 /** What the input schema said was wrong: the error nests it a few levels down. */
-function inputProblems(error: unknown) {
-  let cause = error;
+function inputProblems(error: InvalidToolInputError) {
+  let cause: unknown = error;
   for (let depth = 0; cause && depth < 4; depth++) {
     const issues = (cause as { issues?: unknown }).issues;
     if (Array.isArray(issues)) {
       return issues.slice(0, 3).map((issue: { code?: string; message?: string; path?: unknown[] }) =>
-        issue.code === "custom" || !issue.path?.length ? issue.message : `${issue.path.join(".")}: ${issue.message}`,
+        !issue.path?.length || (issue.code === "custom" && error.toolName !== "analyzeReport") ? issue.message : `${issue.path.join(".")}: ${issue.message}`,
       ).filter(Boolean).join("; ");
     }
     cause = (cause as { cause?: unknown }).cause;
@@ -45,7 +45,9 @@ export function describeTurnFailure(error: unknown, providerName?: string): ApiE
     const cause = TypeValidationError.isInstance(error.cause) ? error.cause.cause : error.cause;
     if (cause instanceof ApiError) return cause;
     const problems = inputProblems(error);
-    return new ApiError({ code: "VALIDATION_ERROR", message: problems ? tf("chat.toolFailure.invalidInputDetail", { detail: problems }) : t("chat.toolFailure.invalidInput") });
+    return new ApiError({ code: "VALIDATION_ERROR",
+      message: problems ? tf("chat.toolFailure.invalidInputDetail", { detail: problems }) : t("chat.toolFailure.invalidInput"),
+      ...(error.toolName === "analyzeReport" && { details: { reason: "invalid-report-input" } }) });
   }
   if (NoSuchToolError.isInstance(error)) return new ApiError({ code: "VALIDATION_ERROR", message: tf("chat.toolFailure.noSuchTool", { name: error.toolName }) });
   if (error instanceof ToolRunError) return new ApiError({ code: "INTERNAL_ERROR", message: t("chatState.toolRunFailed") });

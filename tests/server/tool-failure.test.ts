@@ -75,6 +75,13 @@ test("a call refused for bad input records why and what was sent, not an unavail
 test("each kind of failure says what it is", () => {
   const invalid = new InvalidToolInputError({ toolName: "createTask", toolInput: "{}", cause: { issues: [{ code: "invalid_type", path: ["title"], message: "Required" }, { code: "custom", path: ["dueDate"], message: "日期不对" }] } });
   assert.equal(describeTurnFailure(invalid).message, "模型填写的工具参数不正确：title: Required; 日期不对");
+  assert.equal(describeTurnFailure(invalid).details, undefined);
+  const rejectedScan = new InvalidToolInputError({ toolName: "analyzeReport", toolInput: "{}",
+    cause: { issues: [{ code: "custom", path: ["where", 0], message: "Single line required." }] } });
+  const read = createTurnFailureReader();
+  assert.deepEqual(read(rejectedScan).details, { reason: "invalid-report-input" });
+  assert.match(read(rejectedScan).message, /where\.0: Single line required/);
+  assert.deepEqual(read(rejectedScan.message).details, { reason: "invalid-report-input" });
   assert.equal(describeTurnFailure(new InvalidToolInputError({ toolName: "x", toolInput: "{}", cause: new Error("bad") })).message, "模型填写的工具参数不正确");
   assert.equal(describeTurnFailure(new NoSuchToolError({ toolName: "madeUp" })).message, "模型调用了不存在的工具：madeUp");
   const thrown = new ToolRunError(new TypeError("secret internal detail"));
