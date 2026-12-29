@@ -2,24 +2,124 @@
 
 These rules apply to all Codex work in this repository.
 
-- RiA ships as an Electron desktop application. Use the desktop runtime as the baseline for design, implementation, and acceptance. Verify Electron-specific behavior in the desktop app and use browser development and tests to check shared behavior. Scope browser-specific logic to supported use cases.
-- Continue work on the `codex` branch by default. Do not create or switch to another branch unless the user explicitly approves it.
-- Do not run `git commit`, `git push`, create or merge a pull request, or otherwise publish changes. The user performs all of these operations manually.
-- After completing the requested changes, run the relevant validation, summarize the changes and results, and stop for user acceptance.
-- Read-only remote queries needed for the task, such as inspecting GitHub Actions workflows or logs, are allowed during investigation and validation.
-- Internal development plans, review reports, and phase records must remain local and must never be tracked, committed, or pushed with Git. Keep internal planning labels private to local planning material. Do not include them in source code, test names, code comments, public documentation, commit messages, or pull request descriptions. Describe observable behavior and actual functionality instead.
-- Preserve unrelated user changes and never overwrite or discard them.
-- Do not record real passwords, database connection strings, signing secrets, or other credentials in repository files, logs, or handoff notes.
-- For CI-related validation, first inspect the current GitHub Actions workflow and any relevant failed-run logs. Match its Node/npm versions, environment variables, worker/shard settings and clean dependency installation; do not infer runner behavior from the local machine.
-- Report local checks and hosted Actions results separately. A local environment match does not establish that the hosted workflow passed. Fix lifecycle or synchronization defects instead of increasing timeouts or adding retries.
+## 1. Repository and collaboration rules
 
-## Subagent delegation
+RiA ships as an Electron desktop application. Use the desktop runtime as the baseline for design, implementation, and acceptance. Limit browser-specific logic to supported use cases.
 
-- Use subagents when independent investigation, review, or targeted validation can run alongside the main task and materially improve speed or coverage. Keep small fixes and tightly coupled steps in the main thread.
-- For RiA changes spanning layers, split by behavior. Useful assignments include workspace authorization and approval recovery, model input and context compaction, or UI behavior and targeted regression coverage.
-- Give each subagent a concrete question, the relevant files or behavior, and the evidence to return. Default to read-only investigation and review. Delegate implementation only when file ownership is disjoint and the shared contract is clear.
-- Keep integration and final verification in the main thread. Verify findings against the final diff and coordinate builds and test runs on shared resources.
+### Workspace and publication
 
+- Continue work on the `codex` branch by default. Do not create or switch branches without explicit user approval.
+- Preserve unrelated user changes. Never overwrite or discard them.
+- Do not run `git commit` or `git push`, create or merge pull requests, or otherwise publish changes. The user performs these operations manually.
+- Read-only remote queries needed for investigation and validation are allowed, including inspection of GitHub Actions workflows and logs.
+
+### Private material
+
+- Keep internal development plans, review reports, and phase records local and untracked. Never add them to Git, commit them, or push them.
+- Keep internal planning labels in local planning material only. In source code, tests, comments, public documentation, commit messages, and pull request descriptions, describe observable behavior and functionality.
+- Never record real passwords, database connection strings, signing secrets, or other credentials in repository files, logs, or handoff notes.
+
+### Subagent delegation
+
+- Use subagents when independent investigation, review, or targeted validation can run in parallel and materially improve speed or coverage. Keep small fixes and tightly coupled steps in the main thread.
+- When delegating work that spans layers, split it by behavior. Give each subagent a concrete question, the relevant files or behavior, and the evidence to return.
+- Default to read-only investigation and review. Delegate implementation only when file ownership is disjoint and the shared contract is clear.
+- Coordinate builds and tests on shared resources. Keep integration and final verification in the main thread and check findings against the final diff.
+
+## 2. Establish the scope and behavior contract
+
+Scale investigation, implementation, and validation to the scope, risk, shared impact, and reversibility of the change. This applies to product code, dependencies, configuration, CI, deployments, migrations, and operational tooling.
+
+Keep small, isolated changes lightweight. Investigate and verify more deeply when changes involve shared behavior, persistent state, security, concurrency, operations, or difficult recovery. Focus on the requested outcome and the systems that evidence shows are affected.
+
+- Before implementation, identify the intended outcome, acceptance criteria, and existing behavior to preserve. Change established behavior only when the requested outcome requires it.
+- Trace the relevant flow across components or services when behavior spans those boundaries. Identify who owns the authoritative data and state, which interfaces and consumers are affected, and how the change could affect them.
+- Distinguish observed facts and confirmed causes from hypotheses and unverified assumptions. Treat a screenshot, failing test, or reported symptom as a starting point for investigation.
+- For bugs, identify the mechanism producing the failure before selecting a remedy. For features and refactors, check how the change fits the existing architecture, ownership, and lifecycle.
+
+## 3. Choose the simplest design that satisfies the contract
+
+Reuse established mechanisms when their contracts fit. Compare the state, coupling, and special cases each option leaves in the affected system. When options are otherwise comparable, prefer the narrower change.
+
+- Keep one authoritative source for each fact. Avoid unnecessary duplicated state, hidden synchronization, and fragile execution-order dependencies.
+- Avoid abstractions for hypothetical requirements. Revisit the underlying design when successive fixes need more synchronization, fallbacks, or layers to compensate for earlier workarounds.
+- Use concrete cases to identify the underlying rule. Apply it consistently across all supported inputs, states, and call paths that share the contract. Distinguish cases only where the required behavior differs.
+- Keep core correctness independent of optional optimizations, cache persistence, arbitrary timing, and accidental environment behavior. Treat user choices and host defaults as explicit inputs when the contract calls for them. Never assume the developer's local configuration applies elsewhere.
+- Evaluate optimizations against system-wide goals, including their effects on other callers, shared resources, and end-to-end workflows.
+
+## 4. RiA agent architecture
+
+Design RiA's agent for model autonomy and reliable execution.
+
+- Let the model interpret intent, weigh evidence, and choose an approach when decisions depend on context. Provide the capabilities, context, execution environment, and feedback needed to make those decisions reliably.
+- Prefer reusable capabilities. Avoid hardcoding assumptions about user intent or task strategy in code or prompts. Use specialized implementations when they materially improve correctness, reliability, efficiency, or safety.
+- When diagnosing agent failures, check which instructions, context, evidence, and feedback the model actually received. Consider model capability, tool interfaces, and execution behavior. Fix the problem at the layer responsible for it.
+- Use prompts to guide judgment. Do not rely on prompt changes to compensate for missing capabilities, incomplete evidence, or unreliable execution.
+- Enforce permissions, safety boundaries, and other mandatory constraints in code independently of model judgment.
+
+When designing or substantially revising core agent logic, consider how Codex and Claude Code address comparable problems. Use official documentation and public implementations where available to understand their mechanisms, tradeoffs, and assumptions.
+
+Adopt approaches that fit RiA's architecture, behavior contracts, and product goals. Verify them in RiA's own workflows.
+
+## 5. Reliability and lifecycle
+
+Give each new mechanism or dependency a clear purpose and owner. For work that holds state, uses resources, or produces side effects, define its lifetime, failure behavior, and cleanup.
+
+Consider the states and disruptions that materially affect the flow.
+
+- **Lifecycle states** include startup, work in progress, empty or missing data, partial completion, success, failure, retry, recovery, cancellation, and teardown.
+- **Disruptions** include duplicate operations, concurrent updates, delayed or out-of-order results, authorization changes, restarts, dependency outages, and version changes. Account for long-running work where relevant.
+
+Protect state and resources throughout the lifecycle.
+
+- For writes, define ownership, transaction, consistency, and idempotency boundaries where relevant. Retries must not duplicate writes. Cache expiry must not corrupt authoritative state.
+- Prevent stale, cancelled, or superseded work from committing later or modifying a newer request, identity, target, or state.
+- Bound work and resource retention. Release owned resources on success, failure, cancellation, replacement, and teardown.
+
+## 6. Validation and acceptance
+
+Run checks that exercise the affected contract and realistic failure modes. Choose the depth of verification according to the risk and scope of the change.
+
+### Behavior and regression coverage
+
+- Exercise relevant boundaries and the lifecycle risks in section 5. Include malformed input and realistic data volumes where applicable. Verify intermediate states when they affect correctness.
+- Prefer regression tests that fail for the original defect and pass because the underlying behavior is correct. Vary incidental details to verify the rule still holds. Test both sides of boundaries where outcomes must differ.
+- Verify Electron-specific behavior in the desktop app. Use browser development and tests to check shared behavior. Exercise the full affected workflow when correctness depends on interactions across components.
+- For changes that affect model decisions or generalization, evaluate representative and unfamiliar tasks, including failure cases. Weigh correctness, generality, reliability, and cost together.
+
+### Shared impact and compatibility
+
+Check materially affected consumers of shared modules and contracts. Update and validate affected automated tests, deployment artifacts, and other supporting files.
+
+- Keep dependency manifests and lockfiles consistent. Check configuration defaults, examples, secret handling, CI workflows, generated artifacts, and deployment settings as applicable.
+- When existing data or running deployments may be affected, check compatibility, data consistency, migrations, upgrades, recovery, and rollback constraints.
+- Keep affected public documentation, monitoring, operational procedures, and runbooks aligned with the behavior.
+
+### CI and local checks
+
+When investigating CI, first inspect the current GitHub Actions workflow and relevant failed-run logs. To reproduce a job or claim an environment match, use its Node/npm versions, environment variables, worker and shard settings, and clean dependency installation procedure.
+
+Targeted local checks can run independently. Report local checks and hosted Actions results separately. Never infer runner behavior or a hosted result from a local run.
+
+### Verification integrity
+
+Fix lifecycle and synchronization defects at their source. Do not hide failures by adding delays or retries, inflating timeouts, expanding caches, suppressing exceptions, masking errors in the UI, returning misleading success responses, or disabling safeguards.
+
+Preserve useful assertions. Never weaken expectations or change expected behavior just to pass a test. Replace obsolete expectations only when the intended contract justifies the change. Identify any necessary workaround as a mitigation and explain its limitations.
+
+## 7. Completion and reporting
+
+- **Declare completion** only after verifying the requested outcome and acceptance criteria at a depth proportional to the risk. Required supporting artifacts must be current and no known failure may undermine the requested behavior. Summarize the result and stop for user acceptance.
+- **Report a blocker** when a necessary step cannot proceed and no authorized work can advance the task. Identify the blocker, what was accomplished, and what remains unverified or unfinished. Do not claim completion.
+- **Report findings outside the requested scope separately.** Address a broader issue only when doing so is necessary for correctness and within the user's authorization.
+
+Report material changes, design tradeoffs, verification results, compatibility or operational impact, remaining uncertainty, and known risks.
+
+Distinguish inspection, local execution, automated tests, simulations, hosted CI, and deployment or production validation. Match each claim to the evidence obtained. A narrow check cannot establish broader correctness or override a known system-level failure.
+
+---
+
+The following framework guidance applies to work involving Next.js. The repository's Git and publication rules apply throughout, including to this generated block.
 
 <!-- BEGIN:nextjs-agent-rules -->
 
@@ -30,215 +130,3 @@ This version has breaking changes — APIs, conventions, and file structure may 
 This block is written and re-added by `next dev` — verify at `node_modules/next/dist/server/lib/generate-agent-files.js`. Removing it from a diff only re-creates the uncommitted change; committing it with your work keeps the tree clean.
 
 <!-- END:nextjs-agent-rules -->
-
-## Project-wide Engineering and Acceptance Principles
-
-These principles apply to features, bug fixes, refactoring, performance work, dependencies, configuration, CI, deployment, migrations, and operational tooling.
-
-Apply them **in proportion to the scope, risk, blast radius, reversibility, and shared impact of the change**. Small, isolated changes should remain lightweight. Shared, persistent, security-sensitive, concurrent, operational, or difficult-to-reverse changes require deeper investigation and validation.
-
-Keep investigation and implementation focused on the requested outcome and the systems that evidence shows are affected.
-
-### 1. Understand the contract before changing the system
-
-Before implementation, establish enough of the following to make the change safely:
-
-- the intended outcome and acceptance criteria;
-- the current behavior that must remain valid;
-- the authoritative sources of data, state, and ownership;
-- the relevant interfaces, callers, consumers, and lifecycle;
-- the likely blast radius of the change.
-
-Trace the relevant flow across components or services when the behavior crosses those boundaries. Do not reason only from the file, symptom, screenshot, failing test, or endpoint presented.
-
-Distinguish clearly between:
-
-- observed facts;
-- confirmed causes;
-- hypotheses;
-- unverified assumptions.
-
-For a bug, identify the mechanism producing the failure before selecting the remedy.
-
-For a feature or refactor, understand how the change fits the existing architecture, ownership model, and lifecycle before introducing a new mechanism.
-
-Do not optimize for making a screenshot, endpoint, demo, test, or immediate task appear successful while leaving the underlying contract unresolved.
-
-Preserve established behavior unless changing it is part of the requested outcome. Make material behavior changes and important design tradeoffs explicit.
-
-### 2. Prefer one coherent source of truth and the simplest design that satisfies the contract
-
-Reuse established mechanisms when their contracts fit the requirement.
-
-Avoid introducing:
-
-- competing sources of truth;
-- unnecessary duplicated state;
-- hidden synchronization;
-- fragile execution-order dependencies;
-- abstractions that exist only to compensate for another workaround.
-
-Every new abstraction, dependency, state store, cache, background task, timer, retry, flag, fallback, listener, or queue should have a clear purpose, owner, lifetime, and failure behavior.
-
-If successive patches require additional synchronization, fallback logic, or compensating layers to remain correct, reconsider the underlying design rather than adding another patch.
-
-Core correctness must not depend on:
-
-- an optional optimization;
-- cache persistence;
-- arbitrary timing assumptions;
-- local-machine defaults;
-- accidental environment behavior.
-
-Prefer the smallest coherent change that resolves the underlying requirement without creating unnecessary architecture.
-
-Use concrete cases to identify the underlying problem and guide the design. Apply the same rules across all supported inputs, states, and call paths governed by the same behavior contract. Define distinct behavior when the contract calls for it. Keep the scope of the solution proportional to actual requirements. Evaluate optimizations against system-wide goals, accounting for their effects on other callers, shared resources, and end-to-end workflows.
-
-When designing or substantially revising core agent logic, consider how Codex and Claude Code address comparable problems. Use official documentation and public implementations where available to understand the mechanisms, tradeoffs, and assumptions behind their choices. Adopt approaches that fit RiA's architecture, behavior contracts, and product goals, and verify them in RiA's own workflows.
-
-### 3. Design the relevant lifecycle, not only the happy path
-
-For the affected flow, consider the states that materially apply:
-
-- initial;
-- loading or in progress;
-- normal success;
-- empty or absent data;
-- partial completion;
-- failure;
-- retry or recovery;
-- cancellation;
-- cleanup.
-
-Where relevant, also account for:
-
-- duplicate operations;
-- concurrent updates;
-- delayed or out-of-order work;
-- stale requests or obsolete jobs;
-- process restarts;
-- dependency outages;
-- version changes;
-- long-lived execution.
-
-For writes, define transaction, consistency, ownership, and idempotency boundaries where they matter.
-
-Prevent stale or obsolete work from modifying newer state, identities, requests, or targets.
-
-Retries must not duplicate writes. Cache expiry must not corrupt authoritative state. Cancellation and replacement must not leave obsolete work able to commit later.
-
-Keep resource use bounded where materially relevant. Avoid unbounded work or retention, and ensure owned resources are cleaned up across success, failure, cancellation, replacement, and teardown.
-
-Do not hide unresolved failures with:
-
-- arbitrary delays;
-- suppressed exceptions;
-- misleading success responses;
-- visual masking;
-- unnecessarily expanded caches;
-- disabled safeguards;
-- weakened tests;
-- excessive retries.
-
-A mitigation is not a resolution. If a workaround is necessary, identify it as such and make its limitations clear.
-
-### 4. Validate contracts and failure modes, not merely implementation details
-
-Choose verification from the requirements, affected contracts, and realistic failure modes rather than from the implementation alone.
-
-Test the boundaries that materially apply, such as:
-
-- empty or malformed input;
-- authorization or permission changes;
-- repeated execution;
-- realistic data sizes;
-- dependency failure;
-- expiry;
-- retries;
-- interruption;
-- concurrency;
-- stale or out-of-order work.
-
-Use representative failure cases to verify the underlying behavior and its relevant boundaries. Prefer regression tests that would fail for the original defect and pass because the underlying behavior is now correct.
-
-Do not:
-
-- remove useful assertions;
-- weaken expectations;
-- inflate timeouts;
-- add arbitrary retries;
-- alter expected behavior solely to obtain a passing result.
-
-When an existing expectation is genuinely obsolete, replace it only when the intended contract justifies the change.
-
-Verify the affected workflow at the level appropriate to the change. Depending on the system, this may include:
-
-- unit or integration behavior;
-- API contracts;
-- browser transitions and intermediate UI states;
-- database consistency;
-- restart or migration behavior;
-- deployment or configuration checks.
-
-Verify meaningful intermediate states when they affect correctness, not only the final result.
-
-A correct screenshot, successful HTTP response, passing unit test, successful build, or successful local run alone does not establish end-to-end correctness when broader behavior is affected.
-
-### 5. Check shared impact conditionally
-
-Update and validate any automated tests, deployment artifacts, CI workflows, configuration examples, or operational documentation affected by the change.
-
-Examples:
-
-- dependency changes → manifests and lockfiles;
-- configuration changes → defaults, examples, secrets handling, deployment configuration;
-- persistent-data changes → schemas, migrations, upgrades, recovery, rollback constraints;
-- CI or build changes → workflows and generated artifacts;
-- public behavior changes → compatibility and documentation;
-- operational changes → deployment, monitoring, recovery procedures, or runbooks.
-
-When shared modules or contracts change, check materially affected consumers.
-
-For changes that can affect existing data or running deployments, consider compatibility, upgrade behavior, recovery, and rollback before declaring readiness.
-
-### 6. Stop when the evidence is sufficient
-
-Stop when:
-
-- the requested behavior and acceptance criteria are satisfied;
-- affected contracts have been verified at a depth proportional to the change;
-- no known failure remains within the authorized scope;
-- required supporting artifacts are synchronized;
-- remaining uncertainty is either immaterial or clearly reported.
-
-If a broader issue is discovered outside the requested scope, report it separately unless it must be addressed for the requested change to be correct.
-
-### 7. Report completion according to evidence
-
-Completion claims must match the evidence actually obtained.
-
-Report the materially relevant parts of:
-
-- what changed;
-- what was verified;
-- compatibility or operational impact;
-- remaining uncertainty;
-- known risks;
-- external blockers.
-
-Distinguish clearly between:
-
-- code inspection;
-- local execution;
-- automated tests;
-- simulated conditions;
-- real CI results;
-- deployment or production validation.
-
-Never present one form of evidence as another.
-
-Do not declare the work complete while a known failure of the requested behavior remains.
-
-If an external constraint prevents full completion, identify the constraint and the remaining work rather than presenting a partial result as a full fix.
-
-Passing a narrow test suite does not override a known system-level problem.
