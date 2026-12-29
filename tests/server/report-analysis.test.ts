@@ -66,6 +66,8 @@ test("shared separator hints allow padding inside and outside the match without 
     ["| X | X |", "\\|\\s*X\\s*\\|", "1"],
     ["X \t🪷 X  🪷", "\\s*🪷\\s*X\\s*🪷", "1"],
     ["X X X", "(?:^| )X(?: |$)", "2"],
+    ["X, X; X", "(?:^|[,;]\\s*)X(?:[,;]|$)", "2"],
+    ["X🪷X/X", "(?:^|[🪷/])X(?:[🪷/]|$)", "2"],
   ]) {
     const result = await analyze(text, { operation: "count", extract });
     assert.equal(result.answer, count);
@@ -75,6 +77,8 @@ test("shared separator hints allow padding inside and outside the match without 
   for (const [text, extract] of [
     ["X, X, X", "X,?"], ["X, X-Q, X", "(?:^|,\\s*)X(?:,|$)"],
     ["X  🪷  X", "X\\s*🪷?"], ["| X | X-1 |", "\\|\\s*X\\s*\\|"],
+    ["X, X-Q", "X,|-[A-Z]"],
+    ["X, X-Q; X", "(?:^|[,;]\\s*)X(?:[,;]|$)"], ["X, X; X", "X,?|X;?"],
   ]) {
     const result = await analyze(text, { operation: "count", extract });
     assert.doesNotMatch(result.note, /skip adjacent items/);
@@ -252,6 +256,43 @@ test("explicit endpoints admit their records exactly once, subject to every row 
   assert.equal((await analyze(source, { ...query, after: undefined, includeBounds: "before" })).answer, "110");
 });
 
+test("included sum endpoints report the filter that actually removed each line", async () => {
+  const source = "R1 | posted | 4 kg\nR2 | posted | 5 kg\nS3 | pending | 7 kg";
+  const query = { operation: "sum" as const, after: "R1", before: "S3", includeBounds: "both" as const, extract: "[0-9]+ kg" };
+  const cases: [string, Partial<ReportAnalysisInput>][] = [["records", { records: "R" }], ["where", { where: ["posted"] }],
+    ["exclude", { exclude: ["pending"] }], ["next", { next: ["kg"] }]];
+  for (const [field, filters] of cases) {
+    const result = await analyze(source, { ...query, ...filters });
+    assert.equal(result.answer, "9");
+    assert.match(result.note, new RegExp("Endpoint line 3 .*" + field));
+    assert.doesNotMatch(result.note, /S3|pending|7 kg/);
+  }
+  const first = await analyze(source, { ...query, previous: ["kg"] });
+  assert.equal(first.answer, "12");
+  assert.match(first.note, /Endpoint line 1 .*previous/);
+  const empty = await analyze(source, { ...query, records: "other" });
+  assert.equal(empty.answer, null);
+  assert.match(empty.note, /records matched no lines.*Endpoint line 1 .*records.*Endpoint line 3 .*records/);
+  const complete = await analyze(source, query);
+  assert.equal(complete.answer, "16");
+  assert.doesNotMatch(complete.note, /Endpoint line/);
+});
+
+test("a narrow record marker can remove both neighbors without dropping any target row", async () => {
+  const text = "Log open\nLog load BX-53\nLog done";
+  const query = { operation: "select" as const, where: ["load"], previous: ["open"], next: ["done"], extract: "BX-[0-9]+" };
+  const missing = await analyze(text, { ...query, records: "load" });
+  assert.equal(missing.answer, null);
+  assert.match(missing.note, /records.*previous.*line 1/);
+  assert.match(missing.note, /records.*next.*line 3/);
+  assert.doesNotMatch(missing.note, /open|BX-53|done/);
+  const found = await analyze(text, { ...query, records: "Log " });
+  assert.equal(found.answer, "BX-53");
+  assert.doesNotMatch(found.note, /records marker omitted/);
+  const outside = await analyze(text, { ...query, records: "load", after: "open", before: "done" });
+  assert.doesNotMatch(outside.note, /records marker omitted/);
+});
+
 test("neighbor and reverse ordinals use just the requested sequence including admitted endpoints", async () => {
   const source = "R0 ready\nR1 ready\nR2 ready\nR3 ready\nR4 ready";
   const query = { operation: "select" as const, after: "R1", before: "R4", extract: "R[0-9]", previous: ["ready"], nth: -2 };
@@ -386,6 +427,10 @@ test("selection distinguishes an identifier supplied as a condition from one fou
   assert.doesNotMatch(proposed.note, /PT-603/);
   assert.match((await analyze(text, { ...plan, where: ["stage pt-603"] })).note, /tests a candidate/);
   assert.match((await analyze(text, { operation: "select", records: "pt-603", extract: plan.extract })).note, /tests a candidate/);
+  assert.match((await analyze(text, { ...plan, extract: "PT-603" })).note, /tests a candidate/);
+  const pattern = await analyze("PTX603\nPT.603", { operation: "select", nth: 2, extract: "PT.603" });
+  assert.equal(pattern.answer, "PT.603");
+  assert.doesNotMatch(pattern.note, /tests a candidate/);
 });
 
 test("substring counts surface word edges without imposing a delimiter on exact extracted values", async () => {
@@ -585,6 +630,7 @@ test("distinct counts use full non-overlapping matches even if a group isolates 
   assert.equal(labels.answer, "3");
   assert.equal(labels.verification?.matches, true);
   assert.match(labels.note, /full match.*capture/i);
+  assert.match(labels.note, /varying labels in the key/);
   assert.match(labels.note, /examples.*repeat/i);
   assert.doesNotMatch(labels.note, /west|east|K01/);
   const keys = await analyze(text, { ...query, extract: "K[0-9]+" });

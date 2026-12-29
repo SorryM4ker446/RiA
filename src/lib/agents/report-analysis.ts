@@ -90,6 +90,12 @@ function sharesSeparator(rows: Row[], values: Value[]) {
       if (gap.startsWith(item)) {
         let after = to - gap.length + item.length;
         if (right) while (after < text.length && /\s/.test(text[after])) after++;
+        // The following match may consume a different delimiter. Only
+        // consider a complete repeated item between the two matches.
+        if (right && after === to && next?.record === record) {
+          const adjacent = next.value.trim().replace(/^[\p{P}\p{S}]|[\p{P}\p{S}]$/gu, "").trim();
+          if (/^[\p{P}\p{S}]/u.test(next.value.trimStart()) && adjacent === item) return true;
+        }
         if (after === text.length || text.startsWith(right ?? value.at(-1)!, after)) return true;
       }
     }
@@ -211,14 +217,24 @@ export async function analyzeReport(text: string, input: ReportAnalysisInput, si
   const forbidden = exclude?.map(literal);
   const rejected = (row: Row) => forbidden?.some(pattern => pattern.test(row.text));
   let outsideSequence = 0;
+  let omittedPrevious: number | undefined, omittedNext: number | undefined;
   const omittedLines: number[] = [];
   const matchingBoundaries: number[] = [];
+  const endpointChecks: string[] = [];
+  const omittedEndpoint = (row: Row, field: string) => {
+    if (operation === "sum" && (row.line === start || row.line === end)) {
+      endpointChecks.push(`Endpoint line ${row.line} was filtered out by ${field}.`);
+    }
+  };
   const sequence = lines.filter(row => {
     const atExcludedMarker = (row.line === start && !includeStart) || (row.line === end && !includeEnd);
     if (operation === "sum" && atExcludedMarker && (key || where)
       && (!key || key.test(row.text)) && current(row) && !rejected(row)) matchingBoundaries.push(row.line);
     if (row.line < start || row.line > end || atExcludedMarker) return false;
     if (!key || key.test(row.text)) return true;
+    omittedEndpoint(row, "records");
+    if (previous && !omittedPrevious && preceding(row)) omittedPrevious = row.line;
+    if (next && !omittedNext && following(row)) omittedNext = row.line;
     // A narrow record marker can omit whole groups or endpoints. Leave
     // the sequence unchanged and report only the independent row filters.
     if (where && current(row) && !rejected(row)) {
@@ -228,7 +244,8 @@ export async function analyzeReport(text: string, input: ReportAnalysisInput, si
     return false;
   });
   if (key && !sequence.length) {
-    return unavailable("The literal in records matched no lines in this range. Omit records for all nonblank lines. To define a sequence, copy a shared substring from the source. Changing where or extract cannot fix an empty sequence.");
+    const reason = "The literal in records matched no lines in this range. Omit records for all nonblank lines. To define a sequence, copy a shared substring from the source. Changing where or extract cannot fix an empty sequence.";
+    return unavailable([reason, ...endpointChecks].join(" "));
   }
   // Resolve neighbours in the original sequence, before skipping a row
   // for the current candidate's filters or for a missing extracted value.
@@ -240,8 +257,12 @@ export async function analyzeReport(text: string, input: ReportAnalysisInput, si
   };
   const rejectedLists: Row[] = [];
   const filtered = sequence.flatMap((row, record) => {
-    if (!current(row)) return [];
+    if (!current(row)) {
+      omittedEndpoint(row, "where");
+      return [];
+    }
     if (rejected(row)) {
+      omittedEndpoint(row, "exclude");
       excluded++;
       checkEdges("exclude", row);
       if (splitOn) rejectedLists.push(row);
@@ -251,7 +272,10 @@ export async function analyzeReport(text: string, input: ReportAnalysisInput, si
     const left = preceding(sequence[record - 1]), right = following(sequence[record + 1]);
     if (left) previousMatches++;
     if (right) nextMatches++;
-    if (!left || !right) return [];
+    if (!left || !right) {
+      omittedEndpoint(row, !left && !right ? "previous and next" : !left ? "previous" : "next");
+      return [];
+    }
     if (where) checkEdges("where", row);
     if (previous) checkEdges("previous", sequence[record - 1]);
     if (next) checkEdges("next", sequence[record + 1]);
@@ -309,6 +333,7 @@ export async function analyzeReport(text: string, input: ReportAnalysisInput, si
   if (includeBounds) {
     const markers = [...new Set([...(includeStart ? [start] : []), ...(includeEnd ? [end] : [])])];
     checks.push(`Range includes marker ${markers.length === 1 ? "line" : "lines"} ${markers.join(", ")} before filtering.`);
+    checks.push(...endpointChecks);
   }
   if (records) {
     const wholeMarker = wholeTerms([records]);
@@ -331,6 +356,8 @@ export async function analyzeReport(text: string, input: ReportAnalysisInput, si
   }
   if (previous || next) {
     checks.push(`Immediate neighbor checks kept ${filtered.length} of ${candidates} candidate rows.`);
+    if (candidates && !previousMatches && omittedPrevious) checks.push(`The records marker omitted a row matching previous (line ${omittedPrevious}).`);
+    if (candidates && !nextMatches && omittedNext) checks.push(`The records marker omitted a row matching next (line ${omittedNext}).`);
     if (previous && next && candidates && !filtered.length) {
       checks.push(`Tested separately, previous matched ${previousMatches}, next matched ${nextMatches}.`
         + (previousMatches && nextMatches ? " They matched different rows." : ""));
@@ -390,9 +417,8 @@ export async function analyzeReport(text: string, input: ReportAnalysisInput, si
   if (distinct !== undefined) {
     const example = repeatedLines ? ` Counted the same value on ${repeatedLines} once.` : "";
     const wholeRows = !extract || (values.length > 0 && values.every(v => v.value === sequence[v.record].text));
-    if (extract && values.length > 1 && distinct === values.length) {
-      checks.push("Every full match was different." + (wholeRows ? "" : " Check for varying labels in the key."));
-    }
+    if (extract && distinct > 1 && distinct === values.length) checks.push("Every full match was different.");
+    if (!wholeRows && distinct > 1 && (distinct === values.length || extract?.includes("("))) checks.push("Check for varying labels in the key.");
     if (wholeRows) checks.push("The key is the entire line, including labels. For a shared field extract only that field.");
     checks.push(`Across all qualifying rows, ${values.length - distinct} of ${values.length} ${extract ? "values" : "whole lines"} were duplicates.` + example);
     if (values.length > 1 && values[0].value === values[1].value) checks.push("The first examples repeat one key. The answer counts all unique keys.");
@@ -411,8 +437,8 @@ export async function analyzeReport(text: string, input: ReportAnalysisInput, si
     checks.push(`Selected ${extract ? "match" : "row"} ${index + 1} of ${values.length} in source order after filtering.`
       + (nth && nth < 0 ? ` Position ${-nth} from the end.` : ""));
     const candidate = literal(answer);
-    if (equals || (records && candidate.test(records)) || where?.some(term => candidate.test(term))) {
-      checks.push("The selected value was already in the filters. This tests a candidate. To find an unknown value, filter by the requested properties.");
+    if (equals || extract === reportLiteral(answer) || (records && candidate.test(records)) || where?.some(term => candidate.test(term))) {
+      checks.push("The selected value was supplied in the query. This tests a candidate. To find an unknown value, filter by the requested properties.");
     }
   }
   if (sum) {
@@ -424,7 +450,7 @@ export async function analyzeReport(text: string, input: ReportAnalysisInput, si
   if (embedded) checks.push("Count includes matches inside words.");
   if (punctuation) checks.push("Punctuation between word characters can be part of a code even at a regex word boundary.");
   const sharedSeparator = operation === "count" && extract && sharesSeparator(sequence, values);
-  if (sharedSeparator) checks.push("Non-overlapping matches may skip adjacent items sharing a separator.");
+  if (sharedSeparator) checks.push("Non-overlapping matches may skip adjacent items sharing a separator. Check which punctuation belongs to the code before splitting.");
   if (embedded || punctuation) {
     checks.push("For standalone items use the actual delimiters in splitOn instead of extract, or match each entire item between them and set equals to the requested value. Word boundaries alone may overcount.");
   } else if (sharedSeparator) checks.push("For exact items use splitOn and equals.");
