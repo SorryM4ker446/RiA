@@ -6,7 +6,7 @@
 
 ![RiA 根据用户自己的资料回答问题并注明出处](docs/images/chat.png)
 
-对话、文档、记忆和设置都保存在你的电脑上。对话模型可以接入 OpenRouter 或直连 DeepSeek。OpenRouter 还提供图片、视频和嵌入模型。[哪些内容会发给外部服务](#隐私)
+对话、文档、记忆和设置都保存在你的电脑上。对话模型可以接入 OpenRouter 或直连 DeepSeek。OpenRouter 还提供图片和嵌入模型。[哪些内容会发给外部服务](#隐私)
 
 Windows x64 · [项目版本 0.1.29](package.json) · [开始使用](#开始使用) · [文档导航](docs/README.md) · [下载安装包](https://github.com/SorryM4ker446/RiA/releases)
 
@@ -64,7 +64,7 @@ RiA 工作时，可以用**引导**调整当前回复，用**排队**把另一�
 
 ## 模型和密钥都是你的
 
-![我的模型里来自 OpenRouter 的对话、图片、视频和嵌入模型](docs/images/models.png)
+![我的模型里来自 OpenRouter 的对话、图片和嵌入模型](docs/images/models.png)
 
 从 OpenRouter 或 DeepSeek 添加模型，为不同用途选择默认模型。不支持工具调用的对话模型仍可回答文本问题。你可以配置备用模型，还可以选择**内部子代理模型**处理摘要和审批审查等工作。
 
@@ -81,7 +81,7 @@ RiA 工作时，可以用**引导**调整当前回复，用**排队**把另一�
 | 功能 | 用途 |
 | --- | --- |
 | 对话 | 支持流式回答、代码高亮、公式、Mermaid 图，以及图片、PDF 和 Word 附件。支持搜索、标签、未读标记、归档和导出。[会话](docs/conversation-management.md) |
-| 媒体 | 通过支持的 OpenRouter 模型生成图片和视频，保存在本地私有媒体库。[媒体库](docs/media-library.md) |
+| 媒体 | 通过 OpenRouter 生成图片。在本地私有媒体库中查看、播放和下载历史视频。[媒体库](docs/media-library.md) |
 | 任务 | 提示词任务有独立会话，可以运行一次或定期执行。也可以单独设置定时备份、备份提醒和通知偏好。[任务](docs/tasks.md) |
 | 桌面 | 托盘、全局快捷键、命令面板（**Ctrl+K**）、回答或任务完成时的通知、应用内更新、浅色和深色主题、中英文界面。[桌面](docs/desktop.md) |
 | 你的数据 | 备份与恢复、存储清理、定时备份任务、工作区回顾，以及把数据或缓存移到其他磁盘。[备份](docs/workspace-backups.md) · [存储](docs/media-storage.md) · [数据位置](docs/data-location.md) |
@@ -93,7 +93,7 @@ RiA 工作时，可以用**引导**调整当前回复，用**排队**把另一�
 ## 开始使用
 
 1. 在 Windows x64 上，从 [Releases](https://github.com/SorryM4ker446/RiA/releases) 下载带 RiA 安装界面的 `RiA-Setup-<version>-x64.exe`，或选择 Windows Installer 版 `RiA-<version>-x64.msi`。本地出包见[构建安装包](#构建安装包)。
-2. 打开**设置 → API 密钥**，填入 OpenRouter 或 DeepSeek 的密钥。图片、视频和嵌入需要 OpenRouter。
+2. 打开**设置 → API 密钥**，填入 OpenRouter 或 DeepSeek 的密钥。图片和嵌入需要 OpenRouter。
 3. 在**设置 → 模型**里把模型加入“我的模型”，并选一个默认对话模型。要操作文件、按需读取 Skill 参考资料或在对话中检索知识库，请选支持工具调用的模型。要按语义检索，再选一个嵌入模型。
 4. 在**工作区权限**里授权文件夹，再到输入框上方把它选为当前会话的工作区。输入 `/` 选择工具，或在**知识库**导入希望跨会话检索的文档。
 

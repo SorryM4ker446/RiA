@@ -314,7 +314,7 @@ Without a usable internal model, RiA can use the model handling the request. A f
 
 Hover over or focus the ring in the chat composer. Its percentage compares the input from the latest available context report with that request's context window. RiA uses the provider's count when available and a local estimate otherwise. After manual compaction, the updated figure is an estimate until the next report.
 
-The breakdown estimates how that space was shared by messages, tool results, summaries and restored material, system instructions, tools, skills, memory, `AGENTS.md` and references. The buffer includes room for output and safety. Free space shows how much more input fits before the compaction threshold. Older reports may have only a total. The ring is hidden without a report and in image and video modes.
+The breakdown estimates how that space was shared by messages, tool results, summaries and restored material, system instructions, tools, skills, memory, `AGENTS.md` and references. The buffer includes room for output and safety. Free space shows how much more input fits before the compaction threshold. Older reports may have only a total. The ring is hidden without a report and in image mode.
 
 A long answer can make several calls, each with its own input. [Turn usage](model-usage.md#turn-usage) adds those calls together, so its input total can exceed the window even when the ring shows room to spare.
 
