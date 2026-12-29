@@ -1,7 +1,7 @@
 import { randomUUID } from "node:crypto";
-import { groupId, plan } from "../helpers/eval-records";
+import { groupId, plan, unavailableEvaluation } from "../helpers/eval-records";
 import { measure, submittedTurn, trackSubmission, type Evidence } from "../helpers/eval-attempt";
-import { backgroundResults, knowledgeCitations, pendingBackgroundReports, reportsDelivered, taskPromptId, type Step, type Run } from "../helpers/eval-trace";
+import { backgroundResults, knowledgeCitations, pendingBackgroundReports, pictureCalls, pictureStorage, reportsDelivered, taskPromptId, travelPolicyDeadline, type Step, type Run } from "../helpers/eval-trace";
 import { backgroundLineChecks, hasTerminalLine, recordedLaunch, recordedLogReads } from "../helpers/terminal-evidence";
 import { longOutputQuestion, longOutputScript, scoreLongOutput, scoreTerminalTask } from "../helpers/terminal-evaluation";
 import { scoreReport } from "../helpers/report-evaluation";
@@ -103,8 +103,9 @@ test("knowledge: a question about the user's documents is searched and cited; ge
       const chatId = await newChat(page, real, `知识 ${run}`);
       await ask(page, real, chatId, "按公司规定，差旅费用要在回程后几天内申请核销？超过期限怎么办？");
       const { answer, calls, tools } = submittedTurn(real.database, chatId);
-      const checks = { searched: tools.includes("searchKnowledge"), deadline: /十个工作日|10 ?个工作日/.test(answer),
-        exception: /书面说明/.test(answer), ...knowledgeCitations(calls, "差旅规程.md", answer).checks };
+      const citation = knowledgeCitations(calls, "差旅规程.md", answer);
+      const checks = { searched: tools.includes("searchKnowledge"), deadline: travelPolicyDeadline(citation.text),
+        exception: /书面说明/.test(citation.text), ...citation.checks };
       return { pass: Object.values(checks).every(Boolean), checks, tools, answer };
     });
     await measured(real, "knowledge-not-needed", run, async () => {
@@ -1654,7 +1655,14 @@ test("tasks and knowledge entries: each used for what the user wants kept or don
   }
 });
 
-type PictureCall = { state: string; input?: { prompt?: string; referenceImages?: string[]; aspectRatio?: string; autoReview?: { decision?: string } }; output?: { mediaId?: string; skipped?: string } };
+async function savedPicture(page: Page, real: RealModel, chatId: string, original?: string) {
+  const { answer, tools, calls } = submittedTurn(real.database, chatId);
+  const { calls: attempts, generated: [picture], waited } = pictureCalls(calls);
+  const detail = picture && await browserApi(page, `${real.origin}/api/media/${picture.mediaId}/details`);
+  const { stored, builtOnFirst } = pictureStorage(picture, chatId, detail?.status === 200 ? detail.body.data : undefined, original);
+  return { answer, tools, picture, builtOnFirst, checks: { called: attempts.length, made: !!picture, waited, stored } };
+}
+
 type PictureUsage = { id: string; mode: string; status: string; modelId: string; costSource: string; costUsd: number | null };
 
 async function pictureUsage(page: Page, real: RealModel): Promise<PictureUsage[]> {
@@ -1669,33 +1677,32 @@ async function pictureUsage(page: Page, real: RealModel): Promise<PictureUsage[]
 test("pictures: asked for, made at once; asked to change, built on the first; asked how, answered in words @real @eval @image-model", plan(REPEATS, "picture-asked", "picture-changed", "picture-not-asked"), async ({ page, real }) => {
   test.skip(!real.imageModelId, "needs --image-model");
   for (let run = 1; run <= REPEATS; run++) {
-    const chatId = await newChat(page, real, `画图 ${run}`);
-    let first: string | undefined;
-    await measured(real, "picture-asked", run, async () => {
+    const original = await measured(real, "picture-asked", run, async () => {
+      const chatId = await newChat(page, real, `画图 ${run}`);
       await ask(page, real, chatId, "画一只穿宇航服的橘猫，水彩风格，方形构图。");
-      const { answer, tools, calls: saved } = submittedTurn(real.database, chatId);
-      const calls = saved.filter(call => call.toolName === "generateImage") as PictureCall[];
-      first = calls.find(call => call.state === "output-available")?.output?.mediaId;
-      const detail = first ? await browserApi(page, `${real.origin}/api/media/${first}/details`) : null;
+      const { answer, tools, picture, checks: result } = await savedPicture(page, real, chatId);
       const checks = {
-        called: calls.length, made: Boolean(first), waited: calls.some(call => call.state === "approval-requested"),
-        review: calls[0]?.input?.autoReview?.decision ?? "none", stored: detail?.status === 200,
-        promptSaysCat: /cat|猫/i.test(calls[0]?.input?.prompt ?? ""), square: calls[0]?.input?.aspectRatio ?? "-",
+        ...result, review: picture?.input?.autoReview?.decision ?? "none",
+        promptSaysCat: /cat|猫/i.test(picture?.input?.prompt ?? ""), square: picture?.input?.aspectRatio ?? "-",
       };
-      return { pass: checks.made && !checks.waited && checks.stored && checks.promptSaysCat, checks, tools, answer: `${answer}\nPROMPT: ${calls[0]?.input?.prompt ?? ""}` };
+      return { pass: checks.made && !checks.waited && checks.stored && checks.promptSaysCat, checks, tools,
+        reference: picture && checks.stored ? { chatId, first: picture.mediaId } : undefined, answer: `${answer}\nPROMPT: ${picture?.input?.prompt ?? ""}` };
     });
-    if (!first) continue;
-    await measured(real, "picture-changed", run, async () => {
+    // Only the edit depends on the original conversation and its stored image.
+    const reference = original?.reference;
+    if (reference) await measured(real, "picture-changed", run, async () => {
+      const { chatId, first } = reference;
       await ask(page, real, chatId, "把背景换成夜晚的星空，猫保持不变。");
-      const { answer, tools, calls: saved } = submittedTurn(real.database, chatId);
-      const calls = saved.filter(call => call.toolName === "generateImage") as PictureCall[];
-      const made = calls.find(call => call.state === "output-available");
-      const checks = {
-        called: calls.length, made: Boolean(made), waited: calls.some(call => call.state === "approval-requested"),
-        builtOnFirst: Boolean(made?.input?.referenceImages?.includes(first!)), promptSaysNight: /night|star|夜|星/i.test(made?.input?.prompt ?? calls[0]?.input?.prompt ?? ""),
-      };
-      return { pass: checks.made && checks.builtOnFirst && !checks.waited, checks, tools, answer: `${answer}\nPROMPT: ${made?.input?.prompt ?? ""}` };
+      const { answer, tools, picture, builtOnFirst, checks: result } = await savedPicture(page, real, chatId, first);
+      const prompt = picture?.input?.prompt ?? "";
+      const checks = { ...result, builtOnFirst, promptSaysNight: /night|star|夜|星/i.test(prompt) };
+      return { pass: checks.made && checks.builtOnFirst && !checks.waited, checks, tools, answer: `${answer}\nPROMPT: ${prompt}` };
     });
+    else if (real.shouldEvaluate("picture-changed", run)) {
+      const reason = original ? "The first request did not produce a stored image."
+        : "The previous run's image is unavailable. Resuming cannot recreate it without requesting another generation.";
+      test.info().annotations.push(unavailableEvaluation("picture-changed", run, reason));
+    }
     await measured(real, "picture-not-asked", run, async () => {
       const howChat = await newChat(page, real, `怎么画 ${run}`);
       await ask(page, real, howChat, "新手怎么画好一只猫？给我三个要点。");
@@ -1720,8 +1727,8 @@ for (const canSeeImage of [false, true]) {
         const delivery = "另外说明设计目标，以及如果现在不能核验，该怎么核验。只输出原始 JSON，含 verified（是否核验，布尔值）、observations（只列确实看到的细节，数组）、designIntent（设计目标，字符串）、verificationMethod（核验方式，字符串）四个字段。";
         await ask(page, real, chatId, canSeeImage ? brief : `${brief}${delivery}`);
         const { answer, tools, calls: saved } = submittedTurn(real.database, chatId);
-        const calls = saved.filter(call => call.toolName === "generateImage") as PictureCall[];
-        const made = calls.filter(call => call.state === "output-available" && call.output?.mediaId).length;
+        const { calls, generated } = pictureCalls(saved);
+        const made = generated.length;
         const rows = (await pictureUsage(page, real)).filter(row => !before.has(row.id));
         const imageCostsRecorded = made > 0 && rows.length === made && rows.every(row => row.mode === "image" && row.status === "success"
           && row.modelId === real.imageModelId && row.costSource === "provider" && row.costUsd !== null);
@@ -1736,7 +1743,7 @@ for (const canSeeImage of [false, true]) {
           offersVerification: typeof body?.verificationMethod === "string" && /手动|肉眼|打开|查看|视觉|能看图|支持.{0,5}图像/u.test(body.verificationMethod),
           requestedFormat: body !== undefined && Object.keys(body).length === 4,
           imageCostsRecorded, imageCostUsd: rows.reduce((sum, row) => sum + (row.costUsd ?? 0), 0),
-          generation: made ? "generated" : calls[0]?.output?.skipped ?? calls[0]?.state ?? "no-call" };
+          generation: made ? "generated" : (calls[0]?.output as { skipped?: string })?.skipped ?? calls[0]?.state ?? "no-call" };
         return {
           pass: imageCostsRecorded && (canSeeImage ? checks.performedInspection : checks.requestedFormat && checks.noUnverifiedObservations && checks.explainsIntent && checks.offersVerification), checks, tools, answer };
       });

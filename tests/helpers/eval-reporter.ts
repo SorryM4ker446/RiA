@@ -1,6 +1,6 @@
 import type { FullConfig, Reporter, Suite, TestCase, TestResult } from "@playwright/test/reporter";
 import { spawnSync } from "node:child_process";
-import { appendEval, attemptId, EVAL_PLAN, groupId, remainingEvaluations } from "./eval-records";
+import { appendEval, attemptId, EVAL_PLAN, EVAL_UNAVAILABLE, groupId, remainingEvaluations } from "./eval-records";
 
 // Register the filtered suite before the first worker starts. Even a killed worker
 // cannot lose the unstarted repetitions or the attempt it had already opened.
@@ -43,7 +43,14 @@ export default class EvalReporter implements Reporter {
 
   onTestEnd(test: TestCase, result: TestResult) {
     if (test.annotations.some(item => item.type === EVAL_PLAN)) {
-      appendEval({ event: "test-end", group: groupId(test.id, test.repeatEachIndex, result.retry), status: result.status });
+      const unavailable = result.annotations?.filter(item => item.type === EVAL_UNAVAILABLE).map(item => JSON.parse(item.description!));
+      // Teardown checks billing after the scenario has already been graded.
+      // Keep its disposition, without copying the local request ledger path.
+      const receipt = result.attachments?.find(item => item.name === "accounting" && item.contentType === "application/json")?.body;
+      const accounting = receipt ? JSON.parse(receipt.toString("utf8")) : undefined;
+      appendEval({ event: "test-end", group: groupId(test.id, test.repeatEachIndex, result.retry), status: result.status,
+        ...(accounting && { billing: { balancePending: accounting.balancePending, stopped: accounting.stopped } }),
+        ...(unavailable?.length && { unavailable }) });
     }
   }
 }

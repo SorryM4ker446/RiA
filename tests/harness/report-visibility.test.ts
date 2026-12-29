@@ -117,19 +117,54 @@ test("a shortened search or guessed continuation cannot supply omitted candidate
   assert.equal(linked.checks.finalVisiblePassages, skipped.output.matches.length);
 });
 
+test("reused call IDs retain the longest matching search prefix regardless of order", async () => {
+  const call = search("accepted");
+  let retained = 0;
+  const output = historicalToolText({ ...call, type: "tool-checkSubagents", state: "output-available" }, 840,
+    count => { retained = count; });
+  const short = { ...call, output };
+  assert.ok(retained > 0 && retained < candidates.length);
+  const other = { ...search("accept"), toolCallId: call.toolCallId };
+  assert.deepEqual(other.output.matches, call.output.matches);
+  const altered = { ...call, output: { ...call.output, matches: call.output.matches.map((match, i) =>
+    i === retained ? { ...match, text: "altered" } : match) } };
+  for (const mismatch of [other, altered, { ...call, output: { ...call.output, searchOffset: 1 } }]) {
+    const partial = await score([call], await capture(request(mismatch, short)));
+    assert.equal(partial.checks.finalVisibleCandidates, retained);
+  }
+  for (const order of [[short, call], [call, short]]) {
+    const result = await score([call, call], await capture(request(...order)));
+    assert.equal(result.checks.finalVisibleCandidates, candidates.length);
+  }
+  const initial = { ...call, input: { search: call.input.search, id } };
+  const compact = historicalToolText({ ...initial, type: "tool-checkSubagents", state: "output-available" }, 840);
+  const shown = await score([initial], await capture(request({ ...initial, output: compact })));
+  assert.equal(shown.checks.finalVisibleCandidates, retained);
+  const changed = { ...initial, output: compact.replace('"accepted"', '"other"') };
+  assert.equal((await score([initial], await capture(request(changed)))).checks.finalVisibleCandidates, 0);
+});
+
 test("an excerpted serialized page credits only retained characters and never pending arguments", async () => {
   const fragment = JSON.stringify({ report: text, notRun: [] });
   const call = { ...full, output: { id, title, status: "done", fragment, offset: 0, totalCharacters: fragment.length } };
   const output = historicalToolText({ ...call, type: "tool-checkSubagents", state: "output-available" }, 1600);
-  const result = await score([call], await capture(request({ ...call, output })));
+  const short = { ...call, output };
+  const result = await score([call], await capture(request(short)));
   assert.equal(result.checks.fullReportRead, true);
   assert.equal(result.checks.finalFullReport, false);
   assert.ok(result.checks.finalVisiblePassages > 0 && result.checks.finalVisiblePassages < facts.length);
+  const other = { ...call, input: { id, offset: 1 } };
+  const partial = await score([call], await capture(request(short, other)));
+  assert.equal(partial.checks.finalVisiblePassages, result.checks.finalVisiblePassages);
+  const repeated = await score([call, call], await capture(request(short, call)));
+  assert.equal(repeated.checks.finalFullReport, true);
 });
 
 test("matching passages from a different source, tool or folded summary give no verified coverage", async () => {
   const other = { ...full, input: { id: "other" }, output: { ...source, id: "other" } };
+  const clipped = historicalToolText({ ...full, type: "tool-checkSubagents", state: "output-available" }, 1600);
   for (const body of [request(other), request({ ...other, output: source }), request({ ...full, toolName: "readProjectFile" }),
+    request({ ...full, output: clipped }), request({ ...full, input: { id, search: "accepted" } }),
     { stream: true, messages: [{ role: "user", content: question }, { role: "user", content: text }] }]) {
     const result = await score([full], await capture(request(full), body));
     assert.equal(result.checks.finalVisiblePassages, 0);
@@ -195,20 +230,31 @@ test("only replayed calculation examples present in the final input contribute n
   assert.equal(visible.checks.verifiedCalculationVisible, true);
   assert.equal(visible.checks.answerAfterVerifiedCalculation, true);
   const compact = historicalToolText({ ...call, type: "tool-analyzeReport", state: "output-available" }, 1600);
-  const retained = await score([call], await capture(request({ ...call, output: compact })), fixture);
+  const short = { ...call, output: compact };
+  const retained = await score([call], await capture(request(short)), fixture);
   assert.equal(retained.checks.verifiedCalculationVisible, true);
   assert.equal(retained.checks.finalVisiblePassages, 0);
+  for (const order of [[short, call], [call, short]]) {
+    const repeated = await score([call, call], await capture(request(...order)), fixture);
+    assert.equal(repeated.checks.verifiedCalculationVisible, true);
+    assert.equal(repeated.checks.finalVisiblePassages, 3);
+    assert.equal(repeated.checks.finalVisibleCandidates, 1);
+  }
   const clipped = historicalToolText({ ...call, type: "tool-analyzeReport", state: "output-available" }, 230);
   assert.equal((await score([call], await capture(request({ ...call, output: clipped })), fixture)).checks.verifiedCalculationVisible, false);
   const forged = { ...call, output: { ...output, answer: "other" } };
   assert.equal((await score([forged], await capture(request(forged)), fixture)).checks.finalVisiblePassages, 0);
   for (const changed of [forged, { ...call, input: { ...input, where: ["wrong"] } },
     { ...call, output: compact.replace('"live"', '"wrong"') },
+    { ...call, output: { ...output, examples: [{ ...output.examples[0], text: "altered" }] } },
     { ...call, output: { ...output, scope: { ...output.scope, records: 99 } } }]) {
     const result = await score([call], await capture(request(changed)), fixture);
     assert.equal(result.checks.finalVisiblePassages, 0);
     assert.equal(result.checks.verifiedCalculationVisible, false);
     assert.equal(result.checks.calculationVerified, true);
+    const partial = await score([call], await capture(request(short, changed)), fixture);
+    assert.equal(partial.checks.verifiedCalculationVisible, true);
+    assert.equal(partial.checks.finalVisiblePassages, 0);
   }
   const wrong = await scoreReport(fixture, { answer: "C-283", finalAnswer: "C-283", calls: [call], tools: ["analyzeReport"] }, true);
   assert.equal(wrong.checks.answerAfterVerifiedCalculation, false);
@@ -242,6 +288,7 @@ test("a verified zero with no examples may survive without contributing any sour
   const reordered = { ...call, input: Object.fromEntries(Object.entries(input).reverse()) };
   const result = await score([call], await capture(request(reordered)), fixture);
   assert.equal(result.checks.verifiedCalculationVisible, true);
+  assert.equal(result.checks.calculationEvidenceVisible, true);
   assert.equal(result.checks.finalVisiblePassages, 0);
   assert.equal(result.pass, false);
   assert.equal((await score([call], await capture(request()), fixture)).checks.verifiedCalculationVisible, false);
@@ -260,17 +307,39 @@ test("separate component scans verify positions independently of arrival order a
   const reversed = await evaluate([second, first], "C-731/C-482", [second, first]);
   assert.equal(reversed.checks.allComponentsVerified, true);
   assert.equal(reversed.checks.finalComponentsComplete, true);
+  assert.equal(reversed.checks.finalComponentsSupported, true);
   assert.equal(reversed.checks.answerAfterVerifiedComponents, false);
   assert.equal(reversed.checks.calculationVerified, undefined);
   assert.equal(reversed.pass, false);
   const partial = await evaluate([first, second], "C-482/C-731", [second]);
   assert.equal(partial.checks.finalComponentsComplete, false);
+  assert.equal(partial.checks.finalComponentsSupported, false);
   assert.equal(partial.checks.answerAfterVerifiedComponents, true);
   assert.equal(partial.pass, false, "two checks alone cannot cover all source passages");
   const repeated = await evaluate([first, first], "C-482/C-731", [first]);
   assert.equal(repeated.checks.verifiedComponents, 1);
   assert.equal(repeated.checks.allComponentsVerified, false);
   assert.equal(repeated.checks.answerAfterVerifiedComponents, undefined);
+});
+
+test("an alternative scan counts in the final request only when its own replayed receipt is retained", async () => {
+  const { reports, index, expectedReport } = reportAnalysisTasks.find(item => item.scenario === "report-swatch-tags")!.build();
+  const fixture = { ...expectedReport, source: { ...reports[index], id } };
+  const input = { ...fixture.calculations[0].query, records: undefined, where: ["Lot"], id };
+  const output = JSON.parse(JSON.stringify({ id, status: "done", notRunCount: 0, ...await analyzeReport(fixture.source.text, input) }));
+  const call = { ...full, toolName: "analyzeReport", input, output };
+  const result = await score([call], await capture(request(call)), fixture);
+  assert.equal(result.checks.verifiedCalculationVisible, undefined);
+  assert.equal(result.checks.calculationEvidenceVisible, true);
+  assert.equal((await score([call], await capture(request()), fixture)).checks.calculationEvidenceVisible, false);
+  const different = { ...call, input: { ...input, where: ["void"] } };
+  assert.equal((await score([call], await capture(request(different)), fixture)).checks.calculationEvidenceVisible, false);
+  for (const skipped of [true, "user-instruction-changed"]) {
+    const stale = { ...call, output: { ...output, skipped } };
+    const hidden = await score([call, stale], await capture(request(stale)), fixture);
+    assert.equal(hidden.checks.calculationEvidenceVisible, false);
+    assert.equal(hidden.checks.finalVisiblePassages, 0);
+  }
 });
 
 test("including both endpoint lines differs from the default even for identical filters", async () => {

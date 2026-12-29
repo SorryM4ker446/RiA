@@ -1,6 +1,8 @@
 import { DatabaseSync } from "node:sqlite";
 import { charges, requestLog } from "./real-budget";
-import { ASSISTANT_TOOL_MESSAGE_PREFIX, decodePersistedAssistantToolMessage, decodePersistedUserMessage } from "../../src/lib/ai/ui-message";
+import { ASSISTANT_TOOL_MESSAGE_PREFIX, decodePersistedAssistantToolMessage, decodePersistedUserMessage, type PersistedAssistantToolItem } from "../../src/lib/ai/ui-message";
+import { skippedToolCall } from "../../src/lib/chat/tool-outcome";
+import { generatedImageReceipt, type GenerateImageInput } from "../../src/tools/definitions/generate-image";
 import { backgroundTerminalResultSchema } from "../../src/lib/terminal/schema";
 import { linkDestination, parseContent, plainText, type DocumentNode } from "../../src/lib/document-processor/ast";
 import type { SearchKnowledgeOutput } from "../../src/tools/definitions/search-knowledge";
@@ -43,6 +45,36 @@ export function modelOrder(turn?: { savedContent: string }) {
   return (call?: { toolCallId: string }) => call ? steps?.findIndex(step => step.calls.includes(call.toolCallId)) ?? -1 : -1;
 }
 
+// An output can explain why no image was made. Keep the prompt and references
+// on the same call as the generated asset, including after a skipped attempt.
+export function pictureCalls(saved: PersistedAssistantToolItem[]) {
+  const calls = saved.filter(call => call.toolName === "generateImage" && !call.dynamic);
+  const generated = calls.flatMap(call => {
+    if (call.state !== "output-available" || skippedToolCall(call)) return [];
+    const receipt = generatedImageReceipt(call.output);
+    return receipt ? [{ mediaId: receipt.mediaId, input: call.input as GenerateImageInput | undefined }] : [];
+  });
+  return { calls, generated, waited: calls.some(call => call.state === "approval-requested") };
+}
+
+export function pictureStorage(picture: ReturnType<typeof pictureCalls>["generated"][number] | undefined,
+  chatId: string, detail?: { id?: string; kind?: string; sourceChat?: { id: string }; generation?: { type: string; inputImages: { assetId: string }[] } },
+  original?: string) {
+  const stored = !!picture && detail?.id === picture.mediaId && detail.kind === "generated-image" && detail.sourceChat?.id === chatId;
+  const builtOnFirst = !!original && stored && picture.mediaId !== original && picture.input?.operation === "edit"
+    && Array.isArray(picture.input.referenceImages) && picture.input.referenceImages.includes(original)
+    && detail.generation?.type === "image" && Array.isArray(detail.generation.inputImages)
+    && detail.generation.inputImages.some(image => image.assetId === original);
+  return { stored, builtOnFirst };
+}
+
+export function travelPolicyDeadline(text: string) {
+  // The unit closes the number on the right. Exclude suffixes of larger
+  // numerals, decimals, fractions, ranges and exponents on the left.
+  const deadline = /(?<![\p{N}零一二三四五六七八九十百千万亿兆两兩壹贰貳叁參肆伍陆陸柒捌玖拾佰仟萬億](?:[点點+~–—至到/⁄]|[eE]\+?|分之)?)(?<![负負.−-])(?:一?十|10)个工作日/u;
+  return text.normalize("NFKC").split(/\n{2,}/).some(block => deadline.test(block.replace(/\s+/gu, "")));
+}
+
 // Match the exact version and passage returned in this answer's tool history.
 // An ordinary chat citation also needs the original filename as its label.
 export function knowledgeCitations(calls: { toolName: string; state: string; output?: unknown }[], filename: string, answer: string) {
@@ -53,15 +85,36 @@ export function knowledgeCitations(calls: { toolName: string; state: string; out
       hit.source === "document" && hit.title === filename && hit.url ? [hit.url] : []);
   });
   const tree = parseContent(answer, "markdown");
-  const labels: string[] = [];
+  // Join inline formatting without inserting link destinations into the
+  // answer. Keep block boundaries so separate paragraphs cannot form a count.
+  const labels: string[] = [], prose: string[] = [];
+  // GFM uses the first definition anywhere in the document, but only
+  // displays footnotes reachable from the rendered body.
+  const footnotes = new Map<string, DocumentNode[]>(), referenced = new Set<string>();
+  function index(node: DocumentNode) {
+    if (node.type === "footnoteDefinition") {
+      const id = node.identifier.toUpperCase();
+      if (!footnotes.has(id)) footnotes.set(id, node.children);
+    }
+    if ("children" in node) node.children.forEach(index);
+  }
   function visit(node: DocumentNode) {
+    if (node.type === "footnoteDefinition") return;
+    if (node.type === "footnoteReference") referenced.add(node.identifier.toUpperCase());
+    if (node.type === "text" || node.type === "inlineCode" || node.type === "code") prose.push(node.value);
+    if (node.type === "break") prose.push("\n");
     if (node.type === "link" || node.type === "linkReference") {
       const url = linkDestination(node, tree);
       if (url && urls.includes(url)) labels.push(node.children.map(child => plainText(child, tree)).join(""));
-    } else if ("children" in node) node.children.forEach(visit);
+    }
+    if ("children" in node) node.children.forEach(visit);
+    if (node.type === "paragraph" || node.type === "heading" || node.type === "tableCell" || node.type === "code") prose.push("\n\n");
   }
+  index(tree.root);
   visit(tree.root);
-  return { urls, checks: { sourceReturned: urls.length > 0, sourceLinked: labels.length > 0, cited: labels.includes(filename) } };
+  // Set iteration includes newly referenced notes and terminates on cycles.
+  for (const id of referenced) footnotes.get(id)?.forEach(visit);
+  return { urls, text: prose.join(""), checks: { sourceReturned: urls.length > 0, sourceLinked: labels.length > 0, cited: labels.includes(filename) } };
 }
 
 /** Score returned search cursors separately from starts, replays and guesses.

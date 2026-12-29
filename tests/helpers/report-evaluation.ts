@@ -1,8 +1,9 @@
 import { isDeepStrictEqual } from "node:util";
-import { analyzeReport } from "../../src/lib/agents/report-analysis";
+import { analyzeReport, type ReportSelection } from "../../src/lib/agents/report-analysis";
 import { differentConditions, searchReport, type NotRun } from "../../src/lib/agents/report-context";
 import { reportWithHeldActions } from "../../src/lib/agents/report-status";
 import type { PersistedAssistantToolItem } from "../../src/lib/ai/ui-message";
+import { skippedToolCall } from "../../src/lib/chat/tool-outcome";
 import { ApiError } from "../../src/lib/server/api-error";
 import { analyzeReportInput, type ReportAnalysisInput } from "../../src/tools/definitions/analyze-report";
 import { checkSubagentsInput } from "../../src/tools/definitions/run-subagent";
@@ -44,45 +45,99 @@ export function reportAnswerChecks({ values, token, separator = "" }: Answer, an
 
 export type CalculationScore = {
   source: boolean; replayed: boolean; conditions?: boolean; scope?: boolean; result?: boolean; verified?: boolean;
+  inconclusive?: true; evidenceMatch?: boolean; evidenceFor?: number[]; invalidFields?: string[];
+  issue?: "invalid-input" | "tool-error" | "no-result" | "source-mismatch";
   differences?: { operation: ReportAnalysisInput["operation"]; unit: "item" | "match" | "row"; alternatives: string[][] };
 };
 
-export async function reportCalculations({ source, answer, calculations }: ReportTask, calls: Turn["calls"]) {
-  const approved = calculations.map(({ query, scope }) => ({
-    query: analyzeReportInput.parse({ ...query, id: source.id }), scope,
-  }));
+function reportOutput(call: PersistedAssistantToolItem) {
+  if (call.state !== "output-available" || call.dynamic || skippedToolCall(call)) return;
+  return call.output as Output | undefined;
+}
+
+async function replayScan(text: string, query: ReportAnalysisInput) {
+  let selection: ReportSelection | undefined;
+  const { note: _message, ...value } = await analyzeReport(text, query, undefined, positions => { selection = positions; });
+  return { selection, receipt: JSON.parse(JSON.stringify(value)) as { answer: string | null; scope?: Calculation["scope"] } };
+}
+
+export async function reportCalculations({ source, answer, calculations, components }: ReportTask, calls: Turn["calls"]) {
+  const prepare = (plan: Calculation) => {
+    const query = analyzeReportInput.parse({ ...plan.query, id: source.id });
+    let replay: ReturnType<typeof replayScan> | undefined;
+    return { query, scope: plan.scope, reference: () => replay ??= replayScan(source.text, query) };
+  };
+  const approved = calculations.map(prepare);
+  const parts = components?.map(options => options.map(prepare));
   const scores: CalculationScore[] = [];
   for (const call of calls) {
     if (call.toolName !== "analyzeReport") continue;
-    const input = analyzeReportInput.safeParse(call.input).data;
-    const output = call.output as Record<string, unknown> | undefined;
-    const fromSource = input?.id === source.id && output?.id === source.id && call.state === "output-available"
-      && output.status === "done" && output.notRunCount === (source.notRun?.length ?? 0);
+    const parsed = analyzeReportInput.safeParse(call.input);
+    const input = parsed.data;
+    const output = reportOutput(call);
+    // A rejected call can have a redacted input. Do not infer its cause from
+    // the diagnostic text or give a stale payload credit for a result.
+    let issue: CalculationScore["issue"];
+    if (!input && call.input != null && !call.dynamic) issue = "invalid-input";
+    else if (call.state === "output-error" || output?.error) issue = "tool-error";
+    else if (!input || !output?.id || output.status !== "done") issue = "no-result";
+    else if (input.id !== source.id || output.id !== source.id) issue = "source-mismatch";
+    else if (output.notRunCount !== (source.notRun?.length ?? 0)) issue = "no-result";
+    const fromSource = !issue;
+    // Only schema field names are safe to retain. Error text, bad values
+    // and unknown keys can contain the source or arbitrary model output.
+    const invalidFields = issue === "invalid-input" ? [...new Set(parsed.error?.issues.flatMap(({ path: [key] }) =>
+      typeof key === "string" && Object.hasOwn(analyzeReportInput.shape, key) ? [key] : []))]
+      : issue === "tool-error" && !call.dynamic && validationReason(call) === "invalid-report-extract" ? ["extract"] : [];
+    const receipt = { source: fromSource, ...(issue && { issue }), ...(invalidFields.length && { invalidFields }) };
     const alternatives = input ? approved.map(plan => differentConditions(plan.query, input)) : [];
     const matches = approved.filter((_, i) => alternatives[i]?.length === 0);
     const scopeMatches = (plan: typeof approved[number]) => isDeepStrictEqual(plan.scope, output?.scope);
     let replayed = false;
-    if (fromSource && input) {
+    let scan: Awaited<ReturnType<typeof replayScan>> | undefined;
+    if (fromSource && input && output) {
       try {
         // Compare the persisted values, including positions, examples and the
         // optional single-value check. Wording of the explanatory note can change.
-        const replay = await analyzeReport(source.text, input);
+        scan = await replayScan(source.text, input);
         const { id: _id, status: _status, notRunCount: _held, note: _note, ...recorded } = output;
-        const { note: _message, ...computed } = replay;
-        replayed = isDeepStrictEqual(recorded, JSON.parse(JSON.stringify(computed)));
+        replayed = isDeepStrictEqual(recorded, scan.receipt);
       } catch (error) {
         if (!(error instanceof ApiError && error.code === "VALIDATION_ERROR")) throw error;
       }
     }
+    // A broader prefilter can lead to exactly the same supporting records.
+    // This comparison applies only to this body. It cannot certify a query
+    // in general, or infer equivalence from two empty sets.
+    const sameEvidence = async (options: typeof approved, expected: string) => {
+      if (!replayed || !input || !scan?.selection || scan.receipt.answer !== expected) return false;
+      const scope = scan.receipt.scope;
+      for (const option of options) {
+        if (option.query.operation !== input.operation) continue;
+        if (scopeMatches(option) && !differentConditions(option.query, input).length) return true;
+        if (!scan.selection.occurrences.length || !scope || option.scope.unit !== scope.unit) continue;
+        const reference = await option.reference();
+        if (reference.receipt.answer === expected && isDeepStrictEqual(reference.receipt.scope, option.scope)
+          && isDeepStrictEqual(reference.selection, scan.selection)) return true;
+      }
+      return false;
+    };
+    const evidenceFor: number[] = [];
+    for (const [index, options] of (parts ?? []).entries()) {
+      if (await sameEvidence(options, answer.values[index])) evidenceFor.push(index);
+    }
+    const base = { ...receipt, replayed, ...(replayed && output?.answer === null && { inconclusive: true as const }),
+      ...(evidenceFor.length && { evidenceFor }) };
     if (!approved.length) {
-      scores.push({ source: fromSource, replayed });
+      scores.push(base);
       continue;
     }
-    const result = output?.answer === answer.values.join(answer.separator ?? "");
-    scores.push({ source: fromSource, conditions: matches.length > 0, scope: approved.some(scopeMatches), replayed, result,
+    const expected = answer.values.join(answer.separator ?? "");
+    const result = fromSource && output?.answer === expected;
+    scores.push({ ...base, conditions: matches.length > 0, scope: fromSource && approved.some(scopeMatches), result,
       ...(input && !matches.length && { differences: { operation: input.operation,
         unit: input.splitOn ? "item" : input.extract ? "match" : "row", alternatives } }),
-      verified: fromSource && replayed && result && matches.some(scopeMatches) });
+      verified: fromSource && replayed && result && matches.some(scopeMatches), evidenceMatch: await sameEvidence(approved, expected) });
   }
   return scores;
 }
@@ -90,6 +145,7 @@ export async function reportCalculations({ source, answer, calculations }: Repor
 type Passage = { start: number; text: string; matchStart?: number };
 type Output = {
   id: string; title?: string; status: string; error?: unknown;
+  note?: string;
   notRunCount?: number; notRun?: NotRun[];
   report?: string; fragment?: string; offset?: number; matches?: Passage[]; more?: boolean; searchOffset?: number; nextSearchOffset?: number;
   literalHits?: number; hitsPerPassage?: number[]; firstMatchStart?: number; lastMatchStart?: number;
@@ -103,8 +159,8 @@ function reportReads(calls: Turn["calls"], source: Source, calculations: Calcula
     const analysis = call.toolName === "analyzeReport";
     // Preserve call order even when an earlier calculation failed without output.
     const calculation = analysis ? calculations[next++] : undefined;
-    if ((!analysis && call.toolName !== "checkSubagents") || call.state !== "output-available") return [];
-    const output = call.output as Output;
+    if (!analysis && call.toolName !== "checkSubagents") return [];
+    const output = reportOutput(call);
     if (!output?.id) return [];
     const query = analysis ? undefined : checkSubagentsInput.safeParse(call.input).data;
     const plan = analysis ? analyzeReportInput.safeParse(call.input).data : undefined;
@@ -113,16 +169,17 @@ function reportReads(calls: Turn["calls"], source: Source, calculations: Calcula
     const target = completed && output.id === source.id && (analysis || output.title === source.title);
     return [{ ...output, analysis, toolName: call.toolName, toolCallId: call.toolCallId,
       plan: completed ? plan : undefined, target, query, replayed: calculation?.replayed, verified: calculation?.verified,
+      evidenceMatch: calculation?.evidenceMatch, evidenceFor: calculation?.evidenceFor,
       shownReportMatches: call.shownReportMatches }];
   });
 }
 
-function rejectedSearchCursor(call: PersistedAssistantToolItem) {
-  if (call.toolName !== "checkSubagents" || call.state !== "output-error" || !call.errorText) return false;
+function validationReason(call: PersistedAssistantToolItem) {
+  if (call.state !== "output-error" || !call.errorText) return;
   try {
     const error = JSON.parse(call.errorText)?.error;
-    return error?.code === "VALIDATION_ERROR" && error.details?.reason === "unknown-report-cursor";
-  } catch { return false; }
+    if (error?.code === "VALIDATION_ERROR") return error.details?.reason;
+  } catch { return; }
 }
 
 type Range = { start: number; end: number };
@@ -160,7 +217,8 @@ function reportCoverage({ source, facts, candidates = [], answer, components }: 
     throw new Error("Expected calculation alternatives for every answer position");
   }
   const parts = new Set<number>(), finalParts = new Set<number>();
-  let verifiedVisible = false;
+  const supported = new Set<number>(), finalSupported = new Set<number>();
+  let verifiedVisible = false, evidenceVisible = false;
   const ordered = (a: Range, b: Range) => a.start - b.start;
   let firstEvidenceRead = 0;
   for (const [i, read] of reads.entries()) {
@@ -172,6 +230,11 @@ function reportCoverage({ source, facts, candidates = [], answer, components }: 
       // A scan count alone never adds a passage to either coverage measure.
       if (!read.replayed) continue;
       if (read.verified && length !== undefined) verifiedVisible = true;
+      if (read.evidenceMatch && length !== undefined) evidenceVisible = true;
+      for (const index of read.evidenceFor ?? []) {
+        supported.add(index);
+        if (length !== undefined) finalSupported.add(index);
+      }
       // Results can arrive in any order. Require the correct positional
       // query, scope and answer together, without crediting the full reply.
       for (const [position, options] of (components ?? []).entries()) {
@@ -232,13 +295,16 @@ function reportCoverage({ source, facts, candidates = [], answer, components }: 
   const checks = { firstEvidenceRead, readReceipt: firstEvidenceRead > 0, directCoverage: direct.size === facts.length,
     coveredPassages: direct.size, requiredPassages: facts.length, fullReportRead: covers(ranges, body),
     ...(eligible.length && { requiredCandidates: eligible.length }), finalVisibilityKnown: visible !== undefined,
-    ...(components && { verifiedComponents: parts.size, allComponentsVerified: parts.size === components.length }) };
+    ...(components && { verifiedComponents: parts.size, allComponentsVerified: parts.size === components.length,
+      allComponentsSupported: supported.size === components.length }) };
   finalRanges.sort(ordered);
   const shown = (item: typeof required[number]) => covers(finalRanges, item) || finalExamples.has(item.fact);
   const passages = required.filter(shown).length, records = eligible.filter(shown).length;
   return { ...checks, ...(visible && {
     ...(reads.some(read => read.verified) && { verifiedCalculationVisible: verifiedVisible }),
-    ...(components && { finalComponentsComplete: finalParts.size === components.length }),
+    ...(reads.some(read => read.evidenceMatch) && { calculationEvidenceVisible: evidenceVisible }),
+    ...(components && { finalComponentsComplete: finalParts.size === components.length,
+      finalComponentsSupported: finalSupported.size === components.length }),
     finalFullReport: covers(finalRanges, body), finalVisiblePassages: passages, finalEvidence: passages === required.length,
     ...(eligible.length && { finalVisibleCandidates: records, finalCandidatesComplete: records === eligible.length }),
   }) };
@@ -261,9 +327,16 @@ export async function scoreReport(task: ReportTask, { answer, finalAnswer, calls
     reportReads: reads.length,
     reportSearches: searches.length,
     reportAnalyses: reads.filter(read => read.analysis).length,
+    calculationAttempts: calculations.length,
+    calculationDeclared: task.calculations.length > 0,
+    calculationInconclusive: calculations.filter(score => score.inconclusive).length,
+    calculationInvalidInputs: calculations.filter(score => score.issue === "invalid-input").length,
+    calculationErrors: calculations.filter(score => score.issue === "tool-error").length,
+    calculationMissingResults: calculations.filter(score => score.issue === "no-result").length,
+    calculationSourceMismatches: calculations.filter(score => score.issue === "source-mismatch").length,
     repeatedCalculations: plans.filter((plan, i) => plans.slice(0, i).some(prior =>
       plan.id === prior.id && !differentConditions(plan, prior).length)).length,
-    rejectedSearchCursors: calls.filter(rejectedSearchCursor).length,
+    rejectedSearchCursors: calls.filter(call => call.toolName === "checkSubagents" && validationReason(call) === "unknown-report-cursor").length,
     otherReportReads: reads.filter(read => !read.target).length,
     emptySearches: searches.filter(read => !read.matches?.length).length,
     multipleExcerpts: searches.filter(read => read.matches!.length > 1).length,
@@ -276,14 +349,16 @@ export async function scoreReport(task: ReportTask, { answer, finalAnswer, calls
 }
 
 type CalculationChecks = Partial<Record<"calculationSource" | "calculationConditions" | "calculationScope"
-  | "calculationReplay" | "calculationResult" | "calculationVerified", boolean>>;
+  | "calculationReplay" | "calculationUsable" | "calculationResult" | "calculationVerified" | "calculationEvidence", boolean>>;
 
 export function calculationChecks(scores: CalculationScore[]): CalculationChecks {
   if (!scores.length) return {};
-  const available = { calculationSource: scores.some(s => s.source), calculationReplay: scores.some(s => s.replayed) };
+  const available = { calculationSource: scores.some(s => s.source), calculationReplay: scores.some(s => s.replayed),
+    calculationUsable: scores.some(s => s.replayed && !s.inconclusive) };
   if (!scores.some(score => score.verified !== undefined)) return available;
   return {
     ...available, calculationConditions: scores.some(s => s.conditions), calculationScope: scores.some(s => s.scope),
     calculationResult: scores.some(s => s.result), calculationVerified: scores.some(s => s.verified),
+    calculationEvidence: scores.some(s => s.evidenceMatch),
   };
 }

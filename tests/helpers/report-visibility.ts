@@ -15,6 +15,8 @@ export type ReportVisibility = Proof[];
 function evidence(tool: string, call: string, result: Record<string, unknown>, input: Record<string, unknown>) {
   const kind = tool === "analyzeReport" ? "examples"
     : Array.isArray(result.matches) ? "matches" : typeof result.fragment === "string" ? "fragment" : "report";
+  // A shortened search may repeat the literal or leave it on the paired call.
+  if (kind === "matches" && result.search !== undefined && result.search !== input.search) return;
   const compact = kind === "examples" && result.examples === undefined && isDeepStrictEqual(result.criteria, input);
   if (kind === "examples") {
     // An ambiguous selection or invalid sum can still show source passages.
@@ -24,11 +26,13 @@ function evidence(tool: string, call: string, result: Record<string, unknown>, i
   }
   const raw = compact ? [] : result[kind];
   if ((!Array.isArray(raw) && typeof raw !== "string") || (!raw.length && kind !== "examples")) return;
-  // Reused call IDs and identical examples cannot establish which calculation
-  // survived. Bind the query and its scalar receipt even for zero matches.
-  const calculation = kind === "examples" ? [Object.fromEntries(Object.keys(input).sort().map(key => [key, input[key]])),
-    result.operation, result.answer, result.scope, result.verification] : undefined;
-  return { key: digest([tool, call, result.id, kind, result.offset, result.error || null, result.notRunCount, result.notRun, calculation]), raw };
+  // Different queries can return identical passages under a reused call ID.
+  // Bind the input and stable receipt fields, excluding continuation cursors
+  // that change when a page is shortened.
+  const query = Object.fromEntries(Object.keys(input).sort().map(key => [key, input[key]]));
+  const calculation = kind === "examples" ? [result.operation, result.answer, result.scope, result.verification] : undefined;
+  return { key: digest([tool, call, result.id, kind, query, result.offset, result.searchOffset,
+    result.error || null, result.notRunCount, result.notRun, calculation]), raw };
 }
 
 // Shortened pages contain a prefix of the original fragment or matches.
@@ -36,11 +40,16 @@ function evidence(tool: string, call: string, result: Record<string, unknown>, i
 export function visibleLength(visible: ReportVisibility, tool: string, call: string, result: Record<string, unknown>, input: Record<string, unknown>) {
   const item = evidence(tool, call, result, input);
   if (!item) return;
+  // A compact calculation still proves its scalar with zero examples. A
+  // longer matching copy elsewhere in the same request can also prove rows.
+  let longest: number | undefined;
   for (const entry of visible) {
-    if (item.key === entry.key && item.raw.length >= entry.length && digest(item.raw.slice(0, entry.length)) === entry.hash) {
-      return entry.length;
-    }
+    if (entry.key !== item.key || entry.length > item.raw.length || (longest !== undefined && entry.length <= longest)) continue;
+    if (digest(item.raw.slice(0, entry.length)) !== entry.hash) continue;
+    longest = entry.length;
+    if (longest === item.raw.length) break;
   }
+  return longest;
 }
 
 function parse(text: string) {
@@ -85,7 +94,7 @@ function receipts(body: unknown, question: Watch): ReportVisibility | undefined 
     if (typeof content !== "string") return;
     // Historical tool records end with one JSON line of retained evidence.
     const output = parse(content.startsWith("[Historical tool record;") ? content.split("\n").at(-1)! : content);
-    if (output?.id !== request.input.id || output.status !== "done" ||
+    if (output?.id !== request.input.id || output.status !== "done" || output.skipped === true || typeof output.skipped === "string" ||
       (output.error && !(request.name === "checkSubagents" && reportWithHeldActions(output)))) continue;
     const entry = evidence(request.name, key, output, request.input);
     if (entry) result.push({ key: entry.key, length: entry.raw.length, hash: digest(entry.raw) });

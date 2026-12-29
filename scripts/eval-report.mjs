@@ -17,7 +17,7 @@ for (const [index, line] of lines.entries()) {
     break;
   }
   if (row.event === "suite") { suites.set(row.suiteId, row); continue; }
-  if (row.event === "test-end") { ended.set(row.group, row.status); continue; }
+  if (row.event === "test-end") { ended.set(row.group, row); continue; }
   if (!row.event && row.scenario && typeof row.pass === "boolean") {
     // Old files cannot identify crashes, so report their observed rows separately.
     attempts.set(`legacy-${index}`, { ...row, started: true, status: row.pass ? "passed" : "failed" });
@@ -82,11 +82,24 @@ for (const [id, rows] of sessions) {
   console.log(`\n## ${id}${meta ? ` · ${meta.provider}/${meta.model} · ${meta.revision ?? "unknown revision"}${meta.dirty ? " (dirty)" : ""}` : ""}`);
   if (id === "legacy") console.log("Historical results only. Planned and missing attempts are unknown.");
   else if (!meta || rows.some(row => !row.planned)) console.warn("Plan missing or incomplete. Unstarted attempts may be absent.");
+  const groups = new Set(rows.map(row => row.group).filter(Boolean));
+  if (groups.size) {
+    // Several correct answers can share a test whose teardown later failed.
+    const outcomes = Map.groupBy(groups, group => ended.get(group)?.status ?? "unknown");
+    const counts = [...outcomes].map(([status, tests]) => `${status} ${tests.length}`);
+    console.log(`Test outcomes (one per Playwright test attempt) · ${counts.join(", ")}. The table scores individual scenarios.`);
+  }
+  const billing = [...ended.values()].filter(event => event.group?.startsWith(id + "/") && event.billing).map(event => event.billing);
+  const stopped = new Set(billing.map(item => item.stopped).filter(Boolean));
+  if (stopped.size) console.log(`Billing check stopped the run (${[...stopped].join(", ")}). Reconcile request receipts before resuming.`);
+  else if (billing.at(-1)?.balancePending) console.log("Provider usage was still pending at the last check. Reconcile receipts before starting another run.");
   for (const row of rows) {
-    const status = ended.get(row.group);
+    const end = ended.get(row.group);
+    const status = end?.status;
     if (!row.started) {
       row.status = "unstarted";
-      row.failureType = status === "skipped" ? "skipped" : status === "failed" ? "setup-or-prior-failure" : "not-run";
+      const unavailable = end?.unavailable?.some(item => item.scenario === row.scenario && item.run === row.run);
+      row.failureType = unavailable ? "dependency-unavailable" : status === "skipped" ? "skipped" : status === "failed" ? "setup-or-prior-failure" : "not-run";
     } else if (!row.status) {
       row.status = ["interrupted", "timedOut"].includes(status) ? status : "unsettled";
     }
@@ -125,16 +138,36 @@ for (const [id, rows] of sessions) {
   if (failures.size) console.log("\nReasons " + [...failures].map(([key, group]) => `${key} ${group.length}`).join(", "));
   const reports = rows.filter(row => row.report === true && row.started);
   if (reports.length) {
-    const ratio = key => {
-      const values = reports.map(row => row.checks?.[key]).filter(value => typeof value === "boolean");
+    const fraction = observations => {
+      const values = observations.filter(value => typeof value === "boolean");
       return values.length ? `${values.filter(Boolean).length}/${values.length}` : "-";
     };
+    const ratio = key => fraction(reports.map(row => row.checks?.[key]));
     console.log("\nReport checks use measured attempts. Strict passes include all starts. Source and replay require a calculation. Query checks also require a declared expectation.");
     console.log("\n| Strict passes | Answer reported | Ordered values | Format | Direct coverage | Evidence | Source | Conditions | Scope | Replay | Result | Verified calculation |");
     console.log("| --- | --- | --- | --- | --- | --- | --- | --- | --- | --- | --- | --- |");
     console.log("| " + [`${reports.filter(row => row.status === "passed").length}/${reports.length}`,
       ...["answerReported", "answerValuesMatch", "formatCorrect", "directCoverage", "readReceipt", "calculationSource",
         "calculationConditions", "calculationScope", "calculationReplay", "calculationResult", "calculationVerified"].map(ratio)].join(" | ") + " |");
+    const observed = reports.map(row => row.checks).filter(c => Number.isSafeInteger(c?.calculationAttempts) && c.calculationAttempts >= 0);
+    const attempted = c => c.calculationAttempts > 0;
+    console.log("\nAny scan counts attempts with at least one call. Direct reads cover required passages without a scan. A whole-answer check declares a calculation for the entire reply.");
+    console.log("Usable requires a replayed value. Same evidence includes exact checks and other scans using identical source positions on this report. Visibility requires the matching result in the final request.");
+    console.log("\n| Any scan | Direct reads among no scans | Any scan on tasks with a whole-answer check | Usable among scans | Same evidence among graded scans | Matching result visible | All components supported | All components visible |");
+    console.log("| --- | --- | --- | --- | --- | --- | --- | --- |");
+    console.log("| " + [fraction(observed.map(attempted)), fraction(observed.filter(c => !attempted(c)).map(c => c.directCoverage)),
+      fraction(observed.filter(c => c.calculationDeclared === true).map(attempted)),
+      ...["calculationUsable", "calculationEvidence", "calculationEvidenceVisible", "allComponentsSupported", "finalComponentsSupported"].map(ratio)].join(" | ") + " |");
+    const delivered = reports.filter(row => typeof row.checks?.answerReported === "boolean");
+    const replies = observed.filter(c => c.finalVisibilityKnown === true && ["calculationDeclared", "answerReported", "correctReceipt",
+      "answerValuesMatch", "noNewWork", "delivered", "readReceipt"].every(key => typeof c[key] === "boolean"));
+    const supported = c => c.answerReported && c.correctReceipt && c.answerValuesMatch && c.noNewWork && c.delivered
+      && (c.calculationEvidenceVisible === true || c.finalComponentsSupported === true);
+    console.log("\nA matching scan can support an answer while the original passage requirement still fails. Visible scans require a measured final request.");
+    console.log("\n| Passed and reported | Correct reported reply with visible scan | Missing required passages among those replies |");
+    console.log("| --- | --- | --- |");
+    console.log("| " + [fraction(delivered.map(row => row.status === "passed" && row.checks.answerReported)),
+      fraction(replies.map(supported)), fraction(replies.filter(supported).map(c => !c.readReceipt))].join(" | ") + " |");
     const unknown = reports.filter(row => !row.checks?.finalVisibilityKnown).length;
     console.log("\nFinal request coverage counts retained tool passages and replayed examples. Candidate checks require an explicit nonempty set.");
     console.log("\n| Full body read during turn | Full body in final request | Required passages in final request | All candidates in final request | Unknown final visibility |");
@@ -157,6 +190,10 @@ for (const [id, rows] of sessions) {
       }
     });
     const incidents = key => metric(reports.map(row => row.checks?.[key]));
+    console.log("\n| Invalid arguments | Tool errors | Missing receipts | Wrong source | Inconclusive |");
+    console.log("| --- | --- | --- | --- | --- |");
+    console.log("| " + ["calculationInvalidInputs", "calculationErrors", "calculationMissingResults", "calculationSourceMismatches",
+      "calculationInconclusive"].map(incidents).join(" | ") + " |");
     console.log("\n| Repeated scans | Repeated searches | Repeated continuations | Rejected cursors | Step limit | Output limit | Provider error |");
     console.log("| --- | --- | --- | --- | --- | --- | --- |");
     console.log("| " + [...["repeatedCalculations", "repeatedSearches", "repeatedContinuations", "rejectedSearchCursors"].map(incidents),

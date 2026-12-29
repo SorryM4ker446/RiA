@@ -8,6 +8,7 @@ import { reportAnalysisTasks, reportLookup, reportScenarios } from "../fixtures/
 import { reportAnswerChecks, reportCalculations, scoreReport, type ReportTask } from "../helpers/report-evaluation";
 
 const id = "selected", title = "Daily log";
+type Query = ReportTask["calculations"][number]["query"];
 const full = (text: string) => ({
   toolName: "checkSubagents", toolCallId: "read", state: "output-available", input: { id },
   output: { id, title, status: "done", report: text, notRun: [] },
@@ -63,6 +64,82 @@ test("the empty selection is specific to the requested report under the same nei
     const result = await analyzeReport(report.text, { ...expectedReport.calculations[0].query, id: String(i) });
     assert.equal(result.answer, i === index ? "0" : "1", report.title);
   }
+});
+
+function archivedTask(scenario: string): ReportTask {
+  const { reports, index, expectedReport } = reportAnalysisTasks.find(item => item.scenario === "report-" + scenario)!.build();
+  return { ...expectedReport, source: { ...reports[index], id } };
+}
+
+test("alternative scans must select the same rows, neighbors and value occurrences before ranking or deduplication", async () => {
+  for (const [scenario, alternative, misleading] of [
+    ["penultimate-arrival", { records: undefined, extract: "N-\\d+" }, { records: "6" }],
+    ["swatch-tags", { records: undefined, where: ["Lot"], splitOn: " /,;|" }, { records: undefined, where: ["R"] }],
+    ["finishers", { records: undefined, exclude: ["penalty"] }, { records: undefined, exclude: ["Heat 1"] }],
+    ["screen-time", { extract: "[-+][0-9]+ min" }, { after: undefined, before: undefined, includeBounds: undefined }],
+  ] satisfies [string, Partial<Query>, Partial<Query>][]) {
+    const task = archivedTask(scenario);
+    const query = task.calculations[0].query;
+    const answer = task.answer.values[0];
+    const same = await calculation(task, { ...query, ...alternative });
+    const other = await calculation(task, { ...query, ...misleading });
+    const scored = await evaluate(task, answer, [same, other]);
+    assert.deepEqual(scored.calculations.map(s => s.result), [true, true], scenario);
+    assert.deepEqual(scored.calculations.map(s => s.verified), [false, false], scenario);
+    assert.deepEqual(scored.calculations.map(s => s.evidenceMatch), [true, false], scenario);
+    assert.equal(scored.checks.calculationEvidence, true);
+    assert.equal(scored.checks.calculationVerified, false);
+    assert.equal(scored.checks.calculationUsable, true);
+    assert.equal(scored.checks.calculationDeclared, true);
+    assert.equal((await evaluate(task, answer, [other])).checks.calculationEvidence, false);
+    const tampered = { ...same, output: { ...same.output, examples: [] } };
+    assert.equal((await evaluate(task, answer, [tampered])).checks.calculationEvidence, false);
+    const changed = { ...task, calculations: [{ query, scope: { ...task.calculations[0].scope, values: 777 } }] };
+    assert.equal((await evaluate(changed, answer, [same])).checks.calculationEvidence, false);
+  }
+});
+
+test("different markers must span the same nonblank interval before row filters are applied", async () => {
+  const source = { id, title, text: "Earlier\n\nStart | 3 kg\nBreak\nStop | 7 kg\n \nLater" };
+  const query = { operation: "sum" as const, after: "Start", before: "Stop", includeBounds: "both" as const,
+    exclude: ["Break", "Earlier", "Later"], extract: "[0-9]+ kg" };
+  const task: ReportTask = { source, facts: ["Start | 3 kg", "Stop | 7 kg"], answer: { values: ["10"], token: /\d+/ },
+    calculations: [{ query, scope: { afterLine: 3, beforeLine: 5, includeBounds: "both", records: 3, qualifyingLines: 2, values: 2, unit: "kg" } }] };
+  const between = { ...query, after: "Earlier", before: "Later", includeBounds: undefined };
+  const results = await reportCalculations(task, await Promise.all([
+    calculation(task, between), calculation(task, { ...between, before: "Stop", includeBounds: "before" }),
+    calculation(task, { ...between, includeBounds: "after" }), calculation(task, { ...between, before: undefined }),
+  ]));
+  assert.ok(results.every(item => item.replayed && item.result && !item.verified));
+  assert.deepEqual(results.map(item => item.evidenceMatch), [true, true, false, false]);
+});
+
+test("equal totals and identical scope sizes cannot substitute other columns, ranks, neighbors or an empty scan", async () => {
+  const facts = ["old run opened", "new run opened", "run A-A-B-B", "run A-A-B-C"];
+  const source = { id, title, text: facts.join("\n") };
+  const count = { operation: "count" as const, where: ["run A"], extract: "A" };
+  const select = { ...count, operation: "select" as const, nth: 1 };
+  const scope = { records: 4, qualifyingLines: 2, values: 4 };
+  for (const [query, other, expected, scan] of [
+    [count, { ...count, extract: "B|C" }, "4", scope],
+    [select, { ...select, nth: 3 }, "A", scope],
+    [{ ...select, previous: ["opened"] }, { ...select, previous: ["opened"], records: "run", where: ["A"], extract: "[A]" },
+      "A", { ...scope, qualifyingLines: 1, values: 2 }],
+    [{ ...count, extract: "Q" }, { ...count, extract: "Z" }, "0", { ...scope, values: 0 }],
+  ] satisfies [Query, Query, string, typeof scope][]) {
+    const task: ReportTask = { source, answer: { values: [expected], token: /A|\d/ }, facts, calculations: [{ query, scope: scan }] };
+    const alternative = await calculation(task, other);
+    const [actual, exact] = await reportCalculations(task, [alternative, await calculation(task)]);
+    assert.equal(actual.result && actual.scope, true);
+    assert.equal(actual.evidenceMatch, other.extract === "[A]");
+    assert.equal(exact.verified && exact.evidenceMatch, true);
+  }
+  const adjacent = { ...select, previous: ["opened"] };
+  const task: ReportTask = { source: { id, title, text: facts.join("\n").replace("new run", "new note") }, facts: [facts[2]],
+    answer: { values: ["A"], token: /A/ }, calculations: [{ query: adjacent, scope: { records: 4, qualifyingLines: 1, values: 2 } }] };
+  const [differentNeighbor] = await reportCalculations(task, [await calculation(task, { ...adjacent, records: "run" })]);
+  assert.equal(differentNeighbor.result, true);
+  assert.equal(differentNeighbor.evidenceMatch, false);
 });
 
 test("the exact tag count accepts splitting at the source separators and still requires the original passages", async () => {
@@ -216,9 +293,14 @@ test("multi-value tasks without a single calculation key score replay and leave 
   const query = { operation: "select" as const, records: "Cue ", where: ["live"], previous: ["Deck A cleared"], extract: "C-[0-9]+" };
   const calls = [await calculation(task, { ...query, nth: -1 }), await calculation(task, { ...query, nth: 1 })];
   const result = await evaluate(task, "C-482/C-731", calls);
-  assert.deepEqual(result.calculations, Array(2).fill({ source: true, replayed: true }));
+  assert.deepEqual(result.calculations, [0, 1].map(position => ({ source: true, replayed: true, evidenceFor: [position] })));
   assert.equal(result.checks.calculationReplay, true);
   assert.equal("calculationVerified" in result.checks, false);
+  assert.equal("calculationEvidence" in result.checks, false);
+  assert.equal(result.checks.calculationDeclared, false);
+  assert.equal(result.checks.allComponentsVerified, false);
+  assert.equal(result.checks.allComponentsSupported, true);
+  assert.equal((await evaluate(task, "C-482/C-731", [calls[0], calls[0]])).checks.allComponentsSupported, false);
   assert.equal(result.checks.coveredPassages, 0);
 });
 
@@ -404,11 +486,11 @@ test("a reproducible answer and a positive verify flag cannot supply an omitted 
   const partial = await calculation(sum, { ...query, before: "west" });
   const correct = await calculation(sum);
   assert.deepEqual(await reportCalculations(sum, [missing, partial, correct]), [
-    { source: true, conditions: false, scope: true, replayed: true, result: true, verified: false,
+    { source: true, conditions: false, scope: true, replayed: true, result: true, verified: false, evidenceMatch: true,
       differences: { operation: "sum", unit: "match", alternatives: [["exclude"]] } },
-    { source: true, conditions: false, scope: false, replayed: true, result: false, verified: false,
+    { source: true, conditions: false, scope: false, replayed: true, result: false, verified: false, evidenceMatch: false,
       differences: { operation: "sum", unit: "match", alternatives: [["before"]] } },
-    { source: true, conditions: true, scope: true, replayed: true, result: true, verified: true },
+    { source: true, conditions: true, scope: true, replayed: true, result: true, verified: true, evidenceMatch: true },
   ]);
   const wrong = await evaluate(sum, "8", [missing, correct]);
   assert.equal(wrong.checks.calculationVerified, true);
@@ -433,6 +515,46 @@ test("condition matching uses the same Unicode literal rules as the calculation"
   assert.equal(different.verified, false);
 });
 
+test("calculation attempts separate rejected input, tool errors and wrong reports without exposing arguments", async () => {
+  const good = await calculation(sum);
+  const other = "different-report";
+  const rejected = { ...good, input: { ...good.input, nth: 0 }, state: "output-error", errorText: "private detail" };
+  const failed = { ...good, state: "output-error", errorText: "private detail" };
+  const redacted = { ...failed, dynamic: true as const, input: undefined, output: undefined };
+  const unavailable = { ...good, state: "output-denied", output: undefined };
+  const wrong = { ...good, input: { ...good.input, id: other }, output: { ...good.output, id: other } };
+  const result = await evaluate(sum, "13", [rejected, failed, redacted, unavailable, wrong, good]);
+  assert.deepEqual(result.calculations.map(score => score.issue),
+    ["invalid-input", "tool-error", "tool-error", "no-result", "source-mismatch", undefined]);
+  assert.equal(result.checks.calculationAttempts, 6);
+  assert.equal(result.checks.calculationInvalidInputs, 1);
+  assert.equal(result.checks.calculationErrors, 2);
+  assert.equal(result.checks.calculationMissingResults, 1);
+  assert.equal(result.checks.calculationSourceMismatches, 1);
+  assert.equal(result.checks.reportAnalyses, 2);
+  assert.equal(result.checks.calculationVerified, true);
+  assert.doesNotMatch(JSON.stringify(result.calculations), /different-report|private detail|ready/);
+  const invalid = { ...failed, input: { ...good.input, records: "\n", secret: "private detail", where: "private detail" } };
+  const expression = { ...failed, errorText: JSON.stringify({ error: { code: "VALIDATION_ERROR",
+    message: "private detail", details: { reason: "invalid-report-extract" } } }) };
+  const diagnostics = await reportCalculations(sum, [invalid, expression, failed, redacted]);
+  assert.deepEqual(diagnostics.map(score => score.invalidFields), [["records", "where"], ["extract"], undefined, undefined]);
+  assert.doesNotMatch(JSON.stringify(diagnostics), /private detail|secret|[0-9] kg/);
+  // An unsuccessful call can carry a stale payload. It cannot supply a scope,
+  // an answer or the example passages required for the reply.
+  const skipped = { ...good, output: { ...good.output, skipped: true } };
+  const onlyFailed = await evaluate(sum, "13", [rejected, failed, unavailable, skipped]);
+  assert.equal(onlyFailed.checks.calculationScope, false);
+  assert.equal(onlyFailed.checks.calculationResult, false);
+  assert.equal(onlyFailed.checks.calculationUsable, false);
+  assert.equal(onlyFailed.checks.calculationEvidence, false);
+  assert.equal(onlyFailed.checks.reportAnalyses, 0);
+  assert.equal(onlyFailed.pass, false);
+  const direct = await evaluate({ ...sum, source: { ...sum.source, notRun: [] } }, "13", [failed, full(sum.source.text)]);
+  assert.equal(direct.pass, true);
+  assert.equal(direct.checks.calculationVerified, false);
+});
+
 test("source, scan and result must be verified together on one successful calculation", async () => {
   const good = await calculation(sum);
   const changed = (fields: object) => ({ ...good, output: { ...good.output, ...fields } });
@@ -453,6 +575,8 @@ test("source, scan and result must be verified together on one successful calcul
   assert.equal(ambiguous.output.answer, null);
   const [score] = await reportCalculations(sum, [ambiguous]);
   assert.equal(score.replayed, true);
+  assert.equal(score.inconclusive, true);
+  assert.equal((await evaluate(sum, "13", [ambiguous])).checks.calculationUsable, false);
   assert.equal(score.verified, false);
 });
 

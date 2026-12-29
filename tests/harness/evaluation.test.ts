@@ -8,11 +8,26 @@ import type { FullConfig, Suite, TestCase, TestResult } from "@playwright/test/r
 import { ASSISTANT_TOOL_MESSAGE_PREFIX, encodePersistedAssistantToolMessage, encodePersistedUserMessage } from "../../src/lib/ai/ui-message";
 import { createTestDatabase } from "../helpers/database";
 import { measure, submittedTurn, trackSubmission } from "../helpers/eval-attempt";
-import { knowledgeCitations, pendingBackgroundReports, readTurn, reportsDelivered, reportSearchMetrics, taskPromptId } from "../helpers/eval-trace";
+import { knowledgeCitations, pendingBackgroundReports, pictureCalls, pictureStorage, readTurn, reportsDelivered, reportSearchMetrics, taskPromptId, travelPolicyDeadline } from "../helpers/eval-trace";
 import { scoreReport } from "../helpers/report-evaluation";
-import { appendEval, attemptId, groupId, plan } from "../helpers/eval-records";
+import { appendEval, attemptId, groupId, plan, remainingEvaluations, unavailableEvaluation } from "../helpers/eval-records";
 import EvalReporter from "../helpers/eval-reporter";
 import { realBudget, requestBudget, requestLog } from "../helpers/real-budget";
+
+test("the travel deadline accepts complete working-day counts across visible Markdown formatting", () => {
+  const check = (answer: string) => travelPolicyDeadline(knowledgeCitations([], "Policy.md", answer).text);
+  for (const text of [
+    "十个工作日内", "一十个工作日内", "回程后10个工作日", "10 个工作日", "回程后 **十** 个工作日", "- **10** 个工作日",
+    "1. １０　个工作日", "回程后 `10` 个工作日", "回程后 [10](https://example.com) 个工作日",
+  ]) assert.equal(check(text), true, text);
+  for (const text of [
+    "二十个工作日内", "回程后一百一十个工作日", "110 个工作日", "２１０个工作日", "1**10**个工作日",
+    "二 **十** 个工作日", "1.10 个工作日", "-10 个工作日", "负十个工作日", "10 个自然日", "100个工作日",
+    "5～10个工作日", "五至十个工作日", "1/10 个工作日", "1e+10 个工作日",
+    "期限待核实 1\n\n0 个工作日",
+    "期限见[规程](/docs/10个工作日)", "期限待核实\n\n[^unused]: 十个工作日",
+  ]) assert.equal(check(text), false, text);
+});
 
 test("knowledge citations distinguish a matching label from a link to an actual returned passage", () => {
   const url = "/knowledge/documents/policy?version=abc#details";
@@ -27,6 +42,16 @@ test("knowledge citations distinguish a matching label from a link to an actual 
   }
   assert.equal(check('[Policy.md](' + url + ' "Source")').cited, true);
   assert.equal(check("[Policy.md][policy]\n\n[policy]: " + url).cited, true);
+  for (const [text, visible] of [
+    ["Deadline.\n\n[^source]: " + link, false],
+    ["Deadline[^source].\n\n[^source]: " + link, true],
+    ["Deadline[^SOURCE][^source].\n\n[^source]: first\n\n[^source]: " + link, false],
+    ["Deadline[^source].\n\n[^source]: " + link + "\n\n[^source]: later", true],
+    ["Deadline.\n\n[^first]: read [^source]\n\n[^source]: " + link, false],
+    ["Deadline[^first].\n\n[^first]: read [^source]\n\n[^source]: " + link + " [^first]", true],
+    ["Deadline[^first].\n\n[^first]: notes\n\n    [^source]: " + link, false],
+    ["Deadline[^source].\n\n[^first]: notes\n\n    [^source]: " + link, true],
+  ] as const) assert.deepEqual(check(text), { sourceReturned: true, sourceLinked: visible, cited: visible }, text);
   assert.deepEqual(check("[Source](" + url + ")"), { sourceReturned: true, sourceLinked: true, cited: false });
   for (const other of [url.replace("abc", "old"), url.replace("details", "other"), "/knowledge/documents/other"]) {
     assert.deepEqual(check("[Policy.md](" + other + ")"), { sourceReturned: true, sourceLinked: false, cited: false });
@@ -300,6 +325,107 @@ test("the plan survives worker loss, timeouts and thrown work; the report counts
   assert.doesNotMatch(summary, /P50/);
 });
 
+test("an image edit requires a new saved picture from the same call, conversation and original", () => {
+  const original = "11111111-1111-4111-8111-111111111111", mediaId = "22222222-2222-4222-8222-222222222222";
+  const edit = { toolName: "generateImage", toolCallId: "second", state: "output-available",
+    input: { operation: "edit", referenceImages: [original], prompt: "Night" }, output: { mediaId } };
+  const skip = { ...edit, toolCallId: "first", input: { ...edit.input, operation: "create", prompt: "Day" }, output: { skipped: "operationRequired" } };
+  const detail = { id: mediaId, kind: "generated-image", sourceChat: { id: "chat" },
+    generation: { type: "image", inputImages: [{ assetId: original }] } };
+  const skipped = pictureCalls([skip, { ...edit, state: "output-error" }, { ...edit, output: { mediaId, skipped: true } }]);
+  assert.equal(skipped.generated.length, 0);
+  assert.deepEqual(pictureStorage(skipped.generated[0], "chat", detail, original), { stored: false, builtOnFirst: false });
+  const result = pictureCalls([skip, edit]);
+  assert.equal(result.calls.length, 2);
+  assert.equal(result.generated.length, 1);
+  const [picture] = result.generated;
+  assert.equal(picture.input?.prompt, "Night");
+  assert.deepEqual(pictureStorage(picture, "chat", detail, original), { stored: true, builtOnFirst: true });
+  for (const other of [undefined, { ...detail, id: original }, { ...detail, sourceChat: { id: "other" } },
+    { ...detail, kind: "attachment" }, { ...detail, generation: { type: "image", inputImages: [] } }]) {
+    assert.equal(pictureStorage(picture, "chat", other, original).builtOnFirst, false);
+  }
+  const fresh = pictureCalls([skip, { ...edit, input: { operation: "create" } }]).generated[0];
+  assert.equal(pictureStorage(fresh, "chat", detail, original).builtOnFirst, false);
+  assert.equal(pictureStorage({ ...picture, mediaId: original }, "chat", { ...detail, id: original }, original).builtOnFirst, false);
+  assert.equal(pictureCalls([{ ...edit, state: "approval-requested" }]).waited, true);
+});
+
+test("a missing image excludes only its dependent edit from recovery and keeps it out of the measured results", () => {
+  const file = process.env.RIA_EVAL_OUT = resolve(database, "../pictures.jsonl");
+  const suiteId = process.env.RIA_E2E_RUN_ID = "pictures";
+  const scenarios = ["picture-asked", "picture-changed", "picture-not-asked"];
+  const example = { id: "images", repeatEachIndex: 0, annotations: [plan(2, ...scenarios).annotation] } as TestCase;
+  const group = groupId(example.id, 0, 0);
+  appendEval({ event: "suite", suiteId, provider: "fixture", model: "chat", imageModel: "image" });
+  for (const run of [1, 2]) for (const scenario of scenarios) {
+    const item = { group, scenario, run, attemptId: attemptId(group, scenario, run) };
+    appendEval({ ...item, event: "planned" });
+    if (scenario === "picture-asked" && run === 1) appendEval({ ...item, event: "started" });
+  }
+  const resume = () => remainingEvaluations({ NODE_ENV: "test", RIA_EVAL_RESUME_FROM: file, RIA_EVAL_OUT: file + ".next",
+    RIA_REAL_PROVIDER: "fixture", RIA_REAL_MODEL: "chat", RIA_REAL_IMAGE_MODEL: "image" })!;
+  const before = resume();
+  assert.deepEqual(scenarios.map(name => before(example.id, 0, name, 1)), [false, true, true]);
+  const reason = "The original image is unavailable in this isolated run.";
+  new EvalReporter().onTestEnd(example, { retry: 0, status: "passed",
+    annotations: [unavailableEvaluation("picture-changed", 1, reason)] } as TestResult);
+  const after = resume();
+  assert.deepEqual(scenarios.map(name => after(example.id, 0, name, 1)), [false, false, true]);
+  assert.ok(scenarios.every(name => after(example.id, 0, name, 2)));
+  const end = JSON.parse(readFileSync(file, "utf8").trim().split("\n").at(-1)!);
+  assert.deepEqual(end.unavailable, [{ scenario: "picture-changed", run: 1, reason }]);
+  const summary = report(file);
+  assert.match(summary, /\| picture-changed \| 2 \| 0 \| 0\/0 \| 0 \| 0 \| 0 \| 0 \| 2 \|/);
+  assert.match(summary, /dependency-unavailable 1/);
+});
+
+test("a passed answer cannot hide a billing stop, and a later counter update clears a pending warning", () => {
+  const file = process.env.RIA_EVAL_OUT = resolve(database, "../receipts.jsonl");
+  const suiteId = process.env.RIA_E2E_RUN_ID = "receipts";
+  appendEval({ event: "suite", suiteId, provider: "fixture", model: "chat" });
+  function finish(id: string, balancePending: boolean, stopped?: string) {
+    const group = groupId(id, 0, 0);
+    const item = { group, scenario: id, run: 1, attemptId: attemptId(group, id, 1) };
+    appendEval({ event: "planned", ...item });
+    appendEval({ event: "started", ...item });
+    appendEval({ event: "finished", ...item, pass: true, status: "passed" });
+    new EvalReporter().onTestEnd({ id, repeatEachIndex: 0, annotations: [plan(1, id).annotation] } as TestCase,
+      { retry: 0, status: stopped ? "failed" : "passed", annotations: [], attachments: [
+        { name: "accounting", contentType: "application/json", body: Buffer.from(JSON.stringify({ balancePending, stopped, ledger: "private-path" })) },
+      ] } as TestResult);
+  }
+  finish("first", true);
+  assert.match(report(file), /Provider usage was still pending/);
+  finish("second", false);
+  assert.doesNotMatch(report(file), /Provider usage was still pending/);
+  finish("third", false, "accounting-mismatch");
+  const summary = report(file);
+  assert.match(summary, /\| Total \| 3 \| 3 \| 3\/3 \|/);
+  assert.match(summary, /Billing check stopped.*accounting-mismatch/);
+  assert.match(summary, /Test outcomes .*passed 2, failed 1/);
+  assert.doesNotMatch(readFileSync(file, "utf8"), /private-path/);
+});
+
+test("reports an enclosing test failure separately even in older files with no billing detail", () => {
+  const file = process.env.RIA_EVAL_OUT = resolve(database, "../test-outcomes.jsonl");
+  const suiteId = process.env.RIA_E2E_RUN_ID = "outcomes";
+  appendEval({ event: "suite", suiteId, provider: "fixture", model: "chat" });
+  const group = groupId("multi", 0, 0);
+  for (const scenario of ["one", "two"]) {
+    const item = { group, scenario, run: 1, attemptId: attemptId(group, scenario, 1) };
+    appendEval({ event: "planned", ...item });
+    appendEval({ event: "started", ...item });
+    appendEval({ event: "finished", ...item, pass: true, status: "passed" });
+  }
+  assert.match(report(file), /Test outcomes .*unknown 1/);
+  appendEval({ event: "test-end", group, status: "failed" });
+  const summary = report(file);
+  assert.match(summary, /Test outcomes .*failed 1/);
+  assert.match(summary, /\| Total \| 2 \| 2 \| 2\/2 \|/);
+  assert.doesNotMatch(summary, /Billing check stopped/);
+});
+
 test("historical files keep all observed repetitions, unknown costs and raw small-sample latencies", () => {
   const file = resolve(database, "../history.jsonl");
   writeFileSync(file, [true, false].map((pass, index) => JSON.stringify({
@@ -524,7 +650,57 @@ test("report summaries keep ungraded calculations and lost workers out of measur
   }
   const summary = report(file);
   assert.match(summary, /\| 2\/3 \|(?: - \|){5} 2\/2 \| 1\/1 \| 1\/1 \| 2\/2 \| 1\/1 \| 1\/1 \|/);
+  assert.match(summary, /Any scan.*All components visible.*\n.*\n\|(?: - \|){8}/);
   assert.match(summary, /Repeated scans.*Provider error.*\n.*\n\|(?: - \|){7}/);
+});
+
+test("report scan denominators separate direct reads, refused inputs, coincident totals and alternative evidence", () => {
+  const file = process.env.RIA_EVAL_OUT = resolve(database, "../scan-paths.jsonl");
+  appendEval({ event: "suite", suiteId: "scan-paths" });
+  const measured = { calculationDeclared: true, calculationAttempts: 1, calculationUsable: true, calculationEvidence: true,
+    calculationVerified: false, calculationEvidenceVisible: true };
+  [
+    { calculationDeclared: false, calculationAttempts: 0, directCoverage: true, allComponentsSupported: false, finalComponentsSupported: false },
+    { ...measured, calculationEvidenceVisible: false },
+    { ...measured, calculationVerified: true },
+    { ...measured, calculationEvidence: false, calculationEvidenceVisible: undefined },
+    { ...measured, calculationEvidence: false, calculationEvidenceVisible: undefined, calculationUsable: false, calculationInvalidInputs: 1 },
+    { calculationDeclared: true, calculationAttempts: 0, directCoverage: false },
+    { calculationVerified: true }, // Older records cannot establish what positions were compared.
+  ].forEach((checks, run) => {
+    const group = "scan-paths/" + run;
+    const row = { scenario: "lookup", group, run, report: true, attemptId: attemptId(group, "lookup", run) };
+    appendEval({ ...row, event: "started" });
+    appendEval({ ...row, event: "finished", status: "passed", checks });
+  });
+  const summary = report(file);
+  assert.match(summary, /Any scan.*All components visible.*\n.*\n\| 4\/6 \| 1\/2 \| 4\/5 \| 3\/4 \| 2\/4 \| 1\/2 \| 0\/1 \| 0\/1 \|/);
+  assert.match(summary, /Invalid arguments.*Inconclusive.*\n.*\n\| 1 \(1\/7 known\) \|/);
+});
+
+test("a visible correct calculation can explain a strict passage failure without changing the outcome", () => {
+  const file = process.env.RIA_EVAL_OUT = resolve(database, "../calculation-coverage.jsonl");
+  appendEval({ event: "suite", suiteId: "coverage" });
+  const good = { answerReported: true, answerValuesMatch: true, correctReceipt: true, noNewWork: true, delivered: true,
+    readReceipt: true, calculationAttempts: 1, calculationDeclared: true, calculationEvidence: true,
+    calculationEvidenceVisible: true, finalVisibilityKnown: true };
+  [
+    { ...good, readReceipt: false },
+    { ...good, answerReported: false },
+    { ...good, correctReceipt: false },
+    { ...good, calculationEvidenceVisible: false },
+    { ...good, calculationEvidenceVisible: undefined, finalVisibilityKnown: false },
+    { ...good, calculationDeclared: false, calculationEvidence: undefined, calculationEvidenceVisible: undefined,
+      allComponentsSupported: true, finalComponentsSupported: true },
+    { readReceipt: true }, // The historical trace predates both diagnostics.
+  ].forEach((checks, run) => {
+    const group = "coverage/" + run;
+    const row = { scenario: "lookup", group, run, report: true, attemptId: attemptId(group, "lookup", run) };
+    appendEval({ ...row, event: "planned" });
+    appendEval({ ...row, event: "started" });
+    appendEval({ ...row, event: "finished", status: run === 0 || run === 2 ? "failed" : "passed", checks });
+  });
+  assert.match(report(file), /Passed and reported.*Missing required passages.*\n.*\n\| 3\/6 \| 2\/5 \| 1\/2 \|/);
 });
 
 test("an answer with only a usage ID is reported and a failed detail write still accounts for the attempt", async () => {
