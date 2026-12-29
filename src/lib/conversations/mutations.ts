@@ -6,7 +6,8 @@ import { ApiError } from "@/lib/server/api-error";
 import { truncateTitle } from "@/lib/ai/ui-message";
 import { awaitsApproval, chatTagSchema, conversationInclude, conversationSummary } from "@/lib/conversations/query";
 import { Prisma } from "@prisma/client";
-import { assistantIdSchema, readAssistantSnapshot } from "@/lib/assistants/schema";
+import { assistantText } from "@/lib/assistants/defaults";
+import { assistantIdSchema, readAssistantSnapshot, templateLocaleSchema } from "@/lib/assistants/schema";
 import { resolveAssistant } from "@/lib/assistants/store";
 import { assertSelectableWorkspace } from "@/lib/local-files/workspace";
 import { approvalRuleSchema } from "@/lib/approvals/rules";
@@ -30,12 +31,14 @@ export const updateConversationSchema = z.strictObject({
   workspaceGrantId: z.string().trim().min(1).max(200).nullable().optional(),
   approvalRule: approvalRuleSchema.optional(),
   assistantTemplateId: assistantIdSchema.nullable().optional(),
+  templateLocale: templateLocaleSchema.optional(),
   modelPreferences: chatModelPreferencesSchema.optional(),
   tags: z.array(chatTagSchema).max(8).transform(tags => [...new Set(tags)].sort()).optional(),
   // Opening a conversation reads what arrived in it; only the service marks it unread.
   unread: z.literal(false).optional(),
   readThrough: z.strictObject({ lastMessageAt: z.iso.datetime(), messageCount: z.int().nonnegative() }).optional(),
 }).refine(value => Object.keys(value).length > 0, "At least one field is required")
+  .refine(value => !value.templateLocale || value.assistantTemplateId != null, "A template language needs an assistant template")
   .refine(value => !value.readThrough || (value.unread === false && Object.keys(value).length === 2), "Send the read position only with unread: false")
   .refine(value => value.assistantTemplateId === undefined || value.ephemeral === undefined, "Apply a template separately from memory overrides");
 
@@ -83,10 +86,12 @@ export async function updateConversation(id: string, input: z.infer<typeof updat
     // template. A conversation renamed by the user keeps its own title.
     const previousAssistant = readAssistantSnapshot(current.assistantConfig);
     const placeholder = ["new chat", "新会话", "untitled"].includes(current.title.trim().toLowerCase());
-    const followsTemplate = current.titleSource === "auto" && (placeholder
-      || (previousAssistant !== null && current.title === truncateTitle(previousAssistant.name)));
+    const followsTemplate = current.titleSource === "auto" && (placeholder || (previousAssistant !== null &&
+      (["zh-CN", "en-US"] as const).some(locale => current.title === truncateTitle(assistantText(previousAssistant.templateId, previousAssistant, locale).name))));
     const requestedTitle = input.titleSource === "auto" && (current.titleSource !== "auto" || !placeholder) ? undefined : input.title;
-    const title = requestedTitle ?? (input.assistantTemplateId !== undefined && followsTemplate ? assistant?.name ?? "New Chat" : undefined);
+    const title = requestedTitle ?? (input.assistantTemplateId !== undefined && followsTemplate
+      ? assistant ? assistantText(assistant.templateId, assistant, input.templateLocale).name : "New Chat"
+      : undefined);
     // What was said while memory was off stays out of it once memory is on again.
     const ephemeral = input.ephemeral ?? (input.assistantTemplateId !== undefined && assistant ? !assistant.usesMemory : current.ephemeral);
     const chat = await tx.chat.update({ where: { id }, data: {

@@ -11,13 +11,14 @@ import { migrateMessageMedia, prepareMessageMedia, replaceMessageMedia } from "@
 import { isDocumentAttachment } from "@/lib/media/limits";
 import { pageResult, type PageOptions } from "@/lib/server/pagination";
 import { deleteConversations } from "@/lib/conversations/mutations";
+import { assistantText } from "@/lib/assistants/defaults";
 import { resolveAssistant } from "@/lib/assistants/store";
 import { announceConversationsChanged } from "@/lib/conversations/events";
 import { assertSelectableWorkspace } from "@/lib/local-files/workspace";
 import type { ChatModelPreferences } from "./model-preferences";
 
 import { readAnswer } from "@/tools/definitions/ask-user";
-import { t } from "@/lib/locale";
+import { t, type Locale } from "@/lib/locale";
 const summaryInvalidation = {
   historyRevision: { increment: 1 }, summary: null, summaryUpToMessageId: null, summaryModelId: null, summaryRevision: null, summaryState: null,
 };
@@ -64,7 +65,7 @@ export async function getChat(chatId: string) {
  * replace, "manual" for a name someone gave. A conversation with no title of its own yet ("New Chat" or
  * its template's name) is "auto"; any other given title is kept ("named").
  */
-type ChatOptions = { chatId?: string; title?: string; assistantTemplateId?: string; ephemeral?: boolean; titleSource?: "auto" | "manual"; modelPreferences?: ChatModelPreferences; workspaceGrantId?: string };
+type ChatOptions = { chatId?: string; title?: string; assistantTemplateId?: string; templateLocale?: Locale; ephemeral?: boolean; titleSource?: "auto" | "manual"; modelPreferences?: ChatModelPreferences; workspaceGrantId?: string };
 
 /** Resolve conversation defaults before the caller opens its write transaction. */
 export async function newChatData(params: Omit<ChatOptions, "workspaceGrantId">): Promise<Prisma.ChatUncheckedCreateInput> {
@@ -76,7 +77,7 @@ export async function newChatData(params: Omit<ChatOptions, "workspaceGrantId">)
     modelPreferences: params.modelPreferences,
     ...(chatId ? { id: chatId } : {}),
     ...(params.ephemeral === undefined ? {} : { ephemeral: params.ephemeral }),
-    title: truncateTitle(title ?? assistant?.name ?? "New Chat"),
+    title: truncateTitle(title ?? (assistant ? assistantText(assistant.templateId, assistant, params.templateLocale).name : "New Chat")),
     titleSource: params.titleSource ?? (title === undefined ? "auto" : "named"),
     lastMessageAt: new Date(),
   };

@@ -286,3 +286,14 @@ test("backup restore preserves templates and deleted-template snapshots, remaps 
   assert.equal(readAssistantSnapshot((await db.chat.findFirstOrThrow({ where: { title: "独立快照" } })).assistantConfig)?.name, "已删除模板");
   assert.equal(readAssistantSnapshot((await db.chat.findFirstOrThrow({ where: { title: "内置快照" } })).assistantConfig)?.templateId, "builtin_writing");
 });
+
+test("auto titles follow the localized template and manual titles survive even when equal to a translated name", async () => {
+  const chat = await createChat({ assistantTemplateId: "builtin_writing", templateLocale: "en-US" });
+  assert.equal(chat.title, "Writing assistant");
+  const switched = await updateConversation(chat.id, { assistantTemplateId: "builtin_coding", templateLocale: "en-US" });
+  assert.equal(switched.title, "Coding assistant");
+  assert.equal(switched.assistantConfig?.name, "代码助理");
+  assert.equal((await updateConversation(chat.id, { assistantTemplateId: "builtin_writing", templateLocale: "zh-CN" })).title, "写作助理");
+  await updateConversation(chat.id, { title: "Writing assistant" });
+  assert.equal((await updateConversation(chat.id, { assistantTemplateId: "builtin_coding", templateLocale: "en-US" })).title, "Writing assistant");
+});

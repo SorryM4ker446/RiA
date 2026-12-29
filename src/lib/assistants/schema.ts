@@ -35,6 +35,7 @@ const legacyToolLimitIssue = { path: ["tools"], error: () => tf("server.assistan
 
 export const assistantConfigSchema = assistantConfigFields.refine(inLegacyToolLimit, legacyToolLimitIssue).overwrite(config => explicitFileTools(config));
 export type AssistantConfig = z.infer<typeof assistantConfigSchema>;
+export const templateLocaleSchema = z.enum(["zh-CN", "en-US"]);
 export const assistantIdSchema = z.string().regex(/^[a-zA-Z0-9_-]{1,128}$/);
 export const assistantSnapshotSchema = assistantConfigFields.extend({ templateId: assistantIdSchema, templateRevision: z.number().int().positive() })
   .refine(inLegacyToolLimit, legacyToolLimitIssue).overwrite(config => explicitFileTools(config));

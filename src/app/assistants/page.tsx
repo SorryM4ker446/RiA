@@ -18,7 +18,7 @@ import { TemplateEditor } from "@/features/assistants/template-editor";
 import { getApiErrorMessage } from "@/lib/api-error-message";
 import { writeToClipboard } from "@/lib/clipboard";
 import { assistantConfigSchema, type AssistantConfig, type AssistantTemplate } from "@/lib/assistants/schema";
-import { DEFAULT_ASSISTANTS } from "@/lib/assistants/defaults";
+import { assistantText, DEFAULT_ASSISTANTS } from "@/lib/assistants/defaults";
 import type { ModelLibraryItem } from "@/lib/models/preferences-schema";
 import { chatApi } from "@/features/chat/api-client";
 import type { ToolCatalogItem } from "@/features/chat/types";
@@ -79,24 +79,32 @@ export default function AssistantsPage() {
   }
   function select(template: AssistantTemplate | null, copy = false) {
     setEditing(copy ? null : template);
-    const nextConfig = template ? { ...template.config, name: copy ? tf("ui.assistants.copy", { v0: template.config.name.slice(0, 54) }) : template.config.name } : initialConfig;
+    // Translate once on opening. An in-progress edit can contain an exact default name.
+    const nextConfig = template ? { ...template.config, ...assistantText(template.id, template.config) } : initialConfig;
+    if (copy && template) nextConfig.name = tf("ui.assistants.copy", { v0: nextConfig.name.slice(0, 54) });
     setConfig(nextConfig);
     const nextCollections = template?.config.collections.join("\n") ?? "";
     setCollections(nextCollections);
-    opened.current = JSON.stringify([nextConfig, nextCollections]);
+    opened.current = { config: nextConfig, collections: nextCollections };
     setError(""); setEditorOpen(true);
   }
   // Closing the editor by any way other than saving asks first when the form is not as it was opened:
   // a click beside it or Escape must not lose a long instruction.
-  const opened = useRef("");
+  const opened = useRef({ config: initialConfig, collections: "" });
   async function closeEditor() {
     if (busy) return;
-    if (await mayDiscard(JSON.stringify([config, collections]) !== opened.current)) setEditorOpen(false);
+    if (await mayDiscard(collections !== opened.current.collections || JSON.stringify(config) !== JSON.stringify(opened.current.config))) setEditorOpen(false);
   }
   async function save(event: FormEvent) {
     event.preventDefault();
     await run(async () => {
-      const parsed = assistantConfigSchema.safeParse({ ...config, collections: collections.split("\n").map(item => item.trim()).filter(Boolean) });
+      // Preserve the original stored fields when their displayed values are unchanged.
+      const parsed = assistantConfigSchema.safeParse({
+        ...config,
+        name: editing && config.name === opened.current.config.name ? editing.config.name : config.name,
+        description: editing && config.description === opened.current.config.description ? editing.config.description : config.description,
+        collections: collections.split("\n").map(item => item.trim()).filter(Boolean),
+      });
       if (!parsed.success) throw new Error(parsed.error.issues.map(item => `${item.path.join(".")}: ${item.message}`).join("；"));
       await request(editing ? `/api/assistants/${encodeURIComponent(editing.id)}` : "/api/assistants", {
         method: editing ? "PATCH" : "POST", headers: { "Content-Type": "application/json" },
@@ -128,15 +136,15 @@ export default function AssistantsPage() {
         <div className="flex items-center justify-between gap-3"><h2 className="text-sm font-medium">{builtin ? t("ui.assistants.builtInTemplate") : t("ui.assistants.myTemplate")}<span className="ml-2 text-muted-foreground">{group.length}</span></h2>
           {restorable ? <Button size="sm" variant="ghost" disabled={busy} onClick={restoreDefaults}><RotateCcw data-icon="inline-start" />{t("ui.assistants.restoreDefaults")}</Button> : null}</div>
         {!group.length ? <p className="text-sm text-muted-foreground">{t("ui.assistants.allDefaultsDeleted")}</p> : null}
-        <div className="item-list" style={{ "--cols": "minmax(0, 1fr) auto 2rem", "--cols-narrow": "minmax(0, 1fr) auto 2rem" } as React.CSSProperties}>{group.map(template => { const name = template.builtin ? localizeMessage(template.config.name) : template.config.name; return <article key={template.id} {...removalKey(template.id)} data-testid={`assistant-template-${template.id}`} className="item-row data-row">
+        <div className="item-list" style={{ "--cols": "minmax(0, 1fr) auto 2rem", "--cols-narrow": "minmax(0, 1fr) auto 2rem" } as React.CSSProperties}>{group.map(template => { const { name, description } = assistantText(template.id, template.config); return <article key={template.id} {...removalKey(template.id)} data-testid={`assistant-template-${template.id}`} className="item-row data-row">
           <div className="flex min-w-0 flex-col gap-0.5">
             <h3 className="truncate text-sm font-medium" title={name}>{name}</h3>
-            <p className="line-clamp-1 text-sm text-muted-foreground">{(template.builtin ? localizeMessage(template.config.description) : template.config.description) || t("ui.assistants.customWorkflow")}</p>
+            <p className="line-clamp-1 text-sm text-muted-foreground">{description || t("ui.assistants.customWorkflow")}</p>
             <p className="truncate text-xs text-muted-foreground">{template.config.tools.length} {t("ui.assistants.tools")}{template.config.usesMemory ? t("ui.assistants.memoryEnabled") : t("ui.assistants.memoryDisabled")} · {template.config.collections.length ? tf("ui.assistants.knowledgeCollections", { v0: template.config.collections.length }) : t("ui.assistants.allKnowledgeCollections")}{!template.builtin ? ` · v${template.revision}` : ""}</p>
           </div>
-          <Button size="sm" variant="ghost" aria-label={t("ui.assistants.newConversationFromTemplate")} disabled={busy || loading} onClick={() => void run(async () => { const created = await chatApi.createConversation(template.config.name, template.id); window.localStorage.setItem(lastActiveChatKey(), created.data.id); router.push("/chat"); })}><MessageSquarePlus data-icon="inline-start" />{t("ui.assistants.newConversation")}</Button>
+          <Button size="sm" variant="ghost" aria-label={t("ui.assistants.newConversationFromTemplate")} disabled={busy || loading} onClick={() => void run(async () => { const created = await chatApi.createConversation(undefined, template.id); window.localStorage.setItem(lastActiveChatKey(), created.data.id); router.push("/chat"); })}><MessageSquarePlus data-icon="inline-start" />{t("ui.assistants.newConversation")}</Button>
           <DropdownMenu modal={false}>
-            <DropdownMenuTrigger asChild><Button size="icon-sm" variant="ghost" aria-label={tf("ui.assistants.moreActionsFor", { v0: template.config.name })} disabled={busy} onPointerDown={event => { editorTrigger.current = event.currentTarget; }} onKeyDown={event => { editorTrigger.current = event.currentTarget; }}><MoreHorizontal aria-hidden="true" /></Button></DropdownMenuTrigger>
+            <DropdownMenuTrigger asChild><Button size="icon-sm" variant="ghost" aria-label={tf("ui.assistants.moreActionsFor", { v0: name })} disabled={busy} onPointerDown={event => { editorTrigger.current = event.currentTarget; }} onKeyDown={event => { editorTrigger.current = event.currentTarget; }}><MoreHorizontal aria-hidden="true" /></Button></DropdownMenuTrigger>
             <DropdownMenuContent align="end" onCloseAutoFocus={event => { if (editorOpen) event.preventDefault(); }}>
               <DropdownMenuGroup>
                 <DropdownMenuItem onSelect={() => select(template)}><Pencil aria-hidden="true" />{t("knowledge.edit")}</DropdownMenuItem>
@@ -144,10 +152,10 @@ export default function AssistantsPage() {
                 <DropdownMenuItem onSelect={() => void run(async () => {
                   const outcome = await writeToClipboard(template.config.instructions);
                   if (outcome !== "copied") throw new Error(outcome === "refused" ? t("ui.assistants.cannotWriteToTheClipboardAllow") : t("ui.assistants.clipboardIsUnavailableOpenCreateCopy"));
-                  toast(tf("ui.assistants.copiedInstructionsFor", { v0: template.config.name }));
+                  toast(tf("ui.assistants.copiedInstructionsFor", { v0: name }));
                 })}><Copy aria-hidden="true" />{t("ui.assistants.copyAssistantInstructions")}</DropdownMenuItem>
               </DropdownMenuGroup>
-              <DropdownMenuSeparator /><DropdownMenuItem variant="destructive" onSelect={async () => { if (await confirm({ title: t("ui.confirm.deleteAssistant"), description: tf("ui.assistants.deleteExistingConversationsWillRetainTheir", { v0: template.config.name }), action: t("ui.confirm.delete"), destructive: true })) void run(async () => { await request(`/api/assistants/${encodeURIComponent(template.id)}?confirm=true&revision=${template.revision}`, { method: "DELETE" }); await animateRemoval(template.id, load); toast(t("ui.assistants.templateDeletedExistingConversationSnapshotsWere")); }); }}><Trash2 aria-hidden="true" />{t("documents.delete")}</DropdownMenuItem>
+              <DropdownMenuSeparator /><DropdownMenuItem variant="destructive" onSelect={async () => { if (await confirm({ title: t("ui.confirm.deleteAssistant"), description: tf("ui.assistants.deleteExistingConversationsWillRetainTheir", { v0: name }), action: t("ui.confirm.delete"), destructive: true })) void run(async () => { await request(`/api/assistants/${encodeURIComponent(template.id)}?confirm=true&revision=${template.revision}`, { method: "DELETE" }); await animateRemoval(template.id, load); toast(t("ui.assistants.templateDeletedExistingConversationSnapshotsWere")); }); }}><Trash2 aria-hidden="true" />{t("documents.delete")}</DropdownMenuItem>
             </DropdownMenuContent>
           </DropdownMenu>
         </article>; })}</div>
@@ -155,7 +163,7 @@ export default function AssistantsPage() {
     })}
     <Dialog open={editorOpen} onOpenChange={open => { if (!open) void closeEditor(); }}>
       <DialogContent className="dialog-wide" onCloseAutoFocus={event => { event.preventDefault(); const target = editorTrigger.current; (target?.isConnected ? target : document.getElementById("new-template"))?.focus(); }}>
-        <DialogHeader title={editing ? tf("ui.assistants.edit", { v0: editing.config.name }) : t("ui.assistants.newCustomTemplate")} description={t("ui.assistants.savedIndependentlyWhenAppliedToA")} />
+        <DialogHeader title={editing ? tf("ui.assistants.edit", { v0: assistantText(editing.id, editing.config).name }) : t("ui.assistants.newCustomTemplate")} description={t("ui.assistants.savedIndependentlyWhenAppliedToA")} />
         <Reveal className="-mt-4">{error ? <p role="alert" className="mt-4 rounded-lg bg-destructive/5 p-3 text-sm text-destructive shadow-hairline">{localizeMessage(error)}</p> : null}</Reveal>
         <TemplateEditor config={config} setConfig={setConfig} collections={collections} setCollections={setCollections} models={models} tools={tools} disabled={busy || loading} busy={busy} onSubmit={save} onCancel={() => void closeEditor()} />
       </DialogContent>

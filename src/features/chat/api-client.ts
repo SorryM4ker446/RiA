@@ -1,7 +1,7 @@
 import { workspaceFetch, workspaceHeaders } from "@/lib/workspace-client";
 import { decodePersistedUserMessage } from "@/lib/ai/ui-message";
 import type { ApprovalRule } from "@/lib/approvals/rules";
-import { t } from "@/lib/locale";
+import { getLocale, t } from "@/lib/locale";
 import { getApiErrorMessage } from "@/lib/api-error-message";
 import { attachmentValidationError } from "@/lib/media/limits";
 import { decodeMediaMessage, type MediaReference } from "@/lib/media/message-codec";
@@ -61,9 +61,9 @@ export const chatApi = {
     }
   },
   // The page names a conversation only from its first message, which a model-written title may replace.
-  createConversation: (title?: string, assistantTemplateId?: string, modelPreferences?: ChatScopedPreferences, workspaceGrantId?: string) => requestJson<Data<ChatSummary>>("/api/conversations", t("chatApi.createConversationFailed"), jsonBody("POST", { title, assistantTemplateId, modelPreferences, workspaceGrantId, ...(title ? { titleSource: "auto" } : {}) })),
+  createConversation: (title?: string, assistantTemplateId?: string, modelPreferences?: ChatScopedPreferences, workspaceGrantId?: string) => requestJson<Data<ChatSummary>>("/api/conversations", t("chatApi.createConversationFailed"), jsonBody("POST", { title, assistantTemplateId, ...(assistantTemplateId ? { templateLocale: getLocale() } : {}), modelPreferences, workspaceGrantId, ...(title ? { titleSource: "auto" } : {}) })),
   listAssistants: (signal?: AbortSignal) => requestJson<Data<AssistantTemplate[]>>("/api/assistants", t("ui.chat.api-client.couldNotLoadAssistantTemplates"), { signal }),
-  setAssistant: (id: string, assistantTemplateId: string | null) => requestJson<Data<ChatSummary>>(conversationPath(id), t("ui.chat.api-client.couldNotApplyAssistantTemplate"), jsonBody("PATCH", { assistantTemplateId })),
+  setAssistant: (id: string, assistantTemplateId: string | null) => requestJson<Data<ChatSummary>>(conversationPath(id), t("ui.chat.api-client.couldNotApplyAssistantTemplate"), jsonBody("PATCH", { assistantTemplateId, ...(assistantTemplateId ? { templateLocale: getLocale() } : {}) })),
   setModelPreferences: (id: string, modelPreferences: ChatScopedPreferences) => requestJson<Data<ChatSummary>>(conversationPath(id), t("chatPrefs.saveFailed"), jsonBody("PATCH", { modelPreferences })),
   setPinned: (id: string, pinned: boolean) => requestJson<Data<ChatSummary>>(conversationPath(id), t("sidebar.failed"), jsonBody("PATCH", { pinned })),
   setArchived: (id: string, archived: boolean) => requestJson<Data<ChatSummary>>(conversationPath(id), t("sidebar.failed"), jsonBody("PATCH", { archived })),

@@ -8,7 +8,7 @@ import { createApiErrorResponse, normalizeApiError } from "@/lib/server/api-erro
 import { createChat } from "@/lib/chat/store";
 import { listConversations } from "@/lib/conversations/query";
 import { enforceRateLimit } from "@/lib/server/rate-limit";
-import { assistantIdSchema } from "@/lib/assistants/schema";
+import { assistantIdSchema, templateLocaleSchema } from "@/lib/assistants/schema";
 import { chatModelPreferencesSchema } from "@/lib/chat/model-preferences";
 
 const createConversationSchema = z.strictObject({
@@ -17,6 +17,7 @@ const createConversationSchema = z.strictObject({
   // A title the page made from the first message, which a model-written one may replace; any other given title is a name.
   titleSource: z.literal("auto").optional(),
   assistantTemplateId: assistantIdSchema.optional(),
+  templateLocale: templateLocaleSchema.optional(),
   modelPreferences: chatModelPreferencesSchema.optional(),
   workspaceGrantId: z.string().trim().min(1).max(200).optional(),
 });
@@ -45,6 +46,7 @@ async function POSTHandler(req: NextRequest) {
     const conversation = await createChat({
       chatId: parsed.data.id,
       assistantTemplateId: parsed.data.assistantTemplateId,
+      templateLocale: parsed.data.templateLocale,
       modelPreferences: parsed.data.modelPreferences,
       workspaceGrantId: parsed.data.workspaceGrantId,
       ...(parsed.data.title ? { title: truncateTitle(parsed.data.title) } : {}),
