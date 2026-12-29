@@ -45,7 +45,7 @@ Use engineering judgment to adapt design and validation to the requirements, evi
 Reuse established mechanisms when their contracts fit. Judge simplicity by the state, coupling, special cases, and long-term maintenance burden each option leaves in the system. A broader change can be simpler when it removes workarounds or addresses the cause directly. When options are otherwise comparable, prefer the narrower change.
 
 - Keep one authoritative source for each fact. Avoid unnecessary duplicated state, hidden synchronization, and fragile execution-order dependencies.
-- Avoid abstractions for hypothetical requirements. Revisit the underlying design when successive fixes need more synchronization, fallbacks, or layers to compensate for earlier workarounds.
+- Avoid abstractions that anticipate hypothetical requirements or exist solely to compensate for a workaround. Revisit the underlying design when successive fixes require extra synchronization, fallbacks, or layers.
 - Use concrete cases to identify the underlying rule. Apply it consistently across all supported inputs, states, and call paths that share the contract. Distinguish cases only where the required behavior differs.
 - Keep core correctness independent of optional optimizations, cache persistence, arbitrary timing, and accidental environment behavior. Treat user choices and host defaults as explicit inputs when the contract calls for them. Never assume the developer's local configuration applies elsewhere.
 - Evaluate optimizations against system-wide goals, including their effects on other callers, shared resources, and end-to-end workflows.
@@ -112,9 +112,9 @@ Choose checks that support the claims being made and exercise the affected contr
 
 ### Shared impact and compatibility
 
-Check materially affected consumers of shared modules and contracts. Update and validate affected automated tests, deployment artifacts, and other supporting files.
+Check materially affected consumers of shared modules and contracts. Update and validate all affected supporting materials, including automated tests, CI workflows, configuration examples, deployment artifacts, and public and operational documentation.
 
-- Keep dependency manifests and lockfiles consistent. Check configuration defaults, examples, secret handling, CI workflows, generated artifacts, and deployment settings as applicable.
+- Keep dependency manifests and lockfiles consistent. Check configuration defaults, secret handling, generated artifacts, and deployment settings as applicable.
 - When existing data or running deployments may be affected, check compatibility, data consistency, migrations, upgrades, recovery, and rollback constraints.
 - Keep affected public documentation, monitoring, operational procedures, and runbooks aligned with the behavior.
 
@@ -128,7 +128,7 @@ Targeted local checks can run independently. Report local checks and hosted Acti
 
 Fix lifecycle and synchronization defects at their source. Do not hide failures by adding delays or retries, inflating timeouts, expanding caches, suppressing exceptions, masking errors in the UI, returning misleading success responses, or disabling safeguards.
 
-Preserve useful assertions. Never weaken expectations or change expected behavior just to pass a test. Replace obsolete expectations only when the intended contract justifies the change. Identify any necessary workaround as a mitigation and explain its limitations.
+Preserve useful assertions. Change test timeouts or retry policies only when justified by evidence or the behavior contract. Never weaken expectations or change expected behavior just to pass a test. Replace obsolete expectations only when the intended contract justifies the change. Identify any necessary workaround as a mitigation and explain its limitations.
 
 ## 7. Completion and reporting
 
