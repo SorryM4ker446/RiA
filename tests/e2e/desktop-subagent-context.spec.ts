@@ -37,6 +37,11 @@ test("desktop preserves an ordered answer from separate report checks across rel
     const answer = page.locator('[data-message-role="assistant"]');
     await expect(answer).toContainText("C-482/C-731");
     await waitForParent(server, id);
+    const checks = server.providerCalls.filter(call => call.stream && JSON.stringify(call.messages).includes("OFFLINE_REPORT_PAIR"));
+    const guidance = checks.map(call => JSON.stringify(call.messages.filter(message => message.role === "user")));
+    expect(guidance).toHaveLength(3);
+    expect(guidance[1]).not.toContain("different nth");
+    expect(guidance[2]).toMatch(/different nth.*component alone cannot verify a combined answer/);
     await page.reload();
     await expect(answer).toContainText("C-482/C-731");
     const rows = server.readRows("SELECT content FROM messages WHERE chatId=? AND role='assistant'", id);
@@ -66,6 +71,8 @@ test("desktop reports an existing result after reload while the proposed write s
     const answer = page.locator('[data-message-role="assistant"]');
     await expect(answer).toContainText("已完赛人数 4");
     await waitForParent(server, id);
+    const calls = server.providerCalls.filter(call => call.stream && JSON.stringify(call.messages).includes("OFFLINE_HELD_REPORT"));
+    expect(JSON.stringify(calls[1].messages)).toMatch(/requested unit, range, filters and exceptions.*delimiters for exact fields/);
     await page.reload();
     await expect(answer).toContainText("已完赛人数 4");
     const rows = server.readRows("SELECT content FROM messages WHERE chatId=? AND role='assistant'", id);
