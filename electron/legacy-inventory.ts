@@ -2,6 +2,7 @@ import { existsSync, lstatSync, readdirSync, statSync } from "node:fs";
 import type { Dirent } from "node:fs";
 import { join } from "node:path";
 import { DatabaseSync } from "node:sqlite";
+import type { DesktopLocale } from "./settings";
 
 /**
  * Read-only inspection of an on-disk database before the workspace stops being
@@ -287,12 +288,16 @@ export function inspectLegacyDataset(input: {
  */
 export function decideWorkspaceAdoption(
   datasets: LegacyDatasetInventory[],
+  locale: DesktopLocale = "zh-CN",
 ): LocalWorkspaceInventory["decision"] {
+  const english = locale === "en-US";
   const unreadable = datasets.filter((dataset) => dataset.state === "unreadable");
   if (unreadable.length > 0) {
     return {
       action: "review",
-      reason: `无法读取 ${unreadable.length} 个数据文件，请检查文件权限后再试。`,
+      reason: english
+        ? `Could not read ${unreadable.length} data file${unreadable.length === 1 ? "" : "s"}. Check file permissions and try again.`
+        : `无法读取 ${unreadable.length} 个数据文件，请检查文件权限后再试。`,
     };
   }
 
@@ -300,7 +305,7 @@ export function decideWorkspaceAdoption(
     .map((dataset, index) => ({ dataset, index }))
     .filter(({ dataset }) => dataset.state !== "absent");
 
-  if (present.length === 0) return { action: "initialize", reason: "未发现旧数据，直接初始化本地工作区。" };
+  if (present.length === 0) return { action: "initialize", reason: english ? "No previous data found. Initialize a new local workspace." : "未发现旧数据，直接初始化本地工作区。" };
 
   const withContent = datasets
     .map((dataset, index) => ({
@@ -314,13 +319,13 @@ export function decideWorkspaceAdoption(
     const preferred = present.find(({ dataset }) => dataset.owners.length > 0) ?? present[0];
     const owner = preferred.dataset.owners[0];
     if (!owner) {
-      return { action: "initialize", reason: "旧数据中没有业务内容，直接初始化本地工作区。" };
+      return { action: "initialize", reason: english ? "No saved content found. Initialize a new local workspace." : "旧数据中没有业务内容，直接初始化本地工作区。" };
     }
     return {
       action: "migrate",
       datasetIndex: preferred.index,
       ownerId: owner.id,
-      reason: "旧数据仅包含占位账户且没有业务内容，直接沿用该数据集。",
+      reason: english ? "Only placeholder accounts were found. Reuse this data set." : "旧数据仅包含占位账户且没有业务内容，直接沿用该数据集。",
     };
   }
 
@@ -333,7 +338,7 @@ export function decideWorkspaceAdoption(
     return {
       action: "choose",
       candidates,
-      reason: "存在多个含业务内容的旧账户，需要用户明确选择要保留哪一个。",
+      reason: english ? "Multiple previous accounts contain data. Choose which account to keep." : "存在多个含业务内容的旧账户，需要用户明确选择要保留哪一个。",
     };
   }
 
@@ -342,12 +347,13 @@ export function decideWorkspaceAdoption(
     action: "migrate",
     datasetIndex: only.index,
     ownerId: only.owners[0].id,
-    reason: "仅有一个账户包含业务内容，按该账户迁移。",
+    reason: english ? "Only one account contains data. Migrate that account." : "仅有一个账户包含业务内容，按该账户迁移。",
   };
 }
 
 export function buildWorkspaceInventory(input: {
   datasets: Array<{ databaseFile: string; mediaDirectory?: string | null }>;
+  locale?: DesktopLocale;
   now?: () => Date;
 }): LocalWorkspaceInventory {
   const datasets = input.datasets.map((dataset) => inspectLegacyDataset(dataset));
@@ -355,6 +361,6 @@ export function buildWorkspaceInventory(input: {
     version: LEGACY_INVENTORY_VERSION,
     generatedAt: (input.now ?? (() => new Date()))().toISOString(),
     datasets,
-    decision: decideWorkspaceAdoption(datasets),
+    decision: decideWorkspaceAdoption(datasets, input.locale),
   };
 }

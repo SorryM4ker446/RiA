@@ -27,8 +27,18 @@ function taskNotificationsOf(stored: Partial<TaskNotificationPreferences> | unde
   return Object.fromEntries(TASK_NOTICE_EVENTS.map(event => [event, stored?.[event] !== false])) as TaskNotificationPreferences;
 }
 
+export type DesktopLocale = "zh-CN" | "en-US";
+
+export function systemDesktopLocale(languages: readonly string[]): DesktopLocale {
+  for (const language of languages) {
+    if (/^zh(?:-|$)/i.test(language)) return "zh-CN";
+    if (/^en(?:-|$)/i.test(language)) return "en-US";
+  }
+  return "en-US";
+}
+
 export type DesktopSettingsInput = {
-  locale?: "zh-CN" | "en-US";
+  locale?: DesktopLocale;
   openrouterApiKey?: string;
   deepseekApiKey?: string;
   clearOpenrouterApiKey?: boolean;
@@ -46,7 +56,7 @@ export type DesktopSettingsInput = {
 };
 
 export type DesktopSettingsView = {
-  locale: "zh-CN" | "en-US";
+  locale: DesktopLocale;
   hasOpenrouterApiKey: boolean;
   hasDeepseekApiKey: boolean;
   outboundProxyUrl: string;
@@ -62,7 +72,7 @@ export type DesktopSettingsView = {
 };
 
 type StoredDesktopSettings = {
-  locale?: "zh-CN" | "en-US";
+  locale?: DesktopLocale;
   version: 1;
   encryptedOpenrouterApiKey?: string;
   // Each provider keeps its own key. They are not interchangeable and neither
@@ -167,7 +177,9 @@ export class DesktopSettingsStore {
       const { encryptedTavilyApiKey: _retired, ...settings } = parsed;
       return settings;
     } catch {
-      throw new Error(`Desktop settings are unreadable: ${this.settingsFile}`);
+      throw new Error(systemDesktopLocale(this.systemLanguages) === "en-US"
+        ? `Desktop settings are unreadable: ${this.settingsFile}`
+        : `无法读取桌面设置文件：${this.settingsFile}`);
     }
   }
 
@@ -215,17 +227,13 @@ export class DesktopSettingsStore {
     return this.readStored().autoCheckUpdates !== false;
   }
 
-  getLocale(): "zh-CN" | "en-US" {
+  getLocale(): DesktopLocale {
     return this.resolveLocale(this.readStored().locale);
   }
 
-  private resolveLocale(preference: unknown): "zh-CN" | "en-US" {
+  private resolveLocale(preference: unknown): DesktopLocale {
     if (preference === "zh-CN" || preference === "en-US") return preference;
-    for (const language of this.systemLanguages) {
-      if (/^zh(?:-|$)/i.test(language)) return "zh-CN";
-      if (/^en(?:-|$)/i.test(language)) return "en-US";
-    }
-    return "en-US";
+    return systemDesktopLocale(this.systemLanguages);
   }
 
   /**

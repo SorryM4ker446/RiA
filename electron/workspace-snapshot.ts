@@ -14,6 +14,7 @@ import {
 } from "node:fs";
 import { dirname, join } from "node:path";
 import { DatabaseSync } from "node:sqlite";
+import type { DesktopLocale } from "./settings";
 import type { LegacyDatasetInventory, LegacyOwnerProfile } from "./legacy-inventory";
 
 /**
@@ -133,6 +134,7 @@ function readMediaEntries(
 }
 
 export function createWorkspaceSnapshot(input: {
+  locale?: DesktopLocale;
   databaseFile: string;
   mediaDirectory: string | null;
   backupsDirectory: string;
@@ -143,7 +145,11 @@ export function createWorkspaceSnapshot(input: {
   now?: Date;
   limits?: { maxMediaFiles: number };
 }): WorkspaceSnapshot {
-  if (!existsSync(input.databaseFile)) throw new Error("Cannot snapshot a database that does not exist.");
+  if (!existsSync(input.databaseFile)) {
+    throw new Error(input.locale === "en-US"
+      ? `Cannot create a snapshot because the database is missing: ${input.databaseFile}`
+      : `数据库文件不存在，无法创建快照：${input.databaseFile}`);
+  }
 
   const now = input.now ?? new Date();
   const directory = join(input.backupsDirectory, snapshotDirectoryName(now, input.suffix));
@@ -192,43 +198,60 @@ export function createWorkspaceSnapshot(input: {
   return { directory, manifest, databaseFile: databaseTarget };
 }
 
-export function readSnapshotManifest(directory: string): SnapshotManifest {
+export function readSnapshotManifest(directory: string, locale: DesktopLocale = "zh-CN"): SnapshotManifest {
+  const english = locale === "en-US";
   const manifestFile = join(directory, SNAPSHOT_MANIFEST_NAME);
-  if (!existsSync(manifestFile)) throw new Error(`Snapshot manifest is missing: ${manifestFile}`);
-  const manifest = JSON.parse(readFileSync(manifestFile, "utf8")) as SnapshotManifest;
-  if (manifest.version !== SNAPSHOT_VERSION) {
-    throw new Error(`Unsupported snapshot version: ${manifest.version}`);
+  if (!existsSync(manifestFile)) throw new Error(english ? `Snapshot manifest is missing: ${manifestFile}` : `缺少快照清单：${manifestFile}`);
+  let manifest: SnapshotManifest;
+  try {
+    manifest = JSON.parse(readFileSync(manifestFile, "utf8")) as SnapshotManifest;
+  } catch (error) {
+    const detail = error instanceof Error ? error.message : String(error);
+    throw new Error(english ? `Could not read the snapshot manifest at ${manifestFile}: ${detail}` : `无法读取快照清单 ${manifestFile}：${detail}`, { cause: error });
+  }
+  if (manifest?.version !== SNAPSHOT_VERSION) {
+    throw new Error(english
+      ? `Unsupported snapshot version: ${manifest?.version} (${manifestFile})`
+      : `不支持的快照版本：${manifest?.version}（${manifestFile}）`);
   }
   return manifest;
 }
 
-export function verifyWorkspaceSnapshot(directory: string): {
+export function verifyWorkspaceSnapshot(directory: string, locale: DesktopLocale = "zh-CN"): {
   ok: boolean;
   problems: string[];
   manifest: SnapshotManifest;
 } {
-  const manifest = readSnapshotManifest(directory);
+  const english = locale === "en-US";
+  const manifest = readSnapshotManifest(directory, locale);
   const problems: string[] = [];
   const databaseFile = join(directory, SNAPSHOT_DATABASE_NAME);
   if (!existsSync(databaseFile)) {
-    problems.push("快照中缺少数据库文件。");
+    problems.push(english ? `Snapshot database file is missing: ${databaseFile}` : `快照中缺少数据库文件：${databaseFile}`);
     return { ok: false, problems, manifest };
   }
-  const bytes = statSync(databaseFile).size;
-  if (bytes !== manifest.databaseBytes) problems.push(`快照数据库大小不一致：期望 ${manifest.databaseBytes}，实际 ${bytes}。`);
-  const digest = sha256File(databaseFile);
-  if (digest !== manifest.databaseSha256) problems.push("快照数据库校验值不一致，文件可能已损坏。");
-
-  const database = new DatabaseSync(databaseFile, { readOnly: true });
+  let database: DatabaseSync | undefined;
   try {
+    const bytes = statSync(databaseFile).size;
+    if (bytes !== manifest.databaseBytes) problems.push(english
+      ? `Snapshot database size mismatch: expected ${manifest.databaseBytes} bytes, found ${bytes}.`
+      : `快照数据库大小不一致：期望 ${manifest.databaseBytes}，实际 ${bytes}。`);
+    const digest = sha256File(databaseFile);
+    if (digest !== manifest.databaseSha256) problems.push(english
+      ? "Snapshot database checksum mismatch. The file may be damaged."
+      : "快照数据库校验值不一致，文件可能已损坏。");
+    database = new DatabaseSync(databaseFile, { readOnly: true });
     const integrity = database.prepare("PRAGMA integrity_check").get() as { integrity_check?: string } | undefined;
     if (integrity?.integrity_check !== "ok") {
-      problems.push(`快照数据库完整性检查失败：${integrity?.integrity_check ?? "未知结果"}。`);
+      problems.push(english
+        ? `Snapshot database integrity check failed: ${integrity?.integrity_check ?? "unknown result"}`
+        : `快照数据库完整性检查失败：${integrity?.integrity_check ?? "未知结果"}。`);
     }
   } catch (error) {
-    problems.push(`无法读取快照数据库：${error instanceof Error ? error.message : String(error)}`);
+    const detail = error instanceof Error ? error.message : String(error);
+    problems.push(english ? `Could not read the snapshot database at ${databaseFile}: ${detail}` : `无法读取快照数据库 ${databaseFile}：${detail}`);
   } finally {
-    database.close();
+    database?.close();
   }
   return { ok: problems.length === 0, problems, manifest };
 }
@@ -239,13 +262,17 @@ export function verifyWorkspaceSnapshot(directory: string): {
  * snapshot so a failed restore can be reversed again.
  */
 export function restoreWorkspaceSnapshot(input: {
+  locale?: DesktopLocale;
   snapshotDirectory: string;
   targetDatabaseFile: string;
   now?: Date;
 }): { restoredFrom: string; replacedBackupFile: string | null } {
-  const verification = verifyWorkspaceSnapshot(input.snapshotDirectory);
+  const verification = verifyWorkspaceSnapshot(input.snapshotDirectory, input.locale);
   if (!verification.ok) {
-    throw new Error(`快照未通过校验，已取消恢复：${verification.problems.join(" ")}`);
+    const reason = verification.problems.join(" ");
+    throw new Error(input.locale === "en-US"
+      ? `Snapshot verification failed. Restore cancelled: ${reason}`
+      : `快照未通过校验，已取消恢复：${reason}`);
   }
 
   mkdirSync(dirname(input.targetDatabaseFile), { recursive: true });

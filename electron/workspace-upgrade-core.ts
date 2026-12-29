@@ -10,6 +10,7 @@ import {
 } from "node:fs";
 import { dirname, join } from "node:path";
 import { DatabaseSync } from "node:sqlite";
+import type { DesktopLocale } from "./settings";
 import { listKnownLocalDatabases, type AppRuntime } from "./data-paths";
 import {
   buildWorkspaceInventory,
@@ -53,10 +54,11 @@ const MEDIA_EXTENSIONS: Record<string, string> = {
   "video/quicktime": "mov",
 };
 
-export type WorkspaceUpgradeState = "ready" | "needs-owner-choice";
+export type WorkspaceUpgradeState = "ready" | "needs-owner-choice" | "needs-review";
 
 export type WorkspaceUpgradePlan = {
   state: WorkspaceUpgradeState;
+  locale: DesktopLocale;
   runtime: AppRuntime;
   databaseFile: string;
   mediaDirectory: string | null;
@@ -101,11 +103,7 @@ function sanitizeOwnerId(value: string | undefined): string | null {
   return /^[A-Za-z0-9_-]+$/.test(trimmed) ? trimmed : null;
 }
 
-/**
- * Plans the upgrade for one runtime. The plan is a pure decision plus (when a
- * conversion is pending) a verified snapshot, so an operator can inspect it
- * before the migration runs.
- */
+/** Read-only. Only preparation may create a snapshot or record the choice. */
 export function planWorkspaceUpgrade(input: {
   runtime: AppRuntime;
   checkoutRoot: string;
@@ -113,13 +111,16 @@ export function planWorkspaceUpgrade(input: {
   mediaDirectory: string | null;
   backupsDirectory: string;
   environment?: NodeJS.ProcessEnv;
+  /** An explicit account for this invocation, including a read-only preview. */
+  adoptOwnerId?: string;
+  locale?: DesktopLocale;
   now?: Date;
   /** Include databases of other installations as read-only context. */
   includeOtherWorkspaces?: boolean;
 }): WorkspaceUpgradePlan {
   const environment = input.environment ?? process.env;
-  // The selection file lives here, so the directory exists before any write.
-  mkdirSync(input.backupsDirectory, { recursive: true });
+  const locale = input.locale ?? "zh-CN";
+  const english = locale === "en-US";
   const databases = candidateDatasets(
     input.runtime,
     input.checkoutRoot,
@@ -129,11 +130,13 @@ export function planWorkspaceUpgrade(input: {
   );
   const inventory = buildWorkspaceInventory({
     datasets: databases,
+    locale,
     ...(input.now ? { now: () => input.now as Date } : {}),
   });
   const active = inventory.datasets[0];
   const selectionFile = join(input.backupsDirectory, WORKSPACE_SELECTION_FILE);
   const base = {
+    locale,
     runtime: input.runtime,
     databaseFile: input.databaseFile,
     mediaDirectory: input.mediaDirectory,
@@ -142,6 +145,20 @@ export function planWorkspaceUpgrade(input: {
     selectionFile,
   };
 
+  // Only the active file can block the upgrade. An unreadable file also has
+  // an empty table list, which is not proof that it has already been converted.
+  const decision = decideWorkspaceAdoption([active], locale);
+  if (decision.action === "review") {
+    return {
+      ...base,
+      state: "needs-review",
+      needsConversion: false,
+      adoptionOwner: null,
+      snapshot: null,
+      message: [decision.reason, active.databaseFile, active.unreadableReason].filter(Boolean).join("\n"),
+    };
+  }
+
   if (isConverted(active)) {
     return {
       ...base,
@@ -149,34 +166,50 @@ export function planWorkspaceUpgrade(input: {
       needsConversion: false,
       adoptionOwner: null,
       snapshot: null,
-      message: "数据库已经是单用户工作区，无需转换。",
+      message: active.tables.length === 0 ? decision.reason : english
+        ? "This database is already a single-user workspace. No conversion is needed."
+        : "数据库已经是单用户工作区，无需转换。",
     };
   }
 
-  // A recorded choice (file first, then environment) wins over the automatic
-  // decision, so an operator can steer a database that holds several accounts.
-  const rawRequested = readRecordedOwner(selectionFile) ?? environment[WORKSPACE_SELECTION_ENV];
-  const requestedOwner = sanitizeOwnerId(rawRequested);
-  if (rawRequested && !requestedOwner) {
+  const recorded = input.adoptOwnerId === undefined ? readRecordedOwner(selectionFile) : null;
+  const rawRequested = input.adoptOwnerId ?? (recorded ? recorded.ownerId : environment[WORKSPACE_SELECTION_ENV] || undefined);
+  let selectionHint = english
+    ? `Write {"ownerId":"..."} to ${selectionFile} or set ${WORKSPACE_SELECTION_ENV}.`
+    : `可在 ${selectionFile} 写入 {"ownerId":"..."} 或设置 ${WORKSPACE_SELECTION_ENV}。`;
+  if (input.adoptOwnerId !== undefined) {
+    selectionHint = english ? "Run --status to list accounts, then retry --adopt with an available ID."
+      : "请用 --status 查看账户列表，再用 --adopt 指定可用的 ID。";
+  } else if (recorded) {
+    selectionHint = english
+      ? `Correct the ownerId in ${selectionFile}, or move the file aside before setting ${WORKSPACE_SELECTION_ENV}.`
+      : `请修改 ${selectionFile} 中的 ownerId，或先移走该文件再设置 ${WORKSPACE_SELECTION_ENV}。`;
+  }
+  function requireChoice(reason: string): WorkspaceUpgradePlan {
     return {
       ...base,
       state: "needs-owner-choice",
       needsConversion: true,
       adoptionOwner: null,
       snapshot: null,
-      message: `旧账户 ID 含不支持的字符，已拒绝：请使用只包含字母、数字、下划线和短横线的 ID。`,
+      message: reason + (english ? " " : "") + selectionHint,
     };
+  }
+  if (rawRequested === null) {
+    const message = english ? "Could not read the saved account choice." : "无法读取保存的账户选择。";
+    return requireChoice(recorded?.error ? `${message}\n${recorded.error}\n` : message);
+  }
+  const requestedOwner = sanitizeOwnerId(rawRequested);
+  if (rawRequested !== undefined && !requestedOwner) {
+    return requireChoice(english
+      ? "The previous account ID is invalid. Use 1 to 100 letters, digits, underscores or hyphens."
+      : "旧账户 ID 长度不符或含有不支持的字符。请使用 1 到 100 个英文字母、数字、下划线或短横线。");
   }
   const ownerById = active.owners.find((owner) => owner.id === requestedOwner);
   if (requestedOwner && !ownerById) {
-    return {
-      ...base,
-      state: "needs-owner-choice",
-      needsConversion: true,
-      adoptionOwner: null,
-      snapshot: null,
-      message: `已配置的旧账户 ${requestedOwner} 不在当前数据文件中，请重新选择一个可用账户。`,
-    };
+    return requireChoice(english
+      ? `Account ${requestedOwner} was not found in this data file. Choose an available account.`
+      : `已配置的旧账户 ${requestedOwner} 不在当前数据文件中，请重新选择一个可用账户。`);
   }
 
   if (ownerById) {
@@ -186,36 +219,15 @@ export function planWorkspaceUpgrade(input: {
       needsConversion: true,
       adoptionOwner: ownerById,
       snapshot: null,
-      message: `将沿用已选择的旧账户 ${ownerById.id}。`,
+      message: english ? `Use the selected account ${ownerById.id}.` : `将沿用已选择的旧账户 ${ownerById.id}。`,
     };
   }
 
-  // Other database files are context for the operator only. The active file
-  // must be planned independently, otherwise an unrelated installation can
-  // block or redirect this workspace's upgrade.
-  const decision = decideWorkspaceAdoption([active]);
   if (decision.action === "choose") {
-    return {
-      ...base,
-      state: "needs-owner-choice",
-      needsConversion: true,
-      adoptionOwner: null,
-      snapshot: null,
-      message: `旧数据中有多个账户存在内容，需要先选择一个：${decision.candidates
-        .map((candidate) => candidate.ownerId)
-        .join("、")}。可在 ${selectionFile} 写入 {"ownerId":"..."} 或设置 ${WORKSPACE_SELECTION_ENV}。`,
-    };
-  }
-
-  if (decision.action === "review") {
-    return {
-      ...base,
-      state: "needs-owner-choice",
-      needsConversion: true,
-      adoptionOwner: null,
-      snapshot: null,
-      message: decision.reason,
-    };
+    const accounts = decision.candidates.map((candidate) => candidate.ownerId).join(english ? ", " : "、");
+    return requireChoice(english
+      ? `Choose one of the accounts containing data: ${accounts}.`
+      : `旧数据中有多个账户存在内容，需要先选择一个：${accounts}。`);
   }
 
   const adoptionOwner = active.owners.find((owner) => owner.id === (decision.action === "migrate" ? decision.ownerId : "")) ?? null;
@@ -229,13 +241,14 @@ export function planWorkspaceUpgrade(input: {
   };
 }
 
-function readRecordedOwner(selectionFile: string): string | null {
-  if (!existsSync(selectionFile)) return null;
+function readRecordedOwner(selectionFile: string): { ownerId: string | null; error?: string } | null {
   try {
     const parsed = JSON.parse(readFileSync(selectionFile, "utf8")) as { ownerId?: unknown };
-    return typeof parsed.ownerId === "string" ? parsed.ownerId : null;
-  } catch {
-    return null;
+    return { ownerId: typeof parsed?.ownerId === "string" ? parsed.ownerId : null };
+  } catch (error) {
+    if ((error as NodeJS.ErrnoException).code === "ENOENT") return null;
+    // A damaged choice file must not silently select a different account.
+    return { ownerId: null, error: error instanceof Error ? error.message : String(error) };
   }
 }
 
@@ -260,12 +273,13 @@ export function prepareWorkspaceUpgrade(plan: WorkspaceUpgradePlan): WorkspaceUp
   }
 
   const active = plan.inventory.datasets[0];
+  const english = plan.locale === "en-US";
   const digest = digestOf(plan.databaseFile);
 
   // The snapshot is an exact copy of the whole database file, so a repeat run
   // adopts the same account without recording an identical second snapshot.
   const existing = listWorkspaceSnapshots(plan.backupsDirectory)
-    .map((directory) => ({ directory, verification: verifyWorkspaceSnapshot(directory) }))
+    .map((directory) => ({ directory, verification: verifyWorkspaceSnapshot(directory, plan.locale) }))
     .find(
       ({ verification }) =>
         verification.ok &&
@@ -275,6 +289,7 @@ export function prepareWorkspaceUpgrade(plan: WorkspaceUpgradePlan): WorkspaceUp
 
   if (existing) {
     migrateLegacyWorkspaceFiles({
+      locale: plan.locale,
       databaseFile: plan.databaseFile,
       mediaDirectory: plan.mediaDirectory,
       backupsDirectory: plan.backupsDirectory,
@@ -282,10 +297,12 @@ export function prepareWorkspaceUpgrade(plan: WorkspaceUpgradePlan): WorkspaceUp
     });
     recordAdoptionInDatabase(plan.databaseFile, owner.id);
     writeRecordedOwner(plan.selectionFile, owner.id);
-    return { ...plan, message: `${plan.message} 复用已有快照 ${existing.directory}。` };
+    const reused = english ? `Reused the existing snapshot at ${existing.directory}` : `复用已有快照 ${existing.directory}。`;
+    return { ...plan, message: `${plan.message} ${reused}` };
   }
 
   const snapshot = createWorkspaceSnapshot({
+    locale: plan.locale,
     databaseFile: plan.databaseFile,
     mediaDirectory: plan.mediaDirectory,
     backupsDirectory: plan.backupsDirectory,
@@ -294,11 +311,13 @@ export function prepareWorkspaceUpgrade(plan: WorkspaceUpgradePlan): WorkspaceUp
     decisionReason: plan.message,
     suffix: "pre-upgrade",
   });
-  const verification = verifyWorkspaceSnapshot(snapshot.directory);
+  const verification = verifyWorkspaceSnapshot(snapshot.directory, plan.locale);
   if (!verification.ok) {
-    throw new Error(`升级前快照校验失败：${verification.problems.join(" ")}`);
+    const reason = verification.problems.join(" ");
+    throw new Error(english ? `Pre-upgrade snapshot verification failed: ${reason}` : `升级前快照校验失败：${reason}`);
   }
   migrateLegacyWorkspaceFiles({
+    locale: plan.locale,
     databaseFile: plan.databaseFile,
     mediaDirectory: plan.mediaDirectory,
     backupsDirectory: plan.backupsDirectory,
@@ -306,30 +325,31 @@ export function prepareWorkspaceUpgrade(plan: WorkspaceUpgradePlan): WorkspaceUp
   });
   recordAdoptionInDatabase(plan.databaseFile, owner.id);
   writeRecordedOwner(plan.selectionFile, owner.id);
-  return { ...plan, snapshot, message: `${plan.message} 已创建升级前快照 ${snapshot.directory}。` };
+  const created = english ? `Created a pre-upgrade snapshot at ${snapshot.directory}` : `已创建升级前快照 ${snapshot.directory}。`;
+  return { ...plan, snapshot, message: `${plan.message} ${created}` };
 }
 
 function hashedWorkspaceDirectory(id: string): string {
   return createHash("sha256").update(id).digest("hex");
 }
 
-function assertDirectory(path: string, label: string) {
+function assertDirectory(path: string, label: string, english: boolean) {
   const stat = lstatSync(path);
-  if (!stat.isDirectory() || stat.isSymbolicLink()) throw new Error(`${label} 不安全：${path}`);
+  if (!stat.isDirectory() || stat.isSymbolicLink()) throw new Error(english ? `Unsafe ${label}: ${path}` : `${label} 不安全：${path}`);
 }
 
-function copyLegacyBackupFiles(source: string, target: string) {
+function copyLegacyBackupFiles(source: string, target: string, english: boolean) {
   if (!existsSync(source)) return;
-  assertDirectory(source, "旧备份目录");
+  assertDirectory(source, english ? "previous backup folder" : "旧备份目录", english);
   mkdirSync(target, { recursive: true });
-  assertDirectory(target, "新备份目录");
+  assertDirectory(target, english ? "new backup folder" : "新备份目录", english);
   for (const entry of readdirSync(source, { withFileTypes: true })) {
     if (entry.isSymbolicLink() || !entry.isFile()) continue;
     const sourceFile = join(source, entry.name);
     const targetFile = join(target, entry.name);
     if (existsSync(targetFile)) {
       if (!lstatSync(targetFile).isFile() || lstatSync(targetFile).isSymbolicLink()) {
-        throw new Error(`新备份文件不安全：${targetFile}`);
+        throw new Error(english ? `Unsafe new backup file: ${targetFile}` : `新备份文件不安全：${targetFile}`);
       }
       continue;
     }
@@ -345,16 +365,18 @@ function copyLegacyBackupFiles(source: string, target: string) {
  * recovery point if a later migration fails.
  */
 function migrateLegacyWorkspaceFiles(input: {
+  locale: DesktopLocale;
   databaseFile: string;
   mediaDirectory: string | null;
   backupsDirectory: string;
   ownerId: string;
 }) {
+  const english = input.locale === "en-US";
   const oldDirectoryName = hashedWorkspaceDirectory(input.ownerId);
   const newDirectoryName = hashedWorkspaceDirectory(LOCAL_WORKSPACE_ID);
 
   if (input.mediaDirectory && existsSync(input.mediaDirectory)) {
-    assertDirectory(input.mediaDirectory, "媒体根目录");
+    assertDirectory(input.mediaDirectory, english ? "media root folder" : "媒体根目录", english);
     const oldMediaDirectory = join(input.mediaDirectory, oldDirectoryName);
     const newMediaDirectory = join(input.mediaDirectory, newDirectoryName);
     const database = new DatabaseSync(input.databaseFile);
@@ -377,12 +399,12 @@ function migrateLegacyWorkspaceFiles(input: {
           const targetFile = join(newMediaDirectory, filename);
           if (existsSync(sourceFile)) {
             if (!lstatSync(sourceFile).isFile() || lstatSync(sourceFile).isSymbolicLink()) {
-              throw new Error(`旧媒体文件不安全：${sourceFile}`);
+              throw new Error(english ? `Unsafe previous media file: ${sourceFile}` : `旧媒体文件不安全：${sourceFile}`);
             }
             mkdirSync(newMediaDirectory, { recursive: true });
             if (existsSync(targetFile)) {
               const targetStat = lstatSync(targetFile);
-              if (!targetStat.isFile() || targetStat.isSymbolicLink()) throw new Error(`新媒体文件不安全：${targetFile}`);
+              if (!targetStat.isFile() || targetStat.isSymbolicLink()) throw new Error(english ? `Unsafe new media file: ${targetFile}` : `新媒体文件不安全：${targetFile}`);
             } else {
               copyFileSync(sourceFile, targetFile);
             }
@@ -409,6 +431,7 @@ function migrateLegacyWorkspaceFiles(input: {
   copyLegacyBackupFiles(
     join(input.backupsDirectory, oldDirectoryName),
     join(input.backupsDirectory, newDirectoryName),
+    english,
   );
 }
 
@@ -436,17 +459,19 @@ function digestOf(file: string): string {
 
 /** Reverts the live database to the newest verified pre-upgrade snapshot. */
 export function restoreLatestWorkspaceSnapshot(input: {
+  locale?: DesktopLocale;
   databaseFile: string;
   backupsDirectory: string;
 }): { restoredFrom: string; replacedBackupFile: string | null } {
+  const english = input.locale === "en-US";
   const snapshots = listWorkspaceSnapshots(input.backupsDirectory);
-  const usable = snapshots.filter((directory) => verifyWorkspaceSnapshot(directory).ok);
-  if (usable.length === 0) throw new Error("没有可用的升级前快照。");
-  for (const directory of [...usable].reverse()) {
-    const manifest = verifyWorkspaceSnapshot(directory).manifest;
-    if (manifest.sourceDatabaseFile === input.databaseFile) {
-      return restoreWorkspaceSnapshot({ snapshotDirectory: directory, targetDatabaseFile: input.databaseFile });
-    }
+  let latestFailure: string | undefined;
+  for (const directory of snapshots.reverse()) {
+    const { manifest, problems, ok } = verifyWorkspaceSnapshot(directory, input.locale);
+    if (manifest.sourceDatabaseFile !== input.databaseFile) continue;
+    if (ok) return restoreWorkspaceSnapshot({ snapshotDirectory: directory, targetDatabaseFile: input.databaseFile, locale: input.locale });
+    latestFailure ??= [directory, ...problems].join("\n");
   }
-  throw new Error("没有找到与该数据库匹配的升级前快照。");
+  const message = english ? "No verified pre-upgrade snapshot matches this database." : "没有找到与该数据库匹配且通过校验的升级前快照。";
+  throw new Error([message, input.databaseFile, latestFailure ?? input.backupsDirectory].join("\n"));
 }
