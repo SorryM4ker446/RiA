@@ -245,7 +245,7 @@ Use the installers and `verification.json` from the draft for [Windows release a
 
 After `npm run desktop:package`, run `npm.cmd run desktop:verify -- out/RiA-win32-x64` and `npm run test:desktop:package`. The explicit path requires the packaged app, update probe, tray icon and bundled runtime to be present. With no path, verification can succeed on the standalone runtime alone if the default package directory is absent. It rejects environment files and scans selected runtime text files for known key patterns. The packaged smoke test launches `RiA.exe` with isolated data.
 
-The [CI validation](ci-validation.md) job aggregates static and database checks, four server shards and five Chromium shards. Check the separate Windows desktop job for smoke, packaging, MSI and Setup results. Routine CI uploads failure diagnostics for seven days and keeps installers out of those artifacts. The manual [release workflow](#publishing-a-release) creates a draft. Distribution still requires [Windows release acceptance](windows-release-acceptance.md) and publication.
+The [CI validation](ci-validation.md) job aggregates static and database checks, five server shards and five Chromium shards. Check the separate Windows desktop job for smoke, packaging, MSI and Setup results. Routine CI uploads failure diagnostics for seven days and keeps installers out of those artifacts. The manual [release workflow](#publishing-a-release) creates a draft. Distribution still requires [Windows release acceptance](windows-release-acceptance.md) and publication.
 
 ## Troubleshooting
 

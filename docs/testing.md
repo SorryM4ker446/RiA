@@ -76,13 +76,13 @@ Window runs print the test list and write `test-results/e2e-<UUID>/results.json`
 
 ## Continuous integration
 
-CI runs static and database checks, four server-test shards, five browser shards, and desktop packaging and smoke tests as separate jobs. A server shard is reproduced locally with:
+CI runs static and database checks, five server-test shards, five browser shards, and desktop packaging and smoke tests as separate jobs. To reproduce the first server shard locally, run
 
 ```bash
-node --import ./tests/helpers/register-typescript.ts --test --test-concurrency=2 --test-shard=1/4 tests/server/*.test.ts
+node --import ./tests/helpers/register-typescript.ts --test --test-concurrency=2 --test-shard=1/5 tests/server/*.test.ts
 ```
 
-Run shards 1 to 4 for the whole server suite. With `CI=true`, use `npm.cmd run test:e2e -- --shard=1/5` through `--shard=5/5` for the browser matrix. Each shard uses two workers, no retries and the same timeouts as local runs. Report local and hosted results separately. See [CI validation](ci-validation.md) for matching CI's Node, npm and environment.
+Run shards 1 to 5 for the whole server suite. With `CI=true`, use `npm.cmd run test:e2e -- --shard=1/5` through `--shard=5/5` for the browser matrix. Each shard uses two workers, no retries and the same timeouts as local runs. Report local and hosted results separately. See [CI validation](ci-validation.md) for matching CI's Node, npm and environment.
 
 ## Writing reliable tests
 

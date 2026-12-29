@@ -12,7 +12,7 @@ runner image. Matching Node and npm locally does not reproduce Windows Server,
 installed tools, policy, cold caches or runner performance.
 
 The **Validate application and local database** job waits for static and
-database checks, four server shards and five browser shards. **Build and
+database checks, five server shards and five browser shards. **Build and
 smoke-test Windows desktop package** reports separately. Check both results.
 
 ## Application and database
@@ -43,12 +43,14 @@ database, so an unchanged lockfile can fail after a new advisory or affected
 version range is published. Repair the affected dependency and retain the audit
 gate rather than ignoring it.
 
-Run the four server shards with the workflow's test concurrency and empty
-provider keys. Check each exit status.
+Run the five server shards with the workflow's test concurrency and empty
+provider keys. Check each exit status. Node distributes sorted test paths
+round-robin, so adding a file can change which suites share a runner. When
+adjusting the matrix, check the slowest shard including installation time.
 
 ```powershell
-foreach ($shard in 1..4) {
-  node --import ./tests/helpers/register-typescript.ts --test --test-concurrency=2 --test-shard="$shard/4" tests/server/*.test.ts
+foreach ($shard in 1..5) {
+  node --import ./tests/helpers/register-typescript.ts --test --test-concurrency=2 --test-shard="$shard/5" tests/server/*.test.ts
   if ($LASTEXITCODE) { throw "Server shard $shard failed" }
 }
 ```
