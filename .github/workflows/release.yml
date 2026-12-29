@@ -116,7 +116,9 @@ jobs:
         run: |
           $version = "${{ steps.release.outputs.version }}"
           $directory = "out/make/wix/x64"
-          gh release create "${{ steps.release.outputs.tag }}" --draft --target "${{ github.sha }}" --title "RiA $version" --notes "RiA $version for Windows x64. Publish this draft only after the Windows release acceptance has passed." `
+          $source = "${{ github.server_url }}/${{ github.repository }}/archive/${{ github.sha }}.zip"
+          $notes = "RiA $version for Windows x64. [Source code and build scripts]($source) (GPL-3.0-only).`n`nPublish this draft only after the Windows release acceptance has passed."
+          gh release create "${{ steps.release.outputs.tag }}" --draft --target "${{ github.sha }}" --title "RiA $version" --notes $notes `
             "$directory/RiA-Setup-$version-x64.exe" "$directory/RiA-Setup-$version-x64.exe.sha256" `
             "$directory/RiA-$version-x64.msi" "$directory/update-manifest.json" "$directory/verification.json"
 

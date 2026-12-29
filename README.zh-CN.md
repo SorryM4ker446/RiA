@@ -180,4 +180,6 @@ npm run test:desktop:window:e2e
 
 ## 许可证
 
-[MIT](LICENSE)
+RiA 采用 [GNU 通用公共许可证第 3 版](LICENSE)，仅限此版本（`GPL-3.0-only`）。此前按 MIT 分发的副本（包括 `v0.1.29`）继续适用原条款。原授权声明和第三方许可说明见 [NOTICE.txt](NOTICE.txt)。
+
+使用按 GPL-3.0-only 分发的 Windows 官方安装包时，可在 [Releases](https://github.com/SorryM4ker446/RiA/releases) 中找到对应版本，点击源码链接下载源码和构建脚本。安装后，许可证正文 `LICENSE` 和授权声明 `NOTICE.txt` 位于安装目录的 `app-<version>/resources/` 子目录中。

@@ -222,7 +222,8 @@ Installed copies check for a newer published release and install it on request. 
 
 1. Raise the version (`npm run desktop:version`) and merge it to `main` with CI green.
 2. On GitHub, open **Actions › Release › Run workflow** and run it on `main`. The workflow stops if a release or tag for the package version already exists. It tests the desktop, builds and verifies the MSI, smoke-tests the packaged app, and builds the themed Setup EXE from that MSI. It verifies both files against `verification.json` and signs their metadata with the `RIA_UPDATE_SIGNING_KEY` repository secret using `npm run desktop:update-manifest -- --with-setup`. The draft release gets the MSI, Setup EXE, its standalone SHA-256, `update-manifest.json` and `verification.json`.
-3. Run the [Windows release acceptance](windows-release-acceptance.md) on both installers from the draft. Then, on the Releases page, publish it as the latest release. Publishing creates the tag and makes the signed update available to installed copies.
+3. Run the [Windows release acceptance](windows-release-acceptance.md) on both installers from the draft. In the installation directory, check that `app-<version>/resources/LICENSE` and `app-<version>/resources/NOTICE.txt` match the release commit. Keep the source archive link in the release notes and verify that it downloads the source and build scripts for that commit.
+4. On the Releases page, publish the draft as the latest release. Publishing creates the tag and makes the signed update available to installed copies.
 
 Do not create releases or tags for this application by hand on the Releases page. A release published without the manifest offers nothing to installed copies, and it blocks the workflow for that version. To discard a failed attempt, delete its draft and run the workflow again.
 
