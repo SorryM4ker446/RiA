@@ -785,7 +785,12 @@ if (process.env.RIA_HTTP_FIXTURE === "1") {
           ].join("; ");
           if (prompt.includes("TERMINAL_CHILD_PROBE")) command = [
             "$child = Start-Process powershell.exe -WindowStyle Hidden -ArgumentList @('-NoProfile','-NonInteractive','-Command','Start-Sleep -Seconds 30') -PassThru",
-            "[Console]::WriteLine($child.Id)", "Start-Sleep -Seconds 30",
+            "$launcher = Start-Process $env:ComSpec -ArgumentList '/d /c launch.cmd' -WindowStyle Hidden -PassThru",
+            "$launcher.WaitForExit()", "if ($launcher.ExitCode) { throw 'launcher failed' }",
+            "while (-not [IO.File]::Exists('worker.pid')) { Start-Sleep -Milliseconds 20 }",
+            "$worker = Get-Process -Id ([int][IO.File]::ReadAllText('worker.pid'))",
+            "if ($child.HasExited -or $worker.HasExited) { throw 'child exited early' }",
+            "[Console]::WriteLine(('{0} {1}' -f $child.Id, $worker.Id))", "Start-Sleep -Seconds 30",
           ].join("; ");
           const args = { grantId: fileEditRequest || toolEditRequest ? folders[0]?.id : /GRANT_ID=([a-zA-Z0-9_-]+)/.exec(prompt)?.[1], command,
             ...(prompt.includes("TERMINAL_CHILD_TIMEOUT") ? { timeoutSeconds: 5 } : {}),

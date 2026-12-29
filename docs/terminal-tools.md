@@ -397,15 +397,19 @@ commands in every saved message and continuation request. Live session responses
 still include the command, and older chat results containing it remain readable.
 Terminal results are not automatically saved as knowledge or memory.
 
-A Windows Job Object stops its member processes when the shell ends. The
-Microsoft Store host also checks for direct children launched outside the job.
-It adds observed children to the job so their descendants can inherit it and
-checks for live child process trees again during exit. A short-lived launcher
-that exits before detection can leave a detached process running.
-A parent-process watcher or, for
-the Store host, a dedicated pipe signals when the local service exits. The
-pipe leaves standard input available for interactive commands. Processes
-launched indirectly by external services can outlive the shell.
+Each Windows terminal command has its own Job Object. When the command ends,
+Windows stops the remaining processes in that job, including ordinary workers
+whose launchers have already exited.
+
+For Microsoft Store PowerShell, RiA starts a supervisor and a worker using
+the same selected executable. The supervisor creates the worker in the job
+with the Windows desktop app policy that keeps child processes in the package
+environment. Only the worker reads and runs the approved script. If Windows
+cannot apply the required startup attributes, the script does not run.
+A separate control pipe signals a stop, timeout or service exit and leaves
+standard input available for interactive commands. Other PowerShell installs
+use a parent-process watcher. Processes started through an external service
+or explicitly detached from the job can outlive the command.
 
 The process-local session table retains finished records for up to 30 minutes
 and evicts finished entries to keep the table within 32 records. Running

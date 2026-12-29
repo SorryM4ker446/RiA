@@ -1,4 +1,4 @@
-import { existsSync, mkdirSync, readFileSync } from "node:fs";
+import { existsSync, mkdirSync, readFileSync, writeFileSync } from "node:fs";
 import { join, normalize } from "node:path";
 import { expect, test } from "@playwright/test";
 import { decodePersistedAssistantToolMessage } from "../../src/lib/ai/ui-message";
@@ -8,6 +8,7 @@ import { trackChatStreams, waitForChatStream } from "../helpers/chat-stream";
 import { startDesktopWindow } from "../helpers/desktop-window";
 import { openExecutionDetails } from "../helpers/execution-records";
 import { configureOfflineModels } from "../helpers/model-fixture";
+import { processExited } from "../helpers/process-exit";
 
 test.skip(process.platform !== "win32", "PowerShell selection is specific to Windows.");
 
@@ -86,13 +87,39 @@ test("desktop approves the advertised PowerShell and preserves one failed execut
   } finally { await session.close(); }
 });
 
+test("desktop keeps interactive stdin separate from the command lifetime pipe @desktop", async () => {
+  const session = await startDesktopWindow();
+  const { page } = session;
+  try {
+    const { grant, folder } = await openTerminal(session, "full");
+    await page.locator("textarea[data-chat-draft]").fill(
+      "OFFLINE_TERMINAL_COMMAND TERMINAL_INTERACTIVE GRANT_ID=" + grant.id);
+    await page.getByRole("button", { name: "发送", exact: true }).click();
+    await waitForChatStream(page);
+    const dialog = await openExecutionDetails(page);
+    const output = dialog.getByLabel("终端输出", { exact: true });
+    await expect(output).toContainText("terminal-ready-你好");
+    const input = dialog.getByRole("textbox", { name: "终端输入" });
+    await input.fill("本地输入");
+    await input.press("Enter");
+    await expect(output).toContainText("received");
+    await dialog.getByRole("button", { name: "关闭输入" }).click();
+    await expect(output).toContainText("finished");
+    await expect(input).toHaveCount(0);
+    expect(readFileSync(join(folder, "terminal-proof.txt"), "utf8")).toBe("once");
+  } finally { await session.close(); }
+});
+
 for (const timeout of [false, true]) {
-  test(`desktop ends an external child on background ${timeout ? "timeout" : "stop"} @desktop`, async () => {
+  test(`desktop ends a direct child and a worker left by a launcher on background ${timeout ? "timeout" : "stop"} @desktop`, async () => {
     const shell = await resolveTerminalShell();
     const session = await startDesktopWindow();
     const { page } = session;
     try {
-      const { grant } = await openTerminal(session, "full");
+      const { folder, grant } = await openTerminal(session, "full");
+      writeFileSync(join(folder, "launch.cmd"), '@start "" /b powershell.exe -NoProfile -NonInteractive -Command "' +
+        "[IO.File]::WriteAllText('worker.tmp', [string]$PID); [IO.File]::Move('worker.tmp', 'worker.pid'); Start-Sleep -Seconds 30" +
+        '" <nul >nul 2>&1\r\n');
       await page.locator("textarea[data-chat-draft]").fill(
         "OFFLINE_TERMINAL_COMMAND TERMINAL_BACKGROUND TERMINAL_CHILD_PROBE GRANT_ID=" + grant.id +
         (timeout ? " TERMINAL_CHILD_TIMEOUT" : ""));
@@ -103,19 +130,18 @@ for (const timeout of [false, true]) {
       await expect(terminal).toContainText(shell.label);
       await expect(terminal).toContainText("后台运行");
       const output = terminal.getByLabel("终端输出", { exact: true });
-      await expect(output).toHaveText(/^\s*\d+\s*$/);
-      const pid = Number(await output.textContent());
-      expect(pid).toBeGreaterThan(0);
+      await expect(output).toHaveText(/^\s*\d+\s+\d+\s*$/);
+      const pids = (await output.textContent())!.trim().split(/\s+/).map(Number);
+      expect(new Set(pids).size).toBe(2);
+      for (const pid of pids) expect(pid).toBeGreaterThan(0);
       const stop = terminal.getByRole("button", { name: "停止命令", exact: true });
       if (!timeout) {
-        expect(process.kill(pid, 0)).toBe(true);
+        for (const pid of pids) expect(process.kill(pid, 0)).toBe(true);
         await stop.click();
       }
       await expect(terminal.getByText(timeout ? "已超时" : "已停止", { exact: true })).toBeVisible();
       await expect(stop).toHaveCount(0);
-      await expect.poll(() => {
-        try { process.kill(pid, 0); return true; } catch { return false; }
-      }).toBe(false);
+      await expect.poll(() => pids.every(processExited)).toBe(true);
     } finally { await session.close(); }
   });
 }
