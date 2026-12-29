@@ -10,6 +10,7 @@ import { activeTerminalSessionIds, forgetTerminalSessions } from "@/lib/terminal
 import { t } from "@/lib/locale";
 import { stageMediaFile } from "@/lib/media/storage";
 import { ASSISTANT_TOOL_MESSAGE_PREFIX } from "@/lib/ai/ui-message";
+import { documentDownload, documentExportUrl } from "@/lib/document-processor/schema";
 import { openBackup } from "@/lib/backups/files";
 import { createAccountBackup, parsePortableMessage, pruneAccountBackupsSafely, readBackupAsset, readBackupManifest, verifyBackupBlock } from "@/lib/backups/archive";
 import { unpackDocumentContent } from "@/lib/backups/documents";
@@ -111,7 +112,27 @@ export async function restoreAccountBackup(id: string, signal?: AbortSignal) {
         if (!message) return documentLinks(text);
         const { prefix, payload } = message;
         if (prefix === ASSISTANT_TOOL_MESSAGE_PREFIX && Array.isArray(payload?.tools)) {
-          for (const tool of payload.tools) if (!["output-available", "output-error", "output-denied"].includes(tool.state)) { tool.state = "output-denied"; tool.errorText = t("lib.backups.approvalNotReplayed"); }
+          for (const tool of payload.tools) {
+            if (!["output-available", "output-error", "output-denied"].includes(tool.state)) {
+              tool.state = "output-denied"; tool.errorText = t("lib.backups.approvalNotReplayed");
+            }
+            if (tool.toolName !== "convertDocument") continue;
+            // A failed conversion still records the source that was requested.
+            if (typeof tool.input?.attachmentId === "string") tool.input.attachmentId = mapped(tool.input.attachmentId);
+            if (tool.state !== "output-available") continue;
+            // Validate the archived link before remapping its output. Only a
+            // download the original message could display may be rebuilt.
+            const file = documentDownload(tool.output);
+            if (file?.attachmentId) {
+              const attachmentId = mapped(file.attachmentId);
+              tool.output.attachmentId = attachmentId;
+              tool.output.downloadUrl = documentExportUrl({ attachmentId }, file.format, file.targetLocale);
+            } else if (file?.documentId && file.contentHash) {
+              // transform below remaps the structured source and revision.
+              const source = { documentId: mapped(file.documentId), contentHash: documentVersion(file.documentId, file.contentHash) };
+              tool.output.downloadUrl = documentExportUrl(source, file.format, file.targetLocale);
+            }
+          }
         }
         return prefix + JSON.stringify(transform(payload));
       } catch { return text; }
