@@ -32,14 +32,17 @@ Scale investigation, implementation, and validation to the scope, risk, shared i
 
 Keep small, isolated changes lightweight. Investigate and verify more deeply when changes involve shared behavior, persistent state, security, concurrency, operations, or difficult recovery. Focus on the requested outcome and the systems that evidence shows are affected.
 
+Use engineering judgment to adapt design and validation to the requirements, evidence, and risks. Treat examples, implementation patterns, and verification methods as guidance unless the task, behavior contract, or repository rules require them. Avoid work or complexity added solely to demonstrate compliance.
+
 - Before implementation, identify the intended outcome, acceptance criteria, and existing behavior to preserve. Change established behavior only when the requested outcome requires it.
 - Trace the relevant flow across components or services when behavior spans those boundaries. Identify who owns the authoritative data and state, which interfaces and consumers are affected, and how the change could affect them.
 - Distinguish observed facts and confirmed causes from hypotheses and unverified assumptions. Treat a screenshot, failing test, or reported symptom as a starting point for investigation.
-- For bugs, identify the mechanism producing the failure before selecting a remedy. For features and refactors, check how the change fits the existing architecture, ownership, and lifecycle.
+- For bugs, use reversible experiments as needed to test hypotheses. Identify the failure mechanism before choosing a lasting fix. State when the cause remains uncertain.
+- For features and refactors, check how the change fits the existing architecture, ownership, and lifecycle.
 
 ## 3. Choose the simplest design that satisfies the contract
 
-Reuse established mechanisms when their contracts fit. Compare the state, coupling, and special cases each option leaves in the affected system. When options are otherwise comparable, prefer the narrower change.
+Reuse established mechanisms when their contracts fit. Judge simplicity by the state, coupling, special cases, and long-term maintenance burden each option leaves in the system. A broader change can be simpler when it removes workarounds or addresses the cause directly. When options are otherwise comparable, prefer the narrower change.
 
 - Keep one authoritative source for each fact. Avoid unnecessary duplicated state, hidden synchronization, and fragile execution-order dependencies.
 - Avoid abstractions for hypothetical requirements. Revisit the underlying design when successive fixes need more synchronization, fallbacks, or layers to compensate for earlier workarounds.
@@ -52,7 +55,8 @@ Reuse established mechanisms when their contracts fit. Compare the state, coupli
 ### Model autonomy and reliable execution
 
 - Let the model interpret intent, weigh evidence, and choose an approach when decisions depend on context. Provide the capabilities, context, execution environment, and feedback needed to make those decisions reliably.
-- Prefer reusable capabilities. Avoid hardcoding assumptions about user intent or task strategy in code or prompts. Use specialized implementations when they materially improve correctness, reliability, efficiency, or safety.
+- Prefer reusable capabilities. Before adding a mechanism, identify the gap in capability, evidence, feedback, or enforcement. Consider whether improving an existing mechanism would close that gap more simply.
+- Avoid hardcoding assumptions about user intent or task strategy in code or prompts. Use specialized implementations when they materially improve correctness, reliability, efficiency, or safety.
 - When diagnosing agent failures, check which instructions, context, evidence, and feedback the model actually received. Consider model capability, tool interfaces, and execution behavior. Fix the problem at the layer responsible for it.
 - Use prompts to guide judgment. Do not rely on prompt changes to compensate for missing capabilities, incomplete evidence, or unreliable execution.
 - Enforce permissions, safety boundaries, and other mandatory constraints in code independently of model judgment.
@@ -68,9 +72,11 @@ Adopt approaches that fit RiA's architecture, behavior contracts, and product go
 - The **Runtime** drives the agent loop and owns each run's identity and lifecycle. It enforces permissions and budgets, controls whether work may start or continue, and handles scheduling, cancellation, recovery, safe retries of the same operation, and cleanup. It records one authoritative final outcome per run.
 - **Tools** declare their prerequisites, perform authorized operations, and report observed results, failures, and any uncertainty about side effects.
 
+These responsibilities define core ownership boundaries without prescribing every capability. Place new behavior according to its purpose, state ownership, lifecycle, and the dependencies it introduces.
+
 Entry points adapt requests and results. The Runtime loop may call stable Harness functions directly. Keep policies for interpreting evidence and assessing completion reusable across callers with the same requirements.
 
-A revised plan or approval request cannot grant permission. Recheck authorization at the point of action. Share execution facts across callers and record task fulfillment separately from execution status.
+A revised plan or approval request cannot grant permission. Recheck authorization at the point of action. Share execution facts only within each caller's authorized scope. Keep each fact tied to its originating run, operation, target, and applicable version. Record task fulfillment separately from execution status.
 
 Keep Harness policies testable with supplied context and evidence, without loading a database client or a concrete executor. Avoid runtime dependency cycles between the cores. Share types, utilities, and callbacks when they simplify the design.
 
@@ -88,19 +94,21 @@ Consider the states and disruptions that materially affect the flow.
 Protect state and resources throughout the lifecycle.
 
 - For writes, define ownership, transaction, consistency, and idempotency boundaries where relevant. Retries must not duplicate writes. Cache expiry must not corrupt authoritative state.
-- Prevent stale, cancelled, or superseded work from committing later or modifying a newer request, identity, target, or state.
+- Stop stale, cancelled, or superseded work from initiating new side effects or committing writes still under RiA's control. Protect newer requests, identities, targets, and state from late results. Record effects that already occurred and preserve evidence of uncertain outcomes. Reconcile those outcomes before retrying an operation that could duplicate an effect.
 - Bound work and resource retention. Release owned resources on success, failure, cancellation, replacement, and teardown.
 
 ## 6. Validation and acceptance
 
-Run checks that exercise the affected contract and realistic failure modes. Choose the depth of verification according to the risk and scope of the change.
+Judge success against the requested outcome and its verifiable requirements. Accept different valid approaches unless the contract requires a specific method or sequence. Treat process metrics as supporting evidence and check how well they reflect the outcome.
+
+Choose checks that support the claims being made and exercise the affected contract and realistic failure modes. Scale verification to the risk and scope of the change.
 
 ### Behavior and regression coverage
 
 - Exercise relevant boundaries and the lifecycle risks in section 5. Include malformed input and realistic data volumes where applicable. Verify intermediate states when they affect correctness.
 - Prefer regression tests that fail for the original defect and pass because the underlying behavior is correct. Vary incidental details to verify the rule still holds. Test both sides of boundaries where outcomes must differ.
 - Verify Electron-specific behavior in the desktop app. Use browser development and tests to check shared behavior. Exercise the full affected workflow when correctness depends on interactions across components.
-- For changes that affect model decisions or generalization, evaluate representative and unfamiliar tasks, including failure cases. Weigh correctness, generality, reliability, and cost together.
+- Use deterministic tests and simulations to verify execution rules and what the model receives. For changes that affect model decisions or generalization, evaluate representative and unfamiliar tasks, including failure cases. Use real model runs when the conclusion depends on model judgment. Weigh correctness, generality, reliability, and cost together.
 
 ### Shared impact and compatibility
 
