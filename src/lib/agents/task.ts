@@ -82,6 +82,7 @@ export async function runTaskAgent(params: TaskRequest & TaskLifetime & {
   const checkExecution = runtime.requirePermission;
   const scheduled = params.scheduled ?? params.unattended ?? false;
   const notRun: NotRun[] = [];
+  const heldReceipts = new Set<unknown>();
   const preferences = await getModelPreferences();
   const model = await modelInLibrary("chat", params.modelRef);
   if (!model) return { status: "failed", report: "", notRun, toolCalls: 0, error: "The conversation's model is not available." };
@@ -102,7 +103,9 @@ export async function runTaskAgent(params: TaskRequest & TaskLifetime & {
     subagent: { delegation, id: params.subagentId, parentToolCallId: params.parentToolCallId, userText: params.userText,
       onStep: params.onStep, hold: (tool, input) => {
         notRun.push({ tool, input, reason: NOT_RUN_REASON });
-        return { notRun: true, reason: NOT_RUN_REASON };
+        const receipt = { notRun: true, reason: NOT_RUN_REASON } as const;
+        heldReceipts.add(receipt);
+        return receipt;
       } } });
   const { tools } = modelTools.sdk;
   // The live catalog can shrink after preflight, e.g. when an extension is replaced.
@@ -207,12 +210,20 @@ export async function runTaskAgent(params: TaskRequest & TaskLifetime & {
     const report = result.text.trim();
     const failure = runtime.refusal ?? reportFailure(result.finishReason, report);
     if (failure) return { status: "failed", report, notRun, toolCalls, error: failure };
-    const evidence = deliveryEvidence(result.steps.flatMap(step => step.content.flatMap(part =>
-      part.type === "tool-result" || part.type === "tool-error" ? [{
+    // Only this child's own holds may be set aside when checking the report
+    // body. An independent failure or missing receipt still needs verification.
+    const operations = result.steps.flatMap(step => step.content.flatMap(part => {
+      if (part.type !== "tool-result" && part.type !== "tool-error") return [];
+      if (part.type === "tool-result" && heldReceipts.delete(part.output)) return [];
+      return [{
         toolName: part.toolName, input: part.input, state: part.type === "tool-result" ? "output-available" : "output-error",
         output: part.type === "tool-result" ? part.output : undefined,
-      }] : [])), missingReceipt);
-    return { status: "done", report, notRun, toolCalls, ...(evidence.reason ? { error: evidence.reason } : {}) };
+      }];
+    }));
+    const evidence = deliveryEvidence(operations, missingReceipt || heldReceipts.size > 0);
+    const error = !notRun.length ? evidence.reason
+      : evidence.delivery === "reported" ? "operation-denied" : "awaiting-verification";
+    return { status: "done", report, notRun, toolCalls, ...(error ? { error } : {}) };
   } catch (error) {
     params.signal?.throwIfAborted();
     // A model error can bypass the final access check. Both its message
