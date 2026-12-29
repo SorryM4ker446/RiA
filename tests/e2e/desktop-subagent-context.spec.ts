@@ -54,7 +54,9 @@ test("desktop preserves an ordered answer from separate report checks across rel
   } finally { await session.close(); }
 });
 
-test("desktop reports an existing result after reload while the proposed write stays unexecuted @desktop", async () => {
+for (const retry of [false, true]) test(retry
+  ? "desktop retains a rejected scan and reports the corrected result after reload @desktop"
+  : "desktop reports an existing result after reload while the proposed write stays unexecuted @desktop", async () => {
   const session = await startDesktopWindow();
   const { page, server } = session;
   try {
@@ -66,7 +68,7 @@ test("desktop reports an existing result after reload while the proposed write s
     const draft = page.locator("textarea[data-chat-draft]");
     await expect(draft).toBeVisible();
     const report = seedBackgroundReports(join(server.root, "app.db"), id, reports, { delivered: true })[index];
-    await draft.fill(`OFFLINE_HELD_REPORT ${report} 只核对已保存的报告，不执行提议的修改。`);
+    await draft.fill(`OFFLINE_HELD_REPORT ${report} ${retry ? "OFFLINE_CORRECT_EXTRACT " : ""}只核对已保存的报告，不执行提议的修改。`);
     await page.getByRole("button", { name: "发送", exact: true }).click();
     const answer = page.locator('[data-message-role="assistant"]');
     await expect(answer).toContainText("已完赛人数 4");
@@ -79,8 +81,15 @@ test("desktop reports an existing result after reload while the proposed write s
     expect(rows).toHaveLength(1);
     const reply = decodePersistedAssistantToolMessage(String(rows[0].content));
     expect(reply?.completion?.delivery).toBe("reported");
-    expect(reply?.tools.map(item => item.toolName)).toEqual(["checkSubagents", "analyzeReport"]);
-    expect(reply?.tools[1].output).toMatchObject({ id: report, answer: "4", notRunCount: 1 });
+    expect(reply?.tools.map(item => item.toolName)).toEqual(retry
+      ? ["checkSubagents", "analyzeReport", "analyzeReport"] : ["checkSubagents", "analyzeReport"]);
+    if (retry) {
+      expect(calls).toHaveLength(4);
+      expect(JSON.stringify(calls[2].messages)).toContain("retryExtract");
+      expect(reply?.tools[1].state).toBe("output-error");
+      expect(JSON.parse(reply!.tools[1].errorText!).error.details.reason).toBe("invalid-report-extract");
+    }
+    expect(reply?.tools.at(-1)?.output).toMatchObject({ id: report, answer: "4", notRunCount: 1 });
   } finally { await session.close(); }
 });
 

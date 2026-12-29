@@ -35,6 +35,8 @@ export function operationInput(tool: string, input: unknown) {
     const keys = Object.keys(query).sort();
     return Object.fromEntries(keys.flatMap<[string, unknown]>(key => {
       const value = query[key];
+      // The repair declaration links attempts without changing a scan.
+      if (tool === "analyzeReport" && key === "retryExtract" && typeof value === "boolean" && query.extract) return [];
       if (tool === "checkSubagents" && value === 0 && query.id
         && (key === "offset" && query.search === undefined || key === "searchOffset" && query.search)) return [];
       // Each list is a conjunction (or a set of exclusions). Its position
@@ -54,6 +56,9 @@ export function operationInput(tool: string, input: unknown) {
   // Retries have their own session and approval verdict.
   const { binding, autoReview: _review, ...request } = record(input);
   const { sessionId: _session, ...target } = record(binding);
+  // Both flags default to false. Interactive commands always run in the background.
+  if (request.interactive === false) delete request.interactive;
+  if (request.runInBackground === false || (request.interactive === true && request.runInBackground === true)) delete request.runInBackground;
   // Omitted cwd means the workspace root. Keep the command and the
   // authorized directory identity intact, including on approval resume.
   if (typeof request.cwd === "string") {

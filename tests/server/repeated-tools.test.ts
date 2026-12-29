@@ -299,6 +299,15 @@ test("foreground failures compare full inputs and both streams across one to fou
   ]) assert.equal(repetitionAdvice([...prior, trace(failure(4, change))[0]]).stop, false);
 });
 
+test("equivalent foreground options count toward the same failure limit without changing approval inputs", () => {
+  const variants = [{}, { interactive: false }, { runInBackground: false }, { interactive: false, runInBackground: false }];
+  const steps = variants.map((input, i) => trace(failure(i, { input }))[0]);
+  const original = structuredClone(steps);
+  assert.match(String(repetitionAdvice(steps.slice(0, 3)).messages[0]?.content), /three times/);
+  assert.equal(repetitionAdvice(steps).stop, true);
+  assert.deepEqual(steps, original);
+});
+
 test("changed commands and uncertain side effects prompt verification while keeping tools available", () => {
   for (const change of [
     (i: number) => ({ input: { command: "build " + i } }),
@@ -344,6 +353,21 @@ test("only an outstanding bounded terminal wait interrupts a repeated check, eve
     assert.equal(repetitionAdvice(steps).stop, true);
     steps[3].toolResults[0].output = { newStdout: "ready" };
     assert.equal(repetitionAdvice(steps).messages.length, 0);
+  }
+});
+
+test("a bounded wait can still be pending while a process exit is waiting for its file snapshot", () => {
+  for (const status of ["completed", "failed", "timed-out", "stopped"]) {
+    const settling = (seconds: number, outcome?: string) => {
+      const call = check(seconds, status, outcome);
+      return { ...call, output: { ...call.output, finishedAt: null } };
+    };
+    for (const waiting of [settling(1), settling(1, "wait-expired")]) {
+      assert.deepEqual(repetitionAdvice(trace(waiting)), { stop: false, messages: [] });
+    }
+    for (const immediate of [settling(0), settling(1, "matched"), settling(1, "unavailable"), check(1, status)]) {
+      assert.equal(repetitionAdvice(trace(immediate)).stop, true);
+    }
   }
 });
 

@@ -5,6 +5,9 @@ import { createTestDatabase } from "../helpers/database";
 import { languageModel, resetProviderState } from "../helpers/model-provider";
 import { seedTestModelPreferences } from "../helpers/model-library";
 import { deliveryEvidence, toolStepState } from "@/lib/chat/finish-reason";
+import type { UIMessage } from "ai";
+import type { PersistedAssistantToolItem } from "@/lib/ai/ui-message";
+import { reportDeliveryOperations } from "@/lib/chat/report-scan-recovery";
 
 const cleanup = createTestDatabase();
 process.env.RIA_TEST_PROVIDER = "1";
@@ -151,6 +154,21 @@ test("a successful retry can use an equivalent working directory but must keep t
   assert.equal(deliveryEvidence([failed, run("two", "completed", "work/../")]).delivery, "unverified");
 });
 
+test("a successful retry resolves the same effective terminal mode even with explicit defaults", () => {
+  const run = (id: string, status: string, options: { interactive?: boolean; runInBackground?: boolean }) => ({
+    toolName: "runTerminalCommand", state: "output-available", output: { id, status },
+    input: { command: "build", ...options, binding: { sessionId: id, cwd: "/work", revision: "v1",
+      ...(options.interactive ? { interactive: true } : {}) } },
+  });
+  const retry = (first: Parameters<typeof run>[2], second: Parameters<typeof run>[2]) =>
+    deliveryEvidence([run("a", "failed", first), run("b", "completed", second)]).delivery;
+  assert.equal(retry({}, { runInBackground: false, interactive: false }), "reported");
+  assert.equal(retry({ runInBackground: true, interactive: false }, { runInBackground: true }), "reported");
+  assert.equal(retry({ interactive: true, runInBackground: false }, { interactive: true, runInBackground: true }), "reported");
+  assert.equal(retry({}, { runInBackground: true }), "unverified");
+  assert.equal(retry({ runInBackground: true }, { interactive: true }), "unverified");
+});
+
 for (const toolName of ["checkTerminalCommand", "stopTerminalCommand"]) {
   test(`a stopped retry observed by ${toolName} cannot resolve an earlier failed command`, () => {
     const launch = (id: string, revision = "v1") => ({
@@ -198,6 +216,88 @@ test("document and image reads verify terminal files within their workspace acro
     }
     assert.equal(deliveryEvidence([generated, read("dir/report.pdf", "D:\\elsewhere\\dir\\report.pdf")]).delivery, "unverified");
     assert.equal(deliveryEvidence([generated, read("dir/report.pdf", undefined, "other")]).delivery, "unverified");
+  }
+});
+
+function scanDelivery(operations: Omit<PersistedAssistantToolItem, "toolCallId">[], unverified = false,
+  mode: "serial" | "parallel" | "missing" | "revised" = "serial") {
+  const calls = operations.map(item => ({ ...item, toolCallId: "reused" }));
+  const parts: UIMessage["parts"] = [];
+  for (const call of calls) {
+    if (mode !== "parallel") parts.push({ type: "step-start" });
+    parts.push({ type: "tool-analyzeReport", state: "input-available", toolCallId: call.toolCallId, input: call.input });
+  }
+  const evidence = reportDeliveryOperations(calls, mode === "missing" ? [] : parts, mode === "revised"
+    ? [{ id: "update", text: "check another field", state: "applied", toolCount: 1, started: [] }] : []);
+  return deliveryEvidence(evidence, unverified);
+}
+
+test("a rejected report expression needs a later completed scan on the same source and filters", () => {
+  const input = { id: "ledger", operation: "sum", after: "start", where: ["posted", "bus"], extract: "(?<= )\\d+" };
+  const error = { toolName: "analyzeReport", state: "output-error", input,
+    errorText: JSON.stringify({ error: { code: "VALIDATION_ERROR", details: { reason: "invalid-report-extract" } } }) };
+  const fixed = { ...input, retryExtract: true, verify: "0", where: ["BUS", "posted"], extract: "[+-]?[0-9]+" };
+  const output = { id: fixed.id, status: "done", notRunCount: 0, operation: fixed.operation, answer: "0",
+    scope: { records: 6, qualifyingLines: 2, values: 2 } };
+  const ok = { toolName: "analyzeReport", state: "output-available", input: fixed, output };
+  const changed = (fields: object) => ({ ...ok, output: { ...output, ...fields } });
+  assert.equal(scanDelivery([error, ok]).delivery, "reported");
+  assert.equal(scanDelivery([error, error, ok]).delivery, "reported");
+  assert.equal(scanDelivery([error, { ...error, input: { ...input, retryExtract: true } }, ok]).delivery, "reported");
+  assert.equal(scanDelivery([error, error]).delivery, "unverified");
+  assert.equal(scanDelivery([error, ok], false, "parallel").delivery, "unverified");
+  assert.equal(scanDelivery([ok, error], false, "parallel").delivery, "unverified");
+  assert.equal(scanDelivery([error, ok], false, "revised").delivery, "unverified");
+  assert.equal(scanDelivery([error, ok], false, "missing").delivery, "unverified");
+  assert.equal(scanDelivery([{ ...error, input: fixed, errorText: "unavailable" },
+    { ...ok, input: { ...fixed, retryExtract: undefined } }]).delivery, "reported");
+  assert.equal(scanDelivery([error, { ...ok, input: { ...fixed, retryExtract: undefined, extract: "[0-9]+ USD" } }]).delivery, "unverified");
+  const malformed = { ...error, input: { ...input, records: "\n" },
+    errorText: JSON.stringify({ error: { code: "VALIDATION_ERROR", details: { reason: "invalid-report-input" } } }) };
+  assert.equal(scanDelivery([malformed, error, ok]).delivery, "reported");
+  assert.equal(scanDelivery([error, changed({ answer: null }), ok]).delivery, "unverified");
+  const incomplete = { ...changed({ answer: null }), input: { ...fixed, extract: "[0-9]+" } };
+  assert.equal(scanDelivery([error, incomplete]).delivery, "unverified");
+  assert.equal(scanDelivery([error, incomplete, ok]).delivery, "reported");
+  assert.equal(scanDelivery([error, incomplete, incomplete, ok]).delivery, "reported");
+  assert.equal(scanDelivery([error, incomplete, incomplete]).delivery, "unverified");
+  assert.equal(scanDelivery([error, { ...error, input: { ...input, verify: "10" } }, ok]).delivery, "unverified");
+  assert.equal(scanDelivery([error, { ...incomplete, input: { ...incomplete.input, retryExtract: false } }, ok]).delivery, "unverified");
+  assert.equal(scanDelivery([ok, error]).delivery, "unverified");
+  assert.equal(scanDelivery([error, ok], true).delivery, "unverified");
+  assert.equal(scanDelivery([error, { ...error, state: "output-denied" }, ok]).delivery, "blocked");
+  for (const patch of [{ where: ["posted"] }, { id: "other" }, { after: "next" }, { extract: undefined }, { operation: "select" }]) {
+    const request = { ...fixed, ...patch };
+    assert.equal(scanDelivery([error, { ...ok, input: request, output: { ...output, id: request.id, operation: request.operation } }]).delivery, "unverified");
+  }
+  for (const patch of [{ status: "running" }, { id: "other" }, { answer: null }, { answer: "" }, { operation: "select" },
+    { status: "failed" }, { skipped: true }, { error: "failed" }, { scope: undefined }]) {
+    assert.equal(scanDelivery([error, changed(patch)]).delivery, "unverified");
+  }
+  for (const other of [{ ...error, input: { ...input, id: "other" } }, { ...error, errorText: "invalid-report-extract" },
+    { ...error, errorText: JSON.stringify({ error: { code: "FORBIDDEN", details: { reason: "invalid-report-extract" } } }) },
+    { ...error, input: { ...input, extract: "[x" } }, { ...error, toolName: "editProjectFiles" }]) {
+    assert.equal(scanDelivery([other, error, ok]).delivery, "unverified");
+  }
+});
+
+test("correcting the shape of a refused report argument preserves the requested conditions", () => {
+  const input = { id: "log", operation: "count", where: ["lot"], exclude: ["void"], equals: "R", splitOn: ",/|" };
+  const ok = { toolName: "analyzeReport", state: "output-available", input,
+    output: { id: input.id, status: "done", operation: input.operation, answer: "6", notRunCount: 0,
+      scope: { records: 12, qualifyingLines: 3, values: 6 } } };
+  const refused = (fields: object, reason = "invalid-report-input") => ({ toolName: "analyzeReport", state: "output-error",
+    input: { ...input, ...fields }, errorText: JSON.stringify({ error: { code: "VALIDATION_ERROR", details: { reason } } }) });
+  for (const patch of [{ records: "\n" }, { where: "lot" }, { previous: [], exclude: "void" }]) {
+    assert.equal(scanDelivery([refused(patch), ok]).delivery, "reported");
+    assert.equal(scanDelivery([refused(patch, "other"), ok]).delivery, "unverified");
+  }
+  const withMarker = { ...ok, input: { ...input, records: "Lot " } };
+  assert.equal(scanDelivery([refused({ records: "\n" }), withMarker]).delivery, "unverified");
+  assert.equal(scanDelivery([refused({ where: "lot" }), withMarker]).delivery, "unverified");
+  for (const patch of [{ records: "Lot\n" }, { records: "\n", exclude: [] }, { where: "other" }, { where: ["lot"], equals: "" },
+    { id: "", records: "\n" }, { operation: "count", nth: 1 }, { other: [], where: "lot" }]) {
+    assert.equal(scanDelivery([refused(patch), ok]).delivery, "unverified");
   }
 });
 

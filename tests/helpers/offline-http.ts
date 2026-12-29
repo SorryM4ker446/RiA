@@ -672,9 +672,13 @@ if (process.env.RIA_HTTP_FIXTURE === "1") {
           const receipt = body.messages.find(message => message.role === "tool" && message.tool_call_id === "report-count");
           if (!receipt) {
             const read = body.messages.some(message => message.role === "tool" && message.tool_call_id === "report-read");
-            const input = read ? { id: held[1], operation: "distinct", records: "Heat ", where: ["finish"], extract: "X-[0-9]+" }
+            const retry = body.messages.find(message => message.role === "tool" && message.tool_call_id === "rejected-scan");
+            const reject = read && !retry && JSON.stringify(body.messages).includes("OFFLINE_CORRECT_EXTRACT");
+            if (read && !body.tools?.some(tool => tool.function?.name === "analyzeReport")) throw new Error("Missing report calculator");
+            const input = read ? { id: held[1], operation: "distinct", records: "Heat ", where: ["finish"],
+              extract: reject ? "(?<= )X-[0-9]+" : "X-[0-9]+", ...(retry && { retryExtract: true }) }
               : { id: held[1], search: "Heat " };
-            const call = { index: 0, id: read ? "report-count" : "report-read", type: "function",
+            const call = { index: 0, id: reject ? "rejected-scan" : read ? "report-count" : "report-read", type: "function",
               function: { name: read ? "analyzeReport" : "checkSubagents", arguments: JSON.stringify(input) } };
             return `data: ${JSON.stringify({ ...base, choices: [{ index: 0, delta: { role: "assistant", tool_calls: [call] }, finish_reason: "tool_calls" }] })}\n\ndata: [DONE]\n\n`;
           }

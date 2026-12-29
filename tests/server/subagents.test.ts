@@ -2394,6 +2394,86 @@ test("an earlier delivered report can be analyzed after reading its record seque
   assert.equal((await subagents.pendingSubagentReports(chat.id)).ids.length, 0);
 });
 
+for (const mode of ["shape", "expression", "missing-unit", "other-field", "parallel", "parallel-reversed"] as const) {
+  test("a report correction must follow the rejection and refer to the same calculation: " + mode, async t => {
+    const preferences = await seedTestModelPreferences(db);
+    preferences.contextLimits[`${CHAT_MODEL_REF.providerId}:${CHAT_MODEL_REF.modelId}`] = { contextLength: 32_000, maxOutputTokens: 2048 };
+    await db.workspacePreference.update({ where: { id: "local" }, data: { settings: preferences } });
+    const chat = await createChat({ title: "Shipments" });
+    const id = randomUUID();
+    const report = "Lot A | posted | +5 kg | +2 USD\nLot B | posted | +9 kg | +8 USD";
+    await db.subagentRun.create({ data: { id, chatId: chat.id, title: "Loads", toolCallId: "loads", delivered: true,
+      task: "Record shipments", background: true, report, status: "done", finishedAt: new Date() } });
+    const input = { id, operation: "sum", where: ["posted"], extract: "[+][0-9]+ kg" };
+    const invalid = { name: "analyzeReport", input: mode === "shape" ? { ...input, records: "\n" }
+      : { ...input, extract: "(?<= )[+][0-9]+ kg" } };
+    const correction = { name: invalid.name, input: mode === "other-field" ? { ...input, extract: "[+][0-9]+ USD" }
+      : mode === "shape" ? input : { ...input, retryExtract: true } };
+    const parallel = mode.startsWith("parallel");
+    const seen = script(t, [
+      { tool: { name: "findExtensionTools", input: { names: ["checkSubagents"] } } },
+      { tool: { name: "checkSubagents", input: { id, search: "Lot" } } },
+      ...(parallel ? [{ tools: mode === "parallel" ? [invalid, correction] : [correction, invalid] }]
+        : [{ tool: invalid }, ...(mode === "missing-unit" ? [
+          { tool: { name: invalid.name, input: { ...input, extract: "[+][0-9]+", retryExtract: true } } },
+        ] : []), { tool: correction }]),
+      { text: mode === "other-field" ? "10" : "14" },
+    ], () => assert.fail("no new work"));
+    await ask(chat.id, "What is the posted weight in the saved shipment report?");
+    assert.ok(seen.parent[2].tools.includes("analyzeReport"));
+    if (!parallel) {
+      assert.ok(seen.parent[3].tools.includes("analyzeReport"));
+      assert.match(seen.parent[3].prompt, mode === "shape" ? /records/ : /retryExtract/);
+    }
+    const row = await db.message.findFirstOrThrow({ where: { chatId: chat.id, role: "assistant" } });
+    const answer = decodePersistedAssistantToolMessage(row.content)!;
+    assert.equal(answer.completion?.delivery, parallel || mode === "other-field" ? "unverified" : "reported");
+    const scans = answer.tools.filter(item => item.toolName === "analyzeReport");
+    assert.equal(scans.length, mode === "missing-unit" ? 3 : 2);
+    const rejected = scans.find(item => item.state === "output-error")!;
+    assert.equal(JSON.parse(rejected.errorText!).error.details.reason, mode === "shape" ? "invalid-report-input" : "invalid-report-extract");
+    if (mode === "missing-unit") {
+      assert.equal((scans[1].output as { answer: unknown }).answer, null);
+      assert.match(seen.parent[4].prompt, /Keep retryExtract true/);
+      assert.ok(seen.parent[4].tools.includes("analyzeReport"));
+    }
+    const receipt = scans.filter(item => item.state === "output-available").at(-1)!.output as { id: string; answer: string };
+    assert.equal(receipt.id, id);
+    assert.equal(receipt.answer, mode === "other-field" ? "10" : "14");
+  });
+}
+
+test("a saved report can restore a lost condition after an inconclusive field extraction", async t => {
+  const preferences = await seedTestModelPreferences(db);
+  preferences.contextLimits[`${CHAT_MODEL_REF.providerId}:${CHAT_MODEL_REF.modelId}`] = { contextLength: 32_000, maxOutputTokens: 2048 };
+  await db.workspacePreference.update({ where: { id: "local" }, data: { settings: preferences } });
+  const chat = await createChat({ title: "Usage" });
+  const id = randomUUID();
+  const report = "Period 1 | billed | 10 kWh\nPeriod 2 | quoted | 40 kWh\nPeriod 3 | billed | 7 kWh";
+  await db.subagentRun.create({ data: { id, chatId: chat.id, title: "Energy", toolCallId: "usage", delivered: true,
+    task: "Read usage", background: true, report, status: "done", finishedAt: new Date() } });
+  const scan = { id, operation: "sum", extract: "[0-9]+ kWh" };
+  const where = ["billed"];
+  const seen = script(t, [
+    { tool: { name: "findExtensionTools", input: { names: ["checkSubagents"] } } },
+    { tool: { name: "checkSubagents", input: { id, search: "Period" } } },
+    { tool: { name: "analyzeReport", input: { ...scan, where, extract: "[0-9]+" } } },
+    { tool: { name: "analyzeReport", input: scan } },
+    { tool: { name: "analyzeReport", input: { ...scan, where } } },
+    { text: "17" },
+  ], () => assert.fail("no new work"));
+  await ask(chat.id, "Total the billed energy only.");
+  assert.match(seen.parent[3].prompt, /keep the same range and row filters/);
+  assert.match(seen.parent[4].prompt, /changed where as well as extract.*qualifying rows: 2 → 3/);
+  assert.ok(seen.parent[4].tools.includes("analyzeReport"));
+  assert.ok(!seen.parent[5].tools.includes("analyzeReport"));
+  const row = await db.message.findFirstOrThrow({ where: { chatId: chat.id, role: "assistant" } });
+  const reply = decodePersistedAssistantToolMessage(row.content)!;
+  assert.deepEqual(reply.tools.filter(call => call.toolName === "analyzeReport")
+    .map(call => (call.output as { answer: unknown }).answer), [null, "57", "17"]);
+  assert.equal(reply.completion?.delivery, "reported");
+});
+
 test("a manual question can analyze an earlier report without completing its held actions, before and after delivery", async t => {
   const preferences = await seedTestModelPreferences(db);
   preferences.contextLimits[`${CHAT_MODEL_REF.providerId}:${CHAT_MODEL_REF.modelId}`] = { contextLength: 32_000, maxOutputTokens: 2048 };

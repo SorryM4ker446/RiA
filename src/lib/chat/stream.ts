@@ -19,6 +19,7 @@ import { stepPrompt, stepResources } from "@/lib/chat/step-resources";
 import { createStepHarness } from "@/lib/agent/step-harness";
 import { createModelRuntime } from "@/lib/agent/model-runtime";
 import { getToolItemsFromResponseMessage, claimChatApproval, persistChatResponse, type ChatPersistence } from "@/lib/chat/persistence";
+import { reportDeliveryOperations } from "@/lib/chat/report-scan-recovery";
 import { backgroundLaunchIds } from "./store";
 import type { ChatRequest } from "@/lib/chat/request";
 import { retainDataOperation } from "@/lib/server/data-operations";
@@ -769,7 +770,7 @@ async function openChatAnswer(params: ChatAnswer & { onSettled: (result: TurnRes
       const conflictingAnswer = !waiting && answer.conflictsWithAnswer(finalText, getTextFromUIMessage(responseMessage));
       const toolItems = getToolItemsFromResponseMessage(responseMessage, stepContext.shownReportMatches);
       const result = classifyAnswer({ stopped: aborted, refusal: runtime.refusal, errorCode, waiting, finishReason,
-        text: finalText, received: heldReports, operations: toolItems,
+        text: finalText, received: heldReports, operations: reportDeliveryOperations(toolItems, responseMessage.parts, records()),
         unverified: unverified || !!skippedTool || conflictingAnswer });
       if (result.completion && offeredTools.size) result.completion.offeredTools = [...offeredTools];
       const success = result.outcome === "succeeded";
