@@ -1,7 +1,7 @@
 import type { ModelMessage, ToolSet, UIMessage } from "ai";
 import type { StepHarness } from "@/lib/agent/step-harness";
 import { progressWindow, type ToolStep } from "@/lib/agent/tool-progress";
-import { calculationReminder, differentConditions, prepareReportNotice, reportFollowUp, reportNoticeBudget, type ReportPreview } from "@/lib/agents/report-context";
+import { calculationReminder, differentConditions, prepareReportNotice, repeatedReportReminder, reportFollowUp, reportNoticeBudget, type ReportPreview } from "@/lib/agents/report-context";
 import { estimateTextTokens } from "@/lib/models/input-size";
 import { toolLoadingOf } from "@/tools/deferred";
 import { planReminder } from "@/tools/definitions/update-plan";
@@ -36,7 +36,7 @@ function comparisonNote(activity: ReturnType<Context["visibleReportEvidence"]>, 
     }
   }
   if (parallel || activity.calculated.size > 1) {
-    return "[RiA: Check each result against its own source and conditions. Separate matches cannot verify a combined answer. Preserve the requested order and check for gaps or overlap.]";
+    return "[RiA: Check each result against its own source and conditions. Separate matches cannot verify a combined answer. Preserve the requested order and check for gaps or overlap. An inconclusive scan supplies no value.]";
   }
   return "";
 }
@@ -125,10 +125,19 @@ export function createAnswerHarness(harness: StepHarness, stepContext: Context, 
     const inputTokens = budget.inputTokens / Math.max(1, usageCalibration);
     const withReports = (text: string): ModelMessage[] => [{ role: "user", content: [{ type: "text", text }] }, ...otherNotes];
     const last = history.at(-1);
-    const scans = last?.role === "tool" ? last.content.filter(part => part.type === "tool-result" && part.toolName === "analyzeReport").length : 0;
+    const reportTools = last?.role === "tool" ? last.content.flatMap(part => part.type === "tool-result"
+      && (part.toolName === "checkSubagents" || part.toolName === "analyzeReport") ? [part.toolName] : []) : [];
     const reviewed = (text: string, budget: number, activity: ReturnType<Context["visibleReportEvidence"]>) => {
-      if (!scans || answerOnly || !activity.calculated.size) return text;
-      const note = comparisonNote(activity, scans > 1);
+      if (answerOnly || !activity.calculated.size) return text;
+      // A new notice may concern another report entirely. Preserve its
+      // receipts and use only spare room for the current source's reminder.
+      const id = activity.repeatedId ?? activity.revisited?.query.id;
+      let note = "";
+      if (id && subagentReports.length && !subagentReports.some(item => item.id === id)) {
+        note = activity.revisited ? calculationReminder(activity.revisited, budget - estimateTextTokens(text)) : repeatedReportReminder(id);
+      } else if (reportTools.includes("analyzeReport")) {
+        note = comparisonNote(activity, reportTools.length > 1);
+      }
       const combined = text + "\n" + note;
       return note && estimateTextTokens(combined) <= budget ? combined : text;
     };
@@ -136,8 +145,7 @@ export function createAnswerHarness(harness: StepHarness, stepContext: Context, 
       // A previously delivered report has no new notice. Give the same
       // guidance only while the latest complete receipt is still visible.
       offerAnalysis = false;
-      if (answerOnly || last?.role !== "tool" || !last.content.some(part => part.type === "tool-result"
-        && (part.toolName === "checkSubagents" || part.toolName === "analyzeReport"))) return stepContext.setStepNotes(otherNotes);
+      if (answerOnly || last?.role !== "tool" || !reportTools.length) return stepContext.setStepNotes(otherNotes);
       const recent = stepContext.visibleReportEvidence(history, Math.max(announcedAt, history.length - 2));
       const lookup = !!tools?.analyzeReport && (recent.started.size > 0 || recent.hasFragment);
       // Previously delivered sources have no preview here. Only a fresh,
@@ -145,13 +153,15 @@ export function createAnswerHarness(harness: StepHarness, stepContext: Context, 
       const part = last.content.length === 1 ? last.content[0] : undefined;
       const revisited = part?.type === "tool-result" && part.toolName === "checkSubagents"
         ? stepContext.visibleReportEvidence(history, announcedAt).revisited : undefined;
-      const budget = reportNoticeBudget(inputTokens) - (lookup ? analysisTokens + readerTokens : 0);
-      let hint = reportFollowUp(recent.hasFragment ? "fragment" : "calculated");
+      // Without previews this hint adds only the analyzer. A restored
+      // search pays for its own reader when fitting the history.
+      const budget = reportNoticeBudget(inputTokens) - (lookup ? analysisTokens : 0);
+      let hint = reportFollowUp(recent.hasFragment ? "fragment" : "calculated", lookup);
       const detail = revisited ? calculationReminder(revisited, budget - estimateTextTokens(hint)) : "";
       if (!detail && !lookup && !recent.hasFragment && !recent.calculated.size) return stepContext.setStepNotes(otherNotes);
       if (detail) hint += "\n" + detail;
       else if (lookup && !recent.hasFragment) hint = reportFollowUp("read");
-      else if (recent.calculated.size) {
+      if (recent.calculated.size) {
         const activity = stepContext.visibleReportEvidence(history, announcedAt);
         hint = activity.repeatedId ? reportFollowUp("repeated") : reviewed(hint, budget, activity);
       }
@@ -159,14 +169,17 @@ export function createAnswerHarness(harness: StepHarness, stepContext: Context, 
       offerAnalysis = lookup;
       return stepContext.setStepNotes(withReports(hint), otherNotes);
     }
-    const noticeLimitWithAnalysis = !answerOnly && analysis ? reportNoticeBudget(inputTokens) - readerTokens - analysisTokens : undefined;
-    const activity = { ...stepContext.visibleReportEvidence(history, announcedAt), answerOnly, noticeLimitWithAnalysis };
+    const evidence = stepContext.visibleReportEvidence(history, announcedAt);
+    const canScan = !answerOnly && !!tools?.analyzeReport && (subagentReports.some(item => item.analyzable)
+      || evidence.started.size > 0 || evidence.hasFragment || evidence.calculated.size > 0);
+    const activity = { ...evidence, answerOnly, analysisTokens: canScan ? analysisTokens : undefined };
     const { text: notice, offerLookup } = prepareReportNotice(subagentReports, stillRunning, inputTokens, readerTokens, activity.completed, activity);
     offerReportLookup = offerLookup;
-    // Spend only room left after the reader and the actual evidence. The
-    // analyzer remains discoverable if its schema would crowd either out.
-    offerAnalysis = noticeLimitWithAnalysis !== undefined && estimateTextTokens(notice) <= noticeLimitWithAnalysis;
-    const reviewLimit = offerAnalysis ? noticeLimitWithAnalysis! : reportNoticeBudget(inputTokens) - (offerLookup ? readerTokens : 0);
+    // A complete report needs no extra reader. Only charge the tools
+    // this notice adds, while keeping the actual evidence intact.
+    const available = reportNoticeBudget(inputTokens) - (offerLookup ? readerTokens : 0);
+    offerAnalysis = canScan && estimateTextTokens(notice) + analysisTokens <= available;
+    const reviewLimit = available - (offerAnalysis ? analysisTokens : 0);
     const guidance = reviewed(notice, reviewLimit, activity);
     // Condensing can precede a fold that removes the evidence itself.
     const receipts = prepareReportNotice(subagentReports, stillRunning, 0, 0, undefined, activity).text;

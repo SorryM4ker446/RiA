@@ -103,6 +103,9 @@ test("a repeat hint requires a single current calculation with the same complete
   const context = manager();
   const activity = context.visibleReportEvidence(history, 0);
   assert.equal(activity.repeatedId, id);
+  const equivalent = calculate("case", { where: ["SHIPPED", "Glaze", "glaze"] });
+  assert.equal(context.visibleReportEvidence([...first, ...equivalent], 0).repeatedId, id);
+  assert.equal(context.visibleReportEvidence([...first, ...calculate("boundary", { where: ["shipped ", "glaze"] })], 0).repeatedId, undefined);
   assert.equal(context.visibleReportEvidence([...history, ...calculate("last", { id: "warehouse" })], 0).repeatedId,
     undefined, "a reused call ID must not carry a repeat hint to another report");
   assert.equal(context.visibleReportEvidence(history, first.length).repeatedId, undefined);
@@ -133,6 +136,28 @@ test("a repeat hint requires a single current calculation with the same complete
   }
 });
 
+test("a filtered result never gains a competing literal total on a reread or the last text-only step", () => {
+  const previews = ["inventory", "appendix"].map(id => reportPreview({ id, title: id, status: "done",
+    report: "unabridged ".repeat(3000), error: null, notRun: [] }));
+  const searched = new Map(previews.map(({ id }, index) => [id, [
+    { search: "code", literalHits: 12 + index, passages: 2, boundaries: [] },
+  ]]));
+  const id = previews[0].id;
+  const scan = { query: { id, operation: "distinct" as const, extract: "X[0-9]+" }, answer: "4" };
+  for (const answerOnly of [false, true]) {
+    for (const calculation of [scan, undefined]) {
+      const notice = prepareReportNotice(previews, 0, 32_000, 500, searched, {
+        started: new Set([id]), calculated: new Map([[id, calculation]]), revisited: calculation, answerOnly,
+      });
+      assert.doesNotMatch(notice.text, /exactly 12 occurrences/);
+      assert.match(notice.text, /exactly 13 occurrences/);
+      assert.equal(notice.text.includes("Latest calculation"), !!calculation && !answerOnly);
+      assert.equal(notice.offerLookup, !answerOnly);
+      if (answerOnly) assert.match(notice.text, /If it is incomplete, explain the limitation/);
+    }
+  }
+});
+
 test("a later report lookup keeps the exact visible calculation separate from literal hits", () => {
   const id = "archive";
   const preview = reportPreview({ id, status: "done", title: "Survey", report: "Item. ".repeat(4000),
@@ -147,10 +172,10 @@ test("a later report lookup keeps the exact visible calculation separate from li
     const evidence = context.visibleReportEvidence(history, 0);
     return prepareReportNotice([preview], 0, budget, 500, evidence.completed, evidence).text;
   };
-  function search(source: string, toolCallId = source) {
-    const match = { id: source, status: "done", matches: [{ text: "Item", matchStart: 0, start: 0 }], more: false, literalHits: 1, searchOffset: 0 };
+  function search(source: string, toolCallId = source, term = "Item") {
+    const match = { id: source, status: "done", matches: [{ text: term.repeat(2), matchStart: 0, start: 0 }], more: false, literalHits: 2, searchOffset: 0 };
     history.push(
-      { role: "assistant", content: [{ type: "tool-call", toolName: "checkSubagents", toolCallId, input: { id: source, search: "Item" } }] },
+      { role: "assistant", content: [{ type: "tool-call", toolName: "checkSubagents", toolCallId, input: { id: source, search: term } }] },
       { role: "tool", content: [{ type: "tool-result", toolName: "checkSubagents", toolCallId, output: { type: "json", value: match } }] },
     );
   }
@@ -162,6 +187,9 @@ test("a later report lookup keeps the exact visible calculation separate from li
   assert.match(text, /1 not run/);
   const line = text.split("\n").find(row => row.includes("Latest calculation"))!;
   assert.deepEqual(JSON.parse(line.slice(line.indexOf("{"))), { query, answer: "4" });
+  search(id, "separate", "Warning");
+  assert.match(notice(), /Warning.*exactly 2 occurrences.*separate from the calculation/);
+  assert.doesNotMatch(notice(), /"search":"Item"/);
   assert.doesNotMatch(notice(manager(), 0), /Latest calculation|Q\[0-9\]/);
   assert.doesNotMatch(notice(manager({ state: "Earlier work", calls: ["count"] })), /Latest calculation|Q\[0-9\]/);
   search("another-source");
@@ -192,7 +220,7 @@ test("a calculation reminder keeps the answer and conditions together without re
 
 test("equivalent sets of list separators reuse only a complete visible receipt", async () => {
   const history: ModelMessage[] = [{ role: "user", content: "Check the list" }];
-  for (const [toolCallId, splitOn] of [["first", "●📌A"], ["same", "A📌●●"], ["other", "A📌"]]) {
+  for (const [toolCallId, splitOn] of [["first", "●📌A"], ["same", "A📌●●"], ["other", "A📌"], ["case", "a📌"]]) {
     const name = { toolCallId, toolName: "analyzeReport" };
     const input = { id: "list", operation: "count", splitOn, equals: "w" };
     const value = { id: "list", status: "done", notRunCount: 0, operation: "count", answer: "2",
@@ -205,6 +233,8 @@ test("equivalent sets of list separators reuse only a complete visible receipt",
   const { sent } = results((await manager().prepare(history)).messages);
   assert.equal(JSON.parse(sent.get("same")!).toolCallId, "first");
   assert.match(sent.get("other")!, /w📌w/);
+  assert.match(sent.get("case")!, /w📌w/);
+  assert.equal(manager().visibleReportEvidence(history, 0).repeatedId, undefined);
   const folded = await manager({ state: "Summary", calls: ["first"] }).prepare(history);
   assert.match(results(folded.messages).sent.get("same")!, /w📌w/);
 });

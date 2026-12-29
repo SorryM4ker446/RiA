@@ -801,12 +801,12 @@ export function createStepContext(params: {
       const latest = part?.type === "tool-result" && part.output.type === "json"
         && batch.length === 1 && batch[0].toolName === part.toolName && batch[0].toolCallId === part.toolCallId
         && visible.at(-2) === requestMessage && visible.at(-1) === last ? history.at(-1) : undefined;
-      let repeatedId: string | undefined, revisited: VisibleCalculation | undefined;
+      let repeatedId: string | undefined, revisited: VisibleCalculation | undefined, revisitedSearch: string | undefined;
       let comparison: { earlier: VisibleCalculation; current: VisibleCalculation } | undefined;
       for (const call of history) {
         // A revised calculation supersedes the earlier hint even if its
         // receipt is inconclusive, failed or no longer fully visible.
-        const request = call.input as { id?: string; operation?: string } | undefined;
+        const request = call.input as { id?: string; operation?: string; search?: string } | undefined;
         const id = request?.id;
         const earlier = id && call === latest ? calculated.get(id) : undefined;
         const parallel = id && lastBatch.get(id) === call.batch;
@@ -827,10 +827,14 @@ export function createStepContext(params: {
             // A JSON fragment makes a full scan useful, but still needs
             // the preview warning until the requested evidence is visible.
             if (typeof output.fragment === "string" && output.fragment.length) hasFragment = true;
-            if (output.matches?.length || (typeof output.report === "string" && output.report.trim())) started.add(id);
-            // Only the current lookup can put a past answer next to this
-            // step's evidence. A later read may concern another report.
-            if (call === latest) revisited = calculated.get(id);
+            // Only actual body evidence can recall a past value. A miss
+            // or a fragment may refer to a different part of the task.
+            if (!output.matches?.length && !(typeof output.report === "string" && output.report.trim())) continue;
+            started.add(id);
+            if (call === latest) {
+              revisited = calculated.get(id);
+              if (revisited && output.matches?.length) revisitedSearch = request?.search;
+            }
           }
           if (call.toolName === "analyzeReport" && output.operation && request?.operation === output.operation) {
             const query = analyzeReportInput.safeParse(call.input).data;
@@ -851,15 +855,19 @@ export function createStepContext(params: {
             if (earlier) comparison = { earlier, current };
             // Compare the last single result with complete evidence in this
             // turn, including a return to an earlier query after other work.
-            if (call === latest) {
-              const key = readEvidence(call.toolName, output, call.input)?.key;
-              if (key && calls.some(earlier => earlier !== call && earlier.toolName === call.toolName
-                && readEvidence(earlier.toolName, earlier.output, earlier.input)?.key === key)) repeatedId = id;
+            if (call === latest && readEvidence(call.toolName, output, call.input)) {
+              // An advisory can recognize case-insensitive filters without
+              // replacing either receipt or conflating different proposals.
+              if (calls.some(prior => {
+                if (prior === call || prior.toolName !== call.toolName || !isDeepStrictEqual(prior.output, output)) return false;
+                const other = analyzeReportInput.safeParse(prior.input).data;
+                return other && other.id === id && other.verify === query.verify && !differentConditions(other, query).length;
+              })) repeatedId = id;
             }
           }
         }
       }
-      return { completed: reportSearchProgress([], calls).completed, started, hasFragment, calculated, repeatedId, revisited, comparison, multipleChecks };
+      return { completed: reportSearchProgress([], calls).completed, started, hasFragment, calculated, repeatedId, revisited, revisitedSearch, comparison, multipleChecks };
     },
     setStepNotes(notes: ModelMessage[], condensed?: ModelMessage[]) {
       if (!isDeepStrictEqual(notes, stepNotes)) version++;
