@@ -3,7 +3,8 @@ import { test } from "node:test";
 import { convertToModelMessages, type UIMessage } from "ai";
 import { historicalToolText, historyTextExcerpt, TOOL_HISTORY_CHARACTERS } from "@/lib/chat/tool-history";
 import { buildChatContext, historicalText } from "@/lib/chat/context";
-import { modelHistoryRecords } from "@/lib/chat/step-context";
+import { modelHistoryRecords, withoutToolRecords } from "@/lib/chat/step-context";
+import { projectTerminalInputs } from "@/lib/terminal/model-input";
 import { EMPTY_SUMMARY_STATE, foldIntoState, readSummaryState, recordedFacts, toolCallsIn } from "@/lib/chat/compaction-state";
 
 function terminal(overrides: Record<string, unknown> = {}): UIMessage["parts"][number] {
@@ -109,6 +110,30 @@ test("fixed records retain skipped actions without trusting a free-form reason o
   assert.deepEqual(state.files, [original]);
   assert.deepEqual(state.skills, []);
   assert.deepEqual(state.plan, [{ content: "Check", status: "pending" }]);
+});
+
+test("edit timing stays out of history excerpts while terminal and extension times survive projection", async () => {
+  const local = { status: "done", startedAt: "2025-02-01T01:00:00.000Z", items: [{ path: "changed.txt" }] };
+  const extension = { startedAt: "2025-02-01T02:00:00.000Z" };
+  const parts = ["editProjectFiles", "organizeProjectFile", "organizeExternalProjectFile", "extension-build"].map(name => ({
+    type: `tool-${name}`, toolCallId: name, state: "output-available", input: {},
+    output: name === "extension-build" ? extension : local,
+  } as UIMessage["parts"][number]));
+  const message: UIMessage = { id: "edits", role: "assistant", parts };
+  const model = await convertToModelMessages([message]);
+  for (const excerpt of [historicalText(message), modelHistoryRecords(model, 12_000).join("\n"), JSON.stringify(withoutToolRecords(model))]) {
+    assert.ok(!excerpt.includes(local.startedAt));
+    assert.ok(excerpt.includes(extension.startedAt));
+    assert.match(excerpt, /changed\.txt/);
+  }
+  for (const toolName of ["runTerminalCommand", "checkTerminalCommand", "stopTerminalCommand", "extension-build"]) {
+    const result = { ...extension, finishedAt: "2025-02-01T03:00:00.000Z" };
+    const prompt = [{ role: "tool" as const, content: [{ type: "tool-result" as const, toolName, toolCallId: "call",
+      output: { type: "json" as const, value: result } }] }];
+    const expected = structuredClone(prompt);
+    assert.deepEqual(projectTerminalInputs(prompt), expected);
+  }
+  assert.equal(local.startedAt, "2025-02-01T01:00:00.000Z");
 });
 
 test("generic and dynamic tool records prioritize output and errors over large input", () => {

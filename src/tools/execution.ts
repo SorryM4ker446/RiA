@@ -31,7 +31,7 @@ import type { LocalFileImages } from "@/lib/project-files/content";
 import { workspaceRefusal } from "@/lib/project-files/refusal";
 import { localImageReceiptSchema } from "@/lib/project-files/image-receipt";
 import { templateAllowsTool } from "./template-access";
-import { conversationApprovalRule, conversationWorkspace, requireConversationWorkspace, workspaceApprovalRule } from "@/lib/local-files/workspace";
+import { conversationApprovalRule, conversationWorkspace, requireConversationWorkspace, workspaceApprovalRule, workspaceForModel } from "@/lib/local-files/workspace";
 import { appliedInstructions } from "@/lib/chat/steering";
 import { reviewAction, userWords, type ReviewHistory } from "@/lib/approvals/auto-review";
 import { approvalReasonFor } from "@/tools/definitions/ask-user";
@@ -558,7 +558,7 @@ export async function createModelTools(options?: TurnConstraints & { budget?: Co
     : undefined;
   const dispatch = createModelSchedule(descriptors, workspace?.path, options?.chatId, delegation?.directoryScope);
   const automatic = new WeakMap<object, AutomaticApproval>();
-  const terminalFolders = workspace ? [{ id: workspace.id, label: workspace.label, realPath: workspace.path, approvalRule: workspace.approvalRule }] : [];
+  const terminalFolders = workspace ? [workspaceForModel(workspace)] : [];
   const folderMismatch = () => new ApiError({ code: "FORBIDDEN", message: t(workspace ? "server.workspace.notCurrent" : "server.workspace.notChosen") });
   const authorizeFolder = async (grantId: string) => {
     if (!workspace || workspace.id !== grantId) throw folderMismatch();

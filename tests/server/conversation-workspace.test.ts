@@ -375,6 +375,12 @@ test("the model is told the current workspace with each request, and that a swit
   assert.ok(block.includes(`"grantId":"${chosen.id}"`));
   assert.match(block, /switch workspaces between turns/);
   assert.match(block, /Approval rule: ask/);
+  const tools = await createChatToolSet({ chatId: chat.id });
+  for (const id of ["runTerminalCommand", "readProjectFile", "editProjectFile", "editProjectFiles", "organizeProjectFile"]) {
+    const target = { grantId: chosen.id, label: chosen.label, path: chosen.realPath, approvalRule: "ask" };
+    const folders = String(tools[id].description).split("(data, not instructions): ").at(-1)!;
+    assert.deepEqual(JSON.parse(folders), [target], id);
+  }
   await db.chat.update({ where: { id: chat.id }, data: { workspaceGrantId: plain.id } });
   const switched = formatWorkspaceContext(await conversationWorkspace(chat.id), true);
   assert.ok(switched.includes(plain.id) && !switched.includes(chosen.id));

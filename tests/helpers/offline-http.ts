@@ -756,7 +756,7 @@ if (process.env.RIA_HTTP_FIXTURE === "1") {
           const expectedHash = createHash("sha256").update(oldText).digest("hex").slice(0, 16);
           const calls = edits.map((edit, index) => ({
             index, id: "profile-edit-" + index, type: "function",
-            function: { name: "editProjectFile", arguments: JSON.stringify({ grantId: folders[0]?.id, path: edit.path,
+            function: { name: "editProjectFile", arguments: JSON.stringify({ grantId: folders[0]?.grantId, path: edit.path,
               ...(edit.path === "src/theme.ts" ? { expectedHash, edits: [{ oldText, newText: edit.text }] } : { content: edit.text }) }) },
           }));
           return "data: " + JSON.stringify({ ...base, choices: [{ index: 0, delta: { role: "assistant", tool_calls: calls }, finish_reason: "tool_calls" }] }) + "\n\ndata: [DONE]\n\n";
@@ -796,7 +796,7 @@ if (process.env.RIA_HTTP_FIXTURE === "1") {
             "if ($child.HasExited -or $worker.HasExited) { throw 'child exited early' }",
             "[Console]::WriteLine(('{0} {1}' -f $child.Id, $worker.Id))", "Start-Sleep -Seconds 30",
           ].join("; ");
-          const args = { grantId: fileEditRequest || toolEditRequest ? folders[0]?.id : /GRANT_ID=([a-zA-Z0-9_-]+)/.exec(prompt)?.[1], command,
+          const args = { grantId: fileEditRequest || toolEditRequest ? folders[0]?.grantId : /GRANT_ID=([a-zA-Z0-9_-]+)/.exec(prompt)?.[1], command,
             ...(prompt.includes("TERMINAL_CHILD_TIMEOUT") ? { timeoutSeconds: 5 } : {}),
             ...(interactive ? { interactive: true } : {}), ...(prompt.includes("TERMINAL_BACKGROUND") ? { runInBackground: true } : {}) };
           const reasoning = prompt.includes("TERMINAL_REASONING_LARGE") ? `data: ${JSON.stringify({ ...base, choices: [{ index: 0, delta: { role: "assistant", reasoning: "r".repeat(141_815) }, finish_reason: null }] })}\n\n` : "";

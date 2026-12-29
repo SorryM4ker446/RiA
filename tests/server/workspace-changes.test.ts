@@ -1072,6 +1072,12 @@ test("a directory move and explicit replacement are approved together, tracked a
   assert.equal(bound.binding.entries.at(-1)?.replaces?.bytes, 8);
   const result = await applyOrganize(organizeInput.parse(JSON.parse(JSON.stringify(bound))), ws);
   assert.equal(result.status, "done", JSON.stringify(result.items));
+  assert.deepEqual(result.fileChanges.files.find(file => file.path === "dst/sub/data.bin")?.after,
+    { bytes: 3, hash: contentHash(Buffer.from([0, 42, 255])) });
+  assert.deepEqual(result.fileChanges.files.find(file => file.path === "target.txt")?.after,
+    { bytes: 3, hash: contentHash(Buffer.from("new")) });
+  assert.equal(result.fileChanges.files.find(file => file.path === "src/sub/data.bin")?.after, null);
+  assert.doesNotMatch(JSON.stringify(result.fileChanges), /[a-f0-9]{64}/);
   assert.deepEqual(await readFile(ws.file("dst/sub/data.bin")), Buffer.from([0, 42, 255]));
   await assert.rejects(readFile(ws.file("src")), { code: "ENOENT" });
   assert.equal(await readFile(ws.file("target.txt"), "utf8"), "new");

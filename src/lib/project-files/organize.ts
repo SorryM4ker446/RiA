@@ -16,6 +16,7 @@ import { ApiError } from "@/lib/server/api-error";
 import { terminalGrant } from "@/lib/terminal/grant";
 import { runProjectChanges, type ChangeOwner } from "./changes";
 import { publishEditConflict, readBoundVersion, verifyBoundVersion } from "./service";
+import { projectFileVersionHash } from "./text";
 import { MAX_ENTRIES, organizeInput, type OrganizeItem as Item, type OrganizeEntry as Entry } from "./inputs/changes";
 
 export { modelOrganize, organizeInput } from "./inputs/changes";
@@ -310,7 +311,7 @@ export async function applyOrganize(input: Input, owner: ChangeOwner, signal?: A
         authorizePublish: authorizeChange });
       copiedVersion = await finish(destination.relativePath, result, saved, verifyCopy);
       return [{ path: destination.relativePath, kind: before ? "modified" as const : "created" as const,
-        before: before ? { bytes: before.length } : null, after: stats }];
+        before: before ? { bytes: before.length } : null, after: { ...stats, hash: projectFileVersionHash(hash) } }];
     } });
     if (binding.operation !== "copy") removals.push({ path: source.relativePath, action: "remove", apply: async () => {
       using saved = await checkpoint(source, fileBytes, null, { before: fileMetadata, after: null });

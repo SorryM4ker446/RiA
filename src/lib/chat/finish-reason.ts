@@ -3,7 +3,7 @@ import { failedOperation, operationKey, reportedOutcome, toolStepState } from ".
 import { TerminalOutcomes } from "./terminal-outcomes";
 import { reportWithHeldActions } from "@/lib/agents/report-status";
 import { isTerminalOutputTool } from "@/lib/terminal/model-output";
-import { workspaceFileKey } from "@/lib/terminal/file-change-summary";
+import { TerminalArtifacts } from "./terminal-artifacts";
 import type { Completion, TurnResult } from "./turn-result";
 
 export { toolStepState };
@@ -102,13 +102,12 @@ export function deliveryEvidence(operations: Operation[], unverified = false, re
   const linkedPages = new Map<string, Set<number>>();
   const rejectedQueries = new Set<string>();
   const commands = new TerminalOutcomes();
-  const roots = new Map<unknown, string>();
+  const artifacts = new TerminalArtifacts();
   const agents = new Set<string>();
   const finishedAgents = new Set<string>();
   // Include the launch in a resumed reply even if the corresponding check
   // was delivered out of order. Reading a prior report is a separate task.
   const launched = new Set(operations.filter(op => op.toolName === "runSubagent").map(op => record(op.output).id));
-  const files = new Set<string>();
   let plan: boolean | undefined;
   let evidence = received.length > 0;
   for (const operation of operations) {
@@ -147,24 +146,19 @@ export function deliveryEvidence(operations: Operation[], unverified = false, re
         if (empty || completesReportRetry(positions, operation)) rejectedQueries.delete(query);
       }
     }
-    const grant = value.grantId ?? record(input).grantId;
-    const fileKey = (path: string) => JSON.stringify([grant, workspaceFileKey(roots.get(grant), path)]);
     if (isTerminalOutputTool(toolName)) {
+      if (toolName === "runTerminalCommand") artifacts.launch(input, value);
       const outcome = commands.observe(toolName, input, value, state === "output-available");
       // A repeated check must not invalidate a later read. Failed and
       // stopped commands can leave files even if another attempt succeeds.
       if (outcome !== "completed" && outcome !== "failed") continue;
       if (outcome === "completed") evidence = true;
-      const root = value.workspaceRoot ?? value.cwd;
-      if (typeof root === "string") roots.set(grant, root);
-      const changes = record(value.fileChanges);
-      if (changes.complete === false) unverified = true;
-      if (Array.isArray(changes.files)) for (const file of changes.files) {
-        const path = record(file).path;
-        if (typeof path === "string") files.add(fileKey(path));
-      }
+      if (record(value.fileChanges).complete === false) unverified = true;
+      artifacts.terminal(input, value, outcome === "completed");
       continue;
     }
+    if (state === "output-available" && ["editProjectFile", "editProjectFiles", "organizeProjectFile",
+      "editExternalProjectFile", "organizeExternalProjectFile"].includes(toolName)) artifacts.edit(input, value);
     const key = operationKey(toolName, input);
     const agent = toolName === "runSubagent" || reading;
     if (agent) {
@@ -199,14 +193,10 @@ export function deliveryEvidence(operations: Operation[], unverified = false, re
     }
     if (value.status === "running" || toolName === "findExtensionTools" || (toolName === "analyzeReport" && value.answer == null)
       || (toolName === "checkSubagents" && (!value.id || (Array.isArray(value.matches) && !value.matches.length)))) continue;
-    if (toolName === "readProjectFile" && observedContent(value)) {
-      const media = value.kind === "local-file-image" || value.kind === "local-file-document";
-      const path = media && (!roots.has(grant) || typeof value.path !== "string") ? record(input).path : value.path;
-      if (typeof path === "string") files.delete(fileKey(path));
-    }
+    if (toolName === "readProjectFile" && observedContent(value)) artifacts.read(input, value);
     evidence = true;
   }
-  if (unverified || commands.pending.size || commands.failures.size || unresolved.size || files.size || (plan !== undefined && (!plan || !evidence))
+  if (unverified || commands.pending.size || commands.failures.size || unresolved.size || artifacts.pending || (plan !== undefined && (!plan || !evidence))
     || rejectedQueries.size) {
     return { delivery: "unverified", reason: "awaiting-verification" };
   }

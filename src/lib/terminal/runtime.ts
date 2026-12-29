@@ -15,10 +15,11 @@ import { ApiError } from "@/lib/server/api-error";
 import { t, tf } from "@/lib/locale";
 import { spawnPowerShell } from "./powershell";
 import { resolveTerminalShell, verifyTerminalShell, type TerminalShell } from "./shell";
-import { captureFileSnapshot, compareFileSnapshots } from "./file-changes";
+import { captureFileSnapshot, checkArtifact, compareFileSnapshots } from "./file-changes";
 import { findTerminalOutput, openTerminalLog, retainedTerminalLog, type TerminalLogWriter } from "./logs";
 import { registerBackgroundCommand, recordBackgroundCommandResult, backgroundTerminalResultSchema } from "./background-records";
-import { resolveTerminalEnvironment } from "./environment";
+import { resolveTerminalEnvironment, type TerminalSources } from "./environment";
+import { projectRequirements, toolResolution } from "./tool-resolution";
 import { type TerminalWrite, TERMINAL_LIMITS, TERMINAL_UNATTENDED_TIMEOUT_SECONDS, terminalInputSchema, terminalRuntimeAllowed, type TerminalCommandUpdate, type TerminalInput, type TerminalOutputCondition, type TerminalOutputEvidence, type TerminalSessionView } from "./schema";
 
 export { terminalGrant } from "./grant";
@@ -101,6 +102,7 @@ async function recordedExit(id: string, missing: ApiError, source: "card" | { ch
   if (grant.updatedAt.toISOString() !== record.grantRevision) throw refuse(t("server.terminal.bindingChanged"));
   await requireConversationWorkspace(record.run.chatId, grant.id);
   return { ...result, historical: true, exitCode: saved.exitCode, id, grantId: grant.id, cwd: saved.cwd ?? grant.realPath, command: record.command,
+    ...(saved.fileChanges?.files.length ? { grantRevision: record.grantRevision } : {}),
     ...(saved.cwd && saved.cwd !== grant.realPath ? { workspaceRoot: grant.realPath } : {}), ...(log ? { log } : {}),
     startedAt: record.startedAt.toISOString(), truncated: outputOmitted, background: true,
     shell: saved.shell ?? (process.platform === "win32" ? "Windows PowerShell" : "sh (test)") };
@@ -178,6 +180,7 @@ function takeUpdate(session: Session, outputEvidence?: TerminalOutputEvidence): 
   const { command: _command, stdout: _stdout, stderr: _stderr, ...view } = session.view;
   const log = session.logReference();
   return { ...view, ...(log ? { log } : {}), newStdout: stdout, newStderr: stderr, ...(omittedBytes ? { omittedBytes } : {}),
+    ...(view.fileChanges?.files.length ? { grantRevision: session.grantRevision } : {}),
     ...(session.modelOutputOmitted ? { modelOutputOmitted: true } : {}), ...(outputEvidence ? { outputEvidence } : {}) };
 }
 
@@ -322,16 +325,19 @@ export async function runTerminalCommand(raw: TerminalInput, signal?: AbortSigna
       (await executionRefusal({ runId, chatId: options.chatId, subagentId: options.subagentId })) === null);
     if (!options.canStartStep && !await canStart()) return await finishBeforeLaunch();
     if (signal?.aborted || stopping) return await finishBeforeLaunch();
-    const beforeFiles = await captureFileSnapshot(grant.realPath);
+    const beforeFiles = await captureFileSnapshot(grant.realPath, input.verifyFile);
     if (signal?.aborted || stopping) return await finishBeforeLaunch();
     if (background && runId) {
       await registerBackgroundCommand(runId, binding.revision, view);
       backgroundRecorded = true;
     }
     let env = terminalEnvironment();
+    let sources: TerminalSources | undefined;
+    const inspection = input.inspectTool;
+    if (inspection && !shell) throw refuse(t("server.terminal.desktopOnly"));
     if (shell) {
       await verifyTerminalShell(shell, signal);
-      env = await resolveTerminalEnvironment(shell.path, env, signal);
+      env = await resolveTerminalEnvironment(shell.path, env, signal, inspection ? observed => { sources = observed; } : undefined);
     }
     if (signal?.aborted || stopping) return await finishBeforeLaunch();
     if (background) logWriter = await openLog("", "").catch(() => null);
@@ -481,12 +487,30 @@ export async function runTerminalCommand(raw: TerminalInput, signal?: AbortSigna
     try {
       const currentGrant = await db.directoryGrant.findUnique({ where: { id: input.grantId } });
       if (currentGrant && !currentGrant.revokedAt && currentGrant.updatedAt.toISOString() === binding.revision) {
-        const afterFiles = await captureFileSnapshot(grant.realPath);
+        const afterFiles = await captureFileSnapshot(grant.realPath, input.verifyFile);
         view.fileChanges = compareFileSnapshots(beforeFiles, afterFiles);
+        if (input.verifyFile) {
+          await resolveCommandDirectory(input, signal);
+          await options.verifyWorkspaceTarget?.();
+          signal?.throwIfAborted();
+          if (!stopping) view.fileCheck = checkArtifact(input.verifyFile, beforeFiles, afterFiles, view);
+        }
       } else view.fileChanges = { files: [], complete: false };
     } catch {
       // Missing change observations must not overwrite the command's actual result.
       view.fileChanges = { files: [], complete: false };
+    }
+    if (input.verifyFile && !view.fileCheck) view.fileCheck = { path: input.verifyFile, status: "unavailable" };
+    // The final snapshot may take time. Only publish inspection details once
+    // the workspace is still current after both the snapshot and the reads.
+    if (inspection && sources && view.status === "completed" && !view.truncated) {
+      await resolveCommandDirectory(input, signal);
+      await options.verifyWorkspaceTarget?.();
+      const requirements = await projectRequirements(grant.realPath, binding.cwd, inspection, signal);
+      await resolveCommandDirectory(input, signal);
+      await options.verifyWorkspaceTarget?.();
+      signal?.throwIfAborted();
+      if (!stopping) view.toolResolution = toolResolution(inspection, view.stdout, env, sources, requirements);
     }
   } catch (error) {
     if (!child && (signal?.aborted || stopping)) return await finishBeforeLaunch();

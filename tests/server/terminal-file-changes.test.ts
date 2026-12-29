@@ -1,4 +1,5 @@
 import assert from "node:assert/strict";
+import { createHash } from "node:crypto";
 import { after, test } from "node:test";
 import { link, mkdtemp, mkdir, readFile, realpath, rm, symlink, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
@@ -11,7 +12,7 @@ const cleanup = createTestDatabase();
 const { db } = await import("@/db");
 const { createGrant, listGrants, revokeGrant } = await import("@/lib/local-files/grants");
 const { bindTerminalApproval, runTerminalCommand, getTerminalSession } = await import("@/lib/terminal/runtime");
-const { captureFileSnapshot, compareFileSnapshots } = await import("@/lib/terminal/file-changes");
+const { captureFileSnapshot, compareFileSnapshots, FILE_SNAPSHOT_LIMITS } = await import("@/lib/terminal/file-changes");
 const { collectEditedFiles } = await import("@/lib/terminal/file-change-summary");
 
 test("moving a local file keeps each directory and recovery reference even with identical names", () => {
@@ -74,10 +75,105 @@ test("terminal results report actual created, modified and deleted files, includ
   assert.equal(result.status, "completed", result.stderr);
   assert.equal(result.fileChanges?.complete, true);
   assert.deepEqual(Object.fromEntries(result.fileChanges!.files.map(file => [file.path, file.kind])), { "source.ts": "modified", "obsolete.txt": "deleted", "新增.md": "created" });
-  assert.deepEqual(result.fileChanges!.files.find(file => file.path === "source.ts")!.after, { bytes: 24, lines: 1 });
+  const hash = createHash("sha256").update("export const value = 2;\n").digest("hex").slice(0, 16);
+  assert.deepEqual(result.fileChanges!.files.find(file => file.path === "source.ts")!.after, { bytes: 24, lines: 1, hash });
   assert.equal(result.fileChanges!.files.find(file => file.path === "obsolete.txt")!.after, null);
   assert.equal((await run(grant.id, win ? "Get-Content -LiteralPath 'source.ts'" : "cat source.ts")).fileChanges!.files.length, 0);
   assert.equal((await readFile(path.join(grant.realPath, "新增.md"), "utf8")), "# Done\n");
+});
+
+test("copying over a terminal artifact requires a read or validation of the replacement bytes", async () => {
+  const { bindOrganize, applyOrganize } = await import("@/lib/project-files/organize");
+  const { readProjectFile } = await import("@/lib/project-files/service");
+  const { deliveryEvidence } = await import("@/lib/chat/finish-reason");
+  const grant = await folder();
+  const grantId = grant.id, target = "output.txt";
+  const { id: chatId } = await db.chat.create({ data: { title: "Replace output", workspaceGrantId: grantId } });
+  const { id: runId } = await db.agentRun.create({ data: { chatId, goal: "Replace output" } });
+  await writeFile(path.join(grant.realPath, "replacement.txt"), "new");
+  const terminal = async (command: string, verifyFile?: string) => {
+    const input = await bindTerminalApproval({ grantId, command, verifyFile });
+    const output = await runTerminalCommand(input);
+    assert.equal(output.status, "completed", output.stderr);
+    return { toolName: "runTerminalCommand", state: "output-available", input, output };
+  };
+  const read = async () => {
+    const input = { grantId, path: target, startLine: 1, lineCount: 10 };
+    return { toolName: "readProjectFile", state: "output-available", input, output: await readProjectFile(input) };
+  };
+  const built = await terminal(win ? "[IO.File]::WriteAllText('output.txt', 'old')" : "printf old > output.txt");
+  const original = await read();
+  assert.equal(deliveryEvidence([built, original]).delivery, "reported");
+  const input = await bindOrganize({ grantId, operation: "copy", path: "replacement.txt", destination: target, overwrite: true });
+  const output = await applyOrganize(input, { chatId, runId, recordProgress: async () => {} });
+  assert.equal(output.status, "done", JSON.stringify(output.items));
+  assert.ok(Number.isFinite(Date.parse(output.startedAt)));
+  const copied = { toolName: "organizeProjectFile", state: "output-available", input, output };
+  const steps = [built, original, copied];
+  assert.equal(deliveryEvidence(steps).delivery, "unverified");
+  assert.equal(deliveryEvidence([...steps, original]).delivery, "unverified");
+  assert.equal(deliveryEvidence([...steps, await read()]).delivery, "reported");
+  const checked = await terminal(win ? "(Get-FileHash -LiteralPath 'output.txt' -Algorithm SHA256).Hash"
+    : "sha256sum output.txt | cut -d ' ' -f 1", target);
+  assert.equal(checked.output.fileCheck?.status, "matched");
+  assert.equal(deliveryEvidence([...steps, checked]).delivery, "reported");
+});
+
+test("a restored background snapshot stays behind a later checked edit in the saved reply", async () => {
+  const { bindProjectEdit, applyProjectEdit, readProjectFile } = await import("@/lib/project-files/service");
+  const { checkTerminalCommand } = await import("@/lib/terminal/runtime");
+  const { sessions } = await import("@/lib/terminal/live-sessions");
+  const { deliveryEvidence } = await import("@/lib/chat/finish-reason");
+  const { encodePersistedAssistantToolMessage, decodePersistedAssistantToolMessage } = await import("@/lib/ai/ui-message");
+  const grant = await folder();
+  const grantId = grant.id, filename = "output.txt";
+  const { id: chatId } = await db.chat.create({ data: { title: "Edit after exit", workspaceGrantId: grantId } });
+  const { id: runId } = await db.agentRun.create({ data: { chatId, goal: "Write output" } });
+  const launch = await bindTerminalApproval({ grantId, runInBackground: true,
+    command: win ? "[IO.File]::WriteAllText('output.txt', 'old')" : "printf old > output.txt" });
+  const { id } = await runTerminalCommand(launch, undefined, runId, { chatId });
+  await sessions().get(id)!.done;
+  sessions().delete(id);
+  const read = { grantId, path: filename, startLine: 1, lineCount: 10 };
+  const before = await readProjectFile(read);
+  const edit = await bindProjectEdit({ grantId, path: filename, expectedHash: before.hash, content: "verified" });
+  const saved = await applyProjectEdit(edit, undefined, { chatId, runId });
+  const current = await readProjectFile(read);
+  const exit = await checkTerminalCommand(id, chatId);
+  assert.equal(exit.status, "completed");
+  assert.equal(exit.historical, true);
+  assert.ok(Date.parse(exit.finishedAt!) < Date.parse(saved.startedAt));
+  const result = decodePersistedAssistantToolMessage(encodePersistedAssistantToolMessage({
+    type: "assistant-tool-message", text: "Done", tools: [
+      { toolCallId: "edit", toolName: "editProjectFile", state: "output-available", input: edit, output: saved },
+      { toolCallId: "read", toolName: "readProjectFile", state: "output-available", input: read, output: current },
+      { toolCallId: "late", toolName: "checkTerminalCommand", state: "output-available", input: { id }, output: exit },
+    ],
+  }))!;
+  assert.equal(deliveryEvidence(result.tools).delivery, "reported");
+  assert.equal(deliveryEvidence([result.tools[0], result.tools[2]]).delivery, "unverified");
+  const summary = collectEditedFiles(result.tools.map(tool => ({ ...tool, type: "tool-" + tool.toolName })));
+  assert.deepEqual(summary.files, [{ ...saved.fileChanges.files[0], kind: "created", before: null,
+    grantId, cwd: grant.realPath, observed: true }]);
+});
+
+test("a newly observed file without a digest keeps the change list partial even on subsequent walks", async t => {
+  const grant = await folder();
+  const { readBytes } = FILE_SNAPSHOT_LIMITS;
+  t.after(() => { Object.assign(FILE_SNAPSHOT_LIMITS, { readBytes }); });
+  Object.assign(FILE_SNAPSHOT_LIMITS, { readBytes: 4 });
+  const before = await captureFileSnapshot(grant.realPath);
+  await writeFile(path.join(grant.realPath, "large.bin"), "large");
+  const after = await captureFileSnapshot(grant.realPath);
+  const changes = compareFileSnapshots(before, after);
+  assert.deepEqual(changes, { complete: false, files: [{ path: "large.bin", kind: "created", before: null, after: { bytes: 5 } }] });
+  const untouched = await captureFileSnapshot(grant.realPath);
+  assert.deepEqual(compareFileSnapshots(after, untouched), { complete: false, files: [] });
+  Object.assign(FILE_SNAPSHOT_LIMITS, { readBytes });
+  const hashed = await captureFileSnapshot(grant.realPath);
+  assert.deepEqual(compareFileSnapshots(untouched, hashed), { complete: false, files: [] });
+  const cached = await captureFileSnapshot(grant.realPath);
+  assert.deepEqual(compareFileSnapshots(hashed, cached), { complete: true, files: [] });
 });
 
 test("failed and stopped commands retain the file changes actually written before exit", async () => {
@@ -177,4 +273,23 @@ test("checking a terminal exit again cannot undo a later edit or bring back a de
   }
   const another = part("tool-runTerminalCommand", { ...first, id: "third" });
   assert.deepEqual(collectEditedFiles([...observed, deleted, another]).files, [{ ...created, ...target, observed: true }]);
+});
+
+test("the file summary uses exit order even when the first check of a command comes late", () => {
+  const target = { grantId: "folder", cwd: "D:\\project" };
+  const part = (second: number, files: object[]) => ({
+    type: "tool-checkTerminalCommand", state: "output-available", output: { ...target,
+      id: String(second), status: "completed", finishedAt: new Date(1000 * second).toISOString(), fileChanges: { complete: true, files },
+    },
+  });
+  const first = { path: "result.txt", kind: "created", before: null, after: { bytes: 11 } };
+  const second = { ...first, kind: "modified", before: first.after, after: { bytes: 22 } };
+  const third = { ...first, kind: "deleted", before: second.after, after: null };
+  assert.deepEqual(collectEditedFiles([part(2, [second]), part(1, [first])]).files,
+    [{ ...first, ...target, after: { bytes: 22 }, observed: true }]);
+  assert.deepEqual(collectEditedFiles([part(2, [second]), part(3, [third]), part(1, [first])]).files, []);
+  assert.equal(collectEditedFiles([part(1, [first, { ...first, path: "RESULT.txt" }])]).files.length, 2);
+  const recreated = { ...part(4, [first]), type: "tool-editProjectFile" };
+  assert.deepEqual(collectEditedFiles([part(1, [first]), part(3, [third]), recreated, part(2, [second])]).files,
+    [{ ...first, ...target }]);
 });

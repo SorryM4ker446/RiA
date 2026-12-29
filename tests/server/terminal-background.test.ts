@@ -383,6 +383,35 @@ for (const delivery of ["unread", "during preflight", "checked", "cleared", "sav
   });
 }
 
+test("a later reply can verify a background artifact under its original grant before and after restart", async () => {
+  const { forgetTerminalSessions } = await import("@/lib/terminal/live-sessions");
+  const { deliveryEvidence } = await import("@/lib/chat/finish-reason");
+  const grant = await folder();
+  const { id: chatId } = await db.chat.create({ data: { title: "Artifact", workspaceGrantId: grant.id } });
+  const run = await db.agentRun.create({ data: { chatId, goal: "Produce a file" } });
+  const filename = "payload.bin";
+  const write = win ? "[IO.File]::WriteAllBytes('payload.bin', [byte[]](0, 254, 255, 42))" : "printf '\\000\\376\\377\\052' > payload.bin";
+  const producer = await background(grant.id, write);
+  const { id } = await runTerminalCommand(producer, undefined, run.id, { chatId });
+  const live = await checkTerminalCommand(id, chatId, 30);
+  assert.equal(live.status, "completed", live.newStderr);
+  forgetTerminalSessions();
+  const saved = await checkTerminalCommand(id, chatId);
+  assert.equal(saved.historical, true);
+  const command = win ? "(Get-FileHash -LiteralPath 'payload.bin' -Algorithm SHA256).Hash" : "sha256sum payload.bin | cut -d ' ' -f 1";
+  const input = await bindTerminalApproval({ grantId: grant.id, verifyFile: filename, command });
+  const output = await runTerminalCommand(input, undefined, undefined, { chatId });
+  assert.equal(output.fileCheck?.status, "matched", output.stderr);
+  const validated = { toolName: "runTerminalCommand", state: "output-available", input, output };
+  for (const result of [live, saved]) {
+    const checked = { toolName: "checkTerminalCommand", state: "output-available", input: { id }, output: result };
+    assert.equal(deliveryEvidence([checked]).delivery, "unverified");
+    assert.equal(deliveryEvidence([checked, validated]).delivery, "reported");
+    const other = { ...input, binding: { ...input.binding, revision: "other" } };
+    assert.equal(deliveryEvidence([checked, { ...validated, input: other }]).delivery, "unverified");
+  }
+});
+
 for (const loss of ["expiry", "capacity", "restart"]) {
   test(`a saved background exit remains a read-only excerpt after ${loss}`, async t => {
     const { sessions, forgetTerminalSessions } = await import("@/lib/terminal/live-sessions");

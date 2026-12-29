@@ -103,7 +103,7 @@ export async function readProjectFile(input: ReadProjectFileInput & TextColumns,
   await verifyWorkspace?.();
   await recheckProjectGrant(grant, directoryScope);
   signal?.throwIfAborted();
-  return { grantId: grant.id, ...output, ...(instructions ? { instructions } : {}) };
+  return { grantId: grant.id, grantRevision: grant.updatedAt.toISOString(), ...output, ...(instructions ? { instructions } : {}) };
 }
 
 export async function recheckProjectGrant(grant: Awaited<ReturnType<typeof terminalGrant>>, directoryScope?: DelegatedDirectory) {
@@ -139,11 +139,18 @@ export async function readProjectFileForChat(input: z.infer<typeof readProjectFi
   }
   const relative = await resolveProjectFile(grant, target.absolute, "read");
   const instructions = await readScopedProjectInstructions(grant, posix.dirname(relative.relativePath), signal);
+  // Rendered pages, extracted cells and resized images can differ from
+  // their source. Bind the read to the original bytes, without a second read.
+  let sourceHash: string | undefined;
   const source = {
     path: target.absolute,
     version: target.identity,
     imageId,
-    read: () => readBoundVersion(target.absolute, target.identity, signal),
+    read: async () => {
+      const bytes = await readBoundVersion(target.absolute, target.identity, signal);
+      sourceHash = contentHash(bytes);
+      return bytes;
+    },
     verify: async () => {
       const current = await resolve();
       if (current.absolute !== target.absolute || current.identity !== target.identity) throw refuse(t("server.externalFile.changed"));
@@ -153,10 +160,11 @@ export async function readProjectFileForChat(input: z.infer<typeof readProjectFi
     const output = await readTable(await source.read(), structured, input.table ?? tableRange.parse({}), signal);
     await source.verify();
     signal?.throwIfAborted();
-    return { ...output, path: relative.relativePath, grantId: grant.id, ...(instructions ? { instructions } : {}) };
+    return { ...output, path: relative.relativePath, grantId: grant.id, grantRevision: grant.updatedAt.toISOString(),
+      sourceHash, ...(instructions ? { instructions } : {}) };
   }
   const output = await readLocalFileContent(format!, source, input, images, signal);
-  return { ...output, grantId: grant.id, ...(output.kind === "local-file-image" ? { grantRevision: grant.updatedAt.toISOString() } : {}),
+  return { ...output, grantId: grant.id, grantRevision: grant.updatedAt.toISOString(), sourceHash,
     ...(instructions ? { instructions } : {}) };
 }
 
@@ -351,6 +359,7 @@ export async function applyProjectEdit(input: EditProjectFileInput, signal?: Abo
     if ((scoped?.instructionsVersion ?? null) !== (binding.instructionsVersion ?? null)) throw refuse(t("server.projectBrowse.instructionsChanged"));
   };
   return withFileWriteLock(target.absolutePath, async () => {
+    const startedAt = new Date().toISOString();
     signal?.throwIfAborted();
     await verifyInstructions();
     const plan = await planEdit(input, grant, signal);
@@ -405,7 +414,7 @@ export async function applyProjectEdit(input: EditProjectFileInput, signal?: Abo
     }
     await commit.finish();
     return {
-      grantId: grant.id, cwd: grant.realPath, path: plan.target.relativePath, created: plan.created,
+      grantId: grant.id, cwd: grant.realPath, path: plan.target.relativePath, created: plan.created, startedAt,
       beforeHash: plan.beforeHash, hash: plan.afterHash, added: plan.added, removed: plan.removed, diff: plan.diff,
       ...(recovery ? { recovery } : {}),
       fileChanges: { complete: true, files: [{ path: plan.target.relativePath, kind: plan.created ? "created" as const : "modified" as const,

@@ -56,8 +56,16 @@ export function stripLegacyTerminalFields(output: unknown) {
 
 /** The command result as the model reads it. */
 export function terminalResultForModel(output: unknown) {
-  const result = stripLegacyTerminalFields(output);
-  if (!result || typeof result !== "object" || Array.isArray(result)) return result;
+  const captured = stripLegacyTerminalFields(output);
+  if (!captured || typeof captured !== "object" || Array.isArray(captured)) return captured;
+  const changes = (captured as { fileChanges?: { complete?: unknown; files?: unknown } }).fileChanges;
+  const binary = changes?.complete === true && Array.isArray(changes.files) && changes.files.some(file =>
+    file?.after?.lines === undefined && file?.after?.bytes > 0 && typeof file.after.hash === "string");
+  const result = binary ? { ...captured, fileCheckHint: [
+    "If a binary here is a deliverable, check it before reporting it ready. Keep validation within the user's write limits.",
+    "For a format readProjectFile cannot inspect, use runTerminalCommand again with both command (the validation script) and verifyFile (the workspace-relative path string).",
+    "Test the contents, fail on errors, then print exactly one SHA-256 digest line for those bytes, e.g. (Get-FileHash -LiteralPath $path -Algorithm SHA256).Hash. Confirm fileCheck.status is matched.",
+  ].join(" ") } : captured;
   const view = result as Streams;
   const update = "newStdout" in view;
   const outField = update ? "newStdout" : "stdout", errField = update ? "newStderr" : "stderr";

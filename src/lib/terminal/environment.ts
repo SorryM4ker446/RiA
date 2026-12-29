@@ -90,26 +90,48 @@ export function mergeConfiguredTerminalEnvironment(launch: Readonly<Record<strin
     }
     return setting ? resolve(setting) : undefined;
   }
+  function fromSettings(name: string, setting: Configured[string] | undefined) {
+    return name !== "PATH" && (setting?.machine || standardNames.includes(name)) && !usesLaunch(name);
+  }
   for (const [name, setting] of Object.entries(configured)) {
     // User-only settings can resolve references without becoming ambient variables.
-    if (name === "PATH" || (!setting.machine && !standardNames.includes(name)) || usesLaunch(name)) continue;
+    if (!fromSettings(name, setting)) continue;
     const value = expand(name, setting.user ?? setting.machine);
     if (value !== undefined) env[name] = value;
   }
   const search = inherited.PATH ? inherited.PATH.split(";") : [];
   const seen = new Set(search.map(pathKey));
-  const persisted = [
-    ...configuredPathEntries(expand("PATH", configured.PATH?.machine)),
-    ...configuredPathEntries(expand("PATH", configured.PATH?.user)),
-  ];
-  for (const entry of persisted) {
-    const key = pathKey(entry);
-    if (seen.has(key)) continue;
-    seen.add(key);
-    search.push(entry);
+  const launchCount = search.length;
+  let machineEnd = launchCount;
+  for (const scope of ["machine", "user"] as const) {
+    for (const entry of configuredPathEntries(expand("PATH", configured.PATH?.[scope]))) {
+      const key = pathKey(entry);
+      if (seen.has(key)) continue;
+      seen.add(key);
+      search.push(entry);
+    }
+    if (scope === "machine") machineEnd = search.length;
   }
-  return { env, search };
+  // Query the same merge used for the child, without returning a snapshot.
+  function pathSource(directory: string) {
+    const key = pathKey(directory);
+    const index = search.findIndex(entry => pathKey(entry) === key);
+    return index < 0 ? "unknown" : index < launchCount ? "launch" : index < machineEnd ? "machine" : "user";
+  }
+  function variable(name: string, available = true) {
+    const setting = configured[name];
+    const inspected = available && !reservedName.test(name) && !credentialName.test(name);
+    const effective = env[name] === undefined ? "absent" : !fromSettings(name, setting) || !selected(name)
+      ? "launch" : setting.user ? "user" : "machine";
+    return { effective, empty: env[name] === "", launch: inherited[name] !== undefined,
+      user: inspected ? !!setting?.user : null, machine: inspected ? !!setting?.machine : null };
+  }
+  return { env, search, pathSource, variable };
 }
+
+export type TerminalSources = Pick<ReturnType<typeof mergeConfiguredTerminalEnvironment>, "variable" | "pathSource"> & {
+  configuration: "read" | "unavailable";
+};
 
 // Electron or Node may inherit built-ins from a different PowerShell host.
 // Keep this installation's modules and user paths in their original order.
@@ -143,15 +165,15 @@ async function windowsPowerShellEnvironment(shell: string, launch: NodeJS.Proces
 }
 
 /** Windows settings are inherited independently of the command and working directory. */
-export async function resolveTerminalEnvironment(shell: string, launch: NodeJS.ProcessEnv, signal?: AbortSignal) {
+export async function resolveTerminalEnvironment(shell: string, launch: NodeJS.ProcessEnv, signal?: AbortSignal,
+  observe?: (sources: TerminalSources) => void) {
   signal?.throwIfAborted();
   launch = await windowsPowerShellEnvironment(shell, launch, signal);
   signal?.throwIfAborted();
-  const configured = await configuredEnvironment(shell, launch, signal).catch(() => {
-    signal?.throwIfAborted();
-    return {} as Configured;
-  });
-  const { env, search } = mergeConfiguredTerminalEnvironment(launch, configured);
+  const configured = await configuredEnvironment(shell, launch, signal).catch(() => null);
+  signal?.throwIfAborted();
+  const { env, search, pathSource, variable } = mergeConfiguredTerminalEnvironment(launch, configured ?? {});
   if (search.length) env.PATH = search.join(";");
+  observe?.({ configuration: configured ? "read" : "unavailable", pathSource, variable: name => variable(name, !!configured) });
   return env;
 }

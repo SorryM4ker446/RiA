@@ -3,17 +3,20 @@ import { bindTerminalApproval, checkTerminalCommand, runTerminalCommand, stopTer
 import { terminalGrant } from "@/lib/terminal/grant";
 import { resolveTerminalShell, type TerminalShell } from "@/lib/terminal/shell";
 import { terminalModelOutput } from "@/lib/terminal/model-output";
-import { terminalInputSchema, type TerminalInput } from "@/lib/terminal/schema";
+import { terminalInputSchema, terminalModelInput as modelInput, type TerminalInput } from "@/lib/terminal/schema";
+import { inspectionCommand, inspectionName } from "@/lib/terminal/inspect-command";
 import { readTerminalLog } from "@/lib/terminal/logs";
 import { jsonSchema, zodSchema } from "ai";
 import { implementBuiltin } from "./implement";
-
-const modelInput = terminalInputSchema.omit({ binding: true, autoReview: true });
 
 function terminalInputForTurn(signal?: AbortSignal, expected?: TerminalShell) {
   return jsonSchema<TerminalInput>(() => zodSchema(modelInput).jsonSchema, { validate: async value => {
     // The model boundary strips approval state from new calls. The SDK also
     // validates a resumed approval here, with its original server binding.
+    if (value && typeof value === "object" && "inspectTool" in value && !("command" in value) && !("binding" in value)) {
+      const name = inspectionName.safeParse(value.inspectTool);
+      if (name.success) value = { ...value, command: inspectionCommand(name.data) };
+    }
     const parsed = terminalInputSchema.safeParse(value);
     // Bind before the SDK emits input-available, so the preview and saved
     // approval contain the same directory, permission revision and session ID.

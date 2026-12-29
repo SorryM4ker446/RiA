@@ -230,6 +230,23 @@ explicit executable path such as `& './.venv/Scripts/python.exe'`, or activate a
 project environment in the same command that uses it. Each call starts a fresh
 shell, and a running background command keeps the environment it started with.
 
+### Checking which tool PowerShell will use
+
+Ask RiA which program a command such as `node` or `python` resolves to in the
+selected folder. The `inspectTool` option of `runTerminalCommand` takes a single
+name in place of a script. It uses the same approval rules and starts a fresh
+foreground PowerShell. The command preview shows the lookup it will run.
+
+The result lists the first match and up to seven alternatives among loaded
+commands and executables on the search path. It reports where relevant settings
+came from and checks nearby Node or Python version declarations up to the
+workspace root. It omits variable values, the full search path and unrelated
+manifest fields. A shim or Windows app alias may point elsewhere. The lookup
+does not run the program, install anything or retry an earlier command.
+Checking a program's actual version requires a separate command.
+
+### Environment settings
+
 RiA reads eligible Windows system variables and standard runtime settings at
 each launch. A Windows user setting takes priority over the matching system
 value. For standard runtime settings, values already in the launch environment,
@@ -483,8 +500,10 @@ and protected files remain unavailable.
   `grantId`, even after an empty page. Each cursor advances once and remains valid
   for up to two minutes in the same conversation and local server. Start a new
   search if the cursor expires or the active directory or file has changed.
-  A final `incomplete` result reports unavailable or skipped entries, such as
-  files larger than the read limit. This is a live search as files are read, and
+  A reply can count a paged search as complete when it follows every cursor
+  under the same grant and reaches a clean end. A gap or a final `incomplete`
+  result leaves the search unverified. The latter reports unavailable or skipped
+  entries, such as files larger than the read limit. This is a live search, and
   each text match carries the hash of the version it came from.
 - `navigateProjectCode` is a read-only companion to workspace file reads. It uses
   the bundled TypeScript language service for the lowercase extensions
@@ -751,7 +770,8 @@ Results are part of the existing tool output, so they survive chat reload,
 service restart and backup without a separate store or database migration.
 Older results without observations remain readable without inventing file lists.
 
-Observation is limited to the working directory and skips junctions/symlinks,
+Observation covers the selected workspace, even when the command starts in a
+subfolder. It skips junctions/symlinks,
 `.git`, `node_modules`, `.next`, `.venv` and `__pycache__`. Each walk considers up
 to 100,000 entries for up to 10 seconds and reads up to 1 GiB of changed files. At
 most 100 change rows are shown per command.
@@ -760,8 +780,22 @@ Interrupted, unreadable or truncated observations are explicitly labeled as
 partial. Partial walks do not treat an unobserved file as proof of absence.
 Concurrent manual edits or writes from other programs can appear in the same window.
 The snapshots supply observations for the card and preserve no file contents for undo.
-Observation covers the working directory. Revoking permission prevents a new
-post-command observation.
+Revoking permission prevents a new post-command observation.
+
+### Checking an output file
+
+A complete change list includes a 16-digit hexadecimal content hash for each
+created or modified file. RiA can match a subsequent workspace read to that
+version. A later edit or removal invalidates the earlier check.
+
+For an archive or another output that the file reader cannot inspect, the model
+can send a separate foreground validation command with `verifyFile` set to the
+workspace-relative path. The command should test the contents, exit with an
+error if validation fails and print the full SHA-256 digest of the tested bytes
+on its own line on success. RiA checks for a single digest, complete output,
+successful exit and matching snapshots of the nonempty file before and after
+validation. A `matched` result identifies the file version. The checks the
+command actually performed determine whether the output works.
 
 ### Restoring selected changes after a terminal command
 

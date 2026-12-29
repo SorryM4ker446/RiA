@@ -3,6 +3,7 @@ import { analyzeReportInput } from "@/tools/definitions/analyze-report";
 import { reportWithHeldActions } from "@/lib/agents/report-status";
 import { terminalLogReferenceSchema } from "@/lib/terminal/schema";
 import { isTerminalOutputTool } from "@/lib/terminal/model-output";
+import { workspaceResultForModel } from "@/lib/terminal/model-input";
 import { isTerminalDiagnosticLine } from "@/lib/terminal/diagnostic-lines";
 
 const TRUNCATED = "\n… [truncated] …\n";
@@ -271,6 +272,7 @@ export function historicalToolText(part: UIMessage["parts"][number], limit = TOO
     const stdout = result.stdout ?? result.newStdout, stderr = result.stderr ?? result.newStderr;
     for (const line of terminalDiagnostics({ stdout, stderr })) add("candidate line", line, 140, 80);
     add("stderr", stderr, 600);
+    if (result.fileCheck) add("file version check", result.fileCheck, 400);
     add("file changes", fileChangesText(result.fileChanges), 600);
     add("captured stdout", stdout, 650);
   } else if (logPage && result) {
@@ -285,7 +287,7 @@ export function historicalToolText(part: UIMessage["parts"][number], limit = TOO
   } else if (result && ["listProjectDirectory", "searchProjectFiles", "navigateProjectCode", "readProjectFile"].includes(tool) && result.instructions) {
     const { instructions: _instructions, ...data } = result;
     add("output", data, 2200);
-  } else add("output", output, 2200);
+  } else add("output", result ? workspaceResultForModel(tool, result) : output, 2200);
   add("input", "input" in part ? part.input : undefined, 600);
   return historyTextExcerpt(text, limit);
 }

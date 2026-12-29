@@ -1,5 +1,7 @@
 import { z } from "zod";
 import { autoReviewSchema } from "@/lib/approvals/auto-review-schema";
+import { inspectionCommand, inspectionName } from "./inspect-command";
+import { workspacePathKey } from "@/lib/project-files/relative-name";
 
 // outputBytes bounds the in-memory capture; tailBytes of it keep each stream's latest output.
 // There is no cap on commands running at once: each conversation and task may
@@ -32,13 +34,13 @@ export const terminalBindingSchema = z.strictObject({
   workspaceRoot: z.string().min(1).max(4000).optional(), directoryIdentity: z.string().optional(),
   instructionsVersion: z.string().regex(/^[a-f0-9]{16}$/).nullable().optional(),
 });
-export const terminalInputSchema = z.strictObject({
+const terminalFields = z.strictObject({
   grantId: z.string().min(1).max(200).describe("grantId of the conversation's workspace folder."),
   cwd: z.string().trim().min(1).max(4000).optional().describe("Initial directory inside the workspace, as a relative or absolute path. Defaults to the workspace root."),
   instructionsVersion: z.string().regex(/^[a-f0-9]{16}$/).optional()
     .describe("Version from listProjectDirectory when the terminal directory has applicable scoped AGENTS.md instructions. Read and follow those instructions before running the command."),
   command: z.string().trim().min(1).refine(value => !value.includes("\0"), "NUL is not allowed").describe(
-    "PowerShell for this single invocation. When asked to execute a supplied command, copy it verbatim here. " +
+    "Supply exactly one of command or inspectTool. For execution, use PowerShell for this single invocation. When asked to execute a supplied command, copy it verbatim here. " +
     "Leave out wrappers, retry loops, output formatting and file writes unless explicitly requested. " +
     "For a script you are asked to write, include only the authorized operations.",
   ),
@@ -48,9 +50,20 @@ export const terminalInputSchema = z.strictObject({
     .describe("For a program that needs non-secret user input from a pipe. Runs in the background. Only the user can send lines or EOF on its terminal card. No TTY or Read-Host. Unavailable in unattended tasks."),
   runInBackground: z.boolean().optional()
     .describe("Optional. Start the command and return at once with its id while it keeps running: for a server, a watcher, or a long build or test run you want to keep working beside. Read what it printed with checkTerminalCommand (it can wait for the command to end), stop it with stopTerminalCommand; the next turn is told when it ends. Leave it out for commands whose result you need before going on."),
+  inspectTool: inspectionName.optional(),
+  verifyFile: z.string().trim().min(1).max(4000).refine(value =>
+    !/^[\\/]|[:\0\r\n]|(?:^|[\\/])\.\.(?:[\\/]|$)/.test(value) &&
+    workspacePathKey(value).split("/").every(segment => segment && segment !== "."))
+    .optional().describe("For a separate foreground validation of an existing artifact, give its workspace-relative path. Check the contents and print the full SHA-256 of the bytes tested on its own stdout line on success. RiA matches it against the unchanged file. This proves version identity only."),
   binding: terminalBindingSchema.optional(),
   autoReview: autoReviewSchema.optional(),
 });
+export const terminalModelInput = terminalFields.omit({ binding: true, autoReview: true }).partial({ command: true });
+export const terminalInputSchema = terminalFields.refine(input => !input.verifyFile ||
+  (!input.inspectTool && !input.interactive && !input.runInBackground), "File checks require a foreground validation command.")
+  .refine(input => !input.inspectTool ||
+  (inspectionName.safeParse(input.inspectTool).success && !input.interactive && !input.runInBackground &&
+    input.command === inspectionCommand(input.inspectTool)), "A tool inspection requires its exact foreground discovery command.");
 export const terminalLineLimit = 4096;
 export const terminalWriteSchema = z.strictObject({
   revision: z.number().int().nonnegative(),
@@ -81,7 +94,12 @@ export const backgroundTerminalResultSchema = z.object({
 });
 export type BackgroundTerminalOutcome = Pick<z.infer<typeof backgroundTerminalResultSchema>, "status" | "exitCode" | "log" | "cwd"> & { command: string };
 export type TerminalSessionView = {
+  fileCheck?: { path: string; status: "matched"; hash: string; bytes: number }
+    | { path: string; status: "unavailable" | "changed" | "digest-mismatch" };
+  toolResolution?: import("./tool-resolution").ToolResolution;
   id: string; grantId: string; command: string; cwd: string; shell: string;
+  /** File changes can be checked in a later reply without the launch binding. */
+  grantRevision?: string;
   /** Paths in fileChanges are relative to this folder, or to cwd for old records. */
   workspaceRoot?: string;
   status: "running" | "completed" | "failed" | "stopped" | "timed-out";
