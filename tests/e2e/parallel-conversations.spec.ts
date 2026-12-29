@@ -28,7 +28,7 @@ type Message = { role: string; content: string; status?: string };
 
 declare global {
   interface Window {
-    replyProbe: { posts: string[]; resumes: string[]; cut?: () => void };
+    replyProbe: { posts: string[]; resumes: string[]; cut?: () => void; reconnect?: () => void };
   }
 }
 
@@ -189,15 +189,35 @@ test("stopping asks the service to stop, and what was written is kept once", asy
   expect((await summaryOf(page, app.origin, id)).unread).toBe(false);
 });
 
-for (const interrupt of [false, true]) {
-  test(`the original reply finishes once ${interrupt ? "after a truncated POST and a manual reconnect" : "on an uninterrupted connection"}`, async ({ page, app }) => {
+for (const recovery of ["uninterrupted", "manual", "events", "reopen"] as const) {
+  const interrupt = recovery !== "uninterrupted";
+  const description = {
+    uninterrupted: "on an uninterrupted connection",
+    manual: "after a truncated POST and a manual reconnect",
+    events: "when the conversation event stream reconnects",
+    reopen: "when reopening a disconnected conversation",
+  }[recovery];
+  test(`the original reply finishes once ${description}`, async ({ page, app }) => {
     await openWorkspace(page, app.origin);
     await configureOfflineModels(page, { chat: "anthropic/claude-opus-4.6" }, ["chat"]);
     const id = await conversation(page, app.origin, "接收回复");
+    if (recovery === "reopen") await conversation(page, app.origin, "临时切换");
     await page.addInitScript(drop => {
       const request = window.fetch.bind(window);
       window.replyProbe = { posts: [], resumes: [] };
       const probe = window.replyProbe;
+      window.EventSource = class extends EventSource {
+        constructor(url: string | URL, options?: EventSourceInit) {
+          super(url, options);
+          if (new URL(url, location.href).pathname !== "/api/conversations/events") return;
+          this.addEventListener("ready", () => {
+            probe.reconnect = () => {
+              this.dispatchEvent(new Event("error"));
+              this.dispatchEvent(new MessageEvent("ready"));
+            };
+          }, { once: true });
+        }
+      };
       window.fetch = async (input, init) => {
         const headers = new Headers(init?.headers);
         const resume = headers.get("x-ria-resume-turn-id");
@@ -239,7 +259,16 @@ for (const interrupt of [false, true]) {
       await expect(stop).toBeEnabled();
       expect(runs()).toEqual([run]);
       expect(await page.evaluate(() => window.replyProbe.resumes)).toEqual([turn]);
-      await retry.click();
+      if (recovery === "events") {
+        await expect.poll(() => page.evaluate(() => Boolean(window.replyProbe.reconnect))).toBe(true);
+        await page.evaluate(() => window.replyProbe.reconnect!());
+      } else if (recovery === "reopen") {
+        const sidebar = await openRecentConversations(page);
+        await row(sidebar, "临时切换").click();
+        await expect(title(page)).toHaveText("临时切换");
+        await row(sidebar, "接收回复").click();
+        await expect(title(page)).toHaveText("接收回复");
+      } else await retry.click();
       await expect.poll(() => page.evaluate(() => window.replyProbe.resumes)).toEqual([turn, turn]);
     }
     await expect(connection).toHaveCount(0);

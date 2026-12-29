@@ -425,7 +425,8 @@ export class ConversationSession {
   private readSequence = 0;
   private reader?: AbortController;
   private retryReader?: () => void;
-  private nextTurn?: string;
+  private openingRead?: { retry: boolean };
+  private nextTurn?: { id: string; finished: boolean };
   private serviceEnd?: { outcome?: string; errorCode?: string };
   private earlyEnd?: { turnId: string; outcome?: string; errorCode?: string };
   private missingResult = false;
@@ -444,6 +445,7 @@ export class ConversationSession {
     };
     const reading = (messageId: string | null, turnId: string | null) => {
       this.retryReader = undefined;
+      this.openingRead = turnId ? undefined : { retry: false };
       this.nextTurn = undefined;
       this.serviceEnd = undefined;
       this.missingResult = false;
@@ -456,14 +458,20 @@ export class ConversationSession {
     const subscribe = (stream: Awaited<ReturnType<ChatTransport<UIMessage>["sendMessages"]>>) => {
       if (!transport.resumeTurn) return stream;
       const sequence = this.readSequence;
-      this.reader = new AbortController();
-      if (this.disposed) this.reader.abort();
+      const reader = this.reader = new AbortController();
+      if (this.disposed) reader.abort();
+      let retryOnFailure = false;
       return readTurn(stream, this.turnId, transport.resumeTurn.bind(transport, id), (connection, retry) => {
         if (this.disposed || sequence !== this.readSequence) return;
-        this.retryReader = retry;
+        // A signal can arrive during the GET, before readTurn has a waiter.
+        // Consume it on the next transition of this reader, including success.
+        const requested = retryOnFailure;
+        retryOnFailure = false;
+        this.retryReader = connection === "reconnecting" ? () => { retryOnFailure = true; } : retry;
         this.set({ connection });
-        if (connection && this.serviceEnd) this.reader?.abort();
-      }, this.reader.signal);
+        if (connection && this.serviceEnd) reader.abort();
+        else if (requested) retry?.();
+      }, reader.signal);
     };
     this.chat = new Chat<UIMessage>({
       id,
@@ -834,11 +842,17 @@ export class ConversationSession {
       });
       return;
     }
-    const saved = draft.text || draft.attachments.length
-      ? writeChatDraft(this.storageId, draft, version => { this.draftVersion = version; })
-      : releaseStoredChatDraft(this.storageId, this.unsavedDraftBase ?? previous)?.();
-    if (saved) this.unsavedDraftBase = undefined;
-    else this.unsavedDraftBase ??= previous;
+    // An automatic edit (e.g. removing converted attachments) cannot claim
+    // a newer browser draft written while the operation was in flight.
+    // A draft arriving before hydration has no observed version yet.
+    const expected = options.typed === false && (this.hydrated || previous !== EMPTY_DRAFT) ? this.draftVersion : undefined;
+    const saved = this.hasDraft
+      ? writeChatDraft(this.storageId, draft, version => { this.draftVersion = version; }, expected)
+      : releaseStoredChatDraft(this.storageId, this.unsavedDraftBase ?? previous, expected)?.();
+    if (saved) {
+      this.unsavedDraftBase = undefined;
+      if (!this.hasDraft) this.draftVersion = { current: null };
+    } else this.unsavedDraftBase ??= previous;
     if (Boolean(this.state.draftStorageError) !== !saved) this.set({ draftStorageError: !saved });
   }
 
@@ -929,7 +943,7 @@ export class ConversationSession {
   }
 
   /** Keep both conversations' text when moving an explicitly typed new draft. */
-  moveDraftTo(target: ConversationSession, explicit = false) {
+  moveDraftTo(target: ConversationSession, explicit = false, { onlyIfEmpty = false } = {}) {
     if (this.disposed || !this.hasDraft || this === target || target.disposed) return false;
     if (this.isUnconfirmedUpdate(this.state.draft) || target.isUnconfirmedUpdate(target.state.draft)) return false;
     this.flushEdits();
@@ -946,10 +960,12 @@ export class ConversationSession {
       const saved = snapshotDraft(source);
       const base = this.unsavedDraftBase ?? draft;
       ownsSource = saved ? sameDraft(saved, base) || sameDraft(saved, draft) : !base.text && !base.attachments.length;
-      if (window.riaDesktop?.chatStorage?.edit && (source.current !== this.draftVersion.current
-        || source.legacy !== (this.draftVersion.legacy ?? null))) ownsSource = false;
+      // Identical remaining attachments can belong to a newer edit in another window.
+      if (source.current !== this.draftVersion.current || source.legacy !== (this.draftVersion.legacy ?? null)) ownsSource = false;
       if (!ownsSource && !explicit) return false;
       snapshot = draftSnapshot(storage, target.storageId);
+      // A retry cannot move a newer draft from another window into the failed queue.
+      if (onlyIfEmpty && (target.hasDraft || snapshot.current !== null || snapshot.legacy !== null)) return false;
       const existing = snapshotDraft(snapshot);
       if (existing?.pendingUpdate || saved?.pendingUpdate) return false;
       const otherDrafts = [existing, target.hasDraft ? target.state.draft : null].filter((item): item is ComposerDraft => item !== null && !sameDraft(item, draft));
@@ -1607,6 +1623,7 @@ export class ConversationSession {
     this.reconnecting = true;
     this.earlyEnd = undefined;
     const previousError = this.chat.error;
+    let retryOpening: (() => void) | undefined;
     // A turn this window did not start began with a message of its own (a task's prompt, RiA's notice
     // that sub-agents ended), saved before it answers. Read first, so the answer follows that message
     // instead of being added to the last answer shown.
@@ -1616,6 +1633,8 @@ export class ConversationSession {
       })
       .finally(() => {
         this.reconnecting = false;
+        const opening = this.openingRead;
+        this.openingRead = undefined;
         this.earlyEnd = undefined;
         this.set({ attaching: false });
         // The GET itself or its identity preamble can fail before a bound
@@ -1629,6 +1648,7 @@ export class ConversationSession {
             this.set({ connection: undefined });
             this.follow(true);
           };
+          if (opening?.retry) retryOpening = this.retryReader;
           this.set({ connection: "disconnected" });
         }
         const previous = this.replacedOnReconnect;
@@ -1642,7 +1662,10 @@ export class ConversationSession {
         return this.addNewTurns();
       })
       .catch(() => { /* The next history read can recover an interrupted reconnect. */ })
-      .finally(() => this.followNext());
+      .finally(() => {
+        if (this.nextTurn) this.followNext();
+        else if (!this.disposed && retryOpening === this.retryReader) retryOpening?.();
+      });
   }
 
   private checkUpdateReceipt(records: SteeringSnapshot["records"], target?: string) {
@@ -1774,7 +1797,13 @@ export class ConversationSession {
     }
   }
 
-  retryRead() { this.retryReader?.(); }
+  retryRead() {
+    if (this.disposed) return;
+    // The first GET may still be waiting for its headers or identity.
+    // A recovery signal belongs to that attempt only, even if repeated.
+    if (this.openingRead) this.openingRead.retry = true;
+    else this.retryReader?.();
+  }
 
   clearReadFailure() { this.set({ readFailure: undefined }); }
 
@@ -1787,13 +1816,23 @@ export class ConversationSession {
   }
 
   private identifyTurn(turnId: string) {
+    this.openingRead = undefined;
     this.turnId = turnId;
-    if (this.nextTurn === turnId) this.nextTurn = undefined;
+    if (this.nextTurn?.id === turnId) this.nextTurn = undefined;
     if (this.earlyEnd?.turnId === turnId) this.turnFinished(turnId, this.earlyEnd);
     this.earlyEnd = undefined;
   }
 
   turnFinished(turnId?: string, result: { outcome?: string; errorCode?: string } = {}) {
+    // The queued turn can finish while this window is still disconnected
+    // from its predecessor. Its outcome belongs only to the queued turn.
+    if (turnId && this.nextTurn?.id === turnId && this.turnId) {
+      if (!this.nextTurn.finished) {
+        this.nextTurn.finished = true;
+        this.retryRead();
+      }
+      return;
+    }
     if (!this.turnId) {
       if (turnId && this.reconnecting) this.earlyEnd = { turnId, outcome: result.outcome, errorCode: result.errorCode };
       this.retryRead();
@@ -1826,16 +1865,23 @@ export class ConversationSession {
 
   /** The previous reader may still be draining when the service starts the next turn. */
   othersTurnStarted(turnId?: string) {
+    const newTurn = turnId && turnId !== this.turnId && turnId !== this.nextTurn?.id;
     if (isAnswering(this.chat) || this.reconnecting || this.state.regenerating || this.state.recoveringApprovalId || this.submission) {
-      if (turnId && turnId !== this.turnId) this.nextTurn = turnId;
+      if (newTurn) this.nextTurn = { id: turnId, finished: false };
     } else this.following = false;
+    // The event stream may have missed the previous finish. Wake the
+    // reader bound to that turn before attaching to a different one.
+    if (newTurn) this.retryRead();
   }
 
   private followNext() {
     if (!this.nextTurn || this.disposed || isAnswering(this.chat) || this.reconnecting) return;
     this.nextTurn = undefined;
     this.following = false;
-    this.follow(true);
+    // An attachment that failed before receiving an identity first has to
+    // clear its disconnected state through the same retry as a manual read.
+    if (this.state.connection === "disconnected") this.retryRead();
+    else this.follow(true);
   }
 
   /** Stops reading here (the service goes on with the answer) and lets go of timers. */

@@ -363,6 +363,7 @@ export function useChatState(toggleRecords: (chatId: string | null) => void) {
     const typed = queued ? queued.text : draft.text;
     const files = queued ? queued.attachments : draft.attachments;
     const chosenTool = modelMode === "chat" && !queued ? choice.tool : null;
+    const invocation = modelMode === "chat" && !queued ? invocationOf(choice, files.length) : null;
     const isDocumentTool = Boolean(chosenTool && DOCUMENT_TOOLS.has(chosenTool.id));
     // With a question waiting, words typed here are the answer, in the user's own words.
     const question = !queued && !chosenTool && !files.length && typed.trim() ? pendingQuestion(messages) : null;
@@ -374,7 +375,7 @@ export function useChatState(toggleRecords: (chatId: string | null) => void) {
       return;
     }
     if (isDocumentTool && files.some(part => !isDocumentAttachment(part.mediaType))) { setInputNotice({ key: "chat.document.onlyDocuments" }); return; }
-    if (isDocumentTool && !files.length && !choice.document) { setInputNotice({ key: "ui.chat.use-chat-state.chooseAKnowledgeDocumentFirst" }); return; }
+    if (isDocumentTool && !files.length && !invocation?.document) { setInputNotice({ key: "ui.chat.use-chat-state.chooseAKnowledgeDocumentFirst" }); return; }
     // Whatever was typed says what to keep; no model answers this one.
     if (chosenTool?.id === COMPACT_CONTEXT_TOOL) {
       const focus = draft.text.trim();
@@ -407,19 +408,13 @@ export function useChatState(toggleRecords: (chatId: string | null) => void) {
     if (chosenTool?.surface.user?.run === "direct" && !draft.text.trim()) {
       setPageError(null);
       const restoreChoice = clearChoice();
-      try {
-        const { failed } = await convertDocuments({ files: draft.attachments, document: choice.document, format: choice.format, text: "", invocation: invocationOf(choice)! });
-        if (failed) {
-          if (sessionRef.current === source && source.getSnapshot().draft === draft) restoreChoice();
-        }
-      } catch (submitError) {
-        if (source.isDisposed || sessionRef.current !== source) return;
-        if (source.getSnapshot().draft === draft) restoreChoice();
-        setPageError(submitError instanceof Error ? submitError.message : t("chatState.toolRunFailed"));
-      }
+      const result = await convertDocuments({ draft, format: choice.format, invocation: invocation! });
+      if (!result || result.target.isDisposed || (sessionRef.current !== result.target && sessionRef.current !== source)) return;
+      if (result.retryDraft === result.target.getSnapshot().draft) restoreChoice(result.target);
+      if ("error" in result) setPageError(result.error instanceof Error ? result.error.message : t("chatState.toolRunFailed"));
       return;
     }
-    const content = typed.trim() || (isDocumentTool && choice.document ? tf("chat.document.readRequest", { name: choice.document.filename }) : "");
+    const content = typed.trim() || (isDocumentTool && invocation?.document ? tf("chat.document.readRequest", { name: invocation.document.filename }) : "");
     const hasContent = content.length > 0;
     if (!hasContent && !files.length) return;
     if (!selectedModel) { setSentWithoutModel(true); return; }
@@ -447,7 +442,6 @@ export function useChatState(toggleRecords: (chatId: string | null) => void) {
     try { transfer = queued ? { draft: queued, release: undefined } : source.takeDraftForSubmission(); }
     catch { setPageError(t("chatState.storageUnavailable")); return; }
     const { draft: taken, release } = transfer;
-    const invocation = modelMode === "chat" && !queued ? invocationOf(choice) : null;
     const workspaceReferences = chatOnly ? undefined : taken.workspaceReferences?.filter(ref => content.includes(workspaceReferenceText(ref.path)));
     const message = { id: queued?.id ?? crypto.randomUUID(), role: "user" as const, metadata: { ...(invocation ? { invocation } : {}),
       ...(workspaceReferences?.length ? { workspaceReferences } : {}), createdAt: new Date().toISOString() }, parts: [...uploadParts, ...(hasContent ? [{ type: "text" as const, text: content }] : [])] };
@@ -572,9 +566,18 @@ export function useChatState(toggleRecords: (chatId: string | null) => void) {
     void current.addNewTurns();
   }, []);
   useRefreshOnReturn(retryApprovalHistory ?? addNewTurns);
+  const { onTurn, onMemory, onChanged } = useConversationStore();
+  // The stream can miss a finish while this chat is hidden or offline.
+  // Only a disconnected reader has a pending read to resume.
+  useEffect(() => {
+    if (!confirmedChatId || session.id !== confirmedChatId) return;
+    session.retryRead();
+    return onChanged(source => {
+      if (source === "reconnect") session.retryRead();
+    });
+  }, [session, confirmedChatId, onChanged]);
   // A turn that ended without this page reading it (it attached too late, or not
   // at all) has its answer read from what was saved.
-  const { onTurn, onMemory } = useConversationStore();
   useEffect(() => onTurn(notice => {
     if (notice.type === "turn-finished") keptSession(notice.chatId)?.turnFinished(notice.turnId, notice);
     const current = sessionRef.current;

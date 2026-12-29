@@ -177,6 +177,89 @@ for (const failure of ["headers", "identity", "eof"]) test(`attachment interrupt
   assert.equal(session.chat.error, undefined);
 });
 
+for (const phase of ["headers", "identity", "eof"]) test(`a recovery signal before the first attachment fails at ${phase} permits one fresh read`, async t => {
+  const session = new ConversationSession("chat", createChatTransport("chat"), {
+    history: "ready", readHistory: async () => ({ data: [question] }),
+  });
+  t.after(() => session.dispose());
+  const reads: Array<string | null> = [];
+  let fail!: () => void;
+  t.mock.method(globalThis, "fetch", async (_url: string, init: RequestInit) => {
+    assert.equal(init.method, "GET");
+    reads.push(new Headers(init.headers).get("x-ria-resume-turn-id"));
+    if (reads.length === 2) throw new TypeError("Still offline");
+    if (reads.length > 2) return activeResponse("current", "Recovered").response;
+    if (phase === "headers") return new Promise<Response>((_, reject) => { fail = () => reject(new TypeError("Failed to fetch")); });
+    return new Response(new ReadableStream({ start(controller) {
+      fail = () => phase === "eof" ? controller.close() : controller.error(new TypeError("Failed to fetch"));
+    } }), { headers });
+  });
+  session.follow(true);
+  await flush();
+  session.retryRead();
+  session.retryRead();
+  await flush();
+  assert.deepEqual(reads, [null]);
+  fail();
+  await flush();
+  assert.deepEqual(reads, [null, null]);
+  assert.equal(session.getSnapshot().connection, "disconnected");
+  session.retryRead();
+  await flush();
+  assert.deepEqual(reads, [null, null, null]);
+  assert.equal(session.turnBinding().turnId, "current");
+  assert.equal(session.getSnapshot().connection, undefined);
+  assert.equal(readText(session.chat.lastMessage!), "Recovered");
+});
+
+test("a successful initial attachment consumes a recovery signal before the next disconnect", async t => {
+  const first = activeResponse("current", "Partial");
+  const session = new ConversationSession("chat", createChatTransport("chat"), {
+    history: "ready", readHistory: async () => ({ data: [question] }),
+  });
+  t.after(() => session.dispose());
+  const reads: Array<string | null> = [];
+  let open!: (response: Response) => void;
+  t.mock.method(globalThis, "fetch", async (_url: string, init: RequestInit) => {
+    assert.equal(init.method, "GET");
+    reads.push(new Headers(init.headers).get("x-ria-resume-turn-id"));
+    if (reads.length === 1) return new Promise<Response>(resolve => { open = resolve; });
+    throw new TypeError("Failed to fetch");
+  });
+  session.follow(true);
+  await flush();
+  session.retryRead();
+  open(first.response);
+  await flush();
+  assert.deepEqual(reads, [null]);
+  assert.equal(readText(session.chat.lastMessage!), "Partial");
+  first.drop();
+  await flush();
+  assert.deepEqual(reads, [null, "current"]);
+  assert.equal(session.getSnapshot().connection, "disconnected");
+});
+
+test("a turn announced while the first attachment is opening can wake it after a failed GET", async t => {
+  const session = new ConversationSession("chat", createChatTransport("chat"), {
+    history: "ready", readHistory: async () => ({ data: [question] }),
+  });
+  t.after(() => session.dispose());
+  let fail!: (error: Error) => void, reads = 0;
+  t.mock.method(globalThis, "fetch", async (_url: string, init: RequestInit) => {
+    assert.equal(init.method, "GET");
+    if (++reads === 1) return new Promise<Response>((_, reject) => { fail = reject; });
+    return activeResponse("second", "Recovered").response;
+  });
+  session.follow(true);
+  await flush();
+  session.othersTurnStarted("second");
+  fail(new TypeError("Failed to fetch"));
+  await flush();
+  assert.equal(reads, 2);
+  assert.equal(session.turnBinding().turnId, "second");
+  assert.equal(readText(session.chat.lastMessage!), "Recovered");
+});
+
 test("a finished turn unblocks its pending read while a new turn takes over the same chat", async t => {
   const first = activeResponse("first", "Earlier");
   const second = activeResponse("second", "Later");
@@ -424,4 +507,175 @@ test("a failed reconnect keeps the partial reply and needs a new signal before t
   assert.equal(gets, 3);
   assert.equal(session.getSnapshot().connection, undefined);
   assert.equal(readText(session.chat.lastMessage!), "Existing and new");
+});
+
+for (const timing of ["before", "after"]) test(`a new turn announced ${timing} a failed read wakes the previous reader even if its finish notice was missed`, async t => {
+  const original = activeResponse("first", "Partial");
+  const history = [question];
+  const session = new ConversationSession("chat", createChatTransport("chat"), {
+    history: "ready", readHistory: async () => ({ data: history.slice() }),
+  });
+  t.after(() => session.dispose());
+  const reads: Array<string | null> = [];
+  let fail!: (error: Error) => void;
+  t.mock.method(globalThis, "fetch", async (_url: string, init: RequestInit) => {
+    assert.equal(init.method, "GET");
+    reads.push(new Headers(init.headers).get("x-ria-resume-turn-id"));
+    if (reads.length === 1) return original.response;
+    if (reads.length === 2) return new Promise<Response>((_, reject) => { fail = reject; });
+    if (reads.length === 3) return new Response(null, { status: 204 });
+    return activeResponse("second", "Independent").response;
+  });
+  session.follow(true);
+  await flush();
+  original.drop();
+  await flush();
+  const first = session.turnBinding();
+  assert.equal(session.getSnapshot().connection, "reconnecting");
+  if (timing === "after") {
+    fail(new TypeError("Failed to fetch"));
+    await flush();
+    assert.equal(session.getSnapshot().connection, "disconnected");
+  }
+  session.othersTurnStarted("first");
+  await flush();
+  assert.deepEqual(reads, [null, "first"]);
+  history.push({ ...question, id: "reply-first", role: "assistant", content: "Partial and saved" },
+    { ...question, id: "next", content: "A separate question" });
+  session.othersTurnStarted("second");
+  session.othersTurnStarted("second");
+  if (timing === "before") fail(new TypeError("Failed to fetch"));
+  await flush();
+  assert.deepEqual(reads, [null, "first", "first", null]);
+  assert.equal(session.turnBinding().turnId, "second");
+  assert.equal(session.getSnapshot().connection, undefined);
+  assert.equal(await session.requestStop(first), false);
+  assert.deepEqual(session.chat.messages.map(message => readText(message)),
+    ["Find it", "Partial and saved", "A separate question", "Independent"]);
+});
+
+for (const failed of [false, true]) test(`the next turn's ${failed ? "failure" : "completion"} wakes a disconnected reader once after its start could not`, async t => {
+  const first = activeResponse("first", "Partial");
+  const history = [question];
+  const session = new ConversationSession("chat", createChatTransport("chat"), {
+    history: "ready", readHistory: async () => ({ data: history.slice() }),
+  });
+  t.after(() => session.dispose());
+  const reads: Array<string | null> = [];
+  let settle!: () => void;
+  t.mock.method(globalThis, "fetch", async (_url: string, init: RequestInit) => {
+    assert.equal(init.method, "GET");
+    reads.push(new Headers(init.headers).get("x-ria-resume-turn-id"));
+    if (reads.length === 1) return first.response;
+    if (reads.length <= 3) throw new TypeError("Offline");
+    if (reads.length === 4) return new Promise<Response>((resolve, reject) => {
+      settle = () => failed ? reject(new TypeError("Still offline")) : resolve(new Response(null, { status: 204 }));
+    });
+    return new Response(null, { status: 204 });
+  });
+  session.follow(true);
+  await flush();
+  first.drop();
+  await flush();
+  history.push({ ...question, id: "reply-first", role: "assistant", content: "Partial and saved" },
+    { ...question, id: "next", content: "A separate question" });
+  session.othersTurnStarted("second");
+  await flush();
+  session.turnFinished("unrelated", { outcome: "failed", errorCode: "UPSTREAM_FAILED" });
+  await flush();
+  assert.deepEqual(reads, [null, "first", "first"]);
+  assert.equal(session.getSnapshot().connection, "disconnected");
+
+  if (!failed) history.push({ ...question, id: "reply-second", role: "assistant", content: "Independent and saved" });
+  const finish = () => session.turnFinished("second", failed ? { outcome: "failed", errorCode: "UPSTREAM_FAILED" } : { outcome: "succeeded" });
+  finish();
+  session.follow(false);
+  await flush();
+  assert.deepEqual(reads, [null, "first", "first", "first"]);
+  assert.equal(session.turnBinding().turnId, "first");
+  assert.equal(session.getSnapshot().readFailure, undefined);
+  finish();
+  settle();
+  await flush();
+  finish();
+  await flush();
+  if (failed) {
+    // A duplicate finish cannot keep retrying or apply its error to the first turn.
+    assert.deepEqual(reads, [null, "first", "first", "first"]);
+    assert.equal(session.getSnapshot().connection, "disconnected");
+    assert.equal(session.getSnapshot().readFailure, undefined);
+    assert.equal(readText(session.chat.lastMessage!), "Partial");
+  } else {
+    assert.equal(session.getSnapshot().connection, undefined);
+    assert.equal(session.chat.status, "ready");
+    assert.deepEqual(session.chat.messages.map(message => readText(message)), history.map(message => message.content));
+  }
+});
+
+test("a successful replay consumes a wake without carrying it into a later disconnect", async t => {
+  const first = activeResponse("turn", "Partial");
+  const resumed = activeResponse("turn", "Partial and new");
+  const session = new ConversationSession("chat", createChatTransport("chat"), {
+    history: "ready", readHistory: async () => ({ data: [question] }),
+  });
+  t.after(() => session.dispose());
+  let resolve!: (response: Response) => void, reads = 0;
+  t.mock.method(globalThis, "fetch", async (_url: string, init: RequestInit) => {
+    assert.equal(init.method, "GET");
+    if (++reads === 1) return first.response;
+    if (reads === 2) return new Promise<Response>(done => { resolve = done; });
+    throw new TypeError("Failed to fetch");
+  });
+  session.follow(true);
+  await flush();
+  first.drop();
+  await flush();
+  session.retryRead();
+  resolve(resumed.response);
+  await flush();
+  assert.equal(session.getSnapshot().connection, undefined);
+  assert.equal(readText(session.chat.lastMessage!), "Partial and new");
+  resumed.drop();
+  await flush();
+  assert.equal(reads, 3);
+  assert.equal(session.getSnapshot().connection, "disconnected");
+});
+
+test("a turn announcement permits just one retry and cannot wake a disposed reader", async t => {
+  const first = activeResponse("first", "Partial");
+  const session = new ConversationSession("chat", createChatTransport("chat"), {
+    history: "ready", readHistory: async () => ({ data: [question] }),
+  });
+  t.after(() => { if (!session.isDisposed) session.dispose(); });
+  const reads: Array<string | null> = [];
+  let fail!: (error: Error) => void;
+  t.mock.method(globalThis, "fetch", async (_url: string, init: RequestInit) => {
+    assert.equal(init.method, "GET");
+    reads.push(new Headers(init.headers).get("x-ria-resume-turn-id"));
+    if (reads.length === 1) return first.response;
+    return new Promise<Response>((_, reject) => { fail = reject; });
+  });
+  session.follow(true);
+  await flush();
+  first.drop();
+  await flush();
+  session.othersTurnStarted("second");
+  fail(new TypeError("Failed to fetch"));
+  await flush();
+  assert.deepEqual(reads, [null, "first", "first"]);
+  session.othersTurnStarted("second");
+  fail(new TypeError("Failed to fetch"));
+  await flush();
+  session.othersTurnStarted("second");
+  await flush();
+  assert.equal(session.getSnapshot().connection, "disconnected");
+  assert.deepEqual(reads, [null, "first", "first"]);
+  session.retryRead();
+  await flush();
+  assert.equal(reads.length, 4);
+  session.othersTurnStarted("third");
+  session.dispose();
+  fail(new TypeError("Failed to fetch"));
+  await flush();
+  assert.deepEqual(reads, [null, "first", "first", "first"]);
 });

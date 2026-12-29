@@ -179,6 +179,42 @@ test("a new-chat conflict cannot automatically transfer the other window's text"
   assert.deepEqual(restored.queue.map(item => item.text), ["here"]);
 });
 
+for (const first of [true, false]) {
+  test(`a ${first ? "first" : "same-chat"} conversion retry leaves a newer draft from another window in place`, async t => {
+    const { settleConversionDraft } = await import("@/features/chat/use-tools");
+    const { open } = desktopComposer(t);
+    const source = first ? open(DRAFT_CHAT) : open();
+    const target = first ? open() : source;
+    const file = (filename: string) => ({ type: "file" as const, filename, mediaType: "application/pdf", url: "/api/media/" + crypto.randomUUID() });
+    const done = file("converted.pdf"), failed = file("retry.pdf");
+    const submitted = { text: "", attachments: [done, failed] };
+    source.setDraft(submitted);
+    source.flushEdits();
+    const operation = await source.beginDirect("conversion", async () => target);
+    try {
+      // The destination was already hydrated before the other window wrote to storage.
+      const other = open();
+      const newer = { text: "Next question", attachments: [file("other.pdf")] };
+      other.setDraft(newer);
+      other.flushEdits();
+      const retry = settleConversionDraft(source, target, submitted, [done], true);
+      source.flushEdits();
+      const reopened = open().getSnapshot();
+      assert.equal(reopened.draft.text, newer.text);
+      assert.deepEqual(reopened.draft.attachments, newer.attachments);
+      assert.deepEqual(source.getSnapshot().draft.attachments, [failed]);
+      if (first) {
+        assert.equal(retry, undefined);
+        assert.deepEqual(reopened.queue, []);
+        assert.deepEqual(open(DRAFT_CHAT).getSnapshot().draft.attachments, [failed]);
+      } else {
+        assert.equal(retry, source.getSnapshot().draft);
+        assert.deepEqual(reopened.queue.map(item => [item.held, item.attachments]), [["failed", [failed]]]);
+      }
+    } finally { operation.finish(); }
+  });
+}
+
 test("a stale clear never licenses a later write and a conflicting draft is kept separately on leave", async t => {
   const { open, store } = desktopComposer(t);
   const owner = open();

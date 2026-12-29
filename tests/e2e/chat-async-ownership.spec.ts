@@ -337,20 +337,47 @@ test("a conversion error settles only its own placeholder and preserves a later 
   expect(writes.map(entry => [entry.id, entry.role, entry.status])).toEqual([["A", "user", "success"], ["A", "assistant", "error"]]);
 });
 
-for (const lookup of ["saved", "unavailable"]) test(`a partial document conversion keeps its download after the result receipt is lost (lookup ${lookup})`, async ({ page }) => {
-  await open(page);
+async function startPartialConversion(page: Page, gate?: Promise<void>) {
   const secondId = "22222222-2222-4222-8222-222222222222";
   await page.route("**/api/media/upload", route => route.fulfill({ json: { data: [
     { ...asset, filename: "report.pdf", mediaType: "application/pdf" },
     { assetId: secondId, url: "/api/media/" + secondId, filename: "other.pdf", mediaType: "application/pdf" },
   ] } }));
   const calls: string[] = [];
-  await page.route("**/api/tools/run", route => {
+  await page.route("**/api/tools/run", async route => {
     const { attachmentId, format } = route.request().postDataJSON().input;
     calls.push(attachmentId);
+    await gate;
     if (attachmentId === secondId) return route.fulfill({ status: 400, json: { error: { message: "Conversion refused" } } });
     return route.fulfill({ json: { data: { attachmentId, format, filename: "report.docx", downloadUrl: `/api/media/${attachmentId}/export?format=${format}` } } });
   });
+  await chooseFromSlashMenu(page, "转换并导出文档");
+  await picker(page).setInputFiles(["report.pdf", "other.pdf"].map(name => ({ name, mimeType: "application/pdf", buffer: Buffer.from("%PDF") })));
+  await expect(attached(page)).toHaveCount(2);
+  await page.getByRole("button", { name: "转换", exact: true }).click();
+  return { calls, secondId };
+}
+
+test("settling a partial conversion leaves a newer draft in another tab intact after reload", async ({ page, context }) => {
+  await open(page);
+  const { gate, release } = deferred();
+  const peer = await context.newPage();
+  try {
+    const { calls } = await startPartialConversion(page, gate);
+    await expect.poll(() => calls.length).toBe(2);
+    await open(peer);
+    await expect(attached(peer)).toHaveCount(2);
+    await draft(peer).fill("Independent follow-up");
+  } finally { release(); }
+  await expect(page.getByTestId("message-list")).toContainText("1 个文件已转换，1 个失败");
+  await expect(attached(page)).toHaveCount(1);
+  await peer.reload();
+  await expect(draft(peer)).toHaveValue("Independent follow-up");
+  await expect(attached(peer)).toHaveCount(2);
+});
+
+for (const lookup of ["saved", "unavailable"]) test(`a partial document conversion keeps its download after the result receipt is lost (lookup ${lookup})`, async ({ page }) => {
+  await open(page);
   const rows: Array<{ id: string; clientMessageId: string; role: string; status: string; content: string }> = [];
   let confirmed = false, lookups = 0;
   await page.route("**/api/conversations/A/messages", route => {
@@ -369,10 +396,7 @@ for (const lookup of ["saved", "unavailable"]) test(`a partial document conversi
     const saved = rows.find(row => route.request().url().endsWith("/" + row.id));
     return lookup === "saved" ? route.fulfill({ json: { data: saved } }) : route.abort();
   });
-  await chooseFromSlashMenu(page, "转换并导出文档");
-  await picker(page).setInputFiles(["report.pdf", "other.pdf"].map(name => ({ name, mimeType: "application/pdf", buffer: Buffer.from("%PDF") })));
-  await expect(attached(page)).toHaveCount(2);
-  await page.getByRole("button", { name: "转换", exact: true }).click();
+  const { calls, secondId } = await startPartialConversion(page);
   const download = page.getByRole("button", { name: "下载 Word · report.docx" });
   const warning = page.getByText(/暂时无法确认结果是否已保存到会话/);
   await expect(download).toBeVisible();

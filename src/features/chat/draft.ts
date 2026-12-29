@@ -112,9 +112,13 @@ export function readChatDraft(chatId: string | null, observed?: (version: Stored
   } catch { return null; }
 }
 
-export function writeChatDraft(chatId: string | null, draft: Omit<ChatDraft, "updatedAt">, observed?: (version: StoredVersion) => void) {
+export function writeChatDraft(chatId: string | null, draft: Omit<ChatDraft, "updatedAt">, observed?: (version: StoredVersion) => void, expected?: StoredVersion) {
   const value = draftValue(draft);
-  const saved = mutateChatStorage(storage => draftChanges(draftSnapshot(storage, chatId), value));
+  const saved = mutateChatStorage(storage => {
+    const snapshot = draftSnapshot(storage, chatId);
+    if (expected && (expected.current !== snapshot.current || (expected.legacy ?? null) !== snapshot.legacy)) return null;
+    return draftChanges(snapshot, value);
+  });
   if (saved) observed?.({ current: value });
   return saved;
 }

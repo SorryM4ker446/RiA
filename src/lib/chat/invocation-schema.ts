@@ -19,6 +19,14 @@ export const messageInvocationSchema = z.strictObject({
 }).refine(value => value.tool || value.skills?.length, "A tool or a skill is required");
 export type MessageInvocation = z.infer<typeof messageInvocationSchema>;
 
+/** Attachments replace the library picker for this message. Older clients
+ * could save both sources even though only the attachments were visible. */
+export function invocationForFiles(invocation: MessageInvocation, fileCount: number): MessageInvocation {
+  if (!fileCount || !invocation.document) return invocation;
+  const { document: _hidden, ...active } = invocation;
+  return active;
+}
+
 /**
  * A user-role message RiA wrote itself: the reports of background sub-agents that
  * ended while the conversation was idle, which wake the model for a turn. The
@@ -33,7 +41,7 @@ export function readMessageNotice(metadata: unknown): MessageNotice | null {
 }
 
 /** The invocation carried by a message's metadata, or null when it has none. */
-export function readMessageInvocation(metadata: unknown): MessageInvocation | null {
+export function readMessageInvocation(metadata: unknown, fileCount = 0): MessageInvocation | null {
   const parsed = messageInvocationSchema.safeParse((metadata as { invocation?: unknown } | null | undefined)?.invocation);
-  return parsed.success ? parsed.data : null;
+  return parsed.success ? invocationForFiles(parsed.data, fileCount) : null;
 }

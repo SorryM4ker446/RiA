@@ -144,7 +144,7 @@ export async function runMediaGeneration({ kind, model, content, uploadParts, dr
     if (target.isDisposed) return;
     if (payload) target.setAsset(kind, assistantId, payload.asset.url);
     publish(text, metadata);
-    if (payload && uploadParts.length) session.setDraft(current => ({ ...current, attachments: remainingAttachments(current.attachments, uploadParts) }));
+    if (payload && uploadParts.length) session.setDraft(current => ({ ...current, attachments: remainingAttachments(current.attachments, uploadParts) }), { typed: false });
     await loadChats({ silent: true });
   } catch (error) {
     if (target.isDisposed) return;

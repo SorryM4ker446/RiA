@@ -8,7 +8,7 @@ import type { getLatestUserMessage } from "@/lib/ai/ui-message";
 import { documentConvertSchema } from "@/lib/document-processor/schema";
 import { isDocumentAttachment } from "@/lib/media/limits";
 import { assetIdFromUrl } from "@/lib/media/message-codec";
-import type { MessageInvocation } from "./invocation-schema";
+import { invocationForFiles, type MessageInvocation } from "./invocation-schema";
 
 /** Apply the composer's explicit label language before the SDK records the call.
  * Attachments replace the library picker and only these sources are bound. */
@@ -16,7 +16,7 @@ export function selectedConversionSchema(message: ReturnType<typeof getLatestUse
   const choice = message?.invocation;
   if (!message || choice?.tool?.id !== "convertDocument" || !choice.targetLocale) return;
   const { targetLocale } = choice;
-  const documentId = message.files.length ? undefined : choice.document?.id;
+  const documentId = invocationForFiles(choice, message.files.length).document?.id;
   const attachments = message.files.filter(file => isDocumentAttachment(file.mediaType)).map(file => assetIdFromUrl(file.url));
   if (!documentId && !attachments.length) return;
   return documentConvertSchema.overwrite(input => {

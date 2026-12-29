@@ -18,7 +18,7 @@ import { CompactionMarker } from "./compaction-marker";
 import { formatMessageTime, fullMessageTime, readMessageTime } from "./message-time";
 import { readMessageNotice } from "@/lib/chat/invocation-schema";
 import { SubagentNoticeLine, useSubagentViews } from "@/features/chat/subagent-card";
-import { catalogToolName } from "./use-tools";
+import { catalogToolName, skippedToolName } from "./use-tools";
 import { MessageChoices } from "./composer-choices";
 import { readMessageInvocation } from "@/lib/chat/invocation-schema";
 import { isDocumentAttachment } from "@/lib/media/limits";
@@ -325,9 +325,9 @@ export const MessageRow = memo(function MessageRow({
   const text = readText(message);
   const fileParts = getFileParts(message);
   const toolParts = message.parts.filter(isToolPart);
-  const invocation = isUser ? readMessageInvocation(message.metadata) : null;
-  const skippedTool = !isUser && !isLive && typeof (message.metadata as { skippedTool?: unknown } | undefined)?.skippedTool === "string"
-    ? readMessageInvocation(previousMetadata)?.tool?.label ?? null : null;
+  const invocation = isUser ? readMessageInvocation(message.metadata, fileParts.length) : null;
+  const skippedTool = !isUser && !isLive
+    ? skippedToolName(tools, (message.metadata as { skippedTool?: unknown } | undefined)?.skippedTool, previousMetadata, locale) : null;
   const isLastAssistantStreaming = reply?.streaming === true;
   const waitingFor = reply?.waitingFor;
   const isEditable = isUser && fileParts.length === 0 && !isEditing && !isPending;

@@ -13,6 +13,16 @@ async function chooseLanguage(page: Page, locale: "en-US" | "zh-CN") {
   expect((await page.evaluate(() => window.riaDesktop!.getSettings())).locale).toBe(locale);
 }
 
+async function importMarkdown(page: Page, filename: string, content: string) {
+  return page.evaluate(async ({ filename, content }) => {
+    const form = new FormData();
+    form.set("file", new File([content], filename));
+    const response = await fetch("/api/documents", { method: "POST", body: form });
+    if (!response.ok) throw new Error("Import failed: " + response.status);
+    return (await response.json()).data.document.id;
+  }, { filename, content });
+}
+
 test("desktop localizes the saved assistant snapshot separately from a renamed template @desktop", async () => {
   const session = await startDesktopWindow();
   try {
@@ -43,7 +53,7 @@ test("desktop localizes the saved assistant snapshot separately from a renamed t
   } finally { await session.close(); }
 });
 
-test("desktop relabels a bundled skill after restart without changing the submitted message @desktop", async () => {
+test("desktop relabels a bundled skill and skipped tool after restart without changing the submitted message @desktop", async () => {
   const session = await startDesktopWindow();
   try {
     const { page, server } = session;
@@ -62,14 +72,18 @@ test("desktop relabels a bundled skill after restart without changing the submit
     await expect(option).toContainText("Use for drafting");
     await option.click();
     await expect(chosenWords(page)).toHaveText(["Writing & editing"]);
+    await composerInput(page).fill("/knowledge");
+    await slashOption(page, "Knowledge search").click();
     await composerInput(page).fill("请保留“写作与润色”原文");
     await page.getByRole("button", { name: "Send", exact: true }).click();
-    await expect(page.locator(".message-choices .composer-choice")).toHaveText("Writing & editing");
+    await expect(page.locator(".message-choices .composer-choice")).toHaveText(["Knowledge search", "Writing & editing"]);
+    await expect(page.locator(".answer-skipped-tool")).toContainText("without calling “Knowledge search”");
     await expect(page.getByRole("button", { name: "Send", exact: true })).toBeVisible();
     await chooseLanguage(page, "zh-CN");
     await session.restart();
     await session.page.goto(session.server.origin + "/chat?conversationId=" + chat.id);
-    await expect(session.page.locator(".message-choices .composer-choice")).toHaveText("写作与润色");
+    await expect(session.page.locator(".message-choices .composer-choice")).toHaveText(["知识检索", "写作与润色"]);
+    await expect(session.page.locator(".answer-skipped-tool")).toContainText("没有调用你选择的“知识检索”");
     await expect(session.page.getByText("请保留“写作与润色”原文", { exact: true })).toBeVisible();
   } finally { await session.close(); }
 });
@@ -78,13 +92,7 @@ test("desktop export labels follow the document choice independently of the inte
   const session = await startDesktopWindow();
   try {
     const { page, server } = session;
-    const id = await page.evaluate(async () => {
-      const form = new FormData();
-      form.set("file", new File(["# 预算 Budget\n\n![用户 alt](chart.png)\n\n正文[^a]\n\n[^a]: 用户备注 Note"], "报告.md"));
-      const response = await fetch("/api/documents", { method: "POST", body: form });
-      if (!response.ok) throw new Error("Import failed: " + response.status);
-      return (await response.json()).data.document.id;
-    });
+    const id = await importMarkdown(page, "报告.md", "# 预算 Budget\n\n![用户 alt](chart.png)\n\n正文[^a]\n\n[^a]: 用户备注 Note");
     for (const ui of ["en-US", "zh-CN"] as const) {
       const englishUI = ui === "en-US";
       await chooseLanguage(page, ui);
@@ -114,11 +122,18 @@ test("desktop attachment conversion keeps the chosen label language in the saved
   const session = await startDesktopWindow();
   try {
     const { page } = session;
+    await importMarkdown(page, "旧文档.md", "# 旧文档\n\n不应转换此文档。");
     await chooseFromSlashMenu(page, "转换并导出文档");
+    const picker = page.getByRole("combobox", { name: "知识库文档", exact: true });
+    await picker.click();
+    await page.getByRole("option", { name: "旧文档.md", exact: true }).click();
+    await expect(picker).toContainText("旧文档.md");
     await page.getByLabel("选择要上传的附件", { exact: true }).setInputFiles({
       name: "报表.docx", mimeType: "application/vnd.openxmlformats-officedocument.wordprocessingml.document",
       buffer: await wordTableDocument([["原始项目", "500 元"]], false),
     });
+    await expect(picker).toHaveCount(0);
+    await expect(page.getByRole("combobox", { name: "输出格式", exact: true })).toContainText("Markdown");
     await page.getByLabel("导出标注语言", { exact: true }).click();
     await page.getByRole("option", { name: "English", exact: true }).click();
     const conversion = page.waitForResponse(response => response.url().endsWith("/api/tools/run"));
@@ -128,11 +143,57 @@ test("desktop attachment conversion keeps the chosen label language in the saved
     expect(data.downloadUrl).toContain("targetLocale=en-US");
     const download = page.getByRole("button", { name: "下载 Markdown · 报表.md", exact: true });
     await expect(download).toBeVisible();
+    await expect(page.locator(".message-choices")).not.toContainText("旧文档.md");
     await page.reload();
     await expect(download).toBeVisible();
+    await expect(page.locator(".message-choices")).not.toContainText("旧文档.md");
     const text = await page.evaluate(async url => (await fetch(url)).text(), data.downloadUrl);
     expect(text).toContain("| Column 1 | Column 2 |");
     expect(text).toContain("| 原始项目 | 500 元 |");
+    expect(session.server.providerCalls).toHaveLength(0);
+  } finally { await session.close(); }
+});
+
+test("desktop retries failed exports in the new conversation with the original format and label language @desktop", async () => {
+  const session = await startDesktopWindow();
+  try {
+    const { page } = session;
+    const requests: Array<{ chatId: string; input: { attachmentId: string; targetLocale: string; format: string } }> = [];
+    await page.route("**/api/tools/run", async route => {
+      requests.push(route.request().postDataJSON());
+      // Fail the first batch, then one file in the second batch.
+      if (requests.length <= 3) return route.fulfill({ status: 503, json: { error: { message: "Temporary failure" } } });
+      await route.continue();
+    });
+    await chooseFromSlashMenu(page, "转换并导出文档");
+    const input = page.getByLabel("选择要上传的附件", { exact: true });
+    await input.setInputFiles(await Promise.all(["one", "two"].map(async name => ({
+      name: name + ".docx", mimeType: "application/vnd.openxmlformats-officedocument.wordprocessingml.document",
+      buffer: await wordTableDocument([[name, "500"]], false),
+    }))));
+    const attached = page.locator('.composer-attachments-reveal[data-state="open"] .composer-attachment-remove');
+    await expect(attached).toHaveCount(2);
+    const language = page.getByLabel("导出标注语言", { exact: true });
+    await language.click();
+    await page.getByRole("option", { name: "English", exact: true }).click();
+    const convert = page.getByRole("button", { name: "转换", exact: true });
+    for (const left of [2, 1]) {
+      await convert.click();
+      await expect(page.getByTestId("message-list")).toContainText(left === 2 ? "转换失败" : "1 个文件已转换，1 个失败");
+      await expect(chosenWords(page)).toHaveText(["转换并导出文档"]);
+      await expect(page.getByRole("combobox", { name: "输出格式", exact: true })).toContainText("Markdown");
+      await expect(language).toContainText("English");
+      await expect(attached).toHaveCount(left);
+    }
+    await convert.click();
+    await expect(page.getByRole("button", { name: /^下载 Markdown · (one|two)\.md$/ })).toHaveCount(2);
+    await expect(attached).toHaveCount(0);
+    await expect(chosenWords(page)).toHaveCount(0);
+    expect(requests).toHaveLength(5);
+    expect(new Set(requests.map(call => call.chatId)).size).toBe(1);
+    expect(requests.every(call => call.input.format === "md" && call.input.targetLocale === "en-US")).toBe(true);
+    expect(requests.slice(2, 4)).toEqual(expect.arrayContaining(requests.slice(0, 2)));
+    expect(requests[4]).toEqual(requests[2]);
     expect(session.server.providerCalls).toHaveLength(0);
   } finally { await session.close(); }
 });
